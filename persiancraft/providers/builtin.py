@@ -4,11 +4,16 @@ from __future__ import annotations
 
 from persiancraft.core.plugins import PluginRegistry
 from persiancraft.core.settings import Settings
-from persiancraft.providers.aligner import ElevenLabsNativeAligner, MmsOnnxQ8Aligner
+from persiancraft.providers.aligner import (
+    ElevenLabsNativeAligner,
+    FasterWhisperStableTsAligner,
+    MmsOnnxQ8Aligner,
+)
 from persiancraft.providers.audio import FfmpegTwoPassAudioMaster
 from persiancraft.providers.director import InteractiveHandoffDirector, ManualEditorDirector
 from persiancraft.providers.export import MultiPlatformExportProvider
 from persiancraft.providers.media import (
+    CommercialMattingProvider,
     HeroArtMediaProvider,
     RealPhotoTaslProvider,
     UserUploadMediaProvider,
@@ -21,6 +26,7 @@ from persiancraft.providers.voice import (
     Ava82mFallbackProvider,
     ElevenLabsMcpVoiceProvider,
     ElevenLabsRestVoiceProvider,
+    GeminiFlashTtsProvider,
     HumanDeepFilterProvider,
     Kokoro82mEnglishProvider,
     TinyAvaPreviewProvider,
@@ -39,16 +45,19 @@ def register_builtin_plugins(
         # 2. Voice
         ElevenLabsRestVoiceProvider(settings=settings),
         ElevenLabsMcpVoiceProvider(settings=settings),
+        GeminiFlashTtsProvider(settings=settings),
         HumanDeepFilterProvider(),
         Ava82mFallbackProvider(),
         TinyAvaPreviewProvider(),
         Kokoro82mEnglishProvider(),
         # 3. Aligner
         ElevenLabsNativeAligner(),
+        FasterWhisperStableTsAligner(),
         MmsOnnxQ8Aligner(),
         # 4. Media
         HeroArtMediaProvider(),
         RealPhotoTaslProvider(),
+        CommercialMattingProvider(),
         VectorMotionProvider(),
         UserUploadMediaProvider(),
         # 5. Overlay

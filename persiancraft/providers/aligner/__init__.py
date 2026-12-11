@@ -2,10 +2,12 @@
 
 from persiancraft.providers.aligner.adapters import (
     ElevenLabsNativeAligner,
+    FasterWhisperStableTsAligner,
     MmsOnnxQ8Aligner,
 )
 
 __all__ = [
     "ElevenLabsNativeAligner",
+    "FasterWhisperStableTsAligner",
     "MmsOnnxQ8Aligner",
 ]

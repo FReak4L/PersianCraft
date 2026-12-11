@@ -7,9 +7,13 @@ from persiancraft.providers.voice.elevenlabs_qa_scribe import ElevenLabsScribeV3
 from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
 from persiancraft.providers.voice.local_fallbacks import (
     Ava82mFallbackProvider,
+    GeminiFlashTtsProvider,
     HumanDeepFilterProvider,
     Kokoro82mEnglishProvider,
+    SileroVadSegmenter,
     TinyAvaPreviewProvider,
+    create_onnx_session_options,
+    trim_silence_edges_binary_search,
 )
 
 __all__ = [
@@ -19,7 +23,11 @@ __all__ = [
     "ElevenLabsMusicProvider",
     "ElevenLabsRestVoiceProvider",
     "ElevenLabsScribeV3Client",
+    "GeminiFlashTtsProvider",
     "HumanDeepFilterProvider",
     "Kokoro82mEnglishProvider",
+    "SileroVadSegmenter",
     "TinyAvaPreviewProvider",
+    "create_onnx_session_options",
+    "trim_silence_edges_binary_search",
 ]

@@ -39,18 +39,36 @@
         "smoke_test_verified": false
       }
     },
+    "gemini_2_5_flash_tts": {
+      "enabled": false,
+      "priority": 25,
+      "config": {
+        "model": "gemini-2.5-flash-preview-tts",
+        "cost_per_1m_audio_tokens_usd": 10.0,
+        "audio_tokens_per_second": 32,
+        "commercial_safe": true,
+        "license": "Commercial-Cloud-API"
+      }
+    },
     "human_deepfilter": {
       "enabled": true,
       "priority": 30,
       "config": {
-        "attenuation_limit_db": 18
+        "attenuation_limit_db": 18,
+        "license": "MIT/Apache-2.0",
+        "commercial_safe": true,
+        "compensate_delay": true
       }
     },
     "ava_82m": {
       "enabled": true,
       "priority": 40,
       "config": {
-        "role": "day31_persian_fallback"
+        "role": "day31_persian_fallback",
+        "license": "Apache-2.0",
+        "commercial_safe": true,
+        "isolated_venv": true,
+        "ava_tts_version": "0.2.0"
       }
     },
     "tiny_ava_v2": {
@@ -58,14 +76,21 @@
       "priority": 50,
       "config": {
         "role": "zero_credit_preview",
-        "evictable": true
+        "evictable": true,
+        "license": "CC-BY-4.0",
+        "commercial_safe": true,
+        "frame_ms": 10.67,
+        "onnx_cpu_mem_arena": false,
+        "warm_idle_evict": true
       }
     },
     "kokoro_82m": {
       "enabled": true,
       "priority": 60,
       "config": {
-        "role": "english_local_mla"
+        "role": "english_local_mla",
+        "license": "Apache-2.0",
+        "commercial_safe": true
       }
     },
     "elevenlabs_native_ts": {
@@ -76,12 +101,26 @@
         "duration_tolerance": 0.08
       }
     },
-    "mms_q8_onnx": {
+    "faster_whisper_stable_ts": {
       "enabled": true,
+      "priority": 15,
+      "config": {
+        "quantization": "int8",
+        "license": "MIT",
+        "commercial_safe": true,
+        "onnx_cpu_mem_arena": false,
+        "isolate_subprocess": true
+      }
+    },
+    "mms_q8_onnx": {
+      "enabled": false,
       "priority": 20,
       "config": {
         "quantization": "int8",
-        "isolate_subprocess": true
+        "isolate_subprocess": true,
+        "license": "CC-BY-NC-4.0",
+        "commercial_safe": false,
+        "blocked_reason": "Non-commercial CC-BY-NC-4.0 weights; use faster_whisper_stable_ts (MIT) or elevenlabs_native_ts"
       }
     },
     "hero_art": {
@@ -94,6 +133,17 @@
       "priority": 20,
       "config": {
         "strict_commercial_licenses": true
+      }
+    },
+    "commercial_matting": {
+      "enabled": true,
+      "priority": 25,
+      "config": {
+        "default_4gb_model": "modnet",
+        "default_6gb_model": "birefnet-general-lite",
+        "onnx_cpu_mem_arena": false,
+        "commercial_safe": true,
+        "license": "Apache-2.0/MIT"
       }
     },
     "vector_motion": {
@@ -130,6 +180,7 @@
         "target_lufs": -14.0,
         "true_peak_dbtp": -1.0,
         "lra": 7.0,
+        "two_pass_lra": 11.0,
         "sample_rate_hz": 48000
       }
     },
