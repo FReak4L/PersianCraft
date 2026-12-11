@@ -52,6 +52,13 @@ IVC_PREP_PRESET: dict[str, Any] = {
 # Free audio effects catalog defaults & stereo-requiring subset.
 DEFAULT_AUDIO_EFFECT_IDS: tuple[str, ...] = ("phone", "old_radio", "hall", "cafe", "pan")
 STEREO_AUDIO_EFFECT_IDS: frozenset[str] = frozenset({"hall", "cafe", "pan"})
+FILTER_PRESET_EFFECT_IDS: frozenset[str] = frozenset(
+    {"phone", "old_radio", "walkie_talkie", "pa_system", "laptop_mic"}
+)
+ENVIRONMENT_EFFECT_IDS: frozenset[str] = frozenset(
+    {"hall", "cafe", "room", "small_room", "concert_hall", "tunnel", "cathedral", "closet"}
+)
+HISTORY_DOWNLOAD_FORMATS: frozenset[str] = frozenset({"default", "wav"})
 
 # Per-product concurrency ceilings enforced via asyncio.Semaphore.
 PRODUCT_CONCURRENCY_LIMITS: dict[str, int] = {
@@ -71,6 +78,9 @@ _FALLBACK_SEMAPHORES: dict[str, asyncio.Semaphore] = {}
 __all__ = [
     "DEFAULT_AUDIO_EFFECT_IDS",
     "ELEVENLABS_MODEL_RATES",
+    "ENVIRONMENT_EFFECT_IDS",
+    "FILTER_PRESET_EFFECT_IDS",
+    "HISTORY_DOWNLOAD_FORMATS",
     "IVC_PREP_PRESET",
     "LEGACY_DEFAULT_VOICE_IDS",
     "LEGACY_VOICE_SUNSET_ISO",
@@ -83,6 +93,7 @@ __all__ = [
     "is_legacy_voice_id",
     "parse_response_telemetry",
     "validate_allowed_ips_config",
+    "validate_elevenlabs_base_url",
     "validate_voice_id",
 ]
 
@@ -140,38 +151,94 @@ def validate_allowed_ips_config(allowed_ips: list[str]) -> list[str]:
     return normalized
 
 
+def validate_elevenlabs_base_url(
+    base_url: str,
+    *,
+    allow_insecure_http: bool = False,
+) -> str:
+    """Enforce HTTPS on ElevenLabs API base URLs before sending xi-api-key (CWE-319 guard)."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("elevenlabs_base_url must be a non-empty HTTPS URL")
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme == "https" and parsed.netloc:
+        return cleaned
+    if allow_insecure_http and scheme == "http" and parsed.netloc:
+        return cleaned
+    raise ValueError(
+        f"Insecure or invalid ElevenLabs base URL '{base_url}': "
+        "HTTPS scheme with non-empty host is required before attaching xi-api-key"
+    )
+
+
 def build_effects_spec(
     effect_id: str,
     *,
     intensity: float = 0.7,
     pan: float = 0.0,
+    send_level: float | None = None,
+    distance: float | None = None,
+    background_noise_id: str | None = None,
 ) -> dict[str, Any]:
-    """Build a free ElevenLabs EffectsSpec payload for TTS synthesis."""
+    """Build a documented ElevenLabs audio_effects (EffectsSpec) payload for TTS synthesis.
+
+    Maps filter presets (e.g. 'phone', 'old_radio') to `filter_preset_id`, spatial/reverb
+    environments (e.g. 'hall', 'cafe') to `environment_id` + `send_level`, and stereo
+    panning to `pan`.
+    """
     if not isinstance(effect_id, str) or not effect_id.strip():
         raise ValueError("effect_id must be a non-empty string")
-    if not (0.0 <= float(intensity) <= 1.0):
-        raise ValueError("intensity must be between 0.0 and 1.0")
+    effective_send = float(intensity) if send_level is None else float(send_level)
+    if not (0.0 <= effective_send <= 1.0):
+        raise ValueError("intensity / send_level must be between 0.0 and 1.0")
     if not (-1.0 <= float(pan) <= 1.0):
         raise ValueError("pan must be between -1.0 and 1.0")
+    if distance is not None and not (0.0 <= float(distance) <= 1.0):
+        raise ValueError("distance must be between 0.0 and 1.0")
+
     cleaned = effect_id.strip()
-    spec: dict[str, Any] = {
-        "effect_id": cleaned,
-        "intensity": float(intensity),
-    }
-    if cleaned == "pan" or abs(float(pan)) > 1e-6:
+    spec: dict[str, Any] = {}
+    if cleaned == "pan":
         spec["pan"] = float(pan)
+    elif cleaned in FILTER_PRESET_EFFECT_IDS:
+        spec["filter_preset_id"] = cleaned
+    else:
+        spec["environment_id"] = cleaned
+        spec["send_level"] = effective_send
+
+    if abs(float(pan)) > 1e-6 and "pan" not in spec:
+        spec["pan"] = float(pan)
+    if distance is not None:
+        spec["distance"] = float(distance)
+    if background_noise_id is not None and background_noise_id.strip():
+        spec["background_noise_id"] = background_noise_id.strip()
     return spec
 
 
 def _effects_spec_requires_stereo(effects_spec: dict[str, Any] | None) -> bool:
-    """Return True if an EffectsSpec requires a stereo output format."""
+    """Return True if an audio_effects (EffectsSpec) object requires stereo output."""
     if not effects_spec or not isinstance(effects_spec, dict):
         return False
-    effect_id = effects_spec.get("effect_id")
-    if isinstance(effect_id, str) and effect_id.strip() in STEREO_AUDIO_EFFECT_IDS:
-        return True
+
+    # Documented ElevenLabs rule: environment_id with send_level > 0 (default 1.0) produces stereo.
+    env_id = effects_spec.get("environment_id")
+    if isinstance(env_id, str) and env_id.strip():
+        raw_send = effects_spec.get("send_level", 1.0)
+        try:
+            send_val = float(raw_send)
+        except (TypeError, ValueError):
+            send_val = 1.0
+        if send_val > 0.0:
+            return True
+
     pan_val = effects_spec.get("pan")
     if isinstance(pan_val, (int, float)) and abs(float(pan_val)) > 1e-6:
+        return True
+
+    # Backward compatibility with legacy shorthand dicts carrying effect_id/effects.
+    effect_id = effects_spec.get("effect_id")
+    if isinstance(effect_id, str) and effect_id.strip() in STEREO_AUDIO_EFFECT_IDS:
         return True
     nested = effects_spec.get("effects")
     if isinstance(nested, list):
@@ -365,8 +432,8 @@ class ElevenLabsRestVoiceProvider:
         with_timestamps: bool = True,
         output_format: str = "pcm_24000",
     ) -> str:
-        """Build URL-encoded ElevenLabs TTS endpoint URL."""
-        base_url = self._settings.elevenlabs_base_url.rstrip("/")
+        """Build URL-encoded ElevenLabs TTS endpoint URL (HTTPS enforced)."""
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         quoted_voice_id = urllib.parse.quote(voice_id, safe="")
         quoted_format = urllib.parse.quote(output_format, safe="")
         suffix = "/with-timestamps" if with_timestamps else ""
@@ -385,13 +452,8 @@ class ElevenLabsRestVoiceProvider:
         """Build ElevenLabs WebSocket streaming URL, routing eleven_v4* to text-to-dialogue."""
         if not isinstance(voice_id, str) or not voice_id.strip():
             raise ValueError("voice_id must be a non-empty string")
-        base_url = self._settings.elevenlabs_base_url.rstrip("/")
-        if base_url.startswith("https://"):
-            ws_base = "wss://" + base_url[len("https://") :]
-        elif base_url.startswith("http://"):
-            ws_base = "ws://" + base_url[len("http://") :]
-        else:
-            ws_base = base_url
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        ws_base = "wss://" + base_url[len("https://") :]
 
         quoted_model = urllib.parse.quote(model_id.strip(), safe="")
         quoted_format = urllib.parse.quote(output_format.strip(), safe="")
@@ -414,9 +476,19 @@ class ElevenLabsRestVoiceProvider:
         *,
         intensity: float = 0.7,
         pan: float = 0.0,
+        send_level: float | None = None,
+        distance: float | None = None,
+        background_noise_id: str | None = None,
     ) -> dict[str, Any]:
-        """Build an EffectsSpec dict for free ElevenLabs audio effects."""
-        return build_effects_spec(effect_id, intensity=intensity, pan=pan)
+        """Build a documented audio_effects dict for free ElevenLabs audio effects."""
+        return build_effects_spec(
+            effect_id,
+            intensity=intensity,
+            pan=pan,
+            send_level=send_level,
+            distance=distance,
+            background_noise_id=background_noise_id,
+        )
 
     def build_pronunciation_rules_payload(
         self,
@@ -503,7 +575,7 @@ class ElevenLabsRestVoiceProvider:
             ]
 
         if effects_spec:
-            payload["effects_spec"] = dict(effects_spec)
+            payload["audio_effects"] = dict(effects_spec)
 
         return payload
 
@@ -547,8 +619,13 @@ class ElevenLabsRestVoiceProvider:
         force_refresh: bool = False,
         client: httpx.AsyncClient | None = None,
     ) -> list[dict[str, Any]]:
-        """Fetch and TTL-cache the free ElevenLabs audio effects catalog."""
-        base_url = self._settings.elevenlabs_base_url.rstrip("/")
+        """Fetch and TTL-cache the free ElevenLabs audio effects catalog.
+
+        Normalizes documented collections (`environments`, `filter_presets`/`filters`,
+        `background_noises`) as well as fallback `effects`/`audio_effects` lists into
+        tagged catalog dicts so responses are never cached as an empty list.
+        """
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         now = time.monotonic()
         if not force_refresh:
             cached = _effects_catalog_cache.get(base_url)
@@ -567,13 +644,28 @@ class ElevenLabsRestVoiceProvider:
         resp.raise_for_status()
         body = resp.json()
 
+        items: list[dict[str, Any]] = []
         if isinstance(body, list):
             items = [dict(item) for item in body if isinstance(item, dict)]
         elif isinstance(body, dict):
-            raw_list = body.get("effects") or body.get("audio_effects") or []
-            items = [dict(item) for item in raw_list if isinstance(item, dict)]
-        else:
-            items = []
+            collection_map = (
+                ("environments", "environment"),
+                ("filter_presets", "filter_preset"),
+                ("filters", "filter_preset"),
+                ("background_noises", "background_noise"),
+            )
+            for key, category in collection_map:
+                raw_col = body.get(key)
+                if isinstance(raw_col, list):
+                    for entry in raw_col:
+                        if isinstance(entry, dict):
+                            normalized = dict(entry)
+                            normalized.setdefault("category", category)
+                            items.append(normalized)
+            if not items:
+                raw_fallback = body.get("effects") or body.get("audio_effects") or []
+                if isinstance(raw_fallback, list):
+                    items = [dict(entry) for entry in raw_fallback if isinstance(entry, dict)]
 
         _effects_catalog_cache[base_url] = (now + _EFFECTS_CATALOG_TTL_SECONDS, items)
         return [dict(item) for item in items]
@@ -591,12 +683,19 @@ class ElevenLabsRestVoiceProvider:
         if not ids:
             raise ValueError("history_item_ids must contain at least one non-empty ID")
 
-        resolved_key = self._resolve_api_key(api_key)
-        base_url = self._settings.elevenlabs_base_url.rstrip("/")
-        url = f"{base_url}/v1/history/download"
         payload: dict[str, Any] = {"history_item_ids": ids}
-        if output_format and output_format.strip():
-            payload["output_format"] = output_format.strip()
+        if output_format is not None and output_format.strip():
+            fmt = output_format.strip().lower()
+            if fmt not in HISTORY_DOWNLOAD_FORMATS:
+                raise ValueError(
+                    f"Unsupported history download output_format '{output_format}'; "
+                    f"expected one of {sorted(HISTORY_DOWNLOAD_FORMATS)}"
+                )
+            payload["output_format"] = fmt
+
+        resolved_key = self._resolve_api_key(api_key)
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        url = f"{base_url}/v1/history/download"
         headers = {
             "xi-api-key": resolved_key,
             "Content-Type": "application/json",
@@ -629,7 +728,7 @@ class ElevenLabsRestVoiceProvider:
         """Push DB pronunciation rules via POST /v1/pronunciation-dictionaries/add-from-rules."""
         payload = self.build_pronunciation_rules_payload(name, entries, description=description)
         resolved_key = self._resolve_api_key(api_key)
-        base_url = self._settings.elevenlabs_base_url.rstrip("/")
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         url = f"{base_url}/v1/pronunciation-dictionaries/add-from-rules"
         headers = {
             "xi-api-key": resolved_key,

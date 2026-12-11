@@ -10,7 +10,10 @@ import httpx
 
 from persiancraft.core.persian import NBSP, normalize_persian, strip_audio_tags
 from persiancraft.core.settings import Settings
-from persiancraft.providers.voice.elevenlabs_rest import parse_response_telemetry
+from persiancraft.providers.voice.elevenlabs_rest import (
+    parse_response_telemetry,
+    validate_elevenlabs_base_url,
+)
 
 SCRIBE_MODEL_ID: str = "scribe_v3"
 MAX_SCRIBE_KEYTERMS: int = 1000
@@ -197,7 +200,7 @@ class ElevenLabsScribeV3Client:
         if fields.get("keyterms"):
             form_data["keyterms"] = list(fields["keyterms"])
 
-        base_url = self._settings.elevenlabs_base_url.rstrip("/")
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         url = f"{base_url}/v1/speech-to-text"
         headers = {"xi-api-key": resolved_key, "Accept": "application/json"}
         files = {"file": (filename, audio_bytes, _guess_audio_mime(filename))}
@@ -225,7 +228,7 @@ class ElevenLabsScribeV3Client:
         if not audio_bytes:
             raise ValueError("audio_bytes must be non-empty")
         resolved_key = self._resolve_api_key(api_key)
-        base_url = self._settings.elevenlabs_base_url.rstrip("/")
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         url = f"{base_url}/v1/content-provenance/watermark"
         headers = {"xi-api-key": resolved_key, "Accept": "application/json"}
         files = {"file": (filename, audio_bytes, _guess_audio_mime(filename))}

@@ -18,6 +18,7 @@ from persiancraft.core.ledger import (
     estimate_scribe_cost_usd,
 )
 from persiancraft.core.security import SecurityViolationError
+from persiancraft.core.settings import Settings
 from persiancraft.providers.voice import (
     Ava82mFallbackProvider,
     ElevenLabsDubbingV2Client,
@@ -43,6 +44,7 @@ from persiancraft.providers.voice.elevenlabs_qa_scribe import (
 )
 from persiancraft.providers.voice.elevenlabs_rest import (
     DEFAULT_AUDIO_EFFECT_IDS,
+    HISTORY_DOWNLOAD_FORMATS,
     IVC_PREP_PRESET,
     LEGACY_DEFAULT_VOICE_IDS,
     LEGACY_VOICE_SUNSET_ISO,
@@ -55,6 +57,7 @@ from persiancraft.providers.voice.elevenlabs_rest import (
     is_legacy_voice_id,
     parse_response_telemetry,
     validate_allowed_ips_config,
+    validate_elevenlabs_base_url,
     validate_voice_id,
 )
 
@@ -129,10 +132,9 @@ async def test_effects_catalog_ttl_cache_and_stereo_format_guard() -> None:
         return httpx.Response(
             200,
             json={
-                "effects": [
-                    {"effect_id": "phone", "stereo": False},
-                    {"effect_id": "hall", "stereo": True},
-                ]
+                "environments": [{"id": "hall", "name": "Concert Hall"}],
+                "filter_presets": [{"id": "phone", "name": "Telephone"}],
+                "background_noises": [{"id": "cafe", "name": "Cafe Chatter"}],
             },
         )
 
@@ -144,17 +146,23 @@ async def test_effects_catalog_ttl_cache_and_stereo_format_guard() -> None:
             api_key="test-key", force_refresh=True, client=client
         )
 
-    assert len(first) == 2
+    assert len(first) == 3
+    assert {item["category"] for item in first} == {
+        "environment",
+        "filter_preset",
+        "background_noise",
+    }
     assert second == first
     assert refreshed == first
     assert call_count == 2  # 1st fetch + force_refresh (2nd hit TTL cache)
 
-    # EffectsSpec builder + stereo auto-switching
+    # Documented EffectsSpec (audio_effects) builder + stereo auto-switching
     mono_spec = build_effects_spec("phone", intensity=0.6)
-    assert mono_spec == {"effect_id": "phone", "intensity": 0.6}
+    assert mono_spec == {"filter_preset_id": "phone"}
     assert provider.select_output_format(False, 0.0, None, effects_spec=mono_spec) == "pcm_24000"
 
     hall_spec = provider.build_effects_spec("hall", intensity=0.8)
+    assert hall_spec == {"environment_id": "hall", "send_level": 0.8}
     assert (
         provider.select_output_format(False, 0.0, None, effects_spec=hall_spec) == "opus_48000_128"
     )
@@ -165,8 +173,20 @@ async def test_effects_catalog_ttl_cache_and_stereo_format_guard() -> None:
         == "mp3_44100_192"
     )
 
+    # Environment with send_level=0 turns reverb off -> mono pcm_24000 stays valid.
+    dry_env_spec = {"environment_id": "small_room", "send_level": 0.0}
+    assert (
+        provider.select_output_format(False, 0.0, None, effects_spec=dry_env_spec) == "pcm_24000"
+    )
+    # Arbitrary custom environment_id with positive send_level requires stereo.
+    wet_env_spec = {"environment_id": "cathedral", "send_level": 0.5}
+    assert (
+        provider.select_output_format(False, 0.0, None, effects_spec=wet_env_spec)
+        == "opus_48000_128"
+    )
+
     pan_spec = build_effects_spec("pan", intensity=0.5, pan=-0.4)
-    assert pan_spec["pan"] == pytest.approx(-0.4)
+    assert pan_spec == {"pan": pytest.approx(-0.4)}
     assert (
         provider.select_output_format(False, 0.0, None, effects_spec=pan_spec) == "opus_48000_128"
     )
@@ -189,6 +209,12 @@ async def test_zero_credit_history_recovery() -> None:
     with pytest.raises(ValueError, match="at least one"):
         await provider.recover_history_audio([], api_key="test-key")
 
+    assert set(HISTORY_DOWNLOAD_FORMATS) == {"default", "wav"}
+    with pytest.raises(ValueError, match="Unsupported history download output_format"):
+        await provider.recover_history_audio(
+            ["hist_001"], api_key="test-key", output_format="mp3_44100_192"
+        )
+
     captured: dict[str, Any] = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -196,25 +222,25 @@ async def test_zero_credit_history_recovery() -> None:
         captured["body"] = json.loads(request.content.decode("utf-8"))
         return httpx.Response(
             200,
-            content=b"ID3_RECOVERED_MP3",
-            headers={"content-type": "audio/mpeg"},
+            content=b"RIFF_RECOVERED_WAV",
+            headers={"content-type": "audio/wav"},
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         res = await provider.recover_history_audio(
             ["hist_001", "hist_002"],
             api_key="test-key",
-            output_format="mp3_44100_192",
+            output_format="wav",
             client=client,
         )
 
     assert captured["path"] == "/v1/history/download"
     assert captured["body"] == {
         "history_item_ids": ["hist_001", "hist_002"],
-        "output_format": "mp3_44100_192",
+        "output_format": "wav",
     }
-    assert res["audio_bytes"] == b"ID3_RECOVERED_MP3"
-    assert res["content_type"] == "audio/mpeg"
+    assert res["audio_bytes"] == b"RIFF_RECOVERED_WAV"
+    assert res["content_type"] == "audio/wav"
     assert res["credits_spent"] == 0
     assert res["recovered_ids"] == ["hist_001", "hist_002"]
 
@@ -233,7 +259,8 @@ def test_bidirectional_stitching_and_ws_v4_endpoint_guard() -> None:
     )
     assert payload_v4["previous_request_ids"] == ["p1", "p2", "p3"]
     assert payload_v4["next_request_ids"] == ["n1", "n2", "n3"]
-    assert payload_v4["effects_spec"] == {"effect_id": "cafe", "intensity": 0.5}
+    assert payload_v4["audio_effects"] == {"environment_id": "cafe", "send_level": 0.5}
+    assert "effects_spec" not in payload_v4
 
     # eleven_v3 NEVER includes previous_request_ids or next_request_ids
     cfg_v3 = AudioConfigSpec(model_id="eleven_v3", voice_id="voice_fa_01", stability=0.4)
@@ -405,7 +432,7 @@ async def test_concurrency_semaphores_telemetry_and_synthesize() -> None:
     assert "output_format=mp3_44100_192" in captured["url"]
     assert captured["body"]["previous_request_ids"] == ["prev_1"]
     assert captured["body"]["next_request_ids"] == ["next_1"]
-    assert captured["body"]["effects_spec"]["effect_id"] == "hall"
+    assert captured["body"]["audio_effects"] == {"environment_id": "hall", "send_level": 0.7}
     assert res["audio_bytes"] == fake_audio
     assert res["output_format"] == "mp3_44100_192"
     assert res["credits_spent"] == 18
@@ -436,14 +463,41 @@ async def test_music_v25_compose_atomic_vault_and_harvest_planner(tmp_path: Path
     with pytest.raises(ValueError, match="2027-01-31"):
         provider.build_music_payload("ambient persian santoor", model_id="music_v1")
 
-    # Composition plan includes [Glue] seamless loop metadata
+    # CWE-319: Reject plain http:// ElevenLabs base URLs before sending xi-api-key
+    with pytest.raises(ValueError, match="HTTPS"):
+        validate_elevenlabs_base_url("http://api.elevenlabs.io")
+    insecure_music = ElevenLabsMusicProvider(
+        Settings(elevenlabs_base_url="http://api.elevenlabs.io")
+    )
+    with pytest.raises(ValueError, match="HTTPS"):
+        await insecure_music.compose_music("ambient beat", api_key="test-key")
+
+    # Music v2.5 CompositionPlan uses chunks[] and omits mutually exclusive top-level prompt
     plan_payload = provider.build_music_payload(
         "lo-fi persian tar beat", duration_ms=30_000, instrumental=True, glue_loop=True
     )
     assert plan_payload["model_id"] == "music_v2_5"
-    assert "[Glue]" in plan_payload["prompt"]
-    assert plan_payload["composition_plan"]["seamless_loop"] is True
-    assert plan_payload["composition_plan"]["loop_transition"] == "[Glue]"
+    assert "prompt" not in plan_payload
+    assert "composition_plan" in plan_payload
+    assert set(plan_payload["composition_plan"].keys()) == {"chunks"}
+    chunk = plan_payload["composition_plan"]["chunks"][0]
+    assert "[Glue]" in chunk["text"]
+    assert chunk["duration_ms"] == 30_000
+    assert chunk["context_adherence"] == "high"
+    assert "lo-fi persian tar beat" in chunk["positive_styles"]
+
+    # Prompt mode omits composition_plan (mutually exclusive)
+    prompt_payload = provider.build_music_payload(
+        "lo-fi persian tar beat",
+        duration_ms=30_000,
+        instrumental=True,
+        glue_loop=True,
+        use_composition_plan=False,
+    )
+    assert "composition_plan" not in prompt_payload
+    assert "[Glue]" in prompt_payload["prompt"]
+    assert prompt_payload["music_length_ms"] == 30_000
+    assert prompt_payload["force_instrumental"] is True
 
     # Path traversal slug rejected before any network call
     vault_dir = tmp_path / "assets" / "sfx_vault"
@@ -455,15 +509,29 @@ async def test_music_v25_compose_atomic_vault_and_harvest_planner(tmp_path: Path
             slug="../escape_me",
         )
 
-    # Mocked compose_music writes audio + .meta.json atomically
+    # Mocked compose_music parses documented multipart/mixed response & writes vault atomically
+    boundary = "persiancraft_boundary_2026"
+    meta_part_json = json.dumps({"title": "Persian Synth Bed", "bpm": 96}).encode("utf-8")
+    multipart_body = (
+        f"--{boundary}\r\n"
+        "Content-Type: application/json\r\n\r\n"
+    ).encode() + meta_part_json + (
+        f"\r\n--{boundary}\r\n"
+        "Content-Type: audio/mpeg\r\n\r\n"
+    ).encode() + b"ID3_FAKE_MUSIC_V25" + f"\r\n--{boundary}--\r\n".encode()
+
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == "/v1/music/detailed"
         body = json.loads(request.content.decode("utf-8"))
         assert body["model_id"] == "music_v2_5"
+        assert "composition_plan" in body and "prompt" not in body
         return httpx.Response(
             200,
-            content=b"ID3_FAKE_MUSIC_V25",
-            headers={"content-type": "audio/mpeg", "request-id": "req_music_1"},
+            content=multipart_body,
+            headers={
+                "content-type": f'multipart/mixed; boundary="{boundary}"',
+                "request-id": "req_music_1",
+            },
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
@@ -477,10 +545,39 @@ async def test_music_v25_compose_atomic_vault_and_harvest_planner(tmp_path: Path
         )
 
     assert res["audio_bytes"] == b"ID3_FAKE_MUSIC_V25"
+    assert res["content_type"] == "audio/mpeg"
+    assert res["composition_metadata"] == {"title": "Persian Synth Bed", "bpm": 96}
     assert res["estimated_credits"] == 500
     assert res["estimated_usd"] == pytest.approx(0.075)
     assert res["audio_path"] is not None and res["audio_path"].is_file()
+    assert res["audio_path"].read_bytes() == b"ID3_FAKE_MUSIC_V25"
     assert res["meta_path"] is not None and res["meta_path"].is_file()
+    assert list(vault_dir.glob(".tmp_*")) == []
+
+    # Rollback safety: if metadata replace fails, prior audio & meta stay intact (no desync)
+    from persiancraft.providers.voice import elevenlabs_music as em_mod
+
+    orig_replace = em_mod.os.replace
+    calls = {"count": 0}
+
+    def _failing_second_replace(src: Any, dst: Any) -> None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise OSError("Simulated ENOSPC on meta replace")
+        orig_replace(src, dst)
+
+    old_audio_bytes = res["audio_path"].read_bytes()
+    old_meta_bytes = res["meta_path"].read_bytes()
+    em_mod.os.replace = _failing_second_replace
+    try:
+        with pytest.raises(OSError, match="ENOSPC"):
+            em_mod._atomic_write_pair(
+                res["audio_path"], b"NEW_AUDIO_SHOULD_ROLLBACK", res["meta_path"], b"{}"
+            )
+    finally:
+        em_mod.os.replace = orig_replace
+    assert res["audio_path"].read_bytes() == old_audio_bytes
+    assert res["meta_path"].read_bytes() == old_meta_bytes
     assert list(vault_dir.glob(".tmp_*")) == []
 
     meta = json.loads(res["meta_path"].read_text(encoding="utf-8"))
@@ -648,13 +745,21 @@ async def test_dubbing_v2_ssrf_webhook_guard_and_lifecycle() -> None:
     assert ok_fields["webhook_url"] == "https://hooks.persiancraft.example/dub"
     assert ok_fields["num_speakers"] == 2
 
-    # Full lifecycle: create -> status -> download
+    # Full Dubbing v2 project lifecycle: create -> add language -> status -> download
     def handler(request: httpx.Request) -> httpx.Response:
-        if request.method == "POST" and request.url.path == "/v1/dubbing":
-            return httpx.Response(200, json={"dubbing_id": "dub_777", "expected_duration_sec": 30})
-        if request.method == "GET" and request.url.path == "/v1/dubbing/dub_777":
-            return httpx.Response(200, json={"dubbing_id": "dub_777", "status": "dubbed"})
-        if request.method == "GET" and request.url.path == "/v1/dubbing/dub_777/audio/en":
+        if request.method == "POST" and request.url.path == "/v1/dubbing/project":
+            assert b"dubbing_v2" in request.content
+            return httpx.Response(200, json={"project_id": "proj_777", "model_id": "dubbing_v2"})
+        if request.method == "POST" and request.url.path == "/v1/dubbing/project/proj_777/language":
+            body = json.loads(request.content.decode("utf-8"))
+            assert body == {"target_language": "ar", "model_id": "dubbing_v2"}
+            return httpx.Response(200, json={"project_id": "proj_777", "target_language": "ar"})
+        if request.method == "GET" and request.url.path == "/v1/dubbing/project/proj_777":
+            return httpx.Response(200, json={"project_id": "proj_777", "status": "completed"})
+        if (
+            request.method == "GET"
+            and request.url.path == "/v1/dubbing/project/proj_777/language/en/audio"
+        ):
             return httpx.Response(
                 200, content=b"ID3_DUBBED_EN", headers={"content-type": "audio/mpeg"}
             )
@@ -670,13 +775,17 @@ async def test_dubbing_v2_ssrf_webhook_guard_and_lifecycle() -> None:
             client=http_client,
             url_resolver=lambda _h: ["93.184.216.34"],
         )
-        status = await dub.get_dubbing_status("dub_777", api_key="test-key", client=http_client)
+        added = await dub.add_target_language(
+            "proj_777", "ar", api_key="test-key", client=http_client
+        )
+        status = await dub.get_dubbing_status("proj_777", api_key="test-key", client=http_client)
         audio = await dub.download_dubbed_audio(
-            "dub_777", "en", api_key="test-key", client=http_client
+            "proj_777", "en", api_key="test-key", client=http_client
         )
 
-    assert created["dubbing_id"] == "dub_777"
-    assert status["status"] == "dubbed"
+    assert created["project_id"] == "proj_777"
+    assert added["target_language"] == "ar"
+    assert status["status"] == "completed"
     assert audio["audio_bytes"] == b"ID3_DUBBED_EN"
     assert audio["target_lang"] == "en"
 
