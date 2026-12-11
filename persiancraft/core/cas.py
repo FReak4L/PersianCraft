@@ -7,15 +7,46 @@ import json
 import os
 import re
 import tempfile
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from persiancraft.core.db import Database, utc_now_iso
 from persiancraft.core.domain import AudioBlockSpec, BeatSpec, ProjectSpecV1
+from persiancraft.core.persian import normalize_persian
 
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _SAFE_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
+_IGNORED_VOICE_SETTINGS: frozenset[str] = frozenset({"clone_strength", "dialogue_mode"})
+_STALE_TMP_MAX_AGE_SECONDS: float = 3600.0
+
+
+def _clamp_v3_stability(value: float) -> float:
+    if value <= 0.25:
+        return 0.0
+    if value < 0.75:
+        return 0.5
+    return 1.0
+
+
+def _canonicalize_voice_settings(
+    voice_settings: dict[str, Any],
+    model_id: str,
+) -> dict[str, Any]:
+    normalized: dict[str, Any] = {}
+    for k, v in voice_settings.items():
+        if k in _IGNORED_VOICE_SETTINGS:
+            continue
+        if isinstance(v, float):
+            normalized[k] = round(v, 4)
+        else:
+            normalized[k] = v
+    if model_id.startswith("eleven_v3") and "stability" in normalized:
+        stab = normalized["stability"]
+        if isinstance(stab, (int, float)) and not isinstance(stab, bool):
+            normalized["stability"] = _clamp_v3_stability(float(stab))
+    return normalized
 
 
 def compute_audio_cache_key(
@@ -31,13 +62,14 @@ def compute_audio_cache_key(
     voice_provider: str = "elevenlabs_rest",
 ) -> str:
     """Compute a deterministic canonical-JSON SHA-256 cache key for an AudioBlock."""
+    canonical_voice_settings = _canonicalize_voice_settings(voice_settings, model_id)
     canonical_payload = {
         "v": 1,
         "voice_provider": voice_provider,
         "text_norm": text_norm,
         "voice_id": voice_id,
         "model_id": model_id,
-        "voice_settings": voice_settings,
+        "voice_settings": canonical_voice_settings,
         "pronunciation_dict_ver": pronunciation_dict_ver,
         "output_format": output_format,
         "lang": lang,
@@ -54,7 +86,9 @@ def compute_audio_cache_key(
 
 
 def _normalize_block_text(beats: list[BeatSpec]) -> str:
-    return " ".join(" ".join(beat.tts_text.split()) for beat in beats).strip()
+    return " ".join(
+        " ".join(normalize_persian(beat.tts_text).split()) for beat in beats
+    ).strip()
 
 
 def _split_breath_groups(beats: list[BeatSpec], max_beats: int) -> list[list[BeatSpec]]:
@@ -107,8 +141,6 @@ def build_semantic_audio_blocks(
     voice_settings = {
         "stability": audio_cfg.stability,
         "similarity_boost": audio_cfg.similarity_boost,
-        "clone_strength": audio_cfg.clone_strength,
-        "dialogue_mode": audio_cfg.dialogue_mode,
         "stereo_pan": audio_cfg.stereo_pan,
         "environment_id": audio_cfg.environment_id,
     }
@@ -289,20 +321,32 @@ class ContentAddressableStore:
             meta_payload, sort_keys=True, ensure_ascii=False, indent=2
         ).encode("utf-8")
 
-        _atomic_write_bytes(audio_path, audio_bytes)
-        _atomic_write_bytes(align_path, align_bytes)
-        _atomic_write_bytes(meta_path, meta_bytes)
+        written_paths: list[Path] = []
+        try:
+            _atomic_write_bytes(audio_path, audio_bytes)
+            written_paths.append(audio_path)
+            _atomic_write_bytes(align_path, align_bytes)
+            written_paths.append(align_path)
+            _atomic_write_bytes(meta_path, meta_bytes)
+            written_paths.append(meta_path)
 
-        effective_refs = ref_count if ref_count is not None else (1 if pinned else 0)
-        blob = self.db.upsert_media_blob(
-            sha256=key,
-            kind="audio_cas",
-            path=str(audio_path),
-            size_bytes=len(audio_bytes),
-            ref_count=effective_refs,
-            pinned=pinned,
-            last_used_at=utc_now_iso(),
-        )
+            effective_refs = ref_count if ref_count is not None else (1 if pinned else 0)
+            blob = self.db.upsert_media_blob(
+                sha256=key,
+                kind="audio_cas",
+                path=str(audio_path),
+                size_bytes=len(audio_bytes),
+                ref_count=effective_refs,
+                pinned=pinned,
+                last_used_at=utc_now_iso(),
+            )
+        except Exception:
+            for file_path in written_paths:
+                try:
+                    file_path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+            raise
 
         return {
             "key": key,
@@ -324,13 +368,34 @@ class ContentAddressableStore:
             )
             return cur.rowcount > 0
 
-    def gc_unreferenced(self, max_age_days: int = 7) -> int:
-        """Garbage-collect unpinned, unreferenced blobs older than `max_age_days`.
+    def _sweep_stale_tmp_files(self, *, max_age_seconds: float = _STALE_TMP_MAX_AGE_SECONDS) -> int:
+        cutoff = time.time() - max_age_seconds
+        swept = 0
+        for tmp_path in self.cas_dir.rglob(".tmp_*"):
+            try:
+                if tmp_path.is_file() and tmp_path.stat().st_mtime < cutoff:
+                    tmp_path.unlink(missing_ok=True)
+                    swept += 1
+            except OSError:
+                continue
+        return swept
 
-        Never deletes pinned blobs (`pinned = 1`).
+    def gc_unreferenced(
+        self,
+        max_age_days: int = 7,
+        *,
+        max_total_bytes: int | None = None,
+    ) -> int:
+        """Garbage-collect unpinned, unreferenced blobs older than `max_age_days` or over cap.
+
+        Also sweeps stale `.tmp_*` files older than 1 hour. Never deletes pinned blobs.
         """
         if max_age_days < 0:
             raise ValueError("max_age_days must be >= 0")
+        if max_total_bytes is not None and max_total_bytes < 0:
+            raise ValueError("max_total_bytes must be >= 0")
+
+        self._sweep_stale_tmp_files()
 
         cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).isoformat()
         to_unlink: list[tuple[str, Path]] = []
@@ -361,6 +426,39 @@ class ContentAddressableStore:
                 )
                 if cur.rowcount > 0:
                     to_unlink.append((key, audio_path))
+
+            if max_total_bytes is not None:
+                total_row = conn.execute(
+                    "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM media_blobs"
+                ).fetchone()
+                total_bytes = int(total_row["total"]) if total_row else 0
+                if total_bytes > max_total_bytes:
+                    lru_rows = conn.execute(
+                        """
+                        SELECT sha256, path, size_bytes FROM media_blobs
+                        WHERE pinned = 0
+                          AND ref_count <= 0
+                        ORDER BY last_used_at ASC, sha256 ASC
+                        """
+                    ).fetchall()
+                    for row in lru_rows:
+                        if total_bytes <= max_total_bytes:
+                            break
+                        key = str(row["sha256"])
+                        audio_path = Path(str(row["path"]))
+                        size_b = int(row["size_bytes"])
+                        cur = conn.execute(
+                            """
+                            DELETE FROM media_blobs
+                            WHERE sha256 = ?
+                              AND pinned = 0
+                              AND ref_count <= 0
+                            """,
+                            (key,),
+                        )
+                        if cur.rowcount > 0:
+                            total_bytes = max(0, total_bytes - size_b)
+                            to_unlink.append((key, audio_path))
 
         for key, audio_path in to_unlink:
             align_path, meta_path = self._sidecar_paths(key)

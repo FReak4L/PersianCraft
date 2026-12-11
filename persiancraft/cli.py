@@ -188,10 +188,12 @@ def _cmd_smoke_test_elevenlabs(container: StudioContainer, args: argparse.Namesp
             container.ledger.release(reservation_id)
         _print_json(res)
         return 0 if res.get("ok") else 4
-    except Exception as exc:
+    except BaseException as exc:
         if not committed:
             with contextlib.suppress(CreditGovernorError):
                 container.ledger.release(reservation_id)
+        if not isinstance(exc, Exception):
+            raise
         print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
         return 4
 

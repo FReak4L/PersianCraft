@@ -217,7 +217,7 @@ def preflight_estimate(
     blocks = build_semantic_audio_blocks(spec)
     cached_keys = {b.cache_key for b in blocks if container.cas.has(b.cache_key)}
     estimate = container.ledger.estimate_project_preflight(
-        blocks, cached_keys, promo_mult=promo_mult
+        blocks, cached_keys, promo_mult=promo_mult, project_id=project_id
     )
     return {
         "project_id": project_id,
