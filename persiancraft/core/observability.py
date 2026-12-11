@@ -96,10 +96,15 @@ def get_log_context() -> dict[str, Any]:
 
 
 def validate_or_generate_request_id(header_value: str | None) -> str:
-    """Accept a safe X-Request-Id matching ^[A-Za-z0-9._-]{1,64}$ or generate a hex ID."""
+    """Accept a safe, log-safe X-Request-Id matching ^[A-Za-z0-9._-]{1,64}$ or generate a hex ID.
+
+    Caller-supplied values that match a secret-redaction pattern are replaced with a
+    fresh server-generated hex ID so the echoed ``X-Request-Id`` header and bound log
+    ``request_id`` always agree without weakening secret redaction.
+    """
     if isinstance(header_value, str):
         candidate = header_value.strip()
-        if _REQUEST_ID_RE.fullmatch(candidate):
+        if _REQUEST_ID_RE.fullmatch(candidate) and redact_secrets(candidate) == candidate:
             return candidate
     return uuid.uuid4().hex[:16]
 
@@ -181,6 +186,21 @@ def configure_structured_logging(
     return logger
 
 
+def ensure_structured_logging(
+    level: int = logging.INFO,
+    stream: TextIO | None = None,
+) -> logging.Logger:
+    """Install structured JSON logging once without replacing an active handler."""
+    logger = logging.getLogger("persiancraft")
+    has_structured = any(
+        isinstance(h, _StructuredJsonHandler) or getattr(h, "_persiancraft_structured", False)
+        for h in logger.handlers
+    )
+    if has_structured:
+        return logger
+    return configure_structured_logging(level=level, stream=stream)
+
+
 def log_structured_event(
     logger: logging.Logger,
     level: int,
@@ -255,6 +275,11 @@ class MetricsRegistry:
         self._active_requests: int = 0
         self._credits_reserved: dict[str, int] = {}
         self._jobs: dict[str, int] = {}
+
+    @property
+    def active_requests(self) -> int:
+        with self._lock:
+            return self._active_requests
 
     def inc_active_requests(self) -> int:
         with self._lock:

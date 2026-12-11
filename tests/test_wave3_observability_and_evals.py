@@ -19,6 +19,7 @@ from evals.harness import run_eval_suite
 from persiancraft.api.app import create_app
 from persiancraft.core.observability import (
     HTTP_DURATION_BUCKETS,
+    JsonLogFormatter,
     MetricsRegistry,
     bind_log_context,
     clear_log_context,
@@ -26,6 +27,7 @@ from persiancraft.core.observability import (
     get_log_context,
     is_loopback_client,
     log_structured_event,
+    validate_or_generate_request_id,
 )
 from persiancraft.core.security import hash_password
 from persiancraft.core.settings import Settings
@@ -320,3 +322,124 @@ def test_rtl_and_wcag_22_aa_structural_invariants() -> None:
     assert "isolation: isolate;" in css
     assert 'font-feature-settings: "ss01" 1;' in css
     assert "unicode-bidi: isolate;" in css
+
+
+def test_create_app_initializes_structured_json_logging_once(tmp_path: Path) -> None:
+    logger = logging.getLogger("persiancraft")
+    saved_handlers = list(logger.handlers)
+    for h in list(logger.handlers):
+        logger.removeHandler(h)
+    try:
+        app1 = create_app(_make_settings(tmp_path / "a"))
+        app2 = create_app(_make_settings(tmp_path / "b"))
+        assert app1 is not None and app2 is not None
+        structured = [
+            h for h in logger.handlers if getattr(h, "_persiancraft_structured", False)
+        ]
+        assert len(structured) == 1
+        assert isinstance(structured[0].formatter, JsonLogFormatter)
+    finally:
+        for h in list(logger.handlers):
+            logger.removeHandler(h)
+        for h in saved_handlers:
+            logger.addHandler(h)
+
+
+def test_request_id_rejects_secret_patterns_and_matches_log_context(tmp_path: Path) -> None:
+    secret_like_id = "sk_" + "live_1234567890abcdef"
+    resolved = validate_or_generate_request_id(secret_like_id)
+    assert resolved != secret_like_id
+    assert re.fullmatch(r"[0-9a-f]{16}", resolved)
+
+    buf = io.StringIO()
+    logger = configure_structured_logging(level=logging.INFO, stream=buf)
+    app = create_app(_make_settings(tmp_path))
+
+    @app.get("/_test_log_corr")
+    def _log_corr() -> dict[str, str]:
+        log_structured_event(logger, logging.INFO, "corr_probe")
+        return {"ok": "1"}
+
+    with TestClient(app) as client:
+        resp = client.get("/_test_log_corr", headers={"X-Request-Id": secret_like_id})
+        assert resp.status_code == 200
+        echoed_id = resp.headers["X-Request-Id"]
+        assert echoed_id != secret_like_id
+
+    lines = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+    probe = [item for item in lines if item.get("event") == "corr_probe"]
+    assert len(probe) == 1
+    assert probe[0]["request_id"] == echoed_id
+
+
+def test_streaming_response_keeps_active_requests_until_body_completes(tmp_path: Path) -> None:
+    from collections.abc import AsyncIterator
+
+    from fastapi.responses import StreamingResponse
+
+    app = create_app(_make_settings(tmp_path))
+    observed_mid_stream: list[int] = []
+
+    @app.get("/_test_stream_obs")
+    async def _stream_obs() -> StreamingResponse:
+        async def _gen() -> AsyncIterator[bytes]:
+            yield b"chunk-1\n"
+            observed_mid_stream.append(app.state.metrics.active_requests)
+            yield b"chunk-2\n"
+
+        return StreamingResponse(_gen(), media_type="text/plain")
+
+    with TestClient(app) as client:
+        resp = client.get("/_test_stream_obs", headers={"X-Request-Id": "stream-req-1"})
+        assert resp.status_code == 200
+        assert resp.headers["X-Request-Id"] == "stream-req-1"
+        assert resp.text == "chunk-1\nchunk-2\n"
+
+    assert observed_mid_stream == [1]
+    assert app.state.metrics.active_requests == 0
+
+
+def test_unhandled_exception_returns_correlated_500_header_and_metrics(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+
+    @app.get("/_test_boom")
+    def _boom() -> dict[str, str]:
+        raise RuntimeError("synthetic unhandled failure")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        resp = client.get("/_test_boom", headers={"X-Request-Id": "err-corr-42"})
+        assert resp.status_code == 500
+        assert resp.headers["X-Request-Id"] == "err-corr-42"
+        body = resp.json()
+        assert body["request_id"] == "err-corr-42"
+
+        metrics_resp = client.get("/metrics")
+        assert metrics_resp.status_code == 200
+        assert 'path_template="/_test_boom"' in metrics_resp.text
+        assert 'status_class="5xx"' in metrics_resp.text
+        assert "persiancraft_active_requests 1" in metrics_resp.text
+    assert app.state.metrics.active_requests == 0
+
+
+def test_mid_stream_failure_records_5xx_and_decrements_active_requests(tmp_path: Path) -> None:
+    from collections.abc import AsyncIterator
+
+    from fastapi.responses import StreamingResponse
+
+    app = create_app(_make_settings(tmp_path))
+
+    @app.get("/_test_stream_fail")
+    async def _stream_fail() -> StreamingResponse:
+        async def _gen() -> AsyncIterator[bytes]:
+            yield b"partial\n"
+            raise RuntimeError("mid-stream disconnect")
+
+        return StreamingResponse(_gen(), media_type="text/plain")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.get("/_test_stream_fail")
+
+    assert app.state.metrics.active_requests == 0
+    prom = app.state.metrics.render_prometheus()
+    assert 'path_template="/_test_stream_fail",status_class="5xx"' in prom
+    assert 'path_template="/_test_stream_fail",status_class="2xx"' not in prom
