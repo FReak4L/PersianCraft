@@ -21,6 +21,25 @@ _DEFAULT_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 
+_AUDIO_DEMUXER_BY_EXT: dict[str, str] = {
+    ".wav": "wav",
+    ".mp3": "mp3",
+    ".ogg": "ogg",
+    ".opus": "ogg",
+    ".aac": "aac",
+    ".flac": "flac",
+    ".m4a": "mov,mp4,m4a,3gp,3g2,mj2",
+    ".mp4": "mov,mp4,m4a,3gp,3g2,mj2",
+    ".webm": "matroska,webm",
+    ".mkv": "matroska,webm",
+}
+
+
+def _infer_audio_demuxer(audio_path: Path) -> str | None:
+    """Infer an explicit FFmpeg demuxer name from an audio file suffix."""
+    return _AUDIO_DEMUXER_BY_EXT.get(Path(audio_path).suffix.lower())
+
+
 class Chrome158CdpFfmpegBackend:
     """Deterministic BeginFrame Chrome 158 CDP + FFmpeg libx264 BT.709 render backend."""
 
@@ -94,9 +113,12 @@ class Chrome158CdpFfmpegBackend:
 
         # IMPORTANT: STRICTLY NO "-use_editlist 0" so AAC priming delay stays in sync!
         # Stdin video format matches renderer/engine/cdp_pipe.mjs (`image2pipe` + `png`).
-        return [
+        # Lock protocol_whitelist to file,pipe before each input and pin audio demuxer.
+        args: list[str] = [
             "ffmpeg",
             "-y",
+            "-protocol_whitelist",
+            "file,pipe",
             "-f",
             "image2pipe",
             "-vcodec",
@@ -105,41 +127,52 @@ class Chrome158CdpFfmpegBackend:
             str(graph.fps),
             "-i",
             "pipe:0",
-            "-i",
-            str(audio_path),
-            "-vf",
-            f"scale={graph.width}:{graph.height}:flags=lanczos",
-            "-c:v",
-            "libx264",
-            "-pix_fmt",
-            "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-x264-params",
-            x264_params,
-            "-maxrate",
-            "8M",
-            "-bufsize",
-            "8M",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-af",
-            "aresample=async=1:first_pts=0",
-            "-movflags",
-            "+faststart",
-            "-shortest",
-            str(output_path),
+            "-protocol_whitelist",
+            "file,pipe",
         ]
+        audio_demuxer = _infer_audio_demuxer(audio_path)
+        if audio_demuxer is not None:
+            args.extend(["-f", audio_demuxer])
+
+        args.extend(
+            [
+                "-i",
+                str(audio_path),
+                "-vf",
+                f"scale={graph.width}:{graph.height}:flags=lanczos",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-x264-params",
+                x264_params,
+                "-maxrate",
+                "8M",
+                "-bufsize",
+                "8M",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-af",
+                "aresample=async=1:first_pts=0",
+                "-movflags",
+                "+faststart",
+                "-shortest",
+                str(output_path),
+            ]
+        )
+        return args
 
     def build_chrome_sandbox_flags(self, render_port: int) -> list[str]:
         """Build hardened headless Chrome 158 flags pinned to localhost render server only."""
@@ -178,6 +211,8 @@ class Chrome158CdpFfmpegBackend:
         return [
             "ffmpeg",
             "-y",
+            "-protocol_whitelist",
+            "file,pipe",
             "-f",
             "concat",
             "-safe",

@@ -1,0 +1,81 @@
+# ==============================================================================
+# PersianCraft Studio — Zero-Trust Offline Render Worker Unit (Dual-Unit Split)
+# ==============================================================================
+# Runs headless Chromium CDP + FFmpeg inside an offline PrivateNetwork=yes
+# sandbox with ZERO credentials and real Linux user-namespace Chromium sandbox
+# enabled (PERSIANCRAFT_CHROME_NO_SANDBOX=0).
+# Pair with: deploy/persiancraft-api.service
+# ==============================================================================
+
+[Unit]
+Description=PersianCraft Studio Offline Render Worker (Zero-Trust)
+Documentation=file:///opt/persiancraft/README.md
+After=persiancraft-api.service
+
+[Service]
+Type=oneshot
+DynamicUser=yes
+StateDirectory=persiancraft-render
+CacheDirectory=persiancraft-render
+WorkingDirectory=/opt/persiancraft
+
+# Strictly non-secret offline render runtime configuration
+Environment=PERSIANCRAFT_ENV=production
+Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
+Environment=PERSIANCRAFT_CHROME_NO_SANDBOX=0
+Environment=PERSIANCRAFT_DATA_DIR=/var/lib/persiancraft-render/data
+Environment=PERSIANCRAFT_ASSETS_DIR=/var/lib/persiancraft-render/assets
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# Invoked per render job with explicit --bundle and --output paths (install as template
+# persiancraft-render@.service to pass job ID via %i).
+ExecStart=/usr/bin/node /opt/persiancraft/renderer/engine/cdp_pipe.mjs \
+    --bundle /var/lib/persiancraft-render/data/bundle.json \
+    --output /var/lib/persiancraft-render/data/output.mp4
+
+TimeoutStartSec=300s
+TimeoutStopSec=45s
+
+# --- cgroup v2 Resource Budget (Isolated Render Ceiling) ----------------------
+MemoryAccounting=yes
+MemoryHigh=2.6G
+MemoryMax=3.2G
+MemorySwapMax=256M
+CPUAccounting=yes
+CPUQuota=250%
+TasksMax=96
+OOMPolicy=stop
+
+# --- Zero-Trust Network & Namespace Sandbox -----------------------------------
+# Complete network isolation: zero outbound internet, loopback-only CDP stage
+PrivateNetwork=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+NoNewPrivileges=yes
+# Allow Chromium's real Linux user-namespace sandbox without disabling sandbox
+RestrictNamespaces=user pid ipc net mnt
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET
+SystemCallArchitectures=native
+UMask=0027
+
+# --- Structured Journal Logging -----------------------------------------------
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=persiancraft-render
+
+[Install]
+WantedBy=multi-user.target

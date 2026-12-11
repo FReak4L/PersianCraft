@@ -1,0 +1,93 @@
+# ==============================================================================
+# PersianCraft Studio — Hardened Zero-Trust API Service Unit (Dual-Unit Split)
+# ==============================================================================
+# Holds encrypted credentials via systemd-creds and serves the FastAPI control
+# plane. Has ZERO execution surface for Chromium or FFmpeg (InaccessiblePaths).
+# Pair with: deploy/persiancraft-render.service
+# ==============================================================================
+
+[Unit]
+Description=PersianCraft Studio API Control Plane (Zero-Trust)
+Documentation=file:///opt/persiancraft/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=persiancraft
+LogsDirectory=persiancraft
+WorkingDirectory=/opt/persiancraft
+
+# Non-secret runtime configuration (secrets come strictly from LoadCredentialEncrypted)
+Environment=PERSIANCRAFT_ENV=production
+Environment=PERSIANCRAFT_HOST=127.0.0.1
+Environment=PERSIANCRAFT_PORT=8765
+Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
+Environment=PERSIANCRAFT_DATA_DIR=/var/lib/persiancraft/data
+Environment=PERSIANCRAFT_ASSETS_DIR=/var/lib/persiancraft/assets
+Environment=PERSIANCRAFT_BACKUPS_DIR=/var/lib/persiancraft/backups
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+ExecStart=/opt/persiancraft/.venv/bin/uvicorn persiancraft.api.app:app \
+    --host 127.0.0.1 \
+    --port 8765 \
+    --workers 1 \
+    --proxy-headers \
+    --forwarded-allow-ips=127.0.0.1
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+
+# --- Encrypted Credentials ($CREDENTIALS_DIRECTORY) ---------------------------
+LoadCredentialEncrypted=elevenlabs_api_key:/etc/credstore.encrypted/persiancraft-elevenlabs.cred
+LoadCredentialEncrypted=session_secret:/etc/credstore.encrypted/persiancraft-session.cred
+LoadCredentialEncrypted=admin_password_hash:/etc/credstore.encrypted/persiancraft-admin-hash.cred
+
+# --- cgroup v2 Resource Budget ------------------------------------------------
+MemoryAccounting=yes
+MemoryHigh=1.2G
+MemoryMax=1.6G
+MemorySwapMax=256M
+CPUAccounting=yes
+CPUQuota=150%
+TasksMax=64
+OOMPolicy=stop
+
+# --- Zero-Trust Filesystem & Kernel Hardening ---------------------------------
+PrivateTmp=yes
+ProtectSystem=strict
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @raw-io @reboot @swap @obsolete
+# Zero Chrome/FFmpeg execution surface inside the credential-holding API unit
+# Leading '-' ensures startup never fails with 226/NAMESPACE if a binary is absent on host
+InaccessiblePaths=-/usr/bin/chromium -/usr/bin/chromium-browser -/usr/bin/google-chrome -/usr/bin/ffmpeg
+UMask=0027
+
+# --- Structured Journal Logging -----------------------------------------------
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=persiancraft-api
+
+[Install]
+WantedBy=multi-user.target
