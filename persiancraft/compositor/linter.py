@@ -771,11 +771,14 @@ class ProjectLinter:
             if isinstance(raw_project_tone, str) and raw_project_tone.strip()
             else None
         )
-        combined_display = " ".join(beat.display_text for beat in effective_spec.beats)
+        combined_spoken = " ".join(
+            (beat.tts_text if beat.tts_text.strip() else beat.display_text)
+            for beat in effective_spec.beats
+        )
         estimated_duration_ms = (
-            estimate_tone_duration_ms(combined_display, tone_id=project_tone_id)
+            estimate_tone_duration_ms(combined_spoken, tone_id=project_tone_id)
             if project_tone_id and project_tone_id in PERSIAN_TONE_PRESETS
-            else estimate_persian_duration_ms(combined_display)
+            else estimate_persian_duration_ms(combined_spoken)
         )
         metrics: dict[str, Any] = {
             "total_duration_ms": total_duration_ms,

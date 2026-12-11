@@ -3,14 +3,20 @@
 from __future__ import annotations
 
 import contextlib
+import difflib
 import io
+import re
 import wave
 from pathlib import Path
 from typing import Any
 
 from persiancraft.core.domain import PluginKind, PluginManifest, WordTimelineV1, WordTiming
-from persiancraft.core.persian import build_token_crosswalk, visible_persian_len
+from persiancraft.core.persian import normalize_persian, strip_audio_tags, visible_persian_len
 from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
+
+_CROSSWALK_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
+_CROSSWALK_EDGE_PUNCT = ".,،؛!؟:…«»\"'()[]{}"
+_ASCII_WS_RE = re.compile(r"[ \t\r\n]+")
 
 
 def _probe_audio_duration_ms(
@@ -120,32 +126,147 @@ def _uniform_fallback_words(
     return out
 
 
+def _canonical_align_key(token: str) -> str:
+    """Normalize a single token for alignment matching without splitting internal NBSP."""
+    stripped, _ = strip_audio_tags(token)
+    norm = normalize_persian(stripped)
+    no_diac = _CROSSWALK_DIACRITICS_RE.sub("", norm)
+    return no_diac.strip(_CROSSWALK_EDGE_PUNCT).lower()
+
+
 def _map_crosswalk_to_display(
     display_text: str,
     parsed_words: list[dict[str, Any]],
 ) -> tuple[list[WordTiming], list[dict[str, Any]]]:
-    """Attach canonical display_word via token crosswalk while preserving monotonic timestamps."""
-    tts_joined = " ".join(str(item["word"]) for item in parsed_words)
-    crosswalk = build_token_crosswalk(display_text, tts_joined)
+    """Emit exactly one monotonic WordTiming per display token without NBSP index drift."""
+    if not parsed_words:
+        return [], []
 
-    tts_idx_to_display: dict[int, str] = {}
+    stripped_display, _ = strip_audio_tags(display_text)
+    normalized_display = normalize_persian(stripped_display)
+    display_tokens = [tok for tok in _ASCII_WS_RE.split(normalized_display) if tok]
+
+    tts_tokens: list[str] = []
+    tts_keys: list[str] = []
+    for item in parsed_words:
+        raw_word = str(item["word"])
+        stripped_tok, _ = strip_audio_tags(raw_word)
+        norm_tok = normalize_persian(stripped_tok) or raw_word.strip()
+        tts_tokens.append(norm_tok)
+        tts_keys.append(_canonical_align_key(raw_word))
+
+    if not display_tokens:
+        fallback: list[WordTiming] = []
+        prev_end = 0
+        for item in parsed_words:
+            start_ms = max(prev_end, max(0, int(item["start_ms"])))
+            end_ms = max(start_ms, int(item["end_ms"]))
+            prev_end = end_ms
+            tok = str(item["word"])
+            fallback.append(
+                WordTiming(word=tok, display_word=tok, start_ms=start_ms, end_ms=end_ms)
+            )
+        return fallback, [
+            {
+                "display_index": None,
+                "display_token": "",
+                "tts_indices": list(range(len(parsed_words))),
+                "tts_tokens": tts_tokens,
+                "match_type": "inserted",
+            }
+        ]
+
+    display_keys = [_canonical_align_key(tok) for tok in display_tokens]
+    matcher = difflib.SequenceMatcher(None, display_keys, tts_keys, autojunk=False)
+    crosswalk: list[dict[str, Any]] = []
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag == "equal":
+            for offset in range(i2 - i1):
+                d_idx = i1 + offset
+                t_idx = j1 + offset
+                d_tok = display_tokens[d_idx]
+                t_tok = tts_tokens[t_idx]
+                crosswalk.append(
+                    {
+                        "display_index": d_idx,
+                        "display_token": d_tok,
+                        "tts_indices": [t_idx],
+                        "tts_tokens": [t_tok],
+                        "match_type": "exact" if d_tok == t_tok else "normalized",
+                    }
+                )
+        elif tag == "replace":
+            d_count = i2 - i1
+            t_count = j2 - j1
+            for offset in range(d_count):
+                d_idx = i1 + offset
+                t_start = j1 + (offset * t_count) // d_count
+                t_end = j1 + ((offset + 1) * t_count) // d_count
+                if t_end <= t_start:
+                    t_indices = [min(t_start, j2 - 1)]
+                else:
+                    t_indices = list(range(t_start, t_end))
+                crosswalk.append(
+                    {
+                        "display_index": d_idx,
+                        "display_token": display_tokens[d_idx],
+                        "tts_indices": t_indices,
+                        "tts_tokens": [tts_tokens[idx] for idx in t_indices],
+                        "match_type": "expanded",
+                    }
+                )
+        elif tag == "delete":
+            for d_idx in range(i1, i2):
+                crosswalk.append(
+                    {
+                        "display_index": d_idx,
+                        "display_token": display_tokens[d_idx],
+                        "tts_indices": [],
+                        "tts_tokens": [],
+                        "match_type": "deleted",
+                    }
+                )
+        elif tag == "insert":
+            t_indices = list(range(j1, j2))
+            crosswalk.append(
+                {
+                    "display_index": None,
+                    "display_token": "",
+                    "tts_indices": t_indices,
+                    "tts_tokens": [tts_tokens[idx] for idx in t_indices],
+                    "match_type": "inserted",
+                }
+            )
+
+    words: list[WordTiming] = []
+    prev_end = 0
+    num_parsed = len(parsed_words)
     for entry in crosswalk:
+        if entry.get("display_index") is None:
+            continue
         disp_tok = str(entry.get("display_token", "")).strip()
         if not disp_tok:
             continue
-        for t_idx in entry.get("tts_indices", []):
-            if isinstance(t_idx, int) and t_idx not in tts_idx_to_display:
-                tts_idx_to_display[t_idx] = disp_tok
-
-    words: list[WordTiming] = []
-    for idx, item in enumerate(parsed_words):
-        disp = tts_idx_to_display.get(idx, str(item["word"]))
+        valid_tts_indices = [
+            t_idx
+            for t_idx in entry.get("tts_indices", [])
+            if isinstance(t_idx, int) and 0 <= t_idx < num_parsed
+        ]
+        if not valid_tts_indices:
+            continue
+        raw_start = min(int(parsed_words[i]["start_ms"]) for i in valid_tts_indices)
+        raw_end = max(int(parsed_words[i]["end_ms"]) for i in valid_tts_indices)
+        start_ms = max(prev_end, max(0, raw_start))
+        end_ms = max(start_ms, raw_end)
+        prev_end = end_ms
+        merged_word = " ".join(str(parsed_words[i]["word"]) for i in valid_tts_indices)
         words.append(
             WordTiming(
-                word=str(item["word"]),
-                display_word=disp,
-                start_ms=int(item["start_ms"]),
-                end_ms=int(item["end_ms"]),
+                word=merged_word,
+                display_word=disp_tok,
+                start_ms=start_ms,
+                end_ms=end_ms,
             )
         )
     return words, crosswalk
