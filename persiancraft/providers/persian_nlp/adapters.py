@@ -12,6 +12,7 @@ from persiancraft.core.persian import (
     _COMBINED_TAG_RE,
     NBSP,
     ZWNJ,
+    _fold_persian_chars,
     _is_valid_ipa_candidate,
     normalize_persian,
     strip_audio_tags,
@@ -531,9 +532,43 @@ _HOMOFAST_CONTEXT_RULES: dict[str, tuple[tuple[str, frozenset[str], int], ...]] 
     ),
     "گرم": (
         ("left", frozenset({"هوای", "هوا", "آب", "غذای", "غذا", "چای", "خیلی", "لباس"}), 0),
-        ("right", frozenset({"است", "شد", "بود", "تر", "ترین", f"می{ZWNJ}شود"}), 0),
-        ("left", frozenset({"صد", "دویست", "پنجاه", "یک", "دو", "سه", "پنج", "ده", "چند"}), 1),
+        (
+            "left",
+            frozenset(
+                {
+                    "یک",
+                    "دو",
+                    "سه",
+                    "چهار",
+                    "پنج",
+                    "شش",
+                    "هفت",
+                    "هشت",
+                    "نه",
+                    "ده",
+                    "بیست",
+                    "سی",
+                    "چهل",
+                    "پنجاه",
+                    "شصت",
+                    "هفتاد",
+                    "هشتاد",
+                    "نود",
+                    "صد",
+                    "دویست",
+                    "سیصد",
+                    "چهارصد",
+                    "پانصد",
+                    "هزار",
+                    "چند",
+                    "نیم",
+                    "وزن",
+                }
+            ),
+            1,
+        ),
         ("right", frozenset({"شکر", "آرد", "گوشت", "پروتئین", "طلا", "نمک", "کره"}), 1),
+        ("right", frozenset({"است", "شد", "بود", "تر", "ترین", f"می{ZWNJ}شود"}), 0),
     ),
     "ملک": (
         ("left", frozenset({"خرید", "فروش", "قیمت", "سند", "مالک", "این", "یک"}), 0),
@@ -602,17 +637,11 @@ class ShekarNormalizerAdapter:
         if not text:
             return ""
 
-        # Snapshot colloquial half-space / heh-yeh tokens to guarantee 100% preservation
-        # even if an optional third-party backend is installed.
+        # Apply canonical Perso-Arabic folds & strip Kashida/BOM/ZWSP before protecting words.
         placeholders: dict[str, str] = {}
-        working = (
-            text.replace("\u064a", "\u06cc")
-            .replace("\u0649", "\u06cc")
-            .replace("\u0643", "\u06a9")
-            .replace("\u06c0", "\u0647\u0654")
-        )
-        # Tighten stray spaces immediately adjacent to ZWNJ without removing ZWNJ.
-        working = re.sub(rf"[ \t]*{ZWNJ}+[ \t]*", ZWNJ, working)
+        working = _fold_persian_chars(text)
+        # Tighten stray horizontal spaces around & between ZWNJs in a single idempotent pass.
+        working = re.sub(rf"[ \t\f\v]*{ZWNJ}(?:[ \t\f\v]*{ZWNJ})*[ \t\f\v]*", ZWNJ, working)
 
         for idx, token in enumerate(_PROTECTED_COLLOQUIAL_TOKENS):
             if token in working:
@@ -1032,10 +1061,10 @@ _CURRENCY_SUFFIX_RE = re.compile(rf"({_SEP_NUM})\s*([$€£])")
 _CURRENCY_WORD_RE = re.compile(rf"({_SEP_NUM})\s+(دلار|یورو|پوند|تومان|تومن|ریال)\b")
 _PERCENT_RE = re.compile(rf"([+\-−]?{_SEP_NUM})\s*([%٪])")
 _NUM_UNIT_RE = re.compile(
-    rf"({_SEP_NUM})\s*(km/h|khz|hz|ms|mm|cm|km|kg|GB|MB|TB|FPS|px)\b",
-    re.IGNORECASE,
+    rf"(?<![\w.])((?:(?<![0-9۰-۹٠-٩])[+\-−])?{_SEP_NUM})\s*"
+    rf"((?i:km/h|khz|hz|ms|mm|cm|km|kg|gb|mb|tb|fps|px)|m)\b"
 )
-_COMPACT_KM_RE = re.compile(rf"(?<![\w.])({_SEP_NUM})([KkMm])\b")
+_COMPACT_KM_RE = re.compile(rf"(?<![\w.])((?:(?<![0-9۰-۹٠-٩])[+\-−])?{_SEP_NUM})([KkM])\b")
 _ORDINAL_FA_RE = re.compile(
     rf"(?<![0-9۰-۹٠-٩.])({_NUM_CHARS}+){ZWNJ}?(?:ام|م)(?![\u0621-\u06cc])"
 )
@@ -1059,6 +1088,7 @@ _UNIT_TO_PERSIAN: dict[str, str] = {
     "mm": f"میلی{ZWNJ}متر",
     "cm": f"سانتی{ZWNJ}متر",
     "km": "کیلومتر",
+    "m": "متر",
     "kg": "کیلوگرم",
     "gb": "گیگابایت",
     "mb": "مگابایت",

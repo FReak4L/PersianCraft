@@ -33,10 +33,32 @@ def _probe_audio_duration_ms(
                     sr = wf.getframerate()
                     if sr > 0 and wf.getnframes() > 0:
                         return int(round((wf.getnframes() / sr) * 1000.0))
-            sr_val = raw_alignment.get("sample_rate_hz", 24000)
-            ch_val = raw_alignment.get("channels", 1)
-            if isinstance(sr_val, (int, float)) and sr_val > 0 and len(raw_bytes) >= 2:
-                return int(round((len(raw_bytes) / (2 * max(1, int(ch_val)) * sr_val)) * 1000.0))
+            out_fmt = raw_alignment.get("output_format")
+            if isinstance(out_fmt, str) and out_fmt.strip().lower().startswith("pcm_"):
+                fmt_suffix = out_fmt.strip().lower().removeprefix("pcm_").split("_", 1)[0]
+                parsed_sr = int(fmt_suffix) if fmt_suffix.isdigit() else None
+                raw_sr = raw_alignment.get("sample_rate_hz")
+                sr_val = (
+                    parsed_sr
+                    if parsed_sr is not None and parsed_sr > 0
+                    else (
+                        raw_sr
+                        if isinstance(raw_sr, (int, float))
+                        and not isinstance(raw_sr, bool)
+                        and raw_sr > 0
+                        else 24000
+                    )
+                )
+                ch_raw = raw_alignment.get("channels", 1)
+                ch_val = (
+                    int(ch_raw)
+                    if isinstance(ch_raw, (int, float))
+                    and not isinstance(ch_raw, bool)
+                    and ch_raw >= 1
+                    else 1
+                )
+                if len(raw_bytes) >= 2:
+                    return int(round((len(raw_bytes) / (2 * ch_val * sr_val)) * 1000.0))
 
     if isinstance(audio_path, Path) and audio_path.is_file():
         with contextlib.suppress(Exception), wave.open(str(audio_path), "rb") as wf:
@@ -129,6 +151,45 @@ def _map_crosswalk_to_display(
     return words, crosswalk
 
 
+def _words_are_monotonic(words: list[dict[str, Any]]) -> bool:
+    """Verify non-empty parsed words have non-negative, non-overlapping monotonic timestamps."""
+    if not words:
+        return False
+    prev_end = -1
+    for item in words:
+        start_ms = int(item["start_ms"])
+        end_ms = int(item["end_ms"])
+        if start_ms < 0 or end_ms < start_ms:
+            return False
+        if prev_end >= 0 and start_ms < prev_end:
+            return False
+        prev_end = end_ms
+    return True
+
+
+def _raw_alignment_end_ms(raw_alignment: dict[str, Any]) -> int | None:
+    """Return end timestamp in ms of the complete raw character timeline before tag stripping."""
+    source: dict[str, Any] = raw_alignment
+    if "characters" not in source:
+        if isinstance(source.get("normalized_alignment"), dict):
+            source = source["normalized_alignment"]
+        elif isinstance(source.get("alignment"), dict):
+            source = source["alignment"]
+    chars = source.get("characters")
+    starts = source.get("character_start_times_seconds")
+    ends = source.get("character_end_times_seconds")
+    if not (isinstance(chars, list) and isinstance(starts, list) and isinstance(ends, list)):
+        return None
+    count = min(len(chars), len(starts), len(ends))
+    if count <= 0:
+        return None
+    raw_end = ends[count - 1]
+    if isinstance(raw_end, bool) or not isinstance(raw_end, (int, float)):
+        return None
+    end_ms = int(round(float(raw_end) * 1000.0))
+    return end_ms if end_ms >= 0 else None
+
+
 class ElevenLabsNativeAligner:
     """Zero-overhead aligner turning ElevenLabs character timestamps into WordTimelineV1."""
 
@@ -166,12 +227,20 @@ class ElevenLabsNativeAligner:
                 raw_alignment, strip_brackets=strip_brackets
             )
             tolerance = float(self.manifest.config.get("duration_tolerance", 0.08))
-            alignment_ok = bool(parsed) and (
-                known_duration_ms is None
-                or self._parser.sanity_check_alignment(
-                    parsed, known_duration_ms, tolerance=tolerance
+            words_valid = _words_are_monotonic(parsed)
+            if words_valid and known_duration_ms is not None:
+                raw_end_ms = _raw_alignment_end_ms(raw_alignment)
+                timeline_end_ms = (
+                    raw_end_ms if raw_end_ms is not None else int(parsed[-1]["end_ms"])
                 )
-            )
+                duration_ok = (
+                    known_duration_ms > 0
+                    and abs(timeline_end_ms - known_duration_ms) / float(known_duration_ms)
+                    <= tolerance
+                )
+            else:
+                duration_ok = True
+            alignment_ok = words_valid and duration_ok
             if alignment_ok:
                 words, crosswalk = _map_crosswalk_to_display(display_text, parsed)
                 total_ms = (

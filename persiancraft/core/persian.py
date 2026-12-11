@@ -104,14 +104,19 @@ def has_arabic_codepoints(text: str) -> bool:
     )
 
 
+def _fold_persian_chars(text: str) -> str:
+    """Fold Arabic presentation forms & Perso-Arabic variants and strip Kashida/BOM/ZWSP."""
+    out = _ARABIC_PRES_FORMS_RE.sub(lambda m: unicodedata.normalize("NFKC", m.group(0)), text)
+    return out.translate(_PERSIAN_FOLD_TABLE)
+
+
 def normalize_persian(text: str) -> str:
     """Fold Perso-Arabic variants & presentation forms, collapse spaces, and preserve ZWNJ."""
     if not text:
         return ""
-    out = _ARABIC_PRES_FORMS_RE.sub(lambda m: unicodedata.normalize("NFKC", m.group(0)), text)
-    out = out.translate(_PERSIAN_FOLD_TABLE)
-    # Collapse stray horizontal spaces around ZWNJ while preserving valid ZWNJ boundaries.
-    out = re.sub(rf"[ \t]*{ZWNJ}+[ \t]*", ZWNJ, out)
+    out = _fold_persian_chars(text)
+    # Collapse stray horizontal spaces around & between ZWNJs in a single idempotent pass.
+    out = re.sub(rf"[ \t\f\v]*{ZWNJ}(?:[ \t\f\v]*{ZWNJ})*[ \t\f\v]*", ZWNJ, out)
     # Collapse horizontal ASCII whitespace (preserving NBSP \u00A0 and intentional newlines).
     out = re.sub(r"[ \t\f\v]+", " ", out)
     # Trim regular spaces around newlines without removing NBSP.

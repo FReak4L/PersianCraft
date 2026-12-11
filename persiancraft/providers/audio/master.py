@@ -153,11 +153,20 @@ class FfmpegTwoPassAudioMaster:
     ) -> str:
         target_i = _format_lufs(spec.audio_config.target_lufs)
         lra_str = _format_lufs(lra)
-        raw_tp = spec.extensions.get(
-            "true_peak_dbtp",
-            self.manifest.config.get("true_peak_dbtp", -1.5),
-        )
-        tp_str = f"{float(raw_tp):.1f}"
+        raw_tp = spec.extensions.get("true_peak_dbtp")
+        if raw_tp is None:
+            raw_tp = self.manifest.config.get("true_peak_dbtp")
+        if raw_tp is None:
+            raw_tp = -1.5
+        if isinstance(raw_tp, bool):
+            raise ValueError(f"Invalid boolean true_peak_dbtp override: {raw_tp!r}")
+        try:
+            tp_val = float(raw_tp)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid true_peak_dbtp override: {raw_tp!r}") from exc
+        if not math.isfinite(tp_val):
+            raise ValueError(f"Non-finite true_peak_dbtp override: {raw_tp!r}")
+        tp_str = f"{tp_val:.1f}"
         parts = [f"I={target_i}", f"TP={tp_str}", f"LRA={lra_str}"]
         if measured_loudnorm:
             parts.append("linear=true")

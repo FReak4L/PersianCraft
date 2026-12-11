@@ -161,7 +161,7 @@ FORMAL_MILD_MARKERS: frozenset[str] = frozenset(
 
 FORMAL_MARKERS: frozenset[str] = FORMAL_STRONG_MARKERS | FORMAL_MILD_MARKERS
 
-# Formal/regular Persian words ending in مون/تون excluded from colloquial enclitic matching.
+# Formal/technical nouns ending in مون/تون/شون excluded from colloquial enclitic matching.
 _NON_COLLOQUIAL_ENCLITIC_WORDS: frozenset[str] = frozenset(
     {
         "آزمون",
@@ -178,6 +178,29 @@ _NON_COLLOQUIAL_ENCLITIC_WORDS: frozenset[str] = frozenset(
         "بتون",
         "متون",
         "افلاطون",
+        "پروتون",
+        "فوتون",
+        "الکترون",
+        "نوترون",
+        "پایتون",
+        "آمازون",
+        "قانون",
+        "ممنون",
+        "سیلیکون",
+        "ارگون",
+        "کربن",
+        "گازون",
+        "افسون",
+        "نیوتون",
+        "دالتون",
+        "استون",
+        "بوستون",
+        "هیوستون",
+        "هورمون",
+        "هامون",
+        "پلاسمون",
+        "اکسیتون",
+        "مگنتون",
     }
 )
 

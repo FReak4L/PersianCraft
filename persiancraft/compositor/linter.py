@@ -394,7 +394,7 @@ class ProjectLinter:
                     max_chars_per_line=self.max_caption_chars_per_line,
                     max_lines=self.max_caption_lines,
                 )
-                max_len = max((len(line) for line in wrapped), default=0)
+                max_len = max((visible_persian_len(line) for line in wrapped), default=0)
                 if (
                     len(wrapped) > self.max_caption_lines
                     or max_len > self.max_caption_chars_per_line

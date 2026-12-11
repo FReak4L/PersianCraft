@@ -9,6 +9,8 @@ import wave
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from persiancraft.compositor.linter import ProjectLinter
 from persiancraft.core.domain import (
     AudioConfigSpec,
@@ -40,6 +42,7 @@ from persiancraft.core.persian_tones import (
 from persiancraft.providers.aligner.adapters import (
     ElevenLabsNativeAligner,
     FasterWhisperStableTsAligner,
+    _probe_audio_duration_ms,
     _uniform_fallback_words,
 )
 from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
@@ -568,3 +571,188 @@ def test_aligner_drift_fallback_weighted_fallback_and_faster_whisper_vad_threads
     assert "--vad-filter" in cmd
     assert "--cpu-threads" in cmd
     assert cmd[cmd.index("--cpu-threads") + 1] == str(fw.build_runtime_config()["cpu_threads"])
+
+
+# ---------------------------------------------------------------------------
+# 7. CR15 CodeRabbit Surgical Remediation Regressions (10 Findings)
+# ---------------------------------------------------------------------------
+
+
+def test_cr15_technical_nouns_excluded_from_colloquial_enclitic_check() -> None:
+    res_news = check_tone_register_consistency(
+        "پروتون و فوتون در فیزیک، پایتون، آمازون، قانون، سیلیکون، ستون و آزمون مهم است.",
+        "newsreader_doc",
+    )
+    assert res_news["consistent"] is True
+    assert res_news["colloquial_tokens"] == []
+
+    c_strong, _, _, _ = extract_register_markers(f"کارمون دوستتون حرفشون خونه{ZWNJ}مون")
+    assert set(c_strong) == {"کارمون", "دوستتون", "حرفشون", f"خونه{ZWNJ}مون"}
+
+
+def test_cr15_normalize_persian_single_pass_space_separated_zwnj_idempotence() -> None:
+    raw = f"می {ZWNJ} {ZWNJ} روم"
+    once = normalize_persian(raw)
+    assert once == f"می{ZWNJ}روم"
+    assert normalize_persian(once) == once
+
+    norm = ShekarNormalizerAdapter(use_shekar=False)
+    shekar_once = norm.normalize(raw)
+    assert shekar_once == f"می{ZWNJ}روم"
+    assert norm.normalize(shekar_once) == shekar_once
+
+
+def test_cr15_aligner_pcm_only_probe_and_pre_tag_strip_drift_check(tmp_path: Path) -> None:
+    # 16-bit mono PCM: 1.0s = sample_rate * 2 bytes
+    assert _probe_audio_duration_ms(
+        None, {"audio_bytes": b"\x00" * (24000 * 2), "output_format": "pcm_24000"}
+    ) == 1000
+    assert _probe_audio_duration_ms(
+        None, {"audio_bytes": b"\x00" * (44100 * 2), "output_format": "pcm_44100"}
+    ) == 1000
+    assert _probe_audio_duration_ms(
+        None, {"audio_bytes": b"\x00" * (16000 * 2), "output_format": "pcm_16000"}
+    ) == 1000
+
+    # Compressed/non-PCM or missing output_format must NOT compute raw byte-count duration
+    assert (
+        _probe_audio_duration_ms(
+            None, {"audio_bytes": b"\xff\xfb\x90\x00" * 500, "output_format": "mp3_44100_192"}
+        )
+        is None
+    )
+    assert (
+        _probe_audio_duration_ms(
+            None, {"audio_bytes": b"OggS" * 500, "output_format": "opus_48000_128"}
+        )
+        is None
+    )
+    assert _probe_audio_duration_ms(None, {"audio_bytes": b"\x01\x02" * 500}) is None
+
+    # Falls through to WAV file probe when raw_alignment audio_bytes is non-PCM
+    wav_2s = tmp_path / "voice_2s.wav"
+    wav_2s.write_bytes(_make_wav_bytes(2000))
+    assert (
+        _probe_audio_duration_ms(
+            wav_2s, {"audio_bytes": b"\xff\xfb" * 100, "output_format": "mp3_44100_192"}
+        )
+        == 2000
+    )
+
+    # Trailing [laughs] tag occupies 1.0..2.0s; pre-tag-strip end (2000ms) matches 2000ms WAV!
+    aligner = ElevenLabsNativeAligner()
+    text_with_tag = "سلام [laughs]"
+    chars = list(text_with_tag)
+    # "سلام" (indices 0..3): 0.0..1.0s; " [laughs]" (indices 4..12): 1.0..2.0s
+    starts = [0.0, 0.25, 0.5, 0.75] + [1.0 + i * (1.0 / 9.0) for i in range(9)]
+    ends = [0.25, 0.5, 0.75, 1.0] + [1.0 + (i + 1) * (1.0 / 9.0) for i in range(9)]
+    raw_with_tag = {
+        "characters": chars,
+        "character_start_times_seconds": starts,
+        "character_end_times_seconds": ends,
+    }
+    tl = aligner.align(wav_2s, "سلام", raw_alignment=raw_with_tag)
+    assert tl.source_aligner == "elevenlabs_native_ts"
+    assert [w.word for w in tl.words] == ["سلام"]
+    assert tl.words[0].end_ms == 1000
+    assert tl.total_duration_ms == 2000
+
+    # Non-monotonic parsed words must still trigger drift_fallback even if raw end == WAV duration
+    bad_order = {
+        "characters": list("سلام دنیا"),
+        "character_start_times_seconds": [0.5, 0.6, 0.7, 0.8, 0.9, 0.1, 0.2, 0.3, 1.9],
+        "character_end_times_seconds": [0.6, 0.7, 0.8, 0.9, 1.0, 0.2, 0.3, 0.4, 2.0],
+    }
+    tl_bad = aligner.align(wav_2s, "سلام دنیا", raw_alignment=bad_order)
+    assert tl_bad.source_aligner == "elevenlabs_native_ts:drift_fallback"
+
+
+def test_cr15_garm_weight_precedence_and_diacritic_fold_before_protect() -> None:
+    g2p = PersianG2pTinyAdapter()
+    pipe = PersianTextPipeline()
+
+    # Weight quantity beats generic copula "است" both raw and after prepare() verbalization
+    for sample in ("وزن ۲۰۰ گرم است", "وزن دویست گرم است", "پانصد گرم است", "وزن نیم گرم است"):
+        findings = g2p.detect_ambiguous_homographs(sample)
+        garm = next(f for f in findings if f["normalized"] == "گرم")
+        assert garm["recommended"]["diacritized"] == "گِرَم"
+
+    _, tts_prepared, report = pipe.prepare("وزن ۲۰۰ گرم است")
+    assert "دویست" in tts_prepared
+    garm_report = next(f for f in report["homographs"] if f["normalized"] == "گرم")
+    assert garm_report["recommended"]["diacritized"] == "گِرَم"
+
+    # Temperature meaning with copula still resolves to گَرم
+    hot_findings = g2p.detect_ambiguous_homographs("هوا گرم است")
+    assert hot_findings[0]["recommended"]["diacritized"] == "گَرم"
+
+    # Canonical folds run BEFORE diacritic word protection: strip Kashida/BOM/ZWSP, keep Kasra
+    norm = ShekarNormalizerAdapter(use_shekar=False)
+    assert norm.normalize(f"ک{KASRA}\u0640تاب") == f"ک{KASRA}تاب"
+    assert norm.normalize(f"\ufeff\u0643{KASRA}\u0640تاب\u200b") == f"ک{KASRA}تاب"
+
+
+def test_cr15_verbalizer_lowercase_m_vs_uppercase_M_and_signed_units_km() -> None:
+    verb = ParsiNormTtsVerbalizer()
+    assert verb.verbalize("طول کابل 10m است") == "طول کابل ده متر است"
+    assert verb.verbalize("بازدید 2.5M بود") == "بازدید دو ممیز پنج میلیون بود"
+    assert verb.verbalize("تعداد 10k نفر") == "تعداد ده هزار نفر"
+    assert verb.verbalize("تاخیر -100ms است") == f"تاخیر منفی صد میلی{ZWNJ}ثانیه است"
+    assert verb.verbalize("تغییر −100ms") == f"تغییر منفی صد میلی{ZWNJ}ثانیه"
+    assert verb.verbalize("افت -10K بود") == "افت منفی ده هزار بود"
+    # Ranges must NOT treat the second number as negative
+    range_ms = verb.verbalize("تاخیر 10-20ms است")
+    assert "منفی" not in range_ms
+    assert f"بیست میلی{ZWNJ}ثانیه" in range_ms
+    range_k = verb.verbalize("بین 10-20K است")
+    assert "منفی" not in range_k
+    assert "بیست هزار" in range_k
+
+
+def test_cr15_master_true_peak_none_zero_and_invalid_overrides() -> None:
+    master = FfmpegTwoPassAudioMaster()
+
+    # None override falls back to manifest config (-1.0), and default (-1.5) when unconfigured
+    spec_none = _make_spec(extensions={"true_peak_dbtp": None})
+    fg_none = ",".join(master.build_master_filtergraph(spec_none, has_bgm=False))
+    assert "TP=-1.0" in fg_none
+
+    master_default = FfmpegTwoPassAudioMaster()
+    master_default.manifest.config.pop("true_peak_dbtp", None)
+    fg_default = ",".join(master_default.build_master_filtergraph(spec_none, has_bgm=False))
+    assert "TP=-1.5" in fg_default
+
+    # Zero override (0 / 0.0) must be respected, not treated as falsy
+    for zero_val in (0, 0.0):
+        spec_zero = _make_spec(extensions={"true_peak_dbtp": zero_val})
+        fg_zero = ",".join(master.build_master_filtergraph(spec_zero, has_bgm=False))
+        assert "TP=0.0" in fg_zero
+
+    # Non-numeric / non-finite / bool overrides fail cleanly with ValueError
+    for bad_val in ("not_a_number", "nan", "inf", float("inf"), float("-inf"), True):
+        spec_bad = _make_spec(extensions={"true_peak_dbtp": bad_val})
+        with pytest.raises(ValueError, match="true_peak_dbtp"):
+            master.build_master_filtergraph(spec_bad, has_bgm=False)
+
+
+def test_cr15_linter_r07_uses_visible_persian_len() -> None:
+    # Single line with 20 visible chars + 4 ZWNJ/Kasra -> raw len 24 > 22, visible len 20 <= 22
+    text = f"می{ZWNJ}روم و می{ZWNJ}آیم ک{KASRA}تاب{ZWNJ}ها"
+    assert len(text) > 22
+    assert visible_persian_len(text) <= 22
+
+    spec = _make_spec(
+        beats=[
+            BeatSpec(
+                id="b_vis",
+                index=0,
+                is_hook=True,
+                display_text=text,
+                tts_text=text,
+                target_duration_ms=2500,
+            )
+        ]
+    )
+    linter = ProjectLinter({"max_caption_chars_per_line": 22, "max_caption_lines": 2})
+    report = linter.lint(spec)
+    assert not any(i.rule_id == "R07_LINE_LENGTH_OVERFLOW" for i in report.issues)
