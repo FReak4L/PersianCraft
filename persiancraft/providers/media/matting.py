@@ -88,24 +88,30 @@ class CommercialMattingProvider:
                 f"expected one of {sorted(_VALID_PROFILES)}"
             )
 
-        if requested_model is not None:
-            normalized = requested_model.strip().lower()
-            if normalized in self.BLOCKED_MATTING_MODELS:
-                raise ValueError(
-                    f"Model '{normalized}' is blocked: {self.BLOCKED_MATTING_MODELS[normalized]}"
-                )
-            if normalized.startswith("bria"):
-                raise ValueError(
-                    f"Model '{requested_model}' is blocked: BRIA weights are non-commercial"
-                )
-            if normalized not in self.ALLOWED_MATTING_MODELS:
-                raise ValueError(
-                    f"Unknown or non-commercial matting model {requested_model!r}; "
-                    f"allowed: {sorted(self.ALLOWED_MATTING_MODELS)}"
-                )
-            chosen = normalized
+        if requested_model is None:
+            cfg_key = "default_4gb_model" if runtime_profile == "4gb_safe" else "default_6gb_model"
+            fallback_default = (
+                "modnet" if runtime_profile == "4gb_safe" else "birefnet-general-lite"
+            )
+            candidate_raw = str(self.manifest.config.get(cfg_key) or fallback_default)
         else:
-            chosen = "modnet" if runtime_profile == "4gb_safe" else "birefnet-general-lite"
+            candidate_raw = requested_model
+
+        normalized = candidate_raw.strip().lower()
+        if normalized in self.BLOCKED_MATTING_MODELS:
+            raise ValueError(
+                f"Model '{normalized}' is blocked: {self.BLOCKED_MATTING_MODELS[normalized]}"
+            )
+        if normalized.startswith("bria"):
+            raise ValueError(
+                f"Model '{candidate_raw}' is blocked: BRIA weights are non-commercial"
+            )
+        if normalized not in self.ALLOWED_MATTING_MODELS:
+            raise ValueError(
+                f"Unknown or non-commercial matting model {candidate_raw!r}; "
+                f"allowed: {sorted(self.ALLOWED_MATTING_MODELS)}"
+            )
+        chosen = normalized
 
         if (
             chosen == "birefnet-general-lite"

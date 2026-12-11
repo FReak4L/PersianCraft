@@ -232,15 +232,15 @@ def compute_temporal_variance_mask(
                     raise ValueError(f"Non-finite luma value at frame {f_idx}: {val!r}")
 
     frame_count = len(frame_luma_grids)
-    variance_grid: list[list[float]] = []
+    raw_variance_grid: list[list[float]] = []
     for r in range(rows):
         row_vars: list[float] = []
         for c in range(cols):
             series = [float(frame[r][c]) for frame in frame_luma_grids]
             mean_val = sum(series) / frame_count
             var_val = sum((v - mean_val) ** 2 for v in series) / frame_count
-            row_vars.append(round(var_val, 6))
-        variance_grid.append(row_vars)
+            row_vars.append(var_val)
+        raw_variance_grid.append(row_vars)
 
     if rows >= 3:
         split1 = rows // 3
@@ -263,16 +263,18 @@ def compute_temporal_variance_mask(
             "bottom": range(0, 1),
         }
 
-    band_variance: dict[str, float] = {}
+    raw_band_variance: dict[str, float] = {}
     for band_name, r_range in band_rows.items():
-        cells = [variance_grid[r][c] for r in r_range for c in range(cols)]
-        band_variance[band_name] = round(sum(cells) / len(cells), 6)
+        cells = [raw_variance_grid[r][c] for r in r_range for c in range(cols)]
+        raw_band_variance[band_name] = sum(cells) / len(cells)
 
     tie_priority = ("bottom", "top", "middle")
     recommended_band = min(
         ("top", "middle", "bottom"),
-        key=lambda b: (band_variance[b], tie_priority.index(b)),
+        key=lambda b: (raw_band_variance[b], tie_priority.index(b)),
     )
+    variance_grid = [[round(v, 6) for v in row] for row in raw_variance_grid]
+    band_variance = {k: round(v, 6) for k, v in raw_band_variance.items()}
     return {
         "frame_count": frame_count,
         "grid_shape": [rows, cols],
@@ -292,7 +294,7 @@ def extract_style_pack(
     frame_luma_grids: list[list[list[float]]] | None = None,
 ) -> dict[str, Any]:
     """Deterministically extract a Style Pack JSON dict from reference video features (0 LLMs)."""
-    if not isinstance(pack_id, str) or not _SAFE_ID_RE.match(pack_id):
+    if not isinstance(pack_id, str) or not _SAFE_ID_RE.fullmatch(pack_id):
         raise ValueError("pack_id must match ^[A-Za-z0-9_-]{1,64}$")
     if not isinstance(name, str) or not name.strip():
         raise ValueError("name must be a non-empty string")

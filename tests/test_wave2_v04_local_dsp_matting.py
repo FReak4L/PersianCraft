@@ -784,3 +784,152 @@ def test_registry_and_plugins_json_have_zero_enabled_non_commercial_plugins() ->
         assert "NC" not in lic.split("-"), f"{pid} has non-commercial license: {lic}"
         manifest = registry.get(pid).manifest
         assert manifest.config.get("commercial_safe", True) is not False
+
+
+@pytest.mark.asyncio
+async def test_pr7_coderabbit_review_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from persiancraft.core.domain import AudioBlockSpec
+    from persiancraft.pipeline.runner import _call_with_supported_kwargs
+    from persiancraft.workers.ava82m_tts import main as ava_worker_main
+    from persiancraft.workers.ava82m_tts import synthesize_ava82m_to_wav
+
+    # 1. master.py respects manifest.config["two_pass_lra"] in BOTH Pass 1 and Pass 2
+    master = FfmpegTwoPassAudioMaster()
+    master.manifest.config["two_pass_lra"] = 5
+    spec = _make_audio_spec(post_atempo=1.0, target_lufs=-14.0)
+    p1 = master.build_pass1_analysis_args(tmp_path / "v.wav", spec)
+    assert "LRA=5" in p1[p1.index("-af") + 1]
+    p2 = master.build_master_ffmpeg_args(
+        tmp_path / "v.wav",
+        tmp_path / "o.m4a",
+        spec,
+        measured_loudnorm={
+            "input_i": -18.0,
+            "input_tp": -2.0,
+            "input_lra": 5.0,
+            "input_thresh": -28.0,
+            "target_offset": 0.1,
+        },
+    )
+    assert "LRA=5:linear=true:dual_mono=true" in p2[p2.index("-af") + 1]
+
+    # 2. matting.py honors manifest.config default_6gb_model / default_4gb_model overrides
+    matting = CommercialMattingProvider()
+    matting.manifest.config["default_6gb_model"] = "modnet"
+    assert matting.select_model("6gb_studio")["model_id"] == "modnet"
+    matting.manifest.config["default_6gb_model"] = "bria-rmbg-2.0"
+    with pytest.raises(ValueError, match="blocked"):
+        matting.select_model("6gb_studio")
+
+    # 3. TinyAvaPreviewProvider.load(missing) preserves prior active session & loaded state
+    tiny = TinyAvaPreviewProvider()
+    good_onnx = tmp_path / "good.onnx"
+    good_onnx.write_bytes(b"ONNX")
+    fake_ort = _make_fake_ort_module()
+    tiny.load(good_onnx, ort_module=fake_ort)
+    prev_session = tiny.session
+    assert prev_session is not None
+    with pytest.raises(RuntimeError, match="Failed to load Tiny Ava v2"):
+        tiny.load(tmp_path / "missing.onnx", ort_module=fake_ort)
+    assert tiny.is_loaded is True
+    assert tiny.session is prev_session
+
+    # 4. persiancraft.workers.ava82m_tts exists, runs via python -m, and publishes WAV atomically
+    help_proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-m", "persiancraft.workers.ava82m_tts", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert help_proc.returncode == 0
+    assert "--text" in help_proc.stdout and "--output" in help_proc.stdout
+
+    class _FakeAvaMod:
+        @staticmethod
+        def synthesize(*, text: str, speaker: str) -> bytes:
+            assert text == "سلام" and speaker == "narrator"
+            return b"RIFF_FAKE_AVA_WAV"
+
+    ava_wav = tmp_path / "ava.wav"
+    ava_res = synthesize_ava82m_to_wav("سلام", ava_wav, speaker="narrator", ava_module=_FakeAvaMod)
+    assert ava_res["ok"] is True
+    assert ava_wav.read_bytes() == b"RIFF_FAKE_AVA_WAV"
+    assert ava_worker_main(["--text", "   ", "--output", str(ava_wav)]) == 2
+
+    # 5. GeminiFlashTtsProvider.synthesize() integrates with PipelineRunner without leaking EL key
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+    monkeypatch.setenv("PERSIANCRAFT_GEMINI_API_KEY", "gemini_own_key_only")
+    gemini = GeminiFlashTtsProvider()
+    seen_headers: dict[str, str] = {}
+
+    class _Resp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "audio/wav",
+                                        "data": base64.b64encode(b"RIFF_GEM").decode("ascii"),
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    class _Client:
+        async def post(self, url: str, *, json: Any, headers: dict[str, str]) -> _Resp:
+            _ = (url, json)
+            seen_headers.update(headers)
+            return _Resp()
+
+    block = AudioBlockSpec(
+        block_index=0,
+        is_hook_block=True,
+        beat_ids=["b1"],
+        combined_tts_text="سلام دنیا",
+        voice_id="Kore",
+        model_id="gemini-2.5-flash-preview-tts",
+    )
+    synth_out = await _call_with_supported_kwargs(
+        gemini.synthesize,
+        block,
+        audio_config=AudioConfigSpec(voice_id="Kore"),
+        lang="fa",
+        api_key="ELEVENLABS_KEY_MUST_NOT_LEAK",
+        client=_Client(),
+    )
+    assert seen_headers["x-goog-api-key"] == "gemini_own_key_only"
+    assert synth_out["audio_bytes"] == b"RIFF_GEM"
+    assert synth_out["ext"] == "wav"
+    assert synth_out["actual_credits"] == 0
+
+    # 6. taste_profiler keeps full float variance precision before caption-band selection
+    tiny_frames = [
+        [[0.0], [0.0], [0.0]],
+        [[0.0], [0.002], [0.001]],
+    ]
+    tiny_mask = compute_temporal_variance_mask(tiny_frames)
+    assert tiny_mask["recommended_caption_band"] == "top"
+
+    # 7. extract_style_pack uses fullmatch so trailing newline is rejected
+    with pytest.raises(ValueError, match="pack_id"):
+        extract_style_pack(
+            "ref\n",
+            "Trailing Newline",
+            rgb_samples=[(10, 20, 30)],
+            cut_timestamps_ms=[1000],
+            total_duration_ms=2000,
+        )

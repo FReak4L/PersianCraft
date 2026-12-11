@@ -203,7 +203,8 @@ class FfmpegTwoPassAudioMaster:
         ad_duck_filters = self._collect_ad_duck_filters(spec, ad_duck_windows=ad_duck_windows)
 
         if measured_loudnorm is not None or print_format_json:
-            effective_lra = 11.0 if lra is None else lra
+            default_two_pass_lra = float(self.manifest.config.get("two_pass_lra", 11.0))
+            effective_lra = default_two_pass_lra if lra is None else lra
             effective_dual_mono = True if dual_mono is None else dual_mono
         else:
             effective_lra = (
@@ -280,7 +281,7 @@ class FfmpegTwoPassAudioMaster:
             has_bgm=has_bgm,
             measured_loudnorm=None,
             use_librubberband=use_librubberband,
-            lra=11.0,
+            lra=None,
             dual_mono=True,
             print_format_json=True,
         )
