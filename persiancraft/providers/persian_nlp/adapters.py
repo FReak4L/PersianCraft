@@ -38,9 +38,26 @@ except Exception:  # pragma: no cover - optional dependency
 KASRA = "\u0650"
 FATHA = "\u064e"
 DAMMA = "\u064f"
-_DISAMBIG_DIACRITICS_RE = re.compile(r"[\u064e-\u0650]")
+SHADDA = "\u0651"
+_DISAMBIG_DIACRITICS_RE = re.compile(r"[\u064e-\u0651]")
 _ALL_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 _EDGE_PUNCT = ".,،؛!؟:…«»\"'()[]{}—–-"
+
+_ZWNJ_WORD_RE = re.compile(rf"[\u0621-\u06cc]+(?:{ZWNJ}[\u0621-\u06cc]+)+")
+_DIACRITIC_WORD_RE = re.compile(
+    rf"[\u0621-\u06cc\u064b-\u065f\u0670{ZWNJ}]*[\u064e-\u0652][\u0621-\u06cc\u064b-\u065f\u0670{ZWNJ}]*"
+)
+_PURE_NUM_TOKEN_RE = re.compile(r"^[0-9۰-۹٠-٩]+(?:[.,٬٫][0-9۰-۹٠-٩]+)*$")
+
+
+def _alpha_index(value: int) -> str:
+    """Encode non-negative index with lowercase ASCII letters only (zero digits)."""
+    chars: list[str] = []
+    num = value + 1
+    while num > 0:
+        num, rem = divmod(num - 1, 26)
+        chars.append(chr(ord("a") + rem))
+    return "".join(reversed(chars))
 
 _ARABIC_INDIC_TO_PERSIAN = str.maketrans("٠١٢٣٤٥٦٧٨٩", "۰۱۲۳۴۵۶۷۸۹")
 _ASCII_TO_PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
@@ -387,6 +404,168 @@ HOMORICH_HOMOGRAPHS: dict[str, dict[str, Any]] = {
             {"diacritized": "پَر", "ipa": "/pær/", "gloss": "feather / wing"},
         ],
     },
+    "رو": {
+        "risk": "medium",
+        "candidates": [
+            {"diacritized": "رو", "ipa": "/ruː/", "gloss": "on / face / colloquial object marker"},
+            {"diacritized": "رَو", "ipa": "/row/", "gloss": "go (imperative/stem)"},
+        ],
+    },
+    "پست": {
+        "risk": "high",
+        "candidates": [
+            {"diacritized": "پُست", "ipa": "/post/", "gloss": "post / mail / social post"},
+            {"diacritized": "پَست", "ipa": "/pæst/", "gloss": "low / base"},
+        ],
+    },
+    "کند": {
+        "risk": "high",
+        "candidates": [
+            {"diacritized": "کُنَد", "ipa": "/konæd/", "gloss": "does / makes"},
+            {"diacritized": "کُند", "ipa": "/kond/", "gloss": "slow / blunt"},
+            {"diacritized": "کَند", "ipa": "/kænd/", "gloss": "dug / plucked"},
+        ],
+    },
+    "کرم": {
+        "risk": "high",
+        "candidates": [
+            {"diacritized": "کِرِم", "ipa": "/kerem/", "gloss": "cream / lotion"},
+            {"diacritized": "کِرم", "ipa": "/kerm/", "gloss": "worm"},
+            {"diacritized": "کَرَم", "ipa": "/kæræm/", "gloss": "generosity"},
+        ],
+    },
+    "گرم": {
+        "risk": "high",
+        "candidates": [
+            {"diacritized": "گَرم", "ipa": "/ɡærm/", "gloss": "warm / hot"},
+            {"diacritized": "گِرَم", "ipa": "/ɡeræm/", "gloss": "gram (weight)"},
+        ],
+    },
+    "ملک": {
+        "risk": "high",
+        "candidates": [
+            {"diacritized": "مِلک", "ipa": "/melk/", "gloss": "property / real estate"},
+            {"diacritized": "مَلَک", "ipa": "/mælæk/", "gloss": "angel"},
+            {"diacritized": "مَلِک", "ipa": "/mælek/", "gloss": "king"},
+        ],
+    },
+    "علم": {
+        "risk": "high",
+        "candidates": [
+            {"diacritized": "عِلم", "ipa": "/elm/", "gloss": "science / knowledge"},
+            {"diacritized": "عَلَم", "ipa": "/ælæm/", "gloss": "banner / flag"},
+        ],
+    },
+    "حکم": {
+        "risk": "high",
+        "candidates": [
+            {"diacritized": "حُکم", "ipa": "/hokm/", "gloss": "verdict / order"},
+            {"diacritized": "حَکَم", "ipa": "/hækæm/", "gloss": "arbitrator / judge"},
+        ],
+    },
+    "ده": {
+        "risk": "high",
+        "candidates": [
+            {"diacritized": "دَه", "ipa": "/dæh/", "gloss": "ten"},
+            {"diacritized": "دِه", "ipa": "/deh/", "gloss": "village / give"},
+        ],
+    },
+    "دم": {
+        "risk": "high",
+        "candidates": [
+            {"diacritized": "دَم", "ipa": "/dæm/", "gloss": "breath / moment / brew"},
+            {"diacritized": "دُم", "ipa": "/dom/", "gloss": "tail"},
+        ],
+    },
+}
+
+# Compact 1-token left/right HomoFast contextual table: homograph -> ((side, neighbors, idx), ...).
+_HOMOFAST_CONTEXT_RULES: dict[str, tuple[tuple[str, frozenset[str], int], ...]] = {
+    "مرد": (
+        ("left", frozenset({"این", "آن", "یک", "هر", "پیر", "جوان"}), 0),
+        ("right", frozenset({"بزرگ", "جوان", "پیر", "خوب", "قوی", "موفق"}), 0),
+        ("left", frozenset({"دیشب", "دیروز", "امروز", "ناگهان", "زود"}), 1),
+    ),
+    "گل": (
+        ("left", frozenset({"دسته", "شاخه", "باغ", "عطر", "بوی", "یک", "دو", "سه"}), 0),
+        ("right", frozenset({"رز", "سرخ", "زیبا", "تازه", "زد", "خورد", "فوتبال"}), 0),
+        ("left", frozenset({"آب", "خاک", "کفش", "آلوده"}), 1),
+        ("right", frozenset({"ولای", "رس", "خشک", "کوزه"}), 1),
+    ),
+    "شیر": (
+        ("right", frozenset({"آب", "گرم", "سرد", "تازه", "جنگل", "نر", "ماده", "گاو"}), 0),
+        ("left", frozenset({"یک", "لیوان", "بطری", "صدای", "غرش"}), 0),
+        ("right", frozenset({"کنید", "کن", "بده", "داد", "شد", "کرد"}), 1),
+    ),
+    "کشت": (
+        ("right", frozenset({"گندم", "برنج", "محصول", "زارع", "دیم", "آبی"}), 1),
+        ("left", frozenset({"فصل", "زمان", "زمین", "سطح"}), 1),
+        ("left", frozenset({"را", "او", "قاتل", "دشمن"}), 0),
+    ),
+    "مهر": (
+        ("right", frozenset({"و", "محبت", "مادری", "ماه"}), 0),
+        ("left", frozenset({"ماه", "اول", "پاییز"}), 0),
+        ("right", frozenset({"تایید", "رسمی", "شرکت", "محضر", "زد", "خورد"}), 1),
+        ("left", frozenset({"زیر", "پای", "بدون", "امضا"}), 1),
+    ),
+    "شکر": (
+        ("right", frozenset({"خدا", "خدایا", "نعمت", "گزاری", "گزار"}), 1),
+        ("left", frozenset({"خدا", "هزار", "صد"}), 1),
+        ("left", frozenset({"قاشق", "گرم", "کیلو", "بدون", "چای"}), 0),
+        ("right", frozenset({"سفید", "زیاد", "کم"}), 0),
+    ),
+    "پست": (
+        ("left", frozenset({"این", "یک", "آخرین", "جدیدترین", "کد", "اداره", "ارسال"}), 0),
+        ("right", frozenset({"جدید", "اینستاگرام", "تلگرام", "الکترونیک", "گذاشت", "کرد"}), 0),
+        ("left", frozenset({"آدم", "انسان", "شخص", "رفتار", "فشار"}), 1),
+    ),
+    "کند": (
+        ("left", frozenset({"سرعت", "خیلی", "بسیار", "اینترنت", "گوشی", "سیستم", "چاقو"}), 1),
+        ("right", frozenset({"است", "شد", f"می{ZWNJ}شود", "تر", "ترین", "حرکت"}), 1),
+        ("left", frozenset({"انجام", "شروع", "کار", "کمک", "تلاش", "فکر", "استفاده"}), 0),
+    ),
+    "کرم": (
+        ("right", frozenset({"پوست", "دست", "صورت", "آفتاب", "پودر", "رنگ"}), 0),
+        ("right", frozenset({"خاکی", "ابریشم", "چاله", "خورده"}), 1),
+        ("left", frozenset({"اهل", "لطف"}), 2),
+    ),
+    "گرم": (
+        ("left", frozenset({"هوای", "هوا", "آب", "غذای", "غذا", "چای", "خیلی", "لباس"}), 0),
+        ("right", frozenset({"است", "شد", "بود", "تر", "ترین", f"می{ZWNJ}شود"}), 0),
+        ("left", frozenset({"صد", "دویست", "پنجاه", "یک", "دو", "سه", "پنج", "ده", "چند"}), 1),
+        ("right", frozenset({"شکر", "آرد", "گوشت", "پروتئین", "طلا", "نمک", "کره"}), 1),
+    ),
+    "ملک": (
+        ("left", frozenset({"خرید", "فروش", "قیمت", "سند", "مالک", "این", "یک"}), 0),
+        ("right", frozenset({"مسکونی", "تجاری", "اداری", "شخصی", "کلنگی"}), 0),
+        ("right", frozenset({"الموت", "آسمانی"}), 1),
+    ),
+    "علم": (
+        ("left", frozenset({"دنیای", "پیشرفت", "تاریخ", "اهل", "استاد", "کسب"}), 0),
+        ("right", frozenset({"و", "دانش", "جدید", "مدرن", "پزشکی", "فیزیک", "داده"}), 0),
+        ("right", frozenset({"کشی", "دار", "عزا"}), 1),
+    ),
+    "حکم": (
+        ("left", frozenset({"صدور", "اجرای", "طبق", "این"}), 0),
+        ("right", frozenset({"دادگاه", "قاضی", "قانونی", "نهایی", "قطعی", "بازداشت"}), 0),
+        ("right", frozenset({"مسابقه", "ورزشی", f"بی{ZWNJ}طرف"}), 1),
+    ),
+    "ده": (
+        (
+            "right",
+            frozenset(
+                {"درصد", "هزار", "میلیون", "ثانیه", "دقیقه", "ساعت", "روز", "سال", "نفر", "دلار"}
+            ),
+            0,
+        ),
+        ("left", frozenset({"حدود", "تقریبا", "تا", "هر"}), 0),
+        ("left", frozenset({"مردم", "اهالی", "کدخدای"}), 1),
+        ("right", frozenset({"بالا", "پایین", "کوچک", "قدیمی"}), 1),
+    ),
+    "دم": (
+        ("right", frozenset({"صبح", "غروب", "در", "دست", "نوش", "کردن", "گرم"}), 0),
+        ("right", frozenset({"گربه", "سگ", "روباه", "اسب", "ماهی", "پرنده", "بلند"}), 1),
+    ),
 }
 
 
@@ -435,31 +614,28 @@ class ShekarNormalizerAdapter:
         # Tighten stray spaces immediately adjacent to ZWNJ without removing ZWNJ.
         working = re.sub(rf"[ \t]*{ZWNJ}+[ \t]*", ZWNJ, working)
 
-        def _alpha_index(value: int) -> str:
-            # Encode index with lowercase ASCII letters only (zero digits) so
-            # digit normalization/translation can never mutate a placeholder.
-            chars: list[str] = []
-            num = value + 1
-            while num > 0:
-                num, rem = divmod(num - 1, 26)
-                chars.append(chr(ord("a") + rem))
-            return "".join(reversed(chars))
-
         for idx, token in enumerate(_PROTECTED_COLLOQUIAL_TOKENS):
             if token in working:
                 marker = f"\ue100{_alpha_index(idx)}\ue101"
                 placeholders[marker] = token
                 working = working.replace(token, marker)
 
-        # Also protect any arbitrary Persian word containing an explicit ZWNJ.
-        zwnj_word_re = re.compile(rf"[\u0621-\u06cc]+(?:{ZWNJ}[\u0621-\u06cc]+)+")
+        # Protect Persian words containing short vowels/shadda/sukun (U+064E-U+0652) so an
+        # installed Shekar backend's RemoveDiacritics() can never strip explicit Kasra/harakat.
+        def _protect_diacritic_word(match: re.Match[str]) -> str:
+            marker = f"\ue104{_alpha_index(len(placeholders))}\ue105"
+            placeholders[marker] = match.group(0)
+            return marker
 
+        working = _DIACRITIC_WORD_RE.sub(_protect_diacritic_word, working)
+
+        # Also protect any arbitrary Persian word containing an explicit ZWNJ.
         def _protect_zwnj(match: re.Match[str]) -> str:
             marker = f"\ue102{_alpha_index(len(placeholders))}\ue103"
             placeholders[marker] = match.group(0)
             return marker
 
-        working = zwnj_word_re.sub(_protect_zwnj, working)
+        working = _ZWNJ_WORD_RE.sub(_protect_zwnj, working)
 
         if self._shekar_normalizer is not None:  # pragma: no cover - optional dependency
             with contextlib.suppress(Exception):
@@ -640,16 +816,33 @@ class PersianG2pTinyAdapter:
             if high_risk_only and entry["risk"] != "high":
                 continue
 
-            findings.append(
-                {
-                    "token": stripped,
-                    "normalized": base,
-                    "risk": entry["risk"],
-                    "start": match.start(),
-                    "end": match.end(),
-                    "candidates": list(entry["candidates"]),
-                }
+            finding: dict[str, Any] = {
+                "token": stripped,
+                "normalized": base,
+                "risk": entry["risk"],
+                "start": match.start(),
+                "end": match.end(),
+                "candidates": list(entry["candidates"]),
+            }
+            prev_raw = tokens[idx - 1].group(0).strip(_EDGE_PUNCT) if idx > 0 else ""
+            next_raw = (
+                tokens[idx + 1].group(0).strip(_EDGE_PUNCT) if idx + 1 < len(tokens) else ""
             )
+            prev_base = normalize_persian(_ALL_DIACRITICS_RE.sub("", prev_raw)) if prev_raw else ""
+            next_base = normalize_persian(_ALL_DIACRITICS_RE.sub("", next_raw)) if next_raw else ""
+            rec_idx: int | None = None
+            if base == "گرم" and prev_base and _PURE_NUM_TOKEN_RE.fullmatch(prev_base):
+                rec_idx = 1
+            else:
+                for side, neighbors, cand_idx in _HOMOFAST_CONTEXT_RULES.get(base, ()):
+                    if (side == "left" and prev_base in neighbors) or (
+                        side == "right" and next_base in neighbors
+                    ):
+                        rec_idx = cand_idx
+                        break
+            if rec_idx is not None and 0 <= rec_idx < len(entry["candidates"]):
+                finding["recommended"] = dict(entry["candidates"][rec_idx])
+            findings.append(finding)
 
         return findings
 
@@ -839,8 +1032,17 @@ _CURRENCY_SUFFIX_RE = re.compile(rf"({_SEP_NUM})\s*([$€£])")
 _CURRENCY_WORD_RE = re.compile(rf"({_SEP_NUM})\s+(دلار|یورو|پوند|تومان|تومن|ریال)\b")
 _PERCENT_RE = re.compile(rf"([+\-−]?{_SEP_NUM})\s*([%٪])")
 _NUM_UNIT_RE = re.compile(
-    rf"({_SEP_NUM})\s*(km/h|mm|cm|km|kg|GB|MB|TB|FPS)\b",
+    rf"({_SEP_NUM})\s*(km/h|khz|hz|ms|mm|cm|km|kg|GB|MB|TB|FPS|px)\b",
     re.IGNORECASE,
+)
+_COMPACT_KM_RE = re.compile(rf"(?<![\w.])({_SEP_NUM})([KkMm])\b")
+_ORDINAL_FA_RE = re.compile(
+    rf"(?<![0-9۰-۹٠-٩.])({_NUM_CHARS}+){ZWNJ}?(?:ام|م)(?![\u0621-\u06cc])"
+)
+_STANDALONE_NUM_RE = re.compile(
+    rf"(?<![A-Za-z0-9۰-۹٠-٩_/:.\-\u0621-\u06cc])"
+    rf"([+\-−]?{_SEP_NUM})"
+    rf"(?![A-Za-z0-9۰-۹٠-٩_/:\u0621-\u06cc]|[.٫]{_NUM_CHARS})"
 )
 
 _SYMBOL_TO_CURRENCY: dict[str, str] = {
@@ -851,6 +1053,9 @@ _SYMBOL_TO_CURRENCY: dict[str, str] = {
 
 _UNIT_TO_PERSIAN: dict[str, str] = {
     "km/h": "کیلومتر بر ساعت",
+    "khz": "کیلوهرتز",
+    "hz": "هرتز",
+    "ms": f"میلی{ZWNJ}ثانیه",
     "mm": f"میلی{ZWNJ}متر",
     "cm": f"سانتی{ZWNJ}متر",
     "km": "کیلومتر",
@@ -859,6 +1064,7 @@ _UNIT_TO_PERSIAN: dict[str, str] = {
     "mb": "مگابایت",
     "tb": "ترابایت",
     "fps": "فریم بر ثانیه",
+    "px": "پیکسل",
 }
 
 _ABBREVIATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -872,6 +1078,21 @@ _ABBREVIATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bEUR\b"), "یورو"),
     (re.compile(r"\bIRR\b"), "ریال"),
     (re.compile(r"\bIRT\b"), "تومان"),
+    (re.compile(r"\bDocker\b", re.IGNORECASE), "داکر"),
+    (re.compile(r"\bPython\b", re.IGNORECASE), "پایتون"),
+    (re.compile(r"\bGitHub\b", re.IGNORECASE), f"گیت{ZWNJ}هاب"),
+    (re.compile(r"\bFFmpeg\b", re.IGNORECASE), f"اف{ZWNJ}اف{ZWNJ}امپگ"),
+    (re.compile(r"\bJSON\b", re.IGNORECASE), "جیسون"),
+    (re.compile(r"\bSQL\b"), f"اس{ZWNJ}کیو{ZWNJ}ال"),
+    (re.compile(r"\bLLM\b"), f"ال{ZWNJ}ال{ZWNJ}ام"),
+    (re.compile(r"\bTTS\b"), f"تی{ZWNJ}تی{ZWNJ}اس"),
+    (re.compile(r"\bUI\b"), f"یو{ZWNJ}آی"),
+    (re.compile(r"\bUX\b"), f"یو{ZWNJ}ایکس"),
+    (re.compile(r"\bURL\b"), f"یو{ZWNJ}آر{ZWNJ}ال"),
+    (re.compile(r"\bSaaS\b", re.IGNORECASE), "سَس"),
+    (re.compile(r"\bShorts\b", re.IGNORECASE), "شورتس"),
+    (re.compile(r"\bYouTube\b", re.IGNORECASE), "یوتیوب"),
+    (re.compile(r"\bCloud\b", re.IGNORECASE), "کلود"),
     (re.compile(r"(?<!\w)ه‍?\.ش\.?(?!\w)"), "هجری شمسی"),
     (re.compile(r"(?<!\w)د\.\s+(?=[\u0621-\u06cc])"), "دکتر "),
 )
@@ -956,6 +1177,23 @@ def _persian_ordinal_day(day: int) -> str:
     return f"{words}م"
 
 
+def _persian_ordinal(value: int) -> str:
+    if value == 1:
+        return "اول"
+    if value == 2:
+        return "دوم"
+    if value == 3:
+        return "سوم"
+    if value == 30:
+        return f"سی{ZWNJ}ام"
+    words = persian_int_to_words(value)
+    if words.endswith("سه"):
+        return words[:-2] + "سوم"
+    if words.endswith("ی"):
+        return f"{words}{ZWNJ}ام"
+    return f"{words}م"
+
+
 class ParsiNormTtsVerbalizer:
     """Deterministic Persian TTS verbalizer for dates, times, currency, %, temp, abbreviations.
 
@@ -970,14 +1208,14 @@ class ParsiNormTtsVerbalizer:
         if not tts_text:
             return ""
 
-        # Protect ElevenLabs [audio tags] and inline /IPA/ markers from verbalization.
+        # Protect ElevenLabs [audio tags] and inline /IPA/ markers with alpha-only placeholders.
         protected: dict[str, str] = {}
 
         def _protect_tag(match: re.Match[str]) -> str:
             raw = match.group(0)
             if match.group("ipa") is not None and not _is_valid_ipa_candidate(raw[1:-1]):
                 return raw
-            key = f"\ue200{len(protected)}\ue201"
+            key = f"\ue200{_alpha_index(len(protected))}\ue201"
             protected[key] = raw
             return key
 
@@ -1047,7 +1285,7 @@ class ParsiNormTtsVerbalizer:
             out,
         )
 
-        # 6. Number + measurement unit (9mm, 120km/h, 16GB)
+        # 6. Number + measurement unit (9mm, 120km/h, 16GB, 100ms, 48kHz, 1080px)
         out = _NUM_UNIT_RE.sub(
             lambda m: (
                 f"{persian_number_to_words(m.group(1))} "
@@ -1056,9 +1294,30 @@ class ParsiNormTtsVerbalizer:
             out,
         )
 
-        # 7. Common spoken abbreviations
+        # 6b. Compact K/M shorthand (10K -> ده هزار, 2.5M -> دو ممیز پنج میلیون)
+        out = _COMPACT_KM_RE.sub(
+            lambda m: (
+                f"{persian_number_to_words(m.group(1))} "
+                f"{'هزار' if m.group(2).lower() == 'k' else 'میلیون'}"
+            ),
+            out,
+        )
+
+        # 6c. Persian ordinal digits (1م -> اول, 3م/۳ام -> سوم)
+        out = _ORDINAL_FA_RE.sub(
+            lambda m: _persian_ordinal(int(_to_ascii_digits(m.group(1)))),
+            out,
+        )
+
+        # 7. Common spoken abbreviations & Shorts tech loanword aliases
         for pattern, replacement in _ABBREVIATIONS:
             out = pattern.sub(replacement, out)
+
+        # 8. Remaining standalone integers/decimals (tts_text only, after all typed entities)
+        out = _STANDALONE_NUM_RE.sub(
+            lambda m: persian_number_to_words(m.group(1)),
+            out,
+        )
 
         # Restore protected [audio tags] and /IPA/ markers verbatim.
         for key, raw in protected.items():

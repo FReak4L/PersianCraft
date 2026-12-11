@@ -101,6 +101,9 @@ body {
   color: #f8fafc;
   font-size: 28px;
   font-weight: 700;
+}
+
+.sc-layer-watermark[dir="ltr"] {
   letter-spacing: 0.01em;
 }
 
@@ -346,9 +349,8 @@ body {
   font-feature-settings: "ss01" 1;
   font-size: 58px;
   font-weight: 800;
-  line-height: 1.35;
+  line-height: 1.42;
   color: var(--sc-text-color);
-  text-wrap: balance;
   word-break: keep-all;
   /* W3C ALREQ cursive group flattening prevents opacity darkening on Persian joins */
   isolation: isolate;
@@ -360,6 +362,7 @@ body {
   border-radius: 12px;
   color: var(--sc-text-color);
   word-break: keep-all;
+  unicode-bidi: isolate;
   /* W3C ALREQ cursive group flattening for per-word opacity/highlight transitions */
   isolation: isolate;
 }

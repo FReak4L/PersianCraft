@@ -83,6 +83,9 @@ COLLOQUIAL_STRONG_MARKERS: frozenset[str] = frozenset(
         "اینا",
         "اونا",
         "باشه",
+        "اگه",
+        "مگه",
+        "اومد",
     }
 )
 
@@ -158,15 +161,37 @@ FORMAL_MILD_MARKERS: frozenset[str] = frozenset(
 
 FORMAL_MARKERS: frozenset[str] = FORMAL_STRONG_MARKERS | FORMAL_MILD_MARKERS
 
-# Colloquial possessive/enclitic suffixes preserving ZWNJ (e.g. خونه‌مون، کاره‌تون، خونه‌ست).
+# Formal/regular Persian words ending in مون/تون excluded from colloquial enclitic matching.
+_NON_COLLOQUIAL_ENCLITIC_WORDS: frozenset[str] = frozenset(
+    {
+        "آزمون",
+        "پیرامون",
+        "مضمون",
+        "میمون",
+        "سالمون",
+        "ستون",
+        "زیتون",
+        "خاتون",
+        "کارتون",
+        "مفتون",
+        "پشتون",
+        "بتون",
+        "متون",
+        "افلاطون",
+    }
+)
+
+# Colloquial possessive/enclitic suffixes (ZWNJ heh forms & consonant-final کارمون/دوستتون/حرفشون).
 _COLLOQUIAL_ENCLITIC_RE = re.compile(
-    rf"[\u0621-\u06cc]+ه{ZWNJ}(?:مون|تون|شون|ست)$"
+    rf"(?:[\u0621-\u06cc]+ه{ZWNJ}(?:مون|تون|شون|ست)|[\u0621-\u06cc]{{2,}}{ZWNJ}?(?:مون|تون|شون))$"
 )
 
 # Standalone sentence-ending period: exclude ellipses (../...) and decimal points
 # surrounded by digits on both sides (e.g. 3.14), while counting periods after numbers
 # at sentence end (e.g. "سال ۱۴۰۵.").
 _SINGLE_PERIOD_RE = re.compile(r"(?<!\.)(?:(?<=\d)\.(?!\d)|(?<!\d)\.)(?!\.)")
+_ASCII_COMMA_RE = re.compile(r"(?:(?<=\d),(?!\d)|(?<!\d),)")
+_STANDALONE_COLON_RE = re.compile(r"(?:(?<=\d):(?!\d)|(?<!\d):)")
 
 
 class PersianTonePreset(BaseModel):
@@ -361,9 +386,14 @@ def _count_punctuation_pause_ms(cleaned_text: str, pause_map: dict[str, int]) ->
     dash_count = cleaned_text.count("—") + cleaned_text.count("–")
     total_ms += dash_count * pause_map.get("—", 0)
 
-    # Persian comma (،)
-    comma_count = cleaned_text.count("،")
-    total_ms += comma_count * pause_map.get("،", 0)
+    # Persian comma (،) and ASCII comma (,) excluding numeric thousands separators
+    comma_pause = pause_map.get("،", 0)
+    comma_count = cleaned_text.count("،") + len(_ASCII_COMMA_RE.findall(cleaned_text))
+    total_ms += comma_count * comma_pause
+
+    # Semicolon (؛) and clause colon (:) at 1.2x comma pause (excluding time like 14:30)
+    semi_colon_count = cleaned_text.count("؛") + len(_STANDALONE_COLON_RE.findall(cleaned_text))
+    total_ms += int(round(semi_colon_count * comma_pause * 1.2))
 
     # Standalone periods (excluding ellipses and numeric decimals)
     period_count = len(_SINGLE_PERIOD_RE.findall(cleaned_text))
@@ -408,7 +438,9 @@ def extract_register_markers(text: str) -> tuple[list[str], list[str], list[str]
     for tok in raw_tokens:
         if not tok:
             continue
-        if tok in COLLOQUIAL_STRONG_MARKERS or _COLLOQUIAL_ENCLITIC_RE.match(tok):
+        if tok in COLLOQUIAL_STRONG_MARKERS or (
+            tok not in _NON_COLLOQUIAL_ENCLITIC_WORDS and _COLLOQUIAL_ENCLITIC_RE.match(tok)
+        ):
             if tok not in colloquial_strong:
                 colloquial_strong.append(tok)
         elif tok in COLLOQUIAL_MILD_MARKERS:
@@ -430,10 +462,12 @@ def check_tone_register_consistency(text: str, tone_id: str) -> dict[str, Any]:
 
     colloquial_tokens = c_strong + c_mild
     formal_tokens = f_strong + f_mild
+    c_weight = len(c_strong) * 2 + len(c_mild)
+    f_weight = len(f_strong) * 2 + len(f_mild)
 
-    if len(colloquial_tokens) > len(formal_tokens):
+    if c_weight > f_weight:
         detected_register = "colloquial"
-    elif len(formal_tokens) > len(colloquial_tokens):
+    elif f_weight > c_weight:
         detected_register = "formal"
     else:
         detected_register = "neutral"
@@ -444,7 +478,7 @@ def check_tone_register_consistency(text: str, tone_id: str) -> dict[str, Any]:
     reason = f"Text register aligns with '{preset.id}' ({preset.register})."
 
     if preset.register == "colloquial":
-        if formal_tokens and len(formal_tokens) > len(colloquial_tokens):
+        if formal_tokens and f_weight > c_weight:
             if f_strong or len(formal_tokens) >= 2:
                 consistent = False
                 mismatch_severity = "clear"
@@ -461,7 +495,7 @@ def check_tone_register_consistency(text: str, tone_id: str) -> dict[str, Any]:
                     f"'{preset.id}'."
                 )
     else:  # formal (including suspense_dramatic formal/hybrid)
-        if colloquial_tokens and len(colloquial_tokens) > len(formal_tokens):
+        if colloquial_tokens and c_weight > f_weight:
             if c_strong or (not preset.is_hybrid_register and len(colloquial_tokens) >= 1) or (
                 preset.is_hybrid_register and len(colloquial_tokens) >= 2
             ):
