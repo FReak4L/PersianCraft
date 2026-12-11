@@ -1,0 +1,426 @@
+/* PersianCraft Studio 9:16 (1080x1920) Persian-First RTL Captions & Composable Overlays */
+
+:root {
+  --sc-width: 1080px;
+  --sc-height: 1920px;
+  --sc-font-caption: "Vazirmatn", "Lalezar", "Noto Naskh Arabic", "Tahoma", sans-serif;
+  --sc-font-headline: "Lalezar", "Vazirmatn", "Noto Naskh Arabic", sans-serif;
+  --sc-font-mono: "JetBrains Mono", "Vazirmatn", ui-monospace, monospace;
+  --sc-text-color: #ffffff;
+  --sc-active-word: #facc15;
+  --sc-stroke-color: #0f172a;
+  --sc-surface-bg: rgba(15, 23, 42, 0.86);
+  --sc-surface-border: rgba(148, 163, 184, 0.35);
+  --sc-accent: #38bdf8;
+  --sc-badge-bg: rgba(250, 204, 21, 0.95);
+  --sc-badge-text: #0f172a;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: var(--sc-width);
+  height: var(--sc-height);
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  direction: rtl;
+  background: #020617;
+  color: var(--sc-text-color);
+  font-family: var(--sc-font-caption);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: geometricPrecision;
+}
+
+#sc-stage {
+  position: relative;
+  width: 1080px;
+  height: 1920px;
+  overflow: hidden;
+  direction: rtl;
+}
+
+#sc-canvas {
+  position: absolute;
+  inset: 0;
+  width: 1080px;
+  height: 1920px;
+  display: block;
+  z-index: 0;
+}
+
+#sc-overlay-root {
+  position: absolute;
+  inset: 0;
+  width: 1080px;
+  height: 1920px;
+  pointer-events: none;
+  direction: rtl;
+  z-index: 10;
+}
+
+/* Bidirectional isolation for Latin brands, URLs, promo codes, and numbers inside RTL */
+[dir="rtl"] bdi[dir="ltr"] {
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+/* Seamless SVG feMorphology dilate outline preserving Persian cursive ligatures */
+.sc-fa-outline {
+  filter: url(#fa-outline);
+}
+
+.sc-fa-outline-strong {
+  filter: url(#fa-outline) drop-shadow(0 6px 14px rgba(2, 6, 23, 0.72));
+}
+
+/* Base composable overlay layer container */
+.sc-layer {
+  position: absolute;
+  box-sizing: border-box;
+  overflow: hidden;
+  direction: rtl;
+  font-family: var(--sc-font-caption);
+}
+
+/* 1. Watermark */
+.sc-layer-watermark {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 8px 18px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.56);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #f8fafc;
+  font-size: 28px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+}
+
+.sc-layer-watermark .sc-watermark-img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+/* 2. Sponsor Banner */
+.sc-layer-sponsor_banner {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 8px;
+  padding: 16px 24px;
+  border-radius: 22px;
+  background: linear-gradient(135deg, rgba(15, 23, 42, 0.92), rgba(30, 41, 59, 0.9));
+  border: 2px solid rgba(56, 189, 248, 0.55);
+  box-shadow: 0 14px 36px rgba(2, 6, 23, 0.52);
+}
+
+.sc-layer-sponsor_banner .sc-sponsor-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.sc-layer-sponsor_banner .sc-sponsor-name {
+  font-family: var(--sc-font-headline);
+  font-size: 36px;
+  line-height: 1.2;
+  color: #ffffff;
+}
+
+.sc-layer-sponsor_banner .sc-sponsor-cta {
+  font-size: 26px;
+  line-height: 1.35;
+  color: #e2e8f0;
+  text-wrap: balance;
+  word-break: keep-all;
+}
+
+/* 3 & 4. Midroll Ad & Preroll Ad */
+.sc-layer-midroll_ad,
+.sc-layer-preroll_ad {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  text-align: center;
+  gap: 18px;
+  padding: 36px 40px;
+  border-radius: 32px;
+  background: linear-gradient(160deg, rgba(15, 23, 42, 0.96), rgba(30, 58, 138, 0.92));
+  border: 3px solid rgba(250, 204, 21, 0.72);
+  box-shadow: 0 24px 56px rgba(2, 6, 23, 0.65);
+}
+
+.sc-layer-midroll_ad .sc-ad-headline,
+.sc-layer-preroll_ad .sc-ad-headline {
+  margin: 0;
+  font-family: var(--sc-font-headline);
+  font-size: 56px;
+  line-height: 1.25;
+  color: #ffffff;
+  text-wrap: balance;
+  word-break: keep-all;
+}
+
+.sc-layer-midroll_ad .sc-sponsor-cta,
+.sc-layer-preroll_ad .sc-sponsor-cta {
+  font-size: 34px;
+  line-height: 1.35;
+  color: #e2e8f0;
+  text-wrap: balance;
+  word-break: keep-all;
+}
+
+/* 5. QR Promo */
+.sc-layer-qr_promo {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 16px;
+  border-radius: 24px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 2px solid rgba(255, 255, 255, 0.28);
+  text-align: center;
+}
+
+.sc-layer-qr_promo .sc-qr-box {
+  width: 156px;
+  height: 156px;
+  padding: 10px;
+  border-radius: 14px;
+  background: #ffffff;
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  grid-template-rows: repeat(7, 1fr);
+  gap: 2px;
+}
+
+.sc-layer-qr_promo .sc-qr-cell--dark {
+  background: #0f172a;
+  border-radius: 2px;
+}
+
+.sc-layer-qr_promo .sc-qr-caption {
+  font-size: 24px;
+  font-weight: 700;
+  color: #f8fafc;
+  text-wrap: balance;
+  word-break: keep-all;
+}
+
+/* 6. CTA Endcard */
+.sc-layer-cta_endcard {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 22px;
+  padding: 36px 40px;
+  border-radius: 34px;
+  background: linear-gradient(155deg, rgba(15, 23, 42, 0.94), rgba(14, 116, 144, 0.9));
+  border: 2px solid rgba(56, 189, 248, 0.65);
+  box-shadow: 0 22px 52px rgba(2, 6, 23, 0.62);
+}
+
+.sc-layer-cta_endcard .sc-cta-headline {
+  margin: 0;
+  font-family: var(--sc-font-headline);
+  font-size: 58px;
+  line-height: 1.25;
+  color: #ffffff;
+  text-wrap: balance;
+  word-break: keep-all;
+}
+
+.sc-layer-cta_endcard .sc-cta-subtitle {
+  font-size: 30px;
+  color: #cbd5e1;
+  text-wrap: balance;
+  word-break: keep-all;
+}
+
+.sc-layer-cta_endcard .sc-cta-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px 36px;
+  border-radius: 999px;
+  background: var(--sc-active-word);
+  color: #0f172a;
+  font-size: 34px;
+  font-weight: 800;
+}
+
+/* 7. Lower Third */
+.sc-layer-lower_third {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 6px;
+  padding: 16px 26px;
+  border-radius: 20px;
+  background: var(--sc-surface-bg);
+  border-inline-start: 8px solid var(--sc-accent);
+  box-shadow: 0 12px 32px rgba(2, 6, 23, 0.45);
+}
+
+.sc-layer-lower_third .sc-lower-title {
+  font-family: var(--sc-font-headline);
+  font-size: 38px;
+  line-height: 1.2;
+  color: #ffffff;
+  word-break: keep-all;
+}
+
+.sc-layer-lower_third .sc-lower-subtitle {
+  font-size: 26px;
+  line-height: 1.3;
+  color: #cbd5e1;
+  text-wrap: balance;
+  word-break: keep-all;
+}
+
+/* 8. Progress Bar */
+.sc-layer-progress_bar {
+  display: flex;
+  align-items: stretch;
+  padding: 0;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.sc-layer-progress_bar .sc-progress-track {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  direction: ltr;
+  background: rgba(255, 255, 255, 0.22);
+}
+
+.sc-layer-progress_bar .sc-progress-fill {
+  height: 100%;
+  width: 0%;
+  background: linear-gradient(90deg, #38bdf8, #facc15);
+}
+
+/* 9. RTL Captions (Karaoke Word-Highlighted Persian Typography) */
+.sc-layer-rtl_captions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 14px 24px;
+  direction: rtl;
+  overflow: visible;
+}
+
+.sc-layer-rtl_captions .sc-caption-line {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  column-gap: 14px;
+  row-gap: 10px;
+  font-family: var(--sc-font-caption);
+  font-size: 58px;
+  font-weight: 800;
+  line-height: 1.35;
+  color: var(--sc-text-color);
+  text-wrap: balance;
+  word-break: keep-all;
+}
+
+.sc-layer-rtl_captions .sc-caption-word {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 12px;
+  color: var(--sc-text-color);
+  word-break: keep-all;
+}
+
+.sc-layer-rtl_captions .sc-caption-word--spoken {
+  color: #e2e8f0;
+}
+
+.sc-layer-rtl_captions .sc-caption-word--active {
+  color: var(--sc-active-word);
+  background: rgba(15, 23, 42, 0.78);
+  transform: scale(1.08);
+}
+
+/* 10. Safe Zone Mask (QA / Debug Overlay) */
+.sc-layer-safe_zone_mask {
+  background: transparent;
+  pointer-events: none;
+}
+
+.sc-layer-safe_zone_mask .sc-safe-zone-box {
+  position: absolute;
+  border: 4px dashed #22c55e;
+  background: rgba(34, 197, 94, 0.06);
+}
+
+.sc-layer-safe_zone_mask .sc-safe-zone-label {
+  position: absolute;
+  top: 10px;
+  inset-inline-start: 14px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: rgba(2, 6, 23, 0.84);
+  color: #4ade80;
+  font-size: 22px;
+  font-weight: 700;
+}
+
+/* 11. Custom Sandboxed HTML */
+.sc-layer-custom_html {
+  padding: 0;
+  border-radius: 16px;
+}
+
+.sc-layer-custom_html .sc-custom-html-frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  display: block;
+}
+
+/* Shared Badges & Promo Codes */
+.sc-disclosure-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 14px;
+  border-radius: 999px;
+  background: var(--sc-badge-bg);
+  color: var(--sc-badge-text);
+  font-size: 22px;
+  font-weight: 800;
+  width: fit-content;
+}
+
+.sc-promo-code {
+  display: inline-flex;
+  align-items: center;
+  padding: 6px 16px;
+  border-radius: 10px;
+  background: rgba(2, 6, 23, 0.72);
+  border: 1px dashed rgba(250, 204, 21, 0.8);
+  color: var(--sc-active-word);
+  font-family: var(--sc-font-mono);
+  font-size: 28px;
+  font-weight: 700;
+}

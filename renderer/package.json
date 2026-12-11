@@ -1,0 +1,17 @@
+{
+  "name": "persiancraft-renderer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Diskless Chrome 158 CDP + FFmpeg vertical video renderer, procedural motion math, and composable RTL overlay stage for PersianCraft Studio.",
+  "main": "./engine/cdp_pipe.mjs",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "check": "node --check engine/spring.mjs && node --check engine/ik2bone.mjs && node --check engine/eye_fsm.mjs && node --check templates/overlays.js && node --check engine/cdp_pipe.mjs",
+    "render": "node engine/cdp_pipe.mjs"
+  },
+  "dependencies": {},
+  "devDependencies": {}
+}
