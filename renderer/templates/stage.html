@@ -200,13 +200,35 @@
       window.__PERSIANCRAFT_LOAD__ = function persiancraftLoad(bundle) {
         const safeBundle = bundle && typeof bundle === "object" ? bundle : {};
         stageState.bundle = safeBundle;
-        stageState.graph = safeBundle.composition_graph || safeBundle.graph || {
+        const canvasFallback =
+          safeBundle.canvas && typeof safeBundle.canvas === "object"
+            ? {
+                width: safeBundle.canvas.width ?? 1080,
+                height: safeBundle.canvas.height ?? 1920,
+                fps: safeBundle.canvas.fps ?? 60,
+                total_duration_ms:
+                  safeBundle.canvas.total_duration_ms ?? safeBundle.total_duration_ms ?? 5000,
+                safe_zone_profile: safeBundle.canvas.safe_zone_profile ?? "universal",
+                safe_area: safeBundle.canvas.safe_area ?? {
+                  x: 60,
+                  y: 250,
+                  width: 840,
+                  height: 1120,
+                },
+                layers: Array.isArray(safeBundle.layers)
+                  ? safeBundle.layers
+                  : Array.isArray(safeBundle.overlay_descriptors)
+                    ? safeBundle.overlay_descriptors
+                    : [],
+              }
+            : null;
+        stageState.graph = safeBundle.composition_graph || safeBundle.graph || canvasFallback || {
           width: 1080,
           height: 1920,
           fps: 60,
           total_duration_ms: 5000,
           safe_zone_profile: "universal",
-          safe_area: { x: 60, y: 220, width: 840, height: 1300 },
+          safe_area: { x: 60, y: 250, width: 840, height: 1120 },
           layers: [],
         };
         stageState.timeline = safeBundle.word_timeline || safeBundle.timeline || null;

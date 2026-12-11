@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -28,6 +29,7 @@ from persiancraft.core.plugins import (
     ExportPublishProvider,
     MediaProvider,
     OverlayProvider,
+    PluginNotFoundError,
     PluginRegistry,
     QACriticProvider,
     RenderBackend,
@@ -134,6 +136,35 @@ def test_hot_enable_disable_and_priority_swap() -> None:
     # Re-enable elevenlabs_rest and restore top priority
     registry.configure("elevenlabs_rest", enabled=True, priority=1)
     assert registry.resolve(PluginKind.VOICE).manifest.id == "elevenlabs_rest"
+
+
+def test_plugin_registry_strict_resolve_blocks_silent_escalation_and_is_thread_safe() -> None:
+    settings = Settings()
+    registry = register_builtin_plugins(PluginRegistry(), settings)
+
+    # Disable local preview voice; requesting it explicitly MUST NOT escalate to paid cloud!
+    registry.configure("tiny_ava_v2", enabled=False)
+    with pytest.raises(PluginNotFoundError, match="disabled"):
+        registry.resolve(PluginKind.VOICE, preferred_id="tiny_ava_v2")
+
+    # Missing preferred_id with strict=True raises PluginNotFoundError
+    with pytest.raises(PluginNotFoundError, match="not found"):
+        registry.resolve(PluginKind.VOICE, preferred_id="nonexistent_voice")
+
+    # Explicit opt-in strict=False falls back to top-priority enabled voice
+    fallback = registry.resolve(PluginKind.VOICE, preferred_id="tiny_ava_v2", strict=False)
+    assert fallback.manifest.id == "elevenlabs_rest"
+
+    # Concurrent read/write operations remain thread-safe under RLock
+    def _worker(idx: int) -> str:
+        registry.configure("ava_82m", priority=20 + (idx % 5))
+        _ = registry.list_manifests(kind=PluginKind.VOICE, enabled_only=True)
+        return registry.resolve(PluginKind.VOICE).manifest.id
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(_worker, range(32)))
+    assert len(results) == 32
+    assert all(r == "elevenlabs_rest" for r in results)
 
 
 def test_runtime_custom_plugin_registration_and_eviction() -> None:
@@ -374,3 +405,44 @@ async def test_hook_bus_priority_modification_and_error_isolation() -> None:
     )
     with pytest.raises(ValueError, match="critical gate failed"):
         await bus.emit(HookEvent.BEFORE_TTS_SPEND, {"credits": 100})
+
+
+@pytest.mark.asyncio
+async def test_hook_bus_deepcopy_isolates_failing_non_critical_mutations() -> None:
+    bus = HookBus()
+
+    def mutating_and_failing_handler(payload: dict[str, Any]) -> dict[str, Any]:
+        payload["items"].append("corrupted_item")
+        payload["nested"]["flag"] = "poisoned"
+        raise RuntimeError("boom after partial mutation")
+
+    def observer_handler(payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **payload,
+            "items": [*payload["items"], "clean_item"],
+        }
+
+    bus.subscribe(
+        HookEvent.BEFORE_COMPOSE_LAYERS,
+        "poisoner",
+        mutating_and_failing_handler,
+        priority=10,
+        critical=False,
+    )
+    bus.subscribe(
+        HookEvent.BEFORE_COMPOSE_LAYERS,
+        "observer",
+        observer_handler,
+        priority=20,
+        critical=False,
+    )
+
+    initial_payload = {"items": ["orig"], "nested": {"flag": "ok"}}
+    out, errors = await bus.emit(HookEvent.BEFORE_COMPOSE_LAYERS, initial_payload)
+
+    assert len(errors) == 1
+    assert errors[0]["subscriber_id"] == "poisoner"
+    assert out["items"] == ["orig", "clean_item"]
+    assert out["nested"]["flag"] == "ok"
+    # Caller's original dict is also untouched
+    assert initial_payload == {"items": ["orig"], "nested": {"flag": "ok"}}

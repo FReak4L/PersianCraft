@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+_SAFE_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+
 
 class PluginKind(StrEnum):
     DIRECTOR = "director"
@@ -129,7 +131,7 @@ class TaslAttribution(BaseModel):
 class OverlayLayerSpec(BaseModel):
     """Composable video overlay layer (watermark, logo, sponsor ad, QR, CTA, captions, etc.)."""
 
-    id: str = Field(min_length=1, max_length=64)
+    id: str = Field(min_length=1, max_length=64, pattern=_SAFE_ID_PATTERN)
     layer_type: OverlayLayerType
     plugin_id: str = Field(default="builtin_overlay")
     enabled: bool = True
@@ -151,7 +153,7 @@ class OverlayLayerSpec(BaseModel):
 class BrandKitSpec(BaseModel):
     """Channel-level modular identity kit (logo, watermark, voice, fonts, LUT, safe-zone)."""
 
-    id: str = Field(min_length=1, max_length=64)
+    id: str = Field(min_length=1, max_length=64, pattern=_SAFE_ID_PATTERN)
     name: str = Field(min_length=1, max_length=120)
     default_lang: Literal["fa", "en"] = "fa"
     style_pack_id: str = "blueprint_puppet"
@@ -173,7 +175,7 @@ class BrandKitSpec(BaseModel):
 class AdCampaignSpec(BaseModel):
     """Modular sponsor/ad campaign attachable to channels or projects without re-rendering audio."""
 
-    id: str = Field(min_length=1, max_length=64)
+    id: str = Field(min_length=1, max_length=64, pattern=_SAFE_ID_PATTERN)
     name: str = Field(min_length=1, max_length=120)
     sponsor_name: str = Field(min_length=1, max_length=120)
     enabled: bool = True
@@ -189,10 +191,30 @@ class AdCampaignSpec(BaseModel):
     sets_paid_product_placement: bool = True
     layers: list[OverlayLayerSpec] = Field(default_factory=list)
 
+    @field_validator("starts_at", "ends_at")
+    @classmethod
+    def _normalize_utc_datetimes(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        if value.tzinfo is None:
+            return value.replace(tzinfo=UTC)
+        return value.astimezone(UTC)
+
+    @model_validator(mode="after")
+    def _validate_schedule_window(self) -> AdCampaignSpec:
+        if (
+            self.starts_at is not None
+            and self.ends_at is not None
+            and self.ends_at <= self.starts_at
+        ):
+            raise ValueError("ends_at must be strictly greater than starts_at")
+        return self
+
     def is_active_at(self, now: datetime | None = None) -> bool:
         if not self.enabled:
             return False
         ts = now or datetime.now(UTC)
+        ts = ts.replace(tzinfo=UTC) if ts.tzinfo is None else ts.astimezone(UTC)
         if self.starts_at and ts < self.starts_at:
             return False
         return not (self.ends_at and ts > self.ends_at)
@@ -295,7 +317,7 @@ class DisclosureProfile(BaseModel):
 
 
 class ProjectMeta(BaseModel):
-    id: str = Field(min_length=1, max_length=64)
+    id: str = Field(min_length=1, max_length=64, pattern=_SAFE_ID_PATTERN)
     title: str = Field(min_length=1, max_length=160)
     lang: Literal["fa", "en"] = "fa"
     brand_kit_id: str | None = None

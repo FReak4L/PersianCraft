@@ -93,21 +93,22 @@ class Chrome158CdpFfmpegBackend:
         )
 
         # IMPORTANT: STRICTLY NO "-use_editlist 0" so AAC priming delay stays in sync!
+        # Stdin video format matches renderer/engine/cdp_pipe.mjs (`image2pipe` + `png`).
         return [
             "ffmpeg",
             "-y",
             "-f",
-            "rawvideo",
-            "-pixel_format",
-            "rgba",
-            "-video_size",
-            f"{graph.width}x{graph.height}",
+            "image2pipe",
+            "-vcodec",
+            "png",
             "-framerate",
             str(graph.fps),
             "-i",
             "pipe:0",
             "-i",
             str(audio_path),
+            "-vf",
+            f"scale={graph.width}:{graph.height}:flags=lanczos",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -130,6 +131,8 @@ class Chrome158CdpFfmpegBackend:
             "192k",
             "-ar",
             "48000",
+            "-ac",
+            "2",
             "-af",
             "aresample=async=1:first_pts=0",
             "-movflags",

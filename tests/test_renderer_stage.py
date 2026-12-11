@@ -336,7 +336,7 @@ const graph = {{
   fps: 60,
   total_duration_ms: 10000,
   safe_zone_profile: "universal",
-  safe_area: {{ x: 60, y: 220, width: 840, height: 1300 }},
+  safe_area: {{ x: 60, y: 250, width: 840, height: 1120 }},
   layers: allTypes.map((lt, idx) => ({{
     id: "layer_" + lt,
     layer_type: lt,
@@ -436,7 +436,7 @@ def test_cdp_pipe_dry_run_flags_and_ffmpeg_args(tmp_path: Path) -> None:
             "fps": 60,
             "total_duration_ms": 4000,
             "safe_zone_profile": "universal",
-            "safe_area": {"x": 60, "y": 220, "width": 840, "height": 1300},
+            "safe_area": {"x": 60, "y": 250, "width": 840, "height": 1120},
             "layers": [],
         },
         "word_timeline": {
@@ -578,3 +578,303 @@ def test_stage_html_and_rtl_css_contracts() -> None:
         ".sc-layer-safe_zone_mask",
     ):
         assert cls in css_text, f"Missing CSS class {cls}"
+
+    # LTR override rule so English captions render left-to-right
+    assert '.sc-layer[dir="ltr"]' in css_text
+    assert '.sc-layer-rtl_captions[dir="ltr"]' in css_text
+    assert "direction: ltr;" in css_text
+
+    # Fallback universal safe area in stage.html matches config/safe_zones.json (60, 250, 840, 1120)
+    safe_zones = json.loads((REPO_ROOT / "config" / "safe_zones.json").read_text(encoding="utf-8"))
+    univ = safe_zones["profiles"]["universal"]["safe_area"]
+    assert univ == {"x": 60, "y": 250, "width": 840, "height": 1120}
+    assert "y: 250" in stage_html
+    assert "height: 1120" in stage_html
+
+
+def test_overlays_bidi_multiword_ltr_asset_ref_and_universal_safe_area() -> None:
+    overlays_url = (TEMPLATES_DIR / "overlays.js").as_uri()
+    script = f"""
+import {{
+  DEFAULT_UNIVERSAL_SAFE_AREA,
+  sanitizeAssetRef,
+  renderCompositionLayers,
+}} from {json.dumps(overlays_url)};
+
+function makeMockDoc() {{
+  class MockNode {{
+    constructor(nodeType, tagName = "") {{
+      this.nodeType = nodeType;
+      this.tagName = tagName;
+      this.children = [];
+      this.attributes = {{}};
+      this.style = {{}};
+      this.className = "";
+      this._text = "";
+      this.ownerDocument = doc;
+    }}
+    get firstChild() {{ return this.children[0] || null; }}
+    set textContent(v) {{ this._text = String(v); this.children = []; }}
+    get textContent() {{
+      if (this.children.length === 0) return this._text;
+      return this.children.map((c) => c.textContent).join("");
+    }}
+    setAttribute(k, v) {{ this.attributes[k] = String(v); }}
+    getAttribute(k) {{ return this.attributes[k] ?? null; }}
+    appendChild(child) {{ this.children.push(child); return child; }}
+    removeChild(child) {{
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      return child;
+    }}
+    replaceChildren() {{ this.children = []; }}
+  }}
+  const doc = {{
+    createElement(tag) {{ return new MockNode(1, tag.toLowerCase()); }},
+    createTextNode(text) {{
+      const n = new MockNode(3, "#text");
+      n._text = String(text);
+      return n;
+    }},
+  }};
+  return doc;
+}}
+
+const assetChecks = {{
+  relative: sanitizeAssetRef("vault/logo.png"),
+  prefixed: sanitizeAssetRef("/assets/vault/logo.png"),
+  traversal: sanitizeAssetRef("../etc/passwd"),
+  encodedTraversal: sanitizeAssetRef("vault/%2e%2e/secret.png"),
+  absSystem: sanitizeAssetRef("/etc/passwd"),
+  fileScheme: sanitizeAssetRef("file:///etc/passwd"),
+  jsScheme: sanitizeAssetRef("javascript:alert(1)"),
+  dataScheme: sanitizeAssetRef("data:image/png;base64,AAAA"),
+  backslash: sanitizeAssetRef("vault\\\\logo.png"),
+  nullByte: sanitizeAssetRef("vault/logo.png\\u0000.txt"),
+}};
+
+const doc = makeMockDoc();
+const root = doc.createElement("div");
+const graph = {{
+  width: 1080,
+  height: 1920,
+  fps: 60,
+  total_duration_ms: 5000,
+  safe_zone_profile: "universal",
+  // Omit safe_area intentionally to verify fallback matches config/safe_zones.json
+  layers: [
+    {{
+      id: "wm",
+      layer_type: "watermark",
+      z_index: 10,
+      asset_ref: "vault/logo.png",
+      rect: {{ x: 60, y: 250, width: 220, height: 64 }},
+      time_window: {{ start_ms: 0, end_ms: 5000 }},
+      props: {{ label: "تخفیف $50 در PersianCraft Studio" }},
+    }},
+    {{
+      id: "sz",
+      layer_type: "safe_zone_mask",
+      z_index: 20,
+      rect: {{ x: 0, y: 0, width: 1080, height: 1920 }},
+      time_window: {{ start_ms: 0, end_ms: 5000 }},
+      props: {{}},
+    }},
+  ],
+}};
+
+renderCompositionLayers(root, graph, 1000, null);
+
+function walk(node, fn) {{
+  fn(node);
+  for (const c of node.children || []) walk(c, fn);
+}}
+
+const bdiTexts = [];
+let imgSrc = null;
+let safeBoxStyle = null;
+walk(root, (n) => {{
+  if (n.tagName === "bdi" && n.attributes["dir"] === "ltr") {{
+    bdiTexts.push(n.textContent);
+  }}
+  if (n.tagName === "img") {{
+    imgSrc = n.attributes["src"];
+  }}
+  if (n.className === "sc-safe-zone-box") {{
+    safeBoxStyle = {{
+      left: n.style.left,
+      top: n.style.top,
+      width: n.style.width,
+      height: n.style.height,
+    }};
+  }}
+}});
+
+console.log(JSON.stringify({{
+  defaultSafeArea: DEFAULT_UNIVERSAL_SAFE_AREA,
+  assetChecks,
+  bdiTexts,
+  imgSrc,
+  safeBoxStyle,
+}}));
+"""
+    res = _run_node_esm_json(script)
+    assert res["defaultSafeArea"] == {"x": 60, "y": 250, "width": 840, "height": 1120}
+    assert res["safeBoxStyle"] == {
+        "left": "60px",
+        "top": "250px",
+        "width": "840px",
+        "height": "1120px",
+    }
+    assert res["assetChecks"] == {
+        "relative": "/assets/vault/logo.png",
+        "prefixed": "/assets/vault/logo.png",
+        "traversal": None,
+        "encodedTraversal": None,
+        "absSystem": None,
+        "fileScheme": None,
+        "jsScheme": None,
+        "dataScheme": None,
+        "backslash": None,
+        "nullByte": None,
+    }
+    assert res["imgSrc"] == "/assets/vault/logo.png"
+    # Multi-word "PersianCraft Studio" and "$50" stay grouped in single <bdi dir="ltr"> nodes
+    assert "$50" in res["bdiTexts"]
+    assert "PersianCraft Studio" in res["bdiTexts"]
+
+
+def test_cdp_pipe_assets_root_confinement_canvas_fallback_and_hardening(tmp_path: Path) -> None:
+    assets_root = tmp_path / "assets"
+    vault_dir = assets_root / "vault"
+    vault_dir.mkdir(parents=True)
+    ok_asset = vault_dir / "logo test.png"
+    ok_asset.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+    # 1. Arbitrary /etc/passwd in bundle.assets must be rejected by CLI and validateBundle
+    evil_assets_bundle = tmp_path / "evil_assets.json"
+    evil_assets_bundle.write_text(
+        json.dumps(
+            {
+                "composition_graph": {
+                    "width": 1080,
+                    "height": 1920,
+                    "fps": 60,
+                    "total_duration_ms": 2000,
+                    "layers": [],
+                },
+                "assets": {"vault/logo.png": "/etc/passwd"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = _run_node(
+        [
+            str(ENGINE_DIR / "cdp_pipe.mjs"),
+            "--bundle",
+            str(evil_assets_bundle),
+            "--output",
+            str(tmp_path / "out.mp4"),
+            "--assets-root",
+            str(assets_root),
+            "--dry-run",
+        ]
+    )
+    assert proc.returncode != 0
+    assert "outside assetsRoot" in proc.stderr
+
+    # 2. Verify valid asset under assetsRoot, flat rawBundle.canvas fallback, URL decoding,
+    #    bounded stderr ring buffer, ephemeral port allocation, and Chrome sandbox/profile flags
+    cdp_url = (ENGINE_DIR / "cdp_pipe.mjs").as_uri()
+    script = f"""
+import http from "node:http";
+import {{
+  allocateEphemeralPort,
+  buildChromeFlags,
+  createBoundedRingBuffer,
+  createStageServer,
+  validateBundle,
+}} from {json.dumps(cdp_url)};
+
+const assetsRoot = {json.dumps(str(assets_root))};
+const okAsset = {json.dumps(str(ok_asset))};
+
+let rejectedEtcPasswd = false;
+try {{
+  validateBundle(
+    {{
+      composition_graph: {{
+        width: 1080, height: 1920, fps: 60, total_duration_ms: 1000, layers: [],
+      }},
+      assets: {{ "secret.txt": "/etc/passwd" }},
+    }},
+    {{ assetsRoot }},
+  );
+}} catch (err) {{
+  rejectedEtcPasswd = String(err.message).includes("outside assetsRoot");
+}}
+
+const flatBundle = validateBundle(
+  {{
+    canvas: {{ width: 1080, height: 1920, fps: 30, total_duration_ms: 2000 }},
+    layers: [],
+    assets: {{ "vault/logo test.png": okAsset }},
+  }},
+  {{ assetsRoot }},
+);
+
+const srv = await createStageServer(flatBundle.assetAllowlist, 0);
+let encodedOkStatus = 0;
+let encodedTravStatus = 0;
+try {{
+  const okResp = await fetch(`http://127.0.0.1:${{srv.port}}/assets/vault/logo%20test.png`);
+  encodedOkStatus = okResp.status;
+  encodedTravStatus = await new Promise((resolve, reject) => {{
+    const req = http.request(
+      {{ host: "127.0.0.1", port: srv.port, path: "/assets/%2e%2e/etc/passwd", method: "GET" }},
+      (res) => {{
+        res.resume();
+        resolve(res.statusCode || 0);
+      }},
+    );
+    req.on("error", reject);
+    req.end();
+  }});
+}} finally {{
+  await srv.close();
+}}
+
+const ephemeralPort = await allocateEphemeralPort();
+const flagsWithSandboxOff = buildChromeFlags(18000, {{
+  noSandbox: true,
+  userDataDir: "/tmp/persiancraft-test-profile",
+}});
+
+const ring = createBoundedRingBuffer(512);
+for (let i = 0; i < 40; i += 1) {{
+  ring.push("A".repeat(64));
+}}
+
+console.log(JSON.stringify({{
+  rejectedEtcPasswd,
+  flatFps: flatBundle.fps,
+  flatFrameCount: flatBundle.frameCount,
+  hasNormalizedGraph: Boolean(flatBundle.bundle.composition_graph),
+  encodedOkStatus,
+  encodedTravStatus,
+  ephemeralPort,
+  flagsWithSandboxOff,
+  ringBytes: ring.byteLength(),
+}}));
+"""
+    res = _run_node_esm_json(script)
+    assert res["rejectedEtcPasswd"] is True
+    assert res["flatFps"] == 30
+    assert res["flatFrameCount"] == 60
+    assert res["hasNormalizedGraph"] is True
+    assert res["encodedOkStatus"] == 200
+    assert res["encodedTravStatus"] == 403
+    assert 1 <= res["ephemeralPort"] <= 65535
+    assert "--no-sandbox" in res["flagsWithSandboxOff"]
+    assert "--user-data-dir=/tmp/persiancraft-test-profile" in res["flagsWithSandboxOff"]
+    assert res["ringBytes"] <= 512

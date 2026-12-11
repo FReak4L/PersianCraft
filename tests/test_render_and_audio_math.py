@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import base64
+import shutil
+import subprocess
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 
 from persiancraft.core.domain import (
+    AudioBlockSpec,
     AudioConfigSpec,
     BeatSpec,
     CompositionGraphV1,
@@ -17,9 +23,23 @@ from persiancraft.core.domain import (
     RectPx,
     TimeWindowMs,
 )
+from persiancraft.core.ledger import ELEVENLABS_MODEL_RATES, estimate_tts_credits
+from persiancraft.core.persian import ZWNJ
+from persiancraft.core.settings import Settings
+from persiancraft.providers.aligner.adapters import ElevenLabsNativeAligner, MmsOnnxQ8Aligner
 from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
+from persiancraft.providers.media.adapters import (
+    HeroArtMediaProvider,
+    RealPhotoTaslProvider,
+    UserUploadMediaProvider,
+    VectorMotionProvider,
+    _has_unsafe_path,
+)
 from persiancraft.providers.qa.adapters import check_thumbnail_contrast, wcag_contrast_ratio
 from persiancraft.providers.render.cdp_ffmpeg import Chrome158CdpFfmpegBackend
+from persiancraft.providers.voice.elevenlabs_rest import (
+    ELEVENLABS_MODEL_RATES as VOICE_MODEL_RATES,
+)
 from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
 
 
@@ -44,8 +64,13 @@ def test_ffmpeg_render_args_60fps_and_30fps_and_no_editlist_zero() -> None:
     args_60 = backend.build_ffmpeg_args(_make_graph(fps=60), audio, output, profile="6gb_studio")
     assert "-use_editlist" not in args_60
     assert "-use_editlist 0" not in " ".join(args_60)
+    assert "rawvideo" not in args_60
+    assert "-f" in args_60 and args_60[args_60.index("-f") + 1] == "image2pipe"
+    assert "-vcodec" in args_60 and args_60[args_60.index("-vcodec") + 1] == "png"
+    assert "-vf" in args_60 and args_60[args_60.index("-vf") + 1] == "scale=1080:1920:flags=lanczos"
     assert "-ar" in args_60
     assert args_60[args_60.index("-ar") + 1] == "48000"
+    assert "-ac" in args_60 and args_60[args_60.index("-ac") + 1] == "2"
     assert "-af" in args_60
     assert args_60[args_60.index("-af") + 1] == "aresample=async=1:first_pts=0"
     assert "-c:v" in args_60 and args_60[args_60.index("-c:v") + 1] == "libx264"
@@ -115,18 +140,115 @@ def test_audio_master_filtergraph_with_bgm_and_ad_ducking() -> None:
             )
         ],
     )
-    filters = master.build_master_filtergraph(spec)
-    joined = ",".join(filters)
-    assert "highpass=f=80" in filters
-    assert any(f.startswith("equalizer=") for f in filters)
-    assert any(f.startswith("acompressor=") for f in filters)
-    assert any(f.startswith("sidechaincompress=") for f in filters)
-    assert "between(t,4.000,9.000)" in joined
-    assert "loudnorm=I=-14:TP=-1.0:LRA=7" in filters
-    assert "aresample=48000" in filters
+    # Without BGM: linear -af WITHOUT sidechaincompress
+    linear_filters = master.build_master_filtergraph(spec, has_bgm=False)
+    linear_joined = ",".join(linear_filters)
+    assert "highpass=f=80" in linear_filters
+    assert any(f.startswith("equalizer=") for f in linear_filters)
+    assert any(f.startswith("acompressor=") for f in linear_filters)
+    assert not any("sidechaincompress" in f for f in linear_filters)
+    assert "between(t,4.000,9.000)" in linear_joined
+    assert "loudnorm=I=-14:TP=-1.0:LRA=7" in linear_filters
+    assert "aresample=48000" in linear_filters
 
-    ff_args = master.build_master_ffmpeg_args(Path("v.wav"), Path("m.m4a"), spec)
-    assert "-ar" in ff_args and ff_args[ff_args.index("-ar") + 1] == "48000"
+    ff_no_bgm = master.build_master_ffmpeg_args(Path("v.wav"), Path("m.m4a"), spec)
+    assert "-af" in ff_no_bgm
+    assert "-filter_complex" not in ff_no_bgm
+    assert "sidechaincompress" not in " ".join(ff_no_bgm)
+    assert "-ar" in ff_no_bgm and ff_no_bgm[ff_no_bgm.index("-ar") + 1] == "48000"
+
+    # With BGM: -filter_complex with explicit pads and -map [out]
+    bgm_segments = master.build_master_filtergraph(spec, has_bgm=True)
+    bgm_joined = ";".join(bgm_segments)
+    assert "[0:a]" in bgm_joined
+    assert "asplit=2[v_sc][v_mix]" in bgm_joined
+    assert "[1:a][v_sc]sidechaincompress=" in bgm_joined
+    assert "[v_mix][bgm]amix=inputs=2:duration=first" in bgm_joined
+    assert "between(t,4.000,9.000)" in bgm_joined
+    assert "loudnorm=I=-14:TP=-1.0:LRA=7" in bgm_joined
+    assert "aresample=48000[out]" in bgm_joined
+
+    ff_with_bgm = master.build_master_ffmpeg_args(
+        Path("v.wav"), Path("m.m4a"), spec, bgm_path=Path("bgm.wav")
+    )
+    assert "-filter_complex" in ff_with_bgm
+    assert "-af" not in ff_with_bgm
+    assert "-map" in ff_with_bgm and ff_with_bgm[ff_with_bgm.index("-map") + 1] == "[out]"
+
+
+def test_audio_master_live_ffmpeg_filter_complex_with_bgm_exits_zero(tmp_path: Path) -> None:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("ffmpeg not installed")
+
+    voice_wav = tmp_path / "voice.wav"
+    bgm_wav = tmp_path / "bgm.wav"
+    out_bgm = tmp_path / "master_bgm.m4a"
+    out_solo = tmp_path / "master_solo.m4a"
+
+    # Generate 0.5s stereo 48kHz anullsrc voice + BGM WAV files.
+    for target in (voice_wav, bgm_wav):
+        gen = subprocess.run(  # noqa: S603
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-t",
+                "0.5",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+                str(target),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert gen.returncode == 0, gen.stderr
+
+    master = FfmpegTwoPassAudioMaster()
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="live-aud", title="Live Master Test", lang="fa"),
+        beats=[
+            BeatSpec(
+                id="b1",
+                index=0,
+                is_hook=True,
+                display_text="تست",
+                tts_text="تست",
+            )
+        ],
+        audio_config=AudioConfigSpec(bgm_id="lofi_beat", duck_db=-20.0, target_lufs=-14.0),
+        custom_overlays=[
+            OverlayLayerSpec(
+                id="ad-live",
+                layer_type=OverlayLayerType.SPONSOR_BANNER,
+                time_window=TimeWindowMs(start_ms=100, end_ms=400),
+                audio_duck_db=-6.0,
+                is_paid_promotion=True,
+            )
+        ],
+    )
+
+    # 1. Live execution with BGM (-filter_complex + sidechaincompress + amix + loudnorm)
+    args_bgm = master.build_master_ffmpeg_args(voice_wav, out_bgm, spec, bgm_path=bgm_wav)
+    assert args_bgm[0] == "ffmpeg"
+    res_bgm = subprocess.run(  # noqa: S603
+        [ffmpeg_bin, *args_bgm[1:]], capture_output=True, text=True, check=False
+    )
+    assert res_bgm.returncode == 0, f"FFmpeg BGM master failed: {res_bgm.stderr}"
+    assert out_bgm.is_file() and out_bgm.stat().st_size > 0
+
+    # 2. Live execution without BGM (linear -af without sidechaincompress)
+    args_solo = master.build_master_ffmpeg_args(voice_wav, out_solo, spec)
+    assert args_solo[0] == "ffmpeg"
+    res_solo = subprocess.run(  # noqa: S603
+        [ffmpeg_bin, *args_solo[1:]], capture_output=True, text=True, check=False
+    )
+    assert res_solo.returncode == 0, f"FFmpeg solo master failed: {res_solo.stderr}"
+    assert out_solo.is_file() and out_solo.stat().st_size > 0
 
 
 def test_elevenlabs_format_selection_and_model_payload_rules() -> None:
@@ -225,3 +347,193 @@ def test_wcag_contrast_ratio_math() -> None:
     assert low_check["passes_aa_normal"] is False
     assert low_check["passes_aa_large"] is False
     assert low_check["grade"] == "FAIL"
+
+
+def test_media_adapters_reject_uri_schemes_backslashes_nul_and_empty() -> None:
+    unsafe_samples = [
+        "",
+        "   ",
+        "/etc/passwd",
+        "../secret.png",
+        "photos/../../secret.png",
+        "photos\\evil.png",
+        "photos/null\x00.png",
+        "file:///etc/passwd",
+        "file:/etc/passwd",
+        "FILE:local.png",
+        "http://evil.example/x.png",
+        "https://evil.example/x.png",
+        "data:image/png;base64,AAAA",
+    ]
+    for sample in unsafe_samples:
+        assert _has_unsafe_path(sample) is True, f"Failed to reject unsafe ref: {sample!r}"
+
+    assert _has_unsafe_path("photos/safe_image.png") is False
+    assert _has_unsafe_path("vault/brand/logo.svg") is False
+
+    hero = HeroArtMediaProvider()
+    assert hero.validate_asset("file:///etc/passwd.png", {})["valid"] is False
+    assert hero.validate_asset("dir\\pic.png", {})["valid"] is False
+    assert hero.validate_asset("hero/pic.png", {})["valid"] is True
+
+    tasl = RealPhotoTaslProvider()
+    meta = {
+        "title": "Sky",
+        "author": "A",
+        "source_url": "https://example.com",
+        "license_id": "CC0-1.0",
+    }
+    assert tasl.validate_asset("file:///tmp/photo.jpg", meta)["valid"] is False
+    assert tasl.validate_asset("photos\\photo.jpg", meta)["valid"] is False
+    assert tasl.validate_asset("photos/photo.jpg", meta)["valid"] is True
+
+    assert VectorMotionProvider().validate_asset("http://evil.com/a.svg", {})["valid"] is False
+    assert UserUploadMediaProvider().validate_asset("a\x00b.mp4", {})["valid"] is False
+
+
+def test_elevenlabs_ledger_rates_url_encoding_and_ipa_stripping() -> None:
+    provider = ElevenLabsRestVoiceProvider()
+
+    # Single source of truth with core.ledger
+    assert VOICE_MODEL_RATES is ELEVENLABS_MODEL_RATES
+    for model_id in ("eleven_v4", "eleven_v4_turbo", "eleven_v3", "eleven_v3_conversational"):
+        assert provider.estimate_credits("سلام دنیا تست", model_id) == estimate_tts_credits(
+            "سلام دنیا تست", model_id
+        )
+
+    # URL-encodes voice_id safely (blocks path traversal / query injection)
+    url = provider.build_tts_url("../evil/id?x=1#frag", with_timestamps=True)
+    assert "..%2Fevil%2Fid%3Fx%3D1%23frag/with-timestamps?output_format=pcm_24000" in url
+    assert "/../" not in url
+
+    # Strips inline /IPA/ markers alongside [audio tags] while keeping dates & URLs
+    raw_text = "سلام [excited] /pɛrʒən/ در 2026/05/12 دنیا"
+    chars = list(raw_text)
+    starts = [i * 0.05 for i in range(len(chars))]
+    ends = [(i + 1) * 0.05 for i in range(len(chars))]
+    words = provider.parse_character_alignment_to_words(
+        {
+            "characters": chars,
+            "character_start_times_seconds": starts,
+            "character_end_times_seconds": ends,
+        },
+        strip_brackets=True,
+    )
+    assert [w["word"] for w in words] == ["سلام", "در", "2026/05/12", "دنیا"]
+
+
+@pytest.mark.asyncio
+async def test_elevenlabs_synthesize_validation_and_rest_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = ElevenLabsRestVoiceProvider()
+    block = AudioBlockSpec(
+        block_index=0,
+        is_hook_block=True,
+        beat_ids=["b1"],
+        combined_tts_text="سلام دنیا",
+        voice_id="voice/with?chars",
+        model_id="eleven_v4_turbo",
+    )
+    cfg = AudioConfigSpec(voice_id="voice/with?chars", model_id="eleven_v4_turbo")
+
+    # Missing API key raises clear ValueError
+    monkeypatch.setattr(Settings, "get_elevenlabs_api_key", lambda self: None)
+    with pytest.raises(ValueError, match="API key"):
+        await provider.synthesize(block, audio_config=cfg, lang="fa")
+
+    # Mocked httpx.AsyncClient verifies URL-encoded endpoint, headers, and return dict
+    captured: dict[str, Any] = {}
+    fake_audio = b"RIFF_FAKE_PCM_BYTES"
+    fake_alignment = {
+        "characters": list("سلام"),
+        "character_start_times_seconds": [0.0, 0.1, 0.2, 0.3],
+        "character_end_times_seconds": [0.1, 0.2, 0.3, 0.4],
+    }
+
+    class _FakeResponse:
+        status_code = 200
+        headers = {"character-cost": "5", "request-id": "req_abc_123"}
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return {
+                "audio_base64": base64.b64encode(fake_audio).decode("ascii"),
+                "alignment": fake_alignment,
+            }
+
+    class _FakeAsyncClient:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            _ = (args, kwargs)
+
+        async def __aenter__(self) -> _FakeAsyncClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            _ = args
+
+        async def post(
+            self,
+            url: str,
+            *,
+            json: dict[str, Any],
+            headers: dict[str, str],
+        ) -> _FakeResponse:
+            captured["url"] = url
+            captured["json"] = json
+            captured["headers"] = headers
+            return _FakeResponse()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
+    result = await provider.synthesize(
+        block, audio_config=cfg, lang="fa", api_key="sk_test_fake_key"
+    )
+    assert "voice%2Fwith%3Fchars/with-timestamps?output_format=pcm_24000" in captured["url"]
+    assert captured["headers"]["xi-api-key"] == "sk_test_fake_key"
+    assert captured["json"]["language_code"] == "fa"
+    assert result["audio_bytes"] == fake_audio
+    assert result["alignment"] == fake_alignment
+    assert result["output_format"] == "pcm_24000"
+    assert result["credits_spent"] == 5
+    assert result["request_id"] == "req_abc_123"
+
+
+def test_elevenlabs_native_aligner_uses_token_crosswalk_and_mms_healthcheck() -> None:
+    aligner = ElevenLabsNativeAligner()
+    display_text = "فشنگ 9mm خیلی سریع است"
+    tts_raw = f"[excited] فَشَنگ نُه میلی{ZWNJ}متری خیلی سریع است"
+    chars = list(tts_raw)
+    raw_alignment = {
+        "characters": chars,
+        "character_start_times_seconds": [i * 0.05 for i in range(len(chars))],
+        "character_end_times_seconds": [(i + 1) * 0.05 for i in range(len(chars))],
+    }
+
+    timeline = aligner.align(Path("audio.wav"), display_text, raw_alignment=raw_alignment)
+    assert [w.word for w in timeline.words] == [
+        "فَشَنگ",
+        "نُه",
+        f"میلی{ZWNJ}متری",
+        "خیلی",
+        "سریع",
+        "است",
+    ]
+    # Expanded number "9mm" maps to BOTH "نُه" and "میلی‌متری", keeping trailing tokens locked!
+    assert [w.display_word for w in timeline.words] == [
+        "فشنگ",
+        "9mm",
+        "9mm",
+        "خیلی",
+        "سریع",
+        "است",
+    ]
+    assert any(
+        entry.get("display_token") == "9mm" and entry.get("match_type") == "expanded"
+        for entry in timeline.token_crosswalk
+    )
+
+    # MmsOnnxQ8Aligner honestly reports worker_available=False in Phase 1a
+    mms_health = MmsOnnxQ8Aligner().healthcheck()
+    assert mms_health["worker_available"] is False

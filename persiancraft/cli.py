@@ -4,14 +4,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import sys
+from collections.abc import Callable
 from typing import Any
 
-from persiancraft.core.container import build_container
+from persiancraft.core.container import StudioContainer, build_container
 from persiancraft.core.domain import PluginKind
 from persiancraft.core.governor import probe_resources
-from persiancraft.core.ledger import estimate_sfx_credits, estimate_tts_credits
+from persiancraft.core.ledger import (
+    CreditGovernorError,
+    estimate_sfx_credits,
+    estimate_tts_credits,
+)
+from persiancraft.core.security import redact_secrets
 from persiancraft.core.settings import Settings
 
 
@@ -19,7 +26,7 @@ def _print_json(data: Any) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="persiancraft", description="PersianCraft Studio standalone CLI"
     )
@@ -38,82 +45,148 @@ def main(argv: list[str] | None = None) -> int:
 
     smoke = sub.add_parser(
         "smoke-test-elevenlabs",
-        help="Run a tiny 20-char live ElevenLabs REST call to verify character-cost & format",
+        help="Run a tiny <=200-char live ElevenLabs REST call guarded by CreditLedger",
     )
     smoke.add_argument(
         "--voice-id", required=True, help="Target ElevenLabs voice ID (Infinity/IVC)"
     )
     smoke.add_argument("--text", default="سلام دنیا، تست کوتاه فارسی.", help="Short test text")
+    return parser
 
-    args = parser.parse_args(argv)
-    container = build_container(Settings())
 
-    if args.cmd == "init-db":
-        _print_json(
-            {
-                "db_path": str(container.settings.resolved_db_path()),
-                "schema_version": container.db.get_schema_version(),
-            }
+def _cmd_init_db(container: StudioContainer, _args: argparse.Namespace) -> int:
+    _print_json(
+        {
+            "db_path": str(container.settings.resolved_db_path()),
+            "schema_version": container.db.get_schema_version(),
+        }
+    )
+    return 0
+
+
+def _cmd_health(container: StudioContainer, _args: argparse.Namespace) -> int:
+    snap = probe_resources(container.settings.resolved_data_dir())
+    _print_json(
+        {
+            "runtime_profile": container.settings.runtime_profile,
+            "resources": snap.to_dict(),
+            "birefnet_allowed": container.governor.can_run_birefnet(snap),
+            "kill_switch": container.ledger.is_kill_switch_active(),
+            "daily_credits_used": container.ledger.daily_spent_or_reserved(),
+            "daily_credit_cap": container.settings.daily_credit_cap,
+            "plugins_health": container.registry.healthcheck_all(),
+        }
+    )
+    return 0
+
+
+def _cmd_plugins(container: StudioContainer, _args: argparse.Namespace) -> int:
+    _print_json([m.model_dump() for m in container.registry.list_manifests()])
+    return 0
+
+
+def _cmd_backup_db(container: StudioContainer, _args: argparse.Namespace) -> int:
+    path = container.db.online_backup(container.settings.resolved_backups_dir())
+    _print_json({"backup_path": str(path), "size_bytes": path.stat().st_size})
+    return 0
+
+
+def _cmd_estimate(_container: StudioContainer, args: argparse.Namespace) -> int:
+    out: dict[str, Any] = {"promo_mult": args.promo}
+    if args.text:
+        out["tts_credits"] = estimate_tts_credits(args.text, args.model, promo_mult=args.promo)
+        out["char_count"] = len(args.text)
+        out["model_id"] = args.model
+    if args.sfx_sec is not None:
+        out["sfx_credits"] = estimate_sfx_credits(args.sfx_sec, promo_mult=args.promo)
+    _print_json(out)
+    return 0
+
+
+def _cmd_smoke_test_elevenlabs(container: StudioContainer, args: argparse.Namespace) -> int:
+    max_chars = min(200, container.settings.max_chars_per_request)
+    if len(args.text) > max_chars:
+        print(
+            f"ERROR: smoke-test text length ({len(args.text)}) exceeds limit ({max_chars}).",
+            file=sys.stderr,
         )
-        return 0
+        return 2
 
-    if args.cmd == "health":
-        snap = probe_resources(container.settings.resolved_data_dir())
-        _print_json(
-            {
-                "runtime_profile": container.settings.runtime_profile,
-                "resources": snap.to_dict(),
-                "birefnet_allowed": container.governor.can_run_birefnet(snap),
-                "kill_switch": container.ledger.is_kill_switch_active(),
-                "daily_credits_used": container.ledger.daily_spent_or_reserved(),
-                "daily_credit_cap": container.settings.daily_credit_cap,
-                "plugins_health": container.registry.healthcheck_all(),
-            }
+    api_key = container.settings.get_elevenlabs_api_key()
+    if not api_key:
+        print(
+            "ERROR: No ElevenLabs API key found. Set PERSIANCRAFT_ELEVENLABS_API_KEY "
+            "or provide systemd credential 'elevenlabs_api_key'.",
+            file=sys.stderr,
         )
-        return 0
+        return 2
 
-    if args.cmd == "plugins":
-        _print_json([m.model_dump() for m in container.registry.list_manifests()])
-        return 0
+    if container.ledger.is_kill_switch_active():
+        print("ERROR: synthesis_kill_switch is active.", file=sys.stderr)
+        return 3
 
-    if args.cmd == "backup-db":
-        path = container.db.online_backup(container.settings.resolved_backups_dir())
-        _print_json({"backup_path": str(path), "size_bytes": path.stat().st_size})
-        return 0
+    model_id = "eleven_v4_turbo"
+    est_credits = estimate_tts_credits(args.text, model_id)
+    try:
+        reservation_id = container.ledger.reserve(
+            project_id="cli_smoke_test",
+            block_hash="smoke_test_elevenlabs",
+            provider="elevenlabs_rest",
+            model_id=model_id,
+            est_credits=est_credits,
+            char_count=len(args.text),
+        )
+    except CreditGovernorError as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 3
 
-    if args.cmd == "estimate":
-        out: dict[str, Any] = {"promo_mult": args.promo}
-        if args.text:
-            out["tts_credits"] = estimate_tts_credits(
-                args.text, args.model, promo_mult=args.promo
-            )
-            out["char_count"] = len(args.text)
-            out["model_id"] = args.model
-        if args.sfx_sec is not None:
-            out["sfx_credits"] = estimate_sfx_credits(args.sfx_sec, promo_mult=args.promo)
-        _print_json(out)
-        return 0
-
-    if args.cmd == "smoke-test-elevenlabs":
-        api_key = container.settings.get_elevenlabs_api_key()
-        if not api_key:
-            print(
-                "ERROR: No ElevenLabs API key found. Set PERSIANCRAFT_ELEVENLABS_API_KEY "
-                "or provide systemd credential 'elevenlabs_api_key'.",
-                file=sys.stderr,
-            )
-            return 2
-        if container.ledger.is_kill_switch_active():
-            print("ERROR: synthesis_kill_switch is active.", file=sys.stderr)
-            return 3
-        voice_plugin: Any = container.registry.resolve(PluginKind.VOICE, "elevenlabs_rest")
+    committed = False
+    try:
+        voice_plugin: Any = container.registry.resolve(
+            PluginKind.VOICE, "elevenlabs_rest", strict=True
+        )
         res = asyncio.run(
             voice_plugin.smoke_test_live(api_key=api_key, voice_id=args.voice_id, text=args.text)
         )
+        if res.get("ok"):
+            char_cost = res.get("character_cost")
+            actual = (
+                int(char_cost)
+                if isinstance(char_cost, int) and char_cost >= 0
+                else est_credits
+            )
+            container.ledger.commit(reservation_id, actual)
+            committed = True
+        else:
+            container.ledger.release(reservation_id)
         _print_json(res)
-        return 0
+        return 0 if res.get("ok") else 4
+    except Exception as exc:
+        if not committed:
+            with contextlib.suppress(CreditGovernorError):
+                container.ledger.release(reservation_id)
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 4
 
-    return 1
+
+_COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int]] = {
+    "init-db": _cmd_init_db,
+    "health": _cmd_health,
+    "plugins": _cmd_plugins,
+    "backup-db": _cmd_backup_db,
+    "estimate": _cmd_estimate,
+    "smoke-test-elevenlabs": _cmd_smoke_test_elevenlabs,
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    handler = _COMMAND_HANDLERS.get(args.cmd)
+    if handler is None:
+        return 1
+    container = build_container(Settings())
+    return handler(container, args)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ from persiancraft.compositor.graph import (
     CompositionGraphBuilder,
     check_safe_zone,
     load_safe_zones,
+    resolve_effective_spec,
     resolve_layer_rect,
 )
 from persiancraft.compositor.linter import ProjectLinter
@@ -17,5 +18,6 @@ __all__ = [
     "ProjectLinter",
     "check_safe_zone",
     "load_safe_zones",
+    "resolve_effective_spec",
     "resolve_layer_rect",
 ]

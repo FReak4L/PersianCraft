@@ -6,18 +6,21 @@ import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from persiancraft.compositor.graph import (
+from persiancraft.compositor import (
     DEFAULT_SAFE_ZONES,
     CompositionGraphBuilder,
     check_safe_zone,
     load_safe_zones,
+    resolve_effective_spec,
     resolve_layer_rect,
 )
 from persiancraft.core.domain import (
     AdCampaignSpec,
     AnchorPosition,
+    AudioConfigSpec,
     BeatSpec,
     BrandKitSpec,
+    DisclosureProfile,
     OverlayLayerSpec,
     OverlayLayerType,
     ProjectMeta,
@@ -25,6 +28,7 @@ from persiancraft.core.domain import (
     RectPx,
     SafeZonePolicy,
     TimeWindowMs,
+    VoiceProvenance,
 )
 
 
@@ -77,11 +81,17 @@ def test_default_safe_zones_universal_is_exact_intersection() -> None:
     uni = DEFAULT_SAFE_ZONES["universal"]
 
     assert uni.x == max(yt.x, ig.x, tt.x) == 60
-    assert uni.y == max(yt.y, ig.y, tt.y) == 220
+    assert uni.y == max(yt.y, ig.y, tt.y) == 250
     assert uni.x2 == min(yt.x2, ig.x2, tt.x2) == 900
-    assert uni.y2 == min(yt.y2, ig.y2, tt.y2) == 1520
+    assert uni.y2 == min(yt.y2, ig.y2, tt.y2) == 1370
     assert uni.width == 840
-    assert uni.height == 1300
+    assert uni.height == 1120
+
+    # Must match config/safe_zones.json verbatim across all 4 profiles.
+    cfg_path = Path(__file__).resolve().parents[1] / "config" / "safe_zones.json"
+    from_file = load_safe_zones(cfg_path)
+    for prof_name in ("youtube_shorts", "instagram_reels", "tiktok", "universal"):
+        assert DEFAULT_SAFE_ZONES[prof_name] == from_file[prof_name]
 
 
 def test_load_safe_zones_fallback_and_json_override(tmp_path: Path) -> None:
@@ -186,7 +196,7 @@ def test_compile_merges_five_sources_overrides_and_clamps_beat_windows() -> None
             z_index=40,
             anchor=AnchorPosition.TOP_LEFT,
             margin_x=70,
-            margin_y=240,
+            margin_y=260,
         ),
         default_overlays=[
             OverlayLayerSpec(
@@ -413,3 +423,90 @@ def test_project_overlay_can_disable_brand_kit_layer_and_explicit_campaign_layer
             "duck_db": -9.0,
         }
     ]
+
+
+def test_beat_relative_overlay_window_always_offsets_even_when_start_ge_beat_start() -> None:
+    # Beat 1 is [0, 2000], Beat 2 is [2000, 5000] (3000ms long).
+    # Beat-relative overlay [2500, 3000] has start_ms >= beat_start_ms (2000);
+    # it MUST offset to [4500, 5000], NOT stay unshifted at [2500, 3000]!
+    late_callout = OverlayLayerSpec(
+        id="b2_late_callout",
+        layer_type=OverlayLayerType.QR_PROMO,
+        rect=RectPx(x=640, y=300, width=220, height=260),
+        time_window=TimeWindowMs(start_ms=2500, end_ms=3000),
+    )
+    open_end_callout = OverlayLayerSpec(
+        id="b2_open_end",
+        layer_type=OverlayLayerType.LOWER_THIRD,
+        rect=RectPx(x=80, y=600, width=500, height=120),
+        time_window=TimeWindowMs(start_ms=2200, end_ms=None),
+    )
+    beats = [
+        BeatSpec(
+            id="b1",
+            index=0,
+            is_hook=True,
+            display_text="شروع",
+            tts_text="شروع",
+            target_duration_ms=2000,
+        ),
+        BeatSpec(
+            id="b2",
+            index=1,
+            display_text="ادامه",
+            tts_text="ادامه",
+            target_duration_ms=3000,
+            beat_overlays=[late_callout, open_end_callout],
+        ),
+    ]
+    graph = CompositionGraphBuilder().compile(_make_project(beats=beats))
+    by_id = {ly.id: ly for ly in graph.layers}
+    assert by_id["b2_late_callout"].time_window == TimeWindowMs(start_ms=4500, end_ms=5000)
+    assert by_id["b2_open_end"].time_window == TimeWindowMs(start_ms=4200, end_ms=5000)
+
+
+def test_resolve_effective_spec_inherits_brand_kit_without_mutation() -> None:
+    brand_kit = BrandKitSpec(
+        id="bk_voice",
+        name="کانال تخصصی",
+        default_voice_provider="ava_82m",
+        default_voice_id="clone_voice_99",
+        default_model_id="eleven_v4",
+        voice_provenance=VoiceProvenance.STOCK_AI,
+    )
+
+    # Project using defaults inherits all four fields from BrandKit without mutating original.
+    base_spec = _make_project()
+    effective = resolve_effective_spec(base_spec, brand_kit)
+    assert effective is not base_spec
+    assert effective.audio_config.voice_id == "clone_voice_99"
+    assert effective.audio_config.voice_provider == "ava_82m"
+    assert effective.audio_config.model_id == "eleven_v4"
+    assert effective.disclosure.voice_provenance == VoiceProvenance.STOCK_AI
+    # Original remains untouched
+    assert base_spec.audio_config.voice_id == ""
+    assert base_spec.audio_config.voice_provider == "elevenlabs_rest"
+    assert base_spec.audio_config.model_id == "eleven_v4_turbo"
+    assert base_spec.disclosure.voice_provenance == VoiceProvenance.OWN_CLONE
+
+    # Explicit project overrides are preserved over BrandKit defaults.
+    custom_spec = base_spec.model_copy(
+        update={
+            "audio_config": AudioConfigSpec(
+                voice_provider="tiny_ava_v2",
+                voice_id="proj_explicit_voice",
+                model_id="eleven_v3",
+            ),
+            "disclosure": DisclosureProfile(voice_provenance=VoiceProvenance.HUMAN_RAW),
+        }
+    )
+    effective_custom = resolve_effective_spec(custom_spec, brand_kit)
+    assert effective_custom.audio_config.voice_provider == "tiny_ava_v2"
+    assert effective_custom.audio_config.voice_id == "proj_explicit_voice"
+    assert effective_custom.audio_config.model_id == "eleven_v3"
+    assert effective_custom.disclosure.voice_provenance == VoiceProvenance.HUMAN_RAW
+
+    # brand_kit=None returns a deep copy safely.
+    copy_none = resolve_effective_spec(base_spec, None)
+    assert copy_none == base_spec
+    assert copy_none is not base_spec

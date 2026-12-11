@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from persiancraft.core.security import redact_value
+
 SCHEMA_VERSION = 1
 
 _V1_MIGRATION_SQL = """
@@ -704,7 +706,10 @@ class Database:
         detail: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
-        detail_json = json.dumps(detail, sort_keys=True, ensure_ascii=False) if detail else None
+        safe_detail = redact_value(detail) if detail else None
+        detail_json = (
+            json.dumps(safe_detail, sort_keys=True, ensure_ascii=False) if safe_detail else None
+        )
         with self.transaction(immediate=True) as conn:
             cur = conn.execute(
                 """

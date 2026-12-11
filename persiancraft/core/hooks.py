@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import inspect
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -86,11 +87,12 @@ class HookBus:
         self, event: HookEvent, payload: dict[str, Any]
     ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Dispatch event sequentially by priority; handlers may return updated payload."""
-        current = dict(payload)
+        current = copy.deepcopy(payload)
         errors: list[dict[str, Any]] = []
         for sub in list(self._subs[event]):
+            candidate = current if sub.critical else copy.deepcopy(current)
             try:
-                res = sub.handler(current)
+                res = sub.handler(candidate)
                 if inspect.isawaitable(res):
                     res = await res
                 if isinstance(res, dict):

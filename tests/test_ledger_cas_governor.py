@@ -218,6 +218,7 @@ def test_database_wal_migrations_crud_and_online_backup(tmp_path: Path) -> None:
         ("eleven_v3_conversational", 101, 1.0, 51),
         ("eleven_multilingual_v2", 80, 1.0, 80),
         ("eleven_flash_v2_5", 80, 0.5, 20),
+        ("eleven_turbo_v2_5", 100, 1.0, 50),
     ],
 )
 def test_elevenlabs_tts_credit_rate_table(
@@ -351,6 +352,61 @@ def test_credit_ledger_rolling_24h_and_atomic_concurrency(tmp_path: Path) -> Non
     assert ledger.daily_spent_or_reserved() == 300
 
 
+def test_credit_ledger_reconcile_stale_and_preflight_project_used(tmp_path: Path) -> None:
+    settings = _make_settings(
+        tmp_path,
+        max_chars_per_request=500,
+        max_credits_per_job=150,
+        daily_credit_cap=500,
+    )
+    db = Database(settings.resolved_db_path())
+    ledger = CreditLedger(db, settings)
+
+    # Create a stale RESERVED row (> 300s old), a fresh RESERVED row, and a stale COMMITTED row
+    res_stale = ledger.reserve(
+        "proj_stale", "h_stale", "elevenlabs_rest", "eleven_turbo_v2_5", 60, 120
+    )
+    res_fresh = ledger.reserve(
+        "proj_fresh", "h_fresh", "elevenlabs_rest", "eleven_turbo_v2_5", 40, 80
+    )
+    res_committed = ledger.reserve(
+        "proj_done", "h_done", "elevenlabs_rest", "eleven_turbo_v2_5", 50, 100
+    )
+    ledger.commit(res_committed, actual_credits=50)
+
+    old_ts = (datetime.now(UTC) - timedelta(seconds=600)).isoformat()
+    with db.transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE credit_ledger SET created_at = ?, updated_at = ? "
+            "WHERE reservation_id IN (?, ?)",
+            (old_ts, old_ts, res_stale, res_committed),
+        )
+
+    assert ledger.daily_spent_or_reserved() == 150
+    released_count = ledger.reconcile_stale_reservations(ttl_seconds=300)
+    assert released_count == 1
+    assert ledger.get_reservation(res_stale)["status"] == "RELEASED"  # type: ignore[index]
+    assert ledger.get_reservation(res_fresh)["status"] == "RESERVED"  # type: ignore[index]
+    assert ledger.get_reservation(res_committed)["status"] == "COMMITTED"  # type: ignore[index]
+    assert ledger.daily_spent_or_reserved() == 90
+
+    # Preflight with project_id includes prior spend/reservations against max_credits_per_job
+    spec = _make_sample_project()
+    blocks = build_semantic_audio_blocks(spec)
+    # Spend 120 credits on proj_01 already -> remaining job budget is 30
+    res_prior = ledger.reserve("proj_01", "h_prior", "elevenlabs_rest", "eleven_v4_turbo", 120, 120)
+    ledger.commit(res_prior, actual_credits=120)
+
+    preflight_no_pid = ledger.estimate_project_preflight(blocks, set())
+    assert preflight_no_pid["can_proceed"] is True
+    assert preflight_no_pid["project_used_credits"] == 0
+
+    preflight_with_pid = ledger.estimate_project_preflight(blocks, set(), project_id="proj_01")
+    assert preflight_with_pid["can_proceed"] is False
+    assert preflight_with_pid["project_used_credits"] == 120
+    assert any("max_credits_per_job" in r for r in preflight_with_pid["reasons"])
+
+
 # ----------------------------------------------------------------------
 # CAS & Semantic AudioBlock tests
 # ----------------------------------------------------------------------
@@ -414,6 +470,37 @@ def test_compute_audio_cache_key_canonical_determinism() -> None:
     assert len(k1) == 64
     assert k1 != k3
 
+    # voice_provider separates local preview from paid cloud CAS
+    k_local = compute_audio_cache_key(
+        text_norm="سلام دنیا",
+        voice_id="v1",
+        model_id="eleven_v4_turbo",
+        voice_settings={"stability": 0.45, "similarity_boost": 0.78},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=42,
+        voice_provider="tiny_ava_v2",
+    )
+    assert k1 != k_local
+
+    # build_semantic_audio_blocks separates keys on voice_provider, stereo_pan, environment_id
+    spec_cloud = _make_sample_project()
+    spec_local = _make_sample_project()
+    spec_local.audio_config.voice_provider = "tiny_ava_v2"
+    spec_pan = _make_sample_project()
+    spec_pan.audio_config.stereo_pan = -0.35
+    spec_env = _make_sample_project()
+    spec_env.audio_config.environment_id = "studio_room_v1"
+
+    keys_cloud = [b.cache_key for b in build_semantic_audio_blocks(spec_cloud)]
+    keys_local = [b.cache_key for b in build_semantic_audio_blocks(spec_local)]
+    keys_pan = [b.cache_key for b in build_semantic_audio_blocks(spec_pan)]
+    keys_env = [b.cache_key for b in build_semantic_audio_blocks(spec_env)]
+    assert keys_cloud != keys_local
+    assert keys_cloud != keys_pan
+    assert keys_cloud != keys_env
+
 
 def test_cas_put_atomic_and_gc_never_deletes_pinned(tmp_path: Path) -> None:
     db = Database(tmp_path / "data" / "persiancraft.db")
@@ -471,6 +558,42 @@ def test_cas_put_atomic_and_gc_never_deletes_pinned(tmp_path: Path) -> None:
     assert cas.has(k_pinned) is True  # Pinned blob MUST survive GC!
     assert cas.has(k_unpinned_old) is False
     assert cas.has(k_unpinned_fresh) is True
+
+
+def test_cas_gc_unreferenced_atomic_delete_before_unlink(tmp_path: Path) -> None:
+    db = Database(tmp_path / "data" / "persiancraft.db")
+    cas = ContentAddressableStore(tmp_path / "assets" / "audio_cas", db)
+
+    key = "d" * 64
+    entry = cas.put_atomic(
+        key,
+        b"fLaC_race_test",
+        {"words": []},
+        {"provider": "tiny_ava_v2"},
+        ext="flac",
+        pinned=False,
+        ref_count=0,
+    )
+    audio_path: Path = entry["audio_path"]
+    align_path, meta_path = cas._sidecar_paths(key)
+    assert audio_path.is_file() and align_path.is_file() and meta_path.is_file()
+
+    # Backdate, then re-pin right before GC -> atomic DELETE affects 0 rows & disk files stay intact
+    old_ts = (datetime.now(UTC) - timedelta(days=20)).isoformat()
+    with db.transaction(immediate=True) as conn:
+        conn.execute("UPDATE media_blobs SET last_used_at = ? WHERE sha256 = ?", (old_ts, key))
+
+    assert cas.set_pinned(key, True) is True
+    assert cas.gc_unreferenced(max_age_days=7) == 0
+    assert audio_path.is_file() and align_path.is_file() and meta_path.is_file()
+
+    # Unpin and run GC -> atomic DELETE succeeds first, then all 3 files unlinked
+    assert cas.set_pinned(key, False) is True
+    assert cas.gc_unreferenced(max_age_days=7) == 1
+    assert db.get_media_blob(key) is None
+    assert not audio_path.exists()
+    assert not align_path.exists()
+    assert not meta_path.exists()
 
 
 # ----------------------------------------------------------------------

@@ -1,11 +1,11 @@
-"""Deterministic 15-rule QA critic and exact W3C WCAG 2.1 thumbnail contrast math."""
+"""Deterministic 16-rule QA critic (delegated to ProjectLinter) and W3C WCAG 2.1 contrast math."""
 
 from __future__ import annotations
 
 import json
-import re
 from typing import Any
 
+from persiancraft.compositor.linter import ProjectLinter
 from persiancraft.core.domain import (
     CompositionGraphV1,
     LinterIssue,
@@ -13,12 +13,8 @@ from persiancraft.core.domain import (
     PluginManifest,
     ProjectSpecV1,
     QAReportV1,
-    SafeZonePolicy,
 )
 from persiancraft.core.settings import Settings
-
-_BRACKET_TAG_RE = re.compile(r"\[[^\]]+\]")
-_FORBIDDEN_LICENSE_RE = re.compile(r"(?:^|[^A-Z0-9])(NC|ND)(?:$|[^A-Z0-9])")
 
 
 def _srgb_channel_to_linear(channel_8bit: int) -> float:
@@ -81,14 +77,14 @@ def check_thumbnail_contrast(
 
 
 class DeterministicQaCritic:
-    """Deterministic zero-LLM QA critic evaluating project specs and composition graphs."""
+    """Deterministic zero-LLM QA critic delegating directly to the 16-rule ProjectLinter."""
 
     def __init__(self, settings: Settings | None = None) -> None:
         self._settings = settings or Settings()
         self.manifest = PluginManifest(
             id="deterministic_qa_critic",
             kind=PluginKind.QA_CRITIC,
-            name="Deterministic 15-Rule QA Critic",
+            name="Deterministic 16-Rule QA Critic",
             version="1.0.0",
             enabled=True,
             priority=10,
@@ -96,7 +92,7 @@ class DeterministicQaCritic:
             requires_network=False,
             requires_subprocess=False,
             capabilities=[
-                "15_rules",
+                "16_rules",
                 "wcag_2_1_contrast",
                 "safe_zone_check",
                 "tasl_check",
@@ -104,13 +100,14 @@ class DeterministicQaCritic:
             ],
             config={"rules_file": "linter_rules.json"},
             description=(
-                "Evaluates PersianCraft projects against deterministic config-backed rules."
+                "Delegates directly to ProjectLinter for a single unified 16-rule QA authority."
             ),
         )
 
     def healthcheck(self) -> dict[str, Any]:
-        rules = self._load_rules()
-        return {"ok": True, "rules_loaded": len(rules)}
+        raw = self._load_rules()
+        nested = raw.get("rules") if isinstance(raw.get("rules"), dict) else raw
+        return {"ok": True, "rules_loaded": len(nested)}
 
     def _load_rules(self) -> dict[str, Any]:
         rules_file = str(self.manifest.config.get("rules_file", "linter_rules.json"))
@@ -118,8 +115,8 @@ class DeterministicQaCritic:
         if path.is_file():
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(raw.get("rules"), dict):
-                    return raw["rules"]
+                if isinstance(raw, dict):
+                    return raw
             except (OSError, ValueError):
                 pass
         return {}
@@ -129,168 +126,49 @@ class DeterministicQaCritic:
         spec: ProjectSpecV1,
         graph: CompositionGraphV1 | None = None,
     ) -> QAReportV1:
-        rules = self._load_rules()
-        issues: list[LinterIssue] = []
+        """Delegate 16 core rules directly to ProjectLinter, plus optional WCAG thumbnail check."""
+        raw_rules = self._load_rules()
+        report = ProjectLinter(rules=raw_rules).lint(spec, graph=graph)
 
-        r01 = rules.get("R01_BEAT_DURATION_BOUNDS", {})
-        min_beat = int(r01.get("min_ms", 1200))
-        max_beat = int(r01.get("max_ms", 4500))
-        r02 = rules.get("R02_HOOK_DURATION_LIMIT", {})
-        max_hook = int(r02.get("max_hook_ms", 3500))
-        r04 = rules.get("R04_DUAL_TRACK_PERSIAN_SANITY", {})
-        max_disp = int(r04.get("max_display_chars", 180))
-        r14 = rules.get("R14_AUDIO_BLOCK_CREDIT_GUARD", {})
-        max_tts_total = int(r14.get("max_total_tts_chars", 2500))
-
-        # Hook check
-        first = spec.beats[0]
-        if first.is_hook and first.target_duration_ms > max_hook:
-            issues.append(
-                LinterIssue(
-                    rule_id="R02_HOOK_DURATION_LIMIT",
-                    severity="ERROR",
-                    beat_id=first.id,
-                    message=f"Hook duration {first.target_duration_ms}ms exceeds {max_hook}ms",
-                )
-            )
-
-        total_tts_chars = 0
-        for beat in spec.beats:
-            total_tts_chars += len(beat.tts_text)
-            if beat.target_duration_ms < min_beat or beat.target_duration_ms > max_beat:
-                issues.append(
-                    LinterIssue(
-                        rule_id="R01_BEAT_DURATION_BOUNDS",
-                        severity="WARN",
-                        beat_id=beat.id,
-                        message=(
-                            f"Beat duration {beat.target_duration_ms}ms outside "
-                            f"[{min_beat}, {max_beat}]ms"
-                        ),
-                    )
-                )
-            if _BRACKET_TAG_RE.search(beat.display_text):
-                issues.append(
-                    LinterIssue(
-                        rule_id="R04_DUAL_TRACK_PERSIAN_SANITY",
-                        severity="ERROR",
-                        beat_id=beat.id,
-                        message="Audio bracket tags must appear in tts_text only, not display_text",
-                    )
-                )
-            if len(beat.display_text) > max_disp:
-                issues.append(
-                    LinterIssue(
-                        rule_id="R04_DUAL_TRACK_PERSIAN_SANITY",
-                        severity="WARN",
-                        beat_id=beat.id,
-                        message=f"display_text exceeds {max_disp} characters",
-                    )
-                )
-            for tasl in beat.tasl_attributions:
-                norm_lic = tasl.license_id.upper().replace(" ", "-")
-                if _FORBIDDEN_LICENSE_RE.search(norm_lic) or "ALL-RIGHTS-RESERVED" in norm_lic:
-                    issues.append(
-                        LinterIssue(
-                            rule_id="R07_TASL_LICENSE_COMPLIANCE",
-                            severity="ERROR",
-                            beat_id=beat.id,
-                            message=f"Forbidden NC/ND/ARR license '{tasl.license_id}'",
-                        )
-                    )
-
-        if total_tts_chars > max_tts_total:
-            issues.append(
-                LinterIssue(
-                    rule_id="R14_AUDIO_BLOCK_CREDIT_GUARD",
-                    severity="ERROR",
-                    message=f"Total TTS chars {total_tts_chars} exceeds cap {max_tts_total}",
-                )
-            )
-
-        # Composition graph safe-zone & paid placement checks
-        if graph is not None:
-            for layer in graph.layers:
-                if not layer.safe_zone_ok and layer.safe_zone_policy == SafeZonePolicy.STRICT:
-                    issues.append(
-                        LinterIssue(
-                            rule_id="R06_SAFE_ZONE_COMPLIANCE",
-                            severity="ERROR",
-                            layer_id=layer.id,
-                            message=f"Layer '{layer.id}' violates strict safe zone",
-                        )
-                    )
-                elif not layer.safe_zone_ok and layer.safe_zone_policy == SafeZonePolicy.WARN:
-                    issues.append(
-                        LinterIssue(
-                            rule_id="R06_SAFE_ZONE_COMPLIANCE",
-                            severity="WARN",
-                            layer_id=layer.id,
-                            message=f"Layer '{layer.id}' overlaps warn safe zone",
-                        )
-                    )
-            if (
-                graph.auto_paid_placement_triggered
-                and not spec.disclosure.has_paid_product_placement
-            ):
-                issues.append(
-                    LinterIssue(
-                        rule_id="R08_PAID_PROMOTION_DISCLOSURE",
-                        severity="ERROR",
-                        message="Paid promotion layer active without has_paid_product_placement",
-                    )
-                )
-
-        # Synthetic disclosure reminder
-        if (
-            spec.disclosure.requires_youtube_synthetic_label()
-            and not spec.disclosure.studio_disclosure_confirmed
-        ):
-            issues.append(
-                LinterIssue(
-                    rule_id="R09_SYNTHETIC_MEDIA_DISCLOSURE",
-                    severity="WARN",
-                    message="YouTube Studio synthetic media disclosure checklist not yet confirmed",
-                )
-            )
-
-        # Optional thumbnail WCAG contrast check via extensions
         thumb_colors = spec.extensions.get("thumbnail_colors")
-        contrast_metric: dict[str, Any] | None = None
-        if (
+        if not (
             isinstance(thumb_colors, dict)
             and isinstance(thumb_colors.get("fg_rgb"), (list, tuple))
             and isinstance(thumb_colors.get("bg_rgb"), (list, tuple))
         ):
-            fg = tuple(int(c) for c in thumb_colors["fg_rgb"][:3])
-            bg = tuple(int(c) for c in thumb_colors["bg_rgb"][:3])
-            if len(fg) == 3 and len(bg) == 3:
-                contrast_metric = check_thumbnail_contrast(
-                    (fg[0], fg[1], fg[2]), (bg[0], bg[1], bg[2])
-                )
-                if not contrast_metric["passes_aa_normal"]:
-                    issues.append(
-                        LinterIssue(
-                            rule_id="R11_THUMBNAIL_WCAG_CONTRAST",
-                            severity="ERROR",
-                            message=(
-                                f"Thumbnail contrast {contrast_metric['contrast_ratio']} < 4.5"
-                            ),
-                        )
-                    )
+            return report
 
-        error_count = sum(1 for i in issues if i.severity == "ERROR")
-        warn_count = sum(1 for i in issues if i.severity == "WARN")
+        fg = tuple(int(c) for c in thumb_colors["fg_rgb"][:3])
+        bg = tuple(int(c) for c in thumb_colors["bg_rgb"][:3])
+        if len(fg) != 3 or len(bg) != 3:
+            return report
+
+        nested = raw_rules.get("rules") if isinstance(raw_rules.get("rules"), dict) else raw_rules
+        r11 = nested.get("R11_THUMBNAIL_WCAG_CONTRAST", {}) if isinstance(nested, dict) else {}
+        min_ratio = float(r11.get("min_ratio_normal", 4.5)) if isinstance(r11, dict) else 4.5
+
+        contrast_metric = check_thumbnail_contrast((fg[0], fg[1], fg[2]), (bg[0], bg[1], bg[2]))
+        issues = list(report.issues)
+        if contrast_metric["contrast_ratio"] < min_ratio:
+            issues.append(
+                LinterIssue(
+                    rule_id="R11_THUMBNAIL_WCAG_CONTRAST",
+                    severity="ERROR",
+                    message=(
+                        f"Thumbnail contrast {contrast_metric['contrast_ratio']} < {min_ratio:g}"
+                    ),
+                )
+            )
+
+        error_count = sum(1 for item in issues if item.severity == "ERROR")
+        warn_count = sum(1 for item in issues if item.severity == "WARN")
+        metrics = dict(report.metrics)
+        metrics["thumbnail_contrast"] = contrast_metric
         return QAReportV1(
-            project_id=spec.project_meta.id,
+            project_id=report.project_id,
             passed=error_count == 0,
             error_count=error_count,
             warn_count=warn_count,
             issues=issues,
-            metrics={
-                "beat_count": len(spec.beats),
-                "total_target_duration_ms": spec.total_target_duration_ms(),
-                "total_tts_chars": total_tts_chars,
-                "thumbnail_contrast": contrast_metric,
-            },
+            metrics=metrics,
         )

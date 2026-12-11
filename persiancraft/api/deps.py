@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import Depends, Header, HTTPException, Request, status
 
 from persiancraft.core.container import StudioContainer
-from persiancraft.core.security import verify_csrf_token, verify_session_token
+from persiancraft.core.security import (
+    is_token_revoked,
+    verify_csrf_token,
+    verify_session_token,
+)
 
 SESSION_COOKIE_NAME = "persiancraft_session"
 
@@ -20,10 +26,14 @@ def get_container(request: Request) -> StudioContainer:
     return container
 
 
+ContainerDep = Annotated[StudioContainer, Depends(get_container)]
+CsrfHeader = Annotated[str | None, Header(alias="X-CSRF-Token")]
+
+
 def require_operator(
     request: Request,
-    x_csrf_token: str | None = Header(default=None, alias="X-CSRF-Token"),
-    container: StudioContainer = Depends(get_container),
+    container: ContainerDep,
+    x_csrf_token: CsrfHeader = None,
 ) -> str:
     """Enforce session cookie + CSRF token on mutating routes unless auth is disabled in tests."""
     if container.settings.auth_disabled_in_tests and container.settings.env == "test":
@@ -34,6 +44,11 @@ def require_operator(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
+        )
+    if is_token_revoked(token):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Session has been revoked",
         )
     secret = container.settings.get_session_secret()
     username = verify_session_token(token, secret)
@@ -50,3 +65,6 @@ def require_operator(
             detail="Invalid or missing CSRF token",
         )
     return username
+
+
+OperatorDep = Annotated[str, Depends(require_operator)]

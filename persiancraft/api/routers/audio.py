@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
-from persiancraft.api.deps import get_container, require_operator
-from persiancraft.core.container import StudioContainer
+from persiancraft.api.deps import ContainerDep, OperatorDep
 from persiancraft.core.ledger import estimate_sfx_credits, estimate_tts_credits
 
 router = APIRouter(prefix="/api/v1", tags=["audio-and-credits"])
@@ -32,9 +31,9 @@ class CreditEstimateRequest(BaseModel):
 
 @router.get("/pronunciation-dict")
 def list_pron_dict(
+    container: ContainerDep,
+    _op: OperatorDep,
     lang: str | None = None,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
 ) -> dict:
     entries = container.db.list_pron_entries(lang=lang)
     return {"count": len(entries), "entries": entries}
@@ -43,8 +42,8 @@ def list_pron_dict(
 @router.post("/pronunciation-dict")
 def upsert_pron_dict(
     body: PronDictEntryRequest,
-    container: StudioContainer = Depends(get_container),
-    operator: str = Depends(require_operator),
+    container: ContainerDep,
+    operator: OperatorDep,
 ) -> dict:
     row = container.db.upsert_pron_entry(
         body.term,
@@ -61,8 +60,8 @@ def upsert_pron_dict(
 @router.delete("/pronunciation-dict/{term}")
 def delete_pron_dict(
     term: str,
-    container: StudioContainer = Depends(get_container),
-    operator: str = Depends(require_operator),
+    container: ContainerDep,
+    operator: OperatorDep,
 ) -> dict:
     deleted = container.db.delete_pron_entry(term)
     if not deleted:
@@ -73,8 +72,8 @@ def delete_pron_dict(
 
 @router.get("/credits/summary")
 def credits_summary(
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict:
     used = container.ledger.daily_spent_or_reserved()
     cap = container.settings.daily_credit_cap
@@ -91,7 +90,7 @@ def credits_summary(
 @router.post("/credits/estimate")
 def estimate_credits_endpoint(
     body: CreditEstimateRequest,
-    _op: str = Depends(require_operator),
+    _op: OperatorDep,
 ) -> dict:
     result: dict = {"promo_mult": body.promo_mult}
     if body.text is not None:

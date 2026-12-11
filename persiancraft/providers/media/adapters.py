@@ -22,10 +22,29 @@ _ALLOWED_TASL_LICENSES = frozenset(
     }
 )
 _FORBIDDEN_LICENSE_TOKEN_RE = re.compile(r"(?:^|[^A-Z0-9])(NC|ND)(?:$|[^A-Z0-9])")
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
 
 
 def _has_unsafe_path(asset_ref: str) -> bool:
-    return ".." in Path(asset_ref).parts or asset_ref.startswith("/")
+    if not isinstance(asset_ref, str):
+        return True
+    cleaned = asset_ref.strip()
+    if not cleaned:
+        return True
+    if "\x00" in asset_ref or "\\" in asset_ref:
+        return True
+    lower = cleaned.lower()
+    if "://" in lower or lower.startswith("file:") or _URI_SCHEME_RE.match(cleaned):
+        return True
+    if cleaned.startswith("/"):
+        return True
+    return ".." in Path(cleaned).parts
+
+
+def _safe_extension(asset_ref: str) -> str:
+    if not isinstance(asset_ref, str) or "\x00" in asset_ref:
+        return ""
+    return Path(asset_ref).suffix.lower()
 
 
 class HeroArtMediaProvider:
@@ -55,7 +74,7 @@ class HeroArtMediaProvider:
         errors: list[str] = []
         if not asset_ref or _has_unsafe_path(asset_ref):
             errors.append("unsafe_or_empty_asset_ref")
-        ext = Path(asset_ref).suffix.lower()
+        ext = _safe_extension(asset_ref)
         if ext not in self._ALLOWED_EXTS:
             errors.append(f"unsupported_extension:{ext}")
         return {
@@ -149,7 +168,7 @@ class VectorMotionProvider:
         errors: list[str] = []
         if not asset_ref or _has_unsafe_path(asset_ref):
             errors.append("unsafe_or_empty_asset_ref")
-        ext = Path(asset_ref).suffix.lower()
+        ext = _safe_extension(asset_ref)
         if ext not in self._ALLOWED_EXTS:
             errors.append(f"unsupported_extension:{ext}")
         return {
@@ -189,7 +208,7 @@ class UserUploadMediaProvider:
         errors: list[str] = []
         if not asset_ref or _has_unsafe_path(asset_ref):
             errors.append("unsafe_or_empty_asset_ref")
-        ext = Path(asset_ref).suffix.lower()
+        ext = _safe_extension(asset_ref)
         if ext not in self._ALLOWED_EXTS:
             errors.append(f"unsupported_extension:{ext}")
         max_bytes = int(self.manifest.config.get("max_file_mb", 50)) * 1024 * 1024

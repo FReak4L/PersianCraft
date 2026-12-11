@@ -8,6 +8,11 @@
 #          --name=elevenlabs_api_key - /etc/credstore.encrypted/persiancraft-elevenlabs.cred
 #        openssl rand -hex 32 | tr -d '\n' | systemd-creds encrypt \
 #          --name=session_secret - /etc/credstore.encrypted/persiancraft-session.cred
+#        # Generate an Argon2id admin password hash and seal it via systemd-creds:
+#        /opt/persiancraft/.venv/bin/python -c \
+#          "from persiancraft.core.security import hash_password; import getpass; print(hash_password(getpass.getpass()), end='')" \
+#          | systemd-creds encrypt --name=admin_password_hash - \
+#          /etc/credstore.encrypted/persiancraft-admin-hash.cred
 #   2. Copy this unit to /etc/systemd/system/persiancraft.service
 #   3. Run:
 #        systemctl daemon-reload
@@ -39,6 +44,10 @@ Environment=PERSIANCRAFT_ENV=production
 Environment=PERSIANCRAFT_HOST=127.0.0.1
 Environment=PERSIANCRAFT_PORT=8765
 Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
+# Headless Chrome cannot create user namespaces under RestrictNamespaces=yes / --no-create-home;
+# process confinement is enforced by systemd seccomp (SystemCallFilter), PrivateTmp,
+# NoNewPrivileges, ProtectSystem=strict, CapabilityBoundingSet=, and cgroup v2 limits.
+Environment=PERSIANCRAFT_CHROME_NO_SANDBOX=1
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=-/opt/persiancraft/.env
@@ -59,11 +68,12 @@ TimeoutStopSec=30s
 # --- Encrypted Credentials ($CREDENTIALS_DIRECTORY) ---------------------------
 LoadCredentialEncrypted=elevenlabs_api_key:/etc/credstore.encrypted/persiancraft-elevenlabs.cred
 LoadCredentialEncrypted=session_secret:/etc/credstore.encrypted/persiancraft-session.cred
+LoadCredentialEncrypted=admin_password_hash:/etc/credstore.encrypted/persiancraft-admin-hash.cred
 
-# --- cgroup v2 Resource Budget (6 GiB Studio Profile) -------------------------
+# --- cgroup v2 Resource Budget (6 GiB Studio Profile; use 2.8G/3.4G for 4gb_safe) ---
 MemoryAccounting=yes
-MemoryHigh=2.8G
-MemoryMax=3.4G
+MemoryHigh=4.2G
+MemoryMax=5.0G
 MemorySwapMax=512M
 CPUAccounting=yes
 CPUQuota=300%

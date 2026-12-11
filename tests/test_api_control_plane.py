@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 
 from persiancraft.api.app import create_app
+from persiancraft.cli import main as cli_main
+from persiancraft.core.hooks import HookEvent
 from persiancraft.core.security import hash_password
 from persiancraft.core.settings import Settings
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _make_settings(tmp_path: Path, *, auth_enabled: bool = False) -> Settings:
@@ -23,6 +30,8 @@ def _make_settings(tmp_path: Path, *, auth_enabled: bool = False) -> Settings:
         admin_username="admin",
         admin_password_hash=hash_password("TestPass!2026"),
         session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
     )
 
 
@@ -83,6 +92,9 @@ def test_health_plugins_hot_swap_and_hooks(tmp_path: Path) -> None:
     with TestClient(app) as client:
         r = client.get("/api/v1/health")
         assert r.status_code == 200
+        assert r.headers.get("x-content-type-options") == "nosniff"
+        assert r.headers.get("x-frame-options") == "DENY"
+        assert r.headers.get("referrer-policy") == "no-referrer"
         body = r.json()
         assert body["status"] == "ok"
         assert body["runtime_profile"] == "6gb_studio"
@@ -217,12 +229,13 @@ def test_persian_preview_pron_dict_kill_switch_and_backup(tmp_path: Path) -> Non
         assert r_bak.json()["size_bytes"] > 0
 
 
-def test_auth_and_csrf_enforced_when_enabled(tmp_path: Path) -> None:
+def test_auth_session_recovery_csrf_and_logout_revocation(tmp_path: Path) -> None:
     app = create_app(_make_settings(tmp_path, auth_enabled=True))
     with TestClient(app) as client:
-        # Public health works; protected plugins endpoint returns 401
+        # Public health works; protected endpoints & /auth/session return 401 unauthenticated
         assert client.get("/api/v1/health").status_code == 200
         assert client.get("/api/v1/plugins").status_code == 401
+        assert client.get("/api/v1/auth/session").status_code == 401
 
         # Login succeeds with Argon2id password and returns CSRF token + HttpOnly cookie
         r_login = client.post(
@@ -232,6 +245,17 @@ def test_auth_and_csrf_enforced_when_enabled(tmp_path: Path) -> None:
         assert r_login.status_code == 200
         csrf = r_login.json()["csrf_token"]
         assert csrf
+        cookie_val = client.cookies.get("persiancraft_session")
+        assert cookie_val
+
+        # Authenticated GET /api/v1/auth/session restores CSRF with NO CSRF header needed
+        r_sess = client.get("/api/v1/auth/session")
+        assert r_sess.status_code == 200
+        sess_body = r_sess.json()
+        assert sess_body["authenticated"] is True
+        assert sess_body["username"] == "admin"
+        recovered_csrf = sess_body["csrf_token"]
+        assert recovered_csrf
 
         # Authenticated GET passes
         assert client.get("/api/v1/plugins").status_code == 200
@@ -239,13 +263,29 @@ def test_auth_and_csrf_enforced_when_enabled(tmp_path: Path) -> None:
         # Mutating POST without CSRF is rejected with 403
         assert client.post("/api/v1/system/kill-switch", json={"enabled": True}).status_code == 403
 
-        # Mutating POST with valid CSRF passes
+        # Mutating POST with recovered CSRF passes
         r_ok = client.post(
             "/api/v1/system/kill-switch",
             json={"enabled": True},
-            headers={"X-CSRF-Token": csrf},
+            headers={"X-CSRF-Token": recovered_csrf},
         )
         assert r_ok.status_code == 200
+
+        # POST /api/v1/auth/logout requires CSRF (403 without header)
+        assert client.post("/api/v1/auth/logout").status_code == 403
+
+        # POST /api/v1/auth/logout succeeds with valid CSRF and revokes the session token
+        r_out = client.post(
+            "/api/v1/auth/logout",
+            headers={"X-CSRF-Token": recovered_csrf},
+        )
+        assert r_out.status_code == 200
+        assert r_out.json()["authenticated"] is False
+
+        # Replaying the revoked session cookie MUST be rejected with 401!
+        client.cookies.set("persiancraft_session", cookie_val)
+        assert client.get("/api/v1/auth/session").status_code == 401
+        assert client.get("/api/v1/plugins").status_code == 401
 
 
 @pytest.mark.parametrize("sfx_sec,expected", [(1.5, 60), (5.0, 200)])
@@ -294,3 +334,126 @@ def test_root_admin_shell_and_jobs_sse_pipeline_mounted(tmp_path: Path) -> None:
         assert r_sse.status_code == 200
         assert "text/event-stream" in r_sse.headers["content-type"]
         assert "data:" in r_sse.text
+
+
+def test_persian_preview_bounds_and_preflight_query_return_422(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        # Oversized display_text, zero max_chars_per_line, zero max_lines -> 422 (NOT 500)
+        assert (
+            client.post(
+                "/api/v1/projects/persian-preview",
+                json={"display_text": "س" * 2501},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/projects/persian-preview",
+                json={"display_text": "سلام دنیا", "max_chars_per_line": 0},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/projects/persian-preview",
+                json={"display_text": "سلام دنیا", "max_lines": 0},
+            ).status_code
+            == 422
+        )
+
+        # Preflight promo_mult bounds -> 422
+        client.put(
+            "/api/v1/projects/proj_short_001",
+            json=_sample_project_payload(
+                brand_kit_id=None, ad_campaign_id=None, paid_declared=False
+            ),
+        )
+        assert (
+            client.post("/api/v1/projects/proj_short_001/preflight?promo_mult=0").status_code
+            == 422
+        )
+        assert (
+            client.post("/api/v1/projects/proj_short_001/preflight?promo_mult=3.5").status_code
+            == 422
+        )
+
+
+def test_delete_project_and_overlay_template_crud_and_compose_hooks(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        # Overlay template PUT -> GET -> DELETE -> 404
+        tpl_payload = {
+            "id": "tpl_qr_01",
+            "layer_type": "qr_promo",
+            "anchor": "top_right",
+            "margin_x": 200,
+            "margin_y": 260,
+            "z_index": 80,
+            "opacity": 0.95,
+            "safe_zone_policy": "strict",
+            "props": {"qr_target_url": "https://example.com"},
+        }
+        r_put_tpl = client.put("/api/v1/overlay-templates/tpl_qr_01", json=tpl_payload)
+        assert r_put_tpl.status_code == 200
+        r_get_tpl = client.get("/api/v1/overlay-templates/tpl_qr_01")
+        assert r_get_tpl.status_code == 200
+        assert r_get_tpl.json()["overlay_template"]["id"] == "tpl_qr_01"
+
+        r_del_tpl = client.delete("/api/v1/overlay-templates/tpl_qr_01")
+        assert r_del_tpl.status_code == 200
+        assert r_del_tpl.json() == {"deleted": True, "id": "tpl_qr_01"}
+        assert client.get("/api/v1/overlay-templates/tpl_qr_01").status_code == 404
+        assert client.delete("/api/v1/overlay-templates/tpl_qr_01").status_code == 404
+
+        # Project PUT -> compose with BEFORE_COMPOSE_LAYERS extra_overlays -> DELETE -> 404
+        client.put(
+            "/api/v1/projects/proj_short_001",
+            json=_sample_project_payload(
+                brand_kit_id=None, ad_campaign_id=None, paid_declared=False
+            ),
+        )
+
+        def _inject_overlay(payload: dict[str, Any]) -> dict[str, Any]:
+            extras = list(payload.get("extra_overlays", []))
+            extras.append(tpl_payload)
+            return {**payload, "extra_overlays": extras}
+
+        app.state.container.hooks.subscribe(
+            HookEvent.BEFORE_COMPOSE_LAYERS,
+            "test_compose_extra_overlay",
+            _inject_overlay,
+            priority=10,
+        )
+        r_comp = client.post("/api/v1/projects/proj_short_001/compose")
+        assert r_comp.status_code == 200
+        layer_ids = {ly["id"] for ly in r_comp.json()["composition_graph"]["layers"]}
+        assert "tpl_qr_01" in layer_ids
+
+        r_del_p = client.delete("/api/v1/projects/proj_short_001")
+        assert r_del_p.status_code == 200
+        assert r_del_p.json() == {"deleted": True, "id": "proj_short_001"}
+        assert client.get("/api/v1/projects/proj_short_001").status_code == 404
+        assert client.delete("/api/v1/projects/proj_short_001").status_code == 404
+
+
+def test_cli_smoke_test_rejects_oversized_text_and_ruff_b008_zero(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PERSIANCRAFT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("PERSIANCRAFT_ASSETS_DIR", str(tmp_path / "assets"))
+    monkeypatch.setenv("PERSIANCRAFT_BACKUPS_DIR", str(tmp_path / "backups"))
+    exit_code = cli_main(
+        ["smoke-test-elevenlabs", "--voice-id", "test_voice", "--text", "ا" * 201]
+    )
+    assert exit_code == 2
+
+    ruff_bin = shutil.which("ruff") or "/usr/local/bin/ruff"
+    if Path(ruff_bin).is_file():
+        proc = subprocess.run(  # noqa: S603
+            [ruff_bin, "check", "--select", "B008", str(_REPO_ROOT / "persiancraft" / "api")],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Ruff B008 failed:\n{proc.stdout}\n{proc.stderr}"

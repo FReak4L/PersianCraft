@@ -28,10 +28,12 @@ def compute_audio_cache_key(
     lang: str,
     seed: int | None,
     context_hash: str = "",
+    voice_provider: str = "elevenlabs_rest",
 ) -> str:
     """Compute a deterministic canonical-JSON SHA-256 cache key for an AudioBlock."""
     canonical_payload = {
         "v": 1,
+        "voice_provider": voice_provider,
         "text_norm": text_norm,
         "voice_id": voice_id,
         "model_id": model_id,
@@ -107,6 +109,8 @@ def build_semantic_audio_blocks(
         "similarity_boost": audio_cfg.similarity_boost,
         "clone_strength": audio_cfg.clone_strength,
         "dialogue_mode": audio_cfg.dialogue_mode,
+        "stereo_pan": audio_cfg.stereo_pan,
+        "environment_id": audio_cfg.environment_id,
     }
 
     def _make_block(
@@ -128,6 +132,7 @@ def build_semantic_audio_blocks(
             lang=spec.project_meta.lang,
             seed=audio_cfg.seed,
             context_hash="",
+            voice_provider=audio_cfg.voice_provider,
         )
         return AudioBlockSpec(
             block_index=block_index,
@@ -328,8 +333,9 @@ class ContentAddressableStore:
             raise ValueError("max_age_days must be >= 0")
 
         cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).isoformat()
-        conn = self.db.connect()
-        try:
+        to_unlink: list[tuple[str, Path]] = []
+
+        with self.db.transaction(immediate=True) as conn:
             candidates = conn.execute(
                 """
                 SELECT sha256, path FROM media_blobs
@@ -339,22 +345,29 @@ class ContentAddressableStore:
                 """,
                 (cutoff,),
             ).fetchall()
-        finally:
-            conn.close()
 
-        deleted = 0
-        for row in candidates:
-            key = str(row["sha256"])
-            audio_path = Path(str(row["path"]))
+            for row in candidates:
+                key = str(row["sha256"])
+                audio_path = Path(str(row["path"]))
+                cur = conn.execute(
+                    """
+                    DELETE FROM media_blobs
+                    WHERE sha256 = ?
+                      AND pinned = 0
+                      AND ref_count <= 0
+                      AND last_used_at < ?
+                    """,
+                    (key, cutoff),
+                )
+                if cur.rowcount > 0:
+                    to_unlink.append((key, audio_path))
+
+        for key, audio_path in to_unlink:
             align_path, meta_path = self._sidecar_paths(key)
-
             for file_path in (audio_path, align_path, meta_path):
                 try:
                     file_path.unlink(missing_ok=True)
                 except OSError:
                     continue
 
-            if self.db.delete_media_blob(key):
-                deleted += 1
-
-        return deleted
+        return len(to_unlink)

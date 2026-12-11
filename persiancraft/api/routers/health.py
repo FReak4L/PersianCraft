@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter
 from pydantic import BaseModel
 
-from persiancraft.api.deps import get_container, require_operator
-from persiancraft.core.container import StudioContainer
+from persiancraft.api.deps import ContainerDep, OperatorDep
 from persiancraft.core.governor import probe_resources
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
@@ -17,7 +16,7 @@ class KillSwitchRequest(BaseModel):
 
 
 @router.get("/health")
-def health(container: StudioContainer = Depends(get_container)) -> dict:
+def health(container: ContainerDep) -> dict:
     return {
         "status": "ok",
         "app": container.settings.app_name,
@@ -30,8 +29,8 @@ def health(container: StudioContainer = Depends(get_container)) -> dict:
 
 @router.get("/system/resources")
 def system_resources(
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict:
     snap = probe_resources(container.settings.resolved_data_dir())
     return {
@@ -47,8 +46,8 @@ def system_resources(
 @router.post("/system/kill-switch")
 def toggle_kill_switch(
     body: KillSwitchRequest,
-    container: StudioContainer = Depends(get_container),
-    operator: str = Depends(require_operator),
+    container: ContainerDep,
+    operator: OperatorDep,
 ) -> dict:
     container.ledger.set_kill_switch(body.enabled)
     container.db.append_audit_log(
@@ -62,8 +61,8 @@ def toggle_kill_switch(
 
 @router.post("/system/backup")
 def trigger_backup(
-    container: StudioContainer = Depends(get_container),
-    operator: str = Depends(require_operator),
+    container: ContainerDep,
+    operator: OperatorDep,
 ) -> dict:
     backup_path = container.db.online_backup(container.settings.resolved_backups_dir())
     container.db.append_audit_log(

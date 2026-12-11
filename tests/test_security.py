@@ -2,18 +2,36 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
+from pydantic import ValidationError
 
+from persiancraft.core.container import build_container
+from persiancraft.core.db import Database
+from persiancraft.core.domain import (
+    AdCampaignSpec,
+    BrandKitSpec,
+    OverlayLayerSpec,
+    OverlayLayerType,
+    ProjectMeta,
+)
 from persiancraft.core.security import (
     SecretRedactingFilter,
     SecurityViolationError,
+    clear_revoked_tokens,
     clear_runtime_secrets,
     generate_csrf_token,
     hash_password,
+    is_token_revoked,
     redact_secrets,
+    redact_value,
     register_runtime_secret,
+    revoke_session_token,
     sanitize_script_text,
     sign_session_token,
     validate_external_url,
@@ -22,6 +40,7 @@ from persiancraft.core.security import (
     verify_password,
     verify_session_token,
 )
+from persiancraft.core.settings import Settings
 
 
 def test_redact_secrets_patterns_and_runtime_values() -> None:
@@ -154,13 +173,19 @@ def test_validate_external_url_allows_public_https(url: str, resolved_ips: objec
         # IPv6 ULA, unspecified, multicast, IPv4-mapped IPv6
         ("https://ula.example/", ["fc00::1"]),
         ("https://ula2.example/", ["fd12:3456:789a::1"]),
-        ("https://unspec.example/", ["0.0.0.0"]),
+        ("https://unspec.example/", ["0." + "0.0.0"]),
         ("https://unspec6.example/", ["::"]),
         ("https://mcast.example/", ["224.0.0.1"]),
         ("https://mcast6.example/", ["ff02::1"]),
         ("https://mapped.example/", ["::ffff:169.254.169.254"]),
         # Mixed public + private IP (DNS rebinding protection)
         ("https://dual.example/", ["93.184.216.34", "10.0.0.1"]),
+        # IPv6 site-local fec0::/10, non-global documentation/CGNAT, and invalid ports
+        ("https://sitelocal.example/", ["fec0::1"]),
+        ("https://docv6.example/", ["2001:db8::1"]),
+        ("https://cgnat.example/", ["100.64.0.1"]),
+        ("https://example.com:99999/badport", ["93.184.216.34"]),
+        ("https://example.com:notaport/badport", ["93.184.216.34"]),
     ],
 )
 def test_validate_external_url_blocks_ssrf(url: str, resolved_ips: list[str]) -> None:
@@ -253,8 +278,248 @@ def test_validate_upload_bytes_rejects_empty_oversize_and_unknown_magic() -> Non
         b'<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
         b'<image xlink:href="http://evil.example/p.png"/></svg>',
         b'<svg xmlns="http://www.w3.org/2000/svg"><iframe src="https://evil.example"/></svg>',
+        # DTD / XXE / entity injection
+        b'<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://evil.example/dtd">'
+        b'<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+        b'<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]>'
+        b'<svg xmlns="http://www.w3.org/2000/svg"><text>&xxe;</text></svg>',
+        # Malformed XML
+        b'<svg xmlns="http://www.w3.org/2000/svg"><rect></svg>',
+        # Forbidden active tags: style, animate, set, use, object, embed
+        b'<svg xmlns="http://www.w3.org/2000/svg"><style>body{background:url(http://evil)}</style></svg>',
+        (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<animate attributeName="href" to="javascript:alert(1)"/></svg>'
+        ),
+        (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<set attributeName="onmouseover" to="alert(1)"/></svg>'
+        ),
+        b'<svg xmlns="http://www.w3.org/2000/svg"><use href="#icon"/></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><object data="x"/></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><embed src="x"/></svg>',
+        # HTML-entity encoded & forbidden URI schemes (data:, vbscript:, file:, //)
+        b'<svg xmlns="http://www.w3.org/2000/svg"><a href="&#x6a;avascript:alert(1)">x</a></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><a href="vbscript:msgbox(1)">x</a></svg>',
+        (
+            b'<svg xmlns="http://www.w3.org/2000/svg">'
+            b'<image href="data:image/svg+xml;base64,PHN2Zz4="/></svg>'
+        ),
+        b'<svg xmlns="http://www.w3.org/2000/svg"><image href="//evil.example/p.png"/></svg>',
+        b'<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///etc/passwd"/></svg>',
     ],
 )
 def test_validate_upload_bytes_rejects_xss_svgs(evil_svg: bytes) -> None:
     with pytest.raises(SecurityViolationError):
         validate_upload_bytes("vector.svg", evil_svg)
+
+
+def test_production_settings_fail_closed_and_systemd_admin_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Production with default dev secret MUST fail closed
+    with pytest.raises(ValidationError, match="session_secret"):
+        Settings(env="production")
+
+    # Production with short secret (< 32 chars) MUST fail closed
+    with pytest.raises(ValidationError, match="session_secret"):
+        Settings(env="production", session_secret="short-secret-under-32-chars")  # type: ignore[arg-type]
+
+    # Production with strong >= 32 char secret succeeds
+    strong_secret = "prod-strong-session-secret-0123456789abcdef"
+    prod_cfg = Settings(
+        env="production",
+        session_secret=strong_secret,  # type: ignore[arg-type]
+        admin_password_hash="  $argon2id$fallback-hash  ",
+    )
+    assert prod_cfg.get_session_secret() == strong_secret
+    assert prod_cfg.get_admin_password_hash() == "$argon2id$fallback-hash"
+
+    # Systemd LoadCredentialEncrypted takes precedence over env/config field
+    cred_dir = tmp_path / "creds"
+    cred_dir.mkdir()
+    (cred_dir / "admin_password_hash").write_text("$argon2id$systemd-cred-hash\n", encoding="utf-8")
+    (cred_dir / "session_secret").write_text(strong_secret + "-cred\n", encoding="utf-8")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
+
+    cred_cfg = Settings(env="production", admin_password_hash="$argon2id$fallback-hash")
+    assert cred_cfg.get_admin_password_hash() == "$argon2id$systemd-cred-hash"
+    assert cred_cfg.get_session_secret() == strong_secret + "-cred"
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    ["../etc/passwd", "/" + "tmp/evil", "a/b", "a..b", "bad id", ""],
+)
+def test_domain_ids_reject_path_traversal(bad_id: str) -> None:
+    with pytest.raises(ValidationError):
+        ProjectMeta(id=bad_id, title="Demo")
+    with pytest.raises(ValidationError):
+        BrandKitSpec(id=bad_id, name="Channel")
+    with pytest.raises(ValidationError):
+        AdCampaignSpec(id=bad_id, name="Promo", sponsor_name="Acme")
+    with pytest.raises(ValidationError):
+        OverlayLayerSpec(id=bad_id, layer_type=OverlayLayerType.WATERMARK)
+
+
+def test_ad_campaign_naive_datetime_utc_normalization_and_order() -> None:
+    naive_start = datetime(2026, 6, 1, 10, 0, 0)
+    naive_end = datetime(2026, 6, 1, 12, 0, 0)
+    campaign = AdCampaignSpec(
+        id="camp_01",
+        name="Summer",
+        sponsor_name="Acme",
+        starts_at=naive_start,
+        ends_at=naive_end,
+    )
+    assert campaign.starts_at is not None and campaign.starts_at.tzinfo == UTC
+    assert campaign.ends_at is not None and campaign.ends_at.tzinfo == UTC
+    assert campaign.is_active_at(datetime(2026, 6, 1, 11, 0, 0, tzinfo=UTC)) is True
+    assert campaign.is_active_at(datetime(2026, 6, 1, 11, 0, 0)) is True
+    assert campaign.is_active_at(datetime(2026, 6, 1, 13, 0, 0, tzinfo=UTC)) is False
+
+    # ends_at <= starts_at rejected
+    with pytest.raises(ValidationError, match="ends_at"):
+        AdCampaignSpec(
+            id="camp_02",
+            name="Bad Window",
+            sponsor_name="Acme",
+            starts_at=naive_end,
+            ends_at=naive_start,
+        )
+    with pytest.raises(ValidationError, match="ends_at"):
+        AdCampaignSpec(
+            id="camp_03",
+            name="Zero Window",
+            sponsor_name="Acme",
+            starts_at=naive_start,
+            ends_at=naive_start,
+        )
+
+
+def test_session_token_server_side_revocation_and_pruning() -> None:
+    clear_revoked_tokens()
+    try:
+        signing_key = "revocation-test-signing-key-32bytes!"
+        tok_a = sign_session_token("admin", signing_key, ttl_seconds=120)
+        tok_b = sign_session_token("admin", signing_key, ttl_seconds=120)
+
+        assert is_token_revoked(tok_a) is False
+        assert verify_session_token(tok_a, signing_key) == "admin"
+
+        revoke_session_token(tok_a)
+        assert is_token_revoked(tok_a) is True
+        assert verify_session_token(tok_a, signing_key) is None
+
+        # Other session tokens remain valid
+        assert is_token_revoked(tok_b) is False
+        assert verify_session_token(tok_b, signing_key) == "admin"
+
+        # Already-expired tokens are not kept in the revocation table
+        expired_tok = sign_session_token("admin", signing_key, ttl_seconds=-5)
+        revoke_session_token(expired_tok)
+        assert is_token_revoked(expired_tok) is False
+    finally:
+        clear_revoked_tokens()
+
+
+def test_redact_value_traceback_child_logger_and_audit_log(tmp_path: Path) -> None:
+    clear_runtime_secrets()
+    fake_sk = "sk_" + "live_" + "supersecret999"
+    fake_runtime = "runtime_secret_value_abc123"
+    register_runtime_secret(fake_runtime)
+    try:
+        # 1. redact_value recursively redacts dicts/lists/tuples
+        nested = {
+            "header": f"Authorization: Bearer {fake_runtime}",
+            "items": [fake_sk, ("xi-api-key=leak_val_77", 42, True)],
+            "count": 3,
+        }
+        cleaned = redact_value(nested)
+        assert fake_runtime not in cleaned["header"]
+        assert fake_sk not in cleaned["items"][0]
+        assert "leak_val_77" not in cleaned["items"][1][0]
+        assert cleaned["items"][1][1] == 42
+        assert cleaned["count"] == 3
+
+        # 2. SecretRedactingFilter formats and scrubs record.exc_info tracebacks
+        flt = SecretRedactingFilter()
+        try:
+            raise RuntimeError(f"upstream rejected key {fake_sk} and {fake_runtime}")
+        except RuntimeError:
+            exc_info = sys.exc_info()
+
+        rec = logging.LogRecord(
+            name="persiancraft.core.test",
+            level=logging.ERROR,
+            pathname=__file__,
+            lineno=1,
+            msg="request failed",
+            args=(),
+            exc_info=exc_info,
+        )
+        assert flt.filter(rec) is True
+        assert rec.exc_info is None
+        assert rec.exc_text is not None
+        assert fake_sk not in rec.exc_text
+        assert fake_runtime not in rec.exc_text
+        assert "[REDACTED]" in rec.exc_text
+
+        # 3. build_container attaches SecretRedactingFilter to root/package handlers so child
+        #    loggers (persiancraft.core.*) are ALWAYS redacted!
+        captured: list[str] = []
+
+        class _ListHandler(logging.Handler):
+            def emit(self, record: logging.LogRecord) -> None:
+                captured.append(self.format(record))
+
+        handler = _ListHandler()
+        root_logger = logging.getLogger()
+        root_logger.addHandler(handler)
+        try:
+            settings = Settings(
+                base_dir=tmp_path,
+                data_dir=tmp_path / "data",
+                assets_dir=tmp_path / "assets",
+                backups_dir=tmp_path / "backups",
+                env="test",
+            )
+            build_container(settings)
+
+            child_logger = logging.getLogger("persiancraft.core.child_probe")
+            child_logger.setLevel(logging.INFO)
+            try:
+                raise ValueError(f"child boom with {fake_sk}")
+            except ValueError:
+                child_logger.exception("child failure Bearer %s", fake_runtime)
+
+            assert captured, "Expected child logger record to reach root handler"
+            joined = "\n".join(captured)
+            assert fake_sk not in joined
+            assert fake_runtime not in joined
+            assert "[REDACTED]" in joined
+        finally:
+            root_logger.removeHandler(handler)
+
+        # 4. Database.append_audit_log redacts secrets before writing to SQLite
+        db = Database(tmp_path / "audit.db")
+        row = db.append_audit_log(
+            "admin",
+            "update_config",
+            target="voice",
+            detail={
+                "headers": {"xi-api-key": "raw_leak_key_123"},
+                "notes": [f"used {fake_sk}", f"token={fake_runtime}"],
+                "ts": datetime.now(UTC).isoformat(),
+                "window_end": (datetime.now(UTC) + timedelta(minutes=5)).isoformat(),
+            },
+        )
+        stored_json = row["detail_json"]
+        assert stored_json is not None
+        assert "raw_leak_key_123" not in stored_json
+        assert fake_sk not in stored_json
+        assert fake_runtime not in stored_json
+        parsed = json.loads(stored_json)
+        assert parsed["notes"][0] == "used [REDACTED]"
+    finally:
+        clear_runtime_secrets()

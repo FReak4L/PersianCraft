@@ -13,7 +13,7 @@ studio.example.com {
 
     encode zstd gzip
 
-    # Strict browser security headers
+    # Strict browser security headers (`script-src 'self'` matches /static/app.js with zero inline scripts)
     header {
         Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
         X-Content-Type-Options "nosniff"

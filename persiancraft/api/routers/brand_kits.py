@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 
-from persiancraft.api.deps import get_container, require_operator
-from persiancraft.core.container import StudioContainer
+from persiancraft.api.deps import ContainerDep, OperatorDep
 from persiancraft.core.domain import BrandKitSpec
 
 router = APIRouter(prefix="/api/v1/brand-kits", tags=["brand-kits"])
@@ -15,8 +14,8 @@ router = APIRouter(prefix="/api/v1/brand-kits", tags=["brand-kits"])
 
 @router.get("")
 def list_brand_kits(
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict:
     rows = container.db.list_brand_kits()
     kits = [json.loads(r["spec_json"]) for r in rows]
@@ -27,8 +26,8 @@ def list_brand_kits(
 def upsert_brand_kit(
     kit_id: str,
     spec: BrandKitSpec,
-    container: StudioContainer = Depends(get_container),
-    operator: str = Depends(require_operator),
+    container: ContainerDep,
+    operator: OperatorDep,
 ) -> dict:
     if spec.id != kit_id:
         raise HTTPException(
@@ -43,8 +42,8 @@ def upsert_brand_kit(
 @router.get("/{kit_id}")
 def get_brand_kit(
     kit_id: str,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict:
     row = container.db.get_brand_kit(kit_id)
     if not row:
@@ -55,8 +54,8 @@ def get_brand_kit(
 @router.delete("/{kit_id}")
 def delete_brand_kit(
     kit_id: str,
-    container: StudioContainer = Depends(get_container),
-    operator: str = Depends(require_operator),
+    container: ContainerDep,
+    operator: OperatorDep,
 ) -> dict:
     deleted = container.db.delete_brand_kit(kit_id)
     if not deleted:

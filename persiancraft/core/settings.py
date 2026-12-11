@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -106,3 +106,21 @@ class Settings(BaseSettings):
         if from_cred:
             return from_cred
         return self.session_secret.get_secret_value()
+
+    def get_admin_password_hash(self) -> str:
+        """Resolve admin password hash prioritizing systemd LoadCredentialEncrypted."""
+        from_cred = _read_systemd_credential("admin_password_hash")
+        if from_cred:
+            return from_cred
+        return self.admin_password_hash.strip()
+
+    @model_validator(mode="after")
+    def _validate_production_secrets(self) -> Settings:
+        if self.env == "production":
+            secret = self.get_session_secret().strip()
+            if secret == "dev-only-change-me" or len(secret) < 32:  # noqa: S105
+                raise ValueError(
+                    "Production environment requires a non-default session_secret "
+                    "of at least 32 characters"
+                )
+        return self
