@@ -583,6 +583,8 @@ class ModularPipelineRunner:
             )
 
             if is_cas_hit and cas_entry is not None:
+                if block.is_hook_block and not cas_entry.get("pinned"):
+                    self.container.cas.set_pinned(block.cache_key, True)
                 audio_path_str = str(cas_entry["audio_path"])
                 alignment_data = cas_entry["alignment"]
 
@@ -772,95 +774,102 @@ class ModularPipelineRunner:
             )
 
             committed = False
-            try:
-                self._persist_step(
-                    job_id,
-                    step_key,
-                    JobStage.CALLING_CLOUD,
-                    {
-                        "block_index": block.block_index,
-                        "cache_key": block.cache_key,
-                        "reservation_id": reservation_id,
-                        "provider": voice_provider.manifest.id,
-                    },
-                )
-                self._record_event(
-                    job_id,
-                    "audio_block_calling_cloud",
-                    stage=JobStage.CALLING_CLOUD.value,
-                    run_events=run_events,
-                    block_index=block.block_index,
-                    provider=voice_provider.manifest.id,
-                )
-
-                raw_output = await self._invoke_synthesizer(
-                    block, spec, voice_provider, synthesizer
-                )
-                audio_bytes, alignment_dict, actual_credits, block_ext, extra_meta = (
-                    _normalize_synthesis_output(
-                        raw_output,
-                        default_credits=block_est,
-                        default_ext=default_ext,
+            with (
+                self.container.ledger.track_active_job(job_id),
+                self.container.ledger.track_active_job(reservation_id),
+            ):
+                try:
+                    self._persist_step(
+                        job_id,
+                        step_key,
+                        JobStage.CALLING_CLOUD,
+                        {
+                            "block_index": block.block_index,
+                            "cache_key": block.cache_key,
+                            "reservation_id": reservation_id,
+                            "provider": voice_provider.manifest.id,
+                        },
                     )
-                )
+                    self._record_event(
+                        job_id,
+                        "audio_block_calling_cloud",
+                        stage=JobStage.CALLING_CLOUD.value,
+                        run_events=run_events,
+                        block_index=block.block_index,
+                        provider=voice_provider.manifest.id,
+                    )
 
-                cas_entry = self.container.cas.put_atomic(
-                    key=block.cache_key,
-                    audio_bytes=audio_bytes,
-                    alignment_dict=alignment_dict,
-                    meta_dict={
-                        "project_id": project_id,
-                        "job_id": job_id,
-                        "block_index": block.block_index,
-                        "is_hook_block": block.is_hook_block,
-                        "beat_ids": block.beat_ids,
-                        "provider": voice_provider.manifest.id,
-                        "model_id": block.model_id,
-                        "voice_id": block.voice_id,
-                        **extra_meta,
-                    },
-                    ext=block_ext,
-                    pinned=block.is_hook_block,
-                )
+                    raw_output = await self._invoke_synthesizer(
+                        block, spec, voice_provider, synthesizer
+                    )
+                    audio_bytes, alignment_dict, actual_credits, block_ext, extra_meta = (
+                        _normalize_synthesis_output(
+                            raw_output,
+                            default_credits=block_est,
+                            default_ext=default_ext,
+                        )
+                    )
 
-                self.container.ledger.commit(reservation_id, actual_credits)
-                committed = True
-            except BaseException as exc:
-                if not committed:
-                    with contextlib.suppress(CreditGovernorError):
-                        self.container.ledger.release(reservation_id)
-                if not isinstance(exc, Exception):
-                    raise
-                self._persist_step(
-                    job_id,
-                    step_key,
-                    JobStage.FAILED,
-                    {
-                        "block_index": block.block_index,
-                        "cache_key": block.cache_key,
-                        "reservation_id": reservation_id,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                    },
-                )
-                self._record_event(
-                    job_id,
-                    "audio_block_failed",
-                    stage=JobStage.FAILED.value,
-                    run_events=run_events,
-                    block_index=block.block_index,
-                    reservation_id=reservation_id,
-                    error_type=type(exc).__name__,
-                    error=str(exc),
-                )
-                if isinstance(exc, (PipelineExecutionError, CreditGovernorError)):
-                    raise
-                raise PipelineExecutionError(
-                    f"Audio block {block.block_index} synthesis failed: {exc}",
-                    status_code=422,
-                    code="audio_synthesis_failed",
-                    details={"block_index": block.block_index, "error_type": type(exc).__name__},
-                ) from exc
+                    cas_entry = self.container.cas.put_atomic(
+                        key=block.cache_key,
+                        audio_bytes=audio_bytes,
+                        alignment_dict=alignment_dict,
+                        meta_dict={
+                            "project_id": project_id,
+                            "job_id": job_id,
+                            "block_index": block.block_index,
+                            "is_hook_block": block.is_hook_block,
+                            "beat_ids": block.beat_ids,
+                            "provider": voice_provider.manifest.id,
+                            "model_id": block.model_id,
+                            "voice_id": block.voice_id,
+                            **extra_meta,
+                        },
+                        ext=block_ext,
+                        pinned=block.is_hook_block,
+                    )
+
+                    self.container.ledger.commit(reservation_id, actual_credits)
+                    committed = True
+                except BaseException as exc:
+                    if not committed:
+                        with contextlib.suppress(CreditGovernorError):
+                            self.container.ledger.release(reservation_id)
+                    if not isinstance(exc, Exception):
+                        raise
+                    self._persist_step(
+                        job_id,
+                        step_key,
+                        JobStage.FAILED,
+                        {
+                            "block_index": block.block_index,
+                            "cache_key": block.cache_key,
+                            "reservation_id": reservation_id,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
+                    self._record_event(
+                        job_id,
+                        "audio_block_failed",
+                        stage=JobStage.FAILED.value,
+                        run_events=run_events,
+                        block_index=block.block_index,
+                        reservation_id=reservation_id,
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                    if isinstance(exc, (PipelineExecutionError, CreditGovernorError)):
+                        raise
+                    raise PipelineExecutionError(
+                        f"Audio block {block.block_index} synthesis failed: {exc}",
+                        status_code=422,
+                        code="audio_synthesis_failed",
+                        details={
+                            "block_index": block.block_index,
+                            "error_type": type(exc).__name__,
+                        },
+                    ) from exc
 
             audio_path_str = str(cas_entry["audio_path"])
             self._persist_step(
@@ -1354,6 +1363,7 @@ class ModularPipelineRunner:
                 master_audio_path,
                 output_video_path,
                 profile=self.container.settings.runtime_profile,
+                audio_stream_copy=True,
             )
             if "-use_editlist" in ffmpeg_args:
                 raise PipelineExecutionError(

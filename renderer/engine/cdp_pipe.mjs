@@ -485,6 +485,7 @@ export function buildFfmpegArgs({
   audioPath = null,
   outputPath,
   profile = "6gb_studio",
+  audioCopyVerified = false,
 }) {
   if (!outputPath || typeof outputPath !== "string") {
     throw new Error("outputPath is required");
@@ -529,7 +530,7 @@ export function buildFfmpegArgs({
   }
 
   const audioExt = audioPath ? path.extname(String(audioPath)).toLowerCase() : "";
-  const copyAudio = audioExt === ".m4a" || audioExt === ".aac";
+  const copyAudio = Boolean(audioCopyVerified) && (audioExt === ".m4a" || audioExt === ".aac");
 
   args.push(
     "-vf",
@@ -965,7 +966,8 @@ function writeFrameToFfmpeg(stdin, buffer, stdinState) {
  *   port: number,
  *   profile: string,
  *   audioOverride: string | null,
- *   assetsRoot: string | null
+ *   assetsRoot: string | null,
+ *   audioCopyVerified: boolean
  * }}
  */
 export function parseCliArgs(argv) {
@@ -976,6 +978,7 @@ export function parseCliArgs(argv) {
   let profile = "6gb_studio";
   let audioOverride = null;
   let assetsRoot = null;
+  let audioCopyVerified = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -993,6 +996,8 @@ export function parseCliArgs(argv) {
       audioOverride = argv[++i];
     } else if (arg === "--assets-root" && i + 1 < argv.length) {
       assetsRoot = argv[++i];
+    } else if (arg === "--audio-copy-verified") {
+      audioCopyVerified = true;
     } else {
       throw new Error(`Unknown or incomplete CLI argument: ${arg}`);
     }
@@ -1008,24 +1013,51 @@ export function parseCliArgs(argv) {
     throw new Error(`Invalid --port value: ${port}`);
   }
 
-  return { bundlePath, outputPath, dryRun, port, profile, audioOverride, assetsRoot };
+  return {
+    bundlePath,
+    outputPath,
+    dryRun,
+    port,
+    profile,
+    audioOverride,
+    assetsRoot,
+    audioCopyVerified,
+  };
 }
 
 /**
  * Gracefully terminate a child process (or its detached process group), escalating
- * from SIGTERM to SIGKILL after `graceMs` and awaiting process close.
+ * from SIGTERM to SIGKILL after `graceMs` and awaiting process/group exit.
  * @param {import("node:child_process").ChildProcess | null} proc
  * @param {{ processGroup?: boolean, graceMs?: number }} [options]
  * @returns {Promise<void>}
  */
-async function terminateChildProcess(proc, { processGroup = false, graceMs = 3000 } = {}) {
-  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+export async function terminateChildProcess(proc, { processGroup = false, graceMs = 3000 } = {}) {
+  if (!proc) {
+    return;
+  }
+
+  const hasGroup = processGroup && typeof proc.pid === "number" && proc.pid > 0;
+  const isGroupAlive = () => {
+    if (!hasGroup) {
+      return false;
+    }
+    try {
+      process.kill(-proc.pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code !== "ESRCH";
+    }
+  };
+  const isMainAlive = () => proc.exitCode === null && proc.signalCode === null;
+
+  if (!isMainAlive() && !isGroupAlive()) {
     return;
   }
 
   const sendSignal = (sig) => {
     try {
-      if (processGroup && typeof proc.pid === "number" && proc.pid > 0) {
+      if (hasGroup) {
         process.kill(-proc.pid, sig);
         return;
       }
@@ -1041,7 +1073,7 @@ async function terminateChildProcess(proc, { processGroup = false, graceMs = 300
 
   const waitForExit = (timeoutMs) =>
     new Promise((resolve) => {
-      if (proc.exitCode !== null || proc.signalCode !== null) {
+      if (!isMainAlive()) {
         resolve(true);
         return;
       }
@@ -1061,11 +1093,30 @@ async function terminateChildProcess(proc, { processGroup = false, graceMs = 300
         });
     });
 
+  const waitForGroupExit = async (timeoutMs) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (!isMainAlive() && !isGroupAlive()) {
+        return true;
+      }
+      await delay(50);
+    }
+    return !isMainAlive() && !isGroupAlive();
+  };
+
   sendSignal("SIGTERM");
-  const exitedGracefully = await waitForExit(graceMs);
-  if (!exitedGracefully && proc.exitCode === null && proc.signalCode === null) {
-    sendSignal("SIGKILL");
-    await waitForExit(1000);
+  if (hasGroup) {
+    const groupGone = await waitForGroupExit(graceMs);
+    if (!groupGone || isMainAlive() || isGroupAlive()) {
+      sendSignal("SIGKILL");
+      await waitForGroupExit(1000);
+    }
+  } else {
+    const exitedGracefully = await waitForExit(graceMs);
+    if (!exitedGracefully && isMainAlive()) {
+      sendSignal("SIGKILL");
+      await waitForExit(1000);
+    }
   }
 }
 
@@ -1093,6 +1144,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     audioPath: effectiveAudio,
     outputPath: cli.outputPath,
     profile: cli.profile,
+    audioCopyVerified: cli.audioCopyVerified,
   });
 
   if (cli.dryRun) {
@@ -1297,22 +1349,25 @@ export async function runCli(argv = process.argv.slice(2)) {
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return result;
   } finally {
-    process.off("SIGTERM", handleTerminationSignal);
-    process.off("SIGINT", handleTerminationSignal);
-    if (cdp) {
-      cdp.close();
-    }
-    if (ffmpegProc && ffmpegProc.stdin && !ffmpegProc.stdin.destroyed) {
-      try {
-        ffmpegProc.stdin.destroy();
-      } catch {
-        // Best-effort stdin teardown
+    try {
+      if (cdp) {
+        cdp.close();
       }
+      if (ffmpegProc && ffmpegProc.stdin && !ffmpegProc.stdin.destroyed) {
+        try {
+          ffmpegProc.stdin.destroy();
+        } catch {
+          // Best-effort stdin teardown
+        }
+      }
+      await terminateChildProcess(ffmpegProc, { processGroup: false, graceMs: 3000 });
+      await terminateChildProcess(chromeProc, { processGroup: true, graceMs: 3000 });
+      await stageServer.close();
+      cleanupTempDir();
+    } finally {
+      process.off("SIGTERM", handleTerminationSignal);
+      process.off("SIGINT", handleTerminationSignal);
     }
-    await terminateChildProcess(ffmpegProc, { processGroup: false, graceMs: 3000 });
-    await terminateChildProcess(chromeProc, { processGroup: true, graceMs: 3000 });
-    await stageServer.close();
-    cleanupTempDir();
   }
 }
 

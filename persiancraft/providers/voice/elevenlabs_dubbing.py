@@ -31,6 +31,19 @@ def _guess_media_mime(filename: str) -> str:
     return guessed or "application/octet-stream"
 
 
+class _NonOwningAsyncTransport(httpx.AsyncBaseTransport):
+    """Wrap a borrowed AsyncBaseTransport so short-lived clients cannot close it."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self._inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        return await self._inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        return None
+
+
 class ElevenLabsDubbingV2Client:
     """Async client for ElevenLabs Dubbing v2 project endpoints (/v1/dubbing/project)."""
 
@@ -234,7 +247,12 @@ class ElevenLabsDubbingV2Client:
 
         cleaned_id = dubbing_id.strip()
         if signed_download_url and signed_download_url.strip():
-            transport = getattr(client, "_transport", None) if client is not None else None
+            raw_transport = getattr(client, "_transport", None) if client is not None else None
+            transport: httpx.AsyncBaseTransport | None = (
+                _NonOwningAsyncTransport(raw_transport)
+                if isinstance(raw_transport, httpx.AsyncBaseTransport)
+                else None
+            )
             fetched = await ssrf_safe_fetch(
                 signed_download_url,
                 headers={"Accept": "*/*"},

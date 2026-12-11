@@ -58,10 +58,10 @@ def configure_plugin(
 
     is_non_commercial = existing.manifest.config.get("commercial_safe") is False
     if body.config_patch is not None:
-        if is_non_commercial and body.config_patch.get("commercial_safe") is True:
+        if "commercial_safe" in body.config_patch:
             raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="Cannot override commercial_safe=False on a non-commercial plugin",
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail="commercial_safe is immutable and cannot be modified via config_patch",
             )
         if "rules_file" in body.config_patch:
             raw_rules_file = body.config_patch["rules_file"]

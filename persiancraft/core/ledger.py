@@ -9,6 +9,8 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -123,19 +125,35 @@ class CreditLedger:
         self._reconcile_lock = threading.Lock()
         self._last_reconcile_mono: float = 0.0
         self._reconcile_interval_seconds: float = 30.0
+        self._active_job_counts: dict[str, int] = {}
         self._active_job_ids: set[str] = set()
 
     def register_active_job(self, job_id: str) -> None:
         """Mark a job/project/reservation ID active so stale reconciliation skips it."""
         if job_id:
             with self._reconcile_lock:
+                self._active_job_counts[job_id] = self._active_job_counts.get(job_id, 0) + 1
                 self._active_job_ids.add(job_id)
 
     def unregister_active_job(self, job_id: str) -> None:
         """Unmark a previously active job/project/reservation ID."""
         if job_id:
             with self._reconcile_lock:
-                self._active_job_ids.discard(job_id)
+                remaining = self._active_job_counts.get(job_id, 0) - 1
+                if remaining > 0:
+                    self._active_job_counts[job_id] = remaining
+                else:
+                    self._active_job_counts.pop(job_id, None)
+                    self._active_job_ids.discard(job_id)
+
+    @contextmanager
+    def track_active_job(self, job_id: str) -> Generator[None]:
+        """Keep `job_id` (or reservation/project ID) protected from stale reaping during work."""
+        self.register_active_job(job_id)
+        try:
+            yield
+        finally:
+            self.unregister_active_job(job_id)
 
     def _maybe_reconcile_stale(self) -> int:
         now_mono = time.monotonic()
@@ -267,6 +285,7 @@ class CreditLedger:
         """Compute pre-flight cost breakdown distinguishing CAS-cached (0 cr) vs uncached blocks."""
         cached_blocks: list[dict[str, Any]] = []
         uncached_blocks: list[dict[str, Any]] = []
+        seen_uncached_keys: set[str] = set()
         total_estimated_credits = 0
         saved_credits = 0
         oversized_block_indices: list[int] = []
@@ -278,7 +297,9 @@ class CreditLedger:
                 block.model_id,
                 promo_mult=promo_mult,
             )
-            if block.cache_key and block.cache_key in cached_keys:
+            if block.cache_key and (
+                block.cache_key in cached_keys or block.cache_key in seen_uncached_keys
+            ):
                 saved_credits += raw_est
                 cached_blocks.append(
                     {
@@ -291,6 +312,8 @@ class CreditLedger:
                     }
                 )
             else:
+                if block.cache_key:
+                    seen_uncached_keys.add(block.cache_key)
                 total_estimated_credits += raw_est
                 if chars > self.settings.max_chars_per_request:
                     oversized_block_indices.append(block.block_index)
@@ -331,7 +354,7 @@ class CreditLedger:
                 f"Estimated job credits ({project_used} + {total_estimated_credits}) exceed "
                 f"max_credits_per_job ({max_per_job})"
             )
-        if daily_used + total_estimated_credits > daily_cap:
+        if total_estimated_credits > 0 and (daily_used + total_estimated_credits > daily_cap):
             reasons.append(
                 f"Daily credits ({daily_used} + {total_estimated_credits}) exceed "
                 f"daily_credit_cap ({daily_cap})"
@@ -448,21 +471,28 @@ class CreditLedger:
                 """,
                 (actual_credits, now, reservation_id),
             )
+            if reaped_recovery:
+                detail_json = json.dumps(
+                    {
+                        "previous_status": "RELEASED",
+                        "actual_credits": actual_credits,
+                        "warning": "reservation_reaped_before_commit",
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO audit_log(actor, action, target, detail_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    ("system", "credit_commit_after_reap", reservation_id, detail_json, now),
+                )
         if reaped_recovery:
             logger.warning(
                 "Committed real spend (%d credits) on reaped reservation '%s'",
                 actual_credits,
                 reservation_id,
-            )
-            self.db.append_audit_log(
-                actor="system",
-                action="credit_commit_after_reap",
-                target=reservation_id,
-                detail={
-                    "previous_status": "RELEASED",
-                    "actual_credits": actual_credits,
-                    "warning": "reservation_reaped_before_commit",
-                },
             )
 
     def release(self, reservation_id: str) -> None:

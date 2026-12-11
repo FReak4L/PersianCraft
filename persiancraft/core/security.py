@@ -256,12 +256,20 @@ class SecretRedactingFilter(logging.Filter):
     """Logging filter that scrubs secrets from log messages, args, and exception tracebacks."""
 
     def filter(self, record: logging.LogRecord) -> bool:
-        try:
-            rendered = record.getMessage()
-        except Exception:
-            rendered = str(record.msg)
-        record.msg = redact_secrets(rendered)
-        record.args = None
+        if (
+            record.name == "uvicorn.access"
+            and isinstance(record.args, tuple)
+            and len(record.args) == 5
+        ):
+            record.msg = redact_secrets(str(record.msg))
+            record.args = tuple(redact_value(arg) for arg in record.args)
+        else:
+            try:
+                rendered = record.getMessage()
+            except Exception:
+                rendered = str(record.msg)
+            record.msg = redact_secrets(rendered)
+            record.args = None
         if record.exc_info:
             if (
                 isinstance(record.exc_info, tuple)
@@ -399,16 +407,16 @@ def revoke_session_token(token: str, *, secret: str | None = None) -> None:
     capped_exp = min(exp, now + _MAX_REVOCATION_TTL_SECONDS)
     if capped_exp <= now:
         return
-    store: Any = None
+    with _REVOKED_TOKENS_LOCK:
+        store = _REVOCATION_STORE
+    if store is not None and callable(getattr(store, "revoke_token", None)):
+        store.revoke_token(nonce, capped_exp)
     with _REVOKED_TOKENS_LOCK:
         _prune_revoked_tokens_locked(now)
         if len(_REVOKED_TOKENS) >= _MAX_REVOKED_TOKENS and nonce not in _REVOKED_TOKENS:
             oldest_nonce = min(_REVOKED_TOKENS.items(), key=lambda item: item[1])[0]
             del _REVOKED_TOKENS[oldest_nonce]
         _REVOKED_TOKENS[nonce] = capped_exp
-        store = _REVOCATION_STORE
-    if store is not None and callable(getattr(store, "revoke_token", None)):
-        store.revoke_token(nonce, capped_exp)
 
 
 def is_token_revoked(token: str) -> bool:

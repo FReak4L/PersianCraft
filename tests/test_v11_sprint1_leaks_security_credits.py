@@ -710,12 +710,18 @@ def test_plugin_commercial_safe_guard_rules_file_traversal_and_prod_docs_disable
         )
         assert r_block.status_code == 403
 
-        # Attempting to flip commercial_safe=True via config_patch is rejected
-        r_override = client.patch(
-            "/api/v1/plugins/mms_q8_onnx",
-            json={"enabled": True, "config_patch": {"commercial_safe": True}},
+        # Attempting to modify commercial_safe via config_patch is strictly rejected (422)
+        for bad_val in (True, False, None, "true", 1):
+            r_override = client.patch(
+                "/api/v1/plugins/mms_q8_onnx",
+                json={"config_patch": {"commercial_safe": bad_val}},
+            )
+            assert r_override.status_code == 422
+        r_comm_override = client.patch(
+            "/api/v1/plugins/deterministic_qa_critic",
+            json={"config_patch": {"commercial_safe": False}},
         )
-        assert r_override.status_code == 403
+        assert r_comm_override.status_code == 422
 
         # Explicit opt-in succeeds without flipping commercial_safe
         r_opt_in = client.patch(
@@ -749,8 +755,13 @@ def test_plugin_commercial_safe_guard_rules_file_traversal_and_prod_docs_disable
 
 def test_deploy_systemd_render_and_caddyfile_hardening() -> None:
     render_unit = (REPO_ROOT / "deploy" / "persiancraft-render.service").read_text(encoding="utf-8")
+    assert "SystemCallErrorNumber=EPERM" in render_unit
     assert "SystemCallFilter=@system-service" in render_unit
-    assert "SystemCallFilter=~@privileged @mount @raw-io @reboot @swap" in render_unit
+    deny_line = "SystemCallFilter=~@privileged @mount @raw-io @reboot @swap"
+    allow_chroot = "SystemCallFilter=chroot"
+    assert deny_line in render_unit
+    assert allow_chroot in render_unit
+    assert render_unit.index(allow_chroot) > render_unit.index(deny_line)
     assert "ProtectProc=invisible" in render_unit
     assert "InaccessiblePaths=-/opt/persiancraft/.env" in render_unit
 
@@ -776,30 +787,49 @@ def test_renderer_bt709_zero_double_aac_and_teardown_parity() -> None:
         safe_area=RectPx(x=60, y=250, width=840, height=1120),
     )
 
-    # Python: .m4a -> -c:a copy (zero double-AAC) + BT.709 color_range tv
-    py_m4a = backend.build_ffmpeg_args(graph, Path("master_audio.m4a"), Path("out.mp4"))
+    # Python: arbitrary .m4a defaults to full 48kHz stereo AAC normalization (ADR-004)
+    py_m4a_default = backend.build_ffmpeg_args(graph, Path("master_audio.m4a"), Path("out.mp4"))
     expected_vf = "scale=1080:1920:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p"
-    assert py_m4a[py_m4a.index("-vf") + 1] == expected_vf
-    assert py_m4a[py_m4a.index("-color_range") + 1] == "tv"
-    assert py_m4a[py_m4a.index("-c:a") + 1] == "copy"
-    assert "-af" not in py_m4a
-    assert "-b:a" not in py_m4a
+    assert py_m4a_default[py_m4a_default.index("-vf") + 1] == expected_vf
+    assert py_m4a_default[py_m4a_default.index("-color_range") + 1] == "tv"
+    assert py_m4a_default[py_m4a_default.index("-c:a") + 1] == "aac"
+    assert py_m4a_default[py_m4a_default.index("-ar") + 1] == "48000"
+    assert py_m4a_default[py_m4a_default.index("-ac") + 1] == "2"
 
-    # Python: .wav -> re-encodes 192k AAC @ 48kHz
-    py_wav = backend.build_ffmpeg_args(graph, Path("voice.wav"), Path("out.mp4"))
+    # Python: verified mastered 48kHz stereo .m4a -> -c:a copy (zero double-AAC)
+    py_m4a_copy = backend.build_ffmpeg_args(
+        graph, Path("master_audio.m4a"), Path("out.mp4"), audio_stream_copy=True
+    )
+    assert py_m4a_copy[py_m4a_copy.index("-c:a") + 1] == "copy"
+    assert "-af" not in py_m4a_copy
+    assert "-b:a" not in py_m4a_copy
+
+    # Python: .wav always re-encodes 192k AAC @ 48kHz even if audio_stream_copy=True
+    py_wav = backend.build_ffmpeg_args(
+        graph, Path("voice.wav"), Path("out.mp4"), audio_stream_copy=True
+    )
     assert py_wav[py_wav.index("-c:a") + 1] == "aac"
     assert py_wav[py_wav.index("-ar") + 1] == "48000"
 
-    # Node cdp_pipe.mjs exact parity
+    # Node cdp_pipe.mjs exact parity + --audio-copy-verified CLI flag
     script = f"""
-import {{ buildFfmpegArgs }} from {json.dumps(CDP_PIPE_MJS.as_uri())};
-const jsM4a = buildFfmpegArgs({{
+import {{ buildFfmpegArgs, parseCliArgs }} from {json.dumps(CDP_PIPE_MJS.as_uri())};
+const jsM4aDefault = buildFfmpegArgs({{
   width: 1080, height: 1920, fps: 60, audioPath: "master_audio.m4a", outputPath: "out.mp4",
+}});
+const jsM4aCopy = buildFfmpegArgs({{
+  width: 1080, height: 1920, fps: 60, audioPath: "master_audio.m4a", outputPath: "out.mp4",
+  audioCopyVerified: true,
 }});
 const jsWav = buildFfmpegArgs({{
   width: 1080, height: 1920, fps: 60, audioPath: "voice.wav", outputPath: "out.mp4",
+  audioCopyVerified: true,
 }});
-console.log(JSON.stringify({{ jsM4a, jsWav }}));
+const cliDefault = parseCliArgs(["--bundle", "b.json", "--output", "out.mp4"]);
+const cliVerified = parseCliArgs([
+  "--bundle", "b.json", "--output", "out.mp4", "--audio-copy-verified",
+]);
+console.log(JSON.stringify({{ jsM4aDefault, jsM4aCopy, jsWav, cliDefault, cliVerified }}));
 """
     proc = subprocess.run(  # noqa: S603
         [NODE_BIN, "--input-type=module", "-e", script],
@@ -810,10 +840,13 @@ console.log(JSON.stringify({{ jsM4a, jsWav }}));
     )
     assert proc.returncode == 0, proc.stderr
     js_res = json.loads(proc.stdout)
-    assert js_res["jsM4a"] == py_m4a[1:]
+    assert js_res["jsM4aDefault"] == py_m4a_default[1:]
+    assert js_res["jsM4aCopy"] == py_m4a_copy[1:]
     assert js_res["jsWav"] == py_wav[1:]
+    assert js_res["cliDefault"]["audioCopyVerified"] is False
+    assert js_res["cliVerified"]["audioCopyVerified"] is True
 
-    # Structural verification of all 5 teardown leak fixes in cdp_pipe.mjs
+    # Structural verification of all teardown leak fixes in cdp_pipe.mjs
     mjs_src = CDP_PIPE_MJS.read_text(encoding="utf-8")
     assert "detached: true" in mjs_src
     assert "process.kill(-proc.pid" in mjs_src
@@ -822,3 +855,396 @@ console.log(JSON.stringify({{ jsM4a, jsWav }}));
     assert "AbortSignal.timeout(2000)" in mjs_src
     assert 'process.once("SIGTERM"' in mjs_src
     assert 'process.once("SIGINT"' in mjs_src
+    assert mjs_src.rindex('process.off("SIGTERM"') > mjs_src.rindex("cleanupTempDir();")
+    assert mjs_src.rindex('process.off("SIGINT"') > mjs_src.rindex("cleanupTempDir();")
+
+
+# ----------------------------------------------------------------------
+# 5. CR14 CodeRabbit Remediation Regression Tests
+# ----------------------------------------------------------------------
+def test_uvicorn_access_formatter_preserves_5_tuple_and_redacts_query_token() -> None:
+    from uvicorn.logging import AccessFormatter
+
+    flt = SecretRedactingFilter()
+    record = logging.LogRecord(
+        name="uvicorn.access",
+        level=logging.INFO,
+        pathname=__file__,
+        lineno=1,
+        msg='%s - "%s %s HTTP/%s" %d',
+        args=("127.0.0.1:54321", "GET", "/api/v1/events?token=ultraSecretTok777", "1.1", 200),
+        exc_info=None,
+    )
+    assert flt.filter(record) is True
+    assert isinstance(record.args, tuple)
+    assert len(record.args) == 5
+
+    formatter = AccessFormatter(
+        fmt='%(levelprefix)s %(client_addr)s - "%(request_line)s" %(status_code)s',
+        use_colors=False,
+    )
+    formatted = formatter.format(record)
+    assert "ultraSecretTok777" not in formatted
+    assert "[REDACTED]" in formatted
+    assert "127.0.0.1:54321" in formatted
+    assert "200" in formatted
+
+
+def test_revocation_persists_to_sqlite_before_memory_so_failures_are_retryable(
+    tmp_path: Path,
+) -> None:
+    clear_revoked_tokens()
+    db = Database(tmp_path / "data" / "retry_rev.db")
+    secret = "retryable-revocation-secret-32b!!"
+    tok = sign_session_token("admin", secret, ttl_seconds=600)
+
+    class _FlakyStore:
+        def __init__(self, inner: Database) -> None:
+            self.inner = inner
+            self.fail_next = True
+
+        def revoke_token(self, nonce: str, expires_at: float) -> None:
+            if self.fail_next:
+                self.fail_next = False
+                raise RuntimeError("sqlite busy lock timeout")
+            self.inner.revoke_token(nonce, expires_at)
+
+        def is_token_revoked(self, nonce: str, now: float | None = None) -> bool:
+            return self.inner.is_token_revoked(nonce, now)
+
+    flaky = _FlakyStore(db)
+    set_revocation_store(flaky)
+    try:
+        with pytest.raises(RuntimeError, match="sqlite busy"):
+            revoke_session_token(tok, secret=secret)
+        # Memory cache MUST NOT be poisoned when durable SQLite write failed
+        assert is_token_revoked(tok) is False
+        assert verify_session_token(tok, secret) == "admin"
+
+        # Retry succeeds and persists durably
+        revoke_session_token(tok, secret=secret)
+        assert is_token_revoked(tok) is True
+        assert verify_session_token(tok, secret) is None
+    finally:
+        clear_revoked_tokens()
+        set_revocation_store(None)
+
+
+def test_cas_v3_clamps_before_rounding_stereo_pan_boundary_and_preserves_preexisting_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. eleven_v3 stability clamping happens BEFORE 4-decimal rounding
+    k_edge_low = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v3",
+        voice_settings={"stability": 0.25001},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=1,
+    )
+    k_mid = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v3",
+        voice_settings={"stability": 0.5},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=1,
+    )
+    k_zero = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v3",
+        voice_settings={"stability": 0.0},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=1,
+    )
+    assert k_edge_low == k_mid
+    assert k_edge_low != k_zero
+
+    # 2. stereo_pan non-zero boundary (0.0 vs +0.00001 vs -0.00001) never collides
+    k_pan_0 = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v4",
+        voice_settings={"stereo_pan": 0.0},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=1,
+    )
+    k_pan_pos = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v4",
+        voice_settings={"stereo_pan": 0.00001},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=1,
+    )
+    k_pan_neg = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v4",
+        voice_settings={"stereo_pan": -0.00001},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=1,
+    )
+    assert len({k_pan_0, k_pan_pos, k_pan_neg}) == 3
+
+    # 3. put_atomic DB failure NEVER unlinks pre-existing shard files from a concurrent writer
+    db = Database(tmp_path / "data" / "cas_race.db")
+    cas = ContentAddressableStore(tmp_path / "assets" / "cas", db)
+    key = "a" * 64
+    first = cas.put_atomic(key, b"fLaC_published", {"ok": True}, {"v": 1}, ext="flac", pinned=True)
+    audio_path = Path(first["audio_path"])
+    assert audio_path.is_file()
+
+    def _boom(**_kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("transient db error")
+
+    monkeypatch.setattr(db, "upsert_media_blob", _boom)
+    with pytest.raises(RuntimeError, match="transient db error"):
+        cas.put_atomic(key, b"fLaC_overwrite", {"ok": True}, {"v": 2}, ext="flac", pinned=True)
+    assert audio_path.is_file()
+
+
+@pytest.mark.asyncio
+async def test_ledger_active_job_protection_atomic_audit_dedup_cached_zero_spend_and_hook_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    container = build_container(_make_settings(tmp_path, daily_credit_cap=100))
+    # Seed project with identical hook + body text to verify cold dedup + hook pin on hit
+    same_text = "سلام دنیا این جمله تکراری است."
+    spec_dup = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_dup", title="تست تکراری", lang="fa"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text=same_text,
+                tts_text=same_text,
+            ),
+            BeatSpec(
+                id="b1",
+                index=1,
+                is_hook=False,
+                display_text=same_text,
+                tts_text=same_text,
+            ),
+        ],
+        audio_config=AudioConfigSpec(
+            voice_provider="elevenlabs_rest",
+            voice_id="voice_fa_01",
+            model_id="eleven_v4",
+        ),
+    )
+    container.db.upsert_project(
+        project_id=spec_dup.project_meta.id,
+        title=spec_dup.project_meta.title,
+        status=spec_dup.project_meta.status.value,
+        spec_json=spec_dup.model_dump_json(),
+    )
+    blocks = build_semantic_audio_blocks(spec_dup)
+    assert len(blocks) == 2
+    assert blocks[0].cache_key == blocks[1].cache_key
+
+    # 1. Cold cache keys are deduplicated in preflight (counted once, not twice)
+    pf = container.ledger.estimate_project_preflight(blocks, set(), project_id="proj_dup")
+    single_est = container.ledger.estimate_tts_credits(blocks[0].combined_tts_text, "eleven_v4")
+    assert pf["total_estimated_credits"] == single_est
+    assert pf["saved_credits"] == single_est
+    assert pf["uncached_count"] == 1
+    assert pf["cached_count"] == 1
+
+    # 2. Live synthesis protects active reservation from stale reaping
+    runner = ModularPipelineRunner(container)
+    reaped_during_synth: list[int] = []
+
+    async def _slow_synth(block: AudioBlockSpec) -> bytes:
+        old_ts = (datetime.now(UTC) - timedelta(seconds=600)).isoformat()
+        with container.db.transaction(immediate=True) as conn:
+            conn.execute("UPDATE credit_ledger SET created_at = ?", (old_ts,))
+        reaped_during_synth.append(container.ledger.reconcile_stale_reservations(ttl_seconds=300))
+        return b"fLaC_live_" + block.cache_key[:6].encode("ascii")
+
+    res = await runner.run(
+        "proj_dup",
+        PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_active_synth"),
+        synthesizer=_slow_synth,
+    )
+    assert reaped_during_synth == [0]
+    assert res.blocks_synthesized == 1
+    assert res.blocks_cached == 1
+
+    # 3. Hook CAS hit pins an existing unpinned CAS entry
+    container.cas.set_pinned(blocks[0].cache_key, False)
+    blob_before = container.db.get_media_blob(blocks[0].cache_key)
+    assert blob_before is not None and blob_before["pinned"] == 0
+
+    # 4. Zero-spend 100% CAS hit run succeeds even when daily_used > lowered daily_credit_cap
+    with container.db.transaction(immediate=True) as conn:
+        conn.execute(
+            """
+            INSERT INTO credit_ledger(
+                reservation_id, project_id, block_hash, provider, model_id,
+                est_credits, actual_credits, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'COMMITTED', ?, ?)
+            """,
+            (
+                "res_over_cap",
+                "other_proj",
+                "h_over",
+                "elevenlabs_rest",
+                "eleven_v4",
+                500,
+                500,
+                datetime.now(UTC).isoformat(),
+                datetime.now(UTC).isoformat(),
+            ),
+        )
+    pf_cached = container.ledger.estimate_project_preflight(
+        blocks, {blocks[0].cache_key}, project_id="proj_dup"
+    )
+    assert pf_cached["total_estimated_credits"] == 0
+    assert pf_cached["can_proceed"] is True
+
+    res_cached = await runner.run(
+        "proj_dup",
+        PipelineRunOptions(dry_run=False, expected_max_credits=0, job_id="job_cached_zero"),
+    )
+    assert res_cached.credits_spent == 0
+    assert res_cached.blocks_cached == 2
+    blob_after = container.db.get_media_blob(blocks[0].cache_key)
+    assert blob_after is not None and blob_after["pinned"] == 1
+
+    # 5. Recovery commit writes audit_log inside the SAME transaction (no external append_audit_log)
+    with container.db.transaction(immediate=True) as conn:
+        conn.execute("DELETE FROM credit_ledger WHERE reservation_id = 'res_over_cap'")
+    res_rec = container.ledger.reserve("proj_rec", "h_rec", "elevenlabs_rest", "eleven_v4", 10, 10)
+    container.ledger.release(res_rec)
+    monkeypatch.setattr(
+        container.db,
+        "append_audit_log",
+        lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("external audit must not be called")),
+    )
+    container.ledger.commit(res_rec, actual_credits=10)
+    monkeypatch.undo()
+    rec_row = container.ledger.get_reservation(res_rec)
+    assert rec_row is not None and rec_row["status"] == "COMMITTED"
+    assert any(
+        a["action"] == "credit_commit_after_reap" and a["target"] == res_rec
+        for a in container.db.list_audit_logs(limit=10)
+    )
+
+    # 6. API /preflight reconciles stale reservations before checking can_proceed
+    app = create_app(_make_settings(tmp_path / "pf_reap", daily_credit_cap=100))
+    with TestClient(app) as client:
+        api_c = app.state.container
+        _seed_project(api_c, project_id="proj_api_stale")
+        stale_id = api_c.ledger.reserve(
+            "proj_abandoned", "h_ab", "elevenlabs_rest", "eleven_v4", 95, 95
+        )
+        old_ts = (datetime.now(UTC) - timedelta(seconds=600)).isoformat()
+        with api_c.db.transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE credit_ledger SET created_at = ? WHERE reservation_id = ?",
+                (old_ts, stale_id),
+            )
+        resp = client.post("/api/v1/projects/proj_api_stale/preflight")
+        assert resp.status_code == 200
+        assert resp.json()["preflight"]["can_proceed"] is True
+        stale_after = api_c.ledger.get_reservation(stale_id)
+        assert stale_after is not None and stale_after["status"] == "RELEASED"
+
+
+@pytest.mark.asyncio
+async def test_dubbing_signed_download_does_not_close_caller_transport() -> None:
+    dub = ElevenLabsDubbingV2Client()
+    close_calls = 0
+
+    class _TrackingTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, content=b"ID3_OK", headers={"content-type": "audio/mpeg"})
+
+        async def aclose(self) -> None:
+            nonlocal close_calls
+            close_calls += 1
+
+    async with httpx.AsyncClient(transport=_TrackingTransport()) as client:
+        res = await dub.download_dubbed_audio(
+            "dub_keepalive",
+            "en",
+            signed_download_url="https://cdn.example.com/dub.mp3?sig=1",
+            client=client,
+            url_resolver=lambda _h: ["93.184.216.34"],
+        )
+        assert res["audio_bytes"] == b"ID3_OK"
+        # Borrowed transport MUST still be open after ssrf_safe_fetch returns
+        assert close_calls == 0
+        follow_up = await client.get("https://cdn.example.com/health")
+        assert follow_up.status_code == 200
+    assert close_calls == 1
+
+
+def test_cdp_pipe_terminate_process_group_kills_stubborn_grandchild_after_leader_exit() -> None:
+    script = f"""
+import {{ spawn }} from "node:child_process";
+import {{ setTimeout as delay }} from "node:timers/promises";
+import {{ terminateChildProcess }} from {json.dumps(CDP_PIPE_MJS.as_uri())};
+
+// Leader spawns a SIGTERM-ignoring grandchild, prints its pid, then exits immediately.
+const grandCode = "process.on('SIGTERM', () => {{}}); setInterval(() => {{}}, 1000);";
+const leaderCode = `
+  const {{ spawn }} = require("node:child_process");
+  const grand = spawn(process.execPath, ["-e", ${{JSON.stringify(grandCode)}}], {{
+    stdio: "ignore",
+  }});
+  console.log(String(grand.pid));
+  process.exit(0);
+`;
+const proc = spawn(process.execPath, ["-e", leaderCode], {{
+  detached: true,
+  stdio: ["ignore", "pipe", "pipe"],
+}});
+let out = "";
+let errOut = "";
+proc.stdout.on("data", (d) => {{ out += d.toString("utf8"); }});
+proc.stderr.on("data", (d) => {{ errOut += d.toString("utf8"); }});
+await new Promise((r) => proc.once("close", r));
+const grandPid = Number(out.trim());
+if (!Number.isInteger(grandPid) || grandPid <= 0) {{
+  throw new Error("Invalid grandPid: " + out + " stderr=" + errOut);
+}}
+// Confirm grandchild is alive after leader exited
+process.kill(grandPid, 0);
+await terminateChildProcess(proc, {{ processGroup: true, graceMs: 150 }});
+await delay(50);
+let stillAlive = false;
+try {{
+  process.kill(grandPid, 0);
+  stillAlive = true;
+}} catch (err) {{
+  stillAlive = err?.code !== "ESRCH";
+}}
+console.log(JSON.stringify({{ grandPid, stillAlive }}));
+"""
+    proc = subprocess.run(  # noqa: S603
+        [NODE_BIN, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    data = json.loads(proc.stdout)
+    assert data["stillAlive"] is False

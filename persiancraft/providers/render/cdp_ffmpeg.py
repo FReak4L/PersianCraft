@@ -98,6 +98,7 @@ class Chrome158CdpFfmpegBackend:
         output_path: Path,
         *,
         profile: str = "6gb_studio",
+        audio_stream_copy: bool = False,
     ) -> list[str]:
         """Build shell=False FFmpeg args with closed 0.5s GOP, BT.709, 48kHz AAC, NO editlist 0."""
         prof = self._load_profile(profile)
@@ -134,7 +135,9 @@ class Chrome158CdpFfmpegBackend:
         if audio_demuxer is not None:
             args.extend(["-f", audio_demuxer])
 
-        copy_audio = Path(audio_path).suffix.lower() in {".m4a", ".aac"}
+        copy_audio = (
+            audio_stream_copy and Path(audio_path).suffix.lower() in {".m4a", ".aac"}
+        )
         args.extend(
             [
                 "-i",

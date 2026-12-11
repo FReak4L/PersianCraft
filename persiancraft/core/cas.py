@@ -35,17 +35,28 @@ def _canonicalize_voice_settings(
     model_id: str,
 ) -> dict[str, Any]:
     normalized: dict[str, Any] = {}
+    is_v3 = model_id.startswith("eleven_v3")
     for k, v in voice_settings.items():
         if k in _IGNORED_VOICE_SETTINGS:
             continue
-        if isinstance(v, float):
+        if (
+            k == "stability"
+            and is_v3
+            and isinstance(v, (int, float))
+            and not isinstance(v, bool)
+        ):
+            normalized[k] = _clamp_v3_stability(float(v))
+        elif k == "stereo_pan" and isinstance(v, (int, float)) and not isinstance(v, bool):
+            pan_val = float(v)
+            if abs(pan_val) > 1e-6:
+                normalized[k] = round(pan_val, 6)
+                normalized["stereo_pan_active"] = 1 if pan_val > 0 else -1
+            else:
+                normalized[k] = 0.0
+        elif isinstance(v, float):
             normalized[k] = round(v, 4)
         else:
             normalized[k] = v
-    if model_id.startswith("eleven_v3") and "stability" in normalized:
-        stab = normalized["stability"]
-        if isinstance(stab, (int, float)) and not isinstance(stab, bool):
-            normalized["stability"] = _clamp_v3_stability(float(stab))
     return normalized
 
 
@@ -321,14 +332,17 @@ class ContentAddressableStore:
             meta_payload, sort_keys=True, ensure_ascii=False, indent=2
         ).encode("utf-8")
 
-        written_paths: list[Path] = []
+        newly_created_paths: list[Path] = []
         try:
-            _atomic_write_bytes(audio_path, audio_bytes)
-            written_paths.append(audio_path)
-            _atomic_write_bytes(align_path, align_bytes)
-            written_paths.append(align_path)
-            _atomic_write_bytes(meta_path, meta_bytes)
-            written_paths.append(meta_path)
+            for target_path, payload in (
+                (audio_path, audio_bytes),
+                (align_path, align_bytes),
+                (meta_path, meta_bytes),
+            ):
+                existed_before = target_path.exists()
+                _atomic_write_bytes(target_path, payload)
+                if not existed_before:
+                    newly_created_paths.append(target_path)
 
             effective_refs = ref_count if ref_count is not None else (1 if pinned else 0)
             blob = self.db.upsert_media_blob(
@@ -341,7 +355,7 @@ class ContentAddressableStore:
                 last_used_at=utc_now_iso(),
             )
         except Exception:
-            for file_path in written_paths:
+            for file_path in newly_created_paths:
                 try:
                     file_path.unlink(missing_ok=True)
                 except OSError:
