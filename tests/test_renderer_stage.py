@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 RENDERER_DIR = REPO_ROOT / "renderer"
 ENGINE_DIR = RENDERER_DIR / "engine"
 TEMPLATES_DIR = RENDERER_DIR / "templates"
-NODE_BIN = "/usr/bin/node"
+NODE_BIN = shutil.which("node") or "/usr/bin/node"
 
 JS_MODULE_FILES = [
     ENGINE_DIR / "spring.mjs",
