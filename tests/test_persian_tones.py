@@ -177,10 +177,16 @@ def test_estimate_tone_duration_ms_respects_wpm_pauses_and_strips_tags() -> None
         suspense_ms + expected_pause
     )
 
-    # Decimal number 3.14 must not trigger full-stop pause.
+    # Decimal number 3.14 must not trigger full-stop pause,
+    # whereas sentence-ending period after digits ("سال ۱۴۰۵.") MUST add the 380ms pause.
     no_period = estimate_tone_duration_ms("عدد 314 اینجا", "newsreader_doc")
     with_decimal = estimate_tone_duration_ms("عدد 3.14 اینجا", "newsreader_doc")
     assert with_decimal == no_period
+
+    no_end_period = estimate_tone_duration_ms("سال ۱۴۰۵", "newsreader_doc")
+    with_end_period = estimate_tone_duration_ms("سال ۱۴۰۵.", "newsreader_doc")
+    news_period_ms = get_tone_preset("newsreader_doc").punctuation_pause_ms["."]
+    assert with_end_period == no_end_period + news_period_ms
 
     assert estimate_tone_duration_ms("  [short pause]  ", "fast_viral_explainer") == 0
 

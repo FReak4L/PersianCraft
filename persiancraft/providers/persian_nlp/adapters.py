@@ -432,9 +432,19 @@ class ShekarNormalizerAdapter:
         # Tighten stray spaces immediately adjacent to ZWNJ without removing ZWNJ.
         working = re.sub(rf"[ \t]*{ZWNJ}+[ \t]*", ZWNJ, working)
 
+        def _alpha_index(value: int) -> str:
+            # Encode index with lowercase ASCII letters only (zero digits) so
+            # digit normalization/translation can never mutate a placeholder.
+            chars: list[str] = []
+            num = value + 1
+            while num > 0:
+                num, rem = divmod(num - 1, 26)
+                chars.append(chr(ord("a") + rem))
+            return "".join(reversed(chars))
+
         for idx, token in enumerate(_PROTECTED_COLLOQUIAL_TOKENS):
             if token in working:
-                marker = f"\ue100{idx}\ue101"
+                marker = f"\ue100{_alpha_index(idx)}\ue101"
                 placeholders[marker] = token
                 working = working.replace(token, marker)
 
@@ -442,7 +452,7 @@ class ShekarNormalizerAdapter:
         zwnj_word_re = re.compile(rf"[\u0621-\u06cc]+(?:{ZWNJ}[\u0621-\u06cc]+)+")
 
         def _protect_zwnj(match: re.Match[str]) -> str:
-            marker = f"\ue102{len(placeholders)}\ue103"
+            marker = f"\ue102{_alpha_index(len(placeholders))}\ue103"
             placeholders[marker] = match.group(0)
             return marker
 
@@ -454,11 +464,13 @@ class ShekarNormalizerAdapter:
 
         working = normalize_persian(working)
         working = working.translate(_ARABIC_INDIC_TO_PERSIAN)
-        if convert_digits_to_persian:
-            working = working.translate(_ASCII_TO_PERSIAN_DIGITS)
 
+        # Restore protected words before optional ASCII->Persian digit conversion.
         for marker, original in placeholders.items():
             working = working.replace(marker, original)
+
+        if convert_digits_to_persian:
+            working = working.translate(_ASCII_TO_PERSIAN_DIGITS)
 
         return working
 

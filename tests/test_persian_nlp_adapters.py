@@ -251,3 +251,16 @@ def test_persian_text_pipeline_never_mutates_display_with_verbalizer() -> None:
     assert report["display_mutated_by_verbalizer"] is False
     assert report["kasra_preservation"]["preserved"] is True
     assert report["estimated_duration_ms"] > 0
+
+
+def test_shekar_normalizer_convert_digits_preserves_protected_colloquial_words() -> None:
+    normalizer = ShekarNormalizerAdapter(use_shekar=False)
+    sample = f"می{ZWNJ}خوام 123 برمی{ZWNJ}گردم خونه{ZWNJ}مون 456"
+    normalized = normalizer.normalize(sample, convert_digits_to_persian=True)
+    assert f"می{ZWNJ}خوام" in normalized
+    assert f"برمی{ZWNJ}گردم" in normalized
+    assert f"خونه{ZWNJ}مون" in normalized
+    assert "۱۲۳" in normalized
+    assert "۴۵۶" in normalized
+    assert "\ue100" not in normalized
+    assert "\ue102" not in normalized

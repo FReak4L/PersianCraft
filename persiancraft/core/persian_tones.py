@@ -163,8 +163,10 @@ _COLLOQUIAL_ENCLITIC_RE = re.compile(
     rf"[\u0621-\u06cc]+ه{ZWNJ}(?:مون|تون|شون|ست)$"
 )
 
-# Standalone full stop excluding ellipsis (...) and decimal numbers (3.14).
-_SINGLE_PERIOD_RE = re.compile(r"(?<!\.)(?<!\d)\.(?!\.)(?!\d)")
+# Standalone sentence-ending period: exclude ellipses (../...) and decimal points
+# surrounded by digits on both sides (e.g. 3.14), while counting periods after numbers
+# at sentence end (e.g. "سال ۱۴۰۵.").
+_SINGLE_PERIOD_RE = re.compile(r"(?<!\.)(?:(?<=\d)\.(?!\d)|(?<!\d)\.)(?!\.)")
 
 
 class PersianTonePreset(BaseModel):
