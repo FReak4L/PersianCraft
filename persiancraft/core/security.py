@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -588,8 +589,13 @@ def resolve_and_pin_external_url(
         formatted_host = (
             f"[{orig_ip}]" if isinstance(orig_ip, ipaddress.IPv6Address) else str(orig_ip)
         )
+        ascii_sni = str(orig_ip)
     except ValueError:
-        formatted_host = hostname
+        try:
+            ascii_sni = hostname.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise SecurityViolationError(f"Invalid IDNA hostname '{hostname}': {exc}") from exc
+        formatted_host = ascii_sni
 
     host_header = (
         f"{formatted_host}:{explicit_port}"
@@ -604,7 +610,7 @@ def resolve_and_pin_external_url(
         "hostname": hostname,
         "port": port,
         "host_header": host_header,
-        "sni_hostname": hostname,
+        "sni_hostname": ascii_sni,
     }
 
 
@@ -618,7 +624,7 @@ async def ssrf_safe_fetch(
     resolver: Callable[[str], Iterable[str]] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> dict[str, Any]:
-    """Fetch an external HTTPS URL with DNS-pinned IP, SNI, no redirects, and size cap."""
+    """Fetch an external HTTPS URL with off-loop DNS pinning, SNI, no redirects, and size cap."""
     if max_bytes < 1:
         raise ValueError("max_bytes must be >= 1")
     if timeout <= 0:
@@ -627,22 +633,29 @@ async def ssrf_safe_fetch(
     if not cleaned_method:
         raise ValueError("HTTP method must be non-empty")
 
-    pinned = resolve_and_pin_external_url(url, resolver=resolver)
+    # Offload potentially blocking DNS resolution off the asyncio event loop under timeout.
+    try:
+        pinned = await asyncio.wait_for(
+            asyncio.to_thread(resolve_and_pin_external_url, url, resolver=resolver),
+            timeout=timeout,
+        )
+    except TimeoutError as exc:
+        raise SecurityViolationError(
+            f"DNS resolution timed out after {timeout}s for '{url}'"
+        ) from exc
 
     req_headers: dict[str, str] = {}
     if headers:
         for key, value in headers.items():
-            if key.lower() == "host":
+            lower_k = key.lower()
+            if lower_k in {"host", "accept-encoding"}:
                 continue
             req_headers[key] = value
     req_headers["Host"] = pinned["host_header"]
+    # Disable automatic compression so decompression bombs cannot exceed max_bytes in memory.
+    req_headers["Accept-Encoding"] = "identity"
 
-    raw_sni = str(pinned["sni_hostname"])
-    try:
-        ipaddress.ip_address(raw_sni)
-        sni_value = raw_sni
-    except ValueError:
-        sni_value = raw_sni.encode("idna").decode("ascii")
+    sni_value = str(pinned["sni_hostname"])
 
     async with (
         httpx.AsyncClient(
@@ -663,6 +676,13 @@ async def ssrf_safe_fetch(
                 f"SSRF blocked: redirect status {resp.status_code} is forbidden"
             )
 
+        raw_encoding = (resp.headers.get("content-encoding") or "").strip().lower()
+        if raw_encoding and raw_encoding != "identity":
+            raise SecurityViolationError(
+                f"Compressed Content-Encoding '{raw_encoding}' rejected to prevent "
+                "unbounded decompression beyond max_bytes"
+            )
+
         content_length_raw = resp.headers.get("content-length")
         if content_length_raw is not None:
             try:
@@ -675,13 +695,22 @@ async def ssrf_safe_fetch(
                     f"max_bytes ({max_bytes})"
                 )
 
+        # Stream raw wire bytes so httpx never inflates compressed streams before cap checks.
         buf = bytearray()
-        async for chunk in resp.aiter_bytes():
-            if len(buf) + len(chunk) > max_bytes:
+        if resp.is_stream_consumed:
+            raw_bytes = resp.content
+            if len(raw_bytes) > max_bytes:
                 raise SecurityViolationError(
                     f"Response body exceeded max_bytes limit ({max_bytes} bytes)"
                 )
-            buf.extend(chunk)
+            buf.extend(raw_bytes)
+        else:
+            async for chunk in resp.aiter_raw():
+                if len(buf) + len(chunk) > max_bytes:
+                    raise SecurityViolationError(
+                        f"Response body exceeded max_bytes limit ({max_bytes} bytes)"
+                    )
+                buf.extend(chunk)
 
         return {
             "status_code": resp.status_code,

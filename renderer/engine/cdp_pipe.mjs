@@ -455,6 +455,29 @@ export function buildChromeFlags(
  * @param {string} [params.profile="6gb_studio"]
  * @returns {string[]}
  */
+const AUDIO_DEMUXER_BY_EXT = Object.freeze({
+  ".wav": "wav",
+  ".mp3": "mp3",
+  ".ogg": "ogg",
+  ".opus": "ogg",
+  ".aac": "aac",
+  ".flac": "flac",
+  ".m4a": "mov,mp4,m4a,3gp,3g2,mj2",
+  ".mp4": "mov,mp4,m4a,3gp,3g2,mj2",
+  ".webm": "matroska,webm",
+  ".mkv": "matroska,webm",
+});
+
+/**
+ * Infer explicit FFmpeg audio demuxer from file extension.
+ * @param {string} audioPath
+ * @returns {string | null}
+ */
+export function inferAudioDemuxer(audioPath) {
+  const ext = path.extname(String(audioPath || "")).toLowerCase();
+  return AUDIO_DEMUXER_BY_EXT[ext] || null;
+}
+
 export function buildFfmpegArgs({
   width = 1080,
   height = 1920,
@@ -482,6 +505,8 @@ export function buildFfmpegArgs({
 
   const args = [
     "-y",
+    "-protocol_whitelist",
+    "file,pipe",
     "-f",
     "image2pipe",
     "-vcodec",
@@ -493,6 +518,11 @@ export function buildFfmpegArgs({
   ];
 
   if (audioPath) {
+    args.push("-protocol_whitelist", "file,pipe");
+    const demuxer = inferAudioDemuxer(audioPath);
+    if (demuxer) {
+      args.push("-f", demuxer);
+    }
     args.push("-i", String(audioPath));
   } else {
     args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
