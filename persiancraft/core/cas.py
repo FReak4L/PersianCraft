@@ -1,0 +1,360 @@
+"""Semantic AudioBlock partitioning and atomic Content-Addressable Store (CAS)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from persiancraft.core.db import Database, utc_now_iso
+from persiancraft.core.domain import AudioBlockSpec, BeatSpec, ProjectSpecV1
+
+_SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
+_SAFE_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
+
+
+def compute_audio_cache_key(
+    text_norm: str,
+    voice_id: str,
+    model_id: str,
+    voice_settings: dict[str, Any],
+    pronunciation_dict_ver: str,
+    output_format: str,
+    lang: str,
+    seed: int | None,
+    context_hash: str = "",
+) -> str:
+    """Compute a deterministic canonical-JSON SHA-256 cache key for an AudioBlock."""
+    canonical_payload = {
+        "v": 1,
+        "text_norm": text_norm,
+        "voice_id": voice_id,
+        "model_id": model_id,
+        "voice_settings": voice_settings,
+        "pronunciation_dict_ver": pronunciation_dict_ver,
+        "output_format": output_format,
+        "lang": lang,
+        "seed": seed,
+        "context_hash": context_hash,
+    }
+    encoded = json.dumps(
+        canonical_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _normalize_block_text(beats: list[BeatSpec]) -> str:
+    return " ".join(" ".join(beat.tts_text.split()) for beat in beats).strip()
+
+
+def _split_breath_groups(beats: list[BeatSpec], max_beats: int) -> list[list[BeatSpec]]:
+    """Split a contiguous same-speaker/same-voice beat run into balanced 2-3 beat breath-groups."""
+    n = len(beats)
+    if n == 0:
+        return []
+    if n <= max_beats:
+        return [beats]
+
+    groups: list[list[BeatSpec]] = []
+    idx = 0
+    while idx < n:
+        remaining = n - idx
+        if remaining <= max_beats:
+            groups.append(beats[idx:])
+            break
+        # Avoid leaving a 1-beat orphan when max_beats >= 3 (e.g. 4 -> [2, 2], 7 -> [3, 2, 2])
+        take = max_beats - 1 if max_beats >= 3 and remaining == max_beats + 1 else max_beats
+        groups.append(beats[idx : idx + take])
+        idx += take
+    return groups
+
+
+def build_semantic_audio_blocks(
+    spec: ProjectSpecV1,
+    *,
+    max_body_beats_per_block: int = 3,
+) -> list[AudioBlockSpec]:
+    """Partition ProjectSpecV1 beats into Hook Block 0 + speaker-safe Body breath-groups.
+
+    Hook beats (`is_hook=True` or beat 0) are strictly isolated into Block 0 so Hook A/B
+    edits never invalidate Body block cache keys.
+    """
+    if max_body_beats_per_block < 1:
+        raise ValueError("max_body_beats_per_block must be >= 1")
+
+    ordered_beats = sorted(spec.beats, key=lambda b: b.index)
+    hook_beats: list[BeatSpec] = []
+    body_beats: list[BeatSpec] = []
+
+    for pos, beat in enumerate(ordered_beats):
+        if beat.is_hook or pos == 0:
+            hook_beats.append(beat)
+        else:
+            body_beats.append(beat)
+
+    audio_cfg = spec.audio_config
+    output_format = str(spec.extensions.get("output_format", "flac"))
+    voice_settings = {
+        "stability": audio_cfg.stability,
+        "similarity_boost": audio_cfg.similarity_boost,
+        "clone_strength": audio_cfg.clone_strength,
+        "dialogue_mode": audio_cfg.dialogue_mode,
+    }
+
+    def _make_block(
+        block_index: int,
+        beats_in_block: list[BeatSpec],
+        *,
+        is_hook_block: bool,
+    ) -> AudioBlockSpec:
+        first = beats_in_block[0]
+        voice_id = first.voice_id_override or audio_cfg.voice_id
+        combined_text = _normalize_block_text(beats_in_block)
+        cache_key = compute_audio_cache_key(
+            text_norm=combined_text,
+            voice_id=voice_id,
+            model_id=audio_cfg.model_id,
+            voice_settings=voice_settings,
+            pronunciation_dict_ver=audio_cfg.pronunciation_dict_version,
+            output_format=output_format,
+            lang=spec.project_meta.lang,
+            seed=audio_cfg.seed,
+            context_hash="",
+        )
+        return AudioBlockSpec(
+            block_index=block_index,
+            is_hook_block=is_hook_block,
+            beat_ids=[b.id for b in beats_in_block],
+            combined_tts_text=combined_text,
+            speaker_id=first.speaker_id,
+            voice_id=voice_id,
+            model_id=audio_cfg.model_id,
+            cache_key=cache_key,
+        )
+
+    blocks: list[AudioBlockSpec] = []
+    blocks.append(_make_block(0, hook_beats, is_hook_block=True))
+
+    # Group contiguous Body runs by (speaker_id, effective_voice_id)
+    speaker_runs: list[list[BeatSpec]] = []
+    for beat in body_beats:
+        voice = beat.voice_id_override or audio_cfg.voice_id
+        if not speaker_runs:
+            speaker_runs.append([beat])
+            continue
+        prev = speaker_runs[-1][-1]
+        prev_voice = prev.voice_id_override or audio_cfg.voice_id
+        if beat.speaker_id == prev.speaker_id and voice == prev_voice:
+            speaker_runs[-1].append(beat)
+        else:
+            speaker_runs.append([beat])
+
+    next_index = 1
+    for run in speaker_runs:
+        for group in _split_breath_groups(run, max_body_beats_per_block):
+            blocks.append(_make_block(next_index, group, is_hook_block=False))
+            next_index += 1
+
+    return blocks
+
+
+def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", dir=str(target_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _validate_cas_key(key: str) -> str:
+    if not _SAFE_KEY_RE.match(key):
+        raise ValueError(f"Invalid CAS key: '{key}'")
+    return key
+
+
+def _validate_ext(ext: str) -> str:
+    cleaned = ext.lstrip(".").lower()
+    if not _SAFE_EXT_RE.match(cleaned):
+        raise ValueError(f"Invalid CAS extension: '{ext}'")
+    return cleaned
+
+
+class ContentAddressableStore:
+    """Atomic disk + SQLite Content-Addressable Store for synthesized audio and alignments."""
+
+    def __init__(self, cas_dir: Path, db: Database) -> None:
+        self.cas_dir = Path(cas_dir)
+        self.cas_dir.mkdir(parents=True, exist_ok=True)
+        self.db = db
+
+    def _shard_dir(self, key: str) -> Path:
+        return self.cas_dir / key[:2]
+
+    def _sidecar_paths(self, key: str) -> tuple[Path, Path]:
+        shard = self._shard_dir(key)
+        return shard / f"{key}.alignment.json", shard / f"{key}.meta.json"
+
+    def has(self, key: str) -> bool:
+        """Return True iff key is tracked in media_blobs and its audio file exists on disk."""
+        if not key or not _SAFE_KEY_RE.match(key):
+            return False
+        blob = self.db.get_media_blob(key)
+        if blob is None:
+            return False
+        return Path(blob["path"]).is_file()
+
+    def get_entry(self, key: str) -> dict[str, Any] | None:
+        """Retrieve stored audio path, alignment, and metadata, touching last_used_at."""
+        if not key or not _SAFE_KEY_RE.match(key):
+            return None
+        blob = self.db.get_media_blob(key)
+        if blob is None:
+            return None
+        audio_path = Path(blob["path"])
+        if not audio_path.is_file():
+            return None
+
+        align_path, meta_path = self._sidecar_paths(key)
+        alignment: dict[str, Any] = {}
+        meta: dict[str, Any] = {}
+        if align_path.is_file():
+            alignment = json.loads(align_path.read_text(encoding="utf-8"))
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+
+        self.db.touch_media_blob(key)
+        return {
+            "key": key,
+            "audio_path": audio_path,
+            "alignment": alignment,
+            "meta": meta,
+            "size_bytes": int(blob["size_bytes"]),
+            "ref_count": int(blob["ref_count"]),
+            "pinned": bool(blob["pinned"]),
+            "last_used_at": str(blob["last_used_at"]),
+        }
+
+    def put_atomic(
+        self,
+        key: str,
+        audio_bytes: bytes,
+        alignment_dict: dict[str, Any],
+        meta_dict: dict[str, Any],
+        *,
+        ext: str = "flac",
+        pinned: bool = True,
+        ref_count: int | None = None,
+    ) -> dict[str, Any]:
+        """Atomically write audio + alignment + metadata sidecars and register in SQLite."""
+        _validate_cas_key(key)
+        clean_ext = _validate_ext(ext)
+        if not audio_bytes:
+            raise ValueError("audio_bytes must be non-empty")
+
+        shard = self._shard_dir(key)
+        audio_path = shard / f"{key}.{clean_ext}"
+        align_path, meta_path = self._sidecar_paths(key)
+
+        align_bytes = json.dumps(
+            alignment_dict, sort_keys=True, ensure_ascii=False, indent=2
+        ).encode("utf-8")
+        meta_payload = {
+            **meta_dict,
+            "cas_key": key,
+            "ext": clean_ext,
+            "size_bytes": len(audio_bytes),
+            "stored_at": utc_now_iso(),
+        }
+        meta_bytes = json.dumps(
+            meta_payload, sort_keys=True, ensure_ascii=False, indent=2
+        ).encode("utf-8")
+
+        _atomic_write_bytes(audio_path, audio_bytes)
+        _atomic_write_bytes(align_path, align_bytes)
+        _atomic_write_bytes(meta_path, meta_bytes)
+
+        effective_refs = ref_count if ref_count is not None else (1 if pinned else 0)
+        blob = self.db.upsert_media_blob(
+            sha256=key,
+            kind="audio_cas",
+            path=str(audio_path),
+            size_bytes=len(audio_bytes),
+            ref_count=effective_refs,
+            pinned=pinned,
+            last_used_at=utc_now_iso(),
+        )
+
+        return {
+            "key": key,
+            "audio_path": audio_path,
+            "alignment": alignment_dict,
+            "meta": meta_payload,
+            "size_bytes": int(blob["size_bytes"]),
+            "ref_count": int(blob["ref_count"]),
+            "pinned": bool(blob["pinned"]),
+            "last_used_at": str(blob["last_used_at"]),
+        }
+
+    def set_pinned(self, key: str, pinned: bool) -> bool:
+        """Toggle pinned status on an existing CAS blob."""
+        with self.db.transaction(immediate=True) as conn:
+            cur = conn.execute(
+                "UPDATE media_blobs SET pinned = ? WHERE sha256 = ?",
+                (1 if pinned else 0, key),
+            )
+            return cur.rowcount > 0
+
+    def gc_unreferenced(self, max_age_days: int = 7) -> int:
+        """Garbage-collect unpinned, unreferenced blobs older than `max_age_days`.
+
+        Never deletes pinned blobs (`pinned = 1`).
+        """
+        if max_age_days < 0:
+            raise ValueError("max_age_days must be >= 0")
+
+        cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).isoformat()
+        conn = self.db.connect()
+        try:
+            candidates = conn.execute(
+                """
+                SELECT sha256, path FROM media_blobs
+                WHERE pinned = 0
+                  AND ref_count <= 0
+                  AND last_used_at < ?
+                """,
+                (cutoff,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+        deleted = 0
+        for row in candidates:
+            key = str(row["sha256"])
+            audio_path = Path(str(row["path"]))
+            align_path, meta_path = self._sidecar_paths(key)
+
+            for file_path in (audio_path, align_path, meta_path):
+                try:
+                    file_path.unlink(missing_ok=True)
+                except OSError:
+                    continue
+
+            if self.db.delete_media_blob(key):
+                deleted += 1
+
+        return deleted

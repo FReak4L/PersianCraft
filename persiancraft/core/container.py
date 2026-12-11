@@ -1,0 +1,133 @@
+"""Dependency-injected runtime container assembling all PersianCraft Studio subsystems."""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from persiancraft.compositor.graph import CompositionGraphBuilder
+from persiancraft.compositor.linter import ProjectLinter
+from persiancraft.core.cas import ContentAddressableStore
+from persiancraft.core.db import Database
+from persiancraft.core.domain import PluginKind
+from persiancraft.core.governor import ResourceGovernor
+from persiancraft.core.hooks import HookBus, HookEvent
+from persiancraft.core.ledger import CreditLedger
+from persiancraft.core.plugins import PluginRegistry
+from persiancraft.core.security import SecretRedactingFilter, register_runtime_secret
+from persiancraft.core.settings import Settings
+from persiancraft.providers.builtin import register_builtin_plugins
+
+
+@dataclass
+class StudioContainer:
+    """Single clean composition root for API, CLI, and test suites."""
+
+    settings: Settings
+    db: Database
+    registry: PluginRegistry
+    hooks: HookBus
+    ledger: CreditLedger
+    cas: ContentAddressableStore
+    governor: ResourceGovernor
+    compositor: CompositionGraphBuilder
+    linter: ProjectLinter
+
+    def safe_zones_path(self) -> Path:
+        return self.settings.resolved_config_dir() / "safe_zones.json"
+
+    def overlay_presets_path(self) -> Path:
+        return self.settings.resolved_config_dir() / "overlay_presets.json"
+
+    def runtime_profiles_path(self) -> Path:
+        return self.settings.resolved_config_dir() / "runtime_profiles.json"
+
+    def load_json_config(self, filename: str) -> dict[str, Any]:
+        path = self.settings.resolved_config_dir() / filename
+        if not path.is_file():
+            return {}
+        return json.loads(path.read_text(encoding="utf-8"))
+
+
+def build_container(settings: Settings | None = None) -> StudioContainer:
+    """Instantiate and wire all modular subsystems deterministically."""
+    cfg = settings or Settings()
+
+    # Register active secrets with the redactor so they can never leak into logs/SSE.
+    api_key = cfg.get_elevenlabs_api_key()
+    if api_key:
+        register_runtime_secret(api_key)
+    session_secret = cfg.get_session_secret()
+    if session_secret and cfg.env != "development":
+        register_runtime_secret(session_secret)
+
+    # Install secret redaction filter on root logger (idempotent).
+    root_logger = logging.getLogger("persiancraft")
+    if not any(isinstance(f, SecretRedactingFilter) for f in root_logger.filters):
+        root_logger.addFilter(SecretRedactingFilter())
+
+    cfg.resolved_data_dir().mkdir(parents=True, exist_ok=True)
+    cfg.resolved_cas_dir().mkdir(parents=True, exist_ok=True)
+    cfg.resolved_uploads_dir().mkdir(parents=True, exist_ok=True)
+    cfg.resolved_backups_dir().mkdir(parents=True, exist_ok=True)
+
+    db = Database(cfg.resolved_db_path())
+    registry = PluginRegistry()
+    register_builtin_plugins(registry, cfg)
+
+    hooks = HookBus()
+    ledger = CreditLedger(db, cfg)
+    cas = ContentAddressableStore(cfg.resolved_cas_dir(), db)
+    governor = ResourceGovernor(cfg, db)
+
+    # Wire warm tiny-ava-v2 auto-eviction into ResourceGovernor before any heavy lock.
+    for plugin in registry.resolve_chain(PluginKind.VOICE):
+        evict_fn = getattr(plugin, "evict", None)
+        if callable(evict_fn):
+            governor.register_evictable_cache(plugin.manifest.id, evict_fn)
+
+    # Subscribe built-in non-intrusive audit hook on audio commit & composition.
+    def _audit_compose(payload: dict[str, Any]) -> dict[str, Any]:
+        project_id = payload.get("project_id")
+        if project_id:
+            db.append_audit_log(
+                "system",
+                "compose_layers",
+                target=str(project_id),
+                detail={
+                    "layer_count": payload.get("layer_count", 0),
+                    "paid_placement": bool(payload.get("auto_paid_placement_triggered")),
+                },
+            )
+        return payload
+
+    hooks.subscribe(
+        HookEvent.AFTER_COMPOSE_LAYERS,
+        "builtin_audit_compose",
+        _audit_compose,
+        priority=900,
+        critical=False,
+        description="Records deterministic layer composition audit metadata.",
+    )
+
+    linter_rules_path = cfg.resolved_config_dir() / "linter_rules.json"
+    linter_rules = (
+        json.loads(linter_rules_path.read_text(encoding="utf-8"))
+        if linter_rules_path.is_file()
+        else None
+    )
+
+    return StudioContainer(
+        settings=cfg,
+        db=db,
+        registry=registry,
+        hooks=hooks,
+        ledger=ledger,
+        cas=cas,
+        governor=governor,
+        compositor=CompositionGraphBuilder(),
+        linter=ProjectLinter(rules=linter_rules),
+    )

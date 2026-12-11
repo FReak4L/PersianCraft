@@ -1,0 +1,108 @@
+"""Runtime settings with systemd LoadCredentialEncrypted support and zero-leak secrets."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _read_systemd_credential(name: str) -> str | None:
+    """Read a secret from $CREDENTIALS_DIRECTORY (systemd LoadCredentialEncrypted) if present."""
+    cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
+    if not cred_dir:
+        return None
+    cred_path = Path(cred_dir) / name
+    if cred_path.is_file():
+        value = cred_path.read_text(encoding="utf-8").strip()
+        return value or None
+    return None
+
+
+class Settings(BaseSettings):
+    """Application settings loaded from env, optional .env, and systemd credentials."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="PERSIANCRAFT_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    app_name: str = "PersianCraft Studio"
+    env: Literal["development", "production", "test"] = "development"
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+    # Paths (100% isolated inside standalone persiancraft workspace)
+    base_dir: Path = Field(default_factory=lambda: Path(__file__).resolve().parents[2])
+    config_dir: Path | None = None
+    data_dir: Path | None = None
+    assets_dir: Path | None = None
+    backups_dir: Path | None = None
+
+    # Runtime hardware profile ("4gb_safe" current VPS | "6gb_studio" after +2 GiB RAM)
+    runtime_profile: Literal["4gb_safe", "6gb_studio"] = "6gb_studio"
+
+    # Security & Auth
+    session_secret: SecretStr = Field(default_factory=lambda: SecretStr("dev-only-change-me"))
+    admin_username: str = "admin"
+    admin_password_hash: str = ""
+    auth_disabled_in_tests: bool = False
+
+    # ElevenLabs credentials (loaded via systemd LoadCredentialEncrypted first, then env)
+    elevenlabs_api_key: SecretStr | None = None
+    elevenlabs_base_url: str = "https://api.elevenlabs.io"
+    elevenlabs_mcp_url: str = "https://api.elevenlabs.io/v1/mcp"
+    elevenlabs_mcp_promo_active: bool = False
+
+    # Credit Governor defaults
+    max_chars_per_request: int = 2500
+    max_credits_per_job: int = 5000
+    daily_credit_cap: int = 15000
+    synthesis_kill_switch: bool = False
+
+    # Resource Governor defaults
+    min_free_disk_gib: float = 2.0
+    min_free_ram_mib: int = 400
+    birefnet_min_free_ram_gib: float = 2.6
+
+    def resolved_config_dir(self) -> Path:
+        return self.config_dir or (self.base_dir / "config")
+
+    def resolved_data_dir(self) -> Path:
+        return self.data_dir or (self.base_dir / "data")
+
+    def resolved_db_path(self) -> Path:
+        return self.resolved_data_dir() / "persiancraft.db"
+
+    def resolved_assets_dir(self) -> Path:
+        return self.assets_dir or (self.base_dir / "assets")
+
+    def resolved_cas_dir(self) -> Path:
+        return self.resolved_assets_dir() / "audio_cas"
+
+    def resolved_uploads_dir(self) -> Path:
+        return self.resolved_assets_dir() / "uploads"
+
+    def resolved_backups_dir(self) -> Path:
+        return self.backups_dir or (self.base_dir / "backups")
+
+    def get_elevenlabs_api_key(self) -> str | None:
+        """Resolve ElevenLabs API key prioritizing systemd LoadCredentialEncrypted."""
+        from_cred = _read_systemd_credential("elevenlabs_api_key")
+        if from_cred:
+            return from_cred
+        if self.elevenlabs_api_key is not None:
+            val = self.elevenlabs_api_key.get_secret_value().strip()
+            return val or None
+        return None
+
+    def get_session_secret(self) -> str:
+        from_cred = _read_systemd_credential("session_secret")
+        if from_cred:
+            return from_cred
+        return self.session_secret.get_secret_value()
