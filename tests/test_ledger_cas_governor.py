@@ -120,7 +120,7 @@ def _make_sample_project(
 # ----------------------------------------------------------------------
 def test_database_wal_migrations_crud_and_online_backup(tmp_path: Path) -> None:
     db = Database(tmp_path / "data" / "persiancraft.db")
-    assert db.get_schema_version() == 1
+    assert db.get_schema_version() == 2
 
     conn = db.connect()
     try:

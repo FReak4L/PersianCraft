@@ -1,5 +1,10 @@
 # ==============================================================================
-# PersianCraft Studio — Hardened systemd Service Unit
+# PersianCraft Studio — Legacy Single-Unit systemd Service (DEPRECATED)
+# ==============================================================================
+# DEPRECATED: Prefer the Dual-Unit Zero-Trust deployment for production:
+#   - deploy/persiancraft-api.service    (API + secrets, zero Chrome/FFmpeg)
+#   - deploy/persiancraft-render.service (PrivateNetwork=yes, zero secrets)
+# Retained for backward-compatible single-unit reference only.
 # ==============================================================================
 # Install:
 #   1. Seal credentials (zero plaintext secrets on disk):

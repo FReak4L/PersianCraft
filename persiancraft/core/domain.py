@@ -300,12 +300,24 @@ class AudioConfigSpec(BaseModel):
 
 
 class DisclosureProfile(BaseModel):
-    """YouTube 2026 Synthetic Media & Paid Promotion compliance profile."""
+    """YouTube 2026 Synthetic Media, C2PA, EU AI Act Art. 50 & Paid Promotion profile."""
 
     voice_provenance: VoiceProvenance = VoiceProvenance.OWN_CLONE
     realistic_synthetic_visuals: bool = False
     has_paid_product_placement: bool = False
     studio_disclosure_confirmed: bool = False
+    c2pa_explicit_opt_in: bool = False
+    eu_ai_act_art50_enabled: bool = False
+    preserve_audio_provenance_watermark: bool = True
+    youtube_synthetic_media_submitted: bool = False
+
+    @model_validator(mode="after")
+    def _validate_eu_art50_provenance(self) -> DisclosureProfile:
+        if self.eu_ai_act_art50_enabled and not self.preserve_audio_provenance_watermark:
+            raise ValueError(
+                "EU AI Act Article 50 requires preserve_audio_provenance_watermark=True"
+            )
+        return self
 
     def requires_youtube_synthetic_label(self) -> bool:
         if self.realistic_synthetic_visuals:

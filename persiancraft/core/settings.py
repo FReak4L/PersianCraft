@@ -46,6 +46,8 @@ class Settings(BaseSettings):
 
     # Runtime hardware profile ("4gb_safe" current VPS | "6gb_studio" after +2 GiB RAM)
     runtime_profile: Literal["4gb_safe", "6gb_studio"] = "6gb_studio"
+    # True in dual-unit systemd API mode where FFmpeg/Chrome run in persiancraft-render
+    split_render_worker: bool = False
 
     # Security & Auth
     session_secret: SecretStr = Field(default_factory=lambda: SecretStr("dev-only-change-me"))

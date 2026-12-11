@@ -1,8 +1,9 @@
-"""SQLite 3 WAL persistence, forward-only migrations, CRUD helpers, and online backups."""
+"""SQLite 3 WAL persistence, paired reversible migrations, CRUD helpers, and online backups."""
 
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Iterator
@@ -13,7 +14,7 @@ from typing import Any, Literal
 
 from persiancraft.core.security import redact_value
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _V1_MIGRATION_SQL = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -132,7 +133,116 @@ CREATE INDEX IF NOT EXISTS idx_analytics_project_captured
     ON analytics_snapshots(project_id, captured_at);
 """
 
-_MIGRATIONS: tuple[tuple[int, str, str], ...] = ((1, "v1_initial_schema", _V1_MIGRATION_SQL),)
+_V2_MIGRATION_SQL = """
+CREATE TABLE IF NOT EXISTS disclosure_records (
+    project_id TEXT PRIMARY KEY,
+    youtube_contains_synthetic_media INTEGER NOT NULL,
+    c2pa_applied INTEGER NOT NULL DEFAULT 0,
+    eu_ai_act_art50 INTEGER NOT NULL DEFAULT 0,
+    external_video_id TEXT,
+    submitted_at TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_disclosure_records_updated
+    ON disclosure_records(updated_at);
+"""
+
+_MIGRATIONS: tuple[tuple[int, str, str], ...] = (
+    (1, "v1_initial_schema", _V1_MIGRATION_SQL),
+    (2, "v2_disclosure_records", _V2_MIGRATION_SQL),
+)
+
+_PAIRED_MIGRATION_RE = re.compile(r"^(\d{4})_([A-Za-z0-9_-]+)\.(up|undo)\.sql$")
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split SQL script into individual statements respecting quotes and line comments."""
+    statements: list[str] = []
+    buf: list[str] = []
+    in_single = False
+    in_double = False
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < n else ""
+        if not in_single and not in_double and ch == "-" and nxt == "-":
+            while i < n and sql[i] != "\n":
+                i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+        elif ch == ";" and not in_single and not in_double:
+            stmt = "".join(buf).strip()
+            if stmt:
+                statements.append(stmt)
+            buf.clear()
+        else:
+            buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def discover_paired_migrations(migrations_dir: Path) -> list[dict[str, Any]]:
+    """Discover and validate paired NNNN_name.up.sql / NNNN_name.undo.sql migrations."""
+    root = Path(migrations_dir)
+    if not root.is_dir():
+        raise ValueError(f"Migrations directory does not exist: {root}")
+
+    up_files: dict[tuple[int, str], Path] = {}
+    undo_files: dict[tuple[int, str], Path] = {}
+    versions_seen: dict[int, str] = {}
+
+    for path in sorted(root.iterdir()):
+        if not path.is_file() or not path.name.endswith(".sql"):
+            continue
+        match = _PAIRED_MIGRATION_RE.match(path.name)
+        if not match:
+            raise ValueError(f"Invalid paired migration filename: {path.name}")
+        version = int(match.group(1))
+        name = match.group(2)
+        direction = match.group(3)
+        if version in versions_seen and versions_seen[version] != name:
+            raise ValueError(
+                f"Conflicting migration names for version {version:04d}: "
+                f"{versions_seen[version]} vs {name}"
+            )
+        versions_seen[version] = name
+        key = (version, name)
+        if direction == "up":
+            up_files[key] = path
+        else:
+            undo_files[key] = path
+
+    for key, up_path in sorted(up_files.items()):
+        if key not in undo_files:
+            raise ValueError(
+                f"Paired migration error: '{up_path.name}' is missing matching .undo.sql"
+            )
+
+    for key, undo_path in sorted(undo_files.items()):
+        if key not in up_files:
+            raise ValueError(
+                f"Paired migration error: '{undo_path.name}' is missing matching .up.sql"
+            )
+
+    return [
+        {
+            "version": version,
+            "name": name,
+            "up_path": up_files[(version, name)],
+            "undo_path": undo_files[(version, name)],
+        }
+        for (version, name) in sorted(up_files.keys())
+    ]
 
 
 def utc_now_iso() -> str:
@@ -195,20 +305,170 @@ class Database:
             for version, name, sql in _MIGRATIONS:
                 if version in applied:
                     continue
-                for stmt in sql.split(";"):
-                    cleaned = stmt.strip()
-                    if cleaned:
-                        conn.execute(cleaned)
+                for stmt in _split_sql_statements(sql):
+                    conn.execute(stmt)
                 conn.execute(
                     "INSERT INTO schema_migrations(version, name, applied_at) VALUES (?, ?, ?)",
                     (version, name, utc_now_iso()),
                 )
+
+            max_row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
+            ).fetchone()
+            max_ver = int(max_row["v"]) if max_row else 0
+            conn.execute(f"PRAGMA user_version = {max_ver};")
+
+    @staticmethod
+    def discover_paired_migrations(migrations_dir: Path) -> list[dict[str, Any]]:
+        """Validate and return all paired .up.sql/.undo.sql migrations in `migrations_dir`."""
+        return discover_paired_migrations(migrations_dir)
+
+    def apply_paired_migration(self, version: int, migrations_dir: Path) -> dict[str, Any]:
+        """Apply a validated paired migration inside BEGIN IMMEDIATE and update user_version."""
+        if not isinstance(version, int) or version < 1:
+            raise ValueError("version must be a positive integer")
+        entries = discover_paired_migrations(migrations_dir)
+        target = next((e for e in entries if e["version"] == version), None)
+        if target is None:
+            raise ValueError(f"Migration version {version} not found in {migrations_dir}")
+
+        sql = Path(target["up_path"]).read_text(encoding="utf-8")
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                )
+                """
+            )
+            for stmt in _split_sql_statements(sql):
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) "
+                "VALUES (?, ?, ?)",
+                (version, target["name"], utc_now_iso()),
+            )
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
+            ).fetchone()
+            new_ver = int(row["v"]) if row else version
+            conn.execute(f"PRAGMA user_version = {new_ver};")
+
+        return {
+            "action": "apply",
+            "version": version,
+            "name": target["name"],
+            "user_version": new_ver,
+            "applied": True,
+        }
+
+    def rollback_paired_migration(self, version: int, migrations_dir: Path) -> dict[str, Any]:
+        """Roll back a validated paired migration inside BEGIN IMMEDIATE and update user_version."""
+        if not isinstance(version, int) or version < 1:
+            raise ValueError("version must be a positive integer")
+        entries = discover_paired_migrations(migrations_dir)
+        target = next((e for e in entries if e["version"] == version), None)
+        if target is None:
+            raise ValueError(f"Migration version {version} not found in {migrations_dir}")
+
+        sql = Path(target["undo_path"]).read_text(encoding="utf-8")
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                )
+                """
+            )
+            for stmt in _split_sql_statements(sql):
+                conn.execute(stmt)
+            conn.execute("DELETE FROM schema_migrations WHERE version = ?", (version,))
+            row = conn.execute(
+                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
+            ).fetchone()
+            new_ver = int(row["v"]) if row else 0
+            conn.execute(f"PRAGMA user_version = {new_ver};")
+
+        return {
+            "action": "rollback",
+            "version": version,
+            "name": target["name"],
+            "user_version": new_ver,
+            "rolled_back": True,
+        }
 
     def get_schema_version(self) -> int:
         conn = self.connect()
         try:
             row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
             return int(row["v"]) if row and row["v"] is not None else 0
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # Compliance Disclosure Records CRUD (YouTube write-only synthetic media)
+    # ------------------------------------------------------------------
+    def upsert_disclosure_record(
+        self,
+        project_id: str,
+        *,
+        youtube_contains_synthetic_media: bool,
+        c2pa_applied: bool = False,
+        eu_ai_act_art50: bool = False,
+        external_video_id: str | None = None,
+        submitted_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist or update write-only YouTube/C2PA/EU Art. 50 disclosure metadata."""
+        now = utc_now_iso()
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO disclosure_records(
+                    project_id,
+                    youtube_contains_synthetic_media,
+                    c2pa_applied,
+                    eu_ai_act_art50,
+                    external_video_id,
+                    submitted_at,
+                    updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                    youtube_contains_synthetic_media = excluded.youtube_contains_synthetic_media,
+                    c2pa_applied = excluded.c2pa_applied,
+                    eu_ai_act_art50 = excluded.eu_ai_act_art50,
+                    external_video_id = excluded.external_video_id,
+                    submitted_at = excluded.submitted_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    project_id,
+                    1 if youtube_contains_synthetic_media else 0,
+                    1 if c2pa_applied else 0,
+                    1 if eu_ai_act_art50 else 0,
+                    external_video_id,
+                    submitted_at,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM disclosure_records WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            return dict(row)
+
+    def get_disclosure_record(self, project_id: str) -> dict[str, Any] | None:
+        """Retrieve a persisted disclosure record by project_id."""
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM disclosure_records WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+            return dict(row) if row else None
         finally:
             conn.close()
 

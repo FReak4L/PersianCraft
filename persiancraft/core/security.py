@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -19,8 +20,9 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Iterable
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
+import httpx
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from defusedxml import DefusedXmlException
@@ -89,6 +91,9 @@ _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _BIDI_OVERRIDE_CODEPOINTS: frozenset[int] = frozenset(
     list(range(0x202A, 0x202F)) + list(range(0x2066, 0x206A))
 )
+
+# Unicode UTS #55 line-break spoofing characters (NEL, Line Separator, Paragraph Separator)
+LINE_BREAK_SPOOF_CODEPOINTS: frozenset[int] = frozenset({0x0085, 0x2028, 0x2029})
 
 # Explicitly blocked IP networks (in addition to ipaddress properties)
 _BLOCKED_IPV4_NETS = (
@@ -518,6 +523,233 @@ def validate_external_url(
             )
 
     return cleaned
+
+
+def resolve_and_pin_external_url(
+    url: str,
+    *,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+) -> dict[str, Any]:
+    """Validate URL via SSRF guard once and pin the first verified public IP."""
+    if not isinstance(url, str) or not url.strip():
+        raise SecurityViolationError("URL must be a non-empty string")
+
+    cleaned_pre = url.strip()
+    parsed_pre = urlparse(cleaned_pre)
+    try:
+        pre_port = parsed_pre.port or 443
+    except ValueError as exc:
+        raise SecurityViolationError(f"Invalid URL port: {exc}") from exc
+
+    captured_ips: list[str] = []
+
+    def _capturing_resolver(host: str) -> list[str]:
+        resolved_ips = _resolve_host_ips(host, pre_port, resolver)
+        captured_ips.extend(resolved_ips)
+        return resolved_ips
+
+    cleaned = validate_external_url(url, resolver=_capturing_resolver)
+    parsed = urlparse(cleaned)
+    hostname = parsed.hostname
+    if not hostname:
+        raise SecurityViolationError("URL must contain a valid hostname")
+
+    if not captured_ips:
+        # Hostname was an IP literal already verified by validate_external_url.
+        captured_ips.append(hostname)
+
+    first_ip = captured_ips[0]
+    try:
+        ip_obj = ipaddress.ip_address(first_ip)
+    except ValueError as exc:
+        raise SecurityViolationError(f"Invalid pinned IP '{first_ip}'") from exc
+
+    if _is_blocked_ip(str(ip_obj)):
+        raise SecurityViolationError(
+            f"SSRF blocked: host '{hostname}' resolved to restricted IP '{first_ip}'"
+        )
+
+    pinned_ip = f"[{ip_obj}]" if isinstance(ip_obj, ipaddress.IPv6Address) else str(ip_obj)
+    explicit_port = parsed.port
+    port = explicit_port or 443
+    pinned_netloc = f"{pinned_ip}:{explicit_port}" if explicit_port is not None else pinned_ip
+    pinned_url = urlunparse(
+        (
+            parsed.scheme.lower(),
+            pinned_netloc,
+            parsed.path,
+            parsed.params,
+            parsed.query,
+            "",
+        )
+    )
+
+    try:
+        orig_ip = ipaddress.ip_address(hostname)
+        formatted_host = (
+            f"[{orig_ip}]" if isinstance(orig_ip, ipaddress.IPv6Address) else str(orig_ip)
+        )
+        ascii_sni = str(orig_ip)
+    except ValueError:
+        try:
+            ascii_sni = hostname.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise SecurityViolationError(f"Invalid IDNA hostname '{hostname}': {exc}") from exc
+        formatted_host = ascii_sni
+
+    host_header = (
+        f"{formatted_host}:{explicit_port}"
+        if explicit_port is not None and explicit_port != 443
+        else formatted_host
+    )
+
+    return {
+        "original_url": cleaned,
+        "pinned_url": pinned_url,
+        "pinned_ip": pinned_ip,
+        "hostname": hostname,
+        "port": port,
+        "host_header": host_header,
+        "sni_hostname": ascii_sni,
+    }
+
+
+async def ssrf_safe_fetch(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+    max_bytes: int = 10 * 1024 * 1024,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    """Fetch an external HTTPS URL with off-loop DNS pinning, SNI, no redirects, and size cap."""
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be >= 1")
+    if timeout <= 0:
+        raise ValueError("timeout must be > 0")
+    cleaned_method = method.strip().upper()
+    if not cleaned_method:
+        raise ValueError("HTTP method must be non-empty")
+
+    # Offload potentially blocking DNS resolution off the asyncio event loop under timeout.
+    try:
+        pinned = await asyncio.wait_for(
+            asyncio.to_thread(resolve_and_pin_external_url, url, resolver=resolver),
+            timeout=timeout,
+        )
+    except TimeoutError as exc:
+        raise SecurityViolationError(
+            f"DNS resolution timed out after {timeout}s for '{url}'"
+        ) from exc
+
+    req_headers: dict[str, str] = {}
+    if headers:
+        for key, value in headers.items():
+            lower_k = key.lower()
+            if lower_k in {"host", "accept-encoding"}:
+                continue
+            req_headers[key] = value
+    req_headers["Host"] = pinned["host_header"]
+    # Disable automatic compression so decompression bombs cannot exceed max_bytes in memory.
+    req_headers["Accept-Encoding"] = "identity"
+
+    sni_value = str(pinned["sni_hostname"])
+
+    async with (
+        httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=timeout,
+            transport=transport,
+            trust_env=False,
+        ) as client,
+        client.stream(
+            method=cleaned_method,
+            url=pinned["pinned_url"],
+            headers=req_headers,
+            extensions={"sni_hostname": sni_value},
+        ) as resp,
+    ):
+        if 300 <= resp.status_code < 400:
+            raise SecurityViolationError(
+                f"SSRF blocked: redirect status {resp.status_code} is forbidden"
+            )
+
+        raw_encoding = (resp.headers.get("content-encoding") or "").strip().lower()
+        if raw_encoding and raw_encoding != "identity":
+            raise SecurityViolationError(
+                f"Compressed Content-Encoding '{raw_encoding}' rejected to prevent "
+                "unbounded decompression beyond max_bytes"
+            )
+
+        content_length_raw = resp.headers.get("content-length")
+        if content_length_raw is not None:
+            try:
+                declared_len = int(content_length_raw.strip())
+            except ValueError:
+                declared_len = -1
+            if declared_len > max_bytes:
+                raise SecurityViolationError(
+                    f"Response Content-Length ({declared_len} bytes) exceeds "
+                    f"max_bytes ({max_bytes})"
+                )
+
+        # Stream raw wire bytes so httpx never inflates compressed streams before cap checks.
+        buf = bytearray()
+        if resp.is_stream_consumed:
+            raw_bytes = resp.content
+            if len(raw_bytes) > max_bytes:
+                raise SecurityViolationError(
+                    f"Response body exceeded max_bytes limit ({max_bytes} bytes)"
+                )
+            buf.extend(raw_bytes)
+        else:
+            async for chunk in resp.aiter_raw():
+                if len(buf) + len(chunk) > max_bytes:
+                    raise SecurityViolationError(
+                        f"Response body exceeded max_bytes limit ({max_bytes} bytes)"
+                    )
+                buf.extend(chunk)
+
+        return {
+            "status_code": resp.status_code,
+            "headers": dict(resp.headers),
+            "content": bytes(buf),
+            "pinned_ip": pinned["pinned_ip"],
+            "original_host": pinned["hostname"],
+            "url": pinned["original_url"],
+        }
+
+
+def has_spoofed_line_breaks(text: str) -> bool:
+    """Return True if text contains Unicode UTS #55 line-break spoofing characters."""
+    if not isinstance(text, str):
+        raise SecurityViolationError("Text must be a string")
+    return any(ord(ch) in LINE_BREAK_SPOOF_CODEPOINTS for ch in text)
+
+
+def reject_line_break_spoofing(
+    text: str,
+    *,
+    block_bidi_overrides: bool = True,
+) -> str:
+    """Reject UTS #55 line-break and optional BiDi spoofing while preserving Persian ZWNJ."""
+    if not isinstance(text, str):
+        raise SecurityViolationError("Text must be a string")
+
+    for ch in text:
+        cp = ord(ch)
+        if cp in LINE_BREAK_SPOOF_CODEPOINTS:
+            raise SecurityViolationError(
+                f"UTS #55 violation: spoofed line-break codepoint U+{cp:04X} rejected"
+            )
+        if block_bidi_overrides and cp in _BIDI_OVERRIDE_CODEPOINTS:
+            raise SecurityViolationError(
+                f"UTS #55 violation: BiDi override/isolate codepoint U+{cp:04X} rejected"
+            )
+
+    return text
 
 
 def sanitize_script_text(text: str, max_chars: int = 2500) -> str:
