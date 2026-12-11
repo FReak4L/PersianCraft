@@ -1,4 +1,4 @@
-"""16-rule deterministic PersianCraft Studio project & composition linter."""
+"""18-rule deterministic PersianCraft Studio project & composition linter."""
 
 from __future__ import annotations
 
@@ -26,6 +26,10 @@ from persiancraft.core.persian import (
     isolate_bidi_html,
     strip_audio_tags,
     wrap_rtl_caption_lines,
+)
+from persiancraft.core.persian_tones import (
+    PERSIAN_TONE_PRESETS,
+    check_tone_register_consistency,
 )
 
 UNSUPPORTED_PERSIAN_MODELS: frozenset[str] = frozenset(
@@ -111,7 +115,7 @@ def _resolve_rule_value(
 
 
 class ProjectLinter:
-    """Deterministic QA linter evaluating 16 linguistic, legal, pacing, and overlay rules."""
+    """Deterministic QA linter evaluating 18 linguistic, legal, pacing, and overlay rules."""
 
     def __init__(self, rules: dict[str, Any] | None = None) -> None:
         cfg = rules or {}
@@ -227,6 +231,24 @@ class ProjectLinter:
         self.local_voice_providers: frozenset[str] = frozenset(
             cfg.get("local_voice_providers", LOCAL_VOICE_PROVIDERS)
         )
+        self.max_cps_fa: float = float(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "max_cps_fa",
+                (("R17_CAPTION_READING_SPEED", "max_cps_fa"),),
+                17.0,
+            )
+        )
+        self.strict_homograph_check: bool = bool(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "strict_homograph_check",
+                (("R18_TONE_REGISTER_CONSISTENCY", "strict_homograph_check"),),
+                False,
+            )
+        )
 
     def _check_hook_durations(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> None:
         """R01: First beat / hook duration <= max_hook_duration_ms."""
@@ -245,8 +267,19 @@ class ProjectLinter:
                     )
                 )
 
-    def _check_beat_rules(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> None:
-        """Evaluate per-beat rules: R02, R04, R05, R06, R07, R09, R16."""
+    def _check_beat_rules(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> float:
+        """Evaluate per-beat rules: R02, R04, R05, R06, R07, R09, R16, R17, R18."""
+        max_caption_cps = 0.0
+        raw_project_tone = spec.extensions.get("tone_preset")
+        project_tone_id = (
+            raw_project_tone.strip().lower()
+            if isinstance(raw_project_tone, str) and raw_project_tone.strip()
+            else None
+        )
+        strict_homographs = bool(
+            spec.extensions.get("strict_homograph_check", self.strict_homograph_check)
+        )
+
         for beat in spec.beats:
             # R02: Max beat duration / pause
             if beat.target_duration_ms > self.beat_pause_error_ms:
@@ -378,6 +411,70 @@ class ProjectLinter:
             # R09: TASL license guard on real_photo beats
             if beat.visual_mode == "real_photo":
                 self._check_beat_tasl(beat.id, beat.tasl_attributions, issues)
+
+            # R17: Persian caption reading speed (characters per second)
+            if spec.project_meta.lang == "fa" and stripped_display and beat.target_duration_ms > 0:
+                cps = len(stripped_display) / (beat.target_duration_ms / 1000.0)
+                if cps > max_caption_cps:
+                    max_caption_cps = cps
+                if cps > self.max_cps_fa:
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R17_CAPTION_READING_SPEED",
+                            severity="WARN",
+                            beat_id=beat.id,
+                            message=(
+                                f"Beat '{beat.id}' caption reading speed {cps:.2f} CPS "
+                                f"exceeds max_cps_fa={self.max_cps_fa:.1f}."
+                            ),
+                        )
+                    )
+
+            # R18: Persian tone register consistency & optional strict homograph guard
+            if spec.project_meta.lang == "fa":
+                raw_beat_tone = beat.tone_tag.strip().lower() if beat.tone_tag else None
+                effective_tone = raw_beat_tone or project_tone_id
+                if effective_tone and effective_tone in PERSIAN_TONE_PRESETS:
+                    reg = check_tone_register_consistency(beat.display_text, effective_tone)
+                    if not reg["consistent"] and reg["mismatch_severity"] == "clear":
+                        evidence = ", ".join(reg["evidence_tokens"])
+                        issues.append(
+                            LinterIssue(
+                                rule_id="R18_TONE_REGISTER_CONSISTENCY",
+                                severity="WARN",
+                                beat_id=beat.id,
+                                message=(
+                                    f"Beat '{beat.id}' register mismatch for tone "
+                                    f"'{effective_tone}' (expected {reg['expected_register']}, "
+                                    f"evidence: {evidence})."
+                                ),
+                            )
+                        )
+
+                if strict_homographs and stripped_tts:
+                    from persiancraft.providers.persian_nlp.adapters import PersianG2pTinyAdapter
+
+                    bare_homographs = PersianG2pTinyAdapter(
+                        use_onnx=False
+                    ).detect_ambiguous_homographs(
+                        beat.tts_text,
+                        high_risk_only=True,
+                    )
+                    if bare_homographs:
+                        tokens_str = ", ".join(item["token"] for item in bare_homographs)
+                        issues.append(
+                            LinterIssue(
+                                rule_id="R18_TONE_REGISTER_CONSISTENCY",
+                                severity="WARN",
+                                beat_id=beat.id,
+                                message=(
+                                    f"Beat '{beat.id}' tts_text contains bare high-risk "
+                                    f"homographs lacking diacritics or /IPA/: {tokens_str}."
+                                ),
+                            )
+                        )
+
+        return max_caption_cps
 
     def _check_beat_tasl(
         self,
@@ -627,7 +724,7 @@ class ProjectLinter:
         total_tts_chars = sum(len(beat.tts_text) for beat in effective_spec.beats)
 
         self._check_hook_durations(effective_spec, issues)
-        self._check_beat_rules(effective_spec, issues)
+        max_caption_cps = self._check_beat_rules(effective_spec, issues)
         self._check_graph_rules(effective_spec, compiled_graph, issues)
         self._check_project_and_audio_rules(
             effective_spec, total_duration_ms, total_tts_chars, issues
@@ -644,10 +741,11 @@ class ProjectLinter:
             "total_tts_chars": total_tts_chars,
             "total_display_chars": sum(len(beat.display_text) for beat in effective_spec.beats),
             "estimated_persian_duration_ms": estimate_persian_duration_ms(combined_display),
+            "max_caption_cps": round(max_caption_cps, 2),
             "layer_count": len(compiled_graph.layers),
             "auto_paid_placement_triggered": compiled_graph.auto_paid_placement_triggered,
             "info_count": info_count,
-            "rules_evaluated": 16,
+            "rules_evaluated": 18,
         }
 
         return QAReportV1(

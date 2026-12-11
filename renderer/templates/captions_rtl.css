@@ -325,6 +325,8 @@ body {
   padding: 14px 24px;
   direction: rtl;
   overflow: visible;
+  /* Vazirmatn stylistic set 01 for crisp Persian numeral & glyph forms */
+  font-feature-settings: "ss01" 1;
 }
 
 /* Explicit LTR override for English captions and LTR overlay layers */
@@ -341,12 +343,15 @@ body {
   column-gap: 14px;
   row-gap: 10px;
   font-family: var(--sc-font-caption);
+  font-feature-settings: "ss01" 1;
   font-size: 58px;
   font-weight: 800;
   line-height: 1.35;
   color: var(--sc-text-color);
   text-wrap: balance;
   word-break: keep-all;
+  /* W3C ALREQ cursive group flattening prevents opacity darkening on Persian joins */
+  isolation: isolate;
 }
 
 .sc-layer-rtl_captions .sc-caption-word {
@@ -355,6 +360,8 @@ body {
   border-radius: 12px;
   color: var(--sc-text-color);
   word-break: keep-all;
+  /* W3C ALREQ cursive group flattening for per-word opacity/highlight transitions */
+  isolation: isolate;
 }
 
 .sc-layer-rtl_captions .sc-caption-word--spoken {

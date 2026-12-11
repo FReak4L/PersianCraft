@@ -56,6 +56,20 @@
         "right_actions": { "x": 900, "y": 820, "width": 180, "height": 550 },
         "bottom_meta": { "x": 0, "y": 1370, "width": 1080, "height": 550 }
       }
+    },
+    "triple_safe": {
+      "safe_area": {
+        "x": 50,
+        "y": 380,
+        "width": 840,
+        "height": 1040
+      },
+      "blocked_zones": {
+        "top_chrome": { "x": 0, "y": 0, "width": 1080, "height": 380 },
+        "right_actions": { "x": 890, "y": 380, "width": 190, "height": 1040 },
+        "bottom_meta": { "x": 0, "y": 1420, "width": 1080, "height": 500 },
+        "left_margin": { "x": 0, "y": 380, "width": 50, "height": 1040 }
+      }
     }
   }
 }

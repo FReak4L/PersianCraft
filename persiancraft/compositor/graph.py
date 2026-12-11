@@ -32,6 +32,7 @@ DEFAULT_SAFE_ZONES: dict[str, RectPx] = {
     "instagram_reels": RectPx(x=54, y=240, width=866, height=1200),
     "tiktok": RectPx(x=60, y=250, width=840, height=1120),
     "universal": RectPx(x=60, y=250, width=840, height=1120),
+    "triple_safe": RectPx(x=50, y=380, width=840, height=1040),
 }
 
 _DEFAULT_AUDIO_CONFIG = AudioConfigSpec()
