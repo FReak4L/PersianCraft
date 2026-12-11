@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-quality:
+    name: Python TDD & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -e ".[dev]" ruff
+
+      - name: Run Ruff lint
+        run: .venv/bin/ruff check persiancraft tests
+
+      - name: Run full Pytest suite
+        run: .venv/bin/pytest -v
+
+      - name: Verify CLI health & credit estimator
+        run: |
+          .venv/bin/persiancraft init-db
+          .venv/bin/persiancraft estimate --text "سلام دنیا، تست کوتاه فارسی" --model eleven_v4_turbo --sfx-sec 1.5 --promo 1.0
+
+  renderer-check:
+    name: Node 22 Renderer & Overlay Stage
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax-check all renderer ESM modules
+        run: |
+          node --check renderer/engine/spring.mjs
+          node --check renderer/engine/ik2bone.mjs
+          node --check renderer/engine/eye_fsm.mjs
+          node --check renderer/engine/cdp_pipe.mjs
+          node --check renderer/templates/overlays.js
+
+      - name: Run renderer dry-run smoke check
+        run: |
+          cat <<'EOF' > /tmp/ci-bundle.json
+          {
+            "composition_graph": {
+              "schema_version": "1.0",
+              "project_id": "ci_smoke",
+              "width": 1080,
+              "height": 1920,
+              "fps": 60,
+              "total_duration_ms": 3000,
+              "safe_zone_profile": "universal",
+              "safe_area": {"x": 60, "y": 250, "width": 840, "height": 1270},
+              "layers": []
+            },
+            "timeline": {"version": "1.0", "source_aligner": "ci", "total_duration_ms": 3000, "words": []}
+          }
+          EOF
+          node renderer/engine/cdp_pipe.mjs --bundle /tmp/ci-bundle.json --output /tmp/ci-out.mp4 --dry-run
+
+  secret-scan:
+    name: Gitleaks Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

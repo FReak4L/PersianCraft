@@ -1,0 +1,273 @@
+name: PersianCraft Studio Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      project_title:
+        description: "Project title (Persian or English)"
+        required: true
+        default: "تست زنده زیرساخت ماژولار PersianCraft"
+        type: string
+      hook_text:
+        description: "Beat 0 Hook display text (0-3s)"
+        required: true
+        default: "چرا این معماری ۹لایه هر واترمارک و تبلیغی را مدیریت می‌کند؟"
+        type: string
+      body_text:
+        description: "Beat 1 Body display text"
+        required: true
+        default: "با PersianCraft بدون دستکاری هسته، اسپانسر و کپشن فارسی اضافه کن."
+        type: string
+      watermark_enabled:
+        description: "Attach BrandKit channel watermark layer"
+        required: false
+        default: true
+        type: boolean
+      sponsor_enabled:
+        description: "Attach active AdCampaign sponsor lower-third + paid placement flag"
+        required: false
+        default: true
+        type: boolean
+      sponsor_name:
+        description: "Sponsor name (when sponsor_enabled=true)"
+        required: false
+        default: "PersianCraft Cloud"
+        type: string
+      promo_code:
+        description: "Sponsor promo code"
+        required: false
+        default: "PERSIAN50"
+        type: string
+      safe_zone_profile:
+        description: "Safe-zone platform profile"
+        required: false
+        default: "universal"
+        type: choice
+        options:
+          - universal
+          - youtube_shorts
+          - instagram_reels
+          - tiktok
+      fps:
+        description: "Target render framerate"
+        required: false
+        default: "60"
+        type: choice
+        options:
+          - "60"
+          - "30"
+      render_mp4:
+        description: "Render a vertical 1080x1920 preview MP4 via FFmpeg"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: studio-runner-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  run-studio-pipeline:
+    name: Compose, Lint & Render Preview
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12 & FFmpeg
+        run: |
+          uv python install 3.12
+          uv venv --python 3.12 .venv
+          uv pip install --python .venv/bin/python -e .
+          ffmpeg -version | head -n 1
+
+      - name: Run PersianCraft 9-Contract Pipeline
+        env:
+          INPUT_TITLE: ${{ inputs.project_title }}
+          INPUT_HOOK: ${{ inputs.hook_text }}
+          INPUT_BODY: ${{ inputs.body_text }}
+          INPUT_WATERMARK: ${{ inputs.watermark_enabled }}
+          INPUT_SPONSOR: ${{ inputs.sponsor_enabled }}
+          INPUT_SPONSOR_NAME: ${{ inputs.sponsor_name }}
+          INPUT_PROMO_CODE: ${{ inputs.promo_code }}
+          INPUT_SAFE_ZONE: ${{ inputs.safe_zone_profile }}
+          INPUT_FPS: ${{ inputs.fps }}
+          INPUT_RENDER_MP4: ${{ inputs.render_mp4 }}
+        run: |
+          mkdir -p artifacts_out
+          .venv/bin/python - <<'PY'
+          import asyncio, json, os, subprocess
+          from pathlib import Path
+          from persiancraft.core.container import build_container
+          from persiancraft.core.domain import (
+              AdCampaignSpec, AnchorPosition, AudioConfigSpec, BeatSpec,
+              BrandKitSpec, DisclosureProfile, OverlayLayerSpec, OverlayLayerType,
+              ProjectMeta, ProjectSpecV1, SafeZonePolicy, VoiceProvenance,
+          )
+          from persiancraft.core.settings import Settings
+          from persiancraft.pipeline.runner import ModularPipelineRunner, PipelineRunOptions
+
+          out_dir = Path("artifacts_out")
+          container = build_container(Settings(data_dir=out_dir / "data", assets_dir=out_dir / "assets"))
+
+          watermark_enabled = os.environ["INPUT_WATERMARK"].lower() == "true"
+          sponsor_enabled = os.environ["INPUT_SPONSOR"].lower() == "true"
+          fps = int(os.environ["INPUT_FPS"])
+
+          bk = BrandKitSpec(
+              id="gh_channel",
+              name="PersianCraft GitHub Runner",
+              safe_zone_profile=os.environ["INPUT_SAFE_ZONE"],
+              watermark_layer=OverlayLayerSpec(
+                  id="channel_wm",
+                  layer_type=OverlayLayerType.WATERMARK,
+                  anchor=AnchorPosition.TOP_LEFT,
+                  margin_x=70,
+                  margin_y=260,
+                  opacity=0.8,
+                  safe_zone_policy=SafeZonePolicy.STRICT,
+                  props={"label": "PersianCraft"},
+              ) if watermark_enabled else None,
+          )
+          container.db.upsert_brand_kit(bk.id, bk.name, bk.model_dump_json())
+
+          ad_id = None
+          if sponsor_enabled:
+              ad = AdCampaignSpec(
+                  id="gh_sponsor",
+                  name="GitHub Action Sponsor",
+                  sponsor_name=os.environ["INPUT_SPONSOR_NAME"],
+                  enabled=True,
+                  placement="lower_third",
+                  cta_text=f"Sponsor: {os.environ['INPUT_SPONSOR_NAME']}",
+                  promo_code=os.environ["INPUT_PROMO_CODE"],
+                  audio_duck_db=-8.0,
+                  sets_paid_product_placement=True,
+              )
+              container.db.upsert_ad_campaign(ad.id, ad.name, ad.sponsor_name, ad.enabled, ad.model_dump_json())
+              ad_id = ad.id
+
+          spec = ProjectSpecV1(
+              project_meta=ProjectMeta(
+                  id="gh_preview_001",
+                  title=os.environ["INPUT_TITLE"],
+                  lang="fa",
+                  brand_kit_id=bk.id,
+                  ad_campaign_id=ad_id,
+                  safe_zone_profile=os.environ["INPUT_SAFE_ZONE"],
+                  fps=fps,
+              ),
+              beats=[
+                  BeatSpec(
+                      id="b0", index=0, is_hook=True,
+                      display_text=os.environ["INPUT_HOOK"],
+                      tts_text=os.environ["INPUT_HOOK"],
+                      target_duration_ms=2500,
+                  ),
+                  BeatSpec(
+                      id="b1", index=1, is_hook=False,
+                      display_text=os.environ["INPUT_BODY"],
+                      tts_text=os.environ["INPUT_BODY"],
+                      target_duration_ms=3000,
+                  ),
+              ],
+              audio_config=AudioConfigSpec(
+                  voice_provider="elevenlabs_rest",
+                  voice_id="inf_persian_preview",
+                  model_id="eleven_v4_turbo",
+              ),
+              disclosure=DisclosureProfile(
+                  voice_provenance=VoiceProvenance.OWN_CLONE,
+                  has_paid_product_placement=sponsor_enabled,
+              ),
+          )
+          container.db.upsert_project(
+              spec.project_meta.id, spec.project_meta.title, spec.project_meta.status.value,
+              spec.model_dump_json(), brand_kit_id=bk.id, ad_campaign_id=ad_id,
+          )
+
+          runner = ModularPipelineRunner(container)
+          res = asyncio.run(runner.run("gh_preview_001", PipelineRunOptions(dry_run=True)))
+
+          (out_dir / "composition_graph.json").write_text(
+              res.composition_graph.model_dump_json(indent=2), encoding="utf-8"
+          )
+          (out_dir / "render_bundle.json").write_text(
+              json.dumps(res.render_bundle, ensure_ascii=False, indent=2), encoding="utf-8"
+          )
+          (out_dir / "export_manifest.json").write_text(
+              json.dumps(res.export_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
+          )
+
+          mp4_status = "skipped"
+          if os.environ["INPUT_RENDER_MP4"].lower() == "true":
+              # Render a real 1080x1920 BT.709 H.264 vertical preview MP4 with safe-zone + overlay boxes
+              dur_sec = max(2.0, res.composition_graph.total_duration_ms / 1000.0)
+              sa = res.composition_graph.safe_area
+              filters = [
+                  f"drawbox=x={sa.x}:y={sa.y}:w={sa.width}:h={sa.height}:color=0x38bdf8@0.35:t=3"
+              ]
+              color_map = {
+                  "watermark": "0xf59e0b@0.55",
+                  "sponsor_banner": "0x10b981@0.65",
+                  "rtl_captions": "0xa855f7@0.55",
+              }
+              for layer in res.composition_graph.layers:
+                  r = layer.rect
+                  c = color_map.get(layer.layer_type.value, "0xffffff@0.45")
+                  filters.append(f"drawbox=x={r.x}:y={r.y}:w={r.width}:h={r.height}:color={c}:t=fill")
+              mp4_path = out_dir / "persiancraft_preview_1080x1920.mp4"
+              cmd = [
+                  "ffmpeg", "-y",
+                  "-f", "lavfi", "-i", f"color=c=#0f172a:s=1080x1920:r={fps}:d={dur_sec}",
+                  "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={dur_sec}",
+                  "-vf", ",".join(filters),
+                  "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                  "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                  "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+                  "-movflags", "+faststart",
+                  str(mp4_path),
+              ]
+              subprocess.run(cmd, check=True)
+              mp4_status = f"rendered ({mp4_path.stat().st_size} bytes)"
+
+          summary_lines = [
+              "## PersianCraft Studio — Live GitHub Actions Run",
+              "",
+              f"- **Job ID:** `{res.job_id}` · **Stage:** `{res.final_stage.value}` · **QA Passed:** `{res.qa_passed}`",
+              f"- **Blocks:** `{res.blocks_total}` (Hook Block 0 isolated) · **Est. Credits (`eleven_v4_turbo`):** `{res.credits_estimated}` · **Spent (Dry-Run):** `{res.credits_spent}`",
+              f"- **Paid Placement Auto-Flagged:** `{res.composition_graph.auto_paid_placement_triggered}` · **Preview MP4:** `{mp4_status}`",
+              "",
+              "### Composed Video Layers (`1080x1920`)",
+              "| Layer ID | Type | Source | Z | Rect (`x,y,w,h`) | Safe-Zone |",
+              "|---|---|---|---:|---|---|",
+          ]
+          for ly in res.composition_graph.layers:
+              r = ly.rect
+              summary_lines.append(
+                  f"| `{ly.id}` | `{ly.layer_type.value}` | `{ly.source}` | `{ly.z_index}` | `{r.x},{r.y},{r.width}x{r.height}` | `{ly.safe_zone_ok}` |"
+              )
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              Path(summary_path).write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
+          print("\n".join(summary_lines))
+          PY
+
+      - name: Upload PersianCraft Preview Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: persiancraft-studio-preview
+          path: |
+            artifacts_out/composition_graph.json
+            artifacts_out/render_bundle.json
+            artifacts_out/export_manifest.json
+            artifacts_out/persiancraft_preview_1080x1920.mp4
+          retention-days: 7
