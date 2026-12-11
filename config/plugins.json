@@ -1,0 +1,156 @@
+{
+  "schema_version": "1.0",
+  "plugins": {
+    "interactive_handoff": {
+      "enabled": true,
+      "priority": 10,
+      "config": {
+        "include_hook_variants": true
+      }
+    },
+    "manual_editor": {
+      "enabled": true,
+      "priority": 20,
+      "config": {}
+    },
+    "elevenlabs_rest": {
+      "enabled": true,
+      "priority": 10,
+      "config": {
+        "default_model_fa": "eleven_v4_turbo",
+        "premium_model_fa": "eleven_v4",
+        "default_output_format": "pcm_24000",
+        "stereo_output_format": "opus_48000_128"
+      }
+    },
+    "elevenlabs_mcp": {
+      "enabled": false,
+      "priority": 20,
+      "config": {
+        "endpoint": "https://api.elevenlabs.io/v1/mcp",
+        "auth_scheme": "oauth2.1+cimd",
+        "daily_cap": 1000,
+        "two_take_warning": true,
+        "fallback_provider": "elevenlabs_rest",
+        "smoke_test_verified": false
+      }
+    },
+    "human_deepfilter": {
+      "enabled": true,
+      "priority": 30,
+      "config": {
+        "attenuation_limit_db": 18
+      }
+    },
+    "ava_82m": {
+      "enabled": true,
+      "priority": 40,
+      "config": {
+        "role": "day31_persian_fallback"
+      }
+    },
+    "tiny_ava_v2": {
+      "enabled": true,
+      "priority": 50,
+      "config": {
+        "role": "zero_credit_preview",
+        "evictable": true
+      }
+    },
+    "kokoro_82m": {
+      "enabled": true,
+      "priority": 60,
+      "config": {
+        "role": "english_local_mla"
+      }
+    },
+    "elevenlabs_native_ts": {
+      "enabled": true,
+      "priority": 10,
+      "config": {
+        "strip_brackets": true,
+        "duration_tolerance": 0.08
+      }
+    },
+    "mms_q8_onnx": {
+      "enabled": true,
+      "priority": 20,
+      "config": {
+        "quantization": "int8",
+        "isolate_subprocess": true
+      }
+    },
+    "hero_art": {
+      "enabled": true,
+      "priority": 10,
+      "config": {}
+    },
+    "real_photo_tasl": {
+      "enabled": true,
+      "priority": 20,
+      "config": {
+        "strict_commercial_licenses": true
+      }
+    },
+    "vector_motion": {
+      "enabled": true,
+      "priority": 30,
+      "config": {}
+    },
+    "user_upload": {
+      "enabled": true,
+      "priority": 40,
+      "config": {
+        "max_file_mb": 50
+      }
+    },
+    "builtin_overlay": {
+      "enabled": true,
+      "priority": 10,
+      "config": {
+        "sandbox": true
+      }
+    },
+    "sponsor_ad_overlay": {
+      "enabled": true,
+      "priority": 20,
+      "config": {
+        "sandbox": true,
+        "auto_disclosure_badge": true
+      }
+    },
+    "ffmpeg_two_pass_master": {
+      "enabled": true,
+      "priority": 10,
+      "config": {
+        "target_lufs": -14.0,
+        "true_peak_dbtp": -1.0,
+        "lra": 7.0,
+        "sample_rate_hz": 48000
+      }
+    },
+    "chrome158_cdp_ffmpeg": {
+      "enabled": true,
+      "priority": 10,
+      "config": {
+        "default_profile": "6gb_studio",
+        "maxrate": "8M",
+        "bufsize": "8M"
+      }
+    },
+    "deterministic_qa_critic": {
+      "enabled": true,
+      "priority": 10,
+      "config": {
+        "rules_file": "linter_rules.json"
+      }
+    },
+    "multi_platform_export": {
+      "enabled": true,
+      "priority": 10,
+      "config": {
+        "youtube_default_privacy": "private"
+      }
+    }
+  }
+}

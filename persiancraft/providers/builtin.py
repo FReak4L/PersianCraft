@@ -1,0 +1,72 @@
+"""Built-in 9-contract provider registration and hot-swappable JSON config application."""
+
+from __future__ import annotations
+
+from persiancraft.core.plugins import PluginRegistry
+from persiancraft.core.settings import Settings
+from persiancraft.providers.aligner import ElevenLabsNativeAligner, MmsOnnxQ8Aligner
+from persiancraft.providers.audio import FfmpegTwoPassAudioMaster
+from persiancraft.providers.director import InteractiveHandoffDirector, ManualEditorDirector
+from persiancraft.providers.export import MultiPlatformExportProvider
+from persiancraft.providers.media import (
+    HeroArtMediaProvider,
+    RealPhotoTaslProvider,
+    UserUploadMediaProvider,
+    VectorMotionProvider,
+)
+from persiancraft.providers.overlays import BuiltinOverlayProvider, SponsorAdOverlayProvider
+from persiancraft.providers.qa import DeterministicQaCritic
+from persiancraft.providers.render import Chrome158CdpFfmpegBackend
+from persiancraft.providers.voice import (
+    Ava82mFallbackProvider,
+    ElevenLabsMcpVoiceProvider,
+    ElevenLabsRestVoiceProvider,
+    HumanDeepFilterProvider,
+    Kokoro82mEnglishProvider,
+    TinyAvaPreviewProvider,
+)
+
+
+def register_builtin_plugins(
+    registry: PluginRegistry,
+    settings: Settings,
+) -> PluginRegistry:
+    """Register all built-in plugins across all 9 PluginKinds and apply config/plugins.json."""
+    builtin_plugins = [
+        # 1. Director
+        InteractiveHandoffDirector(),
+        ManualEditorDirector(),
+        # 2. Voice
+        ElevenLabsRestVoiceProvider(settings=settings),
+        ElevenLabsMcpVoiceProvider(settings=settings),
+        HumanDeepFilterProvider(),
+        Ava82mFallbackProvider(),
+        TinyAvaPreviewProvider(),
+        Kokoro82mEnglishProvider(),
+        # 3. Aligner
+        ElevenLabsNativeAligner(),
+        MmsOnnxQ8Aligner(),
+        # 4. Media
+        HeroArtMediaProvider(),
+        RealPhotoTaslProvider(),
+        VectorMotionProvider(),
+        UserUploadMediaProvider(),
+        # 5. Overlay
+        BuiltinOverlayProvider(),
+        SponsorAdOverlayProvider(),
+        # 6. Audio Master
+        FfmpegTwoPassAudioMaster(),
+        # 7. Render
+        Chrome158CdpFfmpegBackend(settings=settings),
+        # 8. QA Critic
+        DeterministicQaCritic(settings=settings),
+        # 9. Export
+        MultiPlatformExportProvider(),
+    ]
+
+    for plugin in builtin_plugins:
+        registry.register(plugin, replace=True)
+
+    plugins_config = settings.resolved_config_dir() / "plugins.json"
+    registry.apply_config_file(plugins_config)
+    return registry

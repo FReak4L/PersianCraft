@@ -1,0 +1,55 @@
+{
+  "schema_version": "1.0",
+  "default_model_fa": "eleven_v4_turbo",
+  "premium_model_fa": "eleven_v4",
+  "default_model_en": "eleven_v4_turbo",
+  "preview_provider": "tiny_ava_v2",
+  "english_local_fallback": "kokoro_82m",
+  "fallback_chain": [
+    "elevenlabs_rest",
+    "elevenlabs_mcp",
+    "human_deepfilter",
+    "ava_82m",
+    "tiny_ava_v2"
+  ],
+  "tiers": [
+    {
+      "tier": 1,
+      "provider_id": "elevenlabs_rest",
+      "enabled": true,
+      "purpose": "Primary Persian & English cloud TTS with timestamps, dialogue, and SFX v3",
+      "requires_network": true
+    },
+    {
+      "tier": 1.5,
+      "provider_id": "elevenlabs_mcp",
+      "enabled": false,
+      "purpose": "Official MCP promo tier (disabled until OAuth 2.1 + CIMD smoke test passes)",
+      "requires_network": true,
+      "daily_cap": 1000,
+      "two_take_warning": true,
+      "fallback_provider": "elevenlabs_rest"
+    },
+    {
+      "tier": 2,
+      "provider_id": "human_deepfilter",
+      "enabled": true,
+      "purpose": "Creator recorded microphone voice cleaned offline via DeepFilterNet3",
+      "requires_network": false
+    },
+    {
+      "tier": 3,
+      "provider_id": "ava_82m",
+      "enabled": true,
+      "purpose": "Offline Day-31 Persian neural TTS fallback (zero cloud credits)",
+      "requires_network": false
+    },
+    {
+      "tier": 4,
+      "provider_id": "tiny_ava_v2",
+      "enabled": true,
+      "purpose": "Ultra-fast zero-credit local Persian preview voice (evictable under RAM pressure)",
+      "requires_network": false
+    }
+  ]
+}

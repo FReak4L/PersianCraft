@@ -1,0 +1,25 @@
+{
+  "schema_version": "1.0",
+  "id": "retro_desk",
+  "name": "Retro Creator Desk",
+  "description": "Warm analog documentary desk aesthetic with subtle film grain and amber highlights",
+  "palette": {
+    "background": "#1A1410",
+    "surface": "#2A2018",
+    "primary": "#F59E0B",
+    "accent": "#10B981",
+    "text_primary": "#FEF3C7",
+    "text_muted": "#D6C5B3"
+  },
+  "canvas_effects": {
+    "paper_grain_opacity": 0.18,
+    "vignette_strength": 0.35,
+    "scanline_opacity": 0.06,
+    "drop_shadow": "0 12px 28px rgba(0, 0, 0, 0.55)"
+  },
+  "motion": {
+    "default_transition": "warm_dissolve",
+    "easing": "cubic-bezier(0.4, 0, 0.2, 1)",
+    "camera_presets": ["static", "slow_push_105", "desk_pan_lr", "focus_rack"]
+  }
+}

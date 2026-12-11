@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0",
+  "id": "cutaway",
+  "name": "Cutaway Collage",
+  "description": "High-energy paper-cutout editorial style with bold borders and snappy pop transitions",
+  "palette": {
+    "background": "#12131A",
+    "surface": "#1E2230",
+    "primary": "#FACC15",
+    "accent": "#F43F5E",
+    "text_primary": "#F8FAFC",
+    "text_muted": "#CBD5E1"
+  },
+  "canvas_effects": {
+    "paper_grain_opacity": 0.14,
+    "vignette_strength": 0.25,
+    "drop_shadow": "0 14px 32px rgba(0, 0, 0, 0.45)"
+  },
+  "motion": {
+    "default_transition": "paper_snap",
+    "easing": "cubic-bezier(0.22, 1, 0.36, 1)",
+    "camera_presets": ["static", "punch_in_108", "tilt_left_3deg", "tilt_right_3deg"]
+  }
+}

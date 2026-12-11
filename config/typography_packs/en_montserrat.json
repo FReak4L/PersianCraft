@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "id": "en_montserrat",
+  "name": "English Viral Montserrat",
+  "lang": "en",
+  "direction": "ltr",
+  "fonts": {
+    "headline": "Montserrat",
+    "caption": "Montserrat",
+    "mono": "JetBrains Mono"
+  },
+  "sizes_px": {
+    "headline": 82,
+    "caption": 56,
+    "badge": 32
+  },
+  "colors": {
+    "text": "#FFFFFF",
+    "active_word": "#22C55E",
+    "stroke": "#09090B",
+    "pill_bg": "rgba(9, 9, 11, 0.76)"
+  },
+  "layout": {
+    "stroke_width_px": 6,
+    "line_height": 1.2,
+    "max_chars_per_line": 32,
+    "max_lines": 2,
+    "uppercase_captions": true,
+    "caption_y_px": 1240
+  }
+}

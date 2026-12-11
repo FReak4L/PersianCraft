@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "id": "fa_bold_lalezar",
+  "name": "Persian Bold Lalezar",
+  "lang": "fa",
+  "direction": "rtl",
+  "fonts": {
+    "headline": "Lalezar",
+    "caption": "Vazirmatn",
+    "mono": "Vazirmatn"
+  },
+  "sizes_px": {
+    "headline": 84,
+    "caption": 58,
+    "badge": 34
+  },
+  "colors": {
+    "text": "#FFFFFF",
+    "active_word": "#FACC15",
+    "stroke": "#0F172A",
+    "pill_bg": "rgba(15, 23, 42, 0.78)"
+  },
+  "layout": {
+    "stroke_width_px": 6,
+    "line_height": 1.35,
+    "max_chars_per_line": 26,
+    "max_lines": 2,
+    "caption_y_px": 1220
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0",
+  "id": "blueprint_puppet",
+  "name": "Blueprint Puppet Studio",
+  "description": "Clean technical blueprint grid with cyan callouts and 2D lip-synced narrator puppet rig",
+  "palette": {
+    "background": "#0B1F3A",
+    "surface": "#122C50",
+    "primary": "#38BDF8",
+    "accent": "#F97316",
+    "text_primary": "#F8FAFC",
+    "text_muted": "#94A3B8"
+  },
+  "canvas_effects": {
+    "grid_size_px": 48,
+    "grid_color": "rgba(56, 189, 248, 0.12)",
+    "vignette_strength": 0.2,
+    "drop_shadow": "0 10px 24px rgba(2, 6, 23, 0.5)"
+  },
+  "puppet_defaults": {
+    "anchor_x": 540,
+    "anchor_y": 1120,
+    "scale": 1.0,
+    "lip_sync_mode": "word_timeline_v1"
+  },
+  "motion": {
+    "default_transition": "blueprint_wipe",
+    "easing": "cubic-bezier(0.16, 1, 0.3, 1)",
+    "camera_presets": ["static", "zoom_callout", "pan_schematic", "puppet_closeup"]
+  }
+}

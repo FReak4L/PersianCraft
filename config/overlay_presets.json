@@ -1,0 +1,170 @@
+{
+  "schema_version": "1.0",
+  "presets": {
+    "channel_watermark_tl": {
+      "id": "channel_watermark_tl",
+      "layer_type": "watermark",
+      "plugin_id": "builtin_overlay",
+      "enabled": true,
+      "z_index": 60,
+      "anchor": "top_left",
+      "margin_x": 64,
+      "margin_y": 260,
+      "opacity": 0.72,
+      "safe_zone_policy": "strict",
+      "animation_preset": "fade_in",
+      "is_paid_promotion": false,
+      "props": {
+        "label": "@PersianCraft",
+        "max_width_px": 220,
+        "max_height_px": 72
+      }
+    },
+    "channel_watermark_tr": {
+      "id": "channel_watermark_tr",
+      "layer_type": "watermark",
+      "plugin_id": "builtin_overlay",
+      "enabled": true,
+      "z_index": 60,
+      "anchor": "top_right",
+      "margin_x": 180,
+      "margin_y": 260,
+      "opacity": 0.72,
+      "safe_zone_policy": "strict",
+      "animation_preset": "fade_in",
+      "is_paid_promotion": false,
+      "props": {
+        "label": "@PersianCraft",
+        "max_width_px": 220,
+        "max_height_px": 72
+      }
+    },
+    "sponsor_lower_third": {
+      "id": "sponsor_lower_third",
+      "layer_type": "sponsor_banner",
+      "plugin_id": "sponsor_ad_overlay",
+      "enabled": true,
+      "z_index": 75,
+      "anchor": "bottom_left",
+      "rect": {
+        "x": 64,
+        "y": 1160,
+        "width": 780,
+        "height": 140
+      },
+      "margin_x": 64,
+      "margin_y": 560,
+      "opacity": 0.96,
+      "safe_zone_policy": "strict",
+      "animation_preset": "slide_up_fade",
+      "is_paid_promotion": true,
+      "audio_duck_db": -6.0,
+      "props": {
+        "sponsor_name": "Sponsor",
+        "cta_text": "Use promo code in description",
+        "promo_code": "CRAFT10",
+        "disclosure_label": "Paid Promotion"
+      }
+    },
+    "midroll_ad_card": {
+      "id": "midroll_ad_card",
+      "layer_type": "midroll_ad",
+      "plugin_id": "sponsor_ad_overlay",
+      "enabled": true,
+      "z_index": 85,
+      "anchor": "center",
+      "rect": {
+        "x": 90,
+        "y": 640,
+        "width": 780,
+        "height": 440
+      },
+      "margin_x": 90,
+      "margin_y": 300,
+      "opacity": 0.98,
+      "safe_zone_policy": "strict",
+      "animation_preset": "pop_scale",
+      "is_paid_promotion": true,
+      "audio_duck_db": -8.0,
+      "props": {
+        "sponsor_name": "Sponsor",
+        "headline": "Special Offer",
+        "cta_text": "Link in bio",
+        "disclosure_label": "Sponsored"
+      }
+    },
+    "qr_promo_corner": {
+      "id": "qr_promo_corner",
+      "layer_type": "qr_promo",
+      "plugin_id": "sponsor_ad_overlay",
+      "enabled": true,
+      "z_index": 80,
+      "anchor": "top_left",
+      "rect": {
+        "x": 64,
+        "y": 260,
+        "width": 220,
+        "height": 260
+      },
+      "margin_x": 64,
+      "margin_y": 260,
+      "opacity": 0.96,
+      "safe_zone_policy": "strict",
+      "animation_preset": "fade_in_out",
+      "is_paid_promotion": true,
+      "props": {
+        "qr_target_url": "https://example.com",
+        "caption": "Scan now"
+      }
+    },
+    "subscribe_endcard": {
+      "id": "subscribe_endcard",
+      "layer_type": "cta_endcard",
+      "plugin_id": "builtin_overlay",
+      "enabled": true,
+      "z_index": 90,
+      "anchor": "center",
+      "rect": {
+        "x": 110,
+        "y": 720,
+        "width": 740,
+        "height": 340
+      },
+      "margin_x": 110,
+      "margin_y": 300,
+      "opacity": 0.98,
+      "safe_zone_policy": "strict",
+      "animation_preset": "pop_scale",
+      "is_paid_promotion": false,
+      "props": {
+        "headline": "Subscribe for Part 2",
+        "button_label": "Follow & Bell"
+      }
+    },
+    "top_progress_bar": {
+      "id": "top_progress_bar",
+      "layer_type": "progress_bar",
+      "plugin_id": "builtin_overlay",
+      "enabled": true,
+      "z_index": 95,
+      "anchor": "top_center",
+      "rect": {
+        "x": 0,
+        "y": 0,
+        "width": 1080,
+        "height": 10
+      },
+      "margin_x": 0,
+      "margin_y": 0,
+      "opacity": 0.92,
+      "safe_zone_policy": "exempt",
+      "animation_preset": "linear_progress",
+      "is_paid_promotion": false,
+      "props": {
+        "track_color": "rgba(255,255,255,0.22)",
+        "fill_color": "#38BDF8",
+        "height_px": 10
+      }
+    }
+  }
+}

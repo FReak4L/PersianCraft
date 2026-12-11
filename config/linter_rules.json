@@ -1,0 +1,106 @@
+{
+  "schema_version": "1.0",
+  "rules": {
+    "R01_BEAT_DURATION_BOUNDS": {
+      "enabled": true,
+      "severity": "WARN",
+      "min_ms": 1200,
+      "max_ms": 4500,
+      "hard_max_ms": 12000
+    },
+    "R02_HOOK_DURATION_LIMIT": {
+      "enabled": true,
+      "severity": "ERROR",
+      "require_first_beat_hook": true,
+      "max_hook_ms": 3500
+    },
+    "R03_TOTAL_DURATION_BAND": {
+      "enabled": true,
+      "severity": "WARN",
+      "bands": {
+        "fast_viral": { "min_ms": 12000, "max_ms": 45000 },
+        "deep_explainer": { "min_ms": 40000, "max_ms": 90000 }
+      }
+    },
+    "R04_DUAL_TRACK_PERSIAN_SANITY": {
+      "enabled": true,
+      "severity": "ERROR",
+      "max_display_chars": 180,
+      "max_tts_chars": 360,
+      "forbid_audio_tags_in_display": true
+    },
+    "R05_WORDS_PER_SECOND_PACING": {
+      "enabled": true,
+      "severity": "WARN",
+      "min_wps": 1.2,
+      "max_wps": 4.8
+    },
+    "R06_SAFE_ZONE_COMPLIANCE": {
+      "enabled": true,
+      "severity": "ERROR",
+      "fail_on_strict": true,
+      "warn_on_warn_policy": true
+    },
+    "R07_TASL_LICENSE_COMPLIANCE": {
+      "enabled": true,
+      "severity": "ERROR",
+      "allowed_licenses": [
+        "CC0-1.0",
+        "CC-BY-4.0",
+        "CC-BY-3.0",
+        "Pexels",
+        "Pixabay",
+        "Unsplash",
+        "Public-Domain"
+      ],
+      "forbidden_tokens": ["NC", "ND", "ALL-RIGHTS-RESERVED"]
+    },
+    "R08_PAID_PROMOTION_DISCLOSURE": {
+      "enabled": true,
+      "severity": "ERROR",
+      "require_flag_when_ad_layer_present": true
+    },
+    "R09_SYNTHETIC_MEDIA_DISCLOSURE": {
+      "enabled": true,
+      "severity": "WARN",
+      "require_studio_confirmation_when_applicable": true
+    },
+    "R10_CAPTION_LINE_LENGTH": {
+      "enabled": true,
+      "severity": "WARN",
+      "max_chars_per_line_fa": 28,
+      "max_chars_per_line_en": 34,
+      "max_lines": 2
+    },
+    "R11_THUMBNAIL_WCAG_CONTRAST": {
+      "enabled": true,
+      "severity": "ERROR",
+      "min_ratio_normal": 4.5,
+      "min_ratio_large": 3.0
+    },
+    "R12_AUDIO_LOUDNESS_AND_ATEMPO": {
+      "enabled": true,
+      "severity": "WARN",
+      "target_lufs_min": -16.0,
+      "target_lufs_max": -12.0,
+      "atempo_min": 0.9,
+      "atempo_max": 1.2
+    },
+    "R13_OVERLAY_CONCURRENCY_AND_OPACITY": {
+      "enabled": true,
+      "severity": "WARN",
+      "max_concurrent_overlays": 5,
+      "min_readable_opacity": 0.35
+    },
+    "R14_AUDIO_BLOCK_CREDIT_GUARD": {
+      "enabled": true,
+      "severity": "ERROR",
+      "max_total_tts_chars": 2500
+    },
+    "R15_ALIGNMENT_TIMELINE_MONOTONICITY": {
+      "enabled": true,
+      "severity": "ERROR",
+      "duration_tolerance": 0.08
+    }
+  }
+}

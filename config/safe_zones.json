@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0",
+  "canvas": {
+    "width": 1080,
+    "height": 1920
+  },
+  "profiles": {
+    "youtube_shorts": {
+      "safe_area": {
+        "x": 48,
+        "y": 220,
+        "width": 884,
+        "height": 1240
+      },
+      "blocked_zones": {
+        "top_chrome": { "x": 0, "y": 0, "width": 1080, "height": 220 },
+        "right_actions": { "x": 932, "y": 900, "width": 148, "height": 560 },
+        "bottom_meta": { "x": 0, "y": 1460, "width": 1080, "height": 460 }
+      }
+    },
+    "instagram_reels": {
+      "safe_area": {
+        "x": 54,
+        "y": 240,
+        "width": 866,
+        "height": 1200
+      },
+      "blocked_zones": {
+        "top_chrome": { "x": 0, "y": 0, "width": 1080, "height": 240 },
+        "right_actions": { "x": 920, "y": 960, "width": 160, "height": 480 },
+        "bottom_meta": { "x": 0, "y": 1440, "width": 1080, "height": 480 }
+      }
+    },
+    "tiktok": {
+      "safe_area": {
+        "x": 60,
+        "y": 250,
+        "width": 840,
+        "height": 1120
+      },
+      "blocked_zones": {
+        "top_chrome": { "x": 0, "y": 0, "width": 1080, "height": 250 },
+        "right_actions": { "x": 900, "y": 820, "width": 180, "height": 550 },
+        "bottom_meta": { "x": 0, "y": 1370, "width": 1080, "height": 550 }
+      }
+    },
+    "universal": {
+      "safe_area": {
+        "x": 60,
+        "y": 250,
+        "width": 840,
+        "height": 1120
+      },
+      "blocked_zones": {
+        "top_chrome": { "x": 0, "y": 0, "width": 1080, "height": 250 },
+        "right_actions": { "x": 900, "y": 820, "width": 180, "height": 550 },
+        "bottom_meta": { "x": 0, "y": 1370, "width": 1080, "height": 550 }
+      }
+    }
+  }
+}
