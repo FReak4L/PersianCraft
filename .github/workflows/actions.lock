@@ -1,0 +1,57 @@
+# GitHub Actions dependency lockfile (schema v0.0.3)
+# Verified against live GitHub repository IDs and immutable commit SHAs.
+version: 'v0.0.3'
+
+workflows:
+  '.github/workflows/ci.yml':
+    - 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
+    - 'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020'
+    - 'astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86'
+    - 'gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7'
+  '.github/workflows/nightly-deep-qa.yml':
+    - 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
+    - 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02'
+    - 'astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86'
+  '.github/workflows/release-please.yml':
+    - 'googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071'
+  '.github/workflows/render-studio.yml':
+    - 'actions/checkout@11d5960a326750d5838078e36cf38b85af677262'
+    - 'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02'
+    - 'astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86'
+
+dependencies:
+  'actions/checkout@11d5960a326750d5838078e36cf38b85af677262':
+    ref: 'v4'
+    commit: 'sha1-11d5960a326750d5838078e36cf38b85af677262'
+    owner_id: 44036562
+    repo_id: 197814629
+
+  'actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020':
+    ref: 'v4'
+    commit: 'sha1-49933ea5288caeca8642d1e84afbd3f7d6820020'
+    owner_id: 44036562
+    repo_id: 189476904
+
+  'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02':
+    ref: 'v4'
+    commit: 'sha1-ea165f8d65b6e75b540449e92b4886f43607fa02'
+    owner_id: 44036562
+    repo_id: 192625955
+
+  'astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86':
+    ref: 'v5'
+    commit: 'sha1-d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86'
+    owner_id: 115962839
+    repo_id: 846733598
+
+  'gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7':
+    ref: 'v2'
+    commit: 'sha1-ff98106e4c7b2bc287b24eaf42907196329070c7'
+    owner_id: 90395851
+    repo_id: 242854909
+
+  'googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071':
+    ref: 'v4'
+    commit: 'sha1-5c625bfb5d1ff62eadeeb3772007f7f66fdcf071'
+    owner_id: 16785467
+    repo_id: 262236530

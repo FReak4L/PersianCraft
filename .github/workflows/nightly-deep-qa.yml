@@ -1,0 +1,63 @@
+name: Nightly Deep QA & Supply-Chain Audit
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly-deep-qa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  deep-qa-and-sbom:
+    name: Deep Fuzzing, OSV-Scanner & CycloneDX SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12 & sync locked dev dependencies
+        run: |
+          uv python install 3.12
+          uv sync --frozen --python 3.12 --extra dev
+
+      - name: Run Deep Schemathesis v4 OpenAPI Fuzzing
+        env:
+          PERSIANCRAFT_FUZZ_EXAMPLES: "20"
+        run: .venv/bin/pytest -v tests/contract/test_openapi_fuzz.py
+
+      - name: Run Hypothesis Property & Stateful Tests
+        run: .venv/bin/pytest -v tests/property/test_persian_and_graph_props.py
+
+      - name: Run OSV-Scanner Dependency Vulnerability Audit
+        run: |
+          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
+          "$(go env GOPATH)/bin/osv-scanner" scan --lockfile=uv.lock
+
+      - name: Generate CycloneDX 1.5 SBOM from uv.lock
+        run: |
+          mkdir -p artifacts_sbom
+          uv export \
+            --frozen \
+            --all-extras \
+            --format cyclonedx1.5 \
+            --preview-features sbom-export \
+            --output-file artifacts_sbom/persiancraft-sbom.cdx.json
+
+      - name: Upload CycloneDX SBOM Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: persiancraft-cyclonedx-sbom
+          path: artifacts_sbom/persiancraft-sbom.cdx.json
+          retention-days: 30
