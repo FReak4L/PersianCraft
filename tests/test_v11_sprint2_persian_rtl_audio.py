@@ -307,7 +307,7 @@ def test_parsinorm_units_km_ordinals_standalone_numbers_and_loanwords_tts_only()
         "SaaS": "سَس",
         "Shorts": "شورتس",
         "YouTube": "یوتیوب",
-        "Cloud": "کلود",
+        "Cloud": "کلاود",
     }
     for term, expected_fa in loan_samples.items():
         assert expected_fa in verb.verbalize(f"سرویس {term} عالیه")
