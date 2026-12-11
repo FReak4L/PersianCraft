@@ -142,14 +142,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         ensure_structured_logging()
         app.state.container = build_container(cfg)
+        app.state.container.cas.gc_unreferenced()
         yield
         app.state.container.db.wal_checkpoint()
 
+    is_prod = cfg.env == "production"
     app = FastAPI(
         title=cfg.app_name,
         version=__version__,
         description="Ultra-modular standalone Persian-first Shorts Studio Control Plane",
         lifespan=lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
     ensure_structured_logging()
     app.state.metrics = MetricsRegistry()

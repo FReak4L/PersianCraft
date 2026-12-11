@@ -317,6 +317,20 @@ class Database:
             ).fetchone()
             max_ver = int(max_row["v"]) if max_row else 0
             conn.execute(f"PRAGMA user_version = {max_ver};")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS revoked_tokens (
+                    nonce TEXT PRIMARY KEY,
+                    expires_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_revoked_tokens_expires
+                    ON revoked_tokens(expires_at)
+                """
+            )
 
     @staticmethod
     def discover_paired_migrations(migrations_dir: Path) -> list[dict[str, Any]]:
@@ -994,6 +1008,47 @@ class Database:
             return [dict(r) for r in rows]
         finally:
             conn.close()
+
+    # ------------------------------------------------------------------
+    # Durable Session Token Revocation
+    # ------------------------------------------------------------------
+    def revoke_token(self, nonce: str, expires_at: float) -> None:
+        """Persist a revoked session token nonce until `expires_at` (epoch seconds)."""
+        if not nonce:
+            return
+        now = time.time()
+        with self.transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM revoked_tokens WHERE expires_at <= ?", (now,))
+            conn.execute(
+                """
+                INSERT INTO revoked_tokens(nonce, expires_at)
+                VALUES (?, ?)
+                ON CONFLICT(nonce) DO UPDATE SET expires_at = excluded.expires_at
+                """,
+                (nonce, float(expires_at)),
+            )
+
+    def is_token_revoked(self, nonce: str, now: float | None = None) -> bool:
+        """Return True iff `nonce` is revoked and has not expired at `now`."""
+        if not nonce:
+            return False
+        ts = time.time() if now is None else float(now)
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM revoked_tokens WHERE nonce = ? AND expires_at > ?",
+                (nonce, ts),
+            ).fetchone()
+            return row is not None
+        finally:
+            conn.close()
+
+    def prune_revoked_tokens(self, now: float | None = None) -> int:
+        """Delete expired rows from revoked_tokens and return the number deleted."""
+        ts = time.time() if now is None else float(now)
+        with self.transaction(immediate=True) as conn:
+            cur = conn.execute("DELETE FROM revoked_tokens WHERE expires_at <= ?", (ts,))
+            return int(cur.rowcount)
 
     # ------------------------------------------------------------------
     # WAL Maintenance & Online Backup

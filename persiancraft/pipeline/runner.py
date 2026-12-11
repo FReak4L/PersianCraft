@@ -7,7 +7,7 @@ import contextlib
 import inspect
 import re
 import uuid
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -110,6 +110,8 @@ def _sanitize_cas_ext(raw_ext: str) -> str:
         return "opus"
     if cleaned.startswith("mp3"):
         return "mp3"
+    if cleaned.startswith("wav"):
+        return "wav"
     return "flac"
 
 
@@ -153,8 +155,14 @@ def _normalize_synthesis_output(
             )
         alignment = raw.get("alignment")
         alignment_dict = dict(alignment) if isinstance(alignment, dict) else {}
-        credits_val = raw.get("actual_credits", default_credits)
-        ext_val = _sanitize_cas_ext(str(raw.get("ext", default_ext)))
+        raw_credits = raw.get("actual_credits")
+        if raw_credits is None:
+            raw_credits = raw.get("credits_spent")
+        credits_val = default_credits if raw_credits is None else raw_credits
+        raw_ext = raw.get("ext")
+        if not raw_ext:
+            raw_ext = raw.get("output_format") or default_ext
+        ext_val = _sanitize_cas_ext(str(raw_ext))
         meta_val = raw.get("meta")
         meta_dict = dict(meta_val) if isinstance(meta_val, dict) else {}
         return bytes(audio_b), alignment_dict, int(credits_val), ext_val, meta_dict
@@ -214,7 +222,7 @@ class ModularPipelineRunner:
     def __init__(self, container: StudioContainer, *, max_jobs: int = 200) -> None:
         self.container = container
         self._max_jobs = max(1, max_jobs)
-        self._job_events: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
+        self._job_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._cache_key_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
 
     def get_job_events(self, job_id: str) -> list[dict[str, Any]]:
@@ -261,7 +269,7 @@ class ModularPipelineRunner:
             self._job_events.move_to_end(job_id)
             self._job_events[job_id].append(safe_event)
         else:
-            self._job_events[job_id] = [safe_event]
+            self._job_events[job_id] = deque([safe_event], maxlen=256)
             while len(self._job_events) > self._max_jobs:
                 self._job_events.popitem(last=False)
         run_events.append(safe_event)
@@ -568,15 +576,15 @@ class ModularPipelineRunner:
         step_key = f"audio_block_{block.block_index}"
 
         async with self._get_cache_key_lock(block.cache_key):
-            in_cas = self.container.cas.has(block.cache_key)
-            cas_entry = self.container.cas.get_entry(block.cache_key) if in_cas else None
+            cas_entry = self.container.cas.get_entry(block.cache_key)
             is_cas_hit = (
-                in_cas
-                and cas_entry is not None
+                cas_entry is not None
                 and str(cas_entry.get("key", "")) == block.cache_key
             )
 
             if is_cas_hit and cas_entry is not None:
+                if block.is_hook_block and not cas_entry.get("pinned"):
+                    self.container.cas.set_pinned(block.cache_key, True)
                 audio_path_str = str(cas_entry["audio_path"])
                 alignment_data = cas_entry["alignment"]
 
@@ -766,93 +774,102 @@ class ModularPipelineRunner:
             )
 
             committed = False
-            try:
-                self._persist_step(
-                    job_id,
-                    step_key,
-                    JobStage.CALLING_CLOUD,
-                    {
-                        "block_index": block.block_index,
-                        "cache_key": block.cache_key,
-                        "reservation_id": reservation_id,
-                        "provider": voice_provider.manifest.id,
-                    },
-                )
-                self._record_event(
-                    job_id,
-                    "audio_block_calling_cloud",
-                    stage=JobStage.CALLING_CLOUD.value,
-                    run_events=run_events,
-                    block_index=block.block_index,
-                    provider=voice_provider.manifest.id,
-                )
-
-                raw_output = await self._invoke_synthesizer(
-                    block, spec, voice_provider, synthesizer
-                )
-                audio_bytes, alignment_dict, actual_credits, block_ext, extra_meta = (
-                    _normalize_synthesis_output(
-                        raw_output,
-                        default_credits=block_est,
-                        default_ext=default_ext,
+            with (
+                self.container.ledger.track_active_job(job_id),
+                self.container.ledger.track_active_job(reservation_id),
+            ):
+                try:
+                    self._persist_step(
+                        job_id,
+                        step_key,
+                        JobStage.CALLING_CLOUD,
+                        {
+                            "block_index": block.block_index,
+                            "cache_key": block.cache_key,
+                            "reservation_id": reservation_id,
+                            "provider": voice_provider.manifest.id,
+                        },
                     )
-                )
+                    self._record_event(
+                        job_id,
+                        "audio_block_calling_cloud",
+                        stage=JobStage.CALLING_CLOUD.value,
+                        run_events=run_events,
+                        block_index=block.block_index,
+                        provider=voice_provider.manifest.id,
+                    )
 
-                cas_entry = self.container.cas.put_atomic(
-                    key=block.cache_key,
-                    audio_bytes=audio_bytes,
-                    alignment_dict=alignment_dict,
-                    meta_dict={
-                        "project_id": project_id,
-                        "job_id": job_id,
-                        "block_index": block.block_index,
-                        "is_hook_block": block.is_hook_block,
-                        "beat_ids": block.beat_ids,
-                        "provider": voice_provider.manifest.id,
-                        "model_id": block.model_id,
-                        "voice_id": block.voice_id,
-                        **extra_meta,
-                    },
-                    ext=block_ext,
-                    pinned=True,
-                )
+                    raw_output = await self._invoke_synthesizer(
+                        block, spec, voice_provider, synthesizer
+                    )
+                    audio_bytes, alignment_dict, actual_credits, block_ext, extra_meta = (
+                        _normalize_synthesis_output(
+                            raw_output,
+                            default_credits=block_est,
+                            default_ext=default_ext,
+                        )
+                    )
 
-                self.container.ledger.commit(reservation_id, actual_credits)
-                committed = True
-            except Exception as exc:
-                if not committed:
-                    with contextlib.suppress(CreditGovernorError):
-                        self.container.ledger.release(reservation_id)
-                self._persist_step(
-                    job_id,
-                    step_key,
-                    JobStage.FAILED,
-                    {
-                        "block_index": block.block_index,
-                        "cache_key": block.cache_key,
-                        "reservation_id": reservation_id,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                    },
-                )
-                self._record_event(
-                    job_id,
-                    "audio_block_failed",
-                    stage=JobStage.FAILED.value,
-                    run_events=run_events,
-                    block_index=block.block_index,
-                    reservation_id=reservation_id,
-                    error_type=type(exc).__name__,
-                    error=str(exc),
-                )
-                if isinstance(exc, (PipelineExecutionError, CreditGovernorError)):
-                    raise
-                raise PipelineExecutionError(
-                    f"Audio block {block.block_index} synthesis failed: {exc}",
-                    status_code=422,
-                    code="audio_synthesis_failed",
-                    details={"block_index": block.block_index, "error_type": type(exc).__name__},
-                ) from exc
+                    cas_entry = self.container.cas.put_atomic(
+                        key=block.cache_key,
+                        audio_bytes=audio_bytes,
+                        alignment_dict=alignment_dict,
+                        meta_dict={
+                            "project_id": project_id,
+                            "job_id": job_id,
+                            "block_index": block.block_index,
+                            "is_hook_block": block.is_hook_block,
+                            "beat_ids": block.beat_ids,
+                            "provider": voice_provider.manifest.id,
+                            "model_id": block.model_id,
+                            "voice_id": block.voice_id,
+                            **extra_meta,
+                        },
+                        ext=block_ext,
+                        pinned=block.is_hook_block,
+                    )
+
+                    self.container.ledger.commit(reservation_id, actual_credits)
+                    committed = True
+                except BaseException as exc:
+                    if not committed:
+                        with contextlib.suppress(CreditGovernorError):
+                            self.container.ledger.release(reservation_id)
+                    if not isinstance(exc, Exception):
+                        raise
+                    self._persist_step(
+                        job_id,
+                        step_key,
+                        JobStage.FAILED,
+                        {
+                            "block_index": block.block_index,
+                            "cache_key": block.cache_key,
+                            "reservation_id": reservation_id,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
+                    self._record_event(
+                        job_id,
+                        "audio_block_failed",
+                        stage=JobStage.FAILED.value,
+                        run_events=run_events,
+                        block_index=block.block_index,
+                        reservation_id=reservation_id,
+                        error_type=type(exc).__name__,
+                        error=str(exc),
+                    )
+                    if isinstance(exc, (PipelineExecutionError, CreditGovernorError)):
+                        raise
+                    raise PipelineExecutionError(
+                        f"Audio block {block.block_index} synthesis failed: {exc}",
+                        status_code=422,
+                        code="audio_synthesis_failed",
+                        details={
+                            "block_index": block.block_index,
+                            "error_type": type(exc).__name__,
+                        },
+                    ) from exc
 
             audio_path_str = str(cas_entry["audio_path"])
             self._persist_step(
@@ -1033,10 +1050,11 @@ class ModularPipelineRunner:
             blocks,
             cached_keys,
             promo_mult=opts.promo_mult,
+            project_id=project_id,
         )
         uncached_credits = int(preflight["total_estimated_credits"])
 
-        # 4. Enforce Zero Autonomous Spend Guard.
+        # 4. Enforce Zero Autonomous Spend Guard & preflight feasibility BEFORE any spend.
         if not opts.dry_run and uncached_credits > opts.expected_max_credits:
             msg = (
                 f"Estimated credits ({uncached_credits}) exceed operator "
@@ -1069,6 +1087,100 @@ class ModularPipelineRunner:
                     "expected_max_credits": opts.expected_max_credits,
                 },
             )
+
+        if not opts.dry_run and not preflight["can_proceed"]:
+            reasons = list(preflight.get("reasons") or [])
+            if preflight.get("kill_switch_active") and preflight.get("uncached_count", 0) > 0:
+                exc_ks = KillSwitchActiveError(
+                    "Synthesis kill-switch is active; refusing to reserve credits"
+                )
+                self._persist_step(
+                    job_id,
+                    "preflight",
+                    JobStage.FAILED,
+                    {
+                        "reason": "kill_switch_active",
+                        "reasons": reasons,
+                    },
+                )
+                self._record_event(
+                    job_id,
+                    "credit_governor_rejected",
+                    stage=JobStage.FAILED.value,
+                    run_events=run_events,
+                    error_type=type(exc_ks).__name__,
+                    error=str(exc_ks),
+                )
+                raise exc_ks
+            msg = f"Preflight rejected: {'; '.join(reasons) or 'quota cap exceeded'}"
+            self._persist_step(
+                job_id,
+                "preflight",
+                JobStage.FAILED,
+                {
+                    "reason": "preflight_rejected",
+                    "reasons": reasons,
+                },
+            )
+            self._record_event(
+                job_id,
+                "preflight_rejected",
+                stage=JobStage.FAILED.value,
+                run_events=run_events,
+                reasons=reasons,
+            )
+            raise PipelineExecutionError(
+                msg,
+                status_code=409,
+                code="preflight_rejected",
+                details={"reasons": reasons},
+            )
+
+        # Contract 4 (pre-TTS): Validate media assets BEFORE paid cloud TTS so invalid media
+        # can never burn ElevenLabs credits.
+        media_plugins_used, media_validations = self._validate_media_assets(spec)
+        invalid_media = [item for item in media_validations if item.get("valid") is False]
+        if invalid_media:
+            self._persist_step(
+                job_id,
+                "media_ready",
+                JobStage.FAILED,
+                {
+                    "reason": "media_validation_failed",
+                    "invalid_count": len(invalid_media),
+                    "invalid_assets": invalid_media,
+                },
+            )
+            self._record_event(
+                job_id,
+                "media_validation_failed",
+                stage=JobStage.FAILED.value,
+                run_events=run_events,
+                invalid_count=len(invalid_media),
+            )
+            raise PipelineExecutionError(
+                f"Media asset validation failed for {len(invalid_media)} asset(s)",
+                status_code=422,
+                code="media_validation_failed",
+                details={"invalid_assets": invalid_media},
+            )
+
+        self._persist_step(
+            job_id,
+            "media_ready",
+            JobStage.MEDIA_READY,
+            {
+                "media_plugins": media_plugins_used,
+                "validated_assets": len(media_validations),
+            },
+        )
+        self._record_event(
+            job_id,
+            "media_ready",
+            stage=JobStage.MEDIA_READY.value,
+            run_events=run_events,
+            validated_assets=len(media_validations),
+        )
 
         # 5. Emit BEFORE_TTS_SPEND hook and process every semantic audio block.
         before_tts_payload, errs = await self.container.hooks.emit(
@@ -1145,51 +1257,6 @@ class ModularPipelineRunner:
                 run_events=run_events,
                 aligner_id=aligner_plugin.manifest.id,
                 word_count=len(word_timeline.words),
-            )
-
-            # Contract 4: Media validation (fail-fast on any invalid asset)
-            media_plugins_used, media_validations = self._validate_media_assets(spec)
-            invalid_media = [item for item in media_validations if item.get("valid") is False]
-            if invalid_media:
-                self._persist_step(
-                    job_id,
-                    "media_ready",
-                    JobStage.FAILED,
-                    {
-                        "reason": "media_validation_failed",
-                        "invalid_count": len(invalid_media),
-                        "invalid_assets": invalid_media,
-                    },
-                )
-                self._record_event(
-                    job_id,
-                    "media_validation_failed",
-                    stage=JobStage.FAILED.value,
-                    run_events=run_events,
-                    invalid_count=len(invalid_media),
-                )
-                raise PipelineExecutionError(
-                    f"Media asset validation failed for {len(invalid_media)} asset(s)",
-                    status_code=422,
-                    code="media_validation_failed",
-                    details={"invalid_assets": invalid_media},
-                )
-
-            self._persist_step(
-                job_id,
-                "media_ready",
-                JobStage.MEDIA_READY,
-                {
-                    "media_plugins": media_plugins_used,
-                    "validated_assets": len(media_validations),
-                },
-            )
-            self._record_event(
-                job_id,
-                "media_ready",
-                stage=JobStage.MEDIA_READY.value,
-                run_events=run_events,
-                validated_assets=len(media_validations),
             )
 
             # 6. Emit BEFORE_COMPOSE_LAYERS with dynamic extra_overlays -> compile -> AFTER.
@@ -1296,6 +1363,7 @@ class ModularPipelineRunner:
                 master_audio_path,
                 output_video_path,
                 profile=self.container.settings.runtime_profile,
+                audio_stream_copy=True,
             )
             if "-use_editlist" in ffmpeg_args:
                 raise PipelineExecutionError(

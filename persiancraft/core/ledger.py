@@ -3,15 +3,22 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import sqlite3
+import threading
+import time
 import uuid
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from persiancraft.core.db import Database, utc_now_iso
 from persiancraft.core.domain import AudioBlockSpec
 from persiancraft.core.settings import Settings
+
+logger = logging.getLogger(__name__)
 
 # Verified late-2026 ElevenLabs rate table (credits per character)
 ELEVENLABS_MODEL_RATES: dict[str, float] = {
@@ -115,6 +122,46 @@ class CreditLedger:
     def __init__(self, db: Database, settings: Settings) -> None:
         self.db = db
         self.settings = settings
+        self._reconcile_lock = threading.Lock()
+        self._last_reconcile_mono: float = 0.0
+        self._reconcile_interval_seconds: float = 30.0
+        self._active_job_counts: dict[str, int] = {}
+        self._active_job_ids: set[str] = set()
+
+    def register_active_job(self, job_id: str) -> None:
+        """Mark a job/project/reservation ID active so stale reconciliation skips it."""
+        if job_id:
+            with self._reconcile_lock:
+                self._active_job_counts[job_id] = self._active_job_counts.get(job_id, 0) + 1
+                self._active_job_ids.add(job_id)
+
+    def unregister_active_job(self, job_id: str) -> None:
+        """Unmark a previously active job/project/reservation ID."""
+        if job_id:
+            with self._reconcile_lock:
+                remaining = self._active_job_counts.get(job_id, 0) - 1
+                if remaining > 0:
+                    self._active_job_counts[job_id] = remaining
+                else:
+                    self._active_job_counts.pop(job_id, None)
+                    self._active_job_ids.discard(job_id)
+
+    @contextmanager
+    def track_active_job(self, job_id: str) -> Generator[None]:
+        """Keep `job_id` (or reservation/project ID) protected from stale reaping during work."""
+        self.register_active_job(job_id)
+        try:
+            yield
+        finally:
+            self.unregister_active_job(job_id)
+
+    def _maybe_reconcile_stale(self) -> int:
+        now_mono = time.monotonic()
+        with self._reconcile_lock:
+            if (now_mono - self._last_reconcile_mono) < self._reconcile_interval_seconds:
+                return 0
+            self._last_reconcile_mono = now_mono
+        return self.reconcile_stale_reservations()
 
     def estimate_tts_credits(
         self,
@@ -195,6 +242,7 @@ class CreditLedger:
 
     def daily_spent_or_reserved(self) -> int:
         """Return total credits COMMITTED or RESERVED within the rolling 24-hour window."""
+        self._maybe_reconcile_stale()
         conn = self.db.connect()
         try:
             return self._daily_spent_or_reserved_on_conn(conn)
@@ -237,6 +285,7 @@ class CreditLedger:
         """Compute pre-flight cost breakdown distinguishing CAS-cached (0 cr) vs uncached blocks."""
         cached_blocks: list[dict[str, Any]] = []
         uncached_blocks: list[dict[str, Any]] = []
+        seen_uncached_keys: set[str] = set()
         total_estimated_credits = 0
         saved_credits = 0
         oversized_block_indices: list[int] = []
@@ -248,7 +297,9 @@ class CreditLedger:
                 block.model_id,
                 promo_mult=promo_mult,
             )
-            if block.cache_key and block.cache_key in cached_keys:
+            if block.cache_key and (
+                block.cache_key in cached_keys or block.cache_key in seen_uncached_keys
+            ):
                 saved_credits += raw_est
                 cached_blocks.append(
                     {
@@ -261,6 +312,8 @@ class CreditLedger:
                     }
                 )
             else:
+                if block.cache_key:
+                    seen_uncached_keys.add(block.cache_key)
                 total_estimated_credits += raw_est
                 if chars > self.settings.max_chars_per_request:
                     oversized_block_indices.append(block.block_index)
@@ -301,7 +354,7 @@ class CreditLedger:
                 f"Estimated job credits ({project_used} + {total_estimated_credits}) exceed "
                 f"max_credits_per_job ({max_per_job})"
             )
-        if daily_used + total_estimated_credits > daily_cap:
+        if total_estimated_credits > 0 and (daily_used + total_estimated_credits > daily_cap):
             reasons.append(
                 f"Daily credits ({daily_used} + {total_estimated_credits}) exceed "
                 f"daily_credit_cap ({daily_cap})"
@@ -338,6 +391,7 @@ class CreditLedger:
         if est_credits < 0 or char_count < 0:
             raise ValueError("est_credits and char_count must be non-negative")
 
+        self._maybe_reconcile_stale()
         reservation_id = f"res_{uuid.uuid4().hex}"
         now = utc_now_iso()
 
@@ -395,6 +449,7 @@ class CreditLedger:
         if actual_credits < 0:
             raise ValueError("actual_credits must be non-negative")
         now = utc_now_iso()
+        reaped_recovery = False
         with self.db.transaction(immediate=True) as conn:
             row = conn.execute(
                 "SELECT status FROM credit_ledger WHERE reservation_id = ?",
@@ -402,7 +457,9 @@ class CreditLedger:
             ).fetchone()
             if row is None:
                 raise CreditGovernorError(f"Reservation '{reservation_id}' not found")
-            if row["status"] != "RESERVED":
+            if row["status"] == "RELEASED" and actual_credits > 0:
+                reaped_recovery = True
+            elif row["status"] != "RESERVED":
                 raise CreditGovernorError(
                     f"Cannot commit reservation '{reservation_id}' in state '{row['status']}'"
                 )
@@ -413,6 +470,29 @@ class CreditLedger:
                 WHERE reservation_id = ?
                 """,
                 (actual_credits, now, reservation_id),
+            )
+            if reaped_recovery:
+                detail_json = json.dumps(
+                    {
+                        "previous_status": "RELEASED",
+                        "actual_credits": actual_credits,
+                        "warning": "reservation_reaped_before_commit",
+                    },
+                    sort_keys=True,
+                    ensure_ascii=False,
+                )
+                conn.execute(
+                    """
+                    INSERT INTO audit_log(actor, action, target, detail_json, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    ("system", "credit_commit_after_reap", reservation_id, detail_json, now),
+                )
+        if reaped_recovery:
+            logger.warning(
+                "Committed real spend (%d credits) on reaped reservation '%s'",
+                actual_credits,
+                reservation_id,
             )
 
     def release(self, reservation_id: str) -> None:
@@ -440,14 +520,53 @@ class CreditLedger:
                 (now, reservation_id),
             )
 
-    def reconcile_stale_reservations(self, ttl_seconds: int = 300) -> int:
+    def reconcile_stale_reservations(
+        self,
+        ttl_seconds: int = 300,
+        *,
+        exclude_job_ids: set[str] | None = None,
+    ) -> int:
         """Release RESERVED rows older than `ttl_seconds` atomically inside BEGIN IMMEDIATE."""
         if ttl_seconds < 0:
             raise ValueError("ttl_seconds must be >= 0")
+        with self._reconcile_lock:
+            self._last_reconcile_mono = time.monotonic()
+            excluded = set(self._active_job_ids)
+        if exclude_job_ids:
+            excluded.update(exclude_job_ids)
+
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
         cutoff_iso = (now_dt - timedelta(seconds=ttl_seconds)).isoformat()
         with self.db.transaction(immediate=True) as conn:
+            if excluded:
+                rows = conn.execute(
+                    """
+                    SELECT reservation_id, project_id FROM credit_ledger
+                    WHERE status = 'RESERVED'
+                      AND created_at < ?
+                    """,
+                    (cutoff_iso,),
+                ).fetchall()
+                to_release = [
+                    str(row["reservation_id"])
+                    for row in rows
+                    if str(row["reservation_id"]) not in excluded
+                    and str(row["project_id"] or "") not in excluded
+                ]
+                released = 0
+                for res_id in to_release:
+                    cur = conn.execute(
+                        """
+                        UPDATE credit_ledger
+                        SET status = 'RELEASED', actual_credits = 0, updated_at = ?
+                        WHERE reservation_id = ?
+                          AND status = 'RESERVED'
+                        """,
+                        (now_iso, res_id),
+                    )
+                    released += int(cur.rowcount)
+                return released
             cur = conn.execute(
                 """
                 UPDATE credit_ledger

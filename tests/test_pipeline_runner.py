@@ -239,8 +239,8 @@ async def test_full_9_contract_dry_run_pipeline(tmp_path: Path) -> None:
     assert isinstance(ffmpeg_args, list)
     assert "-use_editlist" not in ffmpeg_args
     assert "-use_editlist 0" not in " ".join(ffmpeg_args)
-    ar_idx = ffmpeg_args.index("-ar")
-    assert ffmpeg_args[ar_idx + 1] == "48000"
+    ca_idx = ffmpeg_args.index("-c:a")
+    assert ffmpeg_args[ca_idx + 1] == "copy"
 
     # Export manifest enforces private YT Shorts + paid placement flag.
     yt = result.export_manifest["youtube_shorts"]

@@ -98,6 +98,7 @@ class Chrome158CdpFfmpegBackend:
         output_path: Path,
         *,
         profile: str = "6gb_studio",
+        audio_stream_copy: bool = False,
     ) -> list[str]:
         """Build shell=False FFmpeg args with closed 0.5s GOP, BT.709, 48kHz AAC, NO editlist 0."""
         prof = self._load_profile(profile)
@@ -134,12 +135,18 @@ class Chrome158CdpFfmpegBackend:
         if audio_demuxer is not None:
             args.extend(["-f", audio_demuxer])
 
+        copy_audio = (
+            audio_stream_copy and Path(audio_path).suffix.lower() in {".m4a", ".aac"}
+        )
         args.extend(
             [
                 "-i",
                 str(audio_path),
                 "-vf",
-                f"scale={graph.width}:{graph.height}:flags=lanczos",
+                (
+                    f"scale={graph.width}:{graph.height}:flags=lanczos:"
+                    "out_color_matrix=bt709:out_range=tv,format=yuv420p"
+                ),
                 "-c:v",
                 "libx264",
                 "-pix_fmt",
@@ -150,22 +157,35 @@ class Chrome158CdpFfmpegBackend:
                 "bt709",
                 "-color_trc",
                 "bt709",
+                "-color_range",
+                "tv",
                 "-x264-params",
                 x264_params,
                 "-maxrate",
                 "8M",
                 "-bufsize",
                 "8M",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                "-af",
-                "aresample=async=1:first_pts=0",
+            ]
+        )
+        if copy_audio:
+            args.extend(["-c:a", "copy"])
+        else:
+            args.extend(
+                [
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "192k",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-af",
+                    "aresample=async=1:first_pts=0",
+                ]
+            )
+        args.extend(
+            [
                 "-movflags",
                 "+faststart",
                 "-shortest",
