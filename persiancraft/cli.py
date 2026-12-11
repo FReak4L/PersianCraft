@@ -15,11 +15,15 @@ from persiancraft.core.domain import PluginKind
 from persiancraft.core.governor import probe_resources
 from persiancraft.core.ledger import (
     CreditGovernorError,
+    estimate_music_credits,
+    estimate_scribe_cost_usd,
     estimate_sfx_credits,
     estimate_tts_credits,
 )
+from persiancraft.core.persian_tones import list_tone_presets
 from persiancraft.core.security import redact_secrets
 from persiancraft.core.settings import Settings
+from persiancraft.providers.voice.elevenlabs_rest import validate_voice_id
 
 
 def _print_json(data: Any) -> None:
@@ -36,11 +40,14 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("health", help="Print system resources, plugins health, and credit caps")
     sub.add_parser("plugins", help="List all registered plugins across all 9 contracts")
     sub.add_parser("backup-db", help="Run online SQLite WAL backup")
+    sub.add_parser("tones", help="List all 5 calibrated Persian tone presets")
 
-    est = sub.add_parser("estimate", help="Estimate ElevenLabs TTS & SFX credits")
+    est = sub.add_parser("estimate", help="Estimate ElevenLabs TTS, SFX, Music & Scribe costs")
     est.add_argument("--text", default="", help="Text to estimate TTS credits for")
     est.add_argument("--model", default="eleven_v4_turbo", help="ElevenLabs model ID")
     est.add_argument("--sfx-sec", type=float, default=None, help="Manual SFX duration in seconds")
+    est.add_argument("--music-sec", type=float, default=None, help="Music v2.5 duration in seconds")
+    est.add_argument("--scribe-sec", type=float, default=None, help="Scribe v3 audio duration (s)")
     est.add_argument("--promo", type=float, default=1.0, help="Promo multiplier (e.g. 0.5)")
 
     smoke = sub.add_parser(
@@ -51,6 +58,11 @@ def _build_parser() -> argparse.ArgumentParser:
         "--voice-id", required=True, help="Target ElevenLabs voice ID (Infinity/IVC)"
     )
     smoke.add_argument("--text", default="سلام دنیا، تست کوتاه فارسی.", help="Short test text")
+    smoke.add_argument(
+        "--allow-legacy",
+        action="store_true",
+        help="Allow deprecated pre-Dec-31 legacy default voice IDs",
+    )
     return parser
 
 
@@ -91,6 +103,11 @@ def _cmd_backup_db(container: StudioContainer, _args: argparse.Namespace) -> int
     return 0
 
 
+def _cmd_tones(_container: StudioContainer, _args: argparse.Namespace) -> int:
+    _print_json([preset.model_dump() for preset in list_tone_presets()])
+    return 0
+
+
 def _cmd_estimate(_container: StudioContainer, args: argparse.Namespace) -> int:
     out: dict[str, Any] = {"promo_mult": args.promo}
     if args.text:
@@ -99,6 +116,10 @@ def _cmd_estimate(_container: StudioContainer, args: argparse.Namespace) -> int:
         out["model_id"] = args.model
     if args.sfx_sec is not None:
         out["sfx_credits"] = estimate_sfx_credits(args.sfx_sec, promo_mult=args.promo)
+    if args.music_sec is not None:
+        out["music_credits"] = estimate_music_credits(args.music_sec, promo_mult=args.promo)
+    if args.scribe_sec is not None:
+        out["scribe_cost_usd"] = estimate_scribe_cost_usd(args.scribe_sec)
     _print_json(out)
     return 0
 
@@ -110,6 +131,12 @@ def _cmd_smoke_test_elevenlabs(container: StudioContainer, args: argparse.Namesp
             f"ERROR: smoke-test text length ({len(args.text)}) exceeds limit ({max_chars}).",
             file=sys.stderr,
         )
+        return 2
+
+    try:
+        validate_voice_id(args.voice_id, allow_legacy=bool(getattr(args, "allow_legacy", False)))
+    except ValueError as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
         return 2
 
     api_key = container.settings.get_elevenlabs_api_key()
@@ -174,6 +201,7 @@ _COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int
     "health": _cmd_health,
     "plugins": _cmd_plugins,
     "backup-db": _cmd_backup_db,
+    "tones": _cmd_tones,
     "estimate": _cmd_estimate,
     "smoke-test-elevenlabs": _cmd_smoke_test_elevenlabs,
 }

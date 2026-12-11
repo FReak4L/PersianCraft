@@ -269,11 +269,13 @@ def test_config_plane_files_exist_and_validate() -> None:
         OverlayLayerSpec.model_validate(presets[preset_id])
 
     safe_zones = json.loads((cfg_dir / "safe_zones.json").read_text(encoding="utf-8"))["profiles"]
-    for prof_name in ("youtube_shorts", "instagram_reels", "tiktok", "universal"):
+    for prof_name in ("youtube_shorts", "instagram_reels", "tiktok", "universal", "triple_safe"):
         RectPx.model_validate(safe_zones[prof_name]["safe_area"])
 
     linter_rules = json.loads((cfg_dir / "linter_rules.json").read_text(encoding="utf-8"))["rules"]
-    assert len(linter_rules) == 15
+    assert len(linter_rules) == 17
+    assert "R17_CAPTION_READING_SPEED" in linter_rules
+    assert "R18_TONE_REGISTER_CONSISTENCY" in linter_rules
 
 
 def test_tasl_overlay_and_export_providers() -> None:
