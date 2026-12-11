@@ -327,6 +327,12 @@ body {
   overflow: visible;
 }
 
+/* Explicit LTR override for English captions and LTR overlay layers */
+.sc-layer[dir="ltr"],
+.sc-layer-rtl_captions[dir="ltr"] {
+  direction: ltr;
+}
+
 .sc-layer-rtl_captions .sc-caption-line {
   display: flex;
   flex-wrap: wrap;

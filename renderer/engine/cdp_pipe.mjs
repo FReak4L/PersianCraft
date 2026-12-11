@@ -12,8 +12,11 @@
 
 import fs from "node:fs";
 import http from "node:http";
+import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -21,6 +24,16 @@ const __dirname = path.dirname(__filename);
 const RENDERER_ROOT = path.resolve(__dirname, "..");
 const TEMPLATES_DIR = path.resolve(RENDERER_ROOT, "templates");
 const ENGINE_DIR = path.resolve(RENDERER_ROOT, "engine");
+const DEFAULT_ASSETS_ROOT = path.resolve(RENDERER_ROOT, "..", "assets");
+const DEFAULT_STDERR_RING_BYTES = 32 * 1024;
+const DEFAULT_CDP_TIMEOUT_MS = 30_000;
+const STAGE_READY_TIMEOUT_MS = 5_000;
+const DEFAULT_UNIVERSAL_SAFE_AREA = Object.freeze({
+  x: 60,
+  y: 250,
+  width: 840,
+  height: 1120,
+});
 
 const RUNTIME_PROFILES = Object.freeze({
   "4gb_safe": Object.freeze({ x264Threads: 2, x264RcLookahead: 20 }),
@@ -41,6 +54,77 @@ const MIME_TYPES = Object.freeze({
   ".woff2": "font/woff2",
   ".ttf": "font/ttf",
 });
+
+/**
+ * Create a bounded byte ring buffer for draining child-process stderr without pipe deadlock.
+ * @param {number} [maxBytes=32768]
+ * @returns {{ push: (chunk: Buffer | string) => void, toString: () => string, byteLength: () => number }}
+ */
+export function createBoundedRingBuffer(maxBytes = DEFAULT_STDERR_RING_BYTES) {
+  const limit = Math.max(256, Number(maxBytes) || DEFAULT_STDERR_RING_BYTES);
+  /** @type {Buffer[]} */
+  const chunks = [];
+  let totalBytes = 0;
+
+  return {
+    push(chunk) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), "utf8");
+      if (buf.length === 0) {
+        return;
+      }
+      if (buf.length >= limit) {
+        chunks.length = 0;
+        chunks.push(buf.subarray(buf.length - limit));
+        totalBytes = limit;
+        return;
+      }
+      chunks.push(buf);
+      totalBytes += buf.length;
+      while (totalBytes > limit && chunks.length > 0) {
+        const overflow = totalBytes - limit;
+        const head = chunks[0];
+        if (head.length <= overflow) {
+          chunks.shift();
+          totalBytes -= head.length;
+        } else {
+          chunks[0] = head.subarray(overflow);
+          totalBytes -= overflow;
+        }
+      }
+    },
+    toString() {
+      return Buffer.concat(chunks, totalBytes).toString("utf8");
+    },
+    byteLength() {
+      return totalBytes;
+    },
+  };
+}
+
+/**
+ * Allocate an available loopback TCP port via an ephemeral bind-and-close server on `127.0.0.1:0`.
+ * Prevents port collisions and `65536` overflow when launching Chrome remote debugging.
+ * @returns {Promise<number>}
+ */
+export async function allocateEphemeralPort() {
+  const srv = net.createServer();
+  return new Promise((resolve, reject) => {
+    srv.once("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      srv.close((closeErr) => {
+        if (closeErr) {
+          reject(closeErr);
+        } else if (!Number.isInteger(port) || port < 1 || port > 65535) {
+          reject(new Error(`Failed to allocate ephemeral TCP port: ${port}`));
+        } else {
+          resolve(port);
+        }
+      });
+    });
+  });
+}
 
 /**
  * Resolve Chrome binary path from `CHROME_BIN` env var or standard Linux defaults.
@@ -115,10 +199,81 @@ export function resolveSafeSubpath(allowedRootDir, relativeRequestPath) {
 }
 
 /**
+ * Check whether `targetPath` is strictly contained within `allowedRootDir`.
+ * Also checks canonical realpaths when both paths exist on disk to prevent symlink escapes.
+ *
+ * @param {string} allowedRootDir
+ * @param {string} rawTargetPath
+ * @returns {string | null}
+ */
+function resolveAssetWithinRoot(allowedRootDir, rawTargetPath) {
+  if (typeof rawTargetPath !== "string" || !rawTargetPath.trim() || isUnsafePathString(rawTargetPath)) {
+    return null;
+  }
+  const rootAbs = path.resolve(allowedRootDir);
+  const resolved = path.isAbsolute(rawTargetPath)
+    ? path.resolve(rawTargetPath)
+    : path.resolve(rootAbs, rawTargetPath);
+
+  if (!resolved.startsWith(rootAbs + path.sep)) {
+    return null;
+  }
+
+  try {
+    if (fs.existsSync(rootAbs) && fs.existsSync(resolved)) {
+      const realRoot = fs.realpathSync(rootAbs);
+      const realTarget = fs.realpathSync(resolved);
+      if (!realTarget.startsWith(realRoot + path.sep)) {
+        return null;
+      }
+      return realTarget;
+    }
+  } catch {
+    return null;
+  }
+
+  return resolved;
+}
+
+/**
+ * Normalize a raw render bundle (supporting both `composition_graph` and flat `canvas` shapes).
+ * @param {Record<string, any>} rawBundle
+ * @returns {Record<string, any>}
+ */
+function extractNormalizedGraph(rawBundle) {
+  if (rawBundle.composition_graph && typeof rawBundle.composition_graph === "object") {
+    return rawBundle.composition_graph;
+  }
+  if (rawBundle.graph && typeof rawBundle.graph === "object") {
+    return rawBundle.graph;
+  }
+  if (rawBundle.canvas && typeof rawBundle.canvas === "object") {
+    const canvas = rawBundle.canvas;
+    const layers = Array.isArray(rawBundle.layers)
+      ? rawBundle.layers
+      : Array.isArray(rawBundle.overlay_descriptors)
+        ? rawBundle.overlay_descriptors
+        : [];
+    return {
+      width: canvas.width ?? 1080,
+      height: canvas.height ?? 1920,
+      fps: canvas.fps ?? 60,
+      total_duration_ms: canvas.total_duration_ms ?? rawBundle.total_duration_ms ?? 0,
+      safe_zone_profile: canvas.safe_zone_profile ?? "universal",
+      safe_area: canvas.safe_area ?? { ...DEFAULT_UNIVERSAL_SAFE_AREA },
+      layers,
+    };
+  }
+  return rawBundle;
+}
+
+/**
  * Validate and normalize a PersianCraft render bundle JSON object.
  * Throws descriptive errors on invalid structure or forbidden asset paths.
  *
  * @param {unknown} rawBundle
+ * @param {object} [options]
+ * @param {string} [options.assetsRoot]
  * @returns {{
  *   graph: object,
  *   timeline: object | null,
@@ -132,12 +287,12 @@ export function resolveSafeSubpath(allowedRootDir, relativeRequestPath) {
  *   bundle: object
  * }}
  */
-export function validateBundle(rawBundle) {
+export function validateBundle(rawBundle, { assetsRoot } = {}) {
   if (!rawBundle || typeof rawBundle !== "object" || Array.isArray(rawBundle)) {
     throw new Error("Bundle JSON must be an object");
   }
 
-  const graph = rawBundle.composition_graph || rawBundle.graph || rawBundle;
+  const graph = extractNormalizedGraph(rawBundle);
   if (!graph || typeof graph !== "object") {
     throw new Error("Bundle is missing composition_graph");
   }
@@ -169,19 +324,34 @@ export function validateBundle(rawBundle) {
     }
   }
 
+  const allowedAssetsRoot = path.resolve(
+    assetsRoot || process.env.PERSIANCRAFT_ASSETS_ROOT || DEFAULT_ASSETS_ROOT,
+  );
   const assetAllowlist = new Map();
   const rawAssets = rawBundle.assets;
   if (rawAssets && typeof rawAssets === "object" && !Array.isArray(rawAssets)) {
     for (const [key, diskPath] of Object.entries(rawAssets)) {
-      if (isUnsafePathString(key) || typeof diskPath !== "string" || isUnsafePathString(diskPath)) {
+      let decodedKey;
+      try {
+        decodedKey = decodeURIComponent(key);
+      } catch {
+        throw new Error(`Blocked unsafe bundle asset key: ${key}`);
+      }
+      if (isUnsafePathString(key) || isUnsafePathString(decodedKey) || typeof diskPath !== "string") {
         throw new Error(`Blocked unsafe bundle asset entry: ${key}`);
       }
-      const normalizedKey = key.replace(/^\/+/, "");
-      assetAllowlist.set(normalizedKey, path.resolve(diskPath));
+      const safeDiskPath = resolveAssetWithinRoot(allowedAssetsRoot, diskPath);
+      if (!safeDiskPath) {
+        throw new Error(
+          `Blocked unsafe bundle asset path outside assetsRoot (${allowedAssetsRoot}): ${key}`,
+        );
+      }
+      const normalizedKey = decodedKey.replace(/^\/+/, "");
+      assetAllowlist.set(normalizedKey, safeDiskPath);
     }
   }
 
-  const rawAudio = rawBundle.audio_path ?? null;
+  const rawAudio = rawBundle.audio_path ?? rawBundle.output_paths?.audio_master ?? null;
   let audioPath = null;
   if (rawAudio !== null && rawAudio !== undefined && String(rawAudio).trim() !== "") {
     const audioStr = String(rawAudio).trim();
@@ -192,10 +362,15 @@ export function validateBundle(rawBundle) {
   }
 
   const frameCount = Math.max(1, Math.ceil((totalDurationMs / 1000) * fps));
+  const normalizedBundle = {
+    ...rawBundle,
+    composition_graph: graph,
+    word_timeline: rawBundle.word_timeline || rawBundle.timeline || null,
+  };
 
   return {
     graph,
-    timeline: rawBundle.word_timeline || rawBundle.timeline || null,
+    timeline: normalizedBundle.word_timeline,
     width,
     height,
     fps,
@@ -203,7 +378,7 @@ export function validateBundle(rawBundle) {
     frameCount,
     audioPath,
     assetAllowlist,
-    bundle: rawBundle,
+    bundle: normalizedBundle,
   };
 }
 
@@ -215,11 +390,19 @@ export function validateBundle(rawBundle) {
  * @param {number} [options.width=1080]
  * @param {number} [options.height=1920]
  * @param {number | null} [options.remoteDebuggingPort=null]
+ * @param {string | null} [options.userDataDir=null]
+ * @param {boolean} [options.noSandbox]
  * @returns {string[]}
  */
 export function buildChromeFlags(
   renderPort,
-  { width = 1080, height = 1920, remoteDebuggingPort = null } = {},
+  {
+    width = 1080,
+    height = 1920,
+    remoteDebuggingPort = null,
+    userDataDir = null,
+    noSandbox = process.env.PERSIANCRAFT_CHROME_NO_SANDBOX === "1",
+  } = {},
 ) {
   const port = Number(renderPort);
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
@@ -242,6 +425,14 @@ export function buildChromeFlags(
     `--proxy-bypass-list=127.0.0.1:${port}`,
     `--window-size=${width},${height}`,
   ];
+
+  if (noSandbox) {
+    flags.push("--no-sandbox");
+  }
+
+  if (userDataDir && typeof userDataDir === "string") {
+    flags.push(`--user-data-dir=${userDataDir}`);
+  }
 
   if (remoteDebuggingPort !== null && remoteDebuggingPort !== undefined) {
     flags.push(`--remote-debugging-port=${Number(remoteDebuggingPort)}`);
@@ -379,9 +570,23 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
     } else if (pathname.startsWith("/engine/")) {
       filePath = resolveSafeSubpath(ENGINE_DIR, pathname.slice("/engine/".length));
     } else if (pathname.startsWith("/assets/")) {
-      const key = pathname.slice("/assets/".length);
-      if (!isUnsafePathString(key) && assetAllowlist.has(key)) {
-        filePath = assetAllowlist.get(key);
+      const rawKey = pathname.slice("/assets/".length);
+      let decodedKey;
+      try {
+        decodedKey = decodeURIComponent(rawKey);
+      } catch {
+        res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Bad Request");
+        return;
+      }
+      if (isUnsafePathString(rawKey) || isUnsafePathString(decodedKey)) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Forbidden");
+        return;
+      }
+      const normalizedKey = decodedKey.replace(/^\/+/, "");
+      if (assetAllowlist.has(normalizedKey)) {
+        filePath = assetAllowlist.get(normalizedKey);
       }
     }
 
@@ -438,16 +643,34 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
 
 /**
  * Minimal pure Node 22 WebSocket client for Chrome DevTools Protocol (CDP).
+ * Uses a null-prototype dictionary for pending commands, rejects all pending
+ * commands on close/error, and enforces a per-command timeout.
  */
 class RawCdpClient {
   /**
    * @param {string} wsUrl
+   * @param {number} [commandTimeoutMs=30000]
    */
-  constructor(wsUrl) {
+  constructor(wsUrl, commandTimeoutMs = DEFAULT_CDP_TIMEOUT_MS) {
     this.wsUrl = wsUrl;
+    this.commandTimeoutMs = commandTimeoutMs;
     this.ws = null;
     this.nextId = 1;
-    this.pending = new Map();
+    /** @type {Record<string, { resolve: (val: any) => void, reject: (err: Error) => void, cancelTimeout: () => void }>} */
+    this.pendingObj = Object.create(null);
+  }
+
+  /**
+   * Reject every in-flight CDP command and cancel all command timers.
+   * @param {Error} err
+   */
+  rejectAllPending(err) {
+    for (const key of Object.keys(this.pendingObj)) {
+      const entry = this.pendingObj[key];
+      Reflect.deleteProperty(this.pendingObj, key);
+      entry.cancelTimeout();
+      entry.reject(err);
+    }
   }
 
   async connect() {
@@ -472,35 +695,74 @@ class RawCdpClient {
       } catch {
         return;
       }
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) {
-          reject(new Error(`CDP error (${msg.error.code}): ${msg.error.message}`));
-        } else {
-          resolve(msg.result);
+      if (msg.id !== undefined && msg.id !== null) {
+        const key = String(msg.id);
+        const entry = this.pendingObj[key];
+        if (entry) {
+          Reflect.deleteProperty(this.pendingObj, key);
+          entry.cancelTimeout();
+          if (msg.error) {
+            entry.reject(new Error(`CDP error (${msg.error.code}): ${msg.error.message}`));
+          } else {
+            entry.resolve(msg.result);
+          }
         }
       }
+    });
+
+    this.ws.addEventListener("error", (err) => {
+      this.rejectAllPending(
+        new Error(`CDP WebSocket transport error: ${err?.message || "socket failure"}`),
+      );
+    });
+
+    this.ws.addEventListener("close", (event) => {
+      this.rejectAllPending(
+        new Error(`CDP WebSocket closed unexpectedly (code ${event?.code ?? "unknown"})`),
+      );
     });
   }
 
   /**
    * @param {string} method
    * @param {object} [params={}]
+   * @param {number} [timeoutMs]
    * @returns {Promise<any>}
    */
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = this.commandTimeoutMs) {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
       return Promise.reject(new Error("CDP WebSocket is not open"));
     }
     const id = this.nextId++;
+    const key = String(id);
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const ac = new AbortController();
+      const cancelTimeout = () => ac.abort();
+
+      delay(timeoutMs, undefined, { signal: ac.signal })
+        .then(() => {
+          if (this.pendingObj[key]) {
+            Reflect.deleteProperty(this.pendingObj, key);
+            reject(new Error(`CDP command timed out after ${timeoutMs}ms: ${method}`));
+          }
+        })
+        .catch(() => {
+          // Aborted cleanly when response arrived or socket closed
+        });
+
+      this.pendingObj[key] = { resolve, reject, cancelTimeout };
+      try {
+        this.ws.send(JSON.stringify({ id, method, params }));
+      } catch (sendErr) {
+        Reflect.deleteProperty(this.pendingObj, key);
+        cancelTimeout();
+        reject(sendErr instanceof Error ? sendErr : new Error(String(sendErr)));
+      }
     });
   }
 
   close() {
+    this.rejectAllPending(new Error("CDP client closed"));
     if (this.ws) {
       try {
         this.ws.close();
@@ -509,6 +771,28 @@ class RawCdpClient {
       }
     }
   }
+}
+
+/**
+ * Execute a stage JS expression via CDP `Runtime.evaluate` and throw on any JS exceptionDetails.
+ * @param {RawCdpClient} cdp
+ * @param {string} expression
+ * @param {string} label
+ * @returns {Promise<any>}
+ */
+async function runStageExpression(cdp, expression, label) {
+  const res = await cdp.send("Runtime.evaluate", {
+    expression,
+    returnByValue: true,
+  });
+  if (res?.exceptionDetails) {
+    const detail =
+      res.exceptionDetails.exception?.description ||
+      res.exceptionDetails.text ||
+      "Unhandled stage JavaScript exception";
+    throw new Error(`Stage JS exception during ${label}: ${detail}`);
+  }
+  return res;
 }
 
 /**
@@ -536,32 +820,94 @@ async function waitForPageWebSocketUrl(debugPort, timeoutMs = 15000) {
     } catch {
       // Chrome still booting
     }
-    await new Promise((r) => setTimeout(r, 150));
+    await delay(150);
   }
   throw new Error(`Timed out waiting for Chrome DevTools target on 127.0.0.1:${debugPort}`);
 }
 
 /**
- * Write a binary frame buffer to FFmpeg stdin respecting Node stream backpressure.
+ * Attach persistent `error` and `close` tracking on FFmpeg stdin so an early FFmpeg
+ * exit never crashes Node with an unhandled `EPIPE` error.
+ * @param {import("node:stream").Writable} stdin
+ * @returns {{ closed: boolean, error: Error | null }}
+ */
+function attachFfmpegStdinGuard(stdin) {
+  const state = { closed: false, error: null };
+  stdin.on("error", (err) => {
+    state.error = err instanceof Error ? err : new Error(String(err));
+    state.closed = true;
+  });
+  stdin.on("close", () => {
+    state.closed = true;
+  });
+  return state;
+}
+
+/**
+ * Write a binary frame buffer to FFmpeg stdin respecting backpressure, while racing
+ * `drain` against `close` and `error` so early FFmpeg termination never hangs or throws EPIPE.
  * @param {import("node:stream").Writable} stdin
  * @param {Buffer} buffer
+ * @param {{ closed: boolean, error: Error | null }} stdinState
  * @returns {Promise<void>}
  */
-function writeFrameToStdin(stdin, buffer) {
+function writeFrameToFfmpeg(stdin, buffer, stdinState) {
+  if (stdinState.error) {
+    return Promise.reject(stdinState.error);
+  }
+  if (stdinState.closed || stdin.destroyed || stdin.writableEnded) {
+    return Promise.reject(new Error("FFmpeg stdin closed unexpectedly before frame write"));
+  }
+
   return new Promise((resolve, reject) => {
-    const onError = (err) => reject(err);
-    stdin.once("error", onError);
-    const ok = stdin.write(buffer, () => {
+    let settled = false;
+    const cleanup = () => {
+      stdin.off("drain", onDrain);
+      stdin.off("close", onClose);
       stdin.off("error", onError);
-    });
-    if (ok) {
-      stdin.off("error", onError);
-      resolve();
-    } else {
-      stdin.once("drain", () => {
-        stdin.off("error", onError);
+    };
+    const finishResolve = () => {
+      if (!settled) {
+        settled = true;
+        cleanup();
         resolve();
-      });
+      }
+    };
+    const finishReject = (err) => {
+      if (!settled) {
+        settled = true;
+        cleanup();
+        reject(err);
+      }
+    };
+    const onDrain = () => finishResolve();
+    const onClose = () =>
+      finishReject(
+        stdinState.error || new Error("FFmpeg stdin closed while waiting for backpressure drain"),
+      );
+    const onError = (err) =>
+      finishReject(err instanceof Error ? err : new Error(String(err)));
+
+    stdin.once("error", onError);
+    stdin.once("close", onClose);
+
+    let ok;
+    try {
+      ok = stdin.write(buffer);
+    } catch (writeErr) {
+      finishReject(writeErr instanceof Error ? writeErr : new Error(String(writeErr)));
+      return;
+    }
+
+    if (stdinState.error) {
+      finishReject(stdinState.error);
+      return;
+    }
+
+    if (ok) {
+      finishResolve();
+    } else {
+      stdin.once("drain", onDrain);
     }
   });
 }
@@ -575,7 +921,8 @@ function writeFrameToStdin(stdin, buffer) {
  *   dryRun: boolean,
  *   port: number,
  *   profile: string,
- *   audioOverride: string | null
+ *   audioOverride: string | null,
+ *   assetsRoot: string | null
  * }}
  */
 export function parseCliArgs(argv) {
@@ -585,6 +932,7 @@ export function parseCliArgs(argv) {
   let port = 0;
   let profile = "6gb_studio";
   let audioOverride = null;
+  let assetsRoot = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -600,6 +948,8 @@ export function parseCliArgs(argv) {
       profile = argv[++i];
     } else if (arg === "--audio" && i + 1 < argv.length) {
       audioOverride = argv[++i];
+    } else if (arg === "--assets-root" && i + 1 < argv.length) {
+      assetsRoot = argv[++i];
     } else {
       throw new Error(`Unknown or incomplete CLI argument: ${arg}`);
     }
@@ -615,7 +965,7 @@ export function parseCliArgs(argv) {
     throw new Error(`Invalid --port value: ${port}`);
   }
 
-  return { bundlePath, outputPath, dryRun, port, profile, audioOverride };
+  return { bundlePath, outputPath, dryRun, port, profile, audioOverride, assetsRoot };
 }
 
 /**
@@ -626,7 +976,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   const cli = parseCliArgs(argv);
   const absBundlePath = path.resolve(cli.bundlePath);
   const rawJson = JSON.parse(fs.readFileSync(absBundlePath, "utf8"));
-  const validated = validateBundle(rawJson);
+  const validated = validateBundle(rawJson, { assetsRoot: cli.assetsRoot || undefined });
   const effectiveAudio = cli.audioOverride || validated.audioPath;
 
   const chromeBin = resolveChromeBinary();
@@ -667,23 +1017,30 @@ export async function runCli(argv = process.argv.slice(2)) {
 
   // Live render: bind ephemeral localhost HTTP server, spawn Chrome + FFmpeg (shell: false)
   const stageServer = await createStageServer(validated.assetAllowlist, cli.port);
-  const debugPort = stageServer.port + 1;
+  const debugPort = await allocateEphemeralPort();
+  const chromeUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "persiancraft-chrome-"));
   const liveChromeFlags = buildChromeFlags(stageServer.port, {
     width: validated.width,
     height: validated.height,
     remoteDebuggingPort: debugPort,
+    userDataDir: chromeUserDataDir,
   });
   const stageUrl = `http://127.0.0.1:${stageServer.port}/templates/stage.html`;
 
   let chromeProc = null;
   let ffmpegProc = null;
   let cdp = null;
+  const chromeStderrRing = createBoundedRingBuffer(DEFAULT_STDERR_RING_BYTES);
 
   try {
     chromeProc = spawn(chromeBin, [...liveChromeFlags, stageUrl], {
       shell: false,
       stdio: ["ignore", "ignore", "pipe"],
     });
+    // Continuously drain Chrome stderr into a bounded 32 KiB ring buffer so pipe never stalls
+    if (chromeProc.stderr) {
+      chromeProc.stderr.on("data", (chunk) => chromeStderrRing.push(chunk));
+    }
 
     const wsUrl = await waitForPageWebSocketUrl(debugPort);
     cdp = new RawCdpClient(wsUrl);
@@ -697,24 +1054,41 @@ export async function runCli(argv = process.argv.slice(2)) {
       deviceScaleFactor: 1,
       mobile: true,
     });
+    try {
+      await cdp.send("HeadlessExperimental.enable");
+    } catch {
+      // Best-effort: some Chrome builds do not expose HeadlessExperimental.enable
+    }
 
-    // Wait for ES module stage initialization
-    for (let attempt = 0; attempt < 100; attempt += 1) {
-      const check = await cdp.send("Runtime.evaluate", {
-        expression: "Boolean(window.__PERSIANCRAFT_READY__)",
-        returnByValue: true,
-      });
+    // Wait up to 5s for ES module stage initialization; fail explicitly on timeout or JS error
+    const readyDeadline = Date.now() + STAGE_READY_TIMEOUT_MS;
+    let stageReady = false;
+    while (Date.now() < readyDeadline) {
+      const check = await runStageExpression(
+        cdp,
+        "Boolean(window.__PERSIANCRAFT_READY__)",
+        "stage ready probe",
+      );
       if (check?.result?.value === true) {
+        stageReady = true;
         break;
       }
-      await new Promise((r) => setTimeout(r, 50));
+      await delay(50);
+    }
+    if (!stageReady) {
+      const chromeTail = chromeStderrRing.toString().slice(-800);
+      throw new Error(
+        `Timed out after ${STAGE_READY_TIMEOUT_MS}ms waiting for window.__PERSIANCRAFT_READY__` +
+          (chromeTail ? `: ${chromeTail}` : ""),
+      );
     }
 
     const bundleJsonLiteral = JSON.stringify(validated.bundle);
-    await cdp.send("Runtime.evaluate", {
-      expression: `window.__PERSIANCRAFT_LOAD__(${bundleJsonLiteral})`,
-      returnByValue: true,
-    });
+    await runStageExpression(
+      cdp,
+      `window.__PERSIANCRAFT_LOAD__(${bundleJsonLiteral})`,
+      "__PERSIANCRAFT_LOAD__",
+    );
 
     // Spawn FFmpeg strictly with shell: false; zero intermediate PNGs on disk
     ffmpegProc = spawn("ffmpeg", ffmpegArgs, {
@@ -722,8 +1096,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       stdio: ["pipe", "ignore", "pipe"],
     });
 
-    const ffmpegStderrChunks = [];
-    ffmpegProc.stderr.on("data", (chunk) => ffmpegStderrChunks.push(chunk));
+    const ffmpegStdinState = attachFfmpegStdinGuard(ffmpegProc.stdin);
+    const ffmpegStderrRing = createBoundedRingBuffer(DEFAULT_STDERR_RING_BYTES);
+    if (ffmpegProc.stderr) {
+      ffmpegProc.stderr.on("data", (chunk) => ffmpegStderrRing.push(chunk));
+    }
 
     const ffmpegExitPromise = new Promise((resolve, reject) => {
       ffmpegProc.once("error", reject);
@@ -731,7 +1108,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         if (code === 0) {
           resolve();
         } else {
-          const stderrText = Buffer.concat(ffmpegStderrChunks).toString("utf8").slice(-1500);
+          const stderrText = ffmpegStderrRing.toString().slice(-1500);
           reject(new Error(`FFmpeg exited with code ${code}: ${stderrText}`));
         }
       });
@@ -742,10 +1119,11 @@ export async function runCli(argv = process.argv.slice(2)) {
 
     for (let frameIdx = 0; frameIdx < validated.frameCount; frameIdx += 1) {
       const timeMs = Number((frameIdx * frameIntervalMs).toFixed(3));
-      await cdp.send("Runtime.evaluate", {
-        expression: `window.__PERSIANCRAFT_SEEK__(${timeMs})`,
-        returnByValue: true,
-      });
+      await runStageExpression(
+        cdp,
+        `window.__PERSIANCRAFT_SEEK__(${timeMs})`,
+        `__PERSIANCRAFT_SEEK__(${timeMs})`,
+      );
 
       const frameResult = await cdp.send("HeadlessExperimental.beginFrame", {
         frameTimeTicks: baseTicksMs + timeMs,
@@ -758,7 +1136,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       }
 
       const pngBuffer = Buffer.from(frameResult.screenshotData, "base64");
-      await writeFrameToStdin(ffmpegProc.stdin, pngBuffer);
+      await writeFrameToFfmpeg(ffmpegProc.stdin, pngBuffer, ffmpegStdinState);
     }
 
     ffmpegProc.stdin.end();
@@ -784,6 +1162,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       ffmpegProc.kill("SIGTERM");
     }
     await stageServer.close();
+    try {
+      fs.rmSync(chromeUserDataDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort temp profile cleanup
+    }
   }
 }
 

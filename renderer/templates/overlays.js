@@ -21,10 +21,25 @@ export const SUPPORTED_LAYER_TYPES = Object.freeze([
   "custom_html",
 ]);
 
-const LATIN_TOKEN_RE = /^[A-Za-z0-9@#+._:/%-]+$/;
+const LTR_ATOM_SRC =
+  "(?:[@$€£¥+#](?=[A-Za-z0-9])|[-+](?=[0-9]))?" +
+  "[A-Za-z0-9]+" +
+  "(?:[._:/\\-+][A-Za-z0-9]+)*" +
+  "(?:%|\\+\\+|#)?";
+const LTR_RUN_SRC = `${LTR_ATOM_SRC}(?:[ \\u00a0]+${LTR_ATOM_SRC})*`;
 const SCRIPT_TAG_RE = /<\s*\/?\s*script[^>]*>/gi;
 const EVENT_HANDLER_RE = /\bon[a-z]+\s*=/gi;
 const JS_SCHEME_RE = /javascript\s*:/gi;
+
+/**
+ * Fallback universal safe area synchronized with `config/safe_zones.json`.
+ */
+export const DEFAULT_UNIVERSAL_SAFE_AREA = Object.freeze({
+  x: 60,
+  y: 250,
+  width: 840,
+  height: 1120,
+});
 
 /**
  * Clamp a number to [min, max].
@@ -96,25 +111,51 @@ export function findActiveWordIndex(timeline, timeMs) {
 }
 
 /**
- * Validate a relative whitelisted local asset path served by the localhost render server.
+ * Validate a relative or `/assets/...` whitelisted local asset path served by the localhost render server.
+ * Accepts clean relative refs like `"vault/logo.png"` and resolves them to `"/assets/vault/logo.png"`,
+ * while preserving `"/assets/..."` refs and rejecting traversal, null bytes, backslashes, and URI schemes.
  * @param {unknown} ref
  * @returns {string | null}
  */
-function sanitizeAssetRef(ref) {
+export function sanitizeAssetRef(ref) {
   if (typeof ref !== "string") {
     return null;
   }
   const trimmed = ref.trim();
-  if (!trimmed || trimmed.includes("..") || trimmed.includes("\\")) {
+  if (!trimmed) {
     return null;
   }
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+
+  let decoded;
+  try {
+    decoded = decodeURIComponent(trimmed);
+  } catch {
     return null;
   }
+
+  for (const candidate of [trimmed, decoded]) {
+    if (
+      candidate.includes("\0") ||
+      candidate.includes("\\") ||
+      candidate.includes("://") ||
+      candidate.startsWith("//") ||
+      /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)
+    ) {
+      return null;
+    }
+    if (candidate.split("/").some((seg) => seg === "..")) {
+      return null;
+    }
+  }
+
   if (trimmed.startsWith("/assets/")) {
-    return trimmed;
+    const rest = trimmed.slice("/assets/".length);
+    return rest && !rest.startsWith("/") ? trimmed : null;
   }
-  return null;
+  if (trimmed.startsWith("/")) {
+    return null;
+  }
+  return `/assets/${trimmed}`;
 }
 
 /**
@@ -131,31 +172,33 @@ function sanitizeSrcdocHtml(rawHtml) {
 }
 
 /**
- * Append a text run safely via `textContent`, isolating Latin/numeric tokens
- * inside `<bdi dir="ltr">` for clean Persian RTL bidirectional rendering.
+ * Append a text run safely via `textContent`, isolating multi-word Latin/numeric/currency runs
+ * inside a single `<bdi dir="ltr">` matching `persiancraft/core/persian.py` for clean RTL BiDi rendering.
  *
  * @param {Document} doc
  * @param {Element} parent
  * @param {string} text
  */
-function appendBidiText(doc, parent, text) {
+export function appendBidiText(doc, parent, text) {
   const str = String(text ?? "");
   if (!str) {
     return;
   }
-  const parts = str.split(/(\s+)/);
-  for (const part of parts) {
-    if (!part) {
-      continue;
+  const ltrRunRe = new RegExp(LTR_RUN_SRC, "g");
+  let cursor = 0;
+  let match;
+  while ((match = ltrRunRe.exec(str)) !== null) {
+    if (match.index > cursor) {
+      parent.appendChild(doc.createTextNode(str.slice(cursor, match.index)));
     }
-    if (!/^\s+$/.test(part) && LATIN_TOKEN_RE.test(part)) {
-      const bdi = doc.createElement("bdi");
-      bdi.setAttribute("dir", "ltr");
-      bdi.textContent = part;
-      parent.appendChild(bdi);
-    } else {
-      parent.appendChild(doc.createTextNode(part));
-    }
+    const bdi = doc.createElement("bdi");
+    bdi.setAttribute("dir", "ltr");
+    bdi.textContent = match[0];
+    parent.appendChild(bdi);
+    cursor = ltrRunRe.lastIndex;
+  }
+  if (cursor < str.length) {
+    parent.appendChild(doc.createTextNode(str.slice(cursor)));
   }
 }
 
@@ -417,7 +460,7 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
     }
 
     case "safe_zone_mask": {
-      const area = graph?.safe_area || { x: 60, y: 220, width: 840, height: 1300 };
+      const area = graph?.safe_area || DEFAULT_UNIVERSAL_SAFE_AREA;
       const box = createEl(doc, "div", "sc-safe-zone-box");
       box.style.left = `${Number(area.x)}px`;
       box.style.top = `${Number(area.y)}px`;
