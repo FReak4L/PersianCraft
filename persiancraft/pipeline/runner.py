@@ -373,8 +373,28 @@ class ModularPipelineRunner:
                 elif beat.visual_mode == "real_photo" and beat.tasl_attributions:
                     meta["tasl"] = beat.tasl_attributions[0].model_dump()
                 validate_fn = getattr(plugin, "validate_asset", None)
-                if callable(validate_fn):
-                    validations.append(validate_fn(asset_ref, meta))
+                if not callable(validate_fn):
+                    validations.append(
+                        {
+                            "valid": False,
+                            "asset_ref": asset_ref,
+                            "plugin_id": plugin.manifest.id,
+                            "reason": "media_provider_missing_validate_asset",
+                        }
+                    )
+                    continue
+                result = validate_fn(asset_ref, meta)
+                if not isinstance(result, dict):
+                    validations.append(
+                        {
+                            "valid": False,
+                            "asset_ref": asset_ref,
+                            "plugin_id": plugin.manifest.id,
+                            "reason": "media_provider_invalid_validation_result",
+                        }
+                    )
+                    continue
+                validations.append(result)
 
         return sorted(used_ids), validations
 

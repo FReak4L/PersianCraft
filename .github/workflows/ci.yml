@@ -39,13 +39,13 @@ jobs:
           uv sync --frozen --python 3.12 --extra dev
 
       - name: Run Ruff lint
-        run: uvx ruff check .
+        run: uvx ruff==0.17.7 check .
 
       - name: Run Astral ty typecheck
-        run: uvx ty check persiancraft --python .venv/bin/python
+        run: uvx ty==1.4.0 check persiancraft --python .venv/bin/python
 
       - name: Run Zizmor workflow security audit
-        run: uvx zizmor .github/workflows/
+        run: uvx zizmor==1.33.1 .github/workflows/
 
       - name: Run full Pytest suite with branch coverage gate
         run: .venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80

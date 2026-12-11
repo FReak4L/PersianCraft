@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  deep-qa-and-sbom:
-    name: Deep Fuzzing, OSV-Scanner & CycloneDX SBOM
+  deep-fuzzing:
+    name: Deep Schemathesis v4 & Hypothesis Fuzzing
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -40,10 +40,33 @@ jobs:
       - name: Run Hypothesis Property & Stateful Tests
         run: .venv/bin/pytest -v tests/property/test_persian_and_graph_props.py
 
+  osv-dependency-audit:
+    name: OSV-Scanner Lockfile Vulnerability Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
       - name: Run OSV-Scanner Dependency Vulnerability Audit
         run: |
           go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
           "$(go env GOPATH)/bin/osv-scanner" scan --lockfile=uv.lock
+
+  cyclonedx-sbom:
+    name: CycloneDX 1.5 SBOM Export & Artifact
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          enable-cache: true
 
       - name: Generate CycloneDX 1.5 SBOM from uv.lock
         run: |
