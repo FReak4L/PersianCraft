@@ -15,35 +15,40 @@ concurrency:
 
 jobs:
   python-quality:
-    name: Python TDD & Lint
+    name: Python TDD, Typecheck, Coverage & Lint
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Node 22 for renderer tests
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           enable-cache: true
 
-      - name: Set up Python 3.12
-        run: uv python install 3.12
-
-      - name: Install dependencies
+      - name: Set up Python 3.12 & sync locked dependencies
         run: |
-          uv venv --python 3.12 .venv
-          uv pip install --python .venv/bin/python -e ".[dev]" ruff
+          uv python install 3.12
+          uv sync --frozen --python 3.12 --extra dev
 
       - name: Run Ruff lint
-        run: .venv/bin/ruff check persiancraft tests
+        run: uvx ruff==0.17.7 check .
 
-      - name: Run full Pytest suite
-        run: .venv/bin/pytest -v
+      - name: Run Astral ty typecheck
+        run: uvx ty==1.4.0 check persiancraft --python .venv/bin/python
+
+      - name: Run Zizmor workflow security audit
+        run: uvx zizmor==1.33.1 .github/workflows/
+
+      - name: Run full Pytest suite with branch coverage gate
+        run: .venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80
 
       - name: Verify CLI health & credit estimator
         run: |
@@ -55,10 +60,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Set up Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
 
@@ -95,11 +102,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout full history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Run gitleaks
-        uses: gitleaks/gitleaks-action@v2
+        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

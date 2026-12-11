@@ -831,9 +831,10 @@ class ElevenLabsRestVoiceProvider:
                 _flush()
                 continue
 
-            if word_start is None:
-                word_start = s_sec
-            word_end = max(e_sec, word_start)
+            ws = word_start
+            current_start = s_sec if ws is None else ws
+            word_start = current_start
+            word_end = max(e_sec, current_start)
             buf.append(ch)
 
         _flush()

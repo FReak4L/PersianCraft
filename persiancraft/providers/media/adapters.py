@@ -113,7 +113,8 @@ class RealPhotoTaslProvider:
         if not asset_ref or _has_unsafe_path(asset_ref):
             errors.append("unsafe_or_empty_asset_ref")
 
-        tasl = metadata.get("tasl") if isinstance(metadata.get("tasl"), dict) else metadata
+        raw_tasl = metadata.get("tasl")
+        tasl: dict[str, Any] = raw_tasl if isinstance(raw_tasl, dict) else metadata
         required_fields = ("title", "author", "source_url", "license_id")
         for key in required_fields:
             if not str(tasl.get(key, "")).strip():

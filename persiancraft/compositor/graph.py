@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from persiancraft.core.domain import (
     AdCampaignSpec,
@@ -446,7 +446,7 @@ class CompositionGraphBuilder:
 
         # Resolve geometry, safe-zone compliance, paid placement flag, and ducking windows.
         resolved_layers: list[ResolvedOverlayLayer] = []
-        audio_duck_windows: list[dict[str, object]] = []
+        audio_duck_windows: list[dict[str, Any]] = []
         paid_triggered = bool(
             campaign_active and ad_campaign is not None and ad_campaign.sets_paid_product_placement
         )

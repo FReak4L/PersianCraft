@@ -6,7 +6,7 @@ import json
 import re
 import sqlite3
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -274,7 +274,7 @@ class Database:
         return conn
 
     @contextmanager
-    def transaction(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, immediate: bool = False) -> Generator[sqlite3.Connection]:
         """Context manager executing SQL inside a DEFERRED or IMMEDIATE transaction."""
         conn = self.connect()
         try:

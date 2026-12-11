@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import re
 from pathlib import Path
 from typing import Any
@@ -22,13 +23,15 @@ from persiancraft.core.persian_tones import (
     get_tone_preset,
 )
 
+_shekar_mod: Any = None
 try:  # Optional third-party Persian normalizer
-    import shekar as _shekar_mod  # type: ignore[import-not-found]
+    _shekar_mod = importlib.import_module("shekar")
 except Exception:  # pragma: no cover - optional dependency
     _shekar_mod = None
 
+_ort_mod: Any = None
 try:  # Optional ONNX runtime for persian-g2p-tiny
-    import onnxruntime as _ort_mod  # type: ignore[import-not-found]
+    _ort_mod = importlib.import_module("onnxruntime")
 except Exception:  # pragma: no cover - optional dependency
     _ort_mod = None
 

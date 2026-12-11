@@ -798,3 +798,30 @@ async def test_strict_voice_provider_media_fail_qa_fail_governor_503_and_event_l
     tight_container.registry.configure("elevenlabs_rest", enabled=False)
     with pytest.raises(PluginNotFoundError):
         tight_container.registry.resolve(PluginKind.VOICE, "elevenlabs_rest", strict=True)
+
+
+def test_media_provider_without_validate_asset_fails_closed(tmp_path: Path) -> None:
+    from persiancraft.core.plugins import PluginManifest
+
+    container = build_container(_make_settings(tmp_path / "broken_media"))
+    spec = _seed_studio_project(container, project_id="proj_broken_media")
+
+    class _BrokenMediaProvider:
+        manifest = PluginManifest(
+            id="user_upload",
+            name="Broken Media Provider",
+            kind=PluginKind.MEDIA,
+            version="0.1.0",
+            priority=1,
+        )
+
+    container.registry.register(_BrokenMediaProvider(), replace=True)
+    spec.beats[0].visual_mode = "user_upload"
+    spec.beats[0].asset_refs = ["assets/uploads/sample.png"]
+
+    runner = ModularPipelineRunner(container)
+    used_ids, validations = runner._validate_media_assets(spec)
+    assert "user_upload" in used_ids
+    assert len(validations) == 1
+    assert validations[0]["valid"] is False
+    assert validations[0]["reason"] == "media_provider_missing_validate_asset"

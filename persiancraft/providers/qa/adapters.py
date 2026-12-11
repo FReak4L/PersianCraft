@@ -106,7 +106,8 @@ class DeterministicQaCritic:
 
     def healthcheck(self) -> dict[str, Any]:
         raw = self._load_rules()
-        nested = raw.get("rules") if isinstance(raw.get("rules"), dict) else raw
+        raw_rules = raw.get("rules")
+        nested: dict[str, Any] = raw_rules if isinstance(raw_rules, dict) else raw
         return {"ok": True, "rules_loaded": len(nested)}
 
     def _load_rules(self) -> dict[str, Any]:
