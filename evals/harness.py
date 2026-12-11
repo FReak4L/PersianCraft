@@ -17,6 +17,8 @@ from persiancraft.core.domain import (
     ProjectSpecV1,
     RectPx,
     SafeZonePolicy,
+    WordTimelineV1,
+    WordTiming,
 )
 from persiancraft.core.persian import ZWNJ
 from persiancraft.core.persian_tones import check_tone_register_consistency
@@ -25,7 +27,9 @@ from persiancraft.core.security import (
     has_spoofed_line_breaks,
     reject_line_break_spoofing,
 )
+from persiancraft.pipeline.runner import _rescale_word_timeline_for_atempo
 from persiancraft.providers.aligner.adapters import (
+    ElevenLabsNativeAligner,
     FasterWhisperStableTsAligner,
     MmsOnnxQ8Aligner,
 )
@@ -35,6 +39,7 @@ from persiancraft.providers.persian_nlp.adapters import (
     PersianTextPipeline,
     ShekarNormalizerAdapter,
 )
+from persiancraft.providers.voice.elevenlabs_qa_scribe import compute_persian_wer
 from persiancraft.providers.voice.elevenlabs_rest import (
     LEGACY_VOICE_SUNSET_ISO,
     is_legacy_voice_id,
@@ -324,6 +329,94 @@ def _eval_elevenlabs_legacy_voice(inp: dict[str, Any], exp: dict[str, Any]) -> t
     return True, ""
 
 
+def _eval_crosswalk_1_to_n_no_dup(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+    display_text = str(inp["display_text"])
+    tts_text = str(inp["tts_text"])
+    chars = list(tts_text)
+    raw_alignment = {
+        "characters": chars,
+        "character_start_times_seconds": [i * 0.05 for i in range(len(chars))],
+        "character_end_times_seconds": [(i + 1) * 0.05 for i in range(len(chars))],
+    }
+    aligner = ElevenLabsNativeAligner()
+    timeline = aligner.align(Path("eval_case_11.wav"), display_text, raw_alignment=raw_alignment)
+
+    expected_words = [str(w) for w in exp.get("expected_display_words", [])]
+    actual_words = [w.display_word for w in timeline.words]
+    if len(timeline.words) != int(exp.get("expected_count", len(expected_words))):
+        expected_n = exp.get("expected_count")
+        return False, f"Expected {expected_n} words, got {len(timeline.words)}: {actual_words}"
+    if actual_words != expected_words:
+        return False, f"Display words mismatch: got {actual_words}, expected {expected_words}"
+
+    if bool(exp.get("monotonic", True)):
+        prev_end = 0
+        for item in timeline.words:
+            if item.start_ms < prev_end or item.end_ms < item.start_ms:
+                return False, f"Non-monotonic word timing: {item}"
+            prev_end = item.end_ms
+
+    return True, ""
+
+
+def _eval_scribe_wer_cer_persian_norm(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    zwnj_res = compute_persian_wer(str(inp["zwnj_reference"]), str(inp["zwnj_hypothesis"]))
+    if float(zwnj_res["wer_normalized"]) != float(exp.get("zwnj_wer_normalized", 0.0)):
+        return False, f"ZWNJ/space wer_normalized mismatch: {zwnj_res}"
+    if float(zwnj_res["cer"]) != float(exp.get("zwnj_cer", 0.0)):
+        return False, f"ZWNJ/space cer mismatch: {zwnj_res}"
+
+    digit_res = compute_persian_wer(str(inp["digit_reference"]), str(inp["digit_hypothesis"]))
+    if float(digit_res["wer_normalized"]) != float(exp.get("digit_wer_normalized", 0.0)):
+        return False, f"Digit-vs-word wer_normalized mismatch: {digit_res}"
+    if float(digit_res["cer"]) != float(exp.get("digit_cer", 0.0)):
+        return False, f"Digit-vs-word cer mismatch: {digit_res}"
+
+    dropped_res = compute_persian_wer(str(inp["zwnj_reference"]), str(inp["dropped_hypothesis"]))
+    min_wer = float(exp.get("dropped_min_wer_normalized", 0.2))
+    if float(dropped_res["wer_normalized"]) < min_wer or float(dropped_res["cer"]) <= 0.0:
+        return False, f"Dropped word failed to penalize ASR score: {dropped_res}"
+
+    return True, ""
+
+
+def _eval_atempo_timeline_sync(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+    total_ms = int(inp["total_duration_ms"])
+    post_atempo = float(inp["post_atempo"])
+    raw_words = [WordTiming.model_validate(item) for item in inp.get("words", [])]
+    timeline = WordTimelineV1(
+        source_aligner="eval_synth",
+        total_duration_ms=total_ms,
+        words=raw_words,
+    )
+    rescaled = _rescale_word_timeline_for_atempo(timeline, post_atempo)
+
+    expected_total = int(exp["expected_total_duration_ms"])
+    max_drift = int(exp.get("max_drift_ms", 15))
+    if abs(rescaled.total_duration_ms - expected_total) > max_drift:
+        return (
+            False,
+            f"Rescaled duration {rescaled.total_duration_ms} drifted beyond +/-{max_drift}ms "
+            f"of {expected_total}",
+        )
+    if rescaled.total_duration_ms != expected_total:
+        return False, f"Expected exact {expected_total}ms, got {rescaled.total_duration_ms}ms"
+
+    prev_end = 0
+    for orig, scaled in zip(raw_words, rescaled.words, strict=True):
+        if scaled.start_ms < prev_end or scaled.end_ms < scaled.start_ms:
+            return False, f"Non-monotonic rescaled timing: {scaled}"
+        if abs(scaled.start_ms - (orig.start_ms / post_atempo)) > max_drift:
+            return False, f"Start drift exceeded +/-{max_drift}ms: {scaled}"
+        if abs(scaled.end_ms - (orig.end_ms / post_atempo)) > max_drift:
+            return False, f"End drift exceeded +/-{max_drift}ms: {scaled}"
+        prev_end = scaled.end_ms
+
+    return True, ""
+
+
 EvaluatorFn = Callable[[dict[str, Any], dict[str, Any]], tuple[bool, str]]
 
 EVALUATORS: dict[str, EvaluatorFn] = {
@@ -337,6 +430,9 @@ EVALUATORS: dict[str, EvaluatorFn] = {
     "commercial_matting_enforcement": _eval_commercial_matting,
     "non_commercial_aligner_block": _eval_non_commercial_aligner,
     "elevenlabs_legacy_voice_sunset": _eval_elevenlabs_legacy_voice,
+    "crosswalk_1_to_n_no_dup": _eval_crosswalk_1_to_n_no_dup,
+    "scribe_wer_cer_persian_norm": _eval_scribe_wer_cer_persian_norm,
+    "atempo_timeline_sync": _eval_atempo_timeline_sync,
 }
 
 

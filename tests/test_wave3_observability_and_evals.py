@@ -263,7 +263,7 @@ def test_evals_harness_pass_pow_3_and_cli_exit_zero(
     report = run_eval_suite(trials=3)
     assert report["schema_version"] == "1.0"
     assert report["trials"] == 3
-    assert report["total_cases"] == 10
+    assert report["total_cases"] == 13
     assert report["pass_at_k"] == 1.0
     assert report["pass_pow_k"] == 1.0
     assert report["all_passed"] is True
@@ -278,7 +278,7 @@ def test_evals_harness_pass_pow_3_and_cli_exit_zero(
     out = capsys.readouterr().out
     cli_report = json.loads(out)
     assert cli_report["pass_pow_k"] == 1.0
-    assert cli_report["total_cases"] == 10
+    assert cli_report["total_cases"] == 13
 
     proc = subprocess.run(  # noqa: S603
         [sys.executable, "-m", "evals.harness", "--trials", "3"],
@@ -292,7 +292,7 @@ def test_evals_harness_pass_pow_3_and_cli_exit_zero(
     assert proc.returncode == 0, f"CLI failed:\n{proc.stderr}"
     sub_report = json.loads(proc.stdout)
     assert sub_report["pass_pow_k"] == 1.0
-    assert sub_report["total_cases"] == 10
+    assert sub_report["total_cases"] == 13
 
 
 def test_rtl_and_wcag_22_aa_structural_invariants() -> None:

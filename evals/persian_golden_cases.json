@@ -188,6 +188,79 @@
         "sunset_date_prefix": "2026-12-31",
         "modern_valid": true
       }
+    },
+    {
+      "id": "case_11_crosswalk_1_to_n_no_dup",
+      "name": "Crosswalk 1-to-N verbalized numbers emit 6 non-duplicated display WordTiming entries",
+      "evaluator": "crosswalk_1_to_n_no_dup",
+      "input": {
+        "display_text": "قیمتش 1200 تومن برای 10K کاربره",
+        "tts_text": "قیمتش هزار و دویست تومن برای ده هزار کاربره"
+      },
+      "expected": {
+        "expected_display_words": [
+          "قیمتش",
+          "1200",
+          "تومن",
+          "برای",
+          "10K",
+          "کاربره"
+        ],
+        "expected_count": 6,
+        "monotonic": true
+      }
+    },
+    {
+      "id": "case_12_scribe_wer_cer_persian_norm",
+      "name": "Scribe Persian ASR normalization (ZWNJ/space & digit-vs-word give 0.0; dropped words fail)",
+      "evaluator": "scribe_wer_cer_persian_norm",
+      "input": {
+        "zwnj_reference": "می\u200cخواهم کتاب\u200cها را بخوانم",
+        "zwnj_hypothesis": "می خواهم کتاب ها را بخوانم",
+        "digit_reference": "قیمت ۱۲۰۰ تومان است",
+        "digit_hypothesis": "قیمت هزار و دویست تومان است",
+        "dropped_hypothesis": "می خواهم را بخوانم"
+      },
+      "expected": {
+        "zwnj_wer_normalized": 0.0,
+        "zwnj_cer": 0.0,
+        "digit_wer_normalized": 0.0,
+        "digit_cer": 0.0,
+        "dropped_min_wer_normalized": 0.2
+      }
+    },
+    {
+      "id": "case_13_atempo_timeline_sync",
+      "name": "post_atempo=1.08 rescales 30000ms timeline to 27778ms within ITU-R BT.1359 (+/-15ms)",
+      "evaluator": "atempo_timeline_sync",
+      "input": {
+        "total_duration_ms": 30000,
+        "post_atempo": 1.08,
+        "words": [
+          {
+            "word": "سلام",
+            "display_word": "سلام",
+            "start_ms": 0,
+            "end_ms": 10000
+          },
+          {
+            "word": "دنیا",
+            "display_word": "دنیا",
+            "start_ms": 10000,
+            "end_ms": 20000
+          },
+          {
+            "word": "شورتس",
+            "display_word": "شورتس",
+            "start_ms": 20000,
+            "end_ms": 30000
+          }
+        ]
+      },
+      "expected": {
+        "expected_total_duration_ms": 27778,
+        "max_drift_ms": 15
+      }
     }
   ]
 }

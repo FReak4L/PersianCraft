@@ -65,9 +65,11 @@ body {
 }
 
 /* Bidirectional isolation for Latin brands, URLs, promo codes, and numbers inside RTL */
-[dir="rtl"] bdi[dir="ltr"] {
+[dir="rtl"] bdi[dir="ltr"],
+bdi[dir="ltr"] {
   direction: ltr;
   unicode-bidi: isolate;
+  font-feature-settings: "ss01" 0, "tnum" 1;
 }
 
 /* Seamless SVG feMorphology dilate outline preserving Persian cursive ligatures */
@@ -328,8 +330,9 @@ body {
   padding: 14px 24px;
   direction: rtl;
   overflow: visible;
-  /* Vazirmatn stylistic set 01 for crisp Persian numeral & glyph forms */
+  /* Vazirmatn stylistic set 01 + OpenType Persian shaping features */
   font-feature-settings: "ss01" 1;
+  font-feature-settings: "locl" 1, "calt" 1, "kern" 1, "ss01" 1;
 }
 
 /* Explicit LTR override for English captions and LTR overlay layers */
@@ -339,14 +342,12 @@ body {
 }
 
 .sc-layer-rtl_captions .sc-caption-line {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  align-items: baseline;
-  column-gap: 14px;
-  row-gap: 10px;
+  display: block;
+  text-align: center;
+  word-spacing: 0.14em;
   font-family: var(--sc-font-caption);
   font-feature-settings: "ss01" 1;
+  font-feature-settings: "locl" 1, "calt" 1, "kern" 1, "ss01" 1;
   font-size: 58px;
   font-weight: 800;
   line-height: 1.42;
@@ -356,15 +357,27 @@ body {
   isolation: isolate;
 }
 
+.sc-layer-rtl_captions .sc-ltr-group {
+  display: inline;
+  direction: ltr;
+  unicode-bidi: isolate;
+  font-feature-settings: "ss01" 0, "tnum" 1;
+}
+
 .sc-layer-rtl_captions .sc-caption-word {
   display: inline-block;
   padding: 2px 8px;
+  margin-inline: 3px;
   border-radius: 12px;
   color: var(--sc-text-color);
   word-break: keep-all;
   unicode-bidi: isolate;
   /* W3C ALREQ cursive group flattening for per-word opacity/highlight transitions */
   isolation: isolate;
+}
+
+.sc-layer-rtl_captions .sc-caption-word-text {
+  display: inline;
 }
 
 .sc-layer-rtl_captions .sc-caption-word--spoken {
@@ -374,7 +387,7 @@ body {
 .sc-layer-rtl_captions .sc-caption-word--active {
   color: var(--sc-active-word);
   background: rgba(15, 23, 42, 0.78);
-  transform: scale(1.08);
+  transform: scale(1.04);
 }
 
 /* 10. Safe Zone Mask (QA / Debug Overlay) */
