@@ -40,6 +40,9 @@ _RUNTIME_SECRETS: set[str] = set()
 
 _REVOKED_TOKENS_LOCK = threading.Lock()
 _REVOKED_TOKENS: dict[str, float] = {}
+_MAX_REVOKED_TOKENS = 10_000
+_MAX_REVOCATION_TTL_SECONDS = 86_400.0
+_REVOCATION_STORE: Any = None
 
 _REDACTED = "[REDACTED]"
 
@@ -49,6 +52,13 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"""(?i)(["']?xi-api-key["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    # x-goog-api-key and x-api-key header/kv/json forms
+    (
+        re.compile(
+            r"""(?i)(["']?x-(?:goog-)?api-key["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
         ),
         rf"\1{_REDACTED}",
     ),
@@ -70,9 +80,30 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]+)"),
         rf"\1{_REDACTED}",
     ),
+    # Session cookie value
+    (
+        re.compile(r"""(?i)(persiancraft_session=)([^;\s"']+)"""),
+        rf"\1{_REDACTED}",
+    ),
+    # Sensitive URL query parameters (API keys, signatures, tokens)
+    (
+        re.compile(
+            r"""(?i)([?&](?:key|api_key|token|sig|signature|x-amz-signature|x-amz-credential)=)([^&\s"']+)""",
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    # Google / Gemini API keys
+    (
+        re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"),
+        _REDACTED,
+    ),
     # ElevenLabs / OpenAI-style key prefixes
     (
         re.compile(r"\bsk_[A-Za-z0-9_-]+"),
+        _REDACTED,
+    ),
+    (
+        re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
         _REDACTED,
     ),
     (
@@ -186,9 +217,14 @@ def redact_secrets(text: str) -> str:
 
 
 _SENSITIVE_DICT_KEY_RE = re.compile(
-    r"(?i)^(?:xi-api-key|authorization|api[_-]?key|.*secret.*|.*password.*|.*passwd.*|"
-    r"(?:access|refresh|session|auth|bearer|csrf)[_-]?token|token|cookie|set-cookie)$"
+    r"(?i)^(?:xi-api-key|x-(?:goog-)?api-key|authorization|api[_-]?key|.*secret.*|"
+    r".*password.*|.*passwd.*|(?:access|refresh|session|auth|bearer|csrf)[_-]?token|"
+    r"token|cookie|set-cookie)$"
 )
+
+_STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
+    logging.LogRecord("", 0, "", 0, "", (), None).__dict__.keys()
+) | {"message", "asctime"}
 
 
 def redact_value(value: Any) -> Any:
@@ -239,6 +275,14 @@ class SecretRedactingFilter(logging.Filter):
             record.exc_text = redact_secrets(record.exc_text)
         if record.stack_info:
             record.stack_info = redact_secrets(record.stack_info)
+        for key in list(record.__dict__.keys()):
+            if key in _STANDARD_LOG_RECORD_ATTRS:
+                continue
+            val = record.__dict__[key]
+            if _SENSITIVE_DICT_KEY_RE.match(key.strip()) and isinstance(val, str) and val:
+                record.__dict__[key] = _REDACTED
+            else:
+                record.__dict__[key] = redact_value(val)
         return True
 
 
@@ -315,17 +359,56 @@ def _prune_revoked_tokens_locked(now: float) -> None:
         del _REVOKED_TOKENS[nonce]
 
 
-def revoke_session_token(token: str) -> None:
-    """Revoke a session token server-side by storing its nonce and expiry until expiration."""
+def set_revocation_store(store: Any | None) -> None:
+    """Register (or clear) a persistent revocation store (e.g. SQLite Database)."""
+    global _REVOCATION_STORE
+    with _REVOKED_TOKENS_LOCK:
+        _REVOCATION_STORE = store
+
+
+def _verify_token_hmac(token: str, secret: str) -> bool:
+    if not token or not secret or "." not in token:
+        return False
+    parts = token.split(".")
+    if len(parts) != 2:
+        return False
+    payload_b64, sig_b64 = parts
+    expected_sig = _b64url_encode(
+        hmac.new(
+            secret.encode("utf-8"),
+            payload_b64.encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+    )
+    return hmac.compare_digest(expected_sig, sig_b64)
+
+
+def revoke_session_token(token: str, *, secret: str | None = None) -> None:
+    """Revoke a session token server-side by storing its nonce and expiry until expiration.
+
+    When `secret` is provided, verifies the token HMAC first so unauthenticated callers
+    cannot flood the revocation table with forged tokens.
+    """
+    if secret is not None and not _verify_token_hmac(token, secret):
+        return
     extracted = _extract_token_nonce_and_exp(token)
     if extracted is None:
         return
     nonce, exp = extracted
     now = time.time()
+    capped_exp = min(exp, now + _MAX_REVOCATION_TTL_SECONDS)
+    if capped_exp <= now:
+        return
+    store: Any = None
     with _REVOKED_TOKENS_LOCK:
         _prune_revoked_tokens_locked(now)
-        if exp > now:
-            _REVOKED_TOKENS[nonce] = exp
+        if len(_REVOKED_TOKENS) >= _MAX_REVOKED_TOKENS and nonce not in _REVOKED_TOKENS:
+            oldest_nonce = min(_REVOKED_TOKENS.items(), key=lambda item: item[1])[0]
+            del _REVOKED_TOKENS[oldest_nonce]
+        _REVOKED_TOKENS[nonce] = capped_exp
+        store = _REVOCATION_STORE
+    if store is not None and callable(getattr(store, "revoke_token", None)):
+        store.revoke_token(nonce, capped_exp)
 
 
 def is_token_revoked(token: str) -> bool:
@@ -333,15 +416,30 @@ def is_token_revoked(token: str) -> bool:
     extracted = _extract_token_nonce_and_exp(token)
     if extracted is None:
         return False
-    nonce, _exp = extracted
+    nonce, exp = extracted
     now = time.time()
+    store: Any = None
     with _REVOKED_TOKENS_LOCK:
         _prune_revoked_tokens_locked(now)
-        return nonce in _REVOKED_TOKENS
+        if nonce in _REVOKED_TOKENS:
+            return True
+        store = _REVOCATION_STORE
+    if (
+        store is not None
+        and callable(getattr(store, "is_token_revoked", None))
+        and bool(store.is_token_revoked(nonce, now))
+    ):
+        capped_exp = min(exp, now + _MAX_REVOCATION_TTL_SECONDS)
+        if capped_exp > now:
+            with _REVOKED_TOKENS_LOCK:
+                if len(_REVOKED_TOKENS) < _MAX_REVOKED_TOKENS:
+                    _REVOKED_TOKENS[nonce] = capped_exp
+        return True
+    return False
 
 
 def clear_revoked_tokens() -> None:
-    """Clear all server-side revoked session tokens (primarily for test isolation)."""
+    """Clear all in-memory server-side revoked session tokens (primarily for test isolation)."""
     with _REVOKED_TOKENS_LOCK:
         _REVOKED_TOKENS.clear()
 
@@ -641,7 +739,7 @@ async def ssrf_safe_fetch(
         )
     except TimeoutError as exc:
         raise SecurityViolationError(
-            f"DNS resolution timed out after {timeout}s for '{url}'"
+            f"DNS resolution timed out after {timeout}s for '{redact_secrets(url)}'"
         ) from exc
 
     req_headers: dict[str, str] = {}
@@ -773,7 +871,7 @@ def sanitize_script_text(text: str, max_chars: int = 2500) -> str:
         if cp == 0x200C:
             out_chars.append(ch)
             continue
-        if cp in _BIDI_OVERRIDE_CODEPOINTS:
+        if cp in _BIDI_OVERRIDE_CODEPOINTS or cp in LINE_BREAK_SPOOF_CODEPOINTS:
             continue
         if ch == "\n":
             out_chars.append(ch)

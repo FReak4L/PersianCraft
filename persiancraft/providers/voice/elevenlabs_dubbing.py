@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from persiancraft.core.security import validate_external_url
+from persiancraft.core.security import ssrf_safe_fetch, validate_external_url
 from persiancraft.core.settings import Settings
 from persiancraft.providers.voice.elevenlabs_rest import (
     parse_response_telemetry,
@@ -234,15 +234,39 @@ class ElevenLabsDubbingV2Client:
 
         cleaned_id = dubbing_id.strip()
         if signed_download_url and signed_download_url.strip():
-            url = validate_external_url(signed_download_url, resolver=url_resolver)
-            headers: dict[str, str] = {"Accept": "*/*"}
-        else:
-            base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
-            resolved_key = self._resolve_api_key(api_key)
-            quoted_id = urllib.parse.quote(cleaned_id, safe="")
-            quoted_lang = urllib.parse.quote(tgt, safe="")
-            url = f"{base_url}/v1/dubbing/project/{quoted_id}/language/{quoted_lang}/audio"
-            headers = {"xi-api-key": resolved_key, "Accept": "*/*"}
+            transport = getattr(client, "_transport", None) if client is not None else None
+            fetched = await ssrf_safe_fetch(
+                signed_download_url,
+                headers={"Accept": "*/*"},
+                timeout=120.0,
+                max_bytes=50 * 1024 * 1024,
+                resolver=url_resolver,
+                transport=transport,
+            )
+            resp_headers = httpx.Headers(fetched["headers"])
+            if int(fetched["status_code"]) >= 400:
+                req = httpx.Request("GET", str(fetched["url"]))
+                err_resp = httpx.Response(
+                    int(fetched["status_code"]),
+                    headers=resp_headers,
+                    content=fetched["content"],
+                    request=req,
+                )
+                err_resp.raise_for_status()
+            return {
+                "audio_bytes": fetched["content"],
+                "content_type": resp_headers.get("content-type", "audio/mpeg"),
+                "dubbing_id": cleaned_id,
+                "target_lang": tgt,
+                "telemetry": parse_response_telemetry(resp_headers),
+            }
+
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        resolved_key = self._resolve_api_key(api_key)
+        quoted_id = urllib.parse.quote(cleaned_id, safe="")
+        quoted_lang = urllib.parse.quote(tgt, safe="")
+        url = f"{base_url}/v1/dubbing/project/{quoted_id}/language/{quoted_lang}/audio"
+        headers = {"xi-api-key": resolved_key, "Accept": "*/*"}
 
         if client is not None:
             resp = await client.get(url, headers=headers)

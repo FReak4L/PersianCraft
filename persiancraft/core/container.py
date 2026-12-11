@@ -17,7 +17,11 @@ from persiancraft.core.governor import ResourceGovernor
 from persiancraft.core.hooks import HookBus, HookEvent
 from persiancraft.core.ledger import CreditLedger
 from persiancraft.core.plugins import PluginRegistry
-from persiancraft.core.security import SecretRedactingFilter, register_runtime_secret
+from persiancraft.core.security import (
+    SecretRedactingFilter,
+    register_runtime_secret,
+    set_revocation_store,
+)
 from persiancraft.core.settings import Settings
 from persiancraft.providers.builtin import register_builtin_plugins
 
@@ -61,12 +65,23 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     if api_key:
         register_runtime_secret(api_key)
     session_secret = cfg.get_session_secret()
-    if session_secret and cfg.env != "development":
+    if session_secret:
         register_runtime_secret(session_secret)
+    admin_password_hash = cfg.get_admin_password_hash()
+    if admin_password_hash:
+        register_runtime_secret(admin_password_hash)
 
-    # Install secret redaction filter on package & root loggers AND their handlers (idempotent)
-    # so propagated records from child loggers (e.g. persiancraft.core.*) are always redacted.
-    for target_logger in (logging.getLogger("persiancraft"), logging.getLogger()):
+    # Install secret redaction filter on package, root, uvicorn & httpx loggers AND handlers
+    # so propagated or non-propagated records (e.g. uvicorn.access, httpx) are always redacted.
+    for logger_name in (
+        "persiancraft",
+        "",
+        "uvicorn",
+        "uvicorn.access",
+        "uvicorn.error",
+        "httpx",
+    ):
+        target_logger = logging.getLogger(logger_name) if logger_name else logging.getLogger()
         if not any(isinstance(f, SecretRedactingFilter) for f in target_logger.filters):
             target_logger.addFilter(SecretRedactingFilter())
         for handler in target_logger.handlers:
@@ -79,6 +94,7 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     cfg.resolved_backups_dir().mkdir(parents=True, exist_ok=True)
 
     db = Database(cfg.resolved_db_path())
+    set_revocation_store(db)
     registry = PluginRegistry()
     register_builtin_plugins(registry, cfg)
 

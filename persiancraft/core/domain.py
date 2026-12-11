@@ -8,6 +8,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from persiancraft.core.security import SecurityViolationError, reject_line_break_spoofing
+
 _SAFE_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 
 
@@ -247,6 +249,14 @@ class BeatSpec(BaseModel):
     sfx_cues: list[SfxCue] = Field(default_factory=list)
     puppet_state: dict[str, Any] = Field(default_factory=dict)
     beat_overlays: list[OverlayLayerSpec] = Field(default_factory=list)
+
+    @field_validator("display_text", "tts_text")
+    @classmethod
+    def _reject_uts55_spoofing(cls, value: str) -> str:
+        try:
+            return reject_line_break_spoofing(value)
+        except SecurityViolationError as exc:
+            raise ValueError(str(exc)) from exc
 
 
 class AudioBlockSpec(BaseModel):

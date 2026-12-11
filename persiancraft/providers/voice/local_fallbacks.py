@@ -21,6 +21,7 @@ from persiancraft.core.domain import (
     WordTimelineV1,
     WordTiming,
 )
+from persiancraft.core.security import register_runtime_secret
 from persiancraft.core.settings import Settings, _read_systemd_credential
 
 
@@ -654,13 +655,19 @@ class GeminiFlashTtsProvider:
         )
 
     def _resolve_api_key(self, api_key: str | None = None) -> str | None:
+        resolved: str | None = None
         if isinstance(api_key, str) and api_key.strip():
-            return api_key.strip()
-        from_cred = _read_systemd_credential("gemini_api_key")
-        if from_cred:
-            return from_cred
-        from_env = os.environ.get("PERSIANCRAFT_GEMINI_API_KEY", "").strip()
-        return from_env or None
+            resolved = api_key.strip()
+        else:
+            from_cred = _read_systemd_credential("gemini_api_key")
+            if from_cred:
+                resolved = from_cred
+            else:
+                from_env = os.environ.get("PERSIANCRAFT_GEMINI_API_KEY", "").strip()
+                resolved = from_env or None
+        if resolved:
+            register_runtime_secret(resolved)
+        return resolved
 
     def healthcheck(self) -> dict[str, Any]:
         configured = self._resolve_api_key() is not None
