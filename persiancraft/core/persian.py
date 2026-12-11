@@ -5,13 +5,45 @@ from __future__ import annotations
 import difflib
 import html
 import re
+import unicodedata
 from typing import Any
 
 NBSP = "\u00a0"
 ZWNJ = "\u200c"
+LRI = "\u2066"
+PDI = "\u2069"
 
-# Arabic codepoints that must be normalized to Persian equivalents.
-ARABIC_CODEPOINTS: tuple[str, ...] = ("\u064a", "\u0643", "\u0649")
+# Arabic/variant codepoints that must be normalized to canonical Persian equivalents.
+ARABIC_CODEPOINTS: tuple[str, ...] = (
+    "\u064a",
+    "\u0643",
+    "\u0649",
+    "\u06aa",
+    "\u06be",
+    "\u0640",
+)
+
+# Arabic Presentation Forms-A (U+FB50–U+FDFF) and Forms-B (U+FE70–U+FEFF).
+_ARABIC_PRES_FORMS_RE = re.compile(r"[\ufb50-\ufdff\ufe70-\ufeff]+")
+
+# Canonical Perso-Arabic folding table (excludes ZWNJ/NBSP; strips Kashida, BOM, ZWSP).
+_PERSIAN_FOLD_TABLE = str.maketrans(
+    {
+        "\u064a": "\u06cc",
+        "\u0649": "\u06cc",
+        "\u06d2": "\u06cc",
+        "\u06ce": "\u06cc",
+        "\u0643": "\u06a9",
+        "\u06aa": "\u06a9",
+        "\u06be": "\u0647",
+        "\u06c1": "\u0647",
+        "\u0629": "\u0647",
+        "\u06c0": "\u0647\u0654",
+        "\u0640": "",
+        "\ufeff": "",
+        "\u200b": "",
+    }
+)
 
 # Forward-binding short Persian particles/prepositions (must not be orphaned at line end).
 FORWARD_PARTICLES: frozenset[str] = frozenset(
@@ -23,6 +55,15 @@ BACKWARD_PARTICLES: frozenset[str] = frozenset({"را"})
 
 # Persian imperfective verbal prefixes (bind to preceding compound verb noun or following stem).
 VERBAL_PREFIXES: tuple[str, ...] = (f"می{ZWNJ}", f"نمی{ZWNJ}")
+
+# Core bare light verbs that stay bound to a preceding non-particle Persian word.
+_BARE_LIGHT_VERBS: frozenset[str] = frozenset({"کرد", "شد", "داد", "زد", "گرفت", "داشت"})
+
+# Clause-level punctuation preferred as caption line-break boundaries.
+_CLAUSE_BREAK_PUNCT: tuple[str, ...] = ("،", "؛", "—", ":")
+
+# Numeric-only token detector for binding number + unit/noun pairs (e.g. ۵۰ دلار، ۳ ثانیه).
+_NUM_ONLY_RE = re.compile(r"^[+-]?[0-9۰-۹٠-٩]+(?:[.,٬٫][0-9۰-۹٠-٩]+)*$")
 
 _SENTENCE_END_PUNCT: tuple[str, ...] = (".", "،", "؛", "!", "؟", ":", "…", "»", ")", "]")
 _EDGE_PUNCT = ".,،؛!؟:…«»\"'()[]{}"
@@ -40,12 +81,15 @@ _COMBINED_TAG_RE = re.compile(
 # Persian/Arabic diacritics (harakat + superscript alef) stripped for token matching.
 _DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 
+# Invisible joiners (ZWNJ/ZWJ) and combining diacritics excluded from visible glyph width.
+_INVISIBLE_GLYPH_RE = re.compile(r"[\u200c\u200d\u064b-\u065f\u0670]")
+
 # Persian/Arabic script letter detection.
 _RTL_LETTER_RE = re.compile(r"[\u0600-\u06ff]")
 
-# LTR token runs (Latin brands/words, numbers, currency, measurements, versions).
+# LTR token runs (Latin brands/words, @handles, numbers, currency, measurements, versions).
 _LTR_ATOM = (
-    r"(?:[$€£¥+#](?=[A-Za-z0-9])|[-+](?=[0-9]))?"
+    r"(?:[@$€£¥+#](?=[A-Za-z0-9])|[-+](?=[0-9]))?"
     r"[A-Za-z0-9]+"
     r"(?:[._:/\-+][A-Za-z0-9]+)*"
     r"(?:%|\+\+|#)?"
@@ -54,26 +98,37 @@ _LTR_RUN_RE = re.compile(rf"{_LTR_ATOM}(?:[ \u00a0]+{_LTR_ATOM})*")
 
 
 def has_arabic_codepoints(text: str) -> bool:
-    """Return True if text contains unnormalized Arabic Yeh/Kaf/Alef Maksura codepoints."""
-    return any(ch in text for ch in ARABIC_CODEPOINTS)
+    """Return True if text contains unnormalized Perso-Arabic/Kashida/Presentation-Form chars."""
+    return any(ch in text for ch in ARABIC_CODEPOINTS) or bool(
+        _ARABIC_PRES_FORMS_RE.search(text)
+    )
+
+
+def _fold_persian_chars(text: str) -> str:
+    """Fold Arabic presentation forms & Perso-Arabic variants and strip Kashida/BOM/ZWSP."""
+    out = _ARABIC_PRES_FORMS_RE.sub(lambda m: unicodedata.normalize("NFKC", m.group(0)), text)
+    return out.translate(_PERSIAN_FOLD_TABLE)
 
 
 def normalize_persian(text: str) -> str:
-    """Normalize Arabic Yeh/Kaf to Persian, collapse extra spaces, and preserve valid ZWNJ."""
+    """Fold Perso-Arabic variants & presentation forms, collapse spaces, and preserve ZWNJ."""
     if not text:
         return ""
-    out = (
-        text.replace("\u064a", "\u06cc")
-        .replace("\u0649", "\u06cc")
-        .replace("\u0643", "\u06a9")
-    )
-    # Collapse repeated ZWNJ into a single ZWNJ while preserving valid ZWNJ boundaries.
-    out = re.sub(rf"{ZWNJ}+", ZWNJ, out)
+    out = _fold_persian_chars(text)
+    # Collapse stray horizontal spaces around & between ZWNJs in a single idempotent pass.
+    out = re.sub(rf"[ \t\f\v]*{ZWNJ}(?:[ \t\f\v]*{ZWNJ})*[ \t\f\v]*", ZWNJ, out)
     # Collapse horizontal ASCII whitespace (preserving NBSP \u00A0 and intentional newlines).
     out = re.sub(r"[ \t\f\v]+", " ", out)
     # Trim regular spaces around newlines without removing NBSP.
     out = re.sub(r" *\r?\n *", "\n", out)
     return out.strip(" \t\r\n")
+
+
+def visible_persian_len(text: str) -> int:
+    """Return visible glyph count excluding ZWNJ/ZWJ joiners and combining diacritics."""
+    if not text:
+        return 0
+    return len(_INVISIBLE_GLYPH_RE.sub("", text))
 
 
 def _is_valid_ipa_candidate(inner: str) -> bool:
@@ -136,7 +191,7 @@ def _strip_edge_punct(token: str) -> str:
 
 
 def bind_persian_orphans(text: str) -> str:
-    """Bind Persian particles/prepositions and verbal prefixes with NBSP to prevent orphans."""
+    """Bind Persian particles, explicit Ezafe, number+unit & compound verbs with NBSP."""
     if not text:
         return ""
 
@@ -147,15 +202,18 @@ def bind_persian_orphans(text: str) -> str:
             bound_lines.append("".join(tokens))
             continue
 
+        norm_tokens = [normalize_persian(tok) for tok in tokens]
+        core_tokens = [_strip_edge_punct(nt) for nt in norm_tokens]
+
         out_parts: list[str] = [tokens[0]]
         for idx in range(len(tokens) - 1):
             left = tokens[idx]
             right = tokens[idx + 1]
 
-            left_norm = normalize_persian(left)
-            right_norm = normalize_persian(right)
-            left_core = _strip_edge_punct(left_norm)
-            right_core = _strip_edge_punct(right_norm)
+            left_norm = norm_tokens[idx]
+            right_norm = norm_tokens[idx + 1]
+            left_core = core_tokens[idx]
+            right_core = core_tokens[idx + 1]
             left_ends_sentence = left.endswith(_SENTENCE_END_PUNCT)
 
             bind = not left_ends_sentence and (
@@ -163,6 +221,14 @@ def bind_persian_orphans(text: str) -> str:
                 or left_norm in VERBAL_PREFIXES
                 or right_core in BACKWARD_PARTICLES
                 or right_norm.startswith(VERBAL_PREFIXES)
+                or left_norm.endswith(("\u0650", "\u0647\u0654", "\u06c0"))
+                or bool(_NUM_ONLY_RE.fullmatch(left_core))
+                or (
+                    right_core in _BARE_LIGHT_VERBS
+                    and bool(_RTL_LETTER_RE.search(left_core))
+                    and left_core not in FORWARD_PARTICLES
+                    and left_core not in BACKWARD_PARTICLES
+                )
             )
 
             out_parts.append(NBSP if bind else " ")
@@ -184,38 +250,47 @@ def _best_balanced_split(
         return [" ".join(chunks)]
     target_lines = min(target_lines, n)
 
-    # Precompute line length for every span chunks[i:j].
+    # Precompute visible line length for every span chunks[i:j].
     prefix = [0] * (n + 1)
     for idx, ch in enumerate(chunks):
-        prefix[idx + 1] = prefix[idx] + len(ch)
+        prefix[idx + 1] = prefix[idx] + visible_persian_len(ch)
 
     def span_len(i: int, j: int) -> int:
-        # Length of " ".join(chunks[i:j])
+        # Visible length of " ".join(chunks[i:j])
         return (prefix[j] - prefix[i]) + (j - i - 1)
 
     total_len = span_len(0, n)
-    ideal = total_len / target_lines
 
-    # Cost tuple: (overflow_line_count, total_overflow_chars, squared_imbalance)
-    inf_cost = (10**9, 10**9, float("inf"))
-    dp: list[list[tuple[int, int, float]]] = [[inf_cost] * (n + 1) for _ in range(target_lines + 1)]
+    # Cost tuple: (overflow_lines, overflow_chars, scaled_sq_imbalance, punct_penalty, pyramid)
+    inf_cost = (10**9, 10**9, 10**18, 10**9, 10**9)
+    dp: list[list[tuple[int, int, int, int, int]]] = [
+        [inf_cost] * (n + 1) for _ in range(target_lines + 1)
+    ]
     parent: list[list[int]] = [[-1] * (n + 1) for _ in range(target_lines + 1)]
-    dp[0][0] = (0, 0, 0.0)
+    dp[0][0] = (0, 0, 0, 0, 0)
 
     for line_idx in range(1, target_lines + 1):
+        is_non_final = line_idx < target_lines
+        pyramid_factor = target_lines - line_idx
         for end in range(line_idx, n + 1):
             best = inf_cost
             best_start = -1
+            punct_pen = (
+                0 if (not is_non_final or chunks[end - 1].endswith(_CLAUSE_BREAK_PUNCT)) else 1
+            )
             for start in range(line_idx - 1, end):
                 prev = dp[line_idx - 1][start]
                 if prev[0] >= 10**9:
                     continue
                 length = span_len(start, end)
                 overflow = max(0, length - max_chars_per_line)
+                imbalance = (length * target_lines - total_len) ** 2
                 cand = (
                     prev[0] + (1 if overflow > 0 else 0),
                     prev[1] + overflow,
-                    prev[2] + (length - ideal) ** 2,
+                    prev[2] + imbalance,
+                    prev[3] + punct_pen,
+                    prev[4] + length * pyramid_factor,
                 )
                 if cand < best:
                     best = cand
@@ -256,7 +331,7 @@ def wrap_rtl_caption_lines(
         return []
 
     joined = " ".join(chunks)
-    if len(joined) <= max_chars_per_line or max_lines == 1 or len(chunks) == 1:
+    if visible_persian_len(joined) <= max_chars_per_line or max_lines == 1 or len(chunks) == 1:
         return [joined]
 
     # Pick the minimum line count (up to max_lines) that avoids overflow; if none avoids
@@ -265,7 +340,7 @@ def wrap_rtl_caption_lines(
     for line_count in range(2, min(max_lines, len(chunks)) + 1):
         candidate = _best_balanced_split(chunks, max_chars_per_line, line_count)
         best_lines = candidate
-        if all(len(line) <= max_chars_per_line for line in candidate):
+        if all(visible_persian_len(line) <= max_chars_per_line for line in candidate):
             return candidate
 
     return best_lines if best_lines is not None else [joined]
@@ -274,6 +349,13 @@ def wrap_rtl_caption_lines(
 def has_mixed_bidi(text: str) -> bool:
     """Return True when text mixes RTL Persian/Arabic letters with LTR Latin/digit runs."""
     return bool(_RTL_LETTER_RE.search(text) and _LTR_RUN_RE.search(text))
+
+
+def isolate_bidi_unicode(text: str) -> str:
+    """Wrap LTR runs in UAX #9 LRI (U+2066) ... PDI (U+2069) for plain-text/SRT/ASS exports."""
+    if not text:
+        return ""
+    return _LTR_RUN_RE.sub(lambda m: f"{LRI}{m.group(0)}{PDI}", text)
 
 
 def isolate_bidi_html(text: str) -> str:

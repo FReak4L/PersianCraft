@@ -2,28 +2,121 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import wave
 from pathlib import Path
 from typing import Any
 
 from persiancraft.core.domain import PluginKind, PluginManifest, WordTimelineV1, WordTiming
-from persiancraft.core.persian import build_token_crosswalk
+from persiancraft.core.persian import build_token_crosswalk, visible_persian_len
 from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
 
 
-def _uniform_fallback_words(display_text: str, step_ms: int = 320) -> list[WordTiming]:
+def _probe_audio_duration_ms(
+    audio_path: Path | None,
+    raw_alignment: dict[str, Any] | None = None,
+) -> int | None:
+    """Return known audio duration in ms from alignment metadata or WAV/PCM bytes/file."""
+    if isinstance(raw_alignment, dict):
+        for key in ("audio_duration_ms", "total_duration_ms"):
+            val = raw_alignment.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                return int(round(val))
+        sec = raw_alignment.get("audio_duration_seconds")
+        if isinstance(sec, (int, float)) and not isinstance(sec, bool) and sec > 0:
+            return int(round(sec * 1000.0))
+        raw_bytes = raw_alignment.get("audio_bytes")
+        if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+            if raw_bytes[:4] == b"RIFF" and b"WAVE" in raw_bytes[:16]:
+                with contextlib.suppress(Exception), wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                    sr = wf.getframerate()
+                    if sr > 0 and wf.getnframes() > 0:
+                        return int(round((wf.getnframes() / sr) * 1000.0))
+            out_fmt = raw_alignment.get("output_format")
+            if isinstance(out_fmt, str) and out_fmt.strip().lower().startswith("pcm_"):
+                fmt_suffix = out_fmt.strip().lower().removeprefix("pcm_").split("_", 1)[0]
+                parsed_sr = int(fmt_suffix) if fmt_suffix.isdigit() else None
+                raw_sr = raw_alignment.get("sample_rate_hz")
+                sr_val = (
+                    parsed_sr
+                    if parsed_sr is not None and parsed_sr > 0
+                    else (
+                        raw_sr
+                        if isinstance(raw_sr, (int, float))
+                        and not isinstance(raw_sr, bool)
+                        and raw_sr > 0
+                        else 24000
+                    )
+                )
+                ch_raw = raw_alignment.get("channels", 1)
+                ch_val = (
+                    int(ch_raw)
+                    if isinstance(ch_raw, (int, float))
+                    and not isinstance(ch_raw, bool)
+                    and ch_raw >= 1
+                    else 1
+                )
+                if len(raw_bytes) >= 2:
+                    return int(round((len(raw_bytes) / (2 * ch_val * sr_val)) * 1000.0))
+
+    if isinstance(audio_path, Path) and audio_path.is_file():
+        with contextlib.suppress(Exception), wave.open(str(audio_path), "rb") as wf:
+            sr = wf.getframerate()
+            if sr > 0 and wf.getnframes() > 0:
+                return int(round((wf.getnframes() / sr) * 1000.0))
+        if audio_path.suffix.lower() == ".pcm":
+            with contextlib.suppress(OSError):
+                size = audio_path.stat().st_size
+                if size >= 2 and size % 2 == 0:
+                    return int(round((size / 2) / 24000.0 * 1000.0))
+    return None
+
+
+def _uniform_fallback_words(
+    display_text: str,
+    step_ms: int = 320,
+    *,
+    total_duration_ms: int | None = None,
+) -> list[WordTiming]:
+    """Build weighted fallback word timings proportional to visible Persian glyph length."""
     tokens = [tok for tok in display_text.split() if tok]
+    if not tokens:
+        return []
+    weights = [max(2, visible_persian_len(tok)) for tok in tokens]
     out: list[WordTiming] = []
     cursor = 0
-    for tok in tokens:
+
+    if total_duration_ms is not None and total_duration_ms > 0:
+        total_w = float(sum(weights))
+        for idx, (tok, w) in enumerate(zip(tokens, weights, strict=True)):
+            if idx == len(tokens) - 1:
+                end_ms = max(cursor, total_duration_ms)
+            else:
+                dur = max(1, int(round(total_duration_ms * (w / total_w))))
+                end_ms = min(total_duration_ms, cursor + dur)
+            out.append(
+                WordTiming(
+                    word=tok,
+                    display_word=tok,
+                    start_ms=cursor,
+                    end_ms=end_ms,
+                )
+            )
+            cursor = end_ms
+        return out
+
+    for tok, w in zip(tokens, weights, strict=True):
+        dur = max(120, min(650, int(round(step_ms * (w / 5.0)))))
         out.append(
             WordTiming(
                 word=tok,
                 display_word=tok,
                 start_ms=cursor,
-                end_ms=cursor + step_ms,
+                end_ms=cursor + dur,
             )
         )
-        cursor += step_ms
+        cursor += dur
     return out
 
 
@@ -58,6 +151,45 @@ def _map_crosswalk_to_display(
     return words, crosswalk
 
 
+def _words_are_monotonic(words: list[dict[str, Any]]) -> bool:
+    """Verify non-empty parsed words have non-negative, non-overlapping monotonic timestamps."""
+    if not words:
+        return False
+    prev_end = -1
+    for item in words:
+        start_ms = int(item["start_ms"])
+        end_ms = int(item["end_ms"])
+        if start_ms < 0 or end_ms < start_ms:
+            return False
+        if prev_end >= 0 and start_ms < prev_end:
+            return False
+        prev_end = end_ms
+    return True
+
+
+def _raw_alignment_end_ms(raw_alignment: dict[str, Any]) -> int | None:
+    """Return end timestamp in ms of the complete raw character timeline before tag stripping."""
+    source: dict[str, Any] = raw_alignment
+    if "characters" not in source:
+        if isinstance(source.get("normalized_alignment"), dict):
+            source = source["normalized_alignment"]
+        elif isinstance(source.get("alignment"), dict):
+            source = source["alignment"]
+    chars = source.get("characters")
+    starts = source.get("character_start_times_seconds")
+    ends = source.get("character_end_times_seconds")
+    if not (isinstance(chars, list) and isinstance(starts, list) and isinstance(ends, list)):
+        return None
+    count = min(len(chars), len(starts), len(ends))
+    if count <= 0:
+        return None
+    raw_end = ends[count - 1]
+    if isinstance(raw_end, bool) or not isinstance(raw_end, (int, float)):
+        return None
+    end_ms = int(round(float(raw_end) * 1000.0))
+    return end_ms if end_ms >= 0 else None
+
+
 class ElevenLabsNativeAligner:
     """Zero-overhead aligner turning ElevenLabs character timestamps into WordTimelineV1."""
 
@@ -87,24 +219,73 @@ class ElevenLabsNativeAligner:
         display_text: str,
         raw_alignment: dict[str, Any] | None = None,
     ) -> WordTimelineV1:
-        _ = audio_path
+        known_duration_ms = _probe_audio_duration_ms(audio_path, raw_alignment)
 
         if raw_alignment:
             strip_brackets = bool(self.manifest.config.get("strip_brackets", True))
             parsed = self._parser.parse_character_alignment_to_words(
                 raw_alignment, strip_brackets=strip_brackets
             )
-            words, crosswalk = _map_crosswalk_to_display(display_text, parsed)
-            total_ms = words[-1].end_ms if words else 0
+            tolerance = float(self.manifest.config.get("duration_tolerance", 0.08))
+            words_valid = _words_are_monotonic(parsed)
+            if words_valid and known_duration_ms is not None:
+                raw_end_ms = _raw_alignment_end_ms(raw_alignment)
+                timeline_end_ms = (
+                    raw_end_ms if raw_end_ms is not None else int(parsed[-1]["end_ms"])
+                )
+                duration_ok = (
+                    known_duration_ms > 0
+                    and abs(timeline_end_ms - known_duration_ms) / float(known_duration_ms)
+                    <= tolerance
+                )
+            else:
+                duration_ok = True
+            alignment_ok = words_valid and duration_ok
+            if alignment_ok:
+                words, crosswalk = _map_crosswalk_to_display(display_text, parsed)
+                total_ms = (
+                    known_duration_ms
+                    if known_duration_ms is not None
+                    else (words[-1].end_ms if words else 0)
+                )
+                if words and total_ms < words[-1].end_ms:
+                    total_ms = words[-1].end_ms
+                return WordTimelineV1(
+                    source_aligner=self.manifest.id,
+                    total_duration_ms=total_ms,
+                    words=words,
+                    token_crosswalk=crosswalk,
+                )
+
+            fallback_words = _uniform_fallback_words(
+                display_text, total_duration_ms=known_duration_ms
+            )
+            total_ms = (
+                known_duration_ms
+                if known_duration_ms is not None and known_duration_ms > 0
+                else (fallback_words[-1].end_ms if fallback_words else 0)
+            )
             return WordTimelineV1(
-                source_aligner=self.manifest.id,
+                source_aligner=f"{self.manifest.id}:drift_fallback",
                 total_duration_ms=total_ms,
-                words=words,
-                token_crosswalk=crosswalk,
+                words=fallback_words,
+                token_crosswalk=[
+                    {
+                        "tts_index": i,
+                        "tts_word": w.word,
+                        "display_word": w.display_word,
+                        "drift_fallback": True,
+                    }
+                    for i, w in enumerate(fallback_words)
+                ],
             )
 
-        fallback_words = _uniform_fallback_words(display_text)
-        total_ms = fallback_words[-1].end_ms if fallback_words else 0
+        fallback_words = _uniform_fallback_words(display_text, total_duration_ms=known_duration_ms)
+        total_ms = (
+            known_duration_ms
+            if known_duration_ms is not None and known_duration_ms > 0
+            else (fallback_words[-1].end_ms if fallback_words else 0)
+        )
         return WordTimelineV1(
             source_aligner=self.manifest.id,
             total_duration_ms=total_ms,
@@ -177,6 +358,7 @@ class FasterWhisperStableTsAligner:
         """Build shell=False subprocess argv for isolated faster-whisper + stable-ts worker."""
         if not isinstance(lang, str) or not lang.strip():
             raise ValueError("lang must be a non-empty language code")
+        cfg = self.build_runtime_config()
         return [
             "python3",
             "-m",
@@ -190,7 +372,10 @@ class FasterWhisperStableTsAligner:
             "--lang",
             lang.strip(),
             "--compute-type",
-            "int8",
+            str(cfg["compute_type"]),
+            "--cpu-threads",
+            str(cfg["cpu_threads"]),
+            "--vad-filter",
         ]
 
     @staticmethod

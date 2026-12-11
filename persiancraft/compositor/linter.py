@@ -25,11 +25,13 @@ from persiancraft.core.persian import (
     has_mixed_bidi,
     isolate_bidi_html,
     strip_audio_tags,
+    visible_persian_len,
     wrap_rtl_caption_lines,
 )
 from persiancraft.core.persian_tones import (
     PERSIAN_TONE_PRESETS,
     check_tone_register_consistency,
+    estimate_tone_duration_ms,
 )
 
 UNSUPPORTED_PERSIAN_MODELS: frozenset[str] = frozenset(
@@ -77,6 +79,7 @@ _FORBIDDEN_LICENSE_RE = re.compile(
     r"|all\s+rights\s+reserved",
     re.IGNORECASE,
 )
+_UNSUPPORTED_V3_V4_SSML_RE = re.compile(r"<\s*(?:break|phoneme)\b", re.IGNORECASE)
 
 
 def _time_windows_overlap(
@@ -391,7 +394,7 @@ class ProjectLinter:
                     max_chars_per_line=self.max_caption_chars_per_line,
                     max_lines=self.max_caption_lines,
                 )
-                max_len = max((len(line) for line in wrapped), default=0)
+                max_len = max((visible_persian_len(line) for line in wrapped), default=0)
                 if (
                     len(wrapped) > self.max_caption_lines
                     or max_len > self.max_caption_chars_per_line
@@ -413,12 +416,26 @@ class ProjectLinter:
             if beat.visual_mode == "real_photo":
                 self._check_beat_tasl(beat.id, beat.tasl_attributions, issues)
 
-            # R17: Persian caption reading speed (characters per second)
+            # Resolve active tone preset before R17 so preset.max_cps caps reading speed.
+            raw_beat_tone = beat.tone_tag.strip().lower() if beat.tone_tag else None
+            effective_tone = raw_beat_tone or project_tone_id
+            active_preset = (
+                PERSIAN_TONE_PRESETS.get(effective_tone)
+                if effective_tone
+                else None
+            )
+
+            # R17: Persian caption reading speed (visible characters per second)
             if spec.project_meta.lang == "fa" and stripped_display and beat.target_duration_ms > 0:
-                cps = len(stripped_display) / (beat.target_duration_ms / 1000.0)
+                cps = visible_persian_len(stripped_display) / (beat.target_duration_ms / 1000.0)
                 if cps > max_caption_cps:
                     max_caption_cps = cps
-                if cps > self.max_cps_fa:
+                effective_max_cps = (
+                    min(self.max_cps_fa, active_preset.max_cps)
+                    if active_preset is not None
+                    else self.max_cps_fa
+                )
+                if cps > effective_max_cps:
                     issues.append(
                         LinterIssue(
                             rule_id="R17_CAPTION_READING_SPEED",
@@ -426,16 +443,14 @@ class ProjectLinter:
                             beat_id=beat.id,
                             message=(
                                 f"Beat '{beat.id}' caption reading speed {cps:.2f} CPS "
-                                f"exceeds max_cps_fa={self.max_cps_fa:.1f}."
+                                f"exceeds max_cps_fa={effective_max_cps:.1f}."
                             ),
                         )
                     )
 
             # R18: Persian tone register consistency & optional strict homograph guard
             if spec.project_meta.lang == "fa":
-                raw_beat_tone = beat.tone_tag.strip().lower() if beat.tone_tag else None
-                effective_tone = raw_beat_tone or project_tone_id
-                if effective_tone and effective_tone in PERSIAN_TONE_PRESETS:
+                if effective_tone and active_preset is not None:
                     reg = check_tone_register_consistency(beat.display_text, effective_tone)
                     if not reg["consistent"] and reg["mismatch_severity"] == "clear":
                         evidence = ", ".join(reg["evidence_tokens"])
@@ -656,7 +671,7 @@ class ProjectLinter:
                 )
             )
 
-        # R14: Persian TTS model support guard
+        # R14: Persian TTS model support guard & ElevenLabs v3/v4 SSML trap guard
         if (
             spec.project_meta.lang == "fa"
             and spec.audio_config.model_id in self.unsupported_persian_models
@@ -671,6 +686,21 @@ class ProjectLinter:
                     ),
                 )
             )
+        if spec.audio_config.model_id.strip().lower().startswith(("eleven_v3", "eleven_v4")):
+            for beat in spec.beats:
+                if _UNSUPPORTED_V3_V4_SSML_RE.search(beat.tts_text):
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R14_PERSIAN_MODEL_SUPPORT",
+                            severity="ERROR",
+                            beat_id=beat.id,
+                            message=(
+                                f"Beat '{beat.id}' tts_text uses SSML <break>/<phoneme> tags "
+                                f"unsupported by '{spec.audio_config.model_id}'; "
+                                "use punctuation pauses or [audio tags] / inline /IPA/."
+                            ),
+                        )
+                    )
 
         # R15: Legacy / empty cloud voice guard
         provider = spec.audio_config.voice_provider.strip().lower()
@@ -735,13 +765,24 @@ class ProjectLinter:
         warn_count = sum(1 for issue in issues if issue.severity == "WARN")
         info_count = sum(1 for issue in issues if issue.severity == "INFO")
 
+        raw_project_tone = effective_spec.extensions.get("tone_preset")
+        project_tone_id = (
+            raw_project_tone.strip().lower()
+            if isinstance(raw_project_tone, str) and raw_project_tone.strip()
+            else None
+        )
         combined_display = " ".join(beat.display_text for beat in effective_spec.beats)
+        estimated_duration_ms = (
+            estimate_tone_duration_ms(combined_display, tone_id=project_tone_id)
+            if project_tone_id and project_tone_id in PERSIAN_TONE_PRESETS
+            else estimate_persian_duration_ms(combined_display)
+        )
         metrics: dict[str, Any] = {
             "total_duration_ms": total_duration_ms,
             "beat_count": len(effective_spec.beats),
             "total_tts_chars": total_tts_chars,
             "total_display_chars": sum(len(beat.display_text) for beat in effective_spec.beats),
-            "estimated_persian_duration_ms": estimate_persian_duration_ms(combined_display),
+            "estimated_persian_duration_ms": estimated_duration_ms,
             "max_caption_cps": round(max_caption_cps, 2),
             "layer_count": len(compiled_graph.layers),
             "auto_paid_placement_triggered": compiled_graph.auto_paid_placement_triggered,
