@@ -1,0 +1,103 @@
+# ==============================================================================
+# PersianCraft Studio — Hardened systemd Service Unit
+# ==============================================================================
+# Install:
+#   1. Seal credentials (zero plaintext secrets on disk):
+#        install -d -m 0700 /etc/credstore.encrypted
+#        printf '%s' '<ELEVENLABS_KEY>' | systemd-creds encrypt \
+#          --name=elevenlabs_api_key - /etc/credstore.encrypted/persiancraft-elevenlabs.cred
+#        openssl rand -hex 32 | tr -d '\n' | systemd-creds encrypt \
+#          --name=session_secret - /etc/credstore.encrypted/persiancraft-session.cred
+#   2. Copy this unit to /etc/systemd/system/persiancraft.service
+#   3. Run:
+#        systemctl daemon-reload
+#        systemctl enable --now persiancraft.service
+#        systemctl status persiancraft.service
+#
+# Note on workspace path:
+#   When deployed under /opt/persiancraft instead of /root/..., also enable
+#   `ProtectHome=yes` and update WorkingDirectory / ExecStart / ReadWritePaths.
+# ==============================================================================
+
+[Unit]
+Description=PersianCraft Studio — Standalone Persian-First Vertical Video Engine
+Documentation=file:///opt/persiancraft/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Recommended: create a dedicated non-root system user (`useradd --system --no-create-home persiancraft`)
+# and grant read access to the workspace + write access to data/, assets/, backups/.
+User=persiancraft
+Group=persiancraft
+
+WorkingDirectory=/opt/persiancraft
+
+# Non-secret runtime configuration (secrets come exclusively from LoadCredentialEncrypted)
+Environment=PERSIANCRAFT_ENV=production
+Environment=PERSIANCRAFT_HOST=127.0.0.1
+Environment=PERSIANCRAFT_PORT=8765
+Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+EnvironmentFile=-/opt/persiancraft/.env
+
+# Single uvicorn worker keeps SQLite WAL writes, PluginRegistry, HookBus, and RAM deterministic
+ExecStart=/opt/persiancraft/.venv/bin/uvicorn persiancraft.api.app:app \
+    --host 127.0.0.1 \
+    --port 8765 \
+    --workers 1 \
+    --proxy-headers \
+    --forwarded-allow-ips=127.0.0.1
+
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=30s
+TimeoutStopSec=30s
+
+# --- Encrypted Credentials ($CREDENTIALS_DIRECTORY) ---------------------------
+LoadCredentialEncrypted=elevenlabs_api_key:/etc/credstore.encrypted/persiancraft-elevenlabs.cred
+LoadCredentialEncrypted=session_secret:/etc/credstore.encrypted/persiancraft-session.cred
+
+# --- cgroup v2 Resource Budget (6 GiB Studio Profile) -------------------------
+MemoryAccounting=yes
+MemoryHigh=2.8G
+MemoryMax=3.4G
+MemorySwapMax=512M
+CPUAccounting=yes
+CPUQuota=300%
+TasksMax=128
+OOMPolicy=stop
+
+# --- Filesystem & Kernel Sandbox Hardening ------------------------------------
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/persiancraft/data /opt/persiancraft/assets /opt/persiancraft/backups
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @raw-io @reboot @swap @obsolete
+UMask=0027
+
+# --- Structured Journal Logging -----------------------------------------------
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=persiancraft
+
+[Install]
+WantedBy=multi-user.target

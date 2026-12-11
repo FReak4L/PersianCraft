@@ -1,0 +1,44 @@
+# ==============================================================================
+# PersianCraft Studio — Hardened Caddy HTTPS Reverse Proxy Snippet
+# ==============================================================================
+# Replace `studio.example.com` with your own DNS hostname before importing into
+# `/etc/caddy/Caddyfile`. Caddy handles automatic TLS 1.3 via ACME.
+# ==============================================================================
+
+studio.example.com {
+    # Strict 50 MB upload cap matching PersianCraft media/asset ingestion limits
+    request_body {
+        max_size 50MB
+    }
+
+    encode zstd gzip
+
+    # Strict browser security headers
+    header {
+        Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+        X-Content-Type-Options "nosniff"
+        X-Frame-Options "DENY"
+        Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+        -Server
+    }
+
+    # Forward only to loopback-bound PersianCraft uvicorn instance
+    reverse_proxy 127.0.0.1:8765 {
+        header_up Host {upstream_hostport}
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        flush_interval -1
+    }
+
+    log {
+        output file /var/log/caddy/persiancraft-access.log {
+            roll_size 10mb
+            roll_keep 5
+            roll_keep_for 168h
+        }
+        format json
+    }
+}
