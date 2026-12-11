@@ -1,8 +1,37 @@
-# PersianCraft Studio
+# PersianCraft Studio (`v1.0.0`)
 
-**PersianCraft Studio** is a standalone, ultra-modular, Persian-first vertical video (`1080x1920`, 9:16) and YouTube Shorts / Reels / TikTok engine designed to run reliably inside a hardened 6 GiB VPS footprint.
+**PersianCraft Studio** is a standalone, ultra-modular, Persian-first vertical video (`1080x1920`, 9:16) and YouTube Shorts / Reels / TikTok engine engineered to run reliably inside a hardened **6 GiB VPS** (`<70 MiB` idle control plane).
 
-It combines dual-track Persian script beats (`display_text` + `tts_text`), deterministic ElevenLabs PCM 24 kHz synthesis with Block-Level Content-Addressed Storage (CAS), zero-body-spend Hook A/B variants, an atomic 2-phase SQLite WAL Credit Governor, 9 hot-swappable plugin contracts, a Composable Overlay & Monetization Engine (watermarks, BrandKits, sponsor banners, mid-roll ads, QR promos, CTA end-cards), and YouTube 2026 synthetic/paid-promotion compliance gates.
+It combines dual-track Persian script beats (`display_text` + `tts_text`), 5 Persian speech-tone presets, full late-2026 ElevenLabs integration with Block-Level Audio CAS + commercial-safe local DSP/TTS/aligner/matting fallbacks, an atomic 2-phase SQLite WAL Credit Governor, 9 hot-swappable plugin contracts, a Composable Overlay & Monetization Engine (`CompositionGraphV1`), Zero-Trust dual-unit `systemd` isolation, YouTube/EU AI Act 2026 compliance gates, pure-ASGI observability, deterministic `evals/` (`pass^3 = 1.00`), real FFmpeg Golden Media QA, and supply-chain hardened CI.
+
+---
+
+## Architecture Overview (`v1.0.0`)
+
+```mermaid
+flowchart LR
+  UI[RTL Admin Web Shell / CLI / API] --> ASGI[Pure ASGI Observability + Security Headers]
+  ASGI --> Gov[SQLite WAL 2-Phase Credit Governor + Resource Governor]
+  Gov --> NLP[Persian NLP: Shekar / G2P / 5 Tones / R17-R18 Linter]
+  NLP --> Voice[ElevenLabs v4/Music/Scribe/Dubbing + Local Fallbacks + Audio CAS]
+  Voice --> DSP[2-Pass LUFS -14 / Rubberband / DeepFilterNet3 / Silero VAD]
+  DSP --> Comp[CompositionGraphV1: BrandKit, Watermarks, Sponsors, Safe-Zones]
+  Comp --> Render[Diskless Node 22 CDP + Hardened FFmpeg Render Unit]
+  Render --> QA[FFmpeg Golden QA SSIM/LUFS + YouTube/C2PA/EU AI Act Export]
+```
+
+---
+
+## Key Capabilities Shipped Through `v1.0.0`
+
+| Layer | Highlights |
+| :--- | :--- |
+| **Persian Linguistics & RTL** | Dual-track beats (`display_text` + `tts_text`), 5 tone presets (`tehran_conversational`, `storyteller`, `news_fast`, `educational`, `whisper_hook`), `Shekar` / `PersianG2pTiny` / `ParsiNormTtsVerbalizer`, W3C ALREQ RTL CSS (`Vazirmatn` `ss01`), `R17`/`R18` orthography & safe-zone linter |
+| **Voice, Music & Local DSP** | Late-2026 ElevenLabs (`eleven_v4_turbo`/`eleven_v4`, `audio_effects`, `history/download`, bidirectional stitching, `music_v2_5` `chunks[]`/`multipart/mixed`, `scribe_v3` WER QA, `dubbing_v2`, Dec-31 legacy voice sunset guard) + commercial-safe local fallbacks (`tiny_ava_v2`, `DeepFilterNet3`, `SileroVadSegmenter`, `FasterWhisperStableTsAligner`, `CommercialMattingProvider` `modnet`/`birefnet-general-lite`, 2-pass `loudnorm` + `rubberband`, CIELAB `taste_profiler`) |
+| **Composable Overlays & Ads** | Independent of Audio CAS (0 credits spent to change logos, watermarks, BrandKits, sponsor lower-thirds, mid-roll ads, QR promos, or CTA cards); automatic BGM ducking & paid-promotion disclosure |
+| **Zero-Trust & Compliance** | Dual-unit `systemd` (`persiancraft-api.service` + `persiancraft-render.service`) with `LoadCredentialEncrypted`, off-loop DNS-pinned `ssrf_safe_fetch` (IDNA + gzip-bomb guard), `UTS #55` confusable checks, FFmpeg `-protocol_whitelist file,pipe`, YouTube disclosure API (`api_v3_status_patch` / `api_v3_paid_placement_details`), opt-in C2PA, EU AI Act Art. 50, paired SQLite migrations (`SCHEMA_VERSION = 2`), `/api/v1/health/ready` |
+| **Observability & Evals** | Pure-ASGI request-ID correlation (rejecting secret-like IDs), true end-of-body streaming/SSE metrics, loopback-only Prometheus `/metrics`, startup JSON logging with secret redaction, 10-case deterministic `evals/` (`pass^3 = 1.00`), real FFmpeg Golden Media QA (`SSIM >= 0.98`, `blackdetect`, `freezedetect`, `-14 LUFS`) |
+| **Quality & Supply Chain** | Zero-diagnostic `Astral ty 1.4`, `Ruff`, `Oxlint`, `Hypothesis` stateful `RuleBasedStateMachine`, `Schemathesis v4` ASGI OpenAPI fuzzing (43 non-SSE routes, zero cloud spend), `>=80%` branch coverage gate, SHA-pinned Actions + `actions.lock` v0.0.3 (`zizmor=0`), `Renovate` 7-day release-age cooldown, 3-job Nightly Deep QA + `OSV-Scanner` + CycloneDX 1.5 SBOM |
 
 ---
 
@@ -19,7 +48,9 @@ It combines dual-track Persian script beats (`display_text` + `tts_text`), deter
   - [ADR-006: Composable Overlay & Ad Engine (`CompositionGraphV1`)](docs/adr/ADR-006-composable-overlay-and-ad-engine.md)
 - **Deployment & Config Templates**:
   - [.env.example](.env.example)
-  - [deploy/persiancraft.service](deploy/persiancraft.service)
+  - [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (Zero-Trust API unit)
+  - [deploy/persiancraft-render.service](deploy/persiancraft-render.service) (Isolated diskless render unit)
+  - [deploy/persiancraft.service](deploy/persiancraft.service) (Single-unit fallback)
   - [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet)
   - [.agents/mcp_config.json.example](.agents/mcp_config.json.example)
 
@@ -27,35 +58,35 @@ It combines dual-track Persian script beats (`display_text` + `tts_text`), deter
 
 ## Quickstart (Local Development)
 
-Requires **Python >= 3.12** and **FFmpeg** on `PATH`.
+Requires **Python >= 3.12**, **`uv`**, **Node 22** (renderer checks), and **FFmpeg** on `PATH`.
 
 ```bash
-cd /opt/persiancraft
+git clone https://github.com/FReak4L/PersianCraft.git
+cd PersianCraft
 
-# 1. Create isolated virtual environment & install editable package + dev tools
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -e ".[dev]"
+# 1. Sync locked runtime + dev dependencies
+uv sync --frozen --extra dev
 
 # 2. Create local untracked .env from template (never commit .env!)
 cp .env.example .env
-# Generate a local dev session secret (replace placeholder in .env):
 python3 -c "import secrets; print(secrets.token_hex(32))"
 
-# 3. Verify package imports & run test suite
-pytest
+# 3. Run full test suite with branch coverage gate & deterministic evals
+.venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80
+.venv/bin/python -m evals.harness --trials 3
 ```
 
-Run the API server locally (loopback only):
+Run the API server locally (loopback only, structured JSON logs enabled on startup):
 
 ```bash
-uvicorn persiancraft.api.app:app --host 127.0.0.1 --port 8765 --workers 1
+.venv/bin/uvicorn persiancraft.api.app:app --host 127.0.0.1 --port 8765 --workers 1
 ```
 
-Or inspect available CLI subcommands:
+Scrape loopback Prometheus metrics or inspect CLI commands:
 
 ```bash
-persiancraft --help
+curl -fsS http://127.0.0.1:8765/metrics | head -n 20
+.venv/bin/persiancraft --help
 ```
 
 ---
@@ -65,16 +96,16 @@ persiancraft --help
 PersianCraft separates core orchestration from replaceable implementations through **9 runtime-checkable `Protocol` contracts** in `persiancraft/core/plugins.py`:
 
 | # | `PluginKind` | Protocol | Responsibility |
-| --- | --- | --- | --- |
+| :--- | :--- | :--- | :--- |
 | 1 | `director` | `DirectorProvider` | Script & dual-track Persian beat handoff |
-| 2 | `voice` | `VoiceProvider` | Credit estimation & TTS synthesis (REST primary) |
+| 2 | `voice` | `VoiceProvider` | Credit estimation & TTS synthesis (REST primary + local fallbacks) |
 | 3 | `aligner` | `AlignerProvider` | `token_crosswalk` -> `WordTimelineV1` |
-| 4 | `media` | `MediaProvider` | Asset ingestion & TASL commercial license check |
+| 4 | `media` | `MediaProvider` | Fail-closed asset ingestion & TASL commercial license check |
 | 5 | `overlay` | `OverlayProvider` | Watermarks, sponsor banners, ads, QR, CTA, HTML |
-| 6 | `audio_master` | `AudioMasterProvider` | LUFS `-14.0` mastering, BGM & ad ducking |
-| 7 | `render` | `RenderBackend` | `CompositionGraphV1` -> FFmpeg render args |
-| 8 | `qa_critic` | `QACriticProvider` | Safe-zone, RTL orthography & compliance linter |
-| 9 | `export` | `ExportPublishProvider` | Final bundle + YouTube disclosure checklist |
+| 6 | `audio_master` | `AudioMasterProvider` | 2-pass LUFS `-14.0` mastering, BGM & ad ducking |
+| 7 | `render` | `RenderBackend` | `CompositionGraphV1` -> hardened FFmpeg render args |
+| 8 | `qa_critic` | `QACriticProvider` | Safe-zone, RTL orthography, golden media & compliance linter |
+| 9 | `export` | `ExportPublishProvider` | Final bundle + YouTube/C2PA/EU AI Act disclosure payload |
 
 ### Registering a Custom Plugin & Lifecycle Hook
 
@@ -107,11 +138,8 @@ class BrandBadgeOverlayPlugin:
 
 registry = PluginRegistry()
 registry.register(BrandBadgeOverlayPlugin())
-
-# Hot-override enabled/priority/config at runtime via config/plugins.json or API:
 registry.configure("custom_brand_badge", priority=20, config_patch={"theme": "dark"})
 
-# Subscribe to any of the 8 async HookBus lifecycle events without editing core:
 bus = HookBus()
 
 async def inject_audit_tag(payload: dict) -> dict:
@@ -123,87 +151,21 @@ bus.subscribe(HookEvent.BEFORE_COMPOSE_LAYERS, "audit_tagger", inject_audit_tag,
 
 ---
 
-## Adding Custom Watermarks, BrandKits & Sponsor/Ad Overlays
-
-Overlays compile into `CompositionGraphV1` independently of Audio CAS, so changing watermarks or rotating sponsors burns **0 ElevenLabs credits**.
-
-```python
-from persiancraft.core.domain import (
-    AdCampaignSpec,
-    AnchorPosition,
-    BrandKitSpec,
-    OverlayLayerSpec,
-    OverlayLayerType,
-    SafeZonePolicy,
-    TimeWindowMs,
-)
-
-# 1. Persistent channel watermark in a BrandKit
-channel_kit = BrandKitSpec(
-    id="persian_tech_daily",
-    name="Persian Tech Daily",
-    default_lang="fa",
-    default_model_id="eleven_v4_turbo",
-    safe_zone_profile="universal",
-    watermark_layer=OverlayLayerSpec(
-        id="wm_channel_logo",
-        layer_type=OverlayLayerType.WATERMARK,
-        anchor=AnchorPosition.TOP_LEFT,
-        margin_x=48,
-        margin_y=240,
-        z_index=80,
-        opacity=0.85,
-        safe_zone_policy=SafeZonePolicy.STRICT,
-        asset_ref="assets/brands/logo.png",
-    ),
-)
-
-# 2. Time-boxed sponsor lower-third + QR promo (auto-triggers paid placement disclosure + BGM ducking)
-sponsor_campaign = AdCampaignSpec(
-    id="acme_spring_promo",
-    name="Acme Hosting Spring Promo",
-    sponsor_name="Acme Hosting",
-    placement="lower_third",
-    cta_text="کد تخفیف: SHORT20",
-    promo_code="SHORT20",
-    qr_target_url="https://sponsor.example.com/short20",
-    audio_duck_db=-6.0,
-    sets_paid_product_placement=True,
-    layers=[
-        OverlayLayerSpec(
-            id="ad_lower_third",
-            layer_type=OverlayLayerType.SPONSOR_BANNER,
-            anchor=AnchorPosition.BOTTOM_CENTER,
-            margin_x=48,
-            margin_y=420,
-            z_index=120,
-            time_window=TimeWindowMs(start_ms=8000, end_ms=16000),
-            safe_zone_policy=SafeZonePolicy.STRICT,
-            is_paid_promotion=True,
-            audio_duck_db=-6.0,
-            props={"title": "Acme Hosting", "code": "SHORT20"},
-        )
-    ],
-)
-```
-
----
-
 ## Hardware & RAM Profiles (`4gb_safe` vs `6gb_studio`)
 
-Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or `deploy/persiancraft.service`:
+Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or your systemd unit:
 
 | Setting | `4gb_safe` | `6gb_studio` (Default) | Notes |
-| --- | --- | --- | --- |
+| :--- | :--- | :--- | :--- |
 | `PERSIANCRAFT_RUNTIME_PROFILE` | `4gb_safe` | `6gb_studio` | Switches render concurrency & matting policy |
-| systemd `MemoryHigh` / `MemoryMax` | `1.8G` / `2.2G` | `2.8G` / `3.4G` | Enforced via cgroup v2 (`OOMPolicy=stop`) |
+| Dual-unit `systemd` (`api` + `render`) | `1.8G` / `2.2G` | `2.8G` / `3.4G` | Enforced via cgroup v2 (`OOMPolicy=stop`) |
 | `PERSIANCRAFT_MIN_FREE_RAM_MIB` | `400` | `400` | Resource Governor minimum free RAM floor |
 | `PERSIANCRAFT_MIN_FREE_DISK_GIB` | `2.0` | `2.0` | Resource Governor minimum free disk floor |
-| `PERSIANCRAFT_BIREFNET_MIN_FREE_RAM_GIB` | Disabled | `2.6` | Local BiRefNet matting admitted only above threshold |
+| `PERSIANCRAFT_BIREFNET_MIN_FREE_RAM_GIB` | Disabled | `2.6` | Local `birefnet-general-lite` admitted only above floor |
 
 ---
 
-## Hardened Production Deployment
+## Hardened Zero-Trust Production Deployment
 
 1. **Seal Secrets with `systemd-creds`** (zero plaintext keys on disk):
    ```bash
@@ -213,48 +175,36 @@ Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or `deploy/persiancraft.service`:
    openssl rand -hex 32 | tr -d '\n' | sudo systemd-creds encrypt \
      --name=session_secret - /etc/credstore.encrypted/persiancraft-session.cred
    ```
-2. **Install the Hardened systemd Unit**: Copy [deploy/persiancraft.service](deploy/persiancraft.service) to `/etc/systemd/system/persiancraft.service`, verify `User`/`Group` permissions on `data/`, `assets/`, and `backups/`, then run `sudo systemctl daemon-reload && sudo systemctl enable --now persiancraft.service`.
-3. **Configure Caddy HTTPS**: Import [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet) with your real domain (enforces TLS 1.3, `50MB` max upload size, strict CSP/HSTS/`nosniff`, and forwards `X-Real-IP` to `127.0.0.1:8765`).
-4. **Optional Project-Local MCP (Dev Only)**: If you want read-only ElevenLabs voice/model discovery inside local dev sessions, use [.agents/mcp_config.json.example](.agents/mcp_config.json.example). Never merge it into global host MCP configs and never enable paid TTS tools on MCP.
+2. **Install Dual-Unit Zero-Trust `systemd` Services (Recommended):** Copy [deploy/persiancraft-api.service](deploy/persiancraft-api.service) and [deploy/persiancraft-render.service](deploy/persiancraft-render.service) to `/etc/systemd/system/`, verify directory ownership on `data/`, `assets/`, and `backups/`, then run:
+   ```bash
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now persiancraft-api.service persiancraft-render.service
+   ```
+3. **Configure Caddy HTTPS:** Import [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet) with your domain (TLS 1.3, `50MB` max upload, strict CSP/HSTS/`nosniff`, forwarding `X-Real-IP` to `127.0.0.1:8765`; `/metrics` stays blocked to non-loopback callers).
+4. **Verify Readiness & Smoke Test (0 Credits):**
+   ```bash
+   curl -fsS http://127.0.0.1:8765/api/v1/health/ready | python3 -m json.tool
+   curl -fsS -H "xi-api-key: ${PERSIANCRAFT_ELEVENLABS_API_KEY}" \
+     https://api.elevenlabs.io/v1/user/subscription | python3 -m json.tool | head -n 15
+   ```
 
 ---
 
-## ElevenLabs Safe Smoke Test
-
-Before synthesizing full Shorts, run a minimal single-block smoke test with tight credit caps (`PERSIANCRAFT_MAX_CHARS_PER_REQUEST=200`, `PERSIANCRAFT_SYNTHESIS_KILL_SWITCH=false`):
+## Quality, Security & Supply-Chain Verification Suite
 
 ```bash
-# 1. Confirm settings resolve your credential cleanly without printing it
-python3 -c '
-from persiancraft.core.settings import Settings
-s = Settings()
-print("profile:", s.runtime_profile)
-print("kill_switch:", s.synthesis_kill_switch)
-print("api_key_loaded:", bool(s.get_elevenlabs_api_key()))
-print("caps:", s.max_chars_per_request, s.max_credits_per_job, s.daily_credit_cap)
-'
+# 1. Static analysis, typing & workflow supply-chain audit
+uvx ruff==0.17.7 check .
+uvx ty==1.4.0 check persiancraft evals tests/property tests/contract --python .venv/bin/python
+uvx zizmor==1.33.1 .github/workflows/
 
-# 2. Verify read-only connectivity (0 credits spent)
-curl -fsS -H "xi-api-key: ${PERSIANCRAFT_ELEVENLABS_API_KEY}" \
-  https://api.elevenlabs.io/v1/user/subscription | python3 -m json.tool | head -n 15
-```
+# 2. Full TDD + Hypothesis stateful + Schemathesis v4 OpenAPI fuzzing + branch coverage
+.venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80
 
-Then run a single short Persian beat through PersianCraft's CLI/API and re-run the exact same beat to verify that the second execution returns `CAS_HIT` with **0 additional credits** charged in `data/persiancraft.db`.
+# 3. Deterministic 10-case Persian & compliance golden evals (pass^3 = 1.00)
+.venv/bin/python -m evals.harness --trials 3
 
----
-
-## Running Tests, Linting & Security Checks
-
-```bash
-# Unit & integration test suite
-pytest -v
-
-# Static analysis + Ruff security rules (E, F, I, UP, B, SIM, S)
-ruff check .
-
-# Format check
-ruff format --check .
-
-# Secret leak scan (must report 0 leaks)
-gitleaks detect --source . --no-git --redact
+# 4. Dependency CVE scan & CycloneDX 1.5 SBOM export
+osv-scanner scan --lockfile=uv.lock
+uv export --frozen --all-extras --format cyclonedx1.5 --preview-features sbom-export -o sbom.cdx.json
 ```

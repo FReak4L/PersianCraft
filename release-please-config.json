@@ -6,7 +6,13 @@
       "package-name": "persiancraft-studio",
       "changelog-path": "CHANGELOG.md",
       "bump-minor-pre-major": true,
-      "bump-patch-for-minor-pre-major": true
+      "bump-patch-for-minor-pre-major": true,
+      "extra-files": [
+        {
+          "type": "generic",
+          "path": "persiancraft/__init__.py"
+        }
+      ]
     }
   }
 }

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from persiancraft import __version__
 from persiancraft.api.routers import (
     audio,
     auth,
@@ -146,7 +147,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(
         title=cfg.app_name,
-        version="0.1.0",
+        version=__version__,
         description="Ultra-modular standalone Persian-first Shorts Studio Control Plane",
         lifespan=lifespan,
     )
