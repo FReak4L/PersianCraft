@@ -10,8 +10,10 @@ from typing import Literal
 from persiancraft.core.domain import (
     AdCampaignSpec,
     AnchorPosition,
+    AudioConfigSpec,
     BrandKitSpec,
     CompositionGraphV1,
+    DisclosureProfile,
     OverlayLayerSpec,
     OverlayLayerType,
     ProjectSpecV1,
@@ -22,14 +24,18 @@ from persiancraft.core.domain import (
 )
 
 # Platform UI-clear safe areas on a 1080x1920 vertical 9:16 canvas.
+# Synced verbatim with config/safe_zones.json.
 # `universal` is the exact geometric intersection of YouTube Shorts, Instagram Reels, and TikTok:
-# x=60..900 (left 60px, right 180px for engagement buttons), y=220..1520 (top 220px, bottom 400px).
+# x=60..900 (left 60px, right 180px for engagement buttons), y=250..1370 (top 250px, bottom 550px).
 DEFAULT_SAFE_ZONES: dict[str, RectPx] = {
-    "youtube_shorts": RectPx(x=48, y=180, width=872, height=1360),
-    "instagram_reels": RectPx(x=60, y=220, width=860, height=1300),
-    "tiktok": RectPx(x=54, y=190, width=846, height=1340),
-    "universal": RectPx(x=60, y=220, width=840, height=1300),
+    "youtube_shorts": RectPx(x=48, y=220, width=884, height=1240),
+    "instagram_reels": RectPx(x=54, y=240, width=866, height=1200),
+    "tiktok": RectPx(x=60, y=250, width=840, height=1120),
+    "universal": RectPx(x=60, y=250, width=840, height=1120),
 }
+
+_DEFAULT_AUDIO_CONFIG = AudioConfigSpec()
+_DEFAULT_DISCLOSURE = DisclosureProfile()
 
 DEFAULT_LAYER_DIMENSIONS: dict[OverlayLayerType, tuple[int, int]] = {
     OverlayLayerType.WATERMARK: (160, 64),
@@ -263,21 +269,64 @@ def _synthesize_ad_campaign_layer(
     )
 
 
+def resolve_effective_spec(
+    spec: ProjectSpecV1,
+    brand_kit: BrandKitSpec | None,
+) -> ProjectSpecV1:
+    """Return a non-mutating copy of spec inheriting unset/default audio & disclosure fields."""
+    resolved = spec.model_copy(deep=True)
+    if brand_kit is None:
+        return resolved
+
+    audio_updates: dict[str, object] = {}
+    if not resolved.audio_config.voice_id.strip() and brand_kit.default_voice_id.strip():
+        audio_updates["voice_id"] = brand_kit.default_voice_id.strip()
+
+    if (
+        resolved.audio_config.voice_provider == _DEFAULT_AUDIO_CONFIG.voice_provider
+        and brand_kit.default_voice_provider.strip()
+        and brand_kit.default_voice_provider != _DEFAULT_AUDIO_CONFIG.voice_provider
+    ):
+        audio_updates["voice_provider"] = brand_kit.default_voice_provider.strip()
+
+    if (
+        resolved.audio_config.model_id == _DEFAULT_AUDIO_CONFIG.model_id
+        and brand_kit.default_model_id.strip()
+        and brand_kit.default_model_id != _DEFAULT_AUDIO_CONFIG.model_id
+    ):
+        audio_updates["model_id"] = brand_kit.default_model_id.strip()
+
+    if audio_updates:
+        resolved = resolved.model_copy(
+            update={"audio_config": resolved.audio_config.model_copy(update=audio_updates)}
+        )
+
+    if (
+        resolved.disclosure.voice_provenance == _DEFAULT_DISCLOSURE.voice_provenance
+        and brand_kit.voice_provenance != _DEFAULT_DISCLOSURE.voice_provenance
+    ):
+        resolved = resolved.model_copy(
+            update={
+                "disclosure": resolved.disclosure.model_copy(
+                    update={"voice_provenance": brand_kit.voice_provenance}
+                )
+            }
+        )
+
+    return resolved
+
+
 def _clamp_beat_time_window(
     window: TimeWindowMs,
     beat_start_ms: int,
     beat_end_ms: int,
 ) -> TimeWindowMs:
-    """Offset relative beat windows and clamp strictly into [beat_start_ms, beat_end_ms]."""
-    if window.start_ms < beat_start_ms:
-        eff_start = beat_start_ms + window.start_ms
-        eff_end = beat_end_ms if window.end_ms is None else beat_start_ms + window.end_ms
-    else:
-        eff_start = window.start_ms
-        eff_end = beat_end_ms if window.end_ms is None else window.end_ms
+    """Translate beat-relative windows into project time and clamp to [beat_start, beat_end]."""
+    abs_start = beat_start_ms + window.start_ms
+    abs_end = beat_start_ms + window.end_ms if window.end_ms is not None else beat_end_ms
 
-    clamped_start = max(beat_start_ms, min(eff_start, beat_end_ms - 1))
-    clamped_end = max(clamped_start + 1, min(eff_end, beat_end_ms))
+    clamped_start = max(beat_start_ms, min(abs_start, beat_end_ms - 1))
+    clamped_end = max(clamped_start + 1, min(abs_end, beat_end_ms))
     return TimeWindowMs(start_ms=clamped_start, end_ms=clamped_end)
 
 

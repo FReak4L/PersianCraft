@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from persiancraft.core.domain import PluginKind, PluginManifest, WordTimelineV1, WordTiming
+from persiancraft.core.persian import build_token_crosswalk
 from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
 
 
@@ -56,17 +57,29 @@ class ElevenLabsNativeAligner:
         raw_alignment: dict[str, Any] | None = None,
     ) -> WordTimelineV1:
         _ = audio_path
-        display_tokens = [tok for tok in display_text.split() if tok]
 
         if raw_alignment:
             strip_brackets = bool(self.manifest.config.get("strip_brackets", True))
             parsed = self._parser.parse_character_alignment_to_words(
                 raw_alignment, strip_brackets=strip_brackets
             )
+            tts_joined = " ".join(item["word"] for item in parsed)
+            crosswalk = build_token_crosswalk(display_text, tts_joined)
+
+            # Map each TTS token index in crosswalk back to its canonical display token so
+            # expanded Persian numbers/acronyms (e.g. "9mm" -> ["نُه", "میلی‌متری"]) stay locked.
+            tts_idx_to_display: dict[int, str] = {}
+            for entry in crosswalk:
+                disp_tok = str(entry.get("display_token", "")).strip()
+                if not disp_tok:
+                    continue
+                for t_idx in entry.get("tts_indices", []):
+                    if isinstance(t_idx, int) and t_idx not in tts_idx_to_display:
+                        tts_idx_to_display[t_idx] = disp_tok
+
             words: list[WordTiming] = []
-            crosswalk: list[dict[str, Any]] = []
             for idx, item in enumerate(parsed):
-                disp = display_tokens[idx] if idx < len(display_tokens) else item["word"]
+                disp = tts_idx_to_display.get(idx, item["word"])
                 words.append(
                     WordTiming(
                         word=item["word"],
@@ -75,7 +88,6 @@ class ElevenLabsNativeAligner:
                         end_ms=item["end_ms"],
                     )
                 )
-                crosswalk.append({"tts_index": idx, "tts_word": item["word"], "display_word": disp})
             total_ms = words[-1].end_ms if words else 0
             return WordTimelineV1(
                 source_aligner=self.manifest.id,
@@ -119,6 +131,7 @@ class MmsOnnxQ8Aligner:
     def healthcheck(self) -> dict[str, Any]:
         return {
             "ok": True,
+            "worker_available": False,
             "ram_budget_mb": self.manifest.ram_budget_mb,
             "requires_subprocess": True,
         }

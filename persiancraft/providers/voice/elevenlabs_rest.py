@@ -2,18 +2,25 @@
 
 from __future__ import annotations
 
-import math
+import base64
+import urllib.parse
 from typing import Any
 
 import httpx
 
-from persiancraft.core.domain import AudioConfigSpec, PluginKind, PluginManifest
+from persiancraft.core.domain import AudioBlockSpec, AudioConfigSpec, PluginKind, PluginManifest
+from persiancraft.core.ledger import ELEVENLABS_MODEL_RATES, estimate_tts_credits
+from persiancraft.core.persian import strip_audio_tags
 from persiancraft.core.settings import Settings
 
 _STITCHING_SUPPORTED_MODELS = frozenset(
     {"eleven_v4", "eleven_v4_turbo", "eleven_multilingual_v2"}
 )
-_HALF_RATE_MODELS = frozenset({"eleven_v4_turbo", "eleven_flash_v2_5", "eleven_turbo_v2_5"})
+
+__all__ = [
+    "ELEVENLABS_MODEL_RATES",
+    "ElevenLabsRestVoiceProvider",
+]
 
 
 def _clamp_v3_stability(value: float) -> float:
@@ -71,8 +78,24 @@ class ElevenLabsRestVoiceProvider:
         stripped = text.strip()
         if not stripped:
             return 0
-        rate = 0.5 if model_id in _HALF_RATE_MODELS else 1.0
-        return max(1, math.ceil(len(stripped) * rate * max(0.0, promo_mult)))
+        return estimate_tts_credits(stripped, model_id, promo_mult=promo_mult)
+
+    def build_tts_url(
+        self,
+        voice_id: str,
+        *,
+        with_timestamps: bool = True,
+        output_format: str = "pcm_24000",
+    ) -> str:
+        """Build URL-encoded ElevenLabs TTS endpoint URL."""
+        base_url = self._settings.elevenlabs_base_url.rstrip("/")
+        quoted_voice_id = urllib.parse.quote(voice_id, safe="")
+        quoted_format = urllib.parse.quote(output_format, safe="")
+        suffix = "/with-timestamps" if with_timestamps else ""
+        return (
+            f"{base_url}/v1/text-to-speech/{quoted_voice_id}{suffix}"
+            f"?output_format={quoted_format}"
+        )
 
     def select_output_format(
         self,
@@ -176,7 +199,7 @@ class ElevenLabsRestVoiceProvider:
         *,
         strip_brackets: bool = True,
     ) -> list[dict[str, Any]]:
-        """Convert ElevenLabs character-level timestamps into word records, stripping [tags]."""
+        """Convert ElevenLabs character timestamps into word records, stripping [tags] and /IPA/."""
         source = alignment
         if "characters" not in source:
             if isinstance(source.get("normalized_alignment"), dict):
@@ -188,6 +211,24 @@ class ElevenLabsRestVoiceProvider:
         starts: list[float] = list(source.get("character_start_times_seconds", []))
         ends: list[float] = list(source.get("character_end_times_seconds", []))
         count = min(len(chars), len(starts), len(ends))
+
+        # Compute exact character offset ranges for [audio tags] and /IPA/ markers via core/persian.
+        skip_ranges: list[tuple[int, int]] = []
+        char_offsets: list[tuple[int, int]] = []
+        if strip_brackets and count > 0:
+            offset = 0
+            for idx in range(count):
+                ch_str = str(chars[idx])
+                char_offsets.append((offset, offset + len(ch_str)))
+                offset += len(ch_str)
+            full_text = "".join(str(chars[idx]) for idx in range(count))
+            _, spans = strip_audio_tags(full_text)
+            skip_ranges = [(int(s["start"]), int(s["end"])) for s in spans]
+
+        def _in_skip_span(pos_start: int, pos_end: int) -> bool:
+            return any(
+                pos_start < sp_end and pos_end > sp_start for sp_start, sp_end in skip_ranges
+            )
 
         words: list[dict[str, Any]] = []
         buf: list[str] = []
@@ -212,11 +253,15 @@ class ElevenLabsRestVoiceProvider:
             word_end = None
 
         for idx in range(count):
-            ch = chars[idx]
+            ch = str(chars[idx])
             s_sec = float(starts[idx])
             e_sec = float(ends[idx])
 
             if strip_brackets:
+                c_start, c_end = char_offsets[idx]
+                if _in_skip_span(c_start, c_end):
+                    _flush()
+                    continue
                 if ch == "[":
                     _flush()
                     bracket_depth += 1
@@ -265,6 +310,77 @@ class ElevenLabsRestVoiceProvider:
         drift = abs(last_end_ms - audio_duration_ms) / float(audio_duration_ms)
         return drift <= tolerance
 
+    async def synthesize(
+        self,
+        block: AudioBlockSpec,
+        *,
+        audio_config: AudioConfigSpec,
+        lang: str = "fa",
+        api_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Synthesize an AudioBlockSpec via ElevenLabs /with-timestamps REST API."""
+        resolved_key = (
+            api_key if api_key is not None else self._settings.get_elevenlabs_api_key()
+        )
+        if not resolved_key or not resolved_key.strip():
+            raise ValueError("ElevenLabs API key is required for cloud TTS synthesis")
+
+        voice_id = (block.voice_id or audio_config.voice_id).strip()
+        if not voice_id:
+            raise ValueError("ElevenLabs voice_id is required for cloud TTS synthesis")
+
+        effective_model = (block.model_id or audio_config.model_id).strip()
+        effective_cfg = audio_config.model_copy(
+            update={"voice_id": voice_id, "model_id": effective_model}
+        )
+        output_format = self.select_output_format(
+            effective_cfg.dialogue_mode,
+            effective_cfg.stereo_pan,
+            effective_cfg.environment_id,
+        )
+        url = self.build_tts_url(
+            voice_id,
+            with_timestamps=True,
+            output_format=output_format,
+        )
+        payload = self.build_tts_payload(block.combined_tts_text, effective_cfg)
+        if lang:
+            payload["language_code"] = lang
+
+        headers = {
+            "xi-api-key": resolved_key.strip(),
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        async with httpx.AsyncClient(timeout=60.0) as client:
+            resp = await client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        body = resp.json()
+
+        audio_b64 = body.get("audio_base64")
+        if not isinstance(audio_b64, str) or not audio_b64:
+            raise ValueError("ElevenLabs /with-timestamps response missing 'audio_base64'")
+        audio_bytes = base64.b64decode(audio_b64)
+
+        alignment = body.get("normalized_alignment") or body.get("alignment") or {}
+        if not isinstance(alignment, dict):
+            alignment = {}
+
+        char_cost_raw = resp.headers.get("character-cost")
+        if char_cost_raw and char_cost_raw.isdigit():
+            credits_spent = int(char_cost_raw)
+        else:
+            credits_spent = self.estimate_credits(block.combined_tts_text, effective_model)
+
+        request_id = str(resp.headers.get("request-id") or body.get("request_id") or "")
+        return {
+            "audio_bytes": audio_bytes,
+            "alignment": alignment,
+            "output_format": output_format,
+            "credits_spent": credits_spent,
+            "request_id": request_id,
+        }
+
     async def smoke_test_live(
         self,
         api_key: str,
@@ -273,9 +389,12 @@ class ElevenLabsRestVoiceProvider:
         text: str = "سلام دنیا تست کوتاه",
     ) -> dict[str, Any]:
         """Run a minimal 1-call REST check reading the character-cost header."""
-        base_url = self._settings.elevenlabs_base_url.rstrip("/")
         output_format = "pcm_24000"
-        url = f"{base_url}/v1/text-to-speech/{voice_id}?output_format={output_format}"
+        url = self.build_tts_url(
+            voice_id,
+            with_timestamps=False,
+            output_format=output_format,
+        )
         cfg = AudioConfigSpec(voice_id=voice_id, model_id="eleven_v4_turbo")
         payload = self.build_tts_payload(text, cfg)
         headers = {

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import pytest
 
 from persiancraft.compositor.graph import CompositionGraphBuilder
-from persiancraft.compositor.linter import ProjectLinter
+from persiancraft.compositor.linter import LOCAL_VOICE_PROVIDERS, ProjectLinter
 from persiancraft.core.domain import (
     AdCampaignSpec,
     AnchorPosition,
@@ -34,6 +37,7 @@ from persiancraft.core.persian import (
     strip_audio_tags,
     wrap_rtl_caption_lines,
 )
+from persiancraft.providers.qa.adapters import DeterministicQaCritic
 
 
 def _make_clean_project(**overrides: object) -> ProjectSpecV1:
@@ -528,13 +532,83 @@ def test_r14_persian_model_support_and_r15_legacy_voice() -> None:
         for i in report_legacy.issues
     )
 
-    # Local voice provider with empty voice_id must NOT trigger R15
-    spec_local = _make_clean_project(
-        audio_config=AudioConfigSpec(
-            voice_provider="local_piper",
-            voice_id="",
-            model_id="piper_fa",
+    # Local voice providers (including built-in fallbacks) with empty voice_id must NOT trigger R15
+    for local_provider in (
+        "local_piper",
+        "tiny_ava_v2",
+        "ava_82m",
+        "human_deepfilter",
+        "kokoro_82m",
+    ):
+        assert local_provider in LOCAL_VOICE_PROVIDERS
+        spec_local = _make_clean_project(
+            audio_config=AudioConfigSpec(
+                voice_provider=local_provider,
+                voice_id="",
+                model_id=local_provider,
+            )
         )
+        report_local = ProjectLinter().lint(spec_local)
+        assert not any(
+            i.rule_id == "R15_LEGACY_VOICE_EXPIRY" for i in report_local.issues
+        ), f"Spurious R15 warning for local provider {local_provider}"
+
+
+def test_linter_supports_nested_config_json_and_flat_overrides() -> None:
+    # Real config/linter_rules.json nested schema takes effect cleanly.
+    cfg_path = Path(__file__).resolve().parents[1] / "config" / "linter_rules.json"
+    real_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    real_linter = ProjectLinter(rules=real_cfg)
+    assert real_linter.max_hook_duration_ms == 3500
+    assert real_linter.beat_pause_warn_ms == 4500
+    assert real_linter.beat_pause_error_ms == 12000
+    assert real_linter.max_caption_chars_per_line == 28
+    assert real_linter.max_chars_per_request == 2500
+    assert real_linter.opaque_min_opacity == pytest.approx(0.35)
+
+    # Custom edited nested config immediately tightens enforcement.
+    tight_nested = {
+        "schema_version": "1.0",
+        "rules": {
+            "R02_HOOK_DURATION_LIMIT": {"max_hook_ms": 1500},
+            "R01_BEAT_DURATION_BOUNDS": {"max_ms": 2000, "hard_max_ms": 2200},
+            "R14_AUDIO_BLOCK_CREDIT_GUARD": {"max_total_tts_chars": 20},
+        },
+    }
+    tight_linter = ProjectLinter(rules=tight_nested)
+    report = tight_linter.lint(_make_clean_project())
+    rule_ids = {i.rule_id for i in report.issues}
+    assert "R01_HOOK_DURATION" in rule_ids
+    assert "R02_MAX_BEAT_PAUSE" in rule_ids
+    assert "R12_CHAR_BUDGET_CAP" in rule_ids
+    assert report.passed is False
+
+    # Flat dict keys continue to work as overrides.
+    flat_linter = ProjectLinter(rules={"max_hook_duration_ms": 1800, "beat_pause_warn_ms": 1900})
+    assert flat_linter.max_hook_duration_ms == 1800
+    assert flat_linter.beat_pause_warn_ms == 1900
+
+
+def test_deterministic_qa_critic_delegates_to_unified_project_linter() -> None:
+    bad_spec = _make_clean_project(
+        beats=[
+            BeatSpec(
+                id="hook_bad",
+                index=0,
+                is_hook=True,
+                display_text="[excited] كتاب تست",
+                tts_text="[excited] كتاب تست",
+                target_duration_ms=4200,
+            ),
+        ]
     )
-    report_local = ProjectLinter().lint(spec_local)
-    assert not any(i.rule_id == "R15_LEGACY_VOICE_EXPIRY" for i in report_local.issues)
+    cfg_path = Path(__file__).resolve().parents[1] / "config" / "linter_rules.json"
+    expected = ProjectLinter(rules=json.loads(cfg_path.read_text(encoding="utf-8"))).lint(bad_spec)
+    critic_report = DeterministicQaCritic().evaluate(bad_spec)
+
+    assert critic_report.passed == expected.passed
+    assert critic_report.error_count == expected.error_count
+    assert critic_report.warn_count == expected.warn_count
+    assert [(i.rule_id, i.severity, i.beat_id) for i in critic_report.issues] == [
+        (i.rule_id, i.severity, i.beat_id) for i in expected.issues
+    ]

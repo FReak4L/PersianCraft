@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from persiancraft.compositor.graph import CompositionGraphBuilder
+from persiancraft.compositor.graph import CompositionGraphBuilder, resolve_effective_spec
 from persiancraft.core.domain import (
     AdCampaignSpec,
     BrandKitSpec,
@@ -52,7 +52,18 @@ LEGACY_DEFAULT_VOICE_IDS: frozenset[str] = frozenset(
 )
 
 LOCAL_VOICE_PROVIDERS: frozenset[str] = frozenset(
-    {"local_piper", "local_espeak", "local_kokoro", "mock", "dry_run", "stub"}
+    {
+        "local_piper",
+        "local_espeak",
+        "local_kokoro",
+        "tiny_ava_v2",
+        "ava_82m",
+        "human_deepfilter",
+        "kokoro_82m",
+        "mock",
+        "dry_run",
+        "stub",
+    }
 )
 
 _FORBIDDEN_LICENSE_RE = re.compile(
@@ -76,19 +87,137 @@ def _time_windows_overlap(
     return start_a < eff_end_b and start_b < eff_end_a
 
 
+def _extract_nested_rules(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Extract nested rule sections from {'rules': {...}} or flat section dicts."""
+    raw_nested = cfg.get("rules") if isinstance(cfg.get("rules"), dict) else cfg
+    return {k: v for k, v in raw_nested.items() if isinstance(v, dict)}
+
+
+def _resolve_rule_value(
+    flat_cfg: dict[str, Any],
+    nested: dict[str, dict[str, Any]],
+    flat_key: str,
+    nested_candidates: tuple[tuple[str, str], ...],
+    default: Any,
+) -> Any:
+    """Resolve a threshold from flat keys first, then nested linter_rules.json blocks."""
+    if flat_key in flat_cfg:
+        return flat_cfg[flat_key]
+    for section_key, field_key in nested_candidates:
+        section = nested.get(section_key)
+        if isinstance(section, dict) and field_key in section:
+            return section[field_key]
+    return default
+
+
 class ProjectLinter:
     """Deterministic QA linter evaluating 16 linguistic, legal, pacing, and overlay rules."""
 
     def __init__(self, rules: dict[str, Any] | None = None) -> None:
         cfg = rules or {}
-        self.max_hook_duration_ms: int = int(cfg.get("max_hook_duration_ms", 3500))
-        self.beat_pause_warn_ms: int = int(cfg.get("beat_pause_warn_ms", 4000))
-        self.beat_pause_error_ms: int = int(cfg.get("beat_pause_error_ms", 7000))
-        self.max_total_duration_ms: int = int(cfg.get("max_total_duration_ms", 180_000))
-        self.max_caption_lines: int = int(cfg.get("max_caption_lines", 2))
-        self.max_caption_chars_per_line: int = int(cfg.get("max_caption_chars_per_line", 24))
-        self.max_chars_per_request: int = int(cfg.get("max_chars_per_request", 2500))
-        self.opaque_min_opacity: float = float(cfg.get("opaque_min_opacity", 0.5))
+        nested = _extract_nested_rules(cfg)
+
+        self.max_hook_duration_ms: int = int(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "max_hook_duration_ms",
+                (
+                    ("R02_HOOK_DURATION_LIMIT", "max_hook_ms"),
+                    ("R01_HOOK_DURATION", "max_hook_ms"),
+                    ("R01_HOOK_DURATION", "max_ms"),
+                ),
+                3500,
+            )
+        )
+        self.beat_pause_warn_ms: int = int(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "beat_pause_warn_ms",
+                (
+                    ("R01_BEAT_DURATION_BOUNDS", "max_ms"),
+                    ("R02_MAX_BEAT_PAUSE", "warn_ms"),
+                    ("R02_MAX_BEAT_PAUSE", "max_ms"),
+                ),
+                4000,
+            )
+        )
+        self.beat_pause_error_ms: int = int(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "beat_pause_error_ms",
+                (
+                    ("R01_BEAT_DURATION_BOUNDS", "hard_max_ms"),
+                    ("R02_MAX_BEAT_PAUSE", "hard_max_ms"),
+                    ("R02_MAX_BEAT_PAUSE", "error_ms"),
+                ),
+                7000,
+            )
+        )
+        self.max_total_duration_ms: int = int(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "max_total_duration_ms",
+                (
+                    ("R03_TOTAL_DURATION_BAND", "max_total_duration_ms"),
+                    ("R03_TOTAL_DURATION_BAND", "hard_max_ms"),
+                    ("R03_TOTAL_DURATION_CAP", "max_total_duration_ms"),
+                ),
+                180_000,
+            )
+        )
+        self.max_caption_lines: int = int(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "max_caption_lines",
+                (
+                    ("R10_CAPTION_LINE_LENGTH", "max_lines"),
+                    ("R07_LINE_LENGTH_OVERFLOW", "max_lines"),
+                ),
+                2,
+            )
+        )
+        self.max_caption_chars_per_line: int = int(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "max_caption_chars_per_line",
+                (
+                    ("R10_CAPTION_LINE_LENGTH", "max_chars_per_line_fa"),
+                    ("R10_CAPTION_LINE_LENGTH", "max_chars_per_line"),
+                    ("R07_LINE_LENGTH_OVERFLOW", "max_chars_per_line"),
+                ),
+                24,
+            )
+        )
+        self.max_chars_per_request: int = int(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "max_chars_per_request",
+                (
+                    ("R14_AUDIO_BLOCK_CREDIT_GUARD", "max_total_tts_chars"),
+                    ("R12_CHAR_BUDGET_CAP", "max_chars_per_request"),
+                ),
+                2500,
+            )
+        )
+        self.opaque_min_opacity: float = float(
+            _resolve_rule_value(
+                cfg,
+                nested,
+                "opaque_min_opacity",
+                (
+                    ("R13_OVERLAY_CONCURRENCY_AND_OPACITY", "min_readable_opacity"),
+                    ("R13_OVERLAY_Z_COLLISION", "opaque_min_opacity"),
+                ),
+                0.5,
+            )
+        )
         self.unsupported_persian_models: frozenset[str] = frozenset(
             cfg.get("unsupported_persian_models", UNSUPPORTED_PERSIAN_MODELS)
         )
@@ -99,33 +228,9 @@ class ProjectLinter:
             cfg.get("local_voice_providers", LOCAL_VOICE_PROVIDERS)
         )
 
-    def lint(
-        self,
-        spec: ProjectSpecV1,
-        graph: CompositionGraphV1 | None = None,
-        *,
-        brand_kit: BrandKitSpec | None = None,
-        ad_campaign: AdCampaignSpec | None = None,
-        safe_zones_path: Path | None = None,
-        now: datetime | None = None,
-    ) -> QAReportV1:
-        """Evaluate all linter rules against ProjectSpecV1 and its CompositionGraphV1."""
-        compiled_graph = graph
-        if compiled_graph is None:
-            compiled_graph = CompositionGraphBuilder().compile(
-                spec,
-                brand_kit=brand_kit,
-                ad_campaign=ad_campaign,
-                safe_zones_path=safe_zones_path,
-                now=now,
-            )
-
-        issues: list[LinterIssue] = []
-
-        # R01: First beat / hook duration <= 3500ms
-        hook_beats = [spec.beats[0]] + [
-            beat for beat in spec.beats[1:] if beat.is_hook
-        ]
+    def _check_hook_durations(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> None:
+        """R01: First beat / hook duration <= max_hook_duration_ms."""
+        hook_beats = [spec.beats[0]] + [beat for beat in spec.beats[1:] if beat.is_hook]
         for beat in hook_beats:
             if beat.target_duration_ms > self.max_hook_duration_ms:
                 issues.append(
@@ -140,7 +245,8 @@ class ProjectLinter:
                     )
                 )
 
-        # Per-beat rules: R02, R04, R05, R06, R07, R09, R16
+    def _check_beat_rules(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> None:
+        """Evaluate per-beat rules: R02, R04, R05, R06, R07, R09, R16."""
         for beat in spec.beats:
             # R02: Max beat duration / pause
             if beat.target_duration_ms > self.beat_pause_error_ms:
@@ -228,7 +334,7 @@ class ProjectLinter:
                             beat_id=beat.id,
                             message=(
                                 f"Mixed RTL+LTR tokens detected in beat '{beat.id}'; "
-                                "verified BiDi isolator wraps LTR spans in <bdi dir=\"ltr\">."
+                                'verified BiDi isolator wraps LTR spans in <bdi dir="ltr">.'
                             ),
                         )
                     )
@@ -271,63 +377,62 @@ class ProjectLinter:
 
             # R09: TASL license guard on real_photo beats
             if beat.visual_mode == "real_photo":
-                if not beat.tasl_attributions:
-                    issues.append(
-                        LinterIssue(
-                            rule_id="R09_TASL_LICENSE_GUARD",
-                            severity="ERROR",
-                            beat_id=beat.id,
-                            message=(
-                                f"Real-photo beat '{beat.id}' is missing mandatory "
-                                "TASL attribution."
-                            ),
-                        )
-                    )
-                else:
-                    for attr in beat.tasl_attributions:
-                        if not (
-                            attr.title.strip()
-                            and attr.author.strip()
-                            and attr.source_url.strip()
-                            and attr.license_id.strip()
-                        ):
-                            issues.append(
-                                LinterIssue(
-                                    rule_id="R09_TASL_LICENSE_GUARD",
-                                    severity="ERROR",
-                                    beat_id=beat.id,
-                                    message=(
-                                        f"Real-photo beat '{beat.id}' has incomplete TASL fields."
-                                    ),
-                                )
-                            )
-                        elif _FORBIDDEN_LICENSE_RE.search(attr.license_id):
-                            issues.append(
-                                LinterIssue(
-                                    rule_id="R09_TASL_LICENSE_GUARD",
-                                    severity="ERROR",
-                                    beat_id=beat.id,
-                                    message=(
-                                        f"Real-photo beat '{beat.id}' uses restricted license "
-                                        f"'{attr.license_id}' (NC/ND/All Rights Reserved blocked)."
-                                    ),
-                                )
-                            )
+                self._check_beat_tasl(beat.id, beat.tasl_attributions, issues)
 
-        # R03: Total Shorts duration hard cap (3 min = 180,000ms)
-        total_duration_ms = spec.total_target_duration_ms()
-        if total_duration_ms > self.max_total_duration_ms:
+    def _check_beat_tasl(
+        self,
+        beat_id: str,
+        attributions: list[Any],
+        issues: list[LinterIssue],
+    ) -> None:
+        if not attributions:
             issues.append(
                 LinterIssue(
-                    rule_id="R03_TOTAL_DURATION_CAP",
+                    rule_id="R09_TASL_LICENSE_GUARD",
                     severity="ERROR",
+                    beat_id=beat_id,
                     message=(
-                        f"Total duration {total_duration_ms}ms exceeds Shorts hard cap "
-                        f"{self.max_total_duration_ms}ms."
+                        f"Real-photo beat '{beat_id}' is missing mandatory TASL attribution."
                     ),
                 )
             )
+            return
 
+        for attr in attributions:
+            if not (
+                attr.title.strip()
+                and attr.author.strip()
+                and attr.source_url.strip()
+                and attr.license_id.strip()
+            ):
+                issues.append(
+                    LinterIssue(
+                        rule_id="R09_TASL_LICENSE_GUARD",
+                        severity="ERROR",
+                        beat_id=beat_id,
+                        message=f"Real-photo beat '{beat_id}' has incomplete TASL fields.",
+                    )
+                )
+            elif _FORBIDDEN_LICENSE_RE.search(attr.license_id):
+                issues.append(
+                    LinterIssue(
+                        rule_id="R09_TASL_LICENSE_GUARD",
+                        severity="ERROR",
+                        beat_id=beat_id,
+                        message=(
+                            f"Real-photo beat '{beat_id}' uses restricted license "
+                            f"'{attr.license_id}' (NC/ND/All Rights Reserved blocked)."
+                        ),
+                    )
+                )
+
+    def _check_graph_rules(
+        self,
+        spec: ProjectSpecV1,
+        compiled_graph: CompositionGraphV1,
+        issues: list[LinterIssue],
+    ) -> None:
+        """Evaluate compiled composition-graph rules: R08, R10, R13."""
         # R08: Safe-zone violation across compiled graph layers
         for layer in compiled_graph.layers:
             if not layer.safe_zone_ok:
@@ -371,36 +476,6 @@ class ProjectLinter:
                 )
             )
 
-        # R11: YouTube synthetic media disclosure studio confirmation gate
-        if (
-            spec.disclosure.requires_youtube_synthetic_label()
-            and not spec.disclosure.studio_disclosure_confirmed
-        ):
-            issues.append(
-                LinterIssue(
-                    rule_id="R11_SYNTHETIC_DISCLOSURE_GATE",
-                    severity="WARN",
-                    message=(
-                        "Project requires YouTube synthetic media label, but "
-                        "disclosure.studio_disclosure_confirmed is False."
-                    ),
-                )
-            )
-
-        # R12: Total TTS character budget cap
-        total_tts_chars = sum(len(beat.tts_text) for beat in spec.beats)
-        if total_tts_chars > self.max_chars_per_request:
-            issues.append(
-                LinterIssue(
-                    rule_id="R12_CHAR_BUDGET_CAP",
-                    severity="ERROR",
-                    message=(
-                        f"Total TTS character count {total_tts_chars} exceeds "
-                        f"max_chars_per_request={self.max_chars_per_request}."
-                    ),
-                )
-            )
-
         # R13: Same z_index opaque overlay spatial + temporal collision
         opaque_layers = [
             layer
@@ -432,6 +507,56 @@ class ProjectLinter:
                             ),
                         )
                     )
+
+    def _check_project_and_audio_rules(
+        self,
+        spec: ProjectSpecV1,
+        total_duration_ms: int,
+        total_tts_chars: int,
+        issues: list[LinterIssue],
+    ) -> None:
+        """Evaluate project duration, disclosure, credit, and voice rules (R03/R11/R12/R14/R15)."""
+        # R03: Total Shorts duration hard cap (3 min = 180,000ms)
+        if total_duration_ms > self.max_total_duration_ms:
+            issues.append(
+                LinterIssue(
+                    rule_id="R03_TOTAL_DURATION_CAP",
+                    severity="ERROR",
+                    message=(
+                        f"Total duration {total_duration_ms}ms exceeds Shorts hard cap "
+                        f"{self.max_total_duration_ms}ms."
+                    ),
+                )
+            )
+
+        # R11: YouTube synthetic media disclosure studio confirmation gate
+        if (
+            spec.disclosure.requires_youtube_synthetic_label()
+            and not spec.disclosure.studio_disclosure_confirmed
+        ):
+            issues.append(
+                LinterIssue(
+                    rule_id="R11_SYNTHETIC_DISCLOSURE_GATE",
+                    severity="WARN",
+                    message=(
+                        "Project requires YouTube synthetic media label, but "
+                        "disclosure.studio_disclosure_confirmed is False."
+                    ),
+                )
+            )
+
+        # R12: Total TTS character budget cap
+        if total_tts_chars > self.max_chars_per_request:
+            issues.append(
+                LinterIssue(
+                    rule_id="R12_CHAR_BUDGET_CAP",
+                    severity="ERROR",
+                    message=(
+                        f"Total TTS character count {total_tts_chars} exceeds "
+                        f"max_chars_per_request={self.max_chars_per_request}."
+                    ),
+                )
+            )
 
         # R14: Persian TTS model support guard
         if (
@@ -475,16 +600,49 @@ class ProjectLinter:
                     )
                 )
 
+    def lint(
+        self,
+        spec: ProjectSpecV1,
+        graph: CompositionGraphV1 | None = None,
+        *,
+        brand_kit: BrandKitSpec | None = None,
+        ad_campaign: AdCampaignSpec | None = None,
+        safe_zones_path: Path | None = None,
+        now: datetime | None = None,
+    ) -> QAReportV1:
+        """Evaluate all linter rules against ProjectSpecV1 and its CompositionGraphV1."""
+        effective_spec = resolve_effective_spec(spec, brand_kit) if brand_kit is not None else spec
+        compiled_graph = graph
+        if compiled_graph is None:
+            compiled_graph = CompositionGraphBuilder().compile(
+                effective_spec,
+                brand_kit=brand_kit,
+                ad_campaign=ad_campaign,
+                safe_zones_path=safe_zones_path,
+                now=now,
+            )
+
+        issues: list[LinterIssue] = []
+        total_duration_ms = effective_spec.total_target_duration_ms()
+        total_tts_chars = sum(len(beat.tts_text) for beat in effective_spec.beats)
+
+        self._check_hook_durations(effective_spec, issues)
+        self._check_beat_rules(effective_spec, issues)
+        self._check_graph_rules(effective_spec, compiled_graph, issues)
+        self._check_project_and_audio_rules(
+            effective_spec, total_duration_ms, total_tts_chars, issues
+        )
+
         error_count = sum(1 for issue in issues if issue.severity == "ERROR")
         warn_count = sum(1 for issue in issues if issue.severity == "WARN")
         info_count = sum(1 for issue in issues if issue.severity == "INFO")
 
-        combined_display = " ".join(beat.display_text for beat in spec.beats)
+        combined_display = " ".join(beat.display_text for beat in effective_spec.beats)
         metrics: dict[str, Any] = {
             "total_duration_ms": total_duration_ms,
-            "beat_count": len(spec.beats),
+            "beat_count": len(effective_spec.beats),
             "total_tts_chars": total_tts_chars,
-            "total_display_chars": sum(len(beat.display_text) for beat in spec.beats),
+            "total_display_chars": sum(len(beat.display_text) for beat in effective_spec.beats),
             "estimated_persian_duration_ms": estimate_persian_duration_ms(combined_display),
             "layer_count": len(compiled_graph.layers),
             "auto_paid_placement_triggered": compiled_graph.auto_paid_placement_triggered,
@@ -493,7 +651,7 @@ class ProjectLinter:
         }
 
         return QAReportV1(
-            project_id=spec.project_meta.id,
+            project_id=effective_spec.project_meta.id,
             passed=error_count == 0,
             error_count=error_count,
             warn_count=warn_count,
