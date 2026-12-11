@@ -1,0 +1,502 @@
+"""16-rule deterministic PersianCraft Studio project & composition linter."""
+
+from __future__ import annotations
+
+import re
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from persiancraft.compositor.graph import CompositionGraphBuilder
+from persiancraft.core.domain import (
+    AdCampaignSpec,
+    BrandKitSpec,
+    CompositionGraphV1,
+    LinterIssue,
+    OverlayLayerType,
+    ProjectSpecV1,
+    QAReportV1,
+    SafeZonePolicy,
+)
+from persiancraft.core.persian import (
+    estimate_persian_duration_ms,
+    has_arabic_codepoints,
+    has_audio_tags,
+    has_mixed_bidi,
+    isolate_bidi_html,
+    strip_audio_tags,
+    wrap_rtl_caption_lines,
+)
+
+UNSUPPORTED_PERSIAN_MODELS: frozenset[str] = frozenset(
+    {
+        "eleven_multilingual_v2",
+        "eleven_flash_v2_5",
+        "eleven_turbo_v2_5",
+    }
+)
+
+# ElevenLabs legacy premade voice IDs slated for deprecation/expiry.
+LEGACY_DEFAULT_VOICE_IDS: frozenset[str] = frozenset(
+    {
+        "21m00Tcm4TlvDq8ikWAM",  # Rachel (legacy)
+        "AZnzlk1XvdvUeBnXmlld",  # Domi (legacy)
+        "EXAVITQu4vr4xnSDxMaL",  # Bella (legacy)
+        "ErXwobaYiN019PkySvjV",  # Antoni (legacy)
+        "MF3mGyEYCl7XYWbV9V6O",  # Elli (legacy)
+        "TxGEqnHWrfWFTfGW9XjX",  # Josh (legacy)
+        "VR6AewLTigWG4xSOukaG",  # Arnold (legacy)
+        "pNInz6obpgDQGcFmaJgB",  # Adam (legacy)
+        "yoZ06aMxZJJ28mfd3POQ",  # Sam (legacy)
+    }
+)
+
+LOCAL_VOICE_PROVIDERS: frozenset[str] = frozenset(
+    {"local_piper", "local_espeak", "local_kokoro", "mock", "dry_run", "stub"}
+)
+
+_FORBIDDEN_LICENSE_RE = re.compile(
+    r"(?:^|[\s\-_/])(?:nc|nd)(?:$|[\s\-_/])"
+    r"|non[- ]?commercial"
+    r"|no[- ]?derivatives"
+    r"|all\s+rights\s+reserved",
+    re.IGNORECASE,
+)
+
+
+def _time_windows_overlap(
+    start_a: int,
+    end_a: int | None,
+    start_b: int,
+    end_b: int | None,
+    total_duration_ms: int,
+) -> bool:
+    eff_end_a = end_a if end_a is not None else total_duration_ms
+    eff_end_b = end_b if end_b is not None else total_duration_ms
+    return start_a < eff_end_b and start_b < eff_end_a
+
+
+class ProjectLinter:
+    """Deterministic QA linter evaluating 16 linguistic, legal, pacing, and overlay rules."""
+
+    def __init__(self, rules: dict[str, Any] | None = None) -> None:
+        cfg = rules or {}
+        self.max_hook_duration_ms: int = int(cfg.get("max_hook_duration_ms", 3500))
+        self.beat_pause_warn_ms: int = int(cfg.get("beat_pause_warn_ms", 4000))
+        self.beat_pause_error_ms: int = int(cfg.get("beat_pause_error_ms", 7000))
+        self.max_total_duration_ms: int = int(cfg.get("max_total_duration_ms", 180_000))
+        self.max_caption_lines: int = int(cfg.get("max_caption_lines", 2))
+        self.max_caption_chars_per_line: int = int(cfg.get("max_caption_chars_per_line", 24))
+        self.max_chars_per_request: int = int(cfg.get("max_chars_per_request", 2500))
+        self.opaque_min_opacity: float = float(cfg.get("opaque_min_opacity", 0.5))
+        self.unsupported_persian_models: frozenset[str] = frozenset(
+            cfg.get("unsupported_persian_models", UNSUPPORTED_PERSIAN_MODELS)
+        )
+        self.legacy_voice_ids: frozenset[str] = frozenset(
+            cfg.get("legacy_voice_ids", LEGACY_DEFAULT_VOICE_IDS)
+        )
+        self.local_voice_providers: frozenset[str] = frozenset(
+            cfg.get("local_voice_providers", LOCAL_VOICE_PROVIDERS)
+        )
+
+    def lint(
+        self,
+        spec: ProjectSpecV1,
+        graph: CompositionGraphV1 | None = None,
+        *,
+        brand_kit: BrandKitSpec | None = None,
+        ad_campaign: AdCampaignSpec | None = None,
+        safe_zones_path: Path | None = None,
+        now: datetime | None = None,
+    ) -> QAReportV1:
+        """Evaluate all linter rules against ProjectSpecV1 and its CompositionGraphV1."""
+        compiled_graph = graph
+        if compiled_graph is None:
+            compiled_graph = CompositionGraphBuilder().compile(
+                spec,
+                brand_kit=brand_kit,
+                ad_campaign=ad_campaign,
+                safe_zones_path=safe_zones_path,
+                now=now,
+            )
+
+        issues: list[LinterIssue] = []
+
+        # R01: First beat / hook duration <= 3500ms
+        hook_beats = [spec.beats[0]] + [
+            beat for beat in spec.beats[1:] if beat.is_hook
+        ]
+        for beat in hook_beats:
+            if beat.target_duration_ms > self.max_hook_duration_ms:
+                issues.append(
+                    LinterIssue(
+                        rule_id="R01_HOOK_DURATION",
+                        severity="WARN",
+                        beat_id=beat.id,
+                        message=(
+                            f"Hook beat '{beat.id}' target_duration_ms={beat.target_duration_ms} "
+                            f"exceeds recommended <= {self.max_hook_duration_ms}ms."
+                        ),
+                    )
+                )
+
+        # Per-beat rules: R02, R04, R05, R06, R07, R09, R16
+        for beat in spec.beats:
+            # R02: Max beat duration / pause
+            if beat.target_duration_ms > self.beat_pause_error_ms:
+                issues.append(
+                    LinterIssue(
+                        rule_id="R02_MAX_BEAT_PAUSE",
+                        severity="ERROR",
+                        beat_id=beat.id,
+                        message=(
+                            f"Beat '{beat.id}' target_duration_ms={beat.target_duration_ms} "
+                            f"exceeds hard limit {self.beat_pause_error_ms}ms."
+                        ),
+                    )
+                )
+            elif beat.target_duration_ms > self.beat_pause_warn_ms:
+                issues.append(
+                    LinterIssue(
+                        rule_id="R02_MAX_BEAT_PAUSE",
+                        severity="WARN",
+                        beat_id=beat.id,
+                        message=(
+                            f"Beat '{beat.id}' target_duration_ms={beat.target_duration_ms} "
+                            f"exceeds recommended {self.beat_pause_warn_ms}ms."
+                        ),
+                    )
+                )
+
+            # R04: Arabic Yeh/Kaf codepoints in Persian tracks
+            if spec.project_meta.lang == "fa":
+                bad_tracks: list[str] = []
+                if has_arabic_codepoints(beat.display_text):
+                    bad_tracks.append("display_text")
+                if has_arabic_codepoints(beat.tts_text):
+                    bad_tracks.append("tts_text")
+                if bad_tracks:
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R04_ARABIC_CODEPOINTS",
+                            severity="ERROR",
+                            beat_id=beat.id,
+                            message=(
+                                f"Unnormalized Arabic codepoints (ي/ك) found in "
+                                f"{', '.join(bad_tracks)} for beat '{beat.id}'."
+                            ),
+                        )
+                    )
+
+            # R05: Audio tags / IPA markers leaked into display_text
+            if has_audio_tags(beat.display_text):
+                issues.append(
+                    LinterIssue(
+                        rule_id="R05_CAPTION_AUDIO_TAGS",
+                        severity="ERROR",
+                        beat_id=beat.id,
+                        message=(
+                            f"Audio tag or IPA marker leaked into caption display_text "
+                            f"for beat '{beat.id}'."
+                        ),
+                    )
+                )
+
+            # R16: Spoken/display track must not become empty after tag stripping
+            stripped_display, _ = strip_audio_tags(beat.display_text)
+            stripped_tts, _ = strip_audio_tags(beat.tts_text)
+            if not stripped_display or not stripped_tts:
+                issues.append(
+                    LinterIssue(
+                        rule_id="R16_EMPTY_AFTER_TAG_STRIP",
+                        severity="ERROR",
+                        beat_id=beat.id,
+                        message=(
+                            f"Beat '{beat.id}' has empty text after stripping audio/IPA tags."
+                        ),
+                    )
+                )
+
+            # R06: Mixed Persian + Latin/digits BiDi isolation check
+            if has_mixed_bidi(beat.display_text):
+                isolated = isolate_bidi_html(beat.display_text)
+                if '<bdi dir="ltr">' in isolated:
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R06_BIDI_UNISOLATED",
+                            severity="INFO",
+                            beat_id=beat.id,
+                            message=(
+                                f"Mixed RTL+LTR tokens detected in beat '{beat.id}'; "
+                                "verified BiDi isolator wraps LTR spans in <bdi dir=\"ltr\">."
+                            ),
+                        )
+                    )
+                else:
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R06_BIDI_UNISOLATED",
+                            severity="WARN",
+                            beat_id=beat.id,
+                            message=(
+                                f"Mixed RTL+LTR tokens in beat '{beat.id}' failed BiDi isolation."
+                            ),
+                        )
+                    )
+
+            # R07: Wrapped Persian caption line count & line length overflow
+            if spec.project_meta.lang == "fa" and stripped_display:
+                wrapped = wrap_rtl_caption_lines(
+                    stripped_display,
+                    max_chars_per_line=self.max_caption_chars_per_line,
+                    max_lines=self.max_caption_lines,
+                )
+                max_len = max((len(line) for line in wrapped), default=0)
+                if (
+                    len(wrapped) > self.max_caption_lines
+                    or max_len > self.max_caption_chars_per_line
+                ):
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R07_LINE_LENGTH_OVERFLOW",
+                            severity="WARN",
+                            beat_id=beat.id,
+                            message=(
+                                f"Caption in beat '{beat.id}' wraps to {len(wrapped)} lines "
+                                f"(max {max_len} chars/line; limit <= {self.max_caption_lines} "
+                                f"lines of <= {self.max_caption_chars_per_line} chars)."
+                            ),
+                        )
+                    )
+
+            # R09: TASL license guard on real_photo beats
+            if beat.visual_mode == "real_photo":
+                if not beat.tasl_attributions:
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R09_TASL_LICENSE_GUARD",
+                            severity="ERROR",
+                            beat_id=beat.id,
+                            message=(
+                                f"Real-photo beat '{beat.id}' is missing mandatory "
+                                "TASL attribution."
+                            ),
+                        )
+                    )
+                else:
+                    for attr in beat.tasl_attributions:
+                        if not (
+                            attr.title.strip()
+                            and attr.author.strip()
+                            and attr.source_url.strip()
+                            and attr.license_id.strip()
+                        ):
+                            issues.append(
+                                LinterIssue(
+                                    rule_id="R09_TASL_LICENSE_GUARD",
+                                    severity="ERROR",
+                                    beat_id=beat.id,
+                                    message=(
+                                        f"Real-photo beat '{beat.id}' has incomplete TASL fields."
+                                    ),
+                                )
+                            )
+                        elif _FORBIDDEN_LICENSE_RE.search(attr.license_id):
+                            issues.append(
+                                LinterIssue(
+                                    rule_id="R09_TASL_LICENSE_GUARD",
+                                    severity="ERROR",
+                                    beat_id=beat.id,
+                                    message=(
+                                        f"Real-photo beat '{beat.id}' uses restricted license "
+                                        f"'{attr.license_id}' (NC/ND/All Rights Reserved blocked)."
+                                    ),
+                                )
+                            )
+
+        # R03: Total Shorts duration hard cap (3 min = 180,000ms)
+        total_duration_ms = spec.total_target_duration_ms()
+        if total_duration_ms > self.max_total_duration_ms:
+            issues.append(
+                LinterIssue(
+                    rule_id="R03_TOTAL_DURATION_CAP",
+                    severity="ERROR",
+                    message=(
+                        f"Total duration {total_duration_ms}ms exceeds Shorts hard cap "
+                        f"{self.max_total_duration_ms}ms."
+                    ),
+                )
+            )
+
+        # R08: Safe-zone violation across compiled graph layers
+        for layer in compiled_graph.layers:
+            if not layer.safe_zone_ok:
+                edges = ", ".join(layer.safe_zone_violations)
+                if layer.safe_zone_policy == SafeZonePolicy.STRICT:
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R08_SAFE_ZONE_VIOLATION",
+                            severity="ERROR",
+                            layer_id=layer.id,
+                            message=(
+                                f"STRICT layer '{layer.id}' violates safe-zone edges: {edges}."
+                            ),
+                        )
+                    )
+                elif layer.safe_zone_policy == SafeZonePolicy.WARN:
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R08_SAFE_ZONE_VIOLATION",
+                            severity="WARN",
+                            layer_id=layer.id,
+                            message=(
+                                f"WARN layer '{layer.id}' violates safe-zone edges: {edges}."
+                            ),
+                        )
+                    )
+
+        # R10: Paid promotion disclosure mismatch
+        if (
+            compiled_graph.auto_paid_placement_triggered
+            and not spec.disclosure.has_paid_product_placement
+        ):
+            issues.append(
+                LinterIssue(
+                    rule_id="R10_PAID_PROMOTION_DISCLOSURE",
+                    severity="ERROR",
+                    message=(
+                        "Active ad campaign or paid overlay detected, but "
+                        "disclosure.has_paid_product_placement is False."
+                    ),
+                )
+            )
+
+        # R11: YouTube synthetic media disclosure studio confirmation gate
+        if (
+            spec.disclosure.requires_youtube_synthetic_label()
+            and not spec.disclosure.studio_disclosure_confirmed
+        ):
+            issues.append(
+                LinterIssue(
+                    rule_id="R11_SYNTHETIC_DISCLOSURE_GATE",
+                    severity="WARN",
+                    message=(
+                        "Project requires YouTube synthetic media label, but "
+                        "disclosure.studio_disclosure_confirmed is False."
+                    ),
+                )
+            )
+
+        # R12: Total TTS character budget cap
+        total_tts_chars = sum(len(beat.tts_text) for beat in spec.beats)
+        if total_tts_chars > self.max_chars_per_request:
+            issues.append(
+                LinterIssue(
+                    rule_id="R12_CHAR_BUDGET_CAP",
+                    severity="ERROR",
+                    message=(
+                        f"Total TTS character count {total_tts_chars} exceeds "
+                        f"max_chars_per_request={self.max_chars_per_request}."
+                    ),
+                )
+            )
+
+        # R13: Same z_index opaque overlay spatial + temporal collision
+        opaque_layers = [
+            layer
+            for layer in compiled_graph.layers
+            if layer.opacity >= self.opaque_min_opacity
+            and layer.layer_type != OverlayLayerType.SAFE_ZONE_MASK
+        ]
+        for idx, layer_a in enumerate(opaque_layers):
+            for layer_b in opaque_layers[idx + 1 :]:
+                if layer_a.z_index != layer_b.z_index:
+                    continue
+                if not layer_a.rect.intersects(layer_b.rect):
+                    continue
+                if _time_windows_overlap(
+                    layer_a.time_window.start_ms,
+                    layer_a.time_window.end_ms,
+                    layer_b.time_window.start_ms,
+                    layer_b.time_window.end_ms,
+                    compiled_graph.total_duration_ms,
+                ):
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R13_OVERLAY_Z_COLLISION",
+                            severity="WARN",
+                            layer_id=layer_b.id,
+                            message=(
+                                f"Opaque layers '{layer_a.id}' and '{layer_b.id}' overlap "
+                                f"in space and time at identical z_index={layer_a.z_index}."
+                            ),
+                        )
+                    )
+
+        # R14: Persian TTS model support guard
+        if (
+            spec.project_meta.lang == "fa"
+            and spec.audio_config.model_id in self.unsupported_persian_models
+        ):
+            issues.append(
+                LinterIssue(
+                    rule_id="R14_PERSIAN_MODEL_SUPPORT",
+                    severity="ERROR",
+                    message=(
+                        f"TTS model '{spec.audio_config.model_id}' does not support Persian (fa); "
+                        "use eleven_v4_turbo or eleven_v3."
+                    ),
+                )
+            )
+
+        # R15: Legacy / empty cloud voice guard
+        provider = spec.audio_config.voice_provider.strip().lower()
+        voice_id = spec.audio_config.voice_id.strip()
+        if provider not in self.local_voice_providers:
+            if not voice_id:
+                issues.append(
+                    LinterIssue(
+                        rule_id="R15_LEGACY_VOICE_EXPIRY",
+                        severity="WARN",
+                        message=(
+                            f"Cloud voice provider '{spec.audio_config.voice_provider}' "
+                            "has an empty voice_id."
+                        ),
+                    )
+                )
+            elif voice_id in self.legacy_voice_ids or voice_id.startswith("legacy_"):
+                issues.append(
+                    LinterIssue(
+                        rule_id="R15_LEGACY_VOICE_EXPIRY",
+                        severity="WARN",
+                        message=(
+                            f"Voice ID '{voice_id}' is a legacy default voice subject to expiry."
+                        ),
+                    )
+                )
+
+        error_count = sum(1 for issue in issues if issue.severity == "ERROR")
+        warn_count = sum(1 for issue in issues if issue.severity == "WARN")
+        info_count = sum(1 for issue in issues if issue.severity == "INFO")
+
+        combined_display = " ".join(beat.display_text for beat in spec.beats)
+        metrics: dict[str, Any] = {
+            "total_duration_ms": total_duration_ms,
+            "beat_count": len(spec.beats),
+            "total_tts_chars": total_tts_chars,
+            "total_display_chars": sum(len(beat.display_text) for beat in spec.beats),
+            "estimated_persian_duration_ms": estimate_persian_duration_ms(combined_display),
+            "layer_count": len(compiled_graph.layers),
+            "auto_paid_placement_triggered": compiled_graph.auto_paid_placement_triggered,
+            "info_count": info_count,
+            "rules_evaluated": 16,
+        }
+
+        return QAReportV1(
+            project_id=spec.project_meta.id,
+            passed=error_count == 0,
+            error_count=error_count,
+            warn_count=warn_count,
+            issues=issues,
+            metrics=metrics,
+        )
