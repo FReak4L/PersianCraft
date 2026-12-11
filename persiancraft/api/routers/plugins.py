@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
-from persiancraft.api.deps import get_container, require_operator
-from persiancraft.core.container import StudioContainer
+from persiancraft.api.deps import ContainerDep, OperatorDep
 from persiancraft.core.domain import PluginKind
 from persiancraft.core.plugins import PluginNotFoundError
 
@@ -23,10 +22,10 @@ class PluginConfigureRequest(BaseModel):
 
 @router.get("")
 def list_plugins(
+    container: ContainerDep,
+    _op: OperatorDep,
     kind: PluginKind | None = None,
     enabled_only: bool = False,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
 ) -> dict:
     manifests = container.registry.list_manifests(kind=kind, enabled_only=enabled_only)
     return {"count": len(manifests), "plugins": [m.model_dump() for m in manifests]}
@@ -34,8 +33,8 @@ def list_plugins(
 
 @router.get("/health")
 def plugins_health(
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict:
     return {"health": container.registry.healthcheck_all()}
 
@@ -44,8 +43,8 @@ def plugins_health(
 def configure_plugin(
     plugin_id: str,
     body: PluginConfigureRequest,
-    container: StudioContainer = Depends(get_container),
-    operator: str = Depends(require_operator),
+    container: ContainerDep,
+    operator: OperatorDep,
 ) -> dict:
     try:
         updated = container.registry.configure(

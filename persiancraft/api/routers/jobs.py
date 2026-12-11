@@ -4,25 +4,25 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
+from pydantic import ValidationError
 
-from persiancraft.api.deps import get_container, require_operator
-from persiancraft.core.container import StudioContainer
+from persiancraft.api.deps import ContainerDep, OperatorDep
 from persiancraft.core.ledger import (
     CreditGovernorError,
     KillSwitchActiveError,
     QuotaCapExceededError,
 )
-from persiancraft.core.security import redact_secrets
+from persiancraft.core.plugins import PluginNotFoundError
+from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.pipeline.runner import (
     ModularPipelineRunner,
     PipelineExecutionError,
     PipelineRunOptions,
     PipelineRunResult,
-    redact_value,
 )
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
@@ -30,7 +30,7 @@ router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
 
 def get_pipeline_runner(
     request: Request,
-    container: StudioContainer = Depends(get_container),
+    container: ContainerDep,
 ) -> ModularPipelineRunner:
     """Return the app-scoped ModularPipelineRunner sharing SSE event history."""
     runner: ModularPipelineRunner | None = getattr(request.app.state, "pipeline_runner", None)
@@ -38,6 +38,9 @@ def get_pipeline_runner(
         runner = ModularPipelineRunner(container)
         request.app.state.pipeline_runner = runner
     return runner
+
+
+RunnerDep = Annotated[ModularPipelineRunner, Depends(get_pipeline_runner)]
 
 
 def _decode_step_row(row: dict[str, Any]) -> dict[str, Any]:
@@ -64,6 +67,7 @@ def _map_pipeline_error_status(exc: PipelineExecutionError) -> int:
         status.HTTP_404_NOT_FOUND,
         status.HTTP_409_CONFLICT,
         status.HTTP_422_UNPROCESSABLE_CONTENT,
+        status.HTTP_503_SERVICE_UNAVAILABLE,
     }:
         return exc.status_code
     return status.HTTP_422_UNPROCESSABLE_CONTENT
@@ -72,13 +76,14 @@ def _map_pipeline_error_status(exc: PipelineExecutionError) -> int:
 @router.post("/projects/{project_id}/run", response_model=PipelineRunResult)
 async def run_project_pipeline(
     project_id: str,
-    options: PipelineRunOptions = Body(default_factory=PipelineRunOptions),
-    runner: ModularPipelineRunner = Depends(get_pipeline_runner),
-    _op: str = Depends(require_operator),
+    runner: RunnerDep,
+    _op: OperatorDep,
+    options: Annotated[PipelineRunOptions | None, Body()] = None,
 ) -> PipelineRunResult:
     """Execute the modular 9-contract pipeline for a persisted project."""
+    effective_options = options or PipelineRunOptions()
     try:
-        return await runner.run(project_id, options)
+        return await runner.run(project_id, effective_options)
     except PipelineExecutionError as exc:
         raise HTTPException(
             status_code=_map_pipeline_error_status(exc),
@@ -89,9 +94,14 @@ async def run_project_pipeline(
             status_code=status.HTTP_409_CONFLICT,
             detail=redact_secrets(str(exc)),
         ) from exc
-    except CreditGovernorError as exc:
+    except (CreditGovernorError, PluginNotFoundError, ValueError) as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
+            detail=redact_secrets(str(exc)),
+        ) from exc
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=redact_secrets(str(exc)),
         ) from exc
 
@@ -99,8 +109,8 @@ async def run_project_pipeline(
 @router.get("/{job_id}/steps")
 def get_job_steps(
     job_id: str,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict[str, Any]:
     """Return persisted SQLite WAL job_steps for a job ID."""
     rows = container.db.get_job_steps(job_id)
@@ -115,9 +125,9 @@ def get_job_steps(
 @router.get("/{job_id}/events")
 async def stream_job_events(
     job_id: str,
-    container: StudioContainer = Depends(get_container),
-    runner: ModularPipelineRunner = Depends(get_pipeline_runner),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    runner: RunnerDep,
+    _op: OperatorDep,
 ) -> StreamingResponse:
     """Stream redacted JSON Server-Sent Events (SSE) for a job ID."""
     events = runner.get_job_events(job_id)
@@ -139,7 +149,11 @@ async def stream_job_events(
     async def _event_stream() -> AsyncIterator[str]:
         for idx, event in enumerate(events, start=1):
             safe_event = redact_value(event)
-            event_name = redact_secrets(str(safe_event.get("event", "message"))).replace("\n", " ")
+            event_name = (
+                redact_secrets(str(safe_event.get("event", "message")))
+                .replace("\r", " ")
+                .replace("\n", " ")
+            )
             data_json = redact_secrets(
                 json.dumps(safe_event, ensure_ascii=False, separators=(",", ":"))
             )

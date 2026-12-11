@@ -3,17 +3,18 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import BaseModel, Field, ValidationError
 
-from persiancraft.api.deps import get_container, require_operator
+from persiancraft.api.deps import ContainerDep, OperatorDep
 from persiancraft.core.cas import build_semantic_audio_blocks
 from persiancraft.core.container import StudioContainer
 from persiancraft.core.domain import (
     AdCampaignSpec,
     BrandKitSpec,
+    OverlayLayerSpec,
     PluginKind,
     ProjectSpecV1,
 )
@@ -26,15 +27,17 @@ from persiancraft.core.persian import (
     strip_audio_tags,
     wrap_rtl_caption_lines,
 )
+from persiancraft.core.plugins import PluginNotFoundError
+from persiancraft.core.security import redact_secrets
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
 
 class PersianPreviewRequest(BaseModel):
-    display_text: str
-    tts_text: str | None = None
-    max_chars_per_line: int = 22
-    max_lines: int = 2
+    display_text: str = Field(max_length=2500)
+    tts_text: str | None = Field(default=None, max_length=2500)
+    max_chars_per_line: int = Field(default=22, ge=1, le=120)
+    max_lines: int = Field(default=2, ge=1, le=10)
 
 
 def _load_project_context(
@@ -43,28 +46,34 @@ def _load_project_context(
     row = container.db.get_project(project_id)
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    spec = ProjectSpecV1.model_validate_json(row["spec_json"])
+    try:
+        spec = ProjectSpecV1.model_validate_json(row["spec_json"])
 
-    brand_kit: BrandKitSpec | None = None
-    if spec.project_meta.brand_kit_id:
-        bk_row = container.db.get_brand_kit(spec.project_meta.brand_kit_id)
-        if bk_row:
-            brand_kit = BrandKitSpec.model_validate_json(bk_row["spec_json"])
+        brand_kit: BrandKitSpec | None = None
+        if spec.project_meta.brand_kit_id:
+            bk_row = container.db.get_brand_kit(spec.project_meta.brand_kit_id)
+            if bk_row:
+                brand_kit = BrandKitSpec.model_validate_json(bk_row["spec_json"])
 
-    ad_campaign: AdCampaignSpec | None = None
-    if spec.project_meta.ad_campaign_id:
-        ad_row = container.db.get_ad_campaign(spec.project_meta.ad_campaign_id)
-        if ad_row:
-            ad_campaign = AdCampaignSpec.model_validate_json(ad_row["spec_json"])
+        ad_campaign: AdCampaignSpec | None = None
+        if spec.project_meta.ad_campaign_id:
+            ad_row = container.db.get_ad_campaign(spec.project_meta.ad_campaign_id)
+            if ad_row:
+                ad_campaign = AdCampaignSpec.model_validate_json(ad_row["spec_json"])
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=redact_secrets(str(exc)),
+        ) from exc
 
     return spec, brand_kit, ad_campaign
 
 
 @router.get("")
 def list_projects(
+    container: ContainerDep,
+    _op: OperatorDep,
     status_filter: str | None = None,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
 ) -> dict:
     rows = container.db.list_projects(status=status_filter)
     projects = [json.loads(r["spec_json"]) for r in rows]
@@ -75,8 +84,8 @@ def list_projects(
 def upsert_project(
     project_id: str,
     spec: ProjectSpecV1,
-    container: StudioContainer = Depends(get_container),
-    operator: str = Depends(require_operator),
+    container: ContainerDep,
+    operator: OperatorDep,
 ) -> dict:
     if spec.project_meta.id != project_id:
         raise HTTPException(
@@ -98,26 +107,66 @@ def upsert_project(
 @router.get("/{project_id}")
 def get_project(
     project_id: str,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict:
     spec, _, _ = _load_project_context(container, project_id)
     return {"project": spec.model_dump()}
 
 
+@router.delete("/{project_id}")
+def delete_project(
+    project_id: str,
+    container: ContainerDep,
+    operator: OperatorDep,
+) -> dict:
+    deleted = container.db.delete_project(project_id)
+    if not deleted:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    container.db.append_audit_log(operator, "delete_project", target=project_id)
+    return {"deleted": True, "id": project_id}
+
+
 @router.post("/{project_id}/compose")
 async def compose_project_layers(
     project_id: str,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict:
     spec, brand_kit, ad_campaign = _load_project_context(container, project_id)
-    await container.hooks.emit(
+    before_payload, _errs = await container.hooks.emit(
         HookEvent.BEFORE_COMPOSE_LAYERS,
-        {"project_id": project_id, "brand_kit_id": spec.project_meta.brand_kit_id},
+        {
+            "project_id": project_id,
+            "brand_kit_id": spec.project_meta.brand_kit_id,
+            "ad_campaign_id": spec.project_meta.ad_campaign_id,
+            "extra_overlays": [],
+        },
     )
+
+    raw_extra_overlays = before_payload.get("extra_overlays") or []
+    injected_overlays: list[OverlayLayerSpec] = []
+    if isinstance(raw_extra_overlays, list):
+        try:
+            for item in raw_extra_overlays:
+                if isinstance(item, OverlayLayerSpec):
+                    injected_overlays.append(item)
+                elif isinstance(item, dict):
+                    injected_overlays.append(OverlayLayerSpec.model_validate(item))
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=redact_secrets(str(exc)),
+            ) from exc
+
+    effective_spec = (
+        spec.model_copy(update={"custom_overlays": [*spec.custom_overlays, *injected_overlays]})
+        if injected_overlays
+        else spec
+    )
+
     graph = container.compositor.compile(
-        spec,
+        effective_spec,
         brand_kit=brand_kit,
         ad_campaign=ad_campaign,
         safe_zones_path=container.safe_zones_path(),
@@ -128,6 +177,7 @@ async def compose_project_layers(
             "project_id": project_id,
             "layer_count": len(graph.layers),
             "auto_paid_placement_triggered": graph.auto_paid_placement_triggered,
+            "injected_overlay_count": len(injected_overlays),
         },
     )
     return {"composition_graph": graph.model_dump()}
@@ -136,8 +186,8 @@ async def compose_project_layers(
 @router.post("/{project_id}/lint")
 def lint_project(
     project_id: str,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict:
     spec, brand_kit, ad_campaign = _load_project_context(container, project_id)
     graph = container.compositor.compile(
@@ -159,9 +209,9 @@ def lint_project(
 @router.post("/{project_id}/preflight")
 def preflight_estimate(
     project_id: str,
-    promo_mult: float = 1.0,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
+    promo_mult: Annotated[float, Query(gt=0.0, le=2.0)] = 1.0,
 ) -> dict:
     spec, _, _ = _load_project_context(container, project_id)
     blocks = build_semantic_audio_blocks(spec)
@@ -179,8 +229,8 @@ def preflight_estimate(
 @router.post("/{project_id}/export-plan")
 def build_export_plan(
     project_id: str,
-    container: StudioContainer = Depends(get_container),
-    _op: str = Depends(require_operator),
+    container: ContainerDep,
+    _op: OperatorDep,
 ) -> dict:
     spec, brand_kit, ad_campaign = _load_project_context(container, project_id)
     graph = container.compositor.compile(
@@ -189,7 +239,13 @@ def build_export_plan(
         ad_campaign=ad_campaign,
         safe_zones_path=container.safe_zones_path(),
     )
-    export_plugin: Any = container.registry.resolve(PluginKind.EXPORT)
+    try:
+        export_plugin: Any = container.registry.resolve(PluginKind.EXPORT)
+    except PluginNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=redact_secrets(str(exc)),
+        ) from exc
     manifest = export_plugin.build_export_manifest(spec, graph)
     return {"export_manifest": manifest}
 
@@ -197,7 +253,7 @@ def build_export_plan(
 @router.post("/persian-preview")
 def persian_preview(
     body: PersianPreviewRequest,
-    _op: str = Depends(require_operator),
+    _op: OperatorDep,
 ) -> dict:
     norm = normalize_persian(body.display_text)
     stripped, spans = strip_audio_tags(norm)

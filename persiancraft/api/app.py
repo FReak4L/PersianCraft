@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from persiancraft.api.routers import (
     audio,
@@ -23,7 +25,12 @@ from persiancraft.api.routers import (
 )
 from persiancraft.core.container import build_container
 from persiancraft.core.settings import Settings
-from persiancraft.web import INDEX_HTML
+from persiancraft.web import INDEX_HTML, STATIC_DIR
+
+
+def _resolve_static_dir() -> Path:
+    STATIC_DIR.mkdir(parents=True, exist_ok=True)
+    return STATIC_DIR
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -42,6 +49,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="Ultra-modular standalone Persian-first Shorts Studio Control Plane",
         lifespan=lifespan,
     )
+
+    @app.middleware("http")
+    async def add_security_headers(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "no-referrer")
+        return response
+
+    static_dir = _resolve_static_dir()
+    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
     @app.get("/", include_in_schema=False)
     def serve_admin_shell() -> FileResponse:
