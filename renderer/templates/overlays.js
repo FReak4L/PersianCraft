@@ -27,6 +27,13 @@ const LTR_ATOM_SRC =
   "(?:[._:/\\-+][A-Za-z0-9]+)*" +
   "(?:%|\\+\\+|#)?";
 const LTR_RUN_SRC = `${LTR_ATOM_SRC}(?:[ \\u00a0]+${LTR_ATOM_SRC})*`;
+const RTL_CHAR_RE = /[\u0600-\u06ff]/;
+const PURE_LTR_TOKEN_RE = new RegExp(`^${LTR_RUN_SRC}[.,!?:;…»)\\]]*$`);
+const SAFE_CSS_COLOR_RE =
+  /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
+const FORWARD_PERSIAN_PARTICLES = new Set(["در", "به", "از", "با", "تا", "که", "و", "یا", "بر", "بی"]);
+const BACKWARD_PERSIAN_PARTICLES = new Set(["را"]);
+const EDGE_PUNCT_RE = /^[.,،؛!؟:…«»"'()[\]{}]+|[.,،؛!؟:…«»"'()[\]{}]+$/g;
 const SCRIPT_TAG_RE = /<\s*\/?\s*script[^>]*>/gi;
 const EVENT_HANDLER_RE = /\bon[a-z]+\s*=/gi;
 const JS_SCHEME_RE = /javascript\s*:/gi;
@@ -156,6 +163,76 @@ export function sanitizeAssetRef(ref) {
     return null;
   }
   return `/assets/${trimmed}`;
+}
+
+/**
+ * Validate a CSS color against a strict hex/rgb/rgba allowlist to block CSS injection.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+export function sanitizeCssColor(value) {
+  if (typeof value !== "string") {
+    return null;
+  }
+  const trimmed = value.trim();
+  return SAFE_CSS_COLOR_RE.test(trimmed) ? trimmed : null;
+}
+
+/**
+ * Return true if a caption word is a pure LTR Latin/numeric token with no RTL letters.
+ * @param {unknown} text
+ * @returns {boolean}
+ */
+function isPureLtrToken(text) {
+  const trimmed = String(text ?? "").trim();
+  return Boolean(trimmed) && !RTL_CHAR_RE.test(trimmed) && PURE_LTR_TOKEN_RE.test(trimmed);
+}
+
+/**
+ * Strip leading/trailing punctuation from a caption word object for particle checks.
+ * @param {object} wordObj
+ * @returns {string}
+ */
+function captionWordCore(wordObj) {
+  return String(wordObj?.display_word || wordObj?.word || "")
+    .trim()
+    .replace(EDGE_PUNCT_RE, "");
+}
+
+/**
+ * Partition caption words into ergonomic chunks (default 3 words) without ending on
+ * forward-binding Persian particles or starting a chunk on postposition "را".
+ * @param {Array<object>} words
+ * @param {number} [maxWordsPerChunk=3]
+ * @returns {Array<{ start: number, end: number }>}
+ */
+export function computeCaptionChunks(words, maxWordsPerChunk = 3) {
+  const chunkSize = Math.max(1, Number(maxWordsPerChunk || 3));
+  const chunks = [];
+  let start = 0;
+
+  while (start < words.length) {
+    let end = Math.min(words.length, start + chunkSize);
+    if (end < words.length) {
+      while (end > start + 1 && FORWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end - 1]))) {
+        end -= 1;
+      }
+      if (
+        end === start + 1 &&
+        FORWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end - 1])) &&
+        end < words.length
+      ) {
+        end += 1;
+      }
+      if (end < words.length && BACKWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end]))) {
+        end += 1;
+      }
+    }
+    chunks.push({ start, end });
+    start = end;
+  }
+
+  return chunks;
 }
 
 /**
@@ -393,14 +470,16 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
       const pct = `${(ratio * 100).toFixed(3)}%`;
 
       const track = createEl(doc, "div", "sc-progress-track");
-      if (props.track_color) {
-        track.style.background = String(props.track_color);
+      const safeTrackColor = sanitizeCssColor(props.track_color);
+      if (safeTrackColor) {
+        track.style.background = safeTrackColor;
       }
       const fill = createEl(doc, "div", "sc-progress-fill");
       fill.style.width = pct;
       fill.setAttribute("data-progress-ratio", ratio.toFixed(4));
-      if (props.fill_color) {
-        fill.style.background = String(props.fill_color);
+      const safeFillColor = sanitizeCssColor(props.fill_color);
+      if (safeFillColor) {
+        fill.style.background = safeFillColor;
       }
       track.appendChild(fill);
       el.appendChild(track);
@@ -408,13 +487,14 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
     }
 
     case "rtl_captions": {
-      el.setAttribute("dir", String(props.lang === "en" ? "ltr" : "rtl"));
-      const line = createEl(doc, "div", "sc-caption-line sc-fa-outline");
+      const isLtrCaption = props.lang === "en";
+      el.setAttribute("dir", isLtrCaption ? "ltr" : "rtl");
+      const line = createEl(doc, "div", "sc-caption-line");
       const words = Array.isArray(timeline?.words) ? timeline.words : [];
 
       if (words.length > 0) {
         const activeIdx = findActiveWordIndex(timeline, timeMs);
-        const chunkSize = Math.max(1, Number(props.max_words_per_chunk || 5));
+        const chunkSize = Math.max(1, Number(props.max_words_per_chunk || 3));
 
         let anchorIdx = activeIdx;
         if (anchorIdx < 0) {
@@ -428,12 +508,14 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
         }
 
         if (anchorIdx >= 0) {
-          const chunkStart = Math.floor(anchorIdx / chunkSize) * chunkSize;
-          const chunkEnd = Math.min(words.length, chunkStart + chunkSize);
+          const chunks = computeCaptionChunks(words, chunkSize);
+          const activeChunk =
+            chunks.find((c) => anchorIdx >= c.start && anchorIdx < c.end) ||
+            chunks[chunks.length - 1];
 
-          for (let i = chunkStart; i < chunkEnd; i += 1) {
-            const w = words[i];
-            const isActive = i === activeIdx;
+          const buildWordSpan = (wordIdx, insideLtrGroup) => {
+            const w = words[wordIdx];
+            const isActive = wordIdx === activeIdx;
             const isSpoken = !isActive && Number(w.end_ms ?? 0) <= timeMs;
             const tokenClass = isActive
               ? "sc-caption-word sc-caption-word--active"
@@ -445,13 +527,53 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
               wordSpan.setAttribute("data-active", "true");
             }
             const displayWord = String(w.display_word || w.word || "");
-            appendBidiText(doc, wordSpan, displayWord);
-            line.appendChild(wordSpan);
+            const textSpan = createEl(doc, "span", "sc-caption-word-text sc-fa-outline");
+            if (insideLtrGroup) {
+              textSpan.textContent = displayWord;
+            } else {
+              appendBidiText(doc, textSpan, displayWord);
+            }
+            wordSpan.appendChild(textSpan);
+            return wordSpan;
+          };
+
+          let i = activeChunk.start;
+          while (i < activeChunk.end) {
+            if (i > activeChunk.start) {
+              line.appendChild(doc.createTextNode(" "));
+            }
+            const curWord = String(words[i].display_word || words[i].word || "");
+            if (!isLtrCaption && isPureLtrToken(curWord)) {
+              let j = i + 1;
+              while (
+                j < activeChunk.end &&
+                isPureLtrToken(words[j].display_word || words[j].word || "")
+              ) {
+                j += 1;
+              }
+              if (j - i >= 2) {
+                const ltrGroup = createEl(doc, "bdi", "sc-ltr-group");
+                ltrGroup.setAttribute("dir", "ltr");
+                for (let k = i; k < j; k += 1) {
+                  if (k > i) {
+                    ltrGroup.appendChild(doc.createTextNode(" "));
+                  }
+                  ltrGroup.appendChild(buildWordSpan(k, true));
+                }
+                line.appendChild(ltrGroup);
+                i = j;
+                continue;
+              }
+            }
+            line.appendChild(buildWordSpan(i, false));
+            i += 1;
           }
         }
       } else if (props.text) {
         const fallbackSpan = createEl(doc, "span", "sc-caption-word");
-        appendBidiText(doc, fallbackSpan, String(props.text));
+        const fallbackText = createEl(doc, "span", "sc-caption-word-text sc-fa-outline");
+        appendBidiText(doc, fallbackText, String(props.text));
+        fallbackSpan.appendChild(fallbackText);
         line.appendChild(fallbackSpan);
       }
 

@@ -446,7 +446,7 @@ def test_faster_whisper_aligner_and_mms_non_commercial_block(tmp_path: Path) -> 
     }
     timeline = fw.align(tmp_path / "a.wav", display_text, raw_alignment=raw_segments)
     assert timeline.source_aligner == "faster_whisper_stable_ts"
-    assert [w.display_word for w in timeline.words] == ["فشنگ", "9mm", "9mm", "سریع"]
+    assert [w.display_word for w in timeline.words] == ["فشنگ", "9mm", "سریع"]
     for idx, item in enumerate(timeline.words):
         assert item.end_ms >= item.start_ms
         if idx > 0:

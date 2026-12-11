@@ -517,16 +517,14 @@ def test_elevenlabs_native_aligner_uses_token_crosswalk_and_mms_healthcheck() ->
     timeline = aligner.align(Path("audio.wav"), display_text, raw_alignment=raw_alignment)
     assert [w.word for w in timeline.words] == [
         "فَشَنگ",
-        "نُه",
-        f"میلی{ZWNJ}متری",
+        f"نُه میلی{ZWNJ}متری",
         "خیلی",
         "سریع",
         "است",
     ]
-    # Expanded number "9mm" maps to BOTH "نُه" and "میلی‌متری", keeping trailing tokens locked!
+    # Expanded number "9mm" merges both TTS sub-words into one display WordTiming without dupes!
     assert [w.display_word for w in timeline.words] == [
         "فشنگ",
-        "9mm",
         "9mm",
         "خیلی",
         "سریع",
