@@ -27,6 +27,17 @@ ELEVENLABS_MODEL_RATES: dict[str, float] = {
 DEFAULT_MODEL_RATE: float = 1.0
 KILL_SWITCH_FLAG_KEY = "synthesis_kill_switch"
 
+# Deprecated ElevenLabs models and their scheduled sunset dates (YYYY-MM-DD)
+ELEVENLABS_DEPRECATED_MODELS: dict[str, str] = {
+    "music_v1": "2027-01-31",
+    "sound_v2": "2027-03-01",
+}
+
+# ElevenLabs Music v2.5 & Scribe v3 late-2026 unit pricing constants
+MUSIC_CREDITS_PER_MINUTE: float = 1000.0
+MUSIC_USD_PER_MINUTE: float = 0.15
+SCRIBE_USD_PER_HOUR: float = 0.20
+
 
 class CreditGovernorError(Exception):
     """Base error raised by the Credit Governor."""
@@ -70,6 +81,34 @@ def estimate_sfx_credits(
     return math.ceil(base * promo_mult)
 
 
+def estimate_music_credits(
+    duration_seconds: float,
+    *,
+    model_id: str = "music_v2_5",
+    promo_mult: float = 1.0,
+) -> int:
+    """Estimate ElevenLabs Music credits (~1000 cr/min for music_v2_5); reject deprecated models."""
+    if model_id in ELEVENLABS_DEPRECATED_MODELS:
+        sunset = ELEVENLABS_DEPRECATED_MODELS[model_id]
+        raise ValueError(
+            f"Model '{model_id}' is deprecated (sunsets {sunset}); use 'music_v2_5' instead"
+        )
+    if promo_mult < 0:
+        raise ValueError("promo_mult must be >= 0")
+    if duration_seconds <= 0:
+        raise ValueError("duration_seconds must be strictly positive")
+    return math.ceil((duration_seconds / 60.0) * MUSIC_CREDITS_PER_MINUTE * promo_mult)
+
+
+def estimate_scribe_cost_usd(duration_seconds: float) -> float:
+    """Estimate ElevenLabs Scribe v3 transcription cost in USD ($0.20/hr)."""
+    if duration_seconds < 0:
+        raise ValueError("duration_seconds must be non-negative")
+    if duration_seconds == 0:
+        return 0.0
+    return round((duration_seconds / 3600.0) * SCRIBE_USD_PER_HOUR, 6)
+
+
 class CreditLedger:
     """SQLite WAL 2-phase atomic credit reservation ledger with kill-switch and rolling 24h cap."""
 
@@ -93,6 +132,18 @@ class CreditLedger:
         promo_mult: float = 1.0,
     ) -> int:
         return estimate_sfx_credits(duration_seconds, promo_mult=promo_mult)
+
+    def estimate_music_credits(
+        self,
+        duration_seconds: float,
+        *,
+        model_id: str = "music_v2_5",
+        promo_mult: float = 1.0,
+    ) -> int:
+        return estimate_music_credits(duration_seconds, model_id=model_id, promo_mult=promo_mult)
+
+    def estimate_scribe_cost_usd(self, duration_seconds: float) -> float:
+        return estimate_scribe_cost_usd(duration_seconds)
 
     def set_kill_switch(self, enabled: bool) -> None:
         """Persist instant synthesis kill-switch state in system_flags + audit log."""

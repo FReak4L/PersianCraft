@@ -158,9 +158,9 @@ class BrandKitSpec(BaseModel):
     default_lang: Literal["fa", "en"] = "fa"
     style_pack_id: str = "blueprint_puppet"
     typography_pack_id: str = "fa_bold_lalezar"
-    safe_zone_profile: Literal["youtube_shorts", "instagram_reels", "tiktok", "universal"] = (
-        "universal"
-    )
+    safe_zone_profile: Literal[
+        "youtube_shorts", "instagram_reels", "tiktok", "universal", "triple_safe"
+    ] = "universal"
     default_voice_provider: str = "elevenlabs_rest"
     default_voice_id: str = ""
     default_model_id: str = "eleven_v4_turbo"
@@ -324,9 +324,9 @@ class ProjectMeta(BaseModel):
     ad_campaign_id: str | None = None
     style_pack_id: str = "blueprint_puppet"
     typography_pack_id: str = "fa_bold_lalezar"
-    safe_zone_profile: Literal["youtube_shorts", "instagram_reels", "tiktok", "universal"] = (
-        "universal"
-    )
+    safe_zone_profile: Literal[
+        "youtube_shorts", "instagram_reels", "tiktok", "universal", "triple_safe"
+    ] = "universal"
     duration_band: Literal["fast_viral", "deep_explainer"] = "fast_viral"
     fps: Literal[30, 60] = 60
     width: Literal[1080] = 1080

@@ -457,3 +457,93 @@ def test_cli_smoke_test_rejects_oversized_text_and_ruff_b008_zero(
             check=False,
         )
         assert proc.returncode == 0, f"Ruff B008 failed:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_persian_tones_prepare_and_music_scribe_estimate_api(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        r_tones = client.get("/api/v1/persian/tones")
+        assert r_tones.status_code == 200
+        tones_data = r_tones.json()
+        assert tones_data["count"] == 5
+        tone_ids = {t["id"] for t in tones_data["tones"]}
+        assert tone_ids == {
+            "conversational_tehrani",
+            "fast_viral_explainer",
+            "suspense_dramatic",
+            "sarcastic_genz",
+            "newsreader_doc",
+        }
+
+        r_prep = client.post(
+            "/api/v1/persian/prepare",
+            json={
+                "display_text": "برمی‌گردم خونه‌مون، قیمتش $50 بود!",
+                "tone_id": "conversational_tehrani",
+            },
+        )
+        assert r_prep.status_code == 200
+        prep = r_prep.json()
+        assert "$50" in prep["display_text"]
+        assert "برمی\u200cگردم" in prep["display_text"]
+        assert "برمی\u200cگردم" in prep["tts_text"]
+        assert "پنجاه" in prep["tts_text"] and "دلار" in prep["tts_text"]
+
+        # Unknown tone_id -> 422
+        assert (
+            client.post(
+                "/api/v1/persian/prepare",
+                json={"display_text": "سلام", "tone_id": "nonexistent_tone"},
+            ).status_code
+            == 422
+        )
+
+        # Music + Scribe estimation endpoint
+        r_est = client.post(
+            "/api/v1/credits/estimate",
+            json={
+                "music_duration_seconds": 30.0,
+                "music_model_id": "music_v2_5",
+                "scribe_duration_seconds": 1800.0,
+                "promo_mult": 1.0,
+            },
+        )
+        assert r_est.status_code == 200
+        est = r_est.json()
+        assert est["music_credits"] > 0
+        assert est["music_model_id"] == "music_v2_5"
+        assert est["scribe_cost_usd"] == pytest.approx(0.10, abs=1e-4)
+
+        # Deprecated music_v1 -> 422
+        assert (
+            client.post(
+                "/api/v1/credits/estimate",
+                json={"music_duration_seconds": 30.0, "music_model_id": "music_v1"},
+            ).status_code
+            == 422
+        )
+
+
+def test_cli_tones_estimate_and_legacy_voice_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("PERSIANCRAFT_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("PERSIANCRAFT_ASSETS_DIR", str(tmp_path / "assets"))
+    monkeypatch.setenv("PERSIANCRAFT_BACKUPS_DIR", str(tmp_path / "backups"))
+
+    assert cli_main(["tones"]) == 0
+    tones_out = capsys.readouterr().out
+    assert "conversational_tehrani" in tones_out
+
+    assert cli_main(["estimate", "--music-sec", "30", "--scribe-sec", "3600"]) == 0
+    est_out = capsys.readouterr().out
+    assert '"music_credits"' in est_out
+    assert '"scribe_cost_usd": 0.2' in est_out
+
+    # Legacy Rachel voice blocked BEFORE API key check / ledger reservation
+    rc_legacy = cli_main(["smoke-test-elevenlabs", "--voice-id", "21m00Tcm4TlvDq8ikWAM"])
+    assert rc_legacy == 2
+    err_out = capsys.readouterr().err
+    assert "2026-12-31" in err_out or "legacy" in err_out.lower()

@@ -1,9 +1,14 @@
-"""ElevenLabs REST v4/v3 voice, dialogue, SFX v3, and timestamp alignment provider."""
+"""ElevenLabs REST v4/v3 voice, dialogue, SFX v3, effects, and timestamp alignment provider."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import ipaddress
+import time
 import urllib.parse
+import weakref
+from collections.abc import Mapping
 from typing import Any
 
 import httpx
@@ -17,9 +22,79 @@ _STITCHING_SUPPORTED_MODELS = frozenset(
     {"eleven_v4", "eleven_v4_turbo", "eleven_multilingual_v2"}
 )
 
+# ElevenLabs legacy premade voice IDs slated for sunset on 2026-12-31.
+LEGACY_DEFAULT_VOICE_IDS: frozenset[str] = frozenset(
+    {
+        "21m00Tcm4TlvDq8ikWAM",  # Rachel (legacy)
+        "AZnzlk1XvdvUeBnXmlld",  # Domi (legacy)
+        "EXAVITQu4vr4xnSDxMaL",  # Bella (legacy)
+        "ErXwobaYiN019PkySvjV",  # Antoni (legacy)
+        "MF3mGyEYCl7XYWbV9V6O",  # Elli (legacy)
+        "TxGEqnHWrfWFTfGW9XjX",  # Josh (legacy)
+        "VR6AewLTigWG4xSOukaG",  # Arnold (legacy)
+        "pNInz6obpgDQGcFmaJgB",  # Adam (legacy)
+        "yoZ06aMxZJJ28mfd3POQ",  # Sam (legacy)
+    }
+)
+
+LEGACY_VOICE_SUNSET_ISO: str = "2026-12-31T23:59:59Z"
+
+# Instant Voice Cloning (IVC) clean-room mastering prep preset.
+IVC_PREP_PRESET: dict[str, Any] = {
+    "rms_db": -20.0,
+    "true_peak_db": -3.0,
+    "bitrate_kbps": 192,
+    "format": "mp3",
+    "sample_rate_hz": 44100,
+    "channels": 1,
+}
+
+# Free audio effects catalog defaults & stereo-requiring subset.
+DEFAULT_AUDIO_EFFECT_IDS: tuple[str, ...] = ("phone", "old_radio", "hall", "cafe", "pan")
+STEREO_AUDIO_EFFECT_IDS: frozenset[str] = frozenset({"hall", "cafe", "pan"})
+FILTER_PRESET_EFFECT_IDS: frozenset[str] = frozenset(
+    {"phone", "old_radio", "walkie_talkie", "pa_system", "laptop_mic"}
+)
+ENVIRONMENT_EFFECT_IDS: frozenset[str] = frozenset(
+    {"hall", "cafe", "room", "small_room", "concert_hall", "tunnel", "cathedral", "closet"}
+)
+HISTORY_DOWNLOAD_FORMATS: frozenset[str] = frozenset({"default", "wav"})
+
+# Per-product concurrency ceilings enforced via asyncio.Semaphore.
+PRODUCT_CONCURRENCY_LIMITS: dict[str, int] = {
+    "tts": 4,
+    "sfx": 5,
+    "music": 2,
+}
+
+_EFFECTS_CATALOG_TTL_SECONDS: float = 3600.0
+_effects_catalog_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+_LOOP_SEMAPHORES: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]
+] = weakref.WeakKeyDictionary()
+_FALLBACK_SEMAPHORES: dict[str, asyncio.Semaphore] = {}
+
 __all__ = [
+    "DEFAULT_AUDIO_EFFECT_IDS",
     "ELEVENLABS_MODEL_RATES",
+    "ENVIRONMENT_EFFECT_IDS",
+    "FILTER_PRESET_EFFECT_IDS",
+    "HISTORY_DOWNLOAD_FORMATS",
+    "IVC_PREP_PRESET",
+    "LEGACY_DEFAULT_VOICE_IDS",
+    "LEGACY_VOICE_SUNSET_ISO",
+    "PRODUCT_CONCURRENCY_LIMITS",
+    "STEREO_AUDIO_EFFECT_IDS",
     "ElevenLabsRestVoiceProvider",
+    "build_effects_spec",
+    "build_pronunciation_rules_payload",
+    "get_product_semaphore",
+    "is_legacy_voice_id",
+    "parse_response_telemetry",
+    "validate_allowed_ips_config",
+    "validate_elevenlabs_base_url",
+    "validate_voice_id",
 ]
 
 
@@ -32,6 +107,266 @@ def _clamp_v3_stability(value: float) -> float:
     return 1.0
 
 
+def is_legacy_voice_id(voice_id: str) -> bool:
+    """Return True if voice_id is one of the 9 legacy premade IDs sunsetting Dec 31, 2026."""
+    cleaned = voice_id.strip() if isinstance(voice_id, str) else ""
+    return cleaned in LEGACY_DEFAULT_VOICE_IDS
+
+
+def validate_voice_id(voice_id: str, *, allow_legacy: bool = False) -> dict[str, Any]:
+    """Validate an ElevenLabs voice_id and guard against pre-Dec-31 legacy premade voices."""
+    if not isinstance(voice_id, str) or not voice_id.strip():
+        raise ValueError("voice_id must be a non-empty string")
+    cleaned = voice_id.strip()
+    is_legacy = is_legacy_voice_id(cleaned)
+    if is_legacy:
+        warning = (
+            f"Voice ID '{cleaned}' is a legacy ElevenLabs premade voice sunsetting on "
+            f"{LEGACY_VOICE_SUNSET_ISO}; migrate to a Voice Library, IVC, or Infinity voice."
+        )
+        if not allow_legacy:
+            raise ValueError(warning)
+        return {"valid": True, "is_legacy": True, "warning": warning}
+    return {"valid": True, "is_legacy": False, "warning": None}
+
+
+def validate_allowed_ips_config(allowed_ips: list[str]) -> list[str]:
+    """Validate and normalize IPv4/IPv6 CIDR strings via stdlib ipaddress.ip_network."""
+    if not isinstance(allowed_ips, list):
+        raise ValueError("allowed_ips must be a list of IPv4/IPv6 CIDR strings")
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for raw in allowed_ips:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ValueError(f"Invalid CIDR/IP entry: {raw!r}")
+        cleaned = raw.strip()
+        try:
+            net = ipaddress.ip_network(cleaned, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Invalid CIDR/IP entry '{cleaned}': {exc}") from exc
+        canonical = str(net)
+        if canonical not in seen:
+            seen.add(canonical)
+            normalized.append(canonical)
+    return normalized
+
+
+def validate_elevenlabs_base_url(
+    base_url: str,
+    *,
+    allow_insecure_http: bool = False,
+) -> str:
+    """Enforce HTTPS on ElevenLabs API base URLs before sending xi-api-key (CWE-319 guard)."""
+    if not isinstance(base_url, str) or not base_url.strip():
+        raise ValueError("elevenlabs_base_url must be a non-empty HTTPS URL")
+    cleaned = base_url.strip().rstrip("/")
+    parsed = urllib.parse.urlparse(cleaned)
+    scheme = parsed.scheme.lower()
+    if scheme == "https" and parsed.netloc:
+        return cleaned
+    if allow_insecure_http and scheme == "http" and parsed.netloc:
+        return cleaned
+    raise ValueError(
+        f"Insecure or invalid ElevenLabs base URL '{base_url}': "
+        "HTTPS scheme with non-empty host is required before attaching xi-api-key"
+    )
+
+
+def build_effects_spec(
+    effect_id: str,
+    *,
+    intensity: float = 0.7,
+    pan: float = 0.0,
+    send_level: float | None = None,
+    distance: float | None = None,
+    background_noise_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a documented ElevenLabs audio_effects (EffectsSpec) payload for TTS synthesis.
+
+    Maps filter presets (e.g. 'phone', 'old_radio') to `filter_preset_id`, spatial/reverb
+    environments (e.g. 'hall', 'cafe') to `environment_id` + `send_level`, and stereo
+    panning to `pan`.
+    """
+    if not isinstance(effect_id, str) or not effect_id.strip():
+        raise ValueError("effect_id must be a non-empty string")
+    effective_send = float(intensity) if send_level is None else float(send_level)
+    if not (0.0 <= effective_send <= 1.0):
+        raise ValueError("intensity / send_level must be between 0.0 and 1.0")
+    if not (-1.0 <= float(pan) <= 1.0):
+        raise ValueError("pan must be between -1.0 and 1.0")
+    if distance is not None and not (0.0 <= float(distance) <= 1.0):
+        raise ValueError("distance must be between 0.0 and 1.0")
+
+    cleaned = effect_id.strip()
+    spec: dict[str, Any] = {}
+    if cleaned == "pan":
+        spec["pan"] = float(pan)
+    elif cleaned in FILTER_PRESET_EFFECT_IDS:
+        spec["filter_preset_id"] = cleaned
+    else:
+        spec["environment_id"] = cleaned
+        spec["send_level"] = effective_send
+
+    if abs(float(pan)) > 1e-6 and "pan" not in spec:
+        spec["pan"] = float(pan)
+    if distance is not None:
+        spec["distance"] = float(distance)
+    if background_noise_id is not None and background_noise_id.strip():
+        spec["background_noise_id"] = background_noise_id.strip()
+    return spec
+
+
+def _effects_spec_requires_stereo(effects_spec: dict[str, Any] | None) -> bool:
+    """Return True if an audio_effects (EffectsSpec) object requires stereo output."""
+    if not effects_spec or not isinstance(effects_spec, dict):
+        return False
+
+    # Documented ElevenLabs rule: environment_id with send_level > 0 (default 1.0) produces stereo.
+    env_id = effects_spec.get("environment_id")
+    if isinstance(env_id, str) and env_id.strip():
+        raw_send = effects_spec.get("send_level", 1.0)
+        try:
+            send_val = float(raw_send)
+        except (TypeError, ValueError):
+            send_val = 1.0
+        if send_val > 0.0:
+            return True
+
+    pan_val = effects_spec.get("pan")
+    if isinstance(pan_val, (int, float)) and abs(float(pan_val)) > 1e-6:
+        return True
+
+    # Backward compatibility with legacy shorthand dicts carrying effect_id/effects.
+    effect_id = effects_spec.get("effect_id")
+    if isinstance(effect_id, str) and effect_id.strip() in STEREO_AUDIO_EFFECT_IDS:
+        return True
+    nested = effects_spec.get("effects")
+    if isinstance(nested, list):
+        for item in nested:
+            if isinstance(item, str) and item.strip() in STEREO_AUDIO_EFFECT_IDS:
+                return True
+            if isinstance(item, dict) and _effects_spec_requires_stereo(item):
+                return True
+    return False
+
+
+def build_pronunciation_rules_payload(
+    name: str,
+    entries: list[dict[str, Any]],
+    *,
+    description: str = "",
+) -> dict[str, Any]:
+    """Convert DB pron_dict rows into an ElevenLabs add-from-rules JSON payload."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Pronunciation dictionary name must be non-empty")
+    if not entries:
+        raise ValueError("At least one pronunciation rule entry is required")
+
+    rules: list[dict[str, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("Each pronunciation entry must be a dict")
+        rule_type = str(entry.get("rule_type") or entry.get("type") or "").strip().lower()
+        string_to_replace = str(
+            entry.get("term") or entry.get("string_to_replace") or ""
+        ).strip()
+        if not string_to_replace:
+            raise ValueError("Pronunciation entry missing 'term' / 'string_to_replace'")
+
+        if rule_type == "alias":
+            alias_val = str(entry.get("replacement") or entry.get("alias") or "").strip()
+            if not alias_val:
+                raise ValueError(f"Alias rule for '{string_to_replace}' missing replacement")
+            rules.append(
+                {
+                    "type": "alias",
+                    "string_to_replace": string_to_replace,
+                    "alias": alias_val,
+                }
+            )
+        elif rule_type == "phoneme":
+            phoneme_val = str(entry.get("replacement") or entry.get("phoneme") or "").strip()
+            if not phoneme_val:
+                raise ValueError(f"Phoneme rule for '{string_to_replace}' missing phoneme")
+            alphabet = str(entry.get("alphabet") or "ipa").strip() or "ipa"
+            rules.append(
+                {
+                    "type": "phoneme",
+                    "string_to_replace": string_to_replace,
+                    "phoneme": phoneme_val,
+                    "alphabet": alphabet,
+                }
+            )
+        else:
+            raise ValueError(
+                f"Unsupported pronunciation rule_type '{rule_type}'; expected 'alias' or 'phoneme'"
+            )
+
+    payload: dict[str, Any] = {
+        "name": name.strip(),
+        "rules": rules,
+    }
+    if description.strip():
+        payload["description"] = description.strip()
+    return payload
+
+
+def get_product_semaphore(product: str) -> asyncio.Semaphore:
+    """Return the per-event-loop asyncio.Semaphore enforcing ElevenLabs product concurrency."""
+    key = product.strip().lower()
+    if key not in PRODUCT_CONCURRENCY_LIMITS:
+        raise ValueError(
+            f"Unknown ElevenLabs product '{product}'; expected one of "
+            f"{sorted(PRODUCT_CONCURRENCY_LIMITS)}"
+        )
+    limit = PRODUCT_CONCURRENCY_LIMITS[key]
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        sem = _FALLBACK_SEMAPHORES.get(key)
+        if sem is None:
+            sem = asyncio.Semaphore(limit)
+            _FALLBACK_SEMAPHORES[key] = sem
+        return sem
+
+    bucket = _LOOP_SEMAPHORES.get(loop)
+    if bucket is None:
+        bucket = {}
+        _LOOP_SEMAPHORES[loop] = bucket
+    sem = bucket.get(key)
+    if sem is None:
+        sem = asyncio.Semaphore(limit)
+        bucket[key] = sem
+    return sem
+
+
+def _parse_optional_int(value: str | None) -> int | None:
+    if value is None:
+        return None
+    stripped = str(value).strip()
+    if not stripped:
+        return None
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
+
+
+def parse_response_telemetry(headers: Mapping[str, str]) -> dict[str, Any]:
+    """Extract ElevenLabs billing and concurrency telemetry from HTTP response headers."""
+    lowered = {str(k).lower(): str(v) for k, v in headers.items()}
+    return {
+        "character_cost": _parse_optional_int(lowered.get("character-cost")),
+        "request_id": lowered.get("request-id", "").strip(),
+        "current_concurrent_requests": _parse_optional_int(
+            lowered.get("current-concurrent-requests")
+        ),
+        "maximum_concurrent_requests": _parse_optional_int(
+            lowered.get("maximum-concurrent-requests")
+        ),
+    }
+
+
 class ElevenLabsRestVoiceProvider:
     """Primary cloud VoiceProvider targeting ElevenLabs REST v4/v4_turbo/v3 APIs."""
 
@@ -41,7 +376,7 @@ class ElevenLabsRestVoiceProvider:
             id="elevenlabs_rest",
             kind=PluginKind.VOICE,
             name="ElevenLabs REST Provider",
-            version="1.0.0",
+            version="1.1.0",
             enabled=True,
             priority=10,
             ram_budget_mb=90,
@@ -56,6 +391,10 @@ class ElevenLabsRestVoiceProvider:
                 "text_to_dialogue",
                 "sfx_v3",
                 "pron_dict_sync",
+                "effects_spec",
+                "history_recovery",
+                "ws_v4_dialogue",
+                "legacy_voice_guard",
             ],
             config={
                 "base_url": self._settings.elevenlabs_base_url,
@@ -80,6 +419,12 @@ class ElevenLabsRestVoiceProvider:
             return 0
         return estimate_tts_credits(stripped, model_id, promo_mult=promo_mult)
 
+    def _resolve_api_key(self, api_key: str | None) -> str:
+        resolved = api_key if api_key is not None else self._settings.get_elevenlabs_api_key()
+        if not resolved or not resolved.strip():
+            raise ValueError("ElevenLabs API key is required for cloud TTS synthesis")
+        return resolved.strip()
+
     def build_tts_url(
         self,
         voice_id: str,
@@ -87,8 +432,8 @@ class ElevenLabsRestVoiceProvider:
         with_timestamps: bool = True,
         output_format: str = "pcm_24000",
     ) -> str:
-        """Build URL-encoded ElevenLabs TTS endpoint URL."""
-        base_url = self._settings.elevenlabs_base_url.rstrip("/")
+        """Build URL-encoded ElevenLabs TTS endpoint URL (HTTPS enforced)."""
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         quoted_voice_id = urllib.parse.quote(voice_id, safe="")
         quoted_format = urllib.parse.quote(output_format, safe="")
         suffix = "/with-timestamps" if with_timestamps else ""
@@ -97,16 +442,82 @@ class ElevenLabsRestVoiceProvider:
             f"?output_format={quoted_format}"
         )
 
+    def build_websocket_url(
+        self,
+        voice_id: str,
+        *,
+        model_id: str = "eleven_v4_turbo",
+        output_format: str = "pcm_24000",
+    ) -> str:
+        """Build ElevenLabs WebSocket streaming URL, routing eleven_v4* to text-to-dialogue."""
+        if not isinstance(voice_id, str) or not voice_id.strip():
+            raise ValueError("voice_id must be a non-empty string")
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        ws_base = "wss://" + base_url[len("https://") :]
+
+        quoted_model = urllib.parse.quote(model_id.strip(), safe="")
+        quoted_format = urllib.parse.quote(output_format.strip(), safe="")
+        is_v4 = model_id == "eleven_v4" or model_id.startswith("eleven_v4")
+        if is_v4:
+            # eleven_v4 / eleven_v4_turbo MUST use /v1/text-to-dialogue/stream-input
+            return (
+                f"{ws_base}/v1/text-to-dialogue/stream-input"
+                f"?model_id={quoted_model}&output_format={quoted_format}"
+            )
+        quoted_voice_id = urllib.parse.quote(voice_id.strip(), safe="")
+        return (
+            f"{ws_base}/v1/text-to-speech/{quoted_voice_id}/stream-input"
+            f"?model_id={quoted_model}&output_format={quoted_format}"
+        )
+
+    def build_effects_spec(
+        self,
+        effect_id: str,
+        *,
+        intensity: float = 0.7,
+        pan: float = 0.0,
+        send_level: float | None = None,
+        distance: float | None = None,
+        background_noise_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Build a documented audio_effects dict for free ElevenLabs audio effects."""
+        return build_effects_spec(
+            effect_id,
+            intensity=intensity,
+            pan=pan,
+            send_level=send_level,
+            distance=distance,
+            background_noise_id=background_noise_id,
+        )
+
+    def build_pronunciation_rules_payload(
+        self,
+        name: str,
+        entries: list[dict[str, Any]],
+        *,
+        description: str = "",
+    ) -> dict[str, Any]:
+        """Convert DB pron_dict rows into an ElevenLabs add-from-rules payload."""
+        return build_pronunciation_rules_payload(name, entries, description=description)
+
     def select_output_format(
         self,
         dialogue_mode: bool,
         stereo_pan: float,
         environment_id: str | None,
+        *,
+        effects_spec: dict[str, Any] | None = None,
+        prefer_mp3_stereo: bool = False,
     ) -> str:
-        """Select opus_48000_128 for stereo pan/reverb to avoid mono pcm_* 400 errors."""
+        """Select stereo opus_48000_128 / mp3_44100_192 for pan/reverb/stereo effects."""
         _ = dialogue_mode
-        if abs(stereo_pan) > 1e-6 or bool(environment_id):
-            return "opus_48000_128"
+        needs_stereo = (
+            abs(stereo_pan) > 1e-6
+            or bool(environment_id)
+            or _effects_spec_requires_stereo(effects_spec)
+        )
+        if needs_stereo:
+            return "mp3_44100_192" if prefer_mp3_stereo else "opus_48000_128"
         return "pcm_24000"
 
     def build_tts_payload(
@@ -115,7 +526,9 @@ class ElevenLabsRestVoiceProvider:
         config: AudioConfigSpec,
         *,
         previous_request_ids: list[str] | None = None,
+        next_request_ids: list[str] | None = None,
         pronunciation_dictionary_locators: list[dict[str, Any]] | None = None,
+        effects_spec: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build ElevenLabs TTS JSON body enforcing v4/v3 model-specific API constraints."""
         model_id = config.model_id
@@ -148,15 +561,21 @@ class ElevenLabsRestVoiceProvider:
         if config.seed is not None:
             payload["seed"] = int(config.seed)
 
-        # Request stitching ONLY on eleven_v4 / eleven_v4_turbo / eleven_multilingual_v2,
-        # NEVER on eleven_v3.
-        if previous_request_ids and not is_v3 and model_id in _STITCHING_SUPPORTED_MODELS:
-            payload["previous_request_ids"] = list(previous_request_ids)[:3]
+        # Bidirectional request stitching ONLY on eleven_v4 / eleven_v4_turbo /
+        # eleven_multilingual_v2, NEVER on eleven_v3.
+        if not is_v3 and model_id in _STITCHING_SUPPORTED_MODELS:
+            if previous_request_ids:
+                payload["previous_request_ids"] = list(previous_request_ids)[:3]
+            if next_request_ids:
+                payload["next_request_ids"] = list(next_request_ids)[:3]
 
         if pronunciation_dictionary_locators:
             payload["pronunciation_dictionary_locators"] = list(pronunciation_dictionary_locators)[
                 :3
             ]
+
+        if effects_spec:
+            payload["audio_effects"] = dict(effects_spec)
 
         return payload
 
@@ -192,6 +611,141 @@ class ElevenLabsRestVoiceProvider:
         if duration_seconds is not None:
             payload["duration_seconds"] = float(duration_seconds)
         return payload
+
+    async def fetch_audio_effects_catalog(
+        self,
+        api_key: str | None = None,
+        *,
+        force_refresh: bool = False,
+        client: httpx.AsyncClient | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch and TTL-cache the free ElevenLabs audio effects catalog.
+
+        Normalizes documented collections (`environments`, `filter_presets`/`filters`,
+        `background_noises`) as well as fallback `effects`/`audio_effects` lists into
+        tagged catalog dicts so responses are never cached as an empty list.
+        """
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        now = time.monotonic()
+        if not force_refresh:
+            cached = _effects_catalog_cache.get(base_url)
+            if cached is not None and cached[0] > now:
+                return [dict(item) for item in cached[1]]
+
+        resolved_key = self._resolve_api_key(api_key)
+        url = f"{base_url}/v1/audio-effects/catalog"
+        headers = {"xi-api-key": resolved_key, "Accept": "application/json"}
+
+        if client is not None:
+            resp = await client.get(url, headers=headers)
+        else:
+            async with httpx.AsyncClient(timeout=30.0) as owned_client:
+                resp = await owned_client.get(url, headers=headers)
+        resp.raise_for_status()
+        body = resp.json()
+
+        items: list[dict[str, Any]] = []
+        if isinstance(body, list):
+            items = [dict(item) for item in body if isinstance(item, dict)]
+        elif isinstance(body, dict):
+            collection_map = (
+                ("environments", "environment"),
+                ("filter_presets", "filter_preset"),
+                ("filters", "filter_preset"),
+                ("background_noises", "background_noise"),
+            )
+            for key, category in collection_map:
+                raw_col = body.get(key)
+                if isinstance(raw_col, list):
+                    for entry in raw_col:
+                        if isinstance(entry, dict):
+                            normalized = dict(entry)
+                            normalized.setdefault("category", category)
+                            items.append(normalized)
+            if not items:
+                raw_fallback = body.get("effects") or body.get("audio_effects") or []
+                if isinstance(raw_fallback, list):
+                    items = [dict(entry) for entry in raw_fallback if isinstance(entry, dict)]
+
+        _effects_catalog_cache[base_url] = (now + _EFFECTS_CATALOG_TTL_SECONDS, items)
+        return [dict(item) for item in items]
+
+    async def recover_history_audio(
+        self,
+        history_item_ids: list[str],
+        *,
+        api_key: str | None = None,
+        output_format: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """Download previously generated audio via POST /v1/history/download at zero credits."""
+        ids = [str(item).strip() for item in history_item_ids if str(item).strip()]
+        if not ids:
+            raise ValueError("history_item_ids must contain at least one non-empty ID")
+
+        payload: dict[str, Any] = {"history_item_ids": ids}
+        if output_format is not None and output_format.strip():
+            fmt = output_format.strip().lower()
+            if fmt not in HISTORY_DOWNLOAD_FORMATS:
+                raise ValueError(
+                    f"Unsupported history download output_format '{output_format}'; "
+                    f"expected one of {sorted(HISTORY_DOWNLOAD_FORMATS)}"
+                )
+            payload["output_format"] = fmt
+
+        resolved_key = self._resolve_api_key(api_key)
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        url = f"{base_url}/v1/history/download"
+        headers = {
+            "xi-api-key": resolved_key,
+            "Content-Type": "application/json",
+            "Accept": "*/*",
+        }
+
+        if client is not None:
+            resp = await client.post(url, json=payload, headers=headers)
+        else:
+            async with httpx.AsyncClient(timeout=60.0) as owned_client:
+                resp = await owned_client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+
+        return {
+            "audio_bytes": resp.content,
+            "content_type": resp.headers.get("content-type", "application/octet-stream"),
+            "credits_spent": 0,
+            "recovered_ids": ids,
+        }
+
+    async def sync_pronunciation_dictionary(
+        self,
+        name: str,
+        entries: list[dict[str, Any]],
+        *,
+        api_key: str | None = None,
+        description: str = "",
+        client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """Push DB pronunciation rules via POST /v1/pronunciation-dictionaries/add-from-rules."""
+        payload = self.build_pronunciation_rules_payload(name, entries, description=description)
+        resolved_key = self._resolve_api_key(api_key)
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        url = f"{base_url}/v1/pronunciation-dictionaries/add-from-rules"
+        headers = {
+            "xi-api-key": resolved_key,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+
+        if client is not None:
+            resp = await client.post(url, json=payload, headers=headers)
+        else:
+            async with httpx.AsyncClient(timeout=30.0) as owned_client:
+                resp = await owned_client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        body = resp.json()
+        result = dict(body) if isinstance(body, dict) else {"response": body}
+        result.setdefault("rule_count", len(payload["rules"]))
+        return result
 
     def parse_character_alignment_to_words(
         self,
@@ -317,17 +871,21 @@ class ElevenLabsRestVoiceProvider:
         audio_config: AudioConfigSpec,
         lang: str = "fa",
         api_key: str | None = None,
+        previous_request_ids: list[str] | None = None,
+        next_request_ids: list[str] | None = None,
+        effects_spec: dict[str, Any] | None = None,
+        pronunciation_dictionary_locators: list[dict[str, Any]] | None = None,
+        prefer_mp3_stereo: bool = False,
+        allow_legacy_voice: bool = False,
+        client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
         """Synthesize an AudioBlockSpec via ElevenLabs /with-timestamps REST API."""
-        resolved_key = (
-            api_key if api_key is not None else self._settings.get_elevenlabs_api_key()
-        )
-        if not resolved_key or not resolved_key.strip():
-            raise ValueError("ElevenLabs API key is required for cloud TTS synthesis")
+        resolved_key = self._resolve_api_key(api_key)
 
         voice_id = (block.voice_id or audio_config.voice_id).strip()
         if not voice_id:
             raise ValueError("ElevenLabs voice_id is required for cloud TTS synthesis")
+        validate_voice_id(voice_id, allow_legacy=allow_legacy_voice)
 
         effective_model = (block.model_id or audio_config.model_id).strip()
         effective_cfg = audio_config.model_copy(
@@ -337,23 +895,36 @@ class ElevenLabsRestVoiceProvider:
             effective_cfg.dialogue_mode,
             effective_cfg.stereo_pan,
             effective_cfg.environment_id,
+            effects_spec=effects_spec,
+            prefer_mp3_stereo=prefer_mp3_stereo,
         )
         url = self.build_tts_url(
             voice_id,
             with_timestamps=True,
             output_format=output_format,
         )
-        payload = self.build_tts_payload(block.combined_tts_text, effective_cfg)
+        payload = self.build_tts_payload(
+            block.combined_tts_text,
+            effective_cfg,
+            previous_request_ids=previous_request_ids,
+            next_request_ids=next_request_ids,
+            pronunciation_dictionary_locators=pronunciation_dictionary_locators,
+            effects_spec=effects_spec,
+        )
         if lang:
             payload["language_code"] = lang
 
         headers = {
-            "xi-api-key": resolved_key.strip(),
+            "xi-api-key": resolved_key,
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            resp = await client.post(url, json=payload, headers=headers)
+        async with get_product_semaphore("tts"):
+            if client is not None:
+                resp = await client.post(url, json=payload, headers=headers)
+            else:
+                async with httpx.AsyncClient(timeout=60.0) as owned_client:
+                    resp = await owned_client.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         body = resp.json()
 
@@ -366,19 +937,20 @@ class ElevenLabsRestVoiceProvider:
         if not isinstance(alignment, dict):
             alignment = {}
 
-        char_cost_raw = resp.headers.get("character-cost")
-        if char_cost_raw and char_cost_raw.isdigit():
-            credits_spent = int(char_cost_raw)
+        telemetry = parse_response_telemetry(resp.headers)
+        if telemetry["character_cost"] is not None:
+            credits_spent = int(telemetry["character_cost"])
         else:
             credits_spent = self.estimate_credits(block.combined_tts_text, effective_model)
 
-        request_id = str(resp.headers.get("request-id") or body.get("request_id") or "")
+        request_id = telemetry["request_id"] or str(body.get("request_id") or "")
         return {
             "audio_bytes": audio_bytes,
             "alignment": alignment,
             "output_format": output_format,
             "credits_spent": credits_spent,
             "request_id": request_id,
+            "telemetry": telemetry,
         }
 
     async def smoke_test_live(

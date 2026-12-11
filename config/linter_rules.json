@@ -101,6 +101,16 @@
       "enabled": true,
       "severity": "ERROR",
       "duration_tolerance": 0.08
+    },
+    "R17_CAPTION_READING_SPEED": {
+      "enabled": true,
+      "severity": "WARN",
+      "max_cps_fa": 17.0
+    },
+    "R18_TONE_REGISTER_CONSISTENCY": {
+      "enabled": true,
+      "severity": "WARN",
+      "strict_homograph_check": false
     }
   }
 }

@@ -19,6 +19,10 @@
       "config": {
         "default_model_fa": "eleven_v4_turbo",
         "premium_model_fa": "eleven_v4",
+        "sfx_model": "eleven_text_to_sound_v3",
+        "music_model": "music_v2_5",
+        "scribe_model": "scribe_v3",
+        "legacy_voice_sunset": "2026-12-31",
         "default_output_format": "pcm_24000",
         "stereo_output_format": "opus_48000_128"
       }
