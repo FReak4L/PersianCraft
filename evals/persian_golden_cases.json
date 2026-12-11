@@ -1,0 +1,193 @@
+{
+  "schema_version": "1.0",
+  "suite": "persiancraft_persian_golden_v1",
+  "cases": [
+    {
+      "id": "case_01_colloquial_zwnj",
+      "name": "Colloquial ZWNJ preservation (برمی‌گردم خونه‌مون)",
+      "evaluator": "colloquial_zwnj_preservation",
+      "input": {
+        "text": "برمی\u200cگردم خونه\u200cمون و مي\u200cخوام کارم رو تموم کنم",
+        "tone_id": "conversational_tehrani"
+      },
+      "expected": {
+        "required_substrings": [
+          "برمی\u200cگردم",
+          "خونه\u200cمون"
+        ],
+        "zwnj_preserved": true
+      }
+    },
+    {
+      "id": "case_02_dual_track_verbalization",
+      "name": "Dual-track $50 + ۱۴۰۵/۰۹/۲۱ verbalization (tts_text only, display_text untouched)",
+      "evaluator": "dual_track_currency_and_jalali_date",
+      "input": {
+        "display_text": "تاریخ ۱۴۰۵/۰۹/۲۱ قیمتش $50 بود.",
+        "tone_id": "conversational_tehrani"
+      },
+      "expected": {
+        "display_must_contain": [
+          "$50",
+          "۱۴۰۵/۰۹/۲۱"
+        ],
+        "tts_must_contain": [
+          "پنجاه دلار",
+          "بیست و یکم آذر هزار و چهارصد و پنج"
+        ],
+        "display_mutated_by_verbalizer": false
+      }
+    },
+    {
+      "id": "case_03_tone_register_consistency",
+      "name": "Tone register consistency (conversational_tehrani vs newsreader_doc)",
+      "evaluator": "tone_register_consistency",
+      "input": {
+        "colloquial_text": "می\u200cخوام برم خونه\u200cمون، واسه همین اینجوری می\u200cگم",
+        "formal_text": "بنابراین ایشان می\u200cخواهد چگونه این موضوع را بررسی نماید",
+        "colloquial_tone": "conversational_tehrani",
+        "formal_tone": "newsreader_doc"
+      },
+      "expected": {
+        "colloquial_matches_colloquial": true,
+        "colloquial_matches_formal": false,
+        "formal_matches_formal": true,
+        "formal_matches_colloquial": false
+      }
+    },
+    {
+      "id": "case_04_homograph_and_kasra",
+      "name": "Homograph detection & 100% explicit kasra (ـِ) preservation",
+      "evaluator": "homograph_and_kasra_preservation",
+      "input": {
+        "bare_text": "این مرد گل را برد",
+        "disambiguated_text": "این مَرد گُل را بُرد",
+        "kasra_text": "کتابِ خوب و شهرِ بزرگ"
+      },
+      "expected": {
+        "expected_bare_homographs": [
+          "مرد",
+          "گل",
+          "برد"
+        ],
+        "disambiguated_count": 0,
+        "kasra_preservation_ratio": 1.0,
+        "expected_kasra_count": 2
+      }
+    },
+    {
+      "id": "case_05_triple_safe_zone",
+      "name": "triple_safe safe-zone containment (50, 380, 840, 1040)",
+      "evaluator": "triple_safe_zone_containment",
+      "input": {
+        "profile": "triple_safe",
+        "inside_rect": {
+          "x": 50,
+          "y": 380,
+          "width": 840,
+          "height": 220
+        },
+        "outside_rect": {
+          "x": 10,
+          "y": 100,
+          "width": 950,
+          "height": 300
+        }
+      },
+      "expected": {
+        "safe_area": {
+          "x": 50,
+          "y": 380,
+          "width": 840,
+          "height": 1040
+        },
+        "inside_ok": true,
+        "outside_ok": false,
+        "outside_violations": [
+          "top",
+          "left",
+          "right"
+        ]
+      }
+    },
+    {
+      "id": "case_06_r17_reading_speed",
+      "name": "R17_CAPTION_READING_SPEED (<= 17 CPS gate)",
+      "evaluator": "caption_reading_speed_r17",
+      "input": {
+        "fast_display_text": "این جمله خیلی طولانی است و با سرعت بسیار بالا در یک ثانیه نمایش داده می\u200cشود",
+        "fast_duration_ms": 1500,
+        "normal_display_text": "سلام رفیق خوش اومدی",
+        "normal_duration_ms": 2500
+      },
+      "expected": {
+        "max_cps_fa": 17.0,
+        "fast_triggers_rule": "R17_CAPTION_READING_SPEED",
+        "normal_triggers_rule": false
+      }
+    },
+    {
+      "id": "case_07_uts55_line_break_spoofing",
+      "name": "Unicode UTS #55 line-break spoofing block (U+2028/U+2029)",
+      "evaluator": "uts55_line_break_spoofing_block",
+      "input": {
+        "spoofed_samples": [
+          "سلام\u2028دنیا",
+          "متن\u2029مخرب"
+        ],
+        "clean_zwnj_sample": "برمی\u200cگردم\nخونه\u200cمون"
+      },
+      "expected": {
+        "spoofed_blocked": true,
+        "clean_allowed": true,
+        "preserve_zwnj": true
+      }
+    },
+    {
+      "id": "case_08_commercial_matting",
+      "name": "Commercial matting enforcement (modnet on 4gb_safe, bria-rmbg-2.0 blocked)",
+      "evaluator": "commercial_matting_enforcement",
+      "input": {
+        "profile_4gb": "4gb_safe",
+        "blocked_model": "bria-rmbg-2.0"
+      },
+      "expected": {
+        "default_4gb_model": "modnet",
+        "default_4gb_license": "Apache-2.0",
+        "onnx_cpu_mem_arena": false,
+        "blocked_model_rejected": true
+      }
+    },
+    {
+      "id": "case_09_non_commercial_aligner_block",
+      "name": "Non-commercial aligner block (mms_q8_onnx blocked, faster_whisper_stable_ts MIT passes)",
+      "evaluator": "non_commercial_aligner_block",
+      "input": {
+        "sample_text": "سلام دنیا چطوری"
+      },
+      "expected": {
+        "mms_enabled": false,
+        "mms_commercial_safe": false,
+        "mms_raises_permission_error": true,
+        "whisper_id": "faster_whisper_stable_ts",
+        "whisper_license": "MIT",
+        "whisper_commercial_safe": true
+      }
+    },
+    {
+      "id": "case_10_elevenlabs_legacy_voice_sunset",
+      "name": "ElevenLabs legacy Dec-31 voice sunset guard",
+      "evaluator": "elevenlabs_legacy_voice_sunset",
+      "input": {
+        "legacy_voice_id": "21m00Tcm4TlvDq8ikWAM",
+        "modern_voice_id": "inf_persian_clone_01"
+      },
+      "expected": {
+        "legacy_detected": true,
+        "legacy_blocked_default": true,
+        "sunset_date_prefix": "2026-12-31",
+        "modern_valid": true
+      }
+    }
+  ]
+}

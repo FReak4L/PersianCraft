@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+import time
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from persiancraft.api.routers import (
     audio,
@@ -24,6 +27,15 @@ from persiancraft.api.routers import (
     plugins as plugins_router,
 )
 from persiancraft.core.container import build_container
+from persiancraft.core.observability import (
+    MetricsRegistry,
+    bind_log_context,
+    clear_log_context,
+    ensure_structured_logging,
+    is_loopback_client,
+    is_loopback_request_allowed,
+    validate_or_generate_request_id,
+)
 from persiancraft.core.settings import Settings
 from persiancraft.web import INDEX_HTML, STATIC_DIR
 
@@ -33,12 +45,101 @@ def _resolve_static_dir() -> Path:
     return STATIC_DIR
 
 
+_DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"x-frame-options", b"DENY"),
+    (b"referrer-policy", b"no-referrer"),
+)
+
+
+class _ObservabilityASGIMiddleware:
+    """Pure ASGI middleware for request-ID correlation, security headers, and end-of-body metrics.
+
+    Unlike ``BaseHTTPMiddleware``, a pure ASGI wrapper remains active across the
+    entire lifetime of a ``StreamingResponse`` (e.g. SSE job-event streams), so
+    ``persiancraft_active_requests`` and request duration reflect full body
+    completion or stream failure/cancellation.
+    """
+
+    def __init__(self, app: ASGIApp, metrics: MetricsRegistry) -> None:
+        self.app = app
+        self.metrics = metrics
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        raw_req_id: str | None = None
+        for raw_key, raw_val in scope.get("headers") or ():
+            if raw_key.lower() == b"x-request-id":
+                raw_req_id = raw_val.decode("latin-1", errors="ignore")
+                break
+
+        request_id = validate_or_generate_request_id(raw_req_id)
+        state = scope.setdefault("state", {})
+        if isinstance(state, dict):
+            state["request_id"] = request_id
+
+        bind_log_context(request_id=request_id)
+        self.metrics.inc_active_requests()
+        started = time.perf_counter()
+        status_code = 500
+        response_started = False
+        response_completed = False
+
+        async def send_wrapper(message: Message) -> None:
+            nonlocal status_code, response_started, response_completed
+            msg_type = message.get("type")
+            if msg_type == "http.response.start":
+                response_started = True
+                status_code = int(message.get("status", 500))
+                raw_headers = list(message.get("headers") or ())
+                filtered = [
+                    (k, v) for (k, v) in raw_headers if k.lower() != b"x-request-id"
+                ]
+                filtered.append((b"x-request-id", request_id.encode("ascii")))
+                present_keys = {k.lower() for k, _ in filtered}
+                for sec_key, sec_val in _DEFAULT_SECURITY_HEADERS:
+                    if sec_key not in present_keys:
+                        filtered.append((sec_key, sec_val))
+                message = {**message, "headers": filtered}
+            elif msg_type == "http.response.body" and not message.get("more_body", False):
+                response_completed = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        except BaseException:
+            if not response_started or not response_completed:
+                status_code = 500
+            raise
+        finally:
+            if response_started and not response_completed and status_code < 500:
+                status_code = 500
+            duration = time.perf_counter() - started
+            route = scope.get("route")
+            route_path = getattr(route, "path", None)
+            path_template = (
+                route_path if isinstance(route_path, str) and route_path else "unmatched"
+            )
+            self.metrics.record_http_request(
+                method=str(scope.get("method") or "OTHER"),
+                path_template=path_template,
+                status_code=status_code,
+                duration_seconds=duration,
+            )
+            self.metrics.dec_active_requests()
+            clear_log_context()
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     """Create a standalone, ML-free (<70 MiB idle) FastAPI control plane."""
     cfg = settings or Settings()
 
     @asynccontextmanager
-    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+        ensure_structured_logging()
         app.state.container = build_container(cfg)
         yield
         app.state.container.db.wal_checkpoint()
@@ -49,17 +150,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         description="Ultra-modular standalone Persian-first Shorts Studio Control Plane",
         lifespan=lifespan,
     )
+    ensure_structured_logging()
+    app.state.metrics = MetricsRegistry()
 
-    @app.middleware("http")
-    async def add_security_headers(
-        request: Request,
-        call_next: Callable[[Request], Awaitable[Response]],
-    ) -> Response:
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
-        return response
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, _exc: Exception) -> Response:
+        req_id: Any = getattr(request.state, "request_id", None)
+        if not isinstance(req_id, str) or not req_id:
+            req_id = validate_or_generate_request_id(request.headers.get("x-request-id"))
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal Server Error", "request_id": req_id},
+            headers={
+                "X-Request-Id": req_id,
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
+
+    app.add_middleware(_ObservabilityASGIMiddleware, metrics=app.state.metrics)
 
     static_dir = _resolve_static_dir()
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
@@ -74,6 +184,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "X-Frame-Options": "DENY",
                 "Referrer-Policy": "no-referrer",
             },
+        )
+
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics(request: Request) -> Response:
+        client_host = request.client.host if request.client else None
+        if not is_loopback_client(client_host) or not is_loopback_request_allowed(
+            client_host,
+            x_forwarded_for=request.headers.get("x-forwarded-for"),
+            x_real_ip=request.headers.get("x-real-ip"),
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={"detail": "Forbidden: /metrics is restricted to loopback clients"},
+            )
+        return PlainTextResponse(
+            app.state.metrics.render_prometheus(),
+            media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
     app.include_router(health.router)
