@@ -64,10 +64,14 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     if session_secret and cfg.env != "development":
         register_runtime_secret(session_secret)
 
-    # Install secret redaction filter on root logger (idempotent).
-    root_logger = logging.getLogger("persiancraft")
-    if not any(isinstance(f, SecretRedactingFilter) for f in root_logger.filters):
-        root_logger.addFilter(SecretRedactingFilter())
+    # Install secret redaction filter on package & root loggers AND their handlers (idempotent)
+    # so propagated records from child loggers (e.g. persiancraft.core.*) are always redacted.
+    for target_logger in (logging.getLogger("persiancraft"), logging.getLogger()):
+        if not any(isinstance(f, SecretRedactingFilter) for f in target_logger.filters):
+            target_logger.addFilter(SecretRedactingFilter())
+        for handler in target_logger.handlers:
+            if not any(isinstance(f, SecretRedactingFilter) for f in handler.filters):
+                handler.addFilter(SecretRedactingFilter())
 
     cfg.resolved_data_dir().mkdir(parents=True, exist_ok=True)
     cfg.resolved_cas_dir().mkdir(parents=True, exist_ok=True)

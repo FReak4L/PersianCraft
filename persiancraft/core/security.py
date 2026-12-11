@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import html
 import ipaddress
 import json
 import logging
@@ -13,6 +14,7 @@ import secrets
 import socket
 import threading
 import time
+import traceback
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable
@@ -21,6 +23,8 @@ from urllib.parse import urlparse
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
+from defusedxml import DefusedXmlException
+from defusedxml import ElementTree as DefusedET
 
 
 class SecurityViolationError(Exception):
@@ -31,6 +35,9 @@ _PASSWORD_HASHER = PasswordHasher()
 
 _RUNTIME_SECRETS_LOCK = threading.Lock()
 _RUNTIME_SECRETS: set[str] = set()
+
+_REVOKED_TOKENS_LOCK = threading.Lock()
+_REVOKED_TOKENS: dict[str, float] = {}
 
 _REDACTED = "[REDACTED]"
 
@@ -101,19 +108,42 @@ _BLOCKED_IPV6_NETS = (
     ipaddress.ip_network("::1/128"),
     ipaddress.ip_network("fc00::/7"),
     ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("fec0::/10"),
     ipaddress.ip_network("ff00::/8"),
 )
 
-# Dangerous SVG constructs (XSS / SSRF / XXE)
-_SVG_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("script tag", re.compile(r"(?i)<\s*script\b")),
-    ("javascript URI", re.compile(r"(?i)javascript\s*:")),
-    ("inline event handler", re.compile(r"(?i)\bon[a-z]+\s*=")),
-    ("foreignObject tag", re.compile(r"(?i)<\s*foreignobject\b")),
-    ("external xlink:href", re.compile(r"""(?i)xlink:href\s*=\s*["']?\s*(?:https?:|//)""")),
-    ("external href", re.compile(r"""(?i)\bhref\s*=\s*["']?\s*(?:https?:|//)""")),
-    ("iframe tag", re.compile(r"(?i)<\s*iframe\b")),
+# Dangerous SVG constructs (XXE/DTD/XSS/SMIL/SSRF)
+_SVG_DTD_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("XML DOCTYPE declaration", re.compile(r"(?i)<!\s*doctype\b")),
     ("XML entity declaration", re.compile(r"(?i)<!\s*entity\b")),
+    ("XML stylesheet processing instruction", re.compile(r"(?i)<\?\s*xml-stylesheet\b")),
+)
+
+_SVG_FORBIDDEN_TAGS: frozenset[str] = frozenset(
+    {
+        "script",
+        "foreignobject",
+        "iframe",
+        "object",
+        "embed",
+        "style",
+        "animate",
+        "animatetransform",
+        "animatemotion",
+        "animatecolor",
+        "set",
+        "use",
+    }
+)
+
+_SVG_FORBIDDEN_SCHEMES: tuple[str, ...] = (
+    "javascript:",
+    "vbscript:",
+    "data:",
+    "http:",
+    "https:",
+    "//",
+    "file:",
 )
 
 
@@ -150,8 +180,39 @@ def redact_secrets(text: str) -> str:
     return result
 
 
+_SENSITIVE_DICT_KEY_RE = re.compile(
+    r"(?i)^(?:xi-api-key|authorization|api[_-]?key|.*secret.*|.*password.*|.*passwd.*|"
+    r"(?:access|refresh|session|auth|bearer|csrf)[_-]?token|token|cookie|set-cookie)$"
+)
+
+
+def redact_value(value: Any) -> Any:
+    """Recursively redact secrets from strings inside dicts, lists, and tuples."""
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, dict):
+        redacted: dict[Any, Any] = {}
+        for k, v in value.items():
+            clean_key = redact_secrets(k) if isinstance(k, str) else k
+            if (
+                isinstance(k, str)
+                and _SENSITIVE_DICT_KEY_RE.match(k.strip())
+                and isinstance(v, str)
+                and v
+            ):
+                redacted[clean_key] = _REDACTED
+            else:
+                redacted[clean_key] = redact_value(v)
+        return redacted
+    if isinstance(value, list):
+        return [redact_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(redact_value(item) for item in value)
+    return value
+
+
 class SecretRedactingFilter(logging.Filter):
-    """Logging filter that scrubs secrets from log messages, args, and exception text."""
+    """Logging filter that scrubs secrets from log messages, args, and exception tracebacks."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         try:
@@ -160,8 +221,19 @@ class SecretRedactingFilter(logging.Filter):
             rendered = str(record.msg)
         record.msg = redact_secrets(rendered)
         record.args = None
+        if record.exc_info:
+            if (
+                isinstance(record.exc_info, tuple)
+                and len(record.exc_info) == 3
+                and record.exc_info[0] is not None
+            ):
+                formatted_exc = "".join(traceback.format_exception(*record.exc_info))
+                record.exc_text = redact_secrets(formatted_exc)
+            record.exc_info = None
         if record.exc_text:
             record.exc_text = redact_secrets(record.exc_text)
+        if record.stack_info:
+            record.stack_info = redact_secrets(record.stack_info)
         return True
 
 
@@ -213,8 +285,64 @@ def sign_session_token(username: str, secret: str, ttl_seconds: int = 86400) -> 
     return f"{payload_b64}.{sig_b64}"
 
 
+def _extract_token_nonce_and_exp(token: str) -> tuple[str, float] | None:
+    if not token or "." not in token:
+        return None
+    parts = token.split(".")
+    if len(parts) != 2:
+        return None
+    try:
+        payload = json.loads(_b64url_decode(parts[0]).decode("utf-8"))
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    nonce = payload.get("n")
+    exp = payload.get("exp")
+    if not isinstance(nonce, str) or not nonce or not isinstance(exp, (int, float)):
+        return None
+    return nonce, float(exp)
+
+
+def _prune_revoked_tokens_locked(now: float) -> None:
+    expired = [nonce for nonce, exp in _REVOKED_TOKENS.items() if exp <= now]
+    for nonce in expired:
+        del _REVOKED_TOKENS[nonce]
+
+
+def revoke_session_token(token: str) -> None:
+    """Revoke a session token server-side by storing its nonce and expiry until expiration."""
+    extracted = _extract_token_nonce_and_exp(token)
+    if extracted is None:
+        return
+    nonce, exp = extracted
+    now = time.time()
+    with _REVOKED_TOKENS_LOCK:
+        _prune_revoked_tokens_locked(now)
+        if exp > now:
+            _REVOKED_TOKENS[nonce] = exp
+
+
+def is_token_revoked(token: str) -> bool:
+    """Return True if the session token has been revoked and has not yet expired."""
+    extracted = _extract_token_nonce_and_exp(token)
+    if extracted is None:
+        return False
+    nonce, _exp = extracted
+    now = time.time()
+    with _REVOKED_TOKENS_LOCK:
+        _prune_revoked_tokens_locked(now)
+        return nonce in _REVOKED_TOKENS
+
+
+def clear_revoked_tokens() -> None:
+    """Clear all server-side revoked session tokens (primarily for test isolation)."""
+    with _REVOKED_TOKENS_LOCK:
+        _REVOKED_TOKENS.clear()
+
+
 def verify_session_token(token: str, secret: str) -> str | None:
-    """Verify HMAC-SHA256 signature and expiry; return username or None."""
+    """Verify HMAC-SHA256 signature, expiry, and revocation status; return username or None."""
     if not token or not secret or "." not in token:
         return None
     parts = token.split(".")
@@ -241,6 +369,8 @@ def verify_session_token(token: str, secret: str) -> str | None:
     if not isinstance(username, str) or not username or not isinstance(exp, (int, float)):
         return None
     if time.time() >= float(exp):
+        return None
+    if is_token_revoked(token):
         return None
     return username
 
@@ -282,7 +412,8 @@ def _is_blocked_ip(ip_str: str) -> bool:
         ip_obj = ip_obj.ipv4_mapped
 
     if (
-        ip_obj.is_loopback
+        not ip_obj.is_global
+        or ip_obj.is_loopback
         or ip_obj.is_private
         or ip_obj.is_link_local
         or ip_obj.is_unspecified
@@ -293,6 +424,8 @@ def _is_blocked_ip(ip_str: str) -> bool:
 
     if isinstance(ip_obj, ipaddress.IPv4Address):
         return any(ip_obj in net for net in _BLOCKED_IPV4_NETS)
+    if ip_obj in ipaddress.ip_network("fec0::/10"):
+        return True
     return any(ip_obj in net for net in _BLOCKED_IPV6_NETS)
 
 
@@ -368,7 +501,10 @@ def validate_external_url(
     if host_lower == "localhost" or host_lower.endswith(".localhost"):
         raise SecurityViolationError(f"Loopback hostname '{hostname}' is forbidden")
 
-    port = parsed.port or 443
+    try:
+        port = parsed.port or 443
+    except ValueError as exc:
+        raise SecurityViolationError(f"Invalid URL port: {exc}") from exc
     ips = _resolve_host_ips(hostname, port, resolver)
 
     for ip_str in ips:
@@ -452,15 +588,53 @@ def _detect_magic_format(data: bytes) -> tuple[str, str] | None:
 
 
 def _validate_svg_payload(data: bytes) -> None:
-    """Reject SVG files containing active scripting, event handlers, or external embeds."""
+    """Strictly parse and reject SVGs containing DTD/entities, active tags, handlers, or URIs."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise SecurityViolationError("SVG upload must be valid UTF-8") from exc
 
-    for label, pattern in _SVG_FORBIDDEN_PATTERNS:
+    for label, pattern in _SVG_DTD_ENTITY_PATTERNS:
         if pattern.search(text):
             raise SecurityViolationError(f"Unsafe SVG rejected: contains forbidden {label}")
+
+    try:
+        root = DefusedET.fromstring(text)
+    except (DefusedET.ParseError, DefusedXmlException, ValueError) as exc:
+        raise SecurityViolationError(f"Malformed SVG XML rejected: {exc}") from exc
+
+    root_local = root.tag.rsplit("}", 1)[-1].lower() if isinstance(root.tag, str) else ""
+    if root_local != "svg":
+        raise SecurityViolationError(
+            f"Unsafe SVG rejected: root element must be <svg>, got <{root_local}>"
+        )
+
+    for elem in root.iter():
+        tag_local = elem.tag.rsplit("}", 1)[-1].lower() if isinstance(elem.tag, str) else ""
+        if tag_local in _SVG_FORBIDDEN_TAGS:
+            raise SecurityViolationError(
+                f"Unsafe SVG rejected: contains forbidden <{tag_local}> tag"
+            )
+
+        for attr_name, attr_val in elem.attrib.items():
+            attr_local = attr_name.rsplit("}", 1)[-1].rsplit(":", 1)[-1].lower()
+            if attr_local.startswith("on"):
+                raise SecurityViolationError(
+                    f"Unsafe SVG rejected: contains forbidden inline event handler '{attr_local}'"
+                )
+            unescaped = str(attr_val)
+            for _ in range(3):
+                next_val = html.unescape(unescaped)
+                if next_val == unescaped:
+                    break
+                unescaped = next_val
+            normalized = re.sub(r"[\x00-\x20]+", "", unescaped).lower()
+            for scheme in _SVG_FORBIDDEN_SCHEMES:
+                if scheme in normalized:
+                    raise SecurityViolationError(
+                        f"Unsafe SVG rejected: attribute '{attr_local}' contains "
+                        f"forbidden URI scheme '{scheme}'"
+                    )
 
 
 def validate_upload_bytes(

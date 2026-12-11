@@ -21,6 +21,7 @@ ELEVENLABS_MODEL_RATES: dict[str, float] = {
     "eleven_v3_conversational": 0.5,
     "eleven_multilingual_v2": 1.0,
     "eleven_flash_v2_5": 0.5,
+    "eleven_turbo_v2_5": 0.5,
 }
 
 DEFAULT_MODEL_RATE: float = 1.0
@@ -180,6 +181,7 @@ class CreditLedger:
         cached_keys: set[str],
         *,
         promo_mult: float = 1.0,
+        project_id: str | None = None,
     ) -> dict[str, Any]:
         """Compute pre-flight cost breakdown distinguishing CAS-cached (0 cr) vs uncached blocks."""
         cached_blocks: list[dict[str, Any]] = []
@@ -223,7 +225,14 @@ class CreditLedger:
                 )
 
         kill_switch_active = self.is_kill_switch_active()
-        daily_used = self.daily_spent_or_reserved()
+        conn = self.db.connect()
+        try:
+            daily_used = self._daily_spent_or_reserved_on_conn(conn)
+            project_used = (
+                self._project_spent_or_reserved_on_conn(conn, project_id) if project_id else 0
+            )
+        finally:
+            conn.close()
         daily_cap = self.settings.daily_credit_cap
         daily_remaining = max(0, daily_cap - daily_used)
         max_per_job = self.settings.max_credits_per_job
@@ -236,9 +245,9 @@ class CreditLedger:
                 f"Block(s) {oversized_block_indices} exceed max_chars_per_request "
                 f"({self.settings.max_chars_per_request})"
             )
-        if total_estimated_credits > max_per_job:
+        if total_estimated_credits > 0 and (project_used + total_estimated_credits > max_per_job):
             reasons.append(
-                f"Estimated job credits ({total_estimated_credits}) exceed "
+                f"Estimated job credits ({project_used} + {total_estimated_credits}) exceed "
                 f"max_credits_per_job ({max_per_job})"
             )
         if daily_used + total_estimated_credits > daily_cap:
@@ -258,6 +267,7 @@ class CreditLedger:
             "uncached_blocks": uncached_blocks,
             "total_estimated_credits": total_estimated_credits,
             "saved_credits": saved_credits,
+            "project_used_credits": project_used,
             "daily_used_credits": daily_used,
             "daily_credit_cap": daily_cap,
             "daily_remaining_credits": daily_remaining,
@@ -378,6 +388,25 @@ class CreditLedger:
                 """,
                 (now, reservation_id),
             )
+
+    def reconcile_stale_reservations(self, ttl_seconds: int = 300) -> int:
+        """Release RESERVED rows older than `ttl_seconds` atomically inside BEGIN IMMEDIATE."""
+        if ttl_seconds < 0:
+            raise ValueError("ttl_seconds must be >= 0")
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        cutoff_iso = (now_dt - timedelta(seconds=ttl_seconds)).isoformat()
+        with self.db.transaction(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE credit_ledger
+                SET status = 'RELEASED', actual_credits = 0, updated_at = ?
+                WHERE status = 'RESERVED'
+                  AND created_at < ?
+                """,
+                (now_iso, cutoff_iso),
+            )
+            return int(cur.rowcount)
 
     def get_reservation(self, reservation_id: str) -> dict[str, Any] | None:
         """Fetch a single credit ledger record by reservation_id."""
