@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import ipaddress
+import re
 import time
 import urllib.parse
 import weakref
@@ -21,6 +22,8 @@ from persiancraft.core.settings import Settings
 _STITCHING_SUPPORTED_MODELS = frozenset(
     {"eleven_v4", "eleven_v4_turbo", "eleven_multilingual_v2"}
 )
+_SSML_BREAK_RE = re.compile(r"(?i)<break\b[^<>]*/?>")
+_INLINE_AUDIO_TAG_RE = re.compile(r"\[[^\[\]\n]{1,80}\]")
 
 # ElevenLabs legacy premade voice IDs slated for sunset on 2026-12-31.
 LEGACY_DEFAULT_VOICE_IDS: frozenset[str] = frozenset(
@@ -100,11 +103,33 @@ __all__ = [
 
 def _clamp_v3_stability(value: float) -> float:
     """Clamp eleven_v3 stability to the API-enforced discrete set {0.0, 0.5, 1.0}."""
-    if value <= 0.25:
+    if value <= 0.38:
         return 0.0
-    if value < 0.75:
+    if value < 0.60:
         return 0.5
     return 1.0
+
+
+def _sanitize_tts_text_for_model(text: str, *, supports_audio_tags: bool) -> str:
+    """Sanitize inline [audio tags] and stray SSML <break/> tags according to model tier."""
+    if not text:
+        return ""
+    if not supports_audio_tags:
+        cleaned = _INLINE_AUDIO_TAG_RE.sub("", text)
+    else:
+        cleaned = _SSML_BREAK_RE.sub(" — ", text)
+        seen = 0
+
+        def _cap_tag(match: re.Match[str]) -> str:
+            nonlocal seen
+            seen += 1
+            return match.group(0) if seen <= 2 else ""
+
+        cleaned = _INLINE_AUDIO_TAG_RE.sub(_cap_tag, cleaned)
+
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r" +([،؛.!؟:])", r"\1", cleaned)
+    return cleaned.strip(" \t")
 
 
 def is_legacy_voice_id(voice_id: str) -> bool:
@@ -535,17 +560,21 @@ class ElevenLabsRestVoiceProvider:
         is_v3 = model_id == "eleven_v3" or model_id.startswith("eleven_v3")
         is_v4 = model_id in {"eleven_v4", "eleven_v4_turbo"} or model_id.startswith("eleven_v4")
 
+        sanitized_text = _sanitize_tts_text_for_model(text, supports_audio_tags=is_v3 or is_v4)
+
         if is_v3:
             voice_settings: dict[str, Any] = {
                 "stability": _clamp_v3_stability(config.stability),
                 "similarity_boost": float(config.similarity_boost),
             }
         elif is_v4:
-            # v4/v4_turbo strictly forbid speed/style sliders
+            # v4/v4_turbo strictly forbid speed/style sliders; emit clone_strength when active
             voice_settings = {
                 "stability": float(config.stability),
                 "similarity_boost": float(config.similarity_boost),
             }
+            if config.clone_strength > 0.0:
+                voice_settings["clone_strength"] = float(config.clone_strength)
         else:
             voice_settings = {
                 "stability": float(config.stability),
@@ -553,7 +582,7 @@ class ElevenLabsRestVoiceProvider:
             }
 
         payload: dict[str, Any] = {
-            "text": text,
+            "text": sanitized_text,
             "model_id": model_id,
             "voice_settings": voice_settings,
         }
@@ -846,8 +875,10 @@ class ElevenLabsRestVoiceProvider:
         audio_duration_ms: int,
         *,
         tolerance: float = 0.08,
+        max_trailing_silence_ms: int = 450,
+        trailing_tolerance: float = 0.20,
     ) -> bool:
-        """Verify monotonic non-overlapping word timestamps and duration agreement."""
+        """Verify monotonic non-overlapping word timestamps and asymmetric duration agreement."""
         if audio_duration_ms <= 0 or not words:
             return False
 
@@ -862,8 +893,13 @@ class ElevenLabsRestVoiceProvider:
             prev_end = end_ms
 
         last_end_ms = int(words[-1]["end_ms"])
-        drift = abs(last_end_ms - audio_duration_ms) / float(audio_duration_ms)
-        return drift <= tolerance
+        if last_end_ms > audio_duration_ms * (1.0 + tolerance):
+            return False
+        allowed_trailing_ms = max(
+            float(max_trailing_silence_ms),
+            audio_duration_ms * max(tolerance, trailing_tolerance),
+        )
+        return (audio_duration_ms - last_end_ms) <= allowed_trailing_ms
 
     async def synthesize(
         self,

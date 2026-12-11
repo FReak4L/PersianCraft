@@ -7,7 +7,16 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from persiancraft.core.persian import NBSP, ZWNJ, normalize_persian, strip_audio_tags
+from persiancraft.core.domain import AudioConfigSpec
+from persiancraft.core.persian import (
+    _COMBINED_TAG_RE,
+    FORWARD_PARTICLES,
+    NBSP,
+    ZWNJ,
+    normalize_persian,
+    strip_audio_tags,
+    visible_persian_len,
+)
 
 _EDGE_PUNCT = ".,،؛!؟:…«»\"'()[]{}—–-"
 
@@ -76,13 +85,49 @@ COLLOQUIAL_STRONG_MARKERS: frozenset[str] = frozenset(
         "چیه",
         "کیه",
         "چطوره",
-        "کجاست",
+        "کجاس",
+        "کجائه",
         "بهم",
         "بهت",
         "بهش",
         "اینا",
         "اونا",
+        "اینو",
+        "اونو",
         "باشه",
+        "بشه",
+        "نشه",
+        "بگم",
+        "بگه",
+        "بگن",
+        "داره",
+        "دارن",
+        f"می{ZWNJ}ره",
+        "میره",
+        f"می{ZWNJ}ده",
+        "میده",
+        f"می{ZWNJ}کنه",
+        "میکنه",
+        f"نمی{ZWNJ}کنه",
+        "نمیکنه",
+        f"می{ZWNJ}تونه",
+        "میتونه",
+        f"نمی{ZWNJ}تونه",
+        "نمیتونه",
+        f"می{ZWNJ}خواد",
+        "میخواد",
+        f"می{ZWNJ}خوان",
+        "میخوان",
+        f"می{ZWNJ}دونه",
+        "میدونه",
+        "بیاد",
+        "نیاد",
+        "راستش",
+        "همینطوری",
+        f"همین{ZWNJ}طوری",
+        "یهو",
+        f"واسه{ZWNJ}ی",
+        "واسهٔ",
         "اگه",
         "مگه",
         "اومد",
@@ -144,6 +189,22 @@ FORMAL_STRONG_MARKERS: frozenset[str] = frozenset(
         "نخست",
         "سپس",
         "اکنون",
+        f"می{ZWNJ}شود",
+        f"نمی{ZWNJ}شود",
+        f"می{ZWNJ}کند",
+        f"نمی{ZWNJ}کند",
+        f"می{ZWNJ}کنند",
+        f"می{ZWNJ}دهد",
+        f"می{ZWNJ}رود",
+        f"می{ZWNJ}گوید",
+        f"می{ZWNJ}گویند",
+        f"می{ZWNJ}داند",
+        "دارد",
+        "دارند",
+        "نشود",
+        "نکند",
+        "نیز",
+        "همچون",
     }
 )
 
@@ -209,12 +270,67 @@ _COLLOQUIAL_ENCLITIC_RE = re.compile(
     rf"(?:[\u0621-\u06cc]+ه{ZWNJ}(?:مون|تون|شون|ست)|[\u0621-\u06cc]{{2,}}{ZWNJ}?(?:مون|تون|شون))$"
 )
 
+# Wh-in-situ Persian interrogatives (falling L% boundary vs rising H% polar Yes/No +75ms).
+_PERSIAN_WH_WORDS: frozenset[str] = frozenset(
+    {
+        "چرا",
+        "چطور",
+        "چجوری",
+        f"چ{ZWNJ}جوری",
+        "چگونه",
+        "چی",
+        "چه",
+        "کی",
+        "کجا",
+        "کدام",
+        "کدوم",
+        "چند",
+        "چقدر",
+    }
+)
+
+# Clause connectors eligible for safe mid-span prosodic breaks when unpunctuated spans > 12 words.
+_PROSODY_CLAUSE_CONNECTORS: frozenset[str] = frozenset(
+    {"ولی", "اما", "چون", "که", "پس", "یعنی", "اگه", "اگر", "بعدش", "بنابراین"}
+)
+
+# Compact compound-verb preverb & light-verb sets for illicit comma stripping (no circular import).
+_PROSODY_COMPOUND_PREVERBS: frozenset[str] = frozenset(
+    {
+        "انجام", "شروع", "پیدا", "کار", "استفاده", "توجه", "حرکت", "تغییر", "تولید",
+        "ارسال", "دریافت", "اجرا", "ایجاد", "تلاش", "فکر", "صحبت", "حرف", "گوش", "نگاه",
+        "کمک", "تایید", "ثبت", "حذف", "انتخاب", "بررسی", "مقایسه", "تجربه", "یاد", "باز",
+        "بسته", "تموم", "تمام", "درست", "خراب", "روشن", "خاموش", "بلند", "سفر", "تعمیر",
+        "طراحی", "پخش", "ضبط", "کلیک", "لایک", "دوست", "سعی", "تصمیم", "قول", "خبر",
+        "نشان", "نشون", "ادامه", "توقف",
+    }
+)
+_PROSODY_LIGHT_VERBS_BASE: frozenset[str] = frozenset(
+    {
+        "کردن", "کرد", "کردم", "کردی", "کردند", "کن", "کنم", "کنی", "کند", "کنه", "کنیم",
+        "کنید", "کنند", f"می{ZWNJ}کنم", f"می{ZWNJ}کنی", f"می{ZWNJ}کند", f"می{ZWNJ}کنه",
+        f"می{ZWNJ}کنیم", f"می{ZWNJ}کنند", f"نمی{ZWNJ}کنم", f"نمی{ZWNJ}کند", f"نمی{ZWNJ}کنه",
+        "شدن", "شد", "شدم", "شدی", "شدند", "شود", "شه", f"می{ZWNJ}شود", f"می{ZWNJ}شه",
+        f"نمی{ZWNJ}شود", f"نمی{ZWNJ}شه", "دادن", "داد", "دادم", "دادی", "دادند", "دهد",
+        "ده", f"می{ZWNJ}دهد", f"می{ZWNJ}ده", f"نمی{ZWNJ}دهد", "زدن", "زد", "زدم", "زدند",
+        f"می{ZWNJ}زند", f"می{ZWNJ}زنه", "گرفتن", "گرفت", "گرفتم", f"می{ZWNJ}گیرد",
+        f"می{ZWNJ}گیره", "داشتن", "داشت", "دارد", "داره", "دارم", "داریم", "ندارد",
+        "نداره", "یافتن", "یافت", "بردن", "برد", "آوردن", "آورد", "کشیدن", "کشید",
+        "خوردن", "خورد", "ساختن", "ساخت",
+    }
+)
+_PROSODY_LIGHT_VERBS: frozenset[str] = _PROSODY_LIGHT_VERBS_BASE | frozenset(
+    v.replace(ZWNJ, "") for v in _PROSODY_LIGHT_VERBS_BASE if ZWNJ in v
+)
+
 # Standalone sentence-ending period: exclude ellipses (../...) and decimal points
 # surrounded by digits on both sides (e.g. 3.14), while counting periods after numbers
 # at sentence end (e.g. "سال ۱۴۰۵.").
 _SINGLE_PERIOD_RE = re.compile(r"(?<!\.)(?:(?<=\d)\.(?!\d)|(?<!\d)\.)(?!\.)")
 _ASCII_COMMA_RE = re.compile(r"(?:(?<=\d),(?!\d)|(?<!\d),)")
 _STANDALONE_COLON_RE = re.compile(r"(?:(?<=\d):(?!\d)|(?<!\d):)")
+_CLAUSE_BREAK_RE = re.compile(r"[.؟?!؛\n—]|(?:\.\.\.|…)")
+_SPAN_BREAK_CHARS = ("،", ",", "؛", "—", "–", ".", "؟", "?", "!", ":", "…")
 
 
 class PersianTonePreset(BaseModel):
@@ -275,7 +391,11 @@ PERSIAN_TONE_PRESETS: dict[str, PersianTonePreset] = {
             "؟": 340,
             "!": 300,
         },
-        recommended_audio_tags=("[warm]", "[conversational]", "[chuckles]"),
+        recommended_audio_tags=(
+            "[warm conversational tone]",
+            "[friendly chuckle]",
+            "[natural relaxed pace]",
+        ),
         description=(
             "Natural everyday Tehrani conversational cadence for story and lifestyle Shorts."
         ),
@@ -302,7 +422,11 @@ PERSIAN_TONE_PRESETS: dict[str, PersianTonePreset] = {
             "؟": 240,
             "!": 210,
         },
-        recommended_audio_tags=("[excited]", "[energetic]", "[fast]"),
+        recommended_audio_tags=(
+            "[excited energetic delivery]",
+            "[punchy fast pace]",
+            "[emphatic hook]",
+        ),
         description="High-retention punchy colloquial pacing tuned for fast Persian Shorts.",
     ),
     "suspense_dramatic": PersianTonePreset(
@@ -327,7 +451,11 @@ PERSIAN_TONE_PRESETS: dict[str, PersianTonePreset] = {
             "؟": 500,
             "!": 420,
         },
-        recommended_audio_tags=("[whispers]", "[tense]", "[dramatic pause]"),
+        recommended_audio_tags=(
+            "[low tense whisper]",
+            "[slow dramatic pause]",
+            "[serious ominous tone]",
+        ),
         description="Formal/hybrid slow dramatic delivery with deep suspense pauses.",
     ),
     "sarcastic_genz": PersianTonePreset(
@@ -352,7 +480,11 @@ PERSIAN_TONE_PRESETS: dict[str, PersianTonePreset] = {
             "؟": 320,
             "!": 260,
         },
-        recommended_audio_tags=("[sarcastic]", "[dry laugh]", "[deadpan]"),
+        recommended_audio_tags=(
+            "[dry sarcastic tone]",
+            "[subtle deadpan chuckle]",
+            "[playful ironic delivery]",
+        ),
         description="Expressive colloquial Gen-Z commentary with comic timing on dashes/ellipses.",
     ),
     "newsreader_doc": PersianTonePreset(
@@ -377,7 +509,11 @@ PERSIAN_TONE_PRESETS: dict[str, PersianTonePreset] = {
             "؟": 360,
             "!": 320,
         },
-        recommended_audio_tags=("[calm]", "[authoritative]", "[clear]"),
+        recommended_audio_tags=(
+            "[calm authoritative broadcast]",
+            "[clear measured articulation]",
+            "[steady documentary tone]",
+        ),
         description="Measured, high-stability formal broadcast & documentary narration.",
     ),
 }
@@ -395,6 +531,202 @@ def get_tone_preset(tone_id: str) -> PersianTonePreset:
 def list_tone_presets() -> list[PersianTonePreset]:
     """Return all calibrated Persian tone presets in deterministic registration order."""
     return list(PERSIAN_TONE_PRESETS.values())
+
+
+def apply_tone_to_audio_config(cfg: AudioConfigSpec, tone_id: str) -> AudioConfigSpec:
+    """Return a copy of AudioConfigSpec populated with the tone preset's calibrated settings."""
+    preset = get_tone_preset(tone_id)
+    return cfg.model_copy(
+        update={
+            "model_id": preset.model_id,
+            "stability": preset.stability,
+            "similarity_boost": preset.similarity_boost,
+            "post_atempo": preset.post_atempo,
+        }
+    )
+
+
+def _strip_illicit_commas_in_line(line: str) -> str:
+    """Strip commas inside explicit Ezafe, after particles, before را, or compound verbs."""
+    tokens = line.split(" ")
+    if len(tokens) < 2:
+        return line
+
+    cleaned_tokens = list(tokens)
+    for idx in range(len(cleaned_tokens) - 1):
+        left = cleaned_tokens[idx]
+        right = cleaned_tokens[idx + 1]
+        if not left or not right:
+            continue
+        if not left.endswith(("،", ",")):
+            continue
+
+        left_no_comma = left.rstrip("،,")
+        if not left_no_comma:
+            continue
+        left_norm = normalize_persian(left_no_comma)
+        left_core = left_norm.strip(_EDGE_PUNCT)
+        right_core = normalize_persian(right).strip(_EDGE_PUNCT)
+
+        is_explicit_ezafe = left_norm.endswith(("\u0650", "\u0647\u0654", f"\u0647{ZWNJ}\u06cc"))
+        is_forward_particle = left_core in FORWARD_PARTICLES
+        is_before_ra = right_core == "را"
+        is_compound_verb = (
+            left_core in _PROSODY_COMPOUND_PREVERBS and right_core in _PROSODY_LIGHT_VERBS
+        )
+
+        if is_explicit_ezafe or is_forward_particle or is_before_ra or is_compound_verb:
+            cleaned_tokens[idx] = left_no_comma
+
+    return " ".join(cleaned_tokens)
+
+
+def _insert_long_span_breaks_in_line(line: str, *, use_em_dash: bool) -> str:
+    """Insert a prosodic break before clause connectors when an unpunctuated span > 12 words."""
+    tokens = [tok for tok in line.split(" ") if tok]
+    if len(tokens) <= 12:
+        return line
+
+    def _has_break(tok: str) -> bool:
+        return any(ch in tok for ch in _SPAN_BREAK_CHARS)
+
+    def _is_tag_tok(tok: str) -> bool:
+        return (tok.startswith("[") and tok.endswith("]")) or (
+            tok.startswith("/") and tok.endswith("/")
+        )
+
+    def _split_span(span: list[str]) -> list[str]:
+        word_positions = [i for i, t in enumerate(span) if not _is_tag_tok(t)]
+        if len(word_positions) <= 12:
+            return span
+
+        mid_word_idx = len(word_positions) // 2
+        best_pos: int | None = None
+        best_dist = 10**9
+        for w_rank, tok_idx in enumerate(word_positions):
+            if w_rank < 3 or w_rank > len(word_positions) - 3:
+                continue
+            tok_core = normalize_persian(span[tok_idx]).strip(_EDGE_PUNCT)
+            if tok_core not in _PROSODY_CLAUSE_CONNECTORS:
+                continue
+            prev_tok = span[tok_idx - 1]
+            prev_norm = normalize_persian(prev_tok)
+            prev_core = prev_norm.strip(_EDGE_PUNCT)
+            if prev_norm.endswith(("\u0650", "\u0647\u0654", f"\u0647{ZWNJ}\u06cc")):
+                continue
+            if prev_core in FORWARD_PARTICLES:
+                continue
+            dist = abs(w_rank - mid_word_idx)
+            if dist < best_dist:
+                best_dist = dist
+                best_pos = tok_idx
+
+        if best_pos is None:
+            return span
+
+        left = list(span[:best_pos])
+        right = list(span[best_pos:])
+        if use_em_dash:
+            return _split_span(left) + ["—"] + _split_span(right)
+        left[-1] = f"{left[-1]}،"
+        return _split_span(left) + _split_span(right)
+
+    out: list[str] = []
+    cur_span: list[str] = []
+    for tok in tokens:
+        cur_span.append(tok)
+        if _has_break(tok):
+            out.extend(_split_span(cur_span))
+            cur_span = []
+    if cur_span:
+        out.extend(_split_span(cur_span))
+    return " ".join(out)
+
+
+def shape_persian_prosody(text: str, tone_id: str) -> str:
+    """Shape Persian TTS punctuation for natural breath phrasing and tone cadence."""
+    preset = get_tone_preset(tone_id)
+    if not text or not text.strip():
+        return ""
+
+    # Protect [audio tags] and /IPA/ markers verbatim across punctuation shaping.
+    tags: list[str] = []
+    sentinel = "\ue300"
+    while sentinel in text:
+        sentinel += "x"
+
+    def _stash_tag(match: re.Match[str]) -> str:
+        idx = len(tags)
+        tags.append(match.group(0))
+        return f"{sentinel}{idx}{sentinel}"
+
+    working = _COMBINED_TAG_RE.sub(_stash_tag, text)
+
+    # Replace hesitant mid-sentence ellipses with crisp em-dash in fast viral & broadcast tones.
+    if preset.id in {"fast_viral_explainer", "newsreader_doc"}:
+        working = re.sub(r"(?<=\S)\s*(?:\.\.\.|…)\s+(?=\S)", " — ", working)
+
+    use_em_dash = preset.id in {"fast_viral_explainer", "suspense_dramatic"}
+    shaped_lines: list[str] = []
+    for raw_line in working.split("\n"):
+        compact = re.sub(r"[ \t]{2,}", " ", raw_line).strip(" \t")
+        if not compact:
+            shaped_lines.append("")
+            continue
+        no_illicit = _strip_illicit_commas_in_line(compact)
+        spaced = _insert_long_span_breaks_in_line(no_illicit, use_em_dash=use_em_dash)
+        shaped_lines.append(re.sub(r"[ \t]{2,}", " ", spaced).strip(" \t"))
+
+    result = "\n".join(shaped_lines)
+    if tags:
+        restore_re = re.compile(rf"{re.escape(sentinel)}(\d+){re.escape(sentinel)}")
+        result = restore_re.sub(lambda m: tags[int(m.group(1))], result)
+    return result
+
+
+_LEADING_AUDIO_TAGS_RE = re.compile(r"^((?:\[[^\[\]\n]{1,80}\]\s*)+)")
+_HOOK_ATTENTION_CUES_RE = re.compile(
+    rf"^(صبر کن|ببین|گوش کن|یه لحظه|می{ZWNJ}دونستی|میدونستی|راستش)(?=\s+[^\s،—–.!؟?])"
+)
+
+
+def shape_hook_cadence(tts_text: str, tone_id: str) -> str:
+    """Shape an opening Shorts hook beat for punchy retention cadence without adding filler."""
+    preset = get_tone_preset(tone_id)
+    if not tts_text or not tts_text.strip():
+        return ""
+
+    shaped = shape_persian_prosody(tts_text, preset.id)
+    lead_match = _LEADING_AUDIO_TAGS_RE.match(shaped)
+    lead_tags = lead_match.group(1) if lead_match else ""
+    body = shaped[len(lead_tags) :].lstrip(" \t")
+
+    # Strip hesitant leading ellipses/dashes/commas right at hook onset.
+    body = re.sub(r"^(?:\.\.\.|…|[—–،,])+\s*", "", body)
+    # Normalize ASCII question marks in Persian hooks to Persian '؟'.
+    body = body.replace("?", "؟")
+
+    if preset.id == "fast_viral_explainer":
+        body = re.sub(r"(?:\.\.\.|…)+$", "!", body)
+
+    # Insert crisp cadence break after short opening attention cues when followed by >= 3 words.
+    cue_match = _HOOK_ATTENTION_CUES_RE.match(body)
+    if cue_match is not None:
+        rest = body[cue_match.end() :].lstrip()
+        if len(rest.split()) >= 3:
+            sep = " — " if preset.id in {"fast_viral_explainer", "suspense_dramatic"} else "، "
+            body = f"{cue_match.group(1)}{sep}{rest}"
+
+    if preset.id == "suspense_dramatic":
+        body = re.sub(
+            r"(?<=[\u0621-\u06cc])\s+(ولی|اما|ناگهان|یهو)(?=\s+[\u0621-\u06cc])",
+            r" — \1",
+            body,
+            count=1,
+        )
+
+    out = f"{lead_tags}{body}" if lead_tags else body
+    return re.sub(r"[ \t]{2,}", " ", out).strip(" \t")
 
 
 def _count_punctuation_pause_ms(cleaned_text: str, pause_map: dict[str, int]) -> int:
@@ -422,9 +754,24 @@ def _count_punctuation_pause_ms(cleaned_text: str, pause_map: dict[str, int]) ->
     period_count = len(_SINGLE_PERIOD_RE.findall(cleaned_text))
     total_ms += period_count * pause_map.get(".", 0)
 
-    # Question marks (Persian ؟ and ASCII ?)
-    question_count = cleaned_text.count("؟") + cleaned_text.count("?")
-    total_ms += question_count * pause_map.get("؟", 0)
+    # Question marks (Persian ؟ and ASCII ?): distinguish Wh-in-situ (falling L%) vs
+    # polar Yes/No (rising H% with +75ms final lengthening relative to Wh).
+    q_pause = pause_map.get("؟", 0)
+    for q_match in re.finditer(r"[؟?]", cleaned_text):
+        prefix = cleaned_text[: q_match.start()]
+        last_break = 0
+        for brk in _CLAUSE_BREAK_RE.finditer(prefix):
+            last_break = brk.end()
+        clause = prefix[last_break:]
+        clause_tokens = {
+            normalize_persian(tok).strip(_EDGE_PUNCT)
+            for tok in re.split(r"\s+", clause)
+            if tok.strip(_EDGE_PUNCT)
+        }
+        if clause_tokens & _PERSIAN_WH_WORDS:
+            total_ms += max(0, q_pause - 75)
+        else:
+            total_ms += q_pause
 
     # Exclamation marks
     excl_count = cleaned_text.count("!")
@@ -434,17 +781,23 @@ def _count_punctuation_pause_ms(cleaned_text: str, pause_map: dict[str, int]) ->
 
 
 def estimate_tone_duration_ms(text: str, tone_id: str = "conversational_tehrani") -> int:
-    """Estimate spoken Persian duration (ms) using a tone preset's WPM and punctuation pauses."""
+    """Estimate spoken Persian duration (ms) using syllable weighting, post_atempo & pauses."""
     preset = get_tone_preset(tone_id)
     cleaned, _ = strip_audio_tags(text)
     normalized = normalize_persian(cleaned).replace(NBSP, " ")
-    words = [tok for tok in re.split(r"\s+", normalized) if tok.strip(_EDGE_PUNCT)]
+    words = [
+        tok.strip(_EDGE_PUNCT) for tok in re.split(r"\s+", normalized) if tok.strip(_EDGE_PUNCT)
+    ]
     if not words:
         return 0
 
-    speech_ms = (len(words) / preset.target_wpm) * 60_000.0
+    eff_words = sum(
+        max(0.65, min(2.2, visible_persian_len(re.sub(r"[.,٬٫]", "", w)) / 4.3))
+        for w in words
+    )
+    speech_ms = ((eff_words / preset.target_wpm) * 60_000.0) / preset.post_atempo
     pause_ms = _count_punctuation_pause_ms(normalized, preset.punctuation_pause_ms)
-    return int(round(speech_ms + pause_ms))
+    return int(round(speech_ms)) + pause_ms
 
 
 def extract_register_markers(text: str) -> tuple[list[str], list[str], list[str], list[str]]:
@@ -501,8 +854,16 @@ def check_tone_register_consistency(text: str, tone_id: str) -> dict[str, Any]:
     reason = f"Text register aligns with '{preset.id}' ({preset.register})."
 
     if preset.register == "colloquial":
-        if formal_tokens and f_weight > c_weight:
-            if f_strong or len(formal_tokens) >= 2:
+        if f_strong:
+            consistent = False
+            mismatch_severity = "clear"
+            evidence_tokens = formal_tokens
+            reason = (
+                f"Tone '{preset.id}' expects colloquial Persian, but strong formal/ketabi "
+                f"markers leaked: {', '.join(formal_tokens)}."
+            )
+        elif formal_tokens and f_weight > c_weight:
+            if len(formal_tokens) >= 2:
                 consistent = False
                 mismatch_severity = "clear"
                 evidence_tokens = formal_tokens
@@ -518,7 +879,15 @@ def check_tone_register_consistency(text: str, tone_id: str) -> dict[str, Any]:
                     f"'{preset.id}'."
                 )
     else:  # formal (including suspense_dramatic formal/hybrid)
-        if colloquial_tokens and c_weight > f_weight:
+        if not preset.is_hybrid_register and c_strong:
+            consistent = False
+            mismatch_severity = "clear"
+            evidence_tokens = colloquial_tokens
+            reason = (
+                f"Tone '{preset.id}' expects strict formal Persian, but strong colloquial "
+                f"markers leaked: {', '.join(colloquial_tokens)}."
+            )
+        elif colloquial_tokens and c_weight > f_weight:
             if c_strong or (not preset.is_hybrid_register and len(colloquial_tokens) >= 1) or (
                 preset.is_hybrid_register and len(colloquial_tokens) >= 2
             ):
