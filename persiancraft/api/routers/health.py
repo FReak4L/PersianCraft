@@ -79,18 +79,28 @@ def health_ready(container: ContainerDep) -> JSONResponse:
     """Deep readiness probe: SQLite WAL write, ffmpeg+node binaries, and free disk space."""
     sqlite_check = _check_sqlite_wal_write(container)
 
-    locator = getattr(container, "binary_locator", shutil.which)
-    ffmpeg_ok = bool(locator("ffmpeg"))
-    node_ok = bool(locator("node"))
-    missing_bins = [
-        name for name, present in (("ffmpeg", ffmpeg_ok), ("node", node_ok)) if not present
-    ]
-    binaries_check: dict[str, Any] = {
-        "ok": ffmpeg_ok and node_ok,
-        "ffmpeg": ffmpeg_ok,
-        "node": node_ok,
-        "missing": missing_bins,
-    }
+    if container.settings.split_render_worker:
+        binaries_check: dict[str, Any] = {
+            "ok": True,
+            "mode": "delegated_to_render_worker",
+            "ffmpeg": None,
+            "node": None,
+            "missing": [],
+        }
+    else:
+        locator = getattr(container, "binary_locator", shutil.which)
+        ffmpeg_ok = bool(locator("ffmpeg"))
+        node_ok = bool(locator("node"))
+        missing_bins = [
+            name for name, present in (("ffmpeg", ffmpeg_ok), ("node", node_ok)) if not present
+        ]
+        binaries_check = {
+            "ok": ffmpeg_ok and node_ok,
+            "mode": "local",
+            "ffmpeg": ffmpeg_ok,
+            "node": node_ok,
+            "missing": missing_bins,
+        }
 
     min_gib = float(container.settings.min_free_disk_gib)
     try:

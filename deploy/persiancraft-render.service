@@ -24,7 +24,7 @@ Environment=PERSIANCRAFT_ENV=production
 Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
 Environment=PERSIANCRAFT_CHROME_NO_SANDBOX=0
 Environment=PERSIANCRAFT_DATA_DIR=/var/lib/persiancraft-render/data
-Environment=PERSIANCRAFT_ASSETS_DIR=/var/lib/persiancraft-render/assets
+Environment=PERSIANCRAFT_ASSETS_ROOT=/var/lib/persiancraft-render/assets
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 

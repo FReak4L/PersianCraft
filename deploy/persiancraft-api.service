@@ -4,6 +4,16 @@
 # Holds encrypted credentials via systemd-creds and serves the FastAPI control
 # plane. Has ZERO execution surface for Chromium or FFmpeg (InaccessiblePaths).
 # Pair with: deploy/persiancraft-render.service
+#
+# Cutover from legacy single-unit deploy/persiancraft.service (/opt/persiancraft):
+#   1. systemctl stop persiancraft.service && systemctl disable persiancraft.service
+#   2. install -d -m 0750 /var/lib/persiancraft
+#   3. rsync -a /opt/persiancraft/data /opt/persiancraft/assets \
+#        /opt/persiancraft/backups /var/lib/persiancraft/
+#   4. cp deploy/persiancraft-api.service deploy/persiancraft-render.service \
+#        /etc/systemd/system/ && systemctl daemon-reload
+#   5. systemctl enable --now persiancraft-api.service
+#      (systemd StateDirectory=persiancraft reconciles DynamicUser ownership on start)
 # ==============================================================================
 
 [Unit]
@@ -24,6 +34,7 @@ Environment=PERSIANCRAFT_ENV=production
 Environment=PERSIANCRAFT_HOST=127.0.0.1
 Environment=PERSIANCRAFT_PORT=8765
 Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
+Environment=PERSIANCRAFT_SPLIT_RENDER_WORKER=true
 Environment=PERSIANCRAFT_DATA_DIR=/var/lib/persiancraft/data
 Environment=PERSIANCRAFT_ASSETS_DIR=/var/lib/persiancraft/assets
 Environment=PERSIANCRAFT_BACKUPS_DIR=/var/lib/persiancraft/backups
