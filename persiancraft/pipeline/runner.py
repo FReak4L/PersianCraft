@@ -8,7 +8,7 @@ import inspect
 import re
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -331,11 +331,17 @@ class ModularPipelineRunner:
 
         for pid in preferred_ids:
             plugin = by_id.get(pid)
-            if plugin is not None and layer.layer_type.value in plugin.supported_layer_types():
+            supported_fn = getattr(plugin, "supported_layer_types", None)
+            if (
+                plugin is not None
+                and callable(supported_fn)
+                and layer.layer_type.value in supported_fn()
+            ):
                 return plugin
 
         for plugin in overlay_chain:
-            if layer.layer_type.value in plugin.supported_layer_types():
+            supported_fn = getattr(plugin, "supported_layer_types", None)
+            if callable(supported_fn) and layer.layer_type.value in supported_fn():
                 return plugin
 
         return self.container.registry.resolve(PluginKind.OVERLAY)
@@ -366,7 +372,9 @@ class ModularPipelineRunner:
                     meta["tasl"] = beat.tasl_attributions[idx].model_dump()
                 elif beat.visual_mode == "real_photo" and beat.tasl_attributions:
                     meta["tasl"] = beat.tasl_attributions[0].model_dump()
-                validations.append(plugin.validate_asset(asset_ref, meta))
+                validate_fn = getattr(plugin, "validate_asset", None)
+                if callable(validate_fn):
+                    validations.append(validate_fn(asset_ref, meta))
 
         return sorted(used_ids), validations
 
@@ -475,7 +483,7 @@ class ModularPipelineRunner:
         )
 
     @asynccontextmanager
-    async def _maybe_heavy_lock(self, *, dry_run: bool) -> AsyncIterator[None]:
+    async def _maybe_heavy_lock(self, *, dry_run: bool) -> AsyncGenerator[None]:
         if dry_run:
             yield
             return

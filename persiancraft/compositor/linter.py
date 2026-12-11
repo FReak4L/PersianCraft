@@ -93,7 +93,8 @@ def _time_windows_overlap(
 
 def _extract_nested_rules(cfg: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """Extract nested rule sections from {'rules': {...}} or flat section dicts."""
-    raw_nested = cfg.get("rules") if isinstance(cfg.get("rules"), dict) else cfg
+    maybe_rules = cfg.get("rules")
+    raw_nested: dict[str, Any] = maybe_rules if isinstance(maybe_rules, dict) else cfg
     return {k: v for k, v in raw_nested.items() if isinstance(v, dict)}
 
 

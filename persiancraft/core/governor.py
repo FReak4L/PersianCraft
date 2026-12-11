@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import shutil
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -170,7 +170,7 @@ class ResourceGovernor:
         *,
         probe_path: Path | None = None,
         snapshot_provider: Callable[[Path], ResourceSnapshot] | None = None,
-    ) -> AsyncIterator[ResourceSnapshot]:
+    ) -> AsyncGenerator[ResourceSnapshot]:
         """Serialize heavy pipeline stages, evict warm caches, and enforce RAM/disk gates."""
         await self._heavy_semaphore.acquire()
         try:

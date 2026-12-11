@@ -160,7 +160,8 @@ def _extract_music_detailed_response(
         meta_obj: dict[str, Any] | None = None
         for part in msg.iter_parts():
             part_ct = part.get_content_type().lower()
-            payload_bytes = part.get_payload(decode=True) or b""
+            raw_payload = part.get_payload(decode=True)
+            payload_bytes = raw_payload if isinstance(raw_payload, bytes) else b""
             if part_ct == "application/json":
                 parsed_json = json.loads(payload_bytes.decode("utf-8"))
                 if isinstance(parsed_json, dict):
