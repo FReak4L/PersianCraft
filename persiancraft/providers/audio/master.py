@@ -2,16 +2,71 @@
 
 from __future__ import annotations
 
+import json
+import math
+import re
 from pathlib import Path
 from typing import Any
 
 from persiancraft.core.domain import PluginKind, PluginManifest, ProjectSpecV1
+
+_LOUDNORM_NUMERIC_FIELDS: tuple[str, ...] = (
+    "input_i",
+    "input_tp",
+    "input_lra",
+    "input_thresh",
+    "target_offset",
+)
+_JSON_OBJECT_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
 
 
 def _format_lufs(value: float) -> str:
     if float(value).is_integer():
         return str(int(value))
     return f"{value:.1f}"
+
+
+def parse_loudnorm_pass1_json(stderr_text: str) -> dict[str, Any]:
+    """Parse FFmpeg loudnorm=print_format=json telemetry from Pass 1 stderr output."""
+    if not isinstance(stderr_text, str) or not stderr_text.strip():
+        raise ValueError("Empty FFmpeg stderr; loudnorm JSON block not found")
+
+    candidates = _JSON_OBJECT_RE.findall(stderr_text)
+    parsed: dict[str, Any] | None = None
+    for block in reversed(candidates):
+        try:
+            obj = json.loads(block)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and any(k in obj for k in _LOUDNORM_NUMERIC_FIELDS):
+            parsed = obj
+            break
+
+    if parsed is None:
+        raise ValueError("No valid FFmpeg loudnorm JSON block found in stderr")
+
+    result: dict[str, Any] = {}
+    for field in _LOUDNORM_NUMERIC_FIELDS:
+        if field not in parsed:
+            raise ValueError(f"Missing required loudnorm field: {field}")
+        raw_val = parsed[field]
+        if isinstance(raw_val, bool):
+            raise ValueError(f"Invalid boolean value for loudnorm field: {field}")
+        try:
+            numeric = float(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Non-numeric value for loudnorm field '{field}': {raw_val!r}"
+            ) from exc
+        if not math.isfinite(numeric):
+            raise ValueError(f"Non-finite value for loudnorm field '{field}': {raw_val!r}")
+        result[field] = numeric
+
+    norm_type = parsed.get("normalization_type")
+    if not isinstance(norm_type, str) or not norm_type.strip():
+        raise ValueError("Missing or invalid 'normalization_type' in loudnorm JSON")
+    result["normalization_type"] = norm_type.strip()
+    return result
 
 
 class FfmpegTwoPassAudioMaster:
@@ -35,12 +90,15 @@ class FfmpegTwoPassAudioMaster:
                 "sidechaincompress",
                 "ad_slot_ducking",
                 "loudnorm_r128",
+                "librubberband_formant",
+                "protocol_whitelist",
                 "48khz",
             ],
             config={
                 "target_lufs": -14.0,
                 "true_peak_dbtp": -1.0,
                 "lra": 7.0,
+                "two_pass_lra": 11.0,
                 "sample_rate_hz": 48000,
             },
             description="Builds highpass, EQ, compressor, sidechain/ad ducking, and loudnorm.",
@@ -88,18 +146,33 @@ class FfmpegTwoPassAudioMaster:
         self,
         spec: ProjectSpecV1,
         measured_loudnorm: dict[str, float] | None = None,
+        *,
+        lra: float = 11.0,
+        dual_mono: bool = True,
+        print_format_json: bool = False,
     ) -> str:
         target_i = _format_lufs(spec.audio_config.target_lufs)
+        lra_str = _format_lufs(lra)
+        parts = [f"I={target_i}", "TP=-1.0", f"LRA={lra_str}"]
         if measured_loudnorm:
-            return (
-                f"loudnorm=I={target_i}:TP=-1.0:LRA=7:linear=true:"
-                f"measured_I={measured_loudnorm['input_i']}:"
-                f"measured_TP={measured_loudnorm['input_tp']}:"
-                f"measured_LRA={measured_loudnorm['input_lra']}:"
-                f"measured_thresh={measured_loudnorm['input_thresh']}:"
-                f"offset={measured_loudnorm.get('target_offset', 0.0)}"
+            parts.append("linear=true")
+            if dual_mono:
+                parts.append("dual_mono=true")
+            parts.extend(
+                [
+                    f"measured_I={measured_loudnorm['input_i']}",
+                    f"measured_TP={measured_loudnorm['input_tp']}",
+                    f"measured_LRA={measured_loudnorm['input_lra']}",
+                    f"measured_thresh={measured_loudnorm['input_thresh']}",
+                    f"offset={measured_loudnorm.get('target_offset', 0.0)}",
+                ]
             )
-        return f"loudnorm=I={target_i}:TP=-1.0:LRA=7"
+        elif dual_mono:
+            parts.append("dual_mono=true")
+
+        if print_format_json:
+            parts.append("print_format=json")
+        return f"loudnorm={':'.join(parts)}"
 
     def _build_filter_stages(
         self,
@@ -108,6 +181,10 @@ class FfmpegTwoPassAudioMaster:
         ad_duck_windows: list[dict[str, Any]] | None = None,
         has_bgm: bool = False,
         measured_loudnorm: dict[str, float] | None = None,
+        use_librubberband: bool = False,
+        lra: float | None = None,
+        dual_mono: bool | None = None,
+        print_format_json: bool = False,
     ) -> list[str]:
         ac = spec.audio_config
         voice_chain: list[str] = [
@@ -116,10 +193,31 @@ class FfmpegTwoPassAudioMaster:
             "acompressor=threshold=-18dB:ratio=3:attack=5:release=60:makeup=2",
         ]
         if abs(ac.post_atempo - 1.0) > 1e-4:
-            voice_chain.append(f"atempo={ac.post_atempo:.3f}")
+            if use_librubberband:
+                voice_chain.append(
+                    f"rubberband=tempo={ac.post_atempo:.3f}:formant=preserved"
+                )
+            else:
+                voice_chain.append(f"atempo={ac.post_atempo:.3f}")
 
         ad_duck_filters = self._collect_ad_duck_filters(spec, ad_duck_windows=ad_duck_windows)
-        loudnorm_filter = self._build_loudnorm_filter(spec, measured_loudnorm=measured_loudnorm)
+
+        if measured_loudnorm is not None or print_format_json:
+            effective_lra = 11.0 if lra is None else lra
+            effective_dual_mono = True if dual_mono is None else dual_mono
+        else:
+            effective_lra = (
+                float(self.manifest.config.get("lra", 7.0)) if lra is None else lra
+            )
+            effective_dual_mono = False if dual_mono is None else dual_mono
+
+        loudnorm_filter = self._build_loudnorm_filter(
+            spec,
+            measured_loudnorm=measured_loudnorm,
+            lra=effective_lra,
+            dual_mono=effective_dual_mono,
+            print_format_json=print_format_json,
+        )
 
         if not has_bgm:
             return [
@@ -155,13 +253,57 @@ class FfmpegTwoPassAudioMaster:
         *,
         ad_duck_windows: list[dict[str, Any]] | None = None,
         has_bgm: bool = False,
+        use_librubberband: bool = False,
     ) -> list[str]:
         """Build FFmpeg audio filter stages (linear -af if has_bgm=False, else -filter_complex)."""
         return self._build_filter_stages(
             spec,
             ad_duck_windows=ad_duck_windows,
             has_bgm=has_bgm,
+            use_librubberband=use_librubberband,
         )
+
+    def build_pass1_analysis_args(
+        self,
+        voice_path: Path,
+        spec: ProjectSpecV1,
+        *,
+        bgm_path: Path | None = None,
+        ad_duck_windows: list[dict[str, Any]] | None = None,
+        use_librubberband: bool = False,
+    ) -> list[str]:
+        """Build shell=False FFmpeg Pass 1 analysis args outputting loudnorm JSON to stderr."""
+        has_bgm = bgm_path is not None
+        stages = self._build_filter_stages(
+            spec,
+            ad_duck_windows=ad_duck_windows,
+            has_bgm=has_bgm,
+            measured_loudnorm=None,
+            use_librubberband=use_librubberband,
+            lra=11.0,
+            dual_mono=True,
+            print_format_json=True,
+        )
+
+        args = ["ffmpeg", "-y", "-protocol_whitelist", "file,pipe", "-i", str(voice_path)]
+        if bgm_path is not None:
+            args.extend(
+                [
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    "-i",
+                    str(bgm_path),
+                    "-filter_complex",
+                    ";".join(stages),
+                    "-map",
+                    "[out]",
+                ]
+            )
+        else:
+            args.extend(["-af", ",".join(stages)])
+
+        args.extend(["-f", "null", "-"])
+        return args
 
     def build_master_ffmpeg_args(
         self,
@@ -172,6 +314,7 @@ class FfmpegTwoPassAudioMaster:
         bgm_path: Path | None = None,
         measured_loudnorm: dict[str, float] | None = None,
         ad_duck_windows: list[dict[str, Any]] | None = None,
+        use_librubberband: bool = False,
     ) -> list[str]:
         """Build shell=False FFmpeg args for pass-1 analysis or pass-2 linear mastering."""
         has_bgm = bgm_path is not None
@@ -180,12 +323,15 @@ class FfmpegTwoPassAudioMaster:
             ad_duck_windows=ad_duck_windows,
             has_bgm=has_bgm,
             measured_loudnorm=measured_loudnorm,
+            use_librubberband=use_librubberband,
         )
 
-        args = ["ffmpeg", "-y", "-i", str(voice_path)]
+        args = ["ffmpeg", "-y", "-protocol_whitelist", "file,pipe", "-i", str(voice_path)]
         if bgm_path is not None:
             args.extend(
                 [
+                    "-protocol_whitelist",
+                    "file,pipe",
                     "-i",
                     str(bgm_path),
                     "-filter_complex",
