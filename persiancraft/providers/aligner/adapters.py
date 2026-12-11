@@ -2,28 +2,99 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import wave
 from pathlib import Path
 from typing import Any
 
 from persiancraft.core.domain import PluginKind, PluginManifest, WordTimelineV1, WordTiming
-from persiancraft.core.persian import build_token_crosswalk
+from persiancraft.core.persian import build_token_crosswalk, visible_persian_len
 from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
 
 
-def _uniform_fallback_words(display_text: str, step_ms: int = 320) -> list[WordTiming]:
+def _probe_audio_duration_ms(
+    audio_path: Path | None,
+    raw_alignment: dict[str, Any] | None = None,
+) -> int | None:
+    """Return known audio duration in ms from alignment metadata or WAV/PCM bytes/file."""
+    if isinstance(raw_alignment, dict):
+        for key in ("audio_duration_ms", "total_duration_ms"):
+            val = raw_alignment.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                return int(round(val))
+        sec = raw_alignment.get("audio_duration_seconds")
+        if isinstance(sec, (int, float)) and not isinstance(sec, bool) and sec > 0:
+            return int(round(sec * 1000.0))
+        raw_bytes = raw_alignment.get("audio_bytes")
+        if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+            if raw_bytes[:4] == b"RIFF" and b"WAVE" in raw_bytes[:16]:
+                with contextlib.suppress(Exception), wave.open(io.BytesIO(raw_bytes), "rb") as wf:
+                    sr = wf.getframerate()
+                    if sr > 0 and wf.getnframes() > 0:
+                        return int(round((wf.getnframes() / sr) * 1000.0))
+            sr_val = raw_alignment.get("sample_rate_hz", 24000)
+            ch_val = raw_alignment.get("channels", 1)
+            if isinstance(sr_val, (int, float)) and sr_val > 0 and len(raw_bytes) >= 2:
+                return int(round((len(raw_bytes) / (2 * max(1, int(ch_val)) * sr_val)) * 1000.0))
+
+    if isinstance(audio_path, Path) and audio_path.is_file():
+        with contextlib.suppress(Exception), wave.open(str(audio_path), "rb") as wf:
+            sr = wf.getframerate()
+            if sr > 0 and wf.getnframes() > 0:
+                return int(round((wf.getnframes() / sr) * 1000.0))
+        if audio_path.suffix.lower() == ".pcm":
+            with contextlib.suppress(OSError):
+                size = audio_path.stat().st_size
+                if size >= 2 and size % 2 == 0:
+                    return int(round((size / 2) / 24000.0 * 1000.0))
+    return None
+
+
+def _uniform_fallback_words(
+    display_text: str,
+    step_ms: int = 320,
+    *,
+    total_duration_ms: int | None = None,
+) -> list[WordTiming]:
+    """Build weighted fallback word timings proportional to visible Persian glyph length."""
     tokens = [tok for tok in display_text.split() if tok]
+    if not tokens:
+        return []
+    weights = [max(2, visible_persian_len(tok)) for tok in tokens]
     out: list[WordTiming] = []
     cursor = 0
-    for tok in tokens:
+
+    if total_duration_ms is not None and total_duration_ms > 0:
+        total_w = float(sum(weights))
+        for idx, (tok, w) in enumerate(zip(tokens, weights, strict=True)):
+            if idx == len(tokens) - 1:
+                end_ms = max(cursor, total_duration_ms)
+            else:
+                dur = max(1, int(round(total_duration_ms * (w / total_w))))
+                end_ms = min(total_duration_ms, cursor + dur)
+            out.append(
+                WordTiming(
+                    word=tok,
+                    display_word=tok,
+                    start_ms=cursor,
+                    end_ms=end_ms,
+                )
+            )
+            cursor = end_ms
+        return out
+
+    for tok, w in zip(tokens, weights, strict=True):
+        dur = max(120, min(650, int(round(step_ms * (w / 5.0)))))
         out.append(
             WordTiming(
                 word=tok,
                 display_word=tok,
                 start_ms=cursor,
-                end_ms=cursor + step_ms,
+                end_ms=cursor + dur,
             )
         )
-        cursor += step_ms
+        cursor += dur
     return out
 
 
@@ -87,24 +158,65 @@ class ElevenLabsNativeAligner:
         display_text: str,
         raw_alignment: dict[str, Any] | None = None,
     ) -> WordTimelineV1:
-        _ = audio_path
+        known_duration_ms = _probe_audio_duration_ms(audio_path, raw_alignment)
 
         if raw_alignment:
             strip_brackets = bool(self.manifest.config.get("strip_brackets", True))
             parsed = self._parser.parse_character_alignment_to_words(
                 raw_alignment, strip_brackets=strip_brackets
             )
-            words, crosswalk = _map_crosswalk_to_display(display_text, parsed)
-            total_ms = words[-1].end_ms if words else 0
+            tolerance = float(self.manifest.config.get("duration_tolerance", 0.08))
+            alignment_ok = bool(parsed) and (
+                known_duration_ms is None
+                or self._parser.sanity_check_alignment(
+                    parsed, known_duration_ms, tolerance=tolerance
+                )
+            )
+            if alignment_ok:
+                words, crosswalk = _map_crosswalk_to_display(display_text, parsed)
+                total_ms = (
+                    known_duration_ms
+                    if known_duration_ms is not None
+                    else (words[-1].end_ms if words else 0)
+                )
+                if words and total_ms < words[-1].end_ms:
+                    total_ms = words[-1].end_ms
+                return WordTimelineV1(
+                    source_aligner=self.manifest.id,
+                    total_duration_ms=total_ms,
+                    words=words,
+                    token_crosswalk=crosswalk,
+                )
+
+            fallback_words = _uniform_fallback_words(
+                display_text, total_duration_ms=known_duration_ms
+            )
+            total_ms = (
+                known_duration_ms
+                if known_duration_ms is not None and known_duration_ms > 0
+                else (fallback_words[-1].end_ms if fallback_words else 0)
+            )
             return WordTimelineV1(
-                source_aligner=self.manifest.id,
+                source_aligner=f"{self.manifest.id}:drift_fallback",
                 total_duration_ms=total_ms,
-                words=words,
-                token_crosswalk=crosswalk,
+                words=fallback_words,
+                token_crosswalk=[
+                    {
+                        "tts_index": i,
+                        "tts_word": w.word,
+                        "display_word": w.display_word,
+                        "drift_fallback": True,
+                    }
+                    for i, w in enumerate(fallback_words)
+                ],
             )
 
-        fallback_words = _uniform_fallback_words(display_text)
-        total_ms = fallback_words[-1].end_ms if fallback_words else 0
+        fallback_words = _uniform_fallback_words(display_text, total_duration_ms=known_duration_ms)
+        total_ms = (
+            known_duration_ms
+            if known_duration_ms is not None and known_duration_ms > 0
+            else (fallback_words[-1].end_ms if fallback_words else 0)
+        )
         return WordTimelineV1(
             source_aligner=self.manifest.id,
             total_duration_ms=total_ms,
@@ -177,6 +289,7 @@ class FasterWhisperStableTsAligner:
         """Build shell=False subprocess argv for isolated faster-whisper + stable-ts worker."""
         if not isinstance(lang, str) or not lang.strip():
             raise ValueError("lang must be a non-empty language code")
+        cfg = self.build_runtime_config()
         return [
             "python3",
             "-m",
@@ -190,7 +303,10 @@ class FasterWhisperStableTsAligner:
             "--lang",
             lang.strip(),
             "--compute-type",
-            "int8",
+            str(cfg["compute_type"]),
+            "--cpu-threads",
+            str(cfg["cpu_threads"]),
+            "--vad-filter",
         ]
 
     @staticmethod

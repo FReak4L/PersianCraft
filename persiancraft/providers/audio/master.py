@@ -153,7 +153,12 @@ class FfmpegTwoPassAudioMaster:
     ) -> str:
         target_i = _format_lufs(spec.audio_config.target_lufs)
         lra_str = _format_lufs(lra)
-        parts = [f"I={target_i}", "TP=-1.0", f"LRA={lra_str}"]
+        raw_tp = spec.extensions.get(
+            "true_peak_dbtp",
+            self.manifest.config.get("true_peak_dbtp", -1.5),
+        )
+        tp_str = f"{float(raw_tp):.1f}"
+        parts = [f"I={target_i}", f"TP={tp_str}", f"LRA={lra_str}"]
         if measured_loudnorm:
             parts.append("linear=true")
             if dual_mono:
@@ -220,30 +225,29 @@ class FfmpegTwoPassAudioMaster:
             print_format_json=print_format_json,
         )
 
+        output_tail = [] if print_format_json else ["aformat=sample_fmts=s32", "aresample=48000"]
         if not has_bgm:
             return [
                 *voice_chain,
                 *ad_duck_filters,
                 loudnorm_filter,
-                "aformat=sample_fmts=s32",
-                "aresample=48000",
+                *output_tail,
             ]
 
         # Multi-input -filter_complex graph with explicit pads:
         # split processed voice into sidechain trigger [v_sc] and mix bus [v_mix],
-        # duck BGM [1:a] against [v_sc], then mix + ad-duck + EBU R128 loudnorm -> [out].
+        # duck BGM [1:a] against [v_sc] with -14 dB bed attenuation, then mix + loudnorm -> [out].
         ratio = max(2.0, min(12.0, abs(ac.duck_db) / 3.0))
         voice_seg = f"[0:a]{','.join(voice_chain)},asplit=2[v_sc][v_mix]"
         bgm_seg = (
-            f"[1:a][v_sc]sidechaincompress=threshold=0.03:ratio={ratio:.1f}"
-            ":attack=15:release=250:makeup=1[bgm]"
+            f"[1:a][v_sc]sidechaincompress=detection=rms:threshold=0.04:ratio={ratio:.1f}"
+            ":knee=4:attack=20:release=300:makeup=1,volume=-14dB[bgm]"
         )
         post_mix = [
-            "amix=inputs=2:duration=first",
+            "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
             *ad_duck_filters,
             loudnorm_filter,
-            "aformat=sample_fmts=s32",
-            "aresample=48000",
+            *output_tail,
         ]
         mix_seg = f"[v_mix][bgm]{','.join(post_mix)}[out]"
         return [voice_seg, bgm_seg, mix_seg]
@@ -292,6 +296,8 @@ class FfmpegTwoPassAudioMaster:
                 [
                     "-protocol_whitelist",
                     "file,pipe",
+                    "-stream_loop",
+                    "-1",
                     "-i",
                     str(bgm_path),
                     "-filter_complex",
@@ -333,6 +339,8 @@ class FfmpegTwoPassAudioMaster:
                 [
                     "-protocol_whitelist",
                     "file,pipe",
+                    "-stream_loop",
+                    "-1",
                     "-i",
                     str(bgm_path),
                     "-filter_complex",
