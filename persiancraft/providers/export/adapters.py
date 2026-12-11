@@ -9,6 +9,7 @@ from persiancraft.core.domain import (
     PluginKind,
     PluginManifest,
     ProjectSpecV1,
+    VoiceProvenance,
 )
 
 _YT_TITLE_MAX = 100
@@ -99,6 +100,59 @@ class MultiPlatformExportProvider:
             "studio_disclosure_confirmed": spec.disclosure.studio_disclosure_confirmed,
             "studio_deep_link": _YOUTUBE_STUDIO_UPLOAD_DEEP_LINK if requires_synthetic else None,
             "publish_checklist": yt_checklist,
+            "api_v3_status_patch": {
+                "privacyStatus": "private",
+                "hasPaidProductPlacement": paid_placement,
+                "containsSyntheticMedia": requires_synthetic,
+            },
+            "contains_synthetic_media_write_only": True,
+            "persist_disclosure_in_sqlite_required": True,
+            "youtube_synthetic_media_submitted": (
+                spec.disclosure.youtube_synthetic_media_submitted
+            ),
+        }
+
+        c2pa_policy: dict[str, Any] = {
+            "inject_c2pa": bool(spec.disclosure.c2pa_explicit_opt_in),
+            "exempt_from_mandatory_c2pa": not requires_synthetic,
+            "irreversible_studio_warning": (
+                "WARNING: Embedding C2PA metadata triggers an irreversible synthetic-media "
+                "label in YouTube Studio even for exempt creator-clone or animation videos. "
+                "Leave c2pa_explicit_opt_in=False unless explicitly opting in."
+            ),
+        }
+
+        eu_enabled = bool(spec.disclosure.eu_ai_act_art50_enabled)
+        eu_requires_marker = bool(
+            eu_enabled
+            and (
+                requires_synthetic
+                or spec.disclosure.voice_provenance == VoiceProvenance.OWN_CLONE
+            )
+        )
+        eu_checklist: list[str] = []
+        if eu_enabled:
+            eu_checklist.append(
+                "EU AI Act Art. 50 (enforceable 2026-08-02): disclose AI-generated or "
+                "manipulated audio/visual content clearly prior to EU publication."
+            )
+            if spec.disclosure.preserve_audio_provenance_watermark:
+                eu_checklist.append(
+                    "Preserve machine-readable audio provenance watermark without stripping."
+                )
+            if eu_requires_marker:
+                eu_checklist.append(
+                    "Attach visible or audible AI disclosure marker for synthetic/cloned voice."
+                )
+
+        eu_ai_act_art50: dict[str, Any] = {
+            "enabled": eu_enabled,
+            "enforceable_since": "2026-08-02",
+            "requires_disclosure_marker": eu_requires_marker,
+            "preserve_audio_provenance_watermark": bool(
+                spec.disclosure.preserve_audio_provenance_watermark
+            ),
+            "compliance_checklist": eu_checklist,
         }
 
         instagram_reels: dict[str, Any] = {
@@ -133,4 +187,6 @@ class MultiPlatformExportProvider:
             "youtube_shorts": youtube_shorts,
             "instagram_reels": instagram_reels,
             "tiktok": tiktok,
+            "c2pa_policy": c2pa_policy,
+            "eu_ai_act_art50": eu_ai_act_art50,
         }
