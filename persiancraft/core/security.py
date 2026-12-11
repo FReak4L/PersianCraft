@@ -114,9 +114,9 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 # HTML script/style blocks and tags
 _SCRIPT_STYLE_BLOCK_RE = re.compile(
-    r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>",
+    r"(?is)<(script|style)\b[^<>]*>.*?</\1\s*>",
 )
-_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_HTML_TAG_RE = re.compile(r"<[^<>]+>")
 
 # BiDi override / isolate spoofing characters (explicitly NOT including Persian ZWNJ U+200C)
 _BIDI_OVERRIDE_CODEPOINTS: frozenset[int] = frozenset(
@@ -864,6 +864,12 @@ def sanitize_script_text(text: str, max_chars: int = 2500) -> str:
         raise SecurityViolationError("Script text must be a string")
     if max_chars < 1:
         raise ValueError("max_chars must be >= 1")
+
+    max_raw_chars = max(max_chars * 4, 16_384)
+    if len(text) > max_raw_chars:
+        raise SecurityViolationError(
+            f"Raw script text length ({len(text)}) exceeds pre-sanitization cap ({max_raw_chars})"
+        )
 
     # Normalize CRLF/CR to LF
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
