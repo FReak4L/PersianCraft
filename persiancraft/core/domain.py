@@ -311,6 +311,14 @@ class DisclosureProfile(BaseModel):
     preserve_audio_provenance_watermark: bool = True
     youtube_synthetic_media_submitted: bool = False
 
+    @model_validator(mode="after")
+    def _validate_eu_art50_provenance(self) -> DisclosureProfile:
+        if self.eu_ai_act_art50_enabled and not self.preserve_audio_provenance_watermark:
+            raise ValueError(
+                "EU AI Act Article 50 requires preserve_audio_provenance_watermark=True"
+            )
+        return self
+
     def requires_youtube_synthetic_label(self) -> bool:
         if self.realistic_synthetic_visuals:
             return True

@@ -102,8 +102,10 @@ class MultiPlatformExportProvider:
             "publish_checklist": yt_checklist,
             "api_v3_status_patch": {
                 "privacyStatus": "private",
-                "hasPaidProductPlacement": paid_placement,
                 "containsSyntheticMedia": requires_synthetic,
+            },
+            "api_v3_paid_placement_details": {
+                "hasPaidProductPlacement": paid_placement,
             },
             "contains_synthetic_media_write_only": True,
             "persist_disclosure_in_sqlite_required": True,

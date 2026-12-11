@@ -402,8 +402,10 @@ def test_2026_compliance_disclosure_profile_and_export_manifest() -> None:
     yt_a = manifest_a["youtube_shorts"]
     assert yt_a["api_v3_status_patch"] == {
         "privacyStatus": "private",
-        "hasPaidProductPlacement": False,
         "containsSyntheticMedia": False,
+    }
+    assert yt_a["api_v3_paid_placement_details"] == {
+        "hasPaidProductPlacement": False,
     }
     assert yt_a["contains_synthetic_media_write_only"] is True
     assert yt_a["persist_disclosure_in_sqlite_required"] is True
@@ -444,8 +446,10 @@ def test_2026_compliance_disclosure_profile_and_export_manifest() -> None:
     manifest_b = exporter.build_export_manifest(spec_stock, graph)
     assert manifest_b["youtube_shorts"]["api_v3_status_patch"] == {
         "privacyStatus": "private",
-        "hasPaidProductPlacement": True,
         "containsSyntheticMedia": True,
+    }
+    assert manifest_b["youtube_shorts"]["api_v3_paid_placement_details"] == {
+        "hasPaidProductPlacement": True,
     }
     assert manifest_b["youtube_shorts"]["youtube_synthetic_media_submitted"] is True
     assert manifest_b["c2pa_policy"]["inject_c2pa"] is True
@@ -637,3 +641,108 @@ def test_deep_readiness_probe_healthy_and_all_failure_modes(
         assert ro_body["status"] == "not_ready"
         assert ro_body["checks"]["sqlite_wal_write"]["ok"] is False
         assert ro_body["checks"]["sqlite_wal_write"]["writable"] is False
+
+
+@pytest.mark.asyncio
+async def test_pr6_coderabbit_review_regressions(tmp_path: Path) -> None:
+    import gzip
+    import json as json_mod
+
+    # 1. Dual-unit systemd: cutover note, SPLIT_RENDER_WORKER, PERSIANCRAFT_ASSETS_ROOT
+    api_text = (DEPLOY_DIR / "persiancraft-api.service").read_text(encoding="utf-8")
+    assert "rsync -a /opt/persiancraft/data" in api_text
+    assert "PERSIANCRAFT_SPLIT_RENDER_WORKER=true" in api_text
+
+    render_text = (DEPLOY_DIR / "persiancraft-render.service").read_text(encoding="utf-8")
+    assert "PERSIANCRAFT_ASSETS_ROOT=/var/lib/persiancraft-render/assets" in render_text
+    assert "PERSIANCRAFT_ASSETS_DIR=" not in render_text
+
+    # 2. /health/ready succeeds (200) when split_render_worker=True even if ffmpeg/node absent
+    split_settings = Settings(
+        env="test",
+        auth_disabled_in_tests=True,
+        data_dir=tmp_path / "split_data",
+        assets_dir=tmp_path / "split_assets",
+        backups_dir=tmp_path / "split_backups",
+        min_free_disk_gib=0.001,
+        split_render_worker=True,
+    )
+    app = create_app(split_settings)
+    with TestClient(app) as client:
+        app.state.container.binary_locator = lambda _name: None
+        r = client.get("/api/v1/health/ready")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["status"] == "ready"
+        assert body["checks"]["binaries"]["ok"] is True
+        assert body["checks"]["binaries"]["mode"] == "delegated_to_render_worker"
+
+    # 3. IDNA hostname encoding in Host header + SNI for Unicode domains
+    idna_pinned = resolve_and_pin_external_url(
+        "https://bücher.de/audio.mp3",
+        resolver=lambda _h: ["93.184.216.34"],
+    )
+    assert idna_pinned["host_header"] == "xn--bcher-kva.de"
+    assert idna_pinned["sni_hostname"] == "xn--bcher-kva.de"
+
+    # 4. ssrf_safe_fetch forces Accept-Encoding: identity and rejects gzip bombs before inflating
+    captured_ae: list[str] = []
+
+    def _gzip_handler(request: httpx.Request) -> httpx.Response:
+        captured_ae.append(request.headers.get("accept-encoding", ""))
+        bomb = gzip.compress(b"A" * (128 * 1024))
+        return httpx.Response(
+            200,
+            content=bomb,
+            headers={"content-encoding": "gzip", "content-type": "application/octet-stream"},
+        )
+
+    with pytest.raises(SecurityViolationError, match="Content-Encoding"):
+        await ssrf_safe_fetch(
+            "https://bücher.de/bomb.bin",
+            max_bytes=1024,
+            resolver=lambda _h: ["93.184.216.34"],
+            transport=httpx.MockTransport(_gzip_handler),
+        )
+    assert captured_ae == ["identity"]
+
+    # 5. EU AI Act Art. 50 rejects disabling audio provenance watermark preservation
+    with pytest.raises(ValueError, match="preserve_audio_provenance_watermark"):
+        DisclosureProfile(
+            eu_ai_act_art50_enabled=True,
+            preserve_audio_provenance_watermark=False,
+        )
+
+    # 6. Executable JS builder in renderer/engine/cdp_pipe.mjs applies whitelist + audio demuxer
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        m4a_path = str(tmp_path / "master_audio.m4a")
+        out_mp4 = str(tmp_path / "out.mp4")
+        js_check = (
+            "import { buildFfmpegArgs } from './renderer/engine/cdp_pipe.mjs';"
+            f"const a = buildFfmpegArgs({{audioPath: {m4a_path!r}, outputPath: {out_mp4!r}}});"
+            f"const b = buildFfmpegArgs({{audioPath: null, outputPath: {out_mp4!r}}});"
+            "console.log(JSON.stringify({a, b}));"
+        )
+        proc = subprocess.run(  # noqa: S603
+            [node_bin, "--input-type=module", "-e", js_check],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json_mod.loads(proc.stdout)
+        args_with_audio: list[str] = parsed["a"]
+        assert "-protocol_whitelist" in args_with_audio
+        assert args_with_audio[args_with_audio.index("-protocol_whitelist") + 1] == "file,pipe"
+        m4a_idx = args_with_audio.index(m4a_path)
+        assert args_with_audio[m4a_idx - 3 : m4a_idx] == [
+            "-f",
+            "mov,mp4,m4a,3gp,3g2,mj2",
+            "-i",
+        ]
+        # Generated-silence branch preserved when audioPath is null
+        args_silent: list[str] = parsed["b"]
+        assert "lavfi" in args_silent
+        assert any("anullsrc=" in tok for tok in args_silent)
