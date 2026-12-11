@@ -70,6 +70,10 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 RestrictAddressFamilies=AF_UNIX AF_INET
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @mount @raw-io @reboot @swap
+ProtectProc=invisible
+InaccessiblePaths=-/opt/persiancraft/.env
 UMask=0027
 
 # --- Structured Journal Logging -----------------------------------------------

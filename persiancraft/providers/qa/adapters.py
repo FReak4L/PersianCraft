@@ -112,10 +112,13 @@ class DeterministicQaCritic:
 
     def _load_rules(self) -> dict[str, Any]:
         rules_file = str(self.manifest.config.get("rules_file", "linter_rules.json"))
-        path = self._settings.resolved_config_dir() / rules_file
-        if path.is_file():
+        config_dir = self._settings.resolved_config_dir().resolve()
+        resolved = (config_dir / rules_file).resolve()
+        if not resolved.is_relative_to(config_dir):
+            raise ValueError(f"rules_file escapes config directory: '{rules_file}'")
+        if resolved.is_file():
             try:
-                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw = json.loads(resolved.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     return raw
             except (OSError, ValueError):

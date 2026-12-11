@@ -8,7 +8,6 @@ from fastapi import Depends, Header, HTTPException, Request, status
 
 from persiancraft.core.container import StudioContainer
 from persiancraft.core.security import (
-    is_token_revoked,
     verify_csrf_token,
     verify_session_token,
 )
@@ -44,11 +43,6 @@ def require_operator(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required",
-        )
-    if is_token_revoked(token):
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Session has been revoked",
         )
     secret = container.settings.get_session_secret()
     username = verify_session_token(token, secret)

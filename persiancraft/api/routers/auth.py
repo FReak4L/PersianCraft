@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import hmac
+import math
 import threading
+import time
+from collections import deque
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from pydantic import BaseModel
@@ -20,6 +23,56 @@ router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 # Cap concurrent Argon2id verifications to prevent RAM-exhaustion DoS on 4-6 GiB VPS hosts.
 _ARGON2_SEMAPHORE = threading.BoundedSemaphore(3)
+
+# Per-IP sliding-window failed-login rate limiter (10 fails / 300s -> 429 + Retry-After).
+_LOGIN_FAIL_LIMIT = 10
+_LOGIN_FAIL_WINDOW_SECONDS = 300.0
+_LOGIN_FAIL_MAX_BUCKETS = 4096
+_LOGIN_FAIL_LOCK = threading.Lock()
+_LOGIN_FAILURES: dict[tuple[int, str], deque[float]] = {}
+
+
+def _login_rate_key(container: ContainerDep, request: Request) -> tuple[int, str]:
+    client_ip = request.client.host if request.client and request.client.host else "unknown"
+    return (id(container.db), client_ip)
+
+
+def _check_login_rate_limit(key: tuple[int, str]) -> int | None:
+    now = time.monotonic()
+    cutoff = now - _LOGIN_FAIL_WINDOW_SECONDS
+    with _LOGIN_FAIL_LOCK:
+        bucket = _LOGIN_FAILURES.get(key)
+        if not bucket:
+            return None
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if not bucket:
+            del _LOGIN_FAILURES[key]
+            return None
+        if len(bucket) >= _LOGIN_FAIL_LIMIT:
+            return max(1, math.ceil(bucket[0] + _LOGIN_FAIL_WINDOW_SECONDS - now))
+        return None
+
+
+def _record_login_failure(key: tuple[int, str]) -> None:
+    now = time.monotonic()
+    cutoff = now - _LOGIN_FAIL_WINDOW_SECONDS
+    with _LOGIN_FAIL_LOCK:
+        bucket = _LOGIN_FAILURES.get(key)
+        if bucket is None:
+            if len(_LOGIN_FAILURES) >= _LOGIN_FAIL_MAX_BUCKETS:
+                oldest_key = next(iter(_LOGIN_FAILURES))
+                del _LOGIN_FAILURES[oldest_key]
+            bucket = deque()
+            _LOGIN_FAILURES[key] = bucket
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        bucket.append(now)
+
+
+def _clear_login_failures(key: tuple[int, str]) -> None:
+    with _LOGIN_FAIL_LOCK:
+        _LOGIN_FAILURES.pop(key, None)
 
 
 class LoginRequest(BaseModel):
@@ -42,10 +95,27 @@ def get_session(
 
 @router.post("/login")
 def login(
+    request: Request,
     body: LoginRequest,
     response: Response,
     container: ContainerDep,
 ) -> dict:
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Cross-site login requests are forbidden",
+        )
+
+    rate_key = _login_rate_key(container, request)
+    retry_after = _check_login_rate_limit(rate_key)
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts; retry later",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     expected_user = container.settings.admin_username
     expected_hash = container.settings.get_admin_password_hash()
     if not expected_hash:
@@ -65,10 +135,13 @@ def login(
         _ARGON2_SEMAPHORE.release()
 
     if not (user_ok and pass_ok):
+        _record_login_failure(rate_key)
+        container.db.append_audit_log(body.username, "login_failed", target=rate_key[1])
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
         )
+    _clear_login_failures(rate_key)
     secret = container.settings.get_session_secret()
     session_token = sign_session_token(body.username, secret)
     csrf_token = generate_csrf_token(session_token, secret)
@@ -93,7 +166,7 @@ def logout(
 ) -> dict:
     cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
     if cookie_token:
-        revoke_session_token(cookie_token)
+        revoke_session_token(cookie_token, secret=container.settings.get_session_secret())
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,
         httponly=True,

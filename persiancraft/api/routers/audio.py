@@ -15,6 +15,7 @@ from persiancraft.core.ledger import (
     estimate_tts_credits,
 )
 from persiancraft.core.persian_tones import list_tone_presets
+from persiancraft.core.security import redact_secrets
 from persiancraft.providers.persian_nlp import PersianTextPipeline
 
 router = APIRouter(prefix="/api/v1", tags=["audio-and-credits"])
@@ -130,7 +131,7 @@ def estimate_credits_endpoint(
         except ValueError as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail=str(exc),
+                detail=redact_secrets(str(exc)),
             ) from exc
     if body.scribe_duration_seconds is not None:
         result["scribe_cost_usd"] = estimate_scribe_cost_usd(body.scribe_duration_seconds)
@@ -158,7 +159,7 @@ def prepare_persian_tracks(
     except KeyError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=str(exc),
+            detail=redact_secrets(str(exc)),
         ) from exc
     return {
         "display_text": display_out,

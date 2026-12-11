@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import shutil
 import sqlite3
+import threading
+import time
 from typing import Any
 
 from fastapi import APIRouter
@@ -15,6 +17,10 @@ from persiancraft.core.db import utc_now_iso
 from persiancraft.core.governor import probe_resources
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
+
+_SQLITE_PROBE_TTL_SECONDS = 5.0
+_SQLITE_PROBE_LOCK = threading.Lock()
+_SQLITE_PROBE_CACHE: dict[tuple[int, int, str], tuple[float, dict[str, Any]]] = {}
 
 
 class KillSwitchRequest(BaseModel):
@@ -74,10 +80,33 @@ def _check_sqlite_wal_write(container: ContainerDep) -> dict[str, Any]:
             conn.close()
 
 
+def _check_sqlite_wal_write_cached(
+    container: ContainerDep,
+    *,
+    force: bool = False,
+) -> dict[str, Any]:
+    connect_target = getattr(container.db.connect, "__func__", container.db.connect)
+    cache_key = (id(container.db), id(connect_target), str(container.db.db_path))
+    now = time.monotonic()
+    with _SQLITE_PROBE_LOCK:
+        if not force:
+            cached = _SQLITE_PROBE_CACHE.get(cache_key)
+            if cached is not None and (now - cached[0]) < _SQLITE_PROBE_TTL_SECONDS:
+                return dict(cached[1])
+        result = _check_sqlite_wal_write(container)
+        if len(_SQLITE_PROBE_CACHE) >= 64:
+            _SQLITE_PROBE_CACHE.clear()
+        _SQLITE_PROBE_CACHE[cache_key] = (time.monotonic(), dict(result))
+        return result
+
+
 @router.get("/health/ready")
-def health_ready(container: ContainerDep) -> JSONResponse:
+def health_ready(
+    container: ContainerDep,
+    force: bool = False,
+) -> JSONResponse:
     """Deep readiness probe: SQLite WAL write, ffmpeg+node binaries, and free disk space."""
-    sqlite_check = _check_sqlite_wal_write(container)
+    sqlite_check = _check_sqlite_wal_write_cached(container, force=force)
 
     if container.settings.split_render_worker:
         binaries_check: dict[str, Any] = {

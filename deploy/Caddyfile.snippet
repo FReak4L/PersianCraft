@@ -24,9 +24,14 @@ studio.example.com {
         -Server
     }
 
-    # Forward only to loopback-bound PersianCraft uvicorn instance
+    # Block internal observability and API schema endpoints from public internet
+    @internal {
+        path /metrics /docs* /openapi.json /redoc*
+    }
+    respond @internal 404
+
+    # Forward only to loopback-bound PersianCraft uvicorn instance (preserve real Host)
     reverse_proxy 127.0.0.1:8765 {
-        header_up Host {upstream_hostport}
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-For {remote_host}
         header_up X-Forwarded-Proto {scheme}
