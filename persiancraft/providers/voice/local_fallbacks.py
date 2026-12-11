@@ -13,7 +13,14 @@ from typing import Any
 
 import httpx
 
-from persiancraft.core.domain import PluginKind, PluginManifest, WordTimelineV1, WordTiming
+from persiancraft.core.domain import (
+    AudioBlockSpec,
+    AudioConfigSpec,
+    PluginKind,
+    PluginManifest,
+    WordTimelineV1,
+    WordTiming,
+)
 from persiancraft.core.settings import Settings, _read_systemd_credential
 
 
@@ -310,21 +317,40 @@ class TinyAvaPreviewProvider:
         *,
         ort_module: Any = None,
     ) -> dict[str, Any]:
-        self._model_path = model_path
-        self._session_options = create_onnx_session_options(ort_module=ort_module)
-        self._session = None
-        if model_path is not None:
-            self._session = _create_onnx_inference_session(
-                model_path,
-                self._session_options,
-                ort_module=ort_module,
+        new_options = create_onnx_session_options(ort_module=ort_module)
+        if model_path is None:
+            self._model_path = None
+            self._session_options = new_options
+            self._session = None
+            self._loaded = True
+            return {
+                "loaded": True,
+                "provider_id": self.manifest.id,
+                "model_path": None,
+                "session_active": False,
+            }
+
+        # Validate & create replacement session BEFORE mutating active state.
+        new_session = _create_onnx_inference_session(
+            model_path,
+            new_options,
+            ort_module=ort_module,
+        )
+        if new_session is None:
+            raise RuntimeError(
+                f"Failed to load Tiny Ava v2 ONNX model from '{model_path}': "
+                "file missing or onnxruntime unavailable"
             )
+
+        self._model_path = model_path
+        self._session_options = new_options
+        self._session = new_session
         self._loaded = True
         return {
             "loaded": True,
             "provider_id": self.manifest.id,
-            "model_path": str(model_path) if model_path is not None else None,
-            "session_active": self._session is not None,
+            "model_path": str(model_path),
+            "session_active": True,
         }
 
     def evict(self) -> dict[str, Any]:
@@ -749,4 +775,53 @@ class GeminiFlashTtsProvider:
             "lang": lang.strip(),
             "mime_type": mime_type,
             "audio_bytes": audio_bytes,
+        }
+
+    async def synthesize(
+        self,
+        block: AudioBlockSpec,
+        *,
+        audio_config: AudioConfigSpec | None = None,
+        lang: str = "fa",
+        gemini_api_key: str | None = None,
+        client: httpx.AsyncClient | None = None,
+    ) -> dict[str, Any]:
+        """PipelineRunner-compatible AudioBlockSpec adapter using Gemini's own credentials.
+
+        Intentionally omits `api_key` from its signature so PipelineRunner's
+        `_call_with_supported_kwargs` never forwards an ElevenLabs key to Gemini.
+        """
+        default_voice = str(self.manifest.config.get("default_voice", "Kore"))
+        cfg_voice = audio_config.voice_id.strip() if audio_config is not None else ""
+        voice_name = (block.voice_id.strip() or cfg_voice or default_voice).strip()
+        res = await self.synthesize_text(
+            block.combined_tts_text,
+            voice_name=voice_name,
+            lang=lang,
+            api_key=gemini_api_key,
+            client=client,
+        )
+        mime_lower = str(res.get("mime_type", "audio/pcm")).lower()
+        if "wav" in mime_lower:
+            ext = "wav"
+        elif "mpeg" in mime_lower or "mp3" in mime_lower:
+            ext = "mp3"
+        elif "opus" in mime_lower or "ogg" in mime_lower:
+            ext = "opus"
+        elif "flac" in mime_lower:
+            ext = "flac"
+        else:
+            ext = "pcm"
+        return {
+            "audio_bytes": res["audio_bytes"],
+            "alignment": {},
+            "actual_credits": 0,
+            "ext": ext,
+            "meta": {
+                "provider_id": res["provider_id"],
+                "model": res["model"],
+                "voice_name": res["voice_name"],
+                "lang": res["lang"],
+                "mime_type": res["mime_type"],
+            },
         }
