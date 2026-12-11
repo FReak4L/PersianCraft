@@ -528,9 +528,12 @@ export function buildFfmpegArgs({
     args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
   }
 
+  const audioExt = audioPath ? path.extname(String(audioPath)).toLowerCase() : "";
+  const copyAudio = audioExt === ".m4a" || audioExt === ".aac";
+
   args.push(
     "-vf",
-    `scale=${width}:${height}:flags=lanczos`,
+    `scale=${width}:${height}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p`,
     "-c:v",
     "libx264",
     "-pix_fmt",
@@ -541,27 +544,34 @@ export function buildFfmpegArgs({
     "bt709",
     "-color_trc",
     "bt709",
+    "-color_range",
+    "tv",
     "-x264-params",
     x264Params,
     "-maxrate",
     "8M",
     "-bufsize",
     "8M",
-    "-c:a",
-    "aac",
-    "-b:a",
-    "192k",
-    "-ar",
-    "48000",
-    "-ac",
-    "2",
-    "-af",
-    "aresample=async=1:first_pts=0",
-    "-movflags",
-    "+faststart",
-    "-shortest",
-    String(outputPath),
   );
+
+  if (copyAudio) {
+    args.push("-c:a", "copy");
+  } else {
+    args.push(
+      "-c:a",
+      "aac",
+      "-b:a",
+      "192k",
+      "-ar",
+      "48000",
+      "-ac",
+      "2",
+      "-af",
+      "aresample=async=1:first_pts=0",
+    );
+  }
+
+  args.push("-movflags", "+faststart", "-shortest", String(outputPath));
 
   return args;
 }
@@ -666,6 +676,9 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
     port,
     close: () =>
       new Promise((resolve) => {
+        if (typeof server.closeAllConnections === "function") {
+          server.closeAllConnections();
+        }
         server.close(() => resolve());
       }),
   };
@@ -837,7 +850,7 @@ async function waitForPageWebSocketUrl(debugPort, timeoutMs = 15000) {
 
   while (Date.now() < deadline) {
     try {
-      const resp = await fetch(endpoint);
+      const resp = await fetch(endpoint, { signal: AbortSignal.timeout(2000) });
       if (resp.ok) {
         const targets = await resp.json();
         const pageTarget = Array.isArray(targets)
@@ -999,6 +1012,64 @@ export function parseCliArgs(argv) {
 }
 
 /**
+ * Gracefully terminate a child process (or its detached process group), escalating
+ * from SIGTERM to SIGKILL after `graceMs` and awaiting process close.
+ * @param {import("node:child_process").ChildProcess | null} proc
+ * @param {{ processGroup?: boolean, graceMs?: number }} [options]
+ * @returns {Promise<void>}
+ */
+async function terminateChildProcess(proc, { processGroup = false, graceMs = 3000 } = {}) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+    return;
+  }
+
+  const sendSignal = (sig) => {
+    try {
+      if (processGroup && typeof proc.pid === "number" && proc.pid > 0) {
+        process.kill(-proc.pid, sig);
+        return;
+      }
+      proc.kill(sig);
+    } catch {
+      try {
+        proc.kill(sig);
+      } catch {
+        // Already exited
+      }
+    }
+  };
+
+  const waitForExit = (timeoutMs) =>
+    new Promise((resolve) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        resolve(true);
+        return;
+      }
+      const ac = new AbortController();
+      const onClose = () => {
+        ac.abort();
+        resolve(true);
+      };
+      proc.once("close", onClose);
+      delay(timeoutMs, undefined, { signal: ac.signal })
+        .then(() => {
+          proc.off("close", onClose);
+          resolve(false);
+        })
+        .catch(() => {
+          // Aborted because process exited
+        });
+    });
+
+  sendSignal("SIGTERM");
+  const exitedGracefully = await waitForExit(graceMs);
+  if (!exitedGracefully && proc.exitCode === null && proc.signalCode === null) {
+    sendSignal("SIGKILL");
+    await waitForExit(1000);
+  }
+}
+
+/**
  * Execute either `--dry-run` inspection or full live diskless CDP -> FFmpeg render.
  * @param {string[]} argv
  */
@@ -1062,9 +1133,51 @@ export async function runCli(argv = process.argv.slice(2)) {
   let cdp = null;
   const chromeStderrRing = createBoundedRingBuffer(DEFAULT_STDERR_RING_BYTES);
 
+  const cleanupTempDir = () => {
+    try {
+      fs.rmSync(chromeUserDataDir, { recursive: true, force: true });
+    } catch {
+      // Best-effort temp profile cleanup
+    }
+  };
+
+  const handleTerminationSignal = (signalName) => {
+    if (cdp) {
+      cdp.close();
+    }
+    if (chromeProc && typeof chromeProc.pid === "number" && chromeProc.pid > 0) {
+      try {
+        process.kill(-chromeProc.pid, "SIGKILL");
+      } catch {
+        try {
+          chromeProc.kill("SIGKILL");
+        } catch {
+          // Already exited
+        }
+      }
+    }
+    if (ffmpegProc && ffmpegProc.exitCode === null && ffmpegProc.signalCode === null) {
+      try {
+        ffmpegProc.kill("SIGTERM");
+      } catch {
+        // Already exited
+      }
+    }
+    if (typeof stageServer.server.closeAllConnections === "function") {
+      stageServer.server.closeAllConnections();
+    }
+    stageServer.server.close();
+    cleanupTempDir();
+    process.exit(signalName === "SIGINT" ? 130 : 143);
+  };
+
+  process.once("SIGTERM", handleTerminationSignal);
+  process.once("SIGINT", handleTerminationSignal);
+
   try {
     chromeProc = spawn(chromeBin, [...liveChromeFlags, stageUrl], {
       shell: false,
+      detached: true,
       stdio: ["ignore", "ignore", "pipe"],
     });
     // Continuously drain Chrome stderr into a bounded 32 KiB ring buffer so pipe never stalls
@@ -1143,6 +1256,8 @@ export async function runCli(argv = process.argv.slice(2)) {
         }
       });
     });
+    // Prevent unhandled rejection if the frame loop aborts before awaiting ffmpegExitPromise.
+    ffmpegExitPromise.catch(() => {});
 
     const frameIntervalMs = 1000 / validated.fps;
     const baseTicksMs = Date.now();
@@ -1182,21 +1297,22 @@ export async function runCli(argv = process.argv.slice(2)) {
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return result;
   } finally {
+    process.off("SIGTERM", handleTerminationSignal);
+    process.off("SIGINT", handleTerminationSignal);
     if (cdp) {
       cdp.close();
     }
-    if (chromeProc && !chromeProc.killed) {
-      chromeProc.kill("SIGKILL");
+    if (ffmpegProc && ffmpegProc.stdin && !ffmpegProc.stdin.destroyed) {
+      try {
+        ffmpegProc.stdin.destroy();
+      } catch {
+        // Best-effort stdin teardown
+      }
     }
-    if (ffmpegProc && !ffmpegProc.killed) {
-      ffmpegProc.kill("SIGTERM");
-    }
+    await terminateChildProcess(ffmpegProc, { processGroup: false, graceMs: 3000 });
+    await terminateChildProcess(chromeProc, { processGroup: true, graceMs: 3000 });
     await stageServer.close();
-    try {
-      fs.rmSync(chromeUserDataDir, { recursive: true, force: true });
-    } catch {
-      // Best-effort temp profile cleanup
-    }
+    cleanupTempDir();
   }
 }
 

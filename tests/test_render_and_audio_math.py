@@ -67,7 +67,10 @@ def test_ffmpeg_render_args_60fps_and_30fps_and_no_editlist_zero() -> None:
     assert "rawvideo" not in args_60
     assert "-f" in args_60 and args_60[args_60.index("-f") + 1] == "image2pipe"
     assert "-vcodec" in args_60 and args_60[args_60.index("-vcodec") + 1] == "png"
-    assert "-vf" in args_60 and args_60[args_60.index("-vf") + 1] == "scale=1080:1920:flags=lanczos"
+    assert "-vf" in args_60 and args_60[args_60.index("-vf") + 1] == (
+        "scale=1080:1920:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+    )
+    assert "-color_range" in args_60 and args_60[args_60.index("-color_range") + 1] == "tv"
     assert "-ar" in args_60
     assert args_60[args_60.index("-ar") + 1] == "48000"
     assert "-ac" in args_60 and args_60[args_60.index("-ac") + 1] == "2"
