@@ -1,0 +1,28 @@
+# Python / Packaging
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Runtime state & databases
+*.db
+*.db-wal
+*.db-shm
+data/
+backups/
+assets/audio_cas/
+assets/uploads/
+assets/renders/
+
+# Secrets & local overrides
+.env
+.env.*
+!.env.example
+.agents/mcp_config.json
+secrets/
+*.cred
+*.key

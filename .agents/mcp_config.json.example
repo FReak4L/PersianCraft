@@ -1,0 +1,31 @@
+{
+  "_policy": {
+    "scope": "project-local-only",
+    "isolation_rule": "Keep strictly inside persiancraft/.agents/. NEVER merge into global cilipy or ~/.gemini/config/mcp_config.json.",
+    "spend_policy": "Read-only voice/model/subscription discovery only. All paid TTS synthesis MUST execute through PersianCraft's 2-phase Credit Ledger, kill-switch, and Audio CAS over REST."
+  },
+  "mcpServers": {
+    "elevenlabs_readonly": {
+      "transport": "streamable-http",
+      "serverUrl": "https://api.elevenlabs.io/v1/mcp",
+      "headers": {
+        "xi-api-key": "${PERSIANCRAFT_ELEVENLABS_API_KEY}"
+      },
+      "enabledTools": [
+        "search_voices",
+        "get_voice",
+        "list_models",
+        "get_user_subscription",
+        "list_pronunciation_dictionaries"
+      ],
+      "disabledTools": [
+        "text_to_speech",
+        "text_to_dialogue",
+        "sound_generation",
+        "voice_clone",
+        "delete_voice"
+      ],
+      "timeoutMs": 15000
+    }
+  }
+}
