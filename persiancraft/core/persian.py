@@ -459,6 +459,353 @@ def wrap_rtl_caption_lines(
     return best_lines if best_lines is not None else [joined]
 
 
+# ---------------------------------------------------------------------------
+# VideoLingo + VideoCaptioner 3-Stage Persian Phrase-Aware Subtitle Splitter
+# ---------------------------------------------------------------------------
+
+_PHRASE_WS_RE = re.compile(r"[ \t\r\n\f\v\u00a0]+")
+_CAPTION_EDGE_PUNCT = ".,،؛!؟:…«»\"'()[]{}—–-?"
+_CAPTION_STRONG_END_PUNCT: tuple[str, ...] = (".", "؟", "!", "?", "؛", "—", ":", "…")
+_CAPTION_COMMA_END_PUNCT: tuple[str, ...] = ("،", ",")
+
+_CAPTION_CONTRASTIVE_CONJUNCTIONS: frozenset[str] = frozenset(
+    {"اما", "ولی", "چون", "اگر", "اگه", "تا", "بلکه", "زیرا"}
+)
+_CAPTION_COORDINATING_CONJUNCTIONS: frozenset[str] = frozenset({"و", "که", "یا", "پس"})
+_CAPTION_ALL_CONJUNCTIONS: frozenset[str] = (
+    _CAPTION_CONTRASTIVE_CONJUNCTIONS | _CAPTION_COORDINATING_CONJUNCTIONS
+)
+
+# Prepositions, conjunctions, and determiners that must not dangle at the end of a caption line.
+_CAPTION_DANGLING_LINE_END: frozenset[str] = frozenset(
+    {
+        "در",
+        "به",
+        "از",
+        "با",
+        "بر",
+        "بی",
+        "تا",
+        "و",
+        "که",
+        "یا",
+        "اما",
+        "ولی",
+        "برای",
+        "روی",
+        "زیر",
+        "بین",
+        "پس",
+        "این",
+        "آن",
+        "هر",
+        "یک",
+        "همه",
+        "چند",
+        "خیلی",
+        "بسیار",
+        "هم",
+        "یه",
+        "توی",
+        "واسه",
+        "اون",
+        "چون",
+        "اگر",
+        "اگه",
+        "بلکه",
+        "درباره",
+        "بدون",
+    }
+)
+
+# Inflected Persian light-verb & copula prefixes that should stay attached to their preverb/head.
+_CAPTION_LIGHT_VERB_PREFIXES: tuple[str, ...] = (
+    f"می{ZWNJ}کن",
+    "کرد",
+    f"می{ZWNJ}شو",
+    "شد",
+    f"می{ZWNJ}ده",
+    "داد",
+    f"می{ZWNJ}گیر",
+    "گرفت",
+    f"می{ZWNJ}زن",
+    "زد",
+    f"می{ZWNJ}دار",
+    "داشت",
+    f"می{ZWNJ}خوا",
+    "خواست",
+    f"می{ZWNJ}توان",
+    "توانست",
+    "است",
+    "هست",
+    "بود",
+    "باشد",
+    f"نمی{ZWNJ}",
+    f"می{ZWNJ}",
+    "میکن",
+    "میشو",
+    "میده",
+    "میگیر",
+    "میزن",
+    "میدار",
+    "میخوا",
+    "میتوان",
+)
+
+
+def _caption_boundary_cost(left_tok: str, right_tok: str) -> float:
+    """Score a Persian line break between `left_tok` and `right_tok` (lower is better)."""
+    left_ends_strong = left_tok.endswith(_CAPTION_STRONG_END_PUNCT)
+    left_ends_comma = not left_ends_strong and left_tok.endswith(_CAPTION_COMMA_END_PUNCT)
+    left_ends_clause = left_ends_strong or left_ends_comma
+
+    left_no_punct = left_tok.strip(_CAPTION_EDGE_PUNCT)
+    left_core = _DIACRITICS_RE.sub("", left_no_punct)
+    right_no_punct = right_tok.strip(_CAPTION_EDGE_PUNCT)
+    right_core = _DIACRITICS_RE.sub("", right_no_punct)
+
+    cost = 0.0
+
+    # Preferred linguistic boundaries: right after punctuation, or right before clause conjunctions.
+    if left_ends_strong:
+        cost -= 120.0
+    elif left_ends_comma:
+        cost -= 100.0
+
+    if right_core in _CAPTION_CONTRASTIVE_CONJUNCTIONS:
+        cost -= 75.0
+    elif right_core in _CAPTION_COORDINATING_CONJUNCTIONS:
+        cost -= 45.0
+
+    if left_ends_clause:
+        return cost
+
+    # Forbidden / penalized linguistic boundaries inside a clause.
+    if left_core in _CAPTION_DANGLING_LINE_END:
+        cost += 600.0
+
+    if right_core in BACKWARD_PARTICLES:
+        cost += 600.0
+
+    if left_tok.endswith(_EZAFE_SUFFIXES) or left_no_punct.endswith(_EZAFE_SUFFIXES):
+        cost += 500.0
+
+    if (
+        right_core
+        and right_core.startswith(_CAPTION_LIGHT_VERB_PREFIXES)
+        and not left_core.startswith(VERBAL_PREFIXES)
+        and left_core not in _CAPTION_ALL_CONJUNCTIONS
+    ):
+        cost += 450.0
+
+    if left_core and _NUM_ONLY_RE.fullmatch(left_core):
+        cost += 200.0
+
+    return cost
+
+
+def _phrase_line_cost(
+    length: int,
+    tok_count: int,
+    total_tokens: int,
+    max_chars_per_line: int,
+    ideal: float,
+    line_idx: int,
+    target_lines: int,
+) -> float:
+    """Compute overflow, quadratic balance, and orphan-word cost for a single caption line."""
+    cost = 0.0
+    if length > max_chars_per_line:
+        overflow = length - max_chars_per_line
+        cost += 10_000.0 + overflow * 2_000.0 + overflow * overflow * 100.0
+    diff = length - ideal
+    # Factor 2.0 makes target_lines == 2 sum to exact (len(l1) - len(l2)) ** 2.
+    cost += 2.0 * diff * diff
+    if tok_count == 1 and total_tokens >= 4:
+        cost += 80.0
+    cost += 0.001 * (target_lines - 1 - line_idx) * length
+    return cost
+
+
+def _solve_phrase_split_for_k(
+    tokens: list[str],
+    prefix: list[int],
+    boundary_costs: list[float],
+    max_chars_per_line: int,
+    target_lines: int,
+) -> list[str]:
+    """Find optimal `target_lines` phrase-aware partition of `tokens` via DP."""
+    n = len(tokens)
+    if target_lines <= 1 or n <= 1:
+        return [" ".join(tokens)]
+    target_lines = min(target_lines, n)
+
+    def span_len(i: int, j: int) -> int:
+        return (prefix[j] - prefix[i]) + (j - i - 1)
+
+    total_visible = span_len(0, n)
+    ideal = (total_visible - (target_lines - 1)) / target_lines
+
+    # Fast exact O(n) solver for the standard 2-line subtitle case.
+    if target_lines == 2:
+        best_cut = 1
+        best_cost = float("inf")
+        for cut in range(1, n):
+            cand = (
+                _phrase_line_cost(span_len(0, cut), cut, n, max_chars_per_line, ideal, 0, 2)
+                + _phrase_line_cost(span_len(cut, n), n - cut, n, max_chars_per_line, ideal, 1, 2)
+                + boundary_costs[cut]
+            )
+            if cand < best_cost:
+                best_cost = cand
+                best_cut = cut
+        return [" ".join(tokens[:best_cut]), " ".join(tokens[best_cut:])]
+
+    # Guard against O(k * n^2) blowup on adversarial long inputs when target_lines >= 3.
+    if n > 256:
+        lines: list[str] = []
+        start = 0
+        for rem_lines in range(target_lines, 0, -1):
+            if rem_lines == 1:
+                lines.append(" ".join(tokens[start:n]))
+                break
+            max_end = n - (rem_lines - 1)
+            rem_ideal = (span_len(start, n) - (rem_lines - 1)) / rem_lines
+            approx = start + 1
+            while approx < max_end and span_len(start, approx + 1) <= max(
+                rem_ideal, float(max_chars_per_line)
+            ):
+                if abs(span_len(start, approx + 1) - rem_ideal) > abs(
+                    span_len(start, approx) - rem_ideal
+                ):
+                    break
+                approx += 1
+            lo = max(start + 1, approx - 6)
+            hi = min(max_end, approx + 6)
+            best_end = approx
+            best_local = float("inf")
+            line_idx = target_lines - rem_lines
+            for cand_end in range(lo, hi + 1):
+                local = (
+                    _phrase_line_cost(
+                        span_len(start, cand_end),
+                        cand_end - start,
+                        n,
+                        max_chars_per_line,
+                        rem_ideal,
+                        line_idx,
+                        target_lines,
+                    )
+                    + boundary_costs[cand_end]
+                )
+                if local < best_local:
+                    best_local = local
+                    best_end = cand_end
+            lines.append(" ".join(tokens[start:best_end]))
+            start = best_end
+        return lines
+
+    # Exact O(k * n^2) dynamic programming for target_lines >= 3.
+    inf = float("inf")
+    dp: list[list[float]] = [[inf] * (n + 1) for _ in range(target_lines + 1)]
+    parent: list[list[int]] = [[-1] * (n + 1) for _ in range(target_lines + 1)]
+    dp[0][0] = 0.0
+
+    for line_num in range(1, target_lines + 1):
+        line_idx = line_num - 1
+        max_end = n - (target_lines - line_num)
+        for end in range(line_num, max_end + 1):
+            best_val = inf
+            best_start = -1
+            for start in range(line_num - 1, end):
+                prev_val = dp[line_num - 1][start]
+                if prev_val == inf:
+                    continue
+                b_cost = boundary_costs[start] if start > 0 else 0.0
+                cand_val = (
+                    prev_val
+                    + b_cost
+                    + _phrase_line_cost(
+                        span_len(start, end),
+                        end - start,
+                        n,
+                        max_chars_per_line,
+                        ideal,
+                        line_idx,
+                        target_lines,
+                    )
+                )
+                if cand_val < best_val:
+                    best_val = cand_val
+                    best_start = start
+            dp[line_num][end] = best_val
+            parent[line_num][end] = best_start
+
+    reconstructed: list[str] = []
+    cur = n
+    for line_num in range(target_lines, 0, -1):
+        start = parent[line_num][cur]
+        reconstructed.append(" ".join(tokens[start:cur]))
+        cur = start
+    reconstructed.reverse()
+    return reconstructed
+
+
+def split_persian_caption_lines(
+    text: str,
+    *,
+    max_chars_per_line: int = 28,
+    max_lines: int = 2,
+) -> list[str]:
+    """Split Persian caption text into balanced, linguistically clean subtitle lines.
+
+    Implements a 3-stage pipeline inspired by VideoLingo / VideoCaptioner:
+      1. Normalize Perso-Arabic variants & whitespace while preserving intra-word ZWNJ.
+      2. Score candidate inter-token boundaries (punctuation/conjunction bonuses vs.
+         dangling prepositions, postposition را, compound verbs, and explicit Ezafe).
+      3. Run DP optimal break search balancing line widths with strict lossless preservation.
+    """
+    if max_chars_per_line < 1:
+        raise ValueError("max_chars_per_line must be >= 1")
+
+    normalized = normalize_persian(text)
+    if not normalized:
+        return []
+
+    flattened = _PHRASE_WS_RE.sub(" ", normalized).strip(" ")
+    if not flattened:
+        return []
+
+    tokens = flattened.split(" ")
+    n = len(tokens)
+    if max_lines <= 1 or n <= 1 or visible_persian_len(flattened) <= max_chars_per_line:
+        return [flattened]
+
+    prefix = [0] * (n + 1)
+    for idx, tok in enumerate(tokens):
+        prefix[idx + 1] = prefix[idx] + visible_persian_len(tok)
+
+    boundary_costs = [0.0] * n
+    for cut in range(1, n):
+        boundary_costs[cut] = _caption_boundary_cost(tokens[cut - 1], tokens[cut])
+
+    best_lines: list[str] | None = None
+    limit_k = min(max_lines, n)
+    for k in range(2, limit_k + 1):
+        candidate = _solve_phrase_split_for_k(
+            tokens,
+            prefix,
+            boundary_costs,
+            max_chars_per_line,
+            k,
+        )
+        best_lines = candidate
+        if all(visible_persian_len(line) <= max_chars_per_line for line in candidate):
+            return candidate
+
+    return best_lines if best_lines is not None else [flattened]
+
+
 def has_mixed_bidi(text: str) -> bool:
     """Return True when text mixes RTL Persian/Arabic letters with LTR Latin/digit runs."""
     return bool(_RTL_LETTER_RE.search(text) and _LTR_RUN_RE.search(text))

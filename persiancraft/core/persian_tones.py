@@ -336,12 +336,16 @@ _SPAN_BREAK_CHARS = ("،", ",", "؛", "—", "–", ".", "؟", "?", "!", ":", "�
 class PersianTonePreset(BaseModel):
     """Calibrated Persian voice/caption tone preset (late-2026 Shorts benchmarks)."""
 
-    model_config = ConfigDict(frozen=True)
+    model_config = ConfigDict(
+        frozen=True,
+        populate_by_name=True,
+        serialize_by_alias=True,
+    )
 
     id: str = Field(min_length=1, max_length=64)
     name_fa: str
     name_en: str
-    register: Literal["colloquial", "formal"]
+    tone_register: Literal["colloquial", "formal"] = Field(alias="register")
     is_hybrid_register: bool = False
     wpm_min: int = Field(ge=60, le=300)
     wpm_max: int = Field(ge=60, le=300)
@@ -354,6 +358,11 @@ class PersianTonePreset(BaseModel):
     punctuation_pause_ms: dict[str, int] = Field(default_factory=dict)
     recommended_audio_tags: tuple[str, ...] = ()
     description: str = ""
+
+    @property
+    def register(self) -> Literal["colloquial", "formal"]:
+        """Return linguistic register without shadowing BaseModel's ABCMeta.register."""
+        return self.tone_register
 
     @model_validator(mode="after")
     def _validate_wpm_bounds(self) -> PersianTonePreset:
