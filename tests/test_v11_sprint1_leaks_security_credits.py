@@ -171,11 +171,11 @@ def test_cas_persian_canonicalization_float_rounding_and_v3_clamping() -> None:
     assert b_ar.combined_tts_text == b_fa.combined_tts_text
     assert b_ar.cache_key == b_fa.cache_key
 
-    # Float rounding + ignoring unused clone_strength/dialogue_mode
+    # Float rounding + ignoring unused dialogue_mode & non-v4 clone_strength
     k_a = compute_audio_cache_key(
         text_norm="سلام",
         voice_id="v1",
-        model_id="eleven_v4_turbo",
+        model_id="eleven_multilingual_v2",
         voice_settings={
             "stability": 0.4500001,
             "similarity_boost": 0.7800002,
@@ -190,7 +190,7 @@ def test_cas_persian_canonicalization_float_rounding_and_v3_clamping() -> None:
     k_b = compute_audio_cache_key(
         text_norm="سلام",
         voice_id="v1",
-        model_id="eleven_v4_turbo",
+        model_id="eleven_multilingual_v2",
         voice_settings={
             "stability": 0.45,
             "similarity_boost": 0.78,
@@ -204,8 +204,55 @@ def test_cas_persian_canonicalization_float_rounding_and_v3_clamping() -> None:
     )
     assert k_a == k_b
 
-    # eleven_v3 stability clamping to {0.0, 0.5, 1.0}
-    k_v3_low = compute_audio_cache_key(
+    # On eleven_v4*, effective clone_strength (> 0.0) differentiates cache keys & rounds to 4dp
+    k_v4_zero = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v4_turbo",
+        voice_settings={
+            "stability": 0.4500001,
+            "similarity_boost": 0.7800002,
+            "clone_strength": 0.0,
+            "dialogue_mode": True,
+        },
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=42,
+    )
+    k_v4_omitted = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v4_turbo",
+        voice_settings={
+            "stability": 0.45,
+            "similarity_boost": 0.78,
+            "dialogue_mode": False,
+        },
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=42,
+    )
+    k_v4_clone = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v4_turbo",
+        voice_settings={
+            "stability": 0.45,
+            "similarity_boost": 0.78,
+            "clone_strength": 0.9,
+        },
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=42,
+    )
+    assert k_v4_zero == k_v4_omitted
+    assert k_v4_clone != k_v4_zero
+
+    # eleven_v3 stability clamping to {0.0 (<=0.38), 0.5 (<0.60), 1.0 (>=0.60)}
+    k_v3_low_a = compute_audio_cache_key(
         text_norm="سلام",
         voice_id="v1",
         model_id="eleven_v3",
@@ -215,7 +262,27 @@ def test_cas_persian_canonicalization_float_rounding_and_v3_clamping() -> None:
         lang="fa",
         seed=42,
     )
+    k_v3_low_b = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v3",
+        voice_settings={"stability": 0.38},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=42,
+    )
     k_v3_mid = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v3",
+        voice_settings={"stability": 0.45},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=42,
+    )
+    k_v3_high = compute_audio_cache_key(
         text_norm="سلام",
         voice_id="v1",
         model_id="eleven_v3",
@@ -225,7 +292,8 @@ def test_cas_persian_canonicalization_float_rounding_and_v3_clamping() -> None:
         lang="fa",
         seed=42,
     )
-    assert k_v3_low == k_v3_mid
+    assert k_v3_low_a == k_v3_low_b
+    assert len({k_v3_low_a, k_v3_mid, k_v3_high}) == 3
 
 
 def test_normalize_synthesis_output_reads_credits_spent_and_output_format() -> None:
@@ -933,12 +1001,12 @@ def test_revocation_persists_to_sqlite_before_memory_so_failures_are_retryable(
 def test_cas_v3_clamps_before_rounding_stereo_pan_boundary_and_preserves_preexisting_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # 1. eleven_v3 stability clamping happens BEFORE 4-decimal rounding
+    # 1. eleven_v3 stability clamping happens BEFORE 4-decimal rounding (0.38001 -> 0.5, not 0.0)
     k_edge_low = compute_audio_cache_key(
         text_norm="سلام",
         voice_id="v1",
         model_id="eleven_v3",
-        voice_settings={"stability": 0.25001},
+        voice_settings={"stability": 0.38001},
         pronunciation_dict_ver="v1",
         output_format="flac",
         lang="fa",

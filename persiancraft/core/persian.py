@@ -6,6 +6,7 @@ import difflib
 import html
 import re
 import unicodedata
+from collections.abc import Callable
 from typing import Any
 
 NBSP = "\u00a0"
@@ -26,7 +27,8 @@ ARABIC_CODEPOINTS: tuple[str, ...] = (
 # Arabic Presentation Forms-A (U+FB50–U+FDFF) and Forms-B (U+FE70–U+FEFF).
 _ARABIC_PRES_FORMS_RE = re.compile(r"[\ufb50-\ufdff\ufe70-\ufeff]+")
 
-# Canonical Perso-Arabic folding table (excludes ZWNJ/NBSP; strips Kashida, BOM, ZWSP).
+# Canonical Perso-Arabic folding table (excludes ZWNJ/NBSP; strips Kashida, BOM, ZWSP,
+# Trojan Source BiDi override/isolate controls, and maps UTS #55 line-break spoofers).
 _PERSIAN_FOLD_TABLE = str.maketrans(
     {
         "\u064a": "\u06cc",
@@ -42,7 +44,24 @@ _PERSIAN_FOLD_TABLE = str.maketrans(
         "\u0640": "",
         "\ufeff": "",
         "\u200b": "",
+        "\u202a": "",
+        "\u202b": "",
+        "\u202c": "",
+        "\u202d": "",
+        "\u202e": "",
+        "\u2066": "",
+        "\u2067": "",
+        "\u2068": "",
+        "\u2069": "",
+        "\u0085": "\n",
+        "\u2028": "\n",
+        "\u2029": "\n",
     }
+)
+
+# Cap stacked Zalgo combining marks (Arabic harakat + Latin combining diacritics) to <= 2.
+_ZALGO_COMBINING_RE = re.compile(
+    r"([\u064b-\u065f\u0670\u0300-\u036f]{2})[\u064b-\u065f\u0670\u0300-\u036f]+"
 )
 
 # Forward-binding short Persian particles/prepositions (must not be orphaned at line end).
@@ -91,7 +110,7 @@ _RTL_LETTER_RE = re.compile(r"[\u0600-\u06ff]")
 _LTR_ATOM = (
     r"(?:[@$€£¥+#](?=[A-Za-z0-9])|[-+](?=[0-9]))?"
     r"[A-Za-z0-9]+"
-    r"(?:[._:/\-+][A-Za-z0-9]+)*"
+    r"(?:[.,_:/\-+][A-Za-z0-9]+)*"
     r"(?:%|\+\+|#)?"
 )
 _LTR_RUN_RE = re.compile(rf"{_LTR_ATOM}(?:[ \u00a0]+{_LTR_ATOM})*")
@@ -110,11 +129,18 @@ def _fold_persian_chars(text: str) -> str:
     return out.translate(_PERSIAN_FOLD_TABLE)
 
 
+def _cap_combining_marks(text: str) -> str:
+    """Cap stacked Zalgo combining marks (Arabic harakat + Latin diacritics) to <= 2."""
+    return _ZALGO_COMBINING_RE.sub(r"\1", text)
+
+
 def normalize_persian(text: str) -> str:
     """Fold Perso-Arabic variants & presentation forms, collapse spaces, and preserve ZWNJ."""
     if not text:
         return ""
     out = _fold_persian_chars(text)
+    # Cap stacked Zalgo combining marks to at most 2 per base glyph (idempotent).
+    out = _cap_combining_marks(out)
     # Collapse stray horizontal spaces around & between ZWNJs in a single idempotent pass.
     out = re.sub(rf"[ \t\f\v]*{ZWNJ}(?:[ \t\f\v]*{ZWNJ})*[ \t\f\v]*", ZWNJ, out)
     # Collapse horizontal ASCII whitespace (preserving NBSP \u00A0 and intentional newlines).
@@ -221,7 +247,8 @@ def bind_persian_orphans(text: str) -> str:
                 or left_norm in VERBAL_PREFIXES
                 or right_core in BACKWARD_PARTICLES
                 or right_norm.startswith(VERBAL_PREFIXES)
-                or left_norm.endswith(("\u0650", "\u0647\u0654", "\u06c0"))
+                or left_norm.endswith(("\u0650", "\u0647\u0654", "\u06c0", f"\u0647{ZWNJ}\u06cc"))
+                or left_core.endswith(("\u0650", "\u0647\u0654", "\u06c0", f"\u0647{ZWNJ}\u06cc"))
                 or bool(_NUM_ONLY_RE.fullmatch(left_core))
                 or (
                     right_core in _BARE_LIGHT_VERBS
@@ -260,6 +287,78 @@ def _best_balanced_split(
         return (prefix[j] - prefix[i]) + (j - i - 1)
 
     total_len = span_len(0, n)
+
+    # Guard against quadratic O(target_lines * n^2) blowup on adversarial long inputs.
+    if n > 128:
+        def _greedy_pack(width_limit: int) -> list[tuple[int, int]]:
+            spans: list[tuple[int, int]] = []
+            s = 0
+            while s < n:
+                e = s + 1
+                while e < n and span_len(s, e + 1) <= width_limit:
+                    e += 1
+                spans.append((s, e))
+                s = e
+            return spans
+
+        # Width-first feasibility check: if a partition fits within (max_chars_per_line,
+        # target_lines), refine the minimum feasible width cap for balanced lines.
+        feasible_spans = _greedy_pack(max_chars_per_line)
+        if len(feasible_spans) <= target_lines:
+            lo = 0
+            hi = min(max_chars_per_line, total_len)
+            best_spans = feasible_spans
+            while lo < hi:
+                mid = (lo + hi) // 2
+                cand_spans = _greedy_pack(mid)
+                if len(cand_spans) <= target_lines:
+                    best_spans = cand_spans
+                    hi = mid
+                else:
+                    lo = mid + 1
+            # If refinement yielded fewer than target_lines spans, split the widest
+            # multi-chunk spans so every line remains <= max_chars_per_line.
+            while len(best_spans) < target_lines:
+                split_idx = -1
+                split_width = -1
+                for idx_s, (s, e) in enumerate(best_spans):
+                    if e - s > 1:
+                        w = span_len(s, e)
+                        if w > split_width:
+                            split_width = w
+                            split_idx = idx_s
+                if split_idx == -1:
+                    break
+                s, e = best_spans[split_idx]
+                best_cut = s + 1
+                best_cut_max = max(span_len(s, best_cut), span_len(best_cut, e))
+                for cut in range(s + 2, e):
+                    cut_max = max(span_len(s, cut), span_len(cut, e))
+                    if cut_max < best_cut_max:
+                        best_cut_max = cut_max
+                        best_cut = cut
+                best_spans[split_idx : split_idx + 1] = [(s, best_cut), (best_cut, e)]
+            return [" ".join(chunks[s:e]) for s, e in best_spans]
+
+        # Best-effort balanced overflow only when max_lines makes a strict fit impossible.
+        greedy_lines: list[str] = []
+        start = 0
+        for rem_lines in range(target_lines, 0, -1):
+            if rem_lines == 1:
+                greedy_lines.append(" ".join(chunks[start:n]))
+                break
+            max_end = n - (rem_lines - 1)
+            ideal = span_len(start, n) / rem_lines
+            end = start + 1
+            while end < max_end:
+                cur_len = span_len(start, end)
+                nxt_len = span_len(start, end + 1)
+                if abs(nxt_len - ideal) > abs(cur_len - ideal):
+                    break
+                end += 1
+            greedy_lines.append(" ".join(chunks[start:end]))
+            start = end
+        return greedy_lines
 
     # Cost tuple: (overflow_lines, overflow_chars, scaled_sq_imbalance, punct_penalty, pyramid)
     inf_cost = (10**9, 10**9, 10**18, 10**9, 10**9)
@@ -359,7 +458,7 @@ def isolate_bidi_unicode(text: str) -> str:
 
 
 def isolate_bidi_html(text: str) -> str:
-    """Escape HTML chars (&, <, >) and isolate LTR runs in <bdi dir="ltr">...</bdi>."""
+    """Escape HTML chars (&, <, >, ", ') and isolate LTR runs in <bdi dir="ltr">...</bdi>."""
     if not text:
         return ""
 
@@ -367,13 +466,13 @@ def isolate_bidi_html(text: str) -> str:
     cursor = 0
     for match in _LTR_RUN_RE.finditer(text):
         if match.start() > cursor:
-            parts.append(html.escape(text[cursor : match.start()], quote=False))
-        ltr_escaped = html.escape(match.group(0), quote=False)
+            parts.append(html.escape(text[cursor : match.start()], quote=True))
+        ltr_escaped = html.escape(match.group(0), quote=True)
         parts.append(f'<bdi dir="ltr">{ltr_escaped}</bdi>')
         cursor = match.end()
 
     if cursor < len(text):
-        parts.append(html.escape(text[cursor:], quote=False))
+        parts.append(html.escape(text[cursor:], quote=True))
     return "".join(parts)
 
 
@@ -388,7 +487,189 @@ def _canonical_token_key(token: str) -> str:
     return _strip_edge_punct(no_diacritics).lower()
 
 
-def build_token_crosswalk(display_text: str, tts_text: str) -> list[dict[str, Any]]:
+_CW_DIGITS_TO_ASCII = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_CW_DATE_RE = re.compile(r"^([0-9]{4})[/-]([0-9]{1,2})[/-]([0-9]{1,2})$")
+_CW_TIME_RE = re.compile(r"^([0-9]{1,2}):([0-9]{2})(?::([0-9]{2}))?$")
+_CW_SEMVER_RE = re.compile(r"^[vV]?([0-9]{1,4})\.([0-9]{1,4})\.([0-9]{1,4})$")
+_CW_RANGE_RE = re.compile(r"^([0-9]+(?:[.,][0-9]+)?)[-–]([0-9]+(?:[.,][0-9]+)?)(.*)$")
+_CW_NUM_RE = re.compile(r"^([+-]?[0-9]+(?:\.[0-9]+)?)$")
+_CW_ACRONYM_WEIGHTS: dict[str, int] = {
+    "AI": 2,
+    "API": 3,
+    "CPU": 3,
+    "GPU": 3,
+    "FPS": 3,
+}
+
+
+def _approx_int_word_count(value: int) -> int:
+    if value < 0:
+        return 1 + _approx_int_word_count(-value)
+    if value < 20:
+        return 1
+    if value < 100:
+        return 3 if value % 10 else 1
+    if value < 1000:
+        rem = value % 100
+        return (2 + _approx_int_word_count(rem)) if rem else 1
+    groups: list[int] = []
+    rem = value
+    for scale in (1_000_000_000, 1_000_000, 1_000):
+        if rem >= scale:
+            q, rem = divmod(rem, scale)
+            groups.append(1 if (scale == 1_000 and q == 1) else _approx_int_word_count(q) + 1)
+    if rem:
+        groups.append(_approx_int_word_count(rem))
+    return sum(groups) + max(0, len(groups) - 1)
+
+
+def _is_ascii_digits(value: str) -> bool:
+    """Return True iff `value` is a non-empty string of strict ASCII decimal digits 0-9."""
+    return bool(value) and value.isascii() and value.isdigit()
+
+
+def _approx_num_str_words(raw_ascii: str) -> int:
+    cleaned = raw_ascii.replace(",", "").replace("٬", "").replace("،", "").replace("٫", ".")
+    extra = 0
+    if cleaned.startswith(("-", "−", "+")):
+        extra = 1
+        cleaned = cleaned[1:]
+    if "." in cleaned:
+        int_s, frac_s = cleaned.split(".", 1)
+        if (
+            len(int_s) > 15
+            or len(frac_s) > 12
+            or (not int_s and not frac_s)
+            or (int_s and not _is_ascii_digits(int_s))
+            or (frac_s and not _is_ascii_digits(frac_s))
+        ):
+            return 1
+        int_w = _approx_int_word_count(int(int_s or "0"))
+        frac_w = (
+            len(frac_s)
+            if frac_s.startswith("0") and int(frac_s) > 0
+            else _approx_int_word_count(int(frac_s or "0"))
+        )
+        return extra + int_w + 1 + frac_w
+    if not _is_ascii_digits(cleaned) or len(cleaned) > 15:
+        return 1
+    return extra + _approx_int_word_count(int(cleaned))
+
+
+def _estimate_tts_expansion_weight(
+    token: str,
+    verbalizer: Callable[[str], str] | None = None,
+) -> int:
+    """Estimate spoken Persian token count for a single display token without circular imports."""
+    if verbalizer is not None:
+        return max(1, len(_tokenize_for_crosswalk(verbalizer(token))))
+
+    core = _strip_edge_punct(token)
+    if not core:
+        return 1
+    if core.upper() in _CW_ACRONYM_WEIGHTS and core.isupper():
+        return _CW_ACRONYM_WEIGHTS[core.upper()]
+
+    ascii_tok = (
+        core.translate(_CW_DIGITS_TO_ASCII)
+        .replace("٬", ",")
+        .replace("،", ",")
+        .replace("٫", ".")
+    )
+    if ascii_tok == "24/7":
+        return 4
+
+    date_m = _CW_DATE_RE.match(ascii_tok)
+    if date_m:
+        y, mo, d = int(date_m.group(1)), int(date_m.group(2)), int(date_m.group(3))
+        if 1 <= mo <= 12 and 1 <= d <= 31:
+            return _approx_int_word_count(d) + 1 + _approx_int_word_count(y)
+
+    time_m = _CW_TIME_RE.match(ascii_tok)
+    if time_m:
+        h, m_val = int(time_m.group(1)), int(time_m.group(2))
+        w = 1 + _approx_int_word_count(h)
+        if m_val:
+            w += 2 + _approx_int_word_count(m_val)
+        if time_m.group(3) and int(time_m.group(3)):
+            w += 2 + _approx_int_word_count(int(time_m.group(3)))
+        return w
+
+    semver_m = _CW_SEMVER_RE.match(ascii_tok)
+    if semver_m:
+        return 1 + sum(_approx_int_word_count(int(g)) for g in semver_m.groups()) + 2
+
+    range_m = _CW_RANGE_RE.match(ascii_tok)
+    if range_m:
+        suffix = range_m.group(3).strip().lower()
+        unit_w = 2 if "°" in suffix else (1 if suffix else 0)
+        return (
+            _approx_num_str_words(range_m.group(1))
+            + 1
+            + _approx_num_str_words(range_m.group(2))
+            + unit_w
+        )
+
+    # Currency prefix/suffix ($50, €20, 50$)
+    if len(ascii_tok) >= 2 and (ascii_tok[0] in "$€£" or ascii_tok[-1] in "$€£"):
+        num_part = ascii_tok[1:] if ascii_tok[0] in "$€£" else ascii_tok[:-1]
+        return _approx_num_str_words(num_part) + 1
+
+    # Temperature (-5°C)
+    if "°" in ascii_tok:
+        num_part = ascii_tok.split("°", 1)[0]
+        return _approx_num_str_words(num_part) + 2
+
+    # Percentage (45%, ۴۵٪)
+    if ascii_tok.endswith(("%", "٪")):
+        return _approx_num_str_words(ascii_tok[:-1]) + 1
+
+    # Number + unit / compact K/M / multiplier
+    unit_m = re.match(
+        r"^([+-]?[0-9,]+(?:\.[0-9]+)?)(km/h|fps|[A-Za-z]+|×)$",
+        ascii_tok,
+        re.IGNORECASE,
+    )
+    if unit_m:
+        unit_s = unit_m.group(2).lower()
+        unit_words = 3 if unit_s in {"km/h", "fps"} else 1
+        return _approx_num_str_words(unit_m.group(1)) + unit_words
+
+    if _CW_NUM_RE.match(ascii_tok.replace(",", "")):
+        return _approx_num_str_words(ascii_tok)
+
+    return 1
+
+
+def _allocate_weighted_counts(total: int, weights: list[int]) -> list[int]:
+    """Distribute `total` TTS slots across display tokens proportionally (Hamilton method)."""
+    total_w = sum(weights)
+    exact = [total * w / total_w for w in weights]
+    counts = [max(1, int(val)) for val in exact]
+    diff = total - sum(counts)
+    if diff > 0:
+        order = sorted(
+            range(len(weights)),
+            key=lambda idx: exact[idx] - int(exact[idx]),
+            reverse=True,
+        )
+        for idx in order[:diff]:
+            counts[idx] += 1
+    elif diff < 0:
+        order = sorted(range(len(weights)), key=lambda idx: exact[idx] - counts[idx])
+        for idx in order:
+            while diff < 0 and counts[idx] > 1:
+                counts[idx] -= 1
+                diff += 1
+    return counts
+
+
+def build_token_crosswalk(
+    display_text: str,
+    tts_text: str,
+    *,
+    verbalizer: Callable[[str], str] | None = None,
+) -> list[dict[str, Any]]:
     """Map display tokens to normalized/expanded TTS tokens for locked caption highlighting."""
     display_tokens = _tokenize_for_crosswalk(display_text)
     tts_tokens = _tokenize_for_crosswalk(tts_text)
@@ -419,24 +700,45 @@ def build_token_crosswalk(display_text: str, tts_text: str) -> list[dict[str, An
         elif tag == "replace":
             d_count = i2 - i1
             t_count = j2 - j1
-            for offset in range(d_count):
-                d_idx = i1 + offset
-                t_start = j1 + (offset * t_count) // d_count
-                t_end = j1 + ((offset + 1) * t_count) // d_count
-                if t_end <= t_start:
-                    clamped = min(t_start, j2 - 1)
-                    t_indices = [clamped]
-                else:
-                    t_indices = list(range(t_start, t_end))
-                crosswalk.append(
-                    {
-                        "display_index": d_idx,
-                        "display_token": display_tokens[d_idx],
-                        "tts_indices": t_indices,
-                        "tts_tokens": [tts_tokens[idx] for idx in t_indices],
-                        "match_type": "expanded",
-                    }
-                )
+            if d_count > 1 and t_count >= d_count:
+                weights = [
+                    _estimate_tts_expansion_weight(display_tokens[i1 + off], verbalizer=verbalizer)
+                    for off in range(d_count)
+                ]
+                counts = _allocate_weighted_counts(t_count, weights)
+                cursor = j1
+                for offset, share in enumerate(counts):
+                    d_idx = i1 + offset
+                    t_indices = list(range(cursor, cursor + share))
+                    cursor += share
+                    crosswalk.append(
+                        {
+                            "display_index": d_idx,
+                            "display_token": display_tokens[d_idx],
+                            "tts_indices": t_indices,
+                            "tts_tokens": [tts_tokens[idx] for idx in t_indices],
+                            "match_type": "expanded",
+                        }
+                    )
+            else:
+                for offset in range(d_count):
+                    d_idx = i1 + offset
+                    t_start = j1 + (offset * t_count) // d_count
+                    t_end = j1 + ((offset + 1) * t_count) // d_count
+                    if t_end <= t_start:
+                        clamped = min(t_start, j2 - 1)
+                        t_indices = [clamped]
+                    else:
+                        t_indices = list(range(t_start, t_end))
+                    crosswalk.append(
+                        {
+                            "display_index": d_idx,
+                            "display_token": display_tokens[d_idx],
+                            "tts_indices": t_indices,
+                            "tts_tokens": [tts_tokens[idx] for idx in t_indices],
+                            "match_type": "expanded",
+                        }
+                    )
         elif tag == "delete":
             for d_idx in range(i1, i2):
                 crosswalk.append(

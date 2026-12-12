@@ -5,6 +5,9 @@ from __future__ import annotations
 import contextlib
 import importlib
 import re
+import secrets
+import string
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +15,7 @@ from persiancraft.core.persian import (
     _COMBINED_TAG_RE,
     NBSP,
     ZWNJ,
+    _cap_combining_marks,
     _fold_persian_chars,
     _is_valid_ipa_candidate,
     normalize_persian,
@@ -44,11 +48,15 @@ _DISAMBIG_DIACRITICS_RE = re.compile(r"[\u064e-\u0651]")
 _ALL_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 _EDGE_PUNCT = ".,،؛!؟:…«»\"'()[]{}—–-"
 
-_ZWNJ_WORD_RE = re.compile(rf"[\u0621-\u06cc]+(?:{ZWNJ}[\u0621-\u06cc]+)+")
-_DIACRITIC_WORD_RE = re.compile(
-    rf"[\u0621-\u06cc\u064b-\u065f\u0670{ZWNJ}]*[\u064e-\u0652][\u0621-\u06cc\u064b-\u065f\u0670{ZWNJ}]*"
+_ZWNJ_WORD_RE = re.compile(
+    rf"(?<![\u0621-\u06cc{ZWNJ}])[\u0621-\u06cc]+(?:{ZWNJ}[\u0621-\u06cc]+)+"
 )
-_PURE_NUM_TOKEN_RE = re.compile(r"^[0-9۰-۹٠-٩]+(?:[.,٬٫][0-9۰-۹٠-٩]+)*$")
+_DIACRITIC_WORD_RE = re.compile(
+    rf"(?<![\u0621-\u06cc\u064b-\u065f\u0670{ZWNJ}])"
+    rf"[\u0621-\u06cc\u0653-\u065f\u0670{ZWNJ}]*[\u064b-\u0652]"
+    rf"[\u0621-\u06cc\u064b-\u065f\u0670{ZWNJ}]*"
+)
+_PURE_NUM_TOKEN_RE = re.compile(r"^[0-9۰-۹٠-٩]+(?:[.,٬٫،][0-9۰-۹٠-٩]+)*$")
 
 
 def _alpha_index(value: int) -> str:
@@ -59,6 +67,17 @@ def _alpha_index(value: int) -> str:
         num, rem = divmod(num - 1, 26)
         chars.append(chr(ord("a") + rem))
     return "".join(reversed(chars))
+
+
+def _make_unique_alpha_nonce(text: str) -> str:
+    """Return a short lowercase ASCII-only nonce guaranteed absent from `text`."""
+    alphabet = string.ascii_lowercase
+    length = 6
+    while True:
+        nonce = "".join(secrets.choice(alphabet) for _ in range(length))
+        if nonce not in text:
+            return nonce
+        length += 1
 
 _ARABIC_INDIC_TO_PERSIAN = str.maketrans("٠١٢٣٤٥٦٧٨٩", "۰۱۲۳۴۵۶۷۸۹")
 _ASCII_TO_PERSIAN_DIGITS = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
@@ -160,6 +179,13 @@ _COMPOUND_LIGHT_VERBS: frozenset[str] = frozenset(
         "ساخت",
     }
 )
+
+# Un-ZWNJ'd colloquial/raw light verbs (e.g. "شروع میشه", "کار میکنم") so they bind as
+# compound_verb and are never misclassified as ezafe.
+_COMPOUND_LIGHT_VERBS_NO_ZWNJ: frozenset[str] = frozenset(
+    v.replace(ZWNJ, "") for v in _COMPOUND_LIGHT_VERBS if ZWNJ in v
+)
+_ALL_COMPOUND_LIGHT_VERBS: frozenset[str] = _COMPOUND_LIGHT_VERBS | _COMPOUND_LIGHT_VERBS_NO_ZWNJ
 
 _COMPOUND_PREVERBS: frozenset[str] = frozenset(
     {
@@ -271,7 +297,105 @@ _EZAFE_HEAD_NOUNS: frozenset[str] = frozenset(
         "نکته",
         "مشکل",
         "موضوع",
+        "دانشگاه",
+        "گروه",
     }
+)
+
+# High-precision (>97%) closed-class Persian prepositions that govern Ezafe.
+_EZAFE_PREPOSITIONS: frozenset[str] = frozenset(
+    {
+        "برای",
+        "درباره",
+        "بدون",
+        "داخل",
+        "خارج",
+        "کنار",
+        "زیر",
+        "روی",
+        "پشت",
+        "جلوی",
+        "بین",
+        "میان",
+        "مقابل",
+        "توسط",
+        f"به{ZWNJ}خاطر",
+        f"به{ZWNJ}جای",
+        f"به{ZWNJ}عنوان",
+    }
+)
+
+# eSpeak-ng fa_rules: words with pronounced final /h/ (take Kasra ـِ, never silent-heh هٔ).
+_PRONOUNCED_FINAL_HEH_WORDS: frozenset[str] = frozenset(
+    {"ده", "مه", "توجه", "وجه", "شبه", "فقه", "شبیه", "توجیه", "رفاه", "ته"}
+)
+
+
+def _is_pronounced_final_heh(word: str) -> bool:
+    """Return True when final 'ه' is pronounced /h/ rather than silent vowel /e/."""
+    return word.endswith(("اه", "وه")) or word in _PRONOUNCED_FINAL_HEH_WORDS
+
+
+# Compact eSpeak-ng silent-vav (واو معدوله) pronunciation reference table.
+SILENT_VAV_HINTS: dict[str, dict[str, str]] = {
+    "خواب": {"ipa": "/xɒːb/", "spoken": "خاب"},
+    "خواهر": {"ipa": "/xɒːhær/", "spoken": "خاهر"},
+    "خواندن": {"ipa": "/xɒːndæn/", "spoken": "خاندن"},
+    "خواستن": {"ipa": "/xɒːstæn/", "spoken": "خاستن"},
+    "خود": {"ipa": "/xod/", "spoken": "خُد"},
+    "خوش": {"ipa": "/xoʃ/", "spoken": "خُش"},
+    "خوردن": {"ipa": "/xordæn/", "spoken": "خُردن"},
+    "خویش": {"ipa": "/xiːʃ/", "spoken": "خیش"},
+}
+
+# Closed-set unambiguous Persian Tanwin adverbs restored ONLY on tts_text
+# (strictly excludes ambiguous homograph "جدا": جُدا separate vs جداً seriously).
+_TANWIN_ADVERBS: dict[str, str] = {
+    "واقعا": "واقعاً",
+    "اصلا": "اصلاً",
+    "لطفا": "لطفاً",
+    "حتما": "حتماً",
+    "تقریبا": "تقریباً",
+    "قطعا": "قطعاً",
+    "معمولا": "معمولاً",
+    "کاملا": "کاملاً",
+    "دقیقا": "دقیقاً",
+    "مخصوصا": "مخصوصاً",
+    "احتمالا": "احتمالاً",
+    "نسبتا": "نسبتاً",
+    "عملا": "عملاً",
+    "صرفا": "صرفاً",
+    "مثلا": "مثلاً",
+    "فعلا": "فعلاً",
+    "قبلا": "قبلاً",
+    "بعدا": "بعداً",
+    "بعضا": "بعضاً",
+    "اخیرا": "اخیراً",
+    "سابقا": "سابقاً",
+    "شدیدا": "شدیداً",
+    "سریعا": "سریعاً",
+    "فورا": "فوراً",
+    "مستقیما": "مستقیماً",
+    "تدریجا": "تدریجاً",
+    "اصولا": "اصولاً",
+    "عموما": "عموماً",
+    "خصوصا": "خصوصاً",
+    "ظاهرا": "ظاهراً",
+    "باطنا": "باطناً",
+    "ذاتا": "ذاتاً",
+    "طبیعتا": "طبیعتاً",
+    "منطقا": "منطقاً",
+    "قانونا": "قانوناً",
+    "رسما": "رسماً",
+    "علنا": "علناً",
+    "عمدا": "عمداً",
+    "سهوا": "سهواً",
+    "مکررا": "مکرراً",
+}
+_TANWIN_RE = re.compile(
+    rf"(?<![\u0621-\u06cc{ZWNJ}])"
+    rf"({'|'.join(sorted(_TANWIN_ADVERBS, key=len, reverse=True))})"
+    rf"(?![\u0621-\u06cc\u064b-\u065f{ZWNJ}])"
 )
 
 _NON_EZAFE_FOLLOWERS: frozenset[str] = frozenset(
@@ -290,9 +414,13 @@ _NON_EZAFE_FOLLOWERS: frozenset[str] = frozenset(
         "بود",
         "شد",
         "می‌شود",
+        "میشود",
         "می‌کند",
+        "میکند",
         "می‌کنه",
+        "میکنه",
         "می‌شه",
+        "میشه",
         "دارد",
         "داره",
     }
@@ -603,6 +731,71 @@ _HOMOFAST_CONTEXT_RULES: dict[str, tuple[tuple[str, frozenset[str], int], ...]] 
     ),
 }
 
+# Stopwords excluded from Tier-2 sentence-wide HomoFast context overlap (arXiv:2505.12973 §3.2.2).
+_HOMOFAST_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "در",
+        "به",
+        "از",
+        "با",
+        "را",
+        "و",
+        "یا",
+        "که",
+        "تا",
+        "بر",
+        "این",
+        "آن",
+        "یک",
+        "هم",
+        "برای",
+        "است",
+        "بود",
+        "شد",
+        "می‌شود",
+        "میشود",
+        "کرد",
+        "کردند",
+        "من",
+        "تو",
+        "او",
+        "ما",
+        "شما",
+        "ایشان",
+        "خیلی",
+        "بسیار",
+        "هر",
+        "بدون",
+        "زیر",
+        "روی",
+        "اینجا",
+        "آنجا",
+    }
+)
+
+
+def _fold_hamza_alef(token: str) -> str:
+    """Fold Arabic Alef with Hamza above/below (أ/إ) to plain Alef (ا) for lookup keys."""
+    return token.replace("\u0623", "\u0627").replace("\u0625", "\u0627")
+
+
+def _compute_sentence_spans(
+    tokens: list[re.Match[str]],
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """Compute [start, end) sentence spans and per-token sentence IDs once in O(N)."""
+    sent_end_chars = (".", "؟", "?", "!", "؛")
+    spans: list[tuple[int, int]] = []
+    tok_sent_id: list[int] = [0] * len(tokens)
+    cur_start = 0
+    for idx, tok_m in enumerate(tokens):
+        tok_sent_id[idx] = len(spans)
+        if tok_m.group(0).endswith(sent_end_chars):
+            spans.append((cur_start, idx + 1))
+            cur_start = idx + 1
+    if cur_start < len(tokens):
+        spans.append((cur_start, len(tokens)))
+    return spans, tok_sent_id
+
 
 def create_onnx_session_options(ort_module: Any = None) -> Any:
     """Create ONNX Runtime SessionOptions with OOM-safe enable_cpu_mem_arena=False."""
@@ -637,30 +830,34 @@ class ShekarNormalizerAdapter:
         if not text:
             return ""
 
-        # Apply canonical Perso-Arabic folds & strip Kashida/BOM/ZWSP before protecting words.
+        # Apply canonical Perso-Arabic folds, cap stacked combining marks, & strip
+        # Kashida/BOM/ZWSP BEFORE stashing diacritic/ZWNJ words so uncapped Zalgo
+        # runs can never bypass normalization while 1- and 2-mark forms stay protected.
         placeholders: dict[str, str] = {}
-        working = _fold_persian_chars(text)
+        working = _cap_combining_marks(_fold_persian_chars(text))
         # Tighten stray horizontal spaces around & between ZWNJs in a single idempotent pass.
         working = re.sub(rf"[ \t\f\v]*{ZWNJ}(?:[ \t\f\v]*{ZWNJ})*[ \t\f\v]*", ZWNJ, working)
+        # Per-call alpha-only nonce prevents PUA placeholder injection & amplification bombs.
+        nonce = _make_unique_alpha_nonce(working)
 
         for idx, token in enumerate(_PROTECTED_COLLOQUIAL_TOKENS):
             if token in working:
-                marker = f"\ue100{_alpha_index(idx)}\ue101"
+                marker = f"\ue100{nonce}p{_alpha_index(idx)}\ue101"
                 placeholders[marker] = token
                 working = working.replace(token, marker)
 
-        # Protect Persian words containing short vowels/shadda/sukun (U+064E-U+0652) so an
-        # installed Shekar backend's RemoveDiacritics() can never strip explicit Kasra/harakat.
+        # Protect Persian words containing harakat/tanwin/shadda/sukun (U+064B-U+0652) so an
+        # installed Shekar backend's RemoveDiacritics() can never strip explicit Kasra/Tanwin.
         def _protect_diacritic_word(match: re.Match[str]) -> str:
-            marker = f"\ue104{_alpha_index(len(placeholders))}\ue105"
-            placeholders[marker] = match.group(0)
+            marker = f"\ue100{nonce}d{_alpha_index(len(placeholders))}\ue101"
+            placeholders[marker] = _cap_combining_marks(match.group(0))
             return marker
 
         working = _DIACRITIC_WORD_RE.sub(_protect_diacritic_word, working)
 
         # Also protect any arbitrary Persian word containing an explicit ZWNJ.
         def _protect_zwnj(match: re.Match[str]) -> str:
-            marker = f"\ue102{_alpha_index(len(placeholders))}\ue103"
+            marker = f"\ue100{nonce}z{_alpha_index(len(placeholders))}\ue101"
             placeholders[marker] = match.group(0)
             return marker
 
@@ -673,9 +870,10 @@ class ShekarNormalizerAdapter:
         working = normalize_persian(working)
         working = working.translate(_ARABIC_INDIC_TO_PERSIAN)
 
-        # Restore protected words before optional ASCII->Persian digit conversion.
-        for marker, original in placeholders.items():
-            working = working.replace(marker, original)
+        # Restore all protected words in a single O(N) pass (zero chained re-expansion).
+        if placeholders:
+            restore_re = re.compile(rf"\ue100{nonce}[pdz][a-z]+\ue101")
+            working = restore_re.sub(lambda m: placeholders.get(m.group(0), m.group(0)), working)
 
         if convert_digits_to_persian:
             working = working.translate(_ASCII_TO_PERSIAN_DIGITS)
@@ -729,8 +927,8 @@ class ShekarNormalizerAdapter:
                 idx += 1
                 continue
 
-            # 1. Compound verb span: preverb + light verb
-            if core1 in _COMPOUND_PREVERBS and core2 in _COMPOUND_LIGHT_VERBS:
+            # 1. Compound verb span: preverb + light verb (ZWNJ or un-ZWNJ'd colloquial form)
+            if core1 in _COMPOUND_PREVERBS and core2 in _ALL_COMPOUND_LIGHT_VERBS:
                 spans.append(
                     {
                         "text": normalized[m1.start() : m2.end()],
@@ -743,13 +941,13 @@ class ShekarNormalizerAdapter:
                 idx += 2
                 continue
 
-            # 2. Explicit or construct-head ezafe pair
+            # 2. Explicit (ـِ / هٔ / ه‌ی) or construct-head / preposition ezafe pair
             stripped1 = raw1.strip(_EDGE_PUNCT)
-            has_explicit_ezafe = stripped1.endswith(KASRA) or stripped1.endswith("\u0647\u0654")
+            has_explicit_ezafe = stripped1.endswith((KASRA, "\u0647\u0654", f"\u0647{ZWNJ}\u06cc"))
             is_construct_ezafe = (
-                core1 in _EZAFE_HEAD_NOUNS
+                (core1 in _EZAFE_HEAD_NOUNS or core1 in _EZAFE_PREPOSITIONS)
                 and core2 not in _NON_EZAFE_FOLLOWERS
-                and core2 not in _COMPOUND_LIGHT_VERBS
+                and core2 not in _ALL_COMPOUND_LIGHT_VERBS
             )
             if has_explicit_ezafe or is_construct_ezafe:
                 spans.append(
@@ -811,6 +1009,8 @@ class PersianG2pTinyAdapter:
 
         findings: list[dict[str, Any]] = []
         tokens = list(re.finditer(r"\S+", text))
+        sent_spans, tok_sent_id = _compute_sentence_spans(tokens)
+        sent_ctx_cache: dict[int, tuple[dict[int, str], Counter[str]]] = {}
         for idx, match in enumerate(tokens):
             raw = match.group(0)
             # Skip audio tags or IPA markers themselves.
@@ -857,18 +1057,76 @@ class PersianG2pTinyAdapter:
             next_raw = (
                 tokens[idx + 1].group(0).strip(_EDGE_PUNCT) if idx + 1 < len(tokens) else ""
             )
-            prev_base = normalize_persian(_ALL_DIACRITICS_RE.sub("", prev_raw)) if prev_raw else ""
-            next_base = normalize_persian(_ALL_DIACRITICS_RE.sub("", next_raw)) if next_raw else ""
+            prev_base = (
+                _fold_hamza_alef(normalize_persian(_ALL_DIACRITICS_RE.sub("", prev_raw)))
+                if prev_raw
+                else ""
+            )
+            next_base = (
+                _fold_hamza_alef(normalize_persian(_ALL_DIACRITICS_RE.sub("", next_raw)))
+                if next_raw
+                else ""
+            )
+            rules = _HOMOFAST_CONTEXT_RULES.get(base, ())
             rec_idx: int | None = None
+            # Tier 1: ±1 immediate neighbor lookup (fast path)
             if base == "گرم" and prev_base and _PURE_NUM_TOKEN_RE.fullmatch(prev_base):
                 rec_idx = 1
             else:
-                for side, neighbors, cand_idx in _HOMOFAST_CONTEXT_RULES.get(base, ()):
+                for side, neighbors, cand_idx in rules:
                     if (side == "left" and prev_base in neighbors) or (
                         side == "right" and next_base in neighbors
                     ):
                         rec_idx = cand_idx
                         break
+
+            # Tier 2: sentence-wide stopword-filtered length-normalized context overlap
+            # (precomputed once per sentence in O(N); excludes only the current occurrence).
+            if rec_idx is None and rules:
+                sid = tok_sent_id[idx]
+                cached = sent_ctx_cache.get(sid)
+                if cached is None:
+                    sent_start, sent_end = sent_spans[sid]
+                    norm_by_idx: dict[int, str] = {}
+                    counts: Counter[str] = Counter()
+                    for j in range(sent_start, sent_end):
+                        nt = _fold_hamza_alef(
+                            normalize_persian(
+                                _ALL_DIACRITICS_RE.sub("", tokens[j].group(0).strip(_EDGE_PUNCT))
+                            )
+                        )
+                        norm_by_idx[j] = nt
+                        if nt and nt not in _HOMOFAST_STOPWORDS:
+                            counts[nt] += 1
+                    cached = (norm_by_idx, counts)
+                    sent_ctx_cache[sid] = cached
+
+                norm_by_idx, sent_counts = cached
+                cur_norm = norm_by_idx[idx]
+                has_other_ctx = len(sent_counts) > 1 or (
+                    len(sent_counts) == 1
+                    and (cur_norm not in sent_counts or sent_counts[cur_norm] > 1)
+                )
+                if has_other_ctx:
+                    cand_clues: dict[int, set[str]] = {}
+                    for _side, neighbors, cand_idx in rules:
+                        filtered = set(neighbors) - _HOMOFAST_STOPWORDS
+                        if filtered:
+                            cand_clues.setdefault(cand_idx, set()).update(filtered)
+                    scored: list[tuple[float, int, int]] = []
+                    for cand_idx, clues in cand_clues.items():
+                        hits = 0
+                        for clue in clues:
+                            cnt = sent_counts.get(clue, 0)
+                            if (cnt > 1) if clue == cur_norm else (cnt > 0):
+                                hits += 1
+                        if hits > 0:
+                            scored.append((hits / float(len(clues)), hits, cand_idx))
+                    if scored:
+                        scored.sort(reverse=True)
+                        if len(scored) == 1 or scored[0][:2] > scored[1][:2]:
+                            rec_idx = scored[0][2]
+
             if rec_idx is not None and 0 <= rec_idx < len(entry["candidates"]):
                 finding["recommended"] = dict(entry["candidates"][rec_idx])
             findings.append(finding)
@@ -921,7 +1179,7 @@ class PersianG2pTinyAdapter:
                 continue
 
             cur_base = _ALL_DIACRITICS_RE.sub("", cur)
-            if cur.endswith(KASRA) or cur.endswith("\u0647\u0654"):
+            if cur.endswith((KASRA, "\u0647\u0654", f"\u0647{ZWNJ}\u06cc")):
                 candidates.append(
                     {
                         "index": idx,
@@ -934,16 +1192,17 @@ class PersianG2pTinyAdapter:
                     }
                 )
             elif (
-                cur_base in _EZAFE_HEAD_NOUNS
+                (cur_base in _EZAFE_HEAD_NOUNS or cur_base in _EZAFE_PREPOSITIONS)
                 and nxt not in _NON_EZAFE_FOLLOWERS
-                and nxt not in _COMPOUND_LIGHT_VERBS
+                and nxt not in _ALL_COMPOUND_LIGHT_VERBS
             ):
-                if cur_base.endswith("ه"):
+                if cur_base.endswith("ه") and not _is_pronounced_final_heh(cur_base):
                     suggested = f"{cur_base}\u0654"
                 elif cur_base.endswith(("ا", "و")):
                     suggested = f"{cur_base}ی"
                 else:
                     suggested = f"{cur_base}{KASRA}"
+                confidence = 0.97 if cur_base in _EZAFE_PREPOSITIONS else 0.82
                 candidates.append(
                     {
                         "index": idx,
@@ -951,7 +1210,7 @@ class PersianG2pTinyAdapter:
                         "next_token": raw_next.strip(_EDGE_PUNCT),
                         "explicit": False,
                         "suggested_form": suggested,
-                        "confidence": 0.82,
+                        "confidence": confidence,
                         "backend": self.backend,
                     }
                 )
@@ -1049,22 +1308,48 @@ _GREGORIAN_MONTHS: dict[int, str] = {
 }
 
 _NUM_CHARS = r"[0-9۰-۹٠-٩]"
-_SEP_NUM = rf"{_NUM_CHARS}+(?:[,٬]{_NUM_CHARS}{{3}})*(?:[.٫]{_NUM_CHARS}+)?"
+_NUM_BOUNDARY = r"(?<![0-9۰-۹٠-٩.,٬٫،])"
+_SEP_NUM = rf"{_NUM_CHARS}+(?:[,٬،]{_NUM_CHARS}{{3}}(?!{_NUM_CHARS}))*(?:[.٫]{_NUM_CHARS}+)?"
 
 _DATE_RE = re.compile(
     rf"(?<!\d)({_NUM_CHARS}{{4}})([/-])({_NUM_CHARS}{{1,2}})\2({_NUM_CHARS}{{1,2}})(?!\d)"
 )
-_TIME_RE = re.compile(rf"(?<!\d)({_NUM_CHARS}{{1,2}}):({_NUM_CHARS}{{2}})(?!\d)")
-_TEMP_RE = re.compile(rf"([+\-−]?{_SEP_NUM})\s*°\s*([CcFf])\b")
-_CURRENCY_PREFIX_RE = re.compile(rf"([$€£])\s*({_SEP_NUM})")
-_CURRENCY_SUFFIX_RE = re.compile(rf"({_SEP_NUM})\s*([$€£])")
-_CURRENCY_WORD_RE = re.compile(rf"({_SEP_NUM})\s+(دلار|یورو|پوند|تومان|تومن|ریال)\b")
-_PERCENT_RE = re.compile(rf"([+\-−]?{_SEP_NUM})\s*([%٪])")
-_NUM_UNIT_RE = re.compile(
-    rf"(?<![\w.])((?:(?<![0-9۰-۹٠-٩])[+\-−])?{_SEP_NUM})\s*"
-    rf"((?i:km/h|khz|hz|ms|mm|cm|km|kg|gb|mb|tb|fps|px)|m)\b"
+_TIME_RE = re.compile(
+    rf"(?<![0-9۰-۹٠-٩:])({_NUM_CHARS}{{1,2}}):({_NUM_CHARS}{{2}})(?::({_NUM_CHARS}{{2}}))?(?![0-9۰-۹٠-٩:])"
 )
-_COMPACT_KM_RE = re.compile(rf"(?<![\w.])((?:(?<![0-9۰-۹٠-٩])[+\-−])?{_SEP_NUM})([KkM])\b")
+_ALWAYS_ON_RE = re.compile(
+    r"(?<![0-9۰-۹٠-٩/])(?:24|۲۴)/(?:7|۷)(?![0-9۰-۹٠-٩/])"
+)
+_SEMVER_RE = re.compile(
+    rf"(?<![A-Za-z0-9۰-۹٠-٩.])([vV])?({_NUM_CHARS}{{1,4}})\.({_NUM_CHARS}{{1,4}})\.({_NUM_CHARS}{{1,4}})"
+    rf"(?![A-Za-z0-9۰-۹٠-٩.])"
+)
+_RANGE_RE = re.compile(
+    rf"{_NUM_BOUNDARY}(?<![A-Za-z_/:.\-])"
+    rf"({_SEP_NUM})(?:\s*[-–]\s*|—)({_SEP_NUM})"
+    rf"(?![0-9۰-۹٠-٩\-]|[.,٬٫،]{_NUM_CHARS})"
+    rf"(?:\s*(°\s*[CcFf](?![A-Za-z])|[%٪]|(?:(?i:km/h|khz|hz|ms|mm|cm|km|kg|gb|mb|tb|fps|px)|m)(?![A-Za-z])|[KkM](?![A-Za-z])))?"
+)
+_TEMP_RE = re.compile(rf"{_NUM_BOUNDARY}([+\-−]?{_SEP_NUM})\s*°\s*([CcFf])(?![A-Za-z])")
+_CURRENCY_PREFIX_RE = re.compile(rf"([$€£])\s*({_SEP_NUM})")
+_CURRENCY_SUFFIX_RE = re.compile(rf"{_NUM_BOUNDARY}({_SEP_NUM})\s*([$€£])")
+_CURRENCY_WORD_RE = re.compile(
+    rf"{_NUM_BOUNDARY}({_SEP_NUM})\s+(دلار|یورو|پوند|تومان|تومن|ریال)\b"
+)
+_PERCENT_RE = re.compile(rf"{_NUM_BOUNDARY}([+\-−]?{_SEP_NUM})\s*([%٪])")
+_NUM_UNIT_RE = re.compile(
+    rf"{_NUM_BOUNDARY}(?<![\w.])((?:(?<![0-9۰-۹٠-٩])[+\-−])?{_SEP_NUM})\s*"
+    rf"((?i:km/h|khz|hz|ms|mm|cm|km|kg|gb|mb|tb|fps|px)|m)(?![A-Za-z])"
+)
+_COMPACT_KM_RE = re.compile(
+    rf"{_NUM_BOUNDARY}(?<![A-Za-z0-9۰-۹٠-٩_.])((?:(?<![0-9۰-۹٠-٩])[+\-−])?{_SEP_NUM})([KkM])(?![A-Za-z])"
+)
+_MULTIPLIER_RE = re.compile(
+    rf"{_NUM_BOUNDARY}(?<![A-Za-z_/:.\-])({_SEP_NUM})[xX×](?![A-Za-z0-9۰-۹٠-٩])"
+)
+_SUPERLATIVE_ORDINAL_FA_RE = re.compile(
+    rf"(?<![0-9۰-۹٠-٩.])({_NUM_CHARS}+){ZWNJ}?(?:امین|مین)(?![\u0621-\u06cc])"
+)
 _ORDINAL_FA_RE = re.compile(
     rf"(?<![0-9۰-۹٠-٩.])({_NUM_CHARS}+){ZWNJ}?(?:ام|م)(?![\u0621-\u06cc])"
 )
@@ -1098,31 +1383,36 @@ _UNIT_TO_PERSIAN: dict[str, str] = {
 }
 
 _ABBREVIATIONS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bAI\b"), "ای آی"),
-    (re.compile(r"\bAPI\b"), "ای پی آی"),
-    (re.compile(r"\bCPU\b"), "سی پی یو"),
-    (re.compile(r"\bGPU\b"), "جی پی یو"),
-    (re.compile(r"\bRAM\b"), "رم"),
-    (re.compile(r"\bFPS\b"), "فریم بر ثانیه"),
-    (re.compile(r"\bUSD\b"), "دلار"),
-    (re.compile(r"\bEUR\b"), "یورو"),
-    (re.compile(r"\bIRR\b"), "ریال"),
-    (re.compile(r"\bIRT\b"), "تومان"),
-    (re.compile(r"\bDocker\b", re.IGNORECASE), "داکر"),
-    (re.compile(r"\bPython\b", re.IGNORECASE), "پایتون"),
-    (re.compile(r"\bGitHub\b", re.IGNORECASE), f"گیت{ZWNJ}هاب"),
-    (re.compile(r"\bFFmpeg\b", re.IGNORECASE), f"اف{ZWNJ}اف{ZWNJ}امپگ"),
-    (re.compile(r"\bJSON\b", re.IGNORECASE), "جیسون"),
-    (re.compile(r"\bSQL\b"), f"اس{ZWNJ}کیو{ZWNJ}ال"),
-    (re.compile(r"\bLLM\b"), f"ال{ZWNJ}ال{ZWNJ}ام"),
-    (re.compile(r"\bTTS\b"), f"تی{ZWNJ}تی{ZWNJ}اس"),
-    (re.compile(r"\bUI\b"), f"یو{ZWNJ}آی"),
-    (re.compile(r"\bUX\b"), f"یو{ZWNJ}ایکس"),
-    (re.compile(r"\bURL\b"), f"یو{ZWNJ}آر{ZWNJ}ال"),
-    (re.compile(r"\bSaaS\b", re.IGNORECASE), "سَس"),
-    (re.compile(r"\bShorts\b", re.IGNORECASE), "شورتس"),
-    (re.compile(r"\bYouTube\b", re.IGNORECASE), "یوتیوب"),
-    (re.compile(r"\bCloud\b", re.IGNORECASE), "کلود"),
+    (re.compile(r"(?<![A-Za-z])AI(?![A-Za-z])"), "ای آی"),
+    (re.compile(r"(?<![A-Za-z])API(?![A-Za-z])"), "ای پی آی"),
+    (re.compile(r"(?<![A-Za-z])CPU(?![A-Za-z])"), "سی پی یو"),
+    (re.compile(r"(?<![A-Za-z])GPU(?![A-Za-z])"), "جی پی یو"),
+    (re.compile(r"(?<![A-Za-z])RAM(?![A-Za-z])"), "رم"),
+    (re.compile(r"(?<![A-Za-z])FPS(?![A-Za-z])"), "فریم بر ثانیه"),
+    (re.compile(r"(?<![A-Za-z])USD(?![A-Za-z])"), "دلار"),
+    (re.compile(r"(?<![A-Za-z])EUR(?![A-Za-z])"), "یورو"),
+    (re.compile(r"(?<![A-Za-z])IRR(?![A-Za-z])"), "ریال"),
+    (re.compile(r"(?<![A-Za-z])IRT(?![A-Za-z])"), "تومان"),
+    (re.compile(r"(?<![A-Za-z])VPN(?![A-Za-z])"), f"وی{ZWNJ}پی{ZWNJ}ان"),
+    (re.compile(r"(?<![A-Za-z])iOS(?![A-Za-z])"), f"آی{ZWNJ}او{ZWNJ}اس"),
+    (re.compile(r"(?<![A-Za-z])GPT(?![A-Za-z])"), f"جی{ZWNJ}پی{ZWNJ}تی"),
+    (re.compile(r"(?<![A-Za-z])iPhone(?![A-Za-z])", re.IGNORECASE), "آیفون"),
+    (re.compile(r"(?<![A-Za-z])Wi-?Fi(?![A-Za-z])", re.IGNORECASE), f"وای{ZWNJ}فای"),
+    (re.compile(r"(?<![A-Za-z])Docker(?![A-Za-z])", re.IGNORECASE), "داکر"),
+    (re.compile(r"(?<![A-Za-z])Python(?![A-Za-z])", re.IGNORECASE), "پایتون"),
+    (re.compile(r"(?<![A-Za-z])GitHub(?![A-Za-z])", re.IGNORECASE), f"گیت{ZWNJ}هاب"),
+    (re.compile(r"(?<![A-Za-z])FFmpeg(?![A-Za-z])", re.IGNORECASE), f"اف{ZWNJ}اف{ZWNJ}امپگ"),
+    (re.compile(r"(?<![A-Za-z])JSON(?![A-Za-z])", re.IGNORECASE), "جیسون"),
+    (re.compile(r"(?<![A-Za-z])SQL(?![A-Za-z])"), f"اس{ZWNJ}کیو{ZWNJ}ال"),
+    (re.compile(r"(?<![A-Za-z])LLM(?![A-Za-z])"), f"ال{ZWNJ}ال{ZWNJ}ام"),
+    (re.compile(r"(?<![A-Za-z])TTS(?![A-Za-z])"), f"تی{ZWNJ}تی{ZWNJ}اس"),
+    (re.compile(r"(?<![A-Za-z])UI(?![A-Za-z])"), f"یو{ZWNJ}آی"),
+    (re.compile(r"(?<![A-Za-z])UX(?![A-Za-z])"), f"یو{ZWNJ}ایکس"),
+    (re.compile(r"(?<![A-Za-z])URL(?![A-Za-z])"), f"یو{ZWNJ}آر{ZWNJ}ال"),
+    (re.compile(r"(?<![A-Za-z])SaaS(?![A-Za-z])", re.IGNORECASE), "سَس"),
+    (re.compile(r"(?<![A-Za-z])Shorts(?![A-Za-z])", re.IGNORECASE), "شورتس"),
+    (re.compile(r"(?<![A-Za-z])YouTube(?![A-Za-z])", re.IGNORECASE), "یوتیوب"),
+    (re.compile(r"(?<![A-Za-z])Cloud(?![A-Za-z])", re.IGNORECASE), "کلاود"),
     (re.compile(r"(?<!\w)ه‍?\.ش\.?(?!\w)"), "هجری شمسی"),
     (re.compile(r"(?<!\w)د\.\s+(?=[\u0621-\u06cc])"), "دکتر "),
 )
@@ -1133,6 +1423,7 @@ def _to_ascii_digits(raw: str) -> str:
         raw.translate(_PERSIAN_AND_ARABIC_TO_ASCII)
         .replace(",", "")
         .replace("٬", "")
+        .replace("،", "")
         .replace("٫", ".")
     )
 
@@ -1181,6 +1472,8 @@ def persian_number_to_words(raw_number: str) -> str:
 
     if "." in cleaned:
         int_part, frac_part = cleaned.split(".", 1)
+        if len(int_part) > 15 or len(frac_part) > 12:
+            return raw_number
         int_words = persian_int_to_words(int(int_part or "0"))
         frac_val = int(frac_part) if frac_part else 0
         if frac_part.startswith("0") and frac_val > 0:
@@ -1189,6 +1482,8 @@ def persian_number_to_words(raw_number: str) -> str:
             frac_words = persian_int_to_words(frac_val)
         return f"{sign_prefix}{int_words} ممیز {frac_words}"
 
+    if len(cleaned) > 15:
+        return raw_number
     return f"{sign_prefix}{persian_int_to_words(int(cleaned))}"
 
 
@@ -1224,6 +1519,25 @@ def _persian_ordinal(value: int) -> str:
     return f"{words}م"
 
 
+def _persian_superlative_ordinal(value: int) -> str:
+    return f"{_persian_ordinal(value)}ین"
+
+
+def _sub_abbrev_with_inflection(
+    text: str, pattern: re.Pattern[str], replacement: str
+) -> str:
+    """Substitute Latin abbreviation/loanword; add ZWNJ after vowel-final forms before ها/های/ی."""
+    ends_vowel = replacement.endswith(("ا", "و", "ی", "ه"))
+
+    def _repl(match: re.Match[str]) -> str:
+        tail = text[match.end() :]
+        if ends_vowel and tail.startswith(("های", "ها", "ی")):
+            return f"{replacement}{ZWNJ}"
+        return replacement
+
+    return pattern.sub(_repl, text)
+
+
 class ParsiNormTtsVerbalizer:
     """Deterministic Persian TTS verbalizer for dates, times, currency, %, temp, abbreviations.
 
@@ -1238,14 +1552,15 @@ class ParsiNormTtsVerbalizer:
         if not tts_text:
             return ""
 
-        # Protect ElevenLabs [audio tags] and inline /IPA/ markers with alpha-only placeholders.
+        # Protect ElevenLabs [audio tags] and inline /IPA/ markers with per-call alpha-only nonce.
         protected: dict[str, str] = {}
+        nonce = _make_unique_alpha_nonce(tts_text)
 
         def _protect_tag(match: re.Match[str]) -> str:
             raw = match.group(0)
             if match.group("ipa") is not None and not _is_valid_ipa_candidate(raw[1:-1]):
                 return raw
-            key = f"\ue200{_alpha_index(len(protected))}\ue201"
+            key = f"\ue200{nonce}{_alpha_index(len(protected))}\ue201"
             protected[key] = raw
             return key
 
@@ -1268,22 +1583,68 @@ class ParsiNormTtsVerbalizer:
 
         out = _DATE_RE.sub(_replace_date, out)
 
-        # 2. Times: 14:30 / ۱۴:۳۰
+        # 2. Times: 14:30 / ۱۴:۳۰ / 14:30:45
         def _replace_time(match: re.Match[str]) -> str:
             hour = int(_to_ascii_digits(match.group(1)))
             minute = int(_to_ascii_digits(match.group(2)))
-            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            sec_raw = match.group(3)
+            second = int(_to_ascii_digits(sec_raw)) if sec_raw is not None else None
+            if not (0 <= hour <= 23 and 0 <= minute <= 59) or (
+                second is not None and not (0 <= second <= 59)
+            ):
                 return match.group(0)
             prefix_before = out[: match.start()].rstrip()
             has_saat = prefix_before.endswith("ساعت")
             saat_prefix = "" if has_saat else "ساعت "
             hour_words = persian_int_to_words(hour)
-            if minute == 0:
-                return f"{saat_prefix}{hour_words}"
-            min_words = persian_int_to_words(minute)
-            return f"{saat_prefix}{hour_words} و {min_words} دقیقه"
+            parts = [f"{saat_prefix}{hour_words}"]
+            if minute > 0:
+                parts.append(f"{persian_int_to_words(minute)} دقیقه")
+            if second is not None and second > 0:
+                parts.append(f"{persian_int_to_words(second)} ثانیه")
+            return " و ".join(parts)
 
         out = _TIME_RE.sub(_replace_time, out)
+
+        # 2b. Compact Shorts 24/7 & semantic versions (v1.0.0 / 2.5.1)
+        out = _ALWAYS_ON_RE.sub("بیست و چهار هفت", out)
+
+        def _replace_semver(match: re.Match[str]) -> str:
+            prefix_before = out[: match.start()].rstrip()
+            has_noskhe = prefix_before.endswith(("نسخه", "نسخهٔ", f"نسخه{ZWNJ}ی", "ورژن"))
+            ver_prefix = "" if has_noskhe else "نسخه "
+            p1 = persian_int_to_words(int(_to_ascii_digits(match.group(2))))
+            p2 = persian_int_to_words(int(_to_ascii_digits(match.group(3))))
+            p3 = persian_int_to_words(int(_to_ascii_digits(match.group(4))))
+            return f"{ver_prefix}{p1} نقطه {p2} نقطه {p3}"
+
+        out = _SEMVER_RE.sub(_replace_semver, out)
+
+        # 2c. Numeric ranges BEFORE temp / percent / units / standalone numbers
+        #     (e.g. 10-20 -> ده تا بیست, 20-30% -> بیست تا سی درصد, 10-20°C -> سانتی‌گراد)
+        def _replace_range(match: re.Match[str]) -> str:
+            left_w = persian_number_to_words(match.group(1))
+            right_w = persian_number_to_words(match.group(2))
+            suffix = match.group(3)
+            tail = out[match.end() :]
+            join_space = " " if tail and ("\u0621" <= tail[0] <= "\u06cc") else ""
+            if not suffix:
+                return f"{left_w} تا {right_w}{join_space}"
+            if suffix.startswith("°"):
+                scale = (
+                    f"سانتی{ZWNJ}گراد" if suffix.strip().lower().endswith("c") else "فارنهایت"
+                )
+                return f"{left_w} تا {right_w} درجه {scale}{join_space}"
+            if suffix in {"%", "٪"}:
+                return f"{left_w} تا {right_w} درصد{join_space}"
+            if suffix in {"K", "k"}:
+                return f"{left_w} تا {right_w} هزار{join_space}"
+            if suffix == "M":
+                return f"{left_w} تا {right_w} میلیون{join_space}"
+            unit_fa = _UNIT_TO_PERSIAN.get(suffix.lower(), suffix)
+            return f"{left_w} تا {right_w} {unit_fa}{join_space}"
+
+        out = _RANGE_RE.sub(_replace_range, out)
 
         # 3. Temperatures: -5°C, 37°C, 72°F
         def _replace_temp(match: re.Match[str]) -> str:
@@ -1295,7 +1656,7 @@ class ParsiNormTtsVerbalizer:
 
         out = _TEMP_RE.sub(_replace_temp, out)
 
-        # 4. Currencies: $50, 50$, €20, ۵۰ دلار, ۲۰۰ تومان
+        # 4. Currencies: $50, 50$, €20, ۵۰ دلار, ۲۰۰ تومان, ۱،۲۵۰،۰۰۰ تومان
         out = _CURRENCY_PREFIX_RE.sub(
             lambda m: f"{persian_number_to_words(m.group(2))} {_SYMBOL_TO_CURRENCY[m.group(1)]}",
             out,
@@ -1324,24 +1685,43 @@ class ParsiNormTtsVerbalizer:
             out,
         )
 
-        # 6b. Compact K/M shorthand (10K -> ده هزار, 2.5M -> دو ممیز پنج میلیون)
-        out = _COMPACT_KM_RE.sub(
-            lambda m: (
-                f"{persian_number_to_words(m.group(1))} "
-                f"{'هزار' if m.group(2).lower() == 'k' else 'میلیون'}"
-            ),
-            out,
-        )
+        # 6b. Compact K/M shorthand (10K -> ده هزار, 10Kتومان -> ده هزار تومان, 2.5M -> میلیون)
+        def _replace_compact_km(match: re.Match[str]) -> str:
+            tail = out[match.end() :]
+            join_space = " " if tail and ("\u0621" <= tail[0] <= "\u06cc") else ""
+            scale = "هزار" if match.group(2).lower() == "k" else "میلیون"
+            return f"{persian_number_to_words(match.group(1))} {scale}{join_space}"
 
-        # 6c. Persian ordinal digits (1م -> اول, 3م/۳ام -> سوم)
-        out = _ORDINAL_FA_RE.sub(
-            lambda m: _persian_ordinal(int(_to_ascii_digits(m.group(1)))),
-            out,
-        )
+        out = _COMPACT_KM_RE.sub(_replace_compact_km, out)
 
-        # 7. Common spoken abbreviations & Shorts tech loanword aliases
+        # 6c. Multipliers (3x / ۱۰x -> سه برابر / ده برابر)
+        def _replace_multiplier(match: re.Match[str]) -> str:
+            tail = out[match.end() :]
+            join_space = " " if tail and ("\u0621" <= tail[0] <= "\u06cc") else ""
+            return f"{persian_number_to_words(match.group(1))} برابر{join_space}"
+
+        out = _MULTIPLIER_RE.sub(_replace_multiplier, out)
+
+        # 6d. Persian superlative & regular ordinal digits (1مین -> اولین, 3مین -> سومین, 1م -> اول)
+        def _replace_superlative_ordinal(match: re.Match[str]) -> str:
+            digits = _to_ascii_digits(match.group(1))
+            if len(digits) > 15:
+                return match.group(0)
+            return _persian_superlative_ordinal(int(digits))
+
+        def _replace_ordinal(match: re.Match[str]) -> str:
+            digits = _to_ascii_digits(match.group(1))
+            if len(digits) > 15:
+                return match.group(0)
+            return _persian_ordinal(int(digits))
+
+        out = _SUPERLATIVE_ORDINAL_FA_RE.sub(_replace_superlative_ordinal, out)
+        out = _ORDINAL_FA_RE.sub(_replace_ordinal, out)
+
+        # 7. Spoken abbreviations & Shorts tech loanword aliases (mixed-script inflection)
+        out = re.sub(r"(?<=[A-Za-z])\u0640+(?=[\u0621-\u06cc])", "", out)
         for pattern, replacement in _ABBREVIATIONS:
-            out = pattern.sub(replacement, out)
+            out = _sub_abbrev_with_inflection(out, pattern, replacement)
 
         # 8. Remaining standalone integers/decimals (tts_text only, after all typed entities)
         out = _STANDALONE_NUM_RE.sub(
@@ -1349,9 +1729,13 @@ class ParsiNormTtsVerbalizer:
             out,
         )
 
-        # Restore protected [audio tags] and /IPA/ markers verbatim.
-        for key, raw in protected.items():
-            out = out.replace(key, raw)
+        # 9. Closed-set unambiguous Tanwin adverb restoration (tts_text only)
+        out = _TANWIN_RE.sub(lambda m: _TANWIN_ADVERBS[m.group(1)], out)
+
+        # Restore all protected [audio tags] and /IPA/ markers in a single O(N) pass.
+        if protected:
+            restore_re = re.compile(rf"\ue200{nonce}[a-z]+\ue201")
+            out = restore_re.sub(lambda m: protected.get(m.group(0), m.group(0)), out)
 
         # Collapse accidental double ASCII spaces without touching ZWNJ or NBSP.
         out = re.sub(r"[ \t]{2,}", " ", out)

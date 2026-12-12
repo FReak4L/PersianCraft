@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import mimetypes
 import re
+from collections.abc import Sequence
 from typing import Any
 
 import httpx
 
-from persiancraft.core.persian import NBSP, normalize_persian, strip_audio_tags
+from persiancraft.core.persian import NBSP, ZWNJ, normalize_persian, strip_audio_tags
 from persiancraft.core.settings import Settings
+from persiancraft.providers.persian_nlp.adapters import ParsiNormTtsVerbalizer
 from persiancraft.providers.voice.elevenlabs_rest import (
     parse_response_telemetry,
     validate_elevenlabs_base_url,
@@ -17,16 +19,71 @@ from persiancraft.providers.voice.elevenlabs_rest import (
 
 SCRIBE_MODEL_ID: str = "scribe_v3"
 MAX_SCRIBE_KEYTERMS: int = 1000
+MAX_SCRIBE_KEYTERM_CHARS: int = 50
 
 _DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 _PUNCT_RE = re.compile(r"[.,،؛!؟:?…\"'«»()\[\]{}<>/\\|~`@#$%^&*+=\-–—_]+")
+_ASR_DIGIT_TABLE = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+_ASR_CHAR_FOLD_TABLE = str.maketrans(
+    {
+        "آ": "ا",
+        "أ": "ا",
+        "إ": "ا",
+        "ٱ": "ا",
+        "ؤ": "و",
+        "ئ": "ی",
+        "ة": "ه",
+        "ۀ": "ه",
+    }
+)
+_ASR_PREFIX_CLITIC_RE = re.compile(r"(?<![\u0600-\u06ff])((?:بر)?ن?می)\s+(?=[\u0600-\u06ff])")
+_ASR_SUFFIX_CLITIC_RE = re.compile(
+    r"(?<=[\u0600-\u06ff]{2})\s+(ها(?:ی(?:ی|م|ت|ش|مان|تان|شان)?)?|تر(?:ین)?)(?![\u0600-\u06ff])"
+)
+_CER_STRIP_RE = re.compile(rf"[\s{ZWNJ}]+")
+_ASR_VERBALIZER = ParsiNormTtsVerbalizer()
 
 __all__ = [
     "MAX_SCRIBE_KEYTERMS",
+    "MAX_SCRIBE_KEYTERM_CHARS",
     "SCRIBE_MODEL_ID",
     "ElevenLabsScribeV3Client",
     "compute_persian_wer",
 ]
+
+
+def _normalize_persian_asr(text: str, *, verbalize_numbers: bool = True) -> str:
+    """Symmetric Persian ASR normalizer folding digits, Hamza/Alef/Heh, ZWNJ & split clitics."""
+    if not text:
+        return ""
+    stripped, _ = strip_audio_tags(text)
+    out = normalize_persian(stripped).replace(NBSP, " ")
+    out = out.translate(_ASR_DIGIT_TABLE)
+    if verbalize_numbers:
+        out = _ASR_VERBALIZER.verbalize(out)
+    out = _DIACRITICS_RE.sub("", out)
+    out = out.translate(_ASR_CHAR_FOLD_TABLE)
+    out = _PUNCT_RE.sub(" ", out).lower()
+    out = out.replace(ZWNJ, "")
+    out = _ASR_PREFIX_CLITIC_RE.sub(r"\1", out)
+    out = _ASR_SUFFIX_CLITIC_RE.sub(r"\1", out)
+    return " ".join(out.split())
+
+
+def _levenshtein_distance(seq_a: Sequence[str], seq_b: Sequence[str]) -> int:
+    """Compute exact Levenshtein edit distance in O(min(len(a), len(b))) memory."""
+    if len(seq_a) < len(seq_b):
+        seq_a, seq_b = seq_b, seq_a
+    if not seq_b:
+        return len(seq_a)
+    prev = list(range(len(seq_b) + 1))
+    for i, a_item in enumerate(seq_a, start=1):
+        curr = [i]
+        for j, b_item in enumerate(seq_b, start=1):
+            cost = 0 if a_item == b_item else 1
+            curr.append(min(curr[j - 1] + 1, prev[j] + 1, prev[j - 1] + cost))
+        prev = curr
+    return prev[-1]
 
 
 def _tokenize_persian_for_wer(text: str) -> list[str]:
@@ -41,9 +98,28 @@ def _tokenize_persian_for_wer(text: str) -> list[str]:
 
 
 def compute_persian_wer(reference: str, hypothesis: str) -> dict[str, Any]:
-    """Compute exact word-level Persian WER via Levenshtein DP after normalization."""
+    """Compute strict Persian WER plus normalized ASR WER and CER."""
     ref_words = _tokenize_persian_for_wer(reference)
     hyp_words = _tokenize_persian_for_wer(hypothesis)
+
+    norm_ref = _normalize_persian_asr(reference)
+    norm_hyp = _normalize_persian_asr(hypothesis)
+    norm_ref_words = norm_ref.split()
+    norm_hyp_words = norm_hyp.split()
+    if not norm_ref_words:
+        wer_normalized = 0.0 if not norm_hyp_words else 1.0
+    else:
+        wer_normalized = round(
+            _levenshtein_distance(norm_ref_words, norm_hyp_words) / float(len(norm_ref_words)),
+            6,
+        )
+
+    ref_chars = _CER_STRIP_RE.sub("", norm_ref)
+    hyp_chars = _CER_STRIP_RE.sub("", norm_hyp)
+    if not ref_chars:
+        cer = 0.0 if not hyp_chars else 1.0
+    else:
+        cer = round(_levenshtein_distance(ref_chars, hyp_chars) / float(len(ref_chars)), 6)
 
     m = len(ref_words)
     n = len(hyp_words)
@@ -51,6 +127,8 @@ def compute_persian_wer(reference: str, hypothesis: str) -> dict[str, Any]:
     if m == 0:
         return {
             "wer": 0.0 if n == 0 else 1.0,
+            "wer_normalized": wer_normalized,
+            "cer": cer,
             "substitutions": 0,
             "deletions": 0,
             "insertions": n,
@@ -113,6 +191,8 @@ def compute_persian_wer(reference: str, hypothesis: str) -> dict[str, Any]:
     wer = round((substitutions + deletions + insertions) / float(m), 6)
     return {
         "wer": wer,
+        "wer_normalized": wer_normalized,
+        "cer": cer,
         "substitutions": substitutions,
         "deletions": deletions,
         "insertions": insertions,
@@ -158,6 +238,15 @@ class ElevenLabsScribeV3Client:
             seen: set[str] = set()
             for raw in keyterms:
                 term = str(raw).strip()
+                if not term:
+                    continue
+                if len(term) > MAX_SCRIBE_KEYTERM_CHARS:
+                    clipped = term[:MAX_SCRIBE_KEYTERM_CHARS]
+                    if " " in clipped and term[MAX_SCRIBE_KEYTERM_CHARS] != " ":
+                        word_trimmed = clipped.rsplit(" ", 1)[0].strip()
+                        term = word_trimmed or clipped.strip()
+                    else:
+                        term = clipped.strip()
                 if not term or term in seen:
                     continue
                 seen.add(term)

@@ -18,16 +18,21 @@ from persiancraft.core.persian import normalize_persian
 
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _SAFE_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
-_IGNORED_VOICE_SETTINGS: frozenset[str] = frozenset({"clone_strength", "dialogue_mode"})
+_IGNORED_VOICE_SETTINGS: frozenset[str] = frozenset({"dialogue_mode"})
 _STALE_TMP_MAX_AGE_SECONDS: float = 3600.0
+_V3_STABILITY_MAP_VERSION: int = 2
 
 
-def _clamp_v3_stability(value: float) -> float:
-    if value <= 0.25:
+def clamp_v3_stability(value: float) -> float:
+    """Clamp eleven_v3 stability to the API-enforced discrete set {0.0, 0.5, 1.0}."""
+    if value <= 0.38:
         return 0.0
-    if value < 0.75:
+    if value < 0.60:
         return 0.5
     return 1.0
+
+
+_clamp_v3_stability = clamp_v3_stability
 
 
 def _canonicalize_voice_settings(
@@ -36,8 +41,21 @@ def _canonicalize_voice_settings(
 ) -> dict[str, Any]:
     normalized: dict[str, Any] = {}
     is_v3 = model_id.startswith("eleven_v3")
+    is_v4 = model_id.startswith("eleven_v4")
     for k, v in voice_settings.items():
         if k in _IGNORED_VOICE_SETTINGS:
+            continue
+        if k == "clone_strength":
+            # clone_strength affects API payload ONLY on eleven_v4* when strictly > 0.0.
+            if (
+                is_v4
+                and isinstance(v, (int, float))
+                and not isinstance(v, bool)
+                and float(v) > 0.0
+            ):
+                cs_val = float(v)
+                rounded_cs = round(cs_val, 4)
+                normalized[k] = rounded_cs if rounded_cs > 0.0 else round(cs_val, 6)
             continue
         if (
             k == "stability"
@@ -45,7 +63,8 @@ def _canonicalize_voice_settings(
             and isinstance(v, (int, float))
             and not isinstance(v, bool)
         ):
-            normalized[k] = _clamp_v3_stability(float(v))
+            normalized[k] = clamp_v3_stability(float(v))
+            normalized["v3_stability_map_v"] = _V3_STABILITY_MAP_VERSION
         elif k == "stereo_pan" and isinstance(v, (int, float)) and not isinstance(v, bool):
             pan_val = float(v)
             if abs(pan_val) > 1e-6:
@@ -154,6 +173,7 @@ def build_semantic_audio_blocks(
         "similarity_boost": audio_cfg.similarity_boost,
         "stereo_pan": audio_cfg.stereo_pan,
         "environment_id": audio_cfg.environment_id,
+        "clone_strength": audio_cfg.clone_strength,
     }
 
     def _make_block(

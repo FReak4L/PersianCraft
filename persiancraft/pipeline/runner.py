@@ -38,6 +38,7 @@ from persiancraft.core.governor import InsufficientResourcesError
 from persiancraft.core.hooks import HookEvent
 from persiancraft.core.ledger import CreditGovernorError, KillSwitchActiveError
 from persiancraft.core.security import redact_secrets, redact_value
+from persiancraft.providers.audio.master import resolve_effective_post_atempo
 
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -49,6 +50,37 @@ _SPONSOR_OVERLAY_TYPES: frozenset[OverlayLayerType] = frozenset(
         OverlayLayerType.QR_PROMO,
     }
 )
+
+
+def _rescale_word_timeline_for_atempo(
+    timeline: WordTimelineV1,
+    post_atempo: float,
+) -> WordTimelineV1:
+    """Rescale word timings by 1/effective_post_atempo so captions stay synced to mastered audio."""
+    effective_atempo = resolve_effective_post_atempo(post_atempo)
+    if effective_atempo is None:
+        return timeline
+
+    rescaled_words: list[WordTiming] = []
+    prev_end = 0
+    for word in timeline.words:
+        start_ms = max(prev_end, max(0, int(round(word.start_ms / effective_atempo))))
+        end_ms = max(start_ms, int(round(word.end_ms / effective_atempo)))
+        prev_end = end_ms
+        rescaled_words.append(
+            word.model_copy(update={"start_ms": start_ms, "end_ms": end_ms})
+        )
+
+    scaled_total = max(0, int(round(timeline.total_duration_ms / effective_atempo)))
+    if rescaled_words and scaled_total < rescaled_words[-1].end_ms:
+        scaled_total = rescaled_words[-1].end_ms
+
+    return timeline.model_copy(
+        update={
+            "total_duration_ms": scaled_total,
+            "words": rescaled_words,
+        }
+    )
 
 
 class PipelineExecutionError(RuntimeError):
@@ -452,7 +484,8 @@ class ModularPipelineRunner:
         all_words: list[WordTiming] = []
         all_crosswalk: list[dict[str, Any]] = []
         offset_ms = 0
-        crosswalk_idx = 0
+        display_offset = 0
+        tts_offset = 0
 
         for artifact in block_artifacts:
             beat_ids = list(artifact.get("beat_ids") or [])
@@ -491,12 +524,36 @@ class ModularPipelineRunner:
                     )
                 )
 
+            max_display_idx = -1
+            max_tts_idx = -1
             for entry in block_timeline.token_crosswalk:
                 item = dict(entry)
-                item["tts_index"] = crosswalk_idx
+                raw_disp_idx = item.get("display_index")
+                if isinstance(raw_disp_idx, int) and not isinstance(raw_disp_idx, bool):
+                    item["display_index"] = raw_disp_idx + display_offset
+                    max_display_idx = max(max_display_idx, raw_disp_idx)
+
+                raw_tts_indices = item.get("tts_indices")
+                if isinstance(raw_tts_indices, list):
+                    shifted_tts: list[int] = []
+                    for t_idx in raw_tts_indices:
+                        if isinstance(t_idx, int) and not isinstance(t_idx, bool):
+                            shifted_tts.append(t_idx + tts_offset)
+                            max_tts_idx = max(max_tts_idx, t_idx)
+                    item["tts_indices"] = shifted_tts
+                else:
+                    raw_tts_idx = item.get("tts_index")
+                    if isinstance(raw_tts_idx, int) and not isinstance(raw_tts_idx, bool):
+                        item["tts_index"] = raw_tts_idx + tts_offset
+                        max_tts_idx = max(max_tts_idx, raw_tts_idx)
+
                 item["block_index"] = artifact["block_index"]
                 all_crosswalk.append(item)
-                crosswalk_idx += 1
+
+            display_offset += max_display_idx + 1 if max_display_idx >= 0 else len(
+                block_timeline.words
+            )
+            tts_offset += max_tts_idx + 1 if max_tts_idx >= 0 else len(block_timeline.words)
 
             block_duration_ms = max(block_timeline.total_duration_ms, max_word_end)
             if block_duration_ms <= 0:
@@ -1415,6 +1472,9 @@ class ModularPipelineRunner:
                 effective_spec, composition_graph
             )
 
+            word_timeline = _rescale_word_timeline_for_atempo(
+                word_timeline, effective_spec.audio_config.post_atempo
+            )
             total_frames = max(
                 1,
                 round((composition_graph.total_duration_ms / 1000.0) * composition_graph.fps),
