@@ -447,10 +447,26 @@ class CompositionGraphBuilder:
             for layer in beat.beat_overlays:
                 existing = merged.get(layer.id)
                 if not layer.enabled:
-                    if existing is not None and (
-                        existing[1] != "beat" or existing[0].props.get("beat_id") == beat.id
-                    ):
+                    if existing is not None and existing[1] != "beat":
                         merged.pop(layer.id, None)
+                    else:
+                        ns_prefix = f"{beat.id}__{layer.id}"
+                        to_remove = [
+                            key
+                            for key, (existing_layer, src) in merged.items()
+                            if src == "beat"
+                            and existing_layer.props.get("beat_id") == beat.id
+                            and (
+                                key == layer.id
+                                or key == ns_prefix
+                                or (
+                                    key.startswith(f"{ns_prefix}_")
+                                    and key[len(ns_prefix) + 1 :].isdigit()
+                                )
+                            )
+                        ]
+                        for key in to_remove:
+                            merged.pop(key, None)
                     continue
                 clamped_window = _clamp_beat_time_window(
                     layer.time_window, beat_start_ms, beat_end_ms
@@ -464,12 +480,13 @@ class CompositionGraphBuilder:
                     and existing[0].props.get("beat_id") != beat.id
                 ):
                     target_id = f"{beat.id}__{layer.id}"
-                    while (
-                        target_id in merged
-                        and merged[target_id][1] == "beat"
-                        and merged[target_id][0].props.get("beat_id") != beat.id
+                    suffix = 2
+                    while target_id in merged and not (
+                        merged[target_id][1] == "beat"
+                        and merged[target_id][0].props.get("beat_id") == beat.id
                     ):
-                        target_id = f"{beat.id}__{target_id}"
+                        target_id = f"{beat.id}__{layer.id}_{suffix}"
+                        suffix += 1
                 clamped_layer = layer.model_copy(
                     update={
                         "id": target_id,

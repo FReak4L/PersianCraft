@@ -228,7 +228,15 @@ def test_e2_beat_overlay_id_collisions_are_namespaced_and_safe() -> None:
                 display_text="دوم",
                 tts_text="دوم",
                 target_duration_ms=1500,
-                beat_overlays=[ov2, disable_callout, disable_proj],
+                beat_overlays=[ov2],
+            ),
+            BeatSpec(
+                id="b3",
+                index=2,
+                display_text="سوم",
+                tts_text="سوم",
+                target_duration_ms=1500,
+                beat_overlays=[disable_callout, disable_proj],
             ),
         ],
     )
@@ -240,6 +248,70 @@ def test_e2_beat_overlay_id_collisions_are_namespaced_and_safe() -> None:
     assert by_id["b2__callout"].props["beat_id"] == "b2"
     assert by_id["b2__callout"].time_window.start_ms == 1500
     assert "proj_banner" not in by_id
+
+
+def test_e2_namespaced_beat_overlay_never_clobbers_project_layer_and_disables_own() -> None:
+    proj_keep = OverlayLayerSpec(
+        id="b2__callout",
+        layer_type=OverlayLayerType.LOWER_THIRD,
+        plugin_id="builtin_badge",
+        anchor=AnchorPosition.CUSTOM_RECT,
+        rect=RectPx(x=100, y=300, width=200, height=80),
+        time_window=TimeWindowMs(start_ms=0, end_ms=3000),
+        props={"text": "PROJECT_KEEP"},
+    )
+    ov_b1 = proj_keep.model_copy(
+        update={
+            "id": "callout",
+            "time_window": TimeWindowMs(start_ms=0, end_ms=1000),
+            "props": {"text": "B1"},
+        }
+    )
+    ov_b2 = ov_b1.model_copy(update={"props": {"text": "B2"}})
+    ov_b2_disable = ov_b2.model_copy(update={"enabled": False})
+
+    # (a) Pre-existing project layer named b2__callout survives via _2 suffixing
+    spec_keep = ProjectSpecV1(
+        project_meta=ProjectMeta(id="e2_keep", title="آزمون حفظ پروژه"),
+        custom_overlays=[proj_keep],
+        beats=[
+            BeatSpec(
+                id="b1",
+                index=0,
+                is_hook=True,
+                display_text="اول",
+                tts_text="اول",
+                target_duration_ms=1500,
+                beat_overlays=[ov_b1],
+            ),
+            BeatSpec(
+                id="b2",
+                index=1,
+                display_text="دوم",
+                tts_text="دوم",
+                target_duration_ms=1500,
+                beat_overlays=[ov_b2],
+            ),
+        ],
+    )
+    by_id_keep = {lyr.id: lyr for lyr in CompositionGraphBuilder().compile(spec_keep).layers}
+    assert by_id_keep["b2__callout"].props["text"] == "PROJECT_KEEP"
+    assert by_id_keep["callout"].props["beat_id"] == "b1"
+    assert by_id_keep["b2__callout_2"].props["beat_id"] == "b2"
+
+    # (b) b2 disabling its colliding overlay removes b2__callout_2 only (b1 & PROJECT_KEEP intact)
+    spec_disable = spec_keep.model_copy(
+        update={
+            "beats": [
+                spec_keep.beats[0],
+                spec_keep.beats[1].model_copy(update={"beat_overlays": [ov_b2, ov_b2_disable]}),
+            ]
+        }
+    )
+    by_id_dis = {lyr.id: lyr for lyr in CompositionGraphBuilder().compile(spec_disable).layers}
+    assert by_id_dis["b2__callout"].props["text"] == "PROJECT_KEEP"
+    assert by_id_dis["callout"].props["beat_id"] == "b1"
+    assert "b2__callout_2" not in by_id_dis
 
 
 def test_e3_linter_checks_hook_variants_r07_wording_and_rules_json() -> None:

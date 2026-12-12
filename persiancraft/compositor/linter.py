@@ -827,11 +827,7 @@ class ProjectLinter:
         self, spec: ProjectSpecV1, issues: list[LinterIssue], *, live_run: bool = False
     ) -> None:
         """R23: list-type scenes without their content would render template sample data."""
-        candidates: list[tuple[str, Any]] = [(beat.id, beat) for beat in spec.beats]
-        for v_idx, variant in enumerate(spec.hook_variants):
-            for beat in variant:
-                candidates.append((f"hook_variant[{v_idx}].{beat.id}", beat))
-        for beat_label, beat in candidates:
+        for beat_label, beat in _iter_all_beats(spec):
             missing = missing_scene_content(beat.scene_type, beat.scene_props)
             if missing is None:
                 continue
