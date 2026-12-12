@@ -11,6 +11,9 @@ import * as splitCompare from "./split_compare.mjs";
 import * as dataKpiChart from "./data_kpi_chart.mjs";
 import * as whiteboardStroke from "./whiteboard_stroke.mjs";
 import * as depthCutout from "./depth_cutout.mjs";
+import * as codeWalkthrough from "./code_walkthrough.mjs";
+import * as comicDrama from "./comic_drama.mjs";
+import * as productShowcase from "./product_showcase.mjs";
 
 export const SCENE_TYPES = Object.freeze([
   "blueprint_puppet",
@@ -20,6 +23,9 @@ export const SCENE_TYPES = Object.freeze([
   "data_kpi_chart",
   "whiteboard_stroke",
   "depth_cutout",
+  "code_walkthrough",
+  "comic_drama",
+  "product_showcase",
 ]);
 
 export const SUPPORTED_TRANSITIONS = Object.freeze([
@@ -38,6 +44,9 @@ export const SCENE_REGISTRY = Object.freeze({
   data_kpi_chart: dataKpiChart,
   whiteboard_stroke: whiteboardStroke,
   depth_cutout: depthCutout,
+  code_walkthrough: codeWalkthrough,
+  comic_drama: comicDrama,
+  product_showcase: productShowcase,
 });
 
 export const SceneRegistry = SCENE_REGISTRY;

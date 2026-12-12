@@ -302,7 +302,7 @@ def test_video_md_ergonomic_shorthand_and_capsule_default_precedence() -> None:
 
     assert [b.id for b in spec.beats] == ["b1", "b2"]
     assert spec.beats[0].is_hook is True
-    assert spec.beats[0].scene_type == "split_compare"  # capsule default
+    assert spec.beats[0].scene_type == "product_showcase"  # capsule default
     assert spec.beats[0].target_duration_ms == 2600  # capsule default
     assert spec.beats[0].transition_in == "wipe"  # capsule default
     assert spec.beats[0].transition_ms == 240  # capsule default

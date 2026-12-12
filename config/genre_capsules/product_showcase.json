@@ -8,8 +8,9 @@
   "default_safe_zone_profile": "instagram_feed_4x5",
   "default_style_pack_id": "swiss_minimal_paper",
   "default_tone_id": "conversational_tehrani",
-  "default_scene_type": "split_compare",
+  "default_scene_type": "product_showcase",
   "recommended_scene_types": [
+    "product_showcase",
     "split_compare",
     "photo_kenburns",
     "data_kpi_chart",
