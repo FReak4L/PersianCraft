@@ -25,6 +25,7 @@ from persiancraft.core.domain import (
     TaslAttribution,
 )
 from persiancraft.core.security import SecurityViolationError, reject_line_break_spoofing
+from persiancraft.core.strict_input import repair_persian_text, suggest
 
 MAX_VIDEO_MD_BYTES = 256_000
 MAX_VIDEO_MD_BEATS = 120
@@ -86,12 +87,96 @@ _FRONTMATTER_TEXT_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_FRONTMATTER_OTHER_KEYS: frozenset[str] = frozenset(
+    {
+        "fps",
+        "width",
+        "height",
+        "clean_plate_export",
+        "require_hero_approval",
+        "hero_approved",
+        "extensions",
+        "audio_config",
+        "disclosure",
+        "custom_overlays",
+        "hook_variants",
+    }
+)
+_FRONTMATTER_KEYS: frozenset[str] = _FRONTMATTER_TEXT_KEYS | _FRONTMATTER_OTHER_KEYS
+_FRONTMATTER_ALIASES: dict[str, str] = {
+    "aspect": "aspect_ratio",
+    "ratio": "aspect_ratio",
+    "style": "style_pack_id",
+    "name": "title",
+    "language": "lang",
+    "genre": "capsule",
+}
+# Near-miss beat bullet keys a model is likely to write -> the canonical bullet key.
+_BEAT_BULLET_ALIASES: dict[str, str] = {
+    "duration": "duration_ms",
+    "length_ms": "duration_ms",
+    "scene": "scene_type",
+    "text": "display",
+    "caption": "display",
+    "subtitle": "display",
+    "on_screen": "display",
+    "narration": "tts",
+    "voiceover": "tts",
+    "voice_over": "tts",
+    "speech": "tts",
+    "tone": "tone_tag",
+    "transition": "transition_in",
+    "camera": "camera_preset",
+    "props": "scene_props",
+    "hook": "is_hook",
+}
+
+
+def _resolve_md_key(
+    key: str,
+    *,
+    allowed: frozenset[str],
+    aliases: dict[str, str],
+    already: dict[str, Any],
+    where: str,
+    notes: list[str] | None,
+) -> str:
+    """Map a VIDEO.md key to its canonical name or raise a precise 'did you mean' error."""
+    if key in allowed:
+        return key
+    canonical = aliases.get(key)
+    if canonical is not None and canonical not in already:
+        if notes is not None:
+            notes.append(f"{where}: '{key}' read as '{canonical}'")
+        return canonical
+    hint = suggest(key, allowed, aliases)
+    tip = f" Did you mean '{hint}'?" if hint else ""
+    raise ValueError(
+        f"Unknown VIDEO.md key '{key}' in {where}.{tip} Allowed keys: {', '.join(sorted(allowed))}."
+        " If this line is caption text, write it as '- display: ...'."
+        if where.startswith("beat")
+        else f"Unknown VIDEO.md key '{key}' in {where}.{tip} "
+        f"Allowed keys: {', '.join(sorted(allowed))}."
+    )
+
+
 _DEFAULT_AUDIO_CONFIG_JSON: dict[str, Any] = AudioConfigSpec().model_dump(mode="json")
 _DEFAULT_DISCLOSURE_JSON: dict[str, Any] = DisclosureProfile().model_dump(mode="json")
 _DEFAULT_TYPOGRAPHY_PACK_ID: str = str(ProjectMeta.model_fields["typography_pack_id"].default)
 _DEFAULT_DURATION_BAND: str = str(ProjectMeta.model_fields["duration_band"].default)
 _DEFAULT_BEAT_SPEAKER_ID: str = str(BeatSpec.model_fields["speaker_id"].default)
 _DEFAULT_BEAT_CAMERA_PRESET: str = str(BeatSpec.model_fields["camera_preset"].default)
+
+
+def _repair_beat_text(beat: BeatSpec, where: str, notes: list[str]) -> BeatSpec:
+    """Apply safe Persian repairs to a beat's display/tts text and record what changed."""
+    updates: dict[str, str] = {}
+    for field in ("display_text", "tts_text"):
+        repaired, kinds = repair_persian_text(getattr(beat, field))
+        if kinds:
+            updates[field] = repaired
+            notes.extend(f"{where}.{field}: {kind}" for kind in kinds)
+    return beat.model_copy(update=updates) if updates else beat
 
 
 def _slugify_project_id(title: str) -> str:
@@ -501,6 +586,26 @@ class MarkdownVideoDirector:
         config_dir: Path | None = None,
     ) -> ProjectSpecV1:
         """Parse a VIDEO.md document into a validated ProjectSpecV1."""
+        spec, _notes = self.parse_video_md_with_report(
+            markdown_text, project_id=project_id, capsule_id=capsule_id, config_dir=config_dir
+        )
+        return spec
+
+    def parse_video_md_with_report(
+        self,
+        markdown_text: str,
+        *,
+        project_id: str | None = None,
+        capsule_id: str | None = None,
+        config_dir: Path | None = None,
+    ) -> tuple[ProjectSpecV1, list[str]]:
+        """Parse VIDEO.md and also return the list of automatic repairs that were applied.
+
+        Repairs: near-miss keys (e.g. '- duration:' -> duration_ms) and, for lang fa,
+        Arabic letters/digits folded to Persian plus safe half-space insertion.
+        Unknown keys raise ValueError with a 'did you mean' suggestion.
+        """
+        notes: list[str] = []
         if not isinstance(markdown_text, str):
             raise ValueError("VIDEO.md input must be a string")
         raw_bytes = markdown_text.encode("utf-8")
@@ -519,8 +624,8 @@ class MarkdownVideoDirector:
         cleaned = markdown_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
         lines = cleaned.split("\n")
 
-        frontmatter, body_start_idx = self._parse_frontmatter(lines)
-        raw_beats, h1_title = self._parse_beat_sections(lines[body_start_idx:])
+        frontmatter, body_start_idx = self._parse_frontmatter(lines, notes=notes)
+        raw_beats, h1_title = self._parse_beat_sections(lines[body_start_idx:], notes=notes)
 
         if not raw_beats:
             raise ValueError("VIDEO.md must define at least one '## Beat' section")
@@ -699,8 +804,15 @@ class MarkdownVideoDirector:
             seen_ids.add(beat.id)
             beats.append(beat)
 
+        if project_meta.lang == "fa":
+            beats = [_repair_beat_text(beat, f"beat {beat.id}", notes) for beat in beats]
+            hook_variants = [
+                [_repair_beat_text(b, f"hook_variant {i} beat {b.id}", notes) for b in variant]
+                for i, variant in enumerate(hook_variants)
+            ]
+
         try:
-            return ProjectSpecV1(
+            spec = ProjectSpecV1(
                 project_meta=project_meta,
                 beats=beats,
                 hook_variants=hook_variants,
@@ -711,6 +823,7 @@ class MarkdownVideoDirector:
             )
         except ValidationError as exc:
             raise ValueError(f"Invalid VIDEO.md project spec: {exc}") from exc
+        return spec, notes
 
     def dump_video_md(self, spec: ProjectSpecV1) -> str:
         """Serialize a ProjectSpecV1 into clean, deterministic VIDEO.md Markdown."""
@@ -901,7 +1014,9 @@ class MarkdownVideoDirector:
         }
 
     @staticmethod
-    def _parse_frontmatter(lines: list[str]) -> tuple[dict[str, Any], int]:
+    def _parse_frontmatter(
+        lines: list[str], notes: list[str] | None = None
+    ) -> tuple[dict[str, Any], int]:
         idx = 0
         while idx < len(lines) and not lines[idx].strip():
             idx += 1
@@ -927,6 +1042,14 @@ class MarkdownVideoDirector:
             key = key_raw.strip().lower()
             if not key:
                 raise ValueError(f"Empty frontmatter key in line: {line!r}")
+            key = _resolve_md_key(
+                key,
+                allowed=_FRONTMATTER_KEYS,
+                aliases=_FRONTMATTER_ALIASES,
+                already=frontmatter,
+                where="frontmatter",
+                notes=notes,
+            )
             if key in _FRONTMATTER_TEXT_KEYS:
                 frontmatter[key] = _parse_text_field(val_raw)
             else:
@@ -934,7 +1057,9 @@ class MarkdownVideoDirector:
         return frontmatter, end_idx + 1
 
     @staticmethod
-    def _parse_beat_sections(lines: list[str]) -> tuple[list[dict[str, Any]], str | None]:
+    def _parse_beat_sections(
+        lines: list[str], notes: list[str] | None = None
+    ) -> tuple[list[dict[str, Any]], str | None]:
         beats: list[dict[str, Any]] = []
         current: dict[str, Any] | None = None
         h1_title: str | None = None
@@ -962,10 +1087,16 @@ class MarkdownVideoDirector:
 
             bullet_match = _BULLET_KV_RE.match(line)
             if bullet_match is not None:
-                key = bullet_match.group(1).strip().lower()
-                if key in _BEAT_META_KEYS:
-                    current["fields"][key] = bullet_match.group(2)
-                    continue
+                key = _resolve_md_key(
+                    bullet_match.group(1).strip().lower(),
+                    allowed=_BEAT_META_KEYS,
+                    aliases=_BEAT_BULLET_ALIASES,
+                    already=current["fields"],
+                    where=f"beat {current['id']}",
+                    notes=notes,
+                )
+                current["fields"][key] = bullet_match.group(2)
+                continue
 
             stripped = line.strip()
             if stripped:
