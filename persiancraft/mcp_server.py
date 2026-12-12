@@ -944,7 +944,8 @@ class PersianCraftMcpToolset:
 
         Returns:
             {ok, runs[{aspect_ratio, final_stage, qa_passed, rendered_mp4_path,
-            video_ready}], all_videos_ready, next_action, total_credits_spent}.
+            video_ready, qa_receipt_path, media_qa_verdict}], all_videos_ready,
+            next_action, total_credits_spent}.
         """
         raw_ratios: Sequence[str] = (
             DEFAULT_MULTI_ASPECT_RATIOS if aspect_ratios is None else aspect_ratios
@@ -1029,6 +1030,7 @@ class PersianCraftMcpToolset:
                     "rendered_mp4_path": render_manifest.get("output_mp4"),
                     "video_ready": _video_ready(render_manifest, res.qa_passed),
                     "qa_receipt_path": render_manifest.get("qa_receipt_path"),
+                    "media_qa_verdict": render_manifest.get("media_qa_verdict"),
                 }
             )
 

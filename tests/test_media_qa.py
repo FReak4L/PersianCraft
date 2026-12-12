@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from persiancraft.pipeline import media_qa
 from persiancraft.pipeline.media_qa import (
     RECEIPT_SCHEMA,
     MediaExpectations,
+    _canonical_sha256,
+    measure_loudness,
+    measure_video,
+    probe_media,
     run_media_qa,
     verify_receipt,
     write_receipt,
 )
 
 FFMPEG = shutil.which("ffmpeg")
-pytestmark = pytest.mark.skipif(
+requires_ffmpeg = pytest.mark.skipif(
     FFMPEG is None or shutil.which("ffprobe") is None, reason="ffmpeg/ffprobe not available"
 )
 
@@ -53,6 +61,7 @@ def _check(receipt: dict, check_id: str) -> dict:
     return next(c for c in receipt["checks"] if c["id"] == check_id)
 
 
+@requires_ffmpeg
 def test_good_render_passes_and_receipt_verifies(tmp_path: Path) -> None:
     video = _make_video(tmp_path / "ok.mp4")
     receipt = run_media_qa(video, _expect(), spec_sha256="abc", tool_version="t")
@@ -64,6 +73,7 @@ def test_good_render_passes_and_receipt_verifies(tmp_path: Path) -> None:
     assert verify_receipt(path) == (True, [])
 
 
+@requires_ffmpeg
 def test_wrong_size_and_duration_fail(tmp_path: Path) -> None:
     video = _make_video(tmp_path / "small.mp4")
     receipt = run_media_qa(video, _expect(width=1080, height=1920, duration_s=10.0))
@@ -71,6 +81,7 @@ def test_wrong_size_and_duration_fail(tmp_path: Path) -> None:
     assert {"dims", "duration_s"} <= set(receipt["failed_ids"])
 
 
+@requires_ffmpeg
 def test_black_video_fails(tmp_path: Path) -> None:
     video = _make_video(tmp_path / "black.mp4", black=True)
     receipt = run_media_qa(video, _expect())
@@ -78,6 +89,7 @@ def test_black_video_fails(tmp_path: Path) -> None:
     assert "black_longest_s" in receipt["failed_ids"]
 
 
+@requires_ffmpeg
 def test_missing_audio_fails_when_required(tmp_path: Path) -> None:
     video = _make_video(tmp_path / "silent.mp4", audio=None)
     receipt = run_media_qa(video, _expect())
@@ -86,6 +98,7 @@ def test_missing_audio_fails_when_required(tmp_path: Path) -> None:
     assert relaxed["verdict"] == "PASS"
 
 
+@requires_ffmpeg
 def test_loudness_is_measured_against_target(tmp_path: Path) -> None:
     video = _make_video(tmp_path / "loud.mp4")
     receipt = run_media_qa(video, _expect(target_lufs=-40.0))
@@ -95,6 +108,7 @@ def test_loudness_is_measured_against_target(tmp_path: Path) -> None:
     assert "lufs_i" in receipt["failed_ids"]
 
 
+@requires_ffmpeg
 def test_unreadable_or_missing_file_fails(tmp_path: Path) -> None:
     fake = tmp_path / "fake.mp4"
     fake.write_bytes(b"not really an mp4")
@@ -102,6 +116,7 @@ def test_unreadable_or_missing_file_fails(tmp_path: Path) -> None:
     assert run_media_qa(tmp_path / "nope.mp4", _expect())["failed_ids"] == ["file_exists"]
 
 
+@requires_ffmpeg
 def test_tampering_is_detected(tmp_path: Path) -> None:
     video = _make_video(tmp_path / "t.mp4")
     path = write_receipt(run_media_qa(video, _expect()), tmp_path / "t.json")
@@ -119,6 +134,7 @@ def test_tampering_is_detected(tmp_path: Path) -> None:
     assert ok is False and any("file changed" in p for p in problems)
 
 
+@requires_ffmpeg
 def test_unverified_when_tools_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     video = _make_video(tmp_path / "u.mp4")
     monkeypatch.setattr("persiancraft.pipeline.media_qa.shutil.which", lambda _name: None)
@@ -133,8 +149,6 @@ def test_unverified_when_tools_missing(tmp_path: Path, monkeypatch: pytest.Monke
 
 
 async def _mcp_live_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds: float) -> dict:
-    from typing import Any
-
     from persiancraft.core.container import build_container
     from persiancraft.core.domain import AudioBlockSpec, PluginKind
     from persiancraft.core.security import hash_password
@@ -197,6 +211,7 @@ async def _mcp_live_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seconds
         await container.aclose()
 
 
+@requires_ffmpeg
 async def test_mcp_live_render_with_wrong_length_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -209,6 +224,7 @@ async def test_mcp_live_render_with_wrong_length_is_refused(
     assert verify_receipt(receipt_path) == (True, [])
 
 
+@requires_ffmpeg
 async def test_mcp_good_render_is_video_ready_with_verifiable_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -217,3 +233,341 @@ async def test_mcp_good_render_is_video_ready_with_verifiable_receipt(
     assert res["media_qa_verdict"] == "PASS"
     assert res["video_ready"] is True
     assert verify_receipt(Path(res["qa_receipt_path"])) == (True, [])
+
+
+# --------------------------------------------------------------------------------------
+# Regression tests for PR #26 audit findings (P0-1..P0-3, P1-1..P1-4, P2-2)
+# --------------------------------------------------------------------------------------
+
+
+@requires_ffmpeg
+def test_digital_silence_anullsrc_emits_strict_json_and_fails_loudness(tmp_path: Path) -> None:
+    video = _make_video(
+        tmp_path / "silence.mp4",
+        audio="anullsrc=r=48000:cl=stereo",
+        audio_filter="anull",
+    )
+    receipt = run_media_qa(video, _expect(target_lufs=-14.0))
+    assert receipt["verdict"] == "FAIL"
+    assert {"lufs_i", "true_peak_dbtp"} <= set(receipt["failed_ids"])
+    lufs = _check(receipt, "lufs_i")
+    peak = _check(receipt, "true_peak_dbtp")
+    assert lufs["pass"] is False
+    assert lufs["value"] is None or lufs["value"] <= -60.0
+    assert peak["value"] is None and peak["pass"] is False
+
+    out_path = write_receipt(receipt, tmp_path / "silence.qa_receipt.json")
+    raw_text = out_path.read_text(encoding="utf-8")
+    assert "Infinity" not in raw_text and "NaN" not in raw_text
+    json.loads(raw_text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    assert verify_receipt(out_path, expected_artifact=video) == (True, [])
+
+
+def test_measure_loudness_maps_inf_and_nan_to_none(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stderr = (
+        "Summary:\n  Integrated loudness:\n    I: -inf LUFS\n    LRA: 0.0 LU\n"
+        "  True peak:\n    Peak: -inf dBFS\n"
+    )
+    monkeypatch.setattr(
+        media_qa,
+        "_run",
+        lambda _cmd: subprocess.CompletedProcess([], 0, "", stderr),
+    )
+    res = measure_loudness(tmp_path / "silent.mp4", "ffmpeg")
+    assert res == {"lufs_i": None, "lra": 0.0, "true_peak_dbtp": None}
+
+
+def test_canonical_sha256_and_write_receipt_reject_non_finite_floats(tmp_path: Path) -> None:
+    bad = {"schema": RECEIPT_SCHEMA, "val": float("-inf")}
+    with pytest.raises(ValueError):
+        _canonical_sha256(bad)
+    with pytest.raises(ValueError):
+        write_receipt(bad, tmp_path / "bad.json")
+
+
+def test_measure_video_and_loudness_fail_on_nonzero_exit_or_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "dummy.mp4"
+    video.write_bytes(b"mp4")
+
+    def _boom_timeout(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, 180)
+
+    monkeypatch.setattr(media_qa.subprocess, "run", _boom_timeout)
+    probe_timeout = probe_media(video, "ffprobe")
+    assert "timed out" in probe_timeout["error"]
+
+    monkeypatch.setattr(
+        media_qa,
+        "_run",
+        lambda _cmd: subprocess.CompletedProcess([], 1, "", "corrupt frame"),
+    )
+    assert measure_video(video, "ffmpeg", 2.0) == {"error": "corrupt frame"}
+    assert measure_loudness(video, "ffmpeg") == {"error": "corrupt frame"}
+
+    def _fake_probe(_path: Path, _bin: str) -> dict[str, Any]:
+        return {
+            "width": 1080,
+            "height": 1920,
+            "fps": 30.0,
+            "duration_s": 2.0,
+            "acodec": "aac",
+        }
+
+    monkeypatch.setattr(media_qa, "probe_media", _fake_probe)
+    monkeypatch.setattr(media_qa.shutil, "which", lambda name: f"/usr/bin/{name}")
+    receipt = run_media_qa(video, MediaExpectations(1080, 1920, 30.0, 2.0, target_lufs=-14.0))
+    assert receipt["verdict"] == "FAIL"
+    assert {"video_decode", "audio_decode"} <= set(receipt["failed_ids"])
+
+
+def test_probe_media_handles_bad_json_na_values_vfr_and_zero_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    video = tmp_path / "v.mp4"
+    video.write_bytes(b"mp4")
+
+    monkeypatch.setattr(
+        media_qa,
+        "_run",
+        lambda _cmd: subprocess.CompletedProcess([], 0, "not json", ""),
+    )
+    assert "invalid ffprobe JSON" in probe_media(video, "ffprobe")["error"]
+
+    # VFR stream: avg_frame_rate=0/0, nb_frames=60, duration=2.0 -> 30.0 fps; N/A sample_rate
+    vfr_payload = {
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": "1080",
+                "height": "1920",
+                "avg_frame_rate": "0/0",
+                "r_frame_rate": "90000/1",
+                "nb_frames": "60",
+                "duration": "2.0",
+            },
+            {"codec_type": "audio", "codec_name": "aac", "sample_rate": "N/A", "channels": 2},
+        ],
+        "format": {"duration": "N/A"},
+    }
+    monkeypatch.setattr(
+        media_qa,
+        "_run",
+        lambda _cmd: subprocess.CompletedProcess([], 0, json.dumps(vfr_payload), ""),
+    )
+    probed = probe_media(video, "ffprobe")
+    assert probed["fps"] == 30.0
+    assert probed["duration_s"] == 2.0
+    assert probed["sample_rate"] == 0
+
+    # Absurd r_frame_rate (>240) without nb_frames falls back to 0.0; duration_s <= 0 fails
+    vfr_payload["streams"][0]["nb_frames"] = "N/A"  # type: ignore[index]
+    vfr_payload["streams"][0]["duration"] = "0"  # type: ignore[index]
+    probed_zero = probe_media(video, "ffprobe")
+    assert probed_zero["fps"] == 0.0
+    assert probed_zero["duration_s"] == 0.0
+    assert measure_video(video, "ffmpeg", 0.0) == {"error": "non-positive duration_s"}
+
+
+def test_measure_video_short_blackdetect_threshold_and_trailing_freeze(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "", "freeze_start: 0.05\n")
+
+    monkeypatch.setattr(media_qa, "_run", _fake_run)
+    res = measure_video(tmp_path / "short.mp4", "ffmpeg", 0.16)
+    vf_arg = captured_cmds[0][captured_cmds[0].index("-vf") + 1]
+    assert "blackdetect=d=0.08:" in vf_arg
+    assert res["freeze_longest_s"] == 0.11
+
+
+def test_verify_receipt_guards_malformed_json_paths_size_and_mtime(tmp_path: Path) -> None:
+    list_path = tmp_path / "list.json"
+    list_path.write_text("[]", encoding="utf-8")
+    ok, problems = verify_receipt(list_path)
+    assert ok is False and "object" in problems[0]
+
+    artifact = tmp_path / "clip.mp4"
+    artifact.write_bytes(b"hello")
+    created_dt = datetime.now(UTC) - timedelta(seconds=10)
+    receipt: dict[str, Any] = {
+        "schema": RECEIPT_SCHEMA,
+        "created_utc": created_dt.isoformat(),
+        "artifact": {
+            "path": "relative/clip.mp4",
+            "bytes": 999,
+            "sha256": media_qa.sha256_file(artifact),
+        },
+        "verdict": "PASS",
+    }
+    receipt["receipt_sha256"] = _canonical_sha256(receipt)
+    rpath = write_receipt(receipt, tmp_path / "r.json")
+    ok, problems = verify_receipt(rpath)
+    assert ok is False
+    assert any("absolute" in p for p in problems)
+
+    # Fix path to absolute, touch artifact mtime newer than created_utc + 1s, wrong size
+    os.utime(artifact, None)
+    receipt["artifact"]["path"] = str(artifact.resolve())
+    receipt["receipt_sha256"] = _canonical_sha256(receipt)
+    write_receipt(receipt, rpath)
+    ok, problems = verify_receipt(rpath, expected_artifact=tmp_path / "other.mp4")
+    assert ok is False
+    assert any("expected artifact" in p for p in problems)
+    assert any("size mismatch" in p for p in problems)
+    assert any("mtime_utc > created_utc" in p for p in problems)
+
+
+async def test_runner_checkpoints_failed_on_media_qa_exception_and_requires_audio_for_tts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import AudioBlockSpec, JobStage, PluginKind
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.mcp_server import PersianCraftMcpToolset
+    from persiancraft.pipeline import runner as runner_mod
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+
+    def _render(_bundle: dict[str, Any], output_mp4: Path, **_kwargs: Any) -> dict[str, Any]:
+        output_mp4.parent.mkdir(parents=True, exist_ok=True)
+        output_mp4.write_bytes(b"fake-mp4")
+        return {"output_mp4": str(output_mp4), "bytes": output_mp4.stat().st_size}
+
+    monkeypatch.setattr(render_plugin, "execute_render_bundle", _render)
+    monkeypatch.setattr(
+        render_plugin, "healthcheck", lambda: {"ok": True, "live_render_ready": True}
+    )
+    monkeypatch.setattr(
+        runner_mod, "_master_live_audio_for_render", lambda *_a, **_kw: (None, False)
+    )
+
+    seen_expect: list[MediaExpectations] = []
+
+    def _exploding_qa(_path: Path, expect: MediaExpectations, **_kw: Any) -> dict[str, Any]:
+        seen_expect.append(expect)
+        raise RuntimeError("qa crashed")
+
+    monkeypatch.setattr(runner_mod, "run_media_qa", _exploding_qa)
+
+    def _synth(block: AudioBlockSpec) -> dict[str, Any]:
+        return {
+            "audio_bytes": b"fLaC\x00\x00\x00\x22" + f"blk-{block.block_index}".encode(),
+            "alignment": {
+                "characters": list("تست"),
+                "character_start_times_seconds": [0.0, 0.1, 0.2],
+                "character_end_times_seconds": [0.1, 0.2, 0.3],
+            },
+            "ext": "flac",
+        }
+
+    toolset = PersianCraftMcpToolset(container, synthesizer=_synth)
+    try:
+        video_md = (
+            "---\ntitle: آزمون\nrequire_hero_approval: false\nfps: 30\n---\n"
+            "## Beat b1 [hook]\n- display: سلام دنیا\n- duration_ms: 2000\n"
+        )
+        await toolset.project_create_or_update(video_md=video_md, project_id="qa_exc")
+        res = await toolset.approve_and_render(
+            "qa_exc", expected_max_credits=5000, execute_render=True
+        )
+        assert res["ok"] is False
+        assert res["error"]["code"] == "media_qa_failed"
+        assert seen_expect and seen_expect[0].require_audio is True
+        step_row = container.db._fetch_one(
+            "SELECT stage FROM job_steps WHERE step_key = ?", ("media_qa",)
+        )
+        assert step_row is not None and step_row["stage"] == JobStage.FAILED.value
+    finally:
+        await container.aclose()
+
+
+async def test_render_multi_aspect_surfaces_media_qa_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import JobStage, PluginKind
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.mcp_server import PersianCraftMcpToolset
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+    monkeypatch.setattr(
+        render_plugin, "healthcheck", lambda: {"ok": True, "live_render_ready": True}
+    )
+
+    mp4_file = tmp_path / "out.mp4"
+    mp4_file.write_bytes(b"mp4-content")
+
+    class _FakeRunRes:
+        def __init__(self, ratio: str) -> None:
+            self.composition_graph = type(
+                "G", (), {"width": 1080, "height": 1920}
+            )()
+            self.job_id = f"job_{ratio}"
+            self.final_stage = JobStage.EXPORTED
+            self.qa_passed = True
+            self.blocks_total = 1
+            self.blocks_cached = 1
+            self.blocks_synthesized = 0
+            self.credits_estimated = 0
+            self.credits_spent = 0
+            self.render_bundle = {
+                "render_manifest": {
+                    "executed": True,
+                    "output_mp4": str(mp4_file),
+                    "qa_receipt_path": str(tmp_path / "qa_receipt.json"),
+                    "media_qa_verdict": "PASS",
+                }
+            }
+
+    async def _fake_run(_pid: str, opts: Any, **_kw: Any) -> _FakeRunRes:
+        return _FakeRunRes(opts.aspect_ratio)
+
+    toolset = PersianCraftMcpToolset(container)
+    monkeypatch.setattr(toolset.runner, "run", _fake_run)
+    try:
+        out = await toolset.render_multi_aspect(
+            "p1", aspect_ratios=["9:16"], dry_run=False, execute_render=True, hero_approved=True
+        )
+        assert out["ok"] is True
+        assert out["runs"][0]["media_qa_verdict"] == "PASS"
+        assert out["runs"][0]["video_ready"] is True
+    finally:
+        await container.aclose()

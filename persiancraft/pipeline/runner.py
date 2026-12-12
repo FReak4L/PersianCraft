@@ -2676,25 +2676,48 @@ class ModularPipelineRunner:
                 export_manifest["output_bytes"] = rendered_bytes
 
                 # Post-render media QA: measure the actual file and write a signed receipt.
-                media_receipt = await asyncio.to_thread(
-                    run_media_qa,
-                    Path(rendered_mp4),
-                    MediaExpectations(
-                        width=composition_graph.width,
-                        height=composition_graph.height,
-                        fps=float(composition_graph.fps),
-                        duration_s=total_frames / float(composition_graph.fps),
-                        target_lufs=effective_spec.audio_config.target_lufs,
-                        require_audio=effective_audio_path is not None,
-                    ),
-                    spec_sha256=hashlib.sha256(
-                        effective_spec.model_dump_json().encode("utf-8")
-                    ).hexdigest(),
-                    tool_version=__version__,
-                )
-                receipt_path = await asyncio.to_thread(
-                    write_receipt, media_receipt, ctx.render_dir / "qa_receipt.json"
-                )
+                try:
+                    media_receipt = await asyncio.to_thread(
+                        run_media_qa,
+                        Path(rendered_mp4),
+                        MediaExpectations(
+                            width=composition_graph.width,
+                            height=composition_graph.height,
+                            fps=float(composition_graph.fps),
+                            duration_s=total_frames / float(composition_graph.fps),
+                            target_lufs=effective_spec.audio_config.target_lufs,
+                            require_audio=bool(
+                                effective_audio_path is not None or tts_state.block_artifacts
+                            ),
+                        ),
+                        spec_sha256=hashlib.sha256(
+                            effective_spec.model_dump_json().encode("utf-8")
+                        ).hexdigest(),
+                        tool_version=__version__,
+                    )
+                    receipt_path = await asyncio.to_thread(
+                        write_receipt, media_receipt, ctx.render_dir / "qa_receipt.json"
+                    )
+                except Exception as exc:
+                    await self._checkpoint_stage(
+                        ctx,
+                        "media_qa",
+                        JobStage.FAILED,
+                        "media_qa_failed",
+                        {
+                            "output_mp4": rendered_mp4,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
+                    if isinstance(exc, PipelineExecutionError):
+                        raise
+                    raise PipelineExecutionError(
+                        f"Post-render media QA failed: {exc}",
+                        status_code=500,
+                        code="media_qa_failed",
+                        details={"error_type": type(exc).__name__},
+                    ) from exc
                 media_summary = {
                     "qa_receipt_path": str(receipt_path),
                     "media_qa_verdict": media_receipt["verdict"],
