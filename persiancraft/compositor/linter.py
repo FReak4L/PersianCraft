@@ -197,6 +197,15 @@ def _resolve_rule_value(
     return default
 
 
+def _iter_all_beats(spec: ProjectSpecV1) -> list[tuple[str, Any]]:
+    """Return (beat_label, beat) pairs for main beats and hook_variants."""
+    items: list[tuple[str, Any]] = [(beat.id, beat) for beat in spec.beats]
+    for v_idx, variant in enumerate(spec.hook_variants):
+        for beat in variant:
+            items.append((f"hook_variant[{v_idx}].{beat.id}", beat))
+    return items
+
+
 class ProjectLinter:
     """Deterministic QA linter evaluating 18 linguistic, legal, pacing, and overlay rules."""
 
@@ -382,17 +391,25 @@ class ProjectLinter:
 
     def _check_hook_durations(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> None:
         """R01: First beat / hook duration <= max_hook_duration_ms."""
-        hook_beats = [spec.beats[0]] + [beat for beat in spec.beats[1:] if beat.is_hook]
-        for beat in hook_beats:
+        hook_beats: list[tuple[str, Any]] = [
+            (beat.id, beat) for beat in ([spec.beats[0]] + [b for b in spec.beats[1:] if b.is_hook])
+        ]
+        for v_idx, variant in enumerate(spec.hook_variants):
+            if not variant:
+                continue
+            for beat in [variant[0]] + [b for b in variant[1:] if b.is_hook]:
+                hook_beats.append((f"hook_variant[{v_idx}].{beat.id}", beat))
+        for beat_label, beat in hook_beats:
             if beat.target_duration_ms > self.max_hook_duration_ms:
                 issues.append(
                     LinterIssue(
                         rule_id="R01_HOOK_DURATION",
                         severity="WARN",
-                        beat_id=beat.id,
+                        beat_id=beat_label,
                         message=(
-                            f"Hook beat '{beat.id}' target_duration_ms={beat.target_duration_ms} "
-                            f"exceeds recommended <= {self.max_hook_duration_ms}ms."
+                            f"Hook beat '{beat_label}' target_duration_ms="
+                            f"{beat.target_duration_ms} exceeds recommended <= "
+                            f"{self.max_hook_duration_ms}ms."
                         ),
                     )
                 )
@@ -421,16 +438,16 @@ class ProjectLinter:
         )
         _, _, beat_pause_error_ms, beat_pause_warn_ms = self._effective_format_limits(spec)
 
-        for beat in spec.beats:
+        for beat_label, beat in _iter_all_beats(spec):
             # R02: Max beat duration / pause
             if beat.target_duration_ms > beat_pause_error_ms:
                 issues.append(
                     LinterIssue(
                         rule_id="R02_MAX_BEAT_PAUSE",
                         severity="ERROR",
-                        beat_id=beat.id,
+                        beat_id=beat_label,
                         message=(
-                            f"Beat '{beat.id}' target_duration_ms={beat.target_duration_ms} "
+                            f"Beat '{beat_label}' target_duration_ms={beat.target_duration_ms} "
                             f"exceeds hard limit {beat_pause_error_ms}ms."
                         ),
                     )
@@ -440,9 +457,9 @@ class ProjectLinter:
                     LinterIssue(
                         rule_id="R02_MAX_BEAT_PAUSE",
                         severity="WARN",
-                        beat_id=beat.id,
+                        beat_id=beat_label,
                         message=(
-                            f"Beat '{beat.id}' target_duration_ms={beat.target_duration_ms} "
+                            f"Beat '{beat_label}' target_duration_ms={beat.target_duration_ms} "
                             f"exceeds recommended {beat_pause_warn_ms}ms."
                         ),
                     )
@@ -460,10 +477,10 @@ class ProjectLinter:
                         LinterIssue(
                             rule_id="R04_ARABIC_CODEPOINTS",
                             severity="ERROR",
-                            beat_id=beat.id,
+                            beat_id=beat_label,
                             message=(
                                 f"Unnormalized Arabic codepoints (ي/ك) found in "
-                                f"{', '.join(bad_tracks)} for beat '{beat.id}'."
+                                f"{', '.join(bad_tracks)} for beat '{beat_label}'."
                             ),
                         )
                     )
@@ -474,10 +491,10 @@ class ProjectLinter:
                     LinterIssue(
                         rule_id="R05_CAPTION_AUDIO_TAGS",
                         severity="ERROR",
-                        beat_id=beat.id,
+                        beat_id=beat_label,
                         message=(
                             f"Audio tag or IPA marker leaked into caption display_text "
-                            f"for beat '{beat.id}'. Move it to tts_text."
+                            f"for beat '{beat_label}'. Move it to tts_text."
                         ),
                     )
                 )
@@ -490,9 +507,9 @@ class ProjectLinter:
                     LinterIssue(
                         rule_id="R16_EMPTY_AFTER_TAG_STRIP",
                         severity="ERROR",
-                        beat_id=beat.id,
+                        beat_id=beat_label,
                         message=(
-                            f"Beat '{beat.id}' has empty text after stripping audio/IPA tags."
+                            f"Beat '{beat_label}' has empty text after stripping audio/IPA tags."
                         ),
                     )
                 )
@@ -504,9 +521,9 @@ class ProjectLinter:
                     LinterIssue(
                         rule_id="R21_AUDIO_TAG_LIMIT",
                         severity="WARN",
-                        beat_id=beat.id,
+                        beat_id=beat_label,
                         message=(
-                            f"Beat '{beat.id}' has {audio_tag_count} audio tags in tts_text; "
+                            f"Beat '{beat_label}' has {audio_tag_count} audio tags in tts_text; "
                             f"only {MAX_AUDIO_TAGS_PER_BEAT} are used. Keep the most important "
                             "ones."
                         ),
@@ -523,9 +540,9 @@ class ProjectLinter:
                     LinterIssue(
                         rule_id="R22_UNKNOWN_SCENE_OR_TONE",
                         severity="WARN",
-                        beat_id=beat.id,
+                        beat_id=beat_label,
                         message=(
-                            f"Beat '{beat.id}' scene_type '{beat.scene_type}' is not a "
+                            f"Beat '{beat_label}' scene_type '{beat.scene_type}' is not a "
                             f"registered scene; the renderer falls back to a default.{tip}"
                         ),
                     )
@@ -539,10 +556,10 @@ class ProjectLinter:
                     LinterIssue(
                         rule_id="R22_UNKNOWN_SCENE_OR_TONE",
                         severity="WARN",
-                        beat_id=beat.id,
+                        beat_id=beat_label,
                         message=(
-                            f"Beat '{beat.id}' tone_tag '{beat.tone_tag}' is not a tone preset, "
-                            f"so it has no effect.{tip}"
+                            f"Beat '{beat_label}' tone_tag '{beat.tone_tag}' is not a tone "
+                            f"preset, so it has no effect.{tip}"
                         ),
                     )
                 )
@@ -555,9 +572,9 @@ class ProjectLinter:
                         LinterIssue(
                             rule_id="R06_BIDI_UNISOLATED",
                             severity="INFO",
-                            beat_id=beat.id,
+                            beat_id=beat_label,
                             message=(
-                                f"Mixed RTL+LTR tokens detected in beat '{beat.id}'; "
+                                f"Mixed RTL+LTR tokens detected in beat '{beat_label}'; "
                                 'verified BiDi isolator wraps LTR spans in <bdi dir="ltr">.'
                             ),
                         )
@@ -567,9 +584,10 @@ class ProjectLinter:
                         LinterIssue(
                             rule_id="R06_BIDI_UNISOLATED",
                             severity="WARN",
-                            beat_id=beat.id,
+                            beat_id=beat_label,
                             message=(
-                                f"Mixed RTL+LTR tokens in beat '{beat.id}' failed BiDi isolation."
+                                f"Mixed RTL+LTR tokens in beat '{beat_label}' failed "
+                                "BiDi isolation."
                             ),
                         )
                     )
@@ -590,18 +608,19 @@ class ProjectLinter:
                         LinterIssue(
                             rule_id="R07_LINE_LENGTH_OVERFLOW",
                             severity="WARN",
-                            beat_id=beat.id,
+                            beat_id=beat_label,
                             message=(
-                                f"Caption in beat '{beat.id}' wraps to {len(wrapped)} lines "
-                                f"(max {max_len} chars/line; limit <= {self.max_caption_lines} "
-                                f"lines of <= {self.max_caption_chars_per_line} chars)."
+                                f"Caption in beat '{beat_label}' wraps to {len(wrapped)} lines "
+                                f"(longest line {max_len} chars; limit <= "
+                                f"{self.max_caption_chars_per_line} chars, <= "
+                                f"{self.max_caption_lines} lines)."
                             ),
                         )
                     )
 
             # R09: TASL license guard on real_photo beats
             if beat.visual_mode == "real_photo":
-                self._check_beat_tasl(beat.id, beat.tasl_attributions, issues)
+                self._check_beat_tasl(beat_label, beat.tasl_attributions, issues)
 
             # Resolve active tone preset before R17 so preset.max_cps caps reading speed.
             raw_beat_tone = beat.tone_tag.strip().lower() if beat.tone_tag else None
@@ -627,9 +646,9 @@ class ProjectLinter:
                         LinterIssue(
                             rule_id="R17_CAPTION_READING_SPEED",
                             severity="WARN",
-                            beat_id=beat.id,
+                            beat_id=beat_label,
                             message=(
-                                f"Beat '{beat.id}' caption reading speed {cps:.2f} CPS "
+                                f"Beat '{beat_label}' caption reading speed {cps:.2f} CPS "
                                 f"exceeds max_cps_fa={effective_max_cps:.1f}."
                             ),
                         )
@@ -645,9 +664,9 @@ class ProjectLinter:
                             LinterIssue(
                                 rule_id="R18_TONE_REGISTER_CONSISTENCY",
                                 severity="WARN",
-                                beat_id=beat.id,
+                                beat_id=beat_label,
                                 message=(
-                                    f"Beat '{beat.id}' register mismatch for tone "
+                                    f"Beat '{beat_label}' register mismatch for tone "
                                     f"'{effective_tone}' (expected {reg['expected_register']}, "
                                     f"evidence: {evidence})."
                                 ),
@@ -665,9 +684,9 @@ class ProjectLinter:
                             LinterIssue(
                                 rule_id="R18_TONE_REGISTER_CONSISTENCY",
                                 severity="WARN",
-                                beat_id=beat.id,
+                                beat_id=beat_label,
                                 message=(
-                                    f"Beat '{beat.id}' tts_text contains bare high-risk "
+                                    f"Beat '{beat_label}' tts_text contains bare high-risk "
                                     f"homographs lacking diacritics or /IPA/: {tokens_str}."
                                 ),
                             )
@@ -907,15 +926,15 @@ class ProjectLinter:
                 )
             )
         if spec.audio_config.model_id.strip().lower().startswith(("eleven_v3", "eleven_v4")):
-            for beat in spec.beats:
+            for beat_label, beat in _iter_all_beats(spec):
                 if _UNSUPPORTED_V3_V4_SSML_RE.search(beat.tts_text):
                     issues.append(
                         LinterIssue(
                             rule_id="R14_PERSIAN_MODEL_SUPPORT",
                             severity="ERROR",
-                            beat_id=beat.id,
+                            beat_id=beat_label,
                             message=(
-                                f"Beat '{beat.id}' tts_text uses SSML <break>/<phoneme> tags "
+                                f"Beat '{beat_label}' tts_text uses SSML <break>/<phoneme> tags "
                                 f"unsupported by '{spec.audio_config.model_id}'; "
                                 "use punctuation pauses or [audio tags] / inline /IPA/."
                             ),

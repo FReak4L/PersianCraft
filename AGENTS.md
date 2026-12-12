@@ -19,7 +19,8 @@ it is also served to MCP clients as server instructions and as the resource
 6. `approve_and_render(project_id, approve_hero=true, contact_sheet_path=..., expected_max_credits=..., execute_render=true)`
 
 A video is finished only when the result has `video_ready: true`. Quote tool output; never
-invent ids, metrics or QA results. On errors follow `error.details.hint`.
+invent ids, metrics or QA results. On errors follow `error.details.hint`. Model-tier authority
+boundaries are defined in [`TIERS.md`](TIERS.md) (`persiancraft://docs/tiers`).
 
 Safe defaults you can rely on: `expected_max_credits=0` (no spend), `approve_hero=false`,
 dry runs spend nothing, and hero approval needs a real contact sheet produced by the studio.

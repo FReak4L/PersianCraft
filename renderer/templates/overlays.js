@@ -1479,13 +1479,17 @@ function clearChildren(rootEl) {
  * @param {object} graph
  * @param {number} timeMs
  * @param {object | null} [timeline=null]
+ * @param {object} [options]
+ * @param {boolean} [options.suppressSystemCaptions=false]
  * @returns {{ renderedIds: string[], count: number }}
  */
-export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null) {
+export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, options = {}) {
   if (!rootEl) {
     throw new TypeError("rootEl is required");
   }
   clearChildren(rootEl);
+
+  const suppressSystemCaptions = Boolean(options?.suppressSystemCaptions);
 
   const layers = Array.isArray(graph?.layers) ? graph.layers : [];
   const doc = rootEl.ownerDocument || (typeof document !== "undefined" ? document : null);
@@ -1510,6 +1514,9 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null) 
 
   for (const layer of ordered) {
     if (!isLayerVisibleAt(layer, timeMs)) {
+      continue;
+    }
+    if (suppressSystemCaptions && String(layer.id || "") === "system_rtl_captions") {
       continue;
     }
 

@@ -241,6 +241,8 @@ def fill_scene_text_defaults(
         return props
     if not any(_has_text(props.get(key)) for key in _TEXT_KEYS):
         props["headline"] = caption
+        if scene_type == "kinetic_typo":
+            props["_headline_from_caption"] = True
     if scene_type == "comic_drama" and not any(
         _has_text(props.get(key)) for key in ("caption", "subtitle")
     ):

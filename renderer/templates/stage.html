@@ -343,17 +343,45 @@
       };
 
       /**
+       * Hide system_rtl_captions on kinetic_typo beats whose headline repeats the beat caption.
+       * @param {object | null | undefined} beat
+       * @returns {boolean}
+       */
+      function shouldSuppressSystemCaptions(beat) {
+        if (!beat || beat.scene_type !== "kinetic_typo") {
+          return false;
+        }
+        const props = beat.props && typeof beat.props === "object" ? beat.props : {};
+        if (props.suppress_captions === false) {
+          return false;
+        }
+        if (props._headline_from_caption === true) {
+          return true;
+        }
+        const norm = (s) =>
+          String(s || "")
+            .replace(/\[[^\]]+\]/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+        const headline = norm(props.headline || props.title || props.text);
+        const caption = norm(beat.display_text || beat.caption);
+        return Boolean(headline && caption && headline === caption);
+      }
+
+      /**
        * Deterministically seek the stage to `timeMs` before `HeadlessExperimental.beginFrame`.
        * @param {number} timeMs
        */
       window.__PERSIANCRAFT_SEEK__ = function persiancraftSeek(timeMs) {
         const safeTimeMs = Math.max(0, Number(timeMs || 0));
         const resolved = renderStageScene(safeTimeMs);
+        const suppressSystemCaptions = shouldSuppressSystemCaptions(resolved.beat);
         const overlayResult = renderCompositionLayers(
           overlayRoot,
           stageState.graph,
           safeTimeMs,
           stageState.timeline,
+          { suppressSystemCaptions },
         );
         return {
           ok: true,

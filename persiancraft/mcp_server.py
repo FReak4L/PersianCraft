@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from pydantic import Field, ValidationError
 
 from persiancraft.compositor.graph import resolve_effective_spec
+from persiancraft.compositor.scene_content import SCENE_CONTENT_HINTS
 from persiancraft.core.agent_hints import hint_for
 from persiancraft.core.capsules import REGISTERED_SCENE_TYPES, list_genre_capsules
 from persiancraft.core.container import (
@@ -80,7 +81,7 @@ MCP_TOKEN_ENV_VAR = "PERSIANCRAFT_MCP_TOKEN"  # noqa: S105
 MIN_MCP_TOKEN_LENGTH = 16
 DEFAULT_MULTI_ASPECT_RATIOS: tuple[AspectRatio, ...] = ("9:16", "16:9", "1:1", "4:5")
 VALID_CATALOG_KINDS: frozenset[str] = frozenset(
-    {"all", "themes", "capsules", "plugins", "tones", "scenes"}
+    {"all", "themes", "capsules", "plugins", "tones", "scenes", "schema"}
 )
 
 FrameFormat = Literal["jpeg", "png"]
@@ -476,8 +477,19 @@ class PersianCraftMcpToolset:
                 "plugin_not_found", str(exc), status_code=404, details=extra
             )
         if isinstance(exc, ValidationError):
+            validation_errors = [
+                {
+                    "field": ".".join(str(part) for part in err.get("loc", ())),
+                    "message": str(err.get("msg", "")),
+                    "type": str(err.get("type", "")),
+                }
+                for err in exc.errors()
+            ]
             return self._error_response(
-                "validation_error", str(exc), status_code=422, details=extra
+                "validation_error",
+                str(exc),
+                status_code=422,
+                details={**extra, "validation_errors": validation_errors},
             )
         if isinstance(exc, (ValueError, FileNotFoundError)):
             return self._error_response("invalid_input", str(exc), status_code=400, details=extra)
@@ -1130,15 +1142,17 @@ class PersianCraftMcpToolset:
     async def catalog_list(
         self,
         *,
-        kind: Literal["all", "themes", "capsules", "plugins", "tones", "scenes"] = "all",
+        kind: Literal["all", "themes", "capsules", "plugins", "tones", "scenes", "schema"] = "all",
     ) -> dict[str, Any]:
-        """List the valid ids you may use: capsules, themes, tones, scenes, plugins.
+        """List the valid ids you may use: capsules, themes, tones, scenes, plugins (or schema).
 
         Args:
-            kind: "all", "capsules", "themes", "tones", "scenes" or "plugins".
+            kind: "all", "capsules", "themes", "tones", "scenes", "plugins", or opt-in "schema"
+                (excluded from "all" to keep responses compact).
 
         Returns:
-            {ok, capsules[...], themes[...], tones[...], scenes[...], plugins[...]}.
+            {ok, capsules[...], themes[...], tones[...], scenes[...], plugins[...]} (or for
+            kind="schema": {ok, kind, project_spec_schema, scene_props_contracts}).
             Call this before writing VIDEO.md; never invent ids.
         """
         if kind not in VALID_CATALOG_KINDS:
@@ -1163,6 +1177,9 @@ class PersianCraftMcpToolset:
                 payload["tones"] = [p.model_dump(mode="json") for p in list_tone_presets()]
             if kind in {"all", "scenes"}:
                 payload["scenes"] = sorted(REGISTERED_SCENE_TYPES)
+            if kind == "schema":
+                payload["project_spec_schema"] = ProjectSpecV1.model_json_schema()
+                payload["scene_props_contracts"] = dict(SCENE_CONTENT_HINTS)
         except Exception as exc:
             return self._exception_to_error(exc)
 
@@ -1243,6 +1260,7 @@ def create_fastmcp_server(
 AGENT_DOC_RESOURCES: dict[str, str] = {
     "persiancraft://docs/agent-workflow": "agent_workflow.md",
     "persiancraft://docs/video-md": "video_md.md",
+    "persiancraft://docs/tiers": "tiers.md",
 }
 
 
