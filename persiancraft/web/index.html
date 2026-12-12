@@ -763,6 +763,613 @@
       border-radius: 12px;
       font-size: 13px;
     }
+
+    /* --------------------------------------------------------------- */
+    /* Studio v2.0 — 6 Mobbin-Verified Visual UX Patterns              */
+    /* --------------------------------------------------------------- */
+    .studio-v2-workspace {
+      display: grid;
+      grid-template-columns: minmax(320px, 420px) minmax(0, 1fr);
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 980px) {
+      .studio-v2-workspace {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .studio-stage-card {
+      position: sticky;
+      top: 14px;
+    }
+
+    .studio-aspect-pills {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+
+    .aspect-pill {
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      border: 1px solid var(--border);
+      background: var(--bg-soft);
+      color: var(--text-muted);
+    }
+
+    .aspect-pill[aria-pressed="true"] {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: transparent;
+      box-shadow: 0 6px 16px rgba(139, 92, 246, 0.35);
+    }
+
+    .studio-stage-viewport {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 14px;
+      border-radius: var(--radius-md);
+      background:
+        radial-gradient(400px 220px at 50% 0%, rgba(139, 92, 246, 0.14), transparent 70%),
+        var(--bg);
+      border: 1px solid var(--border);
+      min-height: 360px;
+    }
+
+    .studio-live-stage {
+      --sc-bg: #0B1F3A;
+      --sc-bg-end: #051226;
+      --sc-surface: #122C50;
+      --sc-primary: #38BDF8;
+      --sc-accent: #F97316;
+      --sc-text-color: #F8FAFC;
+      --sc-text-muted: #94A3B8;
+      --sc-active-word: #38BDF8;
+      --sc-active-ink: #090D16;
+      --sc-radius-md: 14px;
+      --sc-font-headline: var(--font-sans);
+      --sc-font-caption: var(--font-sans);
+      --sc-motion-ease: cubic-bezier(0.16, 1, 0.3, 1);
+
+      position: relative;
+      width: 248px;
+      height: 440px;
+      border-radius: var(--sc-radius-md);
+      overflow: hidden;
+      background: linear-gradient(155deg, var(--sc-bg) 0%, var(--sc-bg-end) 100%);
+      color: var(--sc-text-color);
+      border: 2px solid var(--border-strong);
+      box-shadow: 0 20px 44px rgba(2, 6, 23, 0.6);
+      transition: width 0.22s var(--sc-motion-ease), height 0.22s var(--sc-motion-ease), border-radius 0.22s ease;
+      direction: ltr;
+    }
+
+    .studio-live-stage.aspect-9-16 {
+      width: 248px;
+      height: 440px;
+    }
+
+    .studio-live-stage.aspect-16-9 {
+      width: 100%;
+      max-width: 368px;
+      height: 207px;
+    }
+
+    .studio-live-stage.aspect-1-1 {
+      width: 300px;
+      height: 300px;
+    }
+
+    .studio-live-stage.aspect-4-5 {
+      width: 272px;
+      height: 340px;
+    }
+
+    .studio-stage-grid-bg {
+      position: absolute;
+      inset: 0;
+      background-image:
+        linear-gradient(to right, rgba(255, 255, 255, 0.05) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(255, 255, 255, 0.05) 1px, transparent 1px);
+      background-size: 24px 24px;
+      pointer-events: none;
+    }
+
+    .studio-safezone-box {
+      position: absolute;
+      border: 1.5px dashed rgba(16, 185, 129, 0.9);
+      background: rgba(16, 185, 129, 0.06);
+      border-radius: 6px;
+      pointer-events: none;
+      z-index: 4;
+      transition: all 0.2s ease;
+    }
+
+    .studio-safezone-tag {
+      position: absolute;
+      top: 3px;
+      left: 5px;
+      font-size: 9px;
+      font-family: var(--font-mono);
+      background: rgba(2, 6, 23, 0.78);
+      color: #34d399;
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    .studio-stage-chrome {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      z-index: 5;
+    }
+
+    .chrome-vertical-actions {
+      position: absolute;
+      right: 8px;
+      bottom: 84px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      align-items: center;
+    }
+
+    .chrome-dot-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 999px;
+      background: rgba(2, 6, 23, 0.56);
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      color: #f8fafc;
+      font-size: 9px;
+      font-family: var(--font-mono);
+      display: grid;
+      place-items: center;
+    }
+
+    .chrome-bottom-meta {
+      position: absolute;
+      left: 10px;
+      right: 42px;
+      bottom: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      direction: rtl;
+      text-align: right;
+    }
+
+    .chrome-meta-bar {
+      height: 7px;
+      border-radius: 999px;
+      background: rgba(248, 250, 252, 0.34);
+    }
+
+    .chrome-landscape-bar {
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      bottom: 8px;
+      height: 20px;
+      border-radius: 6px;
+      background: rgba(2, 6, 23, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.16);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 8px;
+      font-size: 9px;
+      font-family: var(--font-mono);
+      color: #e2e8f0;
+    }
+
+    .chrome-feed-bar {
+      position: absolute;
+      left: 8px;
+      right: 8px;
+      bottom: 8px;
+      height: 22px;
+      border-radius: 6px;
+      background: rgba(2, 6, 23, 0.65);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 8px;
+      font-size: 9px;
+      font-family: var(--font-mono);
+      color: #e2e8f0;
+    }
+
+    .studio-stage-scene {
+      position: absolute;
+      inset: 14% 9% 22% 9%;
+      z-index: 3;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 8px;
+      direction: rtl;
+      text-align: right;
+    }
+
+    .studio-stage-scene-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .studio-stage-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      background: var(--sc-surface);
+      color: var(--sc-primary);
+      border: 1px solid var(--sc-primary);
+    }
+
+    .studio-stage-watermark {
+      font-size: 10px;
+      font-family: var(--font-mono);
+      color: var(--sc-text-muted);
+      background: rgba(2, 6, 23, 0.45);
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+
+    .studio-stage-card-visual {
+      background: color-mix(in srgb, var(--sc-surface) 84%, transparent);
+      border: 1px solid color-mix(in srgb, var(--sc-primary) 45%, transparent);
+      border-radius: var(--sc-radius-md);
+      padding: 10px 12px;
+      box-shadow: 0 8px 20px rgba(2, 6, 23, 0.25);
+    }
+
+    .studio-stage-headline {
+      margin: 0;
+      font-size: 13px;
+      font-weight: 800;
+      line-height: 1.55;
+      color: var(--sc-text-color);
+      font-family: var(--sc-font-headline);
+      letter-spacing: 0;
+      font-feature-settings: "liga" 1, "calt" 1;
+    }
+
+    .studio-stage-caption {
+      margin-top: auto;
+      padding: 7px 11px;
+      border-radius: var(--sc-radius-md);
+      text-align: center;
+      font-size: 13px;
+      font-weight: 800;
+      line-height: 1.65;
+      direction: rtl;
+      letter-spacing: 0;
+      font-feature-settings: "liga" 1, "calt" 1;
+      font-family: var(--sc-font-caption);
+      transition: all 0.16s ease;
+    }
+
+    .studio-stage-caption .caption-active-token {
+      padding: 1px 6px;
+      border-radius: 6px;
+      margin: 0 2px;
+      display: inline-block;
+    }
+
+    /* 5 Authentic RTL Persian Caption Presets (explicit letter-spacing: 0) */
+    .cap-preset-bold_gold_pill {
+      background: rgba(15, 23, 42, 0.88);
+      color: #f8fafc;
+      border: 1.5px solid #f59e0b;
+      box-shadow: 0 6px 18px rgba(245, 158, 11, 0.28);
+    }
+    .cap-preset-bold_gold_pill .caption-active-token {
+      background: #f59e0b;
+      color: #090d16;
+    }
+
+    .cap-preset-swiss_ink_box {
+      background: #f8fafc;
+      color: #0f172a;
+      border: 2px solid #0f172a;
+      border-radius: 6px;
+    }
+    .cap-preset-swiss_ink_box .caption-active-token {
+      background: #e11d48;
+      color: #ffffff;
+    }
+
+    .cap-preset-neon_outline {
+      background: rgba(9, 13, 22, 0.72);
+      color: #38bdf8;
+      border: 1.5px solid #38bdf8;
+      text-shadow: 0 0 10px rgba(56, 189, 248, 0.6);
+    }
+    .cap-preset-neon_outline .caption-active-token {
+      background: #22d3ee;
+      color: #04131c;
+      text-shadow: none;
+    }
+
+    .cap-preset-clean_glass {
+      background: rgba(255, 255, 255, 0.14);
+      color: #ffffff;
+      border: 1px solid rgba(255, 255, 255, 0.32);
+      backdrop-filter: blur(8px);
+    }
+    .cap-preset-clean_glass .caption-active-token {
+      background: var(--sc-active-word, #8b5cf6);
+      color: var(--sc-active-ink, #ffffff);
+    }
+
+    .cap-preset-comic_pop {
+      background: #facc15;
+      color: #111827;
+      border: 2px solid #111827;
+      box-shadow: 3px 3px 0 #111827;
+    }
+    .cap-preset-comic_pop .caption-active-token {
+      background: #111827;
+      color: #facc15;
+    }
+
+    .studio-stage-progress-track {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      height: 5px;
+      background: rgba(255, 255, 255, 0.15);
+      z-index: 6;
+    }
+
+    .studio-stage-progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--sc-primary), var(--sc-accent));
+      transition: width 0.08s linear;
+    }
+
+    /* Deterministic Frame Scrubber */
+    .studio-scrubber-bar {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: var(--bg-elev);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .studio-scrubber-controls {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .studio-scrubber-range {
+      flex: 1;
+      accent-color: var(--accent);
+      cursor: pointer;
+    }
+
+    /* Theme Picker Grid (8 visual mini-preview cards) */
+    .studio-theme-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+      gap: 10px;
+    }
+
+    .theme-mini-card {
+      text-align: right;
+      padding: 9px;
+      border-radius: 13px;
+      border: 1.5px solid var(--border);
+      background: var(--bg-elev);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      width: 100%;
+    }
+
+    .theme-mini-card[aria-pressed="true"] {
+      border-color: var(--accent);
+      box-shadow: var(--ring);
+    }
+
+    .theme-swatch-box {
+      height: 54px;
+      border-radius: 9px;
+      padding: 7px 8px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      border: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .theme-swatch-bar {
+      height: 6px;
+      width: 68%;
+      border-radius: 999px;
+    }
+
+    .theme-swatch-dots {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .swatch-dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 999px;
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      display: inline-block;
+    }
+
+    .theme-card-name {
+      font-size: 12.5px;
+      font-weight: 800;
+      color: var(--text);
+      line-height: 1.3;
+    }
+
+    .theme-card-family {
+      font-size: 10.5px;
+      color: var(--text-muted);
+    }
+
+    /* "ابج" Persian Caption Preset Grid */
+    .studio-caption-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+      gap: 10px;
+    }
+
+    .caption-preset-card {
+      padding: 10px;
+      border-radius: 12px;
+      border: 1.5px solid var(--border);
+      background: var(--bg-elev);
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      gap: 7px;
+      width: 100%;
+    }
+
+    .caption-preset-card[aria-pressed="true"] {
+      border-color: var(--accent);
+      box-shadow: var(--ring);
+    }
+
+    .caption-abj-sample {
+      padding: 10px 8px;
+      border-radius: 9px;
+      text-align: center;
+      direction: rtl;
+      letter-spacing: 0;
+      font-feature-settings: "liga" 1, "calt" 1;
+      font-weight: 800;
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .caption-abj-glyph {
+      font-size: 20px;
+      line-height: 1.3;
+      letter-spacing: 0;
+    }
+
+    .caption-abj-word {
+      font-size: 12px;
+      line-height: 1.4;
+      letter-spacing: 0;
+    }
+
+    /* Dual-Pane VIDEO.md Editor + Scene-Card Storyboard */
+    .studio-dual-pane {
+      display: grid;
+      grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
+      gap: 16px;
+      align-items: start;
+    }
+
+    @media (max-width: 900px) {
+      .studio-dual-pane {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .studio-videomd-textarea {
+      min-height: 310px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      unicode-bidi: plaintext;
+    }
+
+    .storyboard-card {
+      padding: 11px 13px;
+      border-radius: 12px;
+      border: 1.5px solid var(--border);
+      background: var(--bg-elev);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      width: 100%;
+      text-align: right;
+    }
+
+    .storyboard-card.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .storyboard-card-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+
+    .storyboard-card-text {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      line-height: 1.55;
+      letter-spacing: 0;
+      font-feature-settings: "liga" 1, "calt" 1;
+    }
+
+    /* Slide-Over Brand Kit & .zip Brand Pack Drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.65);
+      backdrop-filter: blur(4px);
+      z-index: 95;
+    }
+
+    .studio-drawer {
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      width: min(440px, 92vw);
+      background: var(--bg-card);
+      border-right: 1px solid var(--border-strong);
+      box-shadow: 14px 0 40px rgba(2, 6, 23, 0.55);
+      z-index: 96;
+      padding: 20px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      transform: translateX(-105%);
+      transition: transform 0.22s ease;
+    }
+
+    .studio-drawer.open {
+      transform: translateX(0);
+    }
   </style>
 </head>
 <body>
@@ -811,6 +1418,10 @@
       <button type="button" class="tab-btn" role="tab" id="tab-btn-persian" data-tab="persian" aria-selected="false" aria-controls="panel-persian">
         <span>استودیوی فارسی و دیکشنری</span>
         <span class="tab-sub mono">Persian &amp; Audio</span>
+      </button>
+      <button type="button" class="tab-btn" role="tab" id="tab-btn-studio-v2" data-tab="studio-v2" aria-selected="false" aria-controls="panel-studio-v2">
+        <span>استودیو بصری v2.0</span>
+        <span class="tab-sub mono">Studio v2.0</span>
       </button>
     </nav>
 
@@ -1210,7 +1821,217 @@
         </div>
       </div>
     </section>
+
+    <!-- TAB 6: Visual Studio v2.0 (6 Mobbin-Verified UX Patterns) -->
+    <section class="panel" id="panel-studio-v2" role="tabpanel" aria-labelledby="tab-btn-studio-v2">
+      <!-- Studio v2.0 Header Bar -->
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">استودیو بصری v2.0 — پیش‌نمایش زنده تم، Safe-Zone و استوری‌بورد</h2>
+            <p class="card-desc">انتخاب تم هم‌صحنه، شبیه‌ساز کادر پلتفرم‌ها، ادیتور دوپنلی VIDEO.md، پریست زیرنویس «ابج»، کشوی کیت برند و اسکرابر فریم دقیق</p>
+          </div>
+          <div class="row-actions">
+            <span class="badge accent mono" id="studio-active-theme-badge">blueprint_puppet</span>
+            <span class="badge cyan mono" id="studio-active-brandkit-badge">BrandKit: پیش‌فرض</span>
+            <button type="button" id="btn-open-brand-drawer" class="btn-primary" aria-controls="studio-brand-drawer" aria-expanded="false">کیت برند و پک .zip</button>
+            <button type="button" id="btn-studio-reload" aria-label="بارگذاری مجدد کاتالوگ استودیو">بروزرسانی کاتالوگ</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="spacer"></div>
+
+      <!-- Main Workspace: Sticky Live Stage + Theme/Caption Pickers -->
+      <div class="studio-v2-workspace">
+        <!-- Pattern 2 & 6: Aspect Switcher + Live Safe-Zone Simulator + Frame Scrubber -->
+        <div class="card studio-stage-card">
+          <div class="card-head">
+            <div>
+              <h3 class="card-title">پیش‌نمایش زنده کادر و Safe-Zone</h3>
+              <p class="card-desc" id="studio-stage-meta">۹:۱۶ • 1080×1920 • youtube_shorts</p>
+            </div>
+            <span class="badge ok mono" id="studio-scenes-count-badge">7 scenes</span>
+          </div>
+
+          <!-- Aspect Switcher Pills -->
+          <div class="studio-aspect-pills" id="studio-aspect-switcher" role="group" aria-label="انتخاب نسبت تصویر پلتفرم">
+            <button type="button" class="aspect-pill" data-aspect="9:16" aria-pressed="true">۹:۱۶ عمودی</button>
+            <button type="button" class="aspect-pill" data-aspect="16:9" aria-pressed="false">۱۶:۹ افقی</button>
+            <button type="button" class="aspect-pill" data-aspect="1:1" aria-pressed="false">۱:۱ مربعی</button>
+            <button type="button" class="aspect-pill" data-aspect="4:5" aria-pressed="false">۴:۵ فید</button>
+          </div>
+
+          <!-- Safe-Zone Profile Selector -->
+          <div class="field" style="margin-bottom: 12px;">
+            <label for="studio-safezone-select">پروفایل Safe-Zone و شبیه‌ساز رابط پلتفرم</label>
+            <select id="studio-safezone-select" aria-label="پروفایل Safe-Zone">
+              <option value="youtube_shorts">youtube_shorts (9:16)</option>
+              <option value="instagram_reels">instagram_reels (9:16)</option>
+              <option value="tiktok">tiktok (9:16)</option>
+              <option value="triple_safe">triple_safe (9:16)</option>
+              <option value="universal">universal (9:16)</option>
+              <option value="youtube_16x9">youtube_16x9 (16:9)</option>
+              <option value="aparat_16x9">aparat_16x9 (16:9)</option>
+              <option value="square_1x1">square_1x1 (1:1)</option>
+              <option value="instagram_feed_4x5">instagram_feed_4x5 (4:5)</option>
+            </select>
+          </div>
+
+          <!-- Embedded Live Stage -->
+          <div class="studio-stage-viewport">
+            <div class="studio-live-stage aspect-9-16" id="studio-live-stage" aria-label="صحنه زنده استودیو بصری">
+              <div class="studio-stage-grid-bg" aria-hidden="true"></div>
+              <div class="studio-safezone-box" id="studio-stage-safezone" aria-hidden="true">
+                <span class="studio-safezone-tag" id="studio-safezone-label">SAFE AREA</span>
+              </div>
+              <div class="studio-stage-chrome" id="studio-stage-chrome" aria-hidden="true"></div>
+              <div class="studio-stage-scene" id="studio-stage-scene">
+                <div class="studio-stage-scene-head">
+                  <span class="studio-stage-pill mono" id="studio-stage-scene-type">blueprint_puppet</span>
+                  <span class="studio-stage-watermark" id="studio-stage-watermark">@persiancraft</span>
+                </div>
+                <div class="studio-stage-card-visual">
+                  <p class="studio-stage-headline" id="studio-stage-headline">چرا معماری ماژولار PersianCraft ۶۰ فریم پایدار می‌دهد؟</p>
+                </div>
+                <div class="studio-stage-caption cap-preset-bold_gold_pill" id="studio-stage-caption">
+                  <span>ابج</span>
+                  <span> — </span>
+                  <span class="caption-active-token">پرشین‌کرفت</span>
+                </div>
+              </div>
+              <div class="studio-stage-progress-track" aria-hidden="true">
+                <div class="studio-stage-progress-fill" id="studio-stage-progress"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Pattern 6: Embedded Deterministic Frame Scrubber -->
+          <div class="studio-scrubber-bar">
+            <div class="studio-scrubber-controls">
+              <button type="button" id="btn-studio-play-toggle" class="btn-sm btn-primary" aria-pressed="false" aria-label="پخش یا توقف پیش‌نمایش">پخش</button>
+              <input type="range" id="studio-frame-scrubber" class="studio-scrubber-range" min="0" max="10000" step="50" value="0" aria-label="اسکرابر فریم تایم‌لاین استودیو" />
+            </div>
+            <div class="card-head" style="margin-bottom: 0;">
+              <span class="muted mono" id="studio-timecode-readout">00:00.00 / 00:10.00</span>
+              <span class="badge mono" id="studio-frame-readout">Beat b0 • f0</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Right Column: Theme Picker + Persian Caption Presets -->
+        <div class="grid">
+          <!-- Pattern 1: Same-Scene Theme Picker Grid -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">انتخاب تم هم‌صحنه (ThemePack v2.0)</h3>
+                <p class="card-desc">اعمال آنی توکن‌های DTCG رنگ، کنتراست و انحنا روی صحنه زنده بدون تغییر سناریو</p>
+              </div>
+              <span class="badge accent" id="studio-themes-count">۸ تم</span>
+            </div>
+            <div class="studio-theme-grid" id="studio-theme-grid" role="group" aria-label="انتخابگر تم‌های بصری">
+              <div class="empty">در حال بارگذاری تم‌ها...</div>
+            </div>
+          </div>
+
+          <!-- Pattern 4: "ابج" Persian Caption Preset Grid -->
+          <div class="card">
+            <div class="card-head">
+              <div>
+                <h3 class="card-title">پریست زیرنویس فارسی «ابج» (RTL Cursive Join)</h3>
+                <p class="card-desc">تضمین پیوستگی حروف فارسی بدون شکست (<span class="mono">letter-spacing: 0</span> و <span class="mono">liga</span>)</p>
+              </div>
+              <span class="badge cyan mono" id="studio-active-caption-badge">bold_gold_pill</span>
+            </div>
+            <div class="studio-caption-grid" id="studio-caption-presets" role="group" aria-label="پریست‌های زیرنویس فارسی">
+              <button type="button" class="caption-preset-card" data-caption-preset="bold_gold_pill" aria-pressed="true">
+                <span class="caption-abj-sample cap-preset-bold_gold_pill">
+                  <span class="caption-abj-glyph">ابج</span>
+                  <span class="caption-abj-word">پرشین‌کرفت</span>
+                </span>
+                <span class="theme-card-family mono">bold_gold_pill</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="spacer"></div>
+
+      <!-- Pattern 3: Dual-Pane VIDEO.md Script + Scene-Card Storyboard -->
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h3 class="card-title">ادیتور دوپنلی VIDEO.md و استوری‌بورد کارت‌های صحنه</h3>
+            <p class="card-desc">انتخاب کپسول ژانر، ویرایش زنده متن و بیت‌ها در چپ و همگام‌سازی خودکار کارت‌های صحنه در راست</p>
+          </div>
+          <div class="row-actions">
+            <span class="badge accent" id="studio-storyboard-count">۳ بیت</span>
+          </div>
+        </div>
+
+        <div class="studio-dual-pane">
+          <!-- Left Pane: Genre Capsule + Tone + VIDEO.md Editor -->
+          <div class="grid" style="gap: 10px;">
+            <div class="form-grid">
+              <div class="field">
+                <label for="studio-capsule-select">کپسول ژانر (Genre Capsule)</label>
+                <select id="studio-capsule-select" aria-label="انتخاب کپسول ژانر"></select>
+              </div>
+              <div class="field">
+                <label for="studio-tone-select">لحن فارسی (Tone Preset)</label>
+                <select id="studio-tone-select" aria-label="انتخاب لحن فارسی"></select>
+              </div>
+              <div class="field" style="justify-content: flex-end;">
+                <button type="button" id="btn-studio-apply-capsule" class="btn-cyan">بارگذاری الگوی کپسول</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="studio-videomd-editor">متن و ساختار <span class="mono">VIDEO.md</span></label>
+              <textarea id="studio-videomd-editor" class="studio-videomd-textarea" dir="auto" spellcheck="false" aria-label="ویرایشگر VIDEO.md"></textarea>
+            </div>
+          </div>
+
+          <!-- Right Pane: Visual Scene-Card Storyboard -->
+          <div class="grid" style="gap: 10px;">
+            <div class="kpi-label">کارت‌های صحنه استوری‌بورد (برای پرش تایم‌لاین کلیک کنید)</div>
+            <div class="list" id="studio-storyboard-cards" role="list" aria-label="کارت‌های استوری‌بورد"></div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
+
+  <!-- Pattern 5: 1-Click Brand Kit & Portable .zip Brand Pack Drawer -->
+  <div class="drawer-backdrop" id="studio-brand-drawer-backdrop" hidden></div>
+  <aside class="studio-drawer" id="studio-brand-drawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="studio-brand-drawer-title">
+    <div class="card-head" style="margin-bottom: 0;">
+      <div>
+        <h2 class="card-title" id="studio-brand-drawer-title">کیت برند و پک قابل‌حمل .zip</h2>
+        <p class="card-desc">همگام‌سازی فوری هویت کانال و خروجی Zero-Trust Brand Pack</p>
+      </div>
+      <button type="button" id="btn-close-brand-drawer" class="btn-sm" aria-label="بستن کشوی کیت برند">بستن</button>
+    </div>
+
+    <div class="field">
+      <div class="kpi-label">کیت‌های برند فعال (<span class="mono">/api/v1/brand-kits</span>)</div>
+      <div class="list" id="studio-drawer-brandkits-list">
+        <div class="empty">در حال بارگذاری کیت‌های برند...</div>
+      </div>
+    </div>
+
+    <div class="card" style="padding: 12px;">
+      <div class="card-head" style="margin-bottom: 8px;">
+        <div>
+          <h3 class="card-title" style="font-size: 13.5px;">خروجی پورتابل Brand Pack (.zip)</h3>
+          <p class="card-desc">دستور آماده با SHA-256 و اعتبارسنجی DTCG v2.0</p>
+        </div>
+        <button type="button" id="btn-copy-brandpack-cmd" class="btn-sm btn-cyan">کپی دستور</button>
+      </div>
+      <pre class="code-box ltr" id="studio-brandpack-cmd"></pre>
+    </div>
+  </aside>
 
   <!-- Operator Login Modal (HttpOnly Cookie + In-Memory CSRF Token) -->
   <div class="modal-backdrop" id="auth-modal" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
