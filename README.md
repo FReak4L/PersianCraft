@@ -73,7 +73,7 @@ All scenes run inside the single seekable Chrome CDP stage (`__PERSIANCRAFT_SEEK
 
 | Subsystem | Verified `v2.0` Implementation |
 | :--- | :--- |
-| **1-Hero-Shot Approval Gate** | `BEFORE_TTS_SPEND` hook blocks live cloud synthesis with HTTP `412` (`hero_approval_required`, `0` credits spent) until a `3x2` contact sheet is visually approved and bound to the project revision digest via atomic SQLite `BEGIN IMMEDIATE`. |
+| **1-Hero-Shot Approval Gate** | When enabled via `PipelineRunOptions(require_hero_approval=True)`, `spec.extensions["require_hero_approval"] = True` (default on all 5 Genre Capsules), or a `HookEvent.BEFORE_TTS_SPEND` subscriber, the gate blocks live cloud synthesis with HTTP `412` (`hero_approval_required`, `0` credits spent) until a `3x2` contact sheet is approved and bound to the project revision digest via atomic SQLite `BEGIN IMMEDIATE`. Projects that leave `require_hero_approval` disabled proceed directly to synthesis without HTTP `412`. |
 | **Zero-Dep Agency & Iranian Export** | `OpenTimelineExportProvider` emits pure-stdlib **`.otio` v0.16** (`Timeline.1` / `Clip.2` JSON) + **FCPXML 1.10** DTD (zero C++ wheels) for DaVinci Resolve, Premiere Pro, and Kdenlive. `MultiPlatformExportProvider` covers YouTube Shorts/16:9, Instagram Reels/Feed, TikTok, **Aparat** (`16:9`), and **Telegram Channel** (1024-char ZWNJ-safe caption). |
 | **Isolated Still-Only ONNX Matting** | `persiancraft/workers/onnx_matting.py` + `CommercialMattingProvider` run commercial-safe **`modnet`** (Apache-2.0, `4gb_safe`) and **`birefnet-general-lite`** (MIT, `6gb_studio`) strictly on still/keyframe images (`<= 4096x4096`, `<= 25 MiB`) with `enable_cpu_mem_arena=False`, CWE-367 `dir_fd` path hardening, CAS caching by `(image_sha256, model_id)`, and explicit block on non-commercial `bria-rmbg-2.0`. |
 | **Zero-Trust Brand Pack `.zip`** | `persiancraft/core/brand_pack.py` imports/exports portable theme + brand + asset `.zip` bundles under **7 archive guards** (CWE-22 path traversal, CWE-59 symlink/special-file rejection, encrypted-entry block, file-count cap `64`, per-member `10 MiB` & total `32 MiB` caps, `50x` decompression-ratio zip-bomb guard, and `defusedxml` SVG sanitization) verified by Hypothesis fuzzing. |
@@ -265,11 +265,12 @@ Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or your systemd unit (`config/runti
    openssl rand -hex 32 | tr -d '\n' | sudo systemd-creds encrypt \
      --name=session_secret - /etc/credstore.encrypted/persiancraft-session.cred
    ```
-2. **Install Dual-Unit Zero-Trust `systemd` Services:** Copy [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (`InaccessiblePaths` blocks Chrome/FFmpeg) and [deploy/persiancraft-render.service](deploy/persiancraft-render.service) (`PrivateNetwork=yes`, `MemoryMax=3.2G`) to `/etc/systemd/system/`, verify directory ownership on `data/`, `assets/`, and `backups/`, then run:
+2. **Install Dual-Unit Zero-Trust `systemd` Services:** Copy [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (`InaccessiblePaths` blocks Chrome/FFmpeg) and [deploy/persiancraft-render.service](deploy/persiancraft-render.service) (`PrivateNetwork=yes`, shipped default `PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio` and `MemoryMax=3.2G`) to `/etc/systemd/system/`, verify directory ownership on `data/`, `assets/`, and `backups/`, then run:
    ```bash
    sudo systemctl daemon-reload
    sudo systemctl enable --now persiancraft-api.service persiancraft-render.service
    ```
+   > **4 GiB VPS Override Required:** Setting `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe` alone does **not** override the shipped `6gb_studio` / `MemoryMax=3.2G` settings in `deploy/persiancraft-render.service`. On a 4 GiB host, install a systemd drop-in (`sudo systemctl edit persiancraft-render.service`) setting both `Environment=PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe` and `MemoryMax=2.2G`, then reload and restart.
 3. **Configure Caddy HTTPS:** Import [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet) with your domain (TLS 1.3, `50MB` max upload, strict CSP/HSTS/`nosniff`, forwarding `X-Real-IP` to `127.0.0.1:8765`; `/metrics` stays blocked to non-loopback callers).
 4. **Verify Readiness & Smoke Test (0 Credits):**
    ```bash

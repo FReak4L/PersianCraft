@@ -1008,12 +1008,35 @@ class MarkdownVideoDirector:
         if not tts_text.strip():
             tts_text = display_text
 
+        parsed_scene_props: dict[str, Any] | None = None
+        if "scene_props" in fields and fields["scene_props"].strip():
+            parsed_scene_props = _parse_json_dict(
+                fields["scene_props"], f"beat[{beat_id}].scene_props"
+            )
+
         scene_type_raw = fields.get("scene_type")
-        scene_type = (
-            _parse_text_field(scene_type_raw)
-            if scene_type_raw is not None and scene_type_raw.strip()
-            else (capsule.default_scene_type if capsule else "blueprint_puppet")
-        )
+        if scene_type_raw is not None and scene_type_raw.strip():
+            scene_type = _parse_text_field(scene_type_raw)
+        elif capsule is not None:
+            has_comparison_props = isinstance(parsed_scene_props, dict) and any(
+                k in parsed_scene_props
+                for k in (
+                    "slot_a",
+                    "slot_b",
+                    "left",
+                    "right",
+                    "before",
+                    "after",
+                    "left_title",
+                    "right_title",
+                )
+            )
+            if capsule.id == "product_showcase" and has_comparison_props:
+                scene_type = "split_compare"
+            else:
+                scene_type = capsule.default_scene_type
+        else:
+            scene_type = "blueprint_puppet"
 
         duration_raw = fields.get("duration_ms")
         if duration_raw is None:
@@ -1071,10 +1094,8 @@ class MarkdownVideoDirector:
             beat_data["voice_id_override"] = _parse_text_field(fields["voice_id_override"])
         if "camera_preset" in fields and fields["camera_preset"].strip():
             beat_data["camera_preset"] = _parse_text_field(fields["camera_preset"])
-        if "scene_props" in fields and fields["scene_props"].strip():
-            beat_data["scene_props"] = _parse_json_dict(
-                fields["scene_props"], f"beat[{beat_id}].scene_props"
-            )
+        if parsed_scene_props is not None:
+            beat_data["scene_props"] = parsed_scene_props
         if "puppet_state" in fields and fields["puppet_state"].strip():
             beat_data["puppet_state"] = _parse_json_dict(
                 fields["puppet_state"], f"beat[{beat_id}].puppet_state"

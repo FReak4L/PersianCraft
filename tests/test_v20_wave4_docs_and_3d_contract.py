@@ -196,6 +196,11 @@ def test_readme_documents_all_scene_types_and_valid_doc_links() -> None:
     for rel_target in rel_links:
         assert (REPO_ROOT / rel_target).is_file(), f"Broken README link: {rel_target}"
 
+    # PR #22 CR #4 & #5: README states when hero approval applies & 4 GiB systemd overrides
+    assert "require_hero_approval=True" in readme_text
+    assert "systemctl edit persiancraft-render.service" in readme_text
+    assert "MemoryMax=2.2G" in readme_text
+
 
 # ---------------------------------------------------------------------------
 # C. End-to-End Offline 3D Plate Ingestion Contract (UserUploadMediaProvider)

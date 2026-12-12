@@ -256,3 +256,39 @@ def test_app_js_node_check_oxlint_and_zero_unsafe_innerhtml() -> None:
         assert "0 warnings and 0 errors" in combined, (
             f"Expected 0 warnings and 0 errors:\n{combined}"
         )
+
+
+def test_app_js_parses_bullet_display_fields_and_passes_brand_kit_in_export_cmd() -> None:
+    """PR #22 CR #2 & #3: parseStudioVideoMd decodes '- display:' and export cmd passes kit."""
+    js_text = _APP_JS.read_text(encoding="utf-8")
+    assert "decodeStudioVideoMdScalar" in js_text
+    assert "brand_kit=kit" in js_text
+    assert "BrandKitSpec.model_validate_json" in js_text
+
+    # Execute parseStudioVideoMd directly in Node to prove official VIDEO.md bullets parse cleanly
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    start_idx = js_text.index("function parseFiniteInt(")
+    end_idx = js_text.index("function getStudioThemes(")
+    snippet = js_text[start_idx:end_idx]
+    test_script = (
+        snippet
+        + "\n"
+        + 'const md = "---\\nid: demo\\n---\\n\\n## Beat b0 [hook]\\n'
+        + '- scene_type: kinetic_typo\\n- display: \\"سلام پرشین‌کرفت: نسخه ۲\\"\\n'
+        + '## Beat b1\\n- display_text: ساده فارسی\\n";\n'
+        + "const parsed = parseStudioVideoMd(md);\n"
+        + "console.log(JSON.stringify(parsed));\n"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [node_bin, "-e", test_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Node parseStudioVideoMd failed: {proc.stderr}"
+    import json
+
+    parsed = json.loads(proc.stdout)
+    assert parsed["beats"][0]["display_text"] == "سلام پرشین‌کرفت: نسخه ۲"
+    assert parsed["beats"][1]["display_text"] == "ساده فارسی"

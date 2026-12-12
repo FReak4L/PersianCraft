@@ -1583,6 +1583,27 @@ function formatStudioTimecode(ms) {
   );
 }
 
+function decodeStudioVideoMdScalar(rawValue) {
+  const trimmed = String(rawValue || "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") {
+        return parsed;
+      }
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
 function parseStudioVideoMd(rawText) {
   const lines = String(rawText ?? "").split(/\r?\n/);
   const beats = [];
@@ -1642,18 +1663,18 @@ function parseStudioVideoMd(rawText) {
     }
 
     if (trimmed.startsWith("- scene_type:")) {
-      current.scene_type = trimmed.slice("- scene_type:".length).trim() || current.scene_type;
+      current.scene_type =
+        decodeStudioVideoMdScalar(trimmed.slice("- scene_type:".length)) || current.scene_type;
     } else if (trimmed.startsWith("- transition_in:")) {
       current.transition_in =
-        trimmed.slice("- transition_in:".length).trim() || current.transition_in;
-    } else if (trimmed.startsWith("- duration_ms:")) {
-      current.target_duration_ms = parseFiniteInt(
-        trimmed.slice("- duration_ms:".length).trim(),
-        2600,
-      );
-    } else if (/^Display\s*:/i.test(trimmed)) {
+        decodeStudioVideoMdScalar(trimmed.slice("- transition_in:".length)) ||
+        current.transition_in;
+    } else if (trimmed.startsWith("- duration_ms:") || trimmed.startsWith("- target_duration_ms:")) {
       const idx = trimmed.indexOf(":");
-      const text = trimmed.slice(idx + 1).trim();
+      current.target_duration_ms = parseFiniteInt(trimmed.slice(idx + 1).trim(), 2600);
+    } else if (/^(?:-\s*)?(?:display|display_text)\s*:/i.test(trimmed)) {
+      const idx = trimmed.indexOf(":");
+      const text = decodeStudioVideoMdScalar(trimmed.slice(idx + 1));
       if (text) {
         current.displayLines.push(text);
       }
@@ -2309,20 +2330,35 @@ function updateStudioBrandPackCmd() {
   }
   const themeId = state.studio.selectedThemeId || "blueprint_puppet";
   const capId = state.studio.selectedCapsuleId || "persian_explainer";
-  const kitId = state.studio.activeBrandKitId || "channel_brand_pack";
-  const safePackId = kitId.replace(/[^a-z0-9_-]/gi, "_").toLowerCase();
-  const cmd = [
+  const activeKitId = state.studio.activeBrandKitId || "";
+  const safePackId = (activeKitId || "channel_brand_pack")
+    .replace(/[^a-z0-9_-]/gi, "_")
+    .toLowerCase();
+  const safeKitLiteral = activeKitId.replace(/[^a-z0-9_-]/gi, "_");
+  const lines = [
     "python -c \"from pathlib import Path;",
     "from persiancraft.core.brand_pack import export_brand_pack_zip;",
+  ];
+  if (safeKitLiteral) {
+    lines.push(
+      "from persiancraft.core.container import build_container;",
+      "from persiancraft.core.domain import BrandKitSpec;",
+      "c = build_container();",
+      "row = c.db.get_brand_kit('" + safeKitLiteral + "');",
+      "kit = BrandKitSpec.model_validate_json(row['spec_json']) if row else None;",
+    );
+  }
+  lines.push(
     "export_brand_pack_zip(",
     "  Path('exports/" + safePackId + ".zip'),",
     "  pack_id='" + safePackId + "',",
     "  name='" + safePackId + "',",
     "  theme_pack='" + themeId + "',",
     "  genre_capsule='" + capId + "',",
+    ...(safeKitLiteral ? ["  brand_kit=kit,"] : []),
     ")\"",
-  ].join("\n");
-  pre.textContent = cmd;
+  );
+  pre.textContent = lines.join("\n");
 }
 
 function applyBrandKitToStudio(kit) {
