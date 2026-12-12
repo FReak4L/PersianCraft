@@ -10,6 +10,7 @@ import * as photoKenburns from "./photo_kenburns.mjs";
 import * as splitCompare from "./split_compare.mjs";
 import * as dataKpiChart from "./data_kpi_chart.mjs";
 import * as whiteboardStroke from "./whiteboard_stroke.mjs";
+import * as depthCutout from "./depth_cutout.mjs";
 
 export const SCENE_TYPES = Object.freeze([
   "blueprint_puppet",
@@ -18,6 +19,7 @@ export const SCENE_TYPES = Object.freeze([
   "split_compare",
   "data_kpi_chart",
   "whiteboard_stroke",
+  "depth_cutout",
 ]);
 
 export const SUPPORTED_TRANSITIONS = Object.freeze([
@@ -35,6 +37,7 @@ export const SCENE_REGISTRY = Object.freeze({
   split_compare: splitCompare,
   data_kpi_chart: dataKpiChart,
   whiteboard_stroke: whiteboardStroke,
+  depth_cutout: depthCutout,
 });
 
 export const SceneRegistry = SCENE_REGISTRY;

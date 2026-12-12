@@ -362,12 +362,12 @@ async def test_full_agentic_workflow_end_to_end(
         assert cloned["project_id"] == "proj_mcp_json_clone"
         assert cloned["beat_count"] == 2
 
-        # Step 10a: catalog_list returns 8 themes, 5 capsules, 6 scenes, 5 tones, and plugins
+        # Step 10a: catalog_list returns 8 themes, 5 capsules, 7 scenes, 5 tones, and plugins
         catalog = await toolset.catalog_list(kind="all")
         assert catalog["ok"] is True
         assert len(catalog["themes"]) == 8
         assert len(catalog["capsules"]) == 5
-        assert len(catalog["scenes"]) == 6
+        assert len(catalog["scenes"]) == 7
         assert len(catalog["tones"]) == 5
         assert len(catalog["plugins"]) >= 9
 

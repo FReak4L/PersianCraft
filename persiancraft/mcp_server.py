@@ -57,6 +57,7 @@ from persiancraft.pipeline.runner import (
     _apply_aspect_ratio_override,
 )
 from persiancraft.providers.director.adapters import MarkdownVideoDirector
+from persiancraft.providers.export.adapters import resolve_publish_sheet_exporter
 from persiancraft.providers.render.cdp_ffmpeg import _validate_preview_timestamps
 
 TOOL_NAMES: tuple[str, ...] = (
@@ -848,7 +849,13 @@ class PersianCraftMcpToolset:
                 ad_campaign=ad_campaign,
                 safe_zones_path=self.container.safe_zones_path(),
             )
-            export_plugin: Any = self.container.registry.resolve(PluginKind.EXPORT)
+            export_plugin = resolve_publish_sheet_exporter(self.container.registry)
+            if export_plugin is None:
+                return self._error_response(
+                    "export_provider_unavailable",
+                    "No publish-sheet export provider is enabled",
+                    status_code=400,
+                )
             manifest = await asyncio.to_thread(
                 export_plugin.build_export_manifest,
                 effective_spec,
