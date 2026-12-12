@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import ipaddress
 import re
 import time
 import urllib.parse
 import weakref
-from collections.abc import Mapping
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
@@ -21,7 +23,13 @@ from persiancraft.core.persian import strip_audio_tags
 from persiancraft.core.settings import Settings
 
 _STITCHING_SUPPORTED_MODELS = frozenset(
-    {"eleven_v4", "eleven_v4_turbo", "eleven_multilingual_v2"}
+    {
+        "eleven_v4",
+        "eleven_v4_turbo",
+        "eleven_multilingual_v2",
+        "eleven_flash_v2_5",
+        "eleven_turbo_v2_5",
+    }
 )
 _SSML_BREAK_RE = re.compile(r"(?i)<break\b[^<>]*/?>")
 _INLINE_AUDIO_TAG_RE = re.compile(r"\[[^\[\]\n]{1,80}\]")
@@ -78,6 +86,9 @@ _LOOP_SEMAPHORES: weakref.WeakKeyDictionary[
     asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]
 ] = weakref.WeakKeyDictionary()
 _FALLBACK_SEMAPHORES: dict[str, asyncio.Semaphore] = {}
+_HELD_PRODUCT_SEMAPHORES: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar(
+    "_HELD_PRODUCT_SEMAPHORES", default=frozenset()
+)
 
 __all__ = [
     "DEFAULT_AUDIO_EFFECT_IDS",
@@ -95,12 +106,24 @@ __all__ = [
     "build_pronunciation_rules_payload",
     "clamp_v3_stability",
     "get_product_semaphore",
+    "hold_product_semaphore",
     "is_legacy_voice_id",
     "parse_response_telemetry",
+    "supports_request_stitching",
     "validate_allowed_ips_config",
     "validate_elevenlabs_base_url",
     "validate_voice_id",
 ]
+
+
+def supports_request_stitching(model_id: str) -> bool:
+    """Return True if the ElevenLabs model supports previous_request_ids stitching."""
+    cleaned = (model_id or "").strip().lower()
+    if not cleaned or cleaned.startswith("eleven_v3"):
+        return False
+    return cleaned in _STITCHING_SUPPORTED_MODELS or cleaned.startswith(
+        ("eleven_v4", "eleven_flash", "eleven_turbo")
+    )
 
 
 _clamp_v3_stability = clamp_v3_stability
@@ -361,6 +384,22 @@ def get_product_semaphore(product: str) -> asyncio.Semaphore:
     return sem
 
 
+@asynccontextmanager
+async def hold_product_semaphore(product: str) -> AsyncGenerator[None]:
+    """Acquire per-product semaphore re-entrantly within the current asyncio Task."""
+    key = product.strip().lower()
+    held = _HELD_PRODUCT_SEMAPHORES.get()
+    if key in held:
+        yield
+        return
+    async with get_product_semaphore(key):
+        token = _HELD_PRODUCT_SEMAPHORES.set(held | {key})
+        try:
+            yield
+        finally:
+            _HELD_PRODUCT_SEMAPHORES.reset(token)
+
+
 def _parse_optional_int(value: str | None) -> int | None:
     if value is None:
         return None
@@ -378,7 +417,7 @@ def parse_response_telemetry(headers: Mapping[str, str]) -> dict[str, Any]:
     lowered = {str(k).lower(): str(v) for k, v in headers.items()}
     return {
         "character_cost": _parse_optional_int(lowered.get("character-cost")),
-        "request_id": lowered.get("request-id", "").strip(),
+        "request_id": (lowered.get("request-id") or lowered.get("x-request-id") or "").strip(),
         "current_concurrent_requests": _parse_optional_int(
             lowered.get("current-concurrent-requests")
         ),
@@ -391,8 +430,13 @@ def parse_response_telemetry(headers: Mapping[str, str]) -> dict[str, Any]:
 class ElevenLabsRestVoiceProvider:
     """Primary cloud VoiceProvider targeting ElevenLabs REST v4/v4_turbo/v3 APIs."""
 
-    def __init__(self, settings: Settings | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
         self._settings = settings or Settings()
+        self._http_client: httpx.AsyncClient | None = http_client
         self.manifest = PluginManifest(
             id="elevenlabs_rest",
             kind=PluginKind.VOICE,
@@ -424,6 +468,20 @@ class ElevenLabsRestVoiceProvider:
             },
             description="ElevenLabs REST v4/v4_turbo TTS with timestamps, dialogue, and SFX v3.",
         )
+
+    def set_http_client(self, client: httpx.AsyncClient | None) -> None:
+        """Attach or replace the lifespan-managed pooled httpx.AsyncClient."""
+        self._http_client = client
+
+    def _get_reusable_client(
+        self,
+        explicit_client: httpx.AsyncClient | None = None,
+    ) -> httpx.AsyncClient | None:
+        if explicit_client is not None:
+            return explicit_client
+        if self._http_client is not None and not self._http_client.is_closed:
+            return self._http_client
+        return None
 
     def healthcheck(self) -> dict[str, Any]:
         api_key_present = self._settings.get_elevenlabs_api_key() is not None
@@ -586,13 +644,17 @@ class ElevenLabsRestVoiceProvider:
         if config.seed is not None:
             payload["seed"] = int(config.seed)
 
-        # Bidirectional request stitching ONLY on eleven_v4 / eleven_v4_turbo /
-        # eleven_multilingual_v2, NEVER on eleven_v3.
-        if not is_v3 and model_id in _STITCHING_SUPPORTED_MODELS:
+        # Bidirectional request stitching ONLY on models that support it
+        # (eleven_v4*, eleven_multilingual_v2, eleven_flash*, eleven_turbo*), NEVER on eleven_v3*.
+        if supports_request_stitching(model_id):
             if previous_request_ids:
-                payload["previous_request_ids"] = list(previous_request_ids)[:3]
+                cleaned_prev = [rid for rid in previous_request_ids if rid]
+                if cleaned_prev:
+                    payload["previous_request_ids"] = cleaned_prev[:3]
             if next_request_ids:
-                payload["next_request_ids"] = list(next_request_ids)[:3]
+                cleaned_next = [rid for rid in next_request_ids if rid]
+                if cleaned_next:
+                    payload["next_request_ids"] = cleaned_next[:3]
 
         if pronunciation_dictionary_locators:
             payload["pronunciation_dictionary_locators"] = list(pronunciation_dictionary_locators)[
@@ -661,8 +723,9 @@ class ElevenLabsRestVoiceProvider:
         url = f"{base_url}/v1/audio-effects/catalog"
         headers = {"xi-api-key": resolved_key, "Accept": "application/json"}
 
-        if client is not None:
-            resp = await client.get(url, headers=headers)
+        active_client = self._get_reusable_client(client)
+        if active_client is not None:
+            resp = await active_client.get(url, headers=headers)
         else:
             async with httpx.AsyncClient(timeout=30.0) as owned_client:
                 resp = await owned_client.get(url, headers=headers)
@@ -727,8 +790,9 @@ class ElevenLabsRestVoiceProvider:
             "Accept": "*/*",
         }
 
-        if client is not None:
-            resp = await client.post(url, json=payload, headers=headers)
+        active_client = self._get_reusable_client(client)
+        if active_client is not None:
+            resp = await active_client.post(url, json=payload, headers=headers)
         else:
             async with httpx.AsyncClient(timeout=60.0) as owned_client:
                 resp = await owned_client.post(url, json=payload, headers=headers)
@@ -761,8 +825,9 @@ class ElevenLabsRestVoiceProvider:
             "Accept": "application/json",
         }
 
-        if client is not None:
-            resp = await client.post(url, json=payload, headers=headers)
+        active_client = self._get_reusable_client(client)
+        if active_client is not None:
+            resp = await active_client.post(url, json=payload, headers=headers)
         else:
             async with httpx.AsyncClient(timeout=30.0) as owned_client:
                 resp = await owned_client.post(url, json=payload, headers=headers)
@@ -911,6 +976,8 @@ class ElevenLabsRestVoiceProvider:
         prefer_mp3_stereo: bool = False,
         allow_legacy_voice: bool = False,
         client: httpx.AsyncClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
         """Synthesize an AudioBlockSpec via ElevenLabs /with-timestamps REST API."""
         resolved_key = self._resolve_api_key(api_key)
@@ -936,10 +1003,15 @@ class ElevenLabsRestVoiceProvider:
             with_timestamps=True,
             output_format=output_format,
         )
+        cleaned_prev_ids = (
+            [rid for rid in previous_request_ids if rid][-3:]
+            if previous_request_ids
+            else None
+        )
         payload = self.build_tts_payload(
             block.combined_tts_text,
             effective_cfg,
-            previous_request_ids=previous_request_ids,
+            previous_request_ids=cleaned_prev_ids,
             next_request_ids=next_request_ids,
             pronunciation_dictionary_locators=pronunciation_dictionary_locators,
             effects_spec=effects_spec,
@@ -952,11 +1024,14 @@ class ElevenLabsRestVoiceProvider:
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
-        async with get_product_semaphore("tts"):
-            if client is not None:
-                resp = await client.post(url, json=payload, headers=headers)
+        active_client = None if transport is not None else self._get_reusable_client(client)
+        async with hold_product_semaphore("tts"):
+            if active_client is not None:
+                resp = await active_client.post(url, json=payload, headers=headers)
             else:
-                async with httpx.AsyncClient(timeout=60.0) as owned_client:
+                async with httpx.AsyncClient(
+                    timeout=60.0, transport=transport
+                ) as owned_client:
                     resp = await owned_client.post(url, json=payload, headers=headers)
         resp.raise_for_status()
         body = resp.json()
@@ -976,7 +1051,12 @@ class ElevenLabsRestVoiceProvider:
         else:
             credits_spent = self.estimate_credits(block.combined_tts_text, effective_model)
 
-        request_id = telemetry["request_id"] or str(body.get("request_id") or "")
+        request_id = (
+            resp.headers.get("request-id")
+            or resp.headers.get("x-request-id")
+            or telemetry["request_id"]
+            or str(body.get("request_id") or "")
+        ).strip()
         return {
             "audio_bytes": audio_bytes,
             "alignment": alignment,
@@ -1007,8 +1087,12 @@ class ElevenLabsRestVoiceProvider:
             "Content-Type": "application/json",
             "Accept": "application/octet-stream",
         }
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(url, json=payload, headers=headers)
+        active_client = self._get_reusable_client()
+        if active_client is not None:
+            resp = await active_client.post(url, json=payload, headers=headers, timeout=15.0)
+        else:
+            async with httpx.AsyncClient(timeout=15.0) as owned_client:
+                resp = await owned_client.post(url, json=payload, headers=headers)
         char_cost_raw = resp.headers.get("character-cost")
         char_cost = int(char_cost_raw) if char_cost_raw and char_cost_raw.isdigit() else None
         return {

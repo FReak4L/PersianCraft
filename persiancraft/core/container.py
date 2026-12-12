@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from persiancraft.compositor.graph import CompositionGraphBuilder
 from persiancraft.compositor.linter import ProjectLinter
+from persiancraft.core import security as security_mod
 from persiancraft.core.cas import ContentAddressableStore
 from persiancraft.core.db import Database
 from persiancraft.core.domain import PluginKind
@@ -26,6 +31,14 @@ from persiancraft.core.settings import Settings
 from persiancraft.providers.builtin import register_builtin_plugins
 
 
+def _build_default_http_client() -> httpx.AsyncClient:
+    """Create the shared lifespan-managed httpx.AsyncClient connection pool."""
+    return httpx.AsyncClient(
+        limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
+        timeout=httpx.Timeout(30.0),
+    )
+
+
 @dataclass
 class StudioContainer:
     """Single clean composition root for API, CLI, and test suites."""
@@ -39,6 +52,7 @@ class StudioContainer:
     governor: ResourceGovernor
     compositor: CompositionGraphBuilder
     linter: ProjectLinter
+    http_client: httpx.AsyncClient = field(default_factory=_build_default_http_client)
 
     def safe_zones_path(self) -> Path:
         return self.settings.resolved_config_dir() / "safe_zones.json"
@@ -54,6 +68,21 @@ class StudioContainer:
         if not path.is_file():
             return {}
         return json.loads(path.read_text(encoding="utf-8"))
+
+    async def aclose(self) -> None:
+        """Idempotently close shared HTTP pool, DB connections, and DNS executor."""
+        if not self.http_client.is_closed:
+            await self.http_client.aclose()
+        close_all = getattr(self.db, "close_all", None)
+        if callable(close_all):
+            result = close_all()
+            if inspect.isawaitable(result):
+                await result
+        shutdown_dns = getattr(security_mod, "shutdown_dns_executor", None)
+        if callable(shutdown_dns):
+            result = shutdown_dns()
+            if inspect.isawaitable(result):
+                await result
 
 
 def build_container(settings: Settings | None = None) -> StudioContainer:
@@ -95,8 +124,16 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
 
     db = Database(cfg.resolved_db_path())
     set_revocation_store(db)
+    http_client = _build_default_http_client()
     registry = PluginRegistry()
     register_builtin_plugins(registry, cfg)
+
+    # Wire shared lifespan-managed httpx.AsyncClient into supporting voice providers.
+    for manifest in registry.list_manifests(kind=PluginKind.VOICE, enabled_only=False):
+        plugin = registry.get(manifest.id)
+        set_http_client = getattr(plugin, "set_http_client", None)
+        if callable(set_http_client):
+            set_http_client(http_client)
 
     hooks = HookBus()
     ledger = CreditLedger(db, cfg)
@@ -110,10 +147,11 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
             governor.register_evictable_cache(plugin.manifest.id, evict_fn)
 
     # Subscribe built-in non-intrusive audit hook on audio commit & composition.
-    def _audit_compose(payload: dict[str, Any]) -> dict[str, Any]:
+    async def _audit_compose(payload: dict[str, Any]) -> dict[str, Any]:
         project_id = payload.get("project_id")
         if project_id:
-            db.append_audit_log(
+            await asyncio.to_thread(
+                db.append_audit_log,
                 "system",
                 "compose_layers",
                 target=str(project_id),
@@ -150,4 +188,5 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         governor=governor,
         compositor=CompositionGraphBuilder(),
         linter=ProjectLinter(rules=linter_rules),
+        http_client=http_client,
     )

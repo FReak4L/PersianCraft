@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Annotated, Any
 
@@ -133,7 +134,9 @@ async def compose_project_layers(
     container: ContainerDep,
     _op: OperatorDep,
 ) -> dict:
-    spec, brand_kit, ad_campaign = _load_project_context(container, project_id)
+    spec, brand_kit, ad_campaign = await asyncio.to_thread(
+        _load_project_context, container, project_id
+    )
     before_payload, _errs = await container.hooks.emit(
         HookEvent.BEFORE_COMPOSE_LAYERS,
         {
@@ -165,7 +168,8 @@ async def compose_project_layers(
         else spec
     )
 
-    graph = container.compositor.compile(
+    graph = await asyncio.to_thread(
+        container.compositor.compile,
         effective_spec,
         brand_kit=brand_kit,
         ad_campaign=ad_campaign,

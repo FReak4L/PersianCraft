@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, status
@@ -144,12 +145,18 @@ def get_persian_tones(_op: OperatorDep) -> dict:
     return {"count": len(presets), "tones": presets}
 
 
+@lru_cache(maxsize=1)
+def _get_persian_text_pipeline() -> PersianTextPipeline:
+    """Return a cached, thread-safe singleton PersianTextPipeline instance."""
+    return PersianTextPipeline()
+
+
 @router.post("/persian/prepare")
 def prepare_persian_tracks(
     body: PersianPrepareRequest,
     _op: OperatorDep,
 ) -> dict:
-    pipeline = PersianTextPipeline()
+    pipeline = _get_persian_text_pipeline()
     try:
         display_out, tts_out, report = pipeline.prepare(
             body.display_text,

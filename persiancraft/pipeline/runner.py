@@ -39,6 +39,10 @@ from persiancraft.core.hooks import HookEvent
 from persiancraft.core.ledger import CreditGovernorError, KillSwitchActiveError
 from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.providers.audio.master import resolve_effective_post_atempo
+from persiancraft.providers.voice.elevenlabs_rest import (
+    hold_product_semaphore,
+    supports_request_stitching,
+)
 
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -110,6 +114,7 @@ class PipelineRunOptions(BaseModel):
     job_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
     include_clean_plate: bool = False
     include_hook_ab: bool = False
+    stitch_prosody: bool = True
 
 
 class PipelineRunResult(BaseModel):
@@ -197,6 +202,9 @@ def _normalize_synthesis_output(
         ext_val = _sanitize_cas_ext(str(raw_ext))
         meta_val = raw.get("meta")
         meta_dict = dict(meta_val) if isinstance(meta_val, dict) else {}
+        raw_req_id = raw.get("request_id")
+        if isinstance(raw_req_id, str) and raw_req_id.strip():
+            meta_dict.setdefault("request_id", raw_req_id.strip())
         return bytes(audio_b), alignment_dict, int(credits_val), ext_val, meta_dict
 
     raise PipelineExecutionError(
@@ -322,6 +330,21 @@ class ModularPipelineRunner:
             stage=stage.value,
             idempotency_key=idempotency_key,
             payload=safe_payload,
+        )
+
+    async def _persist_step_async(
+        self,
+        job_id: str,
+        step_key: str,
+        stage: JobStage,
+        payload: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            self._persist_step,
+            job_id,
+            step_key,
+            stage,
+            payload,
         )
 
     def _load_project_context(
@@ -587,22 +610,46 @@ class ModularPipelineRunner:
         block: AudioBlockSpec,
         spec: ProjectSpecV1,
         voice_provider: Any,
-        synthesizer: Callable[[AudioBlockSpec], Any] | None,
+        synthesizer: Callable[..., Any] | None,
+        *,
+        previous_request_ids: list[str] | None = None,
     ) -> Any:
         if synthesizer is not None:
-            res = synthesizer(block)
+            if inspect.iscoroutinefunction(synthesizer):
+                return await _call_with_supported_kwargs(
+                    synthesizer,
+                    block,
+                    previous_request_ids=previous_request_ids,
+                )
+            res = await asyncio.to_thread(
+                _call_with_supported_kwargs,
+                synthesizer,
+                block,
+                previous_request_ids=previous_request_ids,
+            )
             if inspect.isawaitable(res):
                 res = await res
             return res
 
         synth_fn = getattr(voice_provider, "synthesize", None)
         if callable(synth_fn):
-            res = _call_with_supported_kwargs(
+            if inspect.iscoroutinefunction(synth_fn):
+                return await _call_with_supported_kwargs(
+                    synth_fn,
+                    block,
+                    audio_config=spec.audio_config,
+                    lang=spec.project_meta.lang,
+                    api_key=self.container.settings.get_elevenlabs_api_key(),
+                    previous_request_ids=previous_request_ids,
+                )
+            res = await asyncio.to_thread(
+                _call_with_supported_kwargs,
                 synth_fn,
                 block,
                 audio_config=spec.audio_config,
                 lang=spec.project_meta.lang,
                 api_key=self.container.settings.get_elevenlabs_api_key(),
+                previous_request_ids=previous_request_ids,
             )
             if inspect.isawaitable(res):
                 res = await res
@@ -625,15 +672,16 @@ class ModularPipelineRunner:
         opts: PipelineRunOptions,
         voice_provider: Any,
         default_ext: str,
-        synthesizer: Callable[[AudioBlockSpec], Any] | None,
+        synthesizer: Callable[..., Any] | None,
         run_events: list[dict[str, Any]],
         hook_errors: list[dict[str, Any]],
+        previous_request_ids: list[str] | None = None,
     ) -> tuple[dict[str, Any], bool, int]:
         """Process one audio block under a per-cache_key lock to prevent concurrent double-spend."""
         step_key = f"audio_block_{block.block_index}"
 
         async with self._get_cache_key_lock(block.cache_key):
-            cas_entry = self.container.cas.get_entry(block.cache_key)
+            cas_entry = await asyncio.to_thread(self.container.cas.get_entry, block.cache_key)
             is_cas_hit = (
                 cas_entry is not None
                 and str(cas_entry.get("key", "")) == block.cache_key
@@ -641,11 +689,17 @@ class ModularPipelineRunner:
 
             if is_cas_hit and cas_entry is not None:
                 if block.is_hook_block and not cas_entry.get("pinned"):
-                    self.container.cas.set_pinned(block.cache_key, True)
+                    await asyncio.to_thread(self.container.cas.set_pinned, block.cache_key, True)
                 audio_path_str = str(cas_entry["audio_path"])
                 alignment_data = cas_entry["alignment"]
+                cached_meta = cas_entry.get("meta")
+                cached_req_id = (
+                    str(cached_meta.get("request_id") or "").strip()
+                    if isinstance(cached_meta, dict)
+                    else ""
+                )
 
-                self._persist_step(
+                await self._persist_step_async(
                     job_id,
                     step_key,
                     JobStage.CAS_HIT,
@@ -666,23 +720,22 @@ class ModularPipelineRunner:
                     cache_key=block.cache_key,
                     credits_spent=0,
                 )
-                return (
-                    {
-                        "block_index": block.block_index,
-                        "is_hook_block": block.is_hook_block,
-                        "beat_ids": block.beat_ids,
-                        "cache_key": block.cache_key,
-                        "status": JobStage.CAS_HIT.value,
-                        "credits_spent": 0,
-                        "audio_path": audio_path_str,
-                        "alignment": alignment_data,
-                    },
-                    True,
-                    0,
-                )
+                hit_artifact: dict[str, Any] = {
+                    "block_index": block.block_index,
+                    "is_hook_block": block.is_hook_block,
+                    "beat_ids": block.beat_ids,
+                    "cache_key": block.cache_key,
+                    "status": JobStage.CAS_HIT.value,
+                    "credits_spent": 0,
+                    "audio_path": audio_path_str,
+                    "alignment": alignment_data,
+                }
+                if cached_req_id:
+                    hit_artifact["request_id"] = cached_req_id
+                return hit_artifact, True, 0
 
             if opts.dry_run:
-                self._persist_step(
+                await self._persist_step_async(
                     job_id,
                     step_key,
                     JobStage.PREVIEW_LOCAL,
@@ -719,11 +772,11 @@ class ModularPipelineRunner:
                 )
 
             # Enforce kill-switch and synthesizer availability BEFORE reserving any credits.
-            if self.container.ledger.is_kill_switch_active():
+            if await asyncio.to_thread(self.container.ledger.is_kill_switch_active):
                 exc = KillSwitchActiveError(
                     "Synthesis kill-switch is active; refusing to reserve credits"
                 )
-                self._persist_step(
+                await self._persist_step_async(
                     job_id,
                     step_key,
                     JobStage.FAILED,
@@ -746,7 +799,7 @@ class ModularPipelineRunner:
                 raise exc
 
             if synthesizer is None and not callable(getattr(voice_provider, "synthesize", None)):
-                self._persist_step(
+                await self._persist_step_async(
                     job_id,
                     step_key,
                     JobStage.FAILED,
@@ -778,7 +831,8 @@ class ModularPipelineRunner:
                 promo_mult=opts.promo_mult,
             )
             try:
-                reservation_id = self.container.ledger.reserve(
+                reservation_id = await asyncio.to_thread(
+                    self.container.ledger.reserve,
                     project_id=project_id,
                     block_hash=block.cache_key,
                     provider=voice_provider.manifest.id,
@@ -787,7 +841,7 @@ class ModularPipelineRunner:
                     char_count=len(block.combined_tts_text),
                 )
             except CreditGovernorError as exc:
-                self._persist_step(
+                await self._persist_step_async(
                     job_id,
                     step_key,
                     JobStage.FAILED,
@@ -809,7 +863,7 @@ class ModularPipelineRunner:
                 )
                 raise
 
-            self._persist_step(
+            await self._persist_step_async(
                 job_id,
                 step_key,
                 JobStage.BUDGET_RESERVED,
@@ -836,7 +890,7 @@ class ModularPipelineRunner:
                 self.container.ledger.track_active_job(reservation_id),
             ):
                 try:
-                    self._persist_step(
+                    await self._persist_step_async(
                         job_id,
                         step_key,
                         JobStage.CALLING_CLOUD,
@@ -856,9 +910,14 @@ class ModularPipelineRunner:
                         provider=voice_provider.manifest.id,
                     )
 
-                    raw_output = await self._invoke_synthesizer(
-                        block, spec, voice_provider, synthesizer
-                    )
+                    async with hold_product_semaphore("tts"):
+                        raw_output = await self._invoke_synthesizer(
+                            block,
+                            spec,
+                            voice_provider,
+                            synthesizer,
+                            previous_request_ids=previous_request_ids,
+                        )
                     audio_bytes, alignment_dict, actual_credits, block_ext, extra_meta = (
                         _normalize_synthesis_output(
                             raw_output,
@@ -867,7 +926,8 @@ class ModularPipelineRunner:
                         )
                     )
 
-                    cas_entry = self.container.cas.put_atomic(
+                    cas_entry = await asyncio.to_thread(
+                        self.container.cas.put_atomic,
                         key=block.cache_key,
                         audio_bytes=audio_bytes,
                         alignment_dict=alignment_dict,
@@ -886,15 +946,17 @@ class ModularPipelineRunner:
                         pinned=block.is_hook_block,
                     )
 
-                    self.container.ledger.commit(reservation_id, actual_credits)
+                    await asyncio.to_thread(
+                        self.container.ledger.commit, reservation_id, actual_credits
+                    )
                     committed = True
                 except BaseException as exc:
                     if not committed:
                         with contextlib.suppress(CreditGovernorError):
-                            self.container.ledger.release(reservation_id)
+                            await asyncio.to_thread(self.container.ledger.release, reservation_id)
                     if not isinstance(exc, Exception):
                         raise
-                    self._persist_step(
+                    await self._persist_step_async(
                         job_id,
                         step_key,
                         JobStage.FAILED,
@@ -929,7 +991,7 @@ class ModularPipelineRunner:
                     ) from exc
 
             audio_path_str = str(cas_entry["audio_path"])
-            self._persist_step(
+            await self._persist_step_async(
                 job_id,
                 step_key,
                 JobStage.CAS_COMMITTED,
@@ -974,27 +1036,27 @@ class ModularPipelineRunner:
                 payload=after_audio_payload,
             )
 
-            return (
-                {
-                    "block_index": block.block_index,
-                    "is_hook_block": block.is_hook_block,
-                    "beat_ids": block.beat_ids,
-                    "cache_key": block.cache_key,
-                    "status": JobStage.CAS_COMMITTED.value,
-                    "credits_spent": actual_credits,
-                    "audio_path": audio_path_str,
-                    "alignment": alignment_dict,
-                },
-                False,
-                actual_credits,
-            )
+            committed_artifact: dict[str, Any] = {
+                "block_index": block.block_index,
+                "is_hook_block": block.is_hook_block,
+                "beat_ids": block.beat_ids,
+                "cache_key": block.cache_key,
+                "status": JobStage.CAS_COMMITTED.value,
+                "credits_spent": actual_credits,
+                "audio_path": audio_path_str,
+                "alignment": alignment_dict,
+            }
+            req_id = str(extra_meta.get("request_id") or "").strip()
+            if req_id:
+                committed_artifact["request_id"] = req_id
+            return committed_artifact, False, actual_credits
 
     async def run(
         self,
         project_id: str,
         options: PipelineRunOptions | None = None,
         *,
-        synthesizer: Callable[[AudioBlockSpec], Any] | None = None,
+        synthesizer: Callable[..., Any] | None = None,
     ) -> PipelineRunResult:
         """Execute the full 9-contract modular pipeline with budget safety and CAS resume."""
         opts = options or PipelineRunOptions()
@@ -1011,7 +1073,9 @@ class ModularPipelineRunner:
         hook_errors: list[dict[str, Any]] = []
 
         # 1. Load project + BrandKit + AdCampaign from SQLite WAL (with BrandKit defaults).
-        spec, brand_kit, ad_campaign = self._load_project_context(project_id)
+        spec, brand_kit, ad_campaign = await asyncio.to_thread(
+            self._load_project_context, project_id
+        )
 
         self._record_event(
             job_id,
@@ -1044,7 +1108,8 @@ class ModularPipelineRunner:
             payload=before_lock_payload,
         )
 
-        linter_report = self.container.linter.lint(
+        linter_report = await asyncio.to_thread(
+            self.container.linter.lint,
             spec,
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
@@ -1053,7 +1118,7 @@ class ModularPipelineRunner:
         if not linter_report.passed:
             error_issues = [i for i in linter_report.issues if i.severity == "ERROR"]
             error_rules = [i.rule_id for i in error_issues]
-            self._persist_step(
+            await self._persist_step_async(
                 job_id,
                 "script_lock",
                 JobStage.FAILED,
@@ -1081,7 +1146,7 @@ class ModularPipelineRunner:
                 },
             )
 
-        self._persist_step(
+        await self._persist_step_async(
             job_id,
             "script_lock",
             JobStage.SCRIPT_LOCKED,
@@ -1100,10 +1165,13 @@ class ModularPipelineRunner:
         )
 
         # 3. Reconcile stale reservations -> build semantic audio blocks -> check CAS -> pre-flight.
-        self.container.ledger.reconcile_stale_reservations()
-        blocks = build_semantic_audio_blocks(spec)
-        cached_keys = {b.cache_key for b in blocks if self.container.cas.has(b.cache_key)}
-        preflight = self.container.ledger.estimate_project_preflight(
+        await asyncio.to_thread(self.container.ledger.reconcile_stale_reservations)
+        blocks = await asyncio.to_thread(build_semantic_audio_blocks, spec)
+        cached_keys = await asyncio.to_thread(
+            lambda: {b.cache_key for b in blocks if self.container.cas.has(b.cache_key)}
+        )
+        preflight = await asyncio.to_thread(
+            self.container.ledger.estimate_project_preflight,
             blocks,
             cached_keys,
             promo_mult=opts.promo_mult,
@@ -1117,7 +1185,7 @@ class ModularPipelineRunner:
                 f"Estimated credits ({uncached_credits}) exceed operator "
                 f"expected_max_credits ({opts.expected_max_credits})"
             )
-            self._persist_step(
+            await self._persist_step_async(
                 job_id,
                 "budget_guard",
                 JobStage.FAILED,
@@ -1151,7 +1219,7 @@ class ModularPipelineRunner:
                 exc_ks = KillSwitchActiveError(
                     "Synthesis kill-switch is active; refusing to reserve credits"
                 )
-                self._persist_step(
+                await self._persist_step_async(
                     job_id,
                     "preflight",
                     JobStage.FAILED,
@@ -1170,7 +1238,7 @@ class ModularPipelineRunner:
                 )
                 raise exc_ks
             msg = f"Preflight rejected: {'; '.join(reasons) or 'quota cap exceeded'}"
-            self._persist_step(
+            await self._persist_step_async(
                 job_id,
                 "preflight",
                 JobStage.FAILED,
@@ -1195,10 +1263,12 @@ class ModularPipelineRunner:
 
         # Contract 4 (pre-TTS): Validate media assets BEFORE paid cloud TTS so invalid media
         # can never burn ElevenLabs credits.
-        media_plugins_used, media_validations = self._validate_media_assets(spec)
+        media_plugins_used, media_validations = await asyncio.to_thread(
+            self._validate_media_assets, spec
+        )
         invalid_media = [item for item in media_validations if item.get("valid") is False]
         if invalid_media:
-            self._persist_step(
+            await self._persist_step_async(
                 job_id,
                 "media_ready",
                 JobStage.FAILED,
@@ -1222,7 +1292,7 @@ class ModularPipelineRunner:
                 details={"invalid_assets": invalid_media},
             )
 
-        self._persist_step(
+        await self._persist_step_async(
             job_id,
             "media_ready",
             JobStage.MEDIA_READY,
@@ -1270,34 +1340,184 @@ class ModularPipelineRunner:
         credits_spent = 0
         block_artifacts: list[dict[str, Any]] = []
 
-        for block in blocks:
-            artifact, was_cached, block_spent = await self._process_audio_block(
-                job_id=job_id,
-                project_id=project_id,
-                block=block,
-                spec=spec,
-                opts=opts,
-                voice_provider=voice_provider,
-                default_ext=default_ext,
-                synthesizer=synthesizer,
-                run_events=run_events,
-                hook_errors=hook_errors,
-            )
-            block_artifacts.append(artifact)
-            if was_cached:
-                blocks_cached += 1
-            elif not opts.dry_run:
-                blocks_synthesized += 1
-                credits_spent += block_spent
+        run_model_id = (spec.audio_config.model_id or "").strip()
+        stitching_eligible = opts.stitch_prosody and supports_request_stitching(run_model_id)
+        use_parallel_tts = (not opts.dry_run) and (not stitching_eligible)
 
-        # Contracts 3-9 guarded by ResourceGovernor heavy lock on live runs.
+        if use_parallel_tts:
+            tasks = [
+                asyncio.create_task(
+                    self._process_audio_block(
+                        job_id=job_id,
+                        project_id=project_id,
+                        block=block,
+                        spec=spec,
+                        opts=opts,
+                        voice_provider=voice_provider,
+                        default_ext=default_ext,
+                        synthesizer=synthesizer,
+                        run_events=run_events,
+                        hook_errors=hook_errors,
+                        previous_request_ids=None,
+                    )
+                )
+                for block in blocks
+            ]
+            try:
+                parallel_results = await asyncio.gather(*tasks)
+            except BaseException:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+
+            for artifact, was_cached, block_spent in parallel_results:
+                block_artifacts.append(artifact)
+                if was_cached:
+                    blocks_cached += 1
+                elif not opts.dry_run:
+                    blocks_synthesized += 1
+                    credits_spent += block_spent
+        else:
+            body_request_ids: list[str] = []
+            for block in blocks:
+                if (
+                    not opts.dry_run
+                    and stitching_eligible
+                    and not block.is_hook_block
+                    and body_request_ids
+                ):
+                    prev_ids: list[str] | None = list(body_request_ids[-3:])
+                else:
+                    prev_ids = None
+
+                artifact, was_cached, block_spent = await self._process_audio_block(
+                    job_id=job_id,
+                    project_id=project_id,
+                    block=block,
+                    spec=spec,
+                    opts=opts,
+                    voice_provider=voice_provider,
+                    default_ext=default_ext,
+                    synthesizer=synthesizer,
+                    run_events=run_events,
+                    hook_errors=hook_errors,
+                    previous_request_ids=prev_ids,
+                )
+                block_artifacts.append(artifact)
+                if was_cached:
+                    blocks_cached += 1
+                elif not opts.dry_run:
+                    blocks_synthesized += 1
+                    credits_spent += block_spent
+
+                # Keep Hook block strictly isolated; chain Body request_ids only.
+                if stitching_eligible and not block.is_hook_block:
+                    block_req_id = str(artifact.get("request_id") or "").strip()
+                    if block_req_id:
+                        body_request_ids.append(block_req_id)
+
+        # 6. Emit BEFORE_COMPOSE_LAYERS with dynamic extra_overlays -> compile -> AFTER
+        # outside the single-heavy-stage lock so hooks never block heavy workers.
+        before_compose_payload, errs = await self.container.hooks.emit(
+            HookEvent.BEFORE_COMPOSE_LAYERS,
+            {
+                "job_id": job_id,
+                "project_id": project_id,
+                "brand_kit_id": spec.project_meta.brand_kit_id,
+                "ad_campaign_id": spec.project_meta.ad_campaign_id,
+                "extra_overlays": [],
+            },
+        )
+        hook_errors.extend(redact_value(errs))
+        self._record_event(
+            job_id,
+            f"hook.{HookEvent.BEFORE_COMPOSE_LAYERS.value}",
+            stage=JobStage.MEDIA_READY.value,
+            run_events=run_events,
+            hook_event=HookEvent.BEFORE_COMPOSE_LAYERS.value,
+            payload=before_compose_payload,
+        )
+
+        raw_extra_overlays = before_compose_payload.get("extra_overlays") or []
+        injected_overlays: list[OverlayLayerSpec] = []
+        if isinstance(raw_extra_overlays, list):
+            for item in raw_extra_overlays:
+                if isinstance(item, OverlayLayerSpec):
+                    injected_overlays.append(item)
+                elif isinstance(item, dict):
+                    injected_overlays.append(OverlayLayerSpec.model_validate(item))
+
+        effective_spec = spec.model_copy(
+            update={
+                "custom_overlays": [*spec.custom_overlays, *injected_overlays],
+                "project_meta": spec.project_meta.model_copy(
+                    update={
+                        "clean_plate_export": (
+                            spec.project_meta.clean_plate_export or opts.include_clean_plate
+                        )
+                    }
+                ),
+            }
+        )
+
+        composition_graph = await asyncio.to_thread(
+            self.container.compositor.compile,
+            effective_spec,
+            brand_kit=brand_kit,
+            ad_campaign=ad_campaign,
+            safe_zones_path=self.container.safe_zones_path(),
+        )
+
+        after_compose_payload, errs = await self.container.hooks.emit(
+            HookEvent.AFTER_COMPOSE_LAYERS,
+            {
+                "job_id": job_id,
+                "project_id": project_id,
+                "layer_count": len(composition_graph.layers),
+                "auto_paid_placement_triggered": (
+                    composition_graph.auto_paid_placement_triggered
+                ),
+                "injected_overlay_count": len(injected_overlays),
+            },
+        )
+        hook_errors.extend(redact_value(errs))
+        self._record_event(
+            job_id,
+            f"hook.{HookEvent.AFTER_COMPOSE_LAYERS.value}",
+            stage=JobStage.MEDIA_READY.value,
+            run_events=run_events,
+            hook_event=HookEvent.AFTER_COMPOSE_LAYERS.value,
+            payload=after_compose_payload,
+        )
+
+        director_plugin: Any = self.container.registry.resolve(PluginKind.DIRECTOR)
+        director_handoff = await asyncio.to_thread(director_plugin.prepare_handoff, effective_spec)
+
+        overlay_descriptors: list[dict[str, Any]] = []
+        for resolved_layer in composition_graph.layers:
+            overlay_plugin = self._resolve_overlay_provider(resolved_layer)
+            descriptor = overlay_plugin.build_render_descriptor(
+                _resolved_layer_to_spec(resolved_layer)
+            )
+            descriptor["source"] = resolved_layer.source
+            descriptor["safe_zone_ok"] = resolved_layer.safe_zone_ok
+            descriptor["safe_zone_violations"] = list(resolved_layer.safe_zone_violations)
+            overlay_descriptors.append(descriptor)
+
+        # Heavy alignment, audio mastering & render preparation serialized under heavy lock.
         async with self._maybe_heavy_lock(dry_run=opts.dry_run):
             # Contract 3: Multi-block Alignment (WordTimelineV1 across EVERY block)
             aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
-            word_timeline = self._align_all_blocks(
-                project_id, spec, block_artifacts, aligner_plugin
+            word_timeline = await asyncio.to_thread(
+                self._align_all_blocks,
+                project_id,
+                spec,
+                block_artifacts,
+                aligner_plugin,
             )
-            self._persist_step(
+            await self._persist_step_async(
                 job_id,
                 "align",
                 JobStage.ALIGNED,
@@ -1316,95 +1536,10 @@ class ModularPipelineRunner:
                 word_count=len(word_timeline.words),
             )
 
-            # 6. Emit BEFORE_COMPOSE_LAYERS with dynamic extra_overlays -> compile -> AFTER.
-            before_compose_payload, errs = await self.container.hooks.emit(
-                HookEvent.BEFORE_COMPOSE_LAYERS,
-                {
-                    "job_id": job_id,
-                    "project_id": project_id,
-                    "brand_kit_id": spec.project_meta.brand_kit_id,
-                    "ad_campaign_id": spec.project_meta.ad_campaign_id,
-                    "extra_overlays": [],
-                },
-            )
-            hook_errors.extend(redact_value(errs))
-            self._record_event(
-                job_id,
-                f"hook.{HookEvent.BEFORE_COMPOSE_LAYERS.value}",
-                stage=JobStage.MEDIA_READY.value,
-                run_events=run_events,
-                hook_event=HookEvent.BEFORE_COMPOSE_LAYERS.value,
-                payload=before_compose_payload,
-            )
-
-            raw_extra_overlays = before_compose_payload.get("extra_overlays") or []
-            injected_overlays: list[OverlayLayerSpec] = []
-            if isinstance(raw_extra_overlays, list):
-                for item in raw_extra_overlays:
-                    if isinstance(item, OverlayLayerSpec):
-                        injected_overlays.append(item)
-                    elif isinstance(item, dict):
-                        injected_overlays.append(OverlayLayerSpec.model_validate(item))
-
-            effective_spec = spec.model_copy(
-                update={
-                    "custom_overlays": [*spec.custom_overlays, *injected_overlays],
-                    "project_meta": spec.project_meta.model_copy(
-                        update={
-                            "clean_plate_export": (
-                                spec.project_meta.clean_plate_export or opts.include_clean_plate
-                            )
-                        }
-                    ),
-                }
-            )
-
-            composition_graph = self.container.compositor.compile(
-                effective_spec,
-                brand_kit=brand_kit,
-                ad_campaign=ad_campaign,
-                safe_zones_path=self.container.safe_zones_path(),
-            )
-
-            after_compose_payload, errs = await self.container.hooks.emit(
-                HookEvent.AFTER_COMPOSE_LAYERS,
-                {
-                    "job_id": job_id,
-                    "project_id": project_id,
-                    "layer_count": len(composition_graph.layers),
-                    "auto_paid_placement_triggered": (
-                        composition_graph.auto_paid_placement_triggered
-                    ),
-                    "injected_overlay_count": len(injected_overlays),
-                },
-            )
-            hook_errors.extend(redact_value(errs))
-            self._record_event(
-                job_id,
-                f"hook.{HookEvent.AFTER_COMPOSE_LAYERS.value}",
-                stage=JobStage.MEDIA_READY.value,
-                run_events=run_events,
-                hook_event=HookEvent.AFTER_COMPOSE_LAYERS.value,
-                payload=after_compose_payload,
-            )
-
-            # 7. Resolve OVERLAY, AUDIO_MASTER, RENDER, EXPORT (+ DIRECTOR & QA_CRITIC) plugins.
-            director_plugin: Any = self.container.registry.resolve(PluginKind.DIRECTOR)
-            director_handoff = director_plugin.prepare_handoff(effective_spec)
-
-            overlay_descriptors: list[dict[str, Any]] = []
-            for resolved_layer in composition_graph.layers:
-                overlay_plugin = self._resolve_overlay_provider(resolved_layer)
-                descriptor = overlay_plugin.build_render_descriptor(
-                    _resolved_layer_to_spec(resolved_layer)
-                )
-                descriptor["source"] = resolved_layer.source
-                descriptor["safe_zone_ok"] = resolved_layer.safe_zone_ok
-                descriptor["safe_zone_violations"] = list(resolved_layer.safe_zone_violations)
-                overlay_descriptors.append(descriptor)
-
+            # 7. Resolve AUDIO_MASTER, RENDER, QA_CRITIC & EXPORT plugins.
             audio_master_plugin: Any = self.container.registry.resolve(PluginKind.AUDIO_MASTER)
-            audio_filtergraph: list[str] = _call_with_supported_kwargs(
+            audio_filtergraph: list[str] = await asyncio.to_thread(
+                _call_with_supported_kwargs,
                 audio_master_plugin.build_master_filtergraph,
                 effective_spec,
                 ad_duck_windows=composition_graph.audio_duck_windows,
@@ -1414,7 +1549,8 @@ class ModularPipelineRunner:
             output_video_path = render_dir / f"{project_id}.mp4"
 
             render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
-            ffmpeg_args: list[str] = _call_with_supported_kwargs(
+            ffmpeg_args: list[str] = await asyncio.to_thread(
+                _call_with_supported_kwargs,
                 render_plugin.build_ffmpeg_args,
                 composition_graph,
                 master_audio_path,
@@ -1464,12 +1600,14 @@ class ModularPipelineRunner:
                 }
 
             qa_plugin: Any = self.container.registry.resolve(PluginKind.QA_CRITIC)
-            qa_critic_report = qa_plugin.evaluate(effective_spec, composition_graph)
+            qa_critic_report = await asyncio.to_thread(
+                qa_plugin.evaluate, effective_spec, composition_graph
+            )
             qa_passed = bool(linter_report.passed and qa_critic_report.passed)
 
             export_plugin: Any = self.container.registry.resolve(PluginKind.EXPORT)
-            export_manifest = export_plugin.build_export_manifest(
-                effective_spec, composition_graph
+            export_manifest = await asyncio.to_thread(
+                export_plugin.build_export_manifest, effective_spec, composition_graph
             )
 
             word_timeline = _rescale_word_timeline_for_atempo(
@@ -1480,7 +1618,9 @@ class ModularPipelineRunner:
                 round((composition_graph.total_duration_ms / 1000.0) * composition_graph.fps),
             )
             timeline_dump = word_timeline.model_dump()
-            assets_map = self._build_assets_map(composition_graph, effective_spec)
+            assets_map = await asyncio.to_thread(
+                self._build_assets_map, composition_graph, effective_spec
+            )
 
             render_bundle: dict[str, Any] = {
                 "schema_version": "1.0",
@@ -1561,7 +1701,7 @@ class ModularPipelineRunner:
             payload=before_render_payload,
         )
 
-        self._persist_step(
+        await self._persist_step_async(
             job_id,
             "render",
             JobStage.RENDERED,
@@ -1580,7 +1720,7 @@ class ModularPipelineRunner:
             total_frames=total_frames,
         )
 
-        self._persist_step(
+        await self._persist_step_async(
             job_id,
             "master",
             JobStage.MASTERED,
@@ -1643,7 +1783,7 @@ class ModularPipelineRunner:
         else:
             final_stage = JobStage.EXPORTED
 
-        self._persist_step(
+        await self._persist_step_async(
             job_id,
             "finalize",
             final_stage,
@@ -1670,7 +1810,8 @@ class ModularPipelineRunner:
             credits_spent=credits_spent,
         )
 
-        self.container.db.append_audit_log(
+        await asyncio.to_thread(
+            self.container.db.append_audit_log,
             "system",
             "pipeline_run",
             target=project_id,
