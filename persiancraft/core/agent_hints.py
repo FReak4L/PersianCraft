@@ -44,6 +44,11 @@ ERROR_HINTS: dict[str, str] = {
     "invalid_aspect_ratios": "Pass a non-empty list using only: 9:16, 16:9, 1:1, 4:5.",
     "kill_switch_active": ("Spending is disabled by the operator. Do not retry; tell the user."),
     "quota_cap_exceeded": ("The credit cap is reached. Do not retry today; tell the user."),
+    "media_qa_failed": (
+        "The rendered MP4 failed measured checks (see details.media_qa_failed_ids and the "
+        "receipt at details.qa_receipt_path). Fix the cause (duration, black frames, loudness) "
+        "and render again. Do not report the video as finished."
+    ),
     "split_render_worker_required": (
         "In-process rendering is disabled on this node (split render worker). You cannot "
         "produce the MP4 from here; tell the user that the operator's persiancraft-render "

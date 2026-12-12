@@ -50,6 +50,9 @@ jobs:
       - name: Run full Pytest suite with branch coverage gate
         run: .venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80
 
+      - name: Run golden Persian evals harness
+        run: .venv/bin/python -m evals.harness --trials 1
+
       - name: Verify CLI health & credit estimator
         run: |
           .venv/bin/persiancraft init-db

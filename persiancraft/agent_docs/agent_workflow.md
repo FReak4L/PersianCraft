@@ -25,7 +25,10 @@ audio and spends 0 extra credits; done when `all_videos_ready` is true. Publishi
 - The video is finished only when `video_ready` is true. `ok: true` alone is not enough:
   a run can export a render bundle without producing an MP4 (`next_action` says what to do).
 - Report the `rendered_mp4_path`, `credits_spent` and `qa_passed` fields exactly as returned.
-- When the QA receipt is available, quote its `verdict` and `artifact.sha256`.
+- Live renders are measured after rendering (size, fps, duration, black frames, loudness).
+  The result is a tool-written receipt at `qa_receipt_path`. `video_ready` is true only when
+  its `media_qa_verdict` is `PASS`. Quote `media_qa_verdict` and the receipt path; never
+  type QA numbers yourself. `media_qa_failed` means the file is not acceptable.
 
 ## Rules for every model tier
 
@@ -57,3 +60,4 @@ audio and spends 0 extra credits; done when `all_videos_ready` is true. Publishi
 | `qa_critic_failed` | read `details.issues`, fix the project, lint, retry |
 | `split_render_worker_required` | this node cannot render; tell the user the operator's render worker must do it |
 | `validation_error` / `invalid_input` | fix the named field; prefer `video_md` |
+| `media_qa_failed` | read `details.media_qa_failed_ids`, fix the cause, render again |

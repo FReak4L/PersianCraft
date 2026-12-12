@@ -8,6 +8,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -25,6 +26,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from persiancraft import __version__
 from persiancraft.compositor.graph import resolve_effective_spec
 from persiancraft.core.cas import build_semantic_audio_blocks
 from persiancraft.core.container import (
@@ -55,6 +57,7 @@ from persiancraft.core.governor import InsufficientResourcesError, ResourceGover
 from persiancraft.core.hooks import HookEvent
 from persiancraft.core.ledger import CreditGovernorError, KillSwitchActiveError
 from persiancraft.core.security import redact_secrets, redact_value
+from persiancraft.pipeline.media_qa import MediaExpectations, run_media_qa, write_receipt
 from persiancraft.providers.audio.master import (
     parse_loudnorm_pass1_json,
     resolve_effective_post_atempo,
@@ -66,6 +69,7 @@ from persiancraft.providers.voice.elevenlabs_rest import (
 )
 
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+logger = logging.getLogger(__name__)
 
 _SPONSOR_OVERLAY_TYPES: frozenset[OverlayLayerType] = frozenset(
     {
@@ -447,6 +451,85 @@ def _wrap_raw_pcm_to_wav(
     return dest_wav
 
 
+def _pad_mastered_audio_if_short(
+    master_audio_path: Path,
+    ffmpeg_bin: str,
+    min_duration_s: float | None,
+) -> tuple[Path, bool]:
+    """Pad mastered audio to `min_duration_s` if shorter; fall back to non-stream-copy if unsure."""
+    if min_duration_s is None or min_duration_s <= 0:
+        return master_audio_path, True
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin is None:
+        return master_audio_path, False
+    try:
+        probe_res = subprocess.run(  # noqa: S603
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(master_audio_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        probed_dur = float((probe_res.stdout or "").strip())
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return master_audio_path, False
+    if probe_res.returncode != 0 or not math.isfinite(probed_dur) or probed_dur <= 0:
+        return master_audio_path, False
+    if probed_dur >= min_duration_s - 0.05:
+        return master_audio_path, True
+
+    padded_path = master_audio_path.with_suffix(".padded.m4a")
+    try:
+        pad_res = subprocess.run(  # noqa: S603
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(master_audio_path),
+                "-af",
+                f"apad=whole_dur={min_duration_s:.3f}",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                str(padded_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        with contextlib.suppress(OSError):
+            padded_path.unlink(missing_ok=True)
+        return master_audio_path, False
+
+    if (
+        pad_res.returncode == 0
+        and padded_path.is_file()
+        and padded_path.stat().st_size > 0
+    ):
+        padded_path.replace(master_audio_path)
+        return master_audio_path, True
+
+    with contextlib.suppress(OSError):
+        padded_path.unlink(missing_ok=True)
+    return master_audio_path, False
+
+
 def _master_live_audio_for_render(
     spec: ProjectSpecV1,
     block_artifacts: list[dict[str, Any]],
@@ -454,6 +537,8 @@ def _master_live_audio_for_render(
     ad_duck_windows: list[dict[str, Any]],
     render_dir: Path,
     master_audio_path: Path,
+    *,
+    min_duration_s: float | None = None,
 ) -> tuple[Path | None, bool]:
     """Master existing on-disk audio blocks for live rendering, or return (None, False) cleanly."""
     raw_audio_entries: list[tuple[Path, dict[str, Any]]] = []
@@ -589,7 +674,7 @@ def _master_live_audio_for_render(
             and master_audio_path.is_file()
             and master_audio_path.stat().st_size > 0
         ):
-            return master_audio_path, True
+            return _pad_mastered_audio_if_short(master_audio_path, ffmpeg_bin, min_duration_s)
 
     return None, False
 
@@ -1015,6 +1100,7 @@ class ModularPipelineRunner:
         self._preview_dispatcher = preview_dispatcher
         self._job_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._cache_key_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+        self._active_job_ids: set[str] = set()
 
     def get_job_events(self, job_id: str) -> list[dict[str, Any]]:
         """Return a copy of all redacted events recorded for `job_id` for SSE replay."""
@@ -2595,6 +2681,7 @@ class ModularPipelineRunner:
                 stage=JobStage.MEDIA_READY,
             )
 
+            render_checkpointed = False
             if not ctx.opts.dry_run and ctx.opts.execute_render and qa_passed:
                 await asyncio.to_thread(ctx.render_dir.mkdir, parents=True, exist_ok=True)
                 effective_audio_path, audio_copy_verified = await asyncio.to_thread(
@@ -2605,6 +2692,7 @@ class ModularPipelineRunner:
                     composition_graph.audio_duck_windows,
                     ctx.render_dir,
                     master_audio_path,
+                    min_duration_s=total_frames / float(composition_graph.fps),
                 )
                 render_bundle["audio_path"] = (
                     str(effective_audio_path) if effective_audio_path is not None else None
@@ -2673,20 +2761,169 @@ class ModularPipelineRunner:
                 export_manifest["output_mp4"] = rendered_mp4
                 export_manifest["output_bytes"] = rendered_bytes
 
-        await self._checkpoint_stage(
-            ctx,
-            "render",
-            JobStage.RENDERED,
-            "rendered",
-            {
-                "render_plugin": render_plugin.manifest.id,
-                "total_frames": total_frames,
-                "dry_run": ctx.opts.dry_run,
-                "executed": render_manifest["executed"],
-                "output_mp4": render_manifest["output_mp4"],
-                "output_bytes": render_manifest["output_bytes"],
-            },
-        )
+                async def _best_effort_checkpoint(
+                    step_key: str,
+                    stage: JobStage,
+                    event_type: str,
+                    payload: dict[str, Any],
+                ) -> None:
+                    try:
+                        await self._checkpoint_stage(ctx, step_key, stage, event_type, payload)
+                    except Exception as cp_exc:
+                        logger.warning(
+                            "Best-effort checkpoint '%s' (%s) failed for job '%s': %s",
+                            step_key,
+                            stage.value,
+                            ctx.job_id,
+                            cp_exc,
+                        )
+
+                await _best_effort_checkpoint(
+                    "render",
+                    JobStage.RENDERED,
+                    "rendered",
+                    {
+                        "render_plugin": render_plugin.manifest.id,
+                        "total_frames": total_frames,
+                        "dry_run": ctx.opts.dry_run,
+                        "executed": render_manifest["executed"],
+                        "output_mp4": render_manifest["output_mp4"],
+                        "output_bytes": render_manifest["output_bytes"],
+                    },
+                )
+                render_checkpointed = True
+
+                async def _checkpoint_finalize_media_qa_failed() -> None:
+                    await _best_effort_checkpoint(
+                        "finalize",
+                        JobStage.FAILED,
+                        "pipeline_failed",
+                        {
+                            "dry_run": ctx.opts.dry_run,
+                            "qa_passed": False,
+                            "disclosure_persisted": False,
+                            "blocks_total": len(preflight.blocks),
+                            "blocks_cached": tts_state.blocks_cached,
+                            "blocks_synthesized": tts_state.blocks_synthesized,
+                            "credits_estimated": preflight.uncached_credits,
+                            "credits_spent": tts_state.credits_spent,
+                            "code": "media_qa_failed",
+                        },
+                    )
+
+                # Post-render media QA: measure the actual file and write a signed receipt.
+                try:
+                    media_receipt = await _run_in_thread_held_until_settled(
+                        run_media_qa,
+                        Path(rendered_mp4),
+                        MediaExpectations(
+                            width=composition_graph.width,
+                            height=composition_graph.height,
+                            fps=float(composition_graph.fps),
+                            duration_s=total_frames / float(composition_graph.fps),
+                            target_lufs=effective_spec.audio_config.target_lufs,
+                            require_audio=bool(
+                                effective_audio_path is not None or tts_state.block_artifacts
+                            ),
+                        ),
+                        spec_sha256=hashlib.sha256(
+                            effective_spec.model_dump_json().encode("utf-8")
+                        ).hexdigest(),
+                        tool_version=__version__,
+                    )
+                    receipt_path = await _run_in_thread_held_until_settled(
+                        write_receipt, media_receipt, ctx.render_dir / "qa_receipt.json"
+                    )
+                except Exception as exc:
+                    err_details = {
+                        "output_mp4": rendered_mp4,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                        "run_credits_spent": tts_state.credits_spent,
+                    }
+                    await _best_effort_checkpoint(
+                        "media_qa",
+                        JobStage.FAILED,
+                        "media_qa_failed",
+                        err_details,
+                    )
+                    await _checkpoint_finalize_media_qa_failed()
+                    if isinstance(exc, PipelineExecutionError):
+                        exc.details = {
+                            "run_credits_spent": tts_state.credits_spent,
+                            **exc.details,
+                        }
+                        raise
+                    raise PipelineExecutionError(
+                        f"Post-render media QA failed: {exc}",
+                        status_code=500,
+                        code="media_qa_failed",
+                        details={
+                            "error_type": type(exc).__name__,
+                            "run_credits_spent": tts_state.credits_spent,
+                        },
+                    ) from exc
+                media_summary = {
+                    "qa_receipt_path": str(receipt_path),
+                    "media_qa_verdict": media_receipt["verdict"],
+                    "media_qa_failed_ids": list(media_receipt["failed_ids"]),
+                    "media_qa_warning_ids": list(media_receipt["warning_ids"]),
+                    "artifact_sha256": media_receipt["artifact"].get("sha256"),
+                    "receipt_sha256": media_receipt["receipt_sha256"],
+                }
+                render_manifest.update(media_summary)
+                export_manifest.update(media_summary)
+                if media_receipt["verdict"] == "FAIL":
+                    fail_details = {
+                        **media_summary,
+                        "run_credits_spent": tts_state.credits_spent,
+                    }
+                    await _best_effort_checkpoint(
+                        "media_qa",
+                        JobStage.FAILED,
+                        "media_qa_failed",
+                        fail_details,
+                    )
+                    await _checkpoint_finalize_media_qa_failed()
+                    raise PipelineExecutionError(
+                        "Rendered video failed media QA: "
+                        + ", ".join(media_receipt["failed_ids"]),
+                        status_code=422,
+                        code="media_qa_failed",
+                        details=fail_details,
+                    )
+                if media_receipt["verdict"] == "UNVERIFIED":
+                    await self._checkpoint_stage(
+                        ctx,
+                        "media_qa",
+                        JobStage.RENDERED,
+                        "media_qa_unverified",
+                        media_summary,
+                    )
+                else:
+                    await self._checkpoint_stage(
+                        ctx,
+                        "media_qa",
+                        JobStage.QA_PASS,
+                        "media_qa_passed",
+                        media_summary,
+                    )
+
+        if not render_checkpointed:
+            await self._checkpoint_stage(
+                ctx,
+                "render",
+                JobStage.RENDERED,
+                "rendered",
+                {
+                    "render_plugin": render_plugin.manifest.id,
+                    "total_frames": total_frames,
+                    "dry_run": ctx.opts.dry_run,
+                    "executed": render_manifest["executed"],
+                    "output_mp4": render_manifest["output_mp4"],
+                    "output_bytes": render_manifest["output_bytes"],
+                },
+            )
         await self._checkpoint_stage(
             ctx,
             "master",
@@ -2833,19 +3070,30 @@ class ModularPipelineRunner:
                 status_code=422,
                 code="invalid_job_id",
             )
-        ctx = _RunContext(
-            job_id=job_id,
-            project_id=project_id,
-            opts=opts,
-            render_dir=self._resolve_render_dir(
-                project_id,
-                job_id,
-                aspect_ratio=opts.aspect_ratio,
-            ),
-        )
-        preflight = await self._run_lint_and_preflight_phase(ctx)
-        tts_state = await self._run_tts_phase(ctx, preflight, synthesizer=synthesizer)
-        return await self._run_compose_render_qa_export_phase(ctx, preflight, tts_state)
+        if job_id in self._active_job_ids:
+            raise PipelineExecutionError(
+                f"Job '{job_id}' is already running",
+                status_code=409,
+                code="job_already_running",
+                details={"job_id": job_id},
+            )
+        self._active_job_ids.add(job_id)
+        try:
+            ctx = _RunContext(
+                job_id=job_id,
+                project_id=project_id,
+                opts=opts,
+                render_dir=self._resolve_render_dir(
+                    project_id,
+                    job_id,
+                    aspect_ratio=opts.aspect_ratio,
+                ),
+            )
+            preflight = await self._run_lint_and_preflight_phase(ctx)
+            tts_state = await self._run_tts_phase(ctx, preflight, synthesizer=synthesizer)
+            return await self._run_compose_render_qa_export_phase(ctx, preflight, tts_state)
+        finally:
+            self._active_job_ids.discard(job_id)
 
     def approve_hero(
         self,
