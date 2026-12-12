@@ -163,10 +163,20 @@ class _StructuredJsonHandler(logging.StreamHandler[TextIO]):
 def configure_structured_logging(
     level: int = logging.INFO,
     stream: TextIO | None = None,
+    *,
+    propagate: bool | None = None,
 ) -> logging.Logger:
-    """Configure the `persiancraft` logger with JSON formatting and SecretRedactingFilter."""
+    """Configure the `persiancraft` logger with JSON formatting and SecretRedactingFilter.
+
+    Disables root propagation when a dedicated `stream` or explicit `propagate=False` is given,
+    preventing duplicate emission while preserving root-handler compatibility for default callers.
+    """
     logger = logging.getLogger("persiancraft")
     logger.setLevel(level)
+    if propagate is not None:
+        logger.propagate = propagate
+    elif stream is not None:
+        logger.propagate = False
 
     for existing in list(logger.handlers):
         if isinstance(existing, _StructuredJsonHandler) or getattr(
@@ -189,6 +199,8 @@ def configure_structured_logging(
 def ensure_structured_logging(
     level: int = logging.INFO,
     stream: TextIO | None = None,
+    *,
+    propagate: bool | None = None,
 ) -> logging.Logger:
     """Install structured JSON logging once without replacing an active handler."""
     logger = logging.getLogger("persiancraft")
@@ -197,8 +209,10 @@ def ensure_structured_logging(
         for h in logger.handlers
     )
     if has_structured:
+        if propagate is not None:
+            logger.propagate = propagate
         return logger
-    return configure_structured_logging(level=level, stream=stream)
+    return configure_structured_logging(level=level, stream=stream, propagate=propagate)
 
 
 def log_structured_event(

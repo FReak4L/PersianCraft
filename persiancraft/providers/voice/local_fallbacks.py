@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import base64
+import ctypes
+import gc
 import importlib
 import math
 import os
 import struct
+import sys
 import urllib.parse
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +29,21 @@ from persiancraft.core.security import register_runtime_secret
 from persiancraft.core.settings import Settings, _read_systemd_credential
 
 
+def _trim_process_memory() -> bool:
+    """Run Python GC and best-effort glibc malloc_trim(0) to return freed arena pages to OS."""
+    gc.collect()
+    try:
+        libc = ctypes.CDLL("libc.so.6")
+        trim_fn = getattr(libc, "malloc_trim", None)
+        if trim_fn is not None:
+            return bool(trim_fn(0))
+    except (OSError, AttributeError):
+        pass
+    return False
+
+
 def create_onnx_session_options(ort_module: Any = None) -> Any:
-    """Create ONNX Runtime SessionOptions with CPU memory arena disabled and 1-thread caps."""
+    """Create ONNX SessionOptions with arena/mem-pattern disabled and 1-thread caps."""
     runtime = ort_module
     if runtime is None:
         try:
@@ -37,6 +54,7 @@ def create_onnx_session_options(ort_module: Any = None) -> Any:
     if runtime is not None and hasattr(runtime, "SessionOptions"):
         opts = runtime.SessionOptions()
         opts.enable_cpu_mem_arena = False
+        opts.enable_mem_pattern = False
         opts.intra_op_num_threads = 1
         opts.inter_op_num_threads = 1
         return opts
@@ -97,18 +115,55 @@ def _frame_rms(chunk: list[float]) -> float:
     return math.sqrt(energy)
 
 
+def _pcm16_frame_is_active(
+    int_view: memoryview | None,
+    raw_view: memoryview,
+    start: int,
+    end: int,
+    threshold_sq_scaled: float,
+) -> bool:
+    frame_len = end - start
+    if frame_len <= 0:
+        return False
+    if int_view is not None:
+        sum_sq = sum(s * s for s in int_view[start:end])
+    else:
+        sum_sq = sum(
+            sample * sample
+            for (sample,) in struct.iter_unpack("<h", raw_view[start * 2 : end * 2])
+        )
+    return sum_sq >= threshold_sq_scaled * frame_len
+
+
+def _float_frame_is_active(
+    samples: Sequence[float],
+    start: int,
+    end: int,
+    threshold_sq: float,
+) -> bool:
+    frame_len = end - start
+    if frame_len <= 0:
+        return False
+    sum_sq = 0.0
+    for idx in range(start, end):
+        val = float(samples[idx])
+        sum_sq += val * val
+    return (sum_sq / frame_len) >= threshold_sq
+
+
 def trim_silence_edges_binary_search(
-    samples: list[float] | bytes,
+    samples: Sequence[float] | bytes | bytearray | memoryview,
     sample_rate: int = 16000,
     *,
     threshold_rms: float = 0.01,
     frame_ms: int = 10,
     pad_ms: int = 20,
 ) -> tuple[int, int]:
-    """Find leading & trailing active-speech sample bounds via O(log F) binary search.
+    """Find leading & trailing active-speech sample bounds via early-exit edge scan.
 
-    Builds a strictly monotonic cumulative active-frame array so binary search never misses
-    speech after an early silent pocket, then applies pad_ms clamped to [0, len(samples)].
+    Scans forward from frame 0 for the first active frame and backward from the final frame
+    for the last active frame (avoiding full-buffer float list allocations on PCM16 inputs),
+    then applies pad_ms clamped to [0, total_samples].
     """
     if isinstance(sample_rate, bool) or sample_rate <= 0:
         raise ValueError("sample_rate must be a positive integer")
@@ -119,45 +174,72 @@ def trim_silence_edges_binary_search(
     if not math.isfinite(threshold_rms) or threshold_rms < 0.0:
         raise ValueError("threshold_rms must be a finite non-negative float")
 
-    floats = _decode_pcm16_or_floats(samples)
-    total_samples = len(floats)
-    if total_samples == 0:
-        return (0, 0)
-
     frame_len = max(1, round(sample_rate * frame_ms / 1000.0))
-    num_frames = (total_samples + frame_len - 1) // frame_len
 
-    # Cumulative active-frame count is strictly monotonically non-decreasing.
-    prefix_active: list[int] = [0] * (num_frames + 1)
-    for idx in range(num_frames):
-        start = idx * frame_len
-        end = min(total_samples, start + frame_len)
-        active = 1 if _frame_rms(floats[start:end]) >= threshold_rms else 0
-        prefix_active[idx + 1] = prefix_active[idx] + active
+    if isinstance(samples, (bytes, bytearray, memoryview)):
+        mv = memoryview(samples)
+        if mv.format != "B" or not mv.c_contiguous:
+            mv = memoryview(mv.tobytes())
+        byte_len = len(mv)
+        if byte_len % 2 != 0:
+            raise ValueError("PCM16 byte buffer length must be an even number of bytes")
+        total_samples = byte_len // 2
+        if total_samples == 0:
+            return (0, 0)
 
-    total_active = prefix_active[num_frames]
-    if total_active == 0:
-        return (0, 0)
-
-    # Leading edge: smallest frame f where prefix_active[f + 1] >= 1.
-    lo, hi = 0, num_frames - 1
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if prefix_active[mid + 1] >= 1:
-            hi = mid
+        num_frames = (total_samples + frame_len - 1) // frame_len
+        if threshold_rms == 0.0:
+            first_frame = 0
+            last_frame = num_frames - 1
         else:
-            lo = mid + 1
-    first_frame = lo
+            int_view = mv.cast("h") if sys.byteorder == "little" else None
+            threshold_sq_scaled = (threshold_rms * 32768.0) ** 2
+            first_frame = -1
+            for idx in range(num_frames):
+                start = idx * frame_len
+                end = min(total_samples, start + frame_len)
+                if _pcm16_frame_is_active(int_view, mv, start, end, threshold_sq_scaled):
+                    first_frame = idx
+                    break
+            if first_frame == -1:
+                return (0, 0)
 
-    # Trailing edge: smallest frame f where prefix_active[f + 1] == total_active.
-    lo, hi = first_frame, num_frames - 1
-    while lo < hi:
-        mid = (lo + hi) // 2
-        if prefix_active[mid + 1] >= total_active:
-            hi = mid
+            last_frame = first_frame
+            for idx in range(num_frames - 1, first_frame, -1):
+                start = idx * frame_len
+                end = min(total_samples, start + frame_len)
+                if _pcm16_frame_is_active(int_view, mv, start, end, threshold_sq_scaled):
+                    last_frame = idx
+                    break
+    else:
+        seq: Sequence[float] = samples if isinstance(samples, Sequence) else list(samples)
+        total_samples = len(seq)
+        if total_samples == 0:
+            return (0, 0)
+
+        num_frames = (total_samples + frame_len - 1) // frame_len
+        if threshold_rms == 0.0:
+            first_frame = 0
+            last_frame = num_frames - 1
         else:
-            lo = mid + 1
-    last_frame = lo
+            threshold_sq = threshold_rms * threshold_rms
+            first_frame = -1
+            for idx in range(num_frames):
+                start = idx * frame_len
+                end = min(total_samples, start + frame_len)
+                if _float_frame_is_active(seq, start, end, threshold_sq):
+                    first_frame = idx
+                    break
+            if first_frame == -1:
+                return (0, 0)
+
+            last_frame = first_frame
+            for idx in range(num_frames - 1, first_frame, -1):
+                start = idx * frame_len
+                end = min(total_samples, start + frame_len)
+                if _float_frame_is_active(seq, start, end, threshold_sq):
+                    last_frame = idx
+                    break
 
     pad_samples = round(sample_rate * pad_ms / 1000.0)
     start_sample = max(0, first_frame * frame_len - pad_samples)
@@ -361,6 +443,7 @@ class TinyAvaPreviewProvider:
         self._session = None
         self._model_path = None
         self._session_options = None
+        _trim_process_memory()
         return {
             "evicted": True,
             "was_loaded": was_loaded,
@@ -563,6 +646,7 @@ class Ava82mFallbackProvider:
     def evict(self) -> dict[str, Any]:
         was_loaded = self._loaded
         self._loaded = False
+        _trim_process_memory()
         return {
             "evicted": True,
             "was_loaded": was_loaded,

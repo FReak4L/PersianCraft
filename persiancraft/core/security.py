@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import hmac
 import html
@@ -19,6 +20,7 @@ import traceback
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlparse, urlunparse
 
@@ -37,6 +39,11 @@ _PASSWORD_HASHER = PasswordHasher()
 
 _RUNTIME_SECRETS_LOCK = threading.Lock()
 _RUNTIME_SECRETS: set[str] = set()
+_RUNTIME_SECRETS_SORTED: tuple[str, ...] = ()
+
+_DNS_EXECUTOR_LOCK = threading.Lock()
+_DNS_EXECUTOR: ThreadPoolExecutor | None = None
+_DNS_EXECUTOR_MAX_WORKERS = 4
 
 _REVOKED_TOKENS_LOCK = threading.Lock()
 _REVOKED_TOKENS: dict[str, float] = {}
@@ -184,16 +191,23 @@ _SVG_FORBIDDEN_SCHEMES: tuple[str, ...] = (
 
 def register_runtime_secret(secret_value: str) -> None:
     """Register a runtime secret value so `redact_secrets` strips it everywhere."""
+    global _RUNTIME_SECRETS_SORTED
     cleaned = secret_value.strip()
     if len(cleaned) >= 4:
         with _RUNTIME_SECRETS_LOCK:
-            _RUNTIME_SECRETS.add(cleaned)
+            if cleaned not in _RUNTIME_SECRETS:
+                _RUNTIME_SECRETS.add(cleaned)
+                _RUNTIME_SECRETS_SORTED = tuple(
+                    sorted(_RUNTIME_SECRETS, key=len, reverse=True)
+                )
 
 
 def clear_runtime_secrets() -> None:
     """Clear registered runtime secrets (primarily for test isolation)."""
+    global _RUNTIME_SECRETS_SORTED
     with _RUNTIME_SECRETS_LOCK:
         _RUNTIME_SECRETS.clear()
+        _RUNTIME_SECRETS_SORTED = ()
 
 
 def redact_secrets(text: str) -> str:
@@ -202,8 +216,7 @@ def redact_secrets(text: str) -> str:
         return text
 
     result = text
-    with _RUNTIME_SECRETS_LOCK:
-        runtime_values = sorted(_RUNTIME_SECRETS, key=len, reverse=True)
+    runtime_values = _RUNTIME_SECRETS_SORTED
 
     for secret_val in runtime_values:
         if secret_val in result:
@@ -719,6 +732,31 @@ def resolve_and_pin_external_url(
     }
 
 
+def _get_dns_executor() -> ThreadPoolExecutor:
+    """Lazily initialize the dedicated bounded 4-thread DNS resolution pool."""
+    global _DNS_EXECUTOR
+    executor = _DNS_EXECUTOR
+    if executor is not None:
+        return executor
+    with _DNS_EXECUTOR_LOCK:
+        if _DNS_EXECUTOR is None:
+            _DNS_EXECUTOR = ThreadPoolExecutor(
+                max_workers=_DNS_EXECUTOR_MAX_WORKERS,
+                thread_name_prefix="pc-dns",
+            )
+        return _DNS_EXECUTOR
+
+
+def shutdown_dns_executor(*, wait: bool = False) -> None:
+    """Shut down the dedicated DNS executor cleanly (idempotent)."""
+    global _DNS_EXECUTOR
+    with _DNS_EXECUTOR_LOCK:
+        executor = _DNS_EXECUTOR
+        _DNS_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=wait, cancel_futures=True)
+
+
 async def ssrf_safe_fetch(
     url: str,
     *,
@@ -738,10 +776,12 @@ async def ssrf_safe_fetch(
     if not cleaned_method:
         raise ValueError("HTTP method must be non-empty")
 
-    # Offload potentially blocking DNS resolution off the asyncio event loop under timeout.
+    # Offload potentially blocking DNS resolution onto a dedicated 4-thread executor.
     try:
+        loop = asyncio.get_running_loop()
+        dns_call = functools.partial(resolve_and_pin_external_url, url, resolver=resolver)
         pinned = await asyncio.wait_for(
-            asyncio.to_thread(resolve_and_pin_external_url, url, resolver=resolver),
+            loop.run_in_executor(_get_dns_executor(), dns_call),
             timeout=timeout,
         )
     except TimeoutError as exc:

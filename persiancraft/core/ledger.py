@@ -243,11 +243,8 @@ class CreditLedger:
     def daily_spent_or_reserved(self) -> int:
         """Return total credits COMMITTED or RESERVED within the rolling 24-hour window."""
         self._maybe_reconcile_stale()
-        conn = self.db.connect()
-        try:
+        with self.db.read_connection() as conn:
             return self._daily_spent_or_reserved_on_conn(conn)
-        finally:
-            conn.close()
 
     def _project_spent_or_reserved_on_conn(
         self, conn: sqlite3.Connection, project_id: str
@@ -329,14 +326,11 @@ class CreditLedger:
                 )
 
         kill_switch_active = self.is_kill_switch_active()
-        conn = self.db.connect()
-        try:
+        with self.db.read_connection() as conn:
             daily_used = self._daily_spent_or_reserved_on_conn(conn)
             project_used = (
                 self._project_spent_or_reserved_on_conn(conn, project_id) if project_id else 0
             )
-        finally:
-            conn.close()
         daily_cap = self.settings.daily_credit_cap
         daily_remaining = max(0, daily_cap - daily_used)
         max_per_job = self.settings.max_credits_per_job
@@ -580,12 +574,9 @@ class CreditLedger:
 
     def get_reservation(self, reservation_id: str) -> dict[str, Any] | None:
         """Fetch a single credit ledger record by reservation_id."""
-        conn = self.db.connect()
-        try:
+        with self.db.read_connection() as conn:
             row = conn.execute(
                 "SELECT * FROM credit_ledger WHERE reservation_id = ?",
                 (reservation_id,),
             ).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()

@@ -18,6 +18,9 @@ from persiancraft.core.settings import Settings
 logger = logging.getLogger(__name__)
 
 _PROC_MEMINFO_PATH = Path("/proc/meminfo")
+_CGROUP_MEM_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
+_CGROUP_MEM_CURRENT_PATH = Path("/sys/fs/cgroup/memory.current")
+_MEMINFO_TARGET_KEYS: frozenset[str] = frozenset({"MemTotal", "MemAvailable", "MemFree"})
 
 RUNTIME_PROFILE_LIMITS: dict[str, dict[str, Any]] = {
     "4gb_safe": {
@@ -64,20 +67,55 @@ class ResourceSnapshot:
 
 
 def _read_proc_meminfo(meminfo_path: Path = _PROC_MEMINFO_PATH) -> tuple[float, float]:
-    """Return (total_ram_mib, available_ram_mib) from /proc/meminfo."""
+    """Return (total_ram_mib, available_ram_mib) from /proc/meminfo with early exit."""
     values_kib: dict[str, int] = {}
     if meminfo_path.is_file():
-        for line in meminfo_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-            if ":" not in line:
-                continue
-            key, rest = line.split(":", 1)
-            parts = rest.strip().split()
-            if parts and parts[0].isdigit():
-                values_kib[key.strip()] = int(parts[0])
+        with meminfo_path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if ":" not in line:
+                    continue
+                key, rest = line.split(":", 1)
+                key = key.strip()
+                if key not in _MEMINFO_TARGET_KEYS:
+                    continue
+                parts = rest.strip().split()
+                if parts and parts[0].isdigit():
+                    values_kib[key] = int(parts[0])
+                    if len(values_kib) == 3:
+                        break
 
     total_kib = values_kib.get("MemTotal", 0)
     avail_kib = values_kib.get("MemAvailable", values_kib.get("MemFree", 0))
     return total_kib / 1024.0, avail_kib / 1024.0
+
+
+def _read_cgroup_v2_memory(
+    max_path: Path = _CGROUP_MEM_MAX_PATH,
+    current_path: Path = _CGROUP_MEM_CURRENT_PATH,
+) -> tuple[float, float] | None:
+    """Return (limit_mib, avail_mib) from cgroup v2 memory files when a finite limit is active."""
+    try:
+        raw_max = Path(max_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw_max or raw_max == "max" or not raw_max.isdigit():
+        return None
+    limit_bytes = int(raw_max)
+    if limit_bytes <= 0:
+        return None
+
+    try:
+        raw_current = Path(current_path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw_current or not raw_current.isdigit():
+        return None
+    current_bytes = int(raw_current)
+
+    mib = float(1024 * 1024)
+    limit_mib = limit_bytes / mib
+    avail_mib = max(0.0, (limit_bytes - current_bytes) / mib)
+    return (limit_mib, avail_mib)
 
 
 def _resolve_existing_dir(path: Path) -> Path:
@@ -91,9 +129,16 @@ def probe_resources(
     path: Path,
     *,
     meminfo_path: Path = _PROC_MEMINFO_PATH,
+    cgroup_max_path: Path = _CGROUP_MEM_MAX_PATH,
+    cgroup_current_path: Path = _CGROUP_MEM_CURRENT_PATH,
 ) -> ResourceSnapshot:
-    """Probe free/total RAM from /proc/meminfo and disk usage via shutil.disk_usage."""
+    """Probe free/total RAM (clamped by cgroup v2 ceiling if active) and disk usage."""
     total_ram_mib, free_ram_mib = _read_proc_meminfo(meminfo_path)
+    cg_mem = _read_cgroup_v2_memory(cgroup_max_path, cgroup_current_path)
+    if cg_mem is not None:
+        cg_limit_mib, cg_avail_mib = cg_mem
+        total_ram_mib = min(total_ram_mib, cg_limit_mib)
+        free_ram_mib = min(free_ram_mib, cg_avail_mib)
     disk_target = _resolve_existing_dir(path)
     usage = shutil.disk_usage(disk_target)
 
