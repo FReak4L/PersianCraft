@@ -152,12 +152,18 @@ def configure_plugin(
                     detail="rules_file must resolve inside the config directory",
                 )
 
-    if body.enabled is True and is_non_commercial and not body.allow_non_commercial:
+    if (
+        body.enabled is True
+        and is_non_commercial
+        and not body.allow_non_commercial
+        and not container.settings.unrestricted_licenses
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
                 f"Plugin '{plugin_id}' is marked commercial_safe=False; "
-                "pass allow_non_commercial=True to explicitly opt in"
+                "pass allow_non_commercial=True or enable PERSIANCRAFT_UNRESTRICTED_LICENSES=true "
+                "to explicitly opt in"
             ),
         )
 

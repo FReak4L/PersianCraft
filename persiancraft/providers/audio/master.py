@@ -39,6 +39,57 @@ def resolve_effective_post_atempo(post_atempo: float) -> float | None:
     return effective
 
 
+def build_smart_pacing_filter(
+    *,
+    max_silence_ms: int = 450,
+    silence_threshold_db: float = -42.0,
+    leave_silence_ms: int = 120,
+) -> str:
+    """Build deterministic zero-dep FFmpeg silenceremove filter tightening dead-air gaps safely.
+
+    Strict bounds protect Persian soft consonants (/h/, /f/, /s/) from aggressive clipping while
+    tightening long dead-air pauses cleanly using FFmpeg 6+ ``stop_silence`` retention.
+    """
+    if isinstance(max_silence_ms, bool) or not isinstance(max_silence_ms, int):
+        raise ValueError(f"max_silence_ms must be an integer, got {max_silence_ms!r}")
+    if not (150 <= max_silence_ms <= 3000):
+        raise ValueError(
+            f"max_silence_ms={max_silence_ms} out of bounds; "
+            "expected 150 <= max_silence_ms <= 3000"
+        )
+
+    if isinstance(silence_threshold_db, bool) or not isinstance(
+        silence_threshold_db, (int, float)
+    ):
+        raise ValueError(
+            f"silence_threshold_db must be a finite number, got {silence_threshold_db!r}"
+        )
+    threshold_val = float(silence_threshold_db)
+    if not math.isfinite(threshold_val) or not (-65.0 <= threshold_val <= -20.0):
+        raise ValueError(
+            f"silence_threshold_db={silence_threshold_db!r} out of bounds; "
+            "expected -65.0 <= silence_threshold_db <= -20.0"
+        )
+
+    if isinstance(leave_silence_ms, bool) or not isinstance(leave_silence_ms, int):
+        raise ValueError(f"leave_silence_ms must be an integer, got {leave_silence_ms!r}")
+    if not (40 <= leave_silence_ms < max_silence_ms):
+        raise ValueError(
+            f"leave_silence_ms={leave_silence_ms} out of bounds; "
+            f"expected 40 <= leave_silence_ms < max_silence_ms ({max_silence_ms})"
+        )
+
+    stop_duration_s = max_silence_ms / 1000.0
+    stop_silence_s = leave_silence_ms / 1000.0
+    return (
+        f"silenceremove=stop_periods=-1"
+        f":stop_duration={stop_duration_s:.3f}"
+        f":stop_threshold={threshold_val:.1f}dB"
+        f":stop_silence={stop_silence_s:.3f}"
+        f":detection=rms:window=0.02"
+    )
+
+
 def parse_loudnorm_pass1_json(stderr_text: str) -> dict[str, Any]:
     """Parse FFmpeg loudnorm=print_format=json telemetry from Pass 1 stderr output."""
     if not isinstance(stderr_text, str) or not stderr_text.strip():
@@ -212,13 +263,27 @@ class FfmpegTwoPassAudioMaster:
         lra: float | None = None,
         dual_mono: bool | None = None,
         print_format_json: bool = False,
+        smart_pacing: bool = False,
+        smart_pacing_max_silence_ms: int = 450,
+        smart_pacing_threshold_db: float = -42.0,
+        smart_pacing_leave_silence_ms: int = 120,
     ) -> list[str]:
         ac = spec.audio_config
-        voice_chain: list[str] = [
-            "highpass=f=80",
-            "equalizer=f=2800:t=q:w=1.2:g=2.0",
-            "acompressor=threshold=-18dB:ratio=3:attack=5:release=60:makeup=2",
-        ]
+        voice_chain: list[str] = ["highpass=f=80"]
+        if smart_pacing:
+            voice_chain.append(
+                build_smart_pacing_filter(
+                    max_silence_ms=smart_pacing_max_silence_ms,
+                    silence_threshold_db=smart_pacing_threshold_db,
+                    leave_silence_ms=smart_pacing_leave_silence_ms,
+                )
+            )
+        voice_chain.extend(
+            [
+                "equalizer=f=2800:t=q:w=1.2:g=2.0",
+                "acompressor=threshold=-18dB:ratio=3:attack=5:release=60:makeup=2",
+            ]
+        )
         effective_atempo = resolve_effective_post_atempo(ac.post_atempo)
         if effective_atempo is not None:
             if use_librubberband:
@@ -282,6 +347,10 @@ class FfmpegTwoPassAudioMaster:
         ad_duck_windows: list[dict[str, Any]] | None = None,
         has_bgm: bool = False,
         use_librubberband: bool = False,
+        smart_pacing: bool = False,
+        smart_pacing_max_silence_ms: int = 450,
+        smart_pacing_threshold_db: float = -42.0,
+        smart_pacing_leave_silence_ms: int = 120,
     ) -> list[str]:
         """Build FFmpeg audio filter stages (linear -af if has_bgm=False, else -filter_complex)."""
         return self._build_filter_stages(
@@ -289,6 +358,10 @@ class FfmpegTwoPassAudioMaster:
             ad_duck_windows=ad_duck_windows,
             has_bgm=has_bgm,
             use_librubberband=use_librubberband,
+            smart_pacing=smart_pacing,
+            smart_pacing_max_silence_ms=smart_pacing_max_silence_ms,
+            smart_pacing_threshold_db=smart_pacing_threshold_db,
+            smart_pacing_leave_silence_ms=smart_pacing_leave_silence_ms,
         )
 
     def build_pass1_analysis_args(
@@ -299,6 +372,10 @@ class FfmpegTwoPassAudioMaster:
         bgm_path: Path | None = None,
         ad_duck_windows: list[dict[str, Any]] | None = None,
         use_librubberband: bool = False,
+        smart_pacing: bool = False,
+        smart_pacing_max_silence_ms: int = 450,
+        smart_pacing_threshold_db: float = -42.0,
+        smart_pacing_leave_silence_ms: int = 120,
     ) -> list[str]:
         """Build shell=False FFmpeg Pass 1 analysis args outputting loudnorm JSON to stderr."""
         has_bgm = bgm_path is not None
@@ -311,6 +388,10 @@ class FfmpegTwoPassAudioMaster:
             lra=None,
             dual_mono=True,
             print_format_json=True,
+            smart_pacing=smart_pacing,
+            smart_pacing_max_silence_ms=smart_pacing_max_silence_ms,
+            smart_pacing_threshold_db=smart_pacing_threshold_db,
+            smart_pacing_leave_silence_ms=smart_pacing_leave_silence_ms,
         )
 
         args = ["ffmpeg", "-y", "-protocol_whitelist", "file,pipe", "-i", str(voice_path)]
@@ -345,6 +426,10 @@ class FfmpegTwoPassAudioMaster:
         measured_loudnorm: dict[str, float] | None = None,
         ad_duck_windows: list[dict[str, Any]] | None = None,
         use_librubberband: bool = False,
+        smart_pacing: bool = False,
+        smart_pacing_max_silence_ms: int = 450,
+        smart_pacing_threshold_db: float = -42.0,
+        smart_pacing_leave_silence_ms: int = 120,
     ) -> list[str]:
         """Build shell=False FFmpeg args for pass-1 analysis or pass-2 linear mastering."""
         has_bgm = bgm_path is not None
@@ -354,6 +439,10 @@ class FfmpegTwoPassAudioMaster:
             has_bgm=has_bgm,
             measured_loudnorm=measured_loudnorm,
             use_librubberband=use_librubberband,
+            smart_pacing=smart_pacing,
+            smart_pacing_max_silence_ms=smart_pacing_max_silence_ms,
+            smart_pacing_threshold_db=smart_pacing_threshold_db,
+            smart_pacing_leave_silence_ms=smart_pacing_leave_silence_ms,
         )
 
         args = ["ffmpeg", "-y", "-protocol_whitelist", "file,pipe", "-i", str(voice_path)]

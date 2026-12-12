@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 from persiancraft.core.domain import PluginKind, PluginManifest
@@ -27,7 +28,32 @@ BLOCKED_MATTING_MODELS: dict[str, str] = {
     "bria-rmbg-2.0": "Non-commercial license (1.02 GB); blocked from commercial use",
 }
 
+OPT_IN_UNRESTRICTED_MATTING_MODELS: dict[str, dict[str, Any]] = {
+    "bria-rmbg-2.0": {
+        "size_mb": 1024,
+        "license": "BRIA-RMBG-2.0-NonCommercial",
+        "license_tier": "non_commercial_opt_in",
+        "commercial_safe": False,
+        "min_profile": "6gb_studio",
+    },
+}
+
 _VALID_PROFILES = frozenset({"4gb_safe", "6gb_studio"})
+_PROFILE_DEFAULT_FREE_RAM_GIB: dict[str, float] = {
+    "4gb_safe": 2.0,
+    "6gb_studio": 4.0,
+}
+
+
+def _validate_ram_gib(value: Any, *, field_name: str, min_val: float, max_val: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{field_name} must be a finite number, got {value!r}")
+    numeric = float(value)
+    if not math.isfinite(numeric) or not (min_val <= numeric <= max_val):
+        raise ValueError(
+            f"{field_name}={value!r} out of bounds; expected {min_val} <= {field_name} <= {max_val}"
+        )
+    return numeric
 
 
 class CommercialMattingProvider:
@@ -35,6 +61,7 @@ class CommercialMattingProvider:
 
     ALLOWED_MATTING_MODELS = ALLOWED_MATTING_MODELS
     BLOCKED_MATTING_MODELS = BLOCKED_MATTING_MODELS
+    OPT_IN_UNRESTRICTED_MATTING_MODELS = OPT_IN_UNRESTRICTED_MATTING_MODELS
     _ALLOWED_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
     def __init__(self) -> None:
@@ -80,13 +107,23 @@ class CommercialMattingProvider:
         requested_model: str | None = None,
         *,
         allow_4gb_override: bool = False,
+        allow_unrestricted_licenses: bool = False,
+        available_ram_gib: float | None = None,
+        bria_min_free_ram_gib: float = 3.5,
     ) -> dict[str, Any]:
-        """Select a commercial-safe matting model respecting runtime RAM profile constraints."""
+        """Select a matting model respecting license and runtime RAM profile constraints."""
         if runtime_profile not in _VALID_PROFILES:
             raise ValueError(
                 f"Unsupported runtime_profile {runtime_profile!r}; "
                 f"expected one of {sorted(_VALID_PROFILES)}"
             )
+
+        min_bria_ram = _validate_ram_gib(
+            bria_min_free_ram_gib,
+            field_name="bria_min_free_ram_gib",
+            min_val=1.0,
+            max_val=64.0,
+        )
 
         if requested_model is None:
             cfg_key = "default_4gb_model" if runtime_profile == "4gb_safe" else "default_6gb_model"
@@ -98,6 +135,34 @@ class CommercialMattingProvider:
             candidate_raw = requested_model
 
         normalized = candidate_raw.strip().lower()
+        if normalized in self.OPT_IN_UNRESTRICTED_MATTING_MODELS:
+            if not allow_unrestricted_licenses:
+                raise ValueError(
+                    f"Model '{normalized}' is blocked: {self.BLOCKED_MATTING_MODELS[normalized]}"
+                )
+            if available_ram_gib is not None:
+                effective_ram_gib = _validate_ram_gib(
+                    available_ram_gib,
+                    field_name="available_ram_gib",
+                    min_val=0.0,
+                    max_val=1024.0,
+                )
+            else:
+                effective_ram_gib = _PROFILE_DEFAULT_FREE_RAM_GIB[runtime_profile]
+            if effective_ram_gib < min_bria_ram:
+                raise ValueError(
+                    f"ram_insufficient_for_bria: Model '{normalized}' (1.02 GB weights) "
+                    f"requires >= {min_bria_ram:.2f} GiB free RAM "
+                    f"(profile='{runtime_profile}', available={effective_ram_gib:.2f} GiB)"
+                )
+            return {
+                "model_id": normalized,
+                "runtime_profile": runtime_profile,
+                "onnx_cpu_mem_arena": False,
+                "min_free_ram_gib": min_bria_ram,
+                **self.OPT_IN_UNRESTRICTED_MATTING_MODELS[normalized],
+            }
+
         if normalized in self.BLOCKED_MATTING_MODELS:
             raise ValueError(
                 f"Model '{normalized}' is blocked: {self.BLOCKED_MATTING_MODELS[normalized]}"
@@ -134,7 +199,13 @@ class CommercialMattingProvider:
         """Create ONNX SessionOptions enforcing enable_cpu_mem_arena=False."""
         return create_onnx_session_options(ort_module=ort_module)
 
-    def validate_asset(self, asset_ref: str, metadata: dict[str, Any]) -> dict[str, Any]:
+    def validate_asset(
+        self,
+        asset_ref: str,
+        metadata: dict[str, Any],
+        *,
+        allow_unrestricted_licenses: bool = False,
+    ) -> dict[str, Any]:
         """Validate a matting input image path, extension, and optional requested model."""
         errors: list[str] = []
         if not asset_ref or _has_unsafe_path(asset_ref):
@@ -146,6 +217,11 @@ class CommercialMattingProvider:
         requested_model = metadata.get("model")
         profile = str(metadata.get("runtime_profile", "4gb_safe"))
         allow_override = bool(metadata.get("allow_4gb_override", False))
+        allow_unrestricted = bool(
+            allow_unrestricted_licenses or metadata.get("allow_unrestricted_licenses", False)
+        )
+        available_ram_gib = metadata.get("available_ram_gib")
+        bria_min_free_ram_gib = metadata.get("bria_min_free_ram_gib", 3.5)
         selected: dict[str, Any] | None = None
         if requested_model is not None:
             try:
@@ -153,6 +229,9 @@ class CommercialMattingProvider:
                     runtime_profile=profile,
                     requested_model=str(requested_model),
                     allow_4gb_override=allow_override,
+                    allow_unrestricted_licenses=allow_unrestricted,
+                    available_ram_gib=available_ram_gib,
+                    bria_min_free_ram_gib=bria_min_free_ram_gib,
                 )
             except ValueError as exc:
                 errors.append(f"invalid_matting_model:{exc}")

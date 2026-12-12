@@ -38,7 +38,7 @@ MAX_INPUT_IMAGE_BYTES: int = 25 * 1024 * 1024
 MAX_IMAGE_DIMENSION: int = 4096
 
 _PNG_SIGNATURE: bytes = b"\x89PNG\r\n\x1a\n"
-_SAFE_MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SAFE_MODEL_ID_RE = re.compile(r"^[a-z0-9](?:[a-z0-9_-]|\.(?=[a-z0-9])){0,63}$")
 _JPEG_SOF_MARKERS: frozenset[int] = frozenset(
     {
         0xC0,
@@ -422,24 +422,47 @@ class StillOnnxMattingWorker:
         runtime_profile: str = "4gb_safe",
         inference_fn: Callable[[bytes, dict[str, Any]], bytes] | None = None,
         model_path_resolver: Callable[[str], Path | None] | None = None,
+        allow_unrestricted_licenses: bool = False,
+        available_ram_gib: float | None = None,
+        bria_min_free_ram_gib: float = 3.5,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.provider = provider or CommercialMattingProvider()
         self.runtime_profile = runtime_profile
         self._inference_fn = inference_fn
         self._model_path_resolver = model_path_resolver
+        self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
+        self.available_ram_gib = available_ram_gib
+        self.bria_min_free_ram_gib = bria_min_free_ram_gib
 
     def _select_model_checked(
         self,
         requested_model: str | None = None,
         *,
         allow_4gb_override: bool = False,
+        allow_unrestricted_licenses: bool | None = None,
+        available_ram_gib: float | None = None,
+        bria_min_free_ram_gib: float | None = None,
     ) -> dict[str, Any]:
+        eff_unrestricted = (
+            self.allow_unrestricted_licenses
+            if allow_unrestricted_licenses is None
+            else bool(allow_unrestricted_licenses)
+        )
+        eff_ram = self.available_ram_gib if available_ram_gib is None else available_ram_gib
+        eff_min_ram = (
+            self.bria_min_free_ram_gib
+            if bria_min_free_ram_gib is None
+            else bria_min_free_ram_gib
+        )
         try:
             return self.provider.select_model(
                 runtime_profile=self.runtime_profile,
                 requested_model=requested_model,
                 allow_4gb_override=allow_4gb_override,
+                allow_unrestricted_licenses=eff_unrestricted,
+                available_ram_gib=eff_ram,
+                bria_min_free_ram_gib=eff_min_ram,
             )
         except ValueError as exc:
             raise MattingValidationError(str(exc)) from exc
@@ -516,6 +539,7 @@ class StillOnnxMattingWorker:
             "cache_key": cache_key,
             "model_id": model_info["model_id"],
             "license": model_info["license"],
+            "license_tier": model_info.get("license_tier", "commercial_safe"),
             "onnx_cpu_mem_arena": False,
             "cutout_path": str(final_path),
             "bytes": len(cached_bytes),
@@ -606,13 +630,19 @@ class StillOnnxMattingWorker:
         *,
         requested_model: str | None = None,
         allow_4gb_override: bool = False,
+        allow_unrestricted_licenses: bool | None = None,
+        available_ram_gib: float | None = None,
+        bria_min_free_ram_gib: float | None = None,
         allowed_root: Path | None = None,
         output_path: Path | None = None,
     ) -> dict[str, Any]:
-        """Run still-only subject matting with commercial guards and deterministic CAS caching."""
+        """Run still-only subject matting with license/RAM guards and deterministic CAS caching."""
         model_info = self._select_model_checked(
             requested_model=requested_model,
             allow_4gb_override=allow_4gb_override,
+            allow_unrestricted_licenses=allow_unrestricted_licenses,
+            available_ram_gib=available_ram_gib,
+            bria_min_free_ram_gib=bria_min_free_ram_gib,
         )
         _, raw_bytes = self.validate_still_input(image_path, allowed_root=allowed_root)
         validated_output = _validate_target_output_path(output_path) if output_path else None
@@ -649,6 +679,7 @@ class StillOnnxMattingWorker:
             "cache_key": cache_key,
             "model_id": model_id,
             "license": model_info["license"],
+            "license_tier": model_info.get("license_tier", "commercial_safe"),
             "runtime_profile": model_info["runtime_profile"],
             "onnx_cpu_mem_arena": False,
             "intra_op_num_threads": 2,
@@ -673,6 +704,7 @@ class StillOnnxMattingWorker:
             "cache_key": cache_key,
             "model_id": model_id,
             "license": model_info["license"],
+            "license_tier": model_info.get("license_tier", "commercial_safe"),
             "onnx_cpu_mem_arena": False,
             "cutout_path": str(final_path),
             "bytes": len(png_bytes),
@@ -685,6 +717,9 @@ class StillOnnxMattingWorker:
         governor: ResourceGovernor | None = None,
         requested_model: str | None = None,
         allow_4gb_override: bool = False,
+        allow_unrestricted_licenses: bool | None = None,
+        available_ram_gib: float | None = None,
+        bria_min_free_ram_gib: float | None = None,
         allowed_root: Path | None = None,
         output_path: Path | None = None,
     ) -> dict[str, Any]:
@@ -692,6 +727,9 @@ class StillOnnxMattingWorker:
         model_info = self._select_model_checked(
             requested_model=requested_model,
             allow_4gb_override=allow_4gb_override,
+            allow_unrestricted_licenses=allow_unrestricted_licenses,
+            available_ram_gib=available_ram_gib,
+            bria_min_free_ram_gib=bria_min_free_ram_gib,
         )
         _, raw_bytes = self.validate_still_input(image_path, allowed_root=allowed_root)
         validated_output = _validate_target_output_path(output_path) if output_path else None
@@ -709,6 +747,9 @@ class StillOnnxMattingWorker:
                     image_path,
                     requested_model=requested_model,
                     allow_4gb_override=allow_4gb_override,
+                    allow_unrestricted_licenses=allow_unrestricted_licenses,
+                    available_ram_gib=available_ram_gib,
+                    bria_min_free_ram_gib=bria_min_free_ram_gib,
                     allowed_root=allowed_root,
                     output_path=validated_output,
                 )
@@ -729,9 +770,13 @@ class StillOnnxMattingWorker:
             return await _run_in_worker_thread_settled()
 
         stage_name = (
-            "onnx_still_matting_birefnet"
-            if "birefnet" in model_id.lower()
-            else "onnx_still_matting"
+            "onnx_still_matting_bria"
+            if "bria" in model_id.lower()
+            else (
+                "onnx_still_matting_birefnet"
+                if "birefnet" in model_id.lower()
+                else "onnx_still_matting"
+            )
         )
         async with governor.acquire_heavy_lock(stage_name):
             return await _run_in_worker_thread_settled()
@@ -765,6 +810,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow birefnet-general-lite on 4gb_safe profile",
     )
+    parser.add_argument(
+        "--allow-unrestricted-licenses",
+        action="store_true",
+        help="Opt in to non-commercial models (e.g. bria-rmbg-2.0) when RAM permits",
+    )
     return parser
 
 
@@ -776,12 +826,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     worker = StillOnnxMattingWorker(
         cache_dir=Path(args.cache_dir),
         runtime_profile=args.profile,
+        allow_unrestricted_licenses=bool(args.allow_unrestricted_licenses),
     )
     try:
         result = worker.matte_still(
             Path(args.input),
             requested_model=args.model,
             allow_4gb_override=bool(args.allow_4gb_override),
+            allow_unrestricted_licenses=bool(args.allow_unrestricted_licenses),
             output_path=Path(args.output) if args.output else None,
         )
     except (MattingValidationError, ValueError) as exc:

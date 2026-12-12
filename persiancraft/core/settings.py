@@ -71,6 +71,10 @@ class Settings(BaseSettings):
     min_free_disk_gib: float = 2.0
     min_free_ram_mib: int = 400
     birefnet_min_free_ram_gib: float = 2.6
+    bria_min_free_ram_gib: float = Field(default=3.5, ge=1.0, le=64.0, allow_inf_nan=False)
+
+    # License policy (strictly commercial-safe by default; opt-in unlocks non-commercial engines)
+    unrestricted_licenses: bool = False
 
     def resolved_config_dir(self) -> Path:
         return self.config_dir or (self.base_dir / "config")
