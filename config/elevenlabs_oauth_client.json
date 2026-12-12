@@ -1,0 +1,16 @@
+{
+  "client_id": "https://cdn.jsdelivr.net/gh/FReak4L/PersianCraft@oauth-cimd/config/elevenlabs_oauth_client.json",
+  "client_name": "PersianCraft Studio",
+  "client_uri": "https://github.com/FReak4L/PersianCraft",
+  "redirect_uris": [
+    "http://127.0.0.1:48912/callback"
+  ],
+  "grant_types": [
+    "authorization_code",
+    "refresh_token"
+  ],
+  "response_types": [
+    "code"
+  ],
+  "token_endpoint_auth_method": "none"
+}
