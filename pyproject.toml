@@ -36,6 +36,9 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["persiancraft*"]
 
+[tool.setuptools.package-data]
+persiancraft = ["agent_docs/*.md"]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 100

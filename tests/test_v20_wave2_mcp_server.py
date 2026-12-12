@@ -103,6 +103,14 @@ def _ledger_total_spent_or_reserved(container: StudioContainer) -> int:
     return container.ledger.daily_spent_or_reserved()
 
 
+def _studio_contact_sheet(container: StudioContainer, project_id: str) -> str:
+    """Write a stand-in contact sheet inside the studio data dir (approval needs a real file)."""
+    sheet = container.settings.resolved_data_dir() / "renders" / f"sheet_{project_id}" / "sheet.jpg"
+    sheet.parent.mkdir(parents=True, exist_ok=True)
+    sheet.write_bytes(b"\xff\xd8\xff\xe0mock-sheet")
+    return str(sheet)
+
+
 async def _run_asgi_http(
     app: Any,
     *,
@@ -485,6 +493,7 @@ async def test_kill_switch_blocks_approve_and_multi_aspect_with_zero_spend(
         res_approve = await toolset.approve_and_render(
             "proj_ks_01",
             approve_hero=True,
+            contact_sheet_path=_studio_contact_sheet(container, "proj_ks_01"),
             expected_max_credits=500,
         )
         assert res_approve["ok"] is False
@@ -901,6 +910,7 @@ async def test_approve_and_render_rejects_concurrent_unapproved_revision_b(
         res = await toolset.approve_and_render(
             "proj_race_rev_b",
             approve_hero=True,
+            contact_sheet_path=_studio_contact_sheet(container, "proj_race_rev_b"),
             expected_max_credits=500,
         )
         assert res["ok"] is False

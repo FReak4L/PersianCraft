@@ -119,6 +119,15 @@ export PERSIANCRAFT_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token
 | 9 | `catalog_list` | Inspect available themes, genre capsules, plugins, tones, and scenes |
 | 10 | `studio_health` | Return plugin health, credit ledger summary, resources, and runtime profile |
 
+### For AI agents (any model tier)
+
+Start with [`AGENTS.md`](AGENTS.md). The server ships its own workflow as MCP `instructions`
+and two resources: `persiancraft://docs/agent-workflow` (the 6-step golden path) and
+`persiancraft://docs/video-md` (VIDEO.md grammar with one tested example per capsule).
+Safety defaults: `approve_hero=false`, `expected_max_credits=0`, and hero approval needs a real
+contact sheet produced by `preview_contact_sheet`. Every error carries `error.details.hint`, and
+render results report `video_ready` (true only when a playable MP4 exists and QA passed).
+
 ---
 
 ## Documentation Map
