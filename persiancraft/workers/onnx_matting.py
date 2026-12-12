@@ -1,0 +1,648 @@
+"""Isolated still-only CPU ONNX subject matting worker (zero new core pip deps).
+
+Strictly restricted to still/keyframe portrait images (PNG, JPEG, WebP) — NEVER video frames.
+Enforces commercial-safe model allowlist via ``CommercialMattingProvider``, disables ONNX CPU
+memory arena growth (``enable_cpu_mem_arena=False``), guards against decompression bombs
+(>4096px or >25 MiB) using pure-stdlib header probing, and caches RGBA PNG cutouts in a
+deterministic Content-Addressed Storage (CAS) directory keyed by ``(image_sha256, model_id)``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import gc
+import hashlib
+import importlib
+import io
+import json
+import os
+import re
+import stat
+import struct
+import sys
+import uuid
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+from persiancraft.core.governor import ResourceGovernor
+from persiancraft.providers.media.matting import CommercialMattingProvider
+
+ALLOWED_STILL_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_DISALLOWED_VIDEO_EXTS: frozenset[str] = frozenset(
+    {".mp4", ".mov", ".mkv", ".webm", ".gif", ".avi", ".m4v", ".ts", ".flv"}
+)
+MAX_INPUT_IMAGE_BYTES: int = 25 * 1024 * 1024
+MAX_IMAGE_DIMENSION: int = 4096
+
+_PNG_SIGNATURE: bytes = b"\x89PNG\r\n\x1a\n"
+_SAFE_MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_JPEG_SOF_MARKERS: frozenset[int] = frozenset(
+    {
+        0xC0,
+        0xC1,
+        0xC2,
+        0xC3,
+        0xC5,
+        0xC6,
+        0xC7,
+        0xC9,
+        0xCA,
+        0xCB,
+        0xCD,
+        0xCE,
+        0xCF,
+    }
+)
+_JPEG_STANDALONE_MARKERS: frozenset[int] = frozenset(
+    {0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7, 0xD8}
+)
+_FALLBACK_GUIDANCE_MSG = (
+    "ONNX runtime or model weights unavailable; "
+    "fall back to pre-cut alpha PNG upload for depth_cutout scene."
+)
+
+
+class MattingRuntimeUnavailableError(RuntimeError):
+    """Raised when optional ONNX runtime, Pillow/NumPy, or model weights are unavailable."""
+
+
+class MattingValidationError(ValueError):
+    """Raised when a matting input file, path, format, dimension, or model fails validation."""
+
+
+def probe_still_image_dimensions(image_bytes: bytes) -> tuple[int, int] | None:
+    """Probe ``(width, height)`` of PNG, JPEG, or still WebP bytes using pure stdlib ``struct``.
+
+    Returns ``None`` for video containers, animated GIF/WebP, or malformed/truncated headers.
+    """
+    if not isinstance(image_bytes, (bytes, bytearray, memoryview)):
+        return None
+    data = bytes(image_bytes)
+    n = len(data)
+    if n < 12:
+        return None
+
+    # 1. PNG: 8-byte signature + IHDR chunk length (4) + "IHDR" (4) + width (4) + height (4)
+    if data[:8] == _PNG_SIGNATURE:
+        if n >= 24 and data[12:16] == b"IHDR":
+            width, height = struct.unpack(">II", data[16:24])
+            if width > 0 and height > 0:
+                return (int(width), int(height))
+        return None
+
+    # 2. JPEG: SOI (0xFFD8) followed by marker segments until SOF0..SOF15
+    if data[:2] == b"\xff\xd8":
+        pos = 2
+        while pos < n:
+            if data[pos] != 0xFF:
+                return None
+            while pos < n and data[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                return None
+            marker = data[pos]
+            pos += 1
+            if marker in _JPEG_STANDALONE_MARKERS:
+                continue
+            if marker in (0xD9, 0xDA):  # EOI or SOS (scan data reached without SOF)
+                return None
+            if pos + 2 > n:
+                return None
+            seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+            if seg_len < 2 or pos + seg_len > n:
+                return None
+            if marker in _JPEG_SOF_MARKERS:
+                if seg_len < 7:
+                    return None
+                height, width = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                if width > 0 and height > 0:
+                    return (int(width), int(height))
+                return None
+            pos += seg_len
+        return None
+
+    # 3. WebP: RIFF....WEBP followed by VP8 / VP8L / VP8X (still only; animated VP8X rejected)
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP" and n >= 25:
+        chunk = data[12:16]
+        if chunk == b"VP8 " and n >= 30:
+            if data[23:26] != b"\x9d\x01\x2a":
+                return None
+            w_raw, h_raw = struct.unpack("<HH", data[26:30])
+            width = w_raw & 0x3FFF
+            height = h_raw & 0x3FFF
+            return (width, height) if width > 0 and height > 0 else None
+        if chunk == b"VP8L" and n >= 25:
+            if data[20] != 0x2F:
+                return None
+            bits = struct.unpack("<I", data[21:25])[0]
+            width = (bits & 0x3FFF) + 1
+            height = ((bits >> 14) & 0x3FFF) + 1
+            return (width, height) if width > 0 and height > 0 else None
+        if chunk == b"VP8X" and n >= 30:
+            flags = data[20]
+            if flags & 0x02:  # Animation flag — still images only
+                return None
+            width = int.from_bytes(data[24:27], "little") + 1
+            height = int.from_bytes(data[27:30], "little") + 1
+            return (width, height) if width > 0 and height > 0 else None
+        return None
+
+    return None
+
+
+def compute_matting_cache_key(image_bytes: bytes, model_id: str) -> str:
+    """Return deterministic CAS cache key ``matting_<model_id>_<sha256>``."""
+    normalized_model = model_id.strip().lower() if isinstance(model_id, str) else ""
+    if not _SAFE_MODEL_ID_RE.match(normalized_model):
+        raise MattingValidationError(f"Invalid model_id for cache key: {model_id!r}")
+    digest = hashlib.sha256(image_bytes).hexdigest()
+    return f"matting_{normalized_model}_{digest}"
+
+
+def _validate_target_output_path(output_path: Path) -> Path:
+    raw_str = str(output_path)
+    if not raw_str or "\x00" in raw_str:
+        raise MattingValidationError("Invalid output_path: empty or contains NUL byte")
+    path = Path(output_path)
+    if any(part == ".." for part in path.parts):
+        raise MattingValidationError(f"Path traversal '..' rejected in output_path: {raw_str!r}")
+    if path.is_symlink():
+        raise MattingValidationError(f"Refusing to overwrite symlink output_path: {raw_str!r}")
+    return path
+
+
+def _atomic_write_bytes(target: Path, data: bytes, *, mode: int = 0o600) -> None:
+    """Atomically write ``data`` to ``target`` with strict ``0o600`` permissions."""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".tmp_{uuid.uuid4().hex}_{target.name}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd: int | None = None
+    try:
+        fd = os.open(tmp_path, flags, mode)
+        with os.fdopen(fd, "wb") as fh:
+            fd = None
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, mode)
+        os.replace(tmp_path, target)
+    except Exception:
+        if fd is not None:
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
+    """Read a regular non-symlink file bounded to ``max_bytes`` (TOCTOU-resistant)."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise MattingValidationError(f"Cannot safely open still image '{path}': {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MattingValidationError(f"Matting input must be a regular file: {path}")
+        if st.st_size <= 0:
+            raise MattingValidationError(f"Matting input image is empty: {path}")
+        if st.st_size > max_bytes:
+            raise MattingValidationError(
+                f"Matting input exceeds max size ({st.st_size} > {max_bytes} bytes)"
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(max_bytes + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    if not raw:
+        raise MattingValidationError(f"Matting input image is empty: {path}")
+    if len(raw) > max_bytes:
+        raise MattingValidationError(
+            f"Matting input exceeds max size ({len(raw)} > {max_bytes} bytes)"
+        )
+    return raw
+
+
+class StillOnnxMattingWorker:
+    """Still-only CPU ONNX foreground matting worker with CAS caching and ResourceGovernor lock."""
+
+    def __init__(
+        self,
+        *,
+        cache_dir: Path,
+        provider: CommercialMattingProvider | None = None,
+        runtime_profile: str = "4gb_safe",
+        inference_fn: Callable[[bytes, dict[str, Any]], bytes] | None = None,
+        model_path_resolver: Callable[[str], Path | None] | None = None,
+    ) -> None:
+        self.cache_dir = Path(cache_dir)
+        self.provider = provider or CommercialMattingProvider()
+        self.runtime_profile = runtime_profile
+        self._inference_fn = inference_fn
+        self._model_path_resolver = model_path_resolver
+
+    def _select_model_checked(
+        self,
+        requested_model: str | None = None,
+        *,
+        allow_4gb_override: bool = False,
+    ) -> dict[str, Any]:
+        try:
+            return self.provider.select_model(
+                runtime_profile=self.runtime_profile,
+                requested_model=requested_model,
+                allow_4gb_override=allow_4gb_override,
+            )
+        except ValueError as exc:
+            raise MattingValidationError(str(exc)) from exc
+
+    def validate_still_input(
+        self,
+        image_path: Path,
+        *,
+        allowed_root: Path | None = None,
+    ) -> tuple[Path, bytes]:
+        """Validate path safety, still-only extension, byte cap, and decompression-bomb bounds."""
+        raw_str = str(image_path)
+        if not raw_str or "\x00" in raw_str:
+            raise MattingValidationError("Input image path is empty or contains NUL bytes")
+
+        path = Path(image_path)
+        if any(part == ".." for part in path.parts):
+            raise MattingValidationError(f"Path traversal '..' rejected: {raw_str!r}")
+
+        ext = path.suffix.lower()
+        if ext in _DISALLOWED_VIDEO_EXTS:
+            raise MattingValidationError(
+                f"Non-still video/animated extension {ext!r} is forbidden; "
+                f"still-only matting accepts {sorted(ALLOWED_STILL_EXTS)}"
+            )
+        if ext not in ALLOWED_STILL_EXTS:
+            raise MattingValidationError(
+                f"Unsupported extension {ext!r}; "
+                f"still-only matting accepts {sorted(ALLOWED_STILL_EXTS)}"
+            )
+
+        if path.is_symlink():
+            raise MattingValidationError(f"Symlink matting input rejected: {raw_str!r}")
+
+        try:
+            lstat_res = os.lstat(path)
+        except OSError as exc:
+            raise MattingValidationError(
+                f"Matting input image not accessible: {raw_str!r}"
+            ) from exc
+
+        if stat.S_ISLNK(lstat_res.st_mode):
+            raise MattingValidationError(f"Symlink matting input rejected: {raw_str!r}")
+        if not stat.S_ISREG(lstat_res.st_mode):
+            raise MattingValidationError(f"Matting input must be a regular file: {raw_str!r}")
+
+        resolved = path.resolve()
+        if allowed_root is not None:
+            root_resolved = Path(allowed_root).resolve()
+            if not resolved.is_relative_to(root_resolved):
+                raise MattingValidationError(
+                    f"Input path escapes allowed_root '{root_resolved}': {raw_str!r}"
+                )
+            # Reject intermediate symlinks between allowed_root and target
+            cur = path.parent
+            while cur != cur.parent:
+                if cur.is_symlink():
+                    raise MattingValidationError(
+                        f"Symlink directory component rejected in input path: {raw_str!r}"
+                    )
+                if cur.resolve() == root_resolved:
+                    break
+                cur = cur.parent
+
+        raw_bytes = _read_regular_file_bounded(path, MAX_INPUT_IMAGE_BYTES)
+        dims = probe_still_image_dimensions(raw_bytes)
+        if dims is None:
+            raise MattingValidationError(
+                "Input bytes do not match a valid still PNG, JPEG, or WebP header"
+            )
+        width, height = dims
+        if width <= 0 or height <= 0 or width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION:
+            raise MattingValidationError(
+                f"Image dimensions {width}x{height} exceed maximum allowed "
+                f"{MAX_IMAGE_DIMENSION}x{MAX_IMAGE_DIMENSION}"
+            )
+        return resolved, raw_bytes
+
+    def _try_read_cas_hit(
+        self,
+        cache_key: str,
+        model_info: dict[str, Any],
+        output_path: Path | None,
+    ) -> dict[str, Any] | None:
+        cached_png = self.cache_dir / f"{cache_key}.png"
+        if not cached_png.is_file() or cached_png.is_symlink():
+            return None
+        try:
+            cached_bytes = cached_png.read_bytes()
+        except OSError:
+            return None
+        if len(cached_bytes) <= len(_PNG_SIGNATURE) or not cached_bytes.startswith(_PNG_SIGNATURE):
+            return None
+
+        final_path = cached_png
+        if output_path is not None:
+            final_path = _validate_target_output_path(output_path)
+            _atomic_write_bytes(final_path, cached_bytes, mode=0o600)
+
+        return {
+            "ok": True,
+            "cache_hit": True,
+            "cache_key": cache_key,
+            "model_id": model_info["model_id"],
+            "license": model_info["license"],
+            "onnx_cpu_mem_arena": False,
+            "cutout_path": str(final_path),
+            "bytes": len(cached_bytes),
+        }
+
+    def _resolve_model_weights_path(self, model_id: str) -> Path | None:
+        if self._model_path_resolver is not None:
+            candidate = self._model_path_resolver(model_id)
+            return Path(candidate) if candidate is not None else None
+        env_dir = os.environ.get("PERSIANCRAFT_MATTING_MODELS_DIR", "").strip()
+        if env_dir:
+            env_candidate = Path(env_dir) / f"{model_id}.onnx"
+            if env_candidate.is_file():
+                return env_candidate
+        local_candidate = self.cache_dir / "models" / f"{model_id}.onnx"
+        if local_candidate.is_file():
+            return local_candidate
+        return None
+
+    def _run_real_onnx_still_inference(
+        self,
+        image_bytes: bytes,
+        model_info: dict[str, Any],
+    ) -> bytes:
+        try:
+            ort = importlib.import_module("onnxruntime")
+            pil_image_mod = importlib.import_module("PIL.Image")
+            np = importlib.import_module("numpy")
+        except ImportError as exc:
+            raise MattingRuntimeUnavailableError(_FALLBACK_GUIDANCE_MSG) from exc
+
+        model_id = str(model_info["model_id"])
+        model_path = self._resolve_model_weights_path(model_id)
+        if model_path is None or not model_path.is_file():
+            raise MattingRuntimeUnavailableError(_FALLBACK_GUIDANCE_MSG)
+
+        sess_options = self.provider.build_onnx_session_options(ort)
+        if not isinstance(sess_options, dict):
+            sess_options.enable_cpu_mem_arena = False
+            sess_options.enable_mem_pattern = False
+            sess_options.intra_op_num_threads = 2
+            sess_options.inter_op_num_threads = 1
+
+        session: Any = None
+        try:
+            session = ort.InferenceSession(
+                str(model_path),
+                sess_options=sess_options,
+                providers=["CPUExecutionProvider"],
+            )
+            with pil_image_mod.open(io.BytesIO(image_bytes)) as src_img:
+                rgb_img = src_img.convert("RGB")
+                orig_w, orig_h = rgb_img.size
+                target_size = 512 if model_id == "modnet" else 1024
+                resized = rgb_img.resize((target_size, target_size))
+                arr = np.asarray(resized, dtype=np.float32) / 255.0
+                if model_id == "modnet":
+                    arr = (arr - 0.5) / 0.5
+                else:
+                    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+                    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+                    arr = (arr - mean) / std
+                tensor = np.transpose(arr, (2, 0, 1))[None, ...]
+                input_name = session.get_inputs()[0].name
+                outputs = session.run(None, {input_name: tensor})
+                matte = np.squeeze(outputs[0]).astype(np.float32)
+                matte = np.clip(matte, 0.0, 1.0)
+                alpha_img = pil_image_mod.fromarray((matte * 255.0).astype(np.uint8), mode="L")
+                alpha_full = alpha_img.resize((orig_w, orig_h))
+                rgba_img = rgb_img.convert("RGBA")
+                rgba_img.putalpha(alpha_full)
+                buf = io.BytesIO()
+                rgba_img.save(buf, format="PNG")
+                return buf.getvalue()
+        except MattingRuntimeUnavailableError:
+            raise
+        except Exception as exc:
+            raise MattingRuntimeUnavailableError(
+                f"{_FALLBACK_GUIDANCE_MSG} ({type(exc).__name__}: {exc})"
+            ) from exc
+        finally:
+            session = None
+            gc.collect()
+
+    def matte_still(
+        self,
+        image_path: Path,
+        *,
+        requested_model: str | None = None,
+        allow_4gb_override: bool = False,
+        allowed_root: Path | None = None,
+        output_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Run still-only subject matting with commercial guards and deterministic CAS caching."""
+        model_info = self._select_model_checked(
+            requested_model=requested_model,
+            allow_4gb_override=allow_4gb_override,
+        )
+        _, raw_bytes = self.validate_still_input(image_path, allowed_root=allowed_root)
+        validated_output = _validate_target_output_path(output_path) if output_path else None
+
+        model_id = str(model_info["model_id"])
+        cache_key = compute_matting_cache_key(raw_bytes, model_id)
+        cached_hit = self._try_read_cas_hit(cache_key, model_info, validated_output)
+        if cached_hit is not None:
+            return cached_hit
+
+        run_info: dict[str, Any] = {
+            **model_info,
+            "onnx_cpu_mem_arena": False,
+            "intra_op_num_threads": 2,
+            "inter_op_num_threads": 1,
+        }
+        if self._inference_fn is not None:
+            raw_out = self._inference_fn(raw_bytes, run_info)
+        else:
+            raw_out = self._run_real_onnx_still_inference(raw_bytes, run_info)
+
+        if not isinstance(raw_out, (bytes, bytearray)):
+            raise MattingRuntimeUnavailableError("Matting inference did not return PNG bytes")
+        png_bytes = bytes(raw_out)
+        if len(png_bytes) <= len(_PNG_SIGNATURE) or not png_bytes.startswith(_PNG_SIGNATURE):
+            raise MattingRuntimeUnavailableError(
+                "Matting inference output is missing a valid PNG header signature"
+            )
+
+        cached_png = self.cache_dir / f"{cache_key}.png"
+        cached_meta = self.cache_dir / f"{cache_key}.json"
+        _atomic_write_bytes(cached_png, png_bytes, mode=0o600)
+        meta_payload = {
+            "cache_key": cache_key,
+            "model_id": model_id,
+            "license": model_info["license"],
+            "runtime_profile": model_info["runtime_profile"],
+            "onnx_cpu_mem_arena": False,
+            "intra_op_num_threads": 2,
+            "inter_op_num_threads": 1,
+            "input_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "output_bytes": len(png_bytes),
+        }
+        _atomic_write_bytes(
+            cached_meta,
+            json.dumps(meta_payload, ensure_ascii=False, sort_keys=True).encode("utf-8"),
+            mode=0o600,
+        )
+
+        final_path = cached_png
+        if validated_output is not None:
+            final_path = validated_output
+            _atomic_write_bytes(final_path, png_bytes, mode=0o600)
+
+        return {
+            "ok": True,
+            "cache_hit": False,
+            "cache_key": cache_key,
+            "model_id": model_id,
+            "license": model_info["license"],
+            "onnx_cpu_mem_arena": False,
+            "cutout_path": str(final_path),
+            "bytes": len(png_bytes),
+        }
+
+    async def matte_still_governed(
+        self,
+        image_path: Path,
+        *,
+        governor: ResourceGovernor | None = None,
+        requested_model: str | None = None,
+        allow_4gb_override: bool = False,
+        allowed_root: Path | None = None,
+        output_path: Path | None = None,
+    ) -> dict[str, Any]:
+        """Async governor-guarded matting: bypasses heavy lock on CAS hit, holds lock on cancel."""
+        model_info = self._select_model_checked(
+            requested_model=requested_model,
+            allow_4gb_override=allow_4gb_override,
+        )
+        _, raw_bytes = self.validate_still_input(image_path, allowed_root=allowed_root)
+        validated_output = _validate_target_output_path(output_path) if output_path else None
+
+        model_id = str(model_info["model_id"])
+        cache_key = compute_matting_cache_key(raw_bytes, model_id)
+        cached_hit = self._try_read_cas_hit(cache_key, model_info, validated_output)
+        if cached_hit is not None:
+            return cached_hit
+
+        async def _run_in_worker_thread_settled() -> dict[str, Any]:
+            thread_future = asyncio.ensure_future(
+                asyncio.to_thread(
+                    self.matte_still,
+                    image_path,
+                    requested_model=requested_model,
+                    allow_4gb_override=allow_4gb_override,
+                    allowed_root=allowed_root,
+                    output_path=validated_output,
+                )
+            )
+            try:
+                return await asyncio.shield(thread_future)
+            except asyncio.CancelledError:
+                while not thread_future.done():
+                    try:
+                        await asyncio.shield(thread_future)
+                    except asyncio.CancelledError:
+                        continue
+                    except Exception:
+                        break
+                raise
+
+        if governor is None:
+            return await _run_in_worker_thread_settled()
+
+        stage_name = (
+            "onnx_still_matting_birefnet"
+            if "birefnet" in model_id.lower()
+            else "onnx_still_matting"
+        )
+        async with governor.acquire_heavy_lock(stage_name):
+            return await _run_in_worker_thread_settled()
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m persiancraft.workers.onnx_matting",
+        description="Isolated still-only CPU ONNX subject matting worker",
+    )
+    parser.add_argument("--input", required=True, help="Still portrait image path (PNG/JPEG/WebP)")
+    parser.add_argument("--output", default=None, help="Optional target cutout PNG path")
+    parser.add_argument(
+        "--cache-dir",
+        default="data/matting_cache",
+        help="Deterministic CAS cache directory for RGBA PNG cutouts",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="Matting model ID ('modnet' or 'birefnet-general-lite')",
+    )
+    parser.add_argument(
+        "--profile",
+        default="4gb_safe",
+        choices=("4gb_safe", "6gb_studio"),
+        help="Runtime RAM profile (default: 4gb_safe)",
+    )
+    parser.add_argument(
+        "--allow-4gb-override",
+        action="store_true",
+        help="Allow birefnet-general-lite on 4gb_safe profile",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint: exits 0 on success, 2 on validation/license error, 3 on missing runtime."""
+    parser = _build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    os.environ.setdefault("PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA", "1")
+    worker = StillOnnxMattingWorker(
+        cache_dir=Path(args.cache_dir),
+        runtime_profile=args.profile,
+    )
+    try:
+        result = worker.matte_still(
+            Path(args.input),
+            requested_model=args.model,
+            allow_4gb_override=bool(args.allow_4gb_override),
+            output_path=Path(args.output) if args.output else None,
+        )
+    except (MattingValidationError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except MattingRuntimeUnavailableError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 3
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

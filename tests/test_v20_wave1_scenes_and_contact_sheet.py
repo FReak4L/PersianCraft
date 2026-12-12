@@ -34,6 +34,7 @@ SCENE_MJS_FILES = [
     SCENES_DIR / "split_compare.mjs",
     SCENES_DIR / "data_kpi_chart.mjs",
     SCENES_DIR / "whiteboard_stroke.mjs",
+    SCENES_DIR / "depth_cutout.mjs",
 ]
 
 EDITORIAL_NOIR_GOLD_THEME: dict[str, Any] = {
@@ -393,7 +394,7 @@ console.log(JSON.stringify({{
 }}));
 """
     res = _run_node_esm_json(script)
-    assert len(res["sceneTypes"]) == 6
+    assert len(res["sceneTypes"]) == 7
     assert set(res["registryKeys"]) == {
         "blueprint_puppet",
         "kinetic_typo",
@@ -401,6 +402,7 @@ console.log(JSON.stringify({{
         "split_compare",
         "data_kpi_chart",
         "whiteboard_stroke",
+        "depth_cutout",
     }
     assert res["unknownFallbackSameAsBlueprint"] is True
     assert res["emptyBeatSceneType"] == "blueprint_puppet"

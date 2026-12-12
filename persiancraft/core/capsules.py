@@ -27,6 +27,7 @@ REGISTERED_SCENE_TYPES: frozenset[str] = frozenset(
         "split_compare",
         "data_kpi_chart",
         "whiteboard_stroke",
+        "depth_cutout",
     }
 )
 
