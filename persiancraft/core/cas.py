@@ -147,11 +147,15 @@ def build_semantic_audio_blocks(
     spec: ProjectSpecV1,
     *,
     max_body_beats_per_block: int = 3,
+    stitch_body_context: bool = False,
 ) -> list[AudioBlockSpec]:
     """Partition ProjectSpecV1 beats into Hook Block 0 + speaker-safe Body breath-groups.
 
     Hook beats (`is_hook=True` or beat 0) are strictly isolated into Block 0 so Hook A/B
-    edits never invalidate Body block cache keys.
+    edits never invalidate Body block cache keys. When `stitch_body_context=True`, Body
+    blocks after the first hash up to the last 3 preceding Body block cache keys into
+    `context_hash` so stitched prosody invalidates downstream Body blocks without ever
+    coupling Body keys to Hook Block 0.
     """
     if max_body_beats_per_block < 1:
         raise ValueError("max_body_beats_per_block must be >= 1")
@@ -181,6 +185,7 @@ def build_semantic_audio_blocks(
         beats_in_block: list[BeatSpec],
         *,
         is_hook_block: bool,
+        context_hash: str = "",
     ) -> AudioBlockSpec:
         first = beats_in_block[0]
         voice_id = first.voice_id_override or audio_cfg.voice_id
@@ -194,7 +199,7 @@ def build_semantic_audio_blocks(
             output_format=output_format,
             lang=spec.project_meta.lang,
             seed=audio_cfg.seed,
-            context_hash="",
+            context_hash=context_hash,
             voice_provider=audio_cfg.voice_provider,
         )
         return AudioBlockSpec(
@@ -209,7 +214,7 @@ def build_semantic_audio_blocks(
         )
 
     blocks: list[AudioBlockSpec] = []
-    blocks.append(_make_block(0, hook_beats, is_hook_block=True))
+    blocks.append(_make_block(0, hook_beats, is_hook_block=True, context_hash=""))
 
     # Group contiguous Body runs by (speaker_id, effective_voice_id)
     speaker_runs: list[list[BeatSpec]] = []
@@ -226,9 +231,22 @@ def build_semantic_audio_blocks(
             speaker_runs.append([beat])
 
     next_index = 1
+    prev_body_keys: list[str] = []
     for run in speaker_runs:
         for group in _split_breath_groups(run, max_body_beats_per_block):
-            blocks.append(_make_block(next_index, group, is_hook_block=False))
+            if stitch_body_context and prev_body_keys:
+                stitch_seed = "stitch_v1:" + "|".join(prev_body_keys[-3:])
+                body_context_hash = hashlib.sha256(stitch_seed.encode("utf-8")).hexdigest()[:16]
+            else:
+                body_context_hash = ""
+            body_block = _make_block(
+                next_index,
+                group,
+                is_hook_block=False,
+                context_hash=body_context_hash,
+            )
+            blocks.append(body_block)
+            prev_body_keys.append(body_block.cache_key)
             next_index += 1
 
     return blocks

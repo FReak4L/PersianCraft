@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 import time
+import weakref
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
@@ -262,6 +263,30 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _safe_close_conn(conn: sqlite3.Connection) -> None:
+    """Best-effort rollback and close for a retired or explicitly closed SQLite connection."""
+    with suppress(sqlite3.Error):
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    with suppress(sqlite3.Error):
+        conn.close()
+
+
+class _ThreadConnHolder:
+    """Thread-local owner of a SQLite connection with automatic close on thread retirement."""
+
+    __slots__ = ("__weakref__", "_finalizer", "conn")
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self._finalizer = weakref.finalize(self, _safe_close_conn, conn)
+
+    def close(self) -> None:
+        """Close the owned connection eagerly and detach its GC finalizer (idempotent)."""
+        if self._finalizer.detach() is not None:
+            _safe_close_conn(self.conn)
+
+
 class Database:
     """WAL-enabled SQLite 3 persistence layer with forward-only migrations and online backups."""
 
@@ -270,7 +295,7 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._conns_lock = threading.Lock()
-        self._open_conns: set[sqlite3.Connection] = set()
+        self._live_holders: weakref.WeakSet[_ThreadConnHolder] = weakref.WeakSet()
         self._conn_gen: int = 0
         self._init_wal_mode()
         self._apply_migrations()
@@ -300,21 +325,30 @@ class Database:
 
     def _get_thread_conn(self) -> sqlite3.Connection:
         """Return this thread's persistent SQLite connection, reopening transparently if closed."""
-        conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
-        if conn is not None and getattr(self._local, "gen", -1) == self._conn_gen:
+        holder: _ThreadConnHolder | None = getattr(self._local, "holder", None)
+        if holder is not None and getattr(self._local, "gen", -1) == self._conn_gen:
             try:
-                _ = conn.in_transaction
-                return conn
+                _ = holder.conn.in_transaction
+                return holder.conn
             except sqlite3.ProgrammingError:
                 with self._conns_lock:
-                    self._open_conns.discard(conn)
-                self._local.conn = None
+                    self._live_holders.discard(holder)
+                holder.close()
+                self._local.holder = None
+                holder = None
+
+        if holder is not None:
+            with self._conns_lock:
+                self._live_holders.discard(holder)
+            holder.close()
+            self._local.holder = None
 
         new_conn = self.connect()
+        new_holder = _ThreadConnHolder(new_conn)
         with self._conns_lock:
-            self._open_conns.add(new_conn)
+            self._live_holders.add(new_holder)
             gen = self._conn_gen
-        self._local.conn = new_conn
+        self._local.holder = new_holder
         self._local.gen = gen
         return new_conn
 
@@ -335,16 +369,15 @@ class Database:
         """Close all tracked thread-local SQLite connections cleanly (idempotent)."""
         with self._conns_lock:
             self._conn_gen += 1
-            conns = list(self._open_conns)
-            self._open_conns.clear()
-        self._local.conn = None
+            holders = list(self._live_holders)
+            self._live_holders.clear()
+        local_holder: _ThreadConnHolder | None = getattr(self._local, "holder", None)
+        self._local.holder = None
         self._local.gen = -1
-        for conn in conns:
-            with suppress(sqlite3.Error):
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-            with suppress(sqlite3.Error):
-                conn.close()
+        for holder in holders:
+            holder.close()
+        if local_holder is not None:
+            local_holder.close()
 
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Generator[sqlite3.Connection]:

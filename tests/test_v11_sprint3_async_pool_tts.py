@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,7 @@ from fastapi.testclient import TestClient
 from persiancraft.api.app import _run_maintenance_tick, create_app
 from persiancraft.api.routers import audio as audio_router
 from persiancraft.core import security as security_mod
+from persiancraft.core.cas import build_semantic_audio_blocks
 from persiancraft.core.container import StudioContainer, build_container
 from persiancraft.core.domain import (
     AudioBlockSpec,
@@ -713,3 +715,467 @@ def test_persian_prepare_reuses_cached_pipeline_singleton(
         assert init_count == 1
     finally:
         audio_router._get_persian_text_pipeline.cache_clear()
+
+
+# ----------------------------------------------------------------------
+# 6. Cancellation settlement (reserve, BUDGET_RESERVED, CAS put_atomic)
+#    & Body stitching CAS cache identity (PR #17 CR fixes #4, #5, #6)
+# ----------------------------------------------------------------------
+
+
+async def test_runner_cancellation_during_reserve_and_budget_reserved_releases_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    timers: list[threading.Timer] = []
+    try:
+        runner = ModularPipelineRunner(container)
+
+        # Part A: Cancel sibling while ledger.reserve() is executing in worker thread.
+        spec_a = _seed_multiblock_project(
+            container,
+            project_id="proj_cancel_reserve",
+            model_id="eleven_v3",
+            body_block_count=1,
+            tts_suffix=" لغو رزرو",
+        )
+        block0_key = build_semantic_audio_blocks(spec_a)[0].cache_key
+        spent_before = container.ledger.daily_spent_or_reserved()
+
+        reserve_entered = threading.Event()
+        allow_reserve_finish = threading.Event()
+        b0_reservation_ids: list[str] = []
+        orig_reserve = container.ledger.reserve
+
+        def _slow_reserve(*args: Any, **kwargs: Any) -> str:
+            if kwargs.get("block_hash") == block0_key:
+                reserve_entered.set()
+                allow_reserve_finish.wait(timeout=2.0)
+                res_id = orig_reserve(*args, **kwargs)
+                b0_reservation_ids.append(res_id)
+                return res_id
+            return orig_reserve(*args, **kwargs)
+
+        monkeypatch.setattr(container.ledger, "reserve", _slow_reserve)
+
+        async def _synth_fail_during_reserve(block: AudioBlockSpec) -> bytes:
+            if block.block_index == 1:
+                entered = await asyncio.to_thread(reserve_entered.wait, 2.0)
+                assert entered, "Expected block 0 to enter ledger.reserve()"
+                timer = threading.Timer(0.03, allow_reserve_finish.set)
+                timers.append(timer)
+                timer.start()
+                raise RuntimeError("boom_during_sibling_reserve")
+            return b"fLaC\x00\x00\x00\x22b0"
+
+        with pytest.raises(PipelineExecutionError, match="boom_during_sibling_reserve"):
+            await runner.run(
+                "proj_cancel_reserve",
+                PipelineRunOptions(
+                    dry_run=False,
+                    expected_max_credits=5000,
+                    job_id="job_cancel_reserve",
+                ),
+                synthesizer=_synth_fail_during_reserve,
+            )
+
+        assert len(b0_reservation_ids) == 1
+        with container.db.read_connection() as conn:
+            rows_a = conn.execute(
+                "SELECT reservation_id, status FROM credit_ledger WHERE project_id = ?",
+                ("proj_cancel_reserve",),
+            ).fetchall()
+        statuses_a = {str(r["reservation_id"]): str(r["status"]) for r in rows_a}
+        assert statuses_a[b0_reservation_ids[0]] == "RELEASED"
+        assert all(status == "RELEASED" for status in statuses_a.values())
+        assert container.ledger.daily_spent_or_reserved() == spent_before
+
+        # Restore reserve before Part B.
+        monkeypatch.setattr(container.ledger, "reserve", orig_reserve)
+
+        # Part B: Cancel sibling while persisting BUDGET_RESERVED step.
+        _seed_multiblock_project(
+            container,
+            project_id="proj_cancel_budget_step",
+            model_id="eleven_v3",
+            body_block_count=1,
+            tts_suffix=" لغو ثبت بودجه",
+        )
+        budget_step_entered = asyncio.Event()
+        orig_persist = runner._persist_step_async
+
+        async def _slow_budget_persist(
+            job_id: str, step_key: str, stage: JobStage, detail: dict[str, Any]
+        ) -> None:
+            if step_key == "audio_block_0" and stage == JobStage.BUDGET_RESERVED:
+                budget_step_entered.set()
+                await asyncio.sleep(0.5)
+            await orig_persist(job_id, step_key, stage, detail)
+
+        monkeypatch.setattr(runner, "_persist_step_async", _slow_budget_persist)
+
+        async def _synth_fail_during_budget_step(block: AudioBlockSpec) -> bytes:
+            if block.block_index == 1:
+                await asyncio.wait_for(budget_step_entered.wait(), timeout=2.0)
+                raise RuntimeError("boom_during_budget_reserved")
+            return b"fLaC\x00\x00\x00\x22b0"
+
+        with pytest.raises(PipelineExecutionError, match="boom_during_budget_reserved"):
+            await runner.run(
+                "proj_cancel_budget_step",
+                PipelineRunOptions(
+                    dry_run=False,
+                    expected_max_credits=5000,
+                    job_id="job_cancel_budget_step",
+                ),
+                synthesizer=_synth_fail_during_budget_step,
+            )
+
+        with container.db.read_connection() as conn:
+            rows_b = conn.execute(
+                "SELECT reservation_id, status FROM credit_ledger WHERE project_id = ?",
+                ("proj_cancel_budget_step",),
+            ).fetchall()
+        assert len(rows_b) >= 2
+        assert all(str(r["status"]) == "RELEASED" for r in rows_b)
+        assert container.ledger.daily_spent_or_reserved() == spent_before
+    finally:
+        for timer in timers:
+            timer.cancel()
+            timer.join(timeout=1.0)
+        await container.aclose()
+
+
+async def test_runner_cancellation_during_cas_put_atomic_settles_and_commits_paid_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    timers: list[threading.Timer] = []
+    try:
+        runner = ModularPipelineRunner(container)
+
+        # Part A: put_atomic succeeds after sibling cancellation -> MUST commit actual_credits.
+        spec_ok = _seed_multiblock_project(
+            container,
+            project_id="proj_cancel_put_ok",
+            model_id="eleven_v3",
+            body_block_count=1,
+            tts_suffix=" لغو حین ذخیره موفق",
+        )
+        block0_key = build_semantic_audio_blocks(spec_ok)[0].cache_key
+        spent_before = container.ledger.daily_spent_or_reserved()
+
+        put_entered = threading.Event()
+        allow_put_finish = threading.Event()
+        orig_put_atomic = container.cas.put_atomic
+
+        def _slow_put_atomic(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("key") == block0_key:
+                put_entered.set()
+                allow_put_finish.wait(timeout=2.0)
+            return orig_put_atomic(*args, **kwargs)
+
+        monkeypatch.setattr(container.cas, "put_atomic", _slow_put_atomic)
+
+        async def _synth_put_ok(block: AudioBlockSpec) -> dict[str, Any]:
+            if block.block_index == 0:
+                return {
+                    "audio_bytes": b"fLaC\x00\x00\x00\x22paid_b0",
+                    "actual_credits": 77,
+                    "ext": "flac",
+                }
+            entered = await asyncio.to_thread(put_entered.wait, 2.0)
+            assert entered, "Expected block 0 to enter cas.put_atomic()"
+            timer = threading.Timer(0.03, allow_put_finish.set)
+            timers.append(timer)
+            timer.start()
+            raise RuntimeError("boom_during_cas_put_ok")
+
+        with pytest.raises(PipelineExecutionError, match="boom_during_cas_put_ok"):
+            await runner.run(
+                "proj_cancel_put_ok",
+                PipelineRunOptions(
+                    dry_run=False,
+                    expected_max_credits=5000,
+                    job_id="job_cancel_put_ok",
+                ),
+                synthesizer=_synth_put_ok,
+            )
+
+        assert container.cas.has(block0_key) is True
+        with container.db.read_connection() as conn:
+            rows_ok = conn.execute(
+                "SELECT block_hash, status, actual_credits "
+                "FROM credit_ledger WHERE project_id = ?",
+                ("proj_cancel_put_ok",),
+            ).fetchall()
+        b0_rows = [r for r in rows_ok if str(r["block_hash"]) == block0_key]
+        other_rows = [r for r in rows_ok if str(r["block_hash"]) != block0_key]
+        assert len(b0_rows) == 1
+        assert str(b0_rows[0]["status"]) == "COMMITTED"
+        assert int(b0_rows[0]["actual_credits"]) == 77
+        assert all(str(r["status"]) == "RELEASED" for r in other_rows)
+        assert container.ledger.daily_spent_or_reserved() == spent_before + 77
+
+        # Part B: put_atomic raises after sibling cancellation -> MUST release reservation.
+        spec_fail = _seed_multiblock_project(
+            container,
+            project_id="proj_cancel_put_fail",
+            model_id="eleven_v3",
+            body_block_count=1,
+            tts_suffix=" لغو حین ذخیره ناموفق",
+        )
+        block0_fail_key = build_semantic_audio_blocks(spec_fail)[0].cache_key
+        spent_after_part_a = container.ledger.daily_spent_or_reserved()
+
+        put_fail_entered = threading.Event()
+        allow_put_fail = threading.Event()
+
+        def _failing_put_atomic(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            if kwargs.get("key") == block0_fail_key:
+                put_fail_entered.set()
+                allow_put_fail.wait(timeout=2.0)
+                raise OSError("simulated_disk_full")
+            return orig_put_atomic(*args, **kwargs)
+
+        monkeypatch.setattr(container.cas, "put_atomic", _failing_put_atomic)
+
+        async def _synth_put_fail(block: AudioBlockSpec) -> dict[str, Any]:
+            if block.block_index == 0:
+                return {
+                    "audio_bytes": b"fLaC\x00\x00\x00\x22unwritten_b0",
+                    "actual_credits": 88,
+                    "ext": "flac",
+                }
+            entered = await asyncio.to_thread(put_fail_entered.wait, 2.0)
+            assert entered, "Expected block 0 to enter failing cas.put_atomic()"
+            timer = threading.Timer(0.03, allow_put_fail.set)
+            timers.append(timer)
+            timer.start()
+            raise RuntimeError("boom_during_cas_put_fail")
+
+        with pytest.raises(PipelineExecutionError, match="boom_during_cas_put_fail"):
+            await runner.run(
+                "proj_cancel_put_fail",
+                PipelineRunOptions(
+                    dry_run=False,
+                    expected_max_credits=5000,
+                    job_id="job_cancel_put_fail",
+                ),
+                synthesizer=_synth_put_fail,
+            )
+
+        assert container.cas.has(block0_fail_key) is False
+        with container.db.read_connection() as conn:
+            rows_fail = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                ("proj_cancel_put_fail",),
+            ).fetchall()
+        assert len(rows_fail) >= 1
+        assert all(str(r["status"]) == "RELEASED" for r in rows_fail)
+        assert container.ledger.daily_spent_or_reserved() == spent_after_part_a
+    finally:
+        for timer in timers:
+            timer.cancel()
+            timer.join(timeout=1.0)
+        await container.aclose()
+
+
+async def test_stitched_body_context_hash_invalidates_downstream_body_while_isolating_hook(
+    tmp_path: Path,
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    try:
+        runner = ModularPipelineRunner(container)
+        spec = _seed_multiblock_project(
+            container,
+            project_id="proj_stitch_cas",
+            model_id="eleven_v4_turbo",
+            body_block_count=2,
+        )
+
+        def _upsert(updated_spec: ProjectSpecV1) -> None:
+            container.db.upsert_project(
+                project_id=updated_spec.project_meta.id,
+                title=updated_spec.project_meta.title,
+                status=updated_spec.project_meta.status.value,
+                spec_json=updated_spec.model_dump_json(),
+                brand_kit_id=updated_spec.project_meta.brand_kit_id,
+                ad_campaign_id=updated_spec.project_meta.ad_campaign_id,
+            )
+
+        synth_counter = 0
+
+        async def _synth(
+            block: AudioBlockSpec,
+            previous_request_ids: list[str] | None = None,
+        ) -> dict[str, Any]:
+            nonlocal synth_counter
+            synth_counter += 1
+            return {
+                "audio_bytes": b"fLaC\x00\x00\x00\x22" + f"s{synth_counter}".encode(),
+                "alignment": {
+                    "characters": ["ت", "س", "ت"],
+                    "character_start_times_seconds": [0.0, 0.1, 0.2],
+                    "character_end_times_seconds": [0.1, 0.2, 0.3],
+                },
+                "request_id": f"req_stitch_{synth_counter}",
+                "ext": "flac",
+            }
+
+        # 1. Initial stitched run on eleven_v4_turbo caches Hook 0, Body 1, Body 2.
+        r1 = await runner.run(
+            "proj_stitch_cas",
+            PipelineRunOptions(
+                dry_run=False,
+                expected_max_credits=5000,
+                job_id="job_stitch_1",
+                stitch_prosody=True,
+            ),
+            synthesizer=_synth,
+        )
+        assert r1.blocks_synthesized == 3
+        assert r1.blocks_cached == 0
+        keys_initial = [b["cache_key"] for b in r1.render_bundle["audio_blocks"]]
+
+        # 2. Editing Hook 0 ONLY keeps Body 1 & Body 2 CAS keys identical (zero-cost Body reuse).
+        hook_edited_beats = [
+            b.model_copy(update={"tts_text": b.tts_text + " نسخه هوک جدید"})
+            if b.id == "b0"
+            else b
+            for b in spec.beats
+        ]
+        spec_hook_edit = spec.model_copy(update={"beats": hook_edited_beats})
+        _upsert(spec_hook_edit)
+
+        blocks_hook_edit = build_semantic_audio_blocks(spec_hook_edit, stitch_body_context=True)
+        assert blocks_hook_edit[0].cache_key != keys_initial[0]
+        assert blocks_hook_edit[1].cache_key == keys_initial[1]
+        assert blocks_hook_edit[2].cache_key == keys_initial[2]
+
+        r2 = await runner.run(
+            "proj_stitch_cas",
+            PipelineRunOptions(
+                dry_run=False,
+                expected_max_credits=5000,
+                job_id="job_stitch_2",
+                stitch_prosody=True,
+            ),
+            synthesizer=_synth,
+        )
+        assert r2.blocks_synthesized == 1
+        assert r2.blocks_cached == 2
+        expected_hook_est = container.ledger.estimate_tts_credits(
+            blocks_hook_edit[0].combined_tts_text, "eleven_v4_turbo"
+        )
+        assert r2.credits_estimated == expected_hook_est
+
+        # 3. Editing Body 1 invalidates Body 2's CAS key BEFORE preflight and CAS lookup.
+        body1_edited_beats = [
+            b.model_copy(update={"tts_text": b.tts_text + " جمله جدید بدنه اول"})
+            if b.id == "b1"
+            else b
+            for b in spec_hook_edit.beats
+        ]
+        spec_body1_edit = spec_hook_edit.model_copy(update={"beats": body1_edited_beats})
+        _upsert(spec_body1_edit)
+
+        blocks_body1_edit = build_semantic_audio_blocks(spec_body1_edit, stitch_body_context=True)
+        assert blocks_body1_edit[0].cache_key == blocks_hook_edit[0].cache_key
+        assert blocks_body1_edit[1].cache_key != keys_initial[1]
+        assert blocks_body1_edit[2].cache_key != keys_initial[2]
+
+        r3 = await runner.run(
+            "proj_stitch_cas",
+            PipelineRunOptions(
+                dry_run=False,
+                expected_max_credits=5000,
+                job_id="job_stitch_3",
+                stitch_prosody=True,
+            ),
+            synthesizer=_synth,
+        )
+        assert r3.blocks_cached == 1  # Hook 0 only
+        assert r3.blocks_synthesized == 2  # Body 1 + downstream Body 2
+        expected_body_est = container.ledger.estimate_tts_credits(
+            blocks_body1_edit[1].combined_tts_text, "eleven_v4_turbo"
+        ) + container.ledger.estimate_tts_credits(
+            blocks_body1_edit[2].combined_tts_text, "eleven_v4_turbo"
+        )
+        assert r3.credits_estimated == expected_body_est
+
+        # 4. Toggling stitch_prosody=False separates Body 2's cache key from stitched Body 2.
+        blocks_unstitched = build_semantic_audio_blocks(spec_body1_edit, stitch_body_context=False)
+        assert blocks_unstitched[0].cache_key == blocks_body1_edit[0].cache_key
+        assert blocks_unstitched[1].cache_key == blocks_body1_edit[1].cache_key
+        assert blocks_unstitched[2].cache_key != blocks_body1_edit[2].cache_key
+
+        r4 = await runner.run(
+            "proj_stitch_cas",
+            PipelineRunOptions(
+                dry_run=False,
+                expected_max_credits=5000,
+                job_id="job_stitch_4_off",
+                stitch_prosody=False,
+            ),
+            synthesizer=_synth,
+        )
+        assert r4.blocks_cached == 2  # Hook 0 + Body 1 (no preceding Body block)
+        assert r4.blocks_synthesized == 1  # Body 2 unstitched
+
+        # 5. On eleven_v3 (stitching unsupported), context_hash stays "" regardless of flag.
+        spec_v3 = _seed_multiblock_project(
+            container,
+            project_id="proj_v3_nostitch_cas",
+            model_id="eleven_v3",
+            body_block_count=2,
+        )
+        rv3_1 = await runner.run(
+            "proj_v3_nostitch_cas",
+            PipelineRunOptions(
+                dry_run=False,
+                expected_max_credits=5000,
+                job_id="job_v3_ns_1",
+                stitch_prosody=True,
+            ),
+            synthesizer=_synth,
+        )
+        assert rv3_1.blocks_synthesized == 3
+        rv3_2 = await runner.run(
+            "proj_v3_nostitch_cas",
+            PipelineRunOptions(
+                dry_run=False,
+                expected_max_credits=5000,
+                job_id="job_v3_ns_2",
+                stitch_prosody=False,
+            ),
+            synthesizer=_synth,
+        )
+        assert rv3_2.blocks_cached == 3
+        assert rv3_2.blocks_synthesized == 0
+
+        v3_body1_edited = spec_v3.model_copy(
+            update={
+                "beats": [
+                    b.model_copy(update={"tts_text": b.tts_text + " تغییر بدنه"})
+                    if b.id == "b1"
+                    else b
+                    for b in spec_v3.beats
+                ]
+            }
+        )
+        _upsert(v3_body1_edited)
+        rv3_3 = await runner.run(
+            "proj_v3_nostitch_cas",
+            PipelineRunOptions(
+                dry_run=False,
+                expected_max_credits=5000,
+                job_id="job_v3_ns_3",
+                stitch_prosody=True,
+            ),
+            synthesizer=_synth,
+        )
+        assert rv3_3.blocks_cached == 2  # Hook 0 + Body 2 unchanged on eleven_v3
+        assert rv3_3.blocks_synthesized == 1  # Only Body 1 re-synthesized
+    finally:
+        await container.aclose()

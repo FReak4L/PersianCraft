@@ -152,6 +152,27 @@ def _sanitize_cas_ext(raw_ext: str) -> str:
     return "flac"
 
 
+async def _await_uninterruptibly[T](task: asyncio.Task[T]) -> T:
+    """Await a Task to completion even if repeated CancelledError arrives."""
+    while True:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                return task.result()
+
+
+async def _run_in_thread_uninterruptibly[T](
+    func: Callable[..., T],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> T:
+    """Run a blocking callable in a worker thread and settle it even under cancellation."""
+    task: asyncio.Task[T] = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    return await _await_uninterruptibly(task)
+
+
 def _normalize_synthesis_output(
     raw: Any,
     *,
@@ -830,66 +851,80 @@ class ModularPipelineRunner:
                 block.model_id,
                 promo_mult=opts.promo_mult,
             )
-            try:
-                reservation_id = await asyncio.to_thread(
-                    self.container.ledger.reserve,
-                    project_id=project_id,
-                    block_hash=block.cache_key,
-                    provider=voice_provider.manifest.id,
-                    model_id=block.model_id,
-                    est_credits=block_est,
-                    char_count=len(block.combined_tts_text),
-                )
-            except CreditGovernorError as exc:
-                await self._persist_step_async(
-                    job_id,
-                    step_key,
-                    JobStage.FAILED,
-                    {
-                        "block_index": block.block_index,
-                        "cache_key": block.cache_key,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                    },
-                )
-                self._record_event(
-                    job_id,
-                    "credit_governor_rejected",
-                    stage=JobStage.FAILED.value,
-                    run_events=run_events,
-                    block_index=block.block_index,
-                    error_type=type(exc).__name__,
-                    error=str(exc),
-                )
-                raise
-
-            await self._persist_step_async(
-                job_id,
-                step_key,
-                JobStage.BUDGET_RESERVED,
-                {
-                    "block_index": block.block_index,
-                    "cache_key": block.cache_key,
-                    "reservation_id": reservation_id,
-                    "est_credits": block_est,
-                },
-            )
-            self._record_event(
-                job_id,
-                "audio_block_budget_reserved",
-                stage=JobStage.BUDGET_RESERVED.value,
-                run_events=run_events,
-                block_index=block.block_index,
-                reservation_id=reservation_id,
-                est_credits=block_est,
-            )
-
+            reservation_id: str | None = None
+            reserve_task: asyncio.Task[str] | None = None
+            put_task: asyncio.Task[dict[str, Any]] | None = None
+            commit_task: asyncio.Task[None] | None = None
+            reserve_rejected = False
+            cas_published = False
             committed = False
-            with (
-                self.container.ledger.track_active_job(job_id),
-                self.container.ledger.track_active_job(reservation_id),
-            ):
+            actual_credits = block_est
+
+            with contextlib.ExitStack() as active_stack:
+                active_stack.enter_context(self.container.ledger.track_active_job(job_id))
                 try:
+                    reserve_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            self.container.ledger.reserve,
+                            project_id=project_id,
+                            block_hash=block.cache_key,
+                            provider=voice_provider.manifest.id,
+                            model_id=block.model_id,
+                            est_credits=block_est,
+                            char_count=len(block.combined_tts_text),
+                        )
+                    )
+                    try:
+                        reservation_id = await asyncio.shield(reserve_task)
+                    except CreditGovernorError as exc:
+                        reserve_rejected = True
+                        await self._persist_step_async(
+                            job_id,
+                            step_key,
+                            JobStage.FAILED,
+                            {
+                                "block_index": block.block_index,
+                                "cache_key": block.cache_key,
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
+                            },
+                        )
+                        self._record_event(
+                            job_id,
+                            "credit_governor_rejected",
+                            stage=JobStage.FAILED.value,
+                            run_events=run_events,
+                            block_index=block.block_index,
+                            error_type=type(exc).__name__,
+                            error=str(exc),
+                        )
+                        raise
+
+                    active_stack.enter_context(
+                        self.container.ledger.track_active_job(reservation_id)
+                    )
+
+                    await self._persist_step_async(
+                        job_id,
+                        step_key,
+                        JobStage.BUDGET_RESERVED,
+                        {
+                            "block_index": block.block_index,
+                            "cache_key": block.cache_key,
+                            "reservation_id": reservation_id,
+                            "est_credits": block_est,
+                        },
+                    )
+                    self._record_event(
+                        job_id,
+                        "audio_block_budget_reserved",
+                        stage=JobStage.BUDGET_RESERVED.value,
+                        run_events=run_events,
+                        block_index=block.block_index,
+                        reservation_id=reservation_id,
+                        est_credits=block_est,
+                    )
+
                     await self._persist_step_async(
                         job_id,
                         step_key,
@@ -926,34 +961,64 @@ class ModularPipelineRunner:
                         )
                     )
 
-                    cas_entry = await asyncio.to_thread(
-                        self.container.cas.put_atomic,
-                        key=block.cache_key,
-                        audio_bytes=audio_bytes,
-                        alignment_dict=alignment_dict,
-                        meta_dict={
-                            "project_id": project_id,
-                            "job_id": job_id,
-                            "block_index": block.block_index,
-                            "is_hook_block": block.is_hook_block,
-                            "beat_ids": block.beat_ids,
-                            "provider": voice_provider.manifest.id,
-                            "model_id": block.model_id,
-                            "voice_id": block.voice_id,
-                            **extra_meta,
-                        },
-                        ext=block_ext,
-                        pinned=block.is_hook_block,
+                    put_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            self.container.cas.put_atomic,
+                            key=block.cache_key,
+                            audio_bytes=audio_bytes,
+                            alignment_dict=alignment_dict,
+                            meta_dict={
+                                "project_id": project_id,
+                                "job_id": job_id,
+                                "block_index": block.block_index,
+                                "is_hook_block": block.is_hook_block,
+                                "beat_ids": block.beat_ids,
+                                "provider": voice_provider.manifest.id,
+                                "model_id": block.model_id,
+                                "voice_id": block.voice_id,
+                                **extra_meta,
+                            },
+                            ext=block_ext,
+                            pinned=block.is_hook_block,
+                        )
                     )
+                    cas_entry = await asyncio.shield(put_task)
+                    cas_published = True
 
-                    await asyncio.to_thread(
-                        self.container.ledger.commit, reservation_id, actual_credits
+                    commit_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            self.container.ledger.commit, reservation_id, actual_credits
+                        )
                     )
+                    await asyncio.shield(commit_task)
                     committed = True
                 except BaseException as exc:
-                    if not committed:
-                        with contextlib.suppress(CreditGovernorError):
-                            await asyncio.to_thread(self.container.ledger.release, reservation_id)
+                    if reserve_rejected:
+                        raise
+                    if reservation_id is None and reserve_task is not None:
+                        with contextlib.suppress(BaseException):
+                            reservation_id = await _await_uninterruptibly(reserve_task)
+                    if not cas_published and put_task is not None:
+                        with contextlib.suppress(BaseException):
+                            await _await_uninterruptibly(put_task)
+                            cas_published = True
+                    if reservation_id is not None and not committed:
+                        if cas_published:
+                            with contextlib.suppress(CreditGovernorError):
+                                if commit_task is not None:
+                                    await _await_uninterruptibly(commit_task)
+                                else:
+                                    await _run_in_thread_uninterruptibly(
+                                        self.container.ledger.commit,
+                                        reservation_id,
+                                        actual_credits,
+                                    )
+                                committed = True
+                        else:
+                            with contextlib.suppress(CreditGovernorError):
+                                await _run_in_thread_uninterruptibly(
+                                    self.container.ledger.release, reservation_id
+                                )
                     if not isinstance(exc, Exception):
                         raise
                     await self._persist_step_async(
@@ -1166,7 +1231,13 @@ class ModularPipelineRunner:
 
         # 3. Reconcile stale reservations -> build semantic audio blocks -> check CAS -> pre-flight.
         await asyncio.to_thread(self.container.ledger.reconcile_stale_reservations)
-        blocks = await asyncio.to_thread(build_semantic_audio_blocks, spec)
+        run_model_id = (spec.audio_config.model_id or "").strip()
+        stitching_eligible = bool(opts.stitch_prosody and supports_request_stitching(run_model_id))
+        blocks = await asyncio.to_thread(
+            build_semantic_audio_blocks,
+            spec,
+            stitch_body_context=stitching_eligible,
+        )
         cached_keys = await asyncio.to_thread(
             lambda: {b.cache_key for b in blocks if self.container.cas.has(b.cache_key)}
         )
@@ -1340,8 +1411,6 @@ class ModularPipelineRunner:
         credits_spent = 0
         block_artifacts: list[dict[str, Any]] = []
 
-        run_model_id = (spec.audio_config.model_id or "").strip()
-        stitching_eligible = opts.stitch_prosody and supports_request_stitching(run_model_id)
         use_parallel_tts = (not opts.dry_run) and (not stitching_eligible)
 
         if use_parallel_tts:

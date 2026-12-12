@@ -18,8 +18,10 @@ from persiancraft.core.settings import Settings
 logger = logging.getLogger(__name__)
 
 _PROC_MEMINFO_PATH = Path("/proc/meminfo")
-_CGROUP_MEM_MAX_PATH = Path("/sys/fs/cgroup/memory.max")
-_CGROUP_MEM_CURRENT_PATH = Path("/sys/fs/cgroup/memory.current")
+_PROC_CGROUP_PATH = Path("/proc/self/cgroup")
+_CGROUP_V2_ROOT = Path("/sys/fs/cgroup")
+_CGROUP_MEM_MAX_PATH = _CGROUP_V2_ROOT / "memory.max"
+_CGROUP_MEM_CURRENT_PATH = _CGROUP_V2_ROOT / "memory.current"
 _MEMINFO_TARGET_KEYS: frozenset[str] = frozenset({"MemTotal", "MemAvailable", "MemFree"})
 
 RUNTIME_PROFILE_LIMITS: dict[str, dict[str, Any]] = {
@@ -89,11 +91,50 @@ def _read_proc_meminfo(meminfo_path: Path = _PROC_MEMINFO_PATH) -> tuple[float, 
     return total_kib / 1024.0, avail_kib / 1024.0
 
 
-def _read_cgroup_v2_memory(
-    max_path: Path = _CGROUP_MEM_MAX_PATH,
-    current_path: Path = _CGROUP_MEM_CURRENT_PATH,
+def _resolve_cgroup_v2_dirs(
+    proc_cgroup_path: Path = _PROC_CGROUP_PATH,
+    cgroup_root: Path = _CGROUP_V2_ROOT,
+) -> list[Path]:
+    """Return process cgroup v2 directory and every ancestor up to `cgroup_root` (inclusive)."""
+    root = Path(cgroup_root)
+    rel_path: str | None = None
+    try:
+        raw = Path(proc_cgroup_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return [root]
+
+    for line in raw.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) == 3 and parts[0] == "0" and parts[1] == "":
+            rel_path = parts[2].strip()
+            break
+
+    if not rel_path:
+        return [root]
+
+    cleaned = rel_path.lstrip("/")
+    if not cleaned:
+        return [root]
+
+    rel_parts = [part for part in Path(cleaned).parts if part not in ("", ".")]
+    if any(part == ".." for part in rel_parts):
+        return [root]
+
+    dirs: list[Path] = []
+    current = root
+    for part in rel_parts:
+        current = current / part
+        dirs.append(current)
+    dirs.reverse()
+    dirs.append(root)
+    return dirs
+
+
+def _read_single_cgroup_v2_memory(
+    max_path: Path,
+    current_path: Path,
 ) -> tuple[float, float] | None:
-    """Return (limit_mib, avail_mib) from cgroup v2 memory files when a finite limit is active."""
+    """Return (limit_mib, avail_mib) from one cgroup v2 directory when a finite limit is active."""
     try:
         raw_max = Path(max_path).read_text(encoding="utf-8").strip()
     except OSError:
@@ -118,6 +159,35 @@ def _read_cgroup_v2_memory(
     return (limit_mib, avail_mib)
 
 
+def _read_cgroup_v2_memory(
+    max_path: Path | None = None,
+    current_path: Path | None = None,
+    *,
+    proc_cgroup_path: Path = _PROC_CGROUP_PATH,
+    cgroup_root: Path = _CGROUP_V2_ROOT,
+) -> tuple[float, float] | None:
+    """Return tightest (limit_mib, avail_mib) across process cgroup v2 hierarchy, or None."""
+    if max_path is not None or current_path is not None:
+        return _read_single_cgroup_v2_memory(
+            max_path if max_path is not None else _CGROUP_MEM_MAX_PATH,
+            current_path if current_path is not None else _CGROUP_MEM_CURRENT_PATH,
+        )
+
+    tightest_limit: float | None = None
+    tightest_avail: float | None = None
+    for cg_dir in _resolve_cgroup_v2_dirs(proc_cgroup_path, cgroup_root):
+        vals = _read_single_cgroup_v2_memory(cg_dir / "memory.max", cg_dir / "memory.current")
+        if vals is None:
+            continue
+        limit_mib, avail_mib = vals
+        tightest_limit = limit_mib if tightest_limit is None else min(tightest_limit, limit_mib)
+        tightest_avail = avail_mib if tightest_avail is None else min(tightest_avail, avail_mib)
+
+    if tightest_limit is None or tightest_avail is None:
+        return None
+    return (tightest_limit, tightest_avail)
+
+
 def _resolve_existing_dir(path: Path) -> Path:
     candidate = Path(path)
     while not candidate.exists() and candidate != candidate.parent:
@@ -129,12 +199,19 @@ def probe_resources(
     path: Path,
     *,
     meminfo_path: Path = _PROC_MEMINFO_PATH,
-    cgroup_max_path: Path = _CGROUP_MEM_MAX_PATH,
-    cgroup_current_path: Path = _CGROUP_MEM_CURRENT_PATH,
+    cgroup_max_path: Path | None = None,
+    cgroup_current_path: Path | None = None,
+    proc_cgroup_path: Path = _PROC_CGROUP_PATH,
+    cgroup_root: Path = _CGROUP_V2_ROOT,
 ) -> ResourceSnapshot:
     """Probe free/total RAM (clamped by cgroup v2 ceiling if active) and disk usage."""
     total_ram_mib, free_ram_mib = _read_proc_meminfo(meminfo_path)
-    cg_mem = _read_cgroup_v2_memory(cgroup_max_path, cgroup_current_path)
+    cg_mem = _read_cgroup_v2_memory(
+        cgroup_max_path,
+        cgroup_current_path,
+        proc_cgroup_path=proc_cgroup_path,
+        cgroup_root=cgroup_root,
+    )
     if cg_mem is not None:
         cg_limit_mib, cg_avail_mib = cg_mem
         total_ram_mib = min(total_ram_mib, cg_limit_mib)

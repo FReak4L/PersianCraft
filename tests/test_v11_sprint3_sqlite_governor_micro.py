@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import ctypes
+import gc
 import io
 import json
 import logging
@@ -28,6 +29,7 @@ from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1, RectP
 from persiancraft.core.governor import (
     _read_cgroup_v2_memory,
     _read_proc_meminfo,
+    _resolve_cgroup_v2_dirs,
     probe_resources,
 )
 from persiancraft.core.ledger import CreditLedger
@@ -174,9 +176,12 @@ def test_sqlite_thread_local_reuse_pragmas_indexes_and_close_all(tmp_path: Path)
             futs = [pool.submit(_worker, i) for i in range(4)]
             for fut in futs:
                 fut.result()
+            assert len(db._live_holders) >= 2
 
+        gc.collect()
         assert len(worker_conn_ids) == 4
-        assert len(db._open_conns) >= 2
+        # Once pool workers retire, only the main thread's connection remains tracked.
+        assert len(db._live_holders) == 1
 
         # All 4 composite indexes exist in sqlite_master and match query plans.
         with db.read_connection() as conn:
@@ -213,9 +218,42 @@ def test_sqlite_thread_local_reuse_pragmas_indexes_and_close_all(tmp_path: Path)
         # close_all() closes all tracked connections, is idempotent, and next read reopens.
         db.close_all()
         db.close_all()
-        assert len(db._open_conns) == 0
+        assert len(db._live_holders) == 0
         assert db.get_flag("outer_ok") is True
-        assert len(db._open_conns) == 1
+        assert len(db._live_holders) == 1
+    finally:
+        db.close_all()
+
+
+def test_sqlite_retired_worker_threads_release_and_close_connections(tmp_path: Path) -> None:
+    db = Database(tmp_path / "data" / "worker_churn.db")
+    try:
+        # Close main-thread setup connection so only short-lived worker threads are measured.
+        db.close_all()
+        assert len(db._live_holders) == 0
+
+        retired_conns: list[sqlite3.Connection] = []
+        conns_lock = threading.Lock()
+
+        def _short_lived_worker(idx: int) -> None:
+            db.set_flag(f"churn_flag_{idx}", idx)
+            with db.read_connection() as conn:
+                with conns_lock:
+                    retired_conns.append(conn)
+                assert db.get_flag(f"churn_flag_{idx}") == idx
+
+        threads = [threading.Thread(target=_short_lived_worker, args=(i,)) for i in range(20)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        gc.collect()
+        assert len(retired_conns) == 20
+        assert len(db._live_holders) == 0
+        for conn in retired_conns:
+            with pytest.raises(sqlite3.ProgrammingError):
+                _ = conn.in_transaction
     finally:
         db.close_all()
 
@@ -407,6 +445,79 @@ def test_governor_cgroup_v2_clamping_and_early_exit_meminfo(
     assert _read_cgroup_v2_memory(tmp_path / "missing.max", tmp_path / "missing.cur") is None
 
 
+def test_governor_cgroup_v2_proc_hierarchy_and_ancestor_limits(tmp_path: Path) -> None:
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        "MemTotal:        8388608 kB\nMemFree:         2097152 kB\nMemAvailable:    4194304 kB\n",
+        encoding="utf-8",
+    )
+
+    cg_root = tmp_path / "cgroup"
+    slice_dir = cg_root / "system.slice"
+    service_dir = slice_dir / "persiancraft-api.service"
+    service_dir.mkdir(parents=True)
+
+    proc_cgroup = tmp_path / "proc_self_cgroup"
+    proc_cgroup.write_text("0::/system.slice/persiancraft-api.service\n", encoding="utf-8")
+
+    resolved = _resolve_cgroup_v2_dirs(proc_cgroup, cg_root)
+    assert resolved == [service_dir, slice_dir, cg_root]
+
+    # (a) Service unit sets MemoryMax=1.6G while cgroup root has no memory.max file.
+    limit_1_6g = int(1.6 * 1024 * 1024 * 1024)
+    current_600m = 600 * 1024 * 1024
+    (service_dir / "memory.max").write_text(f"{limit_1_6g}\n", encoding="utf-8")
+    (service_dir / "memory.current").write_text(f"{current_600m}\n", encoding="utf-8")
+
+    snap_unit = probe_resources(
+        tmp_path,
+        meminfo_path=meminfo,
+        proc_cgroup_path=proc_cgroup,
+        cgroup_root=cg_root,
+    )
+    assert snap_unit.total_ram_mib == pytest.approx(limit_1_6g / (1024 * 1024), abs=0.02)
+    assert snap_unit.free_ram_mib == pytest.approx(
+        (limit_1_6g - current_600m) / (1024 * 1024),
+        abs=0.02,
+    )
+
+    # (b) Tighter ancestor slice limit caps child unit's total and available RAM.
+    slice_limit_1g = 1024 * 1024 * 1024
+    slice_current_800m = 800 * 1024 * 1024
+    (slice_dir / "memory.max").write_text(f"{slice_limit_1g}\n", encoding="utf-8")
+    (slice_dir / "memory.current").write_text(f"{slice_current_800m}\n", encoding="utf-8")
+
+    snap_ancestor = probe_resources(
+        tmp_path,
+        meminfo_path=meminfo,
+        proc_cgroup_path=proc_cgroup,
+        cgroup_root=cg_root,
+    )
+    assert snap_ancestor.total_ram_mib == pytest.approx(1024.0)
+    assert snap_ancestor.free_ram_mib == pytest.approx(224.0)
+
+    # (c) "max" everywhere falls back to host /proc/meminfo RAM values.
+    (service_dir / "memory.max").write_text("max\n", encoding="utf-8")
+    (slice_dir / "memory.max").write_text("max\n", encoding="utf-8")
+    (cg_root / "memory.max").write_text("max\n", encoding="utf-8")
+    (cg_root / "memory.current").write_text("0\n", encoding="utf-8")
+
+    assert _read_cgroup_v2_memory(proc_cgroup_path=proc_cgroup, cgroup_root=cg_root) is None
+    snap_host = probe_resources(
+        tmp_path,
+        meminfo_path=meminfo,
+        proc_cgroup_path=proc_cgroup,
+        cgroup_root=cg_root,
+    )
+    assert snap_host.total_ram_mib == pytest.approx(8192.0)
+    assert snap_host.free_ram_mib == pytest.approx(4096.0)
+
+    # Path traversal entries in /proc/self/cgroup must never escape cgroup_root.
+    proc_escape = tmp_path / "proc_escape_cgroup"
+    proc_escape.write_text("0::/../../etc\n", encoding="utf-8")
+    assert _resolve_cgroup_v2_dirs(proc_escape, cg_root) == [cg_root]
+
+
 # ----------------------------------------------------------------------
 # 3. ONNX enable_mem_pattern=False, Fast PCM16 Silence Trim & evict()
 # ----------------------------------------------------------------------
@@ -477,6 +588,46 @@ def test_onnx_mem_pattern_pcm_trim_parity_and_evict_trim(
     monkeypatch.setattr(ctypes, "CDLL", lambda _name: (_ for _ in ()).throw(OSError("no libc")))
     res_fallback = ava.evict()
     assert res_fallback["evicted"] is True and res_fallback["was_loaded"] is True
+
+
+def test_pcm16_trim_exact_rms_boundary_and_nd_contiguous_memoryview() -> None:
+    # Exact inclusive RMS boundary: [1, 2, 3] has sum_sq=14 over 3 samples -> sqrt(14/3)/32768.
+    exact_threshold = math.sqrt(14 / 3) / 32768
+    pcm_boundary = struct.pack("<3h", 1, 2, 3)
+    assert trim_silence_edges_binary_search(
+        pcm_boundary,
+        sample_rate=300,
+        frame_ms=10,
+        pad_ms=0,
+        threshold_rms=exact_threshold,
+    ) == (0, 3)
+    assert trim_silence_edges_binary_search(
+        [1 / 32768.0, 2 / 32768.0, 3 / 32768.0],
+        sample_rate=300,
+        frame_ms=10,
+        pad_ms=0,
+        threshold_rms=exact_threshold,
+    ) == (0, 3)
+
+    # Multidimensional C-contiguous byte memoryview (ndim == 2, format == "B") must flatten cleanly.
+    raw_6 = struct.pack("<6h", *([1000] * 6))
+    nd_byte_view = memoryview(raw_6).cast("B", shape=(2, 6))
+    assert nd_byte_view.ndim == 2 and nd_byte_view.format == "B" and nd_byte_view.c_contiguous
+    assert trim_silence_edges_binary_search(
+        nd_byte_view,
+        sample_rate=600,
+        frame_ms=10,
+        pad_ms=0,
+    ) == (0, 6)
+
+    # 2D typed int16 C-contiguous memoryview also flattens cleanly.
+    nd_int16_view = memoryview(raw_6).cast("h", shape=(2, 3))
+    assert trim_silence_edges_binary_search(
+        nd_int16_view,
+        sample_rate=600,
+        frame_ms=10,
+        pad_ms=0,
+    ) == (0, 6)
 
 
 # ----------------------------------------------------------------------

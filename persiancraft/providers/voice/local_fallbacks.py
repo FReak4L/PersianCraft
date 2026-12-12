@@ -120,7 +120,7 @@ def _pcm16_frame_is_active(
     raw_view: memoryview,
     start: int,
     end: int,
-    threshold_sq_scaled: float,
+    threshold_rms: float,
 ) -> bool:
     frame_len = end - start
     if frame_len <= 0:
@@ -132,14 +132,14 @@ def _pcm16_frame_is_active(
             sample * sample
             for (sample,) in struct.iter_unpack("<h", raw_view[start * 2 : end * 2])
         )
-    return sum_sq >= threshold_sq_scaled * frame_len
+    return (math.sqrt(sum_sq / frame_len) / 32768.0) >= threshold_rms
 
 
 def _float_frame_is_active(
     samples: Sequence[float],
     start: int,
     end: int,
-    threshold_sq: float,
+    threshold_rms: float,
 ) -> bool:
     frame_len = end - start
     if frame_len <= 0:
@@ -148,7 +148,7 @@ def _float_frame_is_active(
     for idx in range(start, end):
         val = float(samples[idx])
         sum_sq += val * val
-    return (sum_sq / frame_len) >= threshold_sq
+    return math.sqrt(sum_sq / frame_len) >= threshold_rms
 
 
 def trim_silence_edges_binary_search(
@@ -178,8 +178,13 @@ def trim_silence_edges_binary_search(
 
     if isinstance(samples, (bytes, bytearray, memoryview)):
         mv = memoryview(samples)
-        if mv.format != "B" or not mv.c_contiguous:
+        if not mv.c_contiguous:
             mv = memoryview(mv.tobytes())
+        elif mv.ndim != 1 or mv.format != "B":
+            try:
+                mv = mv.cast("B")
+            except TypeError:
+                mv = memoryview(mv.tobytes())
         byte_len = len(mv)
         if byte_len % 2 != 0:
             raise ValueError("PCM16 byte buffer length must be an even number of bytes")
@@ -193,12 +198,11 @@ def trim_silence_edges_binary_search(
             last_frame = num_frames - 1
         else:
             int_view = mv.cast("h") if sys.byteorder == "little" else None
-            threshold_sq_scaled = (threshold_rms * 32768.0) ** 2
             first_frame = -1
             for idx in range(num_frames):
                 start = idx * frame_len
                 end = min(total_samples, start + frame_len)
-                if _pcm16_frame_is_active(int_view, mv, start, end, threshold_sq_scaled):
+                if _pcm16_frame_is_active(int_view, mv, start, end, threshold_rms):
                     first_frame = idx
                     break
             if first_frame == -1:
@@ -208,7 +212,7 @@ def trim_silence_edges_binary_search(
             for idx in range(num_frames - 1, first_frame, -1):
                 start = idx * frame_len
                 end = min(total_samples, start + frame_len)
-                if _pcm16_frame_is_active(int_view, mv, start, end, threshold_sq_scaled):
+                if _pcm16_frame_is_active(int_view, mv, start, end, threshold_rms):
                     last_frame = idx
                     break
     else:
@@ -222,12 +226,11 @@ def trim_silence_edges_binary_search(
             first_frame = 0
             last_frame = num_frames - 1
         else:
-            threshold_sq = threshold_rms * threshold_rms
             first_frame = -1
             for idx in range(num_frames):
                 start = idx * frame_len
                 end = min(total_samples, start + frame_len)
-                if _float_frame_is_active(seq, start, end, threshold_sq):
+                if _float_frame_is_active(seq, start, end, threshold_rms):
                     first_frame = idx
                     break
             if first_frame == -1:
@@ -237,7 +240,7 @@ def trim_silence_edges_binary_search(
             for idx in range(num_frames - 1, first_frame, -1):
                 start = idx * frame_len
                 end = min(total_samples, start + frame_len)
-                if _float_frame_is_active(seq, start, end, threshold_sq):
+                if _float_frame_is_active(seq, start, end, threshold_rms):
                     last_frame = idx
                     break
 
