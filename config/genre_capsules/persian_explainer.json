@@ -1,0 +1,32 @@
+{
+  "id": "persian_explainer",
+  "name": "Persian Whiteboard Explainer",
+  "description": "High-retention Persian educational Shorts combining hand-drawn whiteboard strokes, kinetic typography callouts, and blueprint puppet beats.",
+  "default_lang": "fa",
+  "default_aspect_ratio": "9:16",
+  "default_format_profile": "shorts",
+  "default_safe_zone_profile": "universal",
+  "default_style_pack_id": "blueprint_puppet",
+  "default_tone_id": "fast_viral_explainer",
+  "default_scene_type": "whiteboard_stroke",
+  "recommended_scene_types": [
+    "whiteboard_stroke",
+    "kinetic_typo",
+    "split_compare",
+    "blueprint_puppet"
+  ],
+  "default_transition_in": "slide_rtl",
+  "default_transition_ms": 240,
+  "require_hero_approval": true,
+  "beat_structure_hints": [
+    "hook_question",
+    "visual_metaphor",
+    "step_breakdown",
+    "aha_takeaway",
+    "loop_cta"
+  ],
+  "default_beat_duration_ms": 2400,
+  "extensions": {
+    "target_platforms": ["youtube_shorts", "instagram_reels", "tiktok"]
+  }
+}

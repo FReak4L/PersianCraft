@@ -10,7 +10,11 @@ from persiancraft.providers.aligner import (
     MmsOnnxQ8Aligner,
 )
 from persiancraft.providers.audio import FfmpegTwoPassAudioMaster
-from persiancraft.providers.director import InteractiveHandoffDirector, ManualEditorDirector
+from persiancraft.providers.director import (
+    InteractiveHandoffDirector,
+    ManualEditorDirector,
+    MarkdownVideoDirector,
+)
 from persiancraft.providers.export import MultiPlatformExportProvider
 from persiancraft.providers.media import (
     CommercialMattingProvider,
@@ -39,9 +43,10 @@ def register_builtin_plugins(
 ) -> PluginRegistry:
     """Register all built-in plugins across all 9 PluginKinds and apply config/plugins.json."""
     builtin_plugins = [
-        # 1. Director
+        # 1. Director (interactive_handoff=10, manual_editor=20, markdown_video_director=30)
         InteractiveHandoffDirector(),
         ManualEditorDirector(),
+        MarkdownVideoDirector(),
         # 2. Voice
         ElevenLabsRestVoiceProvider(settings=settings),
         ElevenLabsMcpVoiceProvider(settings=settings),

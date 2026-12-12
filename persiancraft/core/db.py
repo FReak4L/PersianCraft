@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,6 +17,25 @@ from typing import Any
 from persiancraft.core.security import redact_value
 
 SCHEMA_VERSION = 2
+
+
+class ProjectRevisionConflictError(Exception):
+    """Raised when an atomic project update observes a stale expected_updated_at."""
+
+    def __init__(
+        self,
+        project_id: str,
+        *,
+        expected_updated_at: str,
+        actual_updated_at: str | None,
+    ) -> None:
+        self.project_id = project_id
+        self.expected_updated_at = expected_updated_at
+        self.actual_updated_at = actual_updated_at
+        super().__init__(
+            f"Project '{project_id}' was modified concurrently "
+            f"(expected updated_at={expected_updated_at!r}, actual={actual_updated_at!r})"
+        )
 
 _V1_MIGRATION_SQL = """
 CREATE TABLE IF NOT EXISTS projects (
@@ -706,6 +725,66 @@ class Database:
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
         return self._fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
+
+    def update_project_spec_atomic(
+        self,
+        project_id: str,
+        updater: Callable[
+            [dict[str, Any], str], tuple[str, str, str, str | None, str | None]
+        ],
+        *,
+        expected_updated_at: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically read-modify-write a project row inside a BEGIN IMMEDIATE transaction.
+
+        `updater(live_row, now_iso)` receives the live project row and commit timestamp,
+        returning `(title, status, spec_json, brand_kit_id, ad_campaign_id)`.
+        Raises `ProjectRevisionConflictError` if `expected_updated_at` does not match the
+        live row's `updated_at`. Returns `None` if `project_id` does not exist.
+        """
+        with self.transaction(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            if row is None:
+                return None
+            live_row = dict(row)
+            live_updated_at = (
+                str(live_row["updated_at"]) if live_row.get("updated_at") is not None else None
+            )
+            if expected_updated_at is not None and live_updated_at != expected_updated_at:
+                raise ProjectRevisionConflictError(
+                    project_id,
+                    expected_updated_at=expected_updated_at,
+                    actual_updated_at=live_updated_at,
+                )
+            now_dt = datetime.now(UTC)
+            now = now_dt.isoformat()
+            if live_updated_at == now:
+                now = (now_dt + timedelta(microseconds=1)).isoformat()
+            title, status, spec_json, brand_kit_id, ad_campaign_id = updater(live_row, now)
+            conn.execute(
+                """
+                UPDATE projects
+                SET title = ?,
+                    status = ?,
+                    brand_kit_id = ?,
+                    ad_campaign_id = ?,
+                    spec_json = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    title,
+                    status,
+                    brand_kit_id,
+                    ad_campaign_id,
+                    spec_json,
+                    now,
+                    project_id,
+                ),
+            )
+            return dict(
+                conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            )
 
     def list_projects(
         self, *, status: str | None = None, limit: int = 100

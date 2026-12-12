@@ -1,0 +1,32 @@
+{
+  "id": "product_showcase",
+  "name": "Swiss Minimal Product Showcase",
+  "description": "Clean 4:5 Instagram feed product showcase built around split-screen comparisons, macro photography, and clear specification highlights.",
+  "default_lang": "fa",
+  "default_aspect_ratio": "4:5",
+  "default_format_profile": "shorts",
+  "default_safe_zone_profile": "instagram_feed_4x5",
+  "default_style_pack_id": "swiss_minimal_paper",
+  "default_tone_id": "conversational_tehrani",
+  "default_scene_type": "split_compare",
+  "recommended_scene_types": [
+    "split_compare",
+    "photo_kenburns",
+    "data_kpi_chart",
+    "kinetic_typo"
+  ],
+  "default_transition_in": "wipe",
+  "default_transition_ms": 240,
+  "require_hero_approval": true,
+  "beat_structure_hints": [
+    "hero_reveal",
+    "problem_vs_solution",
+    "key_specs",
+    "social_proof",
+    "cta_close"
+  ],
+  "default_beat_duration_ms": 2600,
+  "extensions": {
+    "target_platforms": ["instagram_feed_4x5"]
+  }
+}
