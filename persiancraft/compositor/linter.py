@@ -24,6 +24,7 @@ from persiancraft.core.persian import (
     has_audio_tags,
     has_mixed_bidi,
     isolate_bidi_html,
+    normalize_persian,
     strip_audio_tags,
     visible_persian_len,
     wrap_rtl_caption_lines,
@@ -78,6 +79,72 @@ _FORBIDDEN_LICENSE_RE = re.compile(
     re.IGNORECASE,
 )
 _UNSUPPORTED_V3_V4_SSML_RE = re.compile(r"<\s*(?:break|phoneme)\b", re.IGNORECASE)
+_IMAGE_DEPENDENT_SCENE_TYPES: frozenset[str] = frozenset(
+    {
+        "broll_caption",
+        "depth_cutout",
+        "comic_drama",
+        "product_showcase",
+    }
+)
+_ASSET_REF_PROP_KEYS: tuple[str, ...] = (
+    "image_asset_id",
+    "media_asset_id",
+    "asset_id",
+    "asset_ref",
+    "product_url",
+    "image_url",
+    "media_url",
+    "cutout_url",
+    "subject_url",
+    "foreground_url",
+    "background_url",
+    "bg_url",
+    "panel_image",
+    "src",
+)
+_SHORT_MAX_SCENE_DURATION_MS: int = 12_000
+
+
+def _normalize_asset_ref(raw: str) -> str:
+    cleaned = raw.strip().lstrip("/")
+    if cleaned.startswith("assets/"):
+        cleaned = cleaned[len("assets/") :].lstrip("/")
+    return cleaned
+
+
+def _extract_declared_project_assets(spec: ProjectSpecV1) -> tuple[bool, set[str]]:
+    """Extract declared project asset IDs from spec.extensions['assets'|'asset_bible']."""
+    has_declared = False
+    declared: set[str] = set()
+    for ext_key in ("assets", "asset_bible"):
+        if ext_key not in spec.extensions:
+            continue
+        has_declared = True
+        raw = spec.extensions[ext_key]
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if isinstance(k, str) and k.strip():
+                    declared.add(k.strip())
+                    declared.add(_normalize_asset_ref(k))
+                if isinstance(v, dict):
+                    for sub_key in ("id", "asset_id", "key", "name"):
+                        sub_val = v.get(sub_key)
+                        if isinstance(sub_val, str) and sub_val.strip():
+                            declared.add(sub_val.strip())
+                            declared.add(_normalize_asset_ref(sub_val))
+        elif isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if isinstance(item, str) and item.strip():
+                    declared.add(item.strip())
+                    declared.add(_normalize_asset_ref(item))
+                elif isinstance(item, dict):
+                    for sub_key in ("id", "asset_id", "key", "name"):
+                        sub_val = item.get(sub_key)
+                        if isinstance(sub_val, str) and sub_val.strip():
+                            declared.add(sub_val.strip())
+                            declared.add(_normalize_asset_ref(sub_val))
+    return has_declared, declared
 
 
 def _extract_project_tone_id(spec: ProjectSpecV1) -> str | None:
@@ -779,6 +846,191 @@ class ProjectLinter:
                     )
                 )
 
+    def _check_continuity_and_pacing_rules(
+        self,
+        spec: ProjectSpecV1,
+        issues: list[LinterIssue],
+    ) -> None:
+        """Evaluate v2.1 pre-TTS continuity & pacing warnings: R19 and R20."""
+        has_declared_assets, declared_assets = _extract_declared_project_assets(spec)
+
+        # R19 (a): Image-dependent scene asset reference & asset bible continuity
+        for beat in spec.beats:
+            if beat.scene_type not in _IMAGE_DEPENDENT_SCENE_TYPES:
+                continue
+
+            prop_sources: list[tuple[str, dict[str, Any]]] = [("scene_props", beat.scene_props)]
+            raw_panels = beat.scene_props.get("panels")
+            if isinstance(raw_panels, list):
+                for panel_idx, panel in enumerate(raw_panels):
+                    if isinstance(panel, dict):
+                        prop_sources.append((f"panels[{panel_idx}]", panel))
+
+            for source_label, mapping in prop_sources:
+                for key in _ASSET_REF_PROP_KEYS:
+                    if key not in mapping:
+                        continue
+                    raw_ref = mapping[key]
+                    if not isinstance(raw_ref, str) or not raw_ref.strip():
+                        issues.append(
+                            LinterIssue(
+                                rule_id="R19_CONTINUITY_BIBLE",
+                                severity="WARN",
+                                beat_id=beat.id,
+                                message=(
+                                    f"Scene '{beat.id}' ({beat.scene_type}) has missing/empty "
+                                    f"{source_label}.{key}; bind an asset ID before TTS/render."
+                                ),
+                            )
+                        )
+                        continue
+
+                    cleaned_ref = raw_ref.strip()
+                    norm_ref = _normalize_asset_ref(cleaned_ref)
+                    if (
+                        has_declared_assets
+                        and cleaned_ref not in declared_assets
+                        and norm_ref not in declared_assets
+                    ):
+                        issues.append(
+                            LinterIssue(
+                                rule_id="R19_CONTINUITY_BIBLE",
+                                severity="WARN",
+                                beat_id=beat.id,
+                                message=(
+                                    f"Scene '{beat.id}' ({beat.scene_type}) references undeclared "
+                                    f"{source_label}.{key}='{cleaned_ref}' missing from assets."
+                                ),
+                            )
+                        )
+
+            if has_declared_assets:
+                for ref in beat.asset_refs:
+                    cleaned_ref = ref.strip()
+                    if (
+                        cleaned_ref
+                        and cleaned_ref not in declared_assets
+                        and _normalize_asset_ref(cleaned_ref) not in declared_assets
+                    ):
+                        issues.append(
+                            LinterIssue(
+                                rule_id="R19_CONTINUITY_BIBLE",
+                                severity="WARN",
+                                beat_id=beat.id,
+                                message=(
+                                    f"Scene '{beat.id}' ({beat.scene_type}) references undeclared "
+                                    f"asset_ref '{cleaned_ref}' not found in project assets."
+                                ),
+                            )
+                        )
+
+        # R19 (b): comic_drama speaker name continuity (blank, whitespace, Kaf/Yeh drift)
+        canonical_speakers: dict[str, dict[str, list[str]]] = {}
+        for beat in spec.beats:
+            if beat.scene_type != "comic_drama":
+                continue
+
+            speaker_entries: list[tuple[str, Any]] = []
+            for key in ("speaker", "speaker_name"):
+                if key in beat.scene_props:
+                    speaker_entries.append((key, beat.scene_props[key]))
+            raw_panels = beat.scene_props.get("panels")
+            if isinstance(raw_panels, list):
+                for panel_idx, panel in enumerate(raw_panels):
+                    if isinstance(panel, dict) and "speaker" in panel:
+                        speaker_entries.append((f"panels[{panel_idx}].speaker", panel["speaker"]))
+            if not speaker_entries and beat.speaker_id != "narrator":
+                speaker_entries.append(("speaker_id", beat.speaker_id))
+
+            for label_path, raw_speaker in speaker_entries:
+                if not isinstance(raw_speaker, str) or not raw_speaker.strip():
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R19_CONTINUITY_BIBLE",
+                            severity="WARN",
+                            beat_id=beat.id,
+                            message=(
+                                f"Comic scene '{beat.id}' has a blank speaker label at "
+                                f"{label_path}; specify a consistent character name."
+                            ),
+                        )
+                    )
+                    continue
+
+                if raw_speaker != raw_speaker.strip():
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R19_CONTINUITY_BIBLE",
+                            severity="WARN",
+                            beat_id=beat.id,
+                            message=(
+                                f"Comic scene '{beat.id}' has untrimmed whitespace in speaker "
+                                f"label {raw_speaker!r} at {label_path}."
+                            ),
+                        )
+                    )
+
+                trimmed = raw_speaker.strip()
+                canonical = normalize_persian(trimmed).casefold()
+                variants = canonical_speakers.setdefault(canonical, {})
+                variants.setdefault(trimmed, []).append(beat.id)
+
+        for variants in canonical_speakers.values():
+            if len(variants) <= 1:
+                continue
+            affected_scene_ids = sorted(
+                {scene_id for scene_ids in variants.values() for scene_id in scene_ids}
+            )
+            spellings = ", ".join(repr(name) for name in sorted(variants))
+            issues.append(
+                LinterIssue(
+                    rule_id="R19_CONTINUITY_BIBLE",
+                    severity="WARN",
+                    beat_id=affected_scene_ids[0],
+                    message=(
+                        f"Inconsistent comic_drama speaker spelling across scenes "
+                        f"{', '.join(affected_scene_ids)}: {spellings} "
+                        "(normalize Persian Kaf/Yeh and naming across scenes)."
+                    ),
+                )
+            )
+
+        # R20: Scene variety monotony (>=4 identical scene_type) & long 9:16 short shots (>12s)
+        if len(spec.beats) >= 4:
+            scene_types = {beat.scene_type for beat in spec.beats}
+            if len(scene_types) == 1:
+                only_type = next(iter(scene_types))
+                issues.append(
+                    LinterIssue(
+                        rule_id="R20_SCENE_VARIETY_PACING",
+                        severity="WARN",
+                        message=(
+                            f"All {len(spec.beats)} scenes use the exact same scene_type "
+                            f"'{only_type}'; mix at least 2 visual scene types (e.g., "
+                            "kinetic_typo, photo_kenburns, split_compare) to protect retention."
+                        ),
+                    )
+                )
+
+        if (
+            spec.project_meta.aspect_ratio == "9:16"
+            and spec.project_meta.format_profile == "shorts"
+        ):
+            for beat in spec.beats:
+                if beat.target_duration_ms > _SHORT_MAX_SCENE_DURATION_MS:
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R20_SCENE_VARIETY_PACING",
+                            severity="WARN",
+                            beat_id=beat.id,
+                            message=(
+                                f"Scene '{beat.id}' lasts {beat.target_duration_ms / 1000.0:.1f}s "
+                                "(> 12.0s) without a beat/cut change in a 9:16 vertical short; "
+                                "split into shorter 2-4s beats or insert a visual cut."
+                            ),
+                        )
+                    )
+
     def lint(
         self,
         spec: ProjectSpecV1,
@@ -812,6 +1064,7 @@ class ProjectLinter:
         self._check_project_and_audio_rules(
             effective_spec, total_duration_ms, total_tts_chars, issues, live_run=live_run
         )
+        self._check_continuity_and_pacing_rules(effective_spec, issues)
 
         error_count = sum(1 for issue in issues if issue.severity == "ERROR")
         warn_count = sum(1 for issue in issues if issue.severity == "WARN")

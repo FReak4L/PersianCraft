@@ -1,0 +1,1325 @@
+"""Zero-Trust file-based cross-unit IPC queue for split_render_worker preview renders.
+
+Bridges credential-holding API/MCP units (which block Chromium/FFmpeg via
+InaccessiblePaths and run with ``split_render_worker=True``) to an isolated
+``persiancraft preview-worker`` unit that renders frames under
+``ResourceGovernor`` admission control.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import errno
+import hashlib
+import json
+import logging
+import os
+import re
+import secrets
+import stat
+import tempfile
+import time
+import uuid
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import UTC, datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any
+
+from persiancraft.core.container import (
+    MissingProjectReferenceError,
+    ProjectNotFoundError,
+    StudioContainer,
+)
+from persiancraft.core.domain import AspectRatio, ProjectSpecV1
+from persiancraft.core.security import redact_secrets, redact_value
+from persiancraft.pipeline.runner import ModularPipelineRunner, PipelineExecutionError
+
+logger = logging.getLogger(__name__)
+
+JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+DEFAULT_DISPATCH_TIMEOUT_SECONDS = 45.0
+DEFAULT_POLL_INTERVAL_SECONDS = 0.15
+DEFAULT_STALE_MAX_AGE_SECONDS = 3600.0
+MAX_QUEUE_PAYLOAD_BYTES = 2 * 1024 * 1024  # 2 MiB hard safety cap
+MAX_WORKER_TIMEOUT_SECONDS = 300.0
+_PUBLISH_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.05, 0.15)
+
+_QUEUE_SUBDIRS: tuple[str, str, str] = ("requests", "responses", "processing")
+_VALID_KINDS: frozenset[str] = frozenset({"frame", "contact_sheet"})
+_VALID_FORMATS: frozenset[str] = frozenset({"jpeg", "png"})
+_PREVIEW_IMAGE_EXTS: frozenset[str] = frozenset({".jpg", ".jpeg", ".png"})
+
+
+class PreviewQueueError(PipelineExecutionError):
+    """Structured IPC error raised by FileQueuePreviewDispatcher / PreviewQueueWorker."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 502,
+        code: str = "preview_queue_error",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, code=code, details=details)
+
+
+class PreviewQueueTimeoutError(PreviewQueueError):
+    """Raised when the split preview worker does not reply within the bounded deadline."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 504,
+        code: str = "preview_queue_timeout",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, code=code, details=details)
+
+
+class PreviewQueueSecurityError(PreviewQueueError):
+    """Raised on invalid IDs, symlink attacks, or path containment violations."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 400,
+        code: str = "preview_queue_security_violation",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, code=code, details=details)
+
+
+def validate_job_id(job_id: Any) -> str:
+    """Validate preview queue job_id against strict ``^[A-Za-z0-9_-]{8,64}$``."""
+    if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
+        raise PreviewQueueSecurityError(
+            "Invalid preview queue job_id; expected 8-64 ASCII [A-Za-z0-9_-] characters.",
+            code="invalid_job_id",
+        )
+    return job_id
+
+
+def validate_project_id(project_id: Any) -> str:
+    """Validate project_id against strict ``^[A-Za-z0-9_-]{1,64}$``."""
+    if not isinstance(project_id, str) or not PROJECT_ID_RE.fullmatch(project_id):
+        raise PreviewQueueSecurityError(
+            "Invalid project_id for preview queue request.",
+            code="invalid_project_id",
+        )
+    return project_id
+
+
+def _safe_child(base: Path, name: str) -> Path:
+    """Resolve a strictly single-level, non-symlink child path contained inside ``base``."""
+    if (
+        not isinstance(name, str)
+        or not name
+        or "\x00" in name
+        or "/" in name
+        or "\\" in name
+        or name in {".", ".."}
+        or ".." in name
+        or Path(name).name != name
+    ):
+        raise PreviewQueueSecurityError(
+            f"Unsafe preview queue filename rejected: {name!r}",
+            code="unsafe_queue_filename",
+        )
+    if base.is_symlink():
+        raise PreviewQueueSecurityError(
+            f"Refusing symlink queue directory: {base}",
+            code="symlink_not_allowed",
+        )
+    base_resolved = base.resolve()
+    candidate = base / name
+    if candidate.is_symlink():
+        raise PreviewQueueSecurityError(
+            f"Refusing symlink inside preview queue: {name!r}",
+            code="symlink_not_allowed",
+        )
+    cand_resolved = candidate.resolve(strict=False)
+    if cand_resolved.parent != base_resolved:
+        raise PreviewQueueSecurityError(
+            f"Path escapes preview queue directory: {name!r}",
+            code="path_traversal_blocked",
+        )
+    return candidate
+
+
+def _ensure_queue_dirs(queue_dir: Path) -> tuple[Path, Path, Path]:
+    """Create and verify non-symlink ``requests/``, ``responses/``, ``processing/`` subdirs."""
+    root = Path(queue_dir)
+    if root.is_symlink():
+        raise PreviewQueueSecurityError(
+            f"Refusing symlink preview queue root: {root}",
+            code="symlink_not_allowed",
+        )
+    root.mkdir(parents=True, exist_ok=True)
+    if root.is_symlink() or not root.is_dir():
+        raise PreviewQueueSecurityError(
+            f"Preview queue root must be a real directory: {root}",
+            code="invalid_queue_root",
+        )
+
+    dirs: list[Path] = []
+    for sub in _QUEUE_SUBDIRS:
+        sub_path = _safe_child(root, sub)
+        sub_path.mkdir(parents=True, exist_ok=True)
+        if sub_path.is_symlink() or not sub_path.is_dir():
+            raise PreviewQueueSecurityError(
+                f"Preview queue subdirectory must be a real directory: {sub_path}",
+                code="symlink_not_allowed",
+            )
+        dirs.append(sub_path)
+    return dirs[0], dirs[1], dirs[2]
+
+
+def _write_json_atomic_secure(target_path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write redacted JSON with 0o600 permissions via temp + fsync + os.replace."""
+    parent = target_path.parent
+    if parent.is_symlink():
+        raise PreviewQueueSecurityError(
+            f"Refusing write into symlink directory: {parent}",
+            code="symlink_not_allowed",
+        )
+    parent.mkdir(parents=True, exist_ok=True)
+    if target_path.is_symlink():
+        raise PreviewQueueSecurityError(
+            f"Refusing overwrite of symlink target: {target_path.name}",
+            code="symlink_not_allowed",
+        )
+
+    safe_payload = redact_value(payload)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), 0o600)
+            json.dump(safe_payload, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        if target_path.is_symlink():
+            raise PreviewQueueSecurityError(
+                f"Refusing overwrite of symlink target: {target_path.name}",
+                code="symlink_not_allowed",
+            )
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _read_json_nofollow(path: Path) -> dict[str, Any]:
+    """Read and parse a regular JSON file with ``O_NOFOLLOW | O_NONBLOCK`` and byte-size cap."""
+    if path.is_symlink():
+        raise PreviewQueueSecurityError(
+            f"Refusing to read symlink file: {path.name}",
+            code="symlink_not_allowed",
+        )
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise PreviewQueueSecurityError(
+                f"Refusing symlink detected via O_NOFOLLOW: {path.name}",
+                code="symlink_not_allowed",
+            ) from exc
+        if exc.errno == errno.ENXIO:
+            raise PreviewQueueSecurityError(
+                f"Refusing non-regular queue file: {path.name}",
+                code="invalid_queue_file",
+            ) from exc
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise PreviewQueueSecurityError(
+                f"Refusing non-regular queue file: {path.name}",
+                code="invalid_queue_file",
+            )
+        if st.st_size > MAX_QUEUE_PAYLOAD_BYTES:
+            raise PreviewQueueSecurityError(
+                f"Queue payload exceeds {MAX_QUEUE_PAYLOAD_BYTES} bytes: {path.name}",
+                code="queue_payload_too_large",
+            )
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1  # Ownership transferred to file object
+            data = json.load(handle)
+    except json.JSONDecodeError as exc:
+        raise PreviewQueueError(
+            f"Malformed JSON in preview queue file '{path.name}': {exc}",
+            status_code=400,
+            code="invalid_queue_json",
+        ) from exc
+    finally:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    if not isinstance(data, dict):
+        raise PreviewQueueError(
+            f"Preview queue file '{path.name}' must contain a JSON object.",
+            status_code=400,
+            code="invalid_queue_json",
+        )
+    return data
+
+
+def _safe_unlink(path: Path) -> None:
+    """Unlink a regular queue file without following symlinks."""
+    if path.is_symlink():
+        raise PreviewQueueSecurityError(
+            f"Refusing to unlink symlink: {path.name}",
+            code="symlink_not_allowed",
+        )
+    path.unlink(missing_ok=True)
+
+
+def _validate_contained_path(raw_path: Any, allowed_roots: Sequence[Path]) -> Path:
+    """Verify an output path is absolute, symlink-free, and strictly inside ``allowed_roots``."""
+    if not isinstance(raw_path, (str, Path)):
+        raise PreviewQueueSecurityError(
+            "Preview output_path must be a string path.",
+            code="invalid_preview_path",
+        )
+    raw_str = str(raw_path)
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise PreviewQueueSecurityError(
+            "Preview output_path is empty or contains NUL bytes.",
+            code="invalid_preview_path",
+        )
+    candidate = Path(raw_str)
+    if not candidate.is_absolute():
+        raise PreviewQueueSecurityError(
+            "Preview output_path must be an absolute path.",
+            code="invalid_preview_path",
+        )
+    if candidate.is_symlink():
+        raise PreviewQueueSecurityError(
+            "Refusing symlink preview output_path.",
+            code="symlink_not_allowed",
+        )
+
+    cand_resolved = candidate.resolve(strict=False)
+    for root in allowed_roots:
+        root_path = Path(root)
+        root_resolved = root_path.resolve()
+        if not cand_resolved.is_relative_to(root_resolved):
+            continue
+        # Walk every component strictly below the allowed root on both the raw candidate
+        # (if syntactically rooted under root/root_resolved) and the resolved path to reject
+        # intermediate symlinks.
+        for base_root in (root_path, root_resolved):
+            if candidate.is_relative_to(base_root):
+                cur_raw = base_root
+                for part in candidate.relative_to(base_root).parts:
+                    cur_raw = cur_raw / part
+                    if cur_raw.is_symlink():
+                        raise PreviewQueueSecurityError(
+                            f"Refusing symlink component in preview output_path: {part!r}",
+                            code="symlink_not_allowed",
+                        )
+        rel_parts = cand_resolved.relative_to(root_resolved).parts
+        cur = root_resolved
+        for part in rel_parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise PreviewQueueSecurityError(
+                    f"Refusing symlink component in preview output_path: {part!r}",
+                    code="symlink_not_allowed",
+                )
+        return cand_resolved
+
+    raise PreviewQueueSecurityError(
+        "Preview output_path escapes allowed worker data directory.",
+        code="invalid_preview_path",
+    )
+
+
+def _validate_preview_output_target(
+    raw_output: Any,
+    allowed_roots: Sequence[Path],
+    *,
+    kind: str,
+    preview_frames: Sequence[int] | None,
+    contact_sheet: str | tuple[int, int] | None,
+    frame_format: str,
+) -> Path:
+    """Validate preview output_path and derived filenames against CWE-61 symlink traversal."""
+    validated_output = _validate_contained_path(raw_output, allowed_roots)
+    default_ext = ".png" if frame_format == "png" else ".jpg"
+    is_sheet = kind == "contact_sheet" or contact_sheet is not None
+
+    if validated_output.is_dir():
+        for entry in validated_output.iterdir():
+            if entry.is_symlink():
+                raise PreviewQueueSecurityError(
+                    f"Refusing symlink inside preview output directory: {entry.name!r}",
+                    code="symlink_not_allowed",
+                )
+        default_name = f"contact_sheet{default_ext}" if is_sheet else f"preview{default_ext}"
+        concrete_target = validated_output / default_name
+        derived_names: set[str] = {
+            default_name,
+            "preview_bundle.json",
+            "contact_sheet.jpg",
+            "contact_sheet.jpeg",
+            "contact_sheet.png",
+            "preview.jpg",
+            "preview.jpeg",
+            "preview.png",
+            "preview_000.jpg",
+            "preview_000.jpeg",
+            "preview_000.png",
+            f"{concrete_target.stem}_preview{default_ext}",
+        }
+        if preview_frames:
+            for ms in preview_frames:
+                derived_names.add(f"{concrete_target.stem}_f{str(ms).zfill(4)}ms{default_ext}")
+        for name in sorted(derived_names):
+            derived_path = validated_output / name
+            if derived_path.is_symlink():
+                raise PreviewQueueSecurityError(
+                    f"Refusing symlink derived preview output: {name!r}",
+                    code="symlink_not_allowed",
+                )
+            _validate_contained_path(derived_path, allowed_roots)
+        return concrete_target
+
+    target_dir = validated_output.parent
+    _validate_contained_path(target_dir, allowed_roots)
+    out_ext = validated_output.suffix.lower()
+    effective_ext = out_ext if out_ext in _PREVIEW_IMAGE_EXTS else default_ext
+    stem = validated_output.stem
+
+    derived_paths: list[Path] = [
+        target_dir / "preview_bundle.json",
+        target_dir / f"{stem}_preview{effective_ext}",
+    ]
+    if preview_frames and len(preview_frames) > 1:
+        for ms in preview_frames:
+            derived_paths.append(target_dir / f"{stem}_f{str(ms).zfill(4)}ms{effective_ext}")
+    if out_ext not in _PREVIEW_IMAGE_EXTS:
+        for candidate_name in (
+            f"contact_sheet{default_ext}",
+            f"preview{default_ext}",
+            f"preview_000{default_ext}",
+        ):
+            derived_paths.append(target_dir / candidate_name)
+
+    for derived_path in derived_paths:
+        if derived_path.is_symlink():
+            raise PreviewQueueSecurityError(
+                f"Refusing symlink derived preview output: {derived_path.name!r}",
+                code="symlink_not_allowed",
+            )
+        _validate_contained_path(derived_path, allowed_roots)
+
+    return validated_output
+
+
+def _enum_str(value: Any) -> str:
+    if isinstance(value, Enum):
+        return str(value.value)
+    return str(value or "")
+
+
+def _canonical_sha256(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def compute_project_revision_digest(spec: ProjectSpecV1) -> str:
+    """Compute a deterministic SHA-256 revision digest shared between specs and render bundles."""
+    beats_projection = [
+        {
+            "id": str(beat.id),
+            "index": int(beat.index),
+            "is_hook": bool(beat.is_hook),
+            "display_text": str(beat.display_text),
+            "tts_text": str(beat.tts_text),
+            "target_duration_ms": int(beat.target_duration_ms),
+            "visual_mode": _enum_str(beat.visual_mode),
+            "scene_type": str(beat.scene_type).strip(),
+        }
+        for beat in spec.beats
+    ]
+    return _canonical_sha256(
+        {
+            "project_id": str(spec.project_meta.id),
+            "lang": str(spec.project_meta.lang),
+            "style_pack_id": str(spec.project_meta.style_pack_id),
+            "typography_pack_id": str(spec.project_meta.typography_pack_id),
+            "fps": int(spec.project_meta.fps),
+            "beats": beats_projection,
+        }
+    )
+
+
+def compute_bundle_revision_digest(bundle_payload: dict[str, Any]) -> str | None:
+    """Extract or compute the canonical revision digest from a preview bundle payload.
+
+    Returns ``None`` for minimal synthetic payloads that omit project revision metadata.
+    """
+    for key in ("project_spec_digest", "spec_digest"):
+        raw = bundle_payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+
+    project_id = bundle_payload.get("project_id")
+    raw_beats = bundle_payload.get("beats")
+    raw_canvas = bundle_payload.get("canvas")
+    if (
+        not isinstance(project_id, str)
+        or not isinstance(raw_beats, list)
+        or not isinstance(raw_canvas, dict)
+        or "fps" not in raw_canvas
+    ):
+        return None
+
+    fps_raw = raw_canvas.get("fps")
+    if isinstance(fps_raw, bool) or not isinstance(fps_raw, int):
+        return None
+
+    beats_projection: list[dict[str, Any]] = []
+    for raw_beat in raw_beats:
+        if not isinstance(raw_beat, dict):
+            return None
+        beat_id = raw_beat.get("id")
+        beat_index = raw_beat.get("index")
+        target_ms = raw_beat.get("target_duration_ms")
+        if (
+            not isinstance(beat_id, str)
+            or isinstance(beat_index, bool)
+            or not isinstance(beat_index, int)
+            or isinstance(target_ms, bool)
+            or not isinstance(target_ms, int)
+        ):
+            return None
+        beats_projection.append(
+            {
+                "id": beat_id,
+                "index": beat_index,
+                "is_hook": bool(raw_beat.get("is_hook", False)),
+                "display_text": str(raw_beat.get("display_text", "")),
+                "tts_text": str(raw_beat.get("tts_text", "")),
+                "target_duration_ms": target_ms,
+                "visual_mode": _enum_str(raw_beat.get("visual_mode", "")),
+                "scene_type": str(raw_beat.get("scene_type", "")).strip(),
+            }
+        )
+
+    return _canonical_sha256(
+        {
+            "project_id": project_id,
+            "lang": str(bundle_payload.get("lang", "")),
+            "style_pack_id": str(bundle_payload.get("style_pack_id", "")),
+            "typography_pack_id": str(bundle_payload.get("typography_pack_id", "")),
+            "fps": fps_raw,
+            "beats": beats_projection,
+        }
+    )
+
+
+async def _await_uninterruptibly[T](task: asyncio.Task[T]) -> T:
+    """Await a Task to completion even if repeated CancelledError arrives."""
+    while True:
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if task.done():
+                return task.result()
+
+
+def _coerce_optional_aspect_ratio(value: Any) -> AspectRatio | None:
+    if value is None:
+        return None
+    if value == "9:16":
+        return "9:16"
+    if value == "16:9":
+        return "16:9"
+    if value == "1:1":
+        return "1:1"
+    if value == "4:5":
+        return "4:5"
+    raise PreviewQueueError(
+        f"Unsupported aspect_ratio in preview request: {value!r}",
+        status_code=400,
+        code="invalid_preview_options",
+    )
+
+
+def _parse_preview_frames(value: Any) -> list[int] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise PreviewQueueError(
+            "preview_frames must be a list of non-negative integers.",
+            status_code=400,
+            code="invalid_preview_options",
+        )
+    out: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item < 0:
+            raise PreviewQueueError(
+                f"Invalid timestamp in preview_frames: {item!r}",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+        out.append(item)
+    return out
+
+
+def _parse_contact_sheet(value: Any) -> str | tuple[int, int] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            raise PreviewQueueError(
+                "contact_sheet string must be non-empty.",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+        return cleaned
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        cols, rows = value
+        if (
+            isinstance(cols, bool)
+            or isinstance(rows, bool)
+            or not isinstance(cols, int)
+            or not isinstance(rows, int)
+            or cols < 1
+            or rows < 1
+        ):
+            raise PreviewQueueError(
+                "contact_sheet dimensions must be positive integers.",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+        return (cols, rows)
+    raise PreviewQueueError(
+        f"Unsupported contact_sheet specification: {value!r}",
+        status_code=400,
+        code="invalid_preview_options",
+    )
+
+
+def purge_stale_files(
+    queue_dir: Path,
+    *,
+    max_age_seconds: float = DEFAULT_STALE_MAX_AGE_SECONDS,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Delete stale regular files older than ``max_age_seconds`` across queue subdirectories.
+
+    Never follows symlinks; symlinks are skipped and counted in ``skipped_symlinks``.
+    """
+    if isinstance(max_age_seconds, bool) or max_age_seconds < 0:
+        raise ValueError(f"max_age_seconds must be >= 0, got {max_age_seconds!r}")
+    reference_now = time.time() if now is None else float(now)
+    cutoff = reference_now - float(max_age_seconds)
+
+    counts: dict[str, int] = {
+        "requests": 0,
+        "responses": 0,
+        "processing": 0,
+        "total": 0,
+        "skipped_symlinks": 0,
+    }
+    root = Path(queue_dir)
+    if not root.exists() or root.is_symlink():
+        return counts
+
+    for sub in _QUEUE_SUBDIRS:
+        sub_dir = root / sub
+        if not sub_dir.exists() or sub_dir.is_symlink() or not sub_dir.is_dir():
+            continue
+        for entry in list(sub_dir.iterdir()):
+            try:
+                if entry.is_symlink():
+                    counts["skipped_symlinks"] += 1
+                    continue
+                lstat_res = entry.lstat()
+                if not stat.S_ISREG(lstat_res.st_mode):
+                    continue
+                if lstat_res.st_mtime <= cutoff:
+                    entry.unlink(missing_ok=True)
+                    counts[sub] += 1
+                    counts["total"] += 1
+            except OSError:
+                continue
+    return counts
+
+
+def _make_worker_local_container(container: StudioContainer) -> StudioContainer:
+    """Create a shallow container copy with ``split_render_worker=False`` without mutating input."""
+    if not container.settings.split_render_worker:
+        return container
+    local_settings = container.settings.model_copy(update={"split_render_worker": False})
+    return replace(container, settings=local_settings)
+
+
+class FileQueuePreviewDispatcher:
+    """Atomic file-queue dispatcher for ``ModularPipelineRunner``'s ``preview_dispatcher`` seam."""
+
+    def __init__(
+        self,
+        queue_dir: Path,
+        *,
+        timeout_seconds: float = DEFAULT_DISPATCH_TIMEOUT_SECONDS,
+        poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    ) -> None:
+        if isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
+            raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds!r}")
+        if isinstance(poll_interval_seconds, bool) or poll_interval_seconds <= 0:
+            raise ValueError(
+                f"poll_interval_seconds must be > 0, got {poll_interval_seconds!r}"
+            )
+        self.queue_dir = Path(queue_dir)
+        self.timeout_seconds = float(timeout_seconds)
+        self.poll_interval_seconds = float(poll_interval_seconds)
+        _ensure_queue_dirs(self.queue_dir)
+
+    async def __call__(
+        self,
+        *,
+        bundle_payload: dict[str, Any],
+        bundle_path: Path | None = None,
+        output_path: Path | None = None,
+        preview_frames: Sequence[int] | None = None,
+        contact_sheet: str | tuple[int, int] | None = None,
+        frame_format: str = "jpeg",
+        jpeg_quality: int = 85,
+        aspect_ratio: str | None = None,
+        timeout_seconds: float | None = None,
+        job_id: str | None = None,
+        expected_spec_digest: str | None = None,
+    ) -> dict[str, Any]:
+        """Enqueue a preview request atomically and await the worker's response JSON."""
+        if not isinstance(bundle_payload, dict):
+            raise PreviewQueueError(
+                "bundle_payload must be a dictionary.",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+        project_id = validate_project_id(bundle_payload.get("project_id"))
+        resolved_job_id = (
+            validate_job_id(job_id) if job_id is not None else f"pq_{uuid.uuid4().hex[:20]}"
+        )
+        attempt_id = secrets.token_hex(12)
+        kind = "contact_sheet" if contact_sheet is not None else "frame"
+
+        if timeout_seconds is not None:
+            if isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
+                raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds!r}")
+            effective_timeout = min(self.timeout_seconds, float(timeout_seconds))
+        else:
+            effective_timeout = self.timeout_seconds
+
+        serialized_sheet: str | list[int] | None
+        if isinstance(contact_sheet, tuple) and len(contact_sheet) == 2:
+            serialized_sheet = [int(contact_sheet[0]), int(contact_sheet[1])]
+        else:
+            serialized_sheet = contact_sheet
+
+        resolved_spec_digest = (
+            expected_spec_digest.strip()
+            if isinstance(expected_spec_digest, str) and expected_spec_digest.strip()
+            else compute_bundle_revision_digest(bundle_payload)
+        )
+
+        requests_dir, responses_dir, _processing_dir = await asyncio.to_thread(
+            _ensure_queue_dirs, self.queue_dir
+        )
+        req_path = _safe_child(requests_dir, f"{resolved_job_id}.json")
+        resp_path = _safe_child(responses_dir, f"{resolved_job_id}.json")
+
+        # Per-attempt isolation: remove any stale pre-existing response for a reused job_id.
+        if resp_path.is_symlink():
+            raise PreviewQueueSecurityError(
+                f"Refusing symlink response for preview job '{resolved_job_id}'.",
+                code="symlink_not_allowed",
+            )
+        await asyncio.to_thread(_safe_unlink, resp_path)
+
+        request_payload: dict[str, Any] = {
+            "schema_version": 1,
+            "job_id": resolved_job_id,
+            "attempt_id": attempt_id,
+            "kind": kind,
+            "project_id": project_id,
+            "bundle_path": str(bundle_path) if bundle_path is not None else None,
+            "output_path": str(output_path) if output_path is not None else None,
+            "params": {
+                "preview_frames": list(preview_frames) if preview_frames is not None else None,
+                "contact_sheet": serialized_sheet,
+                "frame_format": frame_format,
+                "jpeg_quality": int(jpeg_quality),
+                "aspect_ratio": aspect_ratio,
+                "timeout_seconds": effective_timeout,
+            },
+            "created_at_utc": datetime.now(UTC).isoformat(),
+        }
+        if resolved_spec_digest is not None:
+            request_payload["expected_spec_digest"] = resolved_spec_digest
+
+        enqueue_task: asyncio.Task[None] = asyncio.create_task(
+            asyncio.to_thread(_write_json_atomic_secure, req_path, request_payload)
+        )
+        try:
+            await asyncio.shield(enqueue_task)
+        except asyncio.CancelledError:
+            # Settle the shielded write thread first so it cannot publish an orphaned
+            # request file after cleanup unlinks req_path.
+            with contextlib.suppress(BaseException):
+                await _await_uninterruptibly(enqueue_task)
+            with contextlib.suppress(OSError, PreviewQueueSecurityError):
+                await _await_uninterruptibly(
+                    asyncio.create_task(asyncio.to_thread(_safe_unlink, req_path))
+                )
+            raise
+
+        deadline = time.monotonic() + effective_timeout
+        try:
+            while True:
+                if resp_path.is_symlink():
+                    raise PreviewQueueSecurityError(
+                        f"Refusing symlink response for preview job '{resolved_job_id}'.",
+                        code="symlink_not_allowed",
+                    )
+                if resp_path.exists():
+                    resp_payload = await asyncio.to_thread(_read_json_nofollow, resp_path)
+                    with contextlib.suppress(OSError, PreviewQueueSecurityError):
+                        await asyncio.to_thread(_safe_unlink, resp_path)
+                    return self._unwrap_response(
+                        resolved_job_id,
+                        project_id,
+                        resp_payload,
+                        expected_attempt_id=attempt_id,
+                    )
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    with contextlib.suppress(OSError, PreviewQueueSecurityError):
+                        await asyncio.to_thread(_safe_unlink, req_path)
+                    raise PreviewQueueTimeoutError(
+                        f"Preview worker timed out after {effective_timeout:.2f}s waiting "
+                        f"for job '{resolved_job_id}'.",
+                        status_code=504,
+                        code="preview_queue_timeout",
+                        details={
+                            "job_id": resolved_job_id,
+                            "project_id": project_id,
+                            "timeout_seconds": effective_timeout,
+                        },
+                    )
+                await asyncio.sleep(min(self.poll_interval_seconds, remaining))
+        except asyncio.CancelledError:
+            with contextlib.suppress(OSError, PreviewQueueSecurityError):
+                await _await_uninterruptibly(
+                    asyncio.create_task(asyncio.to_thread(_safe_unlink, req_path))
+                )
+            raise
+
+    @staticmethod
+    def _unwrap_response(
+        expected_job_id: str,
+        project_id: str,
+        resp_payload: dict[str, Any],
+        *,
+        expected_attempt_id: str | None = None,
+    ) -> dict[str, Any]:
+        if resp_payload.get("job_id") != expected_job_id:
+            raise PreviewQueueError(
+                "Preview worker response job_id mismatch.",
+                status_code=502,
+                code="preview_dispatch_invalid_response",
+                details={"job_id": expected_job_id, "project_id": project_id},
+            )
+        if resp_payload.get("project_id") != project_id:
+            raise PreviewQueueError(
+                "Preview worker response project_id mismatch.",
+                status_code=502,
+                code="preview_dispatch_invalid_response",
+                details={"job_id": expected_job_id, "project_id": project_id},
+            )
+        if (
+            expected_attempt_id is not None
+            and resp_payload.get("attempt_id") != expected_attempt_id
+        ):
+            raise PreviewQueueError(
+                "Preview worker response attempt_id mismatch.",
+                status_code=502,
+                code="preview_dispatch_invalid_response",
+                details={"job_id": expected_job_id, "project_id": project_id},
+            )
+
+        if resp_payload.get("ok") is True:
+            result = resp_payload.get("result")
+            if not isinstance(result, dict):
+                raise PreviewQueueError(
+                    "Preview worker returned ok=True without a result dictionary.",
+                    status_code=502,
+                    code="preview_dispatch_invalid_response",
+                    details={"job_id": expected_job_id, "project_id": project_id},
+                )
+            normalized = dict(result)
+            normalized["ok"] = True
+            return redact_value(normalized)
+
+        raw_err = resp_payload.get("error")
+        err_dict = raw_err if isinstance(raw_err, dict) else {}
+        err_code = str(err_dict.get("code") or "preview_worker_error")
+        err_msg = redact_secrets(
+            str(err_dict.get("message") or "Preview worker failed to render preview.")
+        )
+        raw_status = err_dict.get("status_code")
+        err_status = (
+            int(raw_status)
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+            and 400 <= raw_status <= 599
+            else 502
+        )
+        raw_details = err_dict.get("details")
+        err_details = dict(raw_details) if isinstance(raw_details, dict) else {}
+        err_details.setdefault("job_id", expected_job_id)
+        err_details.setdefault("project_id", project_id)
+        raise PreviewQueueError(
+            err_msg,
+            status_code=err_status,
+            code=err_code,
+            details=err_details,
+        )
+
+
+class PreviewQueueWorker:
+    """Isolated worker claiming preview requests atomically and executing local renders."""
+
+    def __init__(
+        self,
+        container: StudioContainer,
+        *,
+        queue_dir: Path | None = None,
+        runner: ModularPipelineRunner | None = None,
+        allowed_output_roots: Sequence[Path] | None = None,
+    ) -> None:
+        self.container = container
+        self.queue_dir = (
+            Path(queue_dir)
+            if queue_dir is not None
+            else (container.settings.resolved_data_dir() / "preview_queue")
+        )
+        self._local_container = _make_worker_local_container(container)
+        self._runner = runner or ModularPipelineRunner(self._local_container)
+        roots = allowed_output_roots or (container.settings.resolved_data_dir(),)
+        self._allowed_output_roots: tuple[Path, ...] = tuple(Path(r) for r in roots)
+        _ensure_queue_dirs(self.queue_dir)
+
+    def _claim_next_request(self) -> tuple[str, Path] | None:
+        """Atomically claim one pending request via ``os.replace(req_path, proc_path)``."""
+        requests_dir, _responses_dir, processing_dir = _ensure_queue_dirs(self.queue_dir)
+
+        candidates: list[tuple[float, str, Path]] = []
+        for entry in requests_dir.iterdir():
+            name = entry.name
+            if name.startswith(".") or not name.endswith(".json"):
+                continue
+            if entry.is_symlink():
+                continue
+            stem = entry.stem
+            if not JOB_ID_RE.fullmatch(stem):
+                continue
+            try:
+                st = entry.lstat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            candidates.append((st.st_mtime, name, entry))
+
+        candidates.sort(key=lambda item: (item[0], item[1]))
+
+        for _mtime, name, _entry in candidates:
+            job_id = name[:-5]
+            try:
+                req_path = _safe_child(requests_dir, name)
+                proc_path = _safe_child(processing_dir, name)
+            except PreviewQueueSecurityError:
+                continue
+            if proc_path.exists() or proc_path.is_symlink():
+                continue
+            try:
+                os.replace(req_path, proc_path)
+            except FileNotFoundError:
+                # Another concurrent worker claimed this file first.
+                continue
+            except OSError:
+                continue
+            return job_id, proc_path
+        return None
+
+    async def _execute_request(
+        self,
+        claimed_job_id: str,
+        req_data: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None]:
+        payload_job_id = validate_job_id(req_data.get("job_id"))
+        if payload_job_id != claimed_job_id:
+            raise PreviewQueueSecurityError(
+                "Preview request job_id does not match queue filename.",
+                code="job_id_mismatch",
+            )
+        kind = req_data.get("kind")
+        if not isinstance(kind, str) or kind not in _VALID_KINDS:
+            raise PreviewQueueError(
+                f"Invalid preview request kind: {kind!r}",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+        project_id = validate_project_id(req_data.get("project_id"))
+
+        raw_params = req_data.get("params")
+        if not isinstance(raw_params, dict):
+            raise PreviewQueueError(
+                "Preview request missing 'params' object.",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+
+        preview_frames = _parse_preview_frames(raw_params.get("preview_frames"))
+        contact_sheet = _parse_contact_sheet(raw_params.get("contact_sheet"))
+        if kind == "contact_sheet" and contact_sheet is None:
+            raise PreviewQueueError(
+                "contact_sheet request missing contact_sheet parameter.",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+        if kind == "frame" and not preview_frames:
+            raise PreviewQueueError(
+                "frame request missing preview_frames timestamps.",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+
+        raw_format = raw_params.get("frame_format", "jpeg")
+        if not isinstance(raw_format, str) or raw_format.lower() not in _VALID_FORMATS:
+            raise PreviewQueueError(
+                f"Unsupported frame_format: {raw_format!r}",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+        frame_format = raw_format.lower()
+
+        raw_output = req_data.get("output_path")
+        validated_output: Path | None = None
+        if raw_output is not None:
+            validated_output = _validate_preview_output_target(
+                raw_output,
+                self._allowed_output_roots,
+                kind=kind,
+                preview_frames=preview_frames,
+                contact_sheet=contact_sheet,
+                frame_format=frame_format,
+            )
+
+        raw_quality = raw_params.get("jpeg_quality", 85)
+        if (
+            isinstance(raw_quality, bool)
+            or not isinstance(raw_quality, int)
+            or not (1 <= raw_quality <= 100)
+        ):
+            raise PreviewQueueError(
+                f"jpeg_quality must be an integer in 1..100, got {raw_quality!r}",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+
+        aspect_ratio = _coerce_optional_aspect_ratio(raw_params.get("aspect_ratio"))
+
+        raw_timeout = raw_params.get("timeout_seconds", DEFAULT_DISPATCH_TIMEOUT_SECONDS)
+        if (
+            isinstance(raw_timeout, bool)
+            or not isinstance(raw_timeout, (int, float))
+            or raw_timeout <= 0
+        ):
+            raise PreviewQueueError(
+                f"timeout_seconds must be > 0, got {raw_timeout!r}",
+                status_code=400,
+                code="invalid_preview_options",
+            )
+        timeout_seconds = min(float(raw_timeout), MAX_WORKER_TIMEOUT_SECONDS)
+
+        raw_expected_digest = req_data.get("expected_spec_digest")
+        expected_spec_digest: str | None = None
+        if raw_expected_digest is not None:
+            if not isinstance(raw_expected_digest, str) or not raw_expected_digest.strip():
+                raise PreviewQueueError(
+                    "expected_spec_digest must be a non-empty string when provided.",
+                    status_code=400,
+                    code="invalid_preview_options",
+                )
+            expected_spec_digest = raw_expected_digest.strip()
+
+        current_spec_digest: str | None = None
+        project_row = await asyncio.to_thread(self._local_container.db.get_project, project_id)
+        if project_row is None:
+            if expected_spec_digest is not None:
+                raise ProjectNotFoundError(project_id)
+        else:
+            current_spec = ProjectSpecV1.model_validate_json(project_row["spec_json"])
+            current_spec_digest = compute_project_revision_digest(current_spec)
+            if expected_spec_digest is not None and current_spec_digest != expected_spec_digest:
+                raise PreviewQueueError(
+                    f"Project '{project_id}' spec revision changed before preview worker "
+                    "executed the queued request.",
+                    status_code=409,
+                    code="preview_project_revision_mismatch",
+                    details={
+                        "project_id": project_id,
+                        "expected_spec_digest": expected_spec_digest,
+                        "actual_spec_digest": current_spec_digest,
+                    },
+                )
+
+        result = await self._runner.generate_preview_frames(
+            project_id,
+            preview_frames=preview_frames,
+            contact_sheet=contact_sheet,
+            aspect_ratio=aspect_ratio,
+            output_path=validated_output,
+            frame_format=frame_format,
+            jpeg_quality=raw_quality,
+            timeout_seconds=timeout_seconds,
+        )
+        return result, current_spec_digest
+
+    @staticmethod
+    def _exception_to_error_payload(exc: Exception) -> dict[str, Any]:
+        if isinstance(exc, PipelineExecutionError):
+            return {
+                "code": exc.code,
+                "status_code": exc.status_code,
+                "message": redact_secrets(str(exc)),
+                "details": redact_value(exc.details),
+            }
+        if isinstance(exc, ProjectNotFoundError):
+            return {
+                "code": "project_not_found",
+                "status_code": 404,
+                "message": redact_secrets(str(exc)),
+                "details": {},
+            }
+        if isinstance(exc, MissingProjectReferenceError):
+            return {
+                "code": "missing_project_reference",
+                "status_code": 404,
+                "message": redact_secrets(str(exc)),
+                "details": {"ref_kind": exc.ref_kind, "ref_id": exc.ref_id},
+            }
+        if isinstance(exc, ValueError):
+            return {
+                "code": "invalid_preview_options",
+                "status_code": 400,
+                "message": redact_secrets(str(exc)),
+                "details": {},
+            }
+        return {
+            "code": "preview_worker_error",
+            "status_code": 500,
+            "message": redact_secrets(f"{type(exc).__name__}: {exc}"),
+            "details": {},
+        }
+
+    async def _publish_response_with_retry(
+        self,
+        resp_path: Path,
+        response_payload: dict[str, Any],
+        *,
+        job_id: str,
+    ) -> bool:
+        """Publish response JSON atomically with bounded backoff retries on transient OSError."""
+        max_attempts = len(_PUBLISH_RETRY_BACKOFF_SECONDS) + 1
+        for attempt in range(max_attempts):
+            try:
+                await asyncio.to_thread(_write_json_atomic_secure, resp_path, response_payload)
+                return True
+            except OSError as exc:
+                if attempt < len(_PUBLISH_RETRY_BACKOFF_SECONDS):
+                    logger.warning(
+                        "Transient OSError publishing preview response for job '%s' "
+                        "(attempt %d/%d): %s",
+                        job_id,
+                        attempt + 1,
+                        max_attempts,
+                        redact_secrets(str(exc)),
+                    )
+                    await asyncio.sleep(_PUBLISH_RETRY_BACKOFF_SECONDS[attempt])
+                    continue
+                logger.warning(
+                    "Failed to publish preview response for job '%s' after %d attempts; "
+                    "preserving processing claim: %s",
+                    job_id,
+                    max_attempts,
+                    redact_secrets(str(exc)),
+                )
+                return False
+        return False
+
+    async def process_once(self) -> bool:
+        """Atomically claim and process at most one queued preview request.
+
+        Publishes the response before releasing the ``processing/`` claim so transient
+        publication errors never lose a completed render. Returns ``True`` if a job was
+        claimed and its response was published, ``False`` if the queue was empty or
+        response publication failed after retries.
+        """
+        claimed = await asyncio.to_thread(self._claim_next_request)
+        if claimed is None:
+            return False
+
+        job_id, proc_path = claimed
+        _requests_dir, responses_dir, _processing_dir = await asyncio.to_thread(
+            _ensure_queue_dirs, self.queue_dir
+        )
+        resp_path = _safe_child(responses_dir, f"{job_id}.json")
+
+        req_data: dict[str, Any] | None = None
+        spec_digest: str | None = None
+        try:
+            req_data = await asyncio.to_thread(_read_json_nofollow, proc_path)
+            result, spec_digest = await self._execute_request(job_id, req_data)
+            response_payload: dict[str, Any] = {
+                "schema_version": 1,
+                "job_id": job_id,
+                "project_id": req_data.get("project_id"),
+                "ok": True,
+                "result": result,
+                "completed_at_utc": datetime.now(UTC).isoformat(),
+            }
+        except Exception as exc:
+            error_payload = self._exception_to_error_payload(exc)
+            actual_digest = error_payload.get("details", {}).get("actual_spec_digest")
+            if isinstance(actual_digest, str) and actual_digest.strip():
+                spec_digest = actual_digest.strip()
+            response_payload = {
+                "schema_version": 1,
+                "job_id": job_id,
+                "ok": False,
+                "error": error_payload,
+                "completed_at_utc": datetime.now(UTC).isoformat(),
+            }
+            if isinstance(req_data, dict) and isinstance(req_data.get("project_id"), str):
+                response_payload["project_id"] = req_data["project_id"]
+
+        if isinstance(req_data, dict) and isinstance(req_data.get("attempt_id"), str):
+            response_payload["attempt_id"] = req_data["attempt_id"]
+        if spec_digest is not None:
+            response_payload["spec_digest"] = spec_digest
+
+        published = await self._publish_response_with_retry(
+            resp_path, response_payload, job_id=job_id
+        )
+        if not published:
+            return False
+
+        with contextlib.suppress(OSError, PreviewQueueSecurityError):
+            await asyncio.to_thread(_safe_unlink, proc_path)
+        return True
+
+    async def run_forever(
+        self,
+        *,
+        poll_ms: int = 150,
+        max_jobs: int | None = None,
+        purge_stale_seconds: float | None = DEFAULT_STALE_MAX_AGE_SECONDS,
+        stop_event: asyncio.Event | None = None,
+    ) -> int:
+        """Poll the preview queue until ``stop_event`` is set or ``max_jobs`` are processed."""
+        if isinstance(poll_ms, bool) or poll_ms < 10:
+            raise ValueError(f"poll_ms must be >= 10, got {poll_ms!r}")
+        if max_jobs is not None and (isinstance(max_jobs, bool) or max_jobs < 1):
+            raise ValueError(f"max_jobs must be >= 1 when specified, got {max_jobs!r}")
+        if purge_stale_seconds is not None and (
+            isinstance(purge_stale_seconds, bool) or purge_stale_seconds < 0
+        ):
+            raise ValueError(
+                f"purge_stale_seconds must be >= 0 when specified, got {purge_stale_seconds!r}"
+            )
+
+        poll_sec = poll_ms / 1000.0
+        processed = 0
+        last_purge_at = 0.0
+        purge_interval = (
+            max(60.0, float(purge_stale_seconds) / 4.0)
+            if purge_stale_seconds is not None
+            else 0.0
+        )
+
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                break
+            if max_jobs is not None and processed >= max_jobs:
+                break
+
+            now_mono = time.monotonic()
+            if purge_stale_seconds is not None and (
+                last_purge_at == 0.0 or (now_mono - last_purge_at) >= purge_interval
+            ):
+                try:
+                    await asyncio.to_thread(
+                        purge_stale_files,
+                        self.queue_dir,
+                        max_age_seconds=purge_stale_seconds,
+                    )
+                except OSError as exc:
+                    logger.warning(
+                        "PreviewQueueWorker stale-file purge encountered OSError: %s",
+                        redact_secrets(str(exc)),
+                    )
+                last_purge_at = now_mono
+
+            try:
+                did_work = await self.process_once()
+            except (OSError, PreviewQueueSecurityError) as exc:
+                logger.warning(
+                    "PreviewQueueWorker iteration encountered %s; continuing loop: %s",
+                    type(exc).__name__,
+                    redact_secrets(str(exc)),
+                )
+                did_work = False
+
+            if did_work:
+                processed += 1
+                continue
+
+            if stop_event is not None:
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=poll_sec)
+                    break
+                except TimeoutError:
+                    continue
+            else:
+                await asyncio.sleep(poll_sec)
+
+        return processed

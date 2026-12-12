@@ -50,6 +50,7 @@ from persiancraft.core.security import (
     register_runtime_secret,
 )
 from persiancraft.core.themes import list_theme_packs
+from persiancraft.pipeline.preview_queue import FileQueuePreviewDispatcher
 from persiancraft.pipeline.runner import (
     ModularPipelineRunner,
     PipelineExecutionError,
@@ -298,10 +299,21 @@ class PersianCraftMcpToolset:
         runner: ModularPipelineRunner | None = None,
         synthesizer: Callable[..., Any] | None = None,
         preview_dispatcher: Callable[..., Any] | None = None,
+        enable_file_queue: bool = False,
+        preview_queue_dir: Path | None = None,
     ) -> None:
         self.container = container
+        resolved_dispatcher = preview_dispatcher
+        if (
+            resolved_dispatcher is None
+            and container.settings.split_render_worker
+            and (enable_file_queue or preview_queue_dir is not None)
+        ):
+            resolved_dispatcher = FileQueuePreviewDispatcher(
+                preview_queue_dir or (container.settings.resolved_data_dir() / "preview_queue")
+            )
         self.runner = runner or ModularPipelineRunner(
-            container, preview_dispatcher=preview_dispatcher
+            container, preview_dispatcher=resolved_dispatcher
         )
         self._synthesizer = synthesizer
 
@@ -1052,6 +1064,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=8765,
         help="TCP port for streamable-http transport (default: 8765)",
     )
+    parser.add_argument(
+        "--preview-queue-dir",
+        default=None,
+        help=(
+            "Optional preview queue directory when split_render_worker=True "
+            "(default: <data_dir>/preview_queue)"
+        ),
+    )
     return parser
 
 
@@ -1080,7 +1100,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     container = build_container()
     try:
-        toolset = PersianCraftMcpToolset(container)
+        queue_dir_arg = Path(args.preview_queue_dir) if args.preview_queue_dir else None
+        toolset = PersianCraftMcpToolset(
+            container,
+            enable_file_queue=container.settings.split_render_worker,
+            preview_queue_dir=queue_dir_arg,
+        )
         try:
             mcp_server = create_fastmcp_server(toolset)
         except RuntimeError as exc:

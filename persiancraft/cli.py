@@ -25,6 +25,11 @@ from persiancraft.core.ledger import (
 from persiancraft.core.persian_tones import list_tone_presets
 from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.core.settings import Settings
+from persiancraft.pipeline.preview_queue import (
+    DEFAULT_STALE_MAX_AGE_SECONDS,
+    PreviewQueueWorker,
+    purge_stale_files,
+)
 from persiancraft.pipeline.runner import (
     ModularPipelineRunner,
     PipelineExecutionError,
@@ -132,6 +137,39 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Maximum ElevenLabs credits authorized for live synthesis (default: 0)",
     )
     rnd.add_argument("--job-id", default=None, help="Optional explicit job ID")
+
+    pw = sub.add_parser(
+        "preview-worker",
+        help="Run the split preview render queue worker (consumes FileQueuePreviewDispatcher jobs)",
+    )
+    pw.add_argument(
+        "--once",
+        action="store_true",
+        help="Process at most one queued preview job (if available) and exit",
+    )
+    pw.add_argument(
+        "--poll-ms",
+        type=int,
+        default=150,
+        help="Polling interval in milliseconds when idle (default: 150)",
+    )
+    pw.add_argument(
+        "--max-jobs",
+        type=int,
+        default=None,
+        help="Optional maximum number of jobs to process before exiting",
+    )
+    pw.add_argument(
+        "--queue-dir",
+        default=None,
+        help="Optional preview queue directory (default: <data_dir>/preview_queue)",
+    )
+    pw.add_argument(
+        "--purge-stale-seconds",
+        type=float,
+        default=DEFAULT_STALE_MAX_AGE_SECONDS,
+        help="Purge stale queue files older than this many seconds (default: 3600)",
+    )
     return parser
 
 
@@ -424,6 +462,71 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
         return 4
 
 
+def _cmd_preview_worker(container: StudioContainer, args: argparse.Namespace) -> int:
+    if args.poll_ms < 10:
+        print("ERROR: --poll-ms must be >= 10.", file=sys.stderr)
+        return 2
+    if args.max_jobs is not None and args.max_jobs < 1:
+        print("ERROR: --max-jobs must be >= 1.", file=sys.stderr)
+        return 2
+    if args.purge_stale_seconds < 0:
+        print("ERROR: --purge-stale-seconds must be >= 0.", file=sys.stderr)
+        return 2
+
+    queue_dir = (
+        Path(args.queue_dir)
+        if args.queue_dir
+        else (container.settings.resolved_data_dir() / "preview_queue")
+    )
+
+    async def _run_worker() -> int:
+        worker = PreviewQueueWorker(container, queue_dir=queue_dir)
+        purged = await asyncio.to_thread(
+            purge_stale_files,
+            worker.queue_dir,
+            max_age_seconds=args.purge_stale_seconds,
+        )
+        if args.once:
+            did_work = await worker.process_once()
+            _print_json(
+                {
+                    "ok": True,
+                    "mode": "once",
+                    "queue_dir": str(worker.queue_dir),
+                    "processed": 1 if did_work else 0,
+                    "purged": purged,
+                }
+            )
+            return 0
+
+        processed = await worker.run_forever(
+            poll_ms=args.poll_ms,
+            max_jobs=args.max_jobs,
+            purge_stale_seconds=args.purge_stale_seconds,
+        )
+        _print_json(
+            {
+                "ok": True,
+                "mode": "loop",
+                "queue_dir": str(worker.queue_dir),
+                "processed": processed,
+                "purged": purged,
+            }
+        )
+        return 0
+
+    try:
+        return asyncio.run(_run_worker())
+    except KeyboardInterrupt:
+        return 0
+    except ValueError as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 4
+
+
 _COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int]] = {
     "init-db": _cmd_init_db,
     "health": _cmd_health,
@@ -433,6 +536,7 @@ _COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int
     "estimate": _cmd_estimate,
     "smoke-test-elevenlabs": _cmd_smoke_test_elevenlabs,
     "render": _cmd_render,
+    "preview-worker": _cmd_preview_worker,
 }
 
 

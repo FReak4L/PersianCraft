@@ -34,6 +34,133 @@ const SAFE_CSS_COLOR_RE =
 const FORWARD_PERSIAN_PARTICLES = new Set(["در", "به", "از", "با", "تا", "که", "و", "یا", "بر", "بی"]);
 const BACKWARD_PERSIAN_PARTICLES = new Set(["را"]);
 const EDGE_PUNCT_CHARS = new Set(".,،؛!؟:…«»\"'()[]{}");
+const CAPTION_EDGE_PUNCT_CHARS = new Set(".,،؛!؟:…«»\"'()[]{}—–-?");
+const CAPTION_STRONG_END_PUNCT = new Set([".", "؟", "!", "?", "؛", "—", ":", "…"]);
+const CAPTION_COMMA_END_PUNCT = new Set(["،", ","]);
+const CAPTION_CONTRASTIVE_CONJUNCTIONS = new Set([
+  "اما",
+  "ولی",
+  "چون",
+  "اگر",
+  "اگه",
+  "تا",
+  "بلکه",
+  "زیرا",
+]);
+const CAPTION_COORDINATING_CONJUNCTIONS = new Set(["و", "که", "یا", "پس"]);
+const CAPTION_DANGLING_LINE_END = new Set([
+  "در",
+  "به",
+  "از",
+  "با",
+  "بر",
+  "بی",
+  "تا",
+  "و",
+  "که",
+  "یا",
+  "اما",
+  "ولی",
+  "برای",
+  "روی",
+  "زیر",
+  "بین",
+  "پس",
+  "این",
+  "آن",
+  "هر",
+  "یک",
+  "همه",
+  "چند",
+  "خیلی",
+  "بسیار",
+  "هم",
+  "یه",
+  "توی",
+  "واسه",
+  "اون",
+  "چون",
+  "اگر",
+  "اگه",
+  "بلکه",
+  "درباره",
+  "بدون",
+]);
+const CAPTION_LIGHT_VERB_PREFIXES = [
+  "می\u200cکن",
+  "کرد",
+  "می\u200cشو",
+  "شد",
+  "می\u200cده",
+  "داد",
+  "می\u200cگیر",
+  "گرفت",
+  "می\u200cزن",
+  "زد",
+  "می\u200cدار",
+  "داشت",
+  "می\u200cخوا",
+  "خواست",
+  "می\u200cتوان",
+  "توانست",
+  "است",
+  "هست",
+  "بود",
+  "باشد",
+  "نمی\u200c",
+  "می\u200c",
+  "میکن",
+  "میشو",
+  "میده",
+  "میگیر",
+  "میزن",
+  "میدار",
+  "میخوا",
+  "میتوان",
+];
+const PERSIAN_VERBAL_PREFIXES = ["می\u200c", "نمی\u200c"];
+const PERSIAN_EZAFE_SUFFIXES = ["\u0650", "\u0647\u0654", "\u06c0", "\u0647\u200c\u06cc"];
+const PERSIAN_FOLD_MAP = new Map([
+  ["\u064a", "\u06cc"],
+  ["\u0649", "\u06cc"],
+  ["\u06d2", "\u06cc"],
+  ["\u06ce", "\u06cc"],
+  ["\u0643", "\u06a9"],
+  ["\u06aa", "\u06a9"],
+  ["\u06be", "\u0647"],
+  ["\u06c1", "\u0647"],
+  ["\u0629", "\u0647"],
+  ["\u06c0", "\u0647\u0654"],
+  ["\u0640", ""],
+  ["\ufeff", ""],
+  ["\u200b", ""],
+  ["\u202a", ""],
+  ["\u202b", ""],
+  ["\u202c", ""],
+  ["\u202d", ""],
+  ["\u202e", ""],
+  ["\u2066", ""],
+  ["\u2067", ""],
+  ["\u2068", ""],
+  ["\u2069", ""],
+  ["\u0085", "\n"],
+  ["\u2028", "\n"],
+  ["\u2029", "\n"],
+]);
+const PERSIAN_FOLD_RE =
+  /[\u064a\u0649\u06d2\u06ce\u0643\u06aa\u06be\u06c1\u0629\u06c0\u0640\ufeff\u200b\u202a-\u202e\u2066-\u2069\u0085\u2028\u2029]/g;
+const ARABIC_PRES_FORMS_RE = /[\ufb50-\ufdff\ufe70-\ufeff]+/g;
+const ZALGO_COMBINING_RE = /([\u064b-\u065f\u0670\u0300-\u036f]{2})[\u064b-\u065f\u0670\u0300-\u036f]+/g;
+const ZWNJ_OR_HORIZ_SPACE_RE = /[ \t\f\v\u200c]+/g;
+const PHRASE_WS_RE = /[ \t\r\n\f\v\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]+/g;
+const PHRASE_DP_WORK_CAP = 4096;
+const CAPTION_SPLIT_CACHE_MAX = 256;
+const CAPTION_SPLIT_CACHE_MAX_KEY_LEN = 2048;
+const captionSplitCache = new Map();
+const atomicUnitSplitCache = new Map();
+const DIACRITICS_RE = /[\u064b-\u065f\u0670]/g;
+const INVISIBLE_GLYPH_RE = /(?:\u200c|\u200d|[\u064b-\u065f\u0670])/g;
+const NUM_ONLY_RE = /^[+-]?[0-9۰-۹٠-٩]+(?:[.,٬٫][0-9۰-۹٠-٩]+)*$/;
 const SCRIPT_TAG_RE = /<\s*\/?\s*script[^>]*>/gi;
 const EVENT_HANDLER_RE = /\bon[a-z]+\s*=/gi;
 const JS_SCHEME_RE = /javascript\s*:/gi;
@@ -239,6 +366,668 @@ export function computeCaptionChunks(words, maxWordsPerChunk = 3) {
   }
 
   return chunks;
+}
+
+/**
+ * Normalize Perso-Arabic variants & whitespace while strictly preserving intra-word ZWNJ.
+ * Mirrors `persiancraft.core.persian.normalize_persian` for phrase-aware caption wrapping.
+ * @param {unknown} rawText
+ * @returns {string}
+ */
+function normalizePersianCaptionText(rawText) {
+  const str = String(rawText ?? "");
+  if (!str) {
+    return "";
+  }
+  const nfkc = str.replace(ARABIC_PRES_FORMS_RE, (seg) => seg.normalize("NFKC"));
+  const folded = nfkc.replace(PERSIAN_FOLD_RE, (ch) => PERSIAN_FOLD_MAP.get(ch) ?? ch);
+  const capped = folded.replace(ZALGO_COMBINING_RE, "$1");
+  // Linear O(n) single-pass collapse of horizontal ASCII whitespace & ZWNJ runs.
+  const zwnjClean = capped.replace(ZWNJ_OR_HORIZ_SPACE_RE, (run) =>
+    run.includes("\u200c") ? "\u200c" : " ",
+  );
+  return zwnjClean.replace(PHRASE_WS_RE, " ").replace(/^ | $/g, "");
+}
+
+/**
+ * Visible Persian glyph count excluding ZWNJ/ZWJ joiners and combining diacritics.
+ * @param {string} text
+ * @returns {number}
+ */
+function visiblePersianLen(text) {
+  if (!text) {
+    return 0;
+  }
+  return Array.from(text.replace(INVISIBLE_GLYPH_RE, "")).length;
+}
+
+/**
+ * Strip leading/trailing punctuation characters for caption boundary analysis.
+ * @param {string} token
+ * @returns {string}
+ */
+function stripCaptionEdgePunct(token) {
+  let start = 0;
+  let end = token.length;
+  while (start < end && CAPTION_EDGE_PUNCT_CHARS.has(token[start])) {
+    start += 1;
+  }
+  while (end > start && CAPTION_EDGE_PUNCT_CHARS.has(token[end - 1])) {
+    end -= 1;
+  }
+  return token.slice(start, end);
+}
+
+/**
+ * Check whether `str` ends with any suffix in `suffixes`.
+ * @param {string} str
+ * @param {Array<string>} suffixes
+ * @returns {boolean}
+ */
+function endsWithAny(str, suffixes) {
+  for (let i = 0; i < suffixes.length; i += 1) {
+    if (str.endsWith(suffixes[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Check whether `str` starts with any prefix in `prefixes`.
+ * @param {string} str
+ * @param {Array<string>} prefixes
+ * @returns {boolean}
+ */
+function startsWithAny(str, prefixes) {
+  for (let i = 0; i < prefixes.length; i += 1) {
+    if (str.startsWith(prefixes[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Score a Persian line break between `leftTok` and `rightTok` (lower is better).
+ * Mirrors `persiancraft.core.persian._caption_boundary_cost`.
+ * @param {string} leftTok
+ * @param {string} rightTok
+ * @returns {number}
+ */
+function captionBoundaryCost(leftTok, rightTok) {
+  const lastSpace = leftTok.lastIndexOf(" ");
+  const leftEdge = lastSpace >= 0 ? leftTok.slice(lastSpace + 1) : leftTok;
+  const firstSpace = rightTok.indexOf(" ");
+  const rightEdge = firstSpace >= 0 ? rightTok.slice(0, firstSpace) : rightTok;
+
+  const lastChar = leftEdge.length > 0 ? leftEdge[leftEdge.length - 1] : "";
+  const leftEndsStrong = CAPTION_STRONG_END_PUNCT.has(lastChar);
+  const leftEndsComma = !leftEndsStrong && CAPTION_COMMA_END_PUNCT.has(lastChar);
+  const leftEndsClause = leftEndsStrong || leftEndsComma;
+
+  const leftNoPunct = stripCaptionEdgePunct(leftEdge);
+  const leftCore = leftNoPunct.replace(DIACRITICS_RE, "");
+  const rightNoPunct = stripCaptionEdgePunct(rightEdge);
+  const rightCore = rightNoPunct.replace(DIACRITICS_RE, "");
+
+  let cost = 0;
+
+  if (leftEndsStrong) {
+    cost -= 120;
+  } else if (leftEndsComma) {
+    cost -= 100;
+  }
+
+  if (CAPTION_CONTRASTIVE_CONJUNCTIONS.has(rightCore)) {
+    cost -= 75;
+  } else if (CAPTION_COORDINATING_CONJUNCTIONS.has(rightCore)) {
+    cost -= 45;
+  }
+
+  if (leftEndsClause) {
+    return cost;
+  }
+
+  if (CAPTION_DANGLING_LINE_END.has(leftCore)) {
+    cost += 600;
+  }
+
+  if (BACKWARD_PERSIAN_PARTICLES.has(rightCore)) {
+    cost += 600;
+  }
+
+  if (
+    endsWithAny(leftEdge, PERSIAN_EZAFE_SUFFIXES) ||
+    endsWithAny(leftNoPunct, PERSIAN_EZAFE_SUFFIXES)
+  ) {
+    cost += 500;
+  }
+
+  const leftIsConjunction =
+    CAPTION_CONTRASTIVE_CONJUNCTIONS.has(leftCore) ||
+    CAPTION_COORDINATING_CONJUNCTIONS.has(leftCore);
+  if (
+    rightCore &&
+    startsWithAny(rightCore, CAPTION_LIGHT_VERB_PREFIXES) &&
+    !startsWithAny(leftCore, PERSIAN_VERBAL_PREFIXES) &&
+    !leftIsConjunction
+  ) {
+    cost += 450;
+  }
+
+  if (leftCore && NUM_ONLY_RE.test(leftCore)) {
+    cost += 200;
+  }
+
+  return cost;
+}
+
+/**
+ * Compute overflow, quadratic balance, and orphan-word cost for one caption line.
+ * @param {number} length
+ * @param {number} tokCount
+ * @param {number} totalTokens
+ * @param {number} maxCharsPerLine
+ * @param {number} ideal
+ * @param {number} lineIdx
+ * @param {number} targetLines
+ * @returns {number}
+ */
+function phraseLineCost(
+  length,
+  tokCount,
+  totalTokens,
+  maxCharsPerLine,
+  ideal,
+  lineIdx,
+  targetLines,
+) {
+  let cost = 0;
+  if (length > maxCharsPerLine) {
+    const overflow = length - maxCharsPerLine;
+    cost += 10000 + overflow * 2000 + overflow * overflow * 100;
+  }
+  const diff = length - ideal;
+  cost += 2 * diff * diff;
+  if (tokCount === 1 && totalTokens >= 4) {
+    cost += 80;
+  }
+  cost += 0.001 * (targetLines - 1 - lineIdx) * length;
+  return cost;
+}
+
+/**
+ * Compute k-independent line cost algebraically equivalent to `phraseLineCost` for fixed k.
+ * Allows evaluating all line counts 1..limitK from a single DP table without restarting.
+ * @param {number} length
+ * @param {number} tokCount
+ * @param {number} totalTokens
+ * @param {number} maxCharsPerLine
+ * @param {number} lineIdx
+ * @returns {number}
+ */
+function phraseLineCostKIndependent(length, tokCount, totalTokens, maxCharsPerLine, lineIdx) {
+  let cost = 0;
+  if (length > maxCharsPerLine) {
+    const overflow = length - maxCharsPerLine;
+    cost += 10000 + overflow * 2000 + overflow * overflow * 100;
+  }
+  cost += 2 * length * length;
+  if (tokCount === 1 && totalTokens >= 4) {
+    cost += 80;
+  }
+  cost -= 0.001 * lineIdx * length;
+  return cost;
+}
+
+/**
+ * Compute exact minimum lines needed to pack units[i..n) within `maxCharsPerLine` in O(n).
+ * @param {Array<number>} prefix
+ * @param {number} n
+ * @param {number} maxCharsPerLine
+ * @returns {Array<number>}
+ */
+function computeMinLinesFrom(prefix, n, maxCharsPerLine) {
+  const minLines = Array.from({ length: n + 1 }, () => 0);
+  let r = n;
+  for (let i = n - 1; i >= 0; i -= 1) {
+    while (r > i + 1 && prefix[r] - prefix[i] + (r - i - 1) > maxCharsPerLine) {
+      r -= 1;
+    }
+    minLines[i] = 1 + minLines[r];
+  }
+  return minLines;
+}
+
+/**
+ * Capacity-guarded O(k log n) greedy-local phrase splitter for large inputs.
+ * @param {Array<number>} prefix
+ * @param {Array<number>} boundaryCosts
+ * @param {Array<number>} minLinesFrom
+ * @param {number} n
+ * @param {number} maxCharsPerLine
+ * @param {number} targetLines
+ * @returns {Array<[number, number]>}
+ */
+function solvePhraseSplitGreedyRanges(
+  prefix,
+  boundaryCosts,
+  minLinesFrom,
+  n,
+  maxCharsPerLine,
+  targetLines,
+) {
+  const spanLen = (i, j) => prefix[j] - prefix[i] + (j - i - 1);
+  const ranges = [];
+  let start = 0;
+
+  for (let remLines = targetLines; remLines >= 1; remLines -= 1) {
+    if (remLines === 1) {
+      ranges.push([start, n]);
+      break;
+    }
+    const maxEnd = n - (remLines - 1);
+    const remIdeal = (spanLen(start, n) - (remLines - 1)) / remLines;
+
+    let apLo = start + 1;
+    let apHi = maxEnd;
+    while (apLo < apHi) {
+      const mid = (apLo + apHi + 1) >> 1;
+      if (spanLen(start, mid) <= remIdeal) {
+        apLo = mid;
+      } else {
+        apHi = mid - 1;
+      }
+    }
+    let approx = apLo;
+    if (
+      approx < maxEnd &&
+      spanLen(start, approx + 1) <= Math.max(remIdeal, maxCharsPerLine) &&
+      Math.abs(spanLen(start, approx + 1) - remIdeal) <=
+        Math.abs(spanLen(start, approx) - remIdeal)
+    ) {
+      approx += 1;
+    }
+
+    const lineIdx = targetLines - remLines;
+    const remAfter = remLines - 1;
+    let lo;
+    let hi;
+    if (minLinesFrom[start] <= remLines) {
+      let maxFit;
+      if (spanLen(start, start + 1) > maxCharsPerLine) {
+        maxFit = start + 1;
+      } else {
+        let mfLo = start + 1;
+        let mfHi = maxEnd;
+        while (mfLo < mfHi) {
+          const mid = (mfLo + mfHi + 1) >> 1;
+          if (spanLen(start, mid) <= maxCharsPerLine) {
+            mfLo = mid;
+          } else {
+            mfHi = mid - 1;
+          }
+        }
+        maxFit = mfLo;
+      }
+
+      let bsLo = start + 1;
+      let bsHi = maxFit;
+      while (bsLo < bsHi) {
+        const mid = (bsLo + bsHi) >> 1;
+        if (minLinesFrom[mid] <= remAfter) {
+          bsHi = mid;
+        } else {
+          bsLo = mid + 1;
+        }
+      }
+      const earliestFeasible = bsLo;
+      const center = Math.min(Math.max(approx, earliestFeasible), maxFit);
+      lo = Math.max(earliestFeasible, center - 6);
+      hi = Math.min(maxFit, center + 6);
+    } else {
+      lo = Math.max(start + 1, approx - 6);
+      hi = Math.min(maxEnd, approx + 6);
+    }
+
+    let bestEnd = lo;
+    let bestLocal = Number.POSITIVE_INFINITY;
+    for (let candEnd = lo; candEnd <= hi; candEnd += 1) {
+      const local =
+        phraseLineCost(
+          spanLen(start, candEnd),
+          candEnd - start,
+          n,
+          maxCharsPerLine,
+          remIdeal,
+          lineIdx,
+          targetLines,
+        ) + boundaryCosts[candEnd];
+      if (local < bestLocal) {
+        bestLocal = local;
+        bestEnd = candEnd;
+      }
+    }
+    ranges.push([start, bestEnd]);
+    start = bestEnd;
+  }
+
+  return ranges;
+}
+
+/**
+ * Read from a bounded LRU Map cache, promoting hits to most-recently-used.
+ * @template T
+ * @param {Map<string, T>} cache
+ * @param {string} key
+ * @returns {T | undefined}
+ */
+function lruGet(cache, key) {
+  const hit = cache.get(key);
+  if (hit !== undefined) {
+    cache.delete(key);
+    cache.set(key, hit);
+  }
+  return hit;
+}
+
+/**
+ * Insert into a bounded LRU Map cache, evicting oldest entry when full.
+ * @template T
+ * @param {Map<string, T>} cache
+ * @param {string} key
+ * @param {T} value
+ */
+function lruSet(cache, key, value) {
+  if (cache.has(key)) {
+    cache.delete(key);
+  } else if (cache.size >= CAPTION_SPLIT_CACHE_MAX) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) {
+      cache.delete(oldestKey);
+    }
+  }
+  cache.set(key, value);
+}
+
+/**
+ * Split an array of atomic display units into `[startUnitIdx, endUnitIdx]` line ranges
+ * using the Persian phrase-aware boundary scorer, single-table DP, and capacity-guarded
+ * greedy fallback. Mirrors `persiancraft.core.persian._split_phrase_tokens_to_ranges`.
+ *
+ * @param {Array<string>} units
+ * @param {number} maxCharsPerLine
+ * @param {number} maxLines
+ * @returns {Array<[number, number]>}
+ */
+function splitAtomicUnits(units, maxCharsPerLine, maxLines) {
+  const n = units.length;
+  if (n === 0) {
+    return [];
+  }
+
+  const charCap = Math.max(1, Number(maxCharsPerLine || 28));
+  const lineCap = Number(maxLines ?? 2);
+  const effLineCap = Number.isFinite(lineCap) ? Math.floor(lineCap) : 0;
+
+  let approxKeyLen = 0;
+  for (let i = 0; i < n; i += 1) {
+    approxKeyLen += units[i].length + 2;
+  }
+  const cacheKey =
+    approxKeyLen <= CAPTION_SPLIT_CACHE_MAX_KEY_LEN
+      ? `${charCap}:${effLineCap}:${JSON.stringify(units)}`
+      : null;
+  if (cacheKey !== null) {
+    const cached = lruGet(atomicUnitSplitCache, cacheKey);
+    if (cached !== undefined) {
+      return cached.map(([s, e]) => [s, e]);
+    }
+  }
+
+  const prefix = Array.from({ length: n + 1 }, () => 0);
+  let anyUnitOverflows = false;
+  for (let idx = 0; idx < n; idx += 1) {
+    const uLen = visiblePersianLen(units[idx]);
+    if (uLen > charCap) {
+      anyUnitOverflows = true;
+    }
+    prefix[idx + 1] = prefix[idx] + uLen;
+  }
+
+  const spanLen = (i, j) => prefix[j] - prefix[i] + (j - i - 1);
+  const totalVisible = spanLen(0, n);
+  let result;
+
+  if (effLineCap <= 1 || n <= 1 || totalVisible <= charCap) {
+    result = [[0, n]];
+  } else {
+    const boundaryCosts = Array.from({ length: n }, () => 0);
+    for (let cut = 1; cut < n; cut += 1) {
+      boundaryCosts[cut] = captionBoundaryCost(units[cut - 1], units[cut]);
+    }
+
+    const limitK = Math.min(effLineCap, n);
+
+    // Fast exact O(n) solver for the standard 2-line subtitle case.
+    const ideal2 = (totalVisible - 1) / 2;
+    let bestCut2 = 1;
+    let bestCost2 = Number.POSITIVE_INFINITY;
+    for (let cut = 1; cut < n; cut += 1) {
+      const cand =
+        phraseLineCost(spanLen(0, cut), cut, n, charCap, ideal2, 0, 2) +
+        phraseLineCost(spanLen(cut, n), n - cut, n, charCap, ideal2, 1, 2) +
+        boundaryCosts[cut];
+      if (cand < bestCost2) {
+        bestCost2 = cand;
+        bestCut2 = cut;
+      }
+    }
+
+    if (
+      limitK === 2 ||
+      (spanLen(0, bestCut2) <= charCap && spanLen(bestCut2, n) <= charCap)
+    ) {
+      result = [
+        [0, bestCut2],
+        [bestCut2, n],
+      ];
+    } else {
+      const minLinesFrom = computeMinLinesFrom(prefix, n, charCap);
+      const minK = minLinesFrom[0];
+
+      if (n > 256 || n * limitK > PHRASE_DP_WORK_CAP) {
+        const targetK = !anyUnitOverflows && minK <= limitK ? Math.max(2, minK) : limitK;
+        result = solvePhraseSplitGreedyRanges(
+          prefix,
+          boundaryCosts,
+          minLinesFrom,
+          n,
+          charCap,
+          targetK,
+        );
+      } else {
+        // Single-table exact DP evaluating k = 1..limitK in ONE pass.
+        const inf = Number.POSITIVE_INFINITY;
+        const dp = Array.from({ length: limitK + 1 }, () =>
+          Array.from({ length: n + 1 }, () => inf),
+        );
+        const parent = Array.from({ length: limitK + 1 }, () =>
+          Array.from({ length: n + 1 }, () => -1),
+        );
+
+        for (let end = 1; end <= n; end += 1) {
+          dp[1][end] = phraseLineCostKIndependent(spanLen(0, end), end, n, charCap, 0);
+          parent[1][end] = 0;
+        }
+
+        const reconstruct = (k) => {
+          const out = [];
+          let cur = n;
+          for (let ln = k; ln >= 1; ln -= 1) {
+            const st = parent[ln][cur];
+            out.push([st, cur]);
+            cur = st;
+          }
+          out.reverse();
+          return out;
+        };
+
+        result = null;
+        for (let lineNum = 2; lineNum <= limitK; lineNum += 1) {
+          const lineIdx = lineNum - 1;
+          const prevDp = dp[lineNum - 1];
+          const curDp = dp[lineNum];
+          const curParent = parent[lineNum];
+          const endStart = lineNum === limitK ? n : lineNum;
+          for (let end = endStart; end <= n; end += 1) {
+            let bestVal = inf;
+            let bestStart = -1;
+            for (let start = lineNum - 1; start < end; start += 1) {
+              const prevVal = prevDp[start];
+              if (!Number.isFinite(prevVal)) {
+                continue;
+              }
+              const candVal =
+                prevVal +
+                boundaryCosts[start] +
+                phraseLineCostKIndependent(
+                  spanLen(start, end),
+                  end - start,
+                  n,
+                  charCap,
+                  lineIdx,
+                );
+              if (candVal < bestVal) {
+                bestVal = candVal;
+                bestStart = start;
+              }
+            }
+            curDp[end] = bestVal;
+            curParent[end] = bestStart;
+          }
+
+          if (lineNum >= 3 && !anyUnitOverflows && lineNum >= minK) {
+            const candRanges = reconstruct(lineNum);
+            if (candRanges.every(([s, e]) => spanLen(s, e) <= charCap)) {
+              result = candRanges;
+              break;
+            }
+          }
+        }
+
+        if (result === null) {
+          result = reconstruct(limitK);
+        }
+      }
+    }
+  }
+
+  if (cacheKey !== null) {
+    lruSet(
+      atomicUnitSplitCache,
+      cacheKey,
+      result.map(([s, e]) => [s, e]),
+    );
+  }
+  return result;
+}
+
+/**
+ * Group raw timed caption entries in `[startIdx, endIdx)` into atomic display units.
+ * Adjacent entries joined by trailing/leading ZWNJ (`\u200c`) are merged into one
+ * atomic unit carrying all constituent `sourceIndices`; multi-word entries stay atomic.
+ *
+ * @param {Array<object>} words
+ * @param {number} startIdx
+ * @param {number} endIdx
+ * @returns {{ units: Array<{ text: string, sourceIndices: Array<number> }>, mergedZwnjIndices: Set<number> }}
+ */
+function buildAtomicCaptionUnits(words, startIdx, endIdx) {
+  const units = [];
+  const mergedZwnjIndices = new Set();
+  const leadingEmptyIndices = [];
+
+  for (let idx = startIdx; idx < endIdx; idx += 1) {
+    const raw = String(words[idx]?.display_word || words[idx]?.word || "");
+    const norm = normalizePersianCaptionText(raw);
+    if (!norm) {
+      if (units.length > 0) {
+        units[units.length - 1].sourceIndices.push(idx);
+      } else {
+        leadingEmptyIndices.push(idx);
+      }
+      continue;
+    }
+
+    if (
+      units.length > 0 &&
+      (units[units.length - 1].text.endsWith("\u200c") || norm.startsWith("\u200c"))
+    ) {
+      const prev = units[units.length - 1];
+      prev.text =
+        prev.text.endsWith("\u200c") && norm.startsWith("\u200c")
+          ? `${prev.text}${norm.slice(1)}`
+          : `${prev.text}${norm}`;
+      prev.sourceIndices.push(idx);
+      mergedZwnjIndices.add(idx);
+    } else {
+      const sourceIndices =
+        leadingEmptyIndices.length > 0 ? [...leadingEmptyIndices, idx] : [idx];
+      leadingEmptyIndices.length = 0;
+      units.push({ text: norm, sourceIndices });
+    }
+  }
+
+  return { units, mergedZwnjIndices };
+}
+
+/**
+ * Split Persian caption text into balanced, linguistically clean subtitle lines.
+ * Preserves intra-word ZWNJ, avoids dangling prepositions/Ezafe/compound-verb splits,
+ * and prefers clause punctuation & conjunctions. Mirrors `persiancraft.core.persian.split_persian_caption_lines`.
+ *
+ * @param {unknown} text
+ * @param {number} [maxCharsPerLine=28]
+ * @param {number} [maxLines=2]
+ * @returns {Array<string>}
+ */
+export function splitPersianCaptionLines(text, maxCharsPerLine = 28, maxLines = 2) {
+  const charCap = Math.max(1, Number(maxCharsPerLine || 28));
+  const lineCap = Number(maxLines ?? 2);
+  const effLineCap = Number.isFinite(lineCap) ? Math.floor(lineCap) : 0;
+  const rawStr = String(text ?? "");
+
+  const cacheKey =
+    rawStr.length <= CAPTION_SPLIT_CACHE_MAX_KEY_LEN
+      ? `${charCap}:${effLineCap}:${rawStr}`
+      : null;
+  if (cacheKey !== null) {
+    const cached = lruGet(captionSplitCache, cacheKey);
+    if (cached !== undefined) {
+      return [...cached];
+    }
+  }
+
+  const flattened = normalizePersianCaptionText(rawStr);
+  let result;
+  if (!flattened) {
+    result = [];
+  } else {
+    const tokens = flattened.split(" ");
+    if (effLineCap <= 1 || tokens.length <= 1 || visiblePersianLen(flattened) <= charCap) {
+      result = [flattened];
+    } else {
+      const ranges = splitAtomicUnits(tokens, charCap, effLineCap);
+      result = ranges.map(([s, e]) => tokens.slice(s, e).join(" "));
+    }
+  }
+
+  if (cacheKey !== null) {
+    lruSet(captionSplitCache, cacheKey, [...result]);
+  }
+  return result;
 }
 
 /**
@@ -543,16 +1332,47 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
             return wordSpan;
           };
 
+          const chunkWordCount = activeChunk.end - activeChunk.start;
+          const breakBeforeIndices = new Set();
+          let mergedZwnjIndices = new Set();
+          if (!isLtrCaption && chunkWordCount >= 2) {
+            const built = buildAtomicCaptionUnits(words, activeChunk.start, activeChunk.end);
+            mergedZwnjIndices = built.mergedZwnjIndices;
+            const atomicUnits = built.units;
+            const maxChars = Math.max(1, Number(props.max_chars_per_line || 28));
+            const maxLines = Math.max(1, Number(props.max_lines || 2));
+            if (maxLines > 1 && atomicUnits.length >= 2) {
+              const unitTexts = atomicUnits.map((u) => u.text);
+              const lineRanges = splitAtomicUnits(unitTexts, maxChars, maxLines);
+              for (let li = 1; li < lineRanges.length; li += 1) {
+                const firstUnitIdx = lineRanges[li][0];
+                const firstSourceIdx = atomicUnits[firstUnitIdx]?.sourceIndices[0];
+                if (
+                  firstSourceIdx !== undefined &&
+                  firstSourceIdx > activeChunk.start &&
+                  firstSourceIdx < activeChunk.end
+                ) {
+                  breakBeforeIndices.add(firstSourceIdx);
+                }
+              }
+            }
+          }
+
           let i = activeChunk.start;
           while (i < activeChunk.end) {
             if (i > activeChunk.start) {
-              line.appendChild(doc.createTextNode(" "));
+              if (breakBeforeIndices.has(i)) {
+                line.appendChild(doc.createElement("br"));
+              } else if (!mergedZwnjIndices.has(i)) {
+                line.appendChild(doc.createTextNode(" "));
+              }
             }
             const curWord = String(words[i].display_word || words[i].word || "");
             if (!isLtrCaption && isPureLtrToken(curWord)) {
               let j = i + 1;
               while (
                 j < activeChunk.end &&
+                !breakBeforeIndices.has(j) &&
                 isPureLtrToken(words[j].display_word || words[j].word || "")
               ) {
                 j += 1;
@@ -576,11 +1396,23 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
           }
         }
       } else if (props.text) {
-        const fallbackSpan = createEl(doc, "span", "sc-caption-word");
-        const fallbackText = createEl(doc, "span", "sc-caption-word-text sc-fa-outline");
-        appendBidiText(doc, fallbackText, String(props.text));
-        fallbackSpan.appendChild(fallbackText);
-        line.appendChild(fallbackSpan);
+        const rawText = String(props.text);
+        const maxChars = Math.max(1, Number(props.max_chars_per_line || 28));
+        const maxLines = Math.max(1, Number(props.max_lines || 2));
+        const splitLines = isLtrCaption
+          ? [rawText]
+          : splitPersianCaptionLines(rawText, maxChars, maxLines);
+        const linesToRender = splitLines.length > 0 ? splitLines : [rawText];
+        for (let lineIdx = 0; lineIdx < linesToRender.length; lineIdx += 1) {
+          if (lineIdx > 0) {
+            line.appendChild(doc.createElement("br"));
+          }
+          const fallbackSpan = createEl(doc, "span", "sc-caption-word");
+          const fallbackText = createEl(doc, "span", "sc-caption-word-text sc-fa-outline");
+          appendBidiText(doc, fallbackText, linesToRender[lineIdx]);
+          fallbackSpan.appendChild(fallbackText);
+          line.appendChild(fallbackSpan);
+        }
       }
 
       el.appendChild(line);

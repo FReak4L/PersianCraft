@@ -519,7 +519,8 @@ class ElevenLabsNativeAligner:
 class FasterWhisperStableTsAligner:
     """Commercial-safe (MIT) offline forced aligner via faster-whisper INT8 + stable-ts."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_unrestricted_licenses: bool = False) -> None:
+        self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
         self.manifest = PluginManifest(
             id="faster_whisper_stable_ts",
             kind=PluginKind.ALIGNER,
@@ -659,7 +660,8 @@ class MmsOnnxQ8Aligner:
         "use faster_whisper_stable_ts (MIT) or elevenlabs_native_ts"
     )
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_unrestricted_licenses: bool = False) -> None:
+        self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
         self.manifest = PluginManifest(
             id="mms_q8_onnx",
             kind=PluginKind.ALIGNER,
@@ -714,8 +716,13 @@ class MmsOnnxQ8Aligner:
         raw_alignment: dict[str, Any] | None = None,
         *,
         allow_non_commercial: bool = False,
+        allow_unrestricted_licenses: bool = False,
     ) -> WordTimelineV1:
-        if not allow_non_commercial:
+        if not (
+            allow_non_commercial
+            or allow_unrestricted_licenses
+            or self.allow_unrestricted_licenses
+        ):
             raise PermissionError(self._BLOCKED_REASON)
         _ = audio_path
         if raw_alignment and isinstance(raw_alignment.get("words"), list):
