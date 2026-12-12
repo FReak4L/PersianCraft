@@ -6,14 +6,17 @@ import asyncio
 import contextlib
 import importlib
 import inspect
+import json
 import math
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 import uuid
 import wave
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -747,6 +750,8 @@ class PipelineRunOptions(BaseModel):
     include_clean_plate: bool = False
     include_hook_ab: bool = False
     stitch_prosody: bool = True
+    require_hero_approval: bool = False
+    hero_approved: bool = False
 
 
 class PipelineRunResult(BaseModel):
@@ -891,6 +896,31 @@ def _is_safe_asset_ref(raw_ref: str) -> bool:
     if raw_ref.startswith("/"):
         return False
     return ".." not in raw_ref.split("/")
+
+
+def _write_json_atomic(target_path: Path, payload: dict[str, Any]) -> None:
+    """Atomically write JSON payload to disk via temp file + fsync + os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
 
 
 @dataclass
@@ -1197,6 +1227,114 @@ class ModularPipelineRunner:
                 code="invalid_render_path",
             )
         return render_dir
+
+    def _resolve_preview_dir(self, project_id: str, preview_job_id: str) -> Path:
+        renders_root = (self.container.settings.resolved_data_dir() / "renders").resolve()
+        preview_dir = (renders_root / preview_job_id).resolve()
+        if not preview_dir.is_relative_to(renders_root):
+            raise PipelineExecutionError(
+                f"Resolved preview directory for '{project_id}' escapes renders root",
+                status_code=422,
+                code="invalid_render_path",
+            )
+        return preview_dir
+
+    def _build_render_bundle_base(
+        self,
+        *,
+        job_id: str,
+        effective_spec: ProjectSpecV1,
+        composition_graph: CompositionGraphV1,
+        word_timeline: WordTimelineV1 | None,
+        render_plugin: Any,
+        dry_run: bool,
+        audio_path: str | None,
+    ) -> tuple[CompositionGraphV1, dict[str, Any], list[dict[str, Any]], int]:
+        """Build the shared render-bundle core (assets, timed beats, overlays, theme, canvas)."""
+        timing_timeline = word_timeline or WordTimelineV1(
+            source_aligner="none",
+            total_duration_ms=composition_graph.total_duration_ms,
+            words=[],
+        )
+        assets_map = self._build_assets_map(composition_graph, effective_spec)
+        timed_beats = _build_timed_render_beats(
+            effective_spec,
+            timing_timeline,
+            max(composition_graph.total_duration_ms, timing_timeline.total_duration_ms),
+            assets_map=assets_map,
+        )
+        beats_end_ms = int(timed_beats[-1]["end_ms"]) if timed_beats else 0
+        stretched_total_ms = max(
+            composition_graph.total_duration_ms,
+            timing_timeline.total_duration_ms,
+            beats_end_ms,
+        )
+        if stretched_total_ms > composition_graph.total_duration_ms:
+            composition_graph = _sync_composition_graph_duration(
+                composition_graph,
+                effective_spec,
+                timed_beats,
+                stretched_total_ms,
+            )
+
+        overlay_descriptors: list[dict[str, Any]] = []
+        for resolved_layer in composition_graph.layers:
+            overlay_plugin = self._resolve_overlay_provider(resolved_layer)
+            descriptor = overlay_plugin.build_render_descriptor(
+                _resolved_layer_to_spec(resolved_layer)
+            )
+            descriptor["source"] = resolved_layer.source
+            descriptor["safe_zone_ok"] = resolved_layer.safe_zone_ok
+            descriptor["safe_zone_violations"] = list(resolved_layer.safe_zone_violations)
+            overlay_descriptors.append(descriptor)
+
+        total_frames = max(
+            1,
+            math.ceil((composition_graph.total_duration_ms / 1000.0) * composition_graph.fps),
+        )
+        theme_pack, theme_tokens = _resolve_bundle_theme(
+            effective_spec,
+            config_dir=self.container.settings.resolved_config_dir(),
+        )
+        build_chrome_flags = getattr(render_plugin, "build_chrome_sandbox_flags", None)
+        chrome_sandbox_flags = (
+            list(build_chrome_flags(render_port=self.container.settings.port))
+            if callable(build_chrome_flags)
+            else []
+        )
+        timeline_dump = word_timeline.model_dump() if word_timeline is not None else None
+        comp_graph_dump = composition_graph.model_dump()
+
+        bundle_base: dict[str, Any] = {
+            "schema_version": "1.0",
+            "job_id": job_id,
+            "project_id": effective_spec.project_meta.id,
+            "dry_run": dry_run,
+            "composition_graph": comp_graph_dump,
+            "timeline": timeline_dump,
+            "word_timeline": timeline_dump,
+            "audio_path": audio_path,
+            "assets": assets_map,
+            "canvas": {
+                "aspect_ratio": composition_graph.aspect_ratio,
+                "width": composition_graph.width,
+                "height": composition_graph.height,
+                "fps": composition_graph.fps,
+                "total_duration_ms": composition_graph.total_duration_ms,
+                "total_frames": total_frames,
+                "safe_zone_profile": composition_graph.safe_zone_profile,
+                "safe_area": composition_graph.safe_area.model_dump(),
+            },
+            "lang": effective_spec.project_meta.lang,
+            "style_pack_id": effective_spec.project_meta.style_pack_id,
+            "typography_pack_id": effective_spec.project_meta.typography_pack_id,
+            "theme_pack": theme_pack,
+            "theme_tokens": theme_tokens,
+            "beats": timed_beats,
+            "overlay_descriptors": overlay_descriptors,
+            "chrome_sandbox_flags": chrome_sandbox_flags,
+        }
+        return composition_graph, bundle_base, overlay_descriptors, total_frames
 
     def _build_assets_map(
         self,
@@ -2030,7 +2168,14 @@ class ModularPipelineRunner:
         synthesizer: Callable[..., Any] | None,
     ) -> _TtsPhaseState:
         """Phase 2: Parallel or stitched TTS synthesis with CAS hit/commit accounting."""
-        await self._emit_hook(
+        hero_gate_required = bool(
+            ctx.opts.require_hero_approval
+            or preflight.spec.extensions.get("require_hero_approval")
+        )
+        hero_already_approved = bool(
+            ctx.opts.hero_approved or preflight.spec.extensions.get("hero_approved")
+        )
+        hook_payload = await self._emit_hook(
             HookEvent.BEFORE_TTS_SPEND,
             {
                 "dry_run": ctx.opts.dry_run,
@@ -2038,10 +2183,45 @@ class ModularPipelineRunner:
                 "blocks_cached": len(preflight.cached_keys),
                 "credits_estimated": preflight.uncached_credits,
                 "expected_max_credits": ctx.opts.expected_max_credits,
+                "require_hero_approval": hero_gate_required,
+                "hero_approved": hero_already_approved,
             },
             ctx=ctx,
             stage=JobStage.SCRIPT_LOCKED,
         )
+
+        effective_hero_required = hero_gate_required or bool(
+            hook_payload.get("require_hero_approval")
+        )
+        effective_hero_approved = hero_already_approved or bool(
+            hook_payload.get("hero_approved")
+        )
+        if not ctx.opts.dry_run and effective_hero_required and not effective_hero_approved:
+            gate_details: dict[str, Any] = {
+                "project_id": ctx.project_id,
+                "job_id": ctx.job_id,
+                "credits_spent": 0,
+                "uncached_credits": preflight.uncached_credits,
+            }
+            await self._checkpoint_stage(
+                ctx,
+                "hero_approval_gate",
+                JobStage.FAILED,
+                "hero_approval_required",
+                {
+                    "reason": "hero_approval_required",
+                    "project_id": ctx.project_id,
+                    "credits_spent": 0,
+                    "uncached_credits": preflight.uncached_credits,
+                },
+            )
+            raise PipelineExecutionError(
+                "Hero contact-sheet approval is required before live TTS spend; "
+                "generate a preview contact sheet and re-run with hero_approved=True.",
+                status_code=412,
+                code="hero_approval_required",
+                details=gate_details,
+            )
 
         voice_provider = self._resolve_voice_provider(preflight.spec.audio_config.voice_provider)
         default_ext = _sanitize_cas_ext(
@@ -2208,39 +2388,25 @@ class ModularPipelineRunner:
             word_timeline = _rescale_word_timeline_for_atempo(
                 word_timeline, effective_spec.audio_config.post_atempo
             )
-            assets_map = await asyncio.to_thread(
-                self._build_assets_map, composition_graph, effective_spec
-            )
-            timed_beats = _build_timed_render_beats(
-                effective_spec,
-                word_timeline,
-                max(composition_graph.total_duration_ms, word_timeline.total_duration_ms),
-                assets_map=assets_map,
-            )
-            beats_end_ms = int(timed_beats[-1]["end_ms"]) if timed_beats else 0
-            stretched_total_ms = max(
-                composition_graph.total_duration_ms,
-                word_timeline.total_duration_ms,
-                beats_end_ms,
-            )
-            if stretched_total_ms > composition_graph.total_duration_ms:
-                composition_graph = _sync_composition_graph_duration(
-                    composition_graph,
-                    effective_spec,
-                    timed_beats,
-                    stretched_total_ms,
-                )
+            master_audio_path = ctx.render_dir / "master_audio.m4a"
+            output_video_path = ctx.render_dir / f"{ctx.project_id}.mp4"
 
-            overlay_descriptors: list[dict[str, Any]] = []
-            for resolved_layer in composition_graph.layers:
-                overlay_plugin = self._resolve_overlay_provider(resolved_layer)
-                descriptor = overlay_plugin.build_render_descriptor(
-                    _resolved_layer_to_spec(resolved_layer)
-                )
-                descriptor["source"] = resolved_layer.source
-                descriptor["safe_zone_ok"] = resolved_layer.safe_zone_ok
-                descriptor["safe_zone_violations"] = list(resolved_layer.safe_zone_violations)
-                overlay_descriptors.append(descriptor)
+            render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
+            (
+                composition_graph,
+                bundle_base,
+                overlay_descriptors,
+                total_frames,
+            ) = await asyncio.to_thread(
+                self._build_render_bundle_base,
+                job_id=ctx.job_id,
+                effective_spec=effective_spec,
+                composition_graph=composition_graph,
+                word_timeline=word_timeline,
+                render_plugin=render_plugin,
+                dry_run=ctx.opts.dry_run,
+                audio_path=str(master_audio_path),
+            )
 
             audio_master_plugin: Any = self.container.registry.resolve(PluginKind.AUDIO_MASTER)
             audio_filtergraph: list[str] = await asyncio.to_thread(
@@ -2250,10 +2416,6 @@ class ModularPipelineRunner:
                 ad_duck_windows=composition_graph.audio_duck_windows,
             )
 
-            master_audio_path = ctx.render_dir / "master_audio.m4a"
-            output_video_path = ctx.render_dir / f"{ctx.project_id}.mp4"
-
-            render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
             ffmpeg_args: list[str] = await asyncio.to_thread(
                 _call_with_supported_kwargs,
                 render_plugin.build_ffmpeg_args,
@@ -2269,13 +2431,6 @@ class ModularPipelineRunner:
                     status_code=422,
                     code="forbidden_ffmpeg_flag",
                 )
-
-            build_chrome_flags = getattr(render_plugin, "build_chrome_sandbox_flags", None)
-            chrome_sandbox_flags = (
-                list(build_chrome_flags(render_port=self.container.settings.port))
-                if callable(build_chrome_flags)
-                else []
-            )
 
             hook_ab_plan: dict[str, Any] | None = None
             if ctx.opts.include_hook_ab:
@@ -2312,19 +2467,6 @@ class ModularPipelineRunner:
                 export_plugin.build_export_manifest, effective_spec, composition_graph
             )
 
-            total_frames = max(
-                1,
-                math.ceil((composition_graph.total_duration_ms / 1000.0) * composition_graph.fps),
-            )
-            timeline_dump = word_timeline.model_dump()
-            theme_pack, theme_tokens = await asyncio.to_thread(
-                _resolve_bundle_theme,
-                effective_spec,
-                config_dir=self.container.settings.resolved_config_dir(),
-            )
-
-            comp_graph_dump = composition_graph.model_dump()
-
             render_manifest: dict[str, Any] = {
                 "executed": False,
                 "render_plugin": render_plugin.manifest.id,
@@ -2333,37 +2475,11 @@ class ModularPipelineRunner:
             }
 
             render_bundle: dict[str, Any] = {
-                "schema_version": "1.0",
-                "job_id": ctx.job_id,
-                "project_id": ctx.project_id,
-                "dry_run": ctx.opts.dry_run,
-                "composition_graph": comp_graph_dump,
-                "timeline": timeline_dump,
-                "word_timeline": timeline_dump,
-                "audio_path": str(master_audio_path),
-                "assets": assets_map,
-                "canvas": {
-                    "aspect_ratio": composition_graph.aspect_ratio,
-                    "width": composition_graph.width,
-                    "height": composition_graph.height,
-                    "fps": composition_graph.fps,
-                    "total_duration_ms": composition_graph.total_duration_ms,
-                    "total_frames": total_frames,
-                    "safe_zone_profile": composition_graph.safe_zone_profile,
-                    "safe_area": composition_graph.safe_area.model_dump(),
-                },
-                "lang": effective_spec.project_meta.lang,
-                "style_pack_id": effective_spec.project_meta.style_pack_id,
-                "typography_pack_id": effective_spec.project_meta.typography_pack_id,
-                "theme_pack": theme_pack,
-                "theme_tokens": theme_tokens,
-                "beats": timed_beats,
+                **bundle_base,
                 "audio_blocks": tts_state.block_artifacts,
-                "overlay_descriptors": overlay_descriptors,
                 "audio_master_filtergraph": audio_filtergraph,
                 "audio_duck_windows": composition_graph.audio_duck_windows,
                 "ffmpeg_args": ffmpeg_args,
-                "chrome_sandbox_flags": chrome_sandbox_flags,
                 "output_paths": {
                     "audio_master": str(master_audio_path),
                     "video_mp4": str(output_video_path),
@@ -2657,3 +2773,275 @@ class ModularPipelineRunner:
         preflight = await self._run_lint_and_preflight_phase(ctx)
         tts_state = await self._run_tts_phase(ctx, preflight, synthesizer=synthesizer)
         return await self._run_compose_render_qa_export_phase(ctx, preflight, tts_state)
+
+    def approve_hero(
+        self,
+        project_id: str,
+        *,
+        contact_sheet_path: str | None = None,
+        note: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist hero contact-sheet approval on a project so live TTS may proceed."""
+        row = self.container.db.get_project(project_id)
+        if row is None:
+            raise PipelineExecutionError(
+                f"Project '{project_id}' not found",
+                status_code=404,
+                code="project_not_found",
+            )
+        try:
+            spec = ProjectSpecV1.model_validate_json(row["spec_json"])
+        except ValidationError as exc:
+            raise PipelineExecutionError(
+                f"Invalid project specification for '{project_id}': {exc}",
+                status_code=422,
+                code="invalid_project_spec",
+            ) from exc
+
+        approved_at = utc_now_iso()
+        updated_extensions = dict(spec.extensions)
+        updated_extensions["hero_approved"] = True
+        updated_extensions["hero_approved_at"] = approved_at
+        if contact_sheet_path is not None:
+            updated_extensions["hero_contact_sheet_path"] = redact_secrets(str(contact_sheet_path))
+        if note is not None:
+            updated_extensions["hero_approval_note"] = redact_secrets(str(note))
+
+        updated_spec = spec.model_copy(update={"extensions": updated_extensions})
+        self.container.db.upsert_project(
+            project_id=updated_spec.project_meta.id,
+            title=updated_spec.project_meta.title,
+            status=updated_spec.project_meta.status.value,
+            spec_json=updated_spec.model_dump_json(),
+            brand_kit_id=updated_spec.project_meta.brand_kit_id,
+            ad_campaign_id=updated_spec.project_meta.ad_campaign_id,
+        )
+
+        audit_detail: dict[str, Any] = {
+            "project_id": project_id,
+            "hero_approved": True,
+            "hero_approved_at": approved_at,
+        }
+        if contact_sheet_path is not None:
+            audit_detail["hero_contact_sheet_path"] = str(contact_sheet_path)
+        if note is not None:
+            audit_detail["hero_approval_note"] = str(note)
+        self.container.db.append_audit_log(
+            "operator",
+            "hero_approved",
+            target=project_id,
+            detail=audit_detail,
+        )
+
+        result: dict[str, Any] = {
+            "ok": True,
+            "project_id": project_id,
+            "hero_approved": True,
+            "hero_approved_at": approved_at,
+        }
+        if contact_sheet_path is not None:
+            result["hero_contact_sheet_path"] = str(contact_sheet_path)
+        if note is not None:
+            result["hero_approval_note"] = str(note)
+        return redact_value(result)
+
+    async def generate_preview_frames(
+        self,
+        project_id: str,
+        *,
+        preview_frames: Sequence[int] | None = None,
+        contact_sheet: str | tuple[int, int] | None = None,
+        aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5"] | None = None,
+        output_path: Path | None = None,
+        frame_format: str = "jpeg",
+        jpeg_quality: int = 85,
+        queue_if_split: bool = False,
+        timeout_seconds: float = 90.0,
+    ) -> dict[str, Any]:
+        """Render or queue zero-credit preview frames / contact sheet without invoking TTS."""
+        spec, brand_kit, ad_campaign = await asyncio.to_thread(
+            self._load_project_context, project_id
+        )
+        effective_spec = _apply_aspect_ratio_override(spec, aspect_ratio)
+        composition_graph = await asyncio.to_thread(
+            self.container.compositor.compile,
+            effective_spec,
+            brand_kit=brand_kit,
+            ad_campaign=ad_campaign,
+            safe_zones_path=self.container.safe_zones_path(),
+        )
+        render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
+        preview_job_id = f"preview_{project_id}_{uuid.uuid4().hex[:8]}"
+        (
+            composition_graph,
+            bundle_base,
+            overlay_descriptors,
+            _total_frames,
+        ) = await asyncio.to_thread(
+            self._build_render_bundle_base,
+            job_id=preview_job_id,
+            effective_spec=effective_spec,
+            composition_graph=composition_graph,
+            word_timeline=None,
+            render_plugin=render_plugin,
+            dry_run=True,
+            audio_path=None,
+        )
+        bundle_payload: dict[str, Any] = {
+            **bundle_base,
+            "credits_spent": 0,
+            "audio_blocks": [],
+            "audio_duck_windows": composition_graph.audio_duck_windows,
+            "plugins": {
+                "overlay": sorted({str(d["plugin_id"]) for d in overlay_descriptors}),
+                "render": render_plugin.manifest.id,
+            },
+        }
+
+        if self.container.settings.split_render_worker:
+            if not queue_if_split:
+                raise PipelineExecutionError(
+                    "In-process preview rendering is blocked when split_render_worker=True; "
+                    "pass queue_if_split=True to delegate to persiancraft-render.",
+                    status_code=409,
+                    code="split_render_worker_blocked",
+                    details={"split_render_worker": True, "project_id": project_id},
+                )
+            preview_dir = self._resolve_preview_dir(project_id, preview_job_id)
+            bundle_path = preview_dir / "preview_bundle.json"
+            await asyncio.to_thread(_write_json_atomic, bundle_path, bundle_payload)
+            sheet_label = (
+                f"{contact_sheet[0]}x{contact_sheet[1]}"
+                if isinstance(contact_sheet, tuple) and len(contact_sheet) == 2
+                else contact_sheet
+            )
+            step_payload: dict[str, Any] = {
+                "project_id": project_id,
+                "aspect_ratio": effective_spec.project_meta.aspect_ratio,
+                "bundle_path": str(bundle_path),
+                "preview_frames": list(preview_frames) if preview_frames is not None else None,
+                "contact_sheet": sheet_label,
+                "frame_format": frame_format,
+                "jpeg_quality": jpeg_quality,
+                "delegated_to": "persiancraft-render",
+                "credits_spent": 0,
+            }
+            await self._persist_step_async(
+                preview_job_id,
+                "queued_preview_render",
+                JobStage.PREVIEW_LOCAL,
+                step_payload,
+            )
+            return redact_value(
+                {
+                    "ok": True,
+                    "mode": "queued",
+                    "delegated_to": "persiancraft-render",
+                    "project_id": project_id,
+                    "job_id": preview_job_id,
+                    "aspect_ratio": effective_spec.project_meta.aspect_ratio,
+                    "width": effective_spec.project_meta.width,
+                    "height": effective_spec.project_meta.height,
+                    "bundle_path": str(bundle_path),
+                    "images": [],
+                    "contact_sheet_path": None,
+                    "credits_spent": 0,
+                }
+            )
+
+        exec_preview_fn = getattr(render_plugin, "execute_preview_frames", None)
+        if not callable(exec_preview_fn):
+            raise PipelineExecutionError(
+                f"Active render plugin '{render_plugin.manifest.id}' does not expose "
+                "execute_preview_frames()",
+                status_code=400,
+                code="preview_render_unavailable",
+            )
+
+        if output_path is None:
+            preview_dir = self._resolve_preview_dir(project_id, preview_job_id)
+            default_ext = ".png" if frame_format == "png" else ".jpg"
+            default_name = (
+                f"contact_sheet{default_ext}"
+                if contact_sheet is not None
+                else f"preview{default_ext}"
+            )
+            target_output = preview_dir / default_name
+        else:
+            target_output = Path(output_path)
+
+        try:
+            preview_res = await asyncio.to_thread(
+                _call_with_supported_kwargs,
+                exec_preview_fn,
+                bundle_payload,
+                target_output,
+                preview_frames=preview_frames,
+                contact_sheet=contact_sheet,
+                assets_root=self.container.settings.resolved_assets_dir(),
+                frame_format=frame_format,
+                jpeg_quality=jpeg_quality,
+                timeout_seconds=timeout_seconds,
+            )
+        except ValueError as exc:
+            raise PipelineExecutionError(
+                f"Invalid preview render options: {exc}",
+                status_code=400,
+                code="invalid_preview_options",
+            ) from exc
+        except RuntimeError as exc:
+            raise PipelineExecutionError(
+                f"Preview frame rendering failed: {exc}",
+                status_code=422,
+                code="preview_render_failed",
+            ) from exc
+
+        res_dict = preview_res if isinstance(preview_res, dict) else {}
+        images = [str(p) for p in (res_dict.get("images") or [])]
+        resolved_contact_sheet_path: str | None = None
+        if contact_sheet is not None:
+            raw_sheet_path = res_dict.get("contact_sheet_path") or res_dict.get("output_path")
+            if isinstance(raw_sheet_path, str) and raw_sheet_path.strip():
+                resolved_contact_sheet_path = raw_sheet_path
+            elif images:
+                resolved_contact_sheet_path = images[-1]
+
+        return redact_value(
+            {
+                "ok": True,
+                "mode": "rendered",
+                "project_id": project_id,
+                "aspect_ratio": effective_spec.project_meta.aspect_ratio,
+                "width": effective_spec.project_meta.width,
+                "height": effective_spec.project_meta.height,
+                "images": images,
+                "contact_sheet_path": resolved_contact_sheet_path,
+                "elapsed_ms": res_dict.get("elapsed_ms"),
+                "credits_spent": 0,
+            }
+        )
+
+    async def generate_hero_contact_sheet(
+        self,
+        project_id: str,
+        *,
+        cols: int = 3,
+        rows: int = 2,
+        aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5"] | None = None,
+        output_path: Path | None = None,
+        frame_format: str = "jpeg",
+        jpeg_quality: int = 85,
+        queue_if_split: bool = False,
+        timeout_seconds: float = 90.0,
+    ) -> dict[str, Any]:
+        """Generate a zero-credit cols x rows hero contact sheet for visual approval."""
+        return await self.generate_preview_frames(
+            project_id,
+            contact_sheet=(cols, rows),
+            aspect_ratio=aspect_ratio,
+            output_path=output_path,
+            frame_format=frame_format,
+            jpeg_quality=jpeg_quality,
+            queue_if_split=queue_if_split,
+            timeout_seconds=timeout_seconds,
+        )
