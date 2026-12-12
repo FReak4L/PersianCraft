@@ -62,7 +62,17 @@ def _close_container_sync(container: StudioContainer) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="persiancraft", description="PersianCraft Studio standalone CLI"
+        prog="persiancraft",
+        description="PersianCraft Studio standalone CLI",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "exit codes:\n"
+            "  0  success (for render: QA passed)\n"
+            "  2  invalid arguments or missing configuration (fix the input)\n"
+            "  3  spend blocked: kill switch, credit cap or credit governor (do not retry)\n"
+            "  4  pipeline or QA failure (read the printed error; do not report success)\n"
+            "agent guide: AGENTS.md and persiancraft/agent_docs/agent_workflow.md"
+        ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 

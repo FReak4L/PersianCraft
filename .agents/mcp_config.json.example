@@ -5,6 +5,12 @@
     "spend_policy": "Read-only voice/model/subscription discovery only. All paid TTS synthesis MUST execute through PersianCraft's 2-phase Credit Ledger, kill-switch, and Audio CAS over REST."
   },
   "mcpServers": {
+    "persiancraft": {
+      "transport": "stdio",
+      "command": ".venv/bin/persiancraft-mcp",
+      "args": [],
+      "note": "Local studio tools; follow AGENTS.md. Paid spend still goes through the credit ledger."
+    },
     "elevenlabs_readonly": {
       "transport": "streamable-http",
       "serverUrl": "https://api.elevenlabs.io/v1/mcp",

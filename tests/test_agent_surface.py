@@ -1,4 +1,4 @@
-"""Agent-surface contract: safe defaults, actionable errors, docs and examples any model can follow."""
+"""Agent-surface contract: safe defaults, actionable errors, tested docs any model can follow."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from typing import Any, get_type_hints
 
 import pytest
 
+from persiancraft.core.agent_hints import ERROR_HINTS
 from persiancraft.core.capsules import list_genre_capsules
 from persiancraft.core.container import build_container
 from persiancraft.core.domain import AudioBlockSpec, PluginKind
@@ -17,7 +18,6 @@ from persiancraft.core.settings import Settings
 from persiancraft.mcp_server import (
     AGENT_DOC_RESOURCES,
     AGENT_WORKFLOW_INSTRUCTIONS,
-    ERROR_HINTS,
     TOOL_NAMES,
     PersianCraftMcpToolset,
     create_fastmcp_server,

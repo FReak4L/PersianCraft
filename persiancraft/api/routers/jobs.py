@@ -7,11 +7,12 @@ import json
 from collections.abc import AsyncIterator
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from persiancraft.api.deps import ContainerDep, OperatorDep
+from persiancraft.api.errors import CodedHTTPException
 from persiancraft.core.ledger import (
     CreditGovernorError,
     KillSwitchActiveError,
@@ -86,25 +87,23 @@ async def run_project_pipeline(
     try:
         return await runner.run(project_id, effective_options)
     except PipelineExecutionError as exc:
-        raise HTTPException(
-            status_code=_map_pipeline_error_status(exc),
-            detail=redact_secrets(str(exc)),
+        raise CodedHTTPException(
+            _map_pipeline_error_status(exc), exc.code, str(exc), dict(exc.details)
         ) from exc
-    except (KillSwitchActiveError, QuotaCapExceededError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail=redact_secrets(str(exc)),
+    except KillSwitchActiveError as exc:
+        raise CodedHTTPException(
+            status.HTTP_409_CONFLICT, "kill_switch_active", str(exc), {"credits_spent": 0}
         ) from exc
-    except (CreditGovernorError, PluginNotFoundError, ValueError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=redact_secrets(str(exc)),
+    except QuotaCapExceededError as exc:
+        raise CodedHTTPException(
+            status.HTTP_409_CONFLICT, "quota_cap_exceeded", str(exc), {"credits_spent": 0}
         ) from exc
     except ValidationError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=redact_secrets(str(exc)),
+        raise CodedHTTPException(
+            status.HTTP_422_UNPROCESSABLE_CONTENT, "validation_error", str(exc)
         ) from exc
+    except (CreditGovernorError, PluginNotFoundError, ValueError) as exc:
+        raise CodedHTTPException(status.HTTP_400_BAD_REQUEST, "invalid_input", str(exc)) from exc
 
 
 @router.get("/{job_id}/steps")

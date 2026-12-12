@@ -563,6 +563,8 @@ def test_sse_events_and_jobs_router_redact_sentinel_secrets(tmp_path: Path) -> N
             )
             assert lint_err.status_code == 422
             assert "R05_CAPTION_AUDIO_TAGS" in lint_err.json()["detail"]
+            assert lint_err.json()["error"]["code"] == "linter_failed"
+            assert "project_lint" in lint_err.json()["error"]["details"]["hint"]
 
             budget_err = client.post(
                 "/api/v1/jobs/projects/proj_sse_001/run",
@@ -570,6 +572,10 @@ def test_sse_events_and_jobs_router_redact_sentinel_secrets(tmp_path: Path) -> N
             )
             assert budget_err.status_code == 409
             assert "expected_max_credits" in budget_err.json()["detail"]
+            budget_error = budget_err.json()["error"]
+            assert budget_error["code"] == "expected_max_credits_exceeded"
+            estimated = budget_error["details"]["credits_estimated"]
+            assert f"expected_max_credits={estimated}" in budget_error["details"]["hint"]
 
             container.ledger.set_kill_switch(True)
             ks_err = client.post(
@@ -577,6 +583,7 @@ def test_sse_events_and_jobs_router_redact_sentinel_secrets(tmp_path: Path) -> N
                 json={"dry_run": False, "expected_max_credits": 5000},
             )
             assert ks_err.status_code == 409
+            assert ks_err.json()["error"]["code"] in {"kill_switch_active", "preflight_rejected"}
     finally:
         clear_runtime_secrets()
 

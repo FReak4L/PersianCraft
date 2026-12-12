@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from pydantic import Field, ValidationError
 
 from persiancraft.compositor.graph import resolve_effective_spec
+from persiancraft.core.agent_hints import hint_for
 from persiancraft.core.capsules import REGISTERED_SCENE_TYPES, list_genre_capsules
 from persiancraft.core.container import (
     MissingProjectReferenceError,
@@ -106,64 +107,6 @@ never invent numbers; on any error read error.details.hint and follow it; never 
 expected_max_credits above what the user approved.
 """
 
-ERROR_HINTS: dict[str, str] = {
-    "hero_approval_required": (
-        "Call preview_contact_sheet(project_id), check the image, then call "
-        "approve_and_render(project_id, approve_hero=true, contact_sheet_path=<returned "
-        "contact_sheet_path>)."
-    ),
-    "contact_sheet_required": (
-        "Call preview_contact_sheet(project_id) first and pass the returned "
-        "contact_sheet_path; it must be an existing file inside the studio data directory."
-    ),
-    "expected_max_credits_exceeded": (
-        "Run estimate_credits(project_id). If the user accepts the cost, retry with "
-        "expected_max_credits >= credits_estimated."
-    ),
-    "linter_failed": (
-        "Run project_lint(project_id), fix every issue with severity ERROR (see rule_id and "
-        "message), save with project_create_or_update, and retry."
-    ),
-    "qa_critic_failed": (
-        "Read details.issues, fix the project (contrast, safe zones, caption length), lint "
-        "again and retry. Do not report success."
-    ),
-    "validation_error": (
-        "The input does not match the schema; fix the fields named in the message. Prefer "
-        "video_md over spec_json (see resource persiancraft://docs/video-md)."
-    ),
-    "invalid_input": (
-        "Fix the parameter named in the message. Use catalog_list to see valid capsule, "
-        "tone and scene ids."
-    ),
-    "project_not_found": (
-        "Create the project with project_create_or_update first, or check the project_id."
-    ),
-    "invalid_aspect_ratio": "Use one of: 9:16, 16:9, 1:1, 4:5.",
-    "invalid_aspect_ratios": "Pass a non-empty list using only: 9:16, 16:9, 1:1, 4:5.",
-    "kill_switch_active": ("Spending is disabled by the operator. Do not retry; tell the user."),
-    "quota_cap_exceeded": ("The credit cap is reached. Do not retry today; tell the user."),
-    "split_render_worker_required": (
-        "This studio renders on a separate worker: call approve_and_render with "
-        "execute_render=false; the render worker produces the MP4."
-    ),
-    "split_render_worker_blocked": (
-        "Local previews are disabled on this node; ask the operator to enable the preview "
-        "queue (enable_file_queue) or run previews on the render worker."
-    ),
-}
-
-
-def _hint_for(code: str, details: dict[str, Any]) -> str | None:
-    """Return a short, actionable next step for a known error code."""
-    if code == "expected_max_credits_exceeded":
-        estimated = details.get("credits_estimated")
-        if isinstance(estimated, int) and not isinstance(estimated, bool):
-            return (
-                f"This run needs {estimated} credits. If the user accepts the cost, retry with "
-                f"expected_max_credits={estimated}."
-            )
-    return ERROR_HINTS.get(code)
 
 
 # ---------------------------------------------------------------------------
@@ -436,7 +379,7 @@ class PersianCraftMcpToolset:
     ) -> dict[str, Any]:
         merged_details = dict(details or {})
         if "hint" not in merged_details:
-            hint = _hint_for(code, merged_details)
+            hint = hint_for(code, merged_details)
             if hint is not None:
                 merged_details["hint"] = hint
         return redact_value(
