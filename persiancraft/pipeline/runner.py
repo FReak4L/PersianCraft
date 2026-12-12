@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from persiancraft import __version__
 from persiancraft.compositor.graph import resolve_effective_spec
+from persiancraft.compositor.scene_content import fill_scene_text_defaults
 from persiancraft.core.cas import build_semantic_audio_blocks
 from persiancraft.core.container import (
     MissingProjectReferenceError,
@@ -378,6 +379,8 @@ def _build_timed_render_beats(
             dict(raw_scene_props) if isinstance(raw_scene_props, dict) else {},
             assets_map,
         )
+        # Never let a scene fall back to its built-in sample title in a real video.
+        scene_props = fill_scene_text_defaults(scene_type, scene_props, beat.display_text)
 
         raw_transition_in = beat_dict.get("transition_in")
         if isinstance(raw_transition_in, str) and raw_transition_in.strip():

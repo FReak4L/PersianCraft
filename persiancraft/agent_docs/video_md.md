@@ -91,6 +91,10 @@ Every repair is listed in `input_repairs` in the `project_create_or_update` resu
 3. Keep each caption to one short line. Put long explanation in `tts`, not in `display`.
 4. Write numbers in `display` with Persian digits; in `tts` you may spell them out.
 5. Audio tags such as `[excited]` belong in `tts` only, at most two per beat.
+8. Scenes `whiteboard_stroke`, `data_kpi_chart` and `split_compare` need their content in
+   `scene_props` on **every** beat that uses them (steps, bars or a KPI value, two compare slots).
+   Without it the beat would show the template's sample data, so lint returns
+   `R23_SCENE_CONTENT_MISSING`. For a text-only beat use `- scene_type: kinetic_typo`.
 6. Never invent ids: take capsule, tone and scene ids from `catalog_list`.
 7. Give every new project its own `id` (ASCII, e.g. `sky_blue_explainer`).
 
@@ -106,12 +110,14 @@ capsule: persian_explainer
 aspect_ratio: 9:16
 ---
 ## Beat b1 [hook]
+- scene_type: kinetic_typo
 - display: آسمان واقعاً آبی نیست!
 - tts: [excited] آسمان واقعاً آبی نیست!
 
 ## Beat b2
 - display: نور خورشید همهٔ رنگ‌ها را دارد
 - tts: نور خورشید ترکیبی از همهٔ رنگ‌هاست.
+- scene_props: {"title": "نور سفید", "steps": [{"label": "قرمز", "caption": "موج بلند"}, {"label": "آبی", "caption": "موج کوتاه"}]}
 
 ## Beat b3
 - display: هوا نور آبی را بیشتر پخش می‌کند
@@ -119,6 +125,7 @@ aspect_ratio: 9:16
 - scene_props: {"title": "پراکندگی نور", "steps": [{"label": "۱. نور سفید", "caption": "همهٔ رنگ‌ها"}, {"label": "۲. برخورد با هوا", "caption": "آبی بیشتر پخش می‌شود"}]}
 
 ## Beat b4
+- scene_type: kinetic_typo
 - display: برای همین آسمان آبی دیده می‌شود
 - tts: برای همین هر جا را نگاه کنی، آبی می‌بینی.
 ```
@@ -181,6 +188,7 @@ aspect_ratio: 9:16
 ## Beat b1 [hook]
 - display: فروش در یک سال دو برابر شد
 - tts: فروش در یک سال دو برابر شد.
+- scene_props: {"chart_type": "kpi_counter", "value": 100, "prefix": "+", "suffix": "٪", "headline": "رشد فروش"}
 
 ## Beat b2
 - display: فصل چهارم بهترین فصل بود
@@ -188,6 +196,7 @@ aspect_ratio: 9:16
 - scene_props: {"headline": "فروش فصلی", "bars": [{"label": "فصل ۱", "value": 40}, {"label": "فصل ۲", "value": 55}, {"label": "فصل ۳", "value": 68}, {"label": "فصل ۴", "value": 82, "highlight": true}]}
 
 ## Beat b3
+- scene_type: kinetic_typo
 - display: هدف سال بعد: سه برابر
 - tts: هدف سال بعد، سه برابر کردن فروش است.
 ```

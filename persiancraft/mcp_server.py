@@ -627,7 +627,7 @@ class PersianCraftMcpToolset:
         *,
         aspect_ratio: AspectRatio | None = None,
     ) -> dict[str, Any]:
-        """Check a saved project with the deterministic linter (no spend).
+        """Check a saved project with the deterministic linter, as a live run would (no spend).
 
         Args:
             project_id: Id returned by project_create_or_update.
@@ -653,6 +653,7 @@ class PersianCraftMcpToolset:
                 brand_kit=brand_kit,
                 ad_campaign=ad_campaign,
                 safe_zones_path=self.container.safe_zones_path(),
+                live_run=True,
             )
         except Exception as exc:
             return self._exception_to_error(exc)
