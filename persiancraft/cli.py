@@ -6,8 +6,10 @@ import argparse
 import asyncio
 import contextlib
 import json
+import shutil
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from persiancraft.core.container import StudioContainer, build_container
@@ -21,13 +23,36 @@ from persiancraft.core.ledger import (
     estimate_tts_credits,
 )
 from persiancraft.core.persian_tones import list_tone_presets
-from persiancraft.core.security import redact_secrets
+from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.core.settings import Settings
+from persiancraft.pipeline.runner import (
+    ModularPipelineRunner,
+    PipelineExecutionError,
+    PipelineRunOptions,
+)
+from persiancraft.providers.render.cdp_ffmpeg import (
+    _validate_contact_sheet,
+    _validate_preview_timestamps,
+)
 from persiancraft.providers.voice.elevenlabs_rest import validate_voice_id
 
 
 def _print_json(data: Any) -> None:
-    print(json.dumps(data, ensure_ascii=False, indent=2))
+    print(json.dumps(redact_value(data), ensure_ascii=False, indent=2))
+
+
+def _close_container_sync(container: StudioContainer) -> None:
+    """Close StudioContainer resources cleanly from synchronous CLI exit path."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        with contextlib.suppress(Exception):
+            asyncio.run(container.aclose())
+        return
+    close_all = getattr(container.db, "close_all", None)
+    if callable(close_all):
+        with contextlib.suppress(Exception):
+            close_all()
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -63,6 +88,50 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow deprecated pre-Dec-31 legacy default voice IDs",
     )
+
+    rnd = sub.add_parser(
+        "render",
+        help="Plan, preview, or execute a project render via ModularPipelineRunner + CDP",
+    )
+    rnd.add_argument("--project", required=True, help="Target project ID")
+    rnd.add_argument(
+        "--aspect",
+        choices=("9:16", "16:9", "1:1", "4:5"),
+        default=None,
+        help="Optional output canvas aspect ratio override (default: keep project aspect ratio)",
+    )
+    rnd.add_argument(
+        "--execute",
+        action="store_true",
+        help="Execute live Chromium CDP + FFmpeg render to MP4",
+    )
+    rnd.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Plan and validate render bundle without paid synthesis or Chromium execution",
+    )
+    rnd.add_argument(
+        "--preview-frames",
+        default=None,
+        help="Comma-separated millisecond timestamps to render as preview frames (e.g. 0,1500)",
+    )
+    rnd.add_argument(
+        "--contact-sheet",
+        default=None,
+        help="Render a contact sheet grid <cols>x<rows> (e.g. 3x2)",
+    )
+    rnd.add_argument(
+        "--output",
+        default=None,
+        help="Optional output file or directory path for MP4, preview frames, or contact sheet",
+    )
+    rnd.add_argument(
+        "--expected-max-credits",
+        type=int,
+        default=0,
+        help="Maximum ElevenLabs credits authorized for live synthesis (default: 0)",
+    )
+    rnd.add_argument("--job-id", default=None, help="Optional explicit job ID")
     return parser
 
 
@@ -198,6 +267,163 @@ def _cmd_smoke_test_elevenlabs(container: StudioContainer, args: argparse.Namesp
         return 4
 
 
+def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
+    if args.dry_run and args.execute:
+        print("ERROR: Cannot combine --dry-run and --execute.", file=sys.stderr)
+        return 2
+    if args.expected_max_credits < 0:
+        print("ERROR: --expected-max-credits must be >= 0.", file=sys.stderr)
+        return 2
+
+    is_preview = bool(args.preview_frames or args.contact_sheet)
+    validated_preview_ms: list[int] = []
+    validated_sheet: str | None = None
+    if is_preview:
+        try:
+            validated_preview_ms = _validate_preview_timestamps(args.preview_frames)
+            validated_sheet = _validate_contact_sheet(args.contact_sheet)
+        except ValueError as exc:
+            print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+            return 2
+
+    async def _run_render() -> int:
+        try:
+            runner = ModularPipelineRunner(container)
+            if is_preview:
+                plan = await runner.run(
+                    args.project,
+                    PipelineRunOptions(
+                        dry_run=True,
+                        execute_render=False,
+                        aspect_ratio=args.aspect,
+                        job_id=args.job_id,
+                    ),
+                )
+                canvas = plan.render_bundle.get("canvas", {})
+                default_out = (
+                    container.settings.resolved_data_dir()
+                    / "renders"
+                    / args.project
+                    / plan.job_id
+                    / ("contact_sheet.jpg" if validated_sheet else "preview.jpg")
+                )
+                out_path = Path(args.output) if args.output else default_out
+                if args.dry_run:
+                    _print_json(
+                        {
+                            "ok": True,
+                            "mode": "preview_dry_run",
+                            "project_id": plan.project_id,
+                            "job_id": plan.job_id,
+                            "aspect": plan.composition_graph.aspect_ratio,
+                            "width": canvas.get("width"),
+                            "height": canvas.get("height"),
+                            "fps": canvas.get("fps"),
+                            "dry_run": True,
+                            "preview_frames": validated_preview_ms,
+                            "contact_sheet": validated_sheet,
+                            "output_path": str(out_path),
+                            "theme_pack": plan.render_bundle.get("theme_pack"),
+                            "beats_count": len(plan.render_bundle.get("beats", [])),
+                        }
+                    )
+                    return 0
+
+                render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+                preview_res = await asyncio.to_thread(
+                    render_plugin.execute_preview_frames,
+                    plan.render_bundle,
+                    out_path,
+                    preview_frames=validated_preview_ms or None,
+                    contact_sheet=validated_sheet,
+                    assets_root=container.settings.resolved_assets_dir(),
+                )
+                _print_json(
+                    {
+                        "ok": True,
+                        "mode": "preview",
+                        "project_id": plan.project_id,
+                        "job_id": plan.job_id,
+                        "aspect": plan.composition_graph.aspect_ratio,
+                        "width": canvas.get("width"),
+                        "height": canvas.get("height"),
+                        "dry_run": False,
+                        **preview_res,
+                    }
+                )
+                return 0
+
+            effective_dry_run = not bool(args.execute)
+            result = await runner.run(
+                args.project,
+                PipelineRunOptions(
+                    dry_run=effective_dry_run,
+                    execute_render=bool(args.execute),
+                    aspect_ratio=args.aspect,
+                    expected_max_credits=args.expected_max_credits,
+                    job_id=args.job_id,
+                ),
+            )
+            render_manifest = result.render_bundle.get("render_manifest", {})
+            output_mp4 = render_manifest.get("output_mp4")
+            output_bytes = int(render_manifest.get("output_bytes") or 0)
+
+            if args.execute and args.output and isinstance(output_mp4, str) and output_mp4:
+                src_mp4 = Path(output_mp4).resolve()
+                dst_mp4 = Path(args.output).resolve()
+                if src_mp4.is_file() and src_mp4 != dst_mp4:
+                    dst_mp4.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(src_mp4, dst_mp4)
+                    output_mp4 = str(dst_mp4)
+                    output_bytes = dst_mp4.stat().st_size
+
+            canvas = result.render_bundle.get("canvas", {})
+            _print_json(
+                {
+                    "ok": bool(result.qa_passed),
+                    "mode": "execute" if args.execute else "dry_run",
+                    "project_id": result.project_id,
+                    "job_id": result.job_id,
+                    "aspect": result.composition_graph.aspect_ratio,
+                    "width": canvas.get("width"),
+                    "height": canvas.get("height"),
+                    "fps": canvas.get("fps"),
+                    "final_stage": result.final_stage.value,
+                    "dry_run": result.dry_run,
+                    "executed": bool(render_manifest.get("executed", False)),
+                    "qa_passed": result.qa_passed,
+                    "blocks_total": result.blocks_total,
+                    "blocks_cached": result.blocks_cached,
+                    "blocks_synthesized": result.blocks_synthesized,
+                    "credits_estimated": result.credits_estimated,
+                    "credits_spent": result.credits_spent,
+                    "beats_count": len(result.render_bundle.get("beats", [])),
+                    "theme_pack": result.render_bundle.get("theme_pack"),
+                    "output_mp4": output_mp4,
+                    "output_bytes": output_bytes,
+                    "output_paths": result.render_bundle.get("output_paths", {}),
+                }
+            )
+            return 0 if result.qa_passed else 4
+        finally:
+            await container.aclose()
+
+    try:
+        return asyncio.run(_run_render())
+    except CreditGovernorError as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 3
+    except PipelineExecutionError as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 2 if exc.status_code in (400, 404, 422) else 4
+    except ValueError as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 4
+
+
 _COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int]] = {
     "init-db": _cmd_init_db,
     "health": _cmd_health,
@@ -206,6 +432,7 @@ _COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int
     "tones": _cmd_tones,
     "estimate": _cmd_estimate,
     "smoke-test-elevenlabs": _cmd_smoke_test_elevenlabs,
+    "render": _cmd_render,
 }
 
 
@@ -216,7 +443,10 @@ def main(argv: list[str] | None = None) -> int:
     if handler is None:
         return 1
     container = build_container(Settings())
-    return handler(container, args)
+    try:
+        return handler(container, args)
+    finally:
+        _close_container_sync(container)
 
 
 if __name__ == "__main__":

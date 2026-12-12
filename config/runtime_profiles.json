@@ -5,7 +5,7 @@
     "4gb_safe": {
       "description": "Current 4 GiB VPS safe envelope with strict memory ceiling and lighter matting",
       "memory_max_gb": 3.0,
-      "matting_default": "u2netp",
+      "matting_default": "modnet",
       "birefnet_min_free_ram_gib": 3.2,
       "x264_threads": 2,
       "x264_rc_lookahead": 20,
@@ -14,7 +14,7 @@
     "6gb_studio": {
       "description": "Upgraded 6 GiB studio envelope enabling BiRefNet Lite matting and 3-thread x264",
       "memory_max_gb": 5.0,
-      "matting_default": "birefnet_lite",
+      "matting_default": "birefnet-general-lite",
       "birefnet_min_free_ram_gib": 2.6,
       "x264_threads": 3,
       "x264_rc_lookahead": 30,

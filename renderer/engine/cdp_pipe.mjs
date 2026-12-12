@@ -24,6 +24,7 @@ const __dirname = path.dirname(__filename);
 const RENDERER_ROOT = path.resolve(__dirname, "..");
 const TEMPLATES_DIR = path.resolve(RENDERER_ROOT, "templates");
 const ENGINE_DIR = path.resolve(RENDERER_ROOT, "engine");
+const SCENES_DIR = path.resolve(RENDERER_ROOT, "scenes");
 const DEFAULT_ASSETS_ROOT = path.resolve(RENDERER_ROOT, "..", "assets");
 const DEFAULT_STDERR_RING_BYTES = 32 * 1024;
 const DEFAULT_CDP_TIMEOUT_MS = 30_000;
@@ -56,6 +57,153 @@ const ALLOWED_X264_PRESETS = new Set([
 const DEFAULT_JPEG_QUALITY = 92;
 const MIN_JPEG_QUALITY = 60;
 const MAX_JPEG_QUALITY = 100;
+const MAX_PREVIEW_FRAMES = 16;
+const MIN_CONTACT_SHEET_DIM = 1;
+const MAX_CONTACT_SHEET_DIM = 6;
+const MAX_CONTACT_SHEET_TILES = 24;
+const CONTACT_SHEET_TILE_WIDTH = 360;
+
+/**
+ * Parse and validate `--preview-frames <ms1,ms2,...>` (1..16 non-negative integers).
+ * @param {string} rawSpec
+ * @returns {number[]}
+ */
+export function parsePreviewFramesSpec(rawSpec) {
+  if (typeof rawSpec !== "string" || !rawSpec.trim()) {
+    throw new Error("Invalid --preview-frames value: expected comma-separated non-negative ms integers");
+  }
+  const parts = rawSpec.split(",").map((part) => part.trim());
+  if (parts.length === 0 || parts.length > MAX_PREVIEW_FRAMES) {
+    throw new Error(
+      `Invalid --preview-frames count (${parts.length}): must specify between 1 and ${MAX_PREVIEW_FRAMES} timestamps`,
+    );
+  }
+  /** @type {number[]} */
+  const timestamps = [];
+  for (const token of parts) {
+    if (!/^\d+$/.test(token)) {
+      throw new Error(
+        `Invalid --preview-frames timestamp "${token}": must be a non-negative integer in milliseconds`,
+      );
+    }
+    const ms = Number(token);
+    if (!Number.isSafeInteger(ms) || ms < 0) {
+      throw new Error(`Invalid --preview-frames timestamp "${token}": out of safe integer bounds`);
+    }
+    timestamps.push(ms);
+  }
+  return timestamps;
+}
+
+/**
+ * Parse and validate `--contact-sheet <cols>x<rows>` (`1..6` x `1..6`, max 24 tiles).
+ * @param {string} rawSpec
+ * @returns {{ cols: number, rows: number, tileCount: number }}
+ */
+export function parseContactSheetSpec(rawSpec) {
+  if (typeof rawSpec !== "string") {
+    throw new Error("Invalid --contact-sheet value: expected <cols>x<rows> (e.g. 3x2)");
+  }
+  const match = /^(\d+)x(\d+)$/i.exec(rawSpec.trim());
+  if (!match) {
+    throw new Error(`Invalid --contact-sheet spec "${rawSpec}": expected <cols>x<rows> (e.g. 3x2)`);
+  }
+  const cols = Number(match[1]);
+  const rows = Number(match[2]);
+  if (
+    !Number.isInteger(cols) ||
+    !Number.isInteger(rows) ||
+    cols < MIN_CONTACT_SHEET_DIM ||
+    cols > MAX_CONTACT_SHEET_DIM ||
+    rows < MIN_CONTACT_SHEET_DIM ||
+    rows > MAX_CONTACT_SHEET_DIM
+  ) {
+    throw new Error(
+      `Invalid --contact-sheet grid "${rawSpec}": cols and rows must be in ${MIN_CONTACT_SHEET_DIM}..${MAX_CONTACT_SHEET_DIM}`,
+    );
+  }
+  const tileCount = cols * rows;
+  if (tileCount > MAX_CONTACT_SHEET_TILES) {
+    throw new Error(
+      `Invalid --contact-sheet grid "${rawSpec}": total tiles (${tileCount}) exceeds max ${MAX_CONTACT_SHEET_TILES}`,
+    );
+  }
+  return { cols, rows, tileCount };
+}
+
+/**
+ * Compute evenly spaced capture timestamps (in ms) across `[0, totalDurationMs]` for a contact sheet.
+ * @param {number} totalDurationMs
+ * @param {number} tileCount
+ * @param {number} [fps=60]
+ * @returns {number[]}
+ */
+export function computeContactSheetTimestamps(totalDurationMs, tileCount, fps = 60) {
+  const safeTotal = Math.max(1, Number(totalDurationMs || 1000));
+  const safeCount = Math.max(1, Math.trunc(tileCount));
+  const frameStepMs = 1000 / Math.max(1, Number(fps || 60));
+  const maxCaptureMs = Math.max(0, safeTotal - frameStepMs);
+
+  if (safeCount === 1) {
+    return [Math.round(maxCaptureMs * 0.5)];
+  }
+  const stamps = [];
+  for (let i = 0; i < safeCount; i += 1) {
+    stamps.push(Math.round((i / (safeCount - 1)) * maxCaptureMs));
+  }
+  return stamps;
+}
+
+/**
+ * Build shell=False FFmpeg arguments for stitching piped contact-sheet tiles into a single image.
+ * @param {object} params
+ * @param {number} params.cols
+ * @param {number} params.rows
+ * @param {number} [params.sourceWidth=1080]
+ * @param {string} [params.frameFormat="jpeg"]
+ * @param {string} params.outputPath
+ * @returns {string[]}
+ */
+export function buildContactSheetFfmpegArgs({
+  cols,
+  rows,
+  sourceWidth = 1080,
+  frameFormat = "jpeg",
+  outputPath,
+}) {
+  if (!outputPath || typeof outputPath !== "string") {
+    throw new Error("outputPath is required for contact sheet");
+  }
+  const validatedFormat = resolveFrameFormat(frameFormat);
+  const vcodec = FRAME_FORMAT_TO_VCODEC[validatedFormat];
+  const rawTileW = Math.min(CONTACT_SHEET_TILE_WIDTH, Math.max(64, Number(sourceWidth || 360)));
+  const tileWidth = Math.max(64, rawTileW - (rawTileW % 2));
+  const vf = `scale=${tileWidth}:-2:flags=lanczos,tile=${cols}x${rows}:padding=8:margin=8:color=0x0f172a`;
+
+  const args = [
+    "-y",
+    "-protocol_whitelist",
+    "file,pipe",
+    "-f",
+    "image2pipe",
+    "-vcodec",
+    vcodec,
+    "-i",
+    "pipe:0",
+    "-vf",
+    vf,
+    "-frames:v",
+    "1",
+  ];
+
+  const ext = path.extname(outputPath).toLowerCase();
+  if (ext === ".jpg" || ext === ".jpeg") {
+    args.push("-q:v", "3");
+  }
+
+  args.push(String(outputPath));
+  return args;
+}
 
 /**
  * Validate CDP frame screenshot format (`jpeg` or `png`).
@@ -218,25 +366,101 @@ export async function allocateEphemeralPort() {
 }
 
 /**
- * Resolve Chrome binary path from `CHROME_BIN` env var or standard Linux defaults.
+ * Discover a Playwright-cached Chromium executable inside `cacheBaseDir`,
+ * preferring the highest Chromium revision number.
+ * @param {string} cacheBaseDir
+ * @returns {string | null}
+ */
+function findPlaywrightChromeInDir(cacheBaseDir) {
+  if (!cacheBaseDir || !fs.existsSync(cacheBaseDir)) {
+    return null;
+  }
+  let entries;
+  try {
+    entries = fs.readdirSync(cacheBaseDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  const chromiumDirs = entries
+    .filter((d) => d.isDirectory() && /^chromium(?:-\d+)?$/.test(d.name))
+    .map((d) => {
+      const m = /^chromium-(\d+)$/.exec(d.name);
+      return { name: d.name, rev: m ? Number(m[1]) : 0 };
+    })
+    .sort((a, b) => b.rev - a.rev);
+
+  for (const dirInfo of chromiumDirs) {
+    const revDir = path.join(cacheBaseDir, dirInfo.name);
+    const preferredSubdirs = ["chrome-linux64", "chrome-linux"];
+    for (const sub of preferredSubdirs) {
+      const candidate = path.join(revDir, sub, "chrome");
+      if (fs.existsSync(candidate)) {
+        return candidate;
+      }
+    }
+    try {
+      const subEntries = fs.readdirSync(revDir, { withFileTypes: true });
+      for (const sub of subEntries) {
+        if (sub.isDirectory() && sub.name.startsWith("chrome-linux")) {
+          const candidate = path.join(revDir, sub.name, "chrome");
+          if (fs.existsSync(candidate)) {
+            return candidate;
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable cache subdir
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve Chrome executable path from `PERSIANCRAFT_CHROME_BIN` / `CHROME_BIN`,
+ * standard Linux system paths, or Playwright cache directories.
  * @returns {string}
  */
-export function resolveChromeBinary() {
+export function resolveChromeExecutable() {
+  if (process.env.PERSIANCRAFT_CHROME_BIN && process.env.PERSIANCRAFT_CHROME_BIN.trim()) {
+    return process.env.PERSIANCRAFT_CHROME_BIN.trim();
+  }
   if (process.env.CHROME_BIN && process.env.CHROME_BIN.trim()) {
     return process.env.CHROME_BIN.trim();
   }
-  const candidates = [
+  const systemCandidates = [
     "/usr/bin/google-chrome",
     "/usr/bin/google-chrome-stable",
     "/usr/bin/chromium",
     "/usr/bin/chromium-browser",
   ];
-  for (const bin of candidates) {
+  for (const bin of systemCandidates) {
     if (fs.existsSync(bin)) {
       return bin;
     }
   }
+  const playwrightBases = [];
+  const homeDir = os.homedir();
+  if (homeDir) {
+    playwrightBases.push(path.join(homeDir, ".cache", "ms-playwright"));
+  }
+  if (!playwrightBases.includes("/root/.cache/ms-playwright")) {
+    playwrightBases.push("/root/.cache/ms-playwright");
+  }
+  for (const base of playwrightBases) {
+    const found = findPlaywrightChromeInDir(base);
+    if (found) {
+      return found;
+    }
+  }
   return "google-chrome";
+}
+
+/**
+ * Backward-compatible alias for `resolveChromeExecutable`.
+ * @returns {string}
+ */
+export function resolveChromeBinary() {
+  return resolveChromeExecutable();
 }
 
 /**
@@ -442,7 +666,13 @@ export function validateBundle(rawBundle, { assetsRoot } = {}) {
     }
   }
 
-  const rawAudio = rawBundle.audio_path ?? rawBundle.output_paths?.audio_master ?? null;
+  const hasExplicitNullAudio =
+    Object.prototype.hasOwnProperty.call(rawBundle, "audio_path") && rawBundle.audio_path === null;
+  const rawAudio = hasExplicitNullAudio
+    ? null
+    : rawBundle.audio_path !== undefined
+      ? rawBundle.audio_path
+      : (rawBundle.output_paths?.audio_master ?? null);
   let audioPath = null;
   if (rawAudio !== null && rawAudio !== undefined && String(rawAudio).trim() !== "") {
     const audioStr = String(rawAudio).trim();
@@ -690,7 +920,8 @@ export function buildFfmpegArgs({
  * Start a strictly `127.0.0.1`-bound ephemeral HTTP server serving ONLY:
  * - `/templates/*` (from `renderer/templates/`)
  * - `/engine/*` (from `renderer/engine/`)
- * - `/assets/*` (strictly whitelisted bundle asset paths)
+ * - `/scenes/*` (from `renderer/scenes/`, immutable cache)
+ * - `/assets/*` (strictly whitelisted bundle asset paths, immutable cache)
  *
  * @param {Map<string, string>} [assetAllowlist=new Map()]
  * @param {number} [listenPort=0]
@@ -713,13 +944,16 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
     }
 
     let filePath = null;
-    let isAssetRoute = false;
+    let isImmutableRoute = false;
     if (pathname === "/" || pathname === "/stage.html") {
       filePath = path.join(TEMPLATES_DIR, "stage.html");
     } else if (pathname.startsWith("/templates/")) {
       filePath = resolveSafeSubpath(TEMPLATES_DIR, pathname.slice("/templates/".length));
     } else if (pathname.startsWith("/engine/")) {
       filePath = resolveSafeSubpath(ENGINE_DIR, pathname.slice("/engine/".length));
+    } else if (pathname.startsWith("/scenes/")) {
+      filePath = resolveSafeSubpath(SCENES_DIR, pathname.slice("/scenes/".length));
+      isImmutableRoute = true;
     } else if (pathname.startsWith("/assets/")) {
       const rawKey = pathname.slice("/assets/".length);
       let decodedKey;
@@ -738,7 +972,7 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
       const normalizedKey = decodedKey.replace(/^\/+/, "");
       if (assetAllowlist.has(normalizedKey)) {
         filePath = assetAllowlist.get(normalizedKey);
-        isAssetRoute = true;
+        isImmutableRoute = true;
       }
     }
 
@@ -750,7 +984,7 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
 
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || "application/octet-stream";
-    const cacheControl = isAssetRoute ? "public, max-age=3600, immutable" : "no-store";
+    const cacheControl = isImmutableRoute ? "public, max-age=3600, immutable" : "no-store";
     res.writeHead(200, {
       "Content-Type": contentType,
       "Cache-Control": cacheControl,
@@ -952,6 +1186,63 @@ async function runStageExpression(cdp, expression, label) {
 }
 
 /**
+ * Capture a single deterministic stage frame via `HeadlessExperimental.beginFrame`,
+ * seamlessly falling back to `Page.captureScreenshot` on Chrome 132+/159+ `--headless=new`
+ * builds that omit the `HeadlessExperimental` CDP domain.
+ *
+ * @param {RawCdpClient} cdp
+ * @param {{ useBeginFrame: boolean }} captureState
+ * @param {object} params
+ * @param {number} params.frameTimeTicks
+ * @param {number} params.interval
+ * @param {{ format: "jpeg" | "png", quality?: number, optimizeForSpeed: true }} params.screenshotSpec
+ * @param {number} params.width
+ * @param {number} params.height
+ * @param {string} params.label
+ * @returns {Promise<Buffer>}
+ */
+async function captureStageFrame(
+  cdp,
+  captureState,
+  { frameTimeTicks, interval, screenshotSpec, width, height, label },
+) {
+  if (captureState.useBeginFrame) {
+    try {
+      const frameResult = await cdp.send("HeadlessExperimental.beginFrame", {
+        frameTimeTicks,
+        interval,
+        screenshot: screenshotSpec,
+      });
+      if (!frameResult?.screenshotData) {
+        throw new Error(`Missing screenshotData from HeadlessExperimental.beginFrame (${label})`);
+      }
+      return Buffer.from(frameResult.screenshotData, "base64");
+    } catch (err) {
+      const msg = String(err?.message || "");
+      if (msg.includes("-32601") || msg.includes("wasn't found")) {
+        captureState.useBeginFrame = false;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const shotParams = {
+    format: screenshotSpec.format,
+    optimizeForSpeed: true,
+    clip: { x: 0, y: 0, width, height, scale: 1 },
+  };
+  if (screenshotSpec.format === "jpeg" && typeof screenshotSpec.quality === "number") {
+    shotParams.quality = screenshotSpec.quality;
+  }
+  const shotResult = await cdp.send("Page.captureScreenshot", shotParams);
+  if (!shotResult?.data) {
+    throw new Error(`Missing data from Page.captureScreenshot (${label})`);
+  }
+  return Buffer.from(shotResult.data, "base64");
+}
+
+/**
  * Poll Chrome DevTools `/json/list` until a page WebSocket URL is available.
  * @param {number} debugPort
  * @param {number} [timeoutMs=15000]
@@ -1149,6 +1440,8 @@ export function parseCliArgs(argv) {
   let rawFrameFormat = "jpeg";
   let rawJpegQuality = DEFAULT_JPEG_QUALITY;
   let rawPreset = null;
+  let rawPreviewFrames = null;
+  let rawContactSheet = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -1174,6 +1467,10 @@ export function parseCliArgs(argv) {
       rawJpegQuality = argv[++i];
     } else if (arg === "--preset" && i + 1 < argv.length) {
       rawPreset = argv[++i];
+    } else if (arg === "--preview-frames" && i + 1 < argv.length) {
+      rawPreviewFrames = argv[++i];
+    } else if (arg === "--contact-sheet" && i + 1 < argv.length) {
+      rawContactSheet = argv[++i];
     } else {
       throw new Error(`Unknown or incomplete CLI argument: ${arg}`);
     }
@@ -1188,10 +1485,15 @@ export function parseCliArgs(argv) {
   if (!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error(`Invalid --port value: ${port}`);
   }
+  if (rawPreviewFrames !== null && rawContactSheet !== null) {
+    throw new Error("Cannot combine --preview-frames and --contact-sheet in the same invocation");
+  }
 
   const frameFormat = resolveFrameFormat(rawFrameFormat);
   const jpegQuality = resolveJpegQuality(rawJpegQuality);
   const preset = resolveX264Preset(profile, rawPreset);
+  const previewFrames = rawPreviewFrames !== null ? parsePreviewFramesSpec(rawPreviewFrames) : null;
+  const contactSheet = rawContactSheet !== null ? parseContactSheetSpec(rawContactSheet) : null;
 
   return {
     bundlePath,
@@ -1205,6 +1507,8 @@ export function parseCliArgs(argv) {
     frameFormat,
     jpegQuality,
     preset,
+    previewFrames,
+    contactSheet,
   };
 }
 
@@ -1312,30 +1616,48 @@ export async function runCli(argv = process.argv.slice(2)) {
   const absBundlePath = path.resolve(cli.bundlePath);
   const rawJson = JSON.parse(fs.readFileSync(absBundlePath, "utf8"));
   const validated = validateBundle(rawJson, { assetsRoot: cli.assetsRoot || undefined });
-  const effectiveAudio = cli.audioOverride || validated.audioPath;
+  const effectiveAudio =
+    cli.audioOverride !== null && cli.audioOverride !== undefined
+      ? cli.audioOverride
+      : validated.audioPath;
 
-  const chromeBin = resolveChromeBinary();
+  const chromeBin = resolveChromeExecutable();
   const effectivePort = cli.port > 0 ? cli.port : 18765;
+  const mode = cli.previewFrames
+    ? "preview_frames"
+    : cli.contactSheet
+      ? "contact_sheet"
+      : "video";
   const chromeFlags = buildChromeFlags(effectivePort, {
     width: validated.width,
     height: validated.height,
   });
-  const ffmpegArgs = buildFfmpegArgs({
-    width: validated.width,
-    height: validated.height,
-    fps: validated.fps,
-    audioPath: effectiveAudio,
-    outputPath: cli.outputPath,
-    profile: cli.profile,
-    audioCopyVerified: cli.audioCopyVerified,
-    frameFormat: cli.frameFormat,
-    preset: cli.preset,
-  });
+  const ffmpegArgs =
+    mode === "contact_sheet" && cli.contactSheet
+      ? buildContactSheetFfmpegArgs({
+          cols: cli.contactSheet.cols,
+          rows: cli.contactSheet.rows,
+          sourceWidth: validated.width,
+          frameFormat: cli.frameFormat,
+          outputPath: cli.outputPath,
+        })
+      : buildFfmpegArgs({
+          width: validated.width,
+          height: validated.height,
+          fps: validated.fps,
+          audioPath: effectiveAudio,
+          outputPath: cli.outputPath,
+          profile: cli.profile,
+          audioCopyVerified: cli.audioCopyVerified,
+          frameFormat: cli.frameFormat,
+          preset: cli.preset,
+        });
 
   if (cli.dryRun) {
     const report = {
       dry_run: true,
       diskless: true,
+      mode,
       bundle_path: absBundlePath,
       output_path: cli.outputPath,
       render_host: "127.0.0.1",
@@ -1344,27 +1666,50 @@ export async function runCli(argv = process.argv.slice(2)) {
       height: validated.height,
       fps: validated.fps,
       total_duration_ms: validated.totalDurationMs,
-      frame_count: validated.frameCount,
+      frame_count: cli.previewFrames
+        ? cli.previewFrames.length
+        : cli.contactSheet
+          ? cli.contactSheet.tileCount
+          : validated.frameCount,
       frame_format: cli.frameFormat,
       jpeg_quality: cli.jpegQuality,
       preset: cli.preset,
       chrome_bin: chromeBin,
       chrome_flags: chromeFlags,
-      ffmpeg_args: ["ffmpeg", ...ffmpegArgs],
+      ffmpeg_args: mode === "preview_frames" ? [] : ["ffmpeg", ...ffmpegArgs],
+      ...(cli.previewFrames ? { preview_frames: cli.previewFrames } : {}),
+      ...(cli.contactSheet
+        ? {
+            contact_sheet: {
+              ...cli.contactSheet,
+              timestamps_ms: computeContactSheetTimestamps(
+                validated.totalDurationMs,
+                cli.contactSheet.tileCount,
+                validated.fps,
+              ),
+            },
+          }
+        : {}),
     };
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
     return report;
   }
 
-  // Live render: bind ephemeral localhost HTTP server, spawn Chrome + FFmpeg (shell: false)
+  // Live render: bind ephemeral localhost HTTP server, spawn Chrome (+ FFmpeg when needed, shell: false)
   const stageServer = await createStageServer(validated.assetAllowlist, cli.port);
   const debugPort = await allocateEphemeralPort();
   const chromeUserDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "persiancraft-chrome-"));
+  const autoNoSandbox =
+    process.env.PERSIANCRAFT_CHROME_NO_SANDBOX === "1" ||
+    (typeof process.getuid === "function" &&
+      process.getuid() === 0 &&
+      process.env.PERSIANCRAFT_CHROME_NO_SANDBOX !== "0");
   const liveChromeFlags = buildChromeFlags(stageServer.port, {
     width: validated.width,
     height: validated.height,
     remoteDebuggingPort: debugPort,
     userDataDir: chromeUserDataDir,
+    noSandbox: autoNoSandbox,
   });
   const stageUrl = `http://127.0.0.1:${stageServer.port}/templates/stage.html`;
 
@@ -1436,12 +1781,14 @@ export async function runCli(argv = process.argv.slice(2)) {
       width: validated.width,
       height: validated.height,
       deviceScaleFactor: 1,
-      mobile: true,
+      mobile: false,
     });
+    const captureState = { useBeginFrame: true };
     try {
       await cdp.send("HeadlessExperimental.enable");
     } catch {
-      // Best-effort: some Chrome builds do not expose HeadlessExperimental.enable
+      // Chrome 132+/159+ `--headless=new` omits HeadlessExperimental; fallback to Page.captureScreenshot
+      captureState.useBeginFrame = false;
     }
 
     // Wait up to 5s for ES module stage initialization; fail explicitly on timeout or JS error
@@ -1474,7 +1821,141 @@ export async function runCli(argv = process.argv.slice(2)) {
       "__PERSIANCRAFT_LOAD__",
     );
 
-    // Spawn FFmpeg strictly with shell: false; zero intermediate PNGs on disk
+    const frameIntervalMs = 1000 / validated.fps;
+    const baseTicksMs = Date.now();
+
+    // Mode 1: `--preview-frames` — capture exact timestamps directly to disk (ZERO FFmpeg spawn!)
+    if (mode === "preview_frames" && cli.previewFrames) {
+      const outExt = path.extname(cli.outputPath).toLowerCase();
+      const previewFormat =
+        outExt === ".png"
+          ? "png"
+          : outExt === ".jpg" || outExt === ".jpeg"
+            ? "jpeg"
+            : cli.frameFormat;
+      const previewSpec = buildBeginFrameScreenshotSpec(previewFormat, cli.jpegQuality);
+      const effectiveExt = outExt || (previewFormat === "png" ? ".png" : ".jpg");
+      const outDir = path.dirname(path.resolve(cli.outputPath));
+      const outStem = path.basename(cli.outputPath, outExt);
+      fs.mkdirSync(outDir, { recursive: true });
+
+      /** @type {string[]} */
+      const writtenPaths = [];
+      for (let idx = 0; idx < cli.previewFrames.length; idx += 1) {
+        const ms = cli.previewFrames[idx];
+        await runStageExpression(
+          cdp,
+          `window.__PERSIANCRAFT_SEEK__(${ms})`,
+          `__PERSIANCRAFT_SEEK__(${ms})`,
+        );
+        const frameBuf = await captureStageFrame(cdp, captureState, {
+          frameTimeTicks: baseTicksMs + idx * Math.max(frameIntervalMs, 16.667),
+          interval: frameIntervalMs,
+          screenshotSpec: previewSpec,
+          width: validated.width,
+          height: validated.height,
+          label: `preview ${ms}ms`,
+        });
+        const destPath =
+          cli.previewFrames.length === 1
+            ? cli.outputPath
+            : path.join(outDir, `${outStem}_f${String(ms).padStart(4, "0")}ms${effectiveExt}`);
+        fs.writeFileSync(destPath, frameBuf);
+        writtenPaths.push(destPath);
+      }
+
+      const result = {
+        dry_run: false,
+        diskless: false,
+        mode: "preview_frames",
+        output_path: writtenPaths[0],
+        output_paths: writtenPaths,
+        frame_count: writtenPaths.length,
+        timestamps_ms: cli.previewFrames,
+        frame_format: previewFormat,
+      };
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return result;
+    }
+
+    // Ensure output parent directory exists before FFmpeg spawn
+    fs.mkdirSync(path.dirname(path.resolve(cli.outputPath)), { recursive: true });
+
+    // Mode 2: `--contact-sheet` — capture cols*rows evenly spaced frames and pipe into 1 FFmpeg tile pass
+    if (mode === "contact_sheet" && cli.contactSheet) {
+      const timestamps = computeContactSheetTimestamps(
+        validated.totalDurationMs,
+        cli.contactSheet.tileCount,
+        validated.fps,
+      );
+      const screenshotSpec = buildBeginFrameScreenshotSpec(cli.frameFormat, cli.jpegQuality);
+
+      ffmpegProc = spawn("ffmpeg", ffmpegArgs, {
+        shell: false,
+        stdio: ["pipe", "ignore", "pipe"],
+      });
+
+      const ffmpegStdinState = attachFfmpegStdinGuard(ffmpegProc.stdin);
+      const ffmpegStderrRing = createBoundedRingBuffer(DEFAULT_STDERR_RING_BYTES);
+      if (ffmpegProc.stderr) {
+        ffmpegProc.stderr.on("data", (chunk) => ffmpegStderrRing.push(chunk));
+      }
+
+      const ffmpegExitPromise = new Promise((resolve, reject) => {
+        ffmpegProc.once("error", reject);
+        ffmpegProc.once("close", (code) => {
+          if (code === 0) {
+            resolve();
+          } else {
+            const stderrText = ffmpegStderrRing.toString().slice(-1500);
+            reject(new Error(`FFmpeg contact-sheet exited with code ${code}: ${stderrText}`));
+          }
+        });
+      });
+      ffmpegExitPromise.catch(() => {});
+
+      frameWriter = createOverlappedFrameWriter((frameBuffer) =>
+        writeFrameToFfmpeg(ffmpegProc.stdin, frameBuffer, ffmpegStdinState),
+      );
+
+      for (let idx = 0; idx < timestamps.length; idx += 1) {
+        const ms = timestamps[idx];
+        await runStageExpression(
+          cdp,
+          `window.__PERSIANCRAFT_SEEK__(${ms})`,
+          `__PERSIANCRAFT_SEEK__(${ms})`,
+        );
+        const frameBuffer = await captureStageFrame(cdp, captureState, {
+          frameTimeTicks: baseTicksMs + idx * Math.max(frameIntervalMs, 16.667),
+          interval: frameIntervalMs,
+          screenshotSpec,
+          width: validated.width,
+          height: validated.height,
+          label: `contact sheet tile ${idx}`,
+        });
+        await frameWriter.enqueue(frameBuffer);
+      }
+
+      await frameWriter.flush();
+      ffmpegProc.stdin.end();
+      await ffmpegExitPromise;
+
+      const result = {
+        dry_run: false,
+        diskless: true,
+        mode: "contact_sheet",
+        output_path: cli.outputPath,
+        cols: cli.contactSheet.cols,
+        rows: cli.contactSheet.rows,
+        tile_count: cli.contactSheet.tileCount,
+        timestamps_ms: timestamps,
+        frame_format: cli.frameFormat,
+      };
+      process.stdout.write(`${JSON.stringify(result)}\n`);
+      return result;
+    }
+
+    // Mode 3: Full diskless video render — spawn FFmpeg strictly with shell: false; zero PNGs on disk
     ffmpegProc = spawn("ffmpeg", ffmpegArgs, {
       shell: false,
       stdio: ["pipe", "ignore", "pipe"],
@@ -1500,8 +1981,6 @@ export async function runCli(argv = process.argv.slice(2)) {
     // Prevent unhandled rejection if the frame loop aborts before awaiting ffmpegExitPromise.
     ffmpegExitPromise.catch(() => {});
 
-    const frameIntervalMs = 1000 / validated.fps;
-    const baseTicksMs = Date.now();
     const screenshotSpec = buildBeginFrameScreenshotSpec(cli.frameFormat, cli.jpegQuality);
     frameWriter = createOverlappedFrameWriter((frameBuffer) =>
       writeFrameToFfmpeg(ffmpegProc.stdin, frameBuffer, ffmpegStdinState),
@@ -1515,17 +1994,14 @@ export async function runCli(argv = process.argv.slice(2)) {
         `__PERSIANCRAFT_SEEK__(${timeMs})`,
       );
 
-      const frameResult = await cdp.send("HeadlessExperimental.beginFrame", {
+      const frameBuffer = await captureStageFrame(cdp, captureState, {
         frameTimeTicks: baseTicksMs + timeMs,
         interval: frameIntervalMs,
-        screenshot: screenshotSpec,
+        screenshotSpec,
+        width: validated.width,
+        height: validated.height,
+        label: `frame ${frameIdx}`,
       });
-
-      if (!frameResult?.screenshotData) {
-        throw new Error(`Missing screenshotData from HeadlessExperimental.beginFrame at frame ${frameIdx}`);
-      }
-
-      const frameBuffer = Buffer.from(frameResult.screenshotData, "base64");
       await frameWriter.enqueue(frameBuffer);
     }
 
@@ -1536,6 +2012,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     const result = {
       dry_run: false,
       diskless: true,
+      mode: "video",
       output_path: cli.outputPath,
       frame_count: validated.frameCount,
       fps: validated.fps,

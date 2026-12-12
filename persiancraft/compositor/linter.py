@@ -259,7 +259,42 @@ class ProjectLinter:
                 False,
             )
         )
+        format_profiles = cfg.get("format_profiles")
+        longform_cfg: dict[str, Any] = {}
+        if isinstance(format_profiles, dict) and isinstance(format_profiles.get("longform"), dict):
+            longform_cfg = format_profiles["longform"]
+        elif isinstance(cfg.get("longform"), dict):
+            longform_cfg = cfg["longform"]
+
+        self.longform_max_total_duration_ms: int = int(
+            longform_cfg.get("max_total_duration_ms", 1_800_000)
+        )
+        self.longform_max_chars_per_request: int = int(
+            longform_cfg.get("max_chars_per_request", 25_000)
+        )
+        self.longform_max_beat_pause_ms: int = int(
+            longform_cfg.get("max_beat_pause_ms", 15_000)
+        )
+        self.longform_beat_pause_warn_ms: int = int(
+            longform_cfg.get("beat_pause_warn_ms", min(10_000, self.longform_max_beat_pause_ms))
+        )
         self._g2p_adapter: Any = None
+
+    def _effective_format_limits(self, spec: ProjectSpecV1) -> tuple[int, int, int, int]:
+        """Return effective (max_duration, max_chars, beat_error_ms, beat_warn_ms) limits."""
+        if spec.project_meta.format_profile == "longform":
+            return (
+                self.longform_max_total_duration_ms,
+                self.longform_max_chars_per_request,
+                self.longform_max_beat_pause_ms,
+                self.longform_beat_pause_warn_ms,
+            )
+        return (
+            self.max_total_duration_ms,
+            self.max_chars_per_request,
+            self.beat_pause_error_ms,
+            self.beat_pause_warn_ms,
+        )
 
     def _get_g2p_adapter(self) -> Any:
         """Lazily create and reuse a single PersianG2pTinyAdapter across beats and lint calls."""
@@ -293,10 +328,11 @@ class ProjectLinter:
         strict_homographs = bool(
             spec.extensions.get("strict_homograph_check", self.strict_homograph_check)
         )
+        _, _, beat_pause_error_ms, beat_pause_warn_ms = self._effective_format_limits(spec)
 
         for beat in spec.beats:
             # R02: Max beat duration / pause
-            if beat.target_duration_ms > self.beat_pause_error_ms:
+            if beat.target_duration_ms > beat_pause_error_ms:
                 issues.append(
                     LinterIssue(
                         rule_id="R02_MAX_BEAT_PAUSE",
@@ -304,11 +340,11 @@ class ProjectLinter:
                         beat_id=beat.id,
                         message=(
                             f"Beat '{beat.id}' target_duration_ms={beat.target_duration_ms} "
-                            f"exceeds hard limit {self.beat_pause_error_ms}ms."
+                            f"exceeds hard limit {beat_pause_error_ms}ms."
                         ),
                     )
                 )
-            elif beat.target_duration_ms > self.beat_pause_warn_ms:
+            elif beat.target_duration_ms > beat_pause_warn_ms:
                 issues.append(
                     LinterIssue(
                         rule_id="R02_MAX_BEAT_PAUSE",
@@ -316,7 +352,7 @@ class ProjectLinter:
                         beat_id=beat.id,
                         message=(
                             f"Beat '{beat.id}' target_duration_ms={beat.target_duration_ms} "
-                            f"exceeds recommended {self.beat_pause_warn_ms}ms."
+                            f"exceeds recommended {beat_pause_warn_ms}ms."
                         ),
                     )
                 )
@@ -637,15 +673,22 @@ class ProjectLinter:
         live_run: bool = False,
     ) -> None:
         """Evaluate project duration, disclosure, credit, and voice rules (R03/R11/R12/R14/R15)."""
-        # R03: Total Shorts duration hard cap (3 min = 180,000ms)
-        if total_duration_ms > self.max_total_duration_ms:
+        effective_max_total_duration_ms, effective_max_chars_per_request, _, _ = (
+            self._effective_format_limits(spec)
+        )
+        profile_label = (
+            "longform" if spec.project_meta.format_profile == "longform" else "Shorts"
+        )
+
+        # R03: Total duration hard cap (Shorts 3 min = 180,000ms; longform 30 min = 1,800,000ms)
+        if total_duration_ms > effective_max_total_duration_ms:
             issues.append(
                 LinterIssue(
                     rule_id="R03_TOTAL_DURATION_CAP",
                     severity="ERROR",
                     message=(
-                        f"Total duration {total_duration_ms}ms exceeds Shorts hard cap "
-                        f"{self.max_total_duration_ms}ms."
+                        f"Total duration {total_duration_ms}ms exceeds {profile_label} hard cap "
+                        f"{effective_max_total_duration_ms}ms."
                     ),
                 )
             )
@@ -667,14 +710,14 @@ class ProjectLinter:
             )
 
         # R12: Total TTS character budget cap
-        if total_tts_chars > self.max_chars_per_request:
+        if total_tts_chars > effective_max_chars_per_request:
             issues.append(
                 LinterIssue(
                     rule_id="R12_CHAR_BUDGET_CAP",
                     severity="ERROR",
                     message=(
                         f"Total TTS character count {total_tts_chars} exceeds "
-                        f"max_chars_per_request={self.max_chars_per_request}."
+                        f"max_chars_per_request={effective_max_chars_per_request}."
                     ),
                 )
             )

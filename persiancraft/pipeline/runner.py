@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import importlib
 import inspect
+import math
 import re
+import shutil
+import subprocess
 import uuid
+import wave
 from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -37,6 +42,8 @@ from persiancraft.core.domain import (
     ProjectSpecV1,
     QAReportV1,
     ResolvedOverlayLayer,
+    SafeZoneProfileName,
+    TimeWindowMs,
     WordTimelineV1,
     WordTiming,
 )
@@ -44,7 +51,10 @@ from persiancraft.core.governor import InsufficientResourcesError
 from persiancraft.core.hooks import HookEvent
 from persiancraft.core.ledger import CreditGovernorError, KillSwitchActiveError
 from persiancraft.core.security import redact_secrets, redact_value
-from persiancraft.providers.audio.master import resolve_effective_post_atempo
+from persiancraft.providers.audio.master import (
+    parse_loudnorm_pass1_json,
+    resolve_effective_post_atempo,
+)
 from persiancraft.providers.voice.elevenlabs_rest import (
     hold_product_semaphore,
     supports_request_stitching,
@@ -60,6 +70,523 @@ _SPONSOR_OVERLAY_TYPES: frozenset[OverlayLayerType] = frozenset(
         OverlayLayerType.QR_PROMO,
     }
 )
+
+_ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "9:16": (1080, 1920),
+    "16:9": (1920, 1080),
+    "1:1": (1080, 1080),
+    "4:5": (1080, 1350),
+}
+
+_SAFE_ZONES_BY_ASPECT: dict[str, frozenset[str]] = {
+    "9:16": frozenset(
+        {"youtube_shorts", "instagram_reels", "tiktok", "universal", "triple_safe"}
+    ),
+    "16:9": frozenset({"youtube_16x9", "aparat_16x9"}),
+    "1:1": frozenset({"square_1x1"}),
+    "4:5": frozenset({"instagram_feed_4x5"}),
+}
+
+_DEFAULT_SAFE_ZONE_BY_ASPECT: dict[str, SafeZoneProfileName] = {
+    "9:16": "universal",
+    "16:9": "youtube_16x9",
+    "1:1": "square_1x1",
+    "4:5": "instagram_feed_4x5",
+}
+
+_REAL_AUDIO_EXTS: frozenset[str] = frozenset(
+    {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".pcm"}
+)
+_PCM_SAMPLE_RATE_RE = re.compile(r"^pcm_(\d{4,6})$", re.IGNORECASE)
+_SCENE_MEDIA_PROP_KEYS: tuple[str, ...] = ("image_url", "media_ref", "asset_ref")
+
+_DEFAULT_SCENE_TYPE_BY_VISUAL_MODE: dict[str, str] = {
+    "hero_art": "hero_image",
+    "real_photo": "photo_card",
+    "vector_motion": "puppet_stage",
+    "user_upload": "media_frame",
+}
+
+
+def _apply_aspect_ratio_override(
+    spec: ProjectSpecV1,
+    aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5"] | None,
+) -> ProjectSpecV1:
+    """Apply an explicit aspect-ratio override to ProjectMeta before linting and composition."""
+    if not aspect_ratio or aspect_ratio not in _ASPECT_DIMENSIONS:
+        return spec
+    width, height = _ASPECT_DIMENSIONS[aspect_ratio]
+    current_profile = spec.project_meta.safe_zone_profile
+    allowed_profiles = _SAFE_ZONES_BY_ASPECT[aspect_ratio]
+    effective_profile: SafeZoneProfileName = (
+        current_profile
+        if current_profile in allowed_profiles
+        else _DEFAULT_SAFE_ZONE_BY_ASPECT[aspect_ratio]
+    )
+    return spec.model_copy(
+        update={
+            "project_meta": spec.project_meta.model_copy(
+                update={
+                    "aspect_ratio": aspect_ratio,
+                    "width": width,
+                    "height": height,
+                    "safe_zone_profile": effective_profile,
+                }
+            )
+        }
+    )
+
+
+def _normalize_scene_asset_key(raw_ref: Any) -> str | None:
+    """Normalize a scene_props media reference to a safe relative asset key or None."""
+    if not isinstance(raw_ref, str):
+        return None
+    cleaned = raw_ref.strip()
+    if not cleaned:
+        return None
+    if cleaned.startswith("/assets/"):
+        cleaned = cleaned[len("/assets/") :]
+    if not _is_safe_asset_ref(cleaned):
+        return None
+    return cleaned.lstrip("/")
+
+
+def _sanitize_beat_scene_props(
+    scene_props: dict[str, Any],
+    assets_map: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Map declared scene_props image/media refs to `/assets/<key>` and omit undeclared paths."""
+    if not scene_props:
+        return {}
+    allowed_lookup: dict[str, str] = {}
+    if isinstance(assets_map, dict):
+        for key, value in assets_map.items():
+            if not isinstance(key, str):
+                continue
+            norm_key = key.strip().lstrip("/")
+            if not norm_key or not _is_safe_asset_ref(norm_key):
+                continue
+            allowed_lookup[norm_key] = norm_key
+            if isinstance(value, str):
+                norm_val = value.strip().lstrip("/")
+                if norm_val and _is_safe_asset_ref(norm_val):
+                    allowed_lookup.setdefault(norm_val, norm_key)
+
+    cleaned = dict(scene_props)
+    for prop_key in _SCENE_MEDIA_PROP_KEYS:
+        if prop_key not in cleaned:
+            continue
+        norm_ref = _normalize_scene_asset_key(cleaned.get(prop_key))
+        if norm_ref is not None and norm_ref in allowed_lookup:
+            cleaned[prop_key] = f"/assets/{allowed_lookup[norm_ref]}"
+        else:
+            cleaned.pop(prop_key, None)
+    return cleaned
+
+
+def _resolve_bundle_theme(
+    effective_spec: ProjectSpecV1,
+    *,
+    config_dir: Path | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve full normalized theme_pack dict and flat css_vars theme_tokens."""
+    raw_theme_pack = (
+        getattr(effective_spec.project_meta, "theme_pack", None)
+        or getattr(effective_spec.project_meta, "theme_pack_id", None)
+        or effective_spec.extensions.get("theme_pack")
+        or effective_spec.project_meta.style_pack_id
+        or "blueprint_puppet"
+    )
+    theme_pack_id = str(raw_theme_pack).strip() or "blueprint_puppet"
+    fallback_pack: dict[str, Any] = {"id": theme_pack_id, "css_vars": {}}
+
+    try:
+        themes_mod = importlib.import_module("persiancraft.core.themes")
+    except Exception:
+        return fallback_pack, {}
+
+    resolver = getattr(themes_mod, "resolve_theme_tokens", None)
+    loader = getattr(themes_mod, "load_theme_pack", None)
+    resolved: Any = None
+    if callable(resolver):
+        try:
+            sig = inspect.signature(resolver)
+            params = list(sig.parameters.values())
+            if not params:
+                resolved = resolver()
+            elif len(params) == 1 and params[0].kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            ):
+                resolved = resolver(theme_pack_id)
+            else:
+                candidate_kwargs: dict[str, Any] = {
+                    "style_pack_id": theme_pack_id,
+                    "theme_pack": theme_pack_id,
+                    "theme_id": theme_pack_id,
+                    "theme_pack_id": theme_pack_id,
+                    "config_dir": config_dir,
+                    "typography_pack_id": effective_spec.project_meta.typography_pack_id,
+                    "lang": effective_spec.project_meta.lang,
+                }
+                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
+                    resolved = resolver(theme_pack_id)
+                else:
+                    matched = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
+                    resolved = resolver(**matched) if matched else resolver(theme_pack_id)
+        except Exception:
+            return fallback_pack, {}
+    elif callable(loader):
+        try:
+            resolved = loader(theme_pack_id, config_dir=config_dir, fallback_default=True)
+        except Exception:
+            return fallback_pack, {}
+    else:
+        return fallback_pack, {}
+
+    if isinstance(resolved, BaseModel):
+        resolved_dict = resolved.model_dump()
+    elif isinstance(resolved, dict):
+        resolved_dict = dict(resolved)
+    else:
+        return fallback_pack, {}
+
+    raw_css_vars = resolved_dict.get("css_vars")
+    if isinstance(raw_css_vars, dict):
+        pack_dict = dict(resolved_dict)
+        pack_dict.setdefault("id", theme_pack_id)
+        return pack_dict, dict(raw_css_vars)
+
+    flat_tokens = dict(resolved_dict)
+    return {"id": theme_pack_id, "css_vars": dict(flat_tokens)}, flat_tokens
+
+
+def _build_timed_render_beats(
+    effective_spec: ProjectSpecV1,
+    word_timeline: WordTimelineV1,
+    total_duration_ms: int,
+    *,
+    assets_map: dict[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build enriched per-beat timeline descriptors with exact start/end ms and scene metadata."""
+    beats = effective_spec.beats
+    if not beats:
+        return []
+
+    word_spans: dict[str, tuple[int, int]] = {}
+    for word in word_timeline.words:
+        if not word.beat_id:
+            continue
+        cur = word_spans.get(word.beat_id)
+        if cur is None:
+            word_spans[word.beat_id] = (word.start_ms, word.end_ms)
+        else:
+            word_spans[word.beat_id] = (min(cur[0], word.start_ms), max(cur[1], word.end_ms))
+
+    effective_total = max(1, int(total_duration_ms), int(word_timeline.total_duration_ms))
+    if word_spans:
+        effective_total = max(
+            effective_total,
+            max(span_end for _, span_end in word_spans.values()),
+        )
+
+    n_beats = len(beats)
+    timed_ranges: list[tuple[int, int] | None] = [None] * n_beats
+
+    # First pass: anchor beats that have explicit word timings from alignment.
+    for idx, beat in enumerate(beats):
+        span = word_spans.get(beat.id)
+        if span is not None:
+            s_ms, e_ms = span
+            timed_ranges[idx] = (max(0, int(s_ms)), max(int(s_ms) + 1, int(e_ms)))
+
+    # Second pass: fill any untimed beat runs proportionally by target_duration_ms.
+    idx = 0
+    while idx < n_beats:
+        if timed_ranges[idx] is not None:
+            idx += 1
+            continue
+        run_start = idx
+        while idx < n_beats and timed_ranges[idx] is None:
+            idx += 1
+        run_end = idx  # exclusive
+
+        prev_anchor = timed_ranges[run_start - 1] if run_start > 0 else None
+        next_anchor = timed_ranges[run_end] if run_end < n_beats else None
+        span_start = prev_anchor[1] if prev_anchor is not None else 0
+        span_end = next_anchor[0] if next_anchor is not None else effective_total
+        if span_end <= span_start:
+            span_end = span_start + sum(
+                max(1, beats[j].target_duration_ms) for j in range(run_start, run_end)
+            )
+
+        run_span = span_end - span_start
+        sum_target = sum(max(1, beats[j].target_duration_ms) for j in range(run_start, run_end))
+        cum_target = 0
+        cursor = span_start
+        for j in range(run_start, run_end):
+            cum_target += max(1, beats[j].target_duration_ms)
+            if j == run_end - 1:
+                b_end = max(cursor + 1, span_end)
+            else:
+                b_end = max(
+                    cursor + 1,
+                    span_start + int(round((cum_target / sum_target) * run_span)),
+                )
+            timed_ranges[j] = (cursor, b_end)
+            cursor = b_end
+
+    # Third pass: normalize into strictly contiguous, monotonic [0 .. final_end] intervals.
+    enriched: list[dict[str, Any]] = []
+    cursor = 0
+    for idx, beat in enumerate(beats):
+        raw_range = timed_ranges[idx] or (cursor, cursor + max(1, beat.target_duration_ms))
+        start_ms = 0 if idx == 0 else cursor
+        if idx == n_beats - 1:
+            end_ms = max(start_ms + 1, raw_range[1], effective_total)
+        else:
+            end_ms = max(start_ms + 1, raw_range[1])
+        cursor = end_ms
+
+        beat_dict = beat.model_dump()
+        raw_scene_type = (
+            beat_dict.get("scene_type")
+            or getattr(beat, "scene_type", None)
+            or (
+                beat.puppet_state.get("scene_type")
+                if isinstance(beat.puppet_state, dict)
+                else None
+            )
+        )
+        scene_type = (
+            str(raw_scene_type).strip()
+            if isinstance(raw_scene_type, str) and raw_scene_type.strip()
+            else _DEFAULT_SCENE_TYPE_BY_VISUAL_MODE.get(beat.visual_mode, "puppet_stage")
+        )
+
+        raw_scene_props = beat_dict.get("scene_props")
+        scene_props = _sanitize_beat_scene_props(
+            dict(raw_scene_props) if isinstance(raw_scene_props, dict) else {},
+            assets_map,
+        )
+
+        raw_transition_in = beat_dict.get("transition_in")
+        if isinstance(raw_transition_in, str) and raw_transition_in.strip():
+            transition_in = raw_transition_in.strip()
+        else:
+            transition_in = "none" if idx == 0 else "crossfade"
+
+        raw_transition_ms = beat_dict.get("transition_ms")
+        if (
+            isinstance(raw_transition_ms, int)
+            and not isinstance(raw_transition_ms, bool)
+            and raw_transition_ms >= 0
+        ):
+            transition_ms = raw_transition_ms
+        else:
+            transition_ms = 0 if transition_in == "none" else 300
+
+        beat_dict.update(
+            {
+                "id": beat.id,
+                "index": beat.index,
+                "is_hook": beat.is_hook,
+                "display_text": beat.display_text,
+                "scene_type": scene_type,
+                "scene_props": scene_props,
+                "transition_in": transition_in,
+                "transition_ms": transition_ms,
+                "start_ms": start_ms,
+                "end_ms": end_ms,
+            }
+        )
+        enriched.append(beat_dict)
+
+    return enriched
+
+
+def _infer_pcm_sample_rate(artifact: dict[str, Any], spec: ProjectSpecV1) -> int:
+    for raw_fmt in (
+        artifact.get("output_format"),
+        spec.extensions.get("output_format"),
+    ):
+        if isinstance(raw_fmt, str):
+            match = _PCM_SAMPLE_RATE_RE.match(raw_fmt.strip())
+            if match:
+                rate = int(match.group(1))
+                if 8000 <= rate <= 96000:
+                    return rate
+    return 24000
+
+
+def _wrap_raw_pcm_to_wav(
+    pcm_path: Path,
+    dest_wav: Path,
+    *,
+    sample_rate: int = 24000,
+    channels: int = 1,
+    sample_width: int = 2,
+) -> Path | None:
+    """Wrap raw signed 16-bit LE mono PCM (ElevenLabs pcm_24000) into a standard WAV file."""
+    raw = pcm_path.read_bytes()
+    frame_size = channels * sample_width
+    usable_len = len(raw) - (len(raw) % frame_size)
+    if usable_len <= 0:
+        return None
+    dest_wav.parent.mkdir(parents=True, exist_ok=True)
+    with wave.open(str(dest_wav), "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(sample_width)
+        wf.setframerate(sample_rate)
+        wf.writeframes(raw[:usable_len])
+    return dest_wav
+
+
+def _master_live_audio_for_render(
+    spec: ProjectSpecV1,
+    block_artifacts: list[dict[str, Any]],
+    audio_master_plugin: Any,
+    ad_duck_windows: list[dict[str, Any]],
+    render_dir: Path,
+    master_audio_path: Path,
+) -> tuple[Path | None, bool]:
+    """Master existing on-disk audio blocks for live rendering, or return (None, False) cleanly."""
+    raw_audio_entries: list[tuple[Path, dict[str, Any]]] = []
+    for artifact in block_artifacts:
+        raw_path = artifact.get("audio_path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            continue
+        candidate = Path(raw_path)
+        if (
+            candidate.is_file()
+            and candidate.stat().st_size > 0
+            and candidate.suffix.lower() in _REAL_AUDIO_EXTS
+        ):
+            raw_audio_entries.append((candidate, artifact))
+
+    if not raw_audio_entries:
+        return None, False
+
+    audio_files: list[Path] = []
+    for idx, (candidate, artifact) in enumerate(raw_audio_entries):
+        if candidate.suffix.lower() == ".pcm":
+            wrapped = _wrap_raw_pcm_to_wav(
+                candidate,
+                render_dir / f"voice_block_{idx}_pcm.wav",
+                sample_rate=_infer_pcm_sample_rate(artifact, spec),
+            )
+            if wrapped is not None:
+                audio_files.append(wrapped)
+        else:
+            audio_files.append(candidate)
+
+    if not audio_files:
+        return None, False
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        if len(audio_files) == 1 and audio_files[0].suffix.lower() in {".wav", ".mp3", ".m4a"}:
+            return audio_files[0], False
+        return None, False
+
+    render_dir.mkdir(parents=True, exist_ok=True)
+    voice_input = audio_files[0]
+    if len(audio_files) > 1:
+        concat_list = render_dir / "voice_blocks.concat.txt"
+        lines = [
+            "file '" + str(p.resolve()).replace("'", "'\\''") + "'"
+            for p in audio_files
+        ]
+        concat_list.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        concat_wav = render_dir / "voice_concat.wav"
+        concat_cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(concat_list),
+            "-c:a",
+            "pcm_s16le",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(concat_wav),
+        ]
+        concat_res = subprocess.run(  # noqa: S603
+            concat_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        if concat_res.returncode != 0 or not concat_wav.is_file() or concat_wav.stat().st_size <= 0:
+            return None, False
+        voice_input = concat_wav
+
+    build_pass1 = getattr(audio_master_plugin, "build_pass1_analysis_args", None)
+    build_master = getattr(audio_master_plugin, "build_master_ffmpeg_args", None)
+    if callable(build_master):
+        measured: dict[str, float] | None = None
+        if callable(build_pass1):
+            pass1_args: list[str] = list(
+                _call_with_supported_kwargs(
+                    build_pass1,
+                    voice_input,
+                    spec,
+                    ad_duck_windows=ad_duck_windows,
+                )
+            )
+            if pass1_args and pass1_args[0] == "ffmpeg":
+                pass1_args = [ffmpeg_bin, *pass1_args[1:]]
+            pass1_res = subprocess.run(  # noqa: S603
+                pass1_args,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            if pass1_res.returncode == 0:
+                with contextlib.suppress(ValueError):
+                    parsed_loudnorm = parse_loudnorm_pass1_json(pass1_res.stderr or "")
+                    measured = {
+                        k: float(v)
+                        for k, v in parsed_loudnorm.items()
+                        if k != "normalization_type"
+                    }
+
+        master_args: list[str] = list(
+            _call_with_supported_kwargs(
+                build_master,
+                voice_input,
+                master_audio_path,
+                spec,
+                measured_loudnorm=measured,
+                ad_duck_windows=ad_duck_windows,
+            )
+        )
+        if master_args and master_args[0] == "ffmpeg":
+            master_args = [ffmpeg_bin, *master_args[1:]]
+        master_res = subprocess.run(  # noqa: S603
+            master_args,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        if (
+            master_res.returncode == 0
+            and master_audio_path.is_file()
+            and master_audio_path.stat().st_size > 0
+        ):
+            return master_audio_path, True
+
+    return None, False
 
 
 def _rescale_word_timeline_for_atempo(
@@ -93,6 +620,103 @@ def _rescale_word_timeline_for_atempo(
     )
 
 
+def _sync_composition_graph_duration(
+    composition_graph: CompositionGraphV1,
+    effective_spec: ProjectSpecV1,
+    timed_beats: list[dict[str, Any]],
+    stretched_total_ms: int,
+) -> CompositionGraphV1:
+    """Stretch composition_graph total_duration_ms, layer windows, and duck windows consistently."""
+    if stretched_total_ms <= composition_graph.total_duration_ms:
+        return composition_graph
+
+    old_total = max(1, composition_graph.total_duration_ms)
+    scale = stretched_total_ms / float(old_total)
+
+    orig_beat_windows: dict[str, tuple[int, int]] = {}
+    orig_cursor = 0
+    for beat in effective_spec.beats:
+        b_end = orig_cursor + max(1, beat.target_duration_ms)
+        orig_beat_windows[beat.id] = (orig_cursor, b_end)
+        orig_cursor = b_end
+
+    timed_beat_windows: dict[str, tuple[int, int]] = {}
+    for tb in timed_beats:
+        tb_id = tb.get("id")
+        if isinstance(tb_id, str):
+            timed_beat_windows[tb_id] = (int(tb["start_ms"]), int(tb["end_ms"]))
+
+    updated_layers: list[ResolvedOverlayLayer] = []
+    updated_duck_windows: list[dict[str, Any]] = []
+    for layer in composition_graph.layers:
+        tw = layer.time_window
+        beat_id = layer.props.get("beat_id") if isinstance(layer.props, dict) else None
+        if (
+            layer.source == "beat"
+            and isinstance(beat_id, str)
+            and beat_id in timed_beat_windows
+            and beat_id in orig_beat_windows
+        ):
+            orig_s, orig_e = orig_beat_windows[beat_id]
+            new_b_s, new_b_e = timed_beat_windows[beat_id]
+            orig_span = max(1, orig_e - orig_s)
+            new_span = max(1, new_b_e - new_b_s)
+            rel_start = max(0.0, min(1.0, (tw.start_ms - orig_s) / float(orig_span)))
+            new_start = new_b_s + int(round(rel_start * new_span))
+            if tw.end_ms is None or tw.end_ms >= orig_e:
+                new_end = new_b_e
+            else:
+                rel_end = max(rel_start, min(1.0, (tw.end_ms - orig_s) / float(orig_span)))
+                new_end = max(new_start + 1, min(new_b_e, new_b_s + int(round(rel_end * new_span))))
+            new_start = min(new_start, new_end - 1)
+            new_tw = TimeWindowMs(start_ms=new_start, end_ms=new_end)
+        elif tw.start_ms == 0 and tw.end_ms == old_total:
+            new_tw = TimeWindowMs(start_ms=0, end_ms=stretched_total_ms)
+        elif tw.end_ms is not None:
+            new_start = max(0, min(stretched_total_ms - 1, int(round(tw.start_ms * scale))))
+            if tw.end_ms >= old_total:
+                new_end = stretched_total_ms
+            else:
+                new_end = max(
+                    new_start + 1,
+                    min(stretched_total_ms, int(round(tw.end_ms * scale))),
+                )
+            new_tw = TimeWindowMs(start_ms=new_start, end_ms=new_end)
+        else:
+            new_start = max(0, int(round(tw.start_ms * scale))) if tw.start_ms > 0 else 0
+            new_tw = TimeWindowMs(start_ms=new_start, end_ms=None)
+
+        updated_layer = layer.model_copy(update={"time_window": new_tw})
+        updated_layers.append(updated_layer)
+
+        if updated_layer.audio_duck_db is not None and updated_layer.audio_duck_db < 0.0:
+            win_end = (
+                updated_layer.time_window.end_ms
+                if updated_layer.time_window.end_ms is not None
+                else stretched_total_ms
+            )
+            updated_duck_windows.append(
+                {
+                    "source_id": updated_layer.id,
+                    "source": updated_layer.source,
+                    "start_ms": updated_layer.time_window.start_ms,
+                    "end_ms": win_end,
+                    "duck_db": updated_layer.audio_duck_db,
+                }
+            )
+
+    updated_duck_windows.sort(
+        key=lambda w: (int(w["start_ms"]), int(w["end_ms"]), str(w["source_id"]))
+    )
+    return composition_graph.model_copy(
+        update={
+            "total_duration_ms": stretched_total_ms,
+            "layers": updated_layers,
+            "audio_duck_windows": updated_duck_windows,
+        }
+    )
+
+
 class PipelineExecutionError(RuntimeError):
     """Raised when a pipeline stage fails validation, budget guards, or synthesis."""
 
@@ -115,6 +739,8 @@ class PipelineRunOptions(BaseModel):
     """Operator-supplied execution controls for a modular pipeline run."""
 
     dry_run: bool = True
+    execute_render: bool = False
+    aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5"] | None = None
     expected_max_credits: int = Field(default=0, ge=0)
     promo_mult: float = Field(default=1.0, gt=0.0, le=2.0)
     job_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
@@ -275,6 +901,8 @@ class _RunContext:
     render_dir: Path
     run_events: list[dict[str, Any]] = field(default_factory=list)
     hook_errors: list[dict[str, Any]] = field(default_factory=list)
+    budget_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    reserved_or_committed_credits: int = 0
 
 
 @dataclass
@@ -499,6 +1127,7 @@ class ModularPipelineRunner:
             "vector_motion": "vector_motion",
             "user_upload": "user_upload",
         }
+        assets_root = self.container.settings.resolved_assets_dir().resolve()
         used_ids: set[str] = set()
         validations: list[dict[str, Any]] = []
 
@@ -510,7 +1139,21 @@ class ModularPipelineRunner:
             if plugin is None:
                 continue
             used_ids.add(plugin.manifest.id)
-            for idx, asset_ref in enumerate(beat.asset_refs):
+            beat_refs: list[str] = list(beat.asset_refs)
+            seen_refs: set[str] = set(beat_refs)
+            if isinstance(beat.scene_props, dict):
+                for prop_key in _SCENE_MEDIA_PROP_KEYS:
+                    norm_ref = _normalize_scene_asset_key(beat.scene_props.get(prop_key))
+                    if norm_ref is None or norm_ref in seen_refs:
+                        continue
+                    resolved_candidate = (assets_root / norm_ref).resolve()
+                    if (
+                        resolved_candidate.is_relative_to(assets_root)
+                        and resolved_candidate.is_file()
+                    ):
+                        beat_refs.append(norm_ref)
+                        seen_refs.add(norm_ref)
+            for idx, asset_ref in enumerate(beat_refs):
                 meta: dict[str, Any] = {"beat_id": beat.id, "visual_mode": beat.visual_mode}
                 if beat.visual_mode == "real_photo" and idx < len(beat.tasl_attributions):
                     meta["tasl"] = beat.tasl_attributions[idx].model_dump()
@@ -536,9 +1179,17 @@ class ModularPipelineRunner:
 
         return sorted(used_ids), validations
 
-    def _resolve_render_dir(self, project_id: str, job_id: str) -> Path:
+    def _resolve_render_dir(
+        self,
+        project_id: str,
+        job_id: str,
+        *,
+        aspect_ratio: str | None = None,
+    ) -> Path:
         renders_root = (self.container.settings.resolved_data_dir() / "renders").resolve()
-        render_dir = (renders_root / project_id / job_id).resolve()
+        aspect_slug = (aspect_ratio or "default").replace(":", "x")
+        exec_subdir = f"run_{aspect_slug}_{uuid.uuid4().hex[:8]}"
+        render_dir = (renders_root / project_id / job_id / exec_subdir).resolve()
         if not render_dir.is_relative_to(renders_root):
             raise PipelineExecutionError(
                 "Resolved render directory escapes renders root",
@@ -568,6 +1219,17 @@ class ModularPipelineRunner:
             resolved_path = (assets_root / normalized_key).resolve()
             if resolved_path.is_relative_to(assets_root):
                 assets_map[normalized_key] = normalized_key
+
+        for beat in effective_spec.beats:
+            if not isinstance(beat.scene_props, dict):
+                continue
+            for prop_key in _SCENE_MEDIA_PROP_KEYS:
+                norm_ref = _normalize_scene_asset_key(beat.scene_props.get(prop_key))
+                if norm_ref is None or norm_ref in assets_map:
+                    continue
+                resolved_path = (assets_root / norm_ref).resolve()
+                if resolved_path.is_relative_to(assets_root) and resolved_path.is_file():
+                    assets_map[norm_ref] = norm_ref
         return assets_map
 
     def _align_all_blocks(
@@ -766,6 +1428,13 @@ class ModularPipelineRunner:
                 }
                 if cached_req_id:
                     hit_artifact["request_id"] = cached_req_id
+                cached_out_fmt = (
+                    str(cached_meta.get("output_format") or "").strip()
+                    if isinstance(cached_meta, dict)
+                    else ""
+                )
+                if cached_out_fmt:
+                    hit_artifact["output_format"] = cached_out_fmt
                 return hit_artifact, True, 0
 
             if ctx.opts.dry_run:
@@ -828,6 +1497,44 @@ class ModularPipelineRunner:
                 block.model_id,
                 promo_mult=ctx.opts.promo_mult,
             )
+
+            # Enforce cumulative run expected_max_credits ceiling live (guards mid-run CAS GC).
+            budget_claimed = 0
+            budget_exceeded_details: dict[str, Any] | None = None
+            projected_credits = 0
+            async with ctx.budget_lock:
+                projected_credits = ctx.reserved_or_committed_credits + block_est
+                if projected_credits > ctx.opts.expected_max_credits:
+                    budget_exceeded_details = {
+                        **block_ref,
+                        "credits_estimated": projected_credits,
+                        "reserved_or_committed_credits": ctx.reserved_or_committed_credits,
+                        "block_estimated_credits": block_est,
+                        "expected_max_credits": ctx.opts.expected_max_credits,
+                    }
+                else:
+                    ctx.reserved_or_committed_credits += block_est
+                    budget_claimed = block_est
+
+            if budget_exceeded_details is not None:
+                msg = (
+                    f"Live synthesis credits ({projected_credits}) exceed operator "
+                    f"expected_max_credits ({ctx.opts.expected_max_credits})"
+                )
+                await self._checkpoint_stage(
+                    ctx,
+                    step_key,
+                    JobStage.FAILED,
+                    "budget_guard_rejected",
+                    {"reason": "expected_max_credits_exceeded", **budget_exceeded_details},
+                )
+                raise PipelineExecutionError(
+                    msg,
+                    status_code=409,
+                    code="expected_max_credits_exceeded",
+                    details=budget_exceeded_details,
+                )
+
             reservation_id: str | None = None
             reserve_task: asyncio.Task[str] | None = None
             put_task: asyncio.Task[dict[str, Any]] | None = None
@@ -837,152 +1544,183 @@ class ModularPipelineRunner:
             committed = False
             actual_credits = block_est
 
-            with contextlib.ExitStack() as active_stack:
-                active_stack.enter_context(self.container.ledger.track_active_job(ctx.job_id))
-                try:
-                    reserve_task = asyncio.create_task(
-                        asyncio.to_thread(
-                            self.container.ledger.reserve,
-                            project_id=ctx.project_id,
-                            block_hash=block.cache_key,
-                            provider=voice_provider.manifest.id,
-                            model_id=block.model_id,
-                            est_credits=block_est,
-                            char_count=len(block.combined_tts_text),
-                        )
-                    )
+            try:
+                with contextlib.ExitStack() as active_stack:
+                    active_stack.enter_context(self.container.ledger.track_active_job(ctx.job_id))
                     try:
-                        reservation_id = await asyncio.shield(reserve_task)
-                    except CreditGovernorError as exc:
-                        reserve_rejected = True
+                        reserve_task = asyncio.create_task(
+                            asyncio.to_thread(
+                                self.container.ledger.reserve,
+                                project_id=ctx.project_id,
+                                block_hash=block.cache_key,
+                                provider=voice_provider.manifest.id,
+                                model_id=block.model_id,
+                                est_credits=block_est,
+                                char_count=len(block.combined_tts_text),
+                            )
+                        )
+                        try:
+                            reservation_id = await asyncio.shield(reserve_task)
+                        except CreditGovernorError as exc:
+                            reserve_rejected = True
+                            await self._checkpoint_stage(
+                                ctx,
+                                step_key,
+                                JobStage.FAILED,
+                                "credit_governor_rejected",
+                                {
+                                    **block_ref,
+                                    "error_type": type(exc).__name__,
+                                    "error": str(exc),
+                                },
+                            )
+                            raise
+
+                        active_stack.enter_context(
+                            self.container.ledger.track_active_job(reservation_id)
+                        )
+                        await self._checkpoint_stage(
+                            ctx,
+                            step_key,
+                            JobStage.BUDGET_RESERVED,
+                            "audio_block_budget_reserved",
+                            {
+                                **block_ref,
+                                "reservation_id": reservation_id,
+                                "est_credits": block_est,
+                            },
+                        )
+                        await self._checkpoint_stage(
+                            ctx,
+                            step_key,
+                            JobStage.CALLING_CLOUD,
+                            "audio_block_calling_cloud",
+                            {
+                                **block_ref,
+                                "reservation_id": reservation_id,
+                                "provider": voice_provider.manifest.id,
+                            },
+                        )
+
+                        async with hold_product_semaphore("tts"):
+                            raw_output = await self._invoke_synthesizer(
+                                block,
+                                spec,
+                                voice_provider,
+                                synthesizer,
+                                previous_request_ids=previous_request_ids,
+                            )
+                        audio_bytes, alignment_dict, actual_credits, block_ext, extra_meta = (
+                            _normalize_synthesis_output(
+                                raw_output, default_credits=block_est, default_ext=default_ext
+                            )
+                        )
+                        raw_out_fmt = (
+                            raw_output.get("output_format")
+                            if isinstance(raw_output, dict)
+                            else None
+                        )
+                        resolved_out_fmt = str(
+                            raw_out_fmt or extra_meta.get("output_format") or ""
+                        ).strip()
+                        cas_meta_payload: dict[str, Any] = {
+                            "project_id": ctx.project_id,
+                            "job_id": ctx.job_id,
+                            "block_index": block.block_index,
+                            "is_hook_block": block.is_hook_block,
+                            "beat_ids": block.beat_ids,
+                            "provider": voice_provider.manifest.id,
+                            "model_id": block.model_id,
+                            "voice_id": block.voice_id,
+                            **extra_meta,
+                        }
+                        if resolved_out_fmt:
+                            cas_meta_payload.setdefault("output_format", resolved_out_fmt)
+
+                        put_task = asyncio.create_task(
+                            asyncio.to_thread(
+                                self.container.cas.put_atomic,
+                                key=block.cache_key,
+                                audio_bytes=audio_bytes,
+                                alignment_dict=alignment_dict,
+                                meta_dict=cas_meta_payload,
+                                ext=block_ext,
+                                pinned=block.is_hook_block,
+                            )
+                        )
+                        cas_entry = await asyncio.shield(put_task)
+                        cas_published = True
+
+                        commit_task = asyncio.create_task(
+                            asyncio.to_thread(
+                                self.container.ledger.commit, reservation_id, actual_credits
+                            )
+                        )
+                        await asyncio.shield(commit_task)
+                        committed = True
+                    except BaseException as exc:
+                        if reserve_rejected:
+                            raise
+                        if reservation_id is None and reserve_task is not None:
+                            with contextlib.suppress(BaseException):
+                                reservation_id = await _await_uninterruptibly(reserve_task)
+                        if not cas_published and put_task is not None:
+                            with contextlib.suppress(BaseException):
+                                await _await_uninterruptibly(put_task)
+                                cas_published = True
+                        if reservation_id is not None and not committed:
+                            if cas_published:
+                                with contextlib.suppress(CreditGovernorError):
+                                    if commit_task is not None:
+                                        await _await_uninterruptibly(commit_task)
+                                    else:
+                                        await _run_in_thread_uninterruptibly(
+                                            self.container.ledger.commit,
+                                            reservation_id,
+                                            actual_credits,
+                                        )
+                                    committed = True
+                            else:
+                                with contextlib.suppress(CreditGovernorError):
+                                    await _run_in_thread_uninterruptibly(
+                                        self.container.ledger.release, reservation_id
+                                    )
+                        if not isinstance(exc, Exception):
+                            raise
                         await self._checkpoint_stage(
                             ctx,
                             step_key,
                             JobStage.FAILED,
-                            "credit_governor_rejected",
-                            {**block_ref, "error_type": type(exc).__name__, "error": str(exc)},
-                        )
-                        raise
-
-                    active_stack.enter_context(
-                        self.container.ledger.track_active_job(reservation_id)
-                    )
-                    await self._checkpoint_stage(
-                        ctx,
-                        step_key,
-                        JobStage.BUDGET_RESERVED,
-                        "audio_block_budget_reserved",
-                        {**block_ref, "reservation_id": reservation_id, "est_credits": block_est},
-                    )
-                    await self._checkpoint_stage(
-                        ctx,
-                        step_key,
-                        JobStage.CALLING_CLOUD,
-                        "audio_block_calling_cloud",
-                        {
-                            **block_ref,
-                            "reservation_id": reservation_id,
-                            "provider": voice_provider.manifest.id,
-                        },
-                    )
-
-                    async with hold_product_semaphore("tts"):
-                        raw_output = await self._invoke_synthesizer(
-                            block,
-                            spec,
-                            voice_provider,
-                            synthesizer,
-                            previous_request_ids=previous_request_ids,
-                        )
-                    audio_bytes, alignment_dict, actual_credits, block_ext, extra_meta = (
-                        _normalize_synthesis_output(
-                            raw_output, default_credits=block_est, default_ext=default_ext
-                        )
-                    )
-
-                    put_task = asyncio.create_task(
-                        asyncio.to_thread(
-                            self.container.cas.put_atomic,
-                            key=block.cache_key,
-                            audio_bytes=audio_bytes,
-                            alignment_dict=alignment_dict,
-                            meta_dict={
-                                "project_id": ctx.project_id,
-                                "job_id": ctx.job_id,
-                                "block_index": block.block_index,
-                                "is_hook_block": block.is_hook_block,
-                                "beat_ids": block.beat_ids,
-                                "provider": voice_provider.manifest.id,
-                                "model_id": block.model_id,
-                                "voice_id": block.voice_id,
-                                **extra_meta,
+                            "audio_block_failed",
+                            {
+                                **block_ref,
+                                "reservation_id": reservation_id,
+                                "error_type": type(exc).__name__,
+                                "error": str(exc),
                             },
-                            ext=block_ext,
-                            pinned=block.is_hook_block,
                         )
+                        if isinstance(exc, (PipelineExecutionError, CreditGovernorError)):
+                            raise
+                        raise PipelineExecutionError(
+                            f"Audio block {block.block_index} synthesis failed: {exc}",
+                            status_code=422,
+                            code="audio_synthesis_failed",
+                            details={
+                                "block_index": block.block_index,
+                                "error_type": type(exc).__name__,
+                            },
+                        ) from exc
+            finally:
+                if committed:
+                    ctx.reserved_or_committed_credits = max(
+                        0,
+                        ctx.reserved_or_committed_credits + (actual_credits - budget_claimed),
                     )
-                    cas_entry = await asyncio.shield(put_task)
-                    cas_published = True
-
-                    commit_task = asyncio.create_task(
-                        asyncio.to_thread(
-                            self.container.ledger.commit, reservation_id, actual_credits
-                        )
+                else:
+                    ctx.reserved_or_committed_credits = max(
+                        0,
+                        ctx.reserved_or_committed_credits - budget_claimed,
                     )
-                    await asyncio.shield(commit_task)
-                    committed = True
-                except BaseException as exc:
-                    if reserve_rejected:
-                        raise
-                    if reservation_id is None and reserve_task is not None:
-                        with contextlib.suppress(BaseException):
-                            reservation_id = await _await_uninterruptibly(reserve_task)
-                    if not cas_published and put_task is not None:
-                        with contextlib.suppress(BaseException):
-                            await _await_uninterruptibly(put_task)
-                            cas_published = True
-                    if reservation_id is not None and not committed:
-                        if cas_published:
-                            with contextlib.suppress(CreditGovernorError):
-                                if commit_task is not None:
-                                    await _await_uninterruptibly(commit_task)
-                                else:
-                                    await _run_in_thread_uninterruptibly(
-                                        self.container.ledger.commit,
-                                        reservation_id,
-                                        actual_credits,
-                                    )
-                                committed = True
-                        else:
-                            with contextlib.suppress(CreditGovernorError):
-                                await _run_in_thread_uninterruptibly(
-                                    self.container.ledger.release, reservation_id
-                                )
-                    if not isinstance(exc, Exception):
-                        raise
-                    await self._checkpoint_stage(
-                        ctx,
-                        step_key,
-                        JobStage.FAILED,
-                        "audio_block_failed",
-                        {
-                            **block_ref,
-                            "reservation_id": reservation_id,
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                        },
-                    )
-                    if isinstance(exc, (PipelineExecutionError, CreditGovernorError)):
-                        raise
-                    raise PipelineExecutionError(
-                        f"Audio block {block.block_index} synthesis failed: {exc}",
-                        status_code=422,
-                        code="audio_synthesis_failed",
-                        details={
-                            "block_index": block.block_index,
-                            "error_type": type(exc).__name__,
-                        },
-                    ) from exc
 
             audio_path_str = str(cas_entry["audio_path"])
             await self._checkpoint_stage(
@@ -1020,6 +1758,8 @@ class ModularPipelineRunner:
             req_id = str(extra_meta.get("request_id") or "").strip()
             if req_id:
                 committed_artifact["request_id"] = req_id
+            if resolved_out_fmt:
+                committed_artifact["output_format"] = resolved_out_fmt
             return committed_artifact, False, actual_credits
 
     async def _run_lint_and_preflight_phase(self, ctx: _RunContext) -> _PreflightState:
@@ -1027,6 +1767,7 @@ class ModularPipelineRunner:
         spec, brand_kit, ad_campaign = await asyncio.to_thread(
             self._load_project_context, ctx.project_id
         )
+        spec = _apply_aspect_ratio_override(spec, ctx.opts.aspect_ratio)
         self._record_event(
             ctx.job_id,
             "pipeline_started",
@@ -1036,6 +1777,76 @@ class ModularPipelineRunner:
             dry_run=ctx.opts.dry_run,
             expected_max_credits=ctx.opts.expected_max_credits,
         )
+
+        # Fail fast BEFORE paid TTS synthesis when live rendering is requested on a split API node
+        # or when render prerequisites (Chromium/Node/FFmpeg/cdp_pipe.mjs) are missing.
+        if not ctx.opts.dry_run and ctx.opts.execute_render:
+            if self.container.settings.split_render_worker:
+                msg = (
+                    "In-process live render (execute_render=True) is blocked when "
+                    "split_render_worker=True; run live rendering on the dedicated "
+                    "persiancraft-render worker"
+                )
+                await self._checkpoint_stage(
+                    ctx,
+                    "render_preflight",
+                    JobStage.FAILED,
+                    "render_preflight_rejected",
+                    {"reason": "split_render_worker_required"},
+                )
+                raise PipelineExecutionError(
+                    msg,
+                    status_code=409,
+                    code="split_render_worker_required",
+                    details={"split_render_worker": True},
+                )
+
+            render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
+            if not callable(getattr(render_plugin, "execute_render_bundle", None)):
+                await self._checkpoint_stage(
+                    ctx,
+                    "render_preflight",
+                    JobStage.FAILED,
+                    "render_preflight_rejected",
+                    {
+                        "reason": "live_render_unavailable",
+                        "render_plugin": render_plugin.manifest.id,
+                    },
+                )
+                raise PipelineExecutionError(
+                    f"Active render plugin '{render_plugin.manifest.id}' does not expose "
+                    "live execute_render_bundle()",
+                    status_code=400,
+                    code="live_render_unavailable",
+                )
+
+            health_fn = getattr(render_plugin, "healthcheck", None)
+            if callable(health_fn):
+                health = await asyncio.to_thread(health_fn)
+                if isinstance(health, dict) and not bool(
+                    health.get("live_render_ready", health.get("ok", False))
+                ):
+                    await self._checkpoint_stage(
+                        ctx,
+                        "render_preflight",
+                        JobStage.FAILED,
+                        "render_preflight_rejected",
+                        {
+                            "reason": "render_prerequisites_missing",
+                            "render_plugin": render_plugin.manifest.id,
+                            "health": health,
+                        },
+                    )
+                    raise PipelineExecutionError(
+                        f"Live render prerequisites are missing for '{render_plugin.manifest.id}' "
+                        "(Chromium, Node.js, FFmpeg, or cdp_pipe.mjs unavailable)",
+                        status_code=503,
+                        code="render_prerequisites_missing",
+                        details={
+                            "render_plugin": render_plugin.manifest.id,
+                            "health": health,
+                        },
+                    )
         await self._emit_hook(
             HookEvent.BEFORE_SCRIPT_LOCK,
             {
@@ -1372,17 +2183,6 @@ class ModularPipelineRunner:
         director_plugin: Any = self.container.registry.resolve(PluginKind.DIRECTOR)
         director_handoff = await asyncio.to_thread(director_plugin.prepare_handoff, effective_spec)
 
-        overlay_descriptors: list[dict[str, Any]] = []
-        for resolved_layer in composition_graph.layers:
-            overlay_plugin = self._resolve_overlay_provider(resolved_layer)
-            descriptor = overlay_plugin.build_render_descriptor(
-                _resolved_layer_to_spec(resolved_layer)
-            )
-            descriptor["source"] = resolved_layer.source
-            descriptor["safe_zone_ok"] = resolved_layer.safe_zone_ok
-            descriptor["safe_zone_violations"] = list(resolved_layer.safe_zone_violations)
-            overlay_descriptors.append(descriptor)
-
         # Heavy alignment, audio mastering & render preparation serialized under heavy lock.
         async with self._maybe_heavy_lock(dry_run=ctx.opts.dry_run):
             aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
@@ -1404,6 +2204,43 @@ class ModularPipelineRunner:
                     "total_duration_ms": word_timeline.total_duration_ms,
                 },
             )
+
+            word_timeline = _rescale_word_timeline_for_atempo(
+                word_timeline, effective_spec.audio_config.post_atempo
+            )
+            assets_map = await asyncio.to_thread(
+                self._build_assets_map, composition_graph, effective_spec
+            )
+            timed_beats = _build_timed_render_beats(
+                effective_spec,
+                word_timeline,
+                max(composition_graph.total_duration_ms, word_timeline.total_duration_ms),
+                assets_map=assets_map,
+            )
+            beats_end_ms = int(timed_beats[-1]["end_ms"]) if timed_beats else 0
+            stretched_total_ms = max(
+                composition_graph.total_duration_ms,
+                word_timeline.total_duration_ms,
+                beats_end_ms,
+            )
+            if stretched_total_ms > composition_graph.total_duration_ms:
+                composition_graph = _sync_composition_graph_duration(
+                    composition_graph,
+                    effective_spec,
+                    timed_beats,
+                    stretched_total_ms,
+                )
+
+            overlay_descriptors: list[dict[str, Any]] = []
+            for resolved_layer in composition_graph.layers:
+                overlay_plugin = self._resolve_overlay_provider(resolved_layer)
+                descriptor = overlay_plugin.build_render_descriptor(
+                    _resolved_layer_to_spec(resolved_layer)
+                )
+                descriptor["source"] = resolved_layer.source
+                descriptor["safe_zone_ok"] = resolved_layer.safe_zone_ok
+                descriptor["safe_zone_violations"] = list(resolved_layer.safe_zone_violations)
+                overlay_descriptors.append(descriptor)
 
             audio_master_plugin: Any = self.container.registry.resolve(PluginKind.AUDIO_MASTER)
             audio_filtergraph: list[str] = await asyncio.to_thread(
@@ -1475,29 +2312,38 @@ class ModularPipelineRunner:
                 export_plugin.build_export_manifest, effective_spec, composition_graph
             )
 
-            word_timeline = _rescale_word_timeline_for_atempo(
-                word_timeline, effective_spec.audio_config.post_atempo
-            )
             total_frames = max(
                 1,
-                round((composition_graph.total_duration_ms / 1000.0) * composition_graph.fps),
+                math.ceil((composition_graph.total_duration_ms / 1000.0) * composition_graph.fps),
             )
             timeline_dump = word_timeline.model_dump()
-            assets_map = await asyncio.to_thread(
-                self._build_assets_map, composition_graph, effective_spec
+            theme_pack, theme_tokens = await asyncio.to_thread(
+                _resolve_bundle_theme,
+                effective_spec,
+                config_dir=self.container.settings.resolved_config_dir(),
             )
+
+            comp_graph_dump = composition_graph.model_dump()
+
+            render_manifest: dict[str, Any] = {
+                "executed": False,
+                "render_plugin": render_plugin.manifest.id,
+                "output_mp4": None,
+                "output_bytes": 0,
+            }
 
             render_bundle: dict[str, Any] = {
                 "schema_version": "1.0",
                 "job_id": ctx.job_id,
                 "project_id": ctx.project_id,
                 "dry_run": ctx.opts.dry_run,
-                "composition_graph": composition_graph.model_dump(),
+                "composition_graph": comp_graph_dump,
                 "timeline": timeline_dump,
                 "word_timeline": timeline_dump,
                 "audio_path": str(master_audio_path),
                 "assets": assets_map,
                 "canvas": {
+                    "aspect_ratio": composition_graph.aspect_ratio,
                     "width": composition_graph.width,
                     "height": composition_graph.height,
                     "fps": composition_graph.fps,
@@ -1509,7 +2355,9 @@ class ModularPipelineRunner:
                 "lang": effective_spec.project_meta.lang,
                 "style_pack_id": effective_spec.project_meta.style_pack_id,
                 "typography_pack_id": effective_spec.project_meta.typography_pack_id,
-                "beats": [b.model_dump() for b in effective_spec.beats],
+                "theme_pack": theme_pack,
+                "theme_tokens": theme_tokens,
+                "beats": timed_beats,
                 "audio_blocks": tts_state.block_artifacts,
                 "overlay_descriptors": overlay_descriptors,
                 "audio_master_filtergraph": audio_filtergraph,
@@ -1525,6 +2373,7 @@ class ModularPipelineRunner:
                         else None
                     ),
                 },
+                "render_manifest": render_manifest,
                 "hook_ab_plan": hook_ab_plan,
                 "media_validations": preflight.media_validations,
                 "director_handoff": director_handoff,
@@ -1545,16 +2394,96 @@ class ModularPipelineRunner:
                 },
             }
 
-        await self._emit_hook(
-            HookEvent.BEFORE_RENDER,
-            {
-                "dry_run": ctx.opts.dry_run,
-                "total_frames": total_frames,
-                "overlay_count": len(overlay_descriptors),
-            },
-            ctx=ctx,
-            stage=JobStage.MEDIA_READY,
-        )
+            await self._emit_hook(
+                HookEvent.BEFORE_RENDER,
+                {
+                    "dry_run": ctx.opts.dry_run,
+                    "execute_render": ctx.opts.execute_render,
+                    "total_frames": total_frames,
+                    "overlay_count": len(overlay_descriptors),
+                },
+                ctx=ctx,
+                stage=JobStage.MEDIA_READY,
+            )
+
+            if not ctx.opts.dry_run and ctx.opts.execute_render and qa_passed:
+                await asyncio.to_thread(ctx.render_dir.mkdir, parents=True, exist_ok=True)
+                effective_audio_path, audio_copy_verified = await asyncio.to_thread(
+                    _master_live_audio_for_render,
+                    effective_spec,
+                    tts_state.block_artifacts,
+                    audio_master_plugin,
+                    composition_graph.audio_duck_windows,
+                    ctx.render_dir,
+                    master_audio_path,
+                )
+                render_bundle["audio_path"] = (
+                    str(effective_audio_path) if effective_audio_path is not None else None
+                )
+                exec_render_fn = getattr(render_plugin, "execute_render_bundle", None)
+                if not callable(exec_render_fn):
+                    raise PipelineExecutionError(
+                        f"Active render plugin '{render_plugin.manifest.id}' does not expose "
+                        "live execute_render_bundle()",
+                        status_code=400,
+                        code="live_render_unavailable",
+                    )
+                try:
+                    live_render_result = await asyncio.to_thread(
+                        _call_with_supported_kwargs,
+                        exec_render_fn,
+                        render_bundle,
+                        output_video_path,
+                        bundle_path=ctx.render_dir / "render_bundle.json",
+                        audio_path=effective_audio_path,
+                        assets_root=self.container.settings.resolved_assets_dir(),
+                        profile=self.container.settings.runtime_profile,
+                        audio_stream_copy=audio_copy_verified,
+                    )
+                except Exception as exc:
+                    await self._checkpoint_stage(
+                        ctx,
+                        "render",
+                        JobStage.FAILED,
+                        "render_failed",
+                        {
+                            "render_plugin": render_plugin.manifest.id,
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
+                    if isinstance(exc, PipelineExecutionError):
+                        raise
+                    raise PipelineExecutionError(
+                        f"Live render execution failed: {exc}",
+                        status_code=500,
+                        code="live_render_failed",
+                        details={"error_type": type(exc).__name__},
+                    ) from exc
+
+                res_dict = live_render_result if isinstance(live_render_result, dict) else {}
+                rendered_mp4 = str(res_dict.get("output_mp4") or output_video_path)
+                rendered_bytes = int(res_dict.get("bytes") or 0)
+                if rendered_bytes <= 0:
+                    mp4_candidate = Path(rendered_mp4)
+                    if mp4_candidate.is_file():
+                        rendered_bytes = mp4_candidate.stat().st_size
+
+                render_manifest.update(
+                    {
+                        "executed": True,
+                        "output_mp4": rendered_mp4,
+                        "output_bytes": rendered_bytes,
+                        "elapsed_ms": res_dict.get("elapsed_ms"),
+                        "chrome_path": res_dict.get("chrome_path"),
+                        "audio_path": (
+                            str(effective_audio_path) if effective_audio_path is not None else None
+                        ),
+                    }
+                )
+                export_manifest["output_mp4"] = rendered_mp4
+                export_manifest["output_bytes"] = rendered_bytes
+
         await self._checkpoint_stage(
             ctx,
             "render",
@@ -1564,6 +2493,9 @@ class ModularPipelineRunner:
                 "render_plugin": render_plugin.manifest.id,
                 "total_frames": total_frames,
                 "dry_run": ctx.opts.dry_run,
+                "executed": render_manifest["executed"],
+                "output_mp4": render_manifest["output_mp4"],
+                "output_bytes": render_manifest["output_bytes"],
             },
         )
         await self._checkpoint_stage(
@@ -1716,7 +2648,11 @@ class ModularPipelineRunner:
             job_id=job_id,
             project_id=project_id,
             opts=opts,
-            render_dir=self._resolve_render_dir(project_id, job_id),
+            render_dir=self._resolve_render_dir(
+                project_id,
+                job_id,
+                aspect_ratio=opts.aspect_ratio,
+            ),
         )
         preflight = await self._run_lint_and_preflight_phase(ctx)
         tts_state = await self._run_tts_phase(ctx, preflight, synthesizer=synthesizer)

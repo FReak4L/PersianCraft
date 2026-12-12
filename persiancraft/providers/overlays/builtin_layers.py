@@ -17,6 +17,12 @@ from persiancraft.core.domain import (
 
 # Universal strictest safe area on 1080x1920 vertical canvas
 _UNIVERSAL_SAFE_AREA = RectPx(x=60, y=250, width=840, height=1120)
+_ASPECT_DEFAULT_SAFE_AREAS: dict[tuple[int, int], RectPx] = {
+    (1080, 1920): _UNIVERSAL_SAFE_AREA,
+    (1920, 1080): RectPx(x=96, y=64, width=1728, height=860),
+    (1080, 1350): RectPx(x=54, y=90, width=972, height=1110),
+    (1080, 1080): RectPx(x=54, y=72, width=972, height=880),
+}
 _SAFE_ANIM_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 _SCRIPT_TAG_RE = re.compile(r"<\s*/?\s*script[^>]*>", re.IGNORECASE)
 _EVENT_HANDLER_RE = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
@@ -36,11 +42,28 @@ def _sanitize_custom_html(raw: str) -> str:
     return html.escape(stripped)
 
 
-def _check_safe_zone_ok(layer: OverlayLayerSpec) -> bool:
+def _default_safe_area_for_canvas(canvas_width: int, canvas_height: int) -> RectPx:
+    preset = _ASPECT_DEFAULT_SAFE_AREAS.get((canvas_width, canvas_height))
+    if preset is not None:
+        return preset
+    margin_x = max(16, int(round(canvas_width * 0.05)))
+    margin_y = max(16, int(round(canvas_height * 0.06)))
+    return RectPx(
+        x=margin_x,
+        y=margin_y,
+        width=max(1, canvas_width - 2 * margin_x),
+        height=max(1, canvas_height - 2 * margin_y),
+    )
+
+
+def _check_safe_zone_ok(
+    layer: OverlayLayerSpec,
+    safe_area: RectPx = _UNIVERSAL_SAFE_AREA,
+) -> bool:
     if layer.safe_zone_policy == SafeZonePolicy.EXEMPT or layer.rect is None:
         return True
     r = layer.rect
-    s = _UNIVERSAL_SAFE_AREA
+    s = safe_area
     return r.x >= s.x and r.y >= s.y and r.x2 <= s.x2 and r.y2 <= s.y2
 
 
@@ -94,9 +117,17 @@ class BuiltinOverlayProvider:
     def supported_layer_types(self) -> list[str]:
         return [t.value for t in OverlayLayerType]
 
-    def build_render_descriptor(self, layer: OverlayLayerSpec) -> dict[str, Any]:
+    def build_render_descriptor(
+        self,
+        layer: OverlayLayerSpec,
+        canvas_width: int = 1080,
+        canvas_height: int = 1920,
+        *,
+        safe_area: RectPx | None = None,
+    ) -> dict[str, Any]:
         anim_class = _sanitize_animation_class(layer.animation_preset)
-        safe_ok = _check_safe_zone_ok(layer)
+        active_safe_area = safe_area or _default_safe_area_for_canvas(canvas_width, canvas_height)
+        safe_ok = _check_safe_zone_ok(layer, active_safe_area)
         css = _base_css(layer)
         layer_id_esc = html.escape(layer.id, quote=True)
         lt = layer.layer_type
@@ -112,11 +143,12 @@ class BuiltinOverlayProvider:
             track = html.escape(
                 str(layer.props.get("track_color", "rgba(255,255,255,0.22)")), quote=True
             )
+            bar_h = layer.rect.height if layer.rect is not None else 10
             markup = (
                 f'<svg class="sc-layer sc-progress {anim_class}" data-layer-id="{layer_id_esc}" '
-                f'viewBox="0 0 1080 10" preserveAspectRatio="none">'
-                f'<rect width="1080" height="10" fill="{track}"/>'
-                f'<rect class="sc-progress-fill" width="0" height="10" fill="{fill}"/></svg>'
+                f'viewBox="0 0 {canvas_width} {bar_h}" preserveAspectRatio="none">'
+                f'<rect width="{canvas_width}" height="{bar_h}" fill="{track}"/>'
+                f'<rect class="sc-progress-fill" width="0" height="{bar_h}" fill="{fill}"/></svg>'
             )
         elif lt == OverlayLayerType.RTL_CAPTIONS:
             text = html.escape(str(layer.props.get("text", "")))
@@ -127,9 +159,9 @@ class BuiltinOverlayProvider:
         elif lt == OverlayLayerType.SAFE_ZONE_MASK:
             markup = (
                 f'<svg class="sc-layer sc-safe-mask {anim_class}" data-layer-id="{layer_id_esc}" '
-                f'viewBox="0 0 1080 1920">'
-                f'<rect x="{_UNIVERSAL_SAFE_AREA.x}" y="{_UNIVERSAL_SAFE_AREA.y}" '
-                f'width="{_UNIVERSAL_SAFE_AREA.width}" height="{_UNIVERSAL_SAFE_AREA.height}" '
+                f'viewBox="0 0 {canvas_width} {canvas_height}">'
+                f'<rect x="{active_safe_area.x}" y="{active_safe_area.y}" '
+                f'width="{active_safe_area.width}" height="{active_safe_area.height}" '
                 f'fill="none" stroke="#22C55E" stroke-width="4" stroke-dasharray="12 8"/></svg>'
             )
         elif lt == OverlayLayerType.CTA_ENDCARD:
@@ -221,9 +253,17 @@ class SponsorAdOverlayProvider:
     def supported_layer_types(self) -> list[str]:
         return [t.value for t in self._SUPPORTED]
 
-    def build_render_descriptor(self, layer: OverlayLayerSpec) -> dict[str, Any]:
+    def build_render_descriptor(
+        self,
+        layer: OverlayLayerSpec,
+        canvas_width: int = 1080,
+        canvas_height: int = 1920,
+        *,
+        safe_area: RectPx | None = None,
+    ) -> dict[str, Any]:
         anim_class = _sanitize_animation_class(layer.animation_preset)
-        safe_ok = _check_safe_zone_ok(layer)
+        active_safe_area = safe_area or _default_safe_area_for_canvas(canvas_width, canvas_height)
+        safe_ok = _check_safe_zone_ok(layer, active_safe_area)
         css = _base_css(layer)
         layer_id_esc = html.escape(layer.id, quote=True)
         sponsor = html.escape(str(layer.props.get("sponsor_name", "Sponsor")))

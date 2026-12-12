@@ -112,5 +112,12 @@
       "severity": "WARN",
       "strict_homograph_check": false
     }
+  },
+  "format_profiles": {
+    "longform": {
+      "max_total_duration_ms": 1800000,
+      "max_chars_per_request": 25000,
+      "max_beat_pause_ms": 15000
+    }
   }
 }

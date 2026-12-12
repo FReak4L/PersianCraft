@@ -2,7 +2,7 @@
 <html lang="fa" dir="rtl">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=1080, height=1920, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>PersianCraft Studio Render Stage</title>
     <link rel="stylesheet" href="./captions_rtl.css" />
   </head>
@@ -29,172 +29,242 @@
     </svg>
 
     <main id="sc-stage" dir="rtl">
-      <canvas id="sc-canvas" width="1080" height="1920"></canvas>
+      <div
+        id="sc-scene-outgoing"
+        class="sc-scene-slot sc-scene-layer sc-scene-layer--outgoing"
+        dir="rtl"
+        hidden
+      >
+        <canvas id="sc-canvas-outgoing" class="sc-scene-canvas" width="1080" height="1920"></canvas>
+        <div id="sc-scene-dom-outgoing" class="sc-scene-dom" dir="rtl"></div>
+      </div>
+      <div
+        id="sc-scene-incoming"
+        class="sc-scene-slot sc-scene-layer sc-scene-layer--incoming"
+        dir="rtl"
+      >
+        <canvas id="sc-canvas" class="sc-scene-canvas" width="1080" height="1920"></canvas>
+        <div id="sc-scene-root" class="sc-scene-root sc-scene-dom" dir="rtl"></div>
+      </div>
       <div id="sc-overlay-root" dir="rtl"></div>
     </main>
 
     <script type="module">
-      import { evaluateSpringAt, quantizeOnTwos } from "../engine/spring.mjs";
-      import { solveTwoBoneIK } from "../engine/ik2bone.mjs";
-      import { evaluateEyeState } from "../engine/eye_fsm.mjs";
+      import {
+        computeTransitionAlpha,
+        getSceneRenderer,
+        normalizeTheme,
+        resolveActiveBeat,
+      } from "../scenes/registry.mjs";
       import { renderCompositionLayers } from "./overlays.js";
 
+      const SAFE_CSS_VAR_NAME_RE = /^--sc-[a-z0-9-]+$/;
+      const UNSAFE_CSS_VALUE_RE =
+        /[;{}<>\\]|url\s*\(|expression\s*\(|@import|javascript:|\/\*|\*\/|[\r\n\0]/i;
+
+      const outSlot = document.getElementById("sc-scene-outgoing");
+      const outCanvas = document.getElementById("sc-canvas-outgoing");
+      const outCtx = outCanvas.getContext("2d");
+      const outDom = document.getElementById("sc-scene-dom-outgoing");
+      const inSlot = document.getElementById("sc-scene-incoming");
       const canvas = document.getElementById("sc-canvas");
       const ctx = canvas.getContext("2d");
+      const sceneRoot = document.getElementById("sc-scene-root");
       const overlayRoot = document.getElementById("sc-overlay-root");
 
       const stageState = {
         bundle: null,
         graph: null,
         timeline: null,
+        beats: [],
+        theme: normalizeTheme(null, null),
         seed: 42,
+        appliedCssVarKeys: [],
       };
 
       /**
-       * Draw deterministic blueprint background + procedural 2-bone IK puppet on `#sc-canvas`.
-       * Uses quantized on-twos motion + spring physics + deterministic eye FSM.
-       * @param {number} timeMs
+       * Clear a DOM container without using `innerHTML`.
+       * @param {HTMLElement | null} el
        */
-      function renderProceduralCanvas(timeMs) {
-        if (!ctx) {
+      function clearElement(el) {
+        if (!el) {
           return;
         }
-        const width = canvas.width;
-        const height = canvas.height;
-        const graph = stageState.graph || { width: 1080, height: 1920, fps: 60, total_duration_ms: 10000 };
-        const fps = Number(graph.fps || 60);
-        const timeSec = Math.max(0, Number(timeMs || 0)) / 1000;
-        const puppetTimeSec = quantizeOnTwos(timeSec, Math.min(30, fps));
-
-        // 1. Deterministic blueprint gradient & subtle drafting grid
-        const bg = ctx.createLinearGradient(0, 0, 0, height);
-        bg.addColorStop(0, "#0b1930");
-        bg.addColorStop(0.55, "#0f2744");
-        bg.addColorStop(1, "#071120");
-        ctx.fillStyle = bg;
-        ctx.fillRect(0, 0, width, height);
-
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.08)";
-        ctx.lineWidth = 1;
-        const gridStep = 60;
-        ctx.beginPath();
-        for (let x = 0; x <= width; x += gridStep) {
-          ctx.moveTo(x, 0);
-          ctx.lineTo(x, height);
-        }
-        for (let y = 0; y <= height; y += gridStep) {
-          ctx.moveTo(0, y);
-          ctx.lineTo(width, y);
-        }
-        ctx.stroke();
-
-        // 2. Entrance spring bounce & quantized puppet rig
-        const entry = evaluateSpringAt({
-          from: 180,
-          to: 0,
-          timeSec: puppetTimeSec,
-          stiffness: 180,
-          damping: 20,
-          mass: 1,
-          fps: 30,
-        });
-
-        const puppetCfg = stageState.bundle?.puppet || {};
-        if (puppetCfg.enabled === false) {
+        if (typeof el.replaceChildren === "function") {
+          el.replaceChildren();
           return;
         }
-
-        const cx = 540;
-        const bodyY = 1040 + entry.value + Math.sin(puppetTimeSec * 2.4) * 6;
-        const headY = bodyY - 210;
-
-        // Torso
-        ctx.fillStyle = "#1e293b";
-        ctx.strokeStyle = "#38bdf8";
-        ctx.lineWidth = 5;
-        ctx.beginPath();
-        ctx.roundRect(cx - 120, bodyY - 90, 240, 260, 48);
-        ctx.fill();
-        ctx.stroke();
-
-        // Two-bone IK gesture arm
-        const shoulder = { x: cx + 110, y: bodyY - 30 };
-        const handTarget = {
-          x: cx + 235 + Math.cos(puppetTimeSec * 2.2) * 32,
-          y: bodyY - 90 + Math.sin(puppetTimeSec * 3.1) * 44,
-        };
-        const ik = solveTwoBoneIK({
-          root: shoulder,
-          target: handTarget,
-          len1: 125,
-          len2: 115,
-          bendDir: 1,
-        });
-
-        ctx.strokeStyle = "#e2e8f0";
-        ctx.lineWidth = 18;
-        ctx.lineCap = "round";
-        ctx.lineJoin = "round";
-        ctx.beginPath();
-        ctx.moveTo(shoulder.x, shoulder.y);
-        ctx.lineTo(ik.elbow.x, ik.elbow.y);
-        ctx.lineTo(ik.end.x, ik.end.y);
-        ctx.stroke();
-
-        // Head
-        ctx.fillStyle = "#f8fafc";
-        ctx.strokeStyle = "#0f172a";
-        ctx.lineWidth = 6;
-        ctx.beginPath();
-        ctx.arc(cx, headY, 108, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-
-        // Deterministic Eye FSM
-        const emotion = String(puppetCfg.emotion || "neutral");
-        const eye = evaluateEyeState({
-          timeMs,
-          emotion,
-          targetGazeX: Math.sin(puppetTimeSec * 0.9) * 0.35,
-          targetGazeY: -0.05,
-          seed: stageState.seed,
-        });
-
-        const eyeOffsets = [-38, 38];
-        for (const ox of eyeOffsets) {
-          const ex = cx + ox;
-          const ey = headY - 12;
-          const eyeH = Math.max(2, 22 * eye.openness);
-
-          ctx.fillStyle = "#0f172a";
-          ctx.beginPath();
-          ctx.ellipse(ex, ey, 16, eyeH, 0, 0, Math.PI * 2);
-          ctx.fill();
-
-          if (eye.openness > 0.25) {
-            ctx.fillStyle = "#ffffff";
-            ctx.beginPath();
-            ctx.arc(ex + eye.pupilX * 5 - 3, ey + eye.pupilY * 4 - 4, 4.5, 0, Math.PI * 2);
-            ctx.fill();
-          }
-
-          // Eyebrow
-          ctx.save();
-          ctx.translate(ex, ey - 32);
-          const tiltSign = ox < 0 ? 1 : -1;
-          ctx.rotate((tiltSign * eye.browTiltDeg * Math.PI) / 180);
-          ctx.strokeStyle = "#0f172a";
-          ctx.lineWidth = 7;
-          ctx.beginPath();
-          ctx.moveTo(-18, 0);
-          ctx.lineTo(18, 0);
-          ctx.stroke();
-          ctx.restore();
+        while (el.firstChild) {
+          el.removeChild(el.firstChild);
         }
       }
 
       /**
-       * Load a PersianCraft render bundle containing `composition_graph` and optional `word_timeline`.
+       * Validate a `--sc-*` CSS custom property key and value before injecting into `:root`.
+       * @param {string} key
+       * @param {unknown} value
+       * @returns {string | null}
+       */
+      function sanitizeCssCustomProperty(key, value) {
+        if (typeof key !== "string" || !SAFE_CSS_VAR_NAME_RE.test(key)) {
+          return null;
+        }
+        if (typeof value !== "string" && typeof value !== "number") {
+          return null;
+        }
+        const str = String(value).trim();
+        if (!str || str.length > 160 || UNSAFE_CSS_VALUE_RE.test(str)) {
+          return null;
+        }
+        return str;
+      }
+
+      /**
+       * Apply validated `--sc-width`, `--sc-height`, and ThemePackV2 CSS custom properties.
+       * @param {number} width
+       * @param {number} height
+       * @param {Record<string, unknown>} rawVars
+       */
+      function applyStageCssVars(width, height, rawVars) {
+        const rootStyle = document.documentElement.style;
+        for (const prevKey of stageState.appliedCssVarKeys) {
+          rootStyle.removeProperty(prevKey);
+        }
+        stageState.appliedCssVarKeys = [];
+
+        rootStyle.setProperty("--sc-width", `${width}px`);
+        rootStyle.setProperty("--sc-height", `${height}px`);
+
+        if (!rawVars || typeof rawVars !== "object") {
+          return;
+        }
+        for (const [key, rawVal] of Object.entries(rawVars)) {
+          if (key === "--sc-width" || key === "--sc-height") {
+            continue;
+          }
+          const safeVal = sanitizeCssCustomProperty(key, rawVal);
+          if (safeVal !== null) {
+            rootStyle.setProperty(key, safeVal);
+            stageState.appliedCssVarKeys.push(key);
+          }
+        }
+      }
+
+      /**
+       * Render active polymorphic scene (and optional outgoing transition scene) deterministically.
+       * Each scene renders its Canvas2D and DOM together inside its dedicated `.sc-scene-slot`
+       * so incoming canvas+DOM cleanly covers outgoing canvas+DOM during wipes, slides, and crossfades.
+       * @param {number} timeMs
+       */
+      function renderStageScene(timeMs) {
+        const graph = stageState.graph || {
+          width: 1080,
+          height: 1920,
+          fps: 60,
+          total_duration_ms: 5000,
+        };
+        const width = Number(canvas.width || graph.width || 1080);
+        const height = Number(canvas.height || graph.height || 1920);
+        const fps = Number(graph.fps || 60);
+        const totalDurationMs = Number(graph.total_duration_ms || 5000);
+
+        const resolved = resolveActiveBeat(stageState.beats, timeMs, totalDurationMs);
+        clearElement(outDom);
+        clearElement(sceneRoot);
+
+        if (outCtx) {
+          outCtx.setTransform(1, 0, 0, 1, 0, 0);
+          outCtx.clearRect(0, 0, width, height);
+        }
+        if (ctx) {
+          ctx.setTransform(1, 0, 0, 1, 0, 0);
+          ctx.clearRect(0, 0, width, height);
+        }
+
+        const bundleAssets =
+          stageState.bundle &&
+          stageState.bundle.assets &&
+          typeof stageState.bundle.assets === "object" &&
+          !Array.isArray(stageState.bundle.assets)
+            ? stageState.bundle.assets
+            : {};
+
+        const baseState = {
+          width,
+          height,
+          fps,
+          timeMs,
+          theme: stageState.theme,
+          timeline: stageState.timeline,
+          bundle: stageState.bundle,
+          bundleAssets,
+          seed: stageState.seed,
+        };
+
+        if (resolved.inTransition && resolved.previousBeat) {
+          const tr = computeTransitionAlpha(
+            resolved.localTimeMs,
+            resolved.transitionIn,
+            resolved.transitionMs,
+            { fps },
+          );
+
+          outSlot.hidden = false;
+          outSlot.style.display = "";
+          outSlot.style.opacity = String(tr.outgoingAlpha);
+          outSlot.style.transform = tr.outgoingTransform;
+          outSlot.style.clipPath = tr.outgoingClipPath;
+
+          inSlot.style.opacity = String(tr.incomingAlpha);
+          inSlot.style.transform = tr.incomingTransform;
+          inSlot.style.clipPath = tr.incomingClipPath;
+
+          const outRenderer = getSceneRenderer(resolved.previousBeat.scene_type);
+          const inRenderer = getSceneRenderer(resolved.beat.scene_type);
+
+          outRenderer(outCtx, outDom, {
+            ...baseState,
+            beat: resolved.previousBeat,
+            localTimeMs: resolved.prevLocalTimeMs,
+            durationMs: resolved.prevDurationMs,
+            progress: resolved.prevProgress,
+          });
+          inRenderer(ctx, sceneRoot, {
+            ...baseState,
+            beat: resolved.beat,
+            localTimeMs: resolved.localTimeMs,
+            durationMs: resolved.durationMs,
+            progress: resolved.progress,
+          });
+
+          return resolved;
+        }
+
+        outSlot.hidden = true;
+        outSlot.style.display = "none";
+        outSlot.style.opacity = "0";
+        outSlot.style.transform = "none";
+        outSlot.style.clipPath = "none";
+
+        inSlot.style.opacity = "1";
+        inSlot.style.transform = "none";
+        inSlot.style.clipPath = "none";
+
+        const renderer = getSceneRenderer(resolved.beat.scene_type);
+        renderer(ctx, sceneRoot, {
+          ...baseState,
+          beat: resolved.beat,
+          localTimeMs: resolved.localTimeMs,
+          durationMs: resolved.durationMs,
+          progress: resolved.progress,
+        });
+
+        return resolved;
+      }
+
+      /**
+       * Load a PersianCraft render bundle containing `composition_graph`, optional `beats`,
+       * optional `theme_tokens` / `theme_pack`, and optional `word_timeline`.
        * @param {object} bundle
        */
       window.__PERSIANCRAFT_LOAD__ = function persiancraftLoad(bundle) {
@@ -234,18 +304,39 @@
         stageState.timeline = safeBundle.word_timeline || safeBundle.timeline || null;
         stageState.seed = Number.isFinite(safeBundle.seed) ? Number(safeBundle.seed) : 42;
 
+        const rawBeats = Array.isArray(safeBundle.beats)
+          ? safeBundle.beats
+          : Array.isArray(safeBundle.scenes)
+            ? safeBundle.scenes
+            : Array.isArray(stageState.graph.beats)
+              ? stageState.graph.beats
+              : [];
+        stageState.beats = rawBeats;
+
+        const rawThemePack = safeBundle.theme_pack ?? safeBundle.theme ?? null;
+        const normalizedTheme = normalizeTheme(rawThemePack, safeBundle.theme_tokens);
+        stageState.theme = normalizedTheme;
+
         const w = Number(stageState.graph.width || 1080);
         const h = Number(stageState.graph.height || 1920);
         if (canvas.width !== w || canvas.height !== h) {
           canvas.width = w;
           canvas.height = h;
         }
+        if (outCanvas.width !== w || outCanvas.height !== h) {
+          outCanvas.width = w;
+          outCanvas.height = h;
+        }
+        applyStageCssVars(w, h, normalizedTheme.css_vars);
 
         const initial = window.__PERSIANCRAFT_SEEK__(0);
         return {
           ok: true,
+          width: w,
+          height: h,
           totalDurationMs: Number(stageState.graph.total_duration_ms || 0),
           fps: Number(stageState.graph.fps || 60),
+          beatCount: stageState.beats.length,
           layerCount: Array.isArray(stageState.graph.layers) ? stageState.graph.layers.length : 0,
           initial,
         };
@@ -257,7 +348,7 @@
        */
       window.__PERSIANCRAFT_SEEK__ = function persiancraftSeek(timeMs) {
         const safeTimeMs = Math.max(0, Number(timeMs || 0));
-        renderProceduralCanvas(safeTimeMs);
+        const resolved = renderStageScene(safeTimeMs);
         const overlayResult = renderCompositionLayers(
           overlayRoot,
           stageState.graph,
@@ -267,6 +358,8 @@
         return {
           ok: true,
           timeMs: safeTimeMs,
+          activeBeatId: resolved.beat.id,
+          sceneType: resolved.beat.scene_type,
           activeLayers: overlayResult.renderedIds,
         };
       };

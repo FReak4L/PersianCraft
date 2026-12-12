@@ -1,0 +1,51 @@
+{
+  "schema_version": "2.0",
+  "id": "editorial_noir_gold",
+  "name": "Editorial Noir Gold",
+  "description": "Cinematic dark-room documentary aesthetic with warm champagne gold highlights and refined serif-inspired contrast",
+  "family": "editorial_cinema",
+  "primitives": {
+    "color": {
+      "noir_950": { "$value": "#0B0A09", "$type": "color" },
+      "noir_900": { "$value": "#141210", "$type": "color" },
+      "noir_800": { "$value": "#1E1A16", "$type": "color" },
+      "noir_700": { "$value": "#2C2620", "$type": "color" },
+      "gold_400": { "$value": "#D4AF37", "$type": "color" },
+      "amber_300": { "$value": "#F3D37A", "$type": "color" },
+      "ivory_50": { "$value": "#FAF6EE", "$type": "color" },
+      "stone_300": { "$value": "#BDB2A4", "$type": "color" },
+      "ink_950": { "$value": "#0D0B09", "$type": "color" }
+    }
+  },
+  "semantic": {
+    "bg": { "$value": "{primitives.color.noir_950}", "$type": "color" },
+    "bg_end": { "$value": "{primitives.color.noir_900}", "$type": "color" },
+    "surface": { "$value": "{primitives.color.noir_800}", "$type": "color" },
+    "elevated": { "$value": "{primitives.color.noir_700}", "$type": "color" },
+    "primary": { "$value": "{primitives.color.gold_400}", "$type": "color" },
+    "accent": { "$value": "{primitives.color.amber_300}", "$type": "color" },
+    "text_primary": { "$value": "{primitives.color.ivory_50}", "$type": "color" },
+    "text_muted": { "$value": "{primitives.color.stone_300}", "$type": "color" },
+    "active_word": { "$value": "{primitives.color.gold_400}", "$type": "color" },
+    "active_ink": { "$value": "{primitives.color.ink_950}", "$type": "color" },
+    "border": { "$value": "#3D3429", "$type": "color" },
+    "radius_md": { "$value": 10, "$type": "dimension" }
+  },
+  "canvas_effects": {
+    "grain_opacity": 0.14,
+    "vignette": 0.42
+  },
+  "motion": {
+    "default_transition": "crossfade",
+    "easing": "cubic-bezier(0.22, 1, 0.36, 1)",
+    "spring_stiffness": 180,
+    "spring_damping": 26,
+    "duration_ms": 480,
+    "camera_presets": ["static", "slow_push_105", "noir_pan_rtl", "editorial_closeup"]
+  },
+  "captions": {
+    "font_headline": "Lalezar, Vazirmatn, sans-serif",
+    "font_caption": "Vazirmatn, sans-serif",
+    "style": "gold_bar"
+  }
+}
