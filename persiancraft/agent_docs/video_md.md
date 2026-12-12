@@ -52,7 +52,7 @@ Each bullet is `- key: value`. Only these keys exist:
 | `visual_mode` | `vector_motion` · `hero_art` · `real_photo` · `user_upload` | `vector_motion` |
 | `transition_in` | `cut` · `crossfade` · `slide_rtl` · `zoom_through` · `wipe` | capsule default |
 | `transition_ms` | integer 0–1200 | 0 for `cut` |
-| `tone_tag` | tone id for this beat | none |
+| `tone_tag` | beat tone label (preset id recommended; non-presets warn in lint) | none |
 | `camera_preset` | camera move name | `static` |
 | `speaker_id`, `voice_id_override` | voice routing (operator ids) | `narrator` |
 | `is_hook` | `true` / `false` (or use `[hook]` in the header) | false |
@@ -70,6 +70,19 @@ Each bullet is `- key: value`. Only these keys exist:
 | `comic_drama` | `headline`, `speaker`, `sfx_text`, `panels: [{"caption","speaker","sfx_text","tone"}]` |
 | `photo_kenburns` | `headline`, `caption`, `credit` (images only via declared assets) |
 | `kinetic_typo` | `headline`, `text`, `highlight_words: [...]` |
+
+## What the parser repairs for you, and what it refuses
+
+Every repair is listed in `input_repairs` in the `project_create_or_update` result.
+
+| You wrote | Result |
+|---|---|
+| `- duration:`, `- caption:`, `- text:`, `- narration:`, `- scene:`, `- tone:`, `- transition:`, `- camera:`, `- props:` | read as the canonical key, reported |
+| `aspect:`, `style:`, `genre:` in frontmatter | read as `aspect_ratio`, `style_pack_id`, `capsule`, reported |
+| Arabic `ي` / `ك`, Arabic digits `٠-٩` (lang `fa`) | folded to `ی` / `ک` / `۰-۹`, reported |
+| `می شود`, `نمی دانم`, `کتاب ها`, `رنگ های` (lang `fa`) | half-space inserted, reported |
+| `tone_id` without `audio_config` | the tone's voice settings are applied (explicit values win) |
+| any other unknown key, `scene_type` or frontmatter `tone_id` | refused with "Did you mean …?" and the allowed list |
 
 ## Writing rules that keep quality high
 
