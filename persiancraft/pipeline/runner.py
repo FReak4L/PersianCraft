@@ -8,6 +8,7 @@ import hashlib
 import importlib
 import inspect
 import json
+import logging
 import math
 import os
 import re
@@ -68,6 +69,7 @@ from persiancraft.providers.voice.elevenlabs_rest import (
 )
 
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+logger = logging.getLogger(__name__)
 
 _SPONSOR_OVERLAY_TYPES: frozenset[OverlayLayerType] = frozenset(
     {
@@ -1017,6 +1019,7 @@ class ModularPipelineRunner:
         self._preview_dispatcher = preview_dispatcher
         self._job_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._cache_key_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
+        self._active_job_ids: set[str] = set()
 
     def get_job_events(self, job_id: str) -> list[dict[str, Any]]:
         """Return a copy of all redacted events recorded for `job_id` for SSE replay."""
@@ -2597,6 +2600,7 @@ class ModularPipelineRunner:
                 stage=JobStage.MEDIA_READY,
             )
 
+            render_checkpointed = False
             if not ctx.opts.dry_run and ctx.opts.execute_render and qa_passed:
                 await asyncio.to_thread(ctx.render_dir.mkdir, parents=True, exist_ok=True)
                 effective_audio_path, audio_copy_verified = await asyncio.to_thread(
@@ -2675,6 +2679,48 @@ class ModularPipelineRunner:
                 export_manifest["output_mp4"] = rendered_mp4
                 export_manifest["output_bytes"] = rendered_bytes
 
+                await self._checkpoint_stage(
+                    ctx,
+                    "render",
+                    JobStage.RENDERED,
+                    "rendered",
+                    {
+                        "render_plugin": render_plugin.manifest.id,
+                        "total_frames": total_frames,
+                        "dry_run": ctx.opts.dry_run,
+                        "executed": render_manifest["executed"],
+                        "output_mp4": render_manifest["output_mp4"],
+                        "output_bytes": render_manifest["output_bytes"],
+                    },
+                )
+                render_checkpointed = True
+
+                async def _checkpoint_finalize_media_qa_failed() -> None:
+                    try:
+                        await self._checkpoint_stage(
+                            ctx,
+                            "finalize",
+                            JobStage.FAILED,
+                            "pipeline_failed",
+                            {
+                                "dry_run": ctx.opts.dry_run,
+                                "qa_passed": False,
+                                "disclosure_persisted": False,
+                                "blocks_total": len(preflight.blocks),
+                                "blocks_cached": tts_state.blocks_cached,
+                                "blocks_synthesized": tts_state.blocks_synthesized,
+                                "credits_estimated": preflight.uncached_credits,
+                                "credits_spent": tts_state.credits_spent,
+                                "code": "media_qa_failed",
+                            },
+                        )
+                    except Exception as finalize_exc:
+                        logger.warning(
+                            "Failed to checkpoint finalize FAILED for job '%s': %s",
+                            ctx.job_id,
+                            finalize_exc,
+                        )
+
                 # Post-render media QA: measure the actual file and write a signed receipt.
                 try:
                     media_receipt = await _run_in_thread_held_until_settled(
@@ -2712,23 +2758,7 @@ class ModularPipelineRunner:
                         "media_qa_failed",
                         err_details,
                     )
-                    await self._checkpoint_stage(
-                        ctx,
-                        "finalize",
-                        JobStage.FAILED,
-                        "pipeline_failed",
-                        {
-                            "dry_run": ctx.opts.dry_run,
-                            "qa_passed": False,
-                            "disclosure_persisted": False,
-                            "blocks_total": len(preflight.blocks),
-                            "blocks_cached": tts_state.blocks_cached,
-                            "blocks_synthesized": tts_state.blocks_synthesized,
-                            "credits_estimated": preflight.uncached_credits,
-                            "credits_spent": tts_state.credits_spent,
-                            "code": "media_qa_failed",
-                        },
-                    )
+                    await _checkpoint_finalize_media_qa_failed()
                     if isinstance(exc, PipelineExecutionError):
                         exc.details = {
                             "run_credits_spent": tts_state.credits_spent,
@@ -2766,23 +2796,7 @@ class ModularPipelineRunner:
                         "media_qa_failed",
                         fail_details,
                     )
-                    await self._checkpoint_stage(
-                        ctx,
-                        "finalize",
-                        JobStage.FAILED,
-                        "pipeline_failed",
-                        {
-                            "dry_run": ctx.opts.dry_run,
-                            "qa_passed": False,
-                            "disclosure_persisted": False,
-                            "blocks_total": len(preflight.blocks),
-                            "blocks_cached": tts_state.blocks_cached,
-                            "blocks_synthesized": tts_state.blocks_synthesized,
-                            "credits_estimated": preflight.uncached_credits,
-                            "credits_spent": tts_state.credits_spent,
-                            "code": "media_qa_failed",
-                        },
-                    )
+                    await _checkpoint_finalize_media_qa_failed()
                     raise PipelineExecutionError(
                         "Rendered video failed media QA: "
                         + ", ".join(media_receipt["failed_ids"]),
@@ -2807,20 +2821,21 @@ class ModularPipelineRunner:
                         media_summary,
                     )
 
-        await self._checkpoint_stage(
-            ctx,
-            "render",
-            JobStage.RENDERED,
-            "rendered",
-            {
-                "render_plugin": render_plugin.manifest.id,
-                "total_frames": total_frames,
-                "dry_run": ctx.opts.dry_run,
-                "executed": render_manifest["executed"],
-                "output_mp4": render_manifest["output_mp4"],
-                "output_bytes": render_manifest["output_bytes"],
-            },
-        )
+        if not render_checkpointed:
+            await self._checkpoint_stage(
+                ctx,
+                "render",
+                JobStage.RENDERED,
+                "rendered",
+                {
+                    "render_plugin": render_plugin.manifest.id,
+                    "total_frames": total_frames,
+                    "dry_run": ctx.opts.dry_run,
+                    "executed": render_manifest["executed"],
+                    "output_mp4": render_manifest["output_mp4"],
+                    "output_bytes": render_manifest["output_bytes"],
+                },
+            )
         await self._checkpoint_stage(
             ctx,
             "master",
@@ -2967,19 +2982,30 @@ class ModularPipelineRunner:
                 status_code=422,
                 code="invalid_job_id",
             )
-        ctx = _RunContext(
-            job_id=job_id,
-            project_id=project_id,
-            opts=opts,
-            render_dir=self._resolve_render_dir(
-                project_id,
-                job_id,
-                aspect_ratio=opts.aspect_ratio,
-            ),
-        )
-        preflight = await self._run_lint_and_preflight_phase(ctx)
-        tts_state = await self._run_tts_phase(ctx, preflight, synthesizer=synthesizer)
-        return await self._run_compose_render_qa_export_phase(ctx, preflight, tts_state)
+        if job_id in self._active_job_ids:
+            raise PipelineExecutionError(
+                f"Job '{job_id}' is already running",
+                status_code=409,
+                code="job_already_running",
+                details={"job_id": job_id},
+            )
+        self._active_job_ids.add(job_id)
+        try:
+            ctx = _RunContext(
+                job_id=job_id,
+                project_id=project_id,
+                opts=opts,
+                render_dir=self._resolve_render_dir(
+                    project_id,
+                    job_id,
+                    aspect_ratio=opts.aspect_ratio,
+                ),
+            )
+            preflight = await self._run_lint_and_preflight_phase(ctx)
+            tts_state = await self._run_tts_phase(ctx, preflight, synthesizer=synthesizer)
+            return await self._run_compose_render_qa_export_phase(ctx, preflight, tts_state)
+        finally:
+            self._active_job_ids.discard(job_id)
 
     def approve_hero(
         self,

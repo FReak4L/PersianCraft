@@ -959,5 +959,238 @@ async def test_runner_replaces_stale_finalize_checkpoint_on_same_job_rerun(
             ("fixed_job_id", "finalize"),
         )
         assert row3 is not None and row3["stage"] == JobStage.EXPORTED.value
+
+        # (g) Exception-path rerun after initial PASS replaces finalize: EXPORTED -> FAILED
+        state["verdict"] = "BOOM"
+
+        def _boom_qa(_path: Path, _expect: MediaExpectations, **_kw: Any) -> dict[str, Any]:
+            if state["verdict"] == "BOOM":
+                raise RuntimeError("boom during qa")
+            return _stub_qa(_path, _expect, **_kw)
+
+        monkeypatch.setattr(runner_mod, "run_media_qa", _boom_qa)
+        with pytest.raises(PipelineExecutionError) as exc_boom:
+            await toolset.runner.run("qa_rerun", opts, synthesizer=_synth)
+        assert exc_boom.value.code == "media_qa_failed"
+        assert disclosure_calls == 1
+        row4 = container.db._fetch_one(
+            "SELECT stage FROM job_steps WHERE job_id = ? AND step_key = ?",
+            ("fixed_job_id", "finalize"),
+        )
+        assert row4 is not None and row4["stage"] == JobStage.FAILED.value
+    finally:
+        await container.aclose()
+
+
+def test_video_duration_used_for_black_ratio_and_zero_byte_fails_verifiable_and_symlink_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # (a) Longer container/audio duration vs 6s video stream -> black_ratio uses video_duration_s
+    dummy = tmp_path / "mismatched.mp4"
+    dummy.write_bytes(b"mp4")
+    probe_payload = {
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": 1080,
+                "height": 1920,
+                "avg_frame_rate": "30/1",
+                "duration": "6.0",
+            },
+            {"codec_type": "audio", "codec_name": "aac", "sample_rate": 48000, "channels": 2},
+        ],
+        "format": {"duration": "12.0"},
+    }
+    monkeypatch.setattr(
+        media_qa,
+        "_run",
+        lambda _cmd: subprocess.CompletedProcess([], 0, json.dumps(probe_payload), ""),
+    )
+    probed = probe_media(dummy, "ffprobe")
+    assert probed["duration_s"] == 12.0
+    assert probed["video_duration_s"] == 6.0
+
+    seen_durations: list[float] = []
+
+    def _fake_measure_video(_p: Path, _bin: str, dur: float) -> dict[str, Any]:
+        seen_durations.append(dur)
+        return {"black_longest_s": 0.0, "black_ratio": 0.0, "freeze_longest_s": 0.0}
+
+    monkeypatch.setattr(media_qa, "measure_video", _fake_measure_video)
+    monkeypatch.setattr(media_qa, "probe_media", lambda _p, _b: probed)
+    monkeypatch.setattr(media_qa.shutil, "which", lambda name: f"/usr/bin/{name}")
+    run_media_qa(dummy, MediaExpectations(1080, 1920, 30.0, 12.0, target_lufs=None))
+    assert seen_durations == [6.0]
+
+    # (c) Zero-byte existing file -> verdict == FAIL (even without ffmpeg/ffprobe) and verifies
+    zero = tmp_path / "empty.mp4"
+    zero.write_bytes(b"")
+    monkeypatch.setattr(media_qa.shutil, "which", lambda _name: None)
+    zero_receipt = run_media_qa(zero, _expect(), ffmpeg_bin=None, ffprobe_bin=None)
+    assert zero_receipt["verdict"] == "FAIL"
+    assert zero_receipt["failed_ids"] == ["file_exists"]
+    assert zero_receipt["artifact"]["bytes"] == 0
+    assert len(zero_receipt["artifact"]["sha256"]) == 64
+    zero_path = write_receipt(zero_receipt, tmp_path / "zero.qa_receipt.json")
+    assert verify_receipt(zero_path) == (True, [])
+
+    # (b) Symlink self-loop handled cleanly by verify_receipt with expected_artifact
+    loop = tmp_path / "loop.mp4"
+    loop.symlink_to(loop)
+    loop_receipt: dict[str, Any] = {
+        "schema": RECEIPT_SCHEMA,
+        "created_utc": datetime.now(UTC).isoformat(),
+        "artifact": {"path": str(loop), "bytes": 1, "sha256": "abc"},
+        "verdict": "PASS",
+    }
+    loop_receipt["receipt_sha256"] = _canonical_sha256(loop_receipt)
+    loop_rpath = write_receipt(loop_receipt, tmp_path / "loop.json")
+    ok_loop, problems_loop = verify_receipt(loop_rpath, expected_artifact=dummy)
+    assert ok_loop is False
+    assert any("artifact missing" in p or "unreadable artifact" in p for p in problems_loop)
+
+    def _raise_runtime_loop(_self: Path) -> Path:
+        raise RuntimeError("Symlink loop")
+
+    monkeypatch.setattr(Path, "resolve", _raise_runtime_loop)
+    ok_rt, problems_rt = verify_receipt(loop_rpath, expected_artifact=dummy)
+    assert ok_rt is False
+    assert any("unreadable artifact" in p for p in problems_rt)
+
+
+async def test_runner_concurrency_guard_render_checkpoint_and_finalize_error_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import AudioBlockSpec, JobStage, PluginKind
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.mcp_server import PersianCraftMcpToolset
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.pipeline.runner import PipelineExecutionError, PipelineRunOptions
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+    attempt = {"n": 0}
+
+    def _render(_bundle: dict[str, Any], output_mp4: Path, **_kwargs: Any) -> dict[str, Any]:
+        attempt["n"] += 1
+        target = output_mp4.parent / f"attempt_{attempt['n']}.mp4"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(f"mp4-{attempt['n']}".encode())
+        return {"output_mp4": str(target), "bytes": target.stat().st_size}
+
+    monkeypatch.setattr(render_plugin, "execute_render_bundle", _render)
+    monkeypatch.setattr(
+        render_plugin, "healthcheck", lambda: {"ok": True, "live_render_ready": True}
+    )
+    monkeypatch.setattr(
+        runner_mod, "_master_live_audio_for_render", lambda *_a, **_kw: (None, False)
+    )
+
+    def _synth(block: AudioBlockSpec) -> dict[str, Any]:
+        return {
+            "audio_bytes": b"fLaC\x00\x00\x00\x22" + f"blk-{block.block_index}".encode(),
+            "alignment": {
+                "characters": list("تست"),
+                "character_start_times_seconds": [0.0, 0.1, 0.2],
+                "character_end_times_seconds": [0.1, 0.2, 0.3],
+            },
+            "ext": "flac",
+            "credits_spent": 11,
+        }
+
+    toolset = PersianCraftMcpToolset(container, synthesizer=_synth)
+    try:
+        video_md = (
+            "---\ntitle: آزمون\nrequire_hero_approval: false\nfps: 30\n---\n"
+            "## Beat b1 [hook]\n- display: سلام دنیا\n- duration_ms: 2000\n"
+        )
+        await toolset.project_create_or_update(video_md=video_md, project_id="qa_cr3")
+        opts = PipelineRunOptions(
+            dry_run=False,
+            execute_render=True,
+            expected_max_credits=5000,
+            hero_approved=True,
+            job_id="cr3_job",
+        )
+
+        # (d) + (f) Finalize checkpoint write failure still raises media_qa_failed with
+        # run_credits_spent, and render checkpoint already recorded current attempt's MP4
+        def _fail_qa(path: Path, _expect: MediaExpectations, **_kw: Any) -> dict[str, Any]:
+            return {
+                "schema": RECEIPT_SCHEMA,
+                "created_utc": datetime.now(UTC).isoformat(),
+                "artifact": {
+                    "path": str(path.resolve()),
+                    "bytes": path.stat().st_size,
+                    "sha256": media_qa.sha256_file(path),
+                },
+                "checks": [],
+                "verdict": "FAIL",
+                "failed_ids": ["black_longest_s"],
+                "warning_ids": [],
+                "receipt_sha256": "deadbeef",
+            }
+
+        monkeypatch.setattr(runner_mod, "run_media_qa", _fail_qa)
+        orig_checkpoint = toolset.runner._checkpoint_stage
+
+        async def _flaky_checkpoint(
+            ctx: Any, step_key: str, stage: JobStage, event_type: str, payload: dict[str, Any]
+        ) -> None:
+            if step_key == "finalize" and stage == JobStage.FAILED:
+                raise OSError("sqlite locked")
+            await orig_checkpoint(ctx, step_key, stage, event_type, payload)
+
+        monkeypatch.setattr(toolset.runner, "_checkpoint_stage", _flaky_checkpoint)
+        with pytest.raises(PipelineExecutionError) as exc_fail:
+            await toolset.runner.run("qa_cr3", opts, synthesizer=_synth)
+        assert exc_fail.value.code == "media_qa_failed"
+        assert exc_fail.value.details["run_credits_spent"] == 11
+
+        render_row = container.db._fetch_one(
+            "SELECT payload_json FROM job_steps WHERE job_id = ? AND step_key = ?",
+            ("cr3_job", "render"),
+        )
+        assert render_row is not None
+        render_payload = json.loads(render_row["payload_json"])
+        assert render_payload["output_mp4"].endswith("attempt_1.mp4")
+
+        # (e) Concurrent runner.run() with same job_id raises job_already_running (409)
+        monkeypatch.setattr(toolset.runner, "_checkpoint_stage", orig_checkpoint)
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def _blocking_preflight(ctx: Any) -> Any:
+            entered.set()
+            await release.wait()
+            raise RuntimeError("stop")
+
+        monkeypatch.setattr(toolset.runner, "_run_lint_and_preflight_phase", _blocking_preflight)
+        first_task = asyncio.create_task(toolset.runner.run("qa_cr3", opts))
+        await entered.wait()
+        with pytest.raises(PipelineExecutionError) as exc_conc:
+            await toolset.runner.run("qa_cr3", opts)
+        assert exc_conc.value.code == "job_already_running"
+        assert exc_conc.value.status_code == 409
+        release.set()
+        with pytest.raises(RuntimeError, match="stop"):
+            await first_task
     finally:
         await container.aclose()

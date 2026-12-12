@@ -9,6 +9,7 @@ checked with :func:`verify_receipt`.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
@@ -144,6 +145,7 @@ def probe_media(path: Path, ffprobe_bin: str) -> dict[str, Any]:
         return {"error": "no video stream"}
     fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
     duration = _safe_float(fmt.get("duration")) or _safe_float(video.get("duration"))
+    video_duration = _safe_float(video.get("duration")) or duration
     fps = _ratio(video.get("avg_frame_rate"))
     if fps <= 0.0:
         nb_frames = _safe_int(video.get("nb_frames"))
@@ -157,6 +159,7 @@ def probe_media(path: Path, ffprobe_bin: str) -> dict[str, Any]:
         "height": _safe_int(video.get("height")),
         "fps": round(fps, 3),
         "duration_s": round(duration, 3),
+        "video_duration_s": round(video_duration, 3),
         "vcodec": video.get("codec_name"),
         "pix_fmt": video.get("pix_fmt"),
         "acodec": audio.get("codec_name") if audio else None,
@@ -255,20 +258,28 @@ def run_media_qa(
     path = Path(video_path)
     checks: list[dict[str, Any]] = []
     probe: dict[str, Any] = {}
-    artifact: dict[str, Any] = {"path": str(path.resolve())}
+    artifact: dict[str, Any] = {"path": str(path)}
+    with contextlib.suppress(OSError, RuntimeError):
+        artifact["path"] = str(path.resolve())
 
-    if not path.is_file() or path.stat().st_size == 0:
+    file_ok = False
+    try:
+        if path.is_file():
+            stat = path.stat()
+            artifact.update(
+                sha256=sha256_file(path),
+                bytes=stat.st_size,
+                mtime_utc=datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(),
+            )
+            file_ok = stat.st_size > 0
+    except OSError:
+        file_ok = False
+
+    if not file_ok:
         checks.append(_check("file_exists", False, True, "==", False))
-    else:
-        stat = path.stat()
-        artifact.update(
-            sha256=sha256_file(path),
-            bytes=stat.st_size,
-            mtime_utc=datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(),
-        )
 
     verdict_override: str | None = None
-    if "sha256" in artifact:
+    if file_ok:
         if not ffmpeg_bin or not ffprobe_bin:
             verdict_override = "UNVERIFIED"
         else:
@@ -327,7 +338,7 @@ def _measure_checks(
             probe["duration_s"] > 0 and abs(probe["duration_s"] - expect.duration_s) <= tolerance,
         )
     )
-    video = measure_video(path, ffmpeg_bin, probe["duration_s"])
+    video = measure_video(path, ffmpeg_bin, probe.get("video_duration_s") or probe["duration_s"])
     if "error" in video:
         checks.append(_check("video_decode", video["error"], "decodable", "==", False))
     else:
@@ -439,7 +450,7 @@ def verify_receipt(
             return not problems, problems
         stat = artifact_path.stat()
         actual_sha = sha256_file(artifact_path)
-    except OSError as exc:
+    except (OSError, RuntimeError) as exc:
         problems.append(f"unreadable artifact: {exc}")
         return not problems, problems
     expected_bytes = artifact.get("bytes")
