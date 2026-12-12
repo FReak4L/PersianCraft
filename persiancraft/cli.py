@@ -60,9 +60,29 @@ def _close_container_sync(container: StudioContainer) -> None:
             close_all()
 
 
+# Pipeline errors that mean "spending is blocked" map to exit code 3, like CreditGovernorError.
+_SPEND_BLOCK_CODES: frozenset[str] = frozenset(
+    {"preflight_rejected", "expected_max_credits_exceeded", "kill_switch_active"}
+)
+
+
+# QA failures are exit 4 even though the pipeline reports them as HTTP 422.
+_QA_FAILURE_CODES: frozenset[str] = frozenset({"qa_critic_failed", "media_qa_failed"})
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="persiancraft", description="PersianCraft Studio standalone CLI"
+        prog="persiancraft",
+        description="PersianCraft Studio standalone CLI",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "exit codes:\n"
+            "  0  success (render --execute: QA passed; dry runs/previews: the command ran)\n"
+            "  2  invalid arguments or missing configuration (fix the input)\n"
+            "  3  spend blocked: kill switch, credit cap, budget or credit governor\n"
+            "  4  pipeline or QA failure (read the printed error; do not report success)\n"
+            "agent guide: AGENTS.md and persiancraft/agent_docs/agent_workflow.md"
+        ),
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -453,6 +473,10 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
         return 3
     except PipelineExecutionError as exc:
         print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        if exc.code in _SPEND_BLOCK_CODES:
+            return 3
+        if exc.code in _QA_FAILURE_CODES:
+            return 4
         return 2 if exc.status_code in (400, 404, 422) else 4
     except ValueError as exc:
         print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)

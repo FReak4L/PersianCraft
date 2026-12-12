@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from persiancraft import __version__
+from persiancraft.api.errors import CodedHTTPException, coded_http_exception_handler
 from persiancraft.api.routers import (
     audio,
     auth,
@@ -195,6 +196,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     ensure_structured_logging()
     app.state.metrics = MetricsRegistry()
+
+    app.add_exception_handler(CodedHTTPException, coded_http_exception_handler)
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, _exc: Exception) -> Response:

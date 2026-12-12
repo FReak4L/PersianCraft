@@ -2281,8 +2281,10 @@ class ModularPipelineRunner:
                 },
             )
             raise PipelineExecutionError(
-                "Hero contact-sheet approval is required before live TTS spend; "
-                "generate a preview contact sheet and re-run with hero_approved=True.",
+                "Hero contact-sheet approval is required before live TTS spend: render the "
+                "hero contact sheet, review it, record approval with its contact_sheet_path "
+                "(MCP: approve_and_render(approve_hero=true, contact_sheet_path=...)), then "
+                "re-run.",
                 status_code=412,
                 code="hero_approval_required",
                 details=gate_details,

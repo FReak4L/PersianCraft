@@ -2,7 +2,7 @@
 
 Every module, database table, API route, and test uses these exact domain terms:
 
-- **Project (`ProjectSpecV1`)**: A single vertical video unit (9:16) containing metadata, script beats, voice/audio configuration, brand kit binding, optional ad campaign binding, custom overlay layers, and disclosure flags.
+- **Project (`ProjectSpecV1`)**: A single video unit (9:16, 16:9, 1:1 or 4:5) containing metadata, script beats, voice/audio configuration, brand kit binding, optional ad campaign binding, custom overlay layers, and disclosure flags.
 - **Beat (`BeatSpec`)**: A 1.5–4.0s narrative unit with dual Persian tracks (`display_text` for captions, `tts_text` for speech synthesis), visual mode, camera/motion cues, SFX cues, and optional puppet state.
 - **AudioBlock (`AudioBlockSpec`)**: A semantic breath-group of beats sent to TTS and cached atomically in CAS. Block 0 (`hook`) is strictly isolated from Body blocks so Hook A/B variants burn zero Body credits.
 - **WordTimeline (`WordTimelineV1`)**: Normalized word-level timing records (`word`, `display_word`, `start_ms`, `end_ms`, `beat_id`) mapped through `token_crosswalk` with `[audio tags]` stripped.
