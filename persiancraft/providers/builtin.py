@@ -43,8 +43,15 @@ from persiancraft.providers.voice import (
 def register_builtin_plugins(
     registry: PluginRegistry,
     settings: Settings,
+    *,
+    allow_unrestricted_licenses: bool | None = None,
 ) -> PluginRegistry:
     """Register all built-in plugins across all 9 PluginKinds and apply config/plugins.json."""
+    effective_unrestricted = (
+        bool(settings.unrestricted_licenses)
+        if allow_unrestricted_licenses is None
+        else bool(allow_unrestricted_licenses)
+    )
     builtin_plugins = [
         # 1. Director (interactive_handoff=10, manual_editor=20, markdown_video_director=30)
         InteractiveHandoffDirector(),
@@ -60,8 +67,8 @@ def register_builtin_plugins(
         Kokoro82mEnglishProvider(),
         # 3. Aligner
         ElevenLabsNativeAligner(),
-        FasterWhisperStableTsAligner(),
-        MmsOnnxQ8Aligner(),
+        FasterWhisperStableTsAligner(allow_unrestricted_licenses=effective_unrestricted),
+        MmsOnnxQ8Aligner(allow_unrestricted_licenses=effective_unrestricted),
         # 4. Media
         HeroArtMediaProvider(),
         RealPhotoTaslProvider(),

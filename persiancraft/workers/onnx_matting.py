@@ -27,7 +27,9 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
-from persiancraft.core.governor import ResourceGovernor
+from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernor
+from persiancraft.core.settings import Settings
+from persiancraft.providers.media import matting as matting_mod
 from persiancraft.providers.media.matting import CommercialMattingProvider
 
 ALLOWED_STILL_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
@@ -424,7 +426,7 @@ class StillOnnxMattingWorker:
         model_path_resolver: Callable[[str], Path | None] | None = None,
         allow_unrestricted_licenses: bool = False,
         available_ram_gib: float | None = None,
-        bria_min_free_ram_gib: float = 3.5,
+        bria_min_free_ram_gib: float | None = None,
     ) -> None:
         self.cache_dir = Path(cache_dir)
         self.provider = provider or CommercialMattingProvider()
@@ -433,7 +435,10 @@ class StillOnnxMattingWorker:
         self._model_path_resolver = model_path_resolver
         self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
         self.available_ram_gib = available_ram_gib
-        self.bria_min_free_ram_gib = bria_min_free_ram_gib
+        self._bria_min_free_ram_explicit = bria_min_free_ram_gib is not None
+        self.bria_min_free_ram_gib = (
+            3.5 if bria_min_free_ram_gib is None else bria_min_free_ram_gib
+        )
 
     def _select_model_checked(
         self,
@@ -724,12 +729,31 @@ class StillOnnxMattingWorker:
         output_path: Path | None = None,
     ) -> dict[str, Any]:
         """Async governor-guarded matting: bypasses heavy lock on CAS hit, holds lock on cancel."""
+        eff_ram = self.available_ram_gib if available_ram_gib is None else available_ram_gib
+        eff_min_ram = (
+            bria_min_free_ram_gib
+            if bria_min_free_ram_gib is not None
+            else (
+                float(governor.settings.bria_min_free_ram_gib)
+                if governor is not None and not self._bria_min_free_ram_explicit
+                else self.bria_min_free_ram_gib
+            )
+        )
+
+        # When a governor is supplied and no explicit available_ram_gib was provided, validate
+        # license/profile before lock (so CAS hits bypass the heavy lock) and enforce live RAM
+        # against the governor's post-eviction snapshot at inference admission below.
+        pre_lock_ram = (
+            max(eff_min_ram, matting_mod._detect_available_ram_gib())
+            if governor is not None and eff_ram is None
+            else eff_ram
+        )
         model_info = self._select_model_checked(
             requested_model=requested_model,
             allow_4gb_override=allow_4gb_override,
             allow_unrestricted_licenses=allow_unrestricted_licenses,
-            available_ram_gib=available_ram_gib,
-            bria_min_free_ram_gib=bria_min_free_ram_gib,
+            available_ram_gib=pre_lock_ram,
+            bria_min_free_ram_gib=eff_min_ram,
         )
         _, raw_bytes = self.validate_still_input(image_path, allowed_root=allowed_root)
         validated_output = _validate_target_output_path(output_path) if output_path else None
@@ -740,7 +764,9 @@ class StillOnnxMattingWorker:
         if cached_hit is not None:
             return cached_hit
 
-        async def _run_in_worker_thread_settled() -> dict[str, Any]:
+        async def _run_in_worker_thread_settled(
+            *, admitted_ram_gib: float | None
+        ) -> dict[str, Any]:
             thread_future = asyncio.ensure_future(
                 asyncio.to_thread(
                     self.matte_still,
@@ -748,8 +774,8 @@ class StillOnnxMattingWorker:
                     requested_model=requested_model,
                     allow_4gb_override=allow_4gb_override,
                     allow_unrestricted_licenses=allow_unrestricted_licenses,
-                    available_ram_gib=available_ram_gib,
-                    bria_min_free_ram_gib=bria_min_free_ram_gib,
+                    available_ram_gib=admitted_ram_gib,
+                    bria_min_free_ram_gib=eff_min_ram,
                     allowed_root=allowed_root,
                     output_path=validated_output,
                 )
@@ -767,7 +793,7 @@ class StillOnnxMattingWorker:
                 raise
 
         if governor is None:
-            return await _run_in_worker_thread_settled()
+            return await _run_in_worker_thread_settled(admitted_ram_gib=eff_ram)
 
         stage_name = (
             "onnx_still_matting_bria"
@@ -778,8 +804,21 @@ class StillOnnxMattingWorker:
                 else "onnx_still_matting"
             )
         )
-        async with governor.acquire_heavy_lock(stage_name):
-            return await _run_in_worker_thread_settled()
+        async with governor.acquire_heavy_lock(stage_name) as snapshot:
+            admitted_ram = eff_ram
+            if "bria" in model_id.lower():
+                live_ram_gib = snapshot.free_ram_gib
+                effective_live_ram = (
+                    min(live_ram_gib, eff_ram) if eff_ram is not None else live_ram_gib
+                )
+                if effective_live_ram < eff_min_ram:
+                    raise InsufficientResourcesError(
+                        f"ram_insufficient_for_bria: Stage '{stage_name}' blocked: "
+                        f"free RAM {effective_live_ram:.2f} GiB "
+                        f"< bria_min_free_ram_gib ({eff_min_ram:.2f} GiB)"
+                    )
+                admitted_ram = effective_live_ram
+            return await _run_in_worker_thread_settled(admitted_ram_gib=admitted_ram)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -815,6 +854,15 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Opt in to non-commercial models (e.g. bria-rmbg-2.0) when RAM permits",
     )
+    parser.add_argument(
+        "--bria-min-free-ram-gib",
+        type=float,
+        default=None,
+        help=(
+            "Minimum free RAM in GiB required for bria-rmbg-2.0 "
+            "(default: Settings().bria_min_free_ram_gib)"
+        ),
+    )
     return parser
 
 
@@ -823,10 +871,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     os.environ.setdefault("PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA", "1")
+    bria_min_ram = (
+        float(args.bria_min_free_ram_gib)
+        if args.bria_min_free_ram_gib is not None
+        else float(Settings().bria_min_free_ram_gib)
+    )
+    live_free_ram_gib = matting_mod._detect_available_ram_gib()
     worker = StillOnnxMattingWorker(
         cache_dir=Path(args.cache_dir),
         runtime_profile=args.profile,
         allow_unrestricted_licenses=bool(args.allow_unrestricted_licenses),
+        available_ram_gib=live_free_ram_gib,
+        bria_min_free_ram_gib=bria_min_ram,
     )
     try:
         result = worker.matte_still(
@@ -834,6 +890,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             requested_model=args.model,
             allow_4gb_override=bool(args.allow_4gb_override),
             allow_unrestricted_licenses=bool(args.allow_unrestricted_licenses),
+            available_ram_gib=live_free_ram_gib,
+            bria_min_free_ram_gib=bria_min_ram,
             output_path=Path(args.output) if args.output else None,
         )
     except (MattingValidationError, ValueError) as exc:

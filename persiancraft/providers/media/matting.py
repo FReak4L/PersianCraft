@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 from typing import Any
 
 from persiancraft.core.domain import PluginKind, PluginManifest
@@ -39,10 +40,23 @@ OPT_IN_UNRESTRICTED_MATTING_MODELS: dict[str, dict[str, Any]] = {
 }
 
 _VALID_PROFILES = frozenset({"4gb_safe", "6gb_studio"})
-_PROFILE_DEFAULT_FREE_RAM_GIB: dict[str, float] = {
-    "4gb_safe": 2.0,
-    "6gb_studio": 4.0,
-}
+_PROC_MEMINFO_PATH = Path("/proc/meminfo")
+
+
+def _detect_available_ram_gib(meminfo_path: Path = _PROC_MEMINFO_PATH) -> float:
+    """Measure live host MemAvailable in GiB from /proc/meminfo; fail closed to 0.0."""
+    try:
+        with Path(meminfo_path).open("r", encoding="utf-8", errors="ignore") as fh:
+            for line in fh:
+                if not line.startswith("MemAvailable:"):
+                    continue
+                parts = line.split(":", 1)[1].strip().split()
+                if parts and parts[0].isdigit():
+                    return int(parts[0]) / (1024.0 * 1024.0)
+                return 0.0
+    except OSError:
+        return 0.0
+    return 0.0
 
 
 def _validate_ram_gib(value: Any, *, field_name: str, min_val: float, max_val: float) -> float:
@@ -148,7 +162,7 @@ class CommercialMattingProvider:
                     max_val=1024.0,
                 )
             else:
-                effective_ram_gib = _PROFILE_DEFAULT_FREE_RAM_GIB[runtime_profile]
+                effective_ram_gib = _detect_available_ram_gib()
             if effective_ram_gib < min_bria_ram:
                 raise ValueError(
                     f"ram_insufficient_for_bria: Model '{normalized}' (1.02 GB weights) "

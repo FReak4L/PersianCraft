@@ -207,7 +207,11 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     set_revocation_store(db)
     http_client = _build_default_http_client()
     registry = PluginRegistry()
-    register_builtin_plugins(registry, cfg)
+    register_builtin_plugins(
+        registry,
+        cfg,
+        allow_unrestricted_licenses=cfg.unrestricted_licenses,
+    )
 
     # Wire shared lifespan-managed httpx.AsyncClient into supporting voice providers.
     for manifest in registry.list_manifests(kind=PluginKind.VOICE, enabled_only=False):

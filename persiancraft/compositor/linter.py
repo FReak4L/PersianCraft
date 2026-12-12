@@ -87,14 +87,29 @@ _IMAGE_DEPENDENT_SCENE_TYPES: frozenset[str] = frozenset(
         "product_showcase",
     }
 )
-_ASSET_REF_PROP_KEYS: tuple[str, ...] = ("image_asset_id", "media_asset_id", "asset_id")
+_ASSET_REF_PROP_KEYS: tuple[str, ...] = (
+    "image_asset_id",
+    "media_asset_id",
+    "asset_id",
+    "asset_ref",
+    "product_url",
+    "image_url",
+    "media_url",
+    "cutout_url",
+    "subject_url",
+    "foreground_url",
+    "background_url",
+    "bg_url",
+    "panel_image",
+    "src",
+)
 _SHORT_MAX_SCENE_DURATION_MS: int = 12_000
 
 
 def _normalize_asset_ref(raw: str) -> str:
-    cleaned = raw.strip()
-    if cleaned.startswith("/assets/"):
-        cleaned = cleaned[len("/assets/") :].lstrip("/")
+    cleaned = raw.strip().lstrip("/")
+    if cleaned.startswith("assets/"):
+        cleaned = cleaned[len("assets/") :].lstrip("/")
     return cleaned
 
 

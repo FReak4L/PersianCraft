@@ -339,13 +339,15 @@ class PersianTonePreset(BaseModel):
     model_config = ConfigDict(
         frozen=True,
         populate_by_name=True,
-        serialize_by_alias=True,
     )
 
     id: str = Field(min_length=1, max_length=64)
     name_fa: str
     name_en: str
-    tone_register: Literal["colloquial", "formal"] = Field(alias="register")
+    tone_register: Literal["colloquial", "formal"] = Field(
+        alias="register",
+        serialization_alias="register",
+    )
     is_hybrid_register: bool = False
     wpm_min: int = Field(ge=60, le=300)
     wpm_max: int = Field(ge=60, le=300)
@@ -363,6 +365,30 @@ class PersianTonePreset(BaseModel):
     def register(self) -> Literal["colloquial", "formal"]:
         """Return linguistic register without shadowing BaseModel's ABCMeta.register."""
         return self.tone_register
+
+    def model_dump(
+        self,
+        *,
+        by_alias: bool | None = True,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Serialize with ``register`` alias by default across Pydantic 2.9+ versions."""
+        return super().model_dump(
+            by_alias=True if by_alias is None else by_alias,
+            **kwargs,
+        )
+
+    def model_dump_json(
+        self,
+        *,
+        by_alias: bool | None = True,
+        **kwargs: Any,
+    ) -> str:
+        """Serialize JSON with ``register`` alias by default across Pydantic 2.9+ versions."""
+        return super().model_dump_json(
+            by_alias=True if by_alias is None else by_alias,
+            **kwargs,
+        )
 
     @model_validator(mode="after")
     def _validate_wpm_bounds(self) -> PersianTonePreset:

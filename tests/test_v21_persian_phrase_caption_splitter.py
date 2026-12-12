@@ -7,6 +7,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -367,6 +368,16 @@ def test_node_overlays_js_splitter_parity_and_multiline_caption_rendering() -> N
             "maxChars": 24,
             "maxLines": 3,
         },
+        {
+            "text": "\u2003سلام دنیا",
+            "maxChars": 9,
+            "maxLines": 2,
+        },
+        {
+            "text": "\u00a0\u2000\u202f\u205f\u3000می\u200cخواهم\u2003برگردم\u3000",
+            "maxChars": 16,
+            "maxLines": 2,
+        },
     ]
 
     expected_python = [
@@ -522,3 +533,272 @@ console.log(JSON.stringify({{ jsResults, renderedParts, longTimelineParts, singl
     assert "".join(res["longTimelineParts"][:br_idx]) == "من امروز به مدرسه رفتم،"
     assert "".join(res["longTimelineParts"][br_idx + 1 :]) == "اما دوستم نیامد"
     assert res["singleKaraokeParts"] == ["سلام"]
+
+
+# ---------------------------------------------------------------------------
+# CodeRabbit PR #23 Regression & Performance Tests (#13, #14, #15, #16, #17a/b)
+# ---------------------------------------------------------------------------
+
+
+def test_cr13_linear_zwnj_whitespace_normalization_50k_spaces() -> None:
+    """Finding #13: 50,000-space input without ZWNJ must run in linear time (< 100ms)."""
+    payload = " " * 50_000 + "سلام"
+
+    t0 = time.perf_counter()
+    py_norm = normalize_persian(payload)
+    py_lines = split_persian_caption_lines(payload, max_chars_per_line=28, max_lines=2)
+    py_ms = (time.perf_counter() - t0) * 1000.0
+    assert py_norm == "سلام"
+    assert py_lines == ["سلام"]
+    assert py_ms < 100.0, f"Python normalization took {py_ms:.2f}ms (expected < 100ms)"
+
+    overlays_url = OVERLAYS_JS.as_uri()
+    script = f"""
+import {{ performance }} from "node:perf_hooks";
+import {{ splitPersianCaptionLines }} from {json.dumps(overlays_url)};
+
+const payload = " ".repeat(50000) + "سلام";
+const t0 = performance.now();
+const lines = splitPersianCaptionLines(payload, 28, 2);
+const elapsedMs = performance.now() - t0;
+console.log(JSON.stringify({{ lines, elapsedMs }}));
+"""
+    res = _run_node_esm_json(script)
+    assert res["lines"] == ["سلام"]
+    assert res["elapsedMs"] < 100.0, (
+        f"Node.js ZWNJ whitespace normalization took {res['elapsedMs']:.2f}ms (expected < 100ms)"
+    )
+
+
+def test_cr14_unicode_edge_whitespace_parity_python_vs_node() -> None:
+    """Finding #14: leading EM SPACE and Unicode spaces must match identically in Python and JS."""
+    cases = [
+        {"text": "\u2003سلام دنیا", "maxChars": 9, "maxLines": 2},
+        {"text": "\u2003سلام\u2003دنیا\u2003", "maxChars": 9, "maxLines": 2},
+        {
+            "text": "\u00a0\u2000\u200a\u202f\u205f\u3000سلام دنیا\u3000",
+            "maxChars": 9,
+            "maxLines": 2,
+        },
+        {"text": "\u2003\u2000\u3000", "maxChars": 9, "maxLines": 2},
+        {"text": f"\u2003می{ZWNJ}خواهم\u2003دنیا", "maxChars": 12, "maxLines": 2},
+    ]
+    py_results = [
+        split_persian_caption_lines(
+            c["text"], max_chars_per_line=c["maxChars"], max_lines=c["maxLines"]
+        )
+        for c in cases
+    ]
+    assert py_results[0] == ["سلام دنیا"]
+    assert py_results[3] == []
+    assert ZWNJ in " ".join(py_results[4])
+
+    overlays_url = OVERLAYS_JS.as_uri()
+    script = f"""
+import {{ splitPersianCaptionLines }} from {json.dumps(overlays_url)};
+const cases = {json.dumps(cases, ensure_ascii=False)};
+const jsResults = cases.map((c) => splitPersianCaptionLines(c.text, c.maxChars, c.maxLines));
+console.log(JSON.stringify({{ jsResults }}));
+"""
+    res = _run_node_esm_json(script)
+    assert res["jsResults"] == py_results
+
+
+@pytest.mark.parametrize("vav_index", [25, 26])
+def test_cr15_large_input_remaining_capacity_guard_no_overflow(vav_index: int) -> None:
+    """Finding #15: 260 1-letter tokens + 'و' at pos 25/26 fit cleanly <= 51 chars in 10 lines."""
+    tokens = ["س"] * 260
+    tokens[vav_index] = "و"
+    text = " ".join(tokens)
+
+    py_lines = split_persian_caption_lines(text, max_chars_per_line=51, max_lines=10)
+    assert len(py_lines) == 10
+    assert " ".join(py_lines) == text
+    assert all(visible_persian_len(line) <= 51 for line in py_lines), (
+        f"Python overflowed 51 chars: {[visible_persian_len(line) for line in py_lines]}"
+    )
+
+    overlays_url = OVERLAYS_JS.as_uri()
+    script = f"""
+import {{ splitPersianCaptionLines }} from {json.dumps(overlays_url)};
+const text = {json.dumps(text, ensure_ascii=False)};
+const lines = splitPersianCaptionLines(text, 51, 10);
+console.log(JSON.stringify({{ lines }}));
+"""
+    res = _run_node_esm_json(script)
+    js_lines = res["lines"]
+    assert js_lines == py_lines
+    assert len(js_lines) == 10
+    assert all(visible_persian_len(line) <= 51 for line in js_lines), (
+        f"Node.js overflowed 51 chars: {[visible_persian_len(line) for line in js_lines]}"
+    )
+
+
+def test_cr16_single_table_dp_high_line_budget_and_js_memoization() -> None:
+    """Finding #16: 256 words x 28 chars with max_lines=100 finishes < 200ms in Python & Node.js."""
+    word = "ا" * 28
+    text = " ".join([word] * 256)
+
+    t0 = time.perf_counter()
+    py_lines = split_persian_caption_lines(text, max_chars_per_line=28, max_lines=100)
+    py_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(py_lines) == 100
+    assert " ".join(py_lines) == text
+    assert py_ms < 200.0, f"Python split took {py_ms:.2f}ms (expected < 200ms)"
+
+    overlays_url = OVERLAYS_JS.as_uri()
+    script = f"""
+import {{ performance }} from "node:perf_hooks";
+import {{ splitPersianCaptionLines }} from {json.dumps(overlays_url)};
+
+const word = "ا".repeat(28);
+const text = Array.from({{ length: 256 }}, () => word).join(" ");
+const t0 = performance.now();
+const jsLines = splitPersianCaptionLines(text, 28, 100);
+const elapsedMs = performance.now() - t0;
+
+// Verify bounded LRU cache returns defensive copies across 1800 repeated video frames.
+const caption = "من امروز به مدرسه رفتم، اما دوستم نیامد";
+const first = splitPersianCaptionLines(caption, 28, 2);
+first.push("MUTATED");
+const tCache0 = performance.now();
+let second = null;
+for (let f = 0; f < 1800; f += 1) {{
+  second = splitPersianCaptionLines(caption, 28, 2);
+}}
+const cacheElapsedMs = performance.now() - tCache0;
+
+console.log(JSON.stringify({{ jsLines, elapsedMs, second, cacheElapsedMs }}));
+"""
+    res = _run_node_esm_json(script)
+    assert res["jsLines"] == py_lines
+    assert res["elapsedMs"] < 200.0, (
+        f"Node.js split took {res['elapsedMs']:.2f}ms (expected < 200ms)"
+    )
+    assert res["second"] == ["من امروز به مدرسه رفتم،", "اما دوستم نیامد"]
+    assert res["cacheElapsedMs"] < 100.0
+
+
+def test_cr17_atomic_timed_entry_breaks_and_zwnj_merged_entries() -> None:
+    """Findings #17a & #17b: atomic multi-word and ZWNJ-split timed caption entries."""
+    overlays_url = OVERLAYS_JS.as_uri()
+    script = f"""
+import {{ renderCompositionLayers }} from {json.dumps(overlays_url)};
+
+function makeMockDoc() {{
+  class MockNode {{
+    constructor(nodeType, tagName = "") {{
+      this.nodeType = nodeType;
+      this.tagName = tagName;
+      this.children = [];
+      this.attributes = {{}};
+      this.style = {{}};
+      this.className = "";
+      this._text = "";
+      this.ownerDocument = doc;
+    }}
+    get firstChild() {{ return this.children[0] || null; }}
+    set textContent(v) {{ this._text = String(v); this.children = []; }}
+    get textContent() {{
+      if (this.children.length === 0) return this._text;
+      return this.children.map((c) => c.textContent).join("");
+    }}
+    setAttribute(k, v) {{ this.attributes[k] = String(v); }}
+    getAttribute(k) {{ return this.attributes[k] ?? null; }}
+    appendChild(child) {{ this.children.push(child); return child; }}
+    removeChild(child) {{
+      const idx = this.children.indexOf(child);
+      if (idx >= 0) this.children.splice(idx, 1);
+      return child;
+    }}
+    replaceChildren() {{ this.children = []; }}
+  }}
+  const doc = {{
+    createElement(tag) {{ return new MockNode(1, tag.toLowerCase()); }},
+    createTextNode(text) {{
+      const n = new MockNode(3, "#text");
+      n._text = String(text);
+      return n;
+    }},
+  }};
+  return doc;
+}}
+
+function renderTimedCaption(wordTexts, props, timeMs = 100) {{
+  const doc = makeMockDoc();
+  const root = doc.createElement("div");
+  const words = wordTexts.map((w, idx) => ({{
+    word: w,
+    display_word: w,
+    start_ms: idx * 300,
+    end_ms: (idx + 1) * 300,
+  }}));
+  const graph = {{
+    width: 1080,
+    height: 1920,
+    fps: 60,
+    total_duration_ms: 4000,
+    layers: [
+      {{
+        id: "cap_cr17",
+        layer_type: "rtl_captions",
+        z_index: 50,
+        rect: {{ x: 60, y: 1100, width: 840, height: 220 }},
+        time_window: {{ start_ms: 0, end_ms: 4000 }},
+        props,
+      }},
+    ],
+  }};
+  renderCompositionLayers(root, graph, timeMs, {{ words }});
+  const lineEl = root.children[0].children[0];
+  return {{
+    parts: lineEl.children.map((c) => (c.tagName === "br" ? "<br>" : c.textContent)),
+    wordSpans: lineEl.children
+      .filter((c) => c.tagName === "span")
+      .map((c) => ({{
+        text: c.textContent,
+        active: c.getAttribute("data-active") === "true",
+      }})),
+  }};
+}}
+
+// Bug #17a: multi-word timed entry ["سلام دنیا", "خانه", "کتاب"], cap 9, 2 lines
+const res17a = renderTimedCaption(
+  ["سلام دنیا", "خانه", "کتاب"],
+  {{ max_words_per_chunk: 3, max_chars_per_line: 9, max_lines: 2 }},
+  100,
+);
+
+// Bug #17b: split ZWNJ entries ["می\\u200c", "خواهم", "امروز", "برگردم"], cap 12, 2 lines
+const res17b = renderTimedCaption(
+  ["می\\u200c", "خواهم", "امروز", "برگردم"],
+  {{ max_words_per_chunk: 4, max_chars_per_line: 12, max_lines: 2 }},
+  400,
+);
+
+console.log(JSON.stringify({{ res17a, res17b }}));
+"""
+    res = _run_node_esm_json(script)
+
+    # #17a assertions: <br> strictly after "سلام دنیا", NOT after "خانه"
+    parts_a = res["res17a"]["parts"]
+    assert "<br>" in parts_a, f"Expected <br> in {parts_a!r}"
+    br_a = parts_a.index("<br>")
+    assert "".join(parts_a[:br_a]) == "سلام دنیا"
+    assert "".join(parts_a[br_a + 1 :]) == "خانه کتاب"
+    assert [s["text"] for s in res["res17a"]["wordSpans"]] == ["سلام دنیا", "خانه", "کتاب"]
+    assert res["res17a"]["wordSpans"][0]["active"] is True
+
+    # #17b assertions: <br> strictly after "خواهم", NEVER between "می\u200c" and "خواهم"
+    parts_b = res["res17b"]["parts"]
+    assert "<br>" in parts_b, f"Expected <br> in {parts_b!r}"
+    br_b = parts_b.index("<br>")
+    assert "".join(parts_b[:br_b]) == f"می{ZWNJ}خواهم"
+    assert "".join(parts_b[br_b + 1 :]) == "امروز برگردم"
+    assert [s["text"] for s in res["res17b"]["wordSpans"]] == [
+        f"می{ZWNJ}",
+        "خواهم",
+        "امروز",
+        "برگردم",
+    ]
+    assert res["res17b"]["wordSpans"][1]["active"] is True

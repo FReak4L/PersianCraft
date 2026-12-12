@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import shutil
 import struct
@@ -23,6 +24,8 @@ from pydantic import ValidationError
 
 from persiancraft.api.app import create_app
 from persiancraft.compositor.linter import ProjectLinter
+from persiancraft.core.container import build_container
+from persiancraft.core.db import Database
 from persiancraft.core.domain import (
     AudioConfigSpec,
     BeatSpec,
@@ -31,21 +34,32 @@ from persiancraft.core.domain import (
     ProjectSpecV1,
     VoiceProvenance,
 )
+from persiancraft.core.governor import (
+    InsufficientResourcesError,
+    ResourceGovernor,
+    ResourceSnapshot,
+)
+from persiancraft.core.persian_tones import PersianTonePreset, list_tone_presets
 from persiancraft.core.settings import Settings
 from persiancraft.providers.aligner.adapters import MmsOnnxQ8Aligner
 from persiancraft.providers.audio.master import (
     FfmpegTwoPassAudioMaster,
     build_smart_pacing_filter,
 )
+from persiancraft.providers.media import matting as matting_mod
 from persiancraft.providers.media.matting import (
     ALLOWED_MATTING_MODELS,
     BLOCKED_MATTING_MODELS,
     CommercialMattingProvider,
+    _detect_available_ram_gib,
 )
 from persiancraft.workers.onnx_matting import (
     MattingValidationError,
     StillOnnxMattingWorker,
     compute_matting_cache_key,
+)
+from persiancraft.workers.onnx_matting import (
+    main as onnx_matting_main,
 )
 
 
@@ -148,25 +162,45 @@ def test_settings_unrestricted_licenses_default_env_and_bria_ram_bounds(
 
 def test_bria_rmbg_blocked_by_default_ram_guarded_and_unlocked_when_opted_in(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     provider = CommercialMattingProvider()
     assert set(ALLOWED_MATTING_MODELS) == {"modnet", "birefnet-general-lite"}
     assert "bria-rmbg-2.0" in BLOCKED_MATTING_MODELS
+
+    # _detect_available_ram_gib reads /proc/meminfo MemAvailable KiB -> GiB and fails closed to 0.0
+    fake_meminfo = tmp_path / "meminfo"
+    fake_meminfo.write_text(
+        "MemTotal:        6291456 kB\nMemFree:          524288 kB\nMemAvailable:    4194304 kB\n",
+        encoding="utf-8",
+    )
+    assert _detect_available_ram_gib(fake_meminfo) == pytest.approx(4.0)
+    assert _detect_available_ram_gib(tmp_path / "nonexistent_meminfo") == 0.0
 
     # Blocked by default on both profiles
     for profile in ("4gb_safe", "6gb_studio"):
         with pytest.raises(ValueError, match="blocked"):
             provider.select_model(profile, requested_model="bria-rmbg-2.0")
 
-    # Unrestricted=True on 4gb_safe without sufficient RAM -> fail closed
-    with pytest.raises(ValueError, match="ram_insufficient_for_bria"):
-        provider.select_model(
-            "4gb_safe",
-            requested_model="bria-rmbg-2.0",
-            allow_unrestricted_licenses=True,
-        )
+    # Never assume 4.0 GiB on 6gb_studio when available_ram_gib is None!
+    # Live probe returning 2.0 GiB -> MUST fail closed with ram_insufficient_for_bria on both
+    monkeypatch.setattr(matting_mod, "_detect_available_ram_gib", lambda: 2.0)
+    for profile in ("4gb_safe", "6gb_studio"):
+        with pytest.raises(ValueError, match="ram_insufficient_for_bria"):
+            provider.select_model(
+                profile,
+                requested_model="bria-rmbg-2.0",
+                allow_unrestricted_licenses=True,
+            )
+    low_validate = provider.validate_asset(
+        "cutouts/hero.png",
+        {"runtime_profile": "6gb_studio", "model": "bria-rmbg-2.0"},
+        allow_unrestricted_licenses=True,
+    )
+    assert low_validate["valid"] is False
+    assert any("ram_insufficient_for_bria" in err for err in low_validate["errors"])
 
-    # Unrestricted=True on 6gb_studio with low probed available_ram_gib -> fail closed
+    # Unrestricted=True on 6gb_studio with low explicit available_ram_gib -> fail closed
     with pytest.raises(ValueError, match="ram_insufficient_for_bria"):
         provider.select_model(
             "6gb_studio",
@@ -176,7 +210,8 @@ def test_bria_rmbg_blocked_by_default_ram_guarded_and_unlocked_when_opted_in(
             bria_min_free_ram_gib=3.5,
         )
 
-    # Unrestricted=True on 6gb_studio (or sufficient available_ram_gib >= 3.5) -> unlocked
+    # Live probe returning 4.0 GiB on 6gb_studio -> unlocked
+    monkeypatch.setattr(matting_mod, "_detect_available_ram_gib", lambda: 4.0)
     unlocked_6gb = provider.select_model(
         "6gb_studio",
         requested_model="bria-rmbg-2.0",
@@ -248,7 +283,15 @@ def test_bria_rmbg_blocked_by_default_ram_guarded_and_unlocked_when_opted_in(
     with pytest.raises(MattingValidationError, match="blocked"):
         worker_6gb.matte_still(src_img, requested_model="bria-rmbg-2.0")
 
-    # Blocked on 4gb_safe worker even with allow_unrestricted_licenses=True (insufficient RAM)
+    # Low live RAM (2.0 GiB) blocks BOTH 4gb_safe and 6gb_studio workers even with opt-in!
+    monkeypatch.setattr(matting_mod, "_detect_available_ram_gib", lambda: 2.0)
+    with pytest.raises(MattingValidationError, match="ram_insufficient_for_bria"):
+        worker_6gb.matte_still(
+            src_img,
+            requested_model="bria-rmbg-2.0",
+            allow_unrestricted_licenses=True,
+        )
+
     worker_4gb = StillOnnxMattingWorker(
         cache_dir=tmp_path / "cas_4gb",
         runtime_profile="4gb_safe",
@@ -258,7 +301,24 @@ def test_bria_rmbg_blocked_by_default_ram_guarded_and_unlocked_when_opted_in(
     with pytest.raises(MattingValidationError, match="ram_insufficient_for_bria"):
         worker_4gb.matte_still(src_img, requested_model="bria-rmbg-2.0")
 
-    # Unlocked via per-call allow_unrestricted_licenses=True on 6gb_studio
+    # CLI fails closed with exit 2 when live RAM is 2.0 GiB on 6gb_studio
+    rc_low_ram = onnx_matting_main(
+        [
+            "--input",
+            str(src_img),
+            "--cache-dir",
+            str(tmp_path / "cli_cas"),
+            "--profile",
+            "6gb_studio",
+            "--model",
+            "bria-rmbg-2.0",
+            "--allow-unrestricted-licenses",
+        ]
+    )
+    assert rc_low_ram == 2
+
+    # Sufficient live RAM (4.0 GiB) unlocks worker_6gb
+    monkeypatch.setattr(matting_mod, "_detect_available_ram_gib", lambda: 4.0)
     res = worker_6gb.matte_still(
         src_img,
         requested_model="bria-rmbg-2.0",
@@ -271,6 +331,114 @@ def test_bria_rmbg_blocked_by_default_ram_guarded_and_unlocked_when_opted_in(
     assert seen[-1]["onnx_cpu_mem_arena"] is False
     cutout_path = Path(res["cutout_path"])
     assert (cutout_path.stat().st_mode & 0o777) == 0o600
+
+    # CLI honors --bria-min-free-ram-gib and Settings().bria_min_free_ram_gib
+    rc_flag_deny = onnx_matting_main(
+        [
+            "--input",
+            str(src_img),
+            "--cache-dir",
+            str(tmp_path / "cli_cas2"),
+            "--profile",
+            "6gb_studio",
+            "--model",
+            "bria-rmbg-2.0",
+            "--allow-unrestricted-licenses",
+            "--bria-min-free-ram-gib",
+            "4.5",
+        ]
+    )
+    assert rc_flag_deny == 2
+
+    monkeypatch.setenv("PERSIANCRAFT_BRIA_MIN_FREE_RAM_GIB", "4.5")
+    rc_env_deny = onnx_matting_main(
+        [
+            "--input",
+            str(src_img),
+            "--cache-dir",
+            str(tmp_path / "cli_cas3"),
+            "--profile",
+            "6gb_studio",
+            "--model",
+            "bria-rmbg-2.0",
+            "--allow-unrestricted-licenses",
+        ]
+    )
+    assert rc_env_deny == 2
+
+
+@pytest.mark.asyncio
+async def test_matte_still_governed_enforces_bria_min_free_ram_against_governor_snapshot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_img = tmp_path / "gov_portrait.png"
+    src_img.write_bytes(_make_png_bytes(16, 16))
+    out_png = _make_png_bytes(16, 16, rgba=(10, 20, 30, 255))
+    infer_calls = 0
+
+    def _infer(_raw: bytes, _info: dict[str, Any]) -> bytes:
+        nonlocal infer_calls
+        infer_calls += 1
+        return out_png
+
+    def _make_gov(name: str, free_ram_gib: float) -> tuple[ResourceGovernor, Database]:
+        cfg = _make_test_settings(tmp_path / name, unrestricted_licenses=True)
+        cfg.resolved_data_dir().mkdir(parents=True, exist_ok=True)
+        db = Database(cfg.resolved_db_path())
+        snap = ResourceSnapshot(
+            total_ram_mib=6144.0,
+            free_ram_mib=round(free_ram_gib * 1024.0, 2),
+            free_ram_gib=free_ram_gib,
+            total_disk_gib=50.0,
+            free_disk_gib=25.0,
+            probed_path=str(cfg.resolved_data_dir()),
+            captured_at="2026-12-12T00:00:00Z",
+        )
+        return ResourceGovernor(cfg, db, snapshot_provider=lambda _p: snap), db
+
+    # Even if host /proc/meminfo reports 4.0 GiB, a governor reporting 2.0 GiB MUST block BRIA
+    monkeypatch.setattr(matting_mod, "_detect_available_ram_gib", lambda: 4.0)
+    low_gov, low_db = _make_gov("gov_low", free_ram_gib=2.0)
+    ok_gov, ok_db = _make_gov("gov_ok", free_ram_gib=4.2)
+    worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "gov_bria_cas",
+        runtime_profile="6gb_studio",
+        inference_fn=_infer,
+        allow_unrestricted_licenses=True,
+    )
+    try:
+        with pytest.raises(InsufficientResourcesError, match="ram_insufficient_for_bria"):
+            await worker.matte_still_governed(
+                src_img,
+                governor=low_gov,
+                requested_model="bria-rmbg-2.0",
+            )
+        assert infer_calls == 0
+
+        # Cannot spoof higher available_ram_gib past governor's live memory reading
+        with pytest.raises(InsufficientResourcesError, match="ram_insufficient_for_bria"):
+            await worker.matte_still_governed(
+                src_img,
+                governor=low_gov,
+                requested_model="bria-rmbg-2.0",
+                available_ram_gib=6.0,
+            )
+        assert infer_calls == 0
+
+        # Healthy governor (>= 3.5 GiB) admits BRIA even if pre-eviction host probe was 2.0 GiB
+        monkeypatch.setattr(matting_mod, "_detect_available_ram_gib", lambda: 2.0)
+        res = await worker.matte_still_governed(
+            src_img,
+            governor=ok_gov,
+            requested_model="bria-rmbg-2.0",
+        )
+        assert res["ok"] is True
+        assert res["model_id"] == "bria-rmbg-2.0"
+        assert infer_calls == 1
+    finally:
+        low_db.close_all()
+        ok_db.close_all()
 
 
 # ---------------------------------------------------------------------------
@@ -295,11 +463,54 @@ def test_mms_aligner_and_plugin_route_opt_in_via_unrestricted_licenses(tmp_path:
     tl_ctor = mms_unlocked.align(tmp_path / "sample.wav", "سلام دنیا")
     assert tl_ctor.source_aligner == "mms_q8_onnx"
 
-    # API route blocked when both allow_non_commercial and unrestricted_licenses are False
+    # Container registration forwards Settings.unrestricted_licenses into registered mms_q8_onnx
+    container_off = build_container(
+        _make_test_settings(tmp_path / "c_off", unrestricted_licenses=False)
+    )
+    try:
+        reg_mms_off = container_off.registry.get("mms_q8_onnx")
+        assert isinstance(reg_mms_off, MmsOnnxQ8Aligner)
+        with pytest.raises(PermissionError, match="CC-BY-NC-4.0"):
+            reg_mms_off.align(tmp_path / "sample.wav", "سلام دنیا")
+    finally:
+        container_off.db.close_all()
+
+    container_on = build_container(
+        _make_test_settings(tmp_path / "c_on", unrestricted_licenses=True)
+    )
+    try:
+        reg_mms_on = container_on.registry.get("mms_q8_onnx")
+        assert isinstance(reg_mms_on, MmsOnnxQ8Aligner)
+        tl_container = reg_mms_on.align(tmp_path / "sample.wav", "سلام دنیا")
+        assert tl_container.source_aligner == "mms_q8_onnx"
+        assert len(tl_container.words) == 2
+    finally:
+        container_on.db.close_all()
+
+    # API route blocked when both allow_non_commercial and unrestricted_licenses are False;
+    # PATCH with allow_non_commercial=True propagates runtime opt-in onto registered instance!
     app_default = create_app(_make_test_settings(tmp_path / "api_off", unrestricted_licenses=False))
     with TestClient(app_default) as client_off:
         r_blocked = client_off.patch("/api/v1/plugins/mms_q8_onnx", json={"enabled": True})
         assert r_blocked.status_code == 403
+
+        r_opt_in = client_off.patch(
+            "/api/v1/plugins/mms_q8_onnx",
+            json={"enabled": True, "allow_non_commercial": True},
+        )
+        assert r_opt_in.status_code == 200
+        assert r_opt_in.json()["plugin"]["enabled"] is True
+
+        live_aligner = app_default.state.container.registry.get("mms_q8_onnx")
+        assert isinstance(live_aligner, MmsOnnxQ8Aligner)
+        tl_patched = live_aligner.align(tmp_path / "sample.wav", "سلام دنیا")
+        assert tl_patched.source_aligner == "mms_q8_onnx"
+
+        # Disabling via PATCH resets runtime opt-in cleanly
+        r_disable = client_off.patch("/api/v1/plugins/mms_q8_onnx", json={"enabled": False})
+        assert r_disable.status_code == 200
+        with pytest.raises(PermissionError, match="CC-BY-NC-4.0"):
+            live_aligner.align(tmp_path / "sample.wav", "سلام دنیا")
 
     # API route unlocked when settings.unrestricted_licenses=True (without allow_non_commercial)
     app_unrestricted = create_app(
@@ -310,6 +521,11 @@ def test_mms_aligner_and_plugin_route_opt_in_via_unrestricted_licenses(tmp_path:
         assert r_ok.status_code == 200
         assert r_ok.json()["plugin"]["enabled"] is True
         assert r_ok.json()["plugin"]["config"]["commercial_safe"] is False
+
+        live_unrestricted = app_unrestricted.state.container.registry.get("mms_q8_onnx")
+        assert isinstance(live_unrestricted, MmsOnnxQ8Aligner)
+        tl_unrestricted = live_unrestricted.align(tmp_path / "sample.wav", "سلام دنیا")
+        assert tl_unrestricted.source_aligner == "mms_q8_onnx"
 
 
 # ---------------------------------------------------------------------------
@@ -399,6 +615,85 @@ def test_linter_r19_continuity_bible_missing_assets_and_comic_speaker_drift() ->
     assert "scene_comic_3" in combined_msgs
     assert "scene_broll" in combined_msgs
     assert "undeclared_broll.png" in combined_msgs
+
+
+def test_linter_r19_detects_actual_renderer_asset_prop_keys() -> None:
+    spec_renderer_props = _make_project(
+        beats=[
+            BeatSpec(
+                id="ps_missing",
+                index=0,
+                is_hook=True,
+                display_text="معرفی محصول",
+                tts_text="معرفی محصول",
+                target_duration_ms=2500,
+                scene_type="product_showcase",
+                scene_props={"product_url": "/assets/missing.png"},
+            ),
+            BeatSpec(
+                id="dc_missing",
+                index=1,
+                display_text="برش عمقی",
+                tts_text="برش عمقی",
+                target_duration_ms=2500,
+                scene_type="depth_cutout",
+                scene_props={
+                    "cutout_url": "/assets/missing_cutout.png",
+                    "background_url": "/assets/missing_bg.png",
+                },
+            ),
+            BeatSpec(
+                id="cd_missing_panel",
+                index=2,
+                display_text="پنل کمیک",
+                tts_text="پنل کمیک",
+                target_duration_ms=2500,
+                scene_type="comic_drama",
+                scene_props={
+                    "panels": [
+                        {"image_url": "/assets/missing_panel.png", "speaker": "علی"},
+                    ]
+                },
+            ),
+            BeatSpec(
+                id="ps_known",
+                index=3,
+                display_text="محصول معتبر",
+                tts_text="محصول معتبر",
+                target_duration_ms=2500,
+                scene_type="product_showcase",
+                scene_props={"product_url": "/assets/known.png"},
+            ),
+        ],
+        extensions={"assets": ["known.png"]},
+    )
+
+    report = ProjectLinter().lint(spec_renderer_props)
+    assert report.passed is True
+    r19 = [i for i in report.issues if i.rule_id == "R19_CONTINUITY_BIBLE"]
+    assert len(r19) == 4
+    by_beat = [(i.beat_id, i.message) for i in r19]
+    assert any(b == "ps_missing" and "/assets/missing.png" in m for b, m in by_beat)
+    assert any(b == "dc_missing" and "/assets/missing_cutout.png" in m for b, m in by_beat)
+    assert any(b == "dc_missing" and "/assets/missing_bg.png" in m for b, m in by_beat)
+    assert any(b == "cd_missing_panel" and "/assets/missing_panel.png" in m for b, m in by_beat)
+    assert not any(b == "ps_known" for b, _ in by_beat)
+
+
+def test_persian_tone_preset_serializes_register_alias_without_pydantic_211_config() -> None:
+    assert "serialize_by_alias" not in PersianTonePreset.model_config
+    preset = list_tone_presets()[0]
+    dumped = preset.model_dump()
+    assert dumped["register"] == preset.register
+    assert "tone_register" not in dumped
+
+    dumped_json = json.loads(preset.model_dump_json())
+    assert dumped_json["register"] == preset.register
+    assert "tone_register" not in dumped_json
+
+    rebuilt = PersianTonePreset.model_validate(dumped)
+    assert rebuilt.register == preset.register
+    assert rebuilt.model_dump(by_alias=False)["tone_register"] == preset.register
 
 
 def test_linter_r20_scene_variety_pacing_and_clean_varied_project_has_zero_r19_r20() -> None:
@@ -510,7 +805,8 @@ def test_build_smart_pacing_filter_bounds_opt_in_chain_and_live_ffmpeg(tmp_path:
     default_flt = build_smart_pacing_filter()
     assert default_flt.startswith("silenceremove=")
     assert "stop_periods=-1" in default_flt
-    assert "stop_duration=0.450" in default_flt
+    # stop_duration (0.330) + stop_silence (0.120) == max_silence_ms (0.450s)
+    assert "stop_duration=0.330" in default_flt
     assert "stop_threshold=-42.0dB" in default_flt
     assert "stop_silence=0.120" in default_flt
     assert "detection=rms" in default_flt
@@ -554,7 +850,9 @@ def test_build_smart_pacing_filter_bounds_opt_in_chain_and_live_ffmpeg(tmp_path:
     paced_stages = master.build_master_filtergraph(spec, smart_pacing=True)
     assert any("silenceremove=stop_periods=-1" in s for s in paced_stages)
 
-    # Real live FFmpeg execution on synthetic WAV with 1.2s dead-air gap
+    # Real live FFmpeg execution on synthetic WAV:
+    # 0.50s tone + 0.30s short pause (<=450ms, kept) + 0.50s tone
+    # + 1.40s long pause (trimmed to ~450ms) + 0.50s tone
     ffmpeg_bin = shutil.which("ffmpeg")
     if ffmpeg_bin is None:
         pytest.skip("ffmpeg binary not available in CI runner")
@@ -569,7 +867,13 @@ def test_build_smart_pacing_filter_bounds_opt_in_chain_and_live_ffmpeg(tmp_path:
             for i in range(int(sr * sec))
         ]
 
-    samples = _tone(0.5, 440.0) + ([0] * int(sr * 1.2)) + _tone(0.5, 550.0)
+    samples = (
+        _tone(0.50, 440.0)
+        + ([0] * int(sr * 0.30))
+        + _tone(0.50, 520.0)
+        + ([0] * int(sr * 1.40))
+        + _tone(0.50, 600.0)
+    )
     with wave.open(str(src_wav), "wb") as wf:
         wf.setnchannels(1)
         wf.setsampwidth(2)
@@ -589,8 +893,32 @@ def test_build_smart_pacing_filter_bounds_opt_in_chain_and_live_ffmpeg(tmp_path:
 
     with wave.open(str(src_wav), "rb") as w_in, wave.open(str(dst_wav), "rb") as w_out:
         in_dur_s = w_in.getnframes() / w_in.getframerate()
-        out_dur_s = w_out.getnframes() / w_out.getframerate()
+        out_frames = w_out.getnframes()
+        out_dur_s = out_frames / w_out.getframerate()
+        out_pcm = struct.unpack(f"<{out_frames}h", w_out.readframes(out_frames))
 
-    assert in_dur_s == pytest.approx(2.2, abs=0.01)
-    assert out_dur_s < in_dur_s - 0.45
-    assert out_dur_s >= 1.1  # Speech tones preserved, never clipped away
+    assert in_dur_s == pytest.approx(3.20, abs=0.01)
+    # Expected: 1.50s speech + 0.30s short pause + ~0.45s capped long pause (~2.25s..2.29s),
+    # NOT ~2.39s (which happened when stop_duration + stop_silence added to 0.570s!).
+    assert out_dur_s == pytest.approx(2.26, abs=0.04)
+
+    # Measure individual retained silence gaps (10ms bins)
+    step = sr // 100
+    is_sil = [
+        max(abs(v) for v in out_pcm[i : i + step]) < 100
+        for i in range(0, len(out_pcm), step)
+    ]
+    sil_runs_ms: list[int] = []
+    cur_len = 0
+    for silent in is_sil:
+        if silent:
+            cur_len += 10
+        elif cur_len > 0:
+            sil_runs_ms.append(cur_len)
+            cur_len = 0
+    if cur_len > 0:
+        sil_runs_ms.append(cur_len)
+
+    assert len(sil_runs_ms) == 2
+    assert 280 <= sil_runs_ms[0] <= 320  # Short 300ms pause preserved untouched
+    assert 430 <= sil_runs_ms[1] <= 490  # Long 1400ms pause capped near max_silence_ms=450ms

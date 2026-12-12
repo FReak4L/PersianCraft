@@ -17,8 +17,24 @@ import yaml
 
 from persiancraft.cli import _build_parser as build_cli_parser
 from persiancraft.cli import main as cli_main
+from persiancraft.compositor.linter import ProjectLinter
 from persiancraft.core.container import StudioContainer, build_container
-from persiancraft.core.domain import PluginKind, ProjectSpecV1
+from persiancraft.core.domain import (
+    AdCampaignSpec,
+    AnchorPosition,
+    AudioConfigSpec,
+    BeatSpec,
+    BrandKitSpec,
+    DisclosureProfile,
+    OverlayLayerSpec,
+    OverlayLayerType,
+    PluginKind,
+    ProjectMeta,
+    ProjectSpecV1,
+    RectPx,
+    SafeZonePolicy,
+    VoiceProvenance,
+)
 from persiancraft.core.security import (
     clear_runtime_secrets,
     hash_password,
@@ -26,18 +42,25 @@ from persiancraft.core.security import (
 )
 from persiancraft.core.settings import Settings
 from persiancraft.mcp_server import PersianCraftMcpToolset
+from persiancraft.pipeline import preview_queue as preview_queue_mod
 from persiancraft.pipeline.preview_queue import (
     FileQueuePreviewDispatcher,
     PreviewQueueError,
     PreviewQueueSecurityError,
     PreviewQueueTimeoutError,
     PreviewQueueWorker,
+    _read_json_nofollow,
     _safe_child,
+    compute_project_revision_digest,
     purge_stale_files,
     validate_job_id,
     validate_project_id,
 )
-from persiancraft.pipeline.runner import ModularPipelineRunner, PipelineExecutionError
+from persiancraft.pipeline.runner import (
+    ModularPipelineRunner,
+    PipelineExecutionError,
+    PipelineRunOptions,
+)
 from persiancraft.providers.render.cdp_ffmpeg import resolve_chrome_binary
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -792,27 +815,568 @@ def test_render_studio_workflow_v20_inputs_and_zero_shell_interpolation() -> Non
         / f"{inputs['style_pack_id']['default']}.json"
     ).is_file()
 
-    assert inputs["scene_type"]["type"] == "choice"
-    assert inputs["scene_type"]["default"] == "minimal_quote"
-    assert inputs["scene_type"]["options"] == [
-        "minimal_quote",
+    expected_scenes = [
+        "blueprint_puppet",
+        "kinetic_typo",
+        "photo_kenburns",
         "split_compare",
-        "kinetic_word",
-        "broll_caption",
-        "timeline_card",
-        "listicle_steps",
+        "data_kpi_chart",
+        "whiteboard_stroke",
         "depth_cutout",
         "code_walkthrough",
         "comic_drama",
         "product_showcase",
     ]
+    assert inputs["scene_type"]["type"] == "choice"
+    assert inputs["scene_type"]["default"] == "blueprint_puppet"
+    assert inputs["scene_type"]["options"] == expected_scenes
+
+    registry_src = (REPO_ROOT / "renderer" / "scenes" / "registry.mjs").read_text(encoding="utf-8")
+    for scene_id in inputs["scene_type"]["options"]:
+        assert f'"{scene_id}"' in registry_src
 
     sz_options = inputs["safe_zone_profile"]["options"]
     assert "aparat_16x9" in sz_options
     assert "telegram" in sz_options
+    assert "triple_safe" in sz_options
 
     # Zero ${{ inputs.* }} interpolation inside any `run:` block
     for job in data["jobs"].values():
         for step in job["steps"]:
             run_script = step.get("run", "")
             assert "${{ inputs." not in run_script
+
+
+async def test_render_studio_workflow_watermark_passes_linter_across_safe_zones(
+    tmp_path: Path,
+) -> None:
+    """Dynamic safe-zone watermark rect passes ProjectLinter (0 R08) across all profiles."""
+    safe_zones_cfg = json.loads(
+        (REPO_ROOT / "config" / "safe_zones.json").read_text(encoding="utf-8")
+    )
+    safe_zones_by_aspect = {
+        "9:16": {"youtube_shorts", "instagram_reels", "tiktok", "universal", "triple_safe"},
+        "16:9": {"youtube_16x9", "aparat_16x9"},
+        "1:1": {"square_1x1"},
+        "4:5": {"instagram_feed_4x5"},
+    }
+    default_safe_zone_by_aspect = {
+        "9:16": "universal",
+        "16:9": "youtube_16x9",
+        "1:1": "square_1x1",
+        "4:5": "instagram_feed_4x5",
+    }
+    cases = [
+        ("9:16", "triple_safe"),
+        ("9:16", "universal"),
+        ("9:16", "telegram"),
+        ("16:9", "youtube_16x9"),
+        ("16:9", "aparat_16x9"),
+        ("16:9", "telegram"),
+        ("1:1", "square_1x1"),
+        ("4:5", "instagram_feed_4x5"),
+        ("16:9", "triple_safe"),
+    ]
+    container = build_container(_make_settings(tmp_path, split_render_worker=False))
+    linter = ProjectLinter()
+    runner = ModularPipelineRunner(container)
+    try:
+        for aspect_ratio, raw_safe_zone in cases:
+            safe_zone_profile = (
+                raw_safe_zone
+                if raw_safe_zone in safe_zones_by_aspect[aspect_ratio]
+                else default_safe_zone_by_aspect[aspect_ratio]
+            )
+            sa_cfg = safe_zones_cfg["profiles"][safe_zone_profile]["safe_area"]
+            wm_x = sa_cfg["x"] + 12
+            wm_y = sa_cfg["y"] + 12
+            wm_w = min(160, max(1, (sa_cfg["x"] + sa_cfg["width"]) - wm_x))
+            wm_h = min(64, max(1, (sa_cfg["y"] + sa_cfg["height"]) - wm_y))
+            wm_rect = RectPx(x=wm_x, y=wm_y, width=wm_w, height=wm_h)
+
+            bk = BrandKitSpec(
+                id="gh_channel",
+                name="PersianCraft GitHub Runner",
+                style_pack_id="editorial_noir_gold",
+                safe_zone_profile=safe_zone_profile,
+                watermark_layer=OverlayLayerSpec(
+                    id="channel_wm",
+                    layer_type=OverlayLayerType.WATERMARK,
+                    anchor=AnchorPosition.TOP_LEFT,
+                    margin_x=wm_x,
+                    margin_y=wm_y,
+                    rect=wm_rect,
+                    opacity=0.8,
+                    safe_zone_policy=SafeZonePolicy.STRICT,
+                    props={"label": "PersianCraft", "width": wm_w, "height": wm_h},
+                ),
+            )
+            container.db.upsert_brand_kit(bk.id, bk.name, bk.model_dump_json())
+            ad = AdCampaignSpec(
+                id="gh_sponsor",
+                name="GitHub Action Sponsor",
+                sponsor_name="PersianCraft Cloud",
+                enabled=True,
+                placement="lower_third",
+                cta_text="Sponsor: PersianCraft Cloud",
+                promo_code="PERSIAN50",
+                audio_duck_db=-8.0,
+                sets_paid_product_placement=True,
+            )
+            container.db.upsert_ad_campaign(
+                ad.id, ad.name, ad.sponsor_name, ad.enabled, ad.model_dump_json()
+            )
+            spec = ProjectSpecV1(
+                project_meta=ProjectMeta(
+                    id="gh_preview_001",
+                    title="تست زنده زیرساخت ماژولار PersianCraft",
+                    lang="fa",
+                    brand_kit_id=bk.id,
+                    ad_campaign_id=ad.id,
+                    style_pack_id="editorial_noir_gold",
+                    aspect_ratio=aspect_ratio,  # type: ignore[arg-type]
+                    safe_zone_profile=safe_zone_profile,  # type: ignore[arg-type]
+                    fps=60,
+                ),
+                beats=[
+                    BeatSpec(
+                        id="b0",
+                        index=0,
+                        is_hook=True,
+                        display_text="چرا این معماری ۹لایه هر واترمارک و تبلیغی را مدیریت می‌کند؟",
+                        tts_text="چرا این معماری ۹لایه هر واترمارک و تبلیغی را مدیریت می‌کند؟",
+                        target_duration_ms=2500,
+                        scene_type="blueprint_puppet",
+                    ),
+                    BeatSpec(
+                        id="b1",
+                        index=1,
+                        is_hook=False,
+                        display_text=(
+                            "با PersianCraft بدون دستکاری هسته، اسپانسر و کپشن فارسی اضافه کن."
+                        ),
+                        tts_text=(
+                            "با PersianCraft بدون دستکاری هسته، اسپانسر و کپشن فارسی اضافه کن."
+                        ),
+                        target_duration_ms=3000,
+                        scene_type="blueprint_puppet",
+                    ),
+                ],
+                audio_config=AudioConfigSpec(
+                    voice_provider="elevenlabs_rest",
+                    voice_id="inf_persian_preview",
+                    model_id="eleven_v4_turbo",
+                ),
+                disclosure=DisclosureProfile(
+                    voice_provenance=VoiceProvenance.OWN_CLONE,
+                    has_paid_product_placement=True,
+                ),
+            )
+            container.db.upsert_project(
+                spec.project_meta.id,
+                spec.project_meta.title,
+                spec.project_meta.status.value,
+                spec.model_dump_json(),
+                brand_kit_id=bk.id,
+                ad_campaign_id=ad.id,
+            )
+            graph = container.compositor.compile(
+                spec,
+                brand_kit=bk,
+                ad_campaign=ad,
+                safe_zones_path=container.safe_zones_path(),
+            )
+            report = linter.lint(spec, graph)
+            r08_issues = [i for i in report.issues if i.rule_id == "R08_SAFE_ZONE_VIOLATION"]
+            assert r08_issues == [], f"R08 failed for ({aspect_ratio}, {raw_safe_zone})"
+            assert report.passed is True
+            res = await runner.run(
+                "gh_preview_001",
+                PipelineRunOptions(dry_run=True, aspect_ratio=aspect_ratio),  # type: ignore[arg-type]
+            )
+            assert res.qa_passed is True
+    finally:
+        await container.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 9. CodeRabbit PR #23 Hardening Tests (Findings #6, #7, #8, #9, #10)
+# ---------------------------------------------------------------------------
+
+
+def test_read_json_nofollow_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    """Finding #6: O_NONBLOCK prevents hanging when opening a malicious FIFO queue file."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("POSIX mkfifo not available on this platform")
+    fifo_path = tmp_path / "pq_fifo_stall_01.json"
+    os.mkfifo(fifo_path)
+
+    t0 = time.monotonic()
+    with pytest.raises(PreviewQueueSecurityError) as exc_info:
+        _read_json_nofollow(fifo_path)
+    elapsed = time.monotonic() - t0
+
+    assert exc_info.value.code == "invalid_queue_file"
+    assert elapsed < 1.0
+
+
+async def test_dispatcher_cancel_during_enqueue_settles_write_before_unlink(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #7: Cancelling mid-enqueue settles the write thread first and unlinks req_path."""
+    queue_dir = tmp_path / "preview_queue"
+    dispatcher = FileQueuePreviewDispatcher(
+        queue_dir,
+        timeout_seconds=5.0,
+        poll_interval_seconds=0.02,
+    )
+
+    real_write = preview_queue_mod._write_json_atomic_secure
+    write_started = threading.Event()
+    allow_write_finish = threading.Event()
+    write_completed = threading.Event()
+
+    def _delayed_write(target_path: Path, payload: dict[str, Any]) -> None:
+        write_started.set()
+        allow_write_finish.wait(timeout=5.0)
+        real_write(target_path, payload)
+        write_completed.set()
+
+    monkeypatch.setattr(preview_queue_mod, "_write_json_atomic_secure", _delayed_write)
+
+    task = asyncio.create_task(
+        dispatcher(
+            bundle_payload={"project_id": "proj_cancel_01"},
+            preview_frames=[0],
+            job_id="pq_cancel_settle_01",
+        )
+    )
+    # Wait until background thread is actively inside the enqueue write
+    while not write_started.is_set():
+        await asyncio.sleep(0.005)
+
+    task.cancel()
+    await asyncio.sleep(0.03)
+    # Release the background write thread AFTER cancellation was requested
+    allow_write_finish.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert write_completed.is_set()
+    # Orphaned request file MUST NOT remain after settled cleanup
+    assert not (queue_dir / "requests" / "pq_cancel_settle_01.json").exists()
+    assert list((queue_dir / "requests").iterdir()) == []
+
+
+async def test_worker_rejects_directory_and_derived_symlink_output_cwe61(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #8: Rejects CWE-61 symlinks planted at derived filenames inside output dirs."""
+    container = build_container(_make_settings(tmp_path, split_render_worker=True))
+    calls: list[dict[str, Any]] = []
+    try:
+        _seed_project(container, "proj_cwe61")
+        _install_mock_preview(container, monkeypatch, calls=calls)
+        queue_dir = container.settings.resolved_data_dir() / "preview_queue"
+        worker = PreviewQueueWorker(container, queue_dir=queue_dir)
+
+        outside_target = tmp_path / "outside_victim.jpg"
+        outside_target.write_bytes(b"ORIGINAL_SENSITIVE_DATA")
+
+        # Case 1: output_path is a directory containing symlink at contact_sheet.jpg
+        dir_with_symlink = container.settings.resolved_data_dir() / "previews" / "cwe61_dir"
+        dir_with_symlink.mkdir(parents=True, exist_ok=True)
+        (dir_with_symlink / "contact_sheet.jpg").symlink_to(outside_target)
+
+        req_dir_attack = {
+            "schema_version": 1,
+            "job_id": "pq_cwe61_dir_0001",
+            "kind": "contact_sheet",
+            "project_id": "proj_cwe61",
+            "output_path": str(dir_with_symlink),
+            "params": {
+                "preview_frames": None,
+                "contact_sheet": [3, 2],
+                "frame_format": "jpeg",
+                "jpeg_quality": 85,
+                "aspect_ratio": "9:16",
+                "timeout_seconds": 10.0,
+            },
+            "created_at_utc": "2026-12-12T00:00:00+00:00",
+        }
+        (queue_dir / "requests" / "pq_cwe61_dir_0001.json").write_text(
+            json.dumps(req_dir_attack), encoding="utf-8"
+        )
+        assert await worker.process_once() is True
+        assert calls == []
+        assert outside_target.read_bytes() == b"ORIGINAL_SENSITIVE_DATA"
+        resp1 = json.loads(
+            (queue_dir / "responses" / "pq_cwe61_dir_0001.json").read_text(encoding="utf-8")
+        )
+        assert resp1["ok"] is False
+        assert resp1["error"]["code"] == "symlink_not_allowed"
+        assert resp1["error"]["status_code"] == 400
+
+        # Case 2: output_path is a regular image path, but derived multi-frame filename is a symlink
+        sibling_dir = container.settings.resolved_data_dir() / "previews" / "cwe61_multi"
+        sibling_dir.mkdir(parents=True, exist_ok=True)
+        (sibling_dir / "hero_f0000ms.jpg").symlink_to(outside_target)
+        req_multi_attack = {
+            "schema_version": 1,
+            "job_id": "pq_cwe61_multi_01",
+            "kind": "frame",
+            "project_id": "proj_cwe61",
+            "output_path": str(sibling_dir / "hero.jpg"),
+            "params": {
+                "preview_frames": [0, 1200],
+                "contact_sheet": None,
+                "frame_format": "jpeg",
+                "jpeg_quality": 85,
+                "aspect_ratio": "9:16",
+                "timeout_seconds": 10.0,
+            },
+            "created_at_utc": "2026-12-12T00:00:00+00:00",
+        }
+        (queue_dir / "requests" / "pq_cwe61_multi_01.json").write_text(
+            json.dumps(req_multi_attack), encoding="utf-8"
+        )
+        assert await worker.process_once() is True
+        assert calls == []
+        assert outside_target.read_bytes() == b"ORIGINAL_SENSITIVE_DATA"
+        resp2 = json.loads(
+            (queue_dir / "responses" / "pq_cwe61_multi_01.json").read_text(encoding="utf-8")
+        )
+        assert resp2["ok"] is False
+        assert resp2["error"]["code"] == "symlink_not_allowed"
+
+        # Case 3: Clean directory inside data_dir resolves safely to concrete contact_sheet.jpg
+        clean_dir = container.settings.resolved_data_dir() / "previews" / "cwe61_clean"
+        clean_dir.mkdir(parents=True, exist_ok=True)
+        req_clean = dict(
+            req_dir_attack,
+            job_id="pq_cwe61_clean_01",
+            output_path=str(clean_dir),
+        )
+        (queue_dir / "requests" / "pq_cwe61_clean_01.json").write_text(
+            json.dumps(req_clean), encoding="utf-8"
+        )
+        assert await worker.process_once() is True
+        assert len(calls) == 1
+        assert Path(calls[0]["output_path"]) == (clean_dir / "contact_sheet.jpg").resolve()
+        resp3 = json.loads(
+            (queue_dir / "responses" / "pq_cwe61_clean_01.json").read_text(encoding="utf-8")
+        )
+        assert resp3["ok"] is True
+    finally:
+        await container.aclose()
+
+
+async def test_revision_mismatch_returns_409_and_attempt_id_isolates_reused_job_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #9 + Arch #6: Enforces spec revision binding (409) and per-attempt isolation."""
+    container = build_container(_make_settings(tmp_path, split_render_worker=True))
+    calls: list[dict[str, Any]] = []
+    try:
+        spec = _seed_project(container, "proj_rev_01")
+        _install_mock_preview(container, monkeypatch, calls=calls)
+        queue_dir = container.settings.resolved_data_dir() / "preview_queue"
+        dispatcher = FileQueuePreviewDispatcher(
+            queue_dir,
+            timeout_seconds=5.0,
+            poll_interval_seconds=0.02,
+        )
+        worker = PreviewQueueWorker(container, queue_dir=queue_dir)
+        runner = ModularPipelineRunner(container, preview_dispatcher=dispatcher)
+
+        # 1. Pre-existing stale response for a reused explicit job_id MUST be purged before enqueue
+        stale_resp_path = queue_dir / "responses" / "pq_reused_id_0001.json"
+        stale_resp_path.write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "job_id": "pq_reused_id_0001",
+                    "project_id": "proj_rev_01",
+                    "attempt_id": "stale_old_attempt_id",
+                    "ok": True,
+                    "result": {"images": ["/stale/old.jpg"], "stale": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        worker_task = asyncio.create_task(worker.run_forever(poll_ms=15, max_jobs=1))
+        fresh_res = await dispatcher(
+            bundle_payload={"project_id": "proj_rev_01"},
+            preview_frames=[0],
+            job_id="pq_reused_id_0001",
+            expected_spec_digest=compute_project_revision_digest(spec),
+        )
+        await worker_task
+        assert fresh_res["ok"] is True
+        assert fresh_res.get("stale") is None
+        assert len(calls) == 1
+
+        # 2. _unwrap_response MUST reject mismatched attempt_id and mismatched project_id
+        with pytest.raises(PreviewQueueError) as bad_attempt_exc:
+            FileQueuePreviewDispatcher._unwrap_response(
+                "pq_reused_id_0001",
+                "proj_rev_01",
+                {
+                    "job_id": "pq_reused_id_0001",
+                    "project_id": "proj_rev_01",
+                    "attempt_id": "wrong_attempt",
+                    "ok": True,
+                    "result": {"images": ["/x.jpg"]},
+                },
+                expected_attempt_id="expected_attempt",
+            )
+        assert bad_attempt_exc.value.status_code == 502
+        assert bad_attempt_exc.value.code == "preview_dispatch_invalid_response"
+
+        with pytest.raises(PreviewQueueError) as bad_proj_exc:
+            FileQueuePreviewDispatcher._unwrap_response(
+                "pq_reused_id_0001",
+                "proj_rev_01",
+                {
+                    "job_id": "pq_reused_id_0001",
+                    "project_id": "other_project",
+                    "attempt_id": "expected_attempt",
+                    "ok": True,
+                    "result": {"images": ["/x.jpg"]},
+                },
+                expected_attempt_id="expected_attempt",
+            )
+        assert bad_proj_exc.value.status_code == 502
+        assert bad_proj_exc.value.code == "preview_dispatch_invalid_response"
+
+        # 3. Mutating project spec after dispatch but before worker execution MUST return 409
+        calls.clear()
+        dispatch_task = asyncio.create_task(
+            runner.generate_preview_frames("proj_rev_01", preview_frames=[0])
+        )
+        for _ in range(100):
+            if any(p.suffix == ".json" for p in (queue_dir / "requests").iterdir()):
+                break
+            await asyncio.sleep(0.01)
+
+        mutated = spec.model_copy(deep=True)
+        mutated.beats[0].display_text = "متن تغییر یافته بعد از ارسال درخواست پیش‌نمایش"
+        container.db.upsert_project(
+            project_id=mutated.project_meta.id,
+            title=mutated.project_meta.title,
+            status=mutated.project_meta.status.value,
+            spec_json=mutated.model_dump_json(),
+            brand_kit_id=None,
+            ad_campaign_id=None,
+        )
+
+        assert await worker.process_once() is True
+        assert calls == []  # Render MUST NOT execute on stale revision
+
+        with pytest.raises(PreviewQueueError) as rev_exc:
+            await dispatch_task
+        assert rev_exc.value.status_code == 409
+        assert rev_exc.value.code == "preview_project_revision_mismatch"
+        assert rev_exc.value.details["project_id"] == "proj_rev_01"
+    finally:
+        await container.aclose()
+
+
+async def test_worker_publish_retry_claim_preservation_and_run_forever_resilience(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #10: Retries response publish without re-rendering, preserves claim on failure,
+    and keeps run_forever alive across transient OSErrors."""
+    container = build_container(_make_settings(tmp_path, split_render_worker=True))
+    calls: list[dict[str, Any]] = []
+    try:
+        _seed_project(container, "proj_pub_retry")
+        _install_mock_preview(container, monkeypatch, calls=calls)
+        queue_dir = container.settings.resolved_data_dir() / "preview_queue"
+        worker = PreviewQueueWorker(container, queue_dir=queue_dir)
+
+        def _drop_request(job_id: str) -> None:
+            payload = {
+                "schema_version": 1,
+                "job_id": job_id,
+                "kind": "frame",
+                "project_id": "proj_pub_retry",
+                "output_path": None,
+                "params": {
+                    "preview_frames": [0],
+                    "contact_sheet": None,
+                    "frame_format": "jpeg",
+                    "jpeg_quality": 85,
+                    "aspect_ratio": "9:16",
+                    "timeout_seconds": 10.0,
+                },
+                "created_at_utc": "2026-12-12T00:00:00+00:00",
+            }
+            (queue_dir / "requests" / f"{job_id}.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+
+        # 1. Transient OSError on first 2 response writes succeeds on 3rd without re-rendering
+        real_write = preview_queue_mod._write_json_atomic_secure
+        write_attempts = 0
+
+        def _flaky_write(path: Path, payload: dict[str, Any]) -> None:
+            nonlocal write_attempts
+            write_attempts += 1
+            if write_attempts <= 2:
+                raise OSError("simulated transient EIO")
+            real_write(path, payload)
+
+        monkeypatch.setattr(preview_queue_mod, "_write_json_atomic_secure", _flaky_write)
+        _drop_request("pq_retry_ok_00001")
+        assert await worker.process_once() is True
+        assert write_attempts == 3
+        assert len(calls) == 1  # Rendered only ONCE
+        assert (queue_dir / "responses" / "pq_retry_ok_00001.json").is_file()
+        assert not (queue_dir / "processing" / "pq_retry_ok_00001.json").exists()
+
+        # 2. Persistent OSError across all 3 attempts preserves proc_path and returns False
+        calls.clear()
+        always_fail_attempts = 0
+
+        def _always_fail_write(_path: Path, _payload: dict[str, Any]) -> None:
+            nonlocal always_fail_attempts
+            always_fail_attempts += 1
+            raise OSError("simulated disk full")
+
+        monkeypatch.setattr(preview_queue_mod, "_write_json_atomic_secure", _always_fail_write)
+        _drop_request("pq_retry_fail_001")
+        assert await worker.process_once() is False
+        assert always_fail_attempts == 3
+        assert len(calls) == 1  # Rendered only ONCE
+        # Claim MUST be preserved in processing/ when response publication fails
+        assert (queue_dir / "processing" / "pq_retry_fail_001.json").is_file()
+        assert not (queue_dir / "responses" / "pq_retry_fail_001.json").exists()
+
+        # Restore real writer and verify run_forever survives an unexpected OSError
+        monkeypatch.setattr(preview_queue_mod, "_write_json_atomic_secure", real_write)
+        calls.clear()
+        _drop_request("pq_resilient_0001")
+
+        real_process_once = worker.process_once
+        injected_fault = False
+
+        async def _faulty_once() -> bool:
+            nonlocal injected_fault
+            if not injected_fault:
+                injected_fault = True
+                raise OSError("transient directory stat error")
+            return await real_process_once()
+
+        monkeypatch.setattr(worker, "process_once", _faulty_once)
+        processed = await worker.run_forever(poll_ms=10, max_jobs=1, purge_stale_seconds=None)
+        assert injected_fault is True
+        assert processed == 1
+        assert (queue_dir / "responses" / "pq_resilient_0001.json").is_file()
+    finally:
+        await container.aclose()

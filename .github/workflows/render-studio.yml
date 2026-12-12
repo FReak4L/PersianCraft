@@ -36,15 +36,15 @@ on:
       scene_type:
         description: "Beat visual scene type"
         required: false
-        default: "minimal_quote"
+        default: "blueprint_puppet"
         type: choice
         options:
-          - minimal_quote
+          - blueprint_puppet
+          - kinetic_typo
+          - photo_kenburns
           - split_compare
-          - kinetic_word
-          - broll_caption
-          - timeline_card
-          - listicle_steps
+          - data_kpi_chart
+          - whiteboard_stroke
           - depth_cutout
           - code_walkthrough
           - comic_drama
@@ -156,7 +156,7 @@ jobs:
           from persiancraft.core.domain import (
               AdCampaignSpec, AnchorPosition, AudioConfigSpec, BeatSpec,
               BrandKitSpec, DisclosureProfile, OverlayLayerSpec, OverlayLayerType,
-              ProjectMeta, ProjectSpecV1, SafeZonePolicy, VoiceProvenance,
+              ProjectMeta, ProjectSpecV1, RectPx, SafeZonePolicy, VoiceProvenance,
           )
           from persiancraft.core.settings import Settings
           from persiancraft.pipeline.runner import ModularPipelineRunner, PipelineRunOptions
@@ -169,23 +169,34 @@ jobs:
           fps = int(os.environ["INPUT_FPS"])
           aspect_ratio = os.environ["INPUT_ASPECT_RATIO"].strip() or "9:16"
           style_pack_id = os.environ["INPUT_STYLE_PACK"].strip() or "editorial_noir_gold"
-          scene_type = os.environ["INPUT_SCENE_TYPE"].strip() or "minimal_quote"
+          scene_type = os.environ["INPUT_SCENE_TYPE"].strip() or "blueprint_puppet"
           raw_safe_zone = os.environ["INPUT_SAFE_ZONE"].strip() or "universal"
 
-          telegram_defaults = {
+          safe_zones_by_aspect = {
+              "9:16": {"youtube_shorts", "instagram_reels", "tiktok", "universal", "triple_safe"},
+              "16:9": {"youtube_16x9", "aparat_16x9"},
+              "1:1": {"square_1x1"},
+              "4:5": {"instagram_feed_4x5"},
+          }
+          default_safe_zone_by_aspect = {
               "9:16": "universal",
               "16:9": "youtube_16x9",
               "1:1": "square_1x1",
               "4:5": "instagram_feed_4x5",
           }
           safe_zone_profile = (
-              telegram_defaults.get(aspect_ratio, "universal")
-              if raw_safe_zone == "telegram"
-              else raw_safe_zone
+              raw_safe_zone
+              if raw_safe_zone in safe_zones_by_aspect.get(aspect_ratio, set())
+              else default_safe_zone_by_aspect.get(aspect_ratio, "universal")
           )
 
-          wm_margin_x = 70 if aspect_ratio == "9:16" else 110
-          wm_margin_y = 260 if aspect_ratio == "9:16" else 110
+          safe_zones_cfg = json.loads(Path("config/safe_zones.json").read_text(encoding="utf-8"))
+          sa_cfg = safe_zones_cfg["profiles"][safe_zone_profile]["safe_area"]
+          wm_x = sa_cfg["x"] + 12
+          wm_y = sa_cfg["y"] + 12
+          wm_w = min(160, max(1, (sa_cfg["x"] + sa_cfg["width"]) - wm_x))
+          wm_h = min(64, max(1, (sa_cfg["y"] + sa_cfg["height"]) - wm_y))
+          wm_rect = RectPx(x=wm_x, y=wm_y, width=wm_w, height=wm_h)
 
           bk = BrandKitSpec(
               id="gh_channel",
@@ -196,11 +207,12 @@ jobs:
                   id="channel_wm",
                   layer_type=OverlayLayerType.WATERMARK,
                   anchor=AnchorPosition.TOP_LEFT,
-                  margin_x=wm_margin_x,
-                  margin_y=wm_margin_y,
+                  margin_x=wm_x,
+                  margin_y=wm_y,
+                  rect=wm_rect,
                   opacity=0.8,
                   safe_zone_policy=SafeZonePolicy.STRICT,
-                  props={"label": "PersianCraft"},
+                  props={"label": "PersianCraft", "width": wm_w, "height": wm_h},
               ) if watermark_enabled else None,
           )
           container.db.upsert_brand_kit(bk.id, bk.name, bk.model_dump_json())

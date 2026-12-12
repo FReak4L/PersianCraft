@@ -47,8 +47,13 @@ def build_smart_pacing_filter(
 ) -> str:
     """Build deterministic zero-dep FFmpeg silenceremove filter tightening dead-air gaps safely.
 
-    Strict bounds protect Persian soft consonants (/h/, /f/, /s/) from aggressive clipping while
-    tightening long dead-air pauses cleanly using FFmpeg 6+ ``stop_silence`` retention.
+    In FFmpeg's ``silenceremove`` filter, ``stop_duration`` (post-speech silence kept before
+    triggering removal) and ``stop_silence`` (pre-onset silence retained right before the next
+    speech segment) are additive: trimmed pauses retain ``stop_duration + stop_silence`` total.
+    Setting ``stop_duration = (max_silence_ms - leave_silence_ms) / 1000`` and
+    ``stop_silence = leave_silence_ms / 1000`` keeps natural pauses ``<= max_silence_ms``
+    untouched while capping longer dead-air gaps at ``~max_silence_ms`` (within the 20ms RMS
+    window) and protecting soft Persian consonants (/h/, /f/, /s/) on both release and onset.
     """
     if isinstance(max_silence_ms, bool) or not isinstance(max_silence_ms, int):
         raise ValueError(f"max_silence_ms must be an integer, got {max_silence_ms!r}")
@@ -79,7 +84,7 @@ def build_smart_pacing_filter(
             f"expected 40 <= leave_silence_ms < max_silence_ms ({max_silence_ms})"
         )
 
-    stop_duration_s = max_silence_ms / 1000.0
+    stop_duration_s = (max_silence_ms - leave_silence_ms) / 1000.0
     stop_silence_s = leave_silence_ms / 1000.0
     return (
         f"silenceremove=stop_periods=-1"
