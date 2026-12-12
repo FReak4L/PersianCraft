@@ -13,12 +13,65 @@ _DEFAULT_PROFILES: dict[str, dict[str, Any]] = {
     "4gb_safe": {
         "x264_threads": 2,
         "x264_rc_lookahead": 20,
+        "x264_preset": "veryfast",
     },
     "6gb_studio": {
         "x264_threads": 3,
         "x264_rc_lookahead": 30,
+        "x264_preset": "faster",
     },
 }
+
+_ALLOWED_FRAME_FORMATS: frozenset[str] = frozenset({"jpeg", "png"})
+_FRAME_FORMAT_TO_VCODEC: dict[str, str] = {
+    "jpeg": "mjpeg",
+    "png": "png",
+}
+_ALLOWED_X264_PRESETS: frozenset[str] = frozenset(
+    {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
+)
+_DEFAULT_PRESET_BY_PROFILE: dict[str, str] = {
+    "4gb_safe": "veryfast",
+    "6gb_studio": "faster",
+}
+_DEFAULT_JPEG_QUALITY = 92
+_MIN_JPEG_QUALITY = 60
+_MAX_JPEG_QUALITY = 100
+
+
+def _validate_frame_format(frame_format: str) -> str:
+    if not isinstance(frame_format, str) or frame_format not in _ALLOWED_FRAME_FORMATS:
+        raise ValueError(
+            f"Unsupported frame_format {frame_format!r}; expected one of: jpeg, png"
+        )
+    return frame_format
+
+
+def _validate_jpeg_quality(jpeg_quality: int) -> int:
+    if (
+        isinstance(jpeg_quality, bool)
+        or not isinstance(jpeg_quality, int)
+        or not (_MIN_JPEG_QUALITY <= jpeg_quality <= _MAX_JPEG_QUALITY)
+    ):
+        raise ValueError(
+            f"Invalid jpeg_quality {jpeg_quality!r}; expected integer in "
+            f"{_MIN_JPEG_QUALITY}..{_MAX_JPEG_QUALITY}"
+        )
+    return jpeg_quality
+
+
+def _resolve_x264_preset(profile: str, prof: dict[str, Any], preset: str | None) -> str:
+    candidate = (
+        preset
+        if preset is not None
+        else prof.get("x264_preset", _DEFAULT_PRESET_BY_PROFILE.get(profile, "faster"))
+    )
+    if not isinstance(candidate, str) or candidate not in _ALLOWED_X264_PRESETS:
+        raise ValueError(
+            f"Unsupported x264 preset {candidate!r}; expected one of: "
+            "ultrafast, superfast, veryfast, faster, fast, medium"
+        )
+    return candidate
 
 
 _AUDIO_DEMUXER_BY_EXT: dict[str, str] = {
@@ -99,9 +152,16 @@ class Chrome158CdpFfmpegBackend:
         *,
         profile: str = "6gb_studio",
         audio_stream_copy: bool = False,
+        frame_format: str = "jpeg",
+        preset: str | None = None,
+        source_width: int | None = None,
+        source_height: int | None = None,
     ) -> list[str]:
         """Build shell=False FFmpeg args with closed 0.5s GOP, BT.709, 48kHz AAC, NO editlist 0."""
+        validated_format = _validate_frame_format(frame_format)
+        vcodec = _FRAME_FORMAT_TO_VCODEC[validated_format]
         prof = self._load_profile(profile)
+        effective_preset = _resolve_x264_preset(profile, prof, preset)
         threads = int(prof.get("x264_threads", 3))
         rc_lookahead = int(prof.get("x264_rc_lookahead", 30))
 
@@ -112,8 +172,19 @@ class Chrome158CdpFfmpegBackend:
             f"keyint={keyint}:min-keyint={keyint}:scenecut=0:ref=3:bframes=2:open-gop=0"
         )
 
+        # Skip redundant Lanczos resize when CDP viewport matches output dimensions.
+        eff_src_w = source_width if source_width is not None else graph.width
+        eff_src_h = source_height if source_height is not None else graph.height
+        if eff_src_w != graph.width or eff_src_h != graph.height:
+            vf_filter = (
+                f"scale={graph.width}:{graph.height}:flags=lanczos:"
+                "out_color_matrix=bt709:out_range=tv,format=yuv420p"
+            )
+        else:
+            vf_filter = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+
         # IMPORTANT: STRICTLY NO "-use_editlist 0" so AAC priming delay stays in sync!
-        # Stdin video format matches renderer/engine/cdp_pipe.mjs (`image2pipe` + `png`).
+        # Stdin video format matches renderer/engine/cdp_pipe.mjs (`image2pipe` + `mjpeg`|`png`).
         # Lock protocol_whitelist to file,pipe before each input and pin audio demuxer.
         args: list[str] = [
             "ffmpeg",
@@ -123,7 +194,7 @@ class Chrome158CdpFfmpegBackend:
             "-f",
             "image2pipe",
             "-vcodec",
-            "png",
+            vcodec,
             "-framerate",
             str(graph.fps),
             "-i",
@@ -143,12 +214,13 @@ class Chrome158CdpFfmpegBackend:
                 "-i",
                 str(audio_path),
                 "-vf",
-                (
-                    f"scale={graph.width}:{graph.height}:flags=lanczos:"
-                    "out_color_matrix=bt709:out_range=tv,format=yuv420p"
-                ),
+                vf_filter,
                 "-c:v",
                 "libx264",
+                "-preset",
+                effective_preset,
+                "-crf",
+                "20",
                 "-pix_fmt",
                 "yuv420p",
                 "-colorspace",
@@ -193,6 +265,54 @@ class Chrome158CdpFfmpegBackend:
             ]
         )
         return args
+
+    def build_cdp_pipe_cli_args(
+        self,
+        bundle_path: Path,
+        output_path: Path,
+        *,
+        profile: str | None = None,
+        audio_path: Path | None = None,
+        assets_root: Path | None = None,
+        audio_stream_copy: bool = False,
+        frame_format: str = "jpeg",
+        jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+        preset: str | None = None,
+        port: int = 0,
+        dry_run: bool = False,
+    ) -> list[str]:
+        """Build validated CLI arguments for invoking renderer/engine/cdp_pipe.mjs."""
+        effective_profile = profile or self._settings.runtime_profile
+        prof = self._load_profile(effective_profile)
+        validated_format = _validate_frame_format(frame_format)
+        validated_quality = _validate_jpeg_quality(jpeg_quality)
+        effective_preset = _resolve_x264_preset(effective_profile, prof, preset)
+
+        cli_args: list[str] = [
+            "--bundle",
+            str(bundle_path),
+            "--output",
+            str(output_path),
+            "--profile",
+            effective_profile,
+            "--frame-format",
+            validated_format,
+            "--jpeg-quality",
+            str(validated_quality),
+            "--preset",
+            effective_preset,
+        ]
+        if port > 0:
+            cli_args.extend(["--port", str(port)])
+        if audio_path is not None:
+            cli_args.extend(["--audio", str(audio_path)])
+        if assets_root is not None:
+            cli_args.extend(["--assets-root", str(assets_root)])
+        if audio_stream_copy:
+            cli_args.append("--audio-copy-verified")
+        if dry_run:
+            cli_args.append("--dry-run")
+        return cli_args
 
     def build_chrome_sandbox_flags(self, render_port: int) -> list[str]:
         """Build hardened headless Chrome 158 flags pinned to localhost render server only."""

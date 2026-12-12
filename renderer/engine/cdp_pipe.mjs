@@ -36,9 +36,100 @@ const DEFAULT_UNIVERSAL_SAFE_AREA = Object.freeze({
 });
 
 const RUNTIME_PROFILES = Object.freeze({
-  "4gb_safe": Object.freeze({ x264Threads: 2, x264RcLookahead: 20 }),
-  "6gb_studio": Object.freeze({ x264Threads: 3, x264RcLookahead: 30 }),
+  "4gb_safe": Object.freeze({ x264Threads: 2, x264RcLookahead: 20, x264Preset: "veryfast" }),
+  "6gb_studio": Object.freeze({ x264Threads: 3, x264RcLookahead: 30, x264Preset: "faster" }),
 });
+
+const ALLOWED_FRAME_FORMATS = new Set(["jpeg", "png"]);
+const FRAME_FORMAT_TO_VCODEC = Object.freeze({
+  jpeg: "mjpeg",
+  png: "png",
+});
+const ALLOWED_X264_PRESETS = new Set([
+  "ultrafast",
+  "superfast",
+  "veryfast",
+  "faster",
+  "fast",
+  "medium",
+]);
+const DEFAULT_JPEG_QUALITY = 92;
+const MIN_JPEG_QUALITY = 60;
+const MAX_JPEG_QUALITY = 100;
+
+/**
+ * Validate CDP frame screenshot format (`jpeg` or `png`).
+ * @param {string} [frameFormat="jpeg"]
+ * @returns {"jpeg" | "png"}
+ */
+export function resolveFrameFormat(frameFormat = "jpeg") {
+  if (typeof frameFormat !== "string" || !ALLOWED_FRAME_FORMATS.has(frameFormat)) {
+    throw new Error(`Unsupported frameFormat: ${frameFormat}. Must be "jpeg" or "png"`);
+  }
+  return /** @type {"jpeg" | "png"} */ (frameFormat);
+}
+
+/**
+ * Validate JPEG quality integer in [60, 100].
+ * @param {number | string} [jpegQuality=92]
+ * @returns {number}
+ */
+export function resolveJpegQuality(jpegQuality = DEFAULT_JPEG_QUALITY) {
+  if (typeof jpegQuality === "string" && !/^\d+$/.test(jpegQuality.trim())) {
+    throw new Error(
+      `Invalid jpegQuality: ${jpegQuality}. Must be an integer in ${MIN_JPEG_QUALITY}..${MAX_JPEG_QUALITY}`,
+    );
+  }
+  const q = Number(jpegQuality);
+  if (!Number.isInteger(q) || q < MIN_JPEG_QUALITY || q > MAX_JPEG_QUALITY) {
+    throw new Error(
+      `Invalid jpegQuality: ${jpegQuality}. Must be an integer in ${MIN_JPEG_QUALITY}..${MAX_JPEG_QUALITY}`,
+    );
+  }
+  return q;
+}
+
+/**
+ * Resolve and validate x264 preset against the safe allowlist.
+ * Defaults to `veryfast` for `4gb_safe` and `faster` for `6gb_studio`.
+ * @param {string} [profile="6gb_studio"]
+ * @param {string | null} [preset=null]
+ * @returns {string}
+ */
+export function resolveX264Preset(profile = "6gb_studio", preset = null) {
+  const prof = RUNTIME_PROFILES[profile] || RUNTIME_PROFILES["6gb_studio"];
+  const effective = preset === null || preset === undefined ? prof.x264Preset : preset;
+  if (typeof effective !== "string" || !ALLOWED_X264_PRESETS.has(effective)) {
+    throw new Error(
+      `Unsupported x264 preset: ${effective}. Must be one of: ${Array.from(ALLOWED_X264_PRESETS).join(", ")}`,
+    );
+  }
+  return effective;
+}
+
+/**
+ * Build the `HeadlessExperimental.beginFrame` screenshot specification.
+ * @param {string} [frameFormat="jpeg"]
+ * @param {number} [jpegQuality=92]
+ * @returns {{ format: "jpeg", quality: number, optimizeForSpeed: true } | { format: "png", optimizeForSpeed: true }}
+ */
+export function buildBeginFrameScreenshotSpec(
+  frameFormat = "jpeg",
+  jpegQuality = DEFAULT_JPEG_QUALITY,
+) {
+  const validatedFormat = resolveFrameFormat(frameFormat);
+  if (validatedFormat === "jpeg") {
+    return {
+      format: "jpeg",
+      quality: resolveJpegQuality(jpegQuality),
+      optimizeForSpeed: true,
+    };
+  }
+  return {
+    format: "png",
+    optimizeForSpeed: true,
+  };
+}
 
 const MIME_TYPES = Object.freeze({
   ".html": "text/html; charset=utf-8",
@@ -486,10 +577,17 @@ export function buildFfmpegArgs({
   outputPath,
   profile = "6gb_studio",
   audioCopyVerified = false,
+  frameFormat = "jpeg",
+  preset = null,
+  sourceWidth = null,
+  sourceHeight = null,
 }) {
   if (!outputPath || typeof outputPath !== "string") {
     throw new Error("outputPath is required");
   }
+  const validatedFormat = resolveFrameFormat(frameFormat);
+  const vcodec = FRAME_FORMAT_TO_VCODEC[validatedFormat];
+  const effectivePreset = resolveX264Preset(profile, preset);
   const prof = RUNTIME_PROFILES[profile] || RUNTIME_PROFILES["6gb_studio"];
   const keyint = fps === 60 ? 30 : fps === 30 ? 15 : Math.max(1, Math.floor(fps / 2));
   const x264Params = [
@@ -504,6 +602,13 @@ export function buildFfmpegArgs({
     "open-gop=0",
   ].join(":");
 
+  const effSrcW = sourceWidth ?? width;
+  const effSrcH = sourceHeight ?? height;
+  const needsResize = effSrcW !== width || effSrcH !== height;
+  const vfFilter = needsResize
+    ? `scale=${width}:${height}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p`
+    : "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
+
   const args = [
     "-y",
     "-protocol_whitelist",
@@ -511,7 +616,7 @@ export function buildFfmpegArgs({
     "-f",
     "image2pipe",
     "-vcodec",
-    "png",
+    vcodec,
     "-framerate",
     String(fps),
     "-i",
@@ -534,9 +639,13 @@ export function buildFfmpegArgs({
 
   args.push(
     "-vf",
-    `scale=${width}:${height}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p`,
+    vfFilter,
     "-c:v",
     "libx264",
+    "-preset",
+    effectivePreset,
+    "-crf",
+    "20",
     "-pix_fmt",
     "yuv420p",
     "-colorspace",
@@ -604,6 +713,7 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
     }
 
     let filePath = null;
+    let isAssetRoute = false;
     if (pathname === "/" || pathname === "/stage.html") {
       filePath = path.join(TEMPLATES_DIR, "stage.html");
     } else if (pathname.startsWith("/templates/")) {
@@ -628,6 +738,7 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
       const normalizedKey = decodedKey.replace(/^\/+/, "");
       if (assetAllowlist.has(normalizedKey)) {
         filePath = assetAllowlist.get(normalizedKey);
+        isAssetRoute = true;
       }
     }
 
@@ -639,9 +750,10 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
 
     const ext = path.extname(filePath).toLowerCase();
     const contentType = MIME_TYPES[ext] || "application/octet-stream";
+    const cacheControl = isAssetRoute ? "public, max-age=3600, immutable" : "no-store";
     res.writeHead(200, {
       "Content-Type": contentType,
-      "Cache-Control": "no-store",
+      "Cache-Control": cacheControl,
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": "default-src 'self' 'unsafe-inline' data:; connect-src 'self';",
     });
@@ -957,6 +1069,58 @@ function writeFrameToFfmpeg(stdin, buffer, stdinState) {
 }
 
 /**
+ * Manage 1-frame-in-flight overlapped writes with strict backpressure,
+ * immediate error propagation on the next enqueue/flush, and ZERO unhandled
+ * promise rejections if an in-flight write fails during the next frame capture.
+ *
+ * @param {(buffer: Buffer) => Promise<void>} writeFn
+ * @returns {{
+ *   enqueue: (buffer: Buffer) => Promise<void>,
+ *   flush: () => Promise<void>,
+ *   abort: () => Promise<void>,
+ * }}
+ */
+export function createOverlappedFrameWriter(writeFn) {
+  /** @type {Promise<void>} */
+  let pendingWrite = Promise.resolve();
+  /** @type {Error | null} */
+  let pendingError = null;
+
+  const awaitPending = async () => {
+    await pendingWrite;
+    if (pendingError) {
+      const err = pendingError;
+      pendingError = null;
+      throw err;
+    }
+  };
+
+  return {
+    async enqueue(buffer) {
+      await awaitPending();
+      let nextPromise;
+      try {
+        nextPromise = Promise.resolve(writeFn(buffer));
+      } catch (syncErr) {
+        nextPromise = Promise.reject(syncErr);
+      }
+      pendingWrite = nextPromise.catch((err) => {
+        pendingError = err instanceof Error ? err : new Error(String(err));
+      });
+    },
+
+    async flush() {
+      await awaitPending();
+    },
+
+    async abort() {
+      await pendingWrite;
+      pendingError = null;
+    },
+  };
+}
+
+/**
  * Parse CLI flags for `cdp_pipe.mjs`.
  * @param {string[]} argv
  * @returns {{
@@ -967,7 +1131,10 @@ function writeFrameToFfmpeg(stdin, buffer, stdinState) {
  *   profile: string,
  *   audioOverride: string | null,
  *   assetsRoot: string | null,
- *   audioCopyVerified: boolean
+ *   audioCopyVerified: boolean,
+ *   frameFormat: "jpeg" | "png",
+ *   jpegQuality: number,
+ *   preset: string
  * }}
  */
 export function parseCliArgs(argv) {
@@ -979,6 +1146,9 @@ export function parseCliArgs(argv) {
   let audioOverride = null;
   let assetsRoot = null;
   let audioCopyVerified = false;
+  let rawFrameFormat = "jpeg";
+  let rawJpegQuality = DEFAULT_JPEG_QUALITY;
+  let rawPreset = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -998,6 +1168,12 @@ export function parseCliArgs(argv) {
       assetsRoot = argv[++i];
     } else if (arg === "--audio-copy-verified") {
       audioCopyVerified = true;
+    } else if (arg === "--frame-format" && i + 1 < argv.length) {
+      rawFrameFormat = argv[++i];
+    } else if (arg === "--jpeg-quality" && i + 1 < argv.length) {
+      rawJpegQuality = argv[++i];
+    } else if (arg === "--preset" && i + 1 < argv.length) {
+      rawPreset = argv[++i];
     } else {
       throw new Error(`Unknown or incomplete CLI argument: ${arg}`);
     }
@@ -1013,6 +1189,10 @@ export function parseCliArgs(argv) {
     throw new Error(`Invalid --port value: ${port}`);
   }
 
+  const frameFormat = resolveFrameFormat(rawFrameFormat);
+  const jpegQuality = resolveJpegQuality(rawJpegQuality);
+  const preset = resolveX264Preset(profile, rawPreset);
+
   return {
     bundlePath,
     outputPath,
@@ -1022,6 +1202,9 @@ export function parseCliArgs(argv) {
     audioOverride,
     assetsRoot,
     audioCopyVerified,
+    frameFormat,
+    jpegQuality,
+    preset,
   };
 }
 
@@ -1145,6 +1328,8 @@ export async function runCli(argv = process.argv.slice(2)) {
     outputPath: cli.outputPath,
     profile: cli.profile,
     audioCopyVerified: cli.audioCopyVerified,
+    frameFormat: cli.frameFormat,
+    preset: cli.preset,
   });
 
   if (cli.dryRun) {
@@ -1160,6 +1345,9 @@ export async function runCli(argv = process.argv.slice(2)) {
       fps: validated.fps,
       total_duration_ms: validated.totalDurationMs,
       frame_count: validated.frameCount,
+      frame_format: cli.frameFormat,
+      jpeg_quality: cli.jpegQuality,
+      preset: cli.preset,
       chrome_bin: chromeBin,
       chrome_flags: chromeFlags,
       ffmpeg_args: ["ffmpeg", ...ffmpegArgs],
@@ -1183,6 +1371,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   let chromeProc = null;
   let ffmpegProc = null;
   let cdp = null;
+  let frameWriter = null;
   const chromeStderrRing = createBoundedRingBuffer(DEFAULT_STDERR_RING_BYTES);
 
   const cleanupTempDir = () => {
@@ -1313,6 +1502,10 @@ export async function runCli(argv = process.argv.slice(2)) {
 
     const frameIntervalMs = 1000 / validated.fps;
     const baseTicksMs = Date.now();
+    const screenshotSpec = buildBeginFrameScreenshotSpec(cli.frameFormat, cli.jpegQuality);
+    frameWriter = createOverlappedFrameWriter((frameBuffer) =>
+      writeFrameToFfmpeg(ffmpegProc.stdin, frameBuffer, ffmpegStdinState),
+    );
 
     for (let frameIdx = 0; frameIdx < validated.frameCount; frameIdx += 1) {
       const timeMs = Number((frameIdx * frameIntervalMs).toFixed(3));
@@ -1325,17 +1518,18 @@ export async function runCli(argv = process.argv.slice(2)) {
       const frameResult = await cdp.send("HeadlessExperimental.beginFrame", {
         frameTimeTicks: baseTicksMs + timeMs,
         interval: frameIntervalMs,
-        screenshot: { format: "png" },
+        screenshot: screenshotSpec,
       });
 
       if (!frameResult?.screenshotData) {
         throw new Error(`Missing screenshotData from HeadlessExperimental.beginFrame at frame ${frameIdx}`);
       }
 
-      const pngBuffer = Buffer.from(frameResult.screenshotData, "base64");
-      await writeFrameToFfmpeg(ffmpegProc.stdin, pngBuffer, ffmpegStdinState);
+      const frameBuffer = Buffer.from(frameResult.screenshotData, "base64");
+      await frameWriter.enqueue(frameBuffer);
     }
 
+    await frameWriter.flush();
     ffmpegProc.stdin.end();
     await ffmpegExitPromise;
 
@@ -1345,6 +1539,8 @@ export async function runCli(argv = process.argv.slice(2)) {
       output_path: cli.outputPath,
       frame_count: validated.frameCount,
       fps: validated.fps,
+      frame_format: cli.frameFormat,
+      preset: cli.preset,
     };
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return result;
@@ -1359,6 +1555,9 @@ export async function runCli(argv = process.argv.slice(2)) {
         } catch {
           // Best-effort stdin teardown
         }
+      }
+      if (frameWriter) {
+        await frameWriter.abort();
       }
       await terminateChildProcess(ffmpegProc, { processGroup: false, graceMs: 3000 });
       await terminateChildProcess(chromeProc, { processGroup: true, graceMs: 3000 });

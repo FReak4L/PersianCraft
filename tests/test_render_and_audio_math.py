@@ -66,10 +66,12 @@ def test_ffmpeg_render_args_60fps_and_30fps_and_no_editlist_zero() -> None:
     assert "-use_editlist 0" not in " ".join(args_60)
     assert "rawvideo" not in args_60
     assert "-f" in args_60 and args_60[args_60.index("-f") + 1] == "image2pipe"
-    assert "-vcodec" in args_60 and args_60[args_60.index("-vcodec") + 1] == "png"
+    assert "-vcodec" in args_60 and args_60[args_60.index("-vcodec") + 1] == "mjpeg"
     assert "-vf" in args_60 and args_60[args_60.index("-vf") + 1] == (
-        "scale=1080:1920:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
     )
+    assert "-preset" in args_60 and args_60[args_60.index("-preset") + 1] == "faster"
+    assert "-crf" in args_60 and args_60[args_60.index("-crf") + 1] == "20"
     assert "-color_range" in args_60 and args_60[args_60.index("-color_range") + 1] == "tv"
     assert "-ar" in args_60
     assert args_60[args_60.index("-ar") + 1] == "48000"
@@ -91,9 +93,27 @@ def test_ffmpeg_render_args_60fps_and_30fps_and_no_editlist_zero() -> None:
         "keyint=30:min-keyint=30:scenecut=0:ref=3:bframes=2:open-gop=0"
     )
 
+    # Opt-in PNG frame format and explicit cross-size Lanczos scaling
+    args_png = backend.build_ffmpeg_args(
+        _make_graph(fps=60),
+        audio,
+        output,
+        profile="6gb_studio",
+        frame_format="png",
+        source_width=720,
+        source_height=1280,
+    )
+    assert "-vcodec" in args_png and args_png[args_png.index("-vcodec") + 1] == "png"
+    assert "-vf" in args_png and args_png[args_png.index("-vf") + 1] == (
+        "scale=1080:1920:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+    )
+
     # 30fps on 4gb_safe
     args_30 = backend.build_ffmpeg_args(_make_graph(fps=30), audio, output, profile="4gb_safe")
     assert "-use_editlist" not in args_30
+    assert "-vcodec" in args_30 and args_30[args_30.index("-vcodec") + 1] == "mjpeg"
+    assert "-preset" in args_30 and args_30[args_30.index("-preset") + 1] == "veryfast"
+    assert "-crf" in args_30 and args_30[args_30.index("-crf") + 1] == "20"
     x264_30 = args_30[args_30.index("-x264-params") + 1]
     assert "threads=2:" in x264_30
     assert "rc-lookahead=20:" in x264_30
