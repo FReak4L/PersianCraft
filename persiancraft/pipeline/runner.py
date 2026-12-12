@@ -2712,6 +2712,23 @@ class ModularPipelineRunner:
                         "media_qa_failed",
                         err_details,
                     )
+                    await self._checkpoint_stage(
+                        ctx,
+                        "finalize",
+                        JobStage.FAILED,
+                        "pipeline_failed",
+                        {
+                            "dry_run": ctx.opts.dry_run,
+                            "qa_passed": False,
+                            "disclosure_persisted": False,
+                            "blocks_total": len(preflight.blocks),
+                            "blocks_cached": tts_state.blocks_cached,
+                            "blocks_synthesized": tts_state.blocks_synthesized,
+                            "credits_estimated": preflight.uncached_credits,
+                            "credits_spent": tts_state.credits_spent,
+                            "code": "media_qa_failed",
+                        },
+                    )
                     if isinstance(exc, PipelineExecutionError):
                         exc.details = {
                             "run_credits_spent": tts_state.credits_spent,
@@ -2748,6 +2765,23 @@ class ModularPipelineRunner:
                         JobStage.FAILED,
                         "media_qa_failed",
                         fail_details,
+                    )
+                    await self._checkpoint_stage(
+                        ctx,
+                        "finalize",
+                        JobStage.FAILED,
+                        "pipeline_failed",
+                        {
+                            "dry_run": ctx.opts.dry_run,
+                            "qa_passed": False,
+                            "disclosure_persisted": False,
+                            "blocks_total": len(preflight.blocks),
+                            "blocks_cached": tts_state.blocks_cached,
+                            "blocks_synthesized": tts_state.blocks_synthesized,
+                            "credits_estimated": preflight.uncached_credits,
+                            "credits_spent": tts_state.credits_spent,
+                            "code": "media_qa_failed",
+                        },
                     )
                     raise PipelineExecutionError(
                         "Rendered video failed media QA: "

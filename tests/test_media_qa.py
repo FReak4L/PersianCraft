@@ -758,3 +758,206 @@ async def test_runner_checkpoints_media_qa_pass_and_unverified_and_multi_aspect_
         assert multi_err["error"]["details"]["credits_spent"] == 59
     finally:
         await container.aclose()
+
+
+@requires_ffmpeg
+def test_trailing_black_tail_vs_final_nonblack_frame(tmp_path: Path) -> None:
+    assert FFMPEG is not None
+    # (a) 6s @ 30fps: 5s testsrc2 + 1.0s (30 frames) trailing black -> black_longest_s >= 1.0 (FAIL)
+    tail_black = tmp_path / "tail_black.mp4"
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG, "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=320x568:r=30:d=5",
+            "-f", "lavfi", "-i", "color=c=black:s=320x568:r=30:d=1",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(tail_black),
+        ],
+        check=True,
+        timeout=60,
+    )
+    res_fail = run_media_qa(tail_black, _expect(duration_s=6.0, require_audio=False))
+    assert res_fail["verdict"] == "FAIL"
+    assert "black_longest_s" in res_fail["failed_ids"]
+    assert _check(res_fail, "black_longest_s")["value"] >= 1.0
+
+    # (b) 2s @ 30fps: 29 black frames (0.967s) followed by white frames (ends non-black) -> < 1.0s
+    short_tail = tmp_path / "short_tail.mp4"
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG, "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=320x568:r=30:d=0.96",
+            "-f", "lavfi", "-i", "color=c=white:s=320x568:r=30:d=1.04",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map", "[v]", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(short_tail),
+        ],
+        check=True,
+        timeout=60,
+    )
+    meas = measure_video(short_tail, FFMPEG, 2.0)
+    assert "error" not in meas
+    assert meas["black_longest_s"] < 1.0
+    assert meas["black_ratio"] <= 1.0
+
+
+def test_verify_receipt_handles_invalid_utf8_max_timestamp_and_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff")
+    ok_utf8, problems_utf8 = verify_receipt(bad_utf8)
+    assert ok_utf8 is False and problems_utf8[0].startswith("unreadable receipt:")
+
+    artifact = tmp_path / "clip.mp4"
+    artifact.write_bytes(b"hello")
+    max_ts_receipt: dict[str, Any] = {
+        "schema": RECEIPT_SCHEMA,
+        "created_utc": "9999-12-31T23:59:59+00:00",
+        "artifact": {
+            "path": str(artifact.resolve()),
+            "bytes": artifact.stat().st_size,
+            "sha256": media_qa.sha256_file(artifact),
+        },
+        "verdict": "PASS",
+    }
+    max_ts_receipt["receipt_sha256"] = "tampered"
+    max_ts_path = write_receipt(max_ts_receipt, tmp_path / "max_ts.json")
+    ok_ts, problems_ts = verify_receipt(max_ts_path)
+    assert ok_ts is False
+    assert any("receipt_sha256 mismatch" in p for p in problems_ts)
+
+    def _deny(_path: Path) -> str:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(media_qa, "sha256_file", _deny)
+    ok_perm, problems_perm = verify_receipt(max_ts_path)
+    assert ok_perm is False
+    assert any("unreadable artifact" in p for p in problems_perm)
+
+
+async def test_runner_replaces_stale_finalize_checkpoint_on_same_job_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import AudioBlockSpec, JobStage, PluginKind
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.mcp_server import PersianCraftMcpToolset
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.pipeline.runner import PipelineExecutionError, PipelineRunOptions
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+
+    def _render(_bundle: dict[str, Any], output_mp4: Path, **_kwargs: Any) -> dict[str, Any]:
+        output_mp4.parent.mkdir(parents=True, exist_ok=True)
+        output_mp4.write_bytes(b"fake-mp4")
+        return {"output_mp4": str(output_mp4), "bytes": output_mp4.stat().st_size}
+
+    monkeypatch.setattr(render_plugin, "execute_render_bundle", _render)
+    monkeypatch.setattr(
+        render_plugin, "healthcheck", lambda: {"ok": True, "live_render_ready": True}
+    )
+    monkeypatch.setattr(
+        runner_mod, "_master_live_audio_for_render", lambda *_a, **_kw: (None, False)
+    )
+
+    state = {"verdict": "PASS"}
+
+    def _stub_qa(path: Path, _expect: MediaExpectations, **_kw: Any) -> dict[str, Any]:
+        v = state["verdict"]
+        return {
+            "schema": RECEIPT_SCHEMA,
+            "created_utc": datetime.now(UTC).isoformat(),
+            "artifact": {
+                "path": str(path.resolve()),
+                "bytes": path.stat().st_size,
+                "sha256": media_qa.sha256_file(path),
+            },
+            "checks": [],
+            "verdict": v,
+            "failed_ids": ["black_longest_s"] if v == "FAIL" else [],
+            "warning_ids": [],
+            "receipt_sha256": "deadbeef",
+        }
+
+    monkeypatch.setattr(runner_mod, "run_media_qa", _stub_qa)
+
+    def _synth(block: AudioBlockSpec) -> dict[str, Any]:
+        return {
+            "audio_bytes": b"fLaC\x00\x00\x00\x22" + f"blk-{block.block_index}".encode(),
+            "alignment": {
+                "characters": list("تست"),
+                "character_start_times_seconds": [0.0, 0.1, 0.2],
+                "character_end_times_seconds": [0.1, 0.2, 0.3],
+            },
+            "ext": "flac",
+        }
+
+    toolset = PersianCraftMcpToolset(container, synthesizer=_synth)
+    try:
+        video_md = (
+            "---\ntitle: آزمون\nrequire_hero_approval: false\nfps: 30\n---\n"
+            "## Beat b1 [hook]\n- display: سلام دنیا\n- duration_ms: 2000\n"
+        )
+        await toolset.project_create_or_update(video_md=video_md, project_id="qa_rerun")
+        opts = PipelineRunOptions(
+            dry_run=False,
+            execute_render=True,
+            expected_max_credits=5000,
+            hero_approved=True,
+            job_id="fixed_job_id",
+        )
+        # Run 1: PASS -> finalize: EXPORTED
+        await toolset.runner.run("qa_rerun", opts, synthesizer=_synth)
+        row1 = container.db._fetch_one(
+            "SELECT stage FROM job_steps WHERE job_id = ? AND step_key = ?",
+            ("fixed_job_id", "finalize"),
+        )
+        assert row1 is not None and row1["stage"] == JobStage.EXPORTED.value
+
+        # Run 2: FAIL -> finalize: FAILED and disclosure not rewritten
+        disclosure_calls = 0
+        orig_finalize = container.db.finalize_live_export_with_disclosure
+
+        def _spy_finalize(*args: Any, **kwargs: Any) -> Any:
+            nonlocal disclosure_calls
+            disclosure_calls += 1
+            return orig_finalize(*args, **kwargs)
+
+        monkeypatch.setattr(container.db, "finalize_live_export_with_disclosure", _spy_finalize)
+        state["verdict"] = "FAIL"
+        with pytest.raises(PipelineExecutionError) as exc_info:
+            await toolset.runner.run("qa_rerun", opts, synthesizer=_synth)
+        assert exc_info.value.code == "media_qa_failed"
+        assert disclosure_calls == 0
+        row2 = container.db._fetch_one(
+            "SELECT stage FROM job_steps WHERE job_id = ? AND step_key = ?",
+            ("fixed_job_id", "finalize"),
+        )
+        assert row2 is not None and row2["stage"] == JobStage.FAILED.value
+
+        # Run 3: PASS -> finalize returns to EXPORTED
+        state["verdict"] = "PASS"
+        await toolset.runner.run("qa_rerun", opts, synthesizer=_synth)
+        assert disclosure_calls == 1
+        row3 = container.db._fetch_one(
+            "SELECT stage FROM job_steps WHERE job_id = ? AND step_key = ?",
+            ("fixed_job_id", "finalize"),
+        )
+        assert row3 is not None and row3["stage"] == JobStage.EXPORTED.value
+    finally:
+        await container.aclose()

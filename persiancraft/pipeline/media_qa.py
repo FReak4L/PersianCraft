@@ -170,8 +170,9 @@ def measure_video(path: Path, ffmpeg_bin: str, duration_s: float) -> dict[str, A
     if duration_s <= 0:
         return {"error": "non-positive duration_s"}
     video_filters = (
-        f"blackdetect=d=0:pic_th=0.98:pix_th=0.10,"
-        f"freezedetect=n=0.001:d={WARN_FREEZE_S}"
+        f"freezedetect=n=0.001:d={WARN_FREEZE_S},"
+        "tpad=stop_mode=add:stop=1:color=white,"
+        "blackdetect=d=0:pic_th=0.98:pix_th=0.10"
     )
     proc = _run(
         [
@@ -183,15 +184,20 @@ def measure_video(path: Path, ffmpeg_bin: str, duration_s: float) -> dict[str, A
     if proc.returncode != 0:
         return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
     text = proc.stderr or ""
-    blacks = [(float(a), float(b)) for a, b in _BLACK_RE.findall(text)]
-    black_total = sum(max(0.0, b - a) for a, b in blacks)
+    blacks = [
+        (a, min(b, duration_s))
+        for a_raw, b_raw in _BLACK_RE.findall(text)
+        for a, b in [(float(a_raw), float(b_raw))]
+        if min(b, duration_s) > a
+    ]
+    black_total = sum(b - a for a, b in blacks)
     freezes = [float(d) for d in _FREEZE_DUR_RE.findall(text)]
     starts = [float(s) for s in _FREEZE_START_RE.findall(text)]
     if len(starts) > len(freezes):  # frozen until the end: no duration line is printed
         freezes.append(max(0.0, duration_s - starts[-1]))
     return {
         "black_longest_s": round(max((b - a for a, b in blacks), default=0.0), 3),
-        "black_ratio": round(black_total / duration_s, 4),
+        "black_ratio": round(min(1.0, black_total / duration_s), 4),
         "freeze_longest_s": round(max(freezes, default=0.0), 3),
     }
 
@@ -401,7 +407,7 @@ def verify_receipt(
     problems: list[str] = []
     try:
         receipt = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return False, [f"unreadable receipt: {exc}"]
     if not isinstance(receipt, dict):
         return False, ["receipt JSON must be an object"]
@@ -425,29 +431,34 @@ def verify_receipt(
     artifact_path = Path(raw_artifact_path)
     if not artifact_path.is_absolute():
         problems.append("artifact path must be absolute")
-    if expected_artifact is not None and artifact_path.resolve() != expected_artifact.resolve():
-        problems.append("artifact path does not match expected artifact")
-    if not artifact_path.is_file():
-        problems.append("artifact missing")
-    else:
+    try:
+        if expected_artifact is not None and artifact_path.resolve() != expected_artifact.resolve():
+            problems.append("artifact path does not match expected artifact")
+        if not artifact_path.is_file():
+            problems.append("artifact missing")
+            return not problems, problems
         stat = artifact_path.stat()
-        expected_bytes = artifact.get("bytes")
-        if isinstance(expected_bytes, bool) or stat.st_size != expected_bytes:
-            problems.append("artifact size mismatch (file changed after QA)")
-        created_raw = receipt.get("created_utc")
-        if not isinstance(created_raw, str):
+        actual_sha = sha256_file(artifact_path)
+    except OSError as exc:
+        problems.append(f"unreadable artifact: {exc}")
+        return not problems, problems
+    expected_bytes = artifact.get("bytes")
+    if isinstance(expected_bytes, bool) or stat.st_size != expected_bytes:
+        problems.append("artifact size mismatch (file changed after QA)")
+    created_raw = receipt.get("created_utc")
+    if not isinstance(created_raw, str):
+        problems.append("invalid created_utc timestamp")
+    else:
+        try:
+            created_dt = datetime.fromisoformat(created_raw)
+            if created_dt.tzinfo is None:
+                created_dt = created_dt.replace(tzinfo=UTC)
+        except ValueError:
             problems.append("invalid created_utc timestamp")
         else:
-            try:
-                created_dt = datetime.fromisoformat(created_raw)
-                if created_dt.tzinfo is None:
-                    created_dt = created_dt.replace(tzinfo=UTC)
-            except ValueError:
-                problems.append("invalid created_utc timestamp")
-            else:
-                actual_mtime = datetime.fromtimestamp(stat.st_mtime, UTC)
-                if actual_mtime > created_dt + timedelta(seconds=1):
-                    problems.append("artifact modified after QA receipt (mtime_utc > created_utc)")
-        if artifact.get("sha256") != sha256_file(artifact_path):
-            problems.append("artifact sha256 mismatch (file changed after QA)")
+            actual_mtime = datetime.fromtimestamp(stat.st_mtime, UTC)
+            if actual_mtime - created_dt > timedelta(seconds=1):
+                problems.append("artifact modified after QA receipt (mtime_utc > created_utc)")
+    if artifact.get("sha256") != actual_sha:
+        problems.append("artifact sha256 mismatch (file changed after QA)")
     return not problems, problems
