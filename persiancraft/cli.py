@@ -73,7 +73,7 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
             "exit codes:\n"
-            "  0  success (for render: QA passed)\n"
+            "  0  success (render --execute: QA passed; dry runs/previews: the command ran)\n"
             "  2  invalid arguments or missing configuration (fix the input)\n"
             "  3  spend blocked: kill switch, credit cap, budget or credit governor\n"
             "  4  pipeline or QA failure (read the printed error; do not report success)\n"
