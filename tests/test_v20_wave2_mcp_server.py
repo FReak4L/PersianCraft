@@ -12,7 +12,13 @@ from typing import Any
 import pytest
 
 from persiancraft.core.container import StudioContainer, build_container
-from persiancraft.core.domain import AudioBlockSpec, PluginKind
+from persiancraft.core.domain import (
+    AudioBlockSpec,
+    BrandKitSpec,
+    PluginKind,
+    ProjectSpecV1,
+    VoiceProvenance,
+)
 from persiancraft.core.security import (
     clear_runtime_secrets,
     hash_password,
@@ -149,7 +155,7 @@ def test_pyproject_keeps_fastmcp_strictly_optional_and_registers_script() -> Non
 
     opt_deps = project["optional-dependencies"]
     assert "mcp" in opt_deps
-    assert any(dep.startswith("fastmcp>=2.0.0,<3.0.0") for dep in opt_deps["mcp"])
+    assert any(dep.startswith("fastmcp>=4.2.9,<5.0.0") for dep in opt_deps["mcp"])
 
     scripts = project["scripts"]
     assert scripts["persiancraft"] == "persiancraft.cli:main"
@@ -382,7 +388,7 @@ async def test_full_agentic_workflow_end_to_end(
     finally:
         await container.aclose()
 
-    # Step 4b: Verify split_render_worker=True queues contact sheet cleanly for persiancraft-render
+    # Step 4b: Verify split_render_worker=True blocks without dispatcher and dispatches with one
     split_container = build_container(_make_settings(tmp_path / "split", split_render_worker=True))
     try:
         split_toolset = PersianCraftMcpToolset(split_container)
@@ -392,17 +398,60 @@ async def test_full_agentic_workflow_end_to_end(
         )
         assert created_split["ok"] is True
 
-        queued = await split_toolset.preview_contact_sheet(
+        blocked_sheet = await split_toolset.preview_contact_sheet(
             "proj_mcp_split",
             cols=3,
             rows=2,
             aspect_ratio="16:9",
         )
-        assert queued["ok"] is True
-        assert queued["mode"] == "queued"
-        assert queued["delegated_to"] == "persiancraft-render"
-        assert queued["credits_spent"] == 0
-        assert Path(queued["bundle_path"]).is_file()
+        assert blocked_sheet["ok"] is False
+        assert blocked_sheet["error"]["code"] == "split_render_worker_blocked"
+        assert blocked_sheet["error"]["status_code"] == 409
+
+        blocked_frame = await split_toolset.preview_frame(
+            "proj_mcp_split",
+            timestamps_ms="0,1000",
+        )
+        assert blocked_frame["ok"] is False
+        assert blocked_frame["error"]["code"] == "split_render_worker_blocked"
+        assert blocked_frame["error"]["status_code"] == 409
+
+        forwarded: list[dict[str, Any]] = []
+
+        def _mcp_preview_dispatcher(**kwargs: Any) -> dict[str, Any]:
+            forwarded.append(kwargs)
+            out_p = Path(kwargs["output_path"])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(b"\xff\xd8\xff\xe0worker-img")
+            return {
+                "ok": True,
+                "images": [str(out_p)],
+                "contact_sheet_path": str(out_p),
+                "elapsed_ms": 14,
+            }
+
+        dispatched_toolset = PersianCraftMcpToolset(
+            split_container,
+            preview_dispatcher=_mcp_preview_dispatcher,
+        )
+        dispatched = await dispatched_toolset.preview_contact_sheet(
+            "proj_mcp_split",
+            cols=3,
+            rows=2,
+            aspect_ratio="16:9",
+            frame_format="jpeg",
+            jpeg_quality=82,
+        )
+        assert dispatched["ok"] is True
+        assert dispatched["mode"] == "dispatched"
+        assert dispatched["delegated_to"] == "persiancraft-render"
+        assert dispatched["credits_spent"] == 0
+        assert Path(dispatched["bundle_path"]).is_file()
+        assert len(dispatched["images"]) == 1
+        assert dispatched["contact_sheet_path"] == dispatched["images"][0]
+        assert forwarded[-1]["contact_sheet"] == (3, 2)
+        assert forwarded[-1]["frame_format"] == "jpeg"
+        assert forwarded[-1]["jpeg_quality"] == 82
     finally:
         await split_container.aclose()
 
@@ -760,3 +809,303 @@ def test_cli_main_rejects_non_loopback_host_and_missing_token(
     rc_tok = main(["--transport", "streamable-http", "--host", "127.0.0.1"])
     assert rc_tok == 2
     assert "PERSIANCRAFT_MCP_TOKEN" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------------------
+# 6. CodeRabbit PR #20 Security & Correctness Regression Tests (#1-#4, #10-#11)
+# ---------------------------------------------------------------------------
+
+
+async def test_project_create_or_update_rejects_unserializable_spec_before_db_upsert(
+    tmp_path: Path,
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    toolset = PersianCraftMcpToolset(container)
+    try:
+        created = await toolset.project_create_or_update(
+            video_md=_persian_finance_video_md("proj_nul_guard"),
+            capsule_id="finance_data",
+        )
+        assert created["ok"] is True
+        original_row = container.db.get_project("proj_nul_guard")
+        assert original_row is not None
+        original_spec_json = original_row["spec_json"]
+        original_title = original_row["title"]
+
+        # Attempt update with NUL byte in title (rejected by dump_video_md)
+        bad_spec = ProjectSpecV1.model_validate_json(original_spec_json)
+        bad_spec = bad_spec.model_copy(
+            update={
+                "project_meta": bad_spec.project_meta.model_copy(
+                    update={"title": "عنوان خراب\x00تزریق"}
+                )
+            }
+        )
+        res = await toolset.project_create_or_update(spec_json=bad_spec.model_dump(mode="json"))
+        assert res["ok"] is False
+        assert res["error"]["code"] == "invalid_input"
+        assert res["error"]["status_code"] == 400
+
+        # Existing saved project MUST be completely untouched in SQLite
+        after_row = container.db.get_project("proj_nul_guard")
+        assert after_row is not None
+        assert after_row["title"] == original_title
+        assert after_row["spec_json"] == original_spec_json
+    finally:
+        await container.aclose()
+
+
+async def test_approve_and_render_rejects_concurrent_unapproved_revision_b(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    synth_calls: list[int] = []
+    toolset = PersianCraftMcpToolset(container, synthesizer=_fake_synth(synth_calls))
+    try:
+        created = await toolset.project_create_or_update(
+            video_md=_persian_finance_video_md("proj_race_rev_b"),
+            capsule_id="finance_data",
+        )
+        assert created["ok"] is True
+
+        # Intercept runner.approve_hero so right after revision A is approved, a concurrent writer
+        # replaces the project row with an unapproved revision B before runner.run loads it.
+        real_approve = toolset.runner.approve_hero
+
+        def _approve_then_concurrent_edit(project_id: str, **kwargs: Any) -> dict[str, Any]:
+            approval_res = real_approve(project_id, **kwargs)
+            row_a = container.db.get_project(project_id)
+            assert row_a is not None
+            spec_a = ProjectSpecV1.model_validate_json(row_a["spec_json"])
+            # Revision B changes title AND even tries to keep stale hero_approved metadata
+            spec_b = spec_a.model_copy(
+                update={
+                    "project_meta": spec_a.project_meta.model_copy(
+                        update={"title": "نسخه همزمان تاییدنشده ب"}
+                    ),
+                }
+            )
+            container.db.upsert_project(
+                project_id=spec_b.project_meta.id,
+                title=spec_b.project_meta.title,
+                status=spec_b.project_meta.status.value,
+                spec_json=spec_b.model_dump_json(),
+                brand_kit_id=spec_b.project_meta.brand_kit_id,
+                ad_campaign_id=spec_b.project_meta.ad_campaign_id,
+            )
+            return approval_res
+
+        monkeypatch.setattr(toolset.runner, "approve_hero", _approve_then_concurrent_edit)
+
+        res = await toolset.approve_and_render(
+            "proj_race_rev_b",
+            approve_hero=True,
+            expected_max_credits=500,
+        )
+        assert res["ok"] is False
+        assert res["error"]["code"] == "hero_approval_required"
+        assert res["error"]["status_code"] == 412
+        assert synth_calls == []
+        assert _ledger_total_spent_or_reserved(container) == 0
+    finally:
+        await container.aclose()
+
+
+async def test_render_multi_aspect_defaults_hero_approved_false_and_unblocks_after_approve_hero(
+    tmp_path: Path,
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    synth_calls: list[int] = []
+    toolset = PersianCraftMcpToolset(container, synthesizer=_fake_synth(synth_calls))
+    try:
+        # Verify default parameter value is False
+        sig = inspect.signature(toolset.render_multi_aspect)
+        assert sig.parameters["hero_approved"].default is False
+
+        created = await toolset.project_create_or_update(
+            video_md=_persian_finance_video_md("proj_multi_gate"),
+            capsule_id="finance_data",
+        )
+        assert created["ok"] is True
+        assert created["require_hero_approval"] is True
+
+        # Unapproved finance_data project MUST block with 412 and 0 credits spent
+        blocked = await toolset.render_multi_aspect(
+            "proj_multi_gate",
+            aspect_ratios=["9:16", "16:9", "1:1", "4:5"],
+            expected_max_credits=500,
+        )
+        assert blocked["ok"] is False
+        assert blocked["error"]["code"] == "hero_approval_required"
+        assert blocked["error"]["status_code"] == 412
+        assert blocked["error"]["details"]["credits_spent"] == 0
+        assert synth_calls == []
+        assert _ledger_total_spent_or_reserved(container) == 0
+
+        # Once approved via approve_hero(), default hero_approved=False succeeds across all 4
+        # aspects with synthesis on aspect 1 and 0 extra credits on aspects 2-4
+        approval = toolset.runner.approve_hero("proj_multi_gate", note="approved for multi-aspect")
+        assert approval["ok"] is True
+
+        multi = await toolset.render_multi_aspect(
+            "proj_multi_gate",
+            aspect_ratios=["9:16", "16:9", "1:1", "4:5"],
+            expected_max_credits=500,
+        )
+        assert multi["ok"] is True
+        assert multi["aspect_ratios"] == ["9:16", "16:9", "1:1", "4:5"]
+        assert len(multi["runs"]) == 4
+        assert multi["runs"][0]["credits_spent"] > 0
+        assert all(r["credits_spent"] == 0 for r in multi["runs"][1:])
+        assert all(r["blocks_synthesized"] == 0 for r in multi["runs"][1:])
+        assert len(synth_calls) == multi["runs"][0]["blocks_total"]
+    finally:
+        await container.aclose()
+
+
+async def test_export_nle_and_platforms_inherits_brand_kit_stock_ai_disclosure(
+    tmp_path: Path,
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    toolset = PersianCraftMcpToolset(container)
+    try:
+        stock_kit = BrandKitSpec(
+            id="bk_stock_ai_mcp",
+            name="کانال صدای استوک هوش مصنوعی",
+            voice_provenance=VoiceProvenance.STOCK_AI,
+        )
+        container.db.upsert_brand_kit(
+            kit_id=stock_kit.id,
+            name=stock_kit.name,
+            spec_json=stock_kit.model_dump_json(),
+        )
+
+        # Create project referencing bk_stock_ai_mcp WITHOUT explicit disclosure.voice_provenance
+        spec_dict: dict[str, Any] = {
+            "schema_version": "1.0",
+            "project_meta": {
+                "id": "proj_bk_disclosure",
+                "title": "آزمون افشای صدای مصنوعی برندکیت",
+                "lang": "fa",
+                "brand_kit_id": "bk_stock_ai_mcp",
+                "style_pack_id": "blueprint_puppet",
+                "typography_pack_id": "fa_bold_lalezar",
+                "safe_zone_profile": "universal",
+                "fps": 30,
+            },
+            "beats": [
+                {
+                    "id": "b0",
+                    "index": 0,
+                    "is_hook": True,
+                    "display_text": "آیا این ویدیو صدای مصنوعی است؟",
+                    "tts_text": "آیا این ویدیو صدای مصنوعی است؟",
+                    "target_duration_ms": 2500,
+                }
+            ],
+            "audio_config": {
+                "voice_provider": "elevenlabs_rest",
+                "voice_id": "voice_stock_01",
+                "model_id": "eleven_v4_turbo",
+            },
+        }
+        created = await toolset.project_create_or_update(spec_json=spec_dict)
+        assert created["ok"] is True
+
+        exported = await toolset.export_nle_and_platforms(
+            "proj_bk_disclosure", aspect_ratio="9:16"
+        )
+        assert exported["ok"] is True
+        manifest = exported["platform_manifest"]
+        assert manifest["youtube_shorts"]["requires_synthetic_disclosure"] is True
+        assert manifest["youtube_shorts"]["api_v3_status_patch"]["containsSyntheticMedia"] is True
+        assert manifest["instagram_reels"]["ai_info_label_required"] is True
+        assert manifest["c2pa_policy"]["exempt_from_mandatory_c2pa"] is False
+        assert any(
+            "Altered or synthetic content" in item
+            for item in manifest["youtube_shorts"]["publish_checklist"]
+        )
+    finally:
+        await container.aclose()
+
+
+async def test_guarded_http_app_startup_lifespan_and_auth_enforcement(tmp_path: Path) -> None:
+    container = build_container(_make_settings(tmp_path))
+    toolset = PersianCraftMcpToolset(container)
+    try:
+        # Verify uv.lock resolves fastmcp >= 4.2.9
+        lock_text = (REPO_ROOT / "uv.lock").read_text(encoding="utf-8")
+        assert 'specifier = ">=4.2.9,<5.0.0"' in lock_text
+
+        class _StartupStubFastMCP:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.registered: dict[str, Any] = {}
+                self.started = False
+                self.stopped = False
+
+            def tool(self, *, name: str) -> Any:
+                def _decorator(fn: Any) -> Any:
+                    self.registered[name] = fn
+                    return fn
+
+                return _decorator
+
+            def http_app(self, *, path: str = "/mcp") -> Any:
+                assert path == "/mcp"
+
+                async def _asgi(scope: dict[str, Any], receive: Any, send: Any) -> None:
+                    if scope["type"] == "lifespan":
+                        while True:
+                            msg = await receive()
+                            if msg["type"] == "lifespan.startup":
+                                self.started = True
+                                await send({"type": "lifespan.startup.complete"})
+                            elif msg["type"] == "lifespan.shutdown":
+                                self.stopped = True
+                                await send({"type": "lifespan.shutdown.complete"})
+                                return
+                    body = b'{"jsonrpc":"2.0","result":{"ok":true}}'
+                    await send(
+                        {
+                            "type": "http.response.start",
+                            "status": 200,
+                            "headers": [(b"content-type", b"application/json")],
+                        }
+                    )
+                    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+                return _asgi
+
+        mcp_stub = create_fastmcp_server(toolset, fastmcp_cls=_StartupStubFastMCP)
+        guarded = build_guarded_http_app(mcp_stub, expected_token=VALID_TEST_TOKEN)
+
+        # Verify lifespan startup & shutdown pass through cleanly
+        ls_events: list[str] = []
+        ls_msgs = iter([{"type": "lifespan.startup"}, {"type": "lifespan.shutdown"}])
+
+        async def _ls_recv() -> dict[str, Any]:
+            return next(ls_msgs)
+
+        async def _ls_send(msg: dict[str, Any]) -> None:
+            ls_events.append(msg["type"])
+
+        await guarded({"type": "lifespan", "asgi": {"version": "3.0"}}, _ls_recv, _ls_send)
+        assert ls_events == ["lifespan.startup.complete", "lifespan.shutdown.complete"]
+        assert mcp_stub.started is True
+        assert mcp_stub.stopped is True
+
+        # Verify HTTP auth guard passes authorized loopback request to FastMCP ASGI app
+        status_code, _, body = await _run_asgi_http(
+            guarded,
+            headers=[
+                (b"host", b"127.0.0.1:8765"),
+                (b"authorization", f"Bearer {VALID_TEST_TOKEN}".encode()),
+            ],
+        )
+        assert status_code == 200
+        assert json.loads(body)["result"]["ok"] is True
+    finally:
+        clear_runtime_secrets()
+        await container.aclose()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import importlib
 import inspect
 import json
@@ -31,7 +32,7 @@ from persiancraft.core.container import (
     ProjectNotFoundError,
     StudioContainer,
 )
-from persiancraft.core.db import utc_now_iso
+from persiancraft.core.db import ProjectRevisionConflictError, utc_now_iso
 from persiancraft.core.domain import (
     AdCampaignSpec,
     AnchorPosition,
@@ -50,7 +51,7 @@ from persiancraft.core.domain import (
     WordTimelineV1,
     WordTiming,
 )
-from persiancraft.core.governor import InsufficientResourcesError
+from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernorError
 from persiancraft.core.hooks import HookEvent
 from persiancraft.core.ledger import CreditGovernorError, KillSwitchActiveError
 from persiancraft.core.security import redact_secrets, redact_value
@@ -794,6 +795,29 @@ async def _await_uninterruptibly[T](task: asyncio.Task[T]) -> T:
                 return task.result()
 
 
+_HERO_APPROVAL_EXTENSION_KEYS: frozenset[str] = frozenset(
+    {
+        "hero_approved",
+        "hero_approved_at",
+        "hero_approved_digest",
+        "hero_contact_sheet_path",
+        "hero_approval_note",
+    }
+)
+
+
+def _compute_hero_approval_digest(spec: ProjectSpecV1) -> str:
+    """Compute a deterministic SHA-256 digest of a project spec excluding hero approval metadata."""
+    payload = spec.model_dump(mode="json")
+    extensions = payload.get("extensions")
+    if isinstance(extensions, dict):
+        payload["extensions"] = {
+            k: v for k, v in extensions.items() if k not in _HERO_APPROVAL_EXTENSION_KEYS
+        }
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 async def _run_in_thread_uninterruptibly[T](
     func: Callable[..., T],
     /,
@@ -803,6 +827,22 @@ async def _run_in_thread_uninterruptibly[T](
     """Run a blocking callable in a worker thread and settle it even under cancellation."""
     task: asyncio.Task[T] = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
     return await _await_uninterruptibly(task)
+
+
+async def _run_in_thread_held_until_settled[T](
+    func: Callable[..., T],
+    /,
+    *args: Any,
+    **kwargs: Any,
+) -> T:
+    """Run a blocking callable in a thread; on cancellation, wait for it to settle then re-raise."""
+    task: asyncio.Task[T] = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(BaseException):
+            await _await_uninterruptibly(task)
+        raise
 
 
 def _normalize_synthesis_output(
@@ -938,6 +978,7 @@ class _RunContext:
 @dataclass
 class _PreflightState:
     spec: ProjectSpecV1
+    raw_spec_digest: str
     brand_kit: BrandKitSpec | None
     ad_campaign: AdCampaignSpec | None
     linter_report: QAReportV1
@@ -961,9 +1002,16 @@ class _TtsPhaseState:
 class ModularPipelineRunner:
     """End-to-end 9-contract pipeline orchestrator with HookBus, CAS, and redacted SSE history."""
 
-    def __init__(self, container: StudioContainer, *, max_jobs: int = 200) -> None:
+    def __init__(
+        self,
+        container: StudioContainer,
+        *,
+        max_jobs: int = 200,
+        preview_dispatcher: Callable[..., Any] | None = None,
+    ) -> None:
         self.container = container
         self._max_jobs = max(1, max_jobs)
+        self._preview_dispatcher = preview_dispatcher
         self._job_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._cache_key_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
 
@@ -1090,7 +1138,7 @@ class ModularPipelineRunner:
             **{**payload, **extra_event_fields},
         )
 
-    def _load_project_context(
+    def _load_raw_project_context(
         self, project_id: str
     ) -> tuple[ProjectSpecV1, BrandKitSpec | None, AdCampaignSpec | None]:
         try:
@@ -1112,6 +1160,12 @@ class ModularPipelineRunner:
                 status_code=422,
                 code="invalid_project_spec",
             ) from exc
+        return spec, brand_kit, ad_campaign
+
+    def _load_project_context(
+        self, project_id: str
+    ) -> tuple[ProjectSpecV1, BrandKitSpec | None, AdCampaignSpec | None]:
+        spec, brand_kit, ad_campaign = self._load_raw_project_context(project_id)
         return resolve_effective_spec(spec, brand_kit), brand_kit, ad_campaign
 
     def _resolve_voice_provider(self, preferred_id: str | None) -> Any:
@@ -1902,9 +1956,11 @@ class ModularPipelineRunner:
 
     async def _run_lint_and_preflight_phase(self, ctx: _RunContext) -> _PreflightState:
         """Phase 1: Load context, lint, build semantic blocks, enforce budget & media guards."""
-        spec, brand_kit, ad_campaign = await asyncio.to_thread(
-            self._load_project_context, ctx.project_id
+        raw_spec, brand_kit, ad_campaign = await asyncio.to_thread(
+            self._load_raw_project_context, ctx.project_id
         )
+        raw_spec_digest = _compute_hero_approval_digest(raw_spec)
+        spec = resolve_effective_spec(raw_spec, brand_kit)
         spec = _apply_aspect_ratio_override(spec, ctx.opts.aspect_ratio)
         self._record_event(
             ctx.job_id,
@@ -2149,6 +2205,7 @@ class ModularPipelineRunner:
 
         return _PreflightState(
             spec=spec,
+            raw_spec_digest=raw_spec_digest,
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
             linter_report=linter_report,
@@ -2172,9 +2229,16 @@ class ModularPipelineRunner:
             ctx.opts.require_hero_approval
             or preflight.spec.extensions.get("require_hero_approval")
         )
-        hero_already_approved = bool(
-            ctx.opts.hero_approved or preflight.spec.extensions.get("hero_approved")
-        )
+        persisted_approved = bool(preflight.spec.extensions.get("hero_approved"))
+        if persisted_approved:
+            stored_digest = preflight.spec.extensions.get("hero_approved_digest")
+            if (
+                isinstance(stored_digest, str)
+                and stored_digest.strip()
+                and stored_digest.strip() != preflight.raw_spec_digest
+            ):
+                persisted_approved = False
+        hero_already_approved = bool(ctx.opts.hero_approved or persisted_approved)
         hook_payload = await self._emit_hook(
             HookEvent.BEFORE_TTS_SPEND,
             {
@@ -2780,52 +2844,95 @@ class ModularPipelineRunner:
         *,
         contact_sheet_path: str | None = None,
         note: str | None = None,
+        expected_updated_at: str | None = None,
     ) -> dict[str, Any]:
-        """Persist hero contact-sheet approval on a project so live TTS may proceed."""
-        row = self.container.db.get_project(project_id)
-        if row is None:
+        """Atomically persist revision-bound hero approval so live TTS may proceed."""
+        approved_at = ""
+        approval_digest = ""
+
+        def _apply_approval(
+            live_row: dict[str, Any], now_iso: str
+        ) -> tuple[str, str, str, str | None, str | None]:
+            nonlocal approved_at, approval_digest
+            try:
+                live_spec = ProjectSpecV1.model_validate_json(live_row["spec_json"])
+            except ValidationError as exc:
+                raise PipelineExecutionError(
+                    f"Invalid project specification for '{project_id}': {exc}",
+                    status_code=422,
+                    code="invalid_project_spec",
+                ) from exc
+
+            approved_at = now_iso
+            approval_digest = _compute_hero_approval_digest(live_spec)
+            updated_extensions = dict(live_spec.extensions)
+            updated_extensions["hero_approved"] = True
+            updated_extensions["hero_approved_at"] = approved_at
+            updated_extensions["hero_approved_digest"] = approval_digest
+            if contact_sheet_path is not None:
+                updated_extensions["hero_contact_sheet_path"] = redact_secrets(
+                    str(contact_sheet_path)
+                )
+            if note is not None:
+                updated_extensions["hero_approval_note"] = redact_secrets(str(note))
+
+            try:
+                raw_payload = json.loads(live_row["spec_json"])
+            except json.JSONDecodeError:
+                raw_payload = live_spec.model_dump(mode="json")
+            if isinstance(raw_payload, dict):
+                raw_payload["extensions"] = updated_extensions
+                updated_spec = ProjectSpecV1.model_validate(raw_payload)
+                serialized_spec_json = json.dumps(raw_payload, ensure_ascii=False)
+            else:
+                updated_spec = live_spec.model_copy(update={"extensions": updated_extensions})
+                serialized_spec_json = updated_spec.model_dump_json()
+
+            return (
+                updated_spec.project_meta.title,
+                updated_spec.project_meta.status.value,
+                serialized_spec_json,
+                updated_spec.project_meta.brand_kit_id,
+                updated_spec.project_meta.ad_campaign_id,
+            )
+
+        try:
+            updated_row = self.container.db.update_project_spec_atomic(
+                project_id,
+                _apply_approval,
+                expected_updated_at=expected_updated_at,
+            )
+        except ProjectRevisionConflictError as exc:
+            raise PipelineExecutionError(
+                str(exc),
+                status_code=409,
+                code="stale_project_revision",
+                details={
+                    "project_id": project_id,
+                    "expected_updated_at": exc.expected_updated_at,
+                    "actual_updated_at": exc.actual_updated_at,
+                },
+            ) from exc
+
+        if updated_row is None:
             raise PipelineExecutionError(
                 f"Project '{project_id}' not found",
                 status_code=404,
                 code="project_not_found",
             )
-        try:
-            spec = ProjectSpecV1.model_validate_json(row["spec_json"])
-        except ValidationError as exc:
-            raise PipelineExecutionError(
-                f"Invalid project specification for '{project_id}': {exc}",
-                status_code=422,
-                code="invalid_project_spec",
-            ) from exc
 
-        approved_at = utc_now_iso()
-        updated_extensions = dict(spec.extensions)
-        updated_extensions["hero_approved"] = True
-        updated_extensions["hero_approved_at"] = approved_at
-        if contact_sheet_path is not None:
-            updated_extensions["hero_contact_sheet_path"] = redact_secrets(str(contact_sheet_path))
-        if note is not None:
-            updated_extensions["hero_approval_note"] = redact_secrets(str(note))
-
-        updated_spec = spec.model_copy(update={"extensions": updated_extensions})
-        self.container.db.upsert_project(
-            project_id=updated_spec.project_meta.id,
-            title=updated_spec.project_meta.title,
-            status=updated_spec.project_meta.status.value,
-            spec_json=updated_spec.model_dump_json(),
-            brand_kit_id=updated_spec.project_meta.brand_kit_id,
-            ad_campaign_id=updated_spec.project_meta.ad_campaign_id,
-        )
-
+        updated_at = str(updated_row["updated_at"])
         audit_detail: dict[str, Any] = {
             "project_id": project_id,
             "hero_approved": True,
             "hero_approved_at": approved_at,
+            "hero_approved_digest": approval_digest,
+            "updated_at": updated_at,
         }
         if contact_sheet_path is not None:
-            audit_detail["hero_contact_sheet_path"] = str(contact_sheet_path)
+            audit_detail["hero_contact_sheet_path"] = redact_secrets(str(contact_sheet_path))
         if note is not None:
-            audit_detail["hero_approval_note"] = str(note)
+            audit_detail["hero_approval_note"] = redact_secrets(str(note))
         self.container.db.append_audit_log(
             "operator",
             "hero_approved",
@@ -2838,6 +2945,8 @@ class ModularPipelineRunner:
             "project_id": project_id,
             "hero_approved": True,
             "hero_approved_at": approved_at,
+            "hero_approved_digest": approval_digest,
+            "updated_at": updated_at,
         }
         if contact_sheet_path is not None:
             result["hero_contact_sheet_path"] = str(contact_sheet_path)
@@ -2856,9 +2965,11 @@ class ModularPipelineRunner:
         frame_format: str = "jpeg",
         jpeg_quality: int = 85,
         queue_if_split: bool = False,
+        preview_dispatcher: Callable[..., Any] | None = None,
         timeout_seconds: float = 90.0,
     ) -> dict[str, Any]:
-        """Render or queue zero-credit preview frames / contact sheet without invoking TTS."""
+        """Render or dispatch zero-credit preview frames / contact sheet without invoking TTS."""
+        _ = queue_if_split  # Deprecated; split mode requires an active preview_dispatcher.
         spec, brand_kit, ad_campaign = await asyncio.to_thread(
             self._load_project_context, project_id
         )
@@ -2898,18 +3009,91 @@ class ModularPipelineRunner:
             },
         }
 
+        if output_path is None:
+            preview_dir = self._resolve_preview_dir(project_id, preview_job_id)
+            default_ext = ".png" if frame_format == "png" else ".jpg"
+            default_name = (
+                f"contact_sheet{default_ext}"
+                if contact_sheet is not None
+                else f"preview{default_ext}"
+            )
+            target_output = preview_dir / default_name
+        else:
+            preview_dir = self._resolve_preview_dir(project_id, preview_job_id)
+            target_output = Path(output_path)
+
         if self.container.settings.split_render_worker:
-            if not queue_if_split:
+            active_dispatcher = preview_dispatcher or self._preview_dispatcher
+            if active_dispatcher is None:
                 raise PipelineExecutionError(
-                    "In-process preview rendering is blocked when split_render_worker=True; "
-                    "pass queue_if_split=True to delegate to persiancraft-render.",
+                    "Local preview rendering is blocked when split_render_worker=True and no "
+                    "preview_dispatcher is configured.",
                     status_code=409,
                     code="split_render_worker_blocked",
                     details={"split_render_worker": True, "project_id": project_id},
                 )
-            preview_dir = self._resolve_preview_dir(project_id, preview_job_id)
             bundle_path = preview_dir / "preview_bundle.json"
             await asyncio.to_thread(_write_json_atomic, bundle_path, bundle_payload)
+            try:
+                dispatch_res = await _call_async_or_thread(
+                    active_dispatcher,
+                    bundle_payload=bundle_payload,
+                    bundle_path=bundle_path,
+                    output_path=target_output,
+                    preview_frames=(
+                        list(preview_frames) if preview_frames is not None else None
+                    ),
+                    contact_sheet=contact_sheet,
+                    frame_format=frame_format,
+                    jpeg_quality=jpeg_quality,
+                    aspect_ratio=effective_spec.project_meta.aspect_ratio,
+                    timeout_seconds=timeout_seconds,
+                )
+            except PipelineExecutionError:
+                raise
+            except ValueError as exc:
+                raise PipelineExecutionError(
+                    f"Invalid preview render options: {exc}",
+                    status_code=400,
+                    code="invalid_preview_options",
+                ) from exc
+            except Exception as exc:
+                raise PipelineExecutionError(
+                    f"Preview worker dispatch failed: {exc}",
+                    status_code=502,
+                    code="preview_dispatch_failed",
+                    details={"project_id": project_id, "delegated_to": "persiancraft-render"},
+                ) from exc
+
+            if not isinstance(dispatch_res, dict) or dispatch_res.get("ok") is not True:
+                raise PipelineExecutionError(
+                    "Preview dispatcher did not return ok=True.",
+                    status_code=502,
+                    code="preview_dispatch_invalid_response",
+                    details={"project_id": project_id, "delegated_to": "persiancraft-render"},
+                )
+            raw_images = dispatch_res.get("images")
+            if not isinstance(raw_images, (list, tuple)):
+                raw_images = []
+            images = [str(p) for p in raw_images if isinstance(p, (str, Path)) and str(p).strip()]
+            if not images:
+                raise PipelineExecutionError(
+                    "Preview dispatcher returned no rendered preview images.",
+                    status_code=502,
+                    code="preview_dispatch_invalid_response",
+                    details={"project_id": project_id, "delegated_to": "persiancraft-render"},
+                )
+
+            resolved_contact_sheet_path: str | None = None
+            if contact_sheet is not None:
+                raw_sheet_path = dispatch_res.get("contact_sheet_path") or dispatch_res.get(
+                    "output_path"
+                )
+                if isinstance(raw_sheet_path, (str, Path)) and str(raw_sheet_path).strip():
+                    resolved_contact_sheet_path = str(raw_sheet_path)
+                else:
+                    resolved_contact_sheet_path = images[-1]
+
             sheet_label = (
                 f"{contact_sheet[0]}x{contact_sheet[1]}"
                 if isinstance(contact_sheet, tuple) and len(contact_sheet) == 2
@@ -2924,18 +3108,20 @@ class ModularPipelineRunner:
                 "frame_format": frame_format,
                 "jpeg_quality": jpeg_quality,
                 "delegated_to": "persiancraft-render",
+                "images": images,
+                "contact_sheet_path": resolved_contact_sheet_path,
                 "credits_spent": 0,
             }
             await self._persist_step_async(
                 preview_job_id,
-                "queued_preview_render",
+                "dispatched_preview_render",
                 JobStage.PREVIEW_LOCAL,
                 step_payload,
             )
             return redact_value(
                 {
                     "ok": True,
-                    "mode": "queued",
+                    "mode": "dispatched",
                     "delegated_to": "persiancraft-render",
                     "project_id": project_id,
                     "job_id": preview_job_id,
@@ -2943,8 +3129,9 @@ class ModularPipelineRunner:
                     "width": effective_spec.project_meta.width,
                     "height": effective_spec.project_meta.height,
                     "bundle_path": str(bundle_path),
-                    "images": [],
-                    "contact_sheet_path": None,
+                    "images": images,
+                    "contact_sheet_path": resolved_contact_sheet_path,
+                    "elapsed_ms": dispatch_res.get("elapsed_ms"),
                     "credits_spent": 0,
                 }
             )
@@ -2958,31 +3145,32 @@ class ModularPipelineRunner:
                 code="preview_render_unavailable",
             )
 
-        if output_path is None:
-            preview_dir = self._resolve_preview_dir(project_id, preview_job_id)
-            default_ext = ".png" if frame_format == "png" else ".jpg"
-            default_name = (
-                f"contact_sheet{default_ext}"
-                if contact_sheet is not None
-                else f"preview{default_ext}"
-            )
-            target_output = preview_dir / default_name
-        else:
-            target_output = Path(output_path)
-
         try:
-            preview_res = await asyncio.to_thread(
-                _call_with_supported_kwargs,
-                exec_preview_fn,
-                bundle_payload,
-                target_output,
-                preview_frames=preview_frames,
-                contact_sheet=contact_sheet,
-                assets_root=self.container.settings.resolved_assets_dir(),
-                frame_format=frame_format,
-                jpeg_quality=jpeg_quality,
-                timeout_seconds=timeout_seconds,
-            )
+            async with self.container.governor.acquire_heavy_lock("preview_render"):
+                preview_res = await _run_in_thread_held_until_settled(
+                    _call_with_supported_kwargs,
+                    exec_preview_fn,
+                    bundle_payload,
+                    target_output,
+                    preview_frames=preview_frames,
+                    contact_sheet=contact_sheet,
+                    assets_root=self.container.settings.resolved_assets_dir(),
+                    frame_format=frame_format,
+                    jpeg_quality=jpeg_quality,
+                    timeout_seconds=timeout_seconds,
+                )
+        except InsufficientResourcesError as exc:
+            raise PipelineExecutionError(
+                str(exc),
+                status_code=503,
+                code="insufficient_resources",
+            ) from exc
+        except ResourceGovernorError as exc:
+            raise PipelineExecutionError(
+                str(exc),
+                status_code=503,
+                code="resource_admission_denied",
+            ) from exc
         except ValueError as exc:
             raise PipelineExecutionError(
                 f"Invalid preview render options: {exc}",
@@ -2998,7 +3186,7 @@ class ModularPipelineRunner:
 
         res_dict = preview_res if isinstance(preview_res, dict) else {}
         images = [str(p) for p in (res_dict.get("images") or [])]
-        resolved_contact_sheet_path: str | None = None
+        resolved_contact_sheet_path = None
         if contact_sheet is not None:
             raw_sheet_path = res_dict.get("contact_sheet_path") or res_dict.get("output_path")
             if isinstance(raw_sheet_path, str) and raw_sheet_path.strip():
@@ -3032,6 +3220,7 @@ class ModularPipelineRunner:
         frame_format: str = "jpeg",
         jpeg_quality: int = 85,
         queue_if_split: bool = False,
+        preview_dispatcher: Callable[..., Any] | None = None,
         timeout_seconds: float = 90.0,
     ) -> dict[str, Any]:
         """Generate a zero-credit cols x rows hero contact sheet for visual approval."""
@@ -3043,5 +3232,6 @@ class ModularPipelineRunner:
             frame_format=frame_format,
             jpeg_quality=jpeg_quality,
             queue_if_split=queue_if_split,
+            preview_dispatcher=preview_dispatcher,
             timeout_seconds=timeout_seconds,
         )

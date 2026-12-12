@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from pydantic import ValidationError
 
+from persiancraft.compositor.graph import resolve_effective_spec
 from persiancraft.core.capsules import REGISTERED_SCENE_TYPES, list_genre_capsules
 from persiancraft.core.container import (
     MissingProjectReferenceError,
@@ -295,9 +296,12 @@ class PersianCraftMcpToolset:
         *,
         runner: ModularPipelineRunner | None = None,
         synthesizer: Callable[..., Any] | None = None,
+        preview_dispatcher: Callable[..., Any] | None = None,
     ) -> None:
         self.container = container
-        self.runner = runner or ModularPipelineRunner(container)
+        self.runner = runner or ModularPipelineRunner(
+            container, preview_dispatcher=preview_dispatcher
+        )
         self._synthesizer = synthesizer
 
     def _error_response(
@@ -410,11 +414,18 @@ class PersianCraftMcpToolset:
         }
 
     def _upsert_project_spec(self, spec: ProjectSpecV1) -> dict[str, Any]:
+        payload = spec.model_dump(mode="json")
+        if (
+            "voice_provenance" not in spec.disclosure.model_fields_set
+            and isinstance(payload.get("disclosure"), dict)
+        ):
+            payload["disclosure"].pop("voice_provenance", None)
+        spec_json = json.dumps(payload, ensure_ascii=False)
         return self.container.db.upsert_project(
             project_id=spec.project_meta.id,
             title=spec.project_meta.title,
             status=spec.project_meta.status.value,
-            spec_json=spec.model_dump_json(),
+            spec_json=spec_json,
             brand_kit_id=spec.project_meta.brand_kit_id,
             ad_campaign_id=spec.project_meta.ad_campaign_id,
         )
@@ -465,8 +476,8 @@ class PersianCraftMcpToolset:
                 spec = spec.model_copy(update={"project_meta": updated_meta})
 
             spec = normalize_project_references(spec)
-            await asyncio.to_thread(self._upsert_project_spec, spec)
             dumped_md = await asyncio.to_thread(director.dump_video_md, spec)
+            await asyncio.to_thread(self._upsert_project_spec, spec)
         except Exception as exc:
             return self._exception_to_error(exc)
 
@@ -499,7 +510,8 @@ class PersianCraftMcpToolset:
                 project_id,
                 require_references=True,
             )
-            effective_spec = _apply_aspect_ratio_override(spec, validated_aspect)
+            effective_spec = resolve_effective_spec(spec, brand_kit)
+            effective_spec = _apply_aspect_ratio_override(effective_spec, validated_aspect)
             report = await asyncio.to_thread(
                 self.container.linter.lint,
                 effective_spec,
@@ -585,7 +597,6 @@ class PersianCraftMcpToolset:
                 aspect_ratio=validated_aspect,
                 frame_format=frame_format,
                 jpeg_quality=jpeg_quality,
-                queue_if_split=True,
             )
         except Exception as exc:
             return self._exception_to_error(exc)
@@ -625,7 +636,6 @@ class PersianCraftMcpToolset:
                 aspect_ratio=validated_aspect,
                 frame_format=frame_format,
                 jpeg_quality=jpeg_quality,
-                queue_if_split=True,
             )
         except Exception as exc:
             return self._exception_to_error(exc)
@@ -667,7 +677,7 @@ class PersianCraftMcpToolset:
                     promo_mult=promo_mult,
                     include_clean_plate=include_clean_plate,
                     include_hook_ab=include_hook_ab,
-                    hero_approved=approve_hero,
+                    hero_approved=False,
                 ),
                 synthesizer=self._synthesizer,
             )
@@ -713,7 +723,7 @@ class PersianCraftMcpToolset:
         aspect_ratios: list[AspectRatio] | None = None,
         dry_run: bool = False,
         execute_render: bool = False,
-        hero_approved: bool = True,
+        hero_approved: bool = False,
         expected_max_credits: int = 0,
         promo_mult: float = 1.0,
     ) -> dict[str, Any]:
@@ -829,7 +839,8 @@ class PersianCraftMcpToolset:
                 project_id,
                 require_references=True,
             )
-            effective_spec = _apply_aspect_ratio_override(spec, validated_aspect)
+            effective_spec = resolve_effective_spec(spec, brand_kit)
+            effective_spec = _apply_aspect_ratio_override(effective_spec, validated_aspect)
             graph = await asyncio.to_thread(
                 self.container.compositor.compile,
                 effective_spec,

@@ -43,10 +43,10 @@ def register_builtin_plugins(
 ) -> PluginRegistry:
     """Register all built-in plugins across all 9 PluginKinds and apply config/plugins.json."""
     builtin_plugins = [
-        # 1. Director
+        # 1. Director (interactive_handoff=10, manual_editor=20, markdown_video_director=30)
         InteractiveHandoffDirector(),
-        MarkdownVideoDirector(),
         ManualEditorDirector(),
+        MarkdownVideoDirector(),
         # 2. Voice
         ElevenLabsRestVoiceProvider(settings=settings),
         ElevenLabsMcpVoiceProvider(settings=settings),

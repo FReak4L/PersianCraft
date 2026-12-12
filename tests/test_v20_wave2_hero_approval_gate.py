@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +13,7 @@ import pytest
 
 from persiancraft.core.container import StudioContainer, build_container
 from persiancraft.core.domain import AudioBlockSpec, JobStage, PluginKind, ProjectSpecV1
+from persiancraft.core.governor import ResourceSnapshot
 from persiancraft.core.hooks import HookEvent
 from persiancraft.core.security import (
     clear_runtime_secrets,
@@ -525,33 +528,59 @@ async def test_preview_frames_contact_sheet_aspect_overrides_and_split_worker_mo
     _seed_project(split_container, project_id="proj_split_preview")
     split_runner = ModularPipelineRunner(split_container)
 
-    # queue_if_split=False MUST raise 409 split_render_worker_blocked
-    with pytest.raises(PipelineExecutionError) as exc_split:
-        await split_runner.generate_hero_contact_sheet(
-            "proj_split_preview",
-            queue_if_split=False,
-        )
-    assert exc_split.value.status_code == 409
-    assert exc_split.value.code == "split_render_worker_blocked"
+    # Without an active preview_dispatcher, BOTH queue_if_split=False and True MUST reject with 409
+    for q_flag in (False, True):
+        with pytest.raises(PipelineExecutionError) as exc_split:
+            await split_runner.generate_hero_contact_sheet(
+                "proj_split_preview",
+                queue_if_split=q_flag,
+            )
+        assert exc_split.value.status_code == 409
+        assert exc_split.value.code == "split_render_worker_blocked"
 
-    # queue_if_split=True writes isolated preview_bundle.json, persists DB step, returns queued
-    queued_res = await split_runner.generate_hero_contact_sheet(
+    # With an active preview_dispatcher, bundle is written atomically and options are forwarded
+    dispatched_calls: list[dict[str, Any]] = []
+
+    async def _fake_dispatcher(**kwargs: Any) -> dict[str, Any]:
+        dispatched_calls.append(kwargs)
+        out_path = Path(kwargs["output_path"])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"\xff\xd8\xff\xe0dispatched-sheet")
+        return {
+            "ok": True,
+            "images": [str(out_path)],
+            "contact_sheet_path": str(out_path),
+            "elapsed_ms": 23,
+        }
+
+    dispatched_res = await split_runner.generate_hero_contact_sheet(
         "proj_split_preview",
         cols=3,
         rows=2,
         aspect_ratio="16:9",
-        queue_if_split=True,
+        frame_format="jpeg",
+        jpeg_quality=88,
+        preview_dispatcher=_fake_dispatcher,
     )
-    assert queued_res["ok"] is True
-    assert queued_res["mode"] == "queued"
-    assert queued_res["delegated_to"] == "persiancraft-render"
-    assert queued_res["project_id"] == "proj_split_preview"
-    assert queued_res["aspect_ratio"] == "16:9"
-    assert queued_res["images"] == []
-    assert queued_res["contact_sheet_path"] is None
-    assert queued_res["credits_spent"] == 0
+    assert dispatched_res["ok"] is True
+    assert dispatched_res["mode"] == "dispatched"
+    assert dispatched_res["delegated_to"] == "persiancraft-render"
+    assert dispatched_res["project_id"] == "proj_split_preview"
+    assert dispatched_res["aspect_ratio"] == "16:9"
+    assert len(dispatched_res["images"]) == 1
+    assert dispatched_res["contact_sheet_path"] == dispatched_res["images"][0]
+    assert Path(dispatched_res["contact_sheet_path"]).is_file()
+    assert dispatched_res["credits_spent"] == 0
 
-    bundle_path = Path(queued_res["bundle_path"])
+    assert len(dispatched_calls) == 1
+    call_kw = dispatched_calls[0]
+    assert call_kw["contact_sheet"] == (3, 2)
+    assert call_kw["preview_frames"] is None
+    assert call_kw["frame_format"] == "jpeg"
+    assert call_kw["jpeg_quality"] == 88
+    assert call_kw["aspect_ratio"] == "16:9"
+
+    bundle_path = Path(dispatched_res["bundle_path"])
     assert bundle_path.is_file()
     assert bundle_path.name == "preview_bundle.json"
     renders_root = (split_container.settings.resolved_data_dir() / "renders").resolve()
@@ -567,11 +596,22 @@ async def test_preview_frames_contact_sheet_aspect_overrides_and_split_worker_mo
     assert disk_bundle["timeline"] is None
     assert disk_bundle["credits_spent"] == 0
 
-    job_steps = split_container.db.get_job_steps(queued_res["job_id"])
+    job_steps = split_container.db.get_job_steps(dispatched_res["job_id"])
     assert len(job_steps) == 1
-    assert job_steps[0]["step_key"] == "queued_preview_render"
+    assert job_steps[0]["step_key"] == "dispatched_preview_render"
     assert job_steps[0]["stage"] == JobStage.PREVIEW_LOCAL.value
     assert _ledger_counts(split_container) == (0, 0, 0)
+
+    # A dispatcher returning empty images or ok=False MUST fail with 502
+    with pytest.raises(PipelineExecutionError) as exc_bad_disp:
+        await split_runner.generate_preview_frames(
+            "proj_split_preview",
+            preview_frames=[0, 500],
+            preview_dispatcher=lambda **_kw: {"ok": True, "images": []},
+        )
+    assert exc_bad_disp.value.status_code == 502
+    assert exc_bad_disp.value.code == "preview_dispatch_invalid_response"
+
     await split_container.aclose()
 
 
@@ -640,3 +680,213 @@ async def test_live_end_to_end_hero_contact_sheet_generation(
         assert _ledger_counts(container) == (0, 0, 0)
 
     await container.aclose()
+
+
+async def test_approve_hero_atomic_preserves_concurrent_edit_and_enforces_cas_and_digest(
+    tmp_path: Path,
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    try:
+        _seed_project(
+            container,
+            project_id="proj_atomic_hero",
+            extensions={"require_hero_approval": True},
+        )
+        runner = ModularPipelineRunner(container)
+        row_v1 = container.db.get_project("proj_atomic_hero")
+        assert row_v1 is not None
+        stale_updated_at = str(row_v1["updated_at"])
+
+        # Concurrent edit updates title & beat text (revision B) before approve_hero runs
+        spec_v2 = ProjectSpecV1.model_validate_json(row_v1["spec_json"])
+        spec_v2 = spec_v2.model_copy(
+            update={
+                "project_meta": spec_v2.project_meta.model_copy(
+                    update={"title": "عنوان ویرایش همزمان نسخه ۲"}
+                ),
+            }
+        )
+        row_v2 = container.db.upsert_project(
+            project_id=spec_v2.project_meta.id,
+            title=spec_v2.project_meta.title,
+            status=spec_v2.project_meta.status.value,
+            spec_json=spec_v2.model_dump_json(),
+            brand_kit_id=None,
+            ad_campaign_id=None,
+        )
+        assert row_v2["updated_at"] != stale_updated_at
+
+        # Stale CAS check MUST fail with 409 stale_project_revision without modifying DB
+        with pytest.raises(PipelineExecutionError) as exc_stale:
+            runner.approve_hero("proj_atomic_hero", expected_updated_at=stale_updated_at)
+        assert exc_stale.value.status_code == 409
+        assert exc_stale.value.code == "stale_project_revision"
+        row_after_stale = container.db.get_project("proj_atomic_hero")
+        assert row_after_stale is not None
+        assert ProjectSpecV1.model_validate_json(row_after_stale["spec_json"]).extensions.get(
+            "hero_approved"
+        ) is None
+
+        # Atomic approve_hero preserves the concurrent edit (title v2) & binds digest to v2
+        approval = runner.approve_hero(
+            "proj_atomic_hero",
+            expected_updated_at=str(row_v2["updated_at"]),
+            note="v2 approved",
+        )
+        assert approval["ok"] is True
+        assert approval["hero_approved"] is True
+        assert isinstance(approval["hero_approved_digest"], str)
+        assert len(approval["hero_approved_digest"]) == 64
+        assert approval["updated_at"]
+
+        live_row = container.db.get_project("proj_atomic_hero")
+        assert live_row is not None
+        live_spec = ProjectSpecV1.model_validate_json(live_row["spec_json"])
+        assert live_spec.project_meta.title == "عنوان ویرایش همزمان نسخه ۲"
+        assert live_spec.extensions["hero_approved"] is True
+        assert live_spec.extensions["hero_approved_digest"] == approval["hero_approved_digest"]
+
+        # Mutating the spec AFTER approval (even keeping old hero_approved + digest) invalidates it
+        mutated_spec = live_spec.model_copy(
+            update={
+                "project_meta": live_spec.project_meta.model_copy(
+                    update={"title": "عنوان ویرایش‌شده بعد از تأیید"}
+                ),
+            }
+        )
+        container.db.upsert_project(
+            project_id=mutated_spec.project_meta.id,
+            title=mutated_spec.project_meta.title,
+            status=mutated_spec.project_meta.status.value,
+            spec_json=mutated_spec.model_dump_json(),
+            brand_kit_id=None,
+            ad_campaign_id=None,
+        )
+
+        synth_calls: list[int] = []
+        with pytest.raises(PipelineExecutionError) as exc_mut:
+            await runner.run(
+                "proj_atomic_hero",
+                PipelineRunOptions(
+                    dry_run=False,
+                    expected_max_credits=500,
+                    job_id="job_digest_mismatch",
+                ),
+                synthesizer=_fake_synth(synth_calls),
+            )
+        assert exc_mut.value.status_code == 412
+        assert exc_mut.value.code == "hero_approval_required"
+        assert synth_calls == []
+        assert _ledger_counts(container) == (0, 0, 0)
+    finally:
+        await container.aclose()
+
+
+async def test_preview_frames_enforces_governor_admission_and_holds_lock_until_thread_settles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    try:
+        _seed_project(container, project_id="proj_gov_preview")
+        runner = ModularPipelineRunner(container)
+        render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+
+        # Part A: Low free RAM snapshot MUST block preview execution with 503 before spawning
+        called_on_low_ram = False
+
+        def _should_not_run(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+            nonlocal called_on_low_ram
+            called_on_low_ram = True
+            return {"images": []}
+
+        monkeypatch.setattr(render_plugin, "execute_preview_frames", _should_not_run)
+        monkeypatch.setattr(
+            container.governor,
+            "_snapshot_provider",
+            lambda p: ResourceSnapshot(
+                total_ram_mib=4096.0,
+                free_ram_mib=0.2,
+                free_ram_gib=0.0002,
+                total_disk_gib=50.0,
+                free_disk_gib=25.0,
+                probed_path=str(p),
+                captured_at="2026-12-12T00:00:00+00:00",
+            ),
+        )
+        with pytest.raises(PipelineExecutionError) as exc_ram:
+            await runner.generate_preview_frames("proj_gov_preview", preview_frames=[0])
+        assert exc_ram.value.status_code == 503
+        assert exc_ram.value.code == "insufficient_resources"
+        assert called_on_low_ram is False
+
+        # Part B: Restore healthy resources and verify heavy lock stays held through cancellation
+        monkeypatch.setattr(
+            container.governor,
+            "_snapshot_provider",
+            lambda p: ResourceSnapshot(
+                total_ram_mib=6144.0,
+                free_ram_mib=3072.0,
+                free_ram_gib=3.0,
+                total_disk_gib=50.0,
+                free_disk_gib=25.0,
+                probed_path=str(p),
+                captured_at="2026-12-12T00:00:00+00:00",
+            ),
+        )
+        thread_started = threading.Event()
+        allow_thread_finish = threading.Event()
+        thread_finished = threading.Event()
+        observed_stage_inside: list[str | None] = []
+
+        def _blocking_preview(
+            _bundle: dict[str, Any],
+            output_path: Path,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            observed_stage_inside.append(container.governor.active_stage)
+            thread_started.set()
+            allow_thread_finish.wait(timeout=5.0)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            output_path.write_bytes(b"\xff\xd8\xff\xe0done")
+            thread_finished.set()
+            return {"output_path": str(output_path), "images": [str(output_path)], "elapsed_ms": 5}
+
+        monkeypatch.setattr(render_plugin, "execute_preview_frames", _blocking_preview)
+
+        preview_task = asyncio.create_task(
+            runner.generate_preview_frames("proj_gov_preview", preview_frames=[0])
+        )
+        await asyncio.to_thread(thread_started.wait, 5.0)
+        assert observed_stage_inside == ["preview_render"]
+        assert container.governor.active_stage == "preview_render"
+
+        # Cancel the preview task while the worker thread is still running
+        preview_task.cancel()
+        await asyncio.sleep(0.05)
+
+        # Heavy lock MUST still be held because worker thread has not settled yet
+        second_acquired = False
+
+        async def _try_second_heavy() -> None:
+            nonlocal second_acquired
+            async with container.governor.acquire_heavy_lock("other_heavy_stage"):
+                second_acquired = True
+
+        contender = asyncio.create_task(_try_second_heavy())
+        await asyncio.sleep(0.05)
+        assert second_acquired is False
+        assert not thread_finished.is_set()
+        assert container.governor.active_stage == "preview_render"
+
+        # Now let the preview worker thread settle -> preview_task raises CancelledError
+        # and contender immediately acquires the released lock
+        allow_thread_finish.set()
+        with pytest.raises(asyncio.CancelledError):
+            await preview_task
+        assert thread_finished.is_set()
+        await asyncio.wait_for(contender, timeout=2.0)
+        assert second_acquired is True
+        assert container.governor.active_stage is None
+    finally:
+        await container.aclose()

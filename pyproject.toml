@@ -22,7 +22,7 @@ dev = [
     "schemathesis>=4.0.0,<5.0.0",
 ]
 mcp = [
-    "fastmcp>=2.0.0,<3.0.0",
+    "fastmcp>=4.2.9,<5.0.0",
 ]
 
 [project.scripts]

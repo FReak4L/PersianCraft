@@ -20,10 +20,22 @@ from persiancraft.core.capsules import (
 from persiancraft.core.container import build_container
 from persiancraft.core.domain import (
     ASPECT_RATIO_DIMENSIONS,
+    AnchorPosition,
+    AudioConfigSpec,
     BeatSpec,
+    DisclosureProfile,
+    JobStage,
+    OverlayLayerSpec,
+    OverlayLayerType,
     PluginKind,
     ProjectMeta,
     ProjectSpecV1,
+    RectPx,
+    SafeZonePolicy,
+    SfxCue,
+    TaslAttribution,
+    TimeWindowMs,
+    VoiceProvenance,
 )
 from persiancraft.core.persian_tones import PERSIAN_TONE_PRESETS
 from persiancraft.core.plugins import DirectorProvider
@@ -449,3 +461,320 @@ def test_markdown_video_director_registered_in_container_and_handoff(tmp_path: P
 
     reparsed = plugin.parse_video_md(handoff["video_md"], config_dir=CONFIG_DIR)
     assert reparsed.model_dump() == spec.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# 5. Regressions: Director Priority Fallback, BeatSpec IDs & Full Round-Trip
+# ---------------------------------------------------------------------------
+
+
+def test_director_priority_keeps_manual_editor_ahead_of_markdown_director(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(data_dir=tmp_path / "data")
+    container = build_container(settings)
+    registry = container.registry
+
+    # Default chain preserves interactive_handoff -> manual_editor -> markdown_video_director
+    default_chain_ids = [p.manifest.id for p in registry.resolve_chain(PluginKind.DIRECTOR)]
+    assert default_chain_ids == [
+        "interactive_handoff",
+        "manual_editor",
+        "markdown_video_director",
+    ]
+
+    # When interactive_handoff is disabled, manual_editor stays ahead of markdown_video_director
+    registry.configure("interactive_handoff", enabled=False)
+    fallback_chain_ids = [p.manifest.id for p in registry.resolve_chain(PluginKind.DIRECTOR)]
+    assert fallback_chain_ids == ["manual_editor", "markdown_video_director"]
+    assert registry.resolve(PluginKind.DIRECTOR).manifest.id == "manual_editor"
+
+
+def test_video_md_accepts_and_roundtrips_all_valid_beatspec_ids() -> None:
+    director = MarkdownVideoDirector()
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(
+            id="beat_ids_regression_01",
+            title="BeatSpec ID Widening Regression",
+            lang="en",
+        ),
+        beats=[
+            BeatSpec(
+                id="a.b",
+                index=0,
+                is_hook=True,
+                display_text="Hook with dotted beat ID.",
+                tts_text="Hook with dotted beat ID.",
+            ),
+            BeatSpec(
+                id="scene.1_intro",
+                index=1,
+                display_text="Second beat with dots and underscores.",
+                tts_text="Second beat with dots and underscores.",
+            ),
+            BeatSpec(
+                id="beat:1",
+                index=2,
+                display_text="Third beat with colon in ID.",
+                tts_text="Third beat with colon in ID.",
+            ),
+            BeatSpec(
+                id="beat",
+                index=3,
+                display_text="Fourth beat literally named beat.",
+                tts_text="Fourth beat literally named beat.",
+            ),
+        ],
+    )
+
+    dumped = director.dump_video_md(spec)
+    reparsed = director.parse_video_md(dumped, config_dir=CONFIG_DIR)
+    assert [b.id for b in reparsed.beats] == ["a.b", "scene.1_intro", "beat:1", "beat"]
+    assert reparsed.model_dump() == spec.model_dump()
+
+    # Unsafe control characters / newlines / brackets in beat IDs must still be rejected
+    for unsafe_id in ("bad\nid", "bad\rid", "bad\x00id", "bad\x1bid", "bad[hook]", " padded "):
+        bad_spec = ProjectSpecV1(
+            project_meta=ProjectMeta(id="bad_beat_id_test", title="Bad ID"),
+            beats=[
+                BeatSpec(
+                    id=unsafe_id,
+                    index=0,
+                    display_text="Text",
+                    tts_text="Text",
+                )
+            ],
+        )
+        with pytest.raises(ValueError):
+            director.dump_video_md(bad_spec)
+
+    with pytest.raises(ValueError, match="Bracket"):
+        director.parse_video_md("## Beat bad[1]\n- display: hello\n")
+
+
+def test_video_md_lossless_full_canonical_project_spec_roundtrip() -> None:
+    director = MarkdownVideoDirector()
+
+    custom_overlay = OverlayLayerSpec(
+        id="sponsor_banner_01",
+        layer_type=OverlayLayerType.SPONSOR_BANNER,
+        plugin_id="sponsor_ad_overlay",
+        enabled=True,
+        z_index=80,
+        anchor=AnchorPosition.BOTTOM_CENTER,
+        rect=RectPx(x=60, y=900, width=600, height=140),
+        margin_x=40,
+        margin_y=120,
+        opacity=0.95,
+        time_window=TimeWindowMs(start_ms=500, end_ms=4200),
+        safe_zone_policy=SafeZonePolicy.STRICT,
+        animation_preset="slide_up",
+        is_paid_promotion=True,
+        audio_duck_db=-8.0,
+        asset_ref="assets/sponsor_badge.png",
+        props={"sponsor_name": "پارس‌تک", "cta": "کد تخفیف ۲۰٪"},
+    )
+    beat_overlay = OverlayLayerSpec(
+        id="beat_qr_01",
+        layer_type=OverlayLayerType.QR_PROMO,
+        anchor=AnchorPosition.TOP_RIGHT,
+        rect=RectPx(x=520, y=180, width=160, height=160),
+        time_window=TimeWindowMs(start_ms=200, end_ms=2400),
+        props={"url": "https://example.com/promo"},
+    )
+    tasl = TaslAttribution(
+        title="Tehran Skyline at Dusk",
+        author="Sara Rahimi",
+        source_url="https://example.com/photos/tehran",
+        license_id="CC-BY-4.0",
+    )
+    sfx_hit = SfxCue(sfx_id="whoosh_soft", offset_ms=150, gain_db=-9.5)
+    sfx_pop = SfxCue(sfx_id="ui_pop", offset_ms=1200, gain_db=-4.0)
+
+    rich_spec = ProjectSpecV1(
+        project_meta=ProjectMeta(
+            id="canonical_full_rt_01",
+            title="آزمون کامل تمام فیلدهای پروژه",
+            lang="fa",
+            brand_kit_id="kit_persian_pro",
+            ad_campaign_id="camp_spring_1405",
+            style_pack_id="fintech_terminal",
+            typography_pack_id="fa_pixel_handjet",
+            safe_zone_profile="instagram_reels",
+            aspect_ratio="9:16",
+            format_profile="shorts",
+            duration_band="deep_explainer",
+            fps=30,
+            width=720,
+            height=1280,
+            clean_plate_export=True,
+            status=JobStage.SCRIPT_LOCKED,
+        ),
+        beats=[
+            BeatSpec(
+                id="scene.1_intro",
+                index=0,
+                is_hook=True,
+                display_text="چرا این تغییر همه‌چیز را عوض می‌کند؟",
+                tts_text="[excited] چرا این تغییر همه‌چیز را عوض می‌کند؟",
+                speaker_id="host_main",
+                voice_id_override="voice_fa_host_99",
+                tone_tag="excited_hook",
+                visual_mode="real_photo",
+                target_duration_ms=2700,
+                asset_refs=["assets/tehran_dusk.jpg", "assets/chart_overlay.svg"],
+                tasl_attributions=[tasl],
+                camera_preset="slow_zoom_in",
+                sfx_cues=[sfx_hit, sfx_pop],
+                puppet_state={"pose": "pointing", "expression": "surprised", "blink": True},
+                beat_overlays=[beat_overlay],
+                scene_type="photo_kenburns",
+                scene_props={"caption_position": "bottom", "vignette": 0.35},
+                transition_in="slide_rtl",
+                transition_ms=250,
+            ),
+            BeatSpec(
+                id="a.b",
+                index=1,
+                is_hook=False,
+                display_text="اینجا جزئیات دقیق را ببینید.",
+                tts_text="اینجا جزئیات دقیق را ببینید.",
+                speaker_id="cohost_analyst",
+                voice_id_override="voice_fa_analyst_02",
+                visual_mode="vector_motion",
+                target_duration_ms=3100,
+                camera_preset="pan_left",
+                scene_type="data_kpi_chart",
+                scene_props={"kpi_value": "+۸۷٪"},
+                transition_in="crossfade",
+                transition_ms=300,
+            ),
+        ],
+        hook_variants=[
+            [
+                BeatSpec(
+                    id="alt_hook.1",
+                    index=0,
+                    is_hook=True,
+                    display_text="نسخه دوم قلاب: فقط ۳ ثانیه وقت بده!",
+                    tts_text="نسخه دوم قلاب: فقط سه ثانیه وقت بده!",
+                    sfx_cues=[sfx_hit],
+                    scene_type="kinetic_typo",
+                )
+            ],
+            [
+                BeatSpec(
+                    id="alt_hook.2",
+                    index=0,
+                    is_hook=True,
+                    display_text="نسخه سوم قلاب با داده واقعی!",
+                    tts_text="نسخه سوم قلاب با داده واقعی!",
+                    scene_type="data_kpi_chart",
+                )
+            ],
+        ],
+        audio_config=AudioConfigSpec(
+            voice_provider="elevenlabs_rest",
+            voice_id="voice_fa_01",
+            model_id="eleven_v3",
+            stability=0.62,
+            similarity_boost=0.84,
+            clone_strength=0.25,
+            post_atempo=1.08,
+            dialogue_mode=True,
+            stereo_pan=-0.15,
+            environment_id="podcast_booth",
+            bgm_id="lofi_persian_03",
+            duck_db=-24.0,
+            target_lufs=-15.5,
+            pronunciation_dict_version="v2",
+            seed=None,
+        ),
+        custom_overlays=[custom_overlay],
+        disclosure=DisclosureProfile(
+            voice_provenance=VoiceProvenance.STOCK_AI,
+            realistic_synthetic_visuals=True,
+            has_paid_product_placement=True,
+            studio_disclosure_confirmed=True,
+            c2pa_explicit_opt_in=True,
+            eu_ai_act_art50_enabled=True,
+            preserve_audio_provenance_watermark=True,
+            youtube_synthetic_media_submitted=True,
+        ),
+        extensions={
+            "require_hero_approval": True,
+            "hero_approved": True,
+            "tone_id": "newsreader_doc",
+            "series_code": "ep_42",
+            "tags": ["fintech", "persian"],
+        },
+    )
+
+    dumped = director.dump_video_md(rich_spec)
+    reparsed = director.parse_video_md(dumped, config_dir=CONFIG_DIR)
+
+    assert reparsed.model_dump() == rich_spec.model_dump()
+    assert director.dump_video_md(reparsed) == dumped
+
+    # Explicit checks on critical preserved fields
+    assert reparsed.audio_config.voice_id == "voice_fa_01"
+    assert reparsed.audio_config.model_id == "eleven_v3"
+    assert reparsed.audio_config.seed is None
+    assert reparsed.disclosure.voice_provenance == VoiceProvenance.STOCK_AI
+    assert reparsed.disclosure.has_paid_product_placement is True
+    assert reparsed.disclosure.eu_ai_act_art50_enabled is True
+    assert len(reparsed.custom_overlays) == 1
+    assert len(reparsed.hook_variants) == 2
+    assert (reparsed.project_meta.width, reparsed.project_meta.height) == (720, 1280)
+    assert reparsed.project_meta.status == JobStage.SCRIPT_LOCKED
+    assert reparsed.extensions["hero_approved"] is True
+    assert reparsed.extensions["series_code"] == "ep_42"
+    assert reparsed.beats[0].tasl_attributions == [tasl]
+    assert reparsed.beats[0].sfx_cues == [sfx_hit, sfx_pop]
+    assert reparsed.beats[0].beat_overlays == [beat_overlay]
+
+    # Shorthand VIDEO.md omitting optional fields still parses cleanly with defaults,
+    # and dumping a default spec omits default optional lines to keep Markdown clean.
+    shorthand = (
+        "---\n"
+        "id: minimal_shorthand_01\n"
+        "title: ویدیو ساده\n"
+        "---\n\n"
+        "## Beat [hook]\n"
+        "سلام دنیا!\n"
+    )
+    minimal_spec = director.parse_video_md(shorthand, config_dir=CONFIG_DIR)
+    assert minimal_spec.audio_config == AudioConfigSpec()
+    assert minimal_spec.disclosure == DisclosureProfile()
+    assert minimal_spec.custom_overlays == []
+    assert minimal_spec.hook_variants == []
+    assert minimal_spec.beats[0].tasl_attributions == []
+    assert minimal_spec.beats[0].sfx_cues == []
+    assert minimal_spec.beats[0].beat_overlays == []
+
+    minimal_dumped = director.dump_video_md(minimal_spec)
+    for omitted_key in (
+        "audio_config:",
+        "disclosure:",
+        "custom_overlays:",
+        "hook_variants:",
+        "brand_kit_id:",
+        "ad_campaign_id:",
+        "status:",
+        "width:",
+        "height:",
+        "- tasl_attributions:",
+        "- sfx_cues:",
+        "- beat_overlays:",
+        "- speaker_id:",
+        "- voice_id_override:",
+        "- camera_preset:",
+    ):
+        assert omitted_key not in minimal_dumped
+
+    # Control chars / NUL bytes inside structured fields are rejected on dump
+    bad_audio_spec = minimal_spec.model_copy(
+        update={"audio_config": AudioConfigSpec(voice_id="bad\x00voice")}
+    )
+    with pytest.raises(ValueError, match="Null byte"):
+        director.dump_video_md(bad_audio_spec)
