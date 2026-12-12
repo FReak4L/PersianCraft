@@ -17,7 +17,12 @@ from persiancraft.compositor.linter import ProjectLinter
 from persiancraft.core import security as security_mod
 from persiancraft.core.cas import ContentAddressableStore
 from persiancraft.core.db import Database
-from persiancraft.core.domain import PluginKind
+from persiancraft.core.domain import (
+    AdCampaignSpec,
+    BrandKitSpec,
+    PluginKind,
+    ProjectSpecV1,
+)
 from persiancraft.core.governor import ResourceGovernor
 from persiancraft.core.hooks import HookBus, HookEvent
 from persiancraft.core.ledger import CreditLedger
@@ -29,6 +34,48 @@ from persiancraft.core.security import (
 )
 from persiancraft.core.settings import Settings
 from persiancraft.providers.builtin import register_builtin_plugins
+
+
+class ProjectNotFoundError(LookupError):
+    """Raised when a requested project_id does not exist in storage."""
+
+
+class MissingProjectReferenceError(LookupError):
+    """Raised when a project references a missing BrandKit or AdCampaign."""
+
+    def __init__(self, ref_kind: str, ref_id: str) -> None:
+        self.ref_kind = ref_kind
+        self.ref_id = ref_id
+        super().__init__(f"Referenced {ref_kind}_id '{ref_id}' not found")
+
+
+def _normalize_optional_ref(value: str | None) -> str | None:
+    """Normalize empty or whitespace-only reference IDs to None."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def normalize_project_references(spec: ProjectSpecV1) -> ProjectSpecV1:
+    """Normalize blank/whitespace brand_kit_id and ad_campaign_id references to None."""
+    norm_bk_id = _normalize_optional_ref(spec.project_meta.brand_kit_id)
+    norm_ad_id = _normalize_optional_ref(spec.project_meta.ad_campaign_id)
+    if (
+        norm_bk_id == spec.project_meta.brand_kit_id
+        and norm_ad_id == spec.project_meta.ad_campaign_id
+    ):
+        return spec
+    return spec.model_copy(
+        update={
+            "project_meta": spec.project_meta.model_copy(
+                update={
+                    "brand_kit_id": norm_bk_id,
+                    "ad_campaign_id": norm_ad_id,
+                }
+            )
+        }
+    )
 
 
 def _build_default_http_client() -> httpx.AsyncClient:
@@ -68,6 +115,40 @@ class StudioContainer:
         if not path.is_file():
             return {}
         return json.loads(path.read_text(encoding="utf-8"))
+
+    def load_project_context(
+        self,
+        project_id: str,
+        *,
+        require_references: bool = True,
+    ) -> tuple[ProjectSpecV1, BrandKitSpec | None, AdCampaignSpec | None]:
+        """Load and validate a project with its referenced BrandKit and AdCampaign."""
+        row = self.db.get_project(project_id)
+        if row is None:
+            raise ProjectNotFoundError(f"Project '{project_id}' not found")
+        spec = normalize_project_references(ProjectSpecV1.model_validate_json(row["spec_json"]))
+
+        brand_kit: BrandKitSpec | None = None
+        if spec.project_meta.brand_kit_id is not None:
+            bk_row = self.db.get_brand_kit(spec.project_meta.brand_kit_id)
+            if bk_row is None:
+                if require_references:
+                    raise MissingProjectReferenceError("brand_kit", spec.project_meta.brand_kit_id)
+            else:
+                brand_kit = BrandKitSpec.model_validate_json(bk_row["spec_json"])
+
+        ad_campaign: AdCampaignSpec | None = None
+        if spec.project_meta.ad_campaign_id is not None:
+            ad_row = self.db.get_ad_campaign(spec.project_meta.ad_campaign_id)
+            if ad_row is None:
+                if require_references:
+                    raise MissingProjectReferenceError(
+                        "ad_campaign", spec.project_meta.ad_campaign_id
+                    )
+            else:
+                ad_campaign = AdCampaignSpec.model_validate_json(ad_row["spec_json"])
+
+        return spec, brand_kit, ad_campaign
 
     async def aclose(self) -> None:
         """Idempotently close shared HTTP pool, DB connections, and DNS executor."""

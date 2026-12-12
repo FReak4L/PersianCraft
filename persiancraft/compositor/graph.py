@@ -321,7 +321,8 @@ def resolve_effective_spec(
         )
 
     if (
-        resolved.disclosure.voice_provenance == _DEFAULT_DISCLOSURE.voice_provenance
+        "voice_provenance" not in spec.disclosure.model_fields_set
+        and resolved.disclosure.voice_provenance == _DEFAULT_DISCLOSURE.voice_provenance
         and brand_kit.voice_provenance != _DEFAULT_DISCLOSURE.voice_provenance
     ):
         resolved = resolved.model_copy(

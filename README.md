@@ -50,7 +50,7 @@ flowchart LR
   - [.env.example](.env.example)
   - [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (Zero-Trust API unit)
   - [deploy/persiancraft-render.service](deploy/persiancraft-render.service) (Isolated diskless render unit)
-  - [deploy/persiancraft.service](deploy/persiancraft.service) (Single-unit fallback)
+  - [docs/legacy/persiancraft.service](docs/legacy/persiancraft.service) (Deprecated single-unit legacy reference)
   - [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet)
   - [.agents/mcp_config.json.example](.agents/mcp_config.json.example)
 

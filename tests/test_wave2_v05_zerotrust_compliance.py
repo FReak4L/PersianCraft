@@ -71,11 +71,12 @@ def _parse_systemd_service_section(unit_path: Path) -> dict[str, list[str]]:
 # 1. Dual-Unit Zero-Trust systemd Deployment
 # ----------------------------------------------------------------------
 def test_dual_unit_systemd_hardening_invariants() -> None:
-    legacy_unit = DEPLOY_DIR / "persiancraft.service"
+    legacy_unit = REPO_ROOT / "docs" / "legacy" / "persiancraft.service"
     api_unit = DEPLOY_DIR / "persiancraft-api.service"
     render_unit = DEPLOY_DIR / "persiancraft-render.service"
 
     assert legacy_unit.is_file()
+    assert not (DEPLOY_DIR / "persiancraft.service").exists()
     assert api_unit.is_file()
     assert render_unit.is_file()
 

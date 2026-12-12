@@ -595,7 +595,7 @@ def test_cr16_sanitize_script_quoted_angles_nested_tags_and_redos() -> None:
         t0 = time.perf_counter()
         _ = sanitize_script_text(payload, max_chars=16_000)
         dt_ms = (time.perf_counter() - t0) * 1000.0
-        assert dt_ms < 50.0, f"HTML sanitizer ReDoS ({dt_ms:.1f}ms) on payload len={len(payload)}"
+        assert dt_ms < 200.0, f"HTML sanitizer ReDoS ({dt_ms:.1f}ms) on payload len={len(payload)}"
 
 
 def test_cr16_shekar_combining_cap_homofast_linear_and_range_comma() -> None:

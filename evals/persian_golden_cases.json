@@ -261,6 +261,105 @@
         "expected_total_duration_ms": 27778,
         "max_drift_ms": 15
       }
+    },
+    {
+      "id": "case_14_shekar_diacritic_protection",
+      "name": "Shekar RemoveDiacritics mock preserves explicit Kasra/Damma/Shadda/Tanwin and caps 4-mark Zalgo runs",
+      "evaluator": "shekar_diacritic_protection",
+      "input": {
+        "text": "او سِرّ و مُهر را واقعاً دید و بََََ گفت"
+      },
+      "expected": {
+        "required_substrings": [
+          "سِرّ",
+          "مُهر",
+          "واقعاً"
+        ],
+        "forbidden_substrings": [
+          "بََََ"
+        ],
+        "max_combining_run": 2,
+        "mock_called_min": 1
+      }
+    },
+    {
+      "id": "case_15_api_put_project_uts55_spoofing",
+      "name": "API PUT /api/v1/projects/{id} rejects or strips UTS #55 U+2028/U+2029 line-break spoofing",
+      "evaluator": "api_put_project_uts55_spoofing",
+      "input": {
+        "project_id": "eval_uts55_proj",
+        "title": "تست امنیتی خط‌شکن",
+        "spoofed_display_text": "سلام\u2028دنیا این متن جعلی است",
+        "spoofed_tts_text": "سلام\u2029دنیا این متن جعلی است"
+      },
+      "expected": {
+        "allowed_status_codes": [
+          422,
+          200
+        ],
+        "forbidden_codepoints": [
+          "\u2028",
+          "\u2029"
+        ]
+      }
+    },
+    {
+      "id": "case_16_concurrent_credit_ledger_reserve",
+      "name": "8-thread barrier race on CreditLedger.reserve enforces BEGIN IMMEDIATE cap with 0 overspend",
+      "evaluator": "concurrent_credit_ledger_reserve",
+      "input": {
+        "daily_cap": 1000,
+        "max_credits_per_job": 5000,
+        "reservation_cost": 300,
+        "char_count": 100,
+        "num_threads": 8
+      },
+      "expected": {
+        "max_succeeded": 3,
+        "expected_rejected": 5,
+        "max_daily_spent_or_reserved": 1000
+      }
+    },
+    {
+      "id": "case_17_cancelled_error_credit_release",
+      "name": "CancelledError mid-synthesis propagates and immediately releases RESERVED credit ledger row",
+      "evaluator": "cancelled_error_credit_release",
+      "input": {
+        "project_id": "eval_cancel_proj",
+        "display_text": "سلام رفیق خوش اومدی به این ویدیو",
+        "tts_text": "سلام رفیق خوش اومدی به این ویدیو",
+        "expected_max_credits": 500
+      },
+      "expected": {
+        "cancelled_propagated": true,
+        "min_reserved_before_cancel": 1,
+        "reserved_after_cancel": 0,
+        "min_released_after_cancel": 1,
+        "daily_spent_after_cancel": 0
+      }
+    },
+    {
+      "id": "case_18_offline_aligner_real_wav_file",
+      "name": "FasterWhisperStableTsAligner probes real 1.8s 16kHz PCM16 WAV and maps dual-track crosswalk cleanly",
+      "evaluator": "offline_aligner_real_wav_file",
+      "input": {
+        "sample_rate_hz": 16000,
+        "num_samples": 28800,
+        "display_text": "قیمت ۵۰ دلار است",
+        "tts_text": "قیمت پنجاه دلار است"
+      },
+      "expected": {
+        "expected_duration_ms": 1800,
+        "duration_tolerance_ms": 50,
+        "expected_display_words": [
+          "قیمت",
+          "۵۰",
+          "دلار",
+          "است"
+        ],
+        "expected_number_token": "۵۰",
+        "expected_spoken_number": "پنجاه"
+      }
     }
   ]
 }

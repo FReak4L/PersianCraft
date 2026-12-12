@@ -14,9 +14,15 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
+from evals.harness import (
+    _eval_cancelled_error_credit_release,
+    _eval_concurrent_credit_ledger_reserve,
+    _eval_offline_aligner_real_wav_file,
+    run_eval_suite,
+)
 from evals.harness import main as evals_main
-from evals.harness import run_eval_suite
 from persiancraft.api.app import create_app
+from persiancraft.core import security as security_mod
 from persiancraft.core.observability import (
     HTTP_DURATION_BUCKETS,
     JsonLogFormatter,
@@ -29,7 +35,7 @@ from persiancraft.core.observability import (
     log_structured_event,
     validate_or_generate_request_id,
 )
-from persiancraft.core.security import hash_password
+from persiancraft.core.security import hash_password, set_revocation_store
 from persiancraft.core.settings import Settings
 from persiancraft.web import INDEX_HTML
 
@@ -266,7 +272,7 @@ def test_evals_harness_pass_pow_3_and_cli_exit_zero(
     report = run_eval_suite(trials=3)
     assert report["schema_version"] == "1.0"
     assert report["trials"] == 3
-    assert report["total_cases"] == 13
+    assert report["total_cases"] == 18
     assert report["pass_at_k"] == 1.0
     assert report["pass_pow_k"] == 1.0
     assert report["all_passed"] is True
@@ -281,7 +287,7 @@ def test_evals_harness_pass_pow_3_and_cli_exit_zero(
     out = capsys.readouterr().out
     cli_report = json.loads(out)
     assert cli_report["pass_pow_k"] == 1.0
-    assert cli_report["total_cases"] == 13
+    assert cli_report["total_cases"] == 18
 
     proc = subprocess.run(  # noqa: S603
         [sys.executable, "-m", "evals.harness", "--trials", "3"],
@@ -295,7 +301,7 @@ def test_evals_harness_pass_pow_3_and_cli_exit_zero(
     assert proc.returncode == 0, f"CLI failed:\n{proc.stderr}"
     sub_report = json.loads(proc.stdout)
     assert sub_report["pass_pow_k"] == 1.0
-    assert sub_report["total_cases"] == 13
+    assert sub_report["total_cases"] == 18
 
 
 def test_rtl_and_wcag_22_aa_structural_invariants() -> None:
@@ -458,3 +464,75 @@ def test_mid_stream_failure_records_5xx_and_decrements_active_requests(tmp_path:
     prom = app.state.metrics.render_prometheus()
     assert 'path_template="/_test_stream_fail",status_class="5xx"' in prom
     assert 'path_template="/_test_stream_fail",status_class="2xx"' not in prom
+
+
+def test_eval_suite_preserves_process_wide_revocation_store() -> None:
+    sentinel_store = object()
+    with security_mod._REVOKED_TOKENS_LOCK:
+        original_store = security_mod._REVOCATION_STORE
+    set_revocation_store(sentinel_store)
+    try:
+        report = run_eval_suite(trials=1)
+        assert report["all_passed"] is True
+        with security_mod._REVOKED_TOKENS_LOCK:
+            assert security_mod._REVOCATION_STORE is sentinel_store
+    finally:
+        set_revocation_store(original_store)
+
+
+def test_eval_case_16_handles_zero_cost_and_zero_max_succeeded() -> None:
+    ok_zero_cost, reason_zero_cost = _eval_concurrent_credit_ledger_reserve(
+        {"daily_cap": 1000, "reservation_cost": 0, "num_threads": 4},
+        {},
+    )
+    assert ok_zero_cost, reason_zero_cost
+
+    ok_zero_cap, reason_zero_cap = _eval_concurrent_credit_ledger_reserve(
+        {"daily_cap": 100, "reservation_cost": 300, "num_threads": 4},
+        {"max_succeeded": 0, "expected_rejected": 4, "max_daily_spent_or_reserved": 100},
+    )
+    assert ok_zero_cap, reason_zero_cap
+
+
+def test_eval_cases_16_and_17_ignore_env_synthesis_kill_switch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PERSIANCRAFT_SYNTHESIS_KILL_SWITCH", "true")
+    monkeypatch.setenv("PERSIANCRAFT_DAILY_CREDIT_CAP", "0")
+    monkeypatch.setenv("PERSIANCRAFT_MAX_CREDITS_PER_JOB", "0")
+
+    ok_16, reason_16 = _eval_concurrent_credit_ledger_reserve(
+        {"daily_cap": 1000, "reservation_cost": 300, "num_threads": 4},
+        {},
+    )
+    assert ok_16, reason_16
+
+    ok_17, reason_17 = _eval_cancelled_error_credit_release(
+        {
+            "project_id": "eval_cancel_env_iso",
+            "display_text": "سلام رفیق خوش اومدی",
+            "tts_text": "سلام رفیق خوش اومدی",
+            "expected_max_credits": 500,
+        },
+        {},
+    )
+    assert ok_17, reason_17
+
+
+def test_eval_case_18_scales_timestamps_to_500ms_wav() -> None:
+    ok, reason = _eval_offline_aligner_real_wav_file(
+        {
+            "sample_rate_hz": 16000,
+            "num_samples": 8000,
+            "display_text": "قیمت ۵۰ دلار است",
+            "tts_text": "قیمت پنجاه دلار است",
+        },
+        {
+            "expected_duration_ms": 500,
+            "duration_tolerance_ms": 50,
+            "expected_display_words": ["قیمت", "۵۰", "دلار", "است"],
+            "expected_number_token": "۵۰",
+            "expected_spoken_number": "پنجاه",
+        },
+    )
+    assert ok, reason
