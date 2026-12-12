@@ -701,8 +701,9 @@ async def test_live_chrome_end_to_end_split_preview_frame_across_thread_worker(
 ) -> None:
     chrome_bin = resolve_chrome_binary()
     node_bin = shutil.which("node")
-    if chrome_bin is None or node_bin is None:
-        pytest.skip("Headless Chrome or Node.js binary not available in test environment")
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if chrome_bin is None or node_bin is None or ffmpeg_bin is None:
+        pytest.skip("Headless Chrome, Node.js, or FFmpeg binary not available in test environment")
 
     settings = _make_settings(tmp_path, split_render_worker=True)
     api_container = build_container(settings)
