@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import json
 import re
 from pathlib import Path
@@ -164,7 +165,12 @@ def load_genre_capsule(
     if not candidate.is_relative_to(resolved_dir):
         raise ValueError(f"Path traversal rejected for capsule_id: {capsule_id!r}")
     if not candidate.is_file():
-        raise FileNotFoundError(f"Genre capsule not found: {safe_id}")
+        known = sorted(path.stem for path in capsules_dir.glob("*.json"))
+        close = difflib.get_close_matches(safe_id, known, n=1)
+        suggestion = f" Did you mean {close[0]!r}?" if close else ""
+        raise FileNotFoundError(
+            f"Genre capsule not found: {safe_id}.{suggestion} Known capsules: {', '.join(known)}"
+        )
 
     raw = json.loads(candidate.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
