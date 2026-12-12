@@ -55,8 +55,16 @@ def _valid_compare_slot(slot: Any) -> bool:
     if not isinstance(slot, dict):
         return False
     points = slot.get("points")
+    bullets = slot.get("bullets")
     has_points = isinstance(points, list) and any(_has_text(item) for item in points)
-    return _has_text(slot.get("title")) or _has_text(slot.get("label")) or has_points
+    has_bullets = isinstance(bullets, list) and any(_has_text(item) for item in bullets)
+    return (
+        _has_text(slot.get("title"))
+        or _has_text(slot.get("label"))
+        or _has_text(slot.get("description"))
+        or has_points
+        or has_bullets
+    )
 
 
 def _has_substantive_steps(steps: Any) -> bool:
@@ -66,7 +74,7 @@ def _has_substantive_steps(steps: Any) -> bool:
         if _has_text(step):
             return True
         if isinstance(step, dict) and any(
-            _has_text(step.get(k)) for k in ("label", "title", "caption", "text")
+            _has_text(step.get(k)) for k in ("label", "title", "caption", "description")
         ):
             return True
     return False
@@ -101,10 +109,8 @@ def _has_substantive_code(props: dict[str, Any]) -> bool:
 
 
 _DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫", "01234567890123456789.")
-_KPI_RE = re.compile(
-    r"^\s*(?P<sign1>[-−+])?\s*(?P<prefix>[^\d+\-\u2212]*?)\s*(?P<sign2>[-−+])?\s*"
-    r"(?P<num>(?:\d{1,3}(?:[,٬_]\d{3})+|\d+)(?:\.(?P<frac>\d+))?)"
-    r"\s*(?P<suffix>.*?)\s*$"
+_KPI_NUM_RE = re.compile(
+    r"(?P<sign>[-+\u2212])?(?P<num>(?:\d{1,3}(?:[,٬_]\d{3})+|\d+)(?:\.(?P<frac>\d+))?(?:[eE][+-]?\d+)?)"
 )
 
 
@@ -113,10 +119,30 @@ def normalize_scene_props(scene_type: str, scene_props: dict[str, Any]) -> dict[
 
     * split_compare: left/right, before/after, left_title/right_title -> slot_a/slot_b
       (the VIDEO.md parser already routes these keys to split_compare).
+    * whiteboard_stroke: step.text -> step.caption (non-mutating copy).
     * data_kpi_chart: kpi_value "+۴۲٪" -> kpi_counter value 42, prefix "+", suffix "٪";
-      kpi_label -> headline.
+      kpi_label -> headline; bare numeric value/target -> kpi_counter unless mode is set.
+    * non-kinetic_typo scenes: text -> headline when title/headline are missing.
     """
     props = dict(scene_props or {})
+    if scene_type == "whiteboard_stroke" and isinstance(props.get("steps"), list):
+        step_fields = ("label", "title", "caption", "description")
+        normalized_steps: list[Any] = []
+        changed = False
+        for step in props["steps"]:
+            if (
+                isinstance(step, dict)
+                and _has_text(step.get("text"))
+                and not any(_has_text(step.get(k)) for k in step_fields)
+            ):
+                step_copy = dict(step)
+                step_copy["caption"] = step["text"].strip()
+                normalized_steps.append(step_copy)
+                changed = True
+            else:
+                normalized_steps.append(step)
+        if changed:
+            props["steps"] = normalized_steps
     if scene_type == "split_compare":
         for slot, keys in (
             ("slot_a", ("left", "before", "left_title")),
@@ -140,6 +166,13 @@ def normalize_scene_props(scene_type: str, scene_props: dict[str, Any]) -> dict[
         has_list = _has_substantive_bars(props.get("bars")) or _has_substantive_bars(
             props.get("series")
         )
+        if (
+            not has_list
+            and not props.get("chart_type")
+            and not props.get("mode")
+            and (_is_kpi_number(props.get("value")) or _is_kpi_number(props.get("target")))
+        ):
+            props["chart_type"] = "kpi_counter"
         has_kpi_key = "kpi_value" in props
         raw = props.get("kpi_value")
         if has_kpi_key and not has_list and props.get("value") is None:
@@ -150,30 +183,50 @@ def normalize_scene_props(scene_type: str, scene_props: dict[str, Any]) -> dict[
             and not has_list
             and props.get("value") is None
         ):
-            raw_str = str(raw)
-            ascii_str = raw_str.translate(_DIGITS)
-            match = _KPI_RE.match(ascii_str)
-            if match is not None:
-                props.setdefault("chart_type", "kpi_counter")
-                num_clean = match.group("num").replace(",", "").replace("٬", "").replace("_", "")
-                val = float(num_clean)
-                sign = match.group("sign2") or match.group("sign1") or ""
-                if sign in ("-", "\u2212"):
-                    val = -val
-                props["value"] = val
-                frac = match.group("frac")
-                if frac:
-                    props.setdefault("decimals", min(3, len(frac)))
-                raw_prefix = raw_str[match.start("prefix") : match.end("prefix")].strip()
-                raw_suffix = raw_str[match.start("suffix") : match.end("suffix")].strip()
-                combined_prefix = f"+{raw_prefix}" if sign == "+" else raw_prefix
-                if combined_prefix and "prefix" not in props:
-                    props["prefix"] = combined_prefix
-                if raw_suffix and "suffix" not in props:
-                    props["suffix"] = raw_suffix
+            if isinstance(raw, (int, float)):
+                num_val = float(raw)
+                if math.isfinite(num_val):
+                    props.setdefault("chart_type", "kpi_counter")
+                    props["value"] = num_val
+            else:
+                raw_str = str(raw).strip()
+                ascii_str = raw_str.translate(_DIGITS)
+                match = _KPI_NUM_RE.search(ascii_str)
+                if match is not None:
+                    num_clean = (
+                        match.group("num").replace(",", "").replace("٬", "").replace("_", "")
+                    )
+                    val = float(num_clean)
+                    if math.isfinite(val):
+                        props.setdefault("chart_type", "kpi_counter")
+                        before = raw_str[: match.start()].strip()
+                        raw_suffix = raw_str[match.end() :].strip()
+                        if not match.group("sign") and before[:1] in ("-", "\u2212", "+"):
+                            sign = before[0]
+                            raw_prefix = before[1:].strip()
+                        else:
+                            sign = match.group("sign") or ""
+                            raw_prefix = before
+                        if sign in ("-", "\u2212"):
+                            val = -val
+                        props["value"] = val
+                        frac = match.group("frac")
+                        if frac and "e" not in num_clean.lower():
+                            props.setdefault("decimals", min(3, len(frac)))
+                        combined_prefix = f"+{raw_prefix}" if sign == "+" else raw_prefix
+                        if combined_prefix and "prefix" not in props:
+                            props["prefix"] = combined_prefix
+                        if raw_suffix and "suffix" not in props:
+                            props["suffix"] = raw_suffix
         label = props.get("kpi_label")
         if _has_text(label) and not any(_has_text(props.get(k)) for k in _TEXT_KEYS):
             props["headline"] = str(label).strip()
+    if (
+        scene_type != "kinetic_typo"
+        and _has_text(props.get("text"))
+        and not (_has_text(props.get("title")) or _has_text(props.get("headline")))
+    ):
+        props["headline"] = str(props["text"]).strip()
     return props
 
 

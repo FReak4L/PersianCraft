@@ -246,3 +246,77 @@ async def test_mcp_project_lint_live_run_flag_and_r11_guidance(tmp_path: object)
         assert r11_draft["severity"] == "WARN"
     finally:
         await container.aclose()
+
+
+# --------------------------------------------------------------------------------------
+# Regression tests for PR #27 CodeRabbit Round-1 findings (items 1-6)
+# --------------------------------------------------------------------------------------
+
+
+def test_compare_bullets_description_and_whiteboard_step_normalization() -> None:
+    from persiancraft.compositor.scene_content import normalize_scene_props
+
+    assert (
+        missing_scene_content(
+            "split_compare",
+            {
+                "slot_a": {"bullets": ["نکته یک"]},
+                "slot_b": {"description": "توضیح"},
+            },
+        )
+        is None
+    )
+    assert missing_scene_content("whiteboard_stroke", {"steps": [{"description": "گام اول"}]}) is (
+        None
+    )
+
+    caller_step = {"text": " متن مرحله "}
+    caller_steps = [caller_step]
+    norm = normalize_scene_props("whiteboard_stroke", {"steps": caller_steps})
+    assert norm["steps"][0]["caption"] == "متن مرحله"
+    assert "caption" not in caller_step
+    assert missing_scene_content("whiteboard_stroke", {"steps": caller_steps}) is None
+
+
+def test_kpi_linear_scan_no_redos_and_numeric_preservation() -> None:
+    import time
+
+    from persiancraft.compositor.scene_content import normalize_scene_props
+
+    start = time.perf_counter()
+    res_spaces = normalize_scene_props("data_kpi_chart", {"kpi_value": " " * 5000 + "no-digits"})
+    res_signs = normalize_scene_props("data_kpi_chart", {"kpi_value": "- " * 5000 + "no-digits"})
+    elapsed = time.perf_counter() - start
+    assert elapsed < 0.1
+    assert "value" not in res_spaces
+    assert "value" not in res_signs
+
+    bare = normalize_scene_props("data_kpi_chart", {"value": 42})
+    assert bare["chart_type"] == "kpi_counter"
+    assert missing_scene_content("data_kpi_chart", {"value": 42}) is None
+
+    spark = normalize_scene_props("data_kpi_chart", {"mode": "sparkline", "value": 42})
+    assert spark["mode"] == "sparkline"
+    assert "chart_type" not in spark
+
+    sci = normalize_scene_props("data_kpi_chart", {"kpi_value": 1e-5})
+    assert sci["chart_type"] == "kpi_counter"
+    assert sci["value"] == 1e-5
+    assert "suffix" not in sci
+
+
+def test_scene_text_normalization_to_headline_except_kinetic_typo() -> None:
+    from persiancraft.compositor.scene_content import normalize_scene_props
+
+    wb = normalize_scene_props("whiteboard_stroke", {"text": " عنوان وایت‌برد "})
+    assert wb["headline"] == "عنوان وایت‌برد"
+
+    kpi = normalize_scene_props("data_kpi_chart", {"text": " عنوان نمودار ", "value": 10})
+    assert kpi["headline"] == "عنوان نمودار"
+
+    kt = normalize_scene_props("kinetic_typo", {"text": " متن تایپو "})
+    assert kt["text"] == " متن تایپو "
+    assert "headline" not in kt
+    kt_filled = fill_scene_text_defaults("kinetic_typo", {"text": " متن تایپو "}, "کپشن")
+    assert "headline" not in kt_filled
+
