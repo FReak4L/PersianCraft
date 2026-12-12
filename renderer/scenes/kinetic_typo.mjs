@@ -264,10 +264,17 @@ export function renderScene(ctx, sceneHostEl, state) {
     heading.style.columnGap = `${Math.round(baseFontPx * 0.24)}px`;
     heading.style.rowGap = `${Math.round(baseFontPx * 0.12)}px`;
 
-    const staggerMs = Number.isFinite(props.stagger_ms) ? Math.max(0, Number(props.stagger_ms)) : 75;
+    const baseStaggerMs = Number.isFinite(props.stagger_ms)
+      ? Math.max(0, Number(props.stagger_ms))
+      : 75;
+    const entranceMs = Math.min(220, Math.max(80, durationMs * 0.55));
+    const effectiveStaggerMs =
+      words.length > 1
+        ? Math.min(baseStaggerMs, Math.max(0, (durationMs - entranceMs) / (words.length - 1)))
+        : 0;
     for (let i = 0; i < words.length; i += 1) {
       const wordText = words[i];
-      const wordTimeSec = Math.max(0, (localTimeMs - i * staggerMs) / 1000);
+      const wordTimeSec = Math.max(0, (localTimeMs - i * effectiveStaggerMs) / 1000);
       const sp = evaluateSpringAt({
         from: 0,
         to: 1,
@@ -306,7 +313,10 @@ export function renderScene(ctx, sceneHostEl, state) {
 
     // Optional subtitle
     if (subtitle) {
-      const subDelayMs = Math.min(500, words.length * staggerMs + 80);
+      const subDelayMs = Math.min(
+        Math.max(0, durationMs - entranceMs),
+        Math.min(500, words.length * effectiveStaggerMs + 80),
+      );
       const subSp = evaluateSpringAt({
         from: 0,
         to: 1,

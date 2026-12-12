@@ -97,8 +97,8 @@ def _build_parser() -> argparse.ArgumentParser:
     rnd.add_argument(
         "--aspect",
         choices=("9:16", "16:9", "1:1", "4:5"),
-        default="9:16",
-        help="Output canvas aspect ratio (default: 9:16)",
+        default=None,
+        help="Optional output canvas aspect ratio override (default: keep project aspect ratio)",
     )
     rnd.add_argument(
         "--execute",
@@ -315,7 +315,7 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
                             "mode": "preview_dry_run",
                             "project_id": plan.project_id,
                             "job_id": plan.job_id,
-                            "aspect": args.aspect,
+                            "aspect": plan.composition_graph.aspect_ratio,
                             "width": canvas.get("width"),
                             "height": canvas.get("height"),
                             "fps": canvas.get("fps"),
@@ -344,7 +344,7 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
                         "mode": "preview",
                         "project_id": plan.project_id,
                         "job_id": plan.job_id,
-                        "aspect": args.aspect,
+                        "aspect": plan.composition_graph.aspect_ratio,
                         "width": canvas.get("width"),
                         "height": canvas.get("height"),
                         "dry_run": False,
@@ -384,7 +384,7 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
                     "mode": "execute" if args.execute else "dry_run",
                     "project_id": result.project_id,
                     "job_id": result.job_id,
-                    "aspect": args.aspect,
+                    "aspect": result.composition_graph.aspect_ratio,
                     "width": canvas.get("width"),
                     "height": canvas.get("height"),
                     "fps": canvas.get("fps"),

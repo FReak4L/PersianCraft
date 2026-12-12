@@ -666,7 +666,13 @@ export function validateBundle(rawBundle, { assetsRoot } = {}) {
     }
   }
 
-  const rawAudio = rawBundle.audio_path ?? rawBundle.output_paths?.audio_master ?? null;
+  const hasExplicitNullAudio =
+    Object.prototype.hasOwnProperty.call(rawBundle, "audio_path") && rawBundle.audio_path === null;
+  const rawAudio = hasExplicitNullAudio
+    ? null
+    : rawBundle.audio_path !== undefined
+      ? rawBundle.audio_path
+      : (rawBundle.output_paths?.audio_master ?? null);
   let audioPath = null;
   if (rawAudio !== null && rawAudio !== undefined && String(rawAudio).trim() !== "") {
     const audioStr = String(rawAudio).trim();
@@ -1610,7 +1616,10 @@ export async function runCli(argv = process.argv.slice(2)) {
   const absBundlePath = path.resolve(cli.bundlePath);
   const rawJson = JSON.parse(fs.readFileSync(absBundlePath, "utf8"));
   const validated = validateBundle(rawJson, { assetsRoot: cli.assetsRoot || undefined });
-  const effectiveAudio = cli.audioOverride || validated.audioPath;
+  const effectiveAudio =
+    cli.audioOverride !== null && cli.audioOverride !== undefined
+      ? cli.audioOverride
+      : validated.audioPath;
 
   const chromeBin = resolveChromeExecutable();
   const effectivePort = cli.port > 0 ? cli.port : 18765;

@@ -820,3 +820,636 @@ def test_live_e2e_chromium_ffmpeg_9x16_16x9_contact_sheet_and_preview_frames(
         assert p_file.is_file() and p_file.stat().st_size > 2_000
         prev_bytes.append(p_file.read_bytes())
     assert prev_bytes[0] != prev_bytes[1], "Preview frames at 0ms and 900ms must differ visually"
+
+
+def test_cr19_fix10_explicit_null_audio_path_honored_over_output_master(tmp_path: Path) -> None:
+    """#10: Explicit audio_path=null uses silent anullsrc instead of output_paths.audio_master."""
+    nonexistent_master = str(tmp_path / "does_not_exist_master.m4a")
+    explicit_null_bundle = {
+        "composition_graph": {
+            "width": 1080,
+            "height": 1920,
+            "fps": 30,
+            "total_duration_ms": 1500,
+            "layers": [],
+        },
+        "audio_path": None,
+        "output_paths": {"audio_master": nonexistent_master},
+    }
+    omitted_audio_bundle = {
+        "composition_graph": {
+            "width": 1080,
+            "height": 1920,
+            "fps": 30,
+            "total_duration_ms": 1500,
+            "layers": [],
+        },
+        "output_paths": {"audio_master": nonexistent_master},
+    }
+
+    res = _run_node_esm_json(
+        f"""
+import {{ validateBundle }} from {json.dumps(CDP_PIPE_MJS.as_uri())};
+const withNull = validateBundle({json.dumps(explicit_null_bundle)});
+const omitted = validateBundle({json.dumps(omitted_audio_bundle)});
+console.log(JSON.stringify({{
+  nullAudioPath: withNull.audioPath,
+  omittedAudioPath: omitted.audioPath,
+}}));
+"""
+    )
+    assert res["nullAudioPath"] is None
+    assert res["omittedAudioPath"] == nonexistent_master
+
+    null_bundle_path = tmp_path / "null_audio_bundle.json"
+    null_bundle_path.write_text(json.dumps(explicit_null_bundle), encoding="utf-8")
+    dry_null = _run_node(
+        [
+            str(CDP_PIPE_MJS),
+            "--bundle",
+            str(null_bundle_path),
+            "--output",
+            str(tmp_path / "silent.mp4"),
+            "--dry-run",
+        ]
+    )
+    assert dry_null.returncode == 0, dry_null.stderr
+    ffmpeg_null = json.loads(dry_null.stdout)["ffmpeg_args"]
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" in ffmpeg_null
+    assert nonexistent_master not in ffmpeg_null
+
+    # CLI --audio override still wins over explicit audio_path: null when explicitly provided
+    override_wav = str(tmp_path / "override.wav")
+    dry_override = _run_node(
+        [
+            str(CDP_PIPE_MJS),
+            "--bundle",
+            str(null_bundle_path),
+            "--output",
+            str(tmp_path / "override.mp4"),
+            "--audio",
+            override_wav,
+            "--dry-run",
+        ]
+    )
+    assert dry_override.returncode == 0, dry_override.stderr
+    ffmpeg_override = json.loads(dry_override.stdout)["ffmpeg_args"]
+    assert override_wav in ffmpeg_override
+    assert "anullsrc=channel_layout=stereo:sample_rate=48000" not in ffmpeg_override
+
+
+def test_cr19_fix11_kinetic_typo_dynamic_stagger_fits_short_beat() -> None:
+    """#11: On a 400ms 8-word beat, every word (incl. the 8th) finishes entrance in durationMs."""
+    kinetic_url = (SCENES_DIR / "kinetic_typo.mjs").as_uri()
+    script = f"""
+import {{ renderScene }} from {json.dumps(kinetic_url)};
+
+function makeMockDoc() {{
+  class MockNode {{
+    constructor(tag) {{
+      this.tagName = tag;
+      this.children = [];
+      this.attributes = {{}};
+      this.style = {{}};
+      this.className = "";
+      this._text = "";
+      this.ownerDocument = doc;
+    }}
+    get firstChild() {{ return this.children[0] || null; }}
+    set textContent(v) {{ this._text = String(v); this.children = []; }}
+    get textContent() {{
+      if (this.children.length === 0) return this._text;
+      return this.children.map((c) => c.textContent).join("");
+    }}
+    setAttribute(k, v) {{ this.attributes[k] = String(v); }}
+    getAttribute(k) {{ return this.attributes[k] ?? null; }}
+    appendChild(child) {{ this.children.push(child); return child; }}
+    removeChild(child) {{
+      const i = this.children.indexOf(child);
+      if (i >= 0) this.children.splice(i, 1);
+      return child;
+    }}
+    replaceChildren() {{ this.children = []; }}
+  }}
+  const doc = {{ createElement(tag) {{ return new MockNode(tag.toLowerCase()); }} }};
+  return doc;
+}}
+
+function collectWords(root) {{
+  const out = [];
+  const walk = (n) => {{
+    if (n.className && n.className.includes("sc-kinetic-word")) {{
+      out.push({{
+        index: Number(n.getAttribute("data-word-index")),
+        text: n.textContent,
+        opacity: Number(n.style.opacity),
+        clipPath: n.style.clipPath,
+      }});
+    }}
+    for (const c of n.children || []) walk(c);
+  }};
+  walk(root);
+  return out;
+}}
+
+const doc = makeMockDoc();
+const shortHost = doc.createElement("div");
+const eightWordHeadline = "یک دو سه چهار پنج شش هفت هشت";
+renderScene(null, shortHost, {{
+  width: 1080,
+  height: 1920,
+  fps: 30,
+  localTimeMs: 400,
+  durationMs: 400,
+  progress: 1,
+  beat: {{ id: "fast", scene_type: "kinetic_typo", props: {{ headline: eightWordHeadline }} }},
+}});
+const shortWords = collectWords(shortHost);
+
+// Normal 2000ms 4-word beat keeps 75ms stagger (word 2 starts at 150ms -> opacity 0 at 150ms)
+const normalHost = doc.createElement("div");
+renderScene(null, normalHost, {{
+  width: 1080,
+  height: 1920,
+  fps: 60,
+  localTimeMs: 150,
+  durationMs: 2000,
+  progress: 0.075,
+  beat: {{ id: "norm", scene_type: "kinetic_typo", props: {{ headline: "یک دو سه چهار" }} }},
+}});
+const normalWords = collectWords(normalHost);
+
+console.log(JSON.stringify({{ shortWords, normalWords }}));
+"""
+    res = _run_node_esm_json(script)
+    assert len(res["shortWords"]) == 8
+    for word in res["shortWords"]:
+        assert word["opacity"] >= 0.95, f"Word {word} stayed faded on 400ms 8-word beat"
+    # Verify normal rhythm preserved on 2000ms beat: word 0 visible, word 2 just starting at 150ms
+    assert res["normalWords"][0]["opacity"] > 0.9
+    assert math.isclose(res["normalWords"][2]["opacity"], 0.0, abs_tol=1e-6)
+
+
+def test_cr19_fix12_photo_kenburns_bundle_assets_allowlist() -> None:
+    """#12: photo_kenburns only loads /assets/<key> when declared in bundle assets allowlist."""
+    photo_url = (SCENES_DIR / "photo_kenburns.mjs").as_uri()
+    script = f"""
+import {{ renderScene }} from {json.dumps(photo_url)};
+
+function makeMockDoc() {{
+  class MockNode {{
+    constructor(tag) {{
+      this.tagName = tag;
+      this.children = [];
+      this.attributes = {{}};
+      this.style = {{}};
+      this.className = "";
+      this._text = "";
+      this.ownerDocument = doc;
+    }}
+    get firstChild() {{ return this.children[0] || null; }}
+    set textContent(v) {{ this._text = String(v); this.children = []; }}
+    get textContent() {{ return this._text; }}
+    setAttribute(k, v) {{ this.attributes[k] = String(v); }}
+    getAttribute(k) {{ return this.attributes[k] ?? null; }}
+    appendChild(child) {{ this.children.push(child); return child; }}
+    removeChild(child) {{
+      const i = this.children.indexOf(child);
+      if (i >= 0) this.children.splice(i, 1);
+      return child;
+    }}
+    replaceChildren() {{ this.children = []; }}
+  }}
+  const doc = {{ createElement(tag) {{ return new MockNode(tag.toLowerCase()); }} }};
+  return doc;
+}}
+
+function findImgSrc(root) {{
+  let src = null;
+  const walk = (n) => {{
+    if (n.tagName === "img") src = n.getAttribute("src");
+    for (const c of n.children || []) walk(c);
+  }};
+  walk(root);
+  return src;
+}}
+
+const doc = makeMockDoc();
+const runCase = (imageUrl, extraState = {{}}) => {{
+  const host = doc.createElement("div");
+  const out = renderScene(null, host, {{
+    width: 1080,
+    height: 1920,
+    fps: 30,
+    localTimeMs: 500,
+    durationMs: 2000,
+    beat: {{ id: "p", scene_type: "photo_kenburns", props: {{ image_url: imageUrl }} }},
+    ...extraState,
+  }});
+  return {{ hasImage: out.hasImage, imgSrc: findImgSrc(host) }};
+}};
+
+const assets = {{ "vault/hero.jpg": "/srv/assets/vault/hero.jpg" }};
+console.log(JSON.stringify({{
+  declaredRel: runCase("vault/hero.jpg", {{ bundleAssets: assets }}),
+  declaredPrefixed: runCase("/assets/vault/hero.jpg", {{ bundleAssets: assets }}),
+  undeclaredWithMap: runCase("vault/missing.jpg", {{ bundleAssets: assets }}),
+  undeclaredPrefixedWithMap: runCase("/assets/vault/missing.jpg", {{ bundleAssets: assets }}),
+  emptyBundleAssets: runCase("/assets/vault/hero.jpg", {{ bundleAssets: {{}} }}),
+  unitTestExplicitAssetsPath: runCase("/assets/unit_demo.jpg"),
+  unitTestBareWithoutMap: runCase("unit_demo.jpg"),
+}}));
+"""
+    res = _run_node_esm_json(script)
+    assert res["declaredRel"] == {"hasImage": True, "imgSrc": "/assets/vault/hero.jpg"}
+    assert res["declaredPrefixed"] == {"hasImage": True, "imgSrc": "/assets/vault/hero.jpg"}
+    assert res["undeclaredWithMap"] == {"hasImage": False, "imgSrc": None}
+    assert res["undeclaredPrefixedWithMap"] == {"hasImage": False, "imgSrc": None}
+    assert res["emptyBundleAssets"] == {"hasImage": False, "imgSrc": None}
+    assert res["unitTestExplicitAssetsPath"] == {
+        "hasImage": True,
+        "imgSrc": "/assets/unit_demo.jpg",
+    }
+    assert res["unitTestBareWithoutMap"] == {"hasImage": False, "imgSrc": None}
+
+
+def test_cr19_fix13_and_fix15_normalize_theme_all_shapes_and_gradient_guard() -> None:
+    """#13 & #15: normalizeTheme unifies 3 bundle shapes and keeps gradients out of Canvas."""
+    from persiancraft.core.themes import resolve_theme_tokens
+
+    swiss_pack = resolve_theme_tokens("swiss_minimal_paper", REPO_ROOT / "config")
+    gradient_pack = {
+        "id": "gradient_editorial",
+        "palette": {
+            "background": "#112233",
+            "background_end": "#0A1420",
+            "surface": "#16293F",
+            "primary": "#38BDF8",
+            "accent": "#FACC15",
+            "text_primary": "#F8FAFC",
+            "text_muted": "#CBD5E1",
+        },
+        "css_vars": {
+            "--sc-bg": "linear-gradient(135deg, #112233 0%, #224466 100%)",
+            "--sc-bg-end": "#0A1420",
+            "--sc-radius-md": "8px",
+        },
+    }
+
+    registry_url = (SCENES_DIR / "registry.mjs").as_uri()
+    script = f"""
+import {{ normalizeTheme }} from {json.dumps(registry_url)};
+
+const swissPack = {json.dumps(swiss_pack)};
+const gradPack = {json.dumps(gradient_pack)};
+
+// (a) themePack is full normalized pack + optional flat override
+const shapeA = normalizeTheme(swissPack, null);
+// (b) themePack is string ID AND themeTokens is full normalized pack (runner.py format)
+const shapeB = normalizeTheme("swiss_minimal_paper", swissPack);
+// (c) themeTokens is flat --sc-* CSS custom property dict
+const shapeC = normalizeTheme(null, {{
+  "--sc-bg": "#F7F4EE",
+  "--sc-bg-end": "#EDE8DE",
+  "--sc-primary": "#E11D48",
+  "--sc-radius-md": "4px",
+}});
+// #15: Gradient in css_vars["--sc-bg"] stays in css_vars while Canvas bg stays solid #112233
+const gradNormalized = normalizeTheme("gradient_editorial", gradPack);
+const flatGradOnly = normalizeTheme(null, {{
+  "--sc-bg": "radial-gradient(circle, #112233, #000000)",
+  "--sc-bg-end": "conic-gradient(#112233, #223344)",
+}});
+
+console.log(JSON.stringify({{
+  shapeA,
+  shapeB,
+  shapeC,
+  gradNormalized,
+  flatGradOnly,
+}}));
+"""
+    res = _run_node_esm_json(script)
+    expected_swiss_bg = swiss_pack["palette"]["background"]
+    assert expected_swiss_bg == "#F7F4EE"
+
+    for key in ("shapeA", "shapeB"):
+        norm = res[key]
+        assert norm["id"] == "swiss_minimal_paper"
+        assert norm["palette"]["bg"] == expected_swiss_bg
+        assert norm["palette"]["bg_end"] == "#EDE8DE"
+        assert norm["palette"]["text"] == "#111111"
+        assert norm["palette"]["primary"] == "#E11D48"
+        assert norm["css_vars"]["--sc-bg"] == expected_swiss_bg
+        assert norm["css_vars"]["--sc-radius-md"] == "4px"
+
+    assert res["shapeC"]["palette"]["bg"] == "#F7F4EE"
+    assert res["shapeC"]["css_vars"]["--sc-radius-md"] == "4px"
+
+    # #15 assertions
+    assert res["gradNormalized"]["palette"]["bg"] == "#112233"
+    assert res["gradNormalized"]["css_vars"]["--sc-bg"] == (
+        "linear-gradient(135deg, #112233 0%, #224466 100%)"
+    )
+    assert not res["flatGradOnly"]["palette"]["bg"].lower().startswith("radial-gradient")
+    assert not res["flatGradOnly"]["palette"]["bg_end"].lower().startswith("conic-gradient")
+    assert res["flatGradOnly"]["css_vars"]["--sc-bg"] == "radial-gradient(circle, #112233, #000000)"
+
+
+def test_cr19_fix13_14_15_live_stage_swiss_theme_gradient_and_composite_slots() -> None:
+    """#13/#14/#15/#12 live Chromium stage verification:
+    - swiss_minimal_paper sets #F7F4EE background + 4px --sc-radius-md (NOT Blueprint defaults)
+    - per-scene composite slots (#sc-scene-outgoing z-index 1, #sc-scene-incoming z-index 2) keep
+      incoming canvas + DOM strictly above outgoing DOM during wipes
+    - linear-gradient --sc-bg stays in CSS while Canvas paints solid palette.background
+    - undeclared photo_kenburns image_url produces zero <img> tags
+    """
+    chrome_bin = _discover_live_chrome()
+    if chrome_bin is None:
+        pytest.skip("Real Chromium is required for live stage verification")
+
+    from persiancraft.core.themes import resolve_theme_tokens
+
+    swiss_pack = resolve_theme_tokens("swiss_minimal_paper", REPO_ROOT / "config")
+
+    stage_html = (TEMPLATES_DIR / "stage.html").read_text(encoding="utf-8")
+    css_text = (TEMPLATES_DIR / "captions_rtl.css").read_text(encoding="utf-8")
+    assert 'id="sc-scene-outgoing"' in stage_html
+    assert 'id="sc-scene-incoming"' in stage_html
+    assert ".sc-scene-slot" in css_text
+    assert "#sc-scene-outgoing" in css_text
+    assert "#sc-scene-incoming" in css_text
+
+    script = f"""
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {{ spawn }} from "node:child_process";
+import {{
+  allocateEphemeralPort,
+  buildChromeFlags,
+  createStageServer,
+  resolveChromeExecutable,
+  terminateChildProcess,
+}} from {json.dumps(CDP_PIPE_MJS.as_uri())};
+
+const swissPack = {json.dumps(swiss_pack)};
+
+async function waitForWsUrl(port) {{
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {{
+    try {{
+      const resp = await fetch(`http://127.0.0.1:${{port}}/json/list`);
+      if (resp.ok) {{
+        const pages = await resp.json();
+        const page = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl);
+        if (page) return page.webSocketDebuggerUrl;
+      }}
+    }} catch {{
+      // retry until Chrome debugger opens
+    }}
+    await new Promise((r) => setTimeout(r, 80));
+  }}
+  throw new Error("Timed out waiting for Chrome DevTools target");
+}}
+
+async function openCdp(wsUrl) {{
+  const ws = new WebSocket(wsUrl);
+  await new Promise((resolve, reject) => {{
+    ws.addEventListener("open", () => resolve(), {{ once: true }});
+    ws.addEventListener("error", (e) => reject(e), {{ once: true }});
+  }});
+  let nextId = 1;
+  const pending = new Map();
+  ws.addEventListener("message", (evt) => {{
+    const msg = JSON.parse(String(evt.data));
+    if (msg.id && pending.has(msg.id)) {{
+      const {{ resolve, reject }} = pending.get(msg.id);
+      pending.delete(msg.id);
+      if (msg.error) reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      else resolve(msg.result);
+    }}
+  }});
+  return {{
+    send(method, params = {{}}) {{
+      const id = nextId++;
+      return new Promise((resolve, reject) => {{
+        pending.set(id, {{ resolve, reject }});
+        ws.send(JSON.stringify({{ id, method, params }}));
+      }});
+    }},
+    close() {{ ws.close(); }},
+  }};
+}}
+
+const stageServer = await createStageServer(new Map(), 0);
+const debugPort = await allocateEphemeralPort();
+const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "persiancraft-cr19-stage-"));
+const autoNoSandbox =
+  process.env.PERSIANCRAFT_CHROME_NO_SANDBOX === "1" ||
+  (typeof process.getuid === "function" &&
+    process.getuid() === 0 &&
+    process.env.PERSIANCRAFT_CHROME_NO_SANDBOX !== "0");
+const flags = buildChromeFlags(stageServer.port, {{
+  width: 540,
+  height: 960,
+  remoteDebuggingPort: debugPort,
+  userDataDir,
+  noSandbox: autoNoSandbox,
+}});
+const chromeBin = resolveChromeExecutable();
+const stageUrl = `http://127.0.0.1:${{stageServer.port}}/templates/stage.html`;
+
+let chromeProc = null;
+let cdp = null;
+try {{
+  chromeProc = spawn(chromeBin, [...flags, stageUrl], {{
+    shell: false,
+    detached: true,
+    stdio: ["ignore", "ignore", "pipe"],
+  }});
+  const wsUrl = await waitForWsUrl(debugPort);
+  cdp = await openCdp(wsUrl);
+  await cdp.send("Runtime.enable");
+
+  const evalVal = async (expression) => {{
+    const r = await cdp.send("Runtime.evaluate", {{
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    }});
+    if (r.exceptionDetails) {{
+      throw new Error(r.exceptionDetails.text || JSON.stringify(r.exceptionDetails));
+    }}
+    return r.result?.value;
+  }};
+
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {{
+    if (await evalVal("Boolean(window.__PERSIANCRAFT_READY__)")) break;
+    await new Promise((r) => setTimeout(r, 50));
+  }}
+
+  // 1. Load Shape (b) swiss_minimal_paper + 2-beat wipe transition (KPI DOM -> blueprint canvas)
+  const swissBundle = {{
+    composition_graph: {{
+      width: 540,
+      height: 960,
+      fps: 30,
+      total_duration_ms: 2000,
+      layers: [],
+    }},
+    theme_pack: "swiss_minimal_paper",
+    theme_tokens: swissPack,
+    beats: [
+      {{
+        id: "kpi_out",
+        scene_type: "data_kpi_chart",
+        start_ms: 0,
+        end_ms: 1000,
+        transition_in: "cut",
+        props: {{ chart_type: "kpi_counter", title: "شاخص رشد", target: 450 }},
+      }},
+      {{
+        id: "bp_in",
+        scene_type: "blueprint_puppet",
+        start_ms: 1000,
+        end_ms: 2000,
+        transition_in: "wipe",
+        transition_ms: 400,
+        props: {{}},
+      }},
+    ],
+  }};
+
+  await evalVal(`window.__PERSIANCRAFT_LOAD__(${{JSON.stringify(swissBundle)}})`);
+
+  const swissCheck = await evalVal(`(() => {{
+    const rootStyle = getComputedStyle(document.documentElement);
+    const bodyBg = getComputedStyle(document.body).backgroundColor;
+    const canvas = document.getElementById("sc-canvas");
+    const px = Array.from(canvas.getContext("2d").getImageData(4, 4, 1, 1).data);
+    return {{
+      scBg: rootStyle.getPropertyValue("--sc-bg").trim(),
+      scRadiusMd: rootStyle.getPropertyValue("--sc-radius-md").trim(),
+      bodyBg,
+      topLeftPixel: px,
+    }};
+  }})()`);
+
+  // Seek into mid-wipe transition (1200ms) and inspect composite slot hierarchy & z-index
+  await evalVal("window.__PERSIANCRAFT_SEEK__(1200)");
+  const wipeMid = await evalVal(`(() => {{
+    const outSlot = document.getElementById("sc-scene-outgoing");
+    const inSlot = document.getElementById("sc-scene-incoming");
+    const outCanvas = document.getElementById("sc-canvas-outgoing");
+    const outDom = document.getElementById("sc-scene-dom-outgoing");
+    const inCanvas = document.getElementById("sc-canvas");
+    const inDom = document.getElementById("sc-scene-root");
+    return {{
+      outHidden: outSlot.hidden,
+      outZ: Number(getComputedStyle(outSlot).zIndex),
+      inZ: Number(getComputedStyle(inSlot).zIndex),
+      outContainsCanvas: outSlot.contains(outCanvas),
+      outContainsDom: outSlot.contains(outDom),
+      inContainsCanvas: inSlot.contains(inCanvas),
+      inContainsDom: inSlot.contains(inDom),
+      outDomChildCount: outDom.children.length,
+      inClipPath: inSlot.style.clipPath,
+    }};
+  }})()`);
+
+  // Seek past transition (1600ms) -> outgoing slot hidden & cleared
+  await evalVal("window.__PERSIANCRAFT_SEEK__(1600)");
+  const wipeSettled = await evalVal(`(() => {{
+    const outSlot = document.getElementById("sc-scene-outgoing");
+    const outDom = document.getElementById("sc-scene-dom-outgoing");
+    const inSlot = document.getElementById("sc-scene-incoming");
+    return {{
+      outHidden: outSlot.hidden,
+      outDomChildCount: outDom.children.length,
+      inClipPath: inSlot.style.clipPath,
+    }};
+  }})()`);
+
+  // 2. Gradient CSS --sc-bg + solid Canvas palette.background + undeclared photo_kenburns asset
+  const gradPhotoBundle = {{
+    composition_graph: {{
+      width: 540,
+      height: 960,
+      fps: 30,
+      total_duration_ms: 1000,
+      layers: [],
+    }},
+    assets: {{}},
+    theme_pack: "grad_test",
+    theme_tokens: {{
+      id: "grad_test",
+      palette: {{ background: "#112233", background_end: "#112233" }},
+      css_vars: {{
+        "--sc-bg": "linear-gradient(135deg, #112233 0%, #224466 100%)",
+        "--sc-bg-end": "#112233",
+      }},
+    }},
+    beats: [
+      {{
+        id: "photo_missing",
+        scene_type: "photo_kenburns",
+        start_ms: 0,
+        end_ms: 1000,
+        transition_in: "cut",
+        props: {{ image_url: "undeclared_404.jpg", vignette: false }},
+      }},
+    ],
+  }};
+  await evalVal(`window.__PERSIANCRAFT_LOAD__(${{JSON.stringify(gradPhotoBundle)}})`);
+  const gradCheck = await evalVal(`(() => {{
+    const scBg = getComputedStyle(document.documentElement).getPropertyValue("--sc-bg").trim();
+    const imgCount = document.querySelectorAll("#sc-scene-root img").length;
+    const canvasEl = document.getElementById("sc-canvas");
+    const px = Array.from(canvasEl.getContext("2d").getImageData(4, 4, 1, 1).data);
+    return {{ scBg, imgCount, topLeftPixel: px }};
+  }})()`);
+
+  console.log(JSON.stringify({{ swissCheck, wipeMid, wipeSettled, gradCheck }}));
+}} finally {{
+  if (cdp) cdp.close();
+  if (chromeProc) await terminateChildProcess(chromeProc, {{ processGroup: true }});
+  await stageServer.close();
+  fs.rmSync(userDataDir, {{ recursive: true, force: true }});
+}}
+"""
+    res = _run_node_esm_json(script, timeout=45)
+
+    # #13 Swiss Minimal Paper applied to BOTH Stage CSS AND Canvas (NOT Blueprint defaults!)
+    assert res["swissCheck"]["scBg"] == "#F7F4EE"
+    assert res["swissCheck"]["scRadiusMd"] == "4px"
+    assert res["swissCheck"]["bodyBg"] == "rgb(247, 244, 238)"
+    r, g, b, _a = res["swissCheck"]["topLeftPixel"]
+    assert r >= 230 and g >= 225 and b >= 215, (
+        f"Expected warm Swiss paper canvas pixel, got RGB({r}, {g}, {b})"
+    )
+
+    # #14 Per-scene canvas+DOM composite layer ordering during wipe transition
+    assert res["wipeMid"]["outHidden"] is False
+    assert res["wipeMid"]["outZ"] == 1
+    assert res["wipeMid"]["inZ"] == 2
+    assert res["wipeMid"]["outContainsCanvas"] is True
+    assert res["wipeMid"]["outContainsDom"] is True
+    assert res["wipeMid"]["inContainsCanvas"] is True
+    assert res["wipeMid"]["inContainsDom"] is True
+    assert res["wipeMid"]["outDomChildCount"] > 0
+    assert res["wipeMid"]["inClipPath"].startswith("inset(0")
+
+    assert res["wipeSettled"]["outHidden"] is True
+    assert res["wipeSettled"]["outDomChildCount"] == 0
+    assert res["wipeSettled"]["inClipPath"] == "none"
+
+    # #15 Gradient kept in CSS --sc-bg while Canvas paints solid #112233 + #12 zero <img>
+    assert res["gradCheck"]["scBg"] == "linear-gradient(135deg, #112233 0%, #224466 100%)"
+    assert res["gradCheck"]["imgCount"] == 0
+    gr, gg, gb, ga = res["gradCheck"]["topLeftPixel"]
+    assert ga == 255 and gr < 80 and gg < 100 and gb < 120, (
+        f"Expected solid #112233-derived canvas pixel, got RGBA({gr}, {gg}, {gb}, {ga})"
+    )
+

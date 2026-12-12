@@ -49,6 +49,7 @@ _MAX_JPEG_QUALITY = 100
 _DEFAULT_RENDER_TIMEOUT_SECONDS = 300.0
 _MAX_RENDER_TIMEOUT_SECONDS = 3600.0
 _DEFAULT_PREVIEW_TIMEOUT_SECONDS = 120.0
+_GRACEFUL_TERMINATE_WAIT_SECONDS = 3.0
 _MAX_PREVIEW_FRAMES = 16
 _MAX_CONTACT_SHEET_DIM = 6
 _MAX_CONTACT_SHEET_CELLS = 24
@@ -273,6 +274,58 @@ def _build_chrome_subprocess_env(chrome_path: Path) -> dict[str, str]:
     if callable(geteuid) and geteuid() == 0:
         env.setdefault("PERSIANCRAFT_CHROME_NO_SANDBOX", "1")
     return env
+
+
+def _run_cdp_subprocess(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout_seconds: float,
+    timeout_label: str,
+) -> subprocess.CompletedProcess[str]:
+    """Run cdp_pipe.mjs with graceful SIGTERM -> 3s wait -> SIGKILL cleanup on timeout."""
+    proc = subprocess.Popen(  # noqa: S603
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+    )
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            stdout_tail, stderr_tail = proc.communicate(timeout=_GRACEFUL_TERMINATE_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait()
+            stdout_tail, stderr_tail = proc.communicate()
+        detail = redact_secrets((stderr_tail or stdout_tail or "").strip()[-800:])
+        msg = redact_secrets(f"{timeout_label} timed out after {timeout_seconds:.1f}s")
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise RuntimeError(msg) from exc
+    except BaseException:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        try:
+            proc.wait(timeout=_GRACEFUL_TERMINATE_WAIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait()
+        raise
+    return subprocess.CompletedProcess(
+        args=cmd,
+        returncode=int(proc.returncode if proc.returncode is not None else 1),
+        stdout=stdout or "",
+        stderr=stderr or "",
+    )
 
 
 def _collect_preview_images(output_path: Path, stdout_text: str) -> list[Path]:
@@ -681,19 +734,12 @@ class Chrome158CdpFfmpegBackend:
         env = _build_chrome_subprocess_env(chrome_path)
 
         t0 = time.monotonic()
-        try:
-            proc = subprocess.run(  # noqa: S603
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=effective_timeout,
-                env=env,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"Live CDP render timed out after {effective_timeout:.1f}s for {resolved_output}"
-            ) from exc
+        proc = _run_cdp_subprocess(
+            cmd,
+            env=env,
+            timeout_seconds=effective_timeout,
+            timeout_label=f"Live CDP render for {resolved_output}",
+        )
         elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
 
         if proc.returncode != 0:
@@ -853,20 +899,12 @@ class Chrome158CdpFfmpegBackend:
 
         for cli_args, inv_output in invocations:
             cmd = [node_bin, str(cdp_pipe_path), *cli_args]
-            try:
-                proc = subprocess.run(  # noqa: S603
-                    cmd,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=float(timeout_seconds),
-                    env=env,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(
-                    f"Preview render timed out after {float(timeout_seconds):.1f}s for "
-                    f"{inv_output}"
-                ) from exc
+            proc = _run_cdp_subprocess(
+                cmd,
+                env=env,
+                timeout_seconds=float(timeout_seconds),
+                timeout_label=f"Preview render for {inv_output}",
+            )
 
             if proc.returncode != 0:
                 stderr_tail = redact_secrets((proc.stderr or proc.stdout or "").strip()[-1500:])

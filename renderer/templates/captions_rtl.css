@@ -61,6 +61,32 @@ body {
   direction: rtl;
 }
 
+.sc-scene-slot {
+  position: absolute;
+  inset: 0;
+  width: var(--sc-width, 1080px);
+  height: var(--sc-height, 1920px);
+  overflow: hidden;
+  direction: rtl;
+  pointer-events: none;
+  isolation: isolate;
+  transform-origin: center center;
+  will-change: transform, opacity, clip-path;
+}
+
+.sc-scene-slot[hidden] {
+  display: none;
+}
+
+#sc-scene-outgoing {
+  z-index: 1;
+}
+
+#sc-scene-incoming {
+  z-index: 2;
+}
+
+.sc-scene-canvas,
 #sc-canvas {
   position: absolute;
   inset: 0;
@@ -70,6 +96,7 @@ body {
   z-index: 0;
 }
 
+.sc-scene-dom,
 #sc-scene-root {
   position: absolute;
   inset: 0;
@@ -78,7 +105,7 @@ body {
   pointer-events: none;
   direction: rtl;
   overflow: hidden;
-  z-index: 5;
+  z-index: 1;
 }
 
 #sc-overlay-root {

@@ -44,11 +44,71 @@ function clearHost(el) {
 }
 
 /**
- * Strictly sanitize local asset URLs to `/assets/...` (reject traversal, `file://`, `javascript:`).
+ * Resolve the normalized declared asset key set from `state.bundleAssets` or `state.bundle.assets`.
+ * Returns `null` only when no bundle assets allowlist was supplied (standalone unit tests).
+ *
+ * @param {object | null | undefined} state
+ * @returns {Set<string> | null}
+ */
+function resolveDeclaredAssetKeys(state) {
+  let rawAssets = undefined;
+  if (state && Object.prototype.hasOwnProperty.call(state, "bundleAssets")) {
+    rawAssets = state.bundleAssets;
+  } else if (
+    state?.bundle &&
+    typeof state.bundle === "object" &&
+    Object.prototype.hasOwnProperty.call(state.bundle, "assets")
+  ) {
+    rawAssets = state.bundle.assets;
+  }
+
+  if (rawAssets === undefined || rawAssets === null) {
+    return null;
+  }
+
+  /** @type {Set<string>} */
+  const keys = new Set();
+  const addKey = (rawKey) => {
+    if (typeof rawKey !== "string") {
+      return;
+    }
+    const stripped = rawKey.trim().replace(/^\/+/, "");
+    if (!stripped) {
+      return;
+    }
+    keys.add(stripped);
+    try {
+      keys.add(decodeURIComponent(stripped).replace(/^\/+/, ""));
+    } catch {
+      // Ignore malformed URI sequences in allowlist key normalization
+    }
+  };
+
+  if (rawAssets instanceof Map) {
+    for (const key of rawAssets.keys()) {
+      addKey(key);
+    }
+  } else if (rawAssets instanceof Set || Array.isArray(rawAssets)) {
+    for (const key of rawAssets) {
+      addKey(key);
+    }
+  } else if (typeof rawAssets === "object") {
+    for (const key of Object.keys(rawAssets)) {
+      addKey(key);
+    }
+  }
+
+  return keys;
+}
+
+/**
+ * Strictly sanitize local asset URLs to `/assets/...` (reject traversal, `file://`, `javascript:`)
+ * and verify key membership against `declaredAssetKeys` when a bundle asset allowlist is present.
  * @param {unknown} rawRef
+ * @param {Set<string> | null} [declaredAssetKeys=null]
  * @returns {string | null}
  */
-function sanitizeSceneAssetUrl(rawRef) {
+export function sanitizeSceneAssetUrl(rawRef, declaredAssetKeys = null) {
   if (typeof rawRef !== "string") {
     return null;
   }
@@ -75,13 +135,36 @@ function sanitizeSceneAssetUrl(rawRef) {
   if (decoded.includes("..") || decoded.includes("\\") || decoded.includes("\0")) {
     return null;
   }
+
+  let normalizedUrl = null;
   if (trimmed.startsWith("/assets/")) {
-    return trimmed;
+    normalizedUrl = trimmed;
+  } else if (trimmed.startsWith("/")) {
+    return null;
+  } else {
+    normalizedUrl = `/assets/${trimmed}`;
   }
-  if (trimmed.startsWith("/")) {
+
+  const rawKey = normalizedUrl.slice("/assets/".length).replace(/^\/+/, "");
+  if (!rawKey) {
     return null;
   }
-  return `/assets/${trimmed}`;
+  let decodedKey;
+  try {
+    decodedKey = decodeURIComponent(rawKey).replace(/^\/+/, "");
+  } catch {
+    return null;
+  }
+
+  if (declaredAssetKeys !== null) {
+    if (!declaredAssetKeys.has(decodedKey) && !declaredAssetKeys.has(rawKey)) {
+      return null;
+    }
+  } else if (!trimmed.startsWith("/assets/")) {
+    return null;
+  }
+
+  return normalizedUrl;
 }
 
 /**
@@ -165,7 +248,11 @@ export function renderScene(ctx, sceneHostEl, state) {
 
   const motion = String(props.motion || props.camera_motion || "ken_burns_in");
   const camera = evaluateKenBurnsTransform(motion, progress);
-  const safeImageUrl = sanitizeSceneAssetUrl(props.image_url || props.asset_ref || "");
+  const declaredAssetKeys = resolveDeclaredAssetKeys(state);
+  const safeImageUrl = sanitizeSceneAssetUrl(
+    props.image_url || props.asset_ref || "",
+    declaredAssetKeys,
+  );
   const showVignette = props.vignette !== false;
   const title = String(props.title || props.headline || "");
   const subtitle = String(props.subtitle || props.caption || "");

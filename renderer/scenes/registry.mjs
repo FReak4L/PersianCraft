@@ -99,52 +99,247 @@ export function getSceneRenderer(sceneType) {
   return resolveSceneModule(sceneType).renderScene;
 }
 
+const PALETTE_KEY_ALIASES = Object.freeze({
+  background: "bg",
+  background_end: "bg_end",
+  bg_color: "bg",
+  text_primary: "text",
+  text_color: "text",
+});
+
+const PALETTE_TO_TOKEN_KEY = Object.freeze(
+  Object.fromEntries(
+    Object.entries(TOKEN_TO_PALETTE_KEY).map(([cssKey, palKey]) => [palKey, cssKey]),
+  ),
+);
+
+const CSS_GRADIENT_RE = /^(?:repeating-)?(?:linear|radial|conic)-gradient\s*\(/i;
+
 /**
- * Normalize ThemePackV2 (`theme` / `theme_pack`) and flat `theme_tokens` into a unified theme object.
- * @param {object | null | undefined} rawTheme
+ * Check whether `v` is a non-null plain object record.
+ * @param {unknown} v
+ * @returns {v is Record<string, unknown>}
+ */
+function isPlainObject(v) {
+  return Boolean(v && typeof v === "object" && !Array.isArray(v));
+}
+
+/**
+ * Detect whether an object is a full normalized ThemePackV2 pack object
+ * (`{ id?, palette?, css_vars?, motion?, captions? }`) rather than a flat `--sc-*` token dict.
+ * @param {unknown} obj
+ * @returns {boolean}
+ */
+function isThemePackObject(obj) {
+  if (!isPlainObject(obj)) {
+    return false;
+  }
+  return (
+    isPlainObject(obj.palette) ||
+    isPlainObject(obj.css_vars) ||
+    isPlainObject(obj.motion) ||
+    isPlainObject(obj.captions)
+  );
+}
+
+/**
+ * Return true iff `value` is a non-empty solid CSS color safe for Canvas2D color stops
+ * (rejecting `linear-gradient(...)`, `radial-gradient(...)`, and `conic-gradient(...)`).
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+function isCanvasSolidColor(value) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return !CSS_GRADIENT_RE.test(trimmed);
+}
+
+/**
+ * Copy valid `--sc-*` custom property entries from `source` into `target`.
+ * @param {Record<string, string>} target
+ * @param {unknown} source
+ */
+function mergeCssVarEntries(target, source) {
+  if (!isPlainObject(source)) {
+    return;
+  }
+  for (const [key, rawVal] of Object.entries(source)) {
+    if (!key.startsWith("--sc-")) {
+      continue;
+    }
+    if (typeof rawVal !== "string" && typeof rawVal !== "number") {
+      continue;
+    }
+    const str = String(rawVal).trim();
+    if (str) {
+      target[key] = str;
+    }
+  }
+}
+
+/**
+ * Apply solid palette entries (normalizing ThemePackV2 keys like `background` -> `bg`,
+ * `background_end` -> `bg_end`, `text_primary` -> `text`) while rejecting CSS gradients.
+ * @param {Record<string, string>} palette
+ * @param {unknown} rawPalette
+ */
+function applySolidPaletteEntries(palette, rawPalette) {
+  if (!isPlainObject(rawPalette)) {
+    return;
+  }
+  for (const [rawKey, rawVal] of Object.entries(rawPalette)) {
+    if (!isCanvasSolidColor(rawVal)) {
+      continue;
+    }
+    const canonicalKey = PALETTE_KEY_ALIASES[rawKey] || rawKey;
+    palette[canonicalKey] = rawVal.trim();
+  }
+}
+
+/**
+ * Apply mapped `--sc-*` solid colors into `palette` (skipping CSS gradient values like `linear-gradient(...)`).
+ * @param {Record<string, string>} palette
+ * @param {Record<string, string>} cssVars
+ */
+function applySolidCssVarsToPalette(palette, cssVars) {
+  for (const [cssKey, palKey] of Object.entries(TOKEN_TO_PALETTE_KEY)) {
+    const val = cssVars[cssKey];
+    if (isCanvasSolidColor(val)) {
+      palette[palKey] = val.trim();
+    }
+  }
+}
+
+/**
+ * Normalize ThemePackV2 (`theme` / `theme_pack`) and `theme_tokens` into a single unified
+ * theme object supporting all 3 bundle shapes:
+ *   (a) `themePack` is a full pack object + optional flat `--sc-*` `themeTokens` dict
+ *   (b) `themePack` is a string ID AND `themeTokens` is a full pack object (`{ palette, css_vars, ... }`)
+ *   (c) `themeTokens` is a flat `--sc-*` CSS custom property dict
+ *
+ * Canvas `palette` strictly contains solid colors (CSS gradients are kept in `css_vars` for stage CSS).
+ *
+ * @param {object | string | null | undefined} rawTheme
  * @param {object | null | undefined} rawTokens
- * @returns {{ id: string, palette: Record<string, string>, cssVars: Record<string, string> }}
+ * @returns {{
+ *   id: string,
+ *   palette: Record<string, string>,
+ *   cssVars: Record<string, string>,
+ *   css_vars: Record<string, string>,
+ *   motion: Record<string, unknown>,
+ *   captions: Record<string, unknown>,
+ * }}
  */
 export function normalizeTheme(rawTheme, rawTokens) {
-  const themeObj = rawTheme && typeof rawTheme === "object" ? rawTheme : {};
-  const rawPalette =
-    themeObj.palette && typeof themeObj.palette === "object" ? themeObj.palette : {};
+  const themeIdHint = typeof rawTheme === "string" && rawTheme.trim() ? rawTheme.trim() : "";
+  const themePackObj = isPlainObject(rawTheme) && isThemePackObject(rawTheme) ? rawTheme : null;
+  const flatThemeObj = isPlainObject(rawTheme) && !themePackObj ? rawTheme : null;
+  const tokensPackObj = isPlainObject(rawTokens) && isThemePackObject(rawTokens) ? rawTokens : null;
+  const flatTokensObj = isPlainObject(rawTokens) && !tokensPackObj ? rawTokens : null;
+
+  /** @type {Record<string, string>} */
+  const packCssVars = {};
+  if (themePackObj) {
+    mergeCssVarEntries(packCssVars, themePackObj.css_vars);
+    mergeCssVarEntries(packCssVars, themePackObj);
+  }
+  if (flatThemeObj) {
+    mergeCssVarEntries(packCssVars, flatThemeObj);
+  }
+  if (tokensPackObj) {
+    mergeCssVarEntries(packCssVars, tokensPackObj.css_vars);
+    mergeCssVarEntries(packCssVars, tokensPackObj);
+  }
+
+  /** @type {Record<string, string>} */
+  const overrideCssVars = {};
+  if (flatTokensObj) {
+    mergeCssVarEntries(overrideCssVars, flatTokensObj);
+  }
+
+  /** @type {Record<string, string>} */
   const cssVars = {
-    ...(themeObj.css_vars && typeof themeObj.css_vars === "object" ? themeObj.css_vars : {}),
-    ...(rawTokens && typeof rawTokens === "object" ? rawTokens : {}),
+    ...packCssVars,
+    ...overrideCssVars,
   };
 
   const palette = { ...DEFAULT_THEME_PALETTE };
 
-  // First pull mapped `--sc-*` CSS custom properties
-  for (const [cssKey, palKey] of Object.entries(TOKEN_TO_PALETTE_KEY)) {
-    const val = cssVars[cssKey];
-    if (typeof val === "string" && val.trim()) {
-      palette[palKey] = val.trim();
-    }
+  // 1. Apply solid colors from pack `css_vars` (CSS gradients stay in `cssVars`, never Canvas palette)
+  applySolidCssVarsToPalette(palette, packCssVars);
+
+  // 2. Apply explicit solid `palette` fields from pack objects (resolving background/text_primary aliases)
+  if (themePackObj) {
+    applySolidPaletteEntries(palette, themePackObj.palette);
+  }
+  if (tokensPackObj) {
+    applySolidPaletteEntries(palette, tokensPackObj.palette);
   }
 
-  // Then apply explicit palette fields (taking precedence if present)
-  for (const [key, val] of Object.entries(rawPalette)) {
-    if (typeof val === "string" && val.trim()) {
-      palette[key] = val.trim();
+  // 3. Apply flat token overrides (`--sc-*` solid values + shorthand direct palette keys)
+  applySolidCssVarsToPalette(palette, overrideCssVars);
+  const allowedShorthandKeys = new Set([
+    ...Object.keys(DEFAULT_THEME_PALETTE),
+    ...Object.keys(PALETTE_KEY_ALIASES),
+  ]);
+  for (const sourceObj of [flatThemeObj, flatTokensObj]) {
+    if (!sourceObj) {
+      continue;
     }
-  }
-
-  // Also support shorthand direct keys on rawTokens (e.g. `{ bg: "#111", accent: "#f0a" }`)
-  if (rawTokens && typeof rawTokens === "object") {
-    for (const palKey of Object.keys(DEFAULT_THEME_PALETTE)) {
-      const val = rawTokens[palKey];
-      if (typeof val === "string" && val.trim()) {
-        palette[palKey] = val.trim();
+    for (const key of allowedShorthandKeys) {
+      const val = sourceObj[key];
+      if (isCanvasSolidColor(val)) {
+        const canonicalKey = PALETTE_KEY_ALIASES[key] || key;
+        palette[canonicalKey] = val.trim();
       }
     }
   }
 
+  // 4. Backfill missing `--sc-*` CSS vars from explicit palette overrides without clobbering CSS gradients
+  for (const [palKey, cssKey] of Object.entries(PALETTE_TO_TOKEN_KEY)) {
+    if (!cssVars[cssKey] && isCanvasSolidColor(palette[palKey]) && palette[palKey] !== DEFAULT_THEME_PALETTE[palKey]) {
+      cssVars[cssKey] = palette[palKey];
+    }
+  }
+
+  // 5. Guarantee Canvas `bg` and `bg_end` are always solid colors
+  if (!isCanvasSolidColor(palette.bg)) {
+    palette.bg = DEFAULT_THEME_PALETTE.bg;
+  }
+  if (!isCanvasSolidColor(palette.bg_end)) {
+    palette.bg_end = DEFAULT_THEME_PALETTE.bg_end;
+  }
+
+  const motion = {
+    ...(themePackObj && isPlainObject(themePackObj.motion) ? themePackObj.motion : {}),
+    ...(tokensPackObj && isPlainObject(tokensPackObj.motion) ? tokensPackObj.motion : {}),
+  };
+  const captions = {
+    ...(themePackObj && isPlainObject(themePackObj.captions) ? themePackObj.captions : {}),
+    ...(tokensPackObj && isPlainObject(tokensPackObj.captions) ? tokensPackObj.captions : {}),
+  };
+
+  const id = String(
+    tokensPackObj?.id ||
+      themePackObj?.id ||
+      themeIdHint ||
+      tokensPackObj?.name ||
+      themePackObj?.name ||
+      "default_blueprint",
+  );
+
   return {
-    id: String(themeObj.id || themeObj.name || "default_blueprint"),
+    id,
     palette,
     cssVars,
+    css_vars: cssVars,
+    motion,
+    captions,
   };
 }
 

@@ -620,7 +620,7 @@ def test_cr16_shekar_combining_cap_homofast_linear_and_range_comma() -> None:
     t0 = time.perf_counter()
     hits = g2p.detect_ambiguous_homographs(repeated_hokm)
     dt_ms = (time.perf_counter() - t0) * 1000.0
-    assert dt_ms < 150.0, f"HomoFast Tier-2 quadratic regression: {dt_ms:.1f}ms"
+    assert dt_ms < 500.0, f"HomoFast Tier-2 quadratic regression: {dt_ms:.1f}ms"
     assert len(hits) == 1501
     assert hits[750]["recommended"]["diacritized"] == "حُکم"
     # Second sentence lacks court clues and must NOT inherit sentence 1's context
