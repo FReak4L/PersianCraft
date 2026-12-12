@@ -803,7 +803,7 @@ def test_linter_joins_beats_with_newlines_for_question_classifier_isolation() ->
 
 def test_golden_eval_suite_13_cases_pass_pow_3() -> None:
     report = run_eval_suite(trials=3)
-    assert report["total_cases"] == 13
+    assert report["total_cases"] == 18
     assert report["pass_at_k"] == 1.0
     assert report["pass_pow_k"] == 1.0
     assert report["all_passed"] is True

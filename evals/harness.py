@@ -3,15 +3,30 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
+import contextlib
+import functools
 import json
+import re
+import secrets
 import sys
+import tempfile
+import threading
+import wave
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+
+from persiancraft.api.app import create_app
 from persiancraft.compositor.graph import DEFAULT_SAFE_ZONES, check_safe_zone
 from persiancraft.compositor.linter import ProjectLinter
+from persiancraft.core.container import build_container
+from persiancraft.core.db import Database
 from persiancraft.core.domain import (
+    AudioConfigSpec,
     BeatSpec,
     ProjectMeta,
     ProjectSpecV1,
@@ -20,14 +35,21 @@ from persiancraft.core.domain import (
     WordTimelineV1,
     WordTiming,
 )
+from persiancraft.core.ledger import CreditGovernorError, CreditLedger
 from persiancraft.core.persian import ZWNJ
 from persiancraft.core.persian_tones import check_tone_register_consistency
 from persiancraft.core.security import (
     SecurityViolationError,
     has_spoofed_line_breaks,
+    hash_password,
     reject_line_break_spoofing,
 )
-from persiancraft.pipeline.runner import _rescale_word_timeline_for_atempo
+from persiancraft.core.settings import Settings
+from persiancraft.pipeline.runner import (
+    ModularPipelineRunner,
+    PipelineRunOptions,
+    _rescale_word_timeline_for_atempo,
+)
 from persiancraft.providers.aligner.adapters import (
     ElevenLabsNativeAligner,
     FasterWhisperStableTsAligner,
@@ -47,6 +69,26 @@ from persiancraft.providers.voice.elevenlabs_rest import (
 )
 
 DEFAULT_CASES_PATH: Path = Path(__file__).resolve().parent / "persian_golden_cases.json"
+_COMBINING_RUN_RE = re.compile(r"[\u064b-\u065f\u0670\u0300-\u036f]+")
+_SHEKAR_DIACRITIC_STRIP_RE = re.compile(r"[\u064b-\u065f\u0670]")
+
+
+@functools.lru_cache(maxsize=1)
+def _eval_auth_credentials() -> tuple[str, str, str]:
+    """Generate ephemeral Argon2id operator credentials once per process for API evals."""
+    operator_secret = f"EvalOp-{secrets.token_hex(8)}!9"
+    return operator_secret, hash_password(operator_secret), secrets.token_hex(24)
+
+
+class _MockShekarNormalizer:
+    """Realistic offline mock of shekar.Normalizer's RemoveDiacritics step."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def normalize(self, text: str) -> str:
+        self.calls += 1
+        return _SHEKAR_DIACRITIC_STRIP_RE.sub("", text)
 
 
 def _eval_colloquial_zwnj(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
@@ -417,6 +459,478 @@ def _eval_atempo_timeline_sync(inp: dict[str, Any], exp: dict[str, Any]) -> tupl
     return True, ""
 
 
+def _eval_shekar_diacritic_protection(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    text = str(inp["text"])
+    adapter = ShekarNormalizerAdapter(use_shekar=False)
+    mock_shekar = _MockShekarNormalizer()
+    adapter._shekar_normalizer = mock_shekar
+    adapter.backend = "shekar"
+
+    normalized = adapter.normalize(text)
+
+    min_calls = int(exp.get("mock_called_min", 1))
+    if mock_shekar.calls < min_calls:
+        return False, f"Injected Shekar mock was not invoked (calls={mock_shekar.calls})"
+
+    for required in exp.get("required_substrings", []):
+        req_str = str(required)
+        if req_str not in normalized:
+            return False, f"Legitimate diacritic token {req_str!r} stripped in {normalized!r}"
+
+    for forbidden in exp.get("forbidden_substrings", []):
+        forb_str = str(forbidden)
+        if forb_str in normalized:
+            return False, f"Uncapped combining run {forb_str!r} survived in {normalized!r}"
+
+    max_run = int(exp.get("max_combining_run", 2))
+    longest_run = max(
+        (len(m.group(0)) for m in _COMBINING_RUN_RE.finditer(normalized)),
+        default=0,
+    )
+    if longest_run > max_run:
+        return (
+            False,
+            f"Combining mark run length {longest_run} exceeded max {max_run} in {normalized!r}",
+        )
+
+    return True, ""
+
+
+def _eval_api_put_project_uts55_spoofing(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    project_id = str(inp["project_id"])
+    title = str(inp.get("title", "تست امنیتی"))
+    spoofed_display = str(inp["spoofed_display_text"])
+    spoofed_tts = str(inp["spoofed_tts_text"])
+    allowed_codes = {int(c) for c in exp.get("allowed_status_codes", [422, 200])}
+    forbidden_chars = [str(c) for c in exp.get("forbidden_codepoints", ["\u2028", "\u2029"])]
+
+    operator_secret, password_hash, session_secret = _eval_auth_credentials()
+
+    with tempfile.TemporaryDirectory(prefix="persiancraft_eval_uts55_") as tmp_dir:
+        root = Path(tmp_dir)
+        settings = Settings(
+            env="test",
+            data_dir=root / "data",
+            assets_dir=root / "assets",
+            backups_dir=root / "backups",
+            runtime_profile="6gb_studio",
+            auth_disabled_in_tests=False,
+            admin_username="admin",
+            admin_password_hash=password_hash,
+            session_secret=SecretStr(session_secret),
+            min_free_disk_gib=0.01,
+            min_free_ram_mib=1,
+        )
+        app = create_app(settings)
+        container: Any = None
+        try:
+            with TestClient(app) as client:
+                container = getattr(app.state, "container", None)
+                login_resp = client.post(
+                    "/api/v1/auth/login",
+                    json={"username": "admin", "password": operator_secret},
+                )
+                if login_resp.status_code != 200:
+                    return False, f"Operator login failed with status {login_resp.status_code}"
+
+                csrf_token = str(login_resp.json().get("csrf_token") or "")
+                session_cookie = client.cookies.get("persiancraft_session")
+                if not csrf_token or not session_cookie:
+                    return False, "Operator login did not yield CSRF token and session cookie"
+
+                payload = {
+                    "schema_version": "1.0",
+                    "project_meta": {
+                        "id": project_id,
+                        "title": title,
+                        "lang": "fa",
+                    },
+                    "beats": [
+                        {
+                            "id": "b0",
+                            "index": 0,
+                            "is_hook": True,
+                            "display_text": spoofed_display,
+                            "tts_text": spoofed_tts,
+                            "target_duration_ms": 2500,
+                            "visual_mode": "vector_motion",
+                        }
+                    ],
+                }
+                put_resp = client.put(
+                    f"/api/v1/projects/{project_id}",
+                    json=payload,
+                    headers={"X-CSRF-Token": csrf_token},
+                )
+                if put_resp.status_code not in allowed_codes:
+                    return (
+                        False,
+                        f"PUT /api/v1/projects/{project_id} returned {put_resp.status_code}, "
+                        f"expected one of {sorted(allowed_codes)}",
+                    )
+
+                persisted = (
+                    container.db.get_project(project_id) if container is not None else None
+                )
+                if put_resp.status_code == 422:
+                    if persisted is not None:
+                        return False, "Rejected 422 project payload was unexpectedly persisted"
+                else:
+                    if persisted is None:
+                        return False, "Accepted 200 project payload missing from SQLite"
+                    spec_json = str(persisted["spec_json"])
+                    decoded_str = json.dumps(json.loads(spec_json), ensure_ascii=False)
+                    for ch in forbidden_chars:
+                        if ch in spec_json or ch in decoded_str:
+                            return (
+                                False,
+                                f"Persisted spec_json leaked UTS #55 char {ch!r}",
+                            )
+        finally:
+            if container is not None:
+                close_all = getattr(container.db, "close_all", None)
+                if callable(close_all):
+                    close_all()
+                http_client = getattr(container, "http_client", None)
+                if http_client is not None and not getattr(http_client, "is_closed", True):
+                    asyncio.run(container.aclose())
+
+    return True, ""
+
+
+def _eval_concurrent_credit_ledger_reserve(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    daily_cap = int(inp.get("daily_cap", 1000))
+    max_credits_per_job = int(inp.get("max_credits_per_job", 5000))
+    reservation_cost = int(inp.get("reservation_cost", 300))
+    char_count = int(inp.get("char_count", 100))
+    num_threads = int(inp.get("num_threads", 8))
+
+    max_succeeded = int(exp.get("max_succeeded", daily_cap // reservation_cost))
+    expected_rejected = int(exp.get("expected_rejected", num_threads - max_succeeded))
+    max_daily = int(exp.get("max_daily_spent_or_reserved", daily_cap))
+
+    with tempfile.TemporaryDirectory(prefix="persiancraft_eval_ledger_") as tmp_dir:
+        root = Path(tmp_dir)
+        settings = Settings(
+            env="test",
+            data_dir=root / "data",
+            assets_dir=root / "assets",
+            backups_dir=root / "backups",
+            daily_credit_cap=daily_cap,
+            max_credits_per_job=max_credits_per_job,
+            auth_disabled_in_tests=True,
+            min_free_disk_gib=0.01,
+            min_free_ram_mib=1,
+        )
+        db = Database(settings.resolved_db_path())
+        try:
+            ledger = CreditLedger(db, settings)
+            barrier = threading.Barrier(num_threads)
+            lock = threading.Lock()
+            succeeded: list[str] = []
+            rejected: list[str] = []
+            unexpected: list[str] = []
+
+            def _worker(worker_idx: int) -> None:
+                try:
+                    barrier.wait(timeout=5.0)
+                    res_id = ledger.reserve(
+                        project_id=f"eval_race_proj_{worker_idx}",
+                        block_hash=f"eval_race_blk_{worker_idx}",
+                        provider="elevenlabs_rest",
+                        model_id="eleven_v4_turbo",
+                        est_credits=reservation_cost,
+                        char_count=char_count,
+                    )
+                    with lock:
+                        succeeded.append(res_id)
+                except CreditGovernorError as exc:
+                    with lock:
+                        rejected.append(str(exc))
+                except Exception as exc:
+                    with lock:
+                        unexpected.append(
+                            f"worker {worker_idx}: {type(exc).__name__}: {exc}"
+                        )
+
+            threads = [
+                threading.Thread(target=_worker, args=(idx,), daemon=True)
+                for idx in range(num_threads)
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=10.0)
+
+            if any(thread.is_alive() for thread in threads):
+                return False, "Concurrent ledger worker thread timed out"
+            if unexpected:
+                return False, f"Unexpected worker errors: {unexpected}"
+            if len(succeeded) > max_succeeded or len(succeeded) < 1:
+                return (
+                    False,
+                    f"Expected 1..{max_succeeded} succeeded reservations, got {len(succeeded)}",
+                )
+            if len(rejected) != expected_rejected or len(succeeded) + len(rejected) != num_threads:
+                return (
+                    False,
+                    f"Expected {expected_rejected} CreditGovernorError rejections, "
+                    f"got {len(rejected)} (succeeded={len(succeeded)})",
+                )
+
+            daily_total = ledger.daily_spent_or_reserved()
+            expected_total = len(succeeded) * reservation_cost
+            if daily_total > max_daily or daily_total != expected_total:
+                return (
+                    False,
+                    f"Daily overspend or accounting mismatch: daily_total={daily_total}, "
+                    f"expected={expected_total}, cap={max_daily}",
+                )
+        finally:
+            db.close_all()
+
+    return True, ""
+
+
+def _eval_cancelled_error_credit_release(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    project_id = str(inp.get("project_id", "eval_cancel_proj"))
+    display_text = str(inp["display_text"])
+    tts_text = str(inp["tts_text"])
+    expected_max_credits = int(inp.get("expected_max_credits", 500))
+
+    with tempfile.TemporaryDirectory(prefix="persiancraft_eval_cancel_") as tmp_dir:
+        root = Path(tmp_dir)
+        settings = Settings(
+            env="test",
+            data_dir=root / "data",
+            assets_dir=root / "assets",
+            backups_dir=root / "backups",
+            runtime_profile="6gb_studio",
+            auth_disabled_in_tests=True,
+            min_free_disk_gib=0.01,
+            min_free_ram_mib=1,
+        )
+
+        async def _run_cancel_flow() -> tuple[bool, str]:
+            container = build_container(settings)
+            try:
+                spec = ProjectSpecV1(
+                    project_meta=ProjectMeta(
+                        id=project_id,
+                        title="تست لغو رزرو اعتبار",
+                        lang="fa",
+                    ),
+                    beats=[
+                        BeatSpec(
+                            id="b0",
+                            index=0,
+                            is_hook=True,
+                            display_text=display_text,
+                            tts_text=tts_text,
+                            target_duration_ms=2500,
+                            visual_mode="vector_motion",
+                        )
+                    ],
+                    audio_config=AudioConfigSpec(
+                        voice_provider="elevenlabs_rest",
+                        voice_id="inf_persian_clone_01",
+                        model_id="eleven_v4_turbo",
+                    ),
+                )
+                container.db.upsert_project(
+                    project_id=spec.project_meta.id,
+                    title=spec.project_meta.title,
+                    status=spec.project_meta.status.value,
+                    spec_json=spec.model_dump_json(),
+                )
+
+                runner = ModularPipelineRunner(container)
+                synth_started = asyncio.Event()
+                hold_until_cancelled = asyncio.Event()
+
+                async def _blocking_synth(_block: Any) -> bytes:
+                    synth_started.set()
+                    await hold_until_cancelled.wait()
+                    return b""
+
+                task = asyncio.create_task(
+                    runner.run(
+                        project_id,
+                        PipelineRunOptions(
+                            dry_run=False,
+                            expected_max_credits=expected_max_credits,
+                        ),
+                        synthesizer=_blocking_synth,
+                    )
+                )
+                await asyncio.wait_for(synth_started.wait(), timeout=5.0)
+
+                with container.db.read_connection() as conn:
+                    row_before = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM credit_ledger WHERE status = 'RESERVED'"
+                    ).fetchone()
+                    reserved_before = int(row_before["cnt"]) if row_before else 0
+
+                min_before = int(exp.get("min_reserved_before_cancel", 1))
+                if reserved_before < min_before:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+                    return (
+                        False,
+                        f"Expected >= {min_before} active RESERVED row before cancel, "
+                        f"got {reserved_before}",
+                    )
+
+                task.cancel()
+                cancelled_propagated = False
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    cancelled_propagated = True
+
+                if cancelled_propagated is not bool(exp.get("cancelled_propagated", True)):
+                    return False, "CancelledError did not propagate out of runner.run()"
+
+                with container.db.read_connection() as conn:
+                    row_res = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM credit_ledger WHERE status = 'RESERVED'"
+                    ).fetchone()
+                    row_rel = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM credit_ledger WHERE status = 'RELEASED'"
+                    ).fetchone()
+                    reserved_after = int(row_res["cnt"]) if row_res else 0
+                    released_after = int(row_rel["cnt"]) if row_rel else 0
+
+                daily_after = container.ledger.daily_spent_or_reserved()
+                if reserved_after != int(exp.get("reserved_after_cancel", 0)):
+                    return (
+                        False,
+                        f"Leaked RESERVED rows after cancellation: {reserved_after}",
+                    )
+                if released_after < int(exp.get("min_released_after_cancel", 1)):
+                    return (
+                        False,
+                        f"Expected RELEASED row after cancellation, got {released_after}",
+                    )
+                if daily_after != int(exp.get("daily_spent_after_cancel", 0)):
+                    return (
+                        False,
+                        f"Expected daily_spent_or_reserved=0 after cancel, got {daily_after}",
+                    )
+
+                return True, ""
+            finally:
+                await container.aclose()
+
+        return asyncio.run(_run_cancel_flow())
+
+
+def _eval_offline_aligner_real_wav_file(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    sample_rate = int(inp.get("sample_rate_hz", 16000))
+    num_samples = int(inp.get("num_samples", 28800))
+    display_text = str(inp["display_text"])
+    tts_text = str(inp["tts_text"])
+
+    expected_duration_ms = int(exp.get("expected_duration_ms", 1800))
+    tolerance_ms = int(exp.get("duration_tolerance_ms", 50))
+    expected_display_words = [str(w) for w in exp.get("expected_display_words", [])]
+    expected_num_tok = str(exp.get("expected_number_token", "۵۰"))
+    expected_spoken_num = str(exp.get("expected_spoken_number", "پنجاه"))
+
+    with tempfile.TemporaryDirectory(prefix="persiancraft_eval_wav_") as tmp_dir:
+        wav_path = Path(tmp_dir) / "persian_beat_16k_mono.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(b"\x00\x00" * num_samples)
+
+        aligner = FasterWhisperStableTsAligner()
+
+        # 1. Pure offline fallback probing real WAV duration (no binary, no raw_alignment).
+        fallback_tl = aligner.align(wav_path, display_text)
+        if abs(fallback_tl.total_duration_ms - expected_duration_ms) > tolerance_ms:
+            return (
+                False,
+                f"Fallback WAV duration {fallback_tl.total_duration_ms}ms drifted beyond "
+                f"+/-{tolerance_ms}ms of {expected_duration_ms}ms",
+            )
+
+        # 2. Offline dual-track alignment probing real WAV duration (no duration metadata).
+        tts_tokens = [tok for tok in tts_text.split() if tok]
+        step_sec = 1.72 / max(1, len(tts_tokens))
+        raw_alignment = {
+            "segments": [
+                {
+                    "words": [
+                        {
+                            "word": tok,
+                            "start": round(idx * step_sec, 4),
+                            "end": round((idx + 1) * step_sec, 4),
+                        }
+                        for idx, tok in enumerate(tts_tokens)
+                    ]
+                }
+            ]
+        }
+        dual_tl = aligner.align(wav_path, display_text, raw_alignment=raw_alignment)
+
+        for label, timeline in (("fallback", fallback_tl), ("dual_track", dual_tl)):
+            if abs(timeline.total_duration_ms - expected_duration_ms) > tolerance_ms:
+                return (
+                    False,
+                    f"{label} total_duration_ms={timeline.total_duration_ms} drifted beyond "
+                    f"+/-{tolerance_ms}ms of {expected_duration_ms}ms",
+                )
+            prev_end = 0
+            for item in timeline.words:
+                if item.start_ms < prev_end or item.end_ms < item.start_ms:
+                    return False, f"Non-monotonic {label} word timing: {item}"
+                prev_end = item.end_ms
+
+            actual_words = [w.display_word for w in timeline.words]
+            if actual_words != expected_display_words:
+                return (
+                    False,
+                    f"{label} display words mismatch: got {actual_words}, "
+                    f"expected {expected_display_words}",
+                )
+            joined = " ".join(actual_words)
+            if f"{expected_num_tok} {expected_num_tok}" in joined:
+                return False, f"Duplicated display token in {label}: {joined!r}"
+
+        num_entries = [
+            entry
+            for entry in dual_tl.token_crosswalk
+            if entry.get("display_token") == expected_num_tok
+        ]
+        if len(num_entries) != 1:
+            return (
+                False,
+                f"Expected 1 crosswalk entry for {expected_num_tok!r}, got {num_entries}",
+            )
+        mapped_tts = [str(tok) for tok in num_entries[0].get("tts_tokens", [])]
+        if expected_spoken_num not in mapped_tts:
+            return (
+                False,
+                f"Crosswalk for {expected_num_tok!r} missed {expected_spoken_num!r}: "
+                f"{num_entries[0]}",
+            )
+
+    return True, ""
+
+
 EvaluatorFn = Callable[[dict[str, Any], dict[str, Any]], tuple[bool, str]]
 
 EVALUATORS: dict[str, EvaluatorFn] = {
@@ -433,6 +947,11 @@ EVALUATORS: dict[str, EvaluatorFn] = {
     "crosswalk_1_to_n_no_dup": _eval_crosswalk_1_to_n_no_dup,
     "scribe_wer_cer_persian_norm": _eval_scribe_wer_cer_persian_norm,
     "atempo_timeline_sync": _eval_atempo_timeline_sync,
+    "shekar_diacritic_protection": _eval_shekar_diacritic_protection,
+    "api_put_project_uts55_spoofing": _eval_api_put_project_uts55_spoofing,
+    "concurrent_credit_ledger_reserve": _eval_concurrent_credit_ledger_reserve,
+    "cancelled_error_credit_release": _eval_cancelled_error_credit_release,
+    "offline_aligner_real_wav_file": _eval_offline_aligner_real_wav_file,
 }
 
 
