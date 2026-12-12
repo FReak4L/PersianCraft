@@ -11,7 +11,11 @@ from pydantic import BaseModel, Field, ValidationError
 
 from persiancraft.api.deps import ContainerDep, OperatorDep
 from persiancraft.core.cas import build_semantic_audio_blocks
-from persiancraft.core.container import StudioContainer
+from persiancraft.core.container import (
+    MissingProjectReferenceError,
+    ProjectNotFoundError,
+    StudioContainer,
+)
 from persiancraft.core.domain import (
     AdCampaignSpec,
     BrandKitSpec,
@@ -44,30 +48,17 @@ class PersianPreviewRequest(BaseModel):
 def _load_project_context(
     container: StudioContainer, project_id: str
 ) -> tuple[ProjectSpecV1, BrandKitSpec | None, AdCampaignSpec | None]:
-    row = container.db.get_project(project_id)
-    if not row:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     try:
-        spec = ProjectSpecV1.model_validate_json(row["spec_json"])
-
-        brand_kit: BrandKitSpec | None = None
-        if spec.project_meta.brand_kit_id:
-            bk_row = container.db.get_brand_kit(spec.project_meta.brand_kit_id)
-            if bk_row:
-                brand_kit = BrandKitSpec.model_validate_json(bk_row["spec_json"])
-
-        ad_campaign: AdCampaignSpec | None = None
-        if spec.project_meta.ad_campaign_id:
-            ad_row = container.db.get_ad_campaign(spec.project_meta.ad_campaign_id)
-            if ad_row:
-                ad_campaign = AdCampaignSpec.model_validate_json(ad_row["spec_json"])
-    except ValidationError as exc:
+        return container.load_project_context(project_id)
+    except ProjectNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail="Project not found"
+        ) from exc
+    except (MissingProjectReferenceError, ValidationError) as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=redact_secrets(str(exc)),
         ) from exc
-
-    return spec, brand_kit, ad_campaign
 
 
 @router.get("")

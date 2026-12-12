@@ -10,14 +10,19 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from persiancraft.compositor.graph import resolve_effective_spec
 from persiancraft.core.cas import build_semantic_audio_blocks
-from persiancraft.core.container import StudioContainer
+from persiancraft.core.container import (
+    MissingProjectReferenceError,
+    ProjectNotFoundError,
+    StudioContainer,
+)
 from persiancraft.core.db import utc_now_iso
 from persiancraft.core.domain import (
     AdCampaignSpec,
@@ -30,6 +35,7 @@ from persiancraft.core.domain import (
     OverlayLayerType,
     PluginKind,
     ProjectSpecV1,
+    QAReportV1,
     ResolvedOverlayLayer,
     WordTimelineV1,
     WordTiming,
@@ -141,14 +147,9 @@ def _sanitize_cas_ext(raw_ext: str) -> str:
     cleaned = str(raw_ext or "flac").strip().lstrip(".").lower()
     if cleaned in {"flac", "wav", "mp3", "opus", "pcm"}:
         return cleaned
-    if cleaned.startswith("pcm"):
-        return "pcm"
-    if cleaned.startswith("opus"):
-        return "opus"
-    if cleaned.startswith("mp3"):
-        return "mp3"
-    if cleaned.startswith("wav"):
-        return "wav"
+    for prefix in ("pcm", "opus", "mp3", "wav"):
+        if cleaned.startswith(prefix):
+            return prefix
     return "flac"
 
 
@@ -183,25 +184,10 @@ def _normalize_synthesis_output(
     if isinstance(raw, (bytes, bytearray)):
         return bytes(raw), {}, default_credits, default_ext, {}
 
-    if isinstance(raw, tuple):
-        if len(raw) == 2:
-            audio_b, align = raw
-            return (
-                bytes(audio_b),
-                dict(align) if isinstance(align, dict) else {},
-                default_credits,
-                default_ext,
-                {},
-            )
-        if len(raw) >= 3:
-            audio_b, align, credits = raw[0], raw[1], raw[2]
-            return (
-                bytes(audio_b),
-                dict(align) if isinstance(align, dict) else {},
-                int(credits),
-                default_ext,
-                {},
-            )
+    if isinstance(raw, tuple) and len(raw) >= 2:
+        align = dict(raw[1]) if isinstance(raw[1], dict) else {}
+        credits_val = int(raw[2]) if len(raw) >= 3 else default_credits
+        return bytes(raw[0]), align, credits_val, default_ext, {}
 
     if isinstance(raw, dict):
         audio_b = raw.get("audio_bytes")
@@ -257,13 +243,17 @@ def _resolved_layer_to_spec(layer: ResolvedOverlayLayer) -> OverlayLayerSpec:
 def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Invoke plugin helper passing only keyword arguments accepted by its signature."""
     sig = inspect.signature(fn)
-    accepts_var_kw = any(
-        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-    )
-    if accepts_var_kw:
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
         return fn(*args, **kwargs)
-    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
-    return fn(*args, **filtered)
+    return fn(*args, **{k: v for k, v in kwargs.items() if k in sig.parameters})
+
+
+async def _call_async_or_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Invoke an async or blocking callable with supported kwargs without stalling the loop."""
+    if inspect.iscoroutinefunction(fn):
+        return await _call_with_supported_kwargs(fn, *args, **kwargs)
+    res = await asyncio.to_thread(_call_with_supported_kwargs, fn, *args, **kwargs)
+    return await res if inspect.isawaitable(res) else res
 
 
 def _is_safe_asset_ref(raw_ref: str) -> bool:
@@ -275,6 +265,41 @@ def _is_safe_asset_ref(raw_ref: str) -> bool:
     if raw_ref.startswith("/"):
         return False
     return ".." not in raw_ref.split("/")
+
+
+@dataclass
+class _RunContext:
+    job_id: str
+    project_id: str
+    opts: PipelineRunOptions
+    render_dir: Path
+    run_events: list[dict[str, Any]] = field(default_factory=list)
+    hook_errors: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
+class _PreflightState:
+    spec: ProjectSpecV1
+    brand_kit: BrandKitSpec | None
+    ad_campaign: AdCampaignSpec | None
+    linter_report: QAReportV1
+    stitching_eligible: bool
+    blocks: list[AudioBlockSpec]
+    cached_keys: set[str]
+    uncached_credits: int
+    media_plugins_used: list[str]
+    media_validations: list[dict[str, Any]]
+
+
+@dataclass
+class _TtsAlignState:
+    voice_provider: Any
+    aligner_plugin: Any
+    block_artifacts: list[dict[str, Any]]
+    blocks_cached: int
+    blocks_synthesized: int
+    credits_spent: int
+    word_timeline: WordTimelineV1
 
 
 class ModularPipelineRunner:
@@ -368,33 +393,70 @@ class ModularPipelineRunner:
             payload,
         )
 
+    async def _emit_hook(
+        self,
+        hook_event: HookEvent,
+        payload: dict[str, Any],
+        *,
+        ctx: _RunContext,
+        stage: JobStage,
+    ) -> dict[str, Any]:
+        out_payload, errs = await self.container.hooks.emit(
+            hook_event,
+            {"job_id": ctx.job_id, "project_id": ctx.project_id, **payload},
+        )
+        ctx.hook_errors.extend(redact_value(errs))
+        self._record_event(
+            ctx.job_id,
+            f"hook.{hook_event.value}",
+            stage=stage.value,
+            run_events=ctx.run_events,
+            hook_event=hook_event.value,
+            payload=out_payload,
+        )
+        return out_payload
+
+    async def _checkpoint_stage(
+        self,
+        ctx: _RunContext,
+        step_key: str,
+        stage: JobStage,
+        event_type: str,
+        payload: dict[str, Any],
+        **extra_event_fields: Any,
+    ) -> None:
+        await self._persist_step_async(ctx.job_id, step_key, stage, payload)
+        self._record_event(
+            ctx.job_id,
+            event_type,
+            stage=stage.value,
+            run_events=ctx.run_events,
+            **{**payload, **extra_event_fields},
+        )
+
     def _load_project_context(
         self, project_id: str
     ) -> tuple[ProjectSpecV1, BrandKitSpec | None, AdCampaignSpec | None]:
-        row = self.container.db.get_project(project_id)
-        if row is None:
+        try:
+            spec, brand_kit, ad_campaign = self.container.load_project_context(project_id)
+        except ProjectNotFoundError as exc:
             raise PipelineExecutionError(
-                f"Project '{project_id}' not found",
-                status_code=404,
-                code="project_not_found",
-            )
-        spec = ProjectSpecV1.model_validate_json(row["spec_json"])
-
-        brand_kit: BrandKitSpec | None = None
-        if spec.project_meta.brand_kit_id:
-            bk_row = self.container.db.get_brand_kit(spec.project_meta.brand_kit_id)
-            if bk_row is not None:
-                brand_kit = BrandKitSpec.model_validate_json(bk_row["spec_json"])
-
-        ad_campaign: AdCampaignSpec | None = None
-        if spec.project_meta.ad_campaign_id:
-            ad_row = self.container.db.get_ad_campaign(spec.project_meta.ad_campaign_id)
-            if ad_row is not None:
-                ad_campaign = AdCampaignSpec.model_validate_json(ad_row["spec_json"])
-
-        spec = resolve_effective_spec(spec, brand_kit)
-
-        return spec, brand_kit, ad_campaign
+                str(exc), status_code=404, code="project_not_found"
+            ) from exc
+        except MissingProjectReferenceError as exc:
+            raise PipelineExecutionError(
+                str(exc),
+                status_code=422,
+                code="missing_project_reference",
+                details={"ref_kind": exc.ref_kind, "ref_id": exc.ref_id},
+            ) from exc
+        except ValidationError as exc:
+            raise PipelineExecutionError(
+                f"Invalid project specification for '{project_id}': {exc}",
+                status_code=422,
+                code="invalid_project_spec",
+            ) from exc
+        return resolve_effective_spec(spec, brand_kit), brand_kit, ad_campaign
 
     def _resolve_voice_provider(self, preferred_id: str | None) -> Any:
         return self.container.registry.resolve(
@@ -457,28 +519,22 @@ class ModularPipelineRunner:
                 elif beat.visual_mode == "real_photo" and beat.tasl_attributions:
                     meta["tasl"] = beat.tasl_attributions[0].model_dump()
                 validate_fn = getattr(plugin, "validate_asset", None)
-                if not callable(validate_fn):
+                result = validate_fn(asset_ref, meta) if callable(validate_fn) else None
+                if isinstance(result, dict):
+                    validations.append(result)
+                else:
                     validations.append(
                         {
                             "valid": False,
                             "asset_ref": asset_ref,
                             "plugin_id": plugin.manifest.id,
-                            "reason": "media_provider_missing_validate_asset",
+                            "reason": (
+                                "media_provider_invalid_validation_result"
+                                if callable(validate_fn)
+                                else "media_provider_missing_validate_asset"
+                            ),
                         }
                     )
-                    continue
-                result = validate_fn(asset_ref, meta)
-                if not isinstance(result, dict):
-                    validations.append(
-                        {
-                            "valid": False,
-                            "asset_ref": asset_ref,
-                            "plugin_id": plugin.manifest.id,
-                            "reason": "media_provider_invalid_validation_result",
-                        }
-                    )
-                    continue
-                validations.append(result)
 
         return sorted(used_ids), validations
 
@@ -636,35 +692,12 @@ class ModularPipelineRunner:
         previous_request_ids: list[str] | None = None,
     ) -> Any:
         if synthesizer is not None:
-            if inspect.iscoroutinefunction(synthesizer):
-                return await _call_with_supported_kwargs(
-                    synthesizer,
-                    block,
-                    previous_request_ids=previous_request_ids,
-                )
-            res = await asyncio.to_thread(
-                _call_with_supported_kwargs,
-                synthesizer,
-                block,
-                previous_request_ids=previous_request_ids,
+            return await _call_async_or_thread(
+                synthesizer, block, previous_request_ids=previous_request_ids
             )
-            if inspect.isawaitable(res):
-                res = await res
-            return res
-
         synth_fn = getattr(voice_provider, "synthesize", None)
         if callable(synth_fn):
-            if inspect.iscoroutinefunction(synth_fn):
-                return await _call_with_supported_kwargs(
-                    synth_fn,
-                    block,
-                    audio_config=spec.audio_config,
-                    lang=spec.project_meta.lang,
-                    api_key=self.container.settings.get_elevenlabs_api_key(),
-                    previous_request_ids=previous_request_ids,
-                )
-            res = await asyncio.to_thread(
-                _call_with_supported_kwargs,
+            return await _call_async_or_thread(
                 synth_fn,
                 block,
                 audio_config=spec.audio_config,
@@ -672,10 +705,6 @@ class ModularPipelineRunner:
                 api_key=self.container.settings.get_elevenlabs_api_key(),
                 previous_request_ids=previous_request_ids,
             )
-            if inspect.isawaitable(res):
-                res = await res
-            return res
-
         raise PipelineExecutionError(
             f"Active voice plugin '{voice_provider.manifest.id}' does not expose live synthesis "
             "and no synthesizer callable was provided",
@@ -686,103 +715,77 @@ class ModularPipelineRunner:
     async def _process_audio_block(
         self,
         *,
-        job_id: str,
-        project_id: str,
+        ctx: _RunContext,
         block: AudioBlockSpec,
         spec: ProjectSpecV1,
-        opts: PipelineRunOptions,
         voice_provider: Any,
         default_ext: str,
         synthesizer: Callable[..., Any] | None,
-        run_events: list[dict[str, Any]],
-        hook_errors: list[dict[str, Any]],
         previous_request_ids: list[str] | None = None,
     ) -> tuple[dict[str, Any], bool, int]:
         """Process one audio block under a per-cache_key lock to prevent concurrent double-spend."""
         step_key = f"audio_block_{block.block_index}"
+        block_ref: dict[str, Any] = {
+            "block_index": block.block_index,
+            "cache_key": block.cache_key,
+        }
+        base_artifact: dict[str, Any] = {
+            **block_ref,
+            "is_hook_block": block.is_hook_block,
+            "beat_ids": block.beat_ids,
+        }
 
         async with self._get_cache_key_lock(block.cache_key):
             cas_entry = await asyncio.to_thread(self.container.cas.get_entry, block.cache_key)
-            is_cas_hit = (
-                cas_entry is not None
-                and str(cas_entry.get("key", "")) == block.cache_key
-            )
-
-            if is_cas_hit and cas_entry is not None:
+            if cas_entry is not None and str(cas_entry.get("key", "")) == block.cache_key:
                 if block.is_hook_block and not cas_entry.get("pinned"):
                     await asyncio.to_thread(self.container.cas.set_pinned, block.cache_key, True)
                 audio_path_str = str(cas_entry["audio_path"])
-                alignment_data = cas_entry["alignment"]
                 cached_meta = cas_entry.get("meta")
                 cached_req_id = (
                     str(cached_meta.get("request_id") or "").strip()
                     if isinstance(cached_meta, dict)
                     else ""
                 )
-
-                await self._persist_step_async(
-                    job_id,
+                await self._checkpoint_stage(
+                    ctx,
                     step_key,
                     JobStage.CAS_HIT,
+                    "audio_block_cas_hit",
                     {
-                        "block_index": block.block_index,
+                        **block_ref,
                         "is_hook_block": block.is_hook_block,
-                        "cache_key": block.cache_key,
                         "credits_spent": 0,
                         "audio_path": audio_path_str,
                     },
                 )
-                self._record_event(
-                    job_id,
-                    "audio_block_cas_hit",
-                    stage=JobStage.CAS_HIT.value,
-                    run_events=run_events,
-                    block_index=block.block_index,
-                    cache_key=block.cache_key,
-                    credits_spent=0,
-                )
                 hit_artifact: dict[str, Any] = {
-                    "block_index": block.block_index,
-                    "is_hook_block": block.is_hook_block,
-                    "beat_ids": block.beat_ids,
-                    "cache_key": block.cache_key,
+                    **base_artifact,
                     "status": JobStage.CAS_HIT.value,
                     "credits_spent": 0,
                     "audio_path": audio_path_str,
-                    "alignment": alignment_data,
+                    "alignment": cas_entry["alignment"],
                 }
                 if cached_req_id:
                     hit_artifact["request_id"] = cached_req_id
                 return hit_artifact, True, 0
 
-            if opts.dry_run:
-                await self._persist_step_async(
-                    job_id,
+            if ctx.opts.dry_run:
+                await self._checkpoint_stage(
+                    ctx,
                     step_key,
                     JobStage.PREVIEW_LOCAL,
+                    "audio_block_dry_run",
                     {
-                        "block_index": block.block_index,
+                        **block_ref,
                         "is_hook_block": block.is_hook_block,
-                        "cache_key": block.cache_key,
                         "dry_run": True,
                         "credits_spent": 0,
                     },
                 )
-                self._record_event(
-                    job_id,
-                    "audio_block_dry_run",
-                    stage=JobStage.PREVIEW_LOCAL.value,
-                    run_events=run_events,
-                    block_index=block.block_index,
-                    cache_key=block.cache_key,
-                    credits_spent=0,
-                )
                 return (
                     {
-                        "block_index": block.block_index,
-                        "is_hook_block": block.is_hook_block,
-                        "beat_ids": block.beat_ids,
-                        "cache_key": block.cache_key,
+                        **base_artifact,
                         "status": JobStage.PREVIEW_LOCAL.value,
                         "credits_spent": 0,
                         "audio_path": None,
@@ -797,46 +800,22 @@ class ModularPipelineRunner:
                 exc = KillSwitchActiveError(
                     "Synthesis kill-switch is active; refusing to reserve credits"
                 )
-                await self._persist_step_async(
-                    job_id,
+                await self._checkpoint_stage(
+                    ctx,
                     step_key,
                     JobStage.FAILED,
-                    {
-                        "block_index": block.block_index,
-                        "cache_key": block.cache_key,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                    },
-                )
-                self._record_event(
-                    job_id,
                     "credit_governor_rejected",
-                    stage=JobStage.FAILED.value,
-                    run_events=run_events,
-                    block_index=block.block_index,
-                    error_type=type(exc).__name__,
-                    error=str(exc),
+                    {**block_ref, "error_type": type(exc).__name__, "error": str(exc)},
                 )
                 raise exc
 
             if synthesizer is None and not callable(getattr(voice_provider, "synthesize", None)):
-                await self._persist_step_async(
-                    job_id,
+                await self._checkpoint_stage(
+                    ctx,
                     step_key,
                     JobStage.FAILED,
-                    {
-                        "block_index": block.block_index,
-                        "cache_key": block.cache_key,
-                        "code": "voice_synthesis_unavailable",
-                    },
-                )
-                self._record_event(
-                    job_id,
                     "audio_block_failed",
-                    stage=JobStage.FAILED.value,
-                    run_events=run_events,
-                    block_index=block.block_index,
-                    code="voice_synthesis_unavailable",
+                    {**block_ref, "code": "voice_synthesis_unavailable"},
                 )
                 raise PipelineExecutionError(
                     f"Active voice plugin '{voice_provider.manifest.id}' does not expose live "
@@ -849,7 +828,7 @@ class ModularPipelineRunner:
             block_est = self.container.ledger.estimate_tts_credits(
                 block.combined_tts_text,
                 block.model_id,
-                promo_mult=opts.promo_mult,
+                promo_mult=ctx.opts.promo_mult,
             )
             reservation_id: str | None = None
             reserve_task: asyncio.Task[str] | None = None
@@ -861,12 +840,12 @@ class ModularPipelineRunner:
             actual_credits = block_est
 
             with contextlib.ExitStack() as active_stack:
-                active_stack.enter_context(self.container.ledger.track_active_job(job_id))
+                active_stack.enter_context(self.container.ledger.track_active_job(ctx.job_id))
                 try:
                     reserve_task = asyncio.create_task(
                         asyncio.to_thread(
                             self.container.ledger.reserve,
-                            project_id=project_id,
+                            project_id=ctx.project_id,
                             block_hash=block.cache_key,
                             provider=voice_provider.manifest.id,
                             model_id=block.model_id,
@@ -878,71 +857,35 @@ class ModularPipelineRunner:
                         reservation_id = await asyncio.shield(reserve_task)
                     except CreditGovernorError as exc:
                         reserve_rejected = True
-                        await self._persist_step_async(
-                            job_id,
+                        await self._checkpoint_stage(
+                            ctx,
                             step_key,
                             JobStage.FAILED,
-                            {
-                                "block_index": block.block_index,
-                                "cache_key": block.cache_key,
-                                "error_type": type(exc).__name__,
-                                "error": str(exc),
-                            },
-                        )
-                        self._record_event(
-                            job_id,
                             "credit_governor_rejected",
-                            stage=JobStage.FAILED.value,
-                            run_events=run_events,
-                            block_index=block.block_index,
-                            error_type=type(exc).__name__,
-                            error=str(exc),
+                            {**block_ref, "error_type": type(exc).__name__, "error": str(exc)},
                         )
                         raise
 
                     active_stack.enter_context(
                         self.container.ledger.track_active_job(reservation_id)
                     )
-
-                    await self._persist_step_async(
-                        job_id,
+                    await self._checkpoint_stage(
+                        ctx,
                         step_key,
                         JobStage.BUDGET_RESERVED,
-                        {
-                            "block_index": block.block_index,
-                            "cache_key": block.cache_key,
-                            "reservation_id": reservation_id,
-                            "est_credits": block_est,
-                        },
-                    )
-                    self._record_event(
-                        job_id,
                         "audio_block_budget_reserved",
-                        stage=JobStage.BUDGET_RESERVED.value,
-                        run_events=run_events,
-                        block_index=block.block_index,
-                        reservation_id=reservation_id,
-                        est_credits=block_est,
+                        {**block_ref, "reservation_id": reservation_id, "est_credits": block_est},
                     )
-
-                    await self._persist_step_async(
-                        job_id,
+                    await self._checkpoint_stage(
+                        ctx,
                         step_key,
                         JobStage.CALLING_CLOUD,
+                        "audio_block_calling_cloud",
                         {
-                            "block_index": block.block_index,
-                            "cache_key": block.cache_key,
+                            **block_ref,
                             "reservation_id": reservation_id,
                             "provider": voice_provider.manifest.id,
                         },
-                    )
-                    self._record_event(
-                        job_id,
-                        "audio_block_calling_cloud",
-                        stage=JobStage.CALLING_CLOUD.value,
-                        run_events=run_events,
-                        block_index=block.block_index,
-                        provider=voice_provider.manifest.id,
                     )
 
                     async with hold_product_semaphore("tts"):
@@ -955,9 +898,7 @@ class ModularPipelineRunner:
                         )
                     audio_bytes, alignment_dict, actual_credits, block_ext, extra_meta = (
                         _normalize_synthesis_output(
-                            raw_output,
-                            default_credits=block_est,
-                            default_ext=default_ext,
+                            raw_output, default_credits=block_est, default_ext=default_ext
                         )
                     )
 
@@ -968,8 +909,8 @@ class ModularPipelineRunner:
                             audio_bytes=audio_bytes,
                             alignment_dict=alignment_dict,
                             meta_dict={
-                                "project_id": project_id,
-                                "job_id": job_id,
+                                "project_id": ctx.project_id,
+                                "job_id": ctx.job_id,
                                 "block_index": block.block_index,
                                 "is_hook_block": block.is_hook_block,
                                 "beat_ids": block.beat_ids,
@@ -1021,27 +962,17 @@ class ModularPipelineRunner:
                                 )
                     if not isinstance(exc, Exception):
                         raise
-                    await self._persist_step_async(
-                        job_id,
+                    await self._checkpoint_stage(
+                        ctx,
                         step_key,
                         JobStage.FAILED,
+                        "audio_block_failed",
                         {
-                            "block_index": block.block_index,
-                            "cache_key": block.cache_key,
+                            **block_ref,
                             "reservation_id": reservation_id,
                             "error_type": type(exc).__name__,
                             "error": str(exc),
                         },
-                    )
-                    self._record_event(
-                        job_id,
-                        "audio_block_failed",
-                        stage=JobStage.FAILED.value,
-                        run_events=run_events,
-                        block_index=block.block_index,
-                        reservation_id=reservation_id,
-                        error_type=type(exc).__name__,
-                        error=str(exc),
                     )
                     if isinstance(exc, (PipelineExecutionError, CreditGovernorError)):
                         raise
@@ -1056,56 +987,33 @@ class ModularPipelineRunner:
                     ) from exc
 
             audio_path_str = str(cas_entry["audio_path"])
-            await self._persist_step_async(
-                job_id,
+            await self._checkpoint_stage(
+                ctx,
                 step_key,
                 JobStage.CAS_COMMITTED,
+                "audio_block_cas_committed",
                 {
-                    "block_index": block.block_index,
+                    **block_ref,
                     "is_hook_block": block.is_hook_block,
-                    "cache_key": block.cache_key,
                     "reservation_id": reservation_id,
                     "actual_credits": actual_credits,
                     "audio_path": audio_path_str,
                 },
             )
-            self._record_event(
-                job_id,
-                "audio_block_cas_committed",
-                stage=JobStage.CAS_COMMITTED.value,
-                run_events=run_events,
-                block_index=block.block_index,
-                cache_key=block.cache_key,
-                actual_credits=actual_credits,
-            )
-
-            after_audio_payload, errs = await self.container.hooks.emit(
+            await self._emit_hook(
                 HookEvent.AFTER_AUDIO_COMMIT,
                 {
-                    "job_id": job_id,
-                    "project_id": project_id,
-                    "block_index": block.block_index,
+                    **block_ref,
                     "is_hook_block": block.is_hook_block,
-                    "cache_key": block.cache_key,
                     "audio_path": audio_path_str,
                     "actual_credits": actual_credits,
                 },
-            )
-            hook_errors.extend(redact_value(errs))
-            self._record_event(
-                job_id,
-                f"hook.{HookEvent.AFTER_AUDIO_COMMIT.value}",
-                stage=JobStage.CAS_COMMITTED.value,
-                run_events=run_events,
-                hook_event=HookEvent.AFTER_AUDIO_COMMIT.value,
-                payload=after_audio_payload,
+                ctx=ctx,
+                stage=JobStage.CAS_COMMITTED,
             )
 
             committed_artifact: dict[str, Any] = {
-                "block_index": block.block_index,
-                "is_hook_block": block.is_hook_block,
-                "beat_ids": block.beat_ids,
-                "cache_key": block.cache_key,
+                **base_artifact,
                 "status": JobStage.CAS_COMMITTED.value,
                 "credits_spent": actual_credits,
                 "audio_path": audio_path_str,
@@ -1116,90 +1024,53 @@ class ModularPipelineRunner:
                 committed_artifact["request_id"] = req_id
             return committed_artifact, False, actual_credits
 
-    async def run(
-        self,
-        project_id: str,
-        options: PipelineRunOptions | None = None,
-        *,
-        synthesizer: Callable[..., Any] | None = None,
-    ) -> PipelineRunResult:
-        """Execute the full 9-contract modular pipeline with budget safety and CAS resume."""
-        opts = options or PipelineRunOptions()
-        job_id = (opts.job_id or "").strip() or f"job_{uuid.uuid4().hex[:12]}"
-        if not _SAFE_JOB_ID_RE.match(job_id):
-            raise PipelineExecutionError(
-                f"Invalid job_id '{job_id}': must match ^[A-Za-z0-9_-]{{1,64}}$",
-                status_code=422,
-                code="invalid_job_id",
-            )
-        render_dir = self._resolve_render_dir(project_id, job_id)
-
-        run_events: list[dict[str, Any]] = []
-        hook_errors: list[dict[str, Any]] = []
-
-        # 1. Load project + BrandKit + AdCampaign from SQLite WAL (with BrandKit defaults).
+    async def _run_lint_and_preflight_phase(self, ctx: _RunContext) -> _PreflightState:
+        """Phase 1: Load context, lint, build semantic blocks, enforce budget & media guards."""
         spec, brand_kit, ad_campaign = await asyncio.to_thread(
-            self._load_project_context, project_id
+            self._load_project_context, ctx.project_id
         )
-
         self._record_event(
-            job_id,
+            ctx.job_id,
             "pipeline_started",
             stage=JobStage.DRAFT.value,
-            run_events=run_events,
-            project_id=project_id,
-            dry_run=opts.dry_run,
-            expected_max_credits=opts.expected_max_credits,
+            run_events=ctx.run_events,
+            project_id=ctx.project_id,
+            dry_run=ctx.opts.dry_run,
+            expected_max_credits=ctx.opts.expected_max_credits,
         )
-
-        # 2. Emit BEFORE_SCRIPT_LOCK -> run ProjectLinter.lint -> fail fast before any spend.
-        before_lock_payload, errs = await self.container.hooks.emit(
+        await self._emit_hook(
             HookEvent.BEFORE_SCRIPT_LOCK,
             {
-                "job_id": job_id,
-                "project_id": project_id,
-                "dry_run": opts.dry_run,
+                "dry_run": ctx.opts.dry_run,
                 "beat_count": len(spec.beats),
                 "title": spec.project_meta.title,
             },
-        )
-        hook_errors.extend(redact_value(errs))
-        self._record_event(
-            job_id,
-            f"hook.{HookEvent.BEFORE_SCRIPT_LOCK.value}",
-            stage=JobStage.DRAFT.value,
-            run_events=run_events,
-            hook_event=HookEvent.BEFORE_SCRIPT_LOCK.value,
-            payload=before_lock_payload,
+            ctx=ctx,
+            stage=JobStage.DRAFT,
         )
 
         linter_report = await asyncio.to_thread(
+            _call_with_supported_kwargs,
             self.container.linter.lint,
             spec,
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
+            live_run=not ctx.opts.dry_run,
         )
         if not linter_report.passed:
             error_issues = [i for i in linter_report.issues if i.severity == "ERROR"]
             error_rules = [i.rule_id for i in error_issues]
-            await self._persist_step_async(
-                job_id,
+            await self._checkpoint_stage(
+                ctx,
                 "script_lock",
                 JobStage.FAILED,
+                "script_lock_failed",
                 {
                     "reason": "linter_failed",
                     "error_rules": error_rules,
                     "error_count": linter_report.error_count,
                 },
-            )
-            self._record_event(
-                job_id,
-                "script_lock_failed",
-                stage=JobStage.FAILED.value,
-                run_events=run_events,
-                error_rules=error_rules,
-                error_count=linter_report.error_count,
             )
             raise PipelineExecutionError(
                 f"Project linter failed before script lock: {', '.join(error_rules)}",
@@ -1211,32 +1082,25 @@ class ModularPipelineRunner:
                 },
             )
 
-        await self._persist_step_async(
-            job_id,
+        await self._checkpoint_stage(
+            ctx,
             "script_lock",
             JobStage.SCRIPT_LOCKED,
+            "script_locked",
             {
                 "qa_passed": True,
                 "warn_count": linter_report.warn_count,
                 "rules_evaluated": linter_report.metrics.get("rules_evaluated", 16),
             },
         )
-        self._record_event(
-            job_id,
-            "script_locked",
-            stage=JobStage.SCRIPT_LOCKED.value,
-            run_events=run_events,
-            warn_count=linter_report.warn_count,
-        )
 
-        # 3. Reconcile stale reservations -> build semantic audio blocks -> check CAS -> pre-flight.
         await asyncio.to_thread(self.container.ledger.reconcile_stale_reservations)
         run_model_id = (spec.audio_config.model_id or "").strip()
-        stitching_eligible = bool(opts.stitch_prosody and supports_request_stitching(run_model_id))
+        stitching_eligible = bool(
+            ctx.opts.stitch_prosody and supports_request_stitching(run_model_id)
+        )
         blocks = await asyncio.to_thread(
-            build_semantic_audio_blocks,
-            spec,
-            stitch_body_context=stitching_eligible,
+            build_semantic_audio_blocks, spec, stitch_body_context=stitching_eligible
         )
         cached_keys = await asyncio.to_thread(
             lambda: {b.cache_key for b in blocks if self.container.cas.has(b.cache_key)}
@@ -1245,116 +1109,78 @@ class ModularPipelineRunner:
             self.container.ledger.estimate_project_preflight,
             blocks,
             cached_keys,
-            promo_mult=opts.promo_mult,
-            project_id=project_id,
+            promo_mult=ctx.opts.promo_mult,
+            project_id=ctx.project_id,
         )
         uncached_credits = int(preflight["total_estimated_credits"])
 
-        # 4. Enforce Zero Autonomous Spend Guard & preflight feasibility BEFORE any spend.
-        if not opts.dry_run and uncached_credits > opts.expected_max_credits:
+        if not ctx.opts.dry_run and uncached_credits > ctx.opts.expected_max_credits:
             msg = (
                 f"Estimated credits ({uncached_credits}) exceed operator "
-                f"expected_max_credits ({opts.expected_max_credits})"
+                f"expected_max_credits ({ctx.opts.expected_max_credits})"
             )
-            await self._persist_step_async(
-                job_id,
+            budget_details = {
+                "credits_estimated": uncached_credits,
+                "expected_max_credits": ctx.opts.expected_max_credits,
+            }
+            await self._checkpoint_stage(
+                ctx,
                 "budget_guard",
                 JobStage.FAILED,
-                {
-                    "reason": "expected_max_credits_exceeded",
-                    "credits_estimated": uncached_credits,
-                    "expected_max_credits": opts.expected_max_credits,
-                },
-            )
-            self._record_event(
-                job_id,
                 "budget_guard_rejected",
-                stage=JobStage.FAILED.value,
-                run_events=run_events,
-                credits_estimated=uncached_credits,
-                expected_max_credits=opts.expected_max_credits,
+                {"reason": "expected_max_credits_exceeded", **budget_details},
             )
             raise PipelineExecutionError(
                 msg,
                 status_code=409,
                 code="expected_max_credits_exceeded",
-                details={
-                    "credits_estimated": uncached_credits,
-                    "expected_max_credits": opts.expected_max_credits,
-                },
+                details=budget_details,
             )
 
-        if not opts.dry_run and not preflight["can_proceed"]:
+        if not ctx.opts.dry_run and not preflight["can_proceed"]:
             reasons = list(preflight.get("reasons") or [])
             if preflight.get("kill_switch_active") and preflight.get("uncached_count", 0) > 0:
                 exc_ks = KillSwitchActiveError(
                     "Synthesis kill-switch is active; refusing to reserve credits"
                 )
-                await self._persist_step_async(
-                    job_id,
+                await self._checkpoint_stage(
+                    ctx,
                     "preflight",
                     JobStage.FAILED,
-                    {
-                        "reason": "kill_switch_active",
-                        "reasons": reasons,
-                    },
-                )
-                self._record_event(
-                    job_id,
                     "credit_governor_rejected",
-                    stage=JobStage.FAILED.value,
-                    run_events=run_events,
+                    {"reason": "kill_switch_active", "reasons": reasons},
                     error_type=type(exc_ks).__name__,
                     error=str(exc_ks),
                 )
                 raise exc_ks
             msg = f"Preflight rejected: {'; '.join(reasons) or 'quota cap exceeded'}"
-            await self._persist_step_async(
-                job_id,
+            await self._checkpoint_stage(
+                ctx,
                 "preflight",
                 JobStage.FAILED,
-                {
-                    "reason": "preflight_rejected",
-                    "reasons": reasons,
-                },
-            )
-            self._record_event(
-                job_id,
                 "preflight_rejected",
-                stage=JobStage.FAILED.value,
-                run_events=run_events,
-                reasons=reasons,
+                {"reason": "preflight_rejected", "reasons": reasons},
             )
             raise PipelineExecutionError(
-                msg,
-                status_code=409,
-                code="preflight_rejected",
-                details={"reasons": reasons},
+                msg, status_code=409, code="preflight_rejected", details={"reasons": reasons}
             )
 
-        # Contract 4 (pre-TTS): Validate media assets BEFORE paid cloud TTS so invalid media
-        # can never burn ElevenLabs credits.
+        # Contract 4 (pre-TTS): Validate media assets BEFORE paid cloud TTS.
         media_plugins_used, media_validations = await asyncio.to_thread(
             self._validate_media_assets, spec
         )
         invalid_media = [item for item in media_validations if item.get("valid") is False]
         if invalid_media:
-            await self._persist_step_async(
-                job_id,
+            await self._checkpoint_stage(
+                ctx,
                 "media_ready",
                 JobStage.FAILED,
+                "media_validation_failed",
                 {
                     "reason": "media_validation_failed",
                     "invalid_count": len(invalid_media),
                     "invalid_assets": invalid_media,
                 },
-            )
-            self._record_event(
-                job_id,
-                "media_validation_failed",
-                stage=JobStage.FAILED.value,
-                run_events=run_events,
-                invalid_count=len(invalid_media),
             )
             raise PipelineExecutionError(
                 f"Media asset validation failed for {len(invalid_media)} asset(s)",
@@ -1363,150 +1189,171 @@ class ModularPipelineRunner:
                 details={"invalid_assets": invalid_media},
             )
 
-        await self._persist_step_async(
-            job_id,
+        await self._checkpoint_stage(
+            ctx,
             "media_ready",
             JobStage.MEDIA_READY,
+            "media_ready",
             {
                 "media_plugins": media_plugins_used,
                 "validated_assets": len(media_validations),
             },
         )
-        self._record_event(
-            job_id,
-            "media_ready",
-            stage=JobStage.MEDIA_READY.value,
-            run_events=run_events,
-            validated_assets=len(media_validations),
+
+        return _PreflightState(
+            spec=spec,
+            brand_kit=brand_kit,
+            ad_campaign=ad_campaign,
+            linter_report=linter_report,
+            stitching_eligible=stitching_eligible,
+            blocks=blocks,
+            cached_keys=cached_keys,
+            uncached_credits=uncached_credits,
+            media_plugins_used=media_plugins_used,
+            media_validations=media_validations,
         )
 
-        # 5. Emit BEFORE_TTS_SPEND hook and process every semantic audio block.
-        before_tts_payload, errs = await self.container.hooks.emit(
+    async def _run_tts_and_align_phase(
+        self,
+        ctx: _RunContext,
+        preflight: _PreflightState,
+        *,
+        synthesizer: Callable[..., Any] | None,
+    ) -> _TtsAlignState:
+        """Phase 2: Parallel or stitched TTS synthesis, multi-block alignment, and atempo sync."""
+        await self._emit_hook(
             HookEvent.BEFORE_TTS_SPEND,
             {
-                "job_id": job_id,
-                "project_id": project_id,
-                "dry_run": opts.dry_run,
-                "blocks_total": len(blocks),
-                "blocks_cached": len(cached_keys),
-                "credits_estimated": uncached_credits,
-                "expected_max_credits": opts.expected_max_credits,
+                "dry_run": ctx.opts.dry_run,
+                "blocks_total": len(preflight.blocks),
+                "blocks_cached": len(preflight.cached_keys),
+                "credits_estimated": preflight.uncached_credits,
+                "expected_max_credits": ctx.opts.expected_max_credits,
             },
-        )
-        hook_errors.extend(redact_value(errs))
-        self._record_event(
-            job_id,
-            f"hook.{HookEvent.BEFORE_TTS_SPEND.value}",
-            stage=JobStage.SCRIPT_LOCKED.value,
-            run_events=run_events,
-            hook_event=HookEvent.BEFORE_TTS_SPEND.value,
-            payload=before_tts_payload,
+            ctx=ctx,
+            stage=JobStage.SCRIPT_LOCKED,
         )
 
-        voice_provider = self._resolve_voice_provider(spec.audio_config.voice_provider)
-        default_ext = _sanitize_cas_ext(str(spec.extensions.get("output_format", "flac")))
+        voice_provider = self._resolve_voice_provider(preflight.spec.audio_config.voice_provider)
+        default_ext = _sanitize_cas_ext(
+            str(preflight.spec.extensions.get("output_format", "flac"))
+        )
 
-        blocks_cached = 0
-        blocks_synthesized = 0
-        credits_spent = 0
-        block_artifacts: list[dict[str, Any]] = []
-
-        use_parallel_tts = (not opts.dry_run) and (not stitching_eligible)
-
-        if use_parallel_tts:
+        block_results: list[tuple[dict[str, Any], bool, int]] = []
+        if (not ctx.opts.dry_run) and (not preflight.stitching_eligible):
             tasks = [
                 asyncio.create_task(
                     self._process_audio_block(
-                        job_id=job_id,
-                        project_id=project_id,
+                        ctx=ctx,
                         block=block,
-                        spec=spec,
-                        opts=opts,
+                        spec=preflight.spec,
                         voice_provider=voice_provider,
                         default_ext=default_ext,
                         synthesizer=synthesizer,
-                        run_events=run_events,
-                        hook_errors=hook_errors,
                         previous_request_ids=None,
                     )
                 )
-                for block in blocks
+                for block in preflight.blocks
             ]
             try:
-                parallel_results = await asyncio.gather(*tasks)
+                block_results = list(await asyncio.gather(*tasks))
             except BaseException:
                 for task in tasks:
                     if not task.done():
                         task.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
-
-            for artifact, was_cached, block_spent in parallel_results:
-                block_artifacts.append(artifact)
-                if was_cached:
-                    blocks_cached += 1
-                elif not opts.dry_run:
-                    blocks_synthesized += 1
-                    credits_spent += block_spent
         else:
             body_request_ids: list[str] = []
-            for block in blocks:
-                if (
-                    not opts.dry_run
-                    and stitching_eligible
-                    and not block.is_hook_block
-                    and body_request_ids
-                ):
-                    prev_ids: list[str] | None = list(body_request_ids[-3:])
-                else:
-                    prev_ids = None
-
-                artifact, was_cached, block_spent = await self._process_audio_block(
-                    job_id=job_id,
-                    project_id=project_id,
+            for block in preflight.blocks:
+                prev_ids: list[str] | None = (
+                    list(body_request_ids[-3:])
+                    if (
+                        not ctx.opts.dry_run
+                        and preflight.stitching_eligible
+                        and not block.is_hook_block
+                        and body_request_ids
+                    )
+                    else None
+                )
+                res = await self._process_audio_block(
+                    ctx=ctx,
                     block=block,
-                    spec=spec,
-                    opts=opts,
+                    spec=preflight.spec,
                     voice_provider=voice_provider,
                     default_ext=default_ext,
                     synthesizer=synthesizer,
-                    run_events=run_events,
-                    hook_errors=hook_errors,
                     previous_request_ids=prev_ids,
                 )
-                block_artifacts.append(artifact)
-                if was_cached:
-                    blocks_cached += 1
-                elif not opts.dry_run:
-                    blocks_synthesized += 1
-                    credits_spent += block_spent
-
+                block_results.append(res)
                 # Keep Hook block strictly isolated; chain Body request_ids only.
-                if stitching_eligible and not block.is_hook_block:
-                    block_req_id = str(artifact.get("request_id") or "").strip()
+                if preflight.stitching_eligible and not block.is_hook_block:
+                    block_req_id = str(res[0].get("request_id") or "").strip()
                     if block_req_id:
                         body_request_ids.append(block_req_id)
 
-        # 6. Emit BEFORE_COMPOSE_LAYERS with dynamic extra_overlays -> compile -> AFTER
-        # outside the single-heavy-stage lock so hooks never block heavy workers.
-        before_compose_payload, errs = await self.container.hooks.emit(
+        block_artifacts: list[dict[str, Any]] = []
+        blocks_cached = 0
+        blocks_synthesized = 0
+        credits_spent = 0
+        for artifact, was_cached, block_spent in block_results:
+            block_artifacts.append(artifact)
+            if was_cached:
+                blocks_cached += 1
+            elif not ctx.opts.dry_run:
+                blocks_synthesized += 1
+                credits_spent += block_spent
+
+        async with self._maybe_heavy_lock(dry_run=ctx.opts.dry_run):
+            aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
+            word_timeline = await asyncio.to_thread(
+                self._align_all_blocks,
+                ctx.project_id,
+                preflight.spec,
+                block_artifacts,
+                aligner_plugin,
+            )
+            await self._checkpoint_stage(
+                ctx,
+                "align",
+                JobStage.ALIGNED,
+                "aligned",
+                {
+                    "aligner_id": aligner_plugin.manifest.id,
+                    "word_count": len(word_timeline.words),
+                    "total_duration_ms": word_timeline.total_duration_ms,
+                },
+            )
+            word_timeline = _rescale_word_timeline_for_atempo(
+                word_timeline, preflight.spec.audio_config.post_atempo
+            )
+
+        return _TtsAlignState(
+            voice_provider=voice_provider,
+            aligner_plugin=aligner_plugin,
+            block_artifacts=block_artifacts,
+            blocks_cached=blocks_cached,
+            blocks_synthesized=blocks_synthesized,
+            credits_spent=credits_spent,
+            word_timeline=word_timeline,
+        )
+
+    async def _run_compose_render_qa_export_phase(
+        self,
+        ctx: _RunContext,
+        preflight: _PreflightState,
+        tts_state: _TtsAlignState,
+    ) -> PipelineRunResult:
+        """Phase 3: Compose layers, audio master, render plan, QA critic, and export disclosure."""
+        before_compose_payload = await self._emit_hook(
             HookEvent.BEFORE_COMPOSE_LAYERS,
             {
-                "job_id": job_id,
-                "project_id": project_id,
-                "brand_kit_id": spec.project_meta.brand_kit_id,
-                "ad_campaign_id": spec.project_meta.ad_campaign_id,
+                "brand_kit_id": preflight.spec.project_meta.brand_kit_id,
+                "ad_campaign_id": preflight.spec.project_meta.ad_campaign_id,
                 "extra_overlays": [],
             },
-        )
-        hook_errors.extend(redact_value(errs))
-        self._record_event(
-            job_id,
-            f"hook.{HookEvent.BEFORE_COMPOSE_LAYERS.value}",
-            stage=JobStage.MEDIA_READY.value,
-            run_events=run_events,
-            hook_event=HookEvent.BEFORE_COMPOSE_LAYERS.value,
-            payload=before_compose_payload,
+            ctx=ctx,
+            stage=JobStage.MEDIA_READY,
         )
 
         raw_extra_overlays = before_compose_payload.get("extra_overlays") or []
@@ -1518,13 +1365,14 @@ class ModularPipelineRunner:
                 elif isinstance(item, dict):
                     injected_overlays.append(OverlayLayerSpec.model_validate(item))
 
-        effective_spec = spec.model_copy(
+        effective_spec = preflight.spec.model_copy(
             update={
-                "custom_overlays": [*spec.custom_overlays, *injected_overlays],
-                "project_meta": spec.project_meta.model_copy(
+                "custom_overlays": [*preflight.spec.custom_overlays, *injected_overlays],
+                "project_meta": preflight.spec.project_meta.model_copy(
                     update={
                         "clean_plate_export": (
-                            spec.project_meta.clean_plate_export or opts.include_clean_plate
+                            preflight.spec.project_meta.clean_plate_export
+                            or ctx.opts.include_clean_plate
                         )
                     }
                 ),
@@ -1534,31 +1382,19 @@ class ModularPipelineRunner:
         composition_graph = await asyncio.to_thread(
             self.container.compositor.compile,
             effective_spec,
-            brand_kit=brand_kit,
-            ad_campaign=ad_campaign,
+            brand_kit=preflight.brand_kit,
+            ad_campaign=preflight.ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
         )
-
-        after_compose_payload, errs = await self.container.hooks.emit(
+        await self._emit_hook(
             HookEvent.AFTER_COMPOSE_LAYERS,
             {
-                "job_id": job_id,
-                "project_id": project_id,
                 "layer_count": len(composition_graph.layers),
-                "auto_paid_placement_triggered": (
-                    composition_graph.auto_paid_placement_triggered
-                ),
+                "auto_paid_placement_triggered": composition_graph.auto_paid_placement_triggered,
                 "injected_overlay_count": len(injected_overlays),
             },
-        )
-        hook_errors.extend(redact_value(errs))
-        self._record_event(
-            job_id,
-            f"hook.{HookEvent.AFTER_COMPOSE_LAYERS.value}",
-            stage=JobStage.MEDIA_READY.value,
-            run_events=run_events,
-            hook_event=HookEvent.AFTER_COMPOSE_LAYERS.value,
-            payload=after_compose_payload,
+            ctx=ctx,
+            stage=JobStage.MEDIA_READY,
         )
 
         director_plugin: Any = self.container.registry.resolve(PluginKind.DIRECTOR)
@@ -1575,37 +1411,8 @@ class ModularPipelineRunner:
             descriptor["safe_zone_violations"] = list(resolved_layer.safe_zone_violations)
             overlay_descriptors.append(descriptor)
 
-        # Heavy alignment, audio mastering & render preparation serialized under heavy lock.
-        async with self._maybe_heavy_lock(dry_run=opts.dry_run):
-            # Contract 3: Multi-block Alignment (WordTimelineV1 across EVERY block)
-            aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
-            word_timeline = await asyncio.to_thread(
-                self._align_all_blocks,
-                project_id,
-                spec,
-                block_artifacts,
-                aligner_plugin,
-            )
-            await self._persist_step_async(
-                job_id,
-                "align",
-                JobStage.ALIGNED,
-                {
-                    "aligner_id": aligner_plugin.manifest.id,
-                    "word_count": len(word_timeline.words),
-                    "total_duration_ms": word_timeline.total_duration_ms,
-                },
-            )
-            self._record_event(
-                job_id,
-                "aligned",
-                stage=JobStage.ALIGNED.value,
-                run_events=run_events,
-                aligner_id=aligner_plugin.manifest.id,
-                word_count=len(word_timeline.words),
-            )
-
-            # 7. Resolve AUDIO_MASTER, RENDER, QA_CRITIC & EXPORT plugins.
+        # Heavy audio mastering & render preparation serialized under heavy lock.
+        async with self._maybe_heavy_lock(dry_run=ctx.opts.dry_run):
             audio_master_plugin: Any = self.container.registry.resolve(PluginKind.AUDIO_MASTER)
             audio_filtergraph: list[str] = await asyncio.to_thread(
                 _call_with_supported_kwargs,
@@ -1614,8 +1421,8 @@ class ModularPipelineRunner:
                 ad_duck_windows=composition_graph.audio_duck_windows,
             )
 
-            master_audio_path = render_dir / "master_audio.m4a"
-            output_video_path = render_dir / f"{project_id}.mp4"
+            master_audio_path = ctx.render_dir / "master_audio.m4a"
+            output_video_path = ctx.render_dir / f"{ctx.project_id}.mp4"
 
             render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
             ffmpeg_args: list[str] = await asyncio.to_thread(
@@ -1634,19 +1441,19 @@ class ModularPipelineRunner:
                     code="forbidden_ffmpeg_flag",
                 )
 
-            chrome_sandbox_flags: list[str] = []
             build_chrome_flags = getattr(render_plugin, "build_chrome_sandbox_flags", None)
-            if callable(build_chrome_flags):
-                chrome_sandbox_flags = list(
-                    build_chrome_flags(render_port=self.container.settings.port)
-                )
+            chrome_sandbox_flags = (
+                list(build_chrome_flags(render_port=self.container.settings.port))
+                if callable(build_chrome_flags)
+                else []
+            )
 
             hook_ab_plan: dict[str, Any] | None = None
-            if opts.include_hook_ab:
-                hook_mp4 = render_dir / "hook_variant.mp4"
-                body_mp4 = render_dir / "body_shared.mp4"
-                spliced_mp4 = render_dir / f"{project_id}.hook_ab.mp4"
-                concat_path = render_dir / "hook_ab.concat.txt"
+            if ctx.opts.include_hook_ab:
+                hook_mp4 = ctx.render_dir / "hook_variant.mp4"
+                body_mp4 = ctx.render_dir / "body_shared.mp4"
+                spliced_mp4 = ctx.render_dir / f"{ctx.project_id}.hook_ab.mp4"
+                concat_path = ctx.render_dir / "hook_ab.concat.txt"
                 splice_fn = getattr(render_plugin, "build_hook_ab_splice_args", None)
                 manifest_fn = getattr(render_plugin, "format_concat_manifest", None)
                 hook_ab_plan = {
@@ -1658,10 +1465,7 @@ class ModularPipelineRunner:
                     ),
                     "ffmpeg_splice_args": (
                         splice_fn(
-                            hook_mp4,
-                            body_mp4,
-                            spliced_mp4,
-                            concat_list_path=concat_path,
+                            hook_mp4, body_mp4, spliced_mp4, concat_list_path=concat_path
                         )
                         if callable(splice_fn)
                         else []
@@ -1672,30 +1476,27 @@ class ModularPipelineRunner:
             qa_critic_report = await asyncio.to_thread(
                 qa_plugin.evaluate, effective_spec, composition_graph
             )
-            qa_passed = bool(linter_report.passed and qa_critic_report.passed)
+            qa_passed = bool(preflight.linter_report.passed and qa_critic_report.passed)
 
             export_plugin: Any = self.container.registry.resolve(PluginKind.EXPORT)
             export_manifest = await asyncio.to_thread(
                 export_plugin.build_export_manifest, effective_spec, composition_graph
             )
 
-            word_timeline = _rescale_word_timeline_for_atempo(
-                word_timeline, effective_spec.audio_config.post_atempo
-            )
             total_frames = max(
                 1,
                 round((composition_graph.total_duration_ms / 1000.0) * composition_graph.fps),
             )
-            timeline_dump = word_timeline.model_dump()
+            timeline_dump = tts_state.word_timeline.model_dump()
             assets_map = await asyncio.to_thread(
                 self._build_assets_map, composition_graph, effective_spec
             )
 
             render_bundle: dict[str, Any] = {
                 "schema_version": "1.0",
-                "job_id": job_id,
-                "project_id": project_id,
-                "dry_run": opts.dry_run,
+                "job_id": ctx.job_id,
+                "project_id": ctx.project_id,
+                "dry_run": ctx.opts.dry_run,
                 "composition_graph": composition_graph.model_dump(),
                 "timeline": timeline_dump,
                 "word_timeline": timeline_dump,
@@ -1714,7 +1515,7 @@ class ModularPipelineRunner:
                 "style_pack_id": effective_spec.project_meta.style_pack_id,
                 "typography_pack_id": effective_spec.project_meta.typography_pack_id,
                 "beats": [b.model_dump() for b in effective_spec.beats],
-                "audio_blocks": block_artifacts,
+                "audio_blocks": tts_state.block_artifacts,
                 "overlay_descriptors": overlay_descriptors,
                 "audio_master_filtergraph": audio_filtergraph,
                 "audio_duck_windows": composition_graph.audio_duck_windows,
@@ -1724,23 +1525,23 @@ class ModularPipelineRunner:
                     "audio_master": str(master_audio_path),
                     "video_mp4": str(output_video_path),
                     "clean_plate_mp4": (
-                        str(render_dir / f"{project_id}.clean_plate.mp4")
+                        str(ctx.render_dir / f"{ctx.project_id}.clean_plate.mp4")
                         if effective_spec.project_meta.clean_plate_export
                         else None
                     ),
                 },
                 "hook_ab_plan": hook_ab_plan,
-                "media_validations": media_validations,
+                "media_validations": preflight.media_validations,
                 "director_handoff": director_handoff,
                 "qa": {
-                    "linter": linter_report.model_dump(),
+                    "linter": preflight.linter_report.model_dump(),
                     "critic": qa_critic_report.model_dump(),
                 },
                 "plugins": {
                     "director": director_plugin.manifest.id,
-                    "voice": voice_provider.manifest.id,
-                    "aligner": aligner_plugin.manifest.id,
-                    "media": media_plugins_used,
+                    "voice": tts_state.voice_provider.manifest.id,
+                    "aligner": tts_state.aligner_plugin.manifest.id,
+                    "media": preflight.media_plugins_used,
                     "overlay": sorted({str(d["plugin_id"]) for d in overlay_descriptors}),
                     "audio_master": audio_master_plugin.manifest.id,
                     "render": render_plugin.manifest.id,
@@ -1749,150 +1550,106 @@ class ModularPipelineRunner:
                 },
             }
 
-        # 8. Emit BEFORE_RENDER, AFTER_RENDER, BEFORE_EXPORT hooks and finalize stage.
-        before_render_payload, errs = await self.container.hooks.emit(
+        await self._emit_hook(
             HookEvent.BEFORE_RENDER,
             {
-                "job_id": job_id,
-                "project_id": project_id,
-                "dry_run": opts.dry_run,
+                "dry_run": ctx.opts.dry_run,
                 "total_frames": total_frames,
                 "overlay_count": len(overlay_descriptors),
             },
+            ctx=ctx,
+            stage=JobStage.MEDIA_READY,
         )
-        hook_errors.extend(redact_value(errs))
-        self._record_event(
-            job_id,
-            f"hook.{HookEvent.BEFORE_RENDER.value}",
-            stage=JobStage.MEDIA_READY.value,
-            run_events=run_events,
-            hook_event=HookEvent.BEFORE_RENDER.value,
-            payload=before_render_payload,
-        )
-
-        await self._persist_step_async(
-            job_id,
+        await self._checkpoint_stage(
+            ctx,
             "render",
             JobStage.RENDERED,
+            "rendered",
             {
                 "render_plugin": render_plugin.manifest.id,
                 "total_frames": total_frames,
-                "dry_run": opts.dry_run,
+                "dry_run": ctx.opts.dry_run,
             },
         )
-        self._record_event(
-            job_id,
-            "rendered",
-            stage=JobStage.RENDERED.value,
-            run_events=run_events,
-            render_plugin=render_plugin.manifest.id,
-            total_frames=total_frames,
-        )
-
-        await self._persist_step_async(
-            job_id,
+        await self._checkpoint_stage(
+            ctx,
             "master",
             JobStage.MASTERED,
+            "mastered",
             {
                 "audio_master_plugin": audio_master_plugin.manifest.id,
                 "filter_count": len(audio_filtergraph),
             },
         )
-        self._record_event(
-            job_id,
-            "mastered",
-            stage=JobStage.MASTERED.value,
-            run_events=run_events,
-            audio_master_plugin=audio_master_plugin.manifest.id,
-        )
-
-        after_render_payload, errs = await self.container.hooks.emit(
+        await self._emit_hook(
             HookEvent.AFTER_RENDER,
-            {
-                "job_id": job_id,
-                "project_id": project_id,
-                "dry_run": opts.dry_run,
-                "output_video": str(output_video_path),
-            },
+            {"dry_run": ctx.opts.dry_run, "output_video": str(output_video_path)},
+            ctx=ctx,
+            stage=JobStage.MASTERED,
         )
-        hook_errors.extend(redact_value(errs))
-        self._record_event(
-            job_id,
-            f"hook.{HookEvent.AFTER_RENDER.value}",
-            stage=JobStage.MASTERED.value,
-            run_events=run_events,
-            hook_event=HookEvent.AFTER_RENDER.value,
-            payload=after_render_payload,
-        )
-
-        before_export_payload, errs = await self.container.hooks.emit(
+        await self._emit_hook(
             HookEvent.BEFORE_EXPORT,
             {
-                "job_id": job_id,
-                "project_id": project_id,
-                "dry_run": opts.dry_run,
+                "dry_run": ctx.opts.dry_run,
                 "clean_plate_export": effective_spec.project_meta.clean_plate_export,
                 "export_plugin": export_plugin.manifest.id,
             },
-        )
-        hook_errors.extend(redact_value(errs))
-        self._record_event(
-            job_id,
-            f"hook.{HookEvent.BEFORE_EXPORT.value}",
-            stage=JobStage.MASTERED.value,
-            run_events=run_events,
-            hook_event=HookEvent.BEFORE_EXPORT.value,
-            payload=before_export_payload,
+            ctx=ctx,
+            stage=JobStage.MASTERED,
         )
 
         if not qa_passed:
             final_stage = JobStage.FAILED
-        elif opts.dry_run:
+        elif ctx.opts.dry_run:
             final_stage = JobStage.QA_PASS
         else:
             final_stage = JobStage.EXPORTED
 
-        await self._persist_step_async(
-            job_id,
+        # Persist write-only YouTube/C2PA/EU Art. 50 disclosure state on live export only.
+        disclosure_persisted = False
+        if not ctx.opts.dry_run and qa_passed:
+            await asyncio.to_thread(
+                self.container.db.upsert_disclosure_record,
+                effective_spec.project_meta.id,
+                youtube_contains_synthetic_media=(
+                    effective_spec.disclosure.requires_youtube_synthetic_label()
+                ),
+                c2pa_applied=bool(effective_spec.disclosure.c2pa_explicit_opt_in),
+                eu_ai_act_art50=bool(effective_spec.disclosure.eu_ai_act_art50_enabled),
+            )
+            disclosure_persisted = True
+        export_manifest["disclosure_persisted"] = disclosure_persisted
+
+        await self._checkpoint_stage(
+            ctx,
             "finalize",
             final_stage,
+            "pipeline_completed",
             {
-                "dry_run": opts.dry_run,
+                "dry_run": ctx.opts.dry_run,
                 "qa_passed": qa_passed,
-                "blocks_total": len(blocks),
-                "blocks_cached": blocks_cached,
-                "blocks_synthesized": blocks_synthesized,
-                "credits_estimated": uncached_credits,
-                "credits_spent": credits_spent,
+                "disclosure_persisted": disclosure_persisted,
+                "blocks_total": len(preflight.blocks),
+                "blocks_cached": tts_state.blocks_cached,
+                "blocks_synthesized": tts_state.blocks_synthesized,
+                "credits_estimated": preflight.uncached_credits,
+                "credits_spent": tts_state.credits_spent,
             },
         )
-        self._record_event(
-            job_id,
-            "pipeline_completed",
-            stage=final_stage.value,
-            run_events=run_events,
-            qa_passed=qa_passed,
-            blocks_total=len(blocks),
-            blocks_cached=blocks_cached,
-            blocks_synthesized=blocks_synthesized,
-            credits_estimated=uncached_credits,
-            credits_spent=credits_spent,
-        )
-
         await asyncio.to_thread(
             self.container.db.append_audit_log,
             "system",
             "pipeline_run",
-            target=project_id,
+            target=ctx.project_id,
             detail={
-                "job_id": job_id,
+                "job_id": ctx.job_id,
                 "final_stage": final_stage.value,
-                "dry_run": opts.dry_run,
-                "credits_spent": credits_spent,
+                "dry_run": ctx.opts.dry_run,
+                "credits_spent": tts_state.credits_spent,
             },
         )
 
-        if not qa_passed and not opts.dry_run:
+        if not qa_passed and not ctx.opts.dry_run:
             qa_errors = [i.model_dump() for i in qa_critic_report.issues if i.severity == "ERROR"]
             raise PipelineExecutionError(
                 "QA critic failed; refusing live export",
@@ -1902,19 +1659,45 @@ class ModularPipelineRunner:
             )
 
         return PipelineRunResult(
-            job_id=job_id,
-            project_id=project_id,
+            job_id=ctx.job_id,
+            project_id=ctx.project_id,
             final_stage=final_stage,
-            dry_run=opts.dry_run,
+            dry_run=ctx.opts.dry_run,
             qa_passed=qa_passed,
-            blocks_total=len(blocks),
-            blocks_cached=blocks_cached,
-            blocks_synthesized=blocks_synthesized,
-            credits_estimated=uncached_credits,
-            credits_spent=credits_spent,
+            blocks_total=len(preflight.blocks),
+            blocks_cached=tts_state.blocks_cached,
+            blocks_synthesized=tts_state.blocks_synthesized,
+            credits_estimated=preflight.uncached_credits,
+            credits_spent=tts_state.credits_spent,
             composition_graph=composition_graph,
             render_bundle=render_bundle,
             export_manifest=export_manifest,
-            hook_errors=hook_errors,
-            events=run_events,
+            hook_errors=ctx.hook_errors,
+            events=ctx.run_events,
         )
+
+    async def run(
+        self,
+        project_id: str,
+        options: PipelineRunOptions | None = None,
+        *,
+        synthesizer: Callable[..., Any] | None = None,
+    ) -> PipelineRunResult:
+        """Execute the full 9-contract modular pipeline with budget safety and CAS resume."""
+        opts = options or PipelineRunOptions()
+        job_id = (opts.job_id or "").strip() or f"job_{uuid.uuid4().hex[:12]}"
+        if not _SAFE_JOB_ID_RE.match(job_id):
+            raise PipelineExecutionError(
+                f"Invalid job_id '{job_id}': must match ^[A-Za-z0-9_-]{{1,64}}$",
+                status_code=422,
+                code="invalid_job_id",
+            )
+        ctx = _RunContext(
+            job_id=job_id,
+            project_id=project_id,
+            opts=opts,
+            render_dir=self._resolve_render_dir(project_id, job_id),
+        )
+        preflight = await self._run_lint_and_preflight_phase(ctx)
+        tts_state = await self._run_tts_and_align_phase(ctx, preflight, synthesizer=synthesizer)
+        return await self._run_compose_render_qa_export_phase(ctx, preflight, tts_state)
