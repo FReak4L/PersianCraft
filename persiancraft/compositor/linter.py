@@ -808,7 +808,11 @@ class ProjectLinter:
         self, spec: ProjectSpecV1, issues: list[LinterIssue], *, live_run: bool = False
     ) -> None:
         """R23: list-type scenes without their content would render template sample data."""
-        for beat in spec.beats:
+        candidates: list[tuple[str, Any]] = [(beat.id, beat) for beat in spec.beats]
+        for v_idx, variant in enumerate(spec.hook_variants):
+            for beat in variant:
+                candidates.append((f"hook_variant[{v_idx}].{beat.id}", beat))
+        for beat_label, beat in candidates:
             missing = missing_scene_content(beat.scene_type, beat.scene_props)
             if missing is None:
                 continue
@@ -816,9 +820,9 @@ class ProjectLinter:
                 LinterIssue(
                     rule_id="R23_SCENE_CONTENT_MISSING",
                     severity="ERROR" if live_run else "WARN",
-                    beat_id=beat.id,
+                    beat_id=beat_label,
                     message=(
-                        f"Beat '{beat.id}' uses scene '{beat.scene_type}' without {missing}, so "
+                        f"Beat '{beat_label}' uses scene '{beat.scene_type}' without {missing}, so "
                         "it would show the template's sample content. Add "
                         f"{SCENE_CONTENT_HINTS[beat.scene_type]}, or use scene_type "
                         "kinetic_typo for a text-only beat."
@@ -867,7 +871,9 @@ class ProjectLinter:
                     severity="ERROR" if live_run else "WARN",
                     message=(
                         "Project requires YouTube synthetic media label, but "
-                        "disclosure.studio_disclosure_confirmed is False."
+                        "disclosure.studio_disclosure_confirmed is False. "
+                        "Set disclosure.studio_disclosure_confirmed=true after confirming "
+                        "YouTube synthetic-media disclosure."
                     ),
                 )
             )

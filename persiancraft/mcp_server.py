@@ -626,12 +626,15 @@ class PersianCraftMcpToolset:
         project_id: str,
         *,
         aspect_ratio: AspectRatio | None = None,
+        live_run: bool = True,
     ) -> dict[str, Any]:
         """Check a saved project with the deterministic linter, as a live run would (no spend).
 
         Args:
             project_id: Id returned by project_create_or_update.
             aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
+            live_run: When True (default), treat live blockers (R11/R23) as ERROR; set False
+                for draft-only WARN mode.
 
         Returns:
             {ok, passed, qa_report{issues[{rule_id, severity, beat_id, message}]}}.
@@ -653,7 +656,7 @@ class PersianCraftMcpToolset:
                 brand_kit=brand_kit,
                 ad_campaign=ad_campaign,
                 safe_zones_path=self.container.safe_zones_path(),
-                live_run=True,
+                live_run=live_run,
             )
         except Exception as exc:
             return self._exception_to_error(exc)

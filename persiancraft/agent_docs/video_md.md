@@ -59,14 +59,15 @@ Each bullet is `- key: value`. Only these keys exist:
 | `scene_props` | inline JSON object for the scene (see below) | none |
 | `asset_refs`, `tasl_attributions`, `sfx_cues`, `puppet_state`, `beat_overlays` | inline JSON (advanced) | none |
 
-### Useful `scene_props` per scene (all optional)
+### Useful `scene_props` per scene (required where marked)
 
 | scene_type | keys |
 |---|---|
-| `whiteboard_stroke` | `title`, `steps: [{"label","caption"}]` (max 4) |
-| `data_kpi_chart` | `headline`, `value`, `prefix`, `suffix`, `unit`, `decimals`, `bars: [{"label","value","highlight"}]` |
+| `whiteboard_stroke` | `title`, `steps: [{"label","caption"}]` (max 4, **required**) |
+| `data_kpi_chart` | `headline`, `value`, `prefix`, `suffix`, `unit`, `decimals`, `bars: [{"label","value","highlight"}]` (`bars` or `value`/`kpi_value` **required**) |
 | `product_showcase` | `title`, `tagline`, `price`, `badge`, `cta`, `specs: [{"label","value"}]` (max 4) |
-| `split_compare` | `slot_a`/`slot_b: {"title","badge","points":[...]}`, `divider_label` |
+| `split_compare` | `slot_a`/`slot_b: {"title","badge","points":[...]}`, `divider_label` (**required**) |
+| `code_walkthrough` | `code` or `lines: [...]`, `language`, `title`, `callout` (`code`/`lines` **required**) |
 | `comic_drama` | `headline`, `speaker`, `sfx_text`, `panels: [{"caption","speaker","sfx_text","tone"}]` |
 | `photo_kenburns` | `headline`, `caption`, `credit` (images only via declared assets) |
 | `kinetic_typo` | `headline`, `text`, `highlight_words: [...]` |
@@ -91,12 +92,12 @@ Every repair is listed in `input_repairs` in the `project_create_or_update` resu
 3. Keep each caption to one short line. Put long explanation in `tts`, not in `display`.
 4. Write numbers in `display` with Persian digits; in `tts` you may spell them out.
 5. Audio tags such as `[excited]` belong in `tts` only, at most two per beat.
-8. Scenes `whiteboard_stroke`, `data_kpi_chart` and `split_compare` need their content in
-   `scene_props` on **every** beat that uses them (steps, bars or a KPI value, two compare slots).
-   Without it the beat would show the template's sample data, so lint returns
-   `R23_SCENE_CONTENT_MISSING`. For a text-only beat use `- scene_type: kinetic_typo`.
 6. Never invent ids: take capsule, tone and scene ids from `catalog_list`.
 7. Give every new project its own `id` (ASCII, e.g. `sky_blue_explainer`).
+8. Scenes `whiteboard_stroke`, `data_kpi_chart`, `split_compare` and `code_walkthrough` need
+   their content in `scene_props` on **every** beat that uses them (steps, bars or a KPI value,
+   two compare slots, or code/lines). Without it the beat would show the template's sample data,
+   so lint returns `R23_SCENE_CONTENT_MISSING`. For a text-only beat use `- scene_type: kinetic_typo`.
 
 ## Examples (one per capsule; each parses and lints without errors)
 
