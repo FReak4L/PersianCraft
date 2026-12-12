@@ -9,7 +9,11 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from persiancraft.core.capsules import GenreCapsuleV1, load_genre_capsule
+from persiancraft.core.capsules import (
+    REGISTERED_SCENE_TYPES,
+    GenreCapsuleV1,
+    load_genre_capsule,
+)
 from persiancraft.core.domain import (
     ASPECT_RATIO_DIMENSIONS,
     AudioConfigSpec,
@@ -24,6 +28,7 @@ from persiancraft.core.domain import (
     SfxCue,
     TaslAttribution,
 )
+from persiancraft.core.persian_tones import PERSIAN_TONE_PRESETS, apply_tone_to_audio_config
 from persiancraft.core.security import SecurityViolationError, reject_line_break_spoofing
 from persiancraft.core.strict_input import repair_persian_text, suggest
 
@@ -166,6 +171,23 @@ _DEFAULT_TYPOGRAPHY_PACK_ID: str = str(ProjectMeta.model_fields["typography_pack
 _DEFAULT_DURATION_BAND: str = str(ProjectMeta.model_fields["duration_band"].default)
 _DEFAULT_BEAT_SPEAKER_ID: str = str(BeatSpec.model_fields["speaker_id"].default)
 _DEFAULT_BEAT_CAMERA_PRESET: str = str(BeatSpec.model_fields["camera_preset"].default)
+
+
+_TONE_AUDIO_FIELDS: tuple[str, ...] = ("model_id", "stability", "similarity_boost", "post_atempo")
+
+
+def _apply_tone_defaults(cfg: AudioConfigSpec, tone_id: str, notes: list[str]) -> AudioConfigSpec:
+    """Fill voice settings from the tone preset unless the author set them explicitly."""
+    toned = apply_tone_to_audio_config(cfg, tone_id)
+    updates = {
+        field: getattr(toned, field)
+        for field in _TONE_AUDIO_FIELDS
+        if field not in cfg.model_fields_set and getattr(toned, field) != getattr(cfg, field)
+    }
+    if updates:
+        notes.append(f"tone '{tone_id}' applied to audio_config: {', '.join(sorted(updates))}")
+        return cfg.model_copy(update=updates)
+    return cfg
 
 
 def _repair_beat_text(beat: BeatSpec, where: str, notes: list[str]) -> BeatSpec:
@@ -771,6 +793,17 @@ class MarkdownVideoDirector:
             except ValidationError as exc:
                 raise ValueError(f"Invalid VIDEO.md audio_config: {exc}") from exc
 
+        tone_id = extensions.get("tone_id")
+        if isinstance(tone_id, str):
+            if tone_id not in PERSIAN_TONE_PRESETS:
+                hint = suggest(tone_id, set(PERSIAN_TONE_PRESETS), {})
+                tip = f" Did you mean '{hint}'?" if hint else ""
+                raise ValueError(
+                    f"Unknown tone_id '{tone_id}'.{tip} "
+                    f"Known tones: {', '.join(sorted(PERSIAN_TONE_PRESETS))}."
+                )
+            audio_config = _apply_tone_defaults(audio_config, tone_id, notes)
+
         disclosure = DisclosureProfile()
         if "disclosure" in frontmatter and frontmatter["disclosure"] not in (None, ""):
             raw_disclosure = _parse_json_dict(frontmatter["disclosure"], "disclosure")
@@ -801,6 +834,13 @@ class MarkdownVideoDirector:
             beat = self._build_beat_spec(raw_beat, idx=idx, capsule=capsule)
             if beat.id in seen_ids:
                 raise ValueError(f"Duplicate beat IDs are not allowed: {beat.id!r}")
+            if beat.scene_type not in REGISTERED_SCENE_TYPES:
+                hint = suggest(beat.scene_type, set(REGISTERED_SCENE_TYPES), {})
+                tip = f" Did you mean '{hint}'?" if hint else ""
+                raise ValueError(
+                    f"Beat '{beat.id}' has unknown scene_type '{beat.scene_type}'.{tip} "
+                    f"Known scenes: {', '.join(sorted(REGISTERED_SCENE_TYPES))}."
+                )
             seen_ids.add(beat.id)
             beats.append(beat)
 

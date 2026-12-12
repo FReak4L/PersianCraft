@@ -50,6 +50,7 @@ from persiancraft.core.security import (
     redact_value,
     register_runtime_secret,
 )
+from persiancraft.core.strict_input import prepare_project_input
 from persiancraft.core.themes import list_theme_packs
 from persiancraft.pipeline.preview_queue import FileQueuePreviewDispatcher
 from persiancraft.pipeline.runner import (
@@ -562,19 +563,22 @@ class PersianCraftMcpToolset:
             )
 
         director = self._get_markdown_director()
+        input_repairs: list[str] = []
         try:
             if video_md is not None:
-                spec = await asyncio.to_thread(
-                    director.parse_video_md,
+                spec, input_repairs = await asyncio.to_thread(
+                    director.parse_video_md_with_report,
                     video_md,
                     project_id=project_id,
                     capsule_id=capsule_id,
                     config_dir=self.container.settings.resolved_config_dir(),
                 )
-            elif isinstance(spec_json, str):
-                spec = ProjectSpecV1.model_validate_json(spec_json)
-            elif isinstance(spec_json, dict):
-                spec = ProjectSpecV1.model_validate(spec_json)
+            elif isinstance(spec_json, (str, dict)):
+                raw_spec = json.loads(spec_json) if isinstance(spec_json, str) else spec_json
+                if not isinstance(raw_spec, dict):
+                    raise ValueError("spec_json must decode to a JSON object.")
+                prepared, input_repairs = prepare_project_input(raw_spec)
+                spec = ProjectSpecV1.model_validate(prepared)
             else:
                 return self._error_response(
                     "invalid_input",
@@ -606,6 +610,7 @@ class PersianCraftMcpToolset:
                 "genre_capsule_id": spec.extensions.get("genre_capsule_id"),
                 "require_hero_approval": bool(spec.extensions.get("require_hero_approval")),
                 "hero_approved": bool(spec.extensions.get("hero_approved")),
+                "input_repairs": input_repairs,
                 "video_md": dumped_md,
             }
         )
