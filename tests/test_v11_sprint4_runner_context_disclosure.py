@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -285,7 +288,7 @@ async def test_live_export_persists_disclosure_record_while_dry_run_and_failed_q
     assert record is not None
     assert record["project_id"] == "proj_disc_live"
     assert record["youtube_contains_synthetic_media"] == 1
-    assert record["c2pa_applied"] == 1
+    assert record["c2pa_applied"] == 0
     assert record["eu_ai_act_art50"] == 1
 
     # Exempt creator clone with EU Art. 50 off persists zeros accurately.
@@ -439,3 +442,371 @@ async def test_decomposed_runner_preserves_exact_hook_order(tmp_path: Path) -> N
         HookEvent.AFTER_RENDER,
         HookEvent.BEFORE_EXPORT,
     ]
+
+
+async def test_get_project_readable_when_references_deleted_while_execution_routes_fail_fast(
+    tmp_path: Path,
+) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        container: StudioContainer = app.state.container
+        spec = _seed_project(
+            container,
+            project_id="proj_deleted_refs",
+            brand_kit_id="bk_temp_01",
+            ad_campaign_id="ad_temp_01",
+            seed_brand_kit=True,
+            seed_ad_campaign=True,
+        )
+        assert container.db.delete_brand_kit("bk_temp_01") is True
+        assert container.db.delete_ad_campaign("ad_temp_01") is True
+
+        # Direct container read with require_references=False succeeds for operator repair.
+        loaded_spec, loaded_bk, loaded_ad = container.load_project_context(
+            "proj_deleted_refs", require_references=False
+        )
+        assert loaded_spec.project_meta.id == "proj_deleted_refs"
+        assert loaded_spec.project_meta.brand_kit_id == "bk_temp_01"
+        assert loaded_bk is None
+        assert loaded_ad is None
+
+        # GET /api/v1/projects/{id} stays readable (200) even when refs were deleted.
+        r_get = client.get("/api/v1/projects/proj_deleted_refs")
+        assert r_get.status_code == 200
+        assert r_get.json()["project"]["project_meta"]["brand_kit_id"] == "bk_temp_01"
+
+        # Execution routes still fail-fast with 422.
+        for endpoint in ("compose", "lint", "preflight", "export-plan"):
+            r_exec = client.post(f"/api/v1/projects/proj_deleted_refs/{endpoint}")
+            assert r_exec.status_code == 422
+            assert "brand_kit_id" in r_exec.json()["detail"]
+
+        runner = ModularPipelineRunner(container)
+        with pytest.raises(PipelineExecutionError) as exc_run:
+            await runner.run("proj_deleted_refs", PipelineRunOptions(dry_run=True))
+        assert exc_run.value.status_code == 422
+        assert exc_run.value.code == "missing_project_reference"
+
+        # Operator repairs stored project by clearing deleted refs via PUT.
+        repaired = spec.model_copy(
+            update={
+                "project_meta": spec.project_meta.model_copy(
+                    update={"brand_kit_id": None, "ad_campaign_id": None}
+                ),
+                "disclosure": spec.disclosure.model_copy(
+                    update={"has_paid_product_placement": False}
+                ),
+            }
+        )
+        r_put = client.put("/api/v1/projects/proj_deleted_refs", json=repaired.model_dump())
+        assert r_put.status_code == 200
+        assert client.post("/api/v1/projects/proj_deleted_refs/lint").status_code == 200
+
+
+def test_whitespace_brand_kit_and_ad_campaign_ids_normalized_to_none(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        container: StudioContainer = app.state.container
+        spec = _seed_project(container, project_id="proj_blank_refs")
+
+        blank_payload = spec.model_dump()
+        blank_payload["project_meta"]["brand_kit_id"] = "   \t "
+        blank_payload["project_meta"]["ad_campaign_id"] = ""
+
+        r_put = client.put("/api/v1/projects/proj_blank_refs", json=blank_payload)
+        assert r_put.status_code == 200
+        assert r_put.json()["project"]["project_meta"]["brand_kit_id"] is None
+        assert r_put.json()["project"]["project_meta"]["ad_campaign_id"] is None
+
+        row = container.db.get_project("proj_blank_refs")
+        assert row is not None
+        assert row["brand_kit_id"] is None
+        assert row["ad_campaign_id"] is None
+        assert client.post("/api/v1/projects/proj_blank_refs/lint").status_code == 200
+
+        # Legacy DB row with whitespace refs directly in spec_json also normalizes on load.
+        legacy_spec = spec.model_copy(
+            update={
+                "project_meta": spec.project_meta.model_copy(
+                    update={
+                        "id": "proj_legacy_blank",
+                        "brand_kit_id": "   ",
+                        "ad_campaign_id": "\t",
+                    }
+                )
+            }
+        )
+        container.db.upsert_project(
+            project_id="proj_legacy_blank",
+            title=legacy_spec.project_meta.title,
+            status=legacy_spec.project_meta.status.value,
+            spec_json=legacy_spec.model_dump_json(),
+            brand_kit_id="   ",
+            ad_campaign_id="\t",
+        )
+        loaded_spec, bk, ad = container.load_project_context("proj_legacy_blank")
+        assert loaded_spec.project_meta.brand_kit_id is None
+        assert loaded_spec.project_meta.ad_campaign_id is None
+        assert bk is None
+        assert ad is None
+
+
+async def test_compose_hooks_precede_alignment_in_events_and_run_even_if_alignment_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    _seed_project(container, project_id="proj_compose_before_align")
+    runner = ModularPipelineRunner(container)
+
+    res = await runner.run(
+        "proj_compose_before_align",
+        PipelineRunOptions(dry_run=True, job_id="job_compose_align_order"),
+    )
+    event_names = [ev["event"] for ev in res.events]
+    idx_before_compose = event_names.index("hook.before_compose_layers")
+    idx_after_compose = event_names.index("hook.after_compose_layers")
+    idx_aligned = event_names.index("aligned")
+    idx_before_render = event_names.index("hook.before_render")
+    assert idx_before_compose < idx_after_compose < idx_aligned < idx_before_render
+    assert res.events[idx_before_compose]["stage"] == JobStage.MEDIA_READY.value
+    assert res.events[idx_after_compose]["stage"] == JobStage.MEDIA_READY.value
+    assert res.events[idx_aligned]["stage"] == JobStage.ALIGNED.value
+
+    # Even if alignment raises, compose hooks MUST have already executed.
+    compose_events_seen: list[HookEvent] = []
+    for ev in (HookEvent.BEFORE_COMPOSE_LAYERS, HookEvent.AFTER_COMPOSE_LAYERS):
+        def _make_spy(event: HookEvent) -> Any:
+            def _spy(payload: dict[str, Any]) -> dict[str, Any]:
+                compose_events_seen.append(event)
+                return payload
+
+            return _spy
+
+        container.hooks.subscribe(ev, f"spy_fail_align_{ev.value}", _make_spy(ev), priority=10)
+
+    def _boom_align(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("forced alignment failure")
+
+    monkeypatch.setattr(runner, "_align_all_blocks", _boom_align)
+    with pytest.raises(RuntimeError, match="forced alignment failure"):
+        await runner.run(
+            "proj_compose_before_align",
+            PipelineRunOptions(dry_run=True, job_id="job_align_boom"),
+        )
+    assert compose_events_seen == [
+        HookEvent.BEFORE_COMPOSE_LAYERS,
+        HookEvent.AFTER_COMPOSE_LAYERS,
+    ]
+
+
+async def test_live_export_disclosure_and_finalize_commit_atomically_and_cancel_safely(
+    tmp_path: Path,
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    _seed_project(
+        container,
+        project_id="proj_atomic_rollback",
+        disclosure=DisclosureProfile(
+            voice_provenance=VoiceProvenance.STOCK_AI,
+            studio_disclosure_confirmed=True,
+        ),
+    )
+
+    # 1. Force second statement (job_steps) to fail via UNIQUE idempotency_key collision ->
+    # disclosure_records MUST roll back atomically.
+    container.db.upsert_job_step(
+        job_id="other_job",
+        step_key="finalize",
+        stage=JobStage.EXPORTED.value,
+        idempotency_key="shared_idem_collision",
+        payload={"ok": True},
+    )
+    with pytest.raises(sqlite3.IntegrityError):
+        container.db.finalize_live_export_with_disclosure(
+            project_id="proj_atomic_rollback",
+            youtube_contains_synthetic_media=True,
+            c2pa_applied=False,
+            eu_ai_act_art50=False,
+            job_id="job_rollback_01",
+            step_key="finalize",
+            stage=JobStage.EXPORTED.value,
+            idempotency_key="shared_idem_collision",
+            payload={"dry_run": False},
+        )
+    assert container.db.get_disclosure_record("proj_atomic_rollback") is None
+    assert container.db.get_job_steps("job_rollback_01") == []
+
+    # 2. Cancel runner while atomic finalize waits on an external SQLite writer lock ->
+    # disclosure record and finalize EXPORTED step MUST commit atomically together.
+    _seed_project(
+        container,
+        project_id="proj_atomic_cancel",
+        disclosure=DisclosureProfile(
+            voice_provenance=VoiceProvenance.STOCK_AI,
+            studio_disclosure_confirmed=True,
+        ),
+    )
+    lock_acquired = threading.Event()
+    release_lock = threading.Event()
+    before_export_hit = asyncio.Event()
+
+    def _hold_writer_lock() -> None:
+        conn = sqlite3.connect(str(container.db.db_path), timeout=5.0, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            lock_acquired.set()
+            release_lock.wait(timeout=5.0)
+            conn.execute("ROLLBACK")
+        finally:
+            conn.close()
+
+    locker_thread: threading.Thread | None = None
+
+    def _on_before_export(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal locker_thread
+        locker_thread = threading.Thread(target=_hold_writer_lock, daemon=True)
+        locker_thread.start()
+        assert lock_acquired.wait(timeout=3.0)
+        before_export_hit.set()
+        return payload
+
+    container.hooks.subscribe(
+        HookEvent.BEFORE_EXPORT, "test_lock_before_finalize", _on_before_export, priority=10
+    )
+
+    runner = ModularPipelineRunner(container)
+    run_task = asyncio.create_task(
+        runner.run(
+            "proj_atomic_cancel",
+            PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_atomic_cancel"),
+            synthesizer=_dummy_synth,
+        )
+    )
+    await asyncio.wait_for(before_export_hit.wait(), timeout=5.0)
+    await asyncio.sleep(0.05)  # allow finalize_live_export_with_disclosure thread to block on lock
+    run_task.cancel()
+    await asyncio.sleep(0.05)
+    release_lock.set()
+    if locker_thread is not None:
+        locker_thread.join(timeout=3.0)
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    disc = container.db.get_disclosure_record("proj_atomic_cancel")
+    steps = {s["step_key"]: s for s in container.db.get_job_steps("job_atomic_cancel")}
+    finalize_step = steps.get("finalize")
+    # Disclosure and EXPORTED finalize step must be strictly consistent (both committed together).
+    assert (disc is not None) == (
+        finalize_step is not None and finalize_step["stage"] == JobStage.EXPORTED.value
+    )
+    assert disc is not None
+    assert finalize_step is not None and finalize_step["stage"] == JobStage.EXPORTED.value
+
+
+async def test_disclosure_upsert_and_live_rerun_preserve_external_video_id_and_submitted_at(
+    tmp_path: Path,
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    _seed_project(
+        container,
+        project_id="proj_preserve_yt_meta",
+        disclosure=DisclosureProfile(
+            voice_provenance=VoiceProvenance.STOCK_AI,
+            studio_disclosure_confirmed=True,
+            eu_ai_act_art50_enabled=True,
+        ),
+    )
+
+    initial = container.db.upsert_disclosure_record(
+        "proj_preserve_yt_meta",
+        youtube_contains_synthetic_media=True,
+        c2pa_applied=False,
+        eu_ai_act_art50=False,
+        external_video_id="yt_vid_abc123",
+        submitted_at="2026-06-01T12:00:00+00:00",
+    )
+    assert initial["external_video_id"] == "yt_vid_abc123"
+    assert initial["submitted_at"] == "2026-06-01T12:00:00+00:00"
+
+    # Direct upsert with omitted/None external_video_id & submitted_at preserves existing values.
+    updated = container.db.upsert_disclosure_record(
+        "proj_preserve_yt_meta",
+        youtube_contains_synthetic_media=True,
+        c2pa_applied=False,
+        eu_ai_act_art50=True,
+    )
+    assert updated["eu_ai_act_art50"] == 1
+    assert updated["external_video_id"] == "yt_vid_abc123"
+    assert updated["submitted_at"] == "2026-06-01T12:00:00+00:00"
+
+    # Live pipeline rerun MUST NOT wipe YouTube submission metadata.
+    runner = ModularPipelineRunner(container)
+    res = await runner.run(
+        "proj_preserve_yt_meta",
+        PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_preserve_meta"),
+        synthesizer=_dummy_synth,
+    )
+    assert res.final_stage == JobStage.EXPORTED
+    after_rerun = container.db.get_disclosure_record("proj_preserve_yt_meta")
+    assert after_rerun is not None
+    assert after_rerun["external_video_id"] == "yt_vid_abc123"
+    assert after_rerun["submitted_at"] == "2026-06-01T12:00:00+00:00"
+
+    # Explicit non-None values still update them.
+    replaced = container.db.upsert_disclosure_record(
+        "proj_preserve_yt_meta",
+        youtube_contains_synthetic_media=True,
+        external_video_id="yt_vid_xyz999",
+        submitted_at="2026-06-02T15:30:00+00:00",
+    )
+    assert replaced["external_video_id"] == "yt_vid_xyz999"
+    assert replaced["submitted_at"] == "2026-06-02T15:30:00+00:00"
+
+
+async def test_c2pa_applied_recorded_only_when_export_manifest_confirms_embedding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    container = build_container(_make_settings(tmp_path))
+    _seed_project(
+        container,
+        project_id="proj_c2pa_truthful",
+        disclosure=DisclosureProfile(
+            voice_provenance=VoiceProvenance.OWN_CLONE,
+            c2pa_explicit_opt_in=True,
+        ),
+    )
+    runner = ModularPipelineRunner(container)
+
+    # Default export adapter only emits inject_c2pa instruction -> c2pa_applied MUST be 0.
+    res_plan_only = await runner.run(
+        "proj_c2pa_truthful",
+        PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_c2pa_plan"),
+        synthesizer=_dummy_synth,
+    )
+    assert res_plan_only.export_manifest["c2pa_policy"]["inject_c2pa"] is True
+    rec_plan = container.db.get_disclosure_record("proj_c2pa_truthful")
+    assert rec_plan is not None
+    assert rec_plan["c2pa_applied"] == 0
+
+    # When actual C2PA embedding confirms success via export_manifest["c2pa_applied"]=True -> 1.
+    from persiancraft.core.domain import PluginKind
+
+    export_plugin: Any = container.registry.resolve(PluginKind.EXPORT)
+    orig_build = export_plugin.build_export_manifest
+
+    def _build_with_embedded_c2pa(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        manifest = dict(orig_build(*args, **kwargs))
+        manifest["c2pa_applied"] = True
+        return manifest
+
+    monkeypatch.setattr(export_plugin, "build_export_manifest", _build_with_embedded_c2pa)
+    res_embedded = await runner.run(
+        "proj_c2pa_truthful",
+        PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_c2pa_embedded"),
+        synthesizer=_dummy_synth,
+    )
+    assert res_embedded.final_stage == JobStage.EXPORTED
+    rec_embedded = container.db.get_disclosure_record("proj_c2pa_truthful")
+    assert rec_embedded is not None
+    assert rec_embedded["c2pa_applied"] == 1

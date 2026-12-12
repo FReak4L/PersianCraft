@@ -15,6 +15,7 @@ from persiancraft.core.container import (
     MissingProjectReferenceError,
     ProjectNotFoundError,
     StudioContainer,
+    normalize_project_references,
 )
 from persiancraft.core.domain import (
     AdCampaignSpec,
@@ -46,10 +47,13 @@ class PersianPreviewRequest(BaseModel):
 
 
 def _load_project_context(
-    container: StudioContainer, project_id: str
+    container: StudioContainer,
+    project_id: str,
+    *,
+    require_references: bool = True,
 ) -> tuple[ProjectSpecV1, BrandKitSpec | None, AdCampaignSpec | None]:
     try:
-        return container.load_project_context(project_id)
+        return container.load_project_context(project_id, require_references=require_references)
     except ProjectNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Project not found"
@@ -84,6 +88,7 @@ def upsert_project(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Path project_id must match spec.project_meta.id",
         )
+    spec = normalize_project_references(spec)
     container.db.upsert_project(
         project_id=spec.project_meta.id,
         title=spec.project_meta.title,
@@ -102,7 +107,7 @@ def get_project(
     container: ContainerDep,
     _op: OperatorDep,
 ) -> dict:
-    spec, _, _ = _load_project_context(container, project_id)
+    spec, _, _ = _load_project_context(container, project_id, require_references=False)
     return {"project": spec.model_dump()}
 
 

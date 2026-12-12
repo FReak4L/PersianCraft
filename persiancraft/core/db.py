@@ -541,19 +541,7 @@ class Database:
     # ------------------------------------------------------------------
     # Compliance Disclosure Records CRUD (YouTube write-only synthetic media)
     # ------------------------------------------------------------------
-    def upsert_disclosure_record(
-        self,
-        project_id: str,
-        *,
-        youtube_contains_synthetic_media: bool,
-        c2pa_applied: bool = False,
-        eu_ai_act_art50: bool = False,
-        external_video_id: str | None = None,
-        submitted_at: str | None = None,
-    ) -> dict[str, Any]:
-        """Persist or update write-only YouTube/C2PA/EU Art. 50 disclosure metadata."""
-        return self._upsert_and_fetch(
-            """
+    _DISCLOSURE_UPSERT_SQL = """
             INSERT INTO disclosure_records(
                 project_id,
                 youtube_contains_synthetic_media,
@@ -567,10 +555,39 @@ class Database:
                 youtube_contains_synthetic_media = excluded.youtube_contains_synthetic_media,
                 c2pa_applied = excluded.c2pa_applied,
                 eu_ai_act_art50 = excluded.eu_ai_act_art50,
-                external_video_id = excluded.external_video_id,
-                submitted_at = excluded.submitted_at,
+                external_video_id = COALESCE(
+                    excluded.external_video_id, disclosure_records.external_video_id
+                ),
+                submitted_at = COALESCE(
+                    excluded.submitted_at, disclosure_records.submitted_at
+                ),
                 updated_at = excluded.updated_at
-            """,
+            """
+
+    _JOB_STEP_UPSERT_SQL = """
+            INSERT INTO job_steps(
+                job_id, step_key, stage, idempotency_key, payload_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id, step_key) DO UPDATE SET
+                stage = excluded.stage,
+                idempotency_key = excluded.idempotency_key,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at
+            """
+
+    def upsert_disclosure_record(
+        self,
+        project_id: str,
+        *,
+        youtube_contains_synthetic_media: bool,
+        c2pa_applied: bool = False,
+        eu_ai_act_art50: bool = False,
+        external_video_id: str | None = None,
+        submitted_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Persist or update write-only YouTube/C2PA/EU Art. 50 disclosure metadata."""
+        return self._upsert_and_fetch(
+            self._DISCLOSURE_UPSERT_SQL,
             (
                 project_id,
                 1 if youtube_contains_synthetic_media else 0,
@@ -583,6 +600,55 @@ class Database:
             "SELECT * FROM disclosure_records WHERE project_id = ?",
             (project_id,),
         )
+
+    def finalize_live_export_with_disclosure(
+        self,
+        *,
+        project_id: str,
+        youtube_contains_synthetic_media: bool,
+        c2pa_applied: bool = False,
+        eu_ai_act_art50: bool = False,
+        job_id: str,
+        step_key: str,
+        stage: str,
+        idempotency_key: str,
+        payload: dict[str, Any] | None = None,
+        external_video_id: str | None = None,
+        submitted_at: str | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Atomically persist disclosure metadata and export finalize job step in one txn."""
+        now = utc_now_iso()
+        payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False) if payload else None
+        with self.transaction(immediate=True) as conn:
+            conn.execute(
+                self._DISCLOSURE_UPSERT_SQL,
+                (
+                    project_id,
+                    1 if youtube_contains_synthetic_media else 0,
+                    1 if c2pa_applied else 0,
+                    1 if eu_ai_act_art50 else 0,
+                    external_video_id,
+                    submitted_at,
+                    now,
+                ),
+            )
+            conn.execute(
+                self._JOB_STEP_UPSERT_SQL,
+                (job_id, step_key, stage, idempotency_key, payload_json, now),
+            )
+            disclosure_row = dict(
+                conn.execute(
+                    "SELECT * FROM disclosure_records WHERE project_id = ?",
+                    (project_id,),
+                ).fetchone()
+            )
+            step_row = dict(
+                conn.execute(
+                    "SELECT * FROM job_steps WHERE job_id = ? AND step_key = ?",
+                    (job_id, step_key),
+                ).fetchone()
+            )
+            return disclosure_row, step_row
 
     def get_disclosure_record(self, project_id: str) -> dict[str, Any] | None:
         """Retrieve a persisted disclosure record by project_id."""
@@ -873,16 +939,7 @@ class Database:
     ) -> dict[str, Any]:
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False) if payload else None
         return self._upsert_and_fetch(
-            """
-            INSERT INTO job_steps(
-                job_id, step_key, stage, idempotency_key, payload_json, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            ON CONFLICT(job_id, step_key) DO UPDATE SET
-                stage = excluded.stage,
-                idempotency_key = excluded.idempotency_key,
-                payload_json = excluded.payload_json,
-                updated_at = excluded.updated_at
-            """,
+            self._JOB_STEP_UPSERT_SQL,
             (job_id, step_key, stage, idempotency_key, payload_json, utc_now_iso()),
             "SELECT * FROM job_steps WHERE job_id = ? AND step_key = ?",
             (job_id, step_key),

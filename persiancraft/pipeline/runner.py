@@ -292,14 +292,12 @@ class _PreflightState:
 
 
 @dataclass
-class _TtsAlignState:
+class _TtsPhaseState:
     voice_provider: Any
-    aligner_plugin: Any
     block_artifacts: list[dict[str, Any]]
     blocks_cached: int
     blocks_synthesized: int
     credits_spent: int
-    word_timeline: WordTimelineV1
 
 
 class ModularPipelineRunner:
@@ -1213,14 +1211,14 @@ class ModularPipelineRunner:
             media_validations=media_validations,
         )
 
-    async def _run_tts_and_align_phase(
+    async def _run_tts_phase(
         self,
         ctx: _RunContext,
         preflight: _PreflightState,
         *,
         synthesizer: Callable[..., Any] | None,
-    ) -> _TtsAlignState:
-        """Phase 2: Parallel or stitched TTS synthesis, multi-block alignment, and atempo sync."""
+    ) -> _TtsPhaseState:
+        """Phase 2: Parallel or stitched TTS synthesis with CAS hit/commit accounting."""
         await self._emit_hook(
             HookEvent.BEFORE_TTS_SPEND,
             {
@@ -1304,47 +1302,21 @@ class ModularPipelineRunner:
                 blocks_synthesized += 1
                 credits_spent += block_spent
 
-        async with self._maybe_heavy_lock(dry_run=ctx.opts.dry_run):
-            aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
-            word_timeline = await asyncio.to_thread(
-                self._align_all_blocks,
-                ctx.project_id,
-                preflight.spec,
-                block_artifacts,
-                aligner_plugin,
-            )
-            await self._checkpoint_stage(
-                ctx,
-                "align",
-                JobStage.ALIGNED,
-                "aligned",
-                {
-                    "aligner_id": aligner_plugin.manifest.id,
-                    "word_count": len(word_timeline.words),
-                    "total_duration_ms": word_timeline.total_duration_ms,
-                },
-            )
-            word_timeline = _rescale_word_timeline_for_atempo(
-                word_timeline, preflight.spec.audio_config.post_atempo
-            )
-
-        return _TtsAlignState(
+        return _TtsPhaseState(
             voice_provider=voice_provider,
-            aligner_plugin=aligner_plugin,
             block_artifacts=block_artifacts,
             blocks_cached=blocks_cached,
             blocks_synthesized=blocks_synthesized,
             credits_spent=credits_spent,
-            word_timeline=word_timeline,
         )
 
     async def _run_compose_render_qa_export_phase(
         self,
         ctx: _RunContext,
         preflight: _PreflightState,
-        tts_state: _TtsAlignState,
+        tts_state: _TtsPhaseState,
     ) -> PipelineRunResult:
-        """Phase 3: Compose layers, audio master, render plan, QA critic, and export disclosure."""
+        """Phase 3: Compose layers, align, audio master, render plan, QA critic, and export."""
         before_compose_payload = await self._emit_hook(
             HookEvent.BEFORE_COMPOSE_LAYERS,
             {
@@ -1411,8 +1383,28 @@ class ModularPipelineRunner:
             descriptor["safe_zone_violations"] = list(resolved_layer.safe_zone_violations)
             overlay_descriptors.append(descriptor)
 
-        # Heavy audio mastering & render preparation serialized under heavy lock.
+        # Heavy alignment, audio mastering & render preparation serialized under heavy lock.
         async with self._maybe_heavy_lock(dry_run=ctx.opts.dry_run):
+            aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
+            word_timeline = await asyncio.to_thread(
+                self._align_all_blocks,
+                ctx.project_id,
+                preflight.spec,
+                tts_state.block_artifacts,
+                aligner_plugin,
+            )
+            await self._checkpoint_stage(
+                ctx,
+                "align",
+                JobStage.ALIGNED,
+                "aligned",
+                {
+                    "aligner_id": aligner_plugin.manifest.id,
+                    "word_count": len(word_timeline.words),
+                    "total_duration_ms": word_timeline.total_duration_ms,
+                },
+            )
+
             audio_master_plugin: Any = self.container.registry.resolve(PluginKind.AUDIO_MASTER)
             audio_filtergraph: list[str] = await asyncio.to_thread(
                 _call_with_supported_kwargs,
@@ -1483,11 +1475,14 @@ class ModularPipelineRunner:
                 export_plugin.build_export_manifest, effective_spec, composition_graph
             )
 
+            word_timeline = _rescale_word_timeline_for_atempo(
+                word_timeline, effective_spec.audio_config.post_atempo
+            )
             total_frames = max(
                 1,
                 round((composition_graph.total_duration_ms / 1000.0) * composition_graph.fps),
             )
-            timeline_dump = tts_state.word_timeline.model_dump()
+            timeline_dump = word_timeline.model_dump()
             assets_map = await asyncio.to_thread(
                 self._build_assets_map, composition_graph, effective_spec
             )
@@ -1540,7 +1535,7 @@ class ModularPipelineRunner:
                 "plugins": {
                     "director": director_plugin.manifest.id,
                     "voice": tts_state.voice_provider.manifest.id,
-                    "aligner": tts_state.aligner_plugin.manifest.id,
+                    "aligner": aligner_plugin.manifest.id,
                     "media": preflight.media_plugins_used,
                     "overlay": sorted({str(d["plugin_id"]) for d in overlay_descriptors}),
                     "audio_master": audio_master_plugin.manifest.id,
@@ -1605,37 +1600,62 @@ class ModularPipelineRunner:
         else:
             final_stage = JobStage.EXPORTED
 
-        # Persist write-only YouTube/C2PA/EU Art. 50 disclosure state on live export only.
-        disclosure_persisted = False
-        if not ctx.opts.dry_run and qa_passed:
-            await asyncio.to_thread(
-                self.container.db.upsert_disclosure_record,
-                effective_spec.project_meta.id,
-                youtube_contains_synthetic_media=(
-                    effective_spec.disclosure.requires_youtube_synthetic_label()
-                ),
-                c2pa_applied=bool(effective_spec.disclosure.c2pa_explicit_opt_in),
-                eu_ai_act_art50=bool(effective_spec.disclosure.eu_ai_act_art50_enabled),
-            )
-            disclosure_persisted = True
+        # Persist write-only YouTube/C2PA/EU Art. 50 disclosure state atomically with finalize
+        # step on live export only, recording c2pa_applied only when actual embedding succeeded.
+        c2pa_applied = bool(export_manifest.get("c2pa_applied", False))
+        disclosure_persisted = not ctx.opts.dry_run and qa_passed
         export_manifest["disclosure_persisted"] = disclosure_persisted
-
-        await self._checkpoint_stage(
-            ctx,
-            "finalize",
-            final_stage,
-            "pipeline_completed",
-            {
-                "dry_run": ctx.opts.dry_run,
-                "qa_passed": qa_passed,
-                "disclosure_persisted": disclosure_persisted,
-                "blocks_total": len(preflight.blocks),
-                "blocks_cached": tts_state.blocks_cached,
-                "blocks_synthesized": tts_state.blocks_synthesized,
-                "credits_estimated": preflight.uncached_credits,
-                "credits_spent": tts_state.credits_spent,
-            },
-        )
+        finalize_payload: dict[str, Any] = {
+            "dry_run": ctx.opts.dry_run,
+            "qa_passed": qa_passed,
+            "disclosure_persisted": disclosure_persisted,
+            "blocks_total": len(preflight.blocks),
+            "blocks_cached": tts_state.blocks_cached,
+            "blocks_synthesized": tts_state.blocks_synthesized,
+            "credits_estimated": preflight.uncached_credits,
+            "credits_spent": tts_state.credits_spent,
+        }
+        if disclosure_persisted:
+            safe_finalize_payload = redact_value(finalize_payload)
+            finalize_task: asyncio.Task[tuple[dict[str, Any], dict[str, Any]]] = (
+                asyncio.create_task(
+                    asyncio.to_thread(
+                        self.container.db.finalize_live_export_with_disclosure,
+                        project_id=effective_spec.project_meta.id,
+                        youtube_contains_synthetic_media=(
+                            effective_spec.disclosure.requires_youtube_synthetic_label()
+                        ),
+                        c2pa_applied=c2pa_applied,
+                        eu_ai_act_art50=bool(effective_spec.disclosure.eu_ai_act_art50_enabled),
+                        job_id=ctx.job_id,
+                        step_key="finalize",
+                        stage=final_stage.value,
+                        idempotency_key=f"{ctx.job_id}:finalize",
+                        payload=safe_finalize_payload,
+                    )
+                )
+            )
+            try:
+                await asyncio.shield(finalize_task)
+            except asyncio.CancelledError:
+                with contextlib.suppress(BaseException):
+                    await _await_uninterruptibly(finalize_task)
+                raise
+            self._record_event(
+                ctx.job_id,
+                "pipeline_completed",
+                stage=final_stage.value,
+                run_events=ctx.run_events,
+                **finalize_payload,
+            )
+        else:
+            await self._checkpoint_stage(
+                ctx,
+                "finalize",
+                final_stage,
+                "pipeline_completed",
+                finalize_payload,
+            )
         await asyncio.to_thread(
             self.container.db.append_audit_log,
             "system",
@@ -1699,5 +1719,5 @@ class ModularPipelineRunner:
             render_dir=self._resolve_render_dir(project_id, job_id),
         )
         preflight = await self._run_lint_and_preflight_phase(ctx)
-        tts_state = await self._run_tts_and_align_phase(ctx, preflight, synthesizer=synthesizer)
+        tts_state = await self._run_tts_phase(ctx, preflight, synthesizer=synthesizer)
         return await self._run_compose_render_qa_export_phase(ctx, preflight, tts_state)

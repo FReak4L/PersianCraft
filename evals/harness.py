@@ -23,6 +23,7 @@ from pydantic import SecretStr
 from persiancraft.api.app import create_app
 from persiancraft.compositor.graph import DEFAULT_SAFE_ZONES, check_safe_zone
 from persiancraft.compositor.linter import ProjectLinter
+from persiancraft.core import security as security_mod
 from persiancraft.core.container import build_container
 from persiancraft.core.db import Database
 from persiancraft.core.domain import (
@@ -43,6 +44,7 @@ from persiancraft.core.security import (
     has_spoofed_line_breaks,
     hash_password,
     reject_line_break_spoofing,
+    set_revocation_store,
 )
 from persiancraft.core.settings import Settings
 from persiancraft.pipeline.runner import (
@@ -498,6 +500,28 @@ def _eval_shekar_diacritic_protection(
     return True, ""
 
 
+def _snapshot_revocation_store() -> Any:
+    """Read the current process-wide revocation store under its lock."""
+    with security_mod._REVOKED_TOKENS_LOCK:
+        return security_mod._REVOCATION_STORE
+
+
+def _has_uts55_field_error(detail: Any, field_name: str) -> bool:
+    """Return True when a 422 JSON detail identifies both `field_name` and a UTS #55 error."""
+    markers = ("uts #55", "line-break", "line break", "spoof", "u+2028", "u+2029", "u+0085")
+    if isinstance(detail, list):
+        for entry in detail:
+            if not isinstance(entry, dict):
+                continue
+            loc_parts = [str(part) for part in entry.get("loc", [])]
+            msg = str(entry.get("msg", "")).lower()
+            if field_name in loc_parts and any(marker in msg for marker in markers):
+                return True
+        return False
+    detail_str = str(detail).lower()
+    return field_name.lower() in detail_str and any(marker in detail_str for marker in markers)
+
+
 def _eval_api_put_project_uts55_spoofing(
     inp: dict[str, Any], exp: dict[str, Any]
 ) -> tuple[bool, str]:
@@ -505,6 +529,7 @@ def _eval_api_put_project_uts55_spoofing(
     title = str(inp.get("title", "تست امنیتی"))
     spoofed_display = str(inp["spoofed_display_text"])
     spoofed_tts = str(inp["spoofed_tts_text"])
+    clean_text = str(inp.get("clean_text", "سلام دنیا این متن امن است"))
     allowed_codes = {int(c) for c in exp.get("allowed_status_codes", [422, 200])}
     forbidden_chars = [str(c) for c in exp.get("forbidden_codepoints", ["\u2028", "\u2029"])]
 
@@ -522,75 +547,107 @@ def _eval_api_put_project_uts55_spoofing(
             admin_username="admin",
             admin_password_hash=password_hash,
             session_secret=SecretStr(session_secret),
+            synthesis_kill_switch=False,
             min_free_disk_gib=0.01,
             min_free_ram_mib=1,
         )
         app = create_app(settings)
+        prev_revocation_store = _snapshot_revocation_store()
         container: Any = None
         try:
             with TestClient(app) as client:
-                container = getattr(app.state, "container", None)
-                login_resp = client.post(
-                    "/api/v1/auth/login",
-                    json={"username": "admin", "password": operator_secret},
-                )
-                if login_resp.status_code != 200:
-                    return False, f"Operator login failed with status {login_resp.status_code}"
-
-                csrf_token = str(login_resp.json().get("csrf_token") or "")
-                session_cookie = client.cookies.get("persiancraft_session")
-                if not csrf_token or not session_cookie:
-                    return False, "Operator login did not yield CSRF token and session cookie"
-
-                payload = {
-                    "schema_version": "1.0",
-                    "project_meta": {
-                        "id": project_id,
-                        "title": title,
-                        "lang": "fa",
-                    },
-                    "beats": [
-                        {
-                            "id": "b0",
-                            "index": 0,
-                            "is_hook": True,
-                            "display_text": spoofed_display,
-                            "tts_text": spoofed_tts,
-                            "target_duration_ms": 2500,
-                            "visual_mode": "vector_motion",
-                        }
-                    ],
-                }
-                put_resp = client.put(
-                    f"/api/v1/projects/{project_id}",
-                    json=payload,
-                    headers={"X-CSRF-Token": csrf_token},
-                )
-                if put_resp.status_code not in allowed_codes:
-                    return (
-                        False,
-                        f"PUT /api/v1/projects/{project_id} returned {put_resp.status_code}, "
-                        f"expected one of {sorted(allowed_codes)}",
+                try:
+                    container = getattr(app.state, "container", None)
+                    login_resp = client.post(
+                        "/api/v1/auth/login",
+                        json={"username": "admin", "password": operator_secret},
                     )
+                    if login_resp.status_code != 200:
+                        return False, f"Operator login failed with status {login_resp.status_code}"
 
-                persisted = (
-                    container.db.get_project(project_id) if container is not None else None
-                )
-                if put_resp.status_code == 422:
-                    if persisted is not None:
-                        return False, "Rejected 422 project payload was unexpectedly persisted"
-                else:
-                    if persisted is None:
-                        return False, "Accepted 200 project payload missing from SQLite"
-                    spec_json = str(persisted["spec_json"])
-                    decoded_str = json.dumps(json.loads(spec_json), ensure_ascii=False)
-                    for ch in forbidden_chars:
-                        if ch in spec_json or ch in decoded_str:
+                    csrf_token = str(login_resp.json().get("csrf_token") or "")
+                    session_cookie = client.cookies.get("persiancraft_session")
+                    if not csrf_token or not session_cookie:
+                        return False, "Operator login did not yield CSRF token and session cookie"
+
+                    probes = (
+                        ("display_text", f"{project_id[:58]}_disp", spoofed_display, clean_text),
+                        ("tts_text", f"{project_id[:59]}_tts", clean_text, spoofed_tts),
+                    )
+                    for field_name, probe_id, display_val, tts_val in probes:
+                        payload = {
+                            "schema_version": "1.0",
+                            "project_meta": {
+                                "id": probe_id,
+                                "title": title,
+                                "lang": "fa",
+                            },
+                            "beats": [
+                                {
+                                    "id": "b0",
+                                    "index": 0,
+                                    "is_hook": True,
+                                    "display_text": display_val,
+                                    "tts_text": tts_val,
+                                    "target_duration_ms": 2500,
+                                    "visual_mode": "vector_motion",
+                                }
+                            ],
+                        }
+                        put_resp = client.put(
+                            f"/api/v1/projects/{probe_id}",
+                            json=payload,
+                            headers={"X-CSRF-Token": csrf_token},
+                        )
+                        if put_resp.status_code not in allowed_codes:
                             return (
                                 False,
-                                f"Persisted spec_json leaked UTS #55 char {ch!r}",
+                                f"PUT /api/v1/projects/{probe_id} ({field_name}) returned "
+                                f"{put_resp.status_code}, expected one of {sorted(allowed_codes)}",
                             )
+
+                        persisted = (
+                            container.db.get_project(probe_id) if container is not None else None
+                        )
+                        if put_resp.status_code == 422:
+                            if persisted is not None:
+                                return (
+                                    False,
+                                    f"Rejected 422 payload ({field_name}) unexpectedly persisted",
+                                )
+                            try:
+                                body = put_resp.json()
+                            except ValueError as exc:
+                                return (
+                                    False,
+                                    f"422 response ({field_name}) was not valid JSON: {exc}",
+                                )
+                            detail = body.get("detail") if isinstance(body, dict) else body
+                            if not _has_uts55_field_error(detail, field_name):
+                                return (
+                                    False,
+                                    f"422 error detail did not identify spoofed field "
+                                    f"{field_name!r} and line-break/UTS #55 violation: {detail!r}",
+                                )
+                        else:
+                            if persisted is None:
+                                return (
+                                    False,
+                                    f"Accepted 200 payload ({field_name}) missing from SQLite",
+                                )
+                            spec_json = str(persisted["spec_json"])
+                            decoded_str = json.dumps(json.loads(spec_json), ensure_ascii=False)
+                            for ch in forbidden_chars:
+                                if ch in spec_json or ch in decoded_str:
+                                    return (
+                                        False,
+                                        f"Persisted spec_json ({field_name}) leaked UTS #55 "
+                                        f"char {ch!r}",
+                                    )
+                finally:
+                    set_revocation_store(prev_revocation_store)
         finally:
+            set_revocation_store(prev_revocation_store)
             if container is not None:
                 close_all = getattr(container.db, "close_all", None)
                 if callable(close_all):
@@ -607,11 +664,17 @@ def _eval_concurrent_credit_ledger_reserve(
 ) -> tuple[bool, str]:
     daily_cap = int(inp.get("daily_cap", 1000))
     max_credits_per_job = int(inp.get("max_credits_per_job", 5000))
+    max_chars_per_request = int(inp.get("max_chars_per_request", 2500))
     reservation_cost = int(inp.get("reservation_cost", 300))
     char_count = int(inp.get("char_count", 100))
     num_threads = int(inp.get("num_threads", 8))
 
-    max_succeeded = int(exp.get("max_succeeded", daily_cap // reservation_cost))
+    if "max_succeeded" in exp:
+        max_succeeded = int(exp["max_succeeded"])
+    elif reservation_cost == 0:
+        max_succeeded = num_threads
+    else:
+        max_succeeded = min(num_threads, daily_cap // reservation_cost)
     expected_rejected = int(exp.get("expected_rejected", num_threads - max_succeeded))
     max_daily = int(exp.get("max_daily_spent_or_reserved", daily_cap))
 
@@ -622,8 +685,10 @@ def _eval_concurrent_credit_ledger_reserve(
             data_dir=root / "data",
             assets_dir=root / "assets",
             backups_dir=root / "backups",
+            max_chars_per_request=max_chars_per_request,
             daily_credit_cap=daily_cap,
             max_credits_per_job=max_credits_per_job,
+            synthesis_kill_switch=False,
             auth_disabled_in_tests=True,
             min_free_disk_gib=0.01,
             min_free_ram_mib=1,
@@ -672,10 +737,10 @@ def _eval_concurrent_credit_ledger_reserve(
                 return False, "Concurrent ledger worker thread timed out"
             if unexpected:
                 return False, f"Unexpected worker errors: {unexpected}"
-            if len(succeeded) > max_succeeded or len(succeeded) < 1:
+            if not (0 <= len(succeeded) <= max_succeeded):
                 return (
                     False,
-                    f"Expected 1..{max_succeeded} succeeded reservations, got {len(succeeded)}",
+                    f"Expected 0..{max_succeeded} succeeded reservations, got {len(succeeded)}",
                 )
             if len(rejected) != expected_rejected or len(succeeded) + len(rejected) != num_threads:
                 return (
@@ -705,6 +770,9 @@ def _eval_cancelled_error_credit_release(
     display_text = str(inp["display_text"])
     tts_text = str(inp["tts_text"])
     expected_max_credits = int(inp.get("expected_max_credits", 500))
+    max_chars_per_request = int(inp.get("max_chars_per_request", 2500))
+    max_credits_per_job = int(inp.get("max_credits_per_job", max(5000, expected_max_credits)))
+    daily_credit_cap = int(inp.get("daily_credit_cap", max(15000, expected_max_credits)))
 
     with tempfile.TemporaryDirectory(prefix="persiancraft_eval_cancel_") as tmp_dir:
         root = Path(tmp_dir)
@@ -714,14 +782,22 @@ def _eval_cancelled_error_credit_release(
             assets_dir=root / "assets",
             backups_dir=root / "backups",
             runtime_profile="6gb_studio",
+            max_chars_per_request=max_chars_per_request,
+            max_credits_per_job=max_credits_per_job,
+            daily_credit_cap=daily_credit_cap,
+            synthesis_kill_switch=False,
             auth_disabled_in_tests=True,
             min_free_disk_gib=0.01,
             min_free_ram_mib=1,
         )
 
         async def _run_cancel_flow() -> tuple[bool, str]:
-            container = build_container(settings)
+            prev_revocation_store = _snapshot_revocation_store()
+            container: Any = None
+            runner_task: asyncio.Task[Any] | None = None
+            synth_wait_task: asyncio.Task[bool] | None = None
             try:
+                container = build_container(settings)
                 spec = ProjectSpecV1(
                     project_meta=ProjectMeta(
                         id=project_id,
@@ -761,7 +837,7 @@ def _eval_cancelled_error_credit_release(
                     await hold_until_cancelled.wait()
                     return b""
 
-                task = asyncio.create_task(
+                runner_task = asyncio.create_task(
                     runner.run(
                         project_id,
                         PipelineRunOptions(
@@ -771,7 +847,33 @@ def _eval_cancelled_error_credit_release(
                         synthesizer=_blocking_synth,
                     )
                 )
-                await asyncio.wait_for(synth_started.wait(), timeout=5.0)
+                synth_wait_task = asyncio.create_task(synth_started.wait())
+                done, _pending = await asyncio.wait(
+                    {synth_wait_task, runner_task},
+                    timeout=5.0,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not synth_wait_task.done():
+                    synth_wait_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await synth_wait_task
+
+                if runner_task in done:
+                    if runner_task.cancelled():
+                        return False, "runner.run() was cancelled before synthesis started"
+                    exc = runner_task.exception()
+                    if exc is not None:
+                        return (
+                            False,
+                            f"runner.run() failed before synthesis started: "
+                            f"{type(exc).__name__}: {exc}",
+                        )
+                    return (
+                        False,
+                        f"runner.run() exited before synthesis started: {runner_task.result()!r}",
+                    )
+                if synth_wait_task not in done:
+                    return False, "Timed out waiting for synthesis to start"
 
                 with container.db.read_connection() as conn:
                     row_before = conn.execute(
@@ -781,19 +883,16 @@ def _eval_cancelled_error_credit_release(
 
                 min_before = int(exp.get("min_reserved_before_cancel", 1))
                 if reserved_before < min_before:
-                    task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await task
                     return (
                         False,
                         f"Expected >= {min_before} active RESERVED row before cancel, "
                         f"got {reserved_before}",
                     )
 
-                task.cancel()
+                runner_task.cancel()
                 cancelled_propagated = False
                 try:
-                    await task
+                    await runner_task
                 except asyncio.CancelledError:
                     cancelled_propagated = True
 
@@ -829,7 +928,17 @@ def _eval_cancelled_error_credit_release(
 
                 return True, ""
             finally:
-                await container.aclose()
+                if synth_wait_task is not None and not synth_wait_task.done():
+                    synth_wait_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await synth_wait_task
+                if runner_task is not None and not runner_task.done():
+                    runner_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await runner_task
+                set_revocation_store(prev_revocation_store)
+                if container is not None:
+                    await container.aclose()
 
         return asyncio.run(_run_cancel_flow())
 
@@ -842,7 +951,8 @@ def _eval_offline_aligner_real_wav_file(
     display_text = str(inp["display_text"])
     tts_text = str(inp["tts_text"])
 
-    expected_duration_ms = int(exp.get("expected_duration_ms", 1800))
+    wav_duration_ms = round(num_samples * 1000 / sample_rate)
+    expected_duration_ms = int(exp.get("expected_duration_ms", wav_duration_ms))
     tolerance_ms = int(exp.get("duration_tolerance_ms", 50))
     expected_display_words = [str(w) for w in exp.get("expected_display_words", [])]
     expected_num_tok = str(exp.get("expected_number_token", "۵۰"))
@@ -869,7 +979,8 @@ def _eval_offline_aligner_real_wav_file(
 
         # 2. Offline dual-track alignment probing real WAV duration (no duration metadata).
         tts_tokens = [tok for tok in tts_text.split() if tok]
-        step_sec = 1.72 / max(1, len(tts_tokens))
+        speech_span_sec = int(wav_duration_ms * 0.85) / 1000.0
+        step_sec = speech_span_sec / max(1, len(tts_tokens))
         raw_alignment = {
             "segments": [
                 {

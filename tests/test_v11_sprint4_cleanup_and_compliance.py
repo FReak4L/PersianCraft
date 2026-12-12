@@ -10,11 +10,13 @@ from pathlib import Path
 import pytest
 
 from persiancraft.compositor import linter as linter_mod
+from persiancraft.compositor.graph import resolve_effective_spec
 from persiancraft.compositor.linter import ProjectLinter
 from persiancraft.core.db import Database
 from persiancraft.core.domain import (
     AudioConfigSpec,
     BeatSpec,
+    BrandKitSpec,
     DisclosureProfile,
     ProjectMeta,
     ProjectSpecV1,
@@ -120,6 +122,81 @@ def test_r11_synthetic_disclosure_gate_warn_dry_run_vs_error_live_run() -> None:
         exempt_report = linter.lint(exempt_spec, live_run=True)
         assert all(i.rule_id != "R11_SYNTHETIC_DISCLOSURE_GATE" for i in exempt_report.issues)
         assert exempt_report.passed is True
+
+
+def test_resolve_effective_spec_and_r11_preserve_explicit_own_clone_over_brand_kit_stock_ai() -> (
+    None
+):
+    linter = ProjectLinter()
+    stock_brand_kit = BrandKitSpec(
+        id="bk_stock_ai",
+        name="کانال صدای استوک",
+        voice_provenance=VoiceProvenance.STOCK_AI,
+    )
+
+    # 1. Explicit project voice_provenance=OWN_CLONE MUST NOT be overwritten by BrandKit STOCK_AI.
+    explicit_own = _make_disclosure_spec(
+        voice_provenance=VoiceProvenance.OWN_CLONE,
+        realistic_synthetic_visuals=False,
+        studio_disclosure_confirmed=False,
+    )
+    assert "voice_provenance" in explicit_own.disclosure.model_fields_set
+    eff_explicit = resolve_effective_spec(explicit_own, stock_brand_kit)
+    assert eff_explicit.disclosure.voice_provenance == VoiceProvenance.OWN_CLONE
+    report_explicit = linter.lint(explicit_own, brand_kit=stock_brand_kit, live_run=True)
+    assert report_explicit.passed is True
+    assert all(i.rule_id != "R11_SYNTHETIC_DISCLOSURE_GATE" for i in report_explicit.issues)
+
+    # Works cleanly through model_validate_json() and model_copy().
+    json_explicit = ProjectSpecV1.model_validate_json(explicit_own.model_dump_json())
+    assert "voice_provenance" in json_explicit.disclosure.model_fields_set
+    assert (
+        resolve_effective_spec(json_explicit, stock_brand_kit).disclosure.voice_provenance
+        == VoiceProvenance.OWN_CLONE
+    )
+    copied_explicit = json_explicit.model_copy(deep=True)
+    assert "voice_provenance" in copied_explicit.disclosure.model_fields_set
+    assert linter.lint(copied_explicit, brand_kit=stock_brand_kit, live_run=True).passed is True
+
+    # 2. Omitted voice_provenance STILL inherits BrandKit STOCK_AI and triggers live R11 ERROR.
+    omitted_spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_omitted_vp", title="تست ارث‌بری برندکیت", lang="fa"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="سلام دنیا",
+                tts_text="سلام دنیا",
+                target_duration_ms=2500,
+            ),
+        ],
+        audio_config=AudioConfigSpec(
+            voice_provider="elevenlabs_rest",
+            voice_id="voice_fa_modern_01",
+            model_id="eleven_v4_turbo",
+        ),
+    )
+    assert "voice_provenance" not in omitted_spec.disclosure.model_fields_set
+    eff_omitted = resolve_effective_spec(omitted_spec, stock_brand_kit)
+    assert eff_omitted.disclosure.voice_provenance == VoiceProvenance.STOCK_AI
+    report_omitted = linter.lint(omitted_spec, brand_kit=stock_brand_kit, live_run=True)
+    assert report_omitted.passed is False
+    r11 = [i for i in report_omitted.issues if i.rule_id == "R11_SYNTHETIC_DISCLOSURE_GATE"]
+    assert len(r11) == 1 and r11[0].severity == "ERROR"
+
+    # JSON with disclosure omitted also inherits BrandKit STOCK_AI.
+    omitted_json = ProjectSpecV1.model_validate_json(
+        '{"project_meta":{"id":"proj_omitted_json","title":"تست","lang":"fa"},'
+        '"beats":[{"id":"b0","index":0,"is_hook":true,"display_text":"سلام",'
+        '"tts_text":"سلام","target_duration_ms":2500}],'
+        '"audio_config":{"voice_provider":"elevenlabs_rest","voice_id":"v1","model_id":"eleven_v4_turbo"}}'
+    )
+    assert "voice_provenance" not in omitted_json.disclosure.model_fields_set
+    assert (
+        resolve_effective_spec(omitted_json, stock_brand_kit).disclosure.voice_provenance
+        == VoiceProvenance.STOCK_AI
+    )
 
 
 def test_legacy_systemd_unit_moved_out_of_deploy_dir() -> None:
