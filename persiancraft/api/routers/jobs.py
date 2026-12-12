@@ -92,11 +92,11 @@ async def run_project_pipeline(
         ) from exc
     except KillSwitchActiveError as exc:
         raise CodedHTTPException(
-            status.HTTP_409_CONFLICT, "kill_switch_active", str(exc), {"credits_spent": 0}
+            status.HTTP_409_CONFLICT, "kill_switch_active", str(exc)
         ) from exc
     except QuotaCapExceededError as exc:
         raise CodedHTTPException(
-            status.HTTP_409_CONFLICT, "quota_cap_exceeded", str(exc), {"credits_spent": 0}
+            status.HTTP_409_CONFLICT, "quota_cap_exceeded", str(exc)
         ) from exc
     except ValidationError as exc:
         raise CodedHTTPException(

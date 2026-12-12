@@ -85,7 +85,9 @@ VALID_CATALOG_KINDS: frozenset[str] = frozenset(
 FrameFormat = Literal["jpeg", "png"]
 JpegQuality = Annotated[int, Field(ge=1, le=100, description="JPEG quality 1-100.")]
 GridSize = Annotated[int, Field(ge=1, le=6, description="Grid cells per side, 1-6.")]
-PromoMult = Annotated[float, Field(ge=0.0, le=2.0, description="Credit promo multiplier 0-2.")]
+PromoMult = Annotated[
+    float, Field(gt=0.0, le=2.0, description="Credit promo multiplier, >0 and <=2.")
+]
 CreditBudget = Annotated[
     int, Field(ge=0, description="Max uncached TTS credits this call may spend (0 = no spend).")
 ]
@@ -335,8 +337,9 @@ def _render_next_action(*, dry_run: bool, execute_render: bool, video_ready: boo
         return "dry run only: nothing was spent or rendered; re-run with dry_run=false."
     if not execute_render:
         return (
-            "render bundle exported but no MP4 was produced: re-run with execute_render=true, "
-            "or let the split render worker render it. Do not report the video as finished."
+            "render bundle exported but no MP4 was produced: re-run with execute_render=true. "
+            "If execute_render is blocked (split_render_worker_required), this node cannot "
+            "render; tell the user. Do not report the video as finished."
         )
     return "no playable MP4 found: inspect render_output and retry; do not report success."
 
@@ -535,8 +538,9 @@ class PersianCraftMcpToolset:
                 grammar and examples: resource persiancraft://docs/video-md.
             spec_json: Full ProjectSpecV1 JSON (object or string). Advanced; use only when
                 you already have a valid spec. Provide exactly one of video_md / spec_json.
-            project_id: Optional safe id ([A-Za-z0-9_-], <=64). Derived from the title if
-                omitted.
+            project_id: Optional safe id ([A-Za-z0-9_-], <=64). Overrides any id in the
+                input. If both are missing the id is derived from the title (Persian-only
+                titles share one fallback id, so always give one).
             capsule_id: Genre capsule id from catalog_list(kind="capsules"), for example
                 "persian_explainer". It sets style, scene type, timing and tone.
 
@@ -578,7 +582,8 @@ class PersianCraftMcpToolset:
                     status_code=400,
                 )
 
-            if spec_json is not None and project_id is not None and project_id.strip():
+            # An explicit project_id argument always wins (VIDEO.md frontmatter id or JSON id).
+            if project_id is not None and project_id.strip():
                 updated_meta = ProjectMeta.model_validate(
                     {**spec.project_meta.model_dump(), "id": project_id.strip()}
                 )
@@ -662,7 +667,7 @@ class PersianCraftMcpToolset:
 
         Args:
             project_id: Id of a saved project.
-            promo_mult: Credit multiplier 0-2 (1.0 = list price).
+            promo_mult: Credit multiplier, >0 and <=2 (1.0 = list price).
             aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
 
         Returns:
@@ -825,7 +830,7 @@ class PersianCraftMcpToolset:
                 deployments where a separate render worker produces the MP4.
             aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
             expected_max_credits: Max uncached credits this call may spend (0 = none).
-            promo_mult: Credit multiplier 0-2.
+            promo_mult: Credit multiplier, >0 and <=2.
             include_clean_plate / include_hook_ab: Extra deliverables.
 
         Returns:
@@ -922,7 +927,7 @@ class PersianCraftMcpToolset:
             hero_approved: Operator override that skips the hero gate. Leave false; approve
                 through approve_and_render(approve_hero=true, contact_sheet_path=...) instead.
             expected_max_credits: Max uncached credits per run (0 = none).
-            promo_mult: Credit multiplier 0-2.
+            promo_mult: Credit multiplier, >0 and <=2.
 
         Returns:
             {ok, runs[{aspect_ratio, final_stage, qa_passed, rendered_mp4_path,

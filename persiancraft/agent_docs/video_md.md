@@ -26,7 +26,7 @@ aspect_ratio: 9:16
 | key | value |
 |---|---|
 | `title` | Persian title (required in practice) |
-| `id` | safe id `[A-Za-z0-9_-]`, max 64 (optional; derived from title) |
+| `id` | safe id `[A-Za-z0-9_-]`, max 64. **Always set a unique id** (or pass `project_id`): Persian-only titles all fall back to the same id, so a second project would overwrite the first |
 | `capsule` | capsule id from `catalog_list` (`capsule_id` / `genre_capsule` also accepted) |
 | `aspect_ratio` | `9:16` (default) · `16:9` · `1:1` · `4:5` |
 | `lang` | `fa` (default) · `en` |
@@ -79,6 +79,7 @@ Each bullet is `- key: value`. Only these keys exist:
 4. Write numbers in `display` with Persian digits; in `tts` you may spell them out.
 5. Audio tags such as `[excited]` belong in `tts` only, at most two per beat.
 6. Never invent ids: take capsule, tone and scene ids from `catalog_list`.
+7. Give every new project its own `id` (ASCII, e.g. `sky_blue_explainer`).
 
 ## Examples (one per capsule; each parses and lints without errors)
 
@@ -86,6 +87,7 @@ Each bullet is `- key: value`. Only these keys exist:
 
 ```video-md
 ---
+id: why_sky_blue
 title: چرا آسمان آبی است؟
 capsule: persian_explainer
 aspect_ratio: 9:16
@@ -112,6 +114,7 @@ aspect_ratio: 9:16
 
 ```video-md
 ---
+id: lost_key_comic
 title: کلید گمشده
 capsule: comic_story
 aspect_ratio: 9:16
@@ -134,6 +137,7 @@ aspect_ratio: 9:16
 
 ```video-md
 ---
+id: tehran_snow_news
 title: بارش برف در تهران
 capsule: editorial_news
 aspect_ratio: 9:16
@@ -156,6 +160,7 @@ aspect_ratio: 9:16
 
 ```video-md
 ---
+id: quarterly_sales
 title: رشد فروش فصلی
 capsule: finance_data
 aspect_ratio: 9:16
@@ -178,6 +183,7 @@ aspect_ratio: 9:16
 
 ```video-md
 ---
+id: ava_headphones
 title: معرفی هدفون بی‌سیم
 capsule: product_showcase
 aspect_ratio: 9:16

@@ -60,6 +60,12 @@ def _close_container_sync(container: StudioContainer) -> None:
             close_all()
 
 
+# Pipeline errors that mean "spending is blocked" map to exit code 3, like CreditGovernorError.
+_SPEND_BLOCK_CODES: frozenset[str] = frozenset(
+    {"preflight_rejected", "expected_max_credits_exceeded", "kill_switch_active"}
+)
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="persiancraft",
@@ -69,7 +75,7 @@ def _build_parser() -> argparse.ArgumentParser:
             "exit codes:\n"
             "  0  success (for render: QA passed)\n"
             "  2  invalid arguments or missing configuration (fix the input)\n"
-            "  3  spend blocked: kill switch, credit cap or credit governor (do not retry)\n"
+            "  3  spend blocked: kill switch, credit cap, budget or credit governor\n"
             "  4  pipeline or QA failure (read the printed error; do not report success)\n"
             "agent guide: AGENTS.md and persiancraft/agent_docs/agent_workflow.md"
         ),
@@ -463,6 +469,8 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
         return 3
     except PipelineExecutionError as exc:
         print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        if exc.code in _SPEND_BLOCK_CODES:
+            return 3
         return 2 if exc.status_code in (400, 404, 422) else 4
     except ValueError as exc:
         print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)

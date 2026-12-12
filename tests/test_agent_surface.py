@@ -140,7 +140,7 @@ def test_bounded_parameters_expose_limits_in_annotations(tmp_path: Path) -> None
         assert "le=100" in repr(sheet["jpeg_quality"])
         assert "'jpeg', 'png'" in repr(sheet["frame_format"])
         approve = get_type_hints(toolset.approve_and_render, include_extras=True)
-        assert "le=2.0" in repr(approve["promo_mult"])
+        assert "gt=0.0" in repr(approve["promo_mult"]) and "le=2.0" in repr(approve["promo_mult"])
         assert "ge=0" in repr(approve["expected_max_credits"])
     finally:
         toolset.container.db.close_all()
@@ -260,6 +260,7 @@ async def test_every_capsule_has_an_example_that_parses_and_lints_clean(tmp_path
         assert set(examples) == capsule_ids
         for capsule_id, video_md in examples.items():
             assert "\u064a" not in video_md and "\u0643" not in video_md
+            assert re.search(r"^id:\s*[A-Za-z0-9_-]+$", video_md, re.MULTILINE), capsule_id
             created = await toolset.project_create_or_update(
                 video_md=video_md, project_id=f"example_{capsule_id}"
             )
@@ -319,3 +320,32 @@ def test_agents_md_documents_the_golden_workflow() -> None:
         assert tool in agents_md
         assert tool in workflow
     assert "video_ready" in agents_md and "video_ready" in workflow
+
+
+@pytest.mark.parametrize(
+    ("code", "status", "expected_exit"),
+    [
+        ("preflight_rejected", 409, 3),
+        ("expected_max_credits_exceeded", 409, 3),
+        ("linter_failed", 422, 2),
+        ("live_render_failed", 500, 4),
+    ],
+)
+def test_cli_render_exit_codes_match_help(
+    monkeypatch: pytest.MonkeyPatch, code: str, status: int, expected_exit: int
+) -> None:
+    import argparse
+
+    from persiancraft import cli as cli_mod
+    from persiancraft.pipeline.runner import PipelineExecutionError
+
+    def _raise(coro: Any) -> Any:
+        coro.close()
+        raise PipelineExecutionError("blocked", status_code=status, code=code)
+
+    monkeypatch.setattr(cli_mod.asyncio, "run", _raise)
+    args = argparse.Namespace(
+        project="p", dry_run=False, execute=True, expected_max_credits=0, preview_frames=None,
+        contact_sheet=False, aspect=None, job_id=None,
+    )  # fmt: skip
+    assert cli_mod._cmd_render(object(), args) == expected_exit  # type: ignore[arg-type]

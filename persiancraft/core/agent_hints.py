@@ -45,8 +45,9 @@ ERROR_HINTS: dict[str, str] = {
     "kill_switch_active": ("Spending is disabled by the operator. Do not retry; tell the user."),
     "quota_cap_exceeded": ("The credit cap is reached. Do not retry today; tell the user."),
     "split_render_worker_required": (
-        "This studio renders on a separate worker: call approve_and_render with "
-        "execute_render=false; the render worker produces the MP4."
+        "In-process rendering is disabled on this node (split render worker). You cannot "
+        "produce the MP4 from here; tell the user that the operator's persiancraft-render "
+        "worker must render it. Do not report the video as finished."
     ),
     "split_render_worker_blocked": (
         "Local previews are disabled on this node; ask the operator to enable the preview "

@@ -15,8 +15,9 @@ write good Persian content, call the tools in order, and report only what the to
 | 5 | `estimate_credits(project_id)` | `credits_estimated` (spends 0) | the user accepts the cost |
 | 6 | `approve_and_render(project_id, approve_hero=true, contact_sheet_path=..., expected_max_credits=<credits_estimated>, execute_render=true)` | `video_ready`, `rendered_mp4_path`, `next_action` | `video_ready` is true |
 
-More aspect ratios: after step 6, `render_multi_aspect(project_id, aspect_ratios=[...])`
-reuses the cached audio and spends 0 extra credits. Publishing metadata:
+More aspect ratios: after step 6,
+`render_multi_aspect(project_id, aspect_ratios=[...], execute_render=true)` reuses the cached
+audio and spends 0 extra credits; done when `all_videos_ready` is true. Publishing metadata:
 `export_nle_and_platforms(project_id)`.
 
 ## What "done" means
@@ -54,5 +55,5 @@ reuses the cached audio and spends 0 extra credits. Publishing metadata:
 | `contact_sheet_required` | pass the exact `contact_sheet_path` from `preview_contact_sheet` |
 | `expected_max_credits_exceeded` | ask the user; retry with `expected_max_credits` = the number in the hint |
 | `qa_critic_failed` | read `details.issues`, fix the project, lint, retry |
-| `split_render_worker_required` | call with `execute_render=false`; the render worker makes the MP4 |
+| `split_render_worker_required` | this node cannot render; tell the user the operator's render worker must do it |
 | `validation_error` / `invalid_input` | fix the named field; prefer `video_md` |
