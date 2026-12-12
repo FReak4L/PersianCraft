@@ -35,6 +35,10 @@ DEFAULT_SAFE_ZONES: dict[str, RectPx] = {
     "tiktok": RectPx(x=60, y=250, width=840, height=1120),
     "universal": RectPx(x=60, y=250, width=840, height=1120),
     "triple_safe": RectPx(x=50, y=380, width=840, height=1040),
+    "youtube_16x9": RectPx(x=96, y=64, width=1728, height=860),
+    "aparat_16x9": RectPx(x=96, y=72, width=1728, height=848),
+    "instagram_feed_4x5": RectPx(x=54, y=90, width=972, height=1110),
+    "square_1x1": RectPx(x=54, y=72, width=972, height=880),
 }
 
 _DEFAULT_AUDIO_CONFIG = AudioConfigSpec()
@@ -117,7 +121,12 @@ def resolve_layer_rect(
     if layer.anchor == AnchorPosition.FULL_CANVAS:
         return RectPx(x=0, y=0, width=canvas_w, height=canvas_h)
 
-    default_w, default_h = DEFAULT_LAYER_DIMENSIONS.get(layer.layer_type, (800, 200))
+    if layer.layer_type == OverlayLayerType.PROGRESS_BAR:
+        default_w, default_h = (canvas_w, 10)
+    elif layer.layer_type == OverlayLayerType.SAFE_ZONE_MASK:
+        default_w, default_h = (canvas_w, canvas_h)
+    else:
+        default_w, default_h = DEFAULT_LAYER_DIMENSIONS.get(layer.layer_type, (800, 200))
     prop_w = layer.props.get("width")
     prop_h = layer.props.get("height")
     width = int(prop_w) if isinstance(prop_w, int) and prop_w > 0 else default_w
@@ -171,19 +180,27 @@ def check_safe_zone(
     rect: RectPx,
     safe_area: RectPx,
     policy: SafeZonePolicy,
+    *,
+    canvas_w: int | None = None,
+    canvas_h: int | None = None,
 ) -> tuple[bool, list[str]]:
-    """Verify whether rect fits inside safe_area according to SafeZonePolicy."""
+    """Verify whether rect fits inside safe_area and canvas bounds per SafeZonePolicy."""
     if policy == SafeZonePolicy.EXEMPT:
-        return True, []
+        exempt_violations: list[str] = []
+        if canvas_w is not None and rect.x2 > canvas_w:
+            exempt_violations.append("canvas_right")
+        if canvas_h is not None and rect.y2 > canvas_h:
+            exempt_violations.append("canvas_bottom")
+        return len(exempt_violations) == 0, exempt_violations
 
     violations: list[str] = []
     if rect.y < safe_area.y:
         violations.append("top")
-    if rect.y2 > safe_area.y2:
+    if rect.y2 > safe_area.y2 or (canvas_h is not None and rect.y2 > canvas_h):
         violations.append("bottom")
     if rect.x < safe_area.x:
         violations.append("left")
-    if rect.x2 > safe_area.x2:
+    if rect.x2 > safe_area.x2 or (canvas_w is not None and rect.x2 > canvas_w):
         violations.append("right")
     return len(violations) == 0, violations
 
@@ -364,8 +381,19 @@ class CompositionGraphBuilder:
     ) -> CompositionGraphV1:
         """Compile 5 modular overlay sources into a CompositionGraphV1."""
         safe_zones = load_safe_zones(safe_zones_path)
+        canvas_w = spec.project_meta.width
+        canvas_h = spec.project_meta.height
         profile = spec.project_meta.safe_zone_profile
         safe_area = safe_zones.get(profile, DEFAULT_SAFE_ZONES["universal"])
+        if safe_area.x2 > canvas_w or safe_area.y2 > canvas_h:
+            clamped_x = min(safe_area.x, max(0, canvas_w - 1))
+            clamped_y = min(safe_area.y, max(0, canvas_h - 1))
+            safe_area = RectPx(
+                x=clamped_x,
+                y=clamped_y,
+                width=max(1, min(safe_area.width, canvas_w - clamped_x)),
+                height=max(1, min(safe_area.height, canvas_h - clamped_y)),
+            )
         total_duration_ms = spec.total_target_duration_ms()
 
         merged: dict[str, tuple[OverlayLayerSpec, LayerSource]] = {}
@@ -473,10 +501,16 @@ class CompositionGraphBuilder:
         for layer, source in merged.values():
             rect = resolve_layer_rect(
                 layer,
-                canvas_w=spec.project_meta.width,
-                canvas_h=spec.project_meta.height,
+                canvas_w=canvas_w,
+                canvas_h=canvas_h,
             )
-            safe_ok, violations = check_safe_zone(rect, safe_area, layer.safe_zone_policy)
+            safe_ok, violations = check_safe_zone(
+                rect,
+                safe_area,
+                layer.safe_zone_policy,
+                canvas_w=canvas_w,
+                canvas_h=canvas_h,
+            )
 
             if layer.is_paid_promotion or layer.layer_type in PAID_AD_LAYER_TYPES:
                 paid_triggered = True
@@ -524,8 +558,9 @@ class CompositionGraphBuilder:
 
         return CompositionGraphV1(
             project_id=spec.project_meta.id,
-            width=spec.project_meta.width,
-            height=spec.project_meta.height,
+            aspect_ratio=spec.project_meta.aspect_ratio,
+            width=canvas_w,
+            height=canvas_h,
             fps=spec.project_meta.fps,
             total_duration_ms=total_duration_ms,
             safe_zone_profile=profile,

@@ -1,0 +1,51 @@
+{
+  "schema_version": "2.0",
+  "id": "fintech_terminal",
+  "name": "Fintech Quantitative Terminal",
+  "description": "High-trust financial analytics aesthetic inspired by institutional trading terminals with amber KPI highlights and emerald telemetry",
+  "family": "fintech_data",
+  "primitives": {
+    "color": {
+      "navy_950": { "$value": "#0A101F", "$type": "color" },
+      "navy_900": { "$value": "#111A30", "$type": "color" },
+      "navy_800": { "$value": "#182442", "$type": "color" },
+      "navy_700": { "$value": "#223259", "$type": "color" },
+      "amber_500": { "$value": "#F59E0B", "$type": "color" },
+      "mint_400": { "$value": "#34D399", "$type": "color" },
+      "ice_50": { "$value": "#F8FAFC", "$type": "color" },
+      "steel_400": { "$value": "#94A3B8", "$type": "color" },
+      "grid_600": { "$value": "#2B3D63", "$type": "color" }
+    }
+  },
+  "semantic": {
+    "bg": { "$value": "{primitives.color.navy_950}", "$type": "color" },
+    "bg_end": { "$value": "{primitives.color.navy_900}", "$type": "color" },
+    "surface": { "$value": "{primitives.color.navy_800}", "$type": "color" },
+    "elevated": { "$value": "{primitives.color.navy_700}", "$type": "color" },
+    "primary": { "$value": "{primitives.color.amber_500}", "$type": "color" },
+    "accent": { "$value": "{primitives.color.mint_400}", "$type": "color" },
+    "text_primary": { "$value": "{primitives.color.ice_50}", "$type": "color" },
+    "text_muted": { "$value": "{primitives.color.steel_400}", "$type": "color" },
+    "active_word": { "$value": "{primitives.color.amber_500}", "$type": "color" },
+    "active_ink": { "$value": "{primitives.color.navy_950}", "$type": "color" },
+    "border": { "$value": "{primitives.color.grid_600}", "$type": "color" },
+    "radius_md": { "$value": 8, "$type": "dimension" }
+  },
+  "canvas_effects": {
+    "grain_opacity": 0.04,
+    "vignette": 0.24
+  },
+  "motion": {
+    "default_transition": "slide_rtl",
+    "easing": "cubic-bezier(0.19, 1, 0.22, 1)",
+    "spring_stiffness": 260,
+    "spring_damping": 29,
+    "duration_ms": 340,
+    "camera_presets": ["static", "kpi_zoom_in", "chart_pan_ltr"]
+  },
+  "captions": {
+    "font_headline": "Vazirmatn, JetBrains Mono, sans-serif",
+    "font_caption": "Vazirmatn, JetBrains Mono, sans-serif",
+    "style": "ticker_badge"
+  }
+}

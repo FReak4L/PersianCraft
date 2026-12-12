@@ -1,0 +1,563 @@
+"""PersianCraft v2.0 Wave 1 Track A tests: multi-aspect, safe zones, themes, linter, matting."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from persiancraft.compositor.graph import (
+    DEFAULT_SAFE_ZONES,
+    CompositionGraphBuilder,
+    check_safe_zone,
+    load_safe_zones,
+    resolve_layer_rect,
+)
+from persiancraft.compositor.linter import ProjectLinter
+from persiancraft.core.domain import (
+    ASPECT_RATIO_DIMENSIONS,
+    AnchorPosition,
+    AspectRatio,
+    AudioConfigSpec,
+    BeatSpec,
+    BrandKitSpec,
+    DisclosureProfile,
+    OverlayLayerSpec,
+    OverlayLayerType,
+    ProjectMeta,
+    ProjectSpecV1,
+    RectPx,
+    SafeZonePolicy,
+    SafeZoneProfileName,
+    VoiceProvenance,
+)
+from persiancraft.core.themes import (
+    REQUIRED_CSS_VARS,
+    list_theme_packs,
+    load_theme_pack,
+    resolve_theme_tokens,
+    validate_theme_pack,
+)
+from persiancraft.providers.media.matting import CommercialMattingProvider
+from persiancraft.providers.overlays.builtin_layers import (
+    BuiltinOverlayProvider,
+    SponsorAdOverlayProvider,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_DIR = REPO_ROOT / "config"
+
+EXPECTED_8_THEMES = [
+    "blueprint_puppet",
+    "cutaway",
+    "editorial_noir_gold",
+    "fintech_terminal",
+    "manhwa_ink_comic",
+    "retro_desk",
+    "swiss_minimal_paper",
+    "terminal_obsidian",
+]
+
+
+def _make_clean_beat(
+    beat_id: str,
+    index: int,
+    *,
+    is_hook: bool = False,
+    text: str = "تست فارسی کوتاه و روان",
+    duration_ms: int = 2500,
+) -> BeatSpec:
+    return BeatSpec(
+        id=beat_id,
+        index=index,
+        is_hook=is_hook,
+        display_text=text,
+        tts_text=text,
+        target_duration_ms=duration_ms,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 1. Multi-Aspect Domain, RectPx, Safe Zones, Graph Builder & Builtin Layers
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("aspect_ratio", "expected_w", "expected_h", "safe_profile", "expected_safe"),
+    [
+        ("9:16", 1080, 1920, "universal", RectPx(x=60, y=250, width=840, height=1120)),
+        ("16:9", 1920, 1080, "youtube_16x9", RectPx(x=96, y=64, width=1728, height=860)),
+        ("16:9", 1920, 1080, "aparat_16x9", RectPx(x=96, y=72, width=1728, height=848)),
+        ("4:5", 1080, 1350, "instagram_feed_4x5", RectPx(x=54, y=90, width=972, height=1110)),
+        ("1:1", 1080, 1080, "square_1x1", RectPx(x=54, y=72, width=972, height=880)),
+    ],
+)
+def test_multiaspect_project_graph_safe_zones_and_svg_viewbox(
+    aspect_ratio: AspectRatio,
+    expected_w: int,
+    expected_h: int,
+    safe_profile: SafeZoneProfileName,
+    expected_safe: RectPx,
+) -> None:
+    assert ASPECT_RATIO_DIMENSIONS[aspect_ratio] == (expected_w, expected_h)
+
+    meta = ProjectMeta(
+        id=f"proj_{safe_profile}",
+        title="تست چندابعادی",
+        aspect_ratio=aspect_ratio,
+        safe_zone_profile=safe_profile,
+    )
+    assert meta.width == expected_w
+    assert meta.height == expected_h
+    assert meta.format_profile == "shorts"
+
+    brand_kit = BrandKitSpec(
+        id=f"bk_{safe_profile}",
+        name="برند تست",
+        safe_zone_profile=safe_profile,
+    )
+    assert brand_kit.safe_zone_profile == safe_profile
+
+    progress_layer = OverlayLayerSpec(
+        id="top_progress",
+        layer_type=OverlayLayerType.PROGRESS_BAR,
+        anchor=AnchorPosition.TOP_LEFT,
+        margin_x=0,
+        margin_y=0,
+        safe_zone_policy=SafeZonePolicy.EXEMPT,
+    )
+    mask_layer = OverlayLayerSpec(
+        id="debug_mask",
+        layer_type=OverlayLayerType.SAFE_ZONE_MASK,
+        anchor=AnchorPosition.TOP_LEFT,
+        margin_x=0,
+        margin_y=0,
+        safe_zone_policy=SafeZonePolicy.EXEMPT,
+    )
+    spec = ProjectSpecV1(
+        project_meta=meta,
+        beats=[_make_clean_beat("b0", 0, is_hook=True)],
+        custom_overlays=[progress_layer, mask_layer],
+    )
+
+    zones_from_disk = load_safe_zones(CONFIG_DIR / "safe_zones.json")
+    assert zones_from_disk[safe_profile] == expected_safe
+    assert DEFAULT_SAFE_ZONES[safe_profile] == expected_safe
+
+    graph = CompositionGraphBuilder().compile(
+        spec,
+        brand_kit=brand_kit,
+        safe_zones_path=CONFIG_DIR / "safe_zones.json",
+    )
+    assert graph.aspect_ratio == aspect_ratio
+    assert graph.width == expected_w
+    assert graph.height == expected_h
+    assert graph.safe_area == expected_safe
+
+    layers_by_id = {ly.id: ly for ly in graph.layers}
+    assert layers_by_id["top_progress"].rect == RectPx(x=0, y=0, width=expected_w, height=10)
+    assert layers_by_id["debug_mask"].rect == RectPx(x=0, y=0, width=expected_w, height=expected_h)
+    assert layers_by_id["top_progress"].safe_zone_ok is True
+    assert layers_by_id["debug_mask"].safe_zone_ok is True
+
+    # System RTL captions must fit inside the per-aspect safe area
+    captions = layers_by_id["system_rtl_captions"]
+    assert captions.safe_zone_ok is True
+    assert captions.rect.x >= expected_safe.x
+    assert captions.rect.x2 <= expected_safe.x2
+    assert captions.rect.y >= expected_safe.y
+    assert captions.rect.y2 <= expected_safe.y2
+
+    # BuiltinOverlayProvider SVG viewBox scales cleanly for every aspect ratio
+    provider = BuiltinOverlayProvider()
+    prog_desc = provider.build_render_descriptor(
+        progress_layer, canvas_width=expected_w, canvas_height=expected_h
+    )
+    assert f'viewBox="0 0 {expected_w} 10"' in prog_desc["html"]
+
+    mask_desc = provider.build_render_descriptor(
+        mask_layer,
+        canvas_width=expected_w,
+        canvas_height=expected_h,
+        safe_area=expected_safe,
+    )
+    assert f'viewBox="0 0 {expected_w} {expected_h}"' in mask_desc["html"]
+    assert f'width="{expected_safe.width}" height="{expected_safe.height}"' in mask_desc["html"]
+
+
+def test_project_meta_explicit_dimensions_preserved_and_defaults_backward_compatible() -> None:
+    default_meta = ProjectMeta(id="proj_v1", title="کلاسیک")
+    assert default_meta.aspect_ratio == "9:16"
+    assert default_meta.format_profile == "shorts"
+    assert (default_meta.width, default_meta.height) == (1080, 1920)
+
+    custom_hd = ProjectMeta(
+        id="proj_720p",
+        title="ویدیوی ۷۲۰",
+        aspect_ratio="16:9",
+        width=1280,
+        height=720,
+    )
+    assert (custom_hd.width, custom_hd.height) == (1280, 720)
+
+    rect_4k = RectPx(x=100, y=100, width=3740, height=2060)
+    assert rect_4k.x2 == 3840
+    assert rect_4k.y2 == 2160
+    with pytest.raises(ValidationError):
+        RectPx(x=0, y=0, width=3841, height=100)
+
+
+def test_graph_validates_layer_rects_against_dynamic_canvas_bounds() -> None:
+    # Explicit 1920-wide rect placed on a 1080x1080 square canvas must fail canvas bounds check
+    oversized = OverlayLayerSpec(
+        id="wide_card",
+        layer_type=OverlayLayerType.LOWER_THIRD,
+        rect=RectPx(x=100, y=100, width=1400, height=120),
+        safe_zone_policy=SafeZonePolicy.STRICT,
+    )
+    oversized_exempt = OverlayLayerSpec(
+        id="wide_mask",
+        layer_type=OverlayLayerType.SAFE_ZONE_MASK,
+        rect=RectPx(x=0, y=0, width=1920, height=1080),
+        safe_zone_policy=SafeZonePolicy.EXEMPT,
+    )
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(
+            id="proj_sq",
+            title="مربعی",
+            aspect_ratio="1:1",
+            safe_zone_profile="square_1x1",
+        ),
+        beats=[_make_clean_beat("b0", 0, is_hook=True)],
+        custom_overlays=[oversized, oversized_exempt],
+    )
+    graph = CompositionGraphBuilder().compile(spec)
+    by_id = {ly.id: ly for ly in graph.layers}
+    assert by_id["wide_card"].safe_zone_ok is False
+    assert "right" in by_id["wide_card"].safe_zone_violations
+    assert by_id["wide_mask"].safe_zone_ok is False
+    assert "canvas_right" in by_id["wide_mask"].safe_zone_violations
+
+    # Dynamic resolve_layer_rect scales PROGRESS_BAR & SAFE_ZONE_MASK to 1920x1080
+    pb = OverlayLayerSpec(id="pb", layer_type=OverlayLayerType.PROGRESS_BAR)
+    assert resolve_layer_rect(pb, canvas_w=1920, canvas_h=1080).width == 1920
+    ok_sq, viol_sq = check_safe_zone(
+        RectPx(x=100, y=100, width=400, height=200),
+        DEFAULT_SAFE_ZONES["square_1x1"],
+        SafeZonePolicy.STRICT,
+        canvas_w=1080,
+        canvas_h=1080,
+    )
+    assert ok_sq is True
+    assert viol_sq == []
+
+    # Default signatures on BuiltinOverlayProvider & SponsorAdOverlayProvider remain intact
+    default_pb_desc = BuiltinOverlayProvider().build_render_descriptor(pb)
+    assert 'viewBox="0 0 1080 10"' in default_pb_desc["html"]
+    sponsor_layer = OverlayLayerSpec(
+        id="sp1",
+        layer_type=OverlayLayerType.SPONSOR_BANNER,
+        rect=RectPx(x=120, y=120, width=800, height=120),
+    )
+    sp_desc = SponsorAdOverlayProvider().build_render_descriptor(
+        sponsor_layer, canvas_width=1920, canvas_height=1080
+    )
+    assert sp_desc["safe_zone_ok"] is True
+
+
+# ---------------------------------------------------------------------------
+# 2. BeatSpec Backward Compatibility & Polymorphic v2.0 Scene Fields
+# ---------------------------------------------------------------------------
+
+
+def test_beat_spec_backward_compat_and_polymorphic_scene_fields() -> None:
+    legacy_beat = BeatSpec(
+        id="b_legacy",
+        index=0,
+        display_text="سلام دنیا",
+        tts_text="سلام دنیا",
+    )
+    assert legacy_beat.scene_type == "blueprint_puppet"
+    assert legacy_beat.scene_props == {}
+    assert legacy_beat.transition_in == "cut"
+    assert legacy_beat.transition_ms == 0
+
+    v2_beat = BeatSpec(
+        id="b_chart",
+        index=1,
+        display_text="رشد بازار در سال جدید",
+        tts_text="رشد بازار در سال جدید",
+        scene_type="chart_bar_kpi",
+        scene_props={"series": [10, 25, 42], "currency": "USD"},
+        transition_in="slide_rtl",
+        transition_ms=450,
+    )
+    assert v2_beat.scene_type == "chart_bar_kpi"
+    assert v2_beat.scene_props["currency"] == "USD"
+    assert v2_beat.transition_in == "slide_rtl"
+    assert v2_beat.transition_ms == 450
+
+    # Invalid scene_type (uppercase, traversal, spaces) and out-of-range transition_ms rejected
+    for bad_scene in ("BadCamel", "../evil", "a", "has space", "9starts_digit"):
+        with pytest.raises(ValidationError):
+            BeatSpec(
+                id="b_bad",
+                index=0,
+                display_text="تست",
+                tts_text="تست",
+                scene_type=bad_scene,
+            )
+    with pytest.raises(ValidationError):
+        BeatSpec(
+            id="b_bad_tr",
+            index=0,
+            display_text="تست",
+            tts_text="تست",
+            transition_ms=1500,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 3. ThemePackV2 Upcaster, 8 Starter Themes, CSS Injection & Traversal Guards
+# ---------------------------------------------------------------------------
+
+
+def test_list_and_load_all_8_starter_theme_packs() -> None:
+    packs = list_theme_packs(CONFIG_DIR)
+    ids = [p["id"] for p in packs]
+    assert ids == EXPECTED_8_THEMES
+    assert len(packs) == 8
+
+    for pack in packs:
+        assert pack["schema_version"] == "2.0"
+        assert pack["name"]
+        assert pack["family"]
+        assert isinstance(pack["palette"], dict)
+        assert isinstance(pack["motion"], dict)
+        assert isinstance(pack["captions"], dict)
+        css_vars = pack["css_vars"]
+        for required_var in REQUIRED_CSS_VARS:
+            assert required_var in css_vars, f"{pack['id']} missing {required_var}"
+            assert css_vars[required_var]
+
+        # Every palette entry must be a normalized hex color
+        for color_key, color_val in pack["palette"].items():
+            assert color_val.startswith("#"), f"{pack['id']}.{color_key}={color_val!r}"
+            assert len(color_val) in (7, 9)
+
+        # Direct load_theme_pack matches list_theme_packs output
+        direct = load_theme_pack(pack["id"], CONFIG_DIR)
+        assert direct == pack
+
+    # Check source_schema_version preservation (3 v1.0 upcasted + 5 v2.0 DTCG)
+    v1_ids = {p["id"] for p in packs if p["source_schema_version"] == "1.0"}
+    v2_ids = {p["id"] for p in packs if p["source_schema_version"] == "2.0"}
+    assert v1_ids == {"blueprint_puppet", "cutaway", "retro_desk"}
+    assert v2_ids == {
+        "editorial_noir_gold",
+        "fintech_terminal",
+        "manhwa_ink_comic",
+        "swiss_minimal_paper",
+        "terminal_obsidian",
+    }
+
+    # Unknown valid slug: load_theme_pack raises FileNotFoundError; resolve_theme_tokens falls back
+    with pytest.raises(FileNotFoundError):
+        load_theme_pack("unknown_theme_xyz", CONFIG_DIR)
+    fallback_loaded = load_theme_pack("unknown_theme_xyz", CONFIG_DIR, fallback_default=True)
+    assert fallback_loaded["id"] == "blueprint_puppet"
+    resolved_fallback = resolve_theme_tokens("unknown_theme_xyz", CONFIG_DIR)
+    assert resolved_fallback["id"] == "blueprint_puppet"
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [
+        "../safe_zones",
+        "../../etc/passwd",
+        "/etc/passwd",
+        "blueprint_puppet.json",
+        "sub/theme",
+        "theme;rm",
+        "",
+        "UPPERCASE",
+    ],
+)
+def test_theme_loader_rejects_path_traversal_and_invalid_ids(bad_id: str) -> None:
+    with pytest.raises(ValueError):
+        load_theme_pack(bad_id, CONFIG_DIR)
+
+
+@pytest.mark.parametrize(
+    ("field_path", "malicious_value"),
+    [
+        (("semantic", "bg"), "#000000; background: url(https://evil.test/x.png)"),
+        (("semantic", "border"), "url(javascript:alert(1))"),
+        (("semantic", "bg_css"), "expression(alert(1))"),
+        (("semantic", "primary"), "#123456}<script>alert(1)</script>{"),
+        (("captions", "font_headline"), "Vazirmatn, EvilFont; @import url(x)"),
+        (("captions", "font_caption"), "Comic Sans MS"),
+        (("motion", "easing"), "cubic-bezier(0.1, 0.2, 0.3, 0.4); color: red"),
+        (("motion", "easing"), "cubic-bezier(1.5, 0, 0.5, 1)"),
+    ],
+)
+def test_theme_validator_rejects_css_injection(
+    field_path: tuple[str, str],
+    malicious_value: str,
+) -> None:
+    base_v2 = json.loads(
+        (CONFIG_DIR / "style_packs" / "editorial_noir_gold.json").read_text(encoding="utf-8")
+    )
+    section, key = field_path
+    base_v2[section][key] = {"$value": malicious_value}
+    with pytest.raises(ValueError):
+        validate_theme_pack(base_v2)
+
+
+# ---------------------------------------------------------------------------
+# 4. Format-Aware Linter (Shorts Strict vs Longform Relaxed)
+# ---------------------------------------------------------------------------
+
+
+def test_format_aware_linter_shorts_strict_vs_longform_caps() -> None:
+    rules_cfg = json.loads((CONFIG_DIR / "linter_rules.json").read_text(encoding="utf-8"))
+    assert rules_cfg["format_profiles"]["longform"] == {
+        "max_total_duration_ms": 1_800_000,
+        "max_chars_per_request": 25_000,
+        "max_beat_pause_ms": 15_000,
+    }
+    linter = ProjectLinter(rules=rules_cfg)
+    default_linter = ProjectLinter()
+
+    # Build a 10-minute (600,000ms), ~8,000-char project using 60 beats x 10,000ms (~134 chars each)
+    long_sentence = (
+        "در این بخش به صورت دقیق بررسی می‌کنیم که ساختار سیستم چگونه کار می‌کند "
+        "و چرا انتخاب معماری درست اهمیت بسیار زیادی دارد"
+    )
+    beats_10min = [
+        _make_clean_beat(
+            f"b{i}",
+            i,
+            is_hook=(i == 0),
+            text=long_sentence if i > 0 else "مقدمه کوتاه و جذاب",
+            duration_ms=2500 if i == 0 else 10_000,
+        )
+        for i in range(61)
+    ]
+    total_dur = sum(b.target_duration_ms for b in beats_10min)
+    total_chars = sum(len(b.tts_text) for b in beats_10min)
+    assert total_dur == 602_500
+    assert total_chars > 6500
+
+    audio_ok = AudioConfigSpec(
+        voice_provider="elevenlabs_rest",
+        voice_id="custom_fa_clone_01",
+        model_id="eleven_v4_turbo",
+    )
+    disclosure_ok = DisclosureProfile(
+        voice_provenance=VoiceProvenance.OWN_CLONE,
+        studio_disclosure_confirmed=True,
+    )
+
+    # Shorts (default format_profile): MUST fail R03 (duration) and R12 (char budget)
+    shorts_spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_shorts_too_long", title="شورت خیلی طولانی", lang="fa"),
+        beats=beats_10min,
+        audio_config=audio_ok,
+        disclosure=disclosure_ok,
+    )
+    shorts_report = linter.lint(shorts_spec)
+    shorts_errors = {i.rule_id for i in shorts_report.issues if i.severity == "ERROR"}
+    assert "R03_TOTAL_DURATION_CAP" in shorts_errors
+    assert "R12_CHAR_BUDGET_CAP" in shorts_errors
+    assert shorts_report.passed is False
+
+    # Default ProjectLinter() also enforces Shorts 7000ms R02 hard cap on 10,000ms beats
+    shorts_default_report = default_linter.lint(shorts_spec)
+    shorts_default_errors = {
+        i.rule_id for i in shorts_default_report.issues if i.severity == "ERROR"
+    }
+    assert {"R02_MAX_BEAT_PAUSE", "R03_TOTAL_DURATION_CAP", "R12_CHAR_BUDGET_CAP"} <= (
+        shorts_default_errors
+    )
+
+    # Longform: 10-minute / >6500-char / 10s-beat project MUST pass with zero R02/R03/R12 errors
+    longform_spec = ProjectSpecV1(
+        project_meta=ProjectMeta(
+            id="proj_longform_ok",
+            title="ویدیوی بلند آموزشی",
+            lang="fa",
+            aspect_ratio="16:9",
+            format_profile="longform",
+            safe_zone_profile="youtube_16x9",
+        ),
+        beats=beats_10min,
+        audio_config=audio_ok,
+        disclosure=disclosure_ok,
+    )
+    for active_linter in (linter, default_linter):
+        lf_report = active_linter.lint(longform_spec)
+        lf_errors = {i.rule_id for i in lf_report.issues if i.severity == "ERROR"}
+        assert "R02_MAX_BEAT_PAUSE" not in lf_errors
+        assert "R03_TOTAL_DURATION_CAP" not in lf_errors
+        assert "R12_CHAR_BUDGET_CAP" not in lf_errors
+        assert lf_report.passed is True
+
+    # Longform hard limits STILL trigger when exceeded (>15s beat, >30m total, >25k chars)
+    over_longform_beats = [
+        _make_clean_beat(
+            f"ob{i}",
+            i,
+            is_hook=(i == 0),
+            text=("توضیح تخصصی " * 25).strip(),
+            duration_ms=2500 if i == 0 else 16_000,
+        )
+        for i in range(115)
+    ]
+    over_longform_spec = ProjectSpecV1(
+        project_meta=ProjectMeta(
+            id="proj_longform_over",
+            title="ویدیوی بیش از حد بلند",
+            lang="fa",
+            aspect_ratio="16:9",
+            format_profile="longform",
+            safe_zone_profile="youtube_16x9",
+        ),
+        beats=over_longform_beats,
+        audio_config=audio_ok,
+        disclosure=disclosure_ok,
+    )
+    over_report = linter.lint(over_longform_spec)
+    over_errors = {i.rule_id for i in over_report.issues if i.severity == "ERROR"}
+    assert {"R02_MAX_BEAT_PAUSE", "R03_TOTAL_DURATION_CAP", "R12_CHAR_BUDGET_CAP"} <= over_errors
+    assert over_report.passed is False
+
+
+# ---------------------------------------------------------------------------
+# 5. runtime_profiles.json Matting Default Alignment Fix
+# ---------------------------------------------------------------------------
+
+
+def test_runtime_profiles_matting_defaults_pass_commercial_matting_validation() -> None:
+    profiles_data = json.loads(
+        (CONFIG_DIR / "runtime_profiles.json").read_text(encoding="utf-8")
+    )
+    profiles = profiles_data["profiles"]
+    assert profiles["4gb_safe"]["matting_default"] == "modnet"
+    assert profiles["6gb_studio"]["matting_default"] == "birefnet-general-lite"
+
+    matting = CommercialMattingProvider()
+    for profile_name, prof_cfg in profiles.items():
+        selected = matting.select_model(
+            runtime_profile=profile_name,
+            requested_model=str(prof_cfg["matting_default"]),
+        )
+        assert selected["model_id"] == prof_cfg["matting_default"]
+        assert selected["commercial_safe"] is True
+        asset_check = matting.validate_asset(
+            "assets/subject.png",
+            {"runtime_profile": profile_name, "model": prof_cfg["matting_default"]},
+        )
+        assert asset_check["valid"] is True

@@ -1,0 +1,51 @@
+{
+  "schema_version": "2.0",
+  "id": "manhwa_ink_comic",
+  "name": "Manhwa Ink Comic",
+  "description": "High-impact vertical webtoon and comic panel styling with deep India-ink contrast, electric crimson action strokes, and golden speech highlights",
+  "family": "manhwa_comic",
+  "primitives": {
+    "color": {
+      "ink_950": { "$value": "#141218", "$type": "color" },
+      "ink_900": { "$value": "#1E1A26", "$type": "color" },
+      "panel_800": { "$value": "#262133", "$type": "color" },
+      "panel_700": { "$value": "#342E45", "$type": "color" },
+      "crimson_500": { "$value": "#EF4444", "$type": "color" },
+      "manga_gold": { "$value": "#FACC15", "$type": "color" },
+      "paper_white": { "$value": "#FFFDF7", "$type": "color" },
+      "ash_300": { "$value": "#C4B9D6", "$type": "color" },
+      "stroke_white": { "$value": "#F4F0FA", "$type": "color" }
+    }
+  },
+  "semantic": {
+    "bg": { "$value": "{primitives.color.ink_950}", "$type": "color" },
+    "bg_end": { "$value": "{primitives.color.ink_900}", "$type": "color" },
+    "surface": { "$value": "{primitives.color.panel_800}", "$type": "color" },
+    "elevated": { "$value": "{primitives.color.panel_700}", "$type": "color" },
+    "primary": { "$value": "{primitives.color.crimson_500}", "$type": "color" },
+    "accent": { "$value": "{primitives.color.manga_gold}", "$type": "color" },
+    "text_primary": { "$value": "{primitives.color.paper_white}", "$type": "color" },
+    "text_muted": { "$value": "{primitives.color.ash_300}", "$type": "color" },
+    "active_word": { "$value": "{primitives.color.manga_gold}", "$type": "color" },
+    "active_ink": { "$value": "{primitives.color.ink_950}", "$type": "color" },
+    "border": { "$value": "{primitives.color.stroke_white}", "$type": "color" },
+    "radius_md": { "$value": 6, "$type": "dimension" }
+  },
+  "canvas_effects": {
+    "grain_opacity": 0.16,
+    "vignette": 0.32
+  },
+  "motion": {
+    "default_transition": "zoom_through",
+    "easing": "cubic-bezier(0.34, 1.56, 0.64, 1)",
+    "spring_stiffness": 340,
+    "spring_damping": 20,
+    "duration_ms": 260,
+    "camera_presets": ["static", "punch_in_112", "comic_shake", "panel_slam"]
+  },
+  "captions": {
+    "font_headline": "Lalezar, Vazirmatn, sans-serif",
+    "font_caption": "Vazirmatn, sans-serif",
+    "style": "comic_burst"
+  }
+}

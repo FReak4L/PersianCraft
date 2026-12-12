@@ -11,6 +11,29 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from persiancraft.core.security import SecurityViolationError, reject_line_break_spoofing
 
 _SAFE_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+_SCENE_TYPE_PATTERN = r"^[a-z][a-z0-9_]{1,47}$"
+
+ASPECT_RATIO_DIMENSIONS: dict[str, tuple[int, int]] = {
+    "9:16": (1080, 1920),
+    "16:9": (1920, 1080),
+    "1:1": (1080, 1080),
+    "4:5": (1080, 1350),
+}
+
+AspectRatio = Literal["9:16", "16:9", "1:1", "4:5"]
+FormatProfile = Literal["shorts", "longform"]
+SafeZoneProfileName = Literal[
+    "youtube_shorts",
+    "instagram_reels",
+    "tiktok",
+    "universal",
+    "triple_safe",
+    "youtube_16x9",
+    "aparat_16x9",
+    "instagram_feed_4x5",
+    "square_1x1",
+]
+TransitionInKind = Literal["cut", "crossfade", "slide_rtl", "zoom_through", "wipe"]
 
 
 class PluginKind(StrEnum):
@@ -84,12 +107,12 @@ class JobStage(StrEnum):
 
 
 class RectPx(BaseModel):
-    """Pixel-space bounding box on a 1080x1920 vertical 9:16 canvas."""
+    """Pixel-space bounding box on a multi-aspect canvas (up to 3840x3840)."""
 
-    x: int = Field(ge=0, le=1080)
-    y: int = Field(ge=0, le=1920)
-    width: int = Field(ge=1, le=1080)
-    height: int = Field(ge=1, le=1920)
+    x: int = Field(ge=0, le=3840)
+    y: int = Field(ge=0, le=3840)
+    width: int = Field(ge=1, le=3840)
+    height: int = Field(ge=1, le=3840)
 
     @property
     def x2(self) -> int:
@@ -160,9 +183,7 @@ class BrandKitSpec(BaseModel):
     default_lang: Literal["fa", "en"] = "fa"
     style_pack_id: str = "blueprint_puppet"
     typography_pack_id: str = "fa_bold_lalezar"
-    safe_zone_profile: Literal[
-        "youtube_shorts", "instagram_reels", "tiktok", "universal", "triple_safe"
-    ] = "universal"
+    safe_zone_profile: SafeZoneProfileName = "universal"
     default_voice_provider: str = "elevenlabs_rest"
     default_voice_id: str = ""
     default_model_id: str = "eleven_v4_turbo"
@@ -242,13 +263,17 @@ class BeatSpec(BaseModel):
     visual_mode: Literal["hero_art", "real_photo", "vector_motion", "user_upload"] = (
         "vector_motion"
     )
-    target_duration_ms: int = Field(default=2500, ge=400, le=12000)
+    target_duration_ms: int = Field(default=2500, ge=400, le=30000)
     asset_refs: list[str] = Field(default_factory=list)
     tasl_attributions: list[TaslAttribution] = Field(default_factory=list)
     camera_preset: str = "static"
     sfx_cues: list[SfxCue] = Field(default_factory=list)
     puppet_state: dict[str, Any] = Field(default_factory=dict)
     beat_overlays: list[OverlayLayerSpec] = Field(default_factory=list)
+    scene_type: str = Field(default="blueprint_puppet", pattern=_SCENE_TYPE_PATTERN)
+    scene_props: dict[str, Any] = Field(default_factory=dict)
+    transition_in: TransitionInKind = "cut"
+    transition_ms: int = Field(default=0, ge=0, le=1200)
 
     @field_validator("display_text", "tts_text")
     @classmethod
@@ -346,15 +371,24 @@ class ProjectMeta(BaseModel):
     ad_campaign_id: str | None = None
     style_pack_id: str = "blueprint_puppet"
     typography_pack_id: str = "fa_bold_lalezar"
-    safe_zone_profile: Literal[
-        "youtube_shorts", "instagram_reels", "tiktok", "universal", "triple_safe"
-    ] = "universal"
+    safe_zone_profile: SafeZoneProfileName = "universal"
+    aspect_ratio: AspectRatio = "9:16"
+    format_profile: FormatProfile = "shorts"
     duration_band: Literal["fast_viral", "deep_explainer"] = "fast_viral"
     fps: Literal[30, 60] = 60
-    width: Literal[1080] = 1080
-    height: Literal[1920] = 1920
+    width: int = Field(default=1080, ge=360, le=3840)
+    height: int = Field(default=1920, ge=360, le=3840)
     clean_plate_export: bool = False
     status: JobStage = JobStage.DRAFT
+
+    @model_validator(mode="after")
+    def _sync_dimensions_from_aspect_ratio(self) -> ProjectMeta:
+        default_w, default_h = ASPECT_RATIO_DIMENSIONS[self.aspect_ratio]
+        if "width" not in self.model_fields_set:
+            self.width = default_w
+        if "height" not in self.model_fields_set:
+            self.height = default_h
+        return self
 
 
 class ProjectSpecV1(BaseModel):
@@ -406,6 +440,7 @@ class CompositionGraphV1(BaseModel):
 
     schema_version: Literal["1.0"] = "1.0"
     project_id: str
+    aspect_ratio: str = "9:16"
     width: int = 1080
     height: int = 1920
     fps: int = 60

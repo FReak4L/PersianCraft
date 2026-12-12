@@ -1,0 +1,51 @@
+{
+  "schema_version": "2.0",
+  "id": "swiss_minimal_paper",
+  "name": "Swiss Minimal Paper",
+  "description": "High-craft International Typographic Style on warm archival paper with stark black ink and Swiss vermilion accents",
+  "family": "swiss_editorial",
+  "primitives": {
+    "color": {
+      "paper_50": { "$value": "#F7F4EE", "$type": "color" },
+      "paper_100": { "$value": "#EDE8DE", "$type": "color" },
+      "paper_200": { "$value": "#E3DCD0", "$type": "color" },
+      "white": { "$value": "#FFFFFF", "$type": "color" },
+      "ink_950": { "$value": "#111111", "$type": "color" },
+      "ink_600": { "$value": "#525252", "$type": "color" },
+      "swiss_red": { "$value": "#E11D48", "$type": "color" },
+      "cobalt_600": { "$value": "#1D4ED8", "$type": "color" },
+      "rule_300": { "$value": "#CFC7B8", "$type": "color" }
+    }
+  },
+  "semantic": {
+    "bg": { "$value": "{primitives.color.paper_50}", "$type": "color" },
+    "bg_end": { "$value": "{primitives.color.paper_100}", "$type": "color" },
+    "surface": { "$value": "{primitives.color.white}", "$type": "color" },
+    "elevated": { "$value": "{primitives.color.paper_200}", "$type": "color" },
+    "primary": { "$value": "{primitives.color.swiss_red}", "$type": "color" },
+    "accent": { "$value": "{primitives.color.cobalt_600}", "$type": "color" },
+    "text_primary": { "$value": "{primitives.color.ink_950}", "$type": "color" },
+    "text_muted": { "$value": "{primitives.color.ink_600}", "$type": "color" },
+    "active_word": { "$value": "{primitives.color.swiss_red}", "$type": "color" },
+    "active_ink": { "$value": "{primitives.color.white}", "$type": "color" },
+    "border": { "$value": "{primitives.color.rule_300}", "$type": "color" },
+    "radius_md": { "$value": 4, "$type": "dimension" }
+  },
+  "canvas_effects": {
+    "grain_opacity": 0.1,
+    "vignette": 0.08
+  },
+  "motion": {
+    "default_transition": "slide_rtl",
+    "easing": "cubic-bezier(0.16, 1, 0.3, 1)",
+    "spring_stiffness": 280,
+    "spring_damping": 30,
+    "duration_ms": 320,
+    "camera_presets": ["static", "grid_shift_rtl", "editorial_zoom_104"]
+  },
+  "captions": {
+    "font_headline": "Vazirmatn, Inter, sans-serif",
+    "font_caption": "Vazirmatn, Inter, sans-serif",
+    "style": "swiss_underline"
+  }
+}

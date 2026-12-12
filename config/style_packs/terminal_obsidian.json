@@ -1,0 +1,51 @@
+{
+  "schema_version": "2.0",
+  "id": "terminal_obsidian",
+  "name": "Terminal Obsidian",
+  "description": "Developer-first obsidian IDE canvas with crisp phosphor emerald, cyan code accents, and monospace hierarchy",
+  "family": "developer_terminal",
+  "primitives": {
+    "color": {
+      "obsidian_950": { "$value": "#090D16", "$type": "color" },
+      "obsidian_900": { "$value": "#0F172A", "$type": "color" },
+      "slate_850": { "$value": "#151F33", "$type": "color" },
+      "slate_800": { "$value": "#1E293B", "$type": "color" },
+      "emerald_400": { "$value": "#10B981", "$type": "color" },
+      "cyan_400": { "$value": "#22D3EE", "$type": "color" },
+      "slate_50": { "$value": "#F1F5F9", "$type": "color" },
+      "slate_400": { "$value": "#94A3B8", "$type": "color" },
+      "border_700": { "$value": "#28354D", "$type": "color" }
+    }
+  },
+  "semantic": {
+    "bg": { "$value": "{primitives.color.obsidian_950}", "$type": "color" },
+    "bg_end": { "$value": "{primitives.color.obsidian_900}", "$type": "color" },
+    "surface": { "$value": "{primitives.color.slate_850}", "$type": "color" },
+    "elevated": { "$value": "{primitives.color.slate_800}", "$type": "color" },
+    "primary": { "$value": "{primitives.color.emerald_400}", "$type": "color" },
+    "accent": { "$value": "{primitives.color.cyan_400}", "$type": "color" },
+    "text_primary": { "$value": "{primitives.color.slate_50}", "$type": "color" },
+    "text_muted": { "$value": "{primitives.color.slate_400}", "$type": "color" },
+    "active_word": { "$value": "{primitives.color.emerald_400}", "$type": "color" },
+    "active_ink": { "$value": "{primitives.color.obsidian_950}", "$type": "color" },
+    "border": { "$value": "{primitives.color.border_700}", "$type": "color" },
+    "radius_md": { "$value": 12, "$type": "dimension" }
+  },
+  "canvas_effects": {
+    "grain_opacity": 0.05,
+    "vignette": 0.28
+  },
+  "motion": {
+    "default_transition": "wipe",
+    "easing": "cubic-bezier(0.2, 0.9, 0.2, 1)",
+    "spring_stiffness": 310,
+    "spring_damping": 28,
+    "duration_ms": 280,
+    "camera_presets": ["static", "code_focus_zoom", "terminal_scroll"]
+  },
+  "captions": {
+    "font_headline": "JetBrains Mono, Vazirmatn, monospace",
+    "font_caption": "Vazirmatn, JetBrains Mono, sans-serif",
+    "style": "terminal_cursor"
+  }
+}

@@ -70,6 +70,66 @@
         "bottom_meta": { "x": 0, "y": 1420, "width": 1080, "height": 500 },
         "left_margin": { "x": 0, "y": 380, "width": 50, "height": 1040 }
       }
+    },
+    "youtube_16x9": {
+      "canvas": { "width": 1920, "height": 1080 },
+      "safe_area": {
+        "x": 96,
+        "y": 64,
+        "width": 1728,
+        "height": 860
+      },
+      "blocked_zones": {
+        "top_chrome": { "x": 0, "y": 0, "width": 1920, "height": 64 },
+        "bottom_player_bar": { "x": 0, "y": 924, "width": 1920, "height": 156 },
+        "left_margin": { "x": 0, "y": 64, "width": 96, "height": 860 },
+        "right_margin": { "x": 1824, "y": 64, "width": 96, "height": 860 }
+      }
+    },
+    "aparat_16x9": {
+      "canvas": { "width": 1920, "height": 1080 },
+      "safe_area": {
+        "x": 96,
+        "y": 72,
+        "width": 1728,
+        "height": 848
+      },
+      "blocked_zones": {
+        "top_chrome": { "x": 0, "y": 0, "width": 1920, "height": 72 },
+        "bottom_player_bar": { "x": 0, "y": 920, "width": 1920, "height": 160 },
+        "left_margin": { "x": 0, "y": 72, "width": 96, "height": 848 },
+        "right_margin": { "x": 1824, "y": 72, "width": 96, "height": 848 }
+      }
+    },
+    "instagram_feed_4x5": {
+      "canvas": { "width": 1080, "height": 1350 },
+      "safe_area": {
+        "x": 54,
+        "y": 90,
+        "width": 972,
+        "height": 1110
+      },
+      "blocked_zones": {
+        "top_chrome": { "x": 0, "y": 0, "width": 1080, "height": 90 },
+        "bottom_meta": { "x": 0, "y": 1200, "width": 1080, "height": 150 },
+        "left_margin": { "x": 0, "y": 90, "width": 54, "height": 1110 },
+        "right_margin": { "x": 1026, "y": 90, "width": 54, "height": 1110 }
+      }
+    },
+    "square_1x1": {
+      "canvas": { "width": 1080, "height": 1080 },
+      "safe_area": {
+        "x": 54,
+        "y": 72,
+        "width": 972,
+        "height": 880
+      },
+      "blocked_zones": {
+        "top_chrome": { "x": 0, "y": 0, "width": 1080, "height": 72 },
+        "bottom_meta": { "x": 0, "y": 952, "width": 1080, "height": 128 },
+        "left_margin": { "x": 0, "y": 72, "width": 54, "height": 880 },
+        "right_margin": { "x": 1026, "y": 72, "width": 54, "height": 880 }
+      }
     }
   }
 }
