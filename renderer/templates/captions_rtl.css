@@ -1,19 +1,33 @@
-/* PersianCraft Studio 9:16 (1080x1920) Persian-First RTL Captions & Composable Overlays */
+/* PersianCraft Studio Multi-Aspect (9:16, 16:9, 1:1) Persian-First RTL Captions, ThemePackV2 & Scenes */
 
 :root {
   --sc-width: 1080px;
   --sc-height: 1920px;
+  /* ThemePackV2 semantic color, surface, typography, and motion tokens */
+  --sc-bg: #0b1930;
+  --sc-bg-end: #071120;
+  --sc-surface: rgba(15, 23, 42, 0.86);
+  --sc-elevated: rgba(30, 41, 59, 0.92);
+  --sc-primary: #38bdf8;
+  --sc-accent: #facc15;
+  --sc-text-color: #ffffff;
+  --sc-text-muted: #cbd5e1;
+  --sc-active-word: #facc15;
+  --sc-active-ink: #0f172a;
+  --sc-border: rgba(148, 163, 184, 0.35);
+  --sc-radius-md: 20px;
   --sc-font-caption: "Vazirmatn", "Lalezar", "Noto Naskh Arabic", "Tahoma", sans-serif;
   --sc-font-headline: "Lalezar", "Vazirmatn", "Noto Naskh Arabic", sans-serif;
   --sc-font-mono: "JetBrains Mono", "Vazirmatn", ui-monospace, monospace;
-  --sc-text-color: #ffffff;
-  --sc-active-word: #facc15;
+  --sc-motion-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --sc-grain-opacity: 0.04;
+  --sc-vignette: rgba(2, 6, 23, 0.52);
+  /* Legacy aliases preserving 100% v1.x CSS compatibility */
   --sc-stroke-color: #0f172a;
-  --sc-surface-bg: rgba(15, 23, 42, 0.86);
-  --sc-surface-border: rgba(148, 163, 184, 0.35);
-  --sc-accent: #38bdf8;
+  --sc-surface-bg: var(--sc-surface);
+  --sc-surface-border: var(--sc-border);
   --sc-badge-bg: rgba(250, 204, 21, 0.95);
-  --sc-badge-text: #0f172a;
+  --sc-badge-text: var(--sc-active-ink);
 }
 
 *,
@@ -24,13 +38,13 @@
 
 html,
 body {
-  width: var(--sc-width);
-  height: var(--sc-height);
+  width: var(--sc-width, 1080px);
+  height: var(--sc-height, 1920px);
   margin: 0;
   padding: 0;
   overflow: hidden;
   direction: rtl;
-  background: #020617;
+  background: var(--sc-bg);
   color: var(--sc-text-color);
   font-family: var(--sc-font-caption);
   -webkit-font-smoothing: antialiased;
@@ -39,8 +53,10 @@ body {
 
 #sc-stage {
   position: relative;
-  width: 1080px;
-  height: 1920px;
+  width: var(--sc-width, 1080px);
+  height: var(--sc-height, 1920px);
+  container-type: size;
+  container-name: stage;
   overflow: hidden;
   direction: rtl;
 }
@@ -48,17 +64,28 @@ body {
 #sc-canvas {
   position: absolute;
   inset: 0;
-  width: 1080px;
-  height: 1920px;
+  width: var(--sc-width, 1080px);
+  height: var(--sc-height, 1920px);
   display: block;
   z-index: 0;
+}
+
+#sc-scene-root {
+  position: absolute;
+  inset: 0;
+  width: var(--sc-width, 1080px);
+  height: var(--sc-height, 1920px);
+  pointer-events: none;
+  direction: rtl;
+  overflow: hidden;
+  z-index: 5;
 }
 
 #sc-overlay-root {
   position: absolute;
   inset: 0;
-  width: 1080px;
-  height: 1920px;
+  width: var(--sc-width, 1080px);
+  height: var(--sc-height, 1920px);
   pointer-events: none;
   direction: rtl;
   z-index: 10;
@@ -452,4 +479,163 @@ bdi[dir="ltr"] {
   font-family: var(--sc-font-mono);
   font-size: 28px;
   font-weight: 700;
+}
+
+/* ==========================================================================
+   Polymorphic Scene Layer Helpers (Zero-Dep, Deterministic, Strictly RTL-Safe)
+   NOTE: Never apply letter-spacing on Persian RTL text (preserves cursive joins).
+   ========================================================================== */
+.sc-scene-root {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  direction: rtl;
+  pointer-events: none;
+}
+
+.sc-scene-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  direction: rtl;
+  will-change: transform, opacity, clip-path;
+}
+
+.sc-scene-card {
+  background: var(--sc-surface);
+  border: 1.5px solid var(--sc-border);
+  border-radius: var(--sc-radius-md);
+  color: var(--sc-text-color);
+  box-shadow: 0 18px 48px rgba(2, 6, 23, 0.44);
+  isolation: isolate;
+}
+
+.sc-scene-rtl {
+  direction: rtl;
+  text-align: right;
+  font-family: var(--sc-font-caption);
+  font-feature-settings: "locl" 1, "calt" 1, "kern" 1, "ss01" 1;
+  word-break: keep-all;
+  text-wrap: balance;
+  isolation: isolate;
+}
+
+.sc-scene-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 20px;
+  border-radius: 999px;
+  background: var(--sc-accent);
+  color: var(--sc-active-ink);
+  font-family: var(--sc-font-caption);
+  font-weight: 800;
+  line-height: 1.25;
+  isolation: isolate;
+}
+
+.sc-scene-vignette {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: radial-gradient(
+    ellipse at center,
+    transparent 45%,
+    var(--sc-vignette) 100%
+  );
+}
+
+/* ==========================================================================
+   Responsive Multi-Aspect Overrides (16:9 Landscape & 1:1 Square)
+   Strictly scoped to aspect-ratio >= 1/1 so 9:16 (0.5625) visuals stay 100% identical.
+   ========================================================================== */
+@container stage (aspect-ratio >= 1/1) {
+  .sc-layer-rtl_captions {
+    padding: clamp(8px, 1.4cqh, 16px) clamp(18px, 2.8cqw, 40px);
+  }
+
+  .sc-layer-rtl_captions .sc-caption-line {
+    font-size: clamp(30px, 4.4cqh, 50px);
+    line-height: 1.36;
+  }
+
+  .sc-layer-rtl_captions .sc-caption-word {
+    padding: 2px 6px;
+    margin-inline: 2px;
+    border-radius: 10px;
+  }
+
+  .sc-layer-watermark {
+    padding: 6px 14px;
+    font-size: clamp(18px, 2.2cqh, 26px);
+  }
+
+  .sc-layer-sponsor_banner {
+    padding: 12px 20px;
+    border-radius: 18px;
+  }
+
+  .sc-layer-sponsor_banner .sc-sponsor-name {
+    font-size: clamp(22px, 3cqh, 32px);
+  }
+
+  .sc-layer-sponsor_banner .sc-sponsor-cta {
+    font-size: clamp(18px, 2.2cqh, 24px);
+  }
+
+  .sc-layer-midroll_ad,
+  .sc-layer-preroll_ad,
+  .sc-layer-cta_endcard {
+    padding: clamp(20px, 3cqh, 32px) clamp(24px, 3.2cqw, 36px);
+    gap: clamp(10px, 1.6cqh, 18px);
+    border-radius: 26px;
+  }
+
+  .sc-layer-midroll_ad .sc-ad-headline,
+  .sc-layer-preroll_ad .sc-ad-headline,
+  .sc-layer-cta_endcard .sc-cta-headline {
+    font-size: clamp(32px, 4.6cqh, 48px);
+  }
+
+  .sc-layer-midroll_ad .sc-sponsor-cta,
+  .sc-layer-preroll_ad .sc-sponsor-cta,
+  .sc-layer-cta_endcard .sc-cta-subtitle {
+    font-size: clamp(20px, 2.6cqh, 28px);
+  }
+
+  .sc-layer-cta_endcard .sc-cta-button {
+    padding: 10px 28px;
+    font-size: clamp(22px, 2.8cqh, 30px);
+  }
+
+  .sc-layer-lower_third {
+    padding: 12px 22px;
+    border-radius: 16px;
+  }
+
+  .sc-layer-lower_third .sc-lower-title {
+    font-size: clamp(24px, 3.2cqh, 34px);
+  }
+
+  .sc-layer-lower_third .sc-lower-subtitle {
+    font-size: clamp(18px, 2.2cqh, 24px);
+  }
+
+  .sc-layer-qr_promo {
+    padding: 12px;
+    gap: 8px;
+  }
+
+  .sc-layer-qr_promo .sc-qr-box {
+    width: clamp(96px, 12cqh, 136px);
+    height: clamp(96px, 12cqh, 136px);
+  }
+
+  .sc-layer-qr_promo .sc-qr-caption {
+    font-size: clamp(16px, 2cqh, 22px);
+  }
 }

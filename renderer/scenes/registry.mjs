@@ -1,0 +1,461 @@
+/**
+ * Polymorphic Scene Registry, Beat Resolver, and Deterministic Spring Transition Engine.
+ * Zero external dependencies — pure ESM, 100% deterministic for arbitrary random-access seeking.
+ */
+
+import { evaluateSpringAt } from "../engine/spring.mjs";
+import * as blueprintPuppet from "./blueprint_puppet.mjs";
+import * as kineticTypo from "./kinetic_typo.mjs";
+import * as photoKenburns from "./photo_kenburns.mjs";
+import * as splitCompare from "./split_compare.mjs";
+import * as dataKpiChart from "./data_kpi_chart.mjs";
+import * as whiteboardStroke from "./whiteboard_stroke.mjs";
+
+export const SCENE_TYPES = Object.freeze([
+  "blueprint_puppet",
+  "kinetic_typo",
+  "photo_kenburns",
+  "split_compare",
+  "data_kpi_chart",
+  "whiteboard_stroke",
+]);
+
+export const SUPPORTED_TRANSITIONS = Object.freeze([
+  "cut",
+  "crossfade",
+  "slide_rtl",
+  "zoom_through",
+  "wipe",
+]);
+
+export const SCENE_REGISTRY = Object.freeze({
+  blueprint_puppet: blueprintPuppet,
+  kinetic_typo: kineticTypo,
+  photo_kenburns: photoKenburns,
+  split_compare: splitCompare,
+  data_kpi_chart: dataKpiChart,
+  whiteboard_stroke: whiteboardStroke,
+});
+
+export const SceneRegistry = SCENE_REGISTRY;
+
+const DEFAULT_THEME_PALETTE = Object.freeze({
+  bg: "#0b1930",
+  bg_end: "#071120",
+  surface: "rgba(15, 23, 42, 0.86)",
+  elevated: "rgba(30, 41, 59, 0.92)",
+  primary: "#38bdf8",
+  accent: "#facc15",
+  text: "#ffffff",
+  text_muted: "#cbd5e1",
+  active_word: "#facc15",
+  active_ink: "#0f172a",
+  border: "rgba(148, 163, 184, 0.35)",
+});
+
+const TOKEN_TO_PALETTE_KEY = Object.freeze({
+  "--sc-bg": "bg",
+  "--sc-bg-end": "bg_end",
+  "--sc-surface": "surface",
+  "--sc-elevated": "elevated",
+  "--sc-primary": "primary",
+  "--sc-accent": "accent",
+  "--sc-text-color": "text",
+  "--sc-text-muted": "text_muted",
+  "--sc-active-word": "active_word",
+  "--sc-active-ink": "active_ink",
+  "--sc-border": "border",
+});
+
+/**
+ * Clamp a scalar to [min, max].
+ * @param {number} v
+ * @param {number} min
+ * @param {number} max
+ */
+function clamp(v, min, max) {
+  return Math.min(Math.max(v, min), max);
+}
+
+/**
+ * Resolve a scene module by `scene_type`, falling back cleanly to `blueprint_puppet`.
+ * @param {string | null | undefined} sceneType
+ * @returns {{ renderScene: Function }}
+ */
+export function resolveSceneModule(sceneType) {
+  const key = typeof sceneType === "string" ? sceneType.trim().toLowerCase() : "";
+  if (key && Object.hasOwn(SCENE_REGISTRY, key)) {
+    return SCENE_REGISTRY[key];
+  }
+  return SCENE_REGISTRY.blueprint_puppet;
+}
+
+/**
+ * Resolve a scene's `renderScene(ctx, sceneHostEl, state)` function with `blueprint_puppet` fallback.
+ * @param {string | null | undefined} sceneType
+ * @returns {Function}
+ */
+export function getSceneRenderer(sceneType) {
+  return resolveSceneModule(sceneType).renderScene;
+}
+
+/**
+ * Normalize ThemePackV2 (`theme` / `theme_pack`) and flat `theme_tokens` into a unified theme object.
+ * @param {object | null | undefined} rawTheme
+ * @param {object | null | undefined} rawTokens
+ * @returns {{ id: string, palette: Record<string, string>, cssVars: Record<string, string> }}
+ */
+export function normalizeTheme(rawTheme, rawTokens) {
+  const themeObj = rawTheme && typeof rawTheme === "object" ? rawTheme : {};
+  const rawPalette =
+    themeObj.palette && typeof themeObj.palette === "object" ? themeObj.palette : {};
+  const cssVars = {
+    ...(themeObj.css_vars && typeof themeObj.css_vars === "object" ? themeObj.css_vars : {}),
+    ...(rawTokens && typeof rawTokens === "object" ? rawTokens : {}),
+  };
+
+  const palette = { ...DEFAULT_THEME_PALETTE };
+
+  // First pull mapped `--sc-*` CSS custom properties
+  for (const [cssKey, palKey] of Object.entries(TOKEN_TO_PALETTE_KEY)) {
+    const val = cssVars[cssKey];
+    if (typeof val === "string" && val.trim()) {
+      palette[palKey] = val.trim();
+    }
+  }
+
+  // Then apply explicit palette fields (taking precedence if present)
+  for (const [key, val] of Object.entries(rawPalette)) {
+    if (typeof val === "string" && val.trim()) {
+      palette[key] = val.trim();
+    }
+  }
+
+  // Also support shorthand direct keys on rawTokens (e.g. `{ bg: "#111", accent: "#f0a" }`)
+  if (rawTokens && typeof rawTokens === "object") {
+    for (const palKey of Object.keys(DEFAULT_THEME_PALETTE)) {
+      const val = rawTokens[palKey];
+      if (typeof val === "string" && val.trim()) {
+        palette[palKey] = val.trim();
+      }
+    }
+  }
+
+  return {
+    id: String(themeObj.id || themeObj.name || "default_blueprint"),
+    palette,
+    cssVars,
+  };
+}
+
+/**
+ * Normalize a beat descriptor array into sorted, non-empty contiguous beat records.
+ * @param {unknown} beats
+ * @param {number} totalDurationMs
+ */
+function normalizeBeats(beats, totalDurationMs) {
+  const safeTotalMs = Math.max(1, Number(totalDurationMs || 5000));
+  if (!Array.isArray(beats) || beats.length === 0) {
+    return [
+      {
+        id: "beat_default",
+        scene_type: "blueprint_puppet",
+        start_ms: 0,
+        end_ms: safeTotalMs,
+        transition_in: "cut",
+        transition_ms: 0,
+        props: {},
+      },
+    ];
+  }
+
+  let cursorMs = 0;
+  const normalized = beats.map((raw, idx) => {
+    const obj = raw && typeof raw === "object" ? raw : {};
+    const startMs = Number.isFinite(Number(obj.start_ms)) ? Math.max(0, Number(obj.start_ms)) : cursorMs;
+    let endMs;
+    if (Number.isFinite(Number(obj.end_ms)) && Number(obj.end_ms) > startMs) {
+      endMs = Number(obj.end_ms);
+    } else if (Number.isFinite(Number(obj.duration_ms)) && Number(obj.duration_ms) > 0) {
+      endMs = startMs + Number(obj.duration_ms);
+    } else {
+      const remaining = Math.max(500, safeTotalMs - startMs);
+      const remainingCount = Math.max(1, beats.length - idx);
+      endMs = startMs + Math.round(remaining / remainingCount);
+    }
+    cursorMs = endMs;
+
+    const rawTransition = String(obj.transition_in || obj.transition || "cut").trim().toLowerCase();
+    const transitionIn = SUPPORTED_TRANSITIONS.includes(rawTransition) ? rawTransition : "cut";
+    const defaultTransitionMs = transitionIn === "cut" ? 0 : 350;
+    const rawTransitionMs = Number(obj.transition_ms);
+    const transitionMs =
+      transitionIn === "cut"
+        ? 0
+        : Number.isFinite(rawTransitionMs) && rawTransitionMs >= 0
+          ? rawTransitionMs
+          : defaultTransitionMs;
+
+    const sceneTypeRaw = String(obj.scene_type || obj.type || "blueprint_puppet").trim().toLowerCase();
+    const props =
+      obj.props && typeof obj.props === "object"
+        ? obj.props
+        : obj.scene_props && typeof obj.scene_props === "object"
+          ? obj.scene_props
+          : {};
+
+    return {
+      ...obj,
+      id: String(obj.id || `beat_${idx}`),
+      scene_type: sceneTypeRaw || "blueprint_puppet",
+      start_ms: startMs,
+      end_ms: endMs,
+      transition_in: transitionIn,
+      transition_ms: transitionMs,
+      props,
+    };
+  });
+
+  normalized.sort((a, b) => a.start_ms - b.start_ms);
+  return normalized;
+}
+
+/**
+ * Resolve the active beat (and optional outgoing transition beat) at `timeMs`.
+ * Pure and deterministic for arbitrary random-access seeking.
+ *
+ * @param {Array<object> | null | undefined} beats
+ * @param {number} timeMs
+ * @param {number} [totalDurationMs=5000]
+ * @returns {{
+ *   beat: object,
+ *   previousBeat: object | null,
+ *   index: number,
+ *   localTimeMs: number,
+ *   durationMs: number,
+ *   progress: number,
+ *   prevLocalTimeMs: number,
+ *   prevDurationMs: number,
+ *   prevProgress: number,
+ *   transitionIn: string,
+ *   transitionMs: number,
+ *   inTransition: boolean,
+ * }}
+ */
+export function resolveActiveBeat(beats, timeMs, totalDurationMs = 5000) {
+  const list = normalizeBeats(beats, totalDurationMs);
+  const t = Math.max(0, Number.isFinite(Number(timeMs)) ? Number(timeMs) : 0);
+
+  let activeIdx = list.length - 1;
+  for (let i = 0; i < list.length; i += 1) {
+    const b = list[i];
+    if (t < b.start_ms) {
+      activeIdx = Math.max(0, i - 1);
+      break;
+    }
+    if (t >= b.start_ms && t < b.end_ms) {
+      activeIdx = i;
+      break;
+    }
+  }
+
+  const beat = list[activeIdx];
+  const durationMs = Math.max(1, beat.end_ms - beat.start_ms);
+  const localTimeMs = clamp(t - beat.start_ms, 0, durationMs);
+  const progress = clamp(localTimeMs / durationMs, 0, 1);
+
+  const previousBeat = activeIdx > 0 ? list[activeIdx - 1] : null;
+  const effectiveTransitionMs =
+    previousBeat && beat.transition_in !== "cut"
+      ? Math.min(beat.transition_ms, durationMs)
+      : 0;
+  const inTransition = Boolean(
+    previousBeat &&
+      beat.transition_in !== "cut" &&
+      effectiveTransitionMs > 0 &&
+      localTimeMs < effectiveTransitionMs,
+  );
+
+  const prevDurationMs = previousBeat ? Math.max(1, previousBeat.end_ms - previousBeat.start_ms) : 1;
+  const prevLocalTimeMs = previousBeat
+    ? clamp(t - previousBeat.start_ms, 0, prevDurationMs)
+    : 0;
+  const prevProgress = previousBeat ? clamp(prevLocalTimeMs / prevDurationMs, 0, 1) : 1;
+
+  return {
+    beat,
+    previousBeat,
+    index: activeIdx,
+    localTimeMs,
+    durationMs,
+    progress,
+    prevLocalTimeMs,
+    prevDurationMs,
+    prevProgress,
+    transitionIn: beat.transition_in,
+    transitionMs: effectiveTransitionMs,
+    inTransition,
+  };
+}
+
+/**
+ * Deterministically compute in-stage scene transition alpha, transform, and clip-path
+ * via `evaluateSpringAt` from `../engine/spring.mjs`.
+ * Zero extra FFmpeg passes — preserves 0.5s closed-GOP Hook A/B splicing!
+ *
+ * @param {number} localTimeMs
+ * @param {string} [transitionIn="cut"]
+ * @param {number} [transitionMs=0]
+ * @param {{ fps?: number }} [options={}]
+ * @returns {{
+ *   transition: string,
+ *   progress: number,
+ *   incomingAlpha: number,
+ *   outgoingAlpha: number,
+ *   incomingTransform: string,
+ *   outgoingTransform: string,
+ *   incomingClipPath: string,
+ *   outgoingClipPath: string,
+ *   incomingSlideXPct: number,
+ *   outgoingSlideXPct: number,
+ *   incomingScale: number,
+ *   outgoingScale: number,
+ *   wipeRevealRatio: number,
+ *   settled: boolean,
+ * }}
+ */
+export function computeTransitionAlpha(
+  localTimeMs,
+  transitionIn = "cut",
+  transitionMs = 0,
+  options = {},
+) {
+  const kind = String(transitionIn || "cut").trim().toLowerCase();
+  const durMs = Math.max(0, Number(transitionMs || 0));
+  const tMs = Math.max(0, Number(localTimeMs || 0));
+  const fps = Math.max(1, Number(options?.fps || 60));
+
+  if (kind === "cut" || durMs <= 0 || tMs >= durMs) {
+    return {
+      transition: SUPPORTED_TRANSITIONS.includes(kind) ? kind : "cut",
+      progress: 1,
+      incomingAlpha: 1,
+      outgoingAlpha: 0,
+      incomingTransform: "none",
+      outgoingTransform: "none",
+      incomingClipPath: "none",
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: 1,
+      outgoingScale: 1,
+      wipeRevealRatio: 1,
+      settled: true,
+    };
+  }
+
+  // Normalize elapsed time to a reference 0.5s critically damped spring horizon so any transitionMs
+  // starts cleanly at 0 and reaches 1 right at `durMs` without overshoot glitches.
+  const normRatio = clamp(tMs / durMs, 0, 1);
+  const springEval = evaluateSpringAt({
+    from: 0,
+    to: 1,
+    timeSec: normRatio * 0.55,
+    stiffness: 240,
+    damping: 31,
+    mass: 1,
+    fps: Math.min(60, fps),
+  });
+  const endEval = evaluateSpringAt({
+    from: 0,
+    to: 1,
+    timeSec: 0.55,
+    stiffness: 240,
+    damping: 31,
+    mass: 1,
+    fps: Math.min(60, fps),
+  });
+  const denom = endEval.value > 1e-6 ? endEval.value : 1;
+  const p = clamp(springEval.value / denom, 0, 1);
+
+  if (kind === "slide_rtl") {
+    const inX = (1 - p) * 100;
+    const outX = -p * 32;
+    return {
+      transition: "slide_rtl",
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: Number(clamp(0.25 + p * 0.75, 0, 1).toFixed(6)),
+      outgoingAlpha: Number(clamp(1 - p * 0.65, 0, 1).toFixed(6)),
+      incomingTransform: `translate3d(${inX.toFixed(3)}%, 0, 0)`,
+      outgoingTransform: `translate3d(${outX.toFixed(3)}%, 0, 0)`,
+      incomingClipPath: "none",
+      outgoingClipPath: "none",
+      incomingSlideXPct: Number(inX.toFixed(4)),
+      outgoingSlideXPct: Number(outX.toFixed(4)),
+      incomingScale: 1,
+      outgoingScale: 1,
+      wipeRevealRatio: 1,
+      settled: false,
+    };
+  }
+
+  if (kind === "zoom_through") {
+    const inScale = 0.86 + 0.14 * p;
+    const outScale = 1.0 + 0.14 * p;
+    return {
+      transition: "zoom_through",
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: Number(p.toFixed(6)),
+      outgoingAlpha: Number((1 - p).toFixed(6)),
+      incomingTransform: `scale(${inScale.toFixed(4)})`,
+      outgoingTransform: `scale(${outScale.toFixed(4)})`,
+      incomingClipPath: "none",
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: Number(inScale.toFixed(5)),
+      outgoingScale: Number(outScale.toFixed(5)),
+      wipeRevealRatio: 1,
+      settled: false,
+    };
+  }
+
+  if (kind === "wipe") {
+    // RTL wipe reveals right-to-left via inset(0 0 0 leftInset%)
+    const leftInsetPct = (1 - p) * 100;
+    return {
+      transition: "wipe",
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: 1,
+      outgoingAlpha: Number(clamp(1 - p * 0.15, 0, 1).toFixed(6)),
+      incomingTransform: "none",
+      outgoingTransform: "none",
+      incomingClipPath: `inset(0 0 0 ${leftInsetPct.toFixed(3)}%)`,
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: 1,
+      outgoingScale: 1,
+      wipeRevealRatio: Number(p.toFixed(6)),
+      settled: false,
+    };
+  }
+
+  // Default: "crossfade"
+  return {
+    transition: "crossfade",
+    progress: Number(p.toFixed(6)),
+    incomingAlpha: Number(p.toFixed(6)),
+    outgoingAlpha: Number((1 - p).toFixed(6)),
+    incomingTransform: "none",
+    outgoingTransform: "none",
+    incomingClipPath: "none",
+    outgoingClipPath: "none",
+    incomingSlideXPct: 0,
+    outgoingSlideXPct: 0,
+    incomingScale: 1,
+    outgoingScale: 1,
+    wipeRevealRatio: 1,
+    settled: false,
+  };
+}
