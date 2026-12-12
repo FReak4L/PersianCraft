@@ -328,6 +328,8 @@ def test_agents_md_documents_the_golden_workflow() -> None:
         ("preflight_rejected", 409, 3),
         ("expected_max_credits_exceeded", 409, 3),
         ("linter_failed", 422, 2),
+        ("qa_critic_failed", 422, 4),
+        ("media_qa_failed", 422, 4),
         ("live_render_failed", 500, 4),
     ],
 )

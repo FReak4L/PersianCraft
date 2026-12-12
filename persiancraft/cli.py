@@ -66,6 +66,10 @@ _SPEND_BLOCK_CODES: frozenset[str] = frozenset(
 )
 
 
+# QA failures are exit 4 even though the pipeline reports them as HTTP 422.
+_QA_FAILURE_CODES: frozenset[str] = frozenset({"qa_critic_failed", "media_qa_failed"})
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="persiancraft",
@@ -471,6 +475,8 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
         print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
         if exc.code in _SPEND_BLOCK_CODES:
             return 3
+        if exc.code in _QA_FAILURE_CODES:
+            return 4
         return 2 if exc.status_code in (400, 404, 422) else 4
     except ValueError as exc:
         print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
