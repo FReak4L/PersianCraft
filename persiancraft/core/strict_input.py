@@ -12,6 +12,7 @@ from __future__ import annotations
 import difflib
 import re
 import types
+from collections.abc import Collection
 from typing import Any, Union, get_args, get_origin
 
 from pydantic import BaseModel
@@ -108,7 +109,8 @@ def _field_names(model_cls: type[BaseModel]) -> set[str]:
     return names
 
 
-def suggest(key: str, candidates: set[str] | list[str], aliases: dict[str, str]) -> str | None:
+def suggest(key: str, candidates: Collection[str], aliases: dict[str, str]) -> str | None:
+    """Return the alias target or the closest candidate name, if any."""
     if key in aliases:
         return aliases[key]
     close = difflib.get_close_matches(key, sorted(candidates), n=1, cutoff=0.6)
