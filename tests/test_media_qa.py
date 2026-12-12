@@ -383,9 +383,25 @@ def test_measure_video_short_blackdetect_threshold_and_trailing_freeze(
 
     monkeypatch.setattr(media_qa, "_run", _fake_run)
     res = measure_video(tmp_path / "short.mp4", "ffmpeg", 0.16)
-    vf_arg = captured_cmds[0][captured_cmds[0].index("-vf") + 1]
-    assert "blackdetect=d=0.08:" in vf_arg
+    cmd = captured_cmds[0]
+    assert "-xerror" in cmd
+    vf_arg = cmd[cmd.index("-vf") + 1]
+    assert "blackdetect=d=0:" in vf_arg
     assert res["freeze_longest_s"] == 0.11
+
+    # measure_loudness also passes -xerror
+    measure_loudness(tmp_path / "short.mp4", "ffmpeg")
+    assert "-xerror" in captured_cmds[1]
+
+
+@requires_ffmpeg
+def test_short_black_segments_under_quarter_sec_are_counted_in_black_ratio(
+    tmp_path: Path,
+) -> None:
+    video = _make_video(tmp_path / "short_black.mp4", seconds=0.2, black=True)
+    res = measure_video(video, FFMPEG or "ffmpeg", 0.2)
+    assert "error" not in res
+    assert res["black_ratio"] > 0.5
 
 
 def test_verify_receipt_guards_malformed_json_paths_size_and_mtime(tmp_path: Path) -> None:
@@ -423,6 +439,25 @@ def test_verify_receipt_guards_malformed_json_paths_size_and_mtime(tmp_path: Pat
     assert any("expected artifact" in p for p in problems)
     assert any("size mismatch" in p for p in problems)
     assert any("mtime_utc > created_utc" in p for p in problems)
+
+    # Reject bool `bytes: True` even on a 1-byte artifact (in Python, True == 1)
+    one_byte = tmp_path / "one.mp4"
+    one_byte.write_bytes(b"x")
+    bool_receipt: dict[str, Any] = {
+        "schema": RECEIPT_SCHEMA,
+        "created_utc": datetime.now(UTC).isoformat(),
+        "artifact": {
+            "path": str(one_byte.resolve()),
+            "bytes": True,
+            "sha256": media_qa.sha256_file(one_byte),
+        },
+        "verdict": "PASS",
+    }
+    bool_receipt["receipt_sha256"] = _canonical_sha256(bool_receipt)
+    bool_path = write_receipt(bool_receipt, tmp_path / "bool.json")
+    ok_bool, problems_bool = verify_receipt(bool_path)
+    assert ok_bool is False
+    assert any("size mismatch" in p for p in problems_bool)
 
 
 async def test_runner_checkpoints_failed_on_media_qa_exception_and_requires_audio_for_tts(
@@ -569,5 +604,157 @@ async def test_render_multi_aspect_surfaces_media_qa_verdict(
         assert out["ok"] is True
         assert out["runs"][0]["media_qa_verdict"] == "PASS"
         assert out["runs"][0]["video_ready"] is True
+    finally:
+        await container.aclose()
+
+
+async def test_runner_checkpoints_media_qa_pass_and_unverified_and_multi_aspect_credits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import AudioBlockSpec, JobStage, PluginKind
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.mcp_server import PersianCraftMcpToolset
+    from persiancraft.pipeline import runner as runner_mod
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+
+    def _render(_bundle: dict[str, Any], output_mp4: Path, **_kwargs: Any) -> dict[str, Any]:
+        output_mp4.parent.mkdir(parents=True, exist_ok=True)
+        output_mp4.write_bytes(b"fake-mp4")
+        return {"output_mp4": str(output_mp4), "bytes": output_mp4.stat().st_size}
+
+    monkeypatch.setattr(render_plugin, "execute_render_bundle", _render)
+    monkeypatch.setattr(
+        render_plugin, "healthcheck", lambda: {"ok": True, "live_render_ready": True}
+    )
+    monkeypatch.setattr(
+        runner_mod, "_master_live_audio_for_render", lambda *_a, **_kw: (None, False)
+    )
+
+    verdict_box = {"verdict": "PASS"}
+
+    def _stub_qa(path: Path, _expect: MediaExpectations, **_kw: Any) -> dict[str, Any]:
+        v = verdict_box["verdict"]
+        return {
+            "schema": RECEIPT_SCHEMA,
+            "created_utc": datetime.now(UTC).isoformat(),
+            "artifact": {
+                "path": str(path.resolve()),
+                "bytes": path.stat().st_size,
+                "sha256": media_qa.sha256_file(path),
+            },
+            "checks": [],
+            "verdict": v,
+            "failed_ids": ["audio_stream"] if v == "FAIL" else [],
+            "warning_ids": [],
+            "receipt_sha256": "deadbeef",
+        }
+
+    monkeypatch.setattr(runner_mod, "run_media_qa", _stub_qa)
+
+    def _synth(block: AudioBlockSpec) -> dict[str, Any]:
+        return {
+            "audio_bytes": b"fLaC\x00\x00\x00\x22" + f"blk-{block.block_index}".encode(),
+            "alignment": {
+                "characters": list("تست"),
+                "character_start_times_seconds": [0.0, 0.1, 0.2],
+                "character_end_times_seconds": [0.1, 0.2, 0.3],
+            },
+            "ext": "flac",
+            "credits_spent": 42,
+        }
+
+    toolset = PersianCraftMcpToolset(container, synthesizer=_synth)
+    try:
+        video_md = (
+            "---\ntitle: آزمون\nrequire_hero_approval: false\nfps: 30\n---\n"
+            "## Beat b1 [hook]\n- display: سلام دنیا\n- duration_ms: 2000\n"
+        )
+        await toolset.project_create_or_update(video_md=video_md, project_id="qa_stages")
+
+        # 1. PASS checkpoints media_qa -> QA_PASS
+        ok_res = await toolset.approve_and_render(
+            "qa_stages", expected_max_credits=5000, execute_render=True
+        )
+        assert ok_res["ok"] is True
+        row_pass = container.db._fetch_one(
+            "SELECT stage FROM job_steps WHERE step_key = ? ORDER BY updated_at DESC LIMIT 1",
+            ("media_qa",),
+        )
+        assert row_pass is not None and row_pass["stage"] == JobStage.QA_PASS.value
+
+        # 2. UNVERIFIED checkpoints media_qa -> RENDERED
+        verdict_box["verdict"] = "UNVERIFIED"
+        unv_res = await toolset.approve_and_render(
+            "qa_stages", expected_max_credits=5000, execute_render=True
+        )
+        assert unv_res["ok"] is True and unv_res["video_ready"] is False
+        row_unv = container.db._fetch_one(
+            "SELECT stage FROM job_steps WHERE step_key = ? ORDER BY updated_at DESC LIMIT 1",
+            ("media_qa",),
+        )
+        assert row_unv is not None and row_unv["stage"] == JobStage.RENDERED.value
+
+        # 3. render_multi_aspect aggregates run_credits_spent on media_qa_failed without clobbering
+        from persiancraft.pipeline.runner import PipelineExecutionError
+
+        async def _fail_with_spend(_pid: str, opts: Any, **_kw: Any) -> Any:
+            if opts.aspect_ratio == "9:16":
+                return type(
+                    "R",
+                    (),
+                    {
+                        "composition_graph": type("G", (), {"width": 1080, "height": 1920})(),
+                        "job_id": "j1",
+                        "final_stage": JobStage.EXPORTED,
+                        "qa_passed": True,
+                        "blocks_total": 1,
+                        "blocks_cached": 0,
+                        "blocks_synthesized": 1,
+                        "credits_estimated": 42,
+                        "credits_spent": 42,
+                        "render_bundle": {
+                            "render_manifest": {
+                                "executed": True,
+                                "output_mp4": str(tmp_path / "x.mp4"),
+                                "qa_receipt_path": str(tmp_path / "x.json"),
+                                "media_qa_verdict": "PASS",
+                            }
+                        },
+                    },
+                )()
+            raise PipelineExecutionError(
+                "failed",
+                status_code=422,
+                code="media_qa_failed",
+                details={"run_credits_spent": 17, "credits_spent": 0},
+            )
+
+        monkeypatch.setattr(toolset.runner, "run", _fail_with_spend)
+        multi_err = await toolset.render_multi_aspect(
+            "qa_stages",
+            aspect_ratios=["9:16", "16:9"],
+            dry_run=False,
+            execute_render=True,
+            hero_approved=True,
+        )
+        assert multi_err["ok"] is False
+        assert multi_err["error"]["details"]["credits_spent"] == 59
     finally:
         await container.aclose()

@@ -2677,7 +2677,7 @@ class ModularPipelineRunner:
 
                 # Post-render media QA: measure the actual file and write a signed receipt.
                 try:
-                    media_receipt = await asyncio.to_thread(
+                    media_receipt = await _run_in_thread_held_until_settled(
                         run_media_qa,
                         Path(rendered_mp4),
                         MediaExpectations(
@@ -2695,28 +2695,37 @@ class ModularPipelineRunner:
                         ).hexdigest(),
                         tool_version=__version__,
                     )
-                    receipt_path = await asyncio.to_thread(
+                    receipt_path = await _run_in_thread_held_until_settled(
                         write_receipt, media_receipt, ctx.render_dir / "qa_receipt.json"
                     )
                 except Exception as exc:
+                    err_details = {
+                        "output_mp4": rendered_mp4,
+                        "error_type": type(exc).__name__,
+                        "error": str(exc),
+                        "run_credits_spent": tts_state.credits_spent,
+                    }
                     await self._checkpoint_stage(
                         ctx,
                         "media_qa",
                         JobStage.FAILED,
                         "media_qa_failed",
-                        {
-                            "output_mp4": rendered_mp4,
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                        },
+                        err_details,
                     )
                     if isinstance(exc, PipelineExecutionError):
+                        exc.details = {
+                            "run_credits_spent": tts_state.credits_spent,
+                            **exc.details,
+                        }
                         raise
                     raise PipelineExecutionError(
                         f"Post-render media QA failed: {exc}",
                         status_code=500,
                         code="media_qa_failed",
-                        details={"error_type": type(exc).__name__},
+                        details={
+                            "error_type": type(exc).__name__,
+                            "run_credits_spent": tts_state.credits_spent,
+                        },
                     ) from exc
                 media_summary = {
                     "qa_receipt_path": str(receipt_path),
@@ -2729,19 +2738,39 @@ class ModularPipelineRunner:
                 render_manifest.update(media_summary)
                 export_manifest.update(media_summary)
                 if media_receipt["verdict"] == "FAIL":
+                    fail_details = {
+                        **media_summary,
+                        "run_credits_spent": tts_state.credits_spent,
+                    }
                     await self._checkpoint_stage(
                         ctx,
                         "media_qa",
                         JobStage.FAILED,
                         "media_qa_failed",
-                        media_summary,
+                        fail_details,
                     )
                     raise PipelineExecutionError(
                         "Rendered video failed media QA: "
                         + ", ".join(media_receipt["failed_ids"]),
                         status_code=422,
                         code="media_qa_failed",
-                        details=media_summary,
+                        details=fail_details,
+                    )
+                if media_receipt["verdict"] == "UNVERIFIED":
+                    await self._checkpoint_stage(
+                        ctx,
+                        "media_qa",
+                        JobStage.RENDERED,
+                        "media_qa_unverified",
+                        media_summary,
+                    )
+                else:
+                    await self._checkpoint_stage(
+                        ctx,
+                        "media_qa",
+                        JobStage.QA_PASS,
+                        "media_qa_passed",
+                        media_summary,
                     )
 
         await self._checkpoint_stage(

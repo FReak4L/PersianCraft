@@ -169,14 +169,13 @@ def measure_video(path: Path, ffmpeg_bin: str, duration_s: float) -> dict[str, A
     """Black and frozen stretches in one decode pass."""
     if duration_s <= 0:
         return {"error": "non-positive duration_s"}
-    black_d = round(min(0.25, max(0.05, duration_s / 2.0)), 3)
     video_filters = (
-        f"blackdetect=d={black_d}:pic_th=0.98:pix_th=0.10,"
+        f"blackdetect=d=0:pic_th=0.98:pix_th=0.10,"
         f"freezedetect=n=0.001:d={WARN_FREEZE_S}"
     )
     proc = _run(
         [
-            ffmpeg_bin, "-hide_banner", "-nostats", "-i", str(path), "-an",
+            ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-an",
             "-vf", video_filters,
             "-f", "null", "-",
         ]
@@ -200,7 +199,7 @@ def measure_video(path: Path, ffmpeg_bin: str, duration_s: float) -> dict[str, A
 def measure_loudness(path: Path, ffmpeg_bin: str) -> dict[str, Any]:
     proc = _run(
         [
-            ffmpeg_bin, "-hide_banner", "-nostats", "-i", str(path), "-vn",
+            ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
             "-af", "ebur128=peak=true", "-f", "null", "-",
         ]
     )  # fmt: skip
@@ -432,7 +431,8 @@ def verify_receipt(
         problems.append("artifact missing")
     else:
         stat = artifact_path.stat()
-        if stat.st_size != artifact.get("bytes"):
+        expected_bytes = artifact.get("bytes")
+        if isinstance(expected_bytes, bool) or stat.st_size != expected_bytes:
             problems.append("artifact size mismatch (file changed after QA)")
         created_raw = receipt.get("created_utc")
         if not isinstance(created_raw, str):

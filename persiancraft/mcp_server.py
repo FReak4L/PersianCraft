@@ -1001,14 +1001,20 @@ class PersianCraftMcpToolset:
                     synthesizer=self._synthesizer,
                 )
             except Exception as exc:
-                return self._exception_to_error(
+                run_spent = (
+                    int(exc.details.get("run_credits_spent") or 0)
+                    if isinstance(exc, PipelineExecutionError)
+                    else 0
+                )
+                err_payload = self._exception_to_error(
                     exc,
                     extra_details={
                         "failed_aspect_ratio": ratio,
                         "completed_aspect_ratios": [r["aspect_ratio"] for r in runs],
-                        "credits_spent": total_credits_spent,
                     },
                 )
+                err_payload["error"]["details"]["credits_spent"] = total_credits_spent + run_spent
+                return err_payload
 
             total_credits_spent += res.credits_spent
             total_blocks_cached += res.blocks_cached
