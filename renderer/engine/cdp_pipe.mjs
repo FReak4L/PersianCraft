@@ -907,7 +907,7 @@ export function buildFfmpegArgs({
       "-ac",
       "2",
       "-af",
-      "aresample=async=1:first_pts=0",
+      audioPath ? "aresample=async=1:first_pts=0,apad" : "aresample=async=1:first_pts=0",
     );
   }
 

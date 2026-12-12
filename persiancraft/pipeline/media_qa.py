@@ -146,11 +146,12 @@ def probe_media(path: Path, ffprobe_bin: str) -> dict[str, Any]:
     fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
     duration = _safe_float(fmt.get("duration")) or _safe_float(video.get("duration"))
     video_duration = _safe_float(video.get("duration")) or duration
+    video_start_s = _safe_float(video.get("start_time"))
     fps = _ratio(video.get("avg_frame_rate"))
     if fps <= 0.0:
         nb_frames = _safe_int(video.get("nb_frames"))
-        if nb_frames > 0 and duration > 0.0:
-            fps = nb_frames / duration
+        if nb_frames > 0 and video_duration > 0.0:
+            fps = nb_frames / video_duration
         else:
             r_fps = _ratio(video.get("r_frame_rate"))
             fps = r_fps if r_fps <= 240.0 else 0.0
@@ -160,6 +161,7 @@ def probe_media(path: Path, ffprobe_bin: str) -> dict[str, Any]:
         "fps": round(fps, 3),
         "duration_s": round(duration, 3),
         "video_duration_s": round(video_duration, 3),
+        "video_start_s": round(video_start_s, 3),
         "vcodec": video.get("codec_name"),
         "pix_fmt": video.get("pix_fmt"),
         "acodec": audio.get("codec_name") if audio else None,
@@ -168,7 +170,9 @@ def probe_media(path: Path, ffprobe_bin: str) -> dict[str, Any]:
     }
 
 
-def measure_video(path: Path, ffmpeg_bin: str, duration_s: float) -> dict[str, Any]:
+def measure_video(
+    path: Path, ffmpeg_bin: str, duration_s: float, *, start_s: float = 0.0
+) -> dict[str, Any]:
     """Black and frozen stretches in one decode pass."""
     if duration_s <= 0:
         return {"error": "non-positive duration_s"}
@@ -187,17 +191,18 @@ def measure_video(path: Path, ffmpeg_bin: str, duration_s: float) -> dict[str, A
     if proc.returncode != 0:
         return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
     text = proc.stderr or ""
+    end_s = start_s + duration_s
     blacks = [
-        (a, min(b, duration_s))
+        (clipped_a, clipped_b)
         for a_raw, b_raw in _BLACK_RE.findall(text)
-        for a, b in [(float(a_raw), float(b_raw))]
-        if min(b, duration_s) > a
+        for clipped_a, clipped_b in [(max(start_s, float(a_raw)), min(float(b_raw), end_s))]
+        if clipped_b > clipped_a
     ]
     black_total = sum(b - a for a, b in blacks)
     freezes = [float(d) for d in _FREEZE_DUR_RE.findall(text)]
     starts = [float(s) for s in _FREEZE_START_RE.findall(text)]
     if len(starts) > len(freezes):  # frozen until the end: no duration line is printed
-        freezes.append(max(0.0, duration_s - starts[-1]))
+        freezes.append(max(0.0, end_s - starts[-1]))
     return {
         "black_longest_s": round(max((b - a for a, b in blacks), default=0.0), 3),
         "black_ratio": round(min(1.0, black_total / duration_s), 4),
@@ -338,7 +343,22 @@ def _measure_checks(
             probe["duration_s"] > 0 and abs(probe["duration_s"] - expect.duration_s) <= tolerance,
         )
     )
-    video = measure_video(path, ffmpeg_bin, probe.get("video_duration_s") or probe["duration_s"])
+    video_dur = float(probe.get("video_duration_s") or probe["duration_s"])
+    checks.append(
+        _check(
+            "video_duration_s",
+            video_dur,
+            f"{expect.duration_s:.3f}±{tolerance:.2f}",
+            "~=",
+            video_dur > 0 and abs(video_dur - expect.duration_s) <= tolerance,
+        )
+    )
+    video = measure_video(
+        path,
+        ffmpeg_bin,
+        video_dur,
+        start_s=float(probe.get("video_start_s") or 0.0),
+    )
     if "error" in video:
         checks.append(_check("video_decode", video["error"], "decodable", "==", False))
     else:

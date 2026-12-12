@@ -1012,15 +1012,21 @@ def test_video_duration_used_for_black_ratio_and_zero_byte_fails_verifiable_and_
 
     seen_durations: list[float] = []
 
-    def _fake_measure_video(_p: Path, _bin: str, dur: float) -> dict[str, Any]:
+    def _fake_measure_video(
+        _p: Path, _bin: str, dur: float, *, start_s: float = 0.0
+    ) -> dict[str, Any]:
         seen_durations.append(dur)
         return {"black_longest_s": 0.0, "black_ratio": 0.0, "freeze_longest_s": 0.0}
 
     monkeypatch.setattr(media_qa, "measure_video", _fake_measure_video)
     monkeypatch.setattr(media_qa, "probe_media", lambda _p, _b: probed)
     monkeypatch.setattr(media_qa.shutil, "which", lambda name: f"/usr/bin/{name}")
-    run_media_qa(dummy, MediaExpectations(1080, 1920, 30.0, 12.0, target_lufs=None))
+    mismatched_receipt = run_media_qa(
+        dummy, MediaExpectations(1080, 1920, 30.0, 12.0, target_lufs=None)
+    )
     assert seen_durations == [6.0]
+    assert mismatched_receipt["verdict"] == "FAIL"
+    assert "video_duration_s" in mismatched_receipt["failed_ids"]
 
     # (c) Zero-byte existing file -> verdict == FAIL (even without ffmpeg/ffprobe) and verifies
     zero = tmp_path / "empty.mp4"
@@ -1174,6 +1180,7 @@ async def test_runner_concurrency_guard_render_checkpoint_and_finalize_error_res
 
         # (e) Concurrent runner.run() with same job_id raises job_already_running (409)
         monkeypatch.setattr(toolset.runner, "_checkpoint_stage", orig_checkpoint)
+        orig_preflight = toolset.runner._run_lint_and_preflight_phase
         entered = asyncio.Event()
         release = asyncio.Event()
 
@@ -1192,5 +1199,164 @@ async def test_runner_concurrency_guard_render_checkpoint_and_finalize_error_res
         release.set()
         with pytest.raises(RuntimeError, match="stop"):
             await first_task
+        monkeypatch.setattr(toolset.runner, "_run_lint_and_preflight_phase", orig_preflight)
+
+        # DB error on early render or media_qa checkpoint does not skip run_media_qa or
+        # mask media_qa_failed + run_credits_spent
+        qa_calls = {"count": 0}
+
+        def _fail_qa_counting(
+            path: Path, _expect: MediaExpectations, **_kw: Any
+        ) -> dict[str, Any]:
+            qa_calls["count"] += 1
+            return _fail_qa(path, _expect, **_kw)
+
+        monkeypatch.setattr(runner_mod, "run_media_qa", _fail_qa_counting)
+
+        async def _broken_early_and_media_qa_cp(
+            ctx: Any, step_key: str, stage: JobStage, event_type: str, payload: dict[str, Any]
+        ) -> None:
+            if step_key in ("render", "media_qa"):
+                raise OSError("db locked on render/media_qa")
+            await orig_checkpoint(ctx, step_key, stage, event_type, payload)
+
+        monkeypatch.setattr(
+            toolset.runner, "_checkpoint_stage", _broken_early_and_media_qa_cp
+        )
+        with pytest.raises(PipelineExecutionError) as exc_db_err:
+            await toolset.runner.run("qa_cr3", opts, synthesizer=_synth)
+        assert qa_calls["count"] == 1
+        assert exc_db_err.value.code == "media_qa_failed"
+        assert exc_db_err.value.details["run_credits_spent"] == 0
     finally:
         await container.aclose()
+
+
+def test_probe_fps_uses_video_duration_and_measure_video_respects_start_s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dummy = tmp_path / "delayed.mp4"
+    dummy.write_bytes(b"mp4")
+    probe_payload = {
+        "streams": [
+            {
+                "codec_type": "video",
+                "width": 1080,
+                "height": 1920,
+                "avg_frame_rate": "0/0",
+                "r_frame_rate": "90000/1",
+                "nb_frames": "180",
+                "duration": "6.0",
+                "start_time": "2.0",
+            },
+            {"codec_type": "audio", "codec_name": "aac", "sample_rate": 48000, "channels": 2},
+        ],
+        "format": {"duration": "12.0"},
+    }
+    monkeypatch.setattr(
+        media_qa,
+        "_run",
+        lambda _cmd: subprocess.CompletedProcess([], 0, json.dumps(probe_payload), ""),
+    )
+    probed = probe_media(dummy, "ffprobe")
+    assert probed["fps"] == 30.0
+    assert probed["video_duration_s"] == 6.0
+    assert probed["video_start_s"] == 2.0
+
+    # Delayed stream [2.0, 8.0]: black at [6.5, 8.2] clips to [6.5, 8.0] = 1.5s;
+    # trailing freeze starting at 7.0 extends to 8.0 = 1.0s
+    stderr = "black_start: 6.5 black_end: 8.2\nfreeze_start: 7.0\n"
+    monkeypatch.setattr(
+        media_qa,
+        "_run",
+        lambda _cmd: subprocess.CompletedProcess([], 0, "", stderr),
+    )
+    meas = measure_video(dummy, "ffmpeg", 6.0, start_s=2.0)
+    assert meas["black_longest_s"] == 1.5
+    assert meas["black_ratio"] == 0.25
+    assert meas["freeze_longest_s"] == 1.0
+
+
+@requires_ffmpeg
+def test_master_live_audio_pads_short_narration_and_cdp_pipe_adds_apad(
+    tmp_path: Path,
+) -> None:
+    import wave
+
+    from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1
+    from persiancraft.pipeline.runner import _master_live_audio_for_render
+    from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
+
+    short_wav = tmp_path / "short.wav"
+    sr = 48000
+    with wave.open(str(short_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(b"\x00\x00" * int(sr * 1.5))
+
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="pad_test", title="آزمون"),
+        beats=[
+            BeatSpec(
+                id="b1",
+                index=0,
+                is_hook=True,
+                display_text="سلام",
+                tts_text="سلام",
+                target_duration_ms=6000,
+            )
+        ],
+    )
+    master_out = tmp_path / "render" / "master.m4a"
+    out_path, copy_ok = _master_live_audio_for_render(
+        spec,
+        [{"audio_path": str(short_wav)}],
+        FfmpegTwoPassAudioMaster(),
+        [],
+        tmp_path / "render",
+        master_out,
+        min_duration_s=6.0,
+    )
+    assert out_path == master_out
+    assert copy_ok is True
+    ffprobe_bin = shutil.which("ffprobe")
+    assert ffprobe_bin is not None
+    dur_res = subprocess.run(  # noqa: S603
+        [
+            ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", str(master_out),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert float(dur_res.stdout.strip()) >= 5.95
+
+    node_bin = shutil.which("node")
+    if node_bin is not None:
+        cdp_path = Path(__file__).resolve().parents[1] / "renderer" / "engine" / "cdp_pipe.mjs"
+        cdp_url = cdp_path.as_uri()
+        js = f"""
+import assert from "node:assert/strict";
+import {{ buildFfmpegArgs }} from {json.dumps(cdp_url)};
+const withAudio = buildFfmpegArgs({{
+  width: 1080, height: 1920, fps: 30, profile: "6gb_studio",
+  audioPath: "/tmp/a.wav", audioCopyVerified: false, outputPath: "/tmp/out.mp4",
+}});
+assert.equal(withAudio[withAudio.indexOf("-af") + 1], "aresample=async=1:first_pts=0,apad");
+const noAudio = buildFfmpegArgs({{
+  width: 1080, height: 1920, fps: 30, profile: "6gb_studio",
+  audioPath: null, audioCopyVerified: false, outputPath: "/tmp/out.mp4",
+}});
+assert.equal(noAudio[noAudio.indexOf("-af") + 1], "aresample=async=1:first_pts=0");
+"""
+        proc = subprocess.run(  # noqa: S603
+            [node_bin, "--input-type=module", "-e", js],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr

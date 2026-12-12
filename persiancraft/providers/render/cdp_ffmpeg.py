@@ -613,7 +613,7 @@ class Chrome158CdpFfmpegBackend:
                     "-ac",
                     "2",
                     "-af",
-                    "aresample=async=1:first_pts=0",
+                    "aresample=async=1:first_pts=0,apad",
                 ]
             )
         args.extend(

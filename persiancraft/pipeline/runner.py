@@ -451,6 +451,85 @@ def _wrap_raw_pcm_to_wav(
     return dest_wav
 
 
+def _pad_mastered_audio_if_short(
+    master_audio_path: Path,
+    ffmpeg_bin: str,
+    min_duration_s: float | None,
+) -> tuple[Path, bool]:
+    """Pad mastered audio to `min_duration_s` if shorter; fall back to non-stream-copy if unsure."""
+    if min_duration_s is None or min_duration_s <= 0:
+        return master_audio_path, True
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin is None:
+        return master_audio_path, False
+    try:
+        probe_res = subprocess.run(  # noqa: S603
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(master_audio_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        probed_dur = float((probe_res.stdout or "").strip())
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        return master_audio_path, False
+    if probe_res.returncode != 0 or not math.isfinite(probed_dur) or probed_dur <= 0:
+        return master_audio_path, False
+    if probed_dur >= min_duration_s - 0.05:
+        return master_audio_path, True
+
+    padded_path = master_audio_path.with_suffix(".padded.m4a")
+    try:
+        pad_res = subprocess.run(  # noqa: S603
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(master_audio_path),
+                "-af",
+                f"apad=whole_dur={min_duration_s:.3f}",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                str(padded_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        with contextlib.suppress(OSError):
+            padded_path.unlink(missing_ok=True)
+        return master_audio_path, False
+
+    if (
+        pad_res.returncode == 0
+        and padded_path.is_file()
+        and padded_path.stat().st_size > 0
+    ):
+        padded_path.replace(master_audio_path)
+        return master_audio_path, True
+
+    with contextlib.suppress(OSError):
+        padded_path.unlink(missing_ok=True)
+    return master_audio_path, False
+
+
 def _master_live_audio_for_render(
     spec: ProjectSpecV1,
     block_artifacts: list[dict[str, Any]],
@@ -458,6 +537,8 @@ def _master_live_audio_for_render(
     ad_duck_windows: list[dict[str, Any]],
     render_dir: Path,
     master_audio_path: Path,
+    *,
+    min_duration_s: float | None = None,
 ) -> tuple[Path | None, bool]:
     """Master existing on-disk audio blocks for live rendering, or return (None, False) cleanly."""
     raw_audio_entries: list[tuple[Path, dict[str, Any]]] = []
@@ -593,7 +674,7 @@ def _master_live_audio_for_render(
             and master_audio_path.is_file()
             and master_audio_path.stat().st_size > 0
         ):
-            return master_audio_path, True
+            return _pad_mastered_audio_if_short(master_audio_path, ffmpeg_bin, min_duration_s)
 
     return None, False
 
@@ -2611,6 +2692,7 @@ class ModularPipelineRunner:
                     composition_graph.audio_duck_windows,
                     ctx.render_dir,
                     master_audio_path,
+                    min_duration_s=total_frames / float(composition_graph.fps),
                 )
                 render_bundle["audio_path"] = (
                     str(effective_audio_path) if effective_audio_path is not None else None
@@ -2679,8 +2761,24 @@ class ModularPipelineRunner:
                 export_manifest["output_mp4"] = rendered_mp4
                 export_manifest["output_bytes"] = rendered_bytes
 
-                await self._checkpoint_stage(
-                    ctx,
+                async def _best_effort_checkpoint(
+                    step_key: str,
+                    stage: JobStage,
+                    event_type: str,
+                    payload: dict[str, Any],
+                ) -> None:
+                    try:
+                        await self._checkpoint_stage(ctx, step_key, stage, event_type, payload)
+                    except Exception as cp_exc:
+                        logger.warning(
+                            "Best-effort checkpoint '%s' (%s) failed for job '%s': %s",
+                            step_key,
+                            stage.value,
+                            ctx.job_id,
+                            cp_exc,
+                        )
+
+                await _best_effort_checkpoint(
                     "render",
                     JobStage.RENDERED,
                     "rendered",
@@ -2696,30 +2794,22 @@ class ModularPipelineRunner:
                 render_checkpointed = True
 
                 async def _checkpoint_finalize_media_qa_failed() -> None:
-                    try:
-                        await self._checkpoint_stage(
-                            ctx,
-                            "finalize",
-                            JobStage.FAILED,
-                            "pipeline_failed",
-                            {
-                                "dry_run": ctx.opts.dry_run,
-                                "qa_passed": False,
-                                "disclosure_persisted": False,
-                                "blocks_total": len(preflight.blocks),
-                                "blocks_cached": tts_state.blocks_cached,
-                                "blocks_synthesized": tts_state.blocks_synthesized,
-                                "credits_estimated": preflight.uncached_credits,
-                                "credits_spent": tts_state.credits_spent,
-                                "code": "media_qa_failed",
-                            },
-                        )
-                    except Exception as finalize_exc:
-                        logger.warning(
-                            "Failed to checkpoint finalize FAILED for job '%s': %s",
-                            ctx.job_id,
-                            finalize_exc,
-                        )
+                    await _best_effort_checkpoint(
+                        "finalize",
+                        JobStage.FAILED,
+                        "pipeline_failed",
+                        {
+                            "dry_run": ctx.opts.dry_run,
+                            "qa_passed": False,
+                            "disclosure_persisted": False,
+                            "blocks_total": len(preflight.blocks),
+                            "blocks_cached": tts_state.blocks_cached,
+                            "blocks_synthesized": tts_state.blocks_synthesized,
+                            "credits_estimated": preflight.uncached_credits,
+                            "credits_spent": tts_state.credits_spent,
+                            "code": "media_qa_failed",
+                        },
+                    )
 
                 # Post-render media QA: measure the actual file and write a signed receipt.
                 try:
@@ -2751,8 +2841,7 @@ class ModularPipelineRunner:
                         "error": str(exc),
                         "run_credits_spent": tts_state.credits_spent,
                     }
-                    await self._checkpoint_stage(
-                        ctx,
+                    await _best_effort_checkpoint(
                         "media_qa",
                         JobStage.FAILED,
                         "media_qa_failed",
@@ -2789,8 +2878,7 @@ class ModularPipelineRunner:
                         **media_summary,
                         "run_credits_spent": tts_state.credits_spent,
                     }
-                    await self._checkpoint_stage(
-                        ctx,
+                    await _best_effort_checkpoint(
                         "media_qa",
                         JobStage.FAILED,
                         "media_qa_failed",

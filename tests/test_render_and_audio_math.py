@@ -77,7 +77,7 @@ def test_ffmpeg_render_args_60fps_and_30fps_and_no_editlist_zero() -> None:
     assert args_60[args_60.index("-ar") + 1] == "48000"
     assert "-ac" in args_60 and args_60[args_60.index("-ac") + 1] == "2"
     assert "-af" in args_60
-    assert args_60[args_60.index("-af") + 1] == "aresample=async=1:first_pts=0"
+    assert args_60[args_60.index("-af") + 1] == "aresample=async=1:first_pts=0,apad"
     assert "-c:v" in args_60 and args_60[args_60.index("-c:v") + 1] == "libx264"
     assert "-pix_fmt" in args_60 and args_60[args_60.index("-pix_fmt") + 1] == "yuv420p"
     assert "-colorspace" in args_60 and args_60[args_60.index("-colorspace") + 1] == "bt709"
