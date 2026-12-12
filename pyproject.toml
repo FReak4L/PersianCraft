@@ -1,6 +1,6 @@
 [project]
 name = "persiancraft-studio"
-version = "0.1.0"
+version = "1.0.0"
 description = "Ultra-modular, standalone Persian-first vertical video & Shorts studio engine"
 requires-python = ">=3.12"
 dependencies = [
