@@ -18,6 +18,37 @@ on:
         required: true
         default: "با PersianCraft بدون دستکاری هسته، اسپانسر و کپشن فارسی اضافه کن."
         type: string
+      aspect_ratio:
+        description: "Target output canvas aspect ratio"
+        required: false
+        default: "9:16"
+        type: choice
+        options:
+          - "9:16"
+          - "16:9"
+          - "1:1"
+          - "4:5"
+      style_pack_id:
+        description: "Style / theme pack ID (e.g. editorial_noir_gold, blueprint_puppet, fintech_terminal)"
+        required: false
+        default: "editorial_noir_gold"
+        type: string
+      scene_type:
+        description: "Beat visual scene type"
+        required: false
+        default: "minimal_quote"
+        type: choice
+        options:
+          - minimal_quote
+          - split_compare
+          - kinetic_word
+          - broll_caption
+          - timeline_card
+          - listicle_steps
+          - depth_cutout
+          - code_walkthrough
+          - comic_drama
+          - product_showcase
       watermark_enabled:
         description: "Attach BrandKit channel watermark layer"
         required: false
@@ -45,9 +76,15 @@ on:
         type: choice
         options:
           - universal
+          - triple_safe
           - youtube_shorts
           - instagram_reels
           - tiktok
+          - youtube_16x9
+          - aparat_16x9
+          - instagram_feed_4x5
+          - square_1x1
+          - telegram
       fps:
         description: "Target render framerate"
         required: false
@@ -57,7 +94,7 @@ on:
           - "60"
           - "30"
       render_mp4:
-        description: "Render a vertical 1080x1920 preview MP4 via FFmpeg"
+        description: "Render a preview MP4 via FFmpeg matching the selected aspect ratio"
         required: false
         default: true
         type: boolean
@@ -100,6 +137,9 @@ jobs:
           INPUT_TITLE: ${{ inputs.project_title }}
           INPUT_HOOK: ${{ inputs.hook_text }}
           INPUT_BODY: ${{ inputs.body_text }}
+          INPUT_ASPECT_RATIO: ${{ inputs.aspect_ratio }}
+          INPUT_STYLE_PACK: ${{ inputs.style_pack_id }}
+          INPUT_SCENE_TYPE: ${{ inputs.scene_type }}
           INPUT_WATERMARK: ${{ inputs.watermark_enabled }}
           INPUT_SPONSOR: ${{ inputs.sponsor_enabled }}
           INPUT_SPONSOR_NAME: ${{ inputs.sponsor_name }}
@@ -127,17 +167,37 @@ jobs:
           watermark_enabled = os.environ["INPUT_WATERMARK"].lower() == "true"
           sponsor_enabled = os.environ["INPUT_SPONSOR"].lower() == "true"
           fps = int(os.environ["INPUT_FPS"])
+          aspect_ratio = os.environ["INPUT_ASPECT_RATIO"].strip() or "9:16"
+          style_pack_id = os.environ["INPUT_STYLE_PACK"].strip() or "editorial_noir_gold"
+          scene_type = os.environ["INPUT_SCENE_TYPE"].strip() or "minimal_quote"
+          raw_safe_zone = os.environ["INPUT_SAFE_ZONE"].strip() or "universal"
+
+          telegram_defaults = {
+              "9:16": "universal",
+              "16:9": "youtube_16x9",
+              "1:1": "square_1x1",
+              "4:5": "instagram_feed_4x5",
+          }
+          safe_zone_profile = (
+              telegram_defaults.get(aspect_ratio, "universal")
+              if raw_safe_zone == "telegram"
+              else raw_safe_zone
+          )
+
+          wm_margin_x = 70 if aspect_ratio == "9:16" else 110
+          wm_margin_y = 260 if aspect_ratio == "9:16" else 110
 
           bk = BrandKitSpec(
               id="gh_channel",
               name="PersianCraft GitHub Runner",
-              safe_zone_profile=os.environ["INPUT_SAFE_ZONE"],
+              style_pack_id=style_pack_id,
+              safe_zone_profile=safe_zone_profile,
               watermark_layer=OverlayLayerSpec(
                   id="channel_wm",
                   layer_type=OverlayLayerType.WATERMARK,
                   anchor=AnchorPosition.TOP_LEFT,
-                  margin_x=70,
-                  margin_y=260,
+                  margin_x=wm_margin_x,
+                  margin_y=wm_margin_y,
                   opacity=0.8,
                   safe_zone_policy=SafeZonePolicy.STRICT,
                   props={"label": "PersianCraft"},
@@ -168,7 +228,9 @@ jobs:
                   lang="fa",
                   brand_kit_id=bk.id,
                   ad_campaign_id=ad_id,
-                  safe_zone_profile=os.environ["INPUT_SAFE_ZONE"],
+                  style_pack_id=style_pack_id,
+                  aspect_ratio=aspect_ratio,
+                  safe_zone_profile=safe_zone_profile,
                   fps=fps,
               ),
               beats=[
@@ -177,12 +239,14 @@ jobs:
                       display_text=os.environ["INPUT_HOOK"],
                       tts_text=os.environ["INPUT_HOOK"],
                       target_duration_ms=2500,
+                      scene_type=scene_type,
                   ),
                   BeatSpec(
                       id="b1", index=1, is_hook=False,
                       display_text=os.environ["INPUT_BODY"],
                       tts_text=os.environ["INPUT_BODY"],
                       target_duration_ms=3000,
+                      scene_type=scene_type,
                   ),
               ],
               audio_config=AudioConfigSpec(
@@ -201,7 +265,12 @@ jobs:
           )
 
           runner = ModularPipelineRunner(container)
-          res = asyncio.run(runner.run("gh_preview_001", PipelineRunOptions(dry_run=True)))
+          res = asyncio.run(
+              runner.run(
+                  "gh_preview_001",
+                  PipelineRunOptions(dry_run=True, aspect_ratio=aspect_ratio),
+              )
+          )
 
           (out_dir / "composition_graph.json").write_text(
               res.composition_graph.model_dump_json(indent=2), encoding="utf-8"
@@ -213,9 +282,10 @@ jobs:
               json.dumps(res.export_manifest, ensure_ascii=False, indent=2), encoding="utf-8"
           )
 
+          canvas_w = res.composition_graph.width
+          canvas_h = res.composition_graph.height
           mp4_status = "skipped"
           if os.environ["INPUT_RENDER_MP4"].lower() == "true":
-              # Render a real 1080x1920 BT.709 H.264 vertical preview MP4 with safe-zone + overlay boxes
               dur_sec = max(2.0, res.composition_graph.total_duration_ms / 1000.0)
               sa = res.composition_graph.safe_area
               filters = [
@@ -230,10 +300,10 @@ jobs:
                   r = layer.rect
                   c = color_map.get(layer.layer_type.value, "0xffffff@0.45")
                   filters.append(f"drawbox=x={r.x}:y={r.y}:w={r.width}:h={r.height}:color={c}:t=fill")
-              mp4_path = out_dir / "persiancraft_preview_1080x1920.mp4"
+              mp4_path = out_dir / f"persiancraft_preview_{canvas_w}x{canvas_h}.mp4"
               cmd = [
                   "ffmpeg", "-y",
-                  "-f", "lavfi", "-i", f"color=c=#0f172a:s=1080x1920:r={fps}:d={dur_sec}",
+                  "-f", "lavfi", "-i", f"color=c=#0f172a:s={canvas_w}x{canvas_h}:r={fps}:d={dur_sec}",
                   "-f", "lavfi", "-i", f"anullsrc=r=48000:cl=stereo:d={dur_sec}",
                   "-vf", ",".join(filters),
                   "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
@@ -249,10 +319,11 @@ jobs:
               "## PersianCraft Studio — Live GitHub Actions Run",
               "",
               f"- **Job ID:** `{res.job_id}` · **Stage:** `{res.final_stage.value}` · **QA Passed:** `{res.qa_passed}`",
+              f"- **Aspect:** `{res.composition_graph.aspect_ratio}` (`{canvas_w}x{canvas_h}`) · **Style Pack:** `{style_pack_id}` · **Scene:** `{scene_type}` · **Safe-Zone:** `{res.composition_graph.safe_zone_profile}`",
               f"- **Blocks:** `{res.blocks_total}` (Hook Block 0 isolated) · **Est. Credits (`eleven_v4_turbo`):** `{res.credits_estimated}` · **Spent (Dry-Run):** `{res.credits_spent}`",
               f"- **Paid Placement Auto-Flagged:** `{res.composition_graph.auto_paid_placement_triggered}` · **Preview MP4:** `{mp4_status}`",
               "",
-              "### Composed Video Layers (`1080x1920`)",
+              f"### Composed Video Layers (`{canvas_w}x{canvas_h}`)",
               "| Layer ID | Type | Source | Z | Rect (`x,y,w,h`) | Safe-Zone |",
               "|---|---|---|---:|---|---|",
           ]
@@ -275,5 +346,5 @@ jobs:
             artifacts_out/composition_graph.json
             artifacts_out/render_bundle.json
             artifacts_out/export_manifest.json
-            artifacts_out/persiancraft_preview_1080x1920.mp4
+            artifacts_out/persiancraft_preview_*.mp4
           retention-days: 7
