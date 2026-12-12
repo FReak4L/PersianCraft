@@ -8,8 +8,9 @@
   "default_safe_zone_profile": "universal",
   "default_style_pack_id": "manhwa_ink_comic",
   "default_tone_id": "suspense_dramatic",
-  "default_scene_type": "kinetic_typo",
+  "default_scene_type": "comic_drama",
   "recommended_scene_types": [
+    "comic_drama",
     "kinetic_typo",
     "photo_kenburns",
     "whiteboard_stroke"

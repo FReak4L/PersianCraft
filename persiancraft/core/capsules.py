@@ -28,6 +28,9 @@ REGISTERED_SCENE_TYPES: frozenset[str] = frozenset(
         "data_kpi_chart",
         "whiteboard_stroke",
         "depth_cutout",
+        "code_walkthrough",
+        "comic_drama",
+        "product_showcase",
     }
 )
 

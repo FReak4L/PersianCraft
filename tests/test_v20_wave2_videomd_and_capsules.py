@@ -302,7 +302,7 @@ def test_video_md_ergonomic_shorthand_and_capsule_default_precedence() -> None:
 
     assert [b.id for b in spec.beats] == ["b1", "b2"]
     assert spec.beats[0].is_hook is True
-    assert spec.beats[0].scene_type == "split_compare"  # capsule default
+    assert spec.beats[0].scene_type == "product_showcase"  # capsule default
     assert spec.beats[0].target_duration_ms == 2600  # capsule default
     assert spec.beats[0].transition_in == "wipe"  # capsule default
     assert spec.beats[0].transition_ms == 240  # capsule default
@@ -778,3 +778,30 @@ def test_video_md_lossless_full_canonical_project_spec_roundtrip() -> None:
     )
     with pytest.raises(ValueError, match="Null byte"):
         director.dump_video_md(bad_audio_spec)
+
+
+def test_product_showcase_capsule_preserves_split_compare_for_comparison_props() -> None:
+    """PR #22 CR #1: omitted scene_type with comparison props retains split_compare."""
+    director = MarkdownVideoDirector()
+    md = (
+        "---\n"
+        "id: prod_compare_compat\n"
+        "title: مقایسه نسخه پایه و حرفه‌ای\n"
+        "lang: fa\n"
+        "capsule: product_showcase\n"
+        "---\n\n"
+        "## Beat b1 [hook]\n"
+        '- scene_props: {"slot_a": {"title": "Basic"}, "slot_b": {"title": "Pro"}}\n'
+        "- display: مقایسه نسخه پایه و حرفه‌ای\n\n"
+        "## Beat b2\n"
+        '- scene_props: {"headline": "ساعت هوشمند", "price": "۹۹ دلار"}\n'
+        "- display: معرفی محصول جدید\n\n"
+        "## Beat b3\n"
+        "- scene_type: product_showcase\n"
+        '- scene_props: {"slot_a": {"title": "Basic"}, "slot_b": {"title": "Pro"}}\n'
+        "- display: انتخاب صریح صحنه\n"
+    )
+    spec = director.parse_video_md(md)
+    assert spec.beats[0].scene_type == "split_compare"
+    assert spec.beats[1].scene_type == "product_showcase"
+    assert spec.beats[2].scene_type == "product_showcase"

@@ -2,17 +2,62 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
 from persiancraft.api.deps import ContainerDep, OperatorDep
+from persiancraft.core import capsules as capsules_mod
 from persiancraft.core.domain import PluginKind
+from persiancraft.core.persian_tones import list_tone_presets
 from persiancraft.core.plugins import PluginNotFoundError
-from persiancraft.core.security import redact_secrets
+from persiancraft.core.security import redact_secrets, redact_value
+from persiancraft.core.themes import list_theme_packs
 
 router = APIRouter(prefix="/api/v1/plugins", tags=["plugins"])
+
+_STUDIO_ASPECT_RATIOS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "9:16",
+        "width": 1080,
+        "height": 1920,
+        "label": "۹:۱۶ عمودی (Shorts/Reels)",
+    },
+    {
+        "id": "16:9",
+        "width": 1920,
+        "height": 1080,
+        "label": "۱۶:۹ افقی (YouTube/Aparat)",
+    },
+    {
+        "id": "1:1",
+        "width": 1080,
+        "height": 1080,
+        "label": "۱:۱ مربعی (Telegram/Feed)",
+    },
+    {
+        "id": "4:5",
+        "width": 1080,
+        "height": 1350,
+        "label": "۴:۵ فید اینستاگرام",
+    },
+)
+
+
+def _load_safe_zones_catalog(config_dir: Path) -> dict[str, Any]:
+    """Load parsed config/safe_zones.json cleanly with fallback {} if absent or unreadable."""
+    resolved_dir = config_dir.resolve()
+    candidate = (resolved_dir / "safe_zones.json").resolve()
+    if not candidate.is_relative_to(resolved_dir) or not candidate.is_file():
+        return {}
+    try:
+        raw = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 class PluginConfigureRequest(BaseModel):
@@ -39,6 +84,25 @@ def plugins_health(
     _op: OperatorDep,
 ) -> dict:
     return {"health": container.registry.healthcheck_all()}
+
+
+@router.get("/catalog")
+def plugins_catalog(
+    container: ContainerDep,
+    _op: OperatorDep,
+) -> dict[str, Any]:
+    """Read-only authenticated Studio v2.0 catalog delegating strictly to core modules."""
+    config_dir = container.settings.resolved_config_dir()
+    catalog: dict[str, Any] = {
+        "themes": list_theme_packs(config_dir=config_dir),
+        "capsules": capsules_mod.list_genre_capsules(config_dir=config_dir),
+        "scenes": sorted(capsules_mod.REGISTERED_SCENE_TYPES),
+        "tones": [tone.model_dump(mode="json") for tone in list_tone_presets()],
+        "safe_zones": _load_safe_zones_catalog(config_dir),
+        "aspect_ratios": [dict(item) for item in _STUDIO_ASPECT_RATIOS],
+    }
+    redacted: dict[str, Any] = redact_value(catalog)
+    return redacted
 
 
 @router.patch("/{plugin_id}")
