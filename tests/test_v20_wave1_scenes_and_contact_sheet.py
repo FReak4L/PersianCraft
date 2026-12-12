@@ -1195,11 +1195,19 @@ import {{
 
 const swissPack = {json.dumps(swiss_pack)};
 
-async function waitForWsUrl(port) {{
-  const deadline = Date.now() + 10000;
+async function waitForWsUrl(port, proc, getStderr, timeoutMs = 25000) {{
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {{
+    if (proc && (proc.exitCode !== null || proc.signalCode !== null)) {{
+      const detail = getStderr();
+      throw new Error(
+        `Chrome exited early (code=${{proc.exitCode}}, sig=${{proc.signalCode}}): ${{detail}}`,
+      );
+    }}
     try {{
-      const resp = await fetch(`http://127.0.0.1:${{port}}/json/list`);
+      const resp = await fetch(`http://127.0.0.1:${{port}}/json/list`, {{
+        signal: AbortSignal.timeout(2000),
+      }});
       if (resp.ok) {{
         const pages = await resp.json();
         const page = pages.find((p) => p.type === "page" && p.webSocketDebuggerUrl);
@@ -1208,9 +1216,9 @@ async function waitForWsUrl(port) {{
     }} catch {{
       // retry until Chrome debugger opens
     }}
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 100));
   }}
-  throw new Error("Timed out waiting for Chrome DevTools target");
+  throw new Error(`Timed out waiting for Chrome DevTools target: ${{getStderr()}}`);
 }}
 
 async function openCdp(wsUrl) {{
@@ -1247,9 +1255,10 @@ const debugPort = await allocateEphemeralPort();
 const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "persiancraft-cr19-stage-"));
 const autoNoSandbox =
   process.env.PERSIANCRAFT_CHROME_NO_SANDBOX === "1" ||
-  (typeof process.getuid === "function" &&
-    process.getuid() === 0 &&
-    process.env.PERSIANCRAFT_CHROME_NO_SANDBOX !== "0");
+  (process.env.PERSIANCRAFT_CHROME_NO_SANDBOX !== "0" &&
+    ((typeof process.getuid === "function" && process.getuid() === 0) ||
+      process.env.CI === "true" ||
+      process.env.GITHUB_ACTIONS === "true"));
 const flags = buildChromeFlags(stageServer.port, {{
   width: 540,
   height: 960,
@@ -1262,13 +1271,19 @@ const stageUrl = `http://127.0.0.1:${{stageServer.port}}/templates/stage.html`;
 
 let chromeProc = null;
 let cdp = null;
+let chromeStderr = "";
 try {{
   chromeProc = spawn(chromeBin, [...flags, stageUrl], {{
     shell: false,
     detached: true,
     stdio: ["ignore", "ignore", "pipe"],
   }});
-  const wsUrl = await waitForWsUrl(debugPort);
+  if (chromeProc.stderr) {{
+    chromeProc.stderr.on("data", (chunk) => {{
+      chromeStderr = (chromeStderr + String(chunk)).slice(-16384);
+    }});
+  }}
+  const wsUrl = await waitForWsUrl(debugPort, chromeProc, () => chromeStderr.trim());
   cdp = await openCdp(wsUrl);
   await cdp.send("Runtime.enable");
 
@@ -1419,7 +1434,7 @@ try {{
   fs.rmSync(userDataDir, {{ recursive: true, force: true }});
 }}
 """
-    res = _run_node_esm_json(script, timeout=45)
+    res = _run_node_esm_json(script, timeout=60)
 
     # #13 Swiss Minimal Paper applied to BOTH Stage CSS AND Canvas (NOT Blueprint defaults!)
     assert res["swissCheck"]["scBg"] == "#F7F4EE"
