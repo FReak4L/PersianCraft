@@ -25,6 +25,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field, ValidationError
 
+from persiancraft import __version__
 from persiancraft.compositor.graph import resolve_effective_spec
 from persiancraft.core.cas import build_semantic_audio_blocks
 from persiancraft.core.container import (
@@ -55,6 +56,7 @@ from persiancraft.core.governor import InsufficientResourcesError, ResourceGover
 from persiancraft.core.hooks import HookEvent
 from persiancraft.core.ledger import CreditGovernorError, KillSwitchActiveError
 from persiancraft.core.security import redact_secrets, redact_value
+from persiancraft.pipeline.media_qa import MediaExpectations, run_media_qa, write_receipt
 from persiancraft.providers.audio.master import (
     parse_loudnorm_pass1_json,
     resolve_effective_post_atempo,
@@ -2672,6 +2674,52 @@ class ModularPipelineRunner:
                 )
                 export_manifest["output_mp4"] = rendered_mp4
                 export_manifest["output_bytes"] = rendered_bytes
+
+                # Post-render media QA: measure the actual file and write a signed receipt.
+                media_receipt = await asyncio.to_thread(
+                    run_media_qa,
+                    Path(rendered_mp4),
+                    MediaExpectations(
+                        width=composition_graph.width,
+                        height=composition_graph.height,
+                        fps=float(composition_graph.fps),
+                        duration_s=total_frames / float(composition_graph.fps),
+                        target_lufs=effective_spec.audio_config.target_lufs,
+                        require_audio=effective_audio_path is not None,
+                    ),
+                    spec_sha256=hashlib.sha256(
+                        effective_spec.model_dump_json().encode("utf-8")
+                    ).hexdigest(),
+                    tool_version=__version__,
+                )
+                receipt_path = await asyncio.to_thread(
+                    write_receipt, media_receipt, ctx.render_dir / "qa_receipt.json"
+                )
+                media_summary = {
+                    "qa_receipt_path": str(receipt_path),
+                    "media_qa_verdict": media_receipt["verdict"],
+                    "media_qa_failed_ids": list(media_receipt["failed_ids"]),
+                    "media_qa_warning_ids": list(media_receipt["warning_ids"]),
+                    "artifact_sha256": media_receipt["artifact"].get("sha256"),
+                    "receipt_sha256": media_receipt["receipt_sha256"],
+                }
+                render_manifest.update(media_summary)
+                export_manifest.update(media_summary)
+                if media_receipt["verdict"] == "FAIL":
+                    await self._checkpoint_stage(
+                        ctx,
+                        "media_qa",
+                        JobStage.FAILED,
+                        "media_qa_failed",
+                        media_summary,
+                    )
+                    raise PipelineExecutionError(
+                        "Rendered video failed media QA: "
+                        + ", ".join(media_receipt["failed_ids"]),
+                        status_code=422,
+                        code="media_qa_failed",
+                        details=media_summary,
+                    )
 
         await self._checkpoint_stage(
             ctx,

@@ -36,6 +36,26 @@ from persiancraft.providers.render.cdp_ffmpeg import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _stub_post_render_media_qa(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fake renderers in this module write placeholder bytes, not real media.
+
+    Real ffmpeg-measured media QA and receipts are covered in tests/test_media_qa.py.
+    """
+
+    def _pass(video_path: Path, _expect: Any, **_kwargs: Any) -> dict[str, Any]:
+        return {
+            "verdict": "PASS",
+            "failed_ids": [],
+            "warning_ids": [],
+            "checks": [],
+            "artifact": {"path": str(video_path), "sha256": "0" * 64},
+            "receipt_sha256": "1" * 64,
+        }
+
+    monkeypatch.setattr("persiancraft.pipeline.runner.run_media_qa", _pass)
+
+
 def _make_executable(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")

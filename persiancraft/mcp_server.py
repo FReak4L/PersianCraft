@@ -323,9 +323,12 @@ class _ContactSheetRequiredError(ValueError):
     """Hero approval was requested without a real, studio-produced contact sheet."""
 
 
-def _video_ready(rendered_mp4_path: Any, qa_passed: bool) -> bool:
-    """True only when QA passed and the rendered MP4 exists on disk with content."""
+def _video_ready(render_manifest: dict[str, Any], qa_passed: bool) -> bool:
+    """True only when QA passed, the MP4 exists, and post-render media QA returned PASS."""
+    rendered_mp4_path = render_manifest.get("output_mp4")
     if not qa_passed or not isinstance(rendered_mp4_path, str) or not rendered_mp4_path:
+        return False
+    if render_manifest.get("media_qa_verdict") != "PASS":
         return False
     candidate = Path(rendered_mp4_path)
     return candidate.is_file() and candidate.stat().st_size > 0
@@ -342,7 +345,10 @@ def _render_next_action(*, dry_run: bool, execute_render: bool, video_ready: boo
             "If execute_render is blocked (split_render_worker_required), this node cannot "
             "render; tell the user. Do not report the video as finished."
         )
-    return "no playable MP4 found: inspect render_output and retry; do not report success."
+    return (
+        "no verified MP4: check media_qa_verdict and render_output (UNVERIFIED means ffprobe "
+        "was unavailable); do not report success."
+    )
 
 
 class PersianCraftMcpToolset:
@@ -883,7 +889,7 @@ class PersianCraftMcpToolset:
             if candidate_bundle.is_file():
                 render_bundle_path = str(candidate_bundle)
 
-        video_ready = _video_ready(rendered_mp4_path, res.qa_passed)
+        video_ready = _video_ready(render_manifest, res.qa_passed)
         return redact_value(
             {
                 "ok": True,
@@ -906,6 +912,8 @@ class PersianCraftMcpToolset:
                 "height": res.composition_graph.height,
                 "render_bundle_path": render_bundle_path,
                 "rendered_mp4_path": rendered_mp4_path,
+                "qa_receipt_path": render_manifest.get("qa_receipt_path"),
+                "media_qa_verdict": render_manifest.get("media_qa_verdict"),
                 "render_output": render_manifest,
             }
         )
@@ -1019,7 +1027,8 @@ class PersianCraftMcpToolset:
                     "credits_estimated": res.credits_estimated,
                     "credits_spent": res.credits_spent,
                     "rendered_mp4_path": render_manifest.get("output_mp4"),
-                    "video_ready": _video_ready(render_manifest.get("output_mp4"), res.qa_passed),
+                    "video_ready": _video_ready(render_manifest, res.qa_passed),
+                    "qa_receipt_path": render_manifest.get("qa_receipt_path"),
                 }
             )
 
