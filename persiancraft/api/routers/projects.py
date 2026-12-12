@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Annotated, Any
+from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field, ValidationError
@@ -21,7 +21,6 @@ from persiancraft.core.domain import (
     AdCampaignSpec,
     BrandKitSpec,
     OverlayLayerSpec,
-    PluginKind,
     ProjectSpecV1,
 )
 from persiancraft.core.hooks import HookEvent
@@ -33,8 +32,8 @@ from persiancraft.core.persian import (
     strip_audio_tags,
     wrap_rtl_caption_lines,
 )
-from persiancraft.core.plugins import PluginNotFoundError
 from persiancraft.core.security import redact_secrets
+from persiancraft.providers.export.adapters import resolve_publish_sheet_exporter
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
@@ -240,13 +239,12 @@ def build_export_plan(
         ad_campaign=ad_campaign,
         safe_zones_path=container.safe_zones_path(),
     )
-    try:
-        export_plugin: Any = container.registry.resolve(PluginKind.EXPORT)
-    except PluginNotFoundError as exc:
+    export_plugin = resolve_publish_sheet_exporter(container.registry)
+    if export_plugin is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=redact_secrets(str(exc)),
-        ) from exc
+            detail="No publish-sheet export provider is enabled",
+        )
     manifest = export_plugin.build_export_manifest(spec, graph)
     return {"export_manifest": manifest}
 

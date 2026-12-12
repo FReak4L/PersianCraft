@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import errno
 import gc
 import hashlib
 import importlib
@@ -197,21 +198,136 @@ def _atomic_write_bytes(target: Path, data: bytes, *, mode: int = 0o600) -> None
         raise
 
 
-def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
-    """Read a regular non-symlink file bounded to ``max_bytes`` (TOCTOU-resistant)."""
-    flags = os.O_RDONLY
+def _extract_relative_parts_under_root(
+    path: Path,
+    allowed_root: Path,
+    resolved_root: Path,
+) -> tuple[str, ...]:
+    """Extract literal path segments under ``allowed_root`` without following symlinks."""
+    raw_root = Path(allowed_root)
+    raw_root_abs = raw_root if raw_root.is_absolute() else (Path.cwd() / raw_root)
+
+    if path.is_absolute():
+        if path.is_relative_to(resolved_root):
+            rel_path = path.relative_to(resolved_root)
+        elif path.is_relative_to(raw_root_abs):
+            rel_path = path.relative_to(raw_root_abs)
+        else:
+            raise MattingValidationError(
+                f"Input path escapes allowed_root '{resolved_root}': {str(path)!r}"
+            )
+    else:
+        cwd_candidate = Path.cwd() / path
+        if cwd_candidate.is_relative_to(resolved_root):
+            rel_path = cwd_candidate.relative_to(resolved_root)
+        elif cwd_candidate.is_relative_to(raw_root_abs):
+            rel_path = cwd_candidate.relative_to(raw_root_abs)
+        else:
+            rel_path = path
+
+    parts = rel_path.parts
+    if not parts or any(
+        part in ("", ".", "..") or "/" in part or "\x00" in part for part in parts
+    ):
+        raise MattingValidationError(
+            f"Input path must resolve to a file inside allowed_root '{resolved_root}': "
+            f"{str(path)!r}"
+        )
+    return parts
+
+
+def _open_file_via_dir_fd_walk(
+    resolved_root: Path,
+    rel_parts: tuple[str, ...],
+    raw_display: str,
+) -> int:
+    """Walk ``rel_parts`` from ``resolved_root`` using ``dir_fd`` + ``O_NOFOLLOW`` at every step."""
+    dir_flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        dir_flags |= os.O_DIRECTORY
+    if hasattr(os, "O_CLOEXEC"):
+        dir_flags |= os.O_CLOEXEC
+
+    step_dir_flags = dir_flags
     if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
+        step_dir_flags |= os.O_NOFOLLOW
+
+    leaf_flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        leaf_flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        leaf_flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NONBLOCK"):
+        leaf_flags |= os.O_NONBLOCK
+
     try:
-        fd = os.open(path, flags)
+        cur_fd = os.open(str(resolved_root), dir_flags)
     except OSError as exc:
-        raise MattingValidationError(f"Cannot safely open still image '{path}': {exc}") from exc
+        raise MattingValidationError(
+            f"Cannot open allowed_root directory '{resolved_root}': {exc}"
+        ) from exc
+
+    try:
+        for segment in rel_parts[:-1]:
+            try:
+                next_fd = os.open(segment, step_dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                if exc.errno == errno.ELOOP:
+                    raise MattingValidationError(
+                        f"Symlink directory component rejected in input path: {raw_display!r}"
+                    ) from exc
+                if exc.errno == errno.ENOTDIR:
+                    try:
+                        seg_st = os.lstat(segment, dir_fd=cur_fd)
+                    except OSError:
+                        seg_st = None
+                    if seg_st is not None and stat.S_ISLNK(seg_st.st_mode):
+                        raise MattingValidationError(
+                            f"Symlink directory component rejected in input path: {raw_display!r}"
+                        ) from exc
+                    raise MattingValidationError(
+                        f"Matting input directory component is not a directory: {raw_display!r}"
+                    ) from exc
+                if exc.errno == errno.ENOENT:
+                    raise MattingValidationError(
+                        f"Matting input directory component invalid or missing: {raw_display!r}"
+                    ) from exc
+                raise MattingValidationError(
+                    f"Cannot safely traverse matting input path {raw_display!r}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+
+        leaf_name = rel_parts[-1]
+        try:
+            leaf_fd = os.open(leaf_name, leaf_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise MattingValidationError(
+                    f"Symlink matting input rejected: {raw_display!r}"
+                ) from exc
+            if exc.errno in (errno.ENOTDIR, errno.ENOENT):
+                raise MattingValidationError(
+                    f"Matting input image not accessible: {raw_display!r}"
+                ) from exc
+            raise MattingValidationError(
+                f"Cannot safely open still image {raw_display!r}: {exc}"
+            ) from exc
+        return leaf_fd
+    finally:
+        os.close(cur_fd)
+
+
+def _read_fd_regular_bounded(fd: int, max_bytes: int, display_path: str) -> bytes:
+    """Validate an open fd is a regular file within ``max_bytes`` and read it (closes ``fd``)."""
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise MattingValidationError(f"Matting input must be a regular file: {path}")
+            raise MattingValidationError(
+                f"Matting input must be a regular file: {display_path}"
+            )
         if st.st_size <= 0:
-            raise MattingValidationError(f"Matting input image is empty: {path}")
+            raise MattingValidationError(f"Matting input image is empty: {display_path}")
         if st.st_size > max_bytes:
             raise MattingValidationError(
                 f"Matting input exceeds max size ({st.st_size} > {max_bytes} bytes)"
@@ -224,12 +340,75 @@ def _read_regular_file_bounded(path: Path, max_bytes: int) -> bytes:
             os.close(fd)
 
     if not raw:
-        raise MattingValidationError(f"Matting input image is empty: {path}")
+        raise MattingValidationError(f"Matting input image is empty: {display_path}")
     if len(raw) > max_bytes:
         raise MattingValidationError(
             f"Matting input exceeds max size ({len(raw)} > {max_bytes} bytes)"
         )
     return raw
+
+
+def _read_regular_file_bounded(
+    path: Path,
+    max_bytes: int,
+    *,
+    allowed_root: Path | None = None,
+) -> tuple[Path, bytes]:
+    """Read a regular non-symlink file bounded to ``max_bytes`` (CWE-367 TOCTOU-free)."""
+    raw_display = str(path)
+    if any(part == ".." for part in path.parts):
+        raise MattingValidationError(f"Path traversal '..' rejected: {raw_display!r}")
+
+    if allowed_root is not None:
+        root_str = str(allowed_root)
+        if not root_str or "\x00" in root_str:
+            raise MattingValidationError("allowed_root is empty or contains NUL bytes")
+        try:
+            resolved_root = Path(allowed_root).resolve(strict=True)
+        except (OSError, ValueError) as exc:
+            raise MattingValidationError(
+                f"allowed_root is not accessible: {root_str!r}"
+            ) from exc
+
+        rel_parts = _extract_relative_parts_under_root(path, Path(allowed_root), resolved_root)
+        leaf_fd = _open_file_via_dir_fd_walk(resolved_root, rel_parts, raw_display)
+        raw = _read_fd_regular_bounded(leaf_fd, max_bytes, raw_display)
+
+        canonical = resolved_root.joinpath(*rel_parts)
+        try:
+            resolved = canonical.resolve(strict=True)
+        except OSError as exc:
+            raise MattingValidationError(
+                f"Matting input image not accessible: {raw_display!r}"
+            ) from exc
+        if not resolved.is_relative_to(resolved_root):
+            raise MattingValidationError(
+                f"Input path escapes allowed_root '{resolved_root}': {raw_display!r}"
+            )
+        return resolved, raw
+
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise MattingValidationError(
+                f"Symlink matting input rejected: {raw_display!r}"
+            ) from exc
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            raise MattingValidationError(
+                f"Matting input image not accessible: {raw_display!r}"
+            ) from exc
+        raise MattingValidationError(f"Cannot safely open still image '{path}': {exc}") from exc
+
+    raw = _read_fd_regular_bounded(fd, max_bytes, raw_display)
+    return path.resolve(), raw
 
 
 class StillOnnxMattingWorker:
@@ -292,40 +471,11 @@ class StillOnnxMattingWorker:
                 f"still-only matting accepts {sorted(ALLOWED_STILL_EXTS)}"
             )
 
-        if path.is_symlink():
-            raise MattingValidationError(f"Symlink matting input rejected: {raw_str!r}")
-
-        try:
-            lstat_res = os.lstat(path)
-        except OSError as exc:
-            raise MattingValidationError(
-                f"Matting input image not accessible: {raw_str!r}"
-            ) from exc
-
-        if stat.S_ISLNK(lstat_res.st_mode):
-            raise MattingValidationError(f"Symlink matting input rejected: {raw_str!r}")
-        if not stat.S_ISREG(lstat_res.st_mode):
-            raise MattingValidationError(f"Matting input must be a regular file: {raw_str!r}")
-
-        resolved = path.resolve()
-        if allowed_root is not None:
-            root_resolved = Path(allowed_root).resolve()
-            if not resolved.is_relative_to(root_resolved):
-                raise MattingValidationError(
-                    f"Input path escapes allowed_root '{root_resolved}': {raw_str!r}"
-                )
-            # Reject intermediate symlinks between allowed_root and target
-            cur = path.parent
-            while cur != cur.parent:
-                if cur.is_symlink():
-                    raise MattingValidationError(
-                        f"Symlink directory component rejected in input path: {raw_str!r}"
-                    )
-                if cur.resolve() == root_resolved:
-                    break
-                cur = cur.parent
-
-        raw_bytes = _read_regular_file_bounded(path, MAX_INPUT_IMAGE_BYTES)
+        resolved, raw_bytes = _read_regular_file_bounded(
+            path,
+            MAX_INPUT_IMAGE_BYTES,
+            allowed_root=allowed_root,
+        )
         dims = probe_still_image_dimensions(raw_bytes)
         if dims is None:
             raise MattingValidationError(

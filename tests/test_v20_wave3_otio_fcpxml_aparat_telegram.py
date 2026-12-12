@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from fractions import Fraction
@@ -10,7 +11,9 @@ from typing import Literal
 
 import pytest
 from defusedxml import ElementTree as DefusedET
+from fastapi.testclient import TestClient
 
+from persiancraft.api.app import create_app
 from persiancraft.core.container import build_container
 from persiancraft.core.domain import (
     BeatSpec,
@@ -29,6 +32,12 @@ from persiancraft.core.domain import (
 from persiancraft.core.plugins import ExportPublishProvider
 from persiancraft.core.security import hash_password
 from persiancraft.core.settings import Settings
+from persiancraft.mcp_server import PersianCraftMcpToolset
+from persiancraft.pipeline.runner import (
+    ModularPipelineRunner,
+    PipelineExecutionError,
+    PipelineRunOptions,
+)
 from persiancraft.providers.export import (
     MultiPlatformExportProvider,
     OpenTimelineExportProvider,
@@ -37,6 +46,7 @@ from persiancraft.providers.export.adapters import (
     _ms_to_frames,
     _sanitize_asset_ref,
     _truncate_persian_caption,
+    resolve_publish_sheet_exporter,
 )
 
 
@@ -150,6 +160,7 @@ def _parse_rational_seconds(value: str) -> Fraction:
 
 def test_multi_platform_aparat_16x9_and_9x16_and_capabilities() -> None:
     provider = MultiPlatformExportProvider()
+    assert "publish_sheet" in provider.manifest.capabilities
     assert "aparat" in provider.manifest.capabilities
     assert "telegram_channel" in provider.manifest.capabilities
     health = provider.healthcheck()
@@ -321,22 +332,37 @@ def test_otio_v016_schema_exact_rational_frames_transitions_and_persian_rtl(
     assert sum(clip_durations) == expected_total
     assert otio["metadata"]["persiancraft"]["total_frames"] == expected_total
 
-    # Audio master clip spans exact total_frames and has ExternalReference.1 + overlay marker
+    # Audio master clip spans exact total_frames and uses OTIO v0.16 Clip.2 media_references
     assert len(audio_track["children"]) == 1
     audio_clip = audio_track["children"][0]
     assert audio_clip["OTIO_SCHEMA"] == "Clip.2"
     assert int(audio_clip["source_range"]["duration"]["value"]) == expected_total
-    assert audio_clip["media_reference"]["OTIO_SCHEMA"] == "ExternalReference.1"
-    assert audio_clip["media_reference"]["target_url"] == "assets/audio/narration_master.wav"
+    assert "media_reference" not in audio_clip
+    assert audio_clip["active_media_reference_key"] == "DEFAULT_MEDIA"
+    assert set(audio_clip["media_references"].keys()) == {"DEFAULT_MEDIA"}
+    assert audio_clip["media_references"]["DEFAULT_MEDIA"]["OTIO_SCHEMA"] == "ExternalReference.1"
+    assert (
+        audio_clip["media_references"]["DEFAULT_MEDIA"]["target_url"]
+        == "assets/audio/narration_master.wav"
+    )
     assert len(audio_track["markers"]) == 1
     assert audio_track["markers"][0]["OTIO_SCHEMA"] == "Marker.2"
     assert audio_track["markers"][0]["color"] == "ORANGE"
 
+    # Every video Clip.2 uses Clip.2 media_references + active_media_reference_key (no legacy key)
+    for clip in clips:
+        assert "media_reference" not in clip
+        assert clip["active_media_reference_key"] == "DEFAULT_MEDIA"
+        assert set(clip["media_references"].keys()) == {"DEFAULT_MEDIA"}
+
     # Media refs: b1 has ExternalReference.1, b2 procedural has MissingReference.1, b3 keeps assets/
-    assert clips[0]["media_reference"]["OTIO_SCHEMA"] == "ExternalReference.1"
-    assert clips[0]["media_reference"]["target_url"] == "assets/scenes/hook_card.png"
-    assert clips[1]["media_reference"]["OTIO_SCHEMA"] == "MissingReference.1"
-    assert clips[2]["media_reference"]["target_url"] == "assets/outro_plate.mp4"
+    assert clips[0]["media_references"]["DEFAULT_MEDIA"]["OTIO_SCHEMA"] == "ExternalReference.1"
+    assert (
+        clips[0]["media_references"]["DEFAULT_MEDIA"]["target_url"]
+        == "assets/scenes/hook_card.png"
+    )
+    assert clips[1]["media_references"]["DEFAULT_MEDIA"]["OTIO_SCHEMA"] == "MissingReference.1"
+    assert clips[2]["media_references"]["DEFAULT_MEDIA"]["target_url"] == "assets/outro_plate.mp4"
 
     # Hook beat has [hook] Marker.2 + caption Marker.2
     hook_markers = clips[0]["markers"]
@@ -525,9 +551,17 @@ def test_unsafe_asset_refs_and_prefix_rejected_cleanly() -> None:
     video_clips = [
         c for c in otio["tracks"]["children"][0]["children"] if c["OTIO_SCHEMA"] == "Clip.2"
     ]
-    assert all(c["media_reference"]["OTIO_SCHEMA"] == "MissingReference.1" for c in video_clips)
+    assert all(
+        "media_reference" not in c
+        and c["active_media_reference_key"] == "DEFAULT_MEDIA"
+        and c["media_references"]["DEFAULT_MEDIA"]["OTIO_SCHEMA"] == "MissingReference.1"
+        for c in video_clips
+    )
+    narration_clip = otio["tracks"]["children"][1]["children"][0]
+    assert "media_reference" not in narration_clip
+    assert narration_clip["active_media_reference_key"] == "DEFAULT_MEDIA"
     assert (
-        otio["tracks"]["children"][1]["children"][0]["media_reference"]["OTIO_SCHEMA"]
+        narration_clip["media_references"]["DEFAULT_MEDIA"]["OTIO_SCHEMA"]
         == "MissingReference.1"
     )
 
@@ -598,3 +632,321 @@ def test_atomic_write_exports_and_container_registration(tmp_path: Path) -> None
     unsafe_spec = spec.model_copy(update={"project_meta": unsafe_meta})
     with pytest.raises(ValueError, match="Unsafe project_id"):
         otio_plugin.write_exports(unsafe_spec, graph, out_dir)
+
+
+def test_publish_sheet_capability_filtering_never_falls_back_to_opentimeline(
+    tmp_path: Path,
+) -> None:
+    """Finding #3: disabling multi_platform_export never falls back to opentimeline_export."""
+    settings = _make_settings(tmp_path)
+    spec, _ = _make_spec_and_graph(
+        project_id="proj_export_cap_filter_01",
+        fps=60,
+        beats=[
+            BeatSpec(
+                id="b1",
+                index=0,
+                is_hook=True,
+                display_text="شروع سریع ویدیو",
+                tts_text="شروع سریع ویدیو",
+                target_duration_ms=2000,
+                asset_refs=[],
+            ),
+            BeatSpec(
+                id="b2",
+                index=1,
+                display_text="ادامه ویدیو",
+                tts_text="ادامه ویدیو",
+                target_duration_ms=2000,
+                asset_refs=[],
+            ),
+        ],
+    )
+
+    # 1) HTTP /api/v1/projects/{id}/export-plan returns HTTP 400 (never OTIO fallback)
+    app = create_app(settings)
+    with TestClient(app) as client:
+        app_container = app.state.container
+        otio_plugin = app_container.registry.get("opentimeline_export")
+        assert "publish_sheet" not in otio_plugin.manifest.capabilities
+        assert "youtube_shorts" not in otio_plugin.manifest.capabilities
+
+        selected_before = resolve_publish_sheet_exporter(app_container.registry)
+        assert selected_before is not None
+        assert selected_before.manifest.id == "multi_platform_export"
+
+        app_container.db.upsert_project(
+            project_id=spec.project_meta.id,
+            title=spec.project_meta.title,
+            status=spec.project_meta.status.value,
+            spec_json=spec.model_dump_json(),
+            brand_kit_id=spec.project_meta.brand_kit_id,
+            ad_campaign_id=spec.project_meta.ad_campaign_id,
+        )
+
+        # Disable multi_platform_export while opentimeline_export stays enabled
+        app_container.registry.configure("multi_platform_export", enabled=False)
+
+        assert resolve_publish_sheet_exporter(app_container.registry) is None
+        # Direct lookup of opentimeline_export continues to work cleanly
+        assert app_container.registry.get("opentimeline_export").manifest.enabled is True
+
+        resp = client.post(f"/api/v1/projects/{spec.project_meta.id}/export-plan")
+        assert resp.status_code == 400
+        assert "No publish-sheet export provider is enabled" in resp.json()["detail"]
+
+    # 2) MCP export_nle_and_platforms and PipelineRunner with fresh container
+    container = build_container(settings)
+    container.registry.configure("multi_platform_export", enabled=False)
+    assert resolve_publish_sheet_exporter(container.registry) is None
+    assert container.registry.get("opentimeline_export").manifest.enabled is True
+
+    toolset = PersianCraftMcpToolset(container)
+    mcp_res = asyncio.run(toolset.export_nle_and_platforms(spec.project_meta.id))
+    assert mcp_res["ok"] is False
+    assert mcp_res["error"]["code"] == "export_provider_unavailable"
+    assert mcp_res["error"]["status_code"] == 400
+
+    # 3) Pipeline runner refuses to substitute opentimeline_export into publish-sheet metadata
+    runner = ModularPipelineRunner(container)
+    with pytest.raises(PipelineExecutionError) as exc_info:
+        asyncio.run(runner.run(spec.project_meta.id, PipelineRunOptions(dry_run=True)))
+    assert exc_info.value.code == "export_provider_unavailable"
+    assert exc_info.value.status_code == 400
+
+
+def test_fcpxml_1_10_media_rep_child_and_no_asset_src_attribute() -> None:
+    """Finding #5: FCPXML 1.10 <asset> omits src attr and uses child <media-rep>."""
+    exporter = OpenTimelineExportProvider()
+    spec, graph = _make_spec_and_graph(fps=60)
+    fcpxml_str = exporter.build_fcpxml_str(
+        spec,
+        graph,
+        audio_asset_ref="audio/narration_master.wav",
+    )
+    root = _parse_fcpxml_safe(fcpxml_str)
+    assets = root.findall("./resources/asset")
+    assert len(assets) == 3  # 2 video assets (b1, b3) + 1 narration audio asset
+
+    seen_srcs: set[str] = set()
+    for asset in assets:
+        assert "src" not in asset.attrib, f"<asset> must not carry src attr: {asset.attrib}"
+        media_reps = asset.findall("./media-rep")
+        assert len(media_reps) == 1
+        rep = media_reps[0]
+        assert rep.attrib["kind"] == "original-media"
+        seen_srcs.add(rep.attrib["src"])
+
+    assert seen_srcs == {
+        "assets/scenes/hook_card.png",
+        "assets/outro_plate.mp4",
+        "assets/audio/narration_master.wav",
+    }
+
+
+def test_fcpxml_1_10_preserves_supported_transitions_and_reports_downgrades() -> None:
+    """Finding #6: supported transitions emit FCPXML effects; unsupported ones downgrade."""
+    exporter = OpenTimelineExportProvider()
+    beats = [
+        BeatSpec(
+            id="b0",
+            index=0,
+            is_hook=True,
+            display_text="شروع ویدیو",
+            tts_text="شروع ویدیو",
+            target_duration_ms=2000,
+            asset_refs=["clips/b0.mp4"],
+        ),
+        BeatSpec(
+            id="b1_crossfade",
+            index=1,
+            display_text="انتقال دیزالو",
+            tts_text="انتقال دیزالو",
+            target_duration_ms=2000,
+            transition_in="crossfade",
+            transition_ms=400,
+            asset_refs=["clips/b1.mp4"],
+        ),
+        BeatSpec(
+            id="b2_wipe",
+            index=2,
+            display_text="انتقال وایپ",
+            tts_text="انتقال وایپ",
+            target_duration_ms=2000,
+            transition_in="wipe",
+            transition_ms=300,
+            asset_refs=[],
+        ),
+        BeatSpec(
+            id="b3_slide",
+            index=3,
+            display_text="انتقال اسلاید",
+            tts_text="انتقال اسلاید",
+            target_duration_ms=2000,
+            transition_in="slide_rtl",
+            transition_ms=300,
+            asset_refs=["clips/b3.mp4"],
+        ),
+        BeatSpec(
+            id="b4_crossfade_dup",
+            index=4,
+            display_text="دیزالو دوم",
+            tts_text="دیزالو دوم",
+            target_duration_ms=2000,
+            transition_in="crossfade",
+            transition_ms=300,
+            asset_refs=["clips/b4.mp4"],
+        ),
+        BeatSpec(
+            id="b5_zoom_downgrade",
+            index=5,
+            display_text="انتقال زوم بدون پشتیبانی",
+            tts_text="انتقال زوم بدون پشتیبانی",
+            target_duration_ms=2000,
+            transition_in="zoom_through",
+            transition_ms=350,
+            asset_refs=["clips/b5.mp4"],
+        ),
+        BeatSpec(
+            id="b6_zero_frame_downgrade",
+            index=6,
+            display_text="انتقال کوتاه‌تر از یک فریم",
+            tts_text="انتقال کوتاه‌تر از یک فریم",
+            target_duration_ms=2000,
+            transition_in="crossfade",
+            transition_ms=10,  # 10ms @ 30fps -> 0 frames
+            asset_refs=["clips/b6.mp4"],
+        ),
+    ]
+    spec, graph = _make_spec_and_graph(fps=30, beats=beats)
+
+    manifest = exporter.build_export_manifest(spec, graph)
+    downgraded = manifest["fcpxml_downgraded_transitions"]
+    assert len(downgraded) == 2
+    assert downgraded[0]["beat_id"] == "b5_zoom_downgrade"
+    assert downgraded[0]["requested_transition"] == "zoom_through"
+    assert downgraded[0]["fallback"] == "cut"
+    assert downgraded[0]["reason"] == "unsupported_fcpxml_transition"
+
+    assert downgraded[1]["beat_id"] == "b6_zero_frame_downgrade"
+    assert downgraded[1]["requested_transition"] == "crossfade"
+    assert downgraded[1]["fallback"] == "cut"
+    assert downgraded[1]["reason"] == "transition_duration_under_one_frame"
+
+    root = _parse_fcpxml_safe(manifest["fcpxml_xml"])
+    effects = root.findall("./resources/effect")
+    effect_ids = [e.attrib["id"] for e in effects]
+    # Duplicate crossfade must emit r_fx_crossfade only once in <resources>
+    assert effect_ids == ["r_fx_crossfade", "r_fx_wipe", "r_fx_slide"]
+    effect_by_id = {e.attrib["id"]: e for e in effects}
+    assert effect_by_id["r_fx_crossfade"].attrib["name"] == "Cross Dissolve"
+    assert effect_by_id["r_fx_wipe"].attrib["name"] == "Wipe"
+    assert effect_by_id["r_fx_slide"].attrib["name"] == "Slide"
+
+    spine = root.find("./library/event/project/sequence/spine")
+    assert spine is not None
+    children = list(spine)
+    # 7 beats + 4 supported transitions (b1, b2, b3, b4) = 11 elements in <spine>
+    assert len(children) == 11
+    spine_tags = [c.tag for c in children]
+    assert spine_tags == [
+        "asset-clip",  # b0
+        "transition",  # crossfade before b1
+        "asset-clip",  # b1
+        "transition",  # wipe before b2
+        "gap",  # b2
+        "transition",  # slide_rtl before b3
+        "asset-clip",  # b3
+        "transition",  # crossfade before b4
+        "asset-clip",  # b4
+        "asset-clip",  # b5 (downgraded zoom_through -> no <transition>)
+        "asset-clip",  # b6 (downgraded 0-frame crossfade -> no <transition>)
+    ]
+
+    transitions = [c for c in children if c.tag == "transition"]
+    assert [t.attrib["name"] for t in transitions] == [
+        "Cross Dissolve",
+        "Wipe",
+        "Slide",
+        "Cross Dissolve",
+    ]
+    filter_refs = [t.find("./filter-video") for t in transitions]
+    assert all(fv is not None for fv in filter_refs)
+    assert [fv.attrib["ref"] for fv in filter_refs if fv is not None] == [
+        "r_fx_crossfade",
+        "r_fx_wipe",
+        "r_fx_slide",
+        "r_fx_crossfade",
+    ]
+
+    # Downgraded beats carry explicit <note> and <marker> annotations
+    b5_elem = children[9]
+    b5_note = b5_elem.find("./note")
+    assert b5_note is not None and b5_note.text is not None
+    assert (
+        "transition_downgraded: zoom_through -> cut (unsupported_fcpxml_transition)"
+        in b5_note.text
+    )
+    b5_markers = [m.attrib["value"] for m in b5_elem.findall("./marker")]
+    assert any("transition_downgraded: zoom_through -> cut" in val for val in b5_markers)
+
+    b6_elem = children[10]
+    b6_note = b6_elem.find("./note")
+    assert b6_note is not None and b6_note.text is not None
+    assert (
+        "transition_downgraded: crossfade -> cut (transition_duration_under_one_frame)"
+        in b6_note.text
+    )
+    b6_markers = [m.attrib["value"] for m in b6_elem.findall("./marker")]
+    assert any("transition_downgraded: crossfade -> cut" in val for val in b6_markers)
+
+
+@pytest.mark.parametrize(
+    ("first_beat_assets", "expected_root_tag"),
+    [
+        (["scenes/hook_intro.mp4"], "asset-clip"),
+        ([], "gap"),
+    ],
+)
+def test_fcpxml_1_10_dtd_child_order_note_connected_audio_then_markers(
+    first_beat_assets: list[str],
+    expected_root_tag: str,
+) -> None:
+    """Finding #7: beat 0 DTD order is <note> -> <asset-clip lane='-1'> -> <marker>*."""
+    exporter = OpenTimelineExportProvider()
+    beats = [
+        BeatSpec(
+            id="b0_hook",
+            index=0,
+            is_hook=True,
+            display_text="هوک فارسی با نیم\u200cفاصله",
+            tts_text="هوک فارسی",
+            target_duration_ms=2000,
+            asset_refs=first_beat_assets,
+        ),
+        BeatSpec(
+            id="b1_body",
+            index=1,
+            display_text="ادامه داستان",
+            tts_text="ادامه داستان",
+            target_duration_ms=1500,
+            asset_refs=[],
+        ),
+    ]
+    spec, graph = _make_spec_and_graph(fps=60, beats=beats)
+    fcpxml_str = exporter.build_fcpxml_str(
+        spec,
+        graph,
+        audio_asset_ref="audio/narration_master.wav",
+    )
+    root = _parse_fcpxml_safe(fcpxml_str)
+    spine = root.find("./library/event/project/sequence/spine")
+    assert spine is not None
+    beat0 = list(spine)[0]
+    assert beat0.tag == expected_root_tag
+
+    child_tags = [child.tag for child in list(beat0)]
+    assert child_tags == ["note", "asset-clip", "marker", "marker"]
+    assert list(beat0)[1].attrib["lane"] == "-1"
+    assert list(beat0)[2].attrib["value"] == "[hook]"
+    assert list(beat0)[3].attrib["value"] == "هوک فارسی با نیم\u200cفاصله"

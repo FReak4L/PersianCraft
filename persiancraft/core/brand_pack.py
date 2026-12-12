@@ -743,11 +743,24 @@ def import_brand_pack_zip(
 
     # Atomic stage-then-commit extraction
     target_root = Path(target_dir)
+    if target_root.is_symlink():
+        raise BrandPackSecurityError(
+            f"Target directory must not be a symlink: {target_root}"
+        )
     target_root.mkdir(parents=True, exist_ok=True)
     resolved_target = target_root.resolve()
-    pack_dir = (resolved_target / manifest.id).resolve()
-    if not pack_dir.is_relative_to(resolved_target) or pack_dir == resolved_target:
+    pack_dir = resolved_target / manifest.id
+    if pack_dir.is_symlink():
+        raise BrandPackSecurityError(
+            f"Destination pack path must not be a symlink: {pack_dir.name}"
+        )
+    resolved_pack_dir = pack_dir.resolve()
+    if (
+        not resolved_pack_dir.is_relative_to(resolved_target)
+        or resolved_pack_dir == resolved_target
+    ):
         raise BrandPackSecurityError(f"Pack destination escapes target_dir: {manifest.id!r}")
+    pack_dir = resolved_pack_dir
 
     if pack_dir.exists() and not overwrite:
         raise FileExistsError(f"Brand pack '{manifest.id}' already exists at {pack_dir}")
@@ -765,6 +778,10 @@ def import_brand_pack_zip(
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(member_files[rel_path])
 
+        if pack_dir.is_symlink():
+            raise BrandPackSecurityError(
+                f"Destination pack path must not be a symlink: {pack_dir.name}"
+            )
         if pack_dir.exists():
             if not overwrite:
                 raise FileExistsError(f"Brand pack '{manifest.id}' already exists at {pack_dir}")
@@ -975,14 +992,26 @@ def export_brand_pack_zip(
             compresslevel=6,
         ) as zf:
             for rel_path in sorted(archive_files):
+                raw_bytes = archive_files[rel_path]
+                compress_type = zipfile.ZIP_DEFLATED
+                if len(raw_bytes) > _RATIO_MIN_BYTES:
+                    compressor = zlib.compressobj(
+                        level=zlib.Z_DEFAULT_COMPRESSION,
+                        wbits=-zlib.MAX_WBITS,
+                    )
+                    deflated_bytes = compressor.compress(raw_bytes) + compressor.flush()
+                    compressed_size = len(deflated_bytes)
+                    if len(raw_bytes) / max(1, compressed_size) > MAX_DECOMPRESSION_RATIO:
+                        compress_type = zipfile.ZIP_STORED
+
                 zi = zipfile.ZipInfo(
                     filename=rel_path,
                     date_time=_DETERMINISTIC_ZIP_DATE_TIME,
                 )
-                zi.compress_type = zipfile.ZIP_DEFLATED
+                zi.compress_type = compress_type
                 zi.create_system = 3
                 zi.external_attr = (stat.S_IFREG | 0o644) << 16
-                zf.writestr(zi, archive_files[rel_path])
+                zf.writestr(zi, raw_bytes)
 
         zip_bytes_data = tmp_path.read_bytes()
         zip_bytes = len(zip_bytes_data)

@@ -59,6 +59,7 @@ from persiancraft.providers.audio.master import (
     parse_loudnorm_pass1_json,
     resolve_effective_post_atempo,
 )
+from persiancraft.providers.export.adapters import resolve_publish_sheet_exporter
 from persiancraft.providers.voice.elevenlabs_rest import (
     hold_product_semaphore,
     supports_request_stitching,
@@ -2526,7 +2527,13 @@ class ModularPipelineRunner:
             )
             qa_passed = bool(preflight.linter_report.passed and qa_critic_report.passed)
 
-            export_plugin: Any = self.container.registry.resolve(PluginKind.EXPORT)
+            export_plugin = resolve_publish_sheet_exporter(self.container.registry)
+            if export_plugin is None:
+                raise PipelineExecutionError(
+                    "No publish-sheet export provider is enabled",
+                    status_code=400,
+                    code="export_provider_unavailable",
+                )
             export_manifest = await asyncio.to_thread(
                 export_plugin.build_export_manifest, effective_spec, composition_graph
             )

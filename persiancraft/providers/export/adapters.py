@@ -19,6 +19,7 @@ from persiancraft.core.domain import (
     ProjectSpecV1,
     VoiceProvenance,
 )
+from persiancraft.core.plugins import PluginRegistry
 
 _YT_TITLE_MAX = 100
 _YT_DESC_MAX = 5000
@@ -39,6 +40,43 @@ _OTIO_TRANSITION_MAP: dict[str, str] = {
     "zoom_through": "Custom_Transition",
     "wipe": "Custom_Transition",
 }
+_FCPXML_TRANSITION_MAP: dict[str, tuple[str, str, str]] = {
+    "crossfade": (
+        "r_fx_crossfade",
+        "Cross Dissolve",
+        (
+            ".../Transitions.localized/Dissolves.localized/"
+            "Cross Dissolve.localized/Cross Dissolve.motn"
+        ),
+    ),
+    "wipe": (
+        "r_fx_wipe",
+        "Wipe",
+        ".../Transitions.localized/Wipes.localized/Edge Wipe.localized/Edge Wipe.motn",
+    ),
+    "slide_rtl": (
+        "r_fx_slide",
+        "Slide",
+        ".../Transitions.localized/Movements.localized/Slide.localized/Slide.motn",
+    ),
+}
+_PUBLISH_SHEET_CAPABILITIES: frozenset[str] = frozenset({"publish_sheet", "youtube_shorts"})
+
+
+def resolve_publish_sheet_exporter(registry: PluginRegistry) -> Any | None:
+    """Return the first enabled EXPORT plugin supporting social publish sheets, or None.
+
+    Walks ``registry.resolve_chain(PluginKind.EXPORT)`` and requires ``publish_sheet`` or
+    ``youtube_shorts`` capability plus ``build_export_manifest`` so timeline-only exporters
+    such as ``opentimeline_export`` are never substituted into publish-sheet flows.
+    """
+    for plugin in registry.resolve_chain(PluginKind.EXPORT):
+        capabilities = getattr(plugin.manifest, "capabilities", ())
+        if any(cap in _PUBLISH_SHEET_CAPABILITIES for cap in capabilities) and callable(
+            getattr(plugin, "build_export_manifest", None)
+        ):
+            return plugin
+    return None
 
 
 def _truncate_persian_caption(
@@ -224,6 +262,7 @@ class MultiPlatformExportProvider:
             requires_network=False,
             requires_subprocess=False,
             capabilities=[
+                "publish_sheet",
                 "youtube_shorts",
                 "instagram_reels",
                 "tiktok",
@@ -610,7 +649,8 @@ class OpenTimelineExportProvider:
                     "OTIO_SCHEMA": "Clip.2",
                     "name": safe_beat_id,
                     "source_range": _time_range(0, dur_frames, fps),
-                    "media_reference": media_ref,
+                    "media_references": {"DEFAULT_MEDIA": media_ref},
+                    "active_media_reference_key": "DEFAULT_MEDIA",
                     "markers": clip_markers,
                     "effects": [],
                     "metadata": {
@@ -656,7 +696,8 @@ class OpenTimelineExportProvider:
             "OTIO_SCHEMA": "Clip.2",
             "name": "A1_Narration_Master",
             "source_range": _time_range(0, total_frames, fps),
-            "media_reference": audio_media_ref,
+            "media_references": {"DEFAULT_MEDIA": audio_media_ref},
+            "active_media_reference_key": "DEFAULT_MEDIA",
             "markers": [],
             "effects": [],
             "metadata": {
@@ -750,15 +791,15 @@ class OpenTimelineExportProvider:
         )
         return json.dumps(otio_dict, ensure_ascii=False, indent=2)
 
-    def build_fcpxml_str(
+    def build_fcpxml_with_report(
         self,
         spec: ProjectSpecV1,
         graph: CompositionGraphV1,
         *,
         audio_asset_ref: str | None = None,
         media_dir_prefix: str = "",
-    ) -> str:
-        """Build a valid FCPXML 1.10 document using xml.etree.ElementTree (no raw XML strings)."""
+    ) -> tuple[str, list[dict[str, Any]]]:
+        """Build a valid FCPXML 1.10 document and return ``(xml_str, downgraded_transitions)``."""
         fps = _validate_fps(spec.project_meta.fps)
         _sanitize_media_prefix(media_dir_prefix)
 
@@ -804,18 +845,25 @@ class OpenTimelineExportProvider:
             rid = f"r{next_resource_num}"
             next_resource_num += 1
             video_asset_ids[safe_ref] = rid
-            ET.SubElement(
+            asset_elem = ET.SubElement(
                 resources,
                 "asset",
                 {
                     "id": rid,
                     "name": safe_ref.rsplit("/", 1)[-1],
-                    "src": safe_ref,
                     "start": "0s",
                     "duration": f"{asset_dur}/{fps}s",
                     "hasVideo": "1",
                     "hasAudio": "0",
                     "format": "r1",
+                },
+            )
+            ET.SubElement(
+                asset_elem,
+                "media-rep",
+                {
+                    "kind": "original-media",
+                    "src": safe_ref,
                 },
             )
 
@@ -824,13 +872,12 @@ class OpenTimelineExportProvider:
         if safe_audio_ref is not None:
             audio_resource_id = f"r{next_resource_num}"
             next_resource_num += 1
-            ET.SubElement(
+            audio_asset_elem = ET.SubElement(
                 resources,
                 "asset",
                 {
                     "id": audio_resource_id,
                     "name": safe_audio_ref.rsplit("/", 1)[-1],
-                    "src": safe_audio_ref,
                     "start": "0s",
                     "duration": f"{total_frames}/{fps}s",
                     "hasVideo": "0",
@@ -838,6 +885,14 @@ class OpenTimelineExportProvider:
                     "audioSources": "1",
                     "audioChannels": "2",
                     "audioRate": "48000",
+                },
+            )
+            ET.SubElement(
+                audio_asset_elem,
+                "media-rep",
+                {
+                    "kind": "original-media",
+                    "src": safe_audio_ref,
                 },
             )
 
@@ -857,15 +912,77 @@ class OpenTimelineExportProvider:
         spine = ET.SubElement(sequence, "spine")
 
         offset_frames = 0
-        first_spine_item: ET.Element | None = None
-        for beat, dur_frames, safe_ref in zip(
-            spec.beats, beat_frames, beat_safe_refs, strict=True
+        added_effect_ids: set[str] = set()
+        downgraded_transitions: list[dict[str, Any]] = []
+        for idx, (beat, dur_frames, safe_ref) in enumerate(
+            zip(spec.beats, beat_frames, beat_safe_refs, strict=True)
         ):
             safe_beat_id = _sanitize_timeline_text(beat.id)
             safe_display = _sanitize_timeline_text(beat.display_text)
             safe_scene_type = _sanitize_timeline_text(beat.scene_type)
             offset_str = f"{offset_frames}/{fps}s"
             dur_str = f"{dur_frames}/{fps}s"
+
+            downgrade_reason: str | None = None
+            if idx > 0 and beat.transition_in != "cut":
+                fx_spec = _FCPXML_TRANSITION_MAP.get(beat.transition_in)
+                prev_frames = beat_frames[idx - 1]
+                if fx_spec is None:
+                    downgrade_reason = "unsupported_fcpxml_transition"
+                elif beat.transition_ms <= 0:
+                    downgrade_reason = "zero_transition_duration"
+                else:
+                    req_frames = _ms_to_frames(beat.transition_ms, fps)
+                    trans_frames = min(req_frames, prev_frames // 2, dur_frames // 2)
+                    if trans_frames <= 0:
+                        downgrade_reason = (
+                            "transition_duration_under_one_frame"
+                            if req_frames <= 0
+                            else "clip_too_short_for_transition"
+                        )
+                    else:
+                        effect_id, effect_name, effect_uid = fx_spec
+                        if effect_id not in added_effect_ids:
+                            ET.SubElement(
+                                resources,
+                                "effect",
+                                {
+                                    "id": effect_id,
+                                    "name": effect_name,
+                                    "uid": effect_uid,
+                                },
+                            )
+                            added_effect_ids.add(effect_id)
+                        trans_offset_frames = max(0, offset_frames - (trans_frames // 2))
+                        trans_elem = ET.SubElement(
+                            spine,
+                            "transition",
+                            {
+                                "name": effect_name,
+                                "offset": f"{trans_offset_frames}/{fps}s",
+                                "duration": f"{trans_frames}/{fps}s",
+                            },
+                        )
+                        ET.SubElement(
+                            trans_elem,
+                            "filter-video",
+                            {
+                                "ref": effect_id,
+                                "name": effect_name,
+                            },
+                        )
+
+            if downgrade_reason is not None:
+                downgraded_transitions.append(
+                    {
+                        "beat_id": safe_beat_id,
+                        "beat_index": idx,
+                        "requested_transition": beat.transition_in,
+                        "requested_transition_ms": beat.transition_ms,
+                        "fallback": "cut",
+                        "reason": downgrade_reason,
+                    }
+                )
 
             if safe_ref is not None:
                 spine_item = ET.SubElement(
@@ -892,14 +1009,48 @@ class OpenTimelineExportProvider:
                     },
                 )
 
-            if first_spine_item is None:
-                first_spine_item = spine_item
-
+            note_parts = [
+                f"scene_type={safe_scene_type}",
+                f"is_hook={beat.is_hook}",
+                f"transition_in={beat.transition_in}",
+            ]
+            if downgrade_reason is not None:
+                note_parts.append(
+                    f"transition_downgraded: {beat.transition_in} -> cut ({downgrade_reason})"
+                )
             note_elem = ET.SubElement(spine_item, "note")
-            note_elem.text = (
-                f"scene_type={safe_scene_type}; is_hook={beat.is_hook}; "
-                f"transition_in={beat.transition_in}"
-            )
+            note_elem.text = "; ".join(note_parts)
+
+            # FCPXML 1.10 DTD child order: <note> -> connected <asset-clip lane="-1"> -> <marker>*.
+            if idx == 0 and audio_resource_id is not None:
+                audio_elem = ET.SubElement(
+                    spine_item,
+                    "asset-clip",
+                    {
+                        "ref": audio_resource_id,
+                        "lane": "-1",
+                        "offset": "0s",
+                        "name": "A1_Narration",
+                        "duration": f"{total_frames}/{fps}s",
+                        "start": "0s",
+                        "tcFormat": "NDF",
+                    },
+                )
+                for layer in graph.layers:
+                    start_f = min(
+                        _ms_to_frames(layer.time_window.start_ms, fps),
+                        max(0, total_frames - 1),
+                    )
+                    safe_layer_id = _sanitize_timeline_text(layer.id)
+                    ET.SubElement(
+                        audio_elem,
+                        "marker",
+                        {
+                            "start": f"{start_f}/{fps}s",
+                            "duration": f"1/{fps}s",
+                            "value": f"{layer.layer_type.value}:{safe_layer_id}",
+                        },
+                    )
 
             if beat.is_hook:
                 ET.SubElement(
@@ -921,42 +1072,43 @@ class OpenTimelineExportProvider:
                         "value": safe_display,
                     },
                 )
-
-            offset_frames += dur_frames
-
-        if audio_resource_id is not None and first_spine_item is not None:
-            audio_elem = ET.SubElement(
-                first_spine_item,
-                "asset-clip",
-                {
-                    "ref": audio_resource_id,
-                    "lane": "-1",
-                    "offset": "0s",
-                    "name": "A1_Narration",
-                    "duration": f"{total_frames}/{fps}s",
-                    "start": "0s",
-                    "tcFormat": "NDF",
-                },
-            )
-            for layer in graph.layers:
-                start_f = min(
-                    _ms_to_frames(layer.time_window.start_ms, fps),
-                    max(0, total_frames - 1),
-                )
-                safe_layer_id = _sanitize_timeline_text(layer.id)
+            if downgrade_reason is not None:
                 ET.SubElement(
-                    audio_elem,
+                    spine_item,
                     "marker",
                     {
-                        "start": f"{start_f}/{fps}s",
+                        "start": "0s",
                         "duration": f"1/{fps}s",
-                        "value": f"{layer.layer_type.value}:{safe_layer_id}",
+                        "value": (
+                            f"transition_downgraded: {beat.transition_in} -> cut "
+                            f"({downgrade_reason})"
+                        ),
                     },
                 )
 
+            offset_frames += dur_frames
+
         ET.indent(root, space="  ")
         xml_body = ET.tostring(root, encoding="unicode")
-        return f'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n{xml_body}\n'
+        xml_str = f'<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE fcpxml>\n{xml_body}\n'
+        return xml_str, downgraded_transitions
+
+    def build_fcpxml_str(
+        self,
+        spec: ProjectSpecV1,
+        graph: CompositionGraphV1,
+        *,
+        audio_asset_ref: str | None = None,
+        media_dir_prefix: str = "",
+    ) -> str:
+        """Build a valid FCPXML 1.10 document using xml.etree.ElementTree (no raw XML strings)."""
+        xml_str, _ = self.build_fcpxml_with_report(
+            spec,
+            graph,
+            audio_asset_ref=audio_asset_ref,
+            media_dir_prefix=media_dir_prefix,
+        )
+        return xml_str
 
     def write_exports(
         self,
@@ -1016,7 +1168,7 @@ class OpenTimelineExportProvider:
             media_dir_prefix=media_dir_prefix,
         )
         otio_json = json.dumps(otio_dict, ensure_ascii=False, indent=2)
-        fcpxml_xml = self.build_fcpxml_str(
+        fcpxml_xml, downgraded_transitions = self.build_fcpxml_with_report(
             spec,
             graph,
             audio_asset_ref=audio_asset_ref,
@@ -1033,4 +1185,5 @@ class OpenTimelineExportProvider:
             "clip_count": len(spec.beats),
             "otio_json": otio_json,
             "fcpxml_xml": fcpxml_xml,
+            "fcpxml_downgraded_transitions": downgraded_transitions,
         }

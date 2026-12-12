@@ -329,6 +329,57 @@ def test_still_onnx_worker_rejects_video_symlink_traversal_oversize_and_decompre
         worker.validate_still_input(bomb_img)
 
 
+def test_validate_still_input_dir_fd_walk_rejects_ancestor_symlinks_and_accepts_nested_real_path(
+    tmp_path: Path,
+) -> None:
+    worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "cache",
+        inference_fn=lambda _raw, _info: _make_png_bytes(4, 4),
+    )
+    png_bytes = _make_png_bytes(32, 24)
+
+    root = tmp_path / "allowed_root"
+    root.mkdir()
+
+    # 1. Intermediate symlink pointing OUTSIDE allowed_root -> rejected by dir_fd O_NOFOLLOW walk
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+    (outside_dir / "p.png").write_bytes(png_bytes)
+    (root / "sub_link").symlink_to(outside_dir)
+    with pytest.raises(MattingValidationError, match="Symlink"):
+        worker.validate_still_input(root / "sub_link" / "p.png", allowed_root=root)
+
+    # 2. Intermediate symlink pointing INSIDE allowed_root -> also rejected by dir_fd O_NOFOLLOW!
+    real_sub = root / "real_sub"
+    real_sub.mkdir()
+    (real_sub / "p.png").write_bytes(png_bytes)
+    (root / "in_link").symlink_to(real_sub)
+    with pytest.raises(MattingValidationError, match="Symlink"):
+        worker.validate_still_input(root / "in_link" / "p.png", allowed_root=root)
+
+    # 3. Leaf symlink inside allowed_root -> rejected by dir_fd O_NOFOLLOW
+    (real_sub / "leaf_link.png").symlink_to(real_sub / "p.png")
+    with pytest.raises(MattingValidationError, match="Symlink"):
+        worker.validate_still_input(real_sub / "leaf_link.png", allowed_root=root)
+
+    # 4. Real nested directory path inside allowed_root succeeds (absolute and relative)
+    nested_dir = root / "nested" / "dir"
+    nested_dir.mkdir(parents=True)
+    nested_png = nested_dir / "p.png"
+    nested_png.write_bytes(png_bytes)
+
+    resolved_abs, read_abs = worker.validate_still_input(nested_png, allowed_root=root)
+    assert resolved_abs == nested_png.resolve()
+    assert read_abs == png_bytes
+
+    resolved_rel, read_rel = worker.validate_still_input(
+        Path("nested/dir/p.png"),
+        allowed_root=root,
+    )
+    assert resolved_rel == nested_png.resolve()
+    assert read_rel == png_bytes
+
+
 def test_still_onnx_worker_cas_hit_atomic_0600_and_runtime_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

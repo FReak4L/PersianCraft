@@ -552,6 +552,93 @@ def test_tampered_sha256_manifest_rejected(tmp_path: Path) -> None:
     assert not target_dir.exists() or list(target_dir.iterdir()) == []
 
 
+def test_import_rejects_symlink_destination_pack_dir_inside_packs_root(tmp_path: Path) -> None:
+    packs_dir = tmp_path / "packs"
+    zip_b = tmp_path / "pack_b.zip"
+    zip_a = tmp_path / "pack_a.zip"
+    export_brand_pack_zip(
+        zip_b,
+        pack_id="pack_b",
+        name="Pack B Original",
+        version="1.0.0",
+        theme_pack=_minimal_valid_theme_v1(),
+    )
+    export_brand_pack_zip(
+        zip_a,
+        pack_id="pack_a",
+        name="Pack A Attacker",
+        version="2.0.0",
+        theme_pack=_minimal_valid_theme_v1(),
+    )
+
+    imp_b = import_brand_pack_zip(zip_b, packs_dir)
+    pack_b_dir = Path(imp_b["pack_dir"])
+    sentinel = pack_b_dir / "sentinel.txt"
+    sentinel.write_text("must-stay-intact", encoding="utf-8")
+    manifest_b_before = (pack_b_dir / BRAND_PACK_MANIFEST_FILENAME).read_bytes()
+
+    # Symlink leaf packs/pack_a -> packs/pack_b (target is strictly INSIDE packs_dir!)
+    pack_a_link = packs_dir / "pack_a"
+    pack_a_link.symlink_to(pack_b_dir)
+
+    with pytest.raises(BrandPackSecurityError, match="must not be a symlink"):
+        import_brand_pack_zip(zip_a, packs_dir, overwrite=True)
+
+    # pack_b and all its files must remain 100% untouched, symlink intact, zero leftovers
+    assert pack_a_link.is_symlink()
+    assert sentinel.read_text(encoding="utf-8") == "must-stay-intact"
+    assert (pack_b_dir / BRAND_PACK_MANIFEST_FILENAME).read_bytes() == manifest_b_before
+    _assert_no_leftover_stage_dirs(packs_dir.parent)
+
+    # Symlink target_dir itself is also rejected
+    sym_target = tmp_path / "packs_link"
+    sym_target.symlink_to(packs_dir)
+    with pytest.raises(BrandPackSecurityError, match="Target directory must not be a symlink"):
+        import_brand_pack_zip(zip_a, sym_target, overwrite=True)
+
+
+def test_export_stores_high_ratio_member_uncompressed_and_roundtrips_cleanly(
+    tmp_path: Path,
+) -> None:
+    src_assets = tmp_path / "src_assets"
+    src_assets.mkdir()
+    padded_json_bytes = (b" " * 4095) + b"{}"
+    assert len(padded_json_bytes) == 4097
+    padded_json_file = src_assets / "padded.json"
+    padded_json_file.write_bytes(padded_json_bytes)
+
+    out_zip = tmp_path / "high_ratio_pack.zip"
+    exp = export_brand_pack_zip(
+        out_zip,
+        pack_id="high_ratio_pack",
+        name="High Ratio Pack",
+        version="1.0.0",
+        theme_pack=_minimal_valid_theme_v1(),
+        assets={"padded": padded_json_file},
+    )
+    assert exp["ok"] is True
+
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        padded_info = zf.getinfo("assets/padded.json")
+        assert padded_info.compress_type == zipfile.ZIP_STORED
+        assert padded_info.file_size == 4097
+        assert padded_info.compress_size == 4097
+        assert zf.getinfo("theme_pack.json").compress_type == zipfile.ZIP_DEFLATED
+
+    target_dir = tmp_path / "installed"
+    imp = import_brand_pack_zip(out_zip, target_dir)
+    assert imp["ok"] is True
+    assert imp["id"] == "high_ratio_pack"
+    pack_dir = Path(imp["pack_dir"])
+    extracted = (pack_dir / "assets" / "padded.json").read_bytes()
+    assert extracted == padded_json_bytes
+    assert (
+        imp["sha256_manifest"]["assets/padded.json"]
+        == hashlib.sha256(padded_json_bytes).hexdigest()
+    )
+    _assert_no_leftover_stage_dirs(target_dir.parent)
+
+
 # ---------------------------------------------------------------------------
 # 3. Hypothesis Property-Based Fuzz Tests
 # ---------------------------------------------------------------------------
