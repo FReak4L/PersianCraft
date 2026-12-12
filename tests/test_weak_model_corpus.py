@@ -487,3 +487,30 @@ def test_video_md_dump_roundtrips_explicit_audio_override_matching_global_defaul
     assert spec2.audio_config.stability == pytest.approx(0.45)
     assert spec2.audio_config.model_id == "eleven_v4"
     assert spec2.model_dump() == spec1.model_dump()
+
+
+def test_video_md_dump_roundtrips_capsule_without_tone_preserving_default_audio() -> None:
+    from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1
+
+    director = MarkdownVideoDirector()
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="cap_no_tone_01", title="آزمون کپسول"),
+        beats=[
+            BeatSpec(
+                id="b1",
+                index=0,
+                is_hook=True,
+                display_text="سلام",
+                tts_text="سلام",
+                scene_type="comic_drama",
+            )
+        ],
+        extensions={"genre_capsule_id": "comic_story"},
+    )
+    assert spec.audio_config.model_id == "eleven_v4_turbo"
+    assert spec.audio_config.stability == pytest.approx(0.45)
+
+    dumped = director.dump_video_md(spec)
+    reparsed = director.parse_video_md(dumped, config_dir=CONFIG_DIR)
+    assert reparsed.audio_config.model_id == "eleven_v4_turbo"
+    assert reparsed.audio_config.stability == pytest.approx(0.45)

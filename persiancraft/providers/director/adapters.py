@@ -980,16 +980,19 @@ class MarkdownVideoDirector:
         normalized_tone = (
             tone_id.strip() if isinstance(tone_id, str) and tone_id.strip() else None
         )
-        if normalized_tone and normalized_tone in PERSIAN_TONE_PRESETS:
+        has_valid_tone = bool(normalized_tone and normalized_tone in PERSIAN_TONE_PRESETS)
+        has_capsule = isinstance(capsule_id, str) and bool(capsule_id.strip())
+        audio_dump = spec.audio_config.model_dump(mode="json")
+        if has_valid_tone and normalized_tone is not None:
             audio_baseline = apply_tone_to_audio_config(
                 AudioConfigSpec(), normalized_tone
             ).model_dump(mode="json")
         else:
             audio_baseline = _DEFAULT_AUDIO_CONFIG_JSON
-        audio_diff = _diff_json_dict(
-            spec.audio_config.model_dump(mode="json"),
-            audio_baseline,
-        )
+        audio_diff = _diff_json_dict(audio_dump, audio_baseline)
+        if has_capsule and not has_valid_tone:
+            for field in _TONE_AUDIO_FIELDS:
+                audio_diff.setdefault(field, audio_dump[field])
         if audio_diff:
             fm_lines.append(f"audio_config: {_format_json_field(audio_diff, 'audio_config')}")
 
