@@ -400,6 +400,21 @@ class ProjectLinter:
         """Evaluate per-beat rules: R02, R04, R05, R06, R07, R09, R16, R17, R18."""
         max_caption_cps = 0.0
         project_tone_id = _extract_project_tone_id(spec)
+        if project_tone_id and project_tone_id not in PERSIAN_TONE_PRESETS:
+            close = difflib.get_close_matches(
+                project_tone_id, sorted(PERSIAN_TONE_PRESETS), n=1
+            )
+            tip = f" Did you mean '{close[0]}'?" if close else ""
+            issues.append(
+                LinterIssue(
+                    rule_id="R22_UNKNOWN_SCENE_OR_TONE",
+                    severity="WARN",
+                    message=(
+                        f"Project tone_id '{project_tone_id}' is not a tone preset, "
+                        f"so it has no effect.{tip}"
+                    ),
+                )
+            )
         strict_homographs = bool(
             spec.extensions.get("strict_homograph_check", self.strict_homograph_check)
         )
@@ -468,7 +483,7 @@ class ProjectLinter:
 
             # R16: Spoken/display track must not become empty after tag stripping
             stripped_display, _ = strip_audio_tags(beat.display_text)
-            stripped_tts, _ = strip_audio_tags(beat.tts_text)
+            stripped_tts, tts_spans = strip_audio_tags(beat.tts_text)
             if not stripped_display or not stripped_tts:
                 issues.append(
                     LinterIssue(
@@ -482,15 +497,15 @@ class ProjectLinter:
                 )
 
             # R21: More than two audio tags per beat (ElevenLabs keeps at most two per block)
-            _, tts_tags = strip_audio_tags(beat.tts_text)
-            if len(tts_tags) > MAX_AUDIO_TAGS_PER_BEAT:
+            audio_tag_count = sum(1 for span in tts_spans if span.get("kind") == "audio_tag")
+            if audio_tag_count > MAX_AUDIO_TAGS_PER_BEAT:
                 issues.append(
                     LinterIssue(
                         rule_id="R21_AUDIO_TAG_LIMIT",
                         severity="WARN",
                         beat_id=beat.id,
                         message=(
-                            f"Beat '{beat.id}' has {len(tts_tags)} audio tags in tts_text; "
+                            f"Beat '{beat.id}' has {audio_tag_count} audio tags in tts_text; "
                             f"only {MAX_AUDIO_TAGS_PER_BEAT} are used. Keep the most important "
                             "ones."
                         ),

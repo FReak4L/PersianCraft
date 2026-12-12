@@ -129,11 +129,31 @@ _BEAT_BULLET_ALIASES: dict[str, str] = {
     "voiceover": "tts",
     "voice_over": "tts",
     "speech": "tts",
+    # Note: beat tone_tag allows free-form legacy tags (linter R22 warns if not a preset).
     "tone": "tone_tag",
     "transition": "transition_in",
     "camera": "camera_preset",
     "props": "scene_props",
     "hook": "is_hook",
+}
+
+_FRONTMATTER_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    "capsule": ("capsule", "capsule_id", "genre_capsule"),
+    "capsule_id": ("capsule", "capsule_id", "genre_capsule"),
+    "genre_capsule": ("capsule", "capsule_id", "genre_capsule"),
+    "style_pack_id": ("style_pack_id", "style_pack"),
+    "style_pack": ("style_pack_id", "style_pack"),
+    "tone_id": ("tone_id", "tone"),
+    "tone": ("tone_id", "tone"),
+}
+
+_BEAT_EQUIVALENTS: dict[str, tuple[str, ...]] = {
+    "display": ("display", "display_text"),
+    "display_text": ("display", "display_text"),
+    "tts": ("tts", "tts_text"),
+    "tts_text": ("tts", "tts_text"),
+    "duration_ms": ("duration_ms", "target_duration_ms"),
+    "target_duration_ms": ("duration_ms", "target_duration_ms"),
 }
 
 
@@ -142,27 +162,51 @@ def _resolve_md_key(
     *,
     allowed: frozenset[str],
     aliases: dict[str, str],
+    equivalents: dict[str, tuple[str, ...]],
     already: dict[str, Any],
     where: str,
     notes: list[str] | None,
 ) -> str:
-    """Map a VIDEO.md key to its canonical name or raise a precise 'did you mean' error."""
+    """Map a VIDEO.md key to its canonical name or raise on unknown/conflicting keys."""
     if key in allowed:
-        return key
-    canonical = aliases.get(key)
-    if canonical is not None and canonical not in already:
-        if notes is not None:
-            notes.append(f"{where}: '{key}' read as '{canonical}'")
-        return canonical
-    hint = suggest(key, allowed, aliases)
-    tip = f" Did you mean '{hint}'?" if hint else ""
-    raise ValueError(
-        f"Unknown VIDEO.md key '{key}' in {where}.{tip} Allowed keys: {', '.join(sorted(allowed))}."
-        " If this line is caption text, write it as '- display: ...'."
-        if where.startswith("beat")
-        else f"Unknown VIDEO.md key '{key}' in {where}.{tip} "
-        f"Allowed keys: {', '.join(sorted(allowed))}."
-    )
+        resolved = key
+        is_alias = False
+    elif key in aliases:
+        resolved = aliases[key]
+        is_alias = True
+    else:
+        hint = suggest(key, allowed, aliases)
+        tip = f" Did you mean '{hint}'?" if hint else ""
+        raise ValueError(
+            f"Unknown VIDEO.md key '{key}' in {where}.{tip} "
+            f"Allowed keys: {', '.join(sorted(allowed))}."
+            " If this line is caption text, write it as '- display: ...'."
+            if where.startswith("beat")
+            else f"Unknown VIDEO.md key '{key}' in {where}.{tip} "
+            f"Allowed keys: {', '.join(sorted(allowed))}."
+        )
+
+    family = equivalents.get(resolved, (resolved,))
+    existing = next((cand for cand in family if cand in already), None)
+    if existing is not None:
+        raise ValueError(
+            f"Duplicate or conflicting VIDEO.md key '{key}' in {where}: "
+            f"conflicts with already-set '{existing}'."
+        )
+    if is_alias and notes is not None:
+        notes.append(f"{where}: '{key}' read as '{resolved}'")
+    return resolved
+
+
+def _validate_registered_scene_type(beat: BeatSpec, where: str) -> None:
+    """Reject unregistered beat scene_types with a closest-match suggestion."""
+    if beat.scene_type not in REGISTERED_SCENE_TYPES:
+        hint = suggest(beat.scene_type, set(REGISTERED_SCENE_TYPES), {})
+        tip = f" Did you mean '{hint}'?" if hint else ""
+        raise ValueError(
+            f"{where} has unknown scene_type '{beat.scene_type}'.{tip} "
+            f"Known scenes: {', '.join(sorted(REGISTERED_SCENE_TYPES))}."
+        )
 
 
 _DEFAULT_AUDIO_CONFIG_JSON: dict[str, Any] = AudioConfigSpec().model_dump(mode="json")
@@ -827,6 +871,12 @@ class MarkdownVideoDirector:
         hook_variants: list[list[BeatSpec]] = []
         if "hook_variants" in frontmatter and frontmatter["hook_variants"] not in (None, ""):
             hook_variants = _parse_hook_variants(frontmatter["hook_variants"])
+            for v_idx, variant in enumerate(hook_variants):
+                for b_idx, variant_beat in enumerate(variant):
+                    _validate_registered_scene_type(
+                        variant_beat,
+                        f"hook_variants[{v_idx}][{b_idx}] (beat '{variant_beat.id}')",
+                    )
 
         beats: list[BeatSpec] = []
         seen_ids: set[str] = set()
@@ -834,13 +884,7 @@ class MarkdownVideoDirector:
             beat = self._build_beat_spec(raw_beat, idx=idx, capsule=capsule)
             if beat.id in seen_ids:
                 raise ValueError(f"Duplicate beat IDs are not allowed: {beat.id!r}")
-            if beat.scene_type not in REGISTERED_SCENE_TYPES:
-                hint = suggest(beat.scene_type, set(REGISTERED_SCENE_TYPES), {})
-                tip = f" Did you mean '{hint}'?" if hint else ""
-                raise ValueError(
-                    f"Beat '{beat.id}' has unknown scene_type '{beat.scene_type}'.{tip} "
-                    f"Known scenes: {', '.join(sorted(REGISTERED_SCENE_TYPES))}."
-                )
+            _validate_registered_scene_type(beat, f"Beat '{beat.id}'")
             seen_ids.add(beat.id)
             beats.append(beat)
 
@@ -933,9 +977,18 @@ class MarkdownVideoDirector:
             fm_lines.append(f"hero_approved: {approved_flag}")
             emitted_ext_keys.add("hero_approved")
 
+        normalized_tone = (
+            tone_id.strip() if isinstance(tone_id, str) and tone_id.strip() else None
+        )
+        if normalized_tone and normalized_tone in PERSIAN_TONE_PRESETS:
+            audio_baseline = apply_tone_to_audio_config(
+                AudioConfigSpec(), normalized_tone
+            ).model_dump(mode="json")
+        else:
+            audio_baseline = _DEFAULT_AUDIO_CONFIG_JSON
         audio_diff = _diff_json_dict(
             spec.audio_config.model_dump(mode="json"),
-            _DEFAULT_AUDIO_CONFIG_JSON,
+            audio_baseline,
         )
         if audio_diff:
             fm_lines.append(f"audio_config: {_format_json_field(audio_diff, 'audio_config')}")
@@ -1086,6 +1139,7 @@ class MarkdownVideoDirector:
                 key,
                 allowed=_FRONTMATTER_KEYS,
                 aliases=_FRONTMATTER_ALIASES,
+                equivalents=_FRONTMATTER_EQUIVALENTS,
                 already=frontmatter,
                 where="frontmatter",
                 notes=notes,
@@ -1131,6 +1185,7 @@ class MarkdownVideoDirector:
                     bullet_match.group(1).strip().lower(),
                     allowed=_BEAT_META_KEYS,
                     aliases=_BEAT_BULLET_ALIASES,
+                    equivalents=_BEAT_EQUIVALENTS,
                     already=current["fields"],
                     where=f"beat {current['id']}",
                     notes=notes,

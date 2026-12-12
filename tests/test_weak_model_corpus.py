@@ -321,3 +321,169 @@ async def test_mcp_reports_repairs_and_refuses_unknown_json_fields(tmp_path: Pat
         assert any("duration -> target_duration_ms" in r for r in ok["input_repairs"])
     finally:
         await container.aclose()
+
+
+# --------------------------------------------------------------------------------------
+# Regression tests for PR #25 review findings (1-8)
+# --------------------------------------------------------------------------------------
+
+
+def test_linter_r21_counts_audio_tags_only_not_ipa_spans() -> None:
+    rules = _lint_rules(tts_text="[excited] /sɑlɑm/ /donjɑ/ سلام")
+    assert "R21_AUDIO_TAG_LIMIT" not in rules
+
+
+def test_linter_r22_warns_once_on_unknown_project_tone_id() -> None:
+    from persiancraft.compositor.linter import ProjectLinter
+    from persiancraft.core.domain import ProjectSpecV1
+
+    for ext_key in ("tone_id", "tone_preset"):
+        data = _json_spec()
+        data["beats"].append(  # type: ignore[attr-defined]
+            {
+                "id": "b2",
+                "index": 1,
+                "is_hook": False,
+                "display_text": "خوب",
+                "tts_text": "خوب",
+            }
+        )
+        data["extensions"] = {ext_key: "newsreader"}
+        report = ProjectLinter().lint(ProjectSpecV1.model_validate(data))
+        assert report.passed is True
+        r22_project = [
+            issue
+            for issue in report.issues
+            if issue.rule_id == "R22_UNKNOWN_SCENE_OR_TONE" and issue.beat_id is None
+        ]
+        assert len(r22_project) == 1
+        assert r22_project[0].severity == "WARN"
+        assert "Did you mean 'newsreader_doc'" in r22_project[0].message
+
+
+def test_json_competing_aliases_without_canonical_are_rejected() -> None:
+    data = _json_spec()
+    beat = data["beats"][0]  # type: ignore[index]
+    beat.pop("display_text")
+    beat["displayText"] = "الف"
+    beat["caption"] = "ب"
+    with pytest.raises(ValueError) as exc:
+        prepare_project_input(data)
+    msg = str(exc.value)
+    assert "beats[0].caption" in msg
+    assert "beats[0].displayText" in msg
+    assert "display_text" in msg
+
+
+def test_json_alias_after_canonical_key_is_rejected_with_conflict() -> None:
+    data = _json_spec(displayText="ب")
+    with pytest.raises(ValueError) as exc:
+        prepare_project_input(data)
+    msg = str(exc.value)
+    assert "beats[0].displayText" in msg
+    assert "display_text" in msg
+
+
+def test_json_hook_variants_nested_lists_are_normalized_and_validated() -> None:
+    data = _json_spec()
+    data["hook_variants"] = [
+        [
+            {
+                "id": "hv1",
+                "index": 0,
+                "is_hook": True,
+                "displayText": "كتاب ها",
+                "tts": "سلام",
+            }
+        ]
+    ]
+    fixed, notes = prepare_project_input(data)
+    assert fixed["hook_variants"][0][0]["display_text"] == f"کتاب{ZWNJ}ها"
+    assert fixed["hook_variants"][0][0]["tts_text"] == "سلام"
+    assert any("hook_variants[0][0].displayText -> display_text" in n for n in notes)
+
+    bad = _json_spec()
+    bad["hook_variants"] = [
+        [
+            {
+                "id": "hv1",
+                "index": 0,
+                "display_text": "سلام",
+                "tts_text": "سلام",
+                "scene_tpye": "kinetic_typo",
+            }
+        ]
+    ]
+    with pytest.raises(ValueError) as exc:
+        prepare_project_input(bad)
+    assert "Unknown field 'hook_variants[0][0].scene_tpye'" in str(exc.value)
+    assert "Did you mean 'scene_type'" in str(exc.value)
+
+
+def test_video_md_beat_tone_alias_allows_legacy_freeform_tag_and_reports() -> None:
+    spec, notes = _parse(_md("- display: سلام\n- tone: calm_authoritative"))
+    assert spec.beats[0].tone_tag == "calm_authoritative"
+    assert any("'tone' read as 'tone_tag'" in n for n in notes)
+
+
+@pytest.mark.parametrize(
+    ("beat_lines", "frontmatter"),
+    [
+        ("- caption: الف\n- display: ب", "title: آزمون\ncapsule: persian_explainer"),
+        ("- display: الف\n- caption: ب", "title: آزمون\ncapsule: persian_explainer"),
+        ("- display: الف\n- display_text: ب", "title: آزمون\ncapsule: persian_explainer"),
+        ("- display: الف\n- display: ب", "title: آزمون\ncapsule: persian_explainer"),
+        ("- display: سلام\n- tts: الف\n- tts_text: ب", "title: آزمون\ncapsule: persian_explainer"),
+        (
+            "- display: سلام\n- duration: 1000\n- target_duration_ms: 2000",
+            "title: آزمون\ncapsule: persian_explainer",
+        ),
+        ("- display: سلام", "title: آزمون\naspect: 9:16\naspect_ratio: 16:9"),
+        (
+            "- display: سلام",
+            "title: آزمون\ncapsule: persian_explainer\ngenre_capsule: finance_data",
+        ),
+        ("- display: سلام", "title: آزمون\nstyle: a\nstyle_pack: b"),
+        ("- display: سلام", "title: آزمون\ntone: newsreader_doc\ntone_id: suspense_dramatic"),
+    ],
+)
+def test_video_md_rejects_duplicate_and_conflicting_keys(
+    beat_lines: str, frontmatter: str
+) -> None:
+    with pytest.raises(ValueError, match="Duplicate or conflicting VIDEO.md key"):
+        _parse(_md(beat_lines, frontmatter))
+
+
+def test_video_md_validates_hook_variants_scene_type_with_suggestion() -> None:
+    fm = (
+        "title: آزمون\n"
+        "capsule: persian_explainer\n"
+        "hook_variants: "
+        '[[{"id":"hv_bad","index":0,"display_text":"سلام","tts_text":"سلام",'
+        '"scene_type":"kinetic_typography"}]]'
+    )
+    with pytest.raises(ValueError) as exc:
+        _parse(_md("- display: سلام", fm))
+    msg = str(exc.value)
+    assert "hook_variants[0][0]" in msg
+    assert "hv_bad" in msg
+    assert "Did you mean 'kinetic_typo'" in msg
+
+
+def test_video_md_dump_roundtrips_explicit_audio_override_matching_global_default() -> None:
+    director = MarkdownVideoDirector()
+    src = _md(
+        "- display: سلام",
+        "title: آزمون\nid: tone_roundtrip_01\ntone_id: suspense_dramatic\n"
+        'audio_config: {"stability": 0.45}',
+    )
+    spec1, _ = director.parse_video_md_with_report(src, config_dir=CONFIG_DIR)
+    assert spec1.audio_config.stability == pytest.approx(0.45)
+    assert spec1.audio_config.model_id == "eleven_v4"
+
+    dumped = director.dump_video_md(spec1)
+    assert "audio_config:" in dumped
+    spec2, _ = director.parse_video_md_with_report(dumped, config_dir=CONFIG_DIR)
+    assert spec2.audio_config.stability == pytest.approx(0.45)
+    assert spec2.audio_config.model_id == "eleven_v4"
+    assert spec2.model_dump() == spec1.model_dump()

@@ -117,6 +117,25 @@ def suggest(key: str, candidates: Collection[str], aliases: dict[str, str]) -> s
     return close[0] if close else None
 
 
+def _normalize_value(
+    sub_cls: type[BaseModel], value: Any, path: str
+) -> tuple[Any, list[str], list[str]]:
+    """Recursively normalize dict or nested list/tuple collections of BaseModels."""
+    if isinstance(value, dict):
+        return normalize_model_input(sub_cls, value, f"{path}.")
+    if isinstance(value, (list, tuple)):
+        fixed_items = []
+        notes: list[str] = []
+        errors: list[str] = []
+        for idx, item in enumerate(value):
+            fixed, n, e = _normalize_value(sub_cls, item, f"{path}[{idx}]")
+            fixed_items.append(fixed)
+            notes.extend(n)
+            errors.extend(e)
+        return (tuple(fixed_items) if isinstance(value, tuple) else fixed_items), notes, errors
+    return value, [], []
+
+
 def normalize_model_input(
     model_cls: type[BaseModel], data: Any, path: str = ""
 ) -> tuple[Any, list[str], list[str]]:
@@ -130,14 +149,23 @@ def normalize_model_input(
     aliases = FIELD_ALIASES.get(model_cls.__name__, {})
     known = _field_names(model_cls)
     out: dict[str, Any] = {}
+    alias_sources: dict[str, str] = {}
     notes: list[str] = []
     errors: list[str] = []
     for key, value in data.items():
         target = key
         if key not in known:
             canonical = aliases.get(key)
-            if canonical is not None and canonical not in data:
+            if canonical is not None:
+                if canonical in data or canonical in out:
+                    first_key = alias_sources.get(canonical, canonical)
+                    errors.append(
+                        f"Conflicting field '{path}{key}' collides with '{path}{first_key}' "
+                        f"(both map to '{canonical}')."
+                    )
+                    continue
                 target = canonical
+                alias_sources[canonical] = key
                 notes.append(f"{path}{key} -> {canonical}")
             else:
                 hint = suggest(key, known, aliases)
@@ -147,19 +175,9 @@ def normalize_model_input(
         info = model_cls.model_fields.get(target)
         sub_models = _model_classes(info.annotation) if info is not None else []
         if sub_models:
-            sub_cls = sub_models[0]
-            if isinstance(value, list):
-                fixed_items = []
-                for idx, item in enumerate(value):
-                    fixed, n, e = normalize_model_input(sub_cls, item, f"{path}{target}[{idx}].")
-                    fixed_items.append(fixed)
-                    notes.extend(n)
-                    errors.extend(e)
-                value = fixed_items
-            elif isinstance(value, dict):
-                value, n, e = normalize_model_input(sub_cls, value, f"{path}{target}.")
-                notes.extend(n)
-                errors.extend(e)
+            value, n, e = _normalize_value(sub_models[0], value, f"{path}{target}")
+            notes.extend(n)
+            errors.extend(e)
         out[target] = value
     return out, notes, errors
 
