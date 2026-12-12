@@ -112,11 +112,10 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 
-# HTML script/style blocks and tags
-_SCRIPT_STYLE_BLOCK_RE = re.compile(
-    r"(?is)<(script|style)\b[^<>]*>.*?</\1\s*>",
-)
-_HTML_TAG_RE = re.compile(r"<[^<>]+>")
+# HTML script/style closing tags & bounded fixed-point stripping cap
+_SCRIPT_CLOSE_RE = re.compile(r"(?i)</script\s*>")
+_STYLE_CLOSE_RE = re.compile(r"(?i)</style\s*>")
+_MAX_HTML_STRIP_PASSES = 10
 
 # BiDi override / isolate spoofing characters (explicitly NOT including Persian ZWNJ U+200C)
 _BIDI_OVERRIDE_CODEPOINTS: frozenset[int] = frozenset(
@@ -858,6 +857,100 @@ def reject_line_break_spoofing(
     return text
 
 
+def _find_html_tag_end(
+    text: str,
+    start: int,
+    last_gt: int,
+    failed_unquoted: set[int],
+) -> int:
+    """Return index of closing '>' for an HTML tag at `start`, or -1 if unclosed.
+
+    Skips single- and double-quoted attribute values (so `<` or `>` inside quotes remain
+    part of the tag) while maintaining strict O(N) total work across a full pass.
+    """
+    n = len(text)
+    j = start + 1
+    visited: list[int] = []
+    while j <= last_gt and j < n:
+        if j in failed_unquoted:
+            failed_unquoted.update(visited)
+            return -1
+        visited.append(j)
+        ch = text[j]
+        if ch == ">":
+            return j
+        if ch == "<":
+            failed_unquoted.update(visited)
+            return -1
+        if ch in ('"', "'"):
+            q_end = text.find(ch, j + 1)
+            if q_end != -1:
+                j = q_end + 1
+                continue
+        j += 1
+    failed_unquoted.update(visited)
+    return -1
+
+
+def _strip_html_once(text: str) -> str:
+    """Single linear pass removing <script>/<style> blocks and HTML tags (quote-aware)."""
+    last_gt = text.rfind(">")
+    if last_gt == -1 or "<" not in text:
+        return text
+
+    out: list[str] = []
+    failed_unquoted: set[int] = set()
+    n = len(text)
+    i = 0
+    while i < n:
+        pos = text.find("<", i)
+        if pos == -1 or pos >= last_gt:
+            out.append(text[i:])
+            break
+        if pos > i:
+            out.append(text[i:pos])
+
+        tag_end = _find_html_tag_end(text, pos, last_gt, failed_unquoted)
+        if tag_end <= pos + 1:
+            out.append("<")
+            i = pos + 1
+            continue
+
+        head = text[pos + 1 : min(pos + 8, tag_end)].lower()
+        close_re: re.Pattern[str] | None = None
+        if head.startswith("script") and (
+            pos + 7 == tag_end or text[pos + 7] in (" ", "\t", "\n", "\r", "\f", "/", ">")
+        ):
+            close_re = _SCRIPT_CLOSE_RE
+        elif head.startswith("style") and (
+            pos + 6 == tag_end or text[pos + 6] in (" ", "\t", "\n", "\r", "\f", "/", ">")
+        ):
+            close_re = _STYLE_CLOSE_RE
+
+        if close_re is not None:
+            close_m = close_re.search(text, tag_end + 1)
+            if close_m is not None:
+                i = close_m.end()
+                continue
+
+        i = tag_end + 1
+
+    return "".join(out)
+
+
+def _strip_html_and_scripts(text: str) -> str:
+    """Iteratively strip <script>/<style> blocks and HTML tags until fixed point."""
+    cleaned = text
+    for _ in range(_MAX_HTML_STRIP_PASSES):
+        next_cleaned = _strip_html_once(cleaned)
+        if next_cleaned == cleaned:
+            return cleaned
+        cleaned = next_cleaned
+    if _strip_html_once(cleaned) == cleaned:
+        return cleaned
+    return cleaned.replace("<", "").replace(">", "")
+
+
 def sanitize_script_text(text: str, max_chars: int = 2500) -> str:
     """Strip HTML, control chars, and BiDi overrides while keeping Persian ZWNJ and newlines."""
     if not isinstance(text, str):
@@ -874,9 +967,8 @@ def sanitize_script_text(text: str, max_chars: int = 2500) -> str:
     # Normalize CRLF/CR to LF
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
 
-    # Remove script/style blocks first, then any remaining HTML tags
-    cleaned = _SCRIPT_STYLE_BLOCK_RE.sub("", cleaned)
-    cleaned = _HTML_TAG_RE.sub("", cleaned)
+    # Iteratively strip script/style blocks (quote-aware) and HTML tags until fixed point
+    cleaned = _strip_html_and_scripts(cleaned)
 
     # Filter out control characters (except \n) and BiDi override chars, preserving ZWNJ (U+200C)
     out_chars: list[str] = []

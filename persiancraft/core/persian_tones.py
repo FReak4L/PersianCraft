@@ -329,7 +329,7 @@ _PROSODY_LIGHT_VERBS: frozenset[str] = _PROSODY_LIGHT_VERBS_BASE | frozenset(
 _SINGLE_PERIOD_RE = re.compile(r"(?<!\.)(?:(?<=\d)\.(?!\d)|(?<!\d)\.)(?!\.)")
 _ASCII_COMMA_RE = re.compile(r"(?:(?<=\d),(?!\d)|(?<!\d),)")
 _STANDALONE_COLON_RE = re.compile(r"(?:(?<=\d):(?!\d)|(?<!\d):)")
-_CLAUSE_BREAK_RE = re.compile(r"[.؟?!؛\n—]|(?:\.\.\.|…)")
+_CLAUSE_BREAK_RE = re.compile(r"(?:\.\.\.|…|[؟?!؛\n—]|(?<!\d)\.|(?<=\d)\.(?!\d))")
 _SPAN_BREAK_CHARS = ("،", ",", "؛", "—", "–", ".", "؟", "?", "!", ":", "…")
 
 
@@ -643,13 +643,11 @@ def _insert_long_span_breaks_in_line(line: str, *, use_em_dash: bool) -> str:
     return " ".join(out)
 
 
-def shape_persian_prosody(text: str, tone_id: str) -> str:
-    """Shape Persian TTS punctuation for natural breath phrasing and tone cadence."""
-    preset = get_tone_preset(tone_id)
-    if not text or not text.strip():
-        return ""
-
-    # Protect [audio tags] and /IPA/ markers verbatim across punctuation shaping.
+def _shape_persian_prosody_stashed(
+    text: str,
+    preset: PersianTonePreset,
+) -> tuple[str, list[str], str]:
+    """Shape Persian TTS punctuation while returning stashed [audio tags] and /IPA/ spans."""
     tags: list[str] = []
     sentinel = "\ue300"
     while sentinel in text:
@@ -677,11 +675,23 @@ def shape_persian_prosody(text: str, tone_id: str) -> str:
         spaced = _insert_long_span_breaks_in_line(no_illicit, use_em_dash=use_em_dash)
         shaped_lines.append(re.sub(r"[ \t]{2,}", " ", spaced).strip(" \t"))
 
-    result = "\n".join(shaped_lines)
-    if tags:
-        restore_re = re.compile(rf"{re.escape(sentinel)}(\d+){re.escape(sentinel)}")
-        result = restore_re.sub(lambda m: tags[int(m.group(1))], result)
-    return result
+    return "\n".join(shaped_lines), tags, sentinel
+
+
+def _restore_stashed_spans(text: str, tags: list[str], sentinel: str) -> str:
+    if not tags:
+        return text
+    restore_re = re.compile(rf"{re.escape(sentinel)}(\d+){re.escape(sentinel)}")
+    return restore_re.sub(lambda m: tags[int(m.group(1))], text)
+
+
+def shape_persian_prosody(text: str, tone_id: str) -> str:
+    """Shape Persian TTS punctuation for natural breath phrasing and tone cadence."""
+    preset = get_tone_preset(tone_id)
+    if not text or not text.strip():
+        return ""
+    result, tags, sentinel = _shape_persian_prosody_stashed(text, preset)
+    return _restore_stashed_spans(result, tags, sentinel)
 
 
 _LEADING_AUDIO_TAGS_RE = re.compile(r"^((?:\[[^\[\]\n]{1,80}\]\s*)+)")
@@ -696,14 +706,25 @@ def shape_hook_cadence(tts_text: str, tone_id: str) -> str:
     if not tts_text or not tts_text.strip():
         return ""
 
-    shaped = shape_persian_prosody(tts_text, preset.id)
-    lead_match = _LEADING_AUDIO_TAGS_RE.match(shaped)
-    lead_tags = lead_match.group(1) if lead_match else ""
-    body = shaped[len(lead_tags) :].lstrip(" \t")
+    # Keep inline /IPA/ and [audio tag] spans protected across both prosody & hook shaping.
+    shaped, tags, sentinel = _shape_persian_prosody_stashed(tts_text, preset)
+    lead_end = 0
+    if tags:
+        lead_tok_re = re.compile(rf"{re.escape(sentinel)}(\d+){re.escape(sentinel)}\s*")
+        while True:
+            lead_m = lead_tok_re.match(shaped, lead_end)
+            if lead_m is None:
+                break
+            tok_val = tags[int(lead_m.group(1))]
+            if not (tok_val.startswith("[") and tok_val.endswith("]")):
+                break
+            lead_end = lead_m.end()
+    lead_tags = shaped[:lead_end]
+    body = shaped[lead_end:].lstrip(" \t")
 
     # Strip hesitant leading ellipses/dashes/commas right at hook onset.
     body = re.sub(r"^(?:\.\.\.|…|[—–،,])+\s*", "", body)
-    # Normalize ASCII question marks in Persian hooks to Persian '؟'.
+    # Normalize ASCII question marks in Persian hooks to Persian '؟' (outside protected spans).
     body = body.replace("?", "؟")
 
     if preset.id == "fast_viral_explainer":
@@ -726,7 +747,8 @@ def shape_hook_cadence(tts_text: str, tone_id: str) -> str:
         )
 
     out = f"{lead_tags}{body}" if lead_tags else body
-    return re.sub(r"[ \t]{2,}", " ", out).strip(" \t")
+    out = re.sub(r"[ \t]{2,}", " ", out).strip(" \t")
+    return _restore_stashed_spans(out, tags, sentinel)
 
 
 def _count_punctuation_pause_ms(cleaned_text: str, pause_map: dict[str, int]) -> int:
@@ -754,24 +776,24 @@ def _count_punctuation_pause_ms(cleaned_text: str, pause_map: dict[str, int]) ->
     period_count = len(_SINGLE_PERIOD_RE.findall(cleaned_text))
     total_ms += period_count * pause_map.get(".", 0)
 
-    # Question marks (Persian ؟ and ASCII ?): distinguish Wh-in-situ (falling L%) vs
+    # Question marks (Persian ؟ and ASCII ?): single linear pass over clause boundaries
+    # (excluding numeric decimals like 3.14) to distinguish Wh-in-situ (falling L%) vs
     # polar Yes/No (rising H% with +75ms final lengthening relative to Wh).
     q_pause = pause_map.get("؟", 0)
-    for q_match in re.finditer(r"[؟?]", cleaned_text):
-        prefix = cleaned_text[: q_match.start()]
-        last_break = 0
-        for brk in _CLAUSE_BREAK_RE.finditer(prefix):
-            last_break = brk.end()
-        clause = prefix[last_break:]
-        clause_tokens = {
-            normalize_persian(tok).strip(_EDGE_PUNCT)
-            for tok in re.split(r"\s+", clause)
-            if tok.strip(_EDGE_PUNCT)
-        }
-        if clause_tokens & _PERSIAN_WH_WORDS:
-            total_ms += max(0, q_pause - 75)
-        else:
-            total_ms += q_pause
+    clause_start = 0
+    for brk in _CLAUSE_BREAK_RE.finditer(cleaned_text):
+        if brk.group(0) in ("؟", "?"):
+            clause = cleaned_text[clause_start : brk.start()]
+            clause_tokens = {
+                normalize_persian(tok).strip(_EDGE_PUNCT)
+                for tok in clause.split()
+                if tok.strip(_EDGE_PUNCT)
+            }
+            if clause_tokens & _PERSIAN_WH_WORDS:
+                total_ms += max(0, q_pause - 75)
+            else:
+                total_ms += q_pause
+        clause_start = brk.end()
 
     # Exclamation marks
     excl_count = cleaned_text.count("!")

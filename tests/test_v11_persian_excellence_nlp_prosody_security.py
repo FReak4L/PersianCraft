@@ -6,17 +6,24 @@ import time
 
 import pytest
 
-from persiancraft.core.domain import AudioConfigSpec
+from persiancraft.core.cas import (
+    build_semantic_audio_blocks,
+    compute_audio_cache_key,
+)
+from persiancraft.core.cas import clamp_v3_stability as cas_clamp_v3_stability
+from persiancraft.core.domain import AudioConfigSpec, BeatSpec, ProjectMeta, ProjectSpecV1
 from persiancraft.core.persian import (
     LRI,
     NBSP,
     PDI,
     ZWNJ,
+    _approx_num_str_words,
     bind_persian_orphans,
     build_token_crosswalk,
     isolate_bidi_html,
     isolate_bidi_unicode,
     normalize_persian,
+    visible_persian_len,
     wrap_rtl_caption_lines,
 )
 from persiancraft.core.persian_tones import (
@@ -44,6 +51,7 @@ from persiancraft.providers.persian_nlp.adapters import (
 from persiancraft.providers.voice.elevenlabs_rest import (
     ElevenLabsRestVoiceProvider,
     _clamp_v3_stability,
+    clamp_v3_stability,
 )
 
 # ---------------------------------------------------------------------------
@@ -487,3 +495,214 @@ def test_elevenlabs_v2_v3_v4_payload_sanitization_stability_and_asymmetric_align
         provider.sanity_check_alignment(words_tail, audio_duration_ms=1400, tolerance=0.08)
         is False
     )
+
+
+# ---------------------------------------------------------------------------
+# 5. CR16 Review Regression Suite (#2-#7, #12-#16)
+# ---------------------------------------------------------------------------
+
+
+def test_cr16_hook_cadence_protects_ipa_and_inline_audio_tags() -> None:
+    # #2: inline /IPA/ and [audio tags] keep literal '?' while outer '?' becomes Persian '؟'
+    assert shape_hook_cadence("سلام /a?/ دنیا?", "fast_viral_explainer") == "سلام /a?/ دنیا؟"
+    assert (
+        shape_hook_cadence("[excited] سلام [whisper?] و /k?a/ دنیا?", "conversational_tehrani")
+        == "[excited] سلام [whisper?] و /k?a/ دنیا؟"
+    )
+
+
+def test_cr16_wh_vs_polar_question_decimals_and_linear_scan() -> None:
+    # #3: decimal '.' must NOT split the clause before '?' / '؟'
+    wh_ascii = estimate_tone_duration_ms("چرا 3.14؟", "conversational_tehrani")
+    polar_ascii = estimate_tone_duration_ms("آیا 3.14؟", "conversational_tehrani")
+    assert polar_ascii - wh_ascii == 75
+
+    wh_fa = estimate_tone_duration_ms("چرا ۳.۱۴؟", "conversational_tehrani")
+    polar_fa = estimate_tone_duration_ms("آیا ۳.۱۴؟", "conversational_tehrani")
+    assert polar_fa - wh_fa == 75
+
+    # Single-pass O(N) performance on many repeated question marks
+    many_q = "آیا " + ("؟ " * 3000)
+    t0 = time.perf_counter()
+    _ = estimate_tone_duration_ms(many_q, "conversational_tehrani")
+    assert (time.perf_counter() - t0) * 1000.0 < 100.0
+
+
+def test_cr16_large_caption_width_first_feasible_partition_and_strict_digits() -> None:
+    # #4: 129-chunk input (chunk #8 has length 27, others length 1) MUST fit within
+    # (max_chars_per_line=29, max_lines=10) with zero overflow in O(N) time.
+    single_chunks = ["ب"] * 7 + ["پ" * 27] + ["ب"] * 121
+    assert len(single_chunks) == 129
+    t0 = time.perf_counter()
+    wrapped = wrap_rtl_caption_lines(" ".join(single_chunks), max_chars_per_line=29, max_lines=10)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 50.0, f"Large-caption fallback slow: {elapsed_ms:.1f}ms"
+    assert len(wrapped) <= 10
+    assert all(visible_persian_len(line) <= 29 for line in wrapped)
+    assert " ".join(wrapped).split() == single_chunks
+
+    # Also feasible when the wide chunk appears near the end (127 ones + 27-char + 1 one)
+    tail_chunks = ["ب"] * 127 + ["پ" * 27] + ["ب"]
+    wrapped_tail = wrap_rtl_caption_lines(
+        " ".join(tail_chunks), max_chars_per_line=29, max_lines=10
+    )
+    assert len(wrapped_tail) <= 10
+    assert all(visible_persian_len(line) <= 29 for line in wrapped_tail)
+    assert " ".join(wrapped_tail).split() == tail_chunks
+
+    # #5: reject Unicode superscripts like '²' and validate BOTH decimal parts strictly
+    assert _approx_num_str_words("50²") == 1
+    assert _approx_num_str_words("12.3²") == 1
+    assert _approx_num_str_words("12.abc") == 1
+    assert _approx_num_str_words("1.2.3") == 1
+    assert _approx_num_str_words(".") == 1
+    assert _approx_num_str_words("3.14") > 1
+    assert _approx_num_str_words("-10") == 2
+
+    # Must not raise ValueError on Persian superscript percentage in crosswalk
+    cw = build_token_crosswalk(
+        "همبستگی ۵۰²٪ و ۳.۱۴ و -۱۰ بود",
+        "همبستگی پنجاه درصد و سه ممیز چهارده و منفی ده بود",
+    )
+    assert len(cw) == 7
+
+
+def test_cr16_sanitize_script_quoted_angles_nested_tags_and_redos() -> None:
+    # #6: quoted angle brackets inside <script>/<style> opening tag
+    assert sanitize_script_text('<script data-x="a<b">alert(1)</script>') == ""
+    assert sanitize_script_text("<script data-x='a>b'>alert(1)</script>") == ""
+    assert sanitize_script_text('<style title="a<b">body{color:red}</style>') == ""
+    assert (
+        sanitize_script_text('سلام <script data-x="</script>">alert(1)</script> دنیا')
+        == "سلام  دنیا"
+    )
+
+    # #7: tag removal must never assemble surviving <script> or HTML tags
+    assert sanitize_script_text("<scr<x>ipt>alert(1)</scr<x>ipt>") == ""
+    assert sanitize_script_text("<scr<scr<x>ipt>ipt>alert(1)</scr<scr<x>ipt>ipt>") == ""
+    deep_nested = ("<s" * 15) + "<x>" + ("a>" * 15)
+    cleaned_deep = sanitize_script_text(deep_nested)
+    assert "<" not in cleaned_deep
+
+    # Zero ReDoS on adversarial 10k-char unclosed quotes / repeated script prefixes
+    adversarial_cases = [
+        '<script data-x="' + ("a" * 10_000),
+        '<script data-x="' + ("a" * 10_000) + ">",
+        ('<script a="' * 900) + ">",
+        ('<script a="' * 899) + ">",
+    ]
+    for payload in adversarial_cases:
+        t0 = time.perf_counter()
+        _ = sanitize_script_text(payload, max_chars=16_000)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert dt_ms < 50.0, f"HTML sanitizer ReDoS ({dt_ms:.1f}ms) on payload len={len(payload)}"
+
+
+def test_cr16_shekar_combining_cap_homofast_linear_and_range_comma() -> None:
+    # #12: combining marks capped BEFORE stashing diacritic words for Shekar
+    class _StripAllDiacritics:
+        def normalize(self, text: str) -> str:
+            import re
+
+            return re.sub(r"[\u064b-\u065f\u0670]", "", text)
+
+    norm = ShekarNormalizerAdapter(use_shekar=False)
+    norm._shekar_normalizer = _StripAllDiacritics()
+    out = norm.normalize("ب\u064e\u064e\u064e و واقعاً و سِرّ")
+    assert "ب\u064e\u064e\u064e" not in out
+    assert "ب\u064e\u064e" in out
+    assert "واقعاً" in out
+    assert "سِرّ" in out
+
+    # #13: HomoFast Tier-2 sentence context computed once per sentence in O(N)
+    g2p = PersianG2pTinyAdapter(use_onnx=False)
+    repeated_hokm = "قاضی " + ("حکم " * 1500) + "کرد. متن ساده حکم."
+    t0 = time.perf_counter()
+    hits = g2p.detect_ambiguous_homographs(repeated_hokm)
+    dt_ms = (time.perf_counter() - t0) * 1000.0
+    assert dt_ms < 150.0, f"HomoFast Tier-2 quadratic regression: {dt_ms:.1f}ms"
+    assert len(hits) == 1501
+    assert hits[750]["recommended"]["diacritized"] == "حُکم"
+    # Second sentence lacks court clues and must NOT inherit sentence 1's context
+    assert "recommended" not in hits[-1]
+
+    # #14: allow terminal Persian/ASCII comma after numeric range while rejecting malformed groups
+    verb = ParsiNormTtsVerbalizer()
+    assert verb.verbalize("بین 10-20، شاید بیشتر") == "بین ده تا بیست، شاید بیشتر"
+    assert verb.verbalize("بین 10-20, شاید بیشتر") == "بین ده تا بیست, شاید بیشتر"
+    assert "ده تا بیست" not in verb.verbalize("کد 10-20-30 است")
+    assert "ده تا بیست،" not in verb.verbalize("مقدار 10-20،5 است")
+
+
+def test_cr16_shared_v3_stability_and_v4_clone_strength_cas_keys() -> None:
+    # #15: single canonical clamp_v3_stability shared between CAS and ElevenLabsRestVoiceProvider
+    assert clamp_v3_stability is cas_clamp_v3_stability
+    assert _clamp_v3_stability is cas_clamp_v3_stability
+
+    provider = ElevenLabsRestVoiceProvider()
+    keys_by_stab: dict[float, str] = {}
+    payload_stabs: dict[float, float] = {}
+    for stab in (0.35, 0.38, 0.45, 0.55, 0.60, 0.65):
+        cfg = AudioConfigSpec(model_id="eleven_v3", voice_id="voice_fa_01", stability=stab)
+        payload_stabs[stab] = provider.build_tts_payload("سلام", cfg)["voice_settings"]["stability"]
+        keys_by_stab[stab] = compute_audio_cache_key(
+            text_norm="سلام",
+            voice_id="voice_fa_01",
+            model_id="eleven_v3",
+            voice_settings={"stability": stab},
+            pronunciation_dict_ver="v1",
+            output_format="flac",
+            lang="fa",
+            seed=7,
+        )
+    assert payload_stabs[0.35] == 0.0 and payload_stabs[0.45] == 0.5 and payload_stabs[0.65] == 1.0
+    assert keys_by_stab[0.35] == keys_by_stab[0.38]
+    assert keys_by_stab[0.45] == keys_by_stab[0.55]
+    assert keys_by_stab[0.60] == keys_by_stab[0.65]
+    assert len({keys_by_stab[0.35], keys_by_stab[0.45], keys_by_stab[0.65]}) == 3
+
+    # #16: v4 CAS keys include effective clone_strength (> 0.0), while non-v4 excludes it
+    def _spec_with(model_id: str, clone_strength: float) -> ProjectSpecV1:
+        return ProjectSpecV1(
+            project_meta=ProjectMeta(id="p_cs", title="test", lang="fa"),
+            beats=[
+                BeatSpec(id="b0", index=0, is_hook=True, display_text="سلام", tts_text="سلام")
+            ],
+            audio_config=AudioConfigSpec(
+                voice_id="voice_fa_01",
+                model_id=model_id,
+                clone_strength=clone_strength,
+            ),
+        )
+
+    v4_0 = build_semantic_audio_blocks(_spec_with("eleven_v4", 0.0))[0].cache_key
+    v4_5 = build_semantic_audio_blocks(_spec_with("eleven_v4", 0.5))[0].cache_key
+    v4_8 = build_semantic_audio_blocks(_spec_with("eleven_v4", 0.8))[0].cache_key
+    assert len({v4_0, v4_5, v4_8}) == 3
+
+    v4_round_a = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v4",
+        voice_settings={"stability": 0.45, "clone_strength": 0.7500001},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=1,
+    )
+    v4_round_b = compute_audio_cache_key(
+        text_norm="سلام",
+        voice_id="v1",
+        model_id="eleven_v4",
+        voice_settings={"stability": 0.45, "clone_strength": 0.75},
+        pronunciation_dict_ver="v1",
+        output_format="flac",
+        lang="fa",
+        seed=1,
+    )
+    assert v4_round_a == v4_round_b
+
+    for non_v4_model in ("eleven_v3", "eleven_multilingual_v2", "eleven_flash_v2_5"):
+        k0 = build_semantic_audio_blocks(_spec_with(non_v4_model, 0.0))[0].cache_key
+        k8 = build_semantic_audio_blocks(_spec_with(non_v4_model, 0.8))[0].cache_key
+        assert k0 == k8

@@ -129,13 +129,18 @@ def _fold_persian_chars(text: str) -> str:
     return out.translate(_PERSIAN_FOLD_TABLE)
 
 
+def _cap_combining_marks(text: str) -> str:
+    """Cap stacked Zalgo combining marks (Arabic harakat + Latin diacritics) to <= 2."""
+    return _ZALGO_COMBINING_RE.sub(r"\1", text)
+
+
 def normalize_persian(text: str) -> str:
     """Fold Perso-Arabic variants & presentation forms, collapse spaces, and preserve ZWNJ."""
     if not text:
         return ""
     out = _fold_persian_chars(text)
     # Cap stacked Zalgo combining marks to at most 2 per base glyph (idempotent).
-    out = _ZALGO_COMBINING_RE.sub(r"\1", out)
+    out = _cap_combining_marks(out)
     # Collapse stray horizontal spaces around & between ZWNJs in a single idempotent pass.
     out = re.sub(rf"[ \t\f\v]*{ZWNJ}(?:[ \t\f\v]*{ZWNJ})*[ \t\f\v]*", ZWNJ, out)
     # Collapse horizontal ASCII whitespace (preserving NBSP \u00A0 and intentional newlines).
@@ -285,6 +290,57 @@ def _best_balanced_split(
 
     # Guard against quadratic O(target_lines * n^2) blowup on adversarial long inputs.
     if n > 128:
+        def _greedy_pack(width_limit: int) -> list[tuple[int, int]]:
+            spans: list[tuple[int, int]] = []
+            s = 0
+            while s < n:
+                e = s + 1
+                while e < n and span_len(s, e + 1) <= width_limit:
+                    e += 1
+                spans.append((s, e))
+                s = e
+            return spans
+
+        # Width-first feasibility check: if a partition fits within (max_chars_per_line,
+        # target_lines), refine the minimum feasible width cap for balanced lines.
+        feasible_spans = _greedy_pack(max_chars_per_line)
+        if len(feasible_spans) <= target_lines:
+            lo = 0
+            hi = min(max_chars_per_line, total_len)
+            best_spans = feasible_spans
+            while lo < hi:
+                mid = (lo + hi) // 2
+                cand_spans = _greedy_pack(mid)
+                if len(cand_spans) <= target_lines:
+                    best_spans = cand_spans
+                    hi = mid
+                else:
+                    lo = mid + 1
+            # If refinement yielded fewer than target_lines spans, split the widest
+            # multi-chunk spans so every line remains <= max_chars_per_line.
+            while len(best_spans) < target_lines:
+                split_idx = -1
+                split_width = -1
+                for idx_s, (s, e) in enumerate(best_spans):
+                    if e - s > 1:
+                        w = span_len(s, e)
+                        if w > split_width:
+                            split_width = w
+                            split_idx = idx_s
+                if split_idx == -1:
+                    break
+                s, e = best_spans[split_idx]
+                best_cut = s + 1
+                best_cut_max = max(span_len(s, best_cut), span_len(best_cut, e))
+                for cut in range(s + 2, e):
+                    cut_max = max(span_len(s, cut), span_len(cut, e))
+                    if cut_max < best_cut_max:
+                        best_cut_max = cut_max
+                        best_cut = cut
+                best_spans[split_idx : split_idx + 1] = [(s, best_cut), (best_cut, e)]
+            return [" ".join(chunks[s:e]) for s, e in best_spans]
+
+        # Best-effort balanced overflow only when max_lines makes a strict fit impossible.
         greedy_lines: list[str] = []
         start = 0
         for rem_lines in range(target_lines, 0, -1):
@@ -297,8 +353,6 @@ def _best_balanced_split(
             while end < max_end:
                 cur_len = span_len(start, end)
                 nxt_len = span_len(start, end + 1)
-                if cur_len >= max_chars_per_line:
-                    break
                 if abs(nxt_len - ideal) > abs(cur_len - ideal):
                     break
                 end += 1
@@ -469,6 +523,11 @@ def _approx_int_word_count(value: int) -> int:
     return sum(groups) + max(0, len(groups) - 1)
 
 
+def _is_ascii_digits(value: str) -> bool:
+    """Return True iff `value` is a non-empty string of strict ASCII decimal digits 0-9."""
+    return bool(value) and value.isascii() and value.isdigit()
+
+
 def _approx_num_str_words(raw_ascii: str) -> int:
     cleaned = raw_ascii.replace(",", "").replace("٬", "").replace("،", "").replace("٫", ".")
     extra = 0
@@ -477,7 +536,13 @@ def _approx_num_str_words(raw_ascii: str) -> int:
         cleaned = cleaned[1:]
     if "." in cleaned:
         int_s, frac_s = cleaned.split(".", 1)
-        if len(int_s) > 15 or len(frac_s) > 12 or not (int_s or frac_s).isdigit():
+        if (
+            len(int_s) > 15
+            or len(frac_s) > 12
+            or (not int_s and not frac_s)
+            or (int_s and not _is_ascii_digits(int_s))
+            or (frac_s and not _is_ascii_digits(frac_s))
+        ):
             return 1
         int_w = _approx_int_word_count(int(int_s or "0"))
         frac_w = (
@@ -486,7 +551,7 @@ def _approx_num_str_words(raw_ascii: str) -> int:
             else _approx_int_word_count(int(frac_s or "0"))
         )
         return extra + int_w + 1 + frac_w
-    if not cleaned.isdigit() or len(cleaned) > 15:
+    if not _is_ascii_digits(cleaned) or len(cleaned) > 15:
         return 1
     return extra + _approx_int_word_count(int(cleaned))
 

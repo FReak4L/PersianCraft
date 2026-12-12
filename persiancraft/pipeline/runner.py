@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import inspect
-import math
 import re
 import uuid
 from collections import OrderedDict, deque
@@ -39,6 +38,7 @@ from persiancraft.core.governor import InsufficientResourcesError
 from persiancraft.core.hooks import HookEvent
 from persiancraft.core.ledger import CreditGovernorError, KillSwitchActiveError
 from persiancraft.core.security import redact_secrets, redact_value
+from persiancraft.providers.audio.master import resolve_effective_post_atempo
 
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
@@ -56,21 +56,22 @@ def _rescale_word_timeline_for_atempo(
     timeline: WordTimelineV1,
     post_atempo: float,
 ) -> WordTimelineV1:
-    """Rescale word timings by 1/post_atempo so captions stay synced to mastered audio."""
-    if not math.isfinite(post_atempo) or post_atempo <= 0.0 or abs(post_atempo - 1.0) <= 1e-4:
+    """Rescale word timings by 1/effective_post_atempo so captions stay synced to mastered audio."""
+    effective_atempo = resolve_effective_post_atempo(post_atempo)
+    if effective_atempo is None:
         return timeline
 
     rescaled_words: list[WordTiming] = []
     prev_end = 0
     for word in timeline.words:
-        start_ms = max(prev_end, max(0, int(round(word.start_ms / post_atempo))))
-        end_ms = max(start_ms, int(round(word.end_ms / post_atempo)))
+        start_ms = max(prev_end, max(0, int(round(word.start_ms / effective_atempo))))
+        end_ms = max(start_ms, int(round(word.end_ms / effective_atempo)))
         prev_end = end_ms
         rescaled_words.append(
             word.model_copy(update={"start_ms": start_ms, "end_ms": end_ms})
         )
 
-    scaled_total = max(0, int(round(timeline.total_duration_ms / post_atempo)))
+    scaled_total = max(0, int(round(timeline.total_duration_ms / effective_atempo)))
     if rescaled_words and scaled_total < rescaled_words[-1].end_ms:
         scaled_total = rescaled_words[-1].end_ms
 

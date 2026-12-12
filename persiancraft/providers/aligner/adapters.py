@@ -11,7 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from persiancraft.core.domain import PluginKind, PluginManifest, WordTimelineV1, WordTiming
-from persiancraft.core.persian import normalize_persian, strip_audio_tags, visible_persian_len
+from persiancraft.core.persian import (
+    _allocate_weighted_counts,
+    _estimate_tts_expansion_weight,
+    normalize_persian,
+    strip_audio_tags,
+    visible_persian_len,
+)
 from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
 
 _CROSSWALK_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
@@ -199,23 +205,44 @@ def _map_crosswalk_to_display(
         elif tag == "replace":
             d_count = i2 - i1
             t_count = j2 - j1
-            for offset in range(d_count):
-                d_idx = i1 + offset
-                t_start = j1 + (offset * t_count) // d_count
-                t_end = j1 + ((offset + 1) * t_count) // d_count
-                if t_end <= t_start:
-                    t_indices = [min(t_start, j2 - 1)]
-                else:
-                    t_indices = list(range(t_start, t_end))
-                crosswalk.append(
-                    {
-                        "display_index": d_idx,
-                        "display_token": display_tokens[d_idx],
-                        "tts_indices": t_indices,
-                        "tts_tokens": [tts_tokens[idx] for idx in t_indices],
-                        "match_type": "expanded",
-                    }
-                )
+            if d_count > 1 and t_count >= d_count:
+                weights = [
+                    _estimate_tts_expansion_weight(display_tokens[i1 + off])
+                    for off in range(d_count)
+                ]
+                counts = _allocate_weighted_counts(t_count, weights)
+                cursor = j1
+                for offset, share in enumerate(counts):
+                    d_idx = i1 + offset
+                    t_indices = list(range(cursor, cursor + share))
+                    cursor += share
+                    crosswalk.append(
+                        {
+                            "display_index": d_idx,
+                            "display_token": display_tokens[d_idx],
+                            "tts_indices": t_indices,
+                            "tts_tokens": [tts_tokens[idx] for idx in t_indices],
+                            "match_type": "expanded",
+                        }
+                    )
+            else:
+                for offset in range(d_count):
+                    d_idx = i1 + offset
+                    t_start = j1 + (offset * t_count) // d_count
+                    t_end = j1 + ((offset + 1) * t_count) // d_count
+                    if t_end <= t_start:
+                        t_indices = [min(t_start, j2 - 1)]
+                    else:
+                        t_indices = list(range(t_start, t_end))
+                    crosswalk.append(
+                        {
+                            "display_index": d_idx,
+                            "display_token": display_tokens[d_idx],
+                            "tts_indices": t_indices,
+                            "tts_tokens": [tts_tokens[idx] for idx in t_indices],
+                            "match_type": "expanded",
+                        }
+                    )
         elif tag == "delete":
             for d_idx in range(i1, i2):
                 crosswalk.append(
@@ -239,8 +266,7 @@ def _map_crosswalk_to_display(
                 }
             )
 
-    words: list[WordTiming] = []
-    prev_end = 0
+    retained: list[dict[str, Any]] = []
     num_parsed = len(parsed_words)
     for entry in crosswalk:
         if entry.get("display_index") is None:
@@ -248,28 +274,97 @@ def _map_crosswalk_to_display(
         disp_tok = str(entry.get("display_token", "")).strip()
         if not disp_tok:
             continue
-        valid_tts_indices = [
+        valid_tts_indices = tuple(
             t_idx
             for t_idx in entry.get("tts_indices", [])
             if isinstance(t_idx, int) and 0 <= t_idx < num_parsed
-        ]
+        )
         if not valid_tts_indices:
             continue
-        raw_start = min(int(parsed_words[i]["start_ms"]) for i in valid_tts_indices)
-        raw_end = max(int(parsed_words[i]["end_ms"]) for i in valid_tts_indices)
-        start_ms = max(prev_end, max(0, raw_start))
-        end_ms = max(start_ms, raw_end)
-        prev_end = end_ms
-        merged_word = " ".join(str(parsed_words[i]["word"]) for i in valid_tts_indices)
-        words.append(
-            WordTiming(
-                word=merged_word,
-                display_word=disp_tok,
-                start_ms=start_ms,
-                end_ms=end_ms,
-            )
+        retained.append(
+            {
+                "disp_tok": disp_tok,
+                "valid_tts_indices": valid_tts_indices,
+                "raw_start": min(int(parsed_words[i]["start_ms"]) for i in valid_tts_indices),
+                "raw_end": max(int(parsed_words[i]["end_ms"]) for i in valid_tts_indices),
+                "merged_word": " ".join(str(parsed_words[i]["word"]) for i in valid_tts_indices),
+            }
         )
+
+    words: list[WordTiming] = []
+    prev_end = 0
+    idx = 0
+    while idx < len(retained):
+        shared_key = retained[idx]["valid_tts_indices"]
+        run_end = idx + 1
+        while run_end < len(retained) and retained[run_end]["valid_tts_indices"] == shared_key:
+            run_end += 1
+        group = retained[idx:run_end]
+
+        span_start = max(prev_end, max(0, int(group[0]["raw_start"])))
+        span_end = max(span_start, int(group[0]["raw_end"]))
+        if len(group) == 1:
+            words.append(
+                WordTiming(
+                    word=group[0]["merged_word"],
+                    display_word=group[0]["disp_tok"],
+                    start_ms=span_start,
+                    end_ms=span_end,
+                )
+            )
+            prev_end = span_end
+        else:
+            span_dur = span_end - span_start
+            weights = [max(1, visible_persian_len(item["disp_tok"])) for item in group]
+            total_w = float(sum(weights))
+            cursor = span_start
+            group_len = len(group)
+            for pos, (item, weight) in enumerate(zip(group, weights, strict=True)):
+                remaining_after = group_len - pos - 1
+                if remaining_after == 0:
+                    end_ms = span_end
+                else:
+                    remaining_dur = span_end - cursor
+                    if remaining_dur <= 0:
+                        end_ms = cursor
+                    elif remaining_dur > remaining_after:
+                        max_allowed = remaining_dur - remaining_after
+                        proportional = max(1, int(round(span_dur * (weight / total_w))))
+                        end_ms = cursor + min(max_allowed, proportional)
+                    else:
+                        end_ms = cursor + 1
+                words.append(
+                    WordTiming(
+                        word=item["merged_word"],
+                        display_word=item["disp_tok"],
+                        start_ms=cursor,
+                        end_ms=end_ms,
+                    )
+                )
+                cursor = end_ms
+            prev_end = span_end
+        idx = run_end
     return words, crosswalk
+
+
+def _parsed_words_end_ms(parsed_words: list[dict[str, Any]]) -> int:
+    """Return max end_ms across all parsed spoken words, including spoken-only tails."""
+    return max((max(0, int(item["end_ms"])) for item in parsed_words), default=0)
+
+
+def _resolve_aligned_duration_ms(
+    known_duration_ms: int | None,
+    parsed_words: list[dict[str, Any]],
+    displayed_words: list[WordTiming],
+) -> int:
+    """Preserve spoken-only tail end_ms in fallback block duration when audio duration is absent."""
+    displayed_end_ms = displayed_words[-1].end_ms if displayed_words else 0
+    parsed_end_ms = _parsed_words_end_ms(parsed_words)
+    fallback_duration_ms = max(parsed_end_ms, displayed_end_ms)
+    total_ms = known_duration_ms if known_duration_ms is not None else fallback_duration_ms
+    if displayed_words and total_ms < displayed_end_ms:
+        total_ms = displayed_end_ms
+    return total_ms
 
 
 def _words_are_monotonic(words: list[dict[str, Any]]) -> bool:
@@ -364,13 +459,7 @@ class ElevenLabsNativeAligner:
             alignment_ok = words_valid and duration_ok
             if alignment_ok:
                 words, crosswalk = _map_crosswalk_to_display(display_text, parsed)
-                total_ms = (
-                    known_duration_ms
-                    if known_duration_ms is not None
-                    else (words[-1].end_ms if words else 0)
-                )
-                if words and total_ms < words[-1].end_ms:
-                    total_ms = words[-1].end_ms
+                total_ms = _resolve_aligned_duration_ms(known_duration_ms, parsed, words)
                 return WordTimelineV1(
                     source_aligner=self.manifest.id,
                     total_duration_ms=total_ms,
@@ -539,17 +628,13 @@ class FasterWhisperStableTsAligner:
         display_text: str,
         raw_alignment: dict[str, Any] | None = None,
     ) -> WordTimelineV1:
-        _ = audio_path
+        known_duration_ms = _probe_audio_duration_ms(audio_path, raw_alignment)
         if raw_alignment:
             raw_items = self._extract_raw_word_items(raw_alignment)
             parsed = self._normalize_word_items(raw_items)
             if parsed:
                 words, crosswalk = _map_crosswalk_to_display(display_text, parsed)
-                total_ms = int(
-                    raw_alignment.get("total_duration_ms", words[-1].end_ms if words else 0)
-                )
-                if words and total_ms < words[-1].end_ms:
-                    total_ms = words[-1].end_ms
+                total_ms = _resolve_aligned_duration_ms(known_duration_ms, parsed, words)
                 return WordTimelineV1(
                     source_aligner=self.manifest.id,
                     total_duration_ms=total_ms,
@@ -557,8 +642,12 @@ class FasterWhisperStableTsAligner:
                     token_crosswalk=crosswalk,
                 )
 
-        fallback_words = _uniform_fallback_words(display_text)
-        total_ms = fallback_words[-1].end_ms if fallback_words else 0
+        fallback_words = _uniform_fallback_words(display_text, total_duration_ms=known_duration_ms)
+        total_ms = (
+            known_duration_ms
+            if known_duration_ms is not None and known_duration_ms > 0
+            else (fallback_words[-1].end_ms if fallback_words else 0)
+        )
         return WordTimelineV1(
             source_aligner=self.manifest.id,
             total_duration_ms=total_ms,

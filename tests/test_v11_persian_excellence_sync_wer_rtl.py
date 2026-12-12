@@ -26,6 +26,7 @@ from persiancraft.core.domain import (
     WordTiming,
 )
 from persiancraft.core.persian import NBSP, ZWNJ, estimate_persian_duration_ms
+from persiancraft.core.persian_tones import estimate_tone_duration_ms
 from persiancraft.core.security import hash_password
 from persiancraft.core.settings import Settings
 from persiancraft.pipeline.runner import (
@@ -37,6 +38,10 @@ from persiancraft.providers.aligner.adapters import (
     ElevenLabsNativeAligner,
     FasterWhisperStableTsAligner,
     _map_crosswalk_to_display,
+)
+from persiancraft.providers.audio.master import (
+    FfmpegTwoPassAudioMaster,
+    resolve_effective_post_atempo,
 )
 from persiancraft.providers.persian_nlp.adapters import (
     PersianG2pTinyAdapter,
@@ -153,12 +158,19 @@ def test_crosswalk_nbsp_tokens_never_shift_subsequent_word_indices() -> None:
         ("دنیا", 760, 1100),
     ]
 
-    # Even when display_text uses ASCII spaces, trailing words stay locked to exact timestamps.
+    # Even when display_text uses ASCII spaces, trailing words stay locked to exact timestamps,
+    # and the shared parsed interval [0, 400] is partitioned with positive duration for both words.
     tl_space = fw.align(
         Path("nbsp_space.wav"),
         "در خانه سلام دنیا",
         raw_alignment={"words": parsed},
     )
+    assert [w.display_word for w in tl_space.words] == ["در", "خانه", "سلام", "دنیا"]
+    assert tl_space.words[0].start_ms == 0
+    assert tl_space.words[0].end_ms > tl_space.words[0].start_ms
+    assert tl_space.words[1].start_ms == tl_space.words[0].end_ms
+    assert tl_space.words[1].end_ms == 400
+    assert tl_space.words[1].end_ms > tl_space.words[1].start_ms
     assert tl_space.words[-2].display_word == "سلام"
     assert (tl_space.words[-2].start_ms, tl_space.words[-2].end_ms) == (420, 750)
     assert tl_space.words[-1].display_word == "دنیا"
@@ -169,6 +181,53 @@ def test_crosswalk_nbsp_tokens_never_shift_subsequent_word_indices() -> None:
     fb_words, fb_cw = _map_crosswalk_to_display("", parsed)
     assert len(fb_words) == 3
     assert fb_cw[0]["match_type"] == "inserted"
+
+
+def test_crosswalk_weighted_allocation_for_adjacent_expanded_tokens() -> None:
+    aligner = ElevenLabsNativeAligner()
+    # Adjacent Jalali date (9 spoken) + $50 (2 spoken) = 11 tokens in one replace span.
+    display_text = "۱۴۰۵/۰۹/۲۱ $50"
+    tts_text = "بیست و یکم آذر هزار و چهارصد و پنج پنجاه دلار"
+    tl = aligner.align(
+        Path("adjacent.wav"),
+        display_text,
+        raw_alignment=_char_alignment_for_text(tts_text),
+    )
+    assert [w.display_word for w in tl.words] == ["۱۴۰۵/۰۹/۲۱", "$50"]
+    assert tl.words[0].word == "بیست و یکم آذر هزار و چهارصد و پنج"
+    assert tl.words[1].word == "پنجاه دلار"
+    assert tl.words[0].end_ms > tl.words[0].start_ms
+    assert tl.words[1].start_ms >= tl.words[0].end_ms
+    assert tl.words[1].end_ms > tl.words[1].start_ms
+
+
+def test_aligners_preserve_spoken_only_tail_duration_without_displaying_tail() -> None:
+    # Offline Faster-Whisper path: spoken-only tail ends at 1000ms while displayed ends at 700ms.
+    fw = FasterWhisperStableTsAligner()
+    parsed = [
+        {"word": "سلام", "start_ms": 0, "end_ms": 300},
+        {"word": "دنیا", "start_ms": 320, "end_ms": 700},
+        {"word": "دوستان", "start_ms": 720, "end_ms": 1000},
+    ]
+    fw_tl = fw.align(
+        Path("tail_offline.wav"),
+        "سلام دنیا",
+        raw_alignment={"words": parsed},
+    )
+    assert [w.display_word for w in fw_tl.words] == ["سلام", "دنیا"]
+    assert fw_tl.words[-1].end_ms == 700
+    assert fw_tl.total_duration_ms == 1000
+
+    # Native ElevenLabs path: omit spoken-only tail from captions but keep total_duration_ms.
+    native = ElevenLabsNativeAligner()
+    native_tl = native.align(
+        Path("tail_native.wav"),
+        "سلام دنیا",
+        raw_alignment=_char_alignment_for_text("سلام دنیا دوستان", step_s=0.1),
+    )
+    assert [w.display_word for w in native_tl.words] == ["سلام", "دنیا"]
+    assert native_tl.words[-1].end_ms < native_tl.total_duration_ms
+    assert native_tl.total_duration_ms == 1600
 
 
 # ---------------------------------------------------------------------------
@@ -195,6 +254,50 @@ def test_rescale_word_timeline_for_atempo_108_syncs_within_itu_15ms() -> None:
     assert _rescale_word_timeline_for_atempo(tl, 1.0) is tl
     assert _rescale_word_timeline_for_atempo(tl, 0.0) is tl
     assert _rescale_word_timeline_for_atempo(tl, float("nan")) is tl
+    assert _rescale_word_timeline_for_atempo(tl, 1.0004) is tl
+
+
+def test_post_atempo_3_decimal_quantization_matches_ffmpeg_and_timeline() -> None:
+    master = FfmpegTwoPassAudioMaster()
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_atempo_q", title="کوآنتیزه", lang="fa"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="سلام دنیا",
+                tts_text="سلام دنیا",
+                target_duration_ms=2000,
+            )
+        ],
+        audio_config=AudioConfigSpec(post_atempo=1.04951),
+    )
+    assert resolve_effective_post_atempo(1.04951) == 1.05
+    stages_atempo = master.build_master_filtergraph(spec, use_librubberband=False)
+    stages_rb = master.build_master_filtergraph(spec, use_librubberband=True)
+    assert "atempo=1.050" in stages_atempo
+    assert "rubberband=tempo=1.050:formant=preserved" in stages_rb
+
+    tl_60s = WordTimelineV1(
+        source_aligner="elevenlabs_native_ts",
+        total_duration_ms=60_000,
+        words=[WordTiming(word="پایان", display_word="پایان", start_ms=0, end_ms=60_000)],
+    )
+    rescaled = _rescale_word_timeline_for_atempo(tl_60s, 1.04951)
+    assert rescaled.total_duration_ms == round(60_000 / 1.050)
+    assert rescaled.words[-1].end_ms == round(60_000 / 1.050)
+
+    # Values rounding to 1.000 are consistently skipped by both FFmpeg and timeline rescaling.
+    spec_near_one = spec.model_copy(
+        update={"audio_config": AudioConfigSpec(post_atempo=1.0004)}
+    )
+    assert resolve_effective_post_atempo(1.0004) is None
+    assert all(
+        not stage.startswith(("atempo=", "rubberband="))
+        for stage in master.build_master_filtergraph(spec_near_one)
+    )
+    assert _rescale_word_timeline_for_atempo(tl_60s, 1.0004) is tl_60s
 
 
 @pytest.mark.asyncio
@@ -606,6 +709,96 @@ def test_linter_estimates_duration_from_tts_text_with_display_fallback() -> None
     assert rep_fb.metrics["estimated_persian_duration_ms"] == estimate_persian_duration_ms(
         "سلام دنیا خوش اومدی"
     )
+
+
+def test_overlays_js_edge_punct_linear_time_and_consecutive_forward_particles() -> None:
+    overlays_url = OVERLAYS_JS.as_uri()
+    script = f"""
+import {{ computeCaptionChunks }} from {json.dumps(overlays_url)};
+
+// 1. Consecutive forward-binding particles must extend through the full chain.
+const chainWords = ["و", "تا", "به", "خانه", "برسی"].map((w, i) => ({{
+  word: w, display_word: w, start_ms: i * 300, end_ms: (i + 1) * 300,
+}}));
+const chainChunks = computeCaptionChunks(chainWords, 3).map((c) =>
+  chainWords.slice(c.start, c.end).map((w) => w.display_word),
+);
+
+// All-particle input terminates cleanly without infinite loop.
+const allParticleWords = ["و", "تا", "به"].map((w, i) => ({{
+  word: w, display_word: w, start_ms: i * 300, end_ms: (i + 1) * 300,
+}}));
+const allParticleChunks = computeCaptionChunks(allParticleWords, 2).map((c) =>
+  allParticleWords.slice(c.start, c.end).map((w) => w.display_word),
+);
+
+// Punctuation-wrapped particle still stripped accurately.
+const punctParticleWords = ["این", "کار", "(در،)", "خانه"].map((w, i) => ({{
+  word: w, display_word: w, start_ms: i * 300, end_ms: (i + 1) * 300,
+}}));
+const punctParticleChunks = computeCaptionChunks(punctParticleWords, 3).map((c) =>
+  punctParticleWords.slice(c.start, c.end).map((w) => w.display_word),
+);
+
+// 2. Linear-time edge-punctuation stripping on adversarial 16k comma input (< 20ms).
+const adversarial = "a" + ",".repeat(16000) + "a";
+const advWords = [
+  {{ word: adversarial, display_word: adversarial, start_ms: 0, end_ms: 500 }},
+  {{ word: "خانه", display_word: "خانه", start_ms: 500, end_ms: 1000 }},
+];
+const t0 = performance.now();
+const advChunks = computeCaptionChunks(advWords, 1);
+const elapsedMs = performance.now() - t0;
+
+console.log(JSON.stringify({{
+  chainChunks,
+  allParticleChunks,
+  punctParticleChunks,
+  advChunkCount: advChunks.length,
+  elapsedMs,
+}}));
+"""
+    res = _run_node_esm_json(script)
+    assert res["chainChunks"] == [["و", "تا", "به", "خانه"], ["برسی"]]
+    assert res["allParticleChunks"] == [["و", "تا", "به"]]
+    assert res["punctParticleChunks"] == [["این", "کار"], ["(در،)", "خانه"]]
+    assert res["advChunkCount"] == 2
+    assert res["elapsedMs"] < 20.0
+
+
+def test_linter_joins_beats_with_newlines_for_question_classifier_isolation() -> None:
+    linter = ProjectLinter()
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_q_iso", title="سوال", lang="fa"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="چرا رفتی",
+                tts_text="چرا رفتی",
+                target_duration_ms=2000,
+            ),
+            BeatSpec(
+                id="b1",
+                index=1,
+                is_hook=False,
+                display_text="آیا می‌آیی؟",
+                tts_text="   ",  # exercises per-beat display fallback alongside newline join
+                target_duration_ms=2000,
+            ),
+        ],
+        extensions={"tone_preset": "conversational_tehrani"},
+    )
+    rep = linter.lint(spec)
+    expected_newline_ms = estimate_tone_duration_ms(
+        "چرا رفتی\nآیا می‌آیی؟", tone_id="conversational_tehrani"
+    )
+    buggy_space_ms = estimate_tone_duration_ms(
+        "چرا رفتی آیا می‌آیی؟", tone_id="conversational_tehrani"
+    )
+    assert expected_newline_ms > buggy_space_ms
+    assert rep.metrics["estimated_persian_duration_ms"] == expected_newline_ms
 
 
 def test_golden_eval_suite_13_cases_pass_pow_3() -> None:

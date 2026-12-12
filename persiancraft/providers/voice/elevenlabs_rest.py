@@ -14,6 +14,7 @@ from typing import Any
 
 import httpx
 
+from persiancraft.core.cas import clamp_v3_stability
 from persiancraft.core.domain import AudioBlockSpec, AudioConfigSpec, PluginKind, PluginManifest
 from persiancraft.core.ledger import ELEVENLABS_MODEL_RATES, estimate_tts_credits
 from persiancraft.core.persian import strip_audio_tags
@@ -92,6 +93,7 @@ __all__ = [
     "ElevenLabsRestVoiceProvider",
     "build_effects_spec",
     "build_pronunciation_rules_payload",
+    "clamp_v3_stability",
     "get_product_semaphore",
     "is_legacy_voice_id",
     "parse_response_telemetry",
@@ -101,13 +103,7 @@ __all__ = [
 ]
 
 
-def _clamp_v3_stability(value: float) -> float:
-    """Clamp eleven_v3 stability to the API-enforced discrete set {0.0, 0.5, 1.0}."""
-    if value <= 0.38:
-        return 0.0
-    if value < 0.60:
-        return 0.5
-    return 1.0
+_clamp_v3_stability = clamp_v3_stability
 
 
 def _sanitize_tts_text_for_model(text: str, *, supports_audio_tags: bool) -> str:
@@ -564,7 +560,7 @@ class ElevenLabsRestVoiceProvider:
 
         if is_v3:
             voice_settings: dict[str, Any] = {
-                "stability": _clamp_v3_stability(config.stability),
+                "stability": clamp_v3_stability(config.stability),
                 "similarity_boost": float(config.similarity_boost),
             }
         elif is_v4:

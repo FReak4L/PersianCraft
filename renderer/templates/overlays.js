@@ -33,7 +33,7 @@ const SAFE_CSS_COLOR_RE =
   /^(?:#[0-9a-fA-F]{3,8}|rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\))$/;
 const FORWARD_PERSIAN_PARTICLES = new Set(["در", "به", "از", "با", "تا", "که", "و", "یا", "بر", "بی"]);
 const BACKWARD_PERSIAN_PARTICLES = new Set(["را"]);
-const EDGE_PUNCT_RE = /^[.,،؛!؟:…«»"'()[\]{}]+|[.,،؛!؟:…«»"'()[\]{}]+$/g;
+const EDGE_PUNCT_CHARS = new Set(".,،؛!؟:…«»\"'()[]{}");
 const SCRIPT_TAG_RE = /<\s*\/?\s*script[^>]*>/gi;
 const EVENT_HANDLER_RE = /\bon[a-z]+\s*=/gi;
 const JS_SCHEME_RE = /javascript\s*:/gi;
@@ -194,9 +194,16 @@ function isPureLtrToken(text) {
  * @returns {string}
  */
 function captionWordCore(wordObj) {
-  return String(wordObj?.display_word || wordObj?.word || "")
-    .trim()
-    .replace(EDGE_PUNCT_RE, "");
+  const raw = String(wordObj?.display_word || wordObj?.word || "").trim();
+  let start = 0;
+  let end = raw.length;
+  while (start < end && EDGE_PUNCT_CHARS.has(raw[start])) {
+    start += 1;
+  }
+  while (end > start && EDGE_PUNCT_CHARS.has(raw[end - 1])) {
+    end -= 1;
+  }
+  return raw.slice(start, end);
 }
 
 /**
@@ -217,10 +224,9 @@ export function computeCaptionChunks(words, maxWordsPerChunk = 3) {
       while (end > start + 1 && FORWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end - 1]))) {
         end -= 1;
       }
-      if (
-        end === start + 1 &&
-        FORWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end - 1])) &&
-        end < words.length
+      while (
+        end < words.length &&
+        FORWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end - 1]))
       ) {
         end += 1;
       }

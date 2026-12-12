@@ -771,7 +771,7 @@ class ProjectLinter:
             if isinstance(raw_project_tone, str) and raw_project_tone.strip()
             else None
         )
-        combined_spoken = " ".join(
+        combined_spoken = "\n".join(
             (beat.tts_text if beat.tts_text.strip() else beat.display_text)
             for beat in effective_spec.beats
         )

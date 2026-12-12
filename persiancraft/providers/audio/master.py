@@ -26,6 +26,19 @@ def _format_lufs(value: float) -> str:
     return f"{value:.1f}"
 
 
+def resolve_effective_post_atempo(post_atempo: float) -> float | None:
+    """Return the exact 3-decimal tempo applied by FFmpeg, or None when identity/invalid."""
+    if isinstance(post_atempo, bool):
+        return None
+    tempo = float(post_atempo)
+    if not math.isfinite(tempo) or tempo <= 0.0:
+        return None
+    effective = round(tempo, 3)
+    if effective <= 0.0 or abs(effective - 1.0) <= 1e-4:
+        return None
+    return effective
+
+
 def parse_loudnorm_pass1_json(stderr_text: str) -> dict[str, Any]:
     """Parse FFmpeg loudnorm=print_format=json telemetry from Pass 1 stderr output."""
     if not isinstance(stderr_text, str) or not stderr_text.strip():
@@ -206,13 +219,14 @@ class FfmpegTwoPassAudioMaster:
             "equalizer=f=2800:t=q:w=1.2:g=2.0",
             "acompressor=threshold=-18dB:ratio=3:attack=5:release=60:makeup=2",
         ]
-        if abs(ac.post_atempo - 1.0) > 1e-4:
+        effective_atempo = resolve_effective_post_atempo(ac.post_atempo)
+        if effective_atempo is not None:
             if use_librubberband:
                 voice_chain.append(
-                    f"rubberband=tempo={ac.post_atempo:.3f}:formant=preserved"
+                    f"rubberband=tempo={effective_atempo:.3f}:formant=preserved"
                 )
             else:
-                voice_chain.append(f"atempo={ac.post_atempo:.3f}")
+                voice_chain.append(f"atempo={effective_atempo:.3f}")
 
         ad_duck_filters = self._collect_ad_duck_filters(spec, ad_duck_windows=ad_duck_windows)
 

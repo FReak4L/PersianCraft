@@ -7,6 +7,7 @@ import importlib
 import re
 import secrets
 import string
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from persiancraft.core.persian import (
     _COMBINED_TAG_RE,
     NBSP,
     ZWNJ,
+    _cap_combining_marks,
     _fold_persian_chars,
     _is_valid_ipa_candidate,
     normalize_persian,
@@ -777,21 +779,22 @@ def _fold_hamza_alef(token: str) -> str:
     return token.replace("\u0623", "\u0627").replace("\u0625", "\u0627")
 
 
-def _sentence_bounds(tokens: list[re.Match[str]], idx: int) -> tuple[int, int]:
-    """Return [start_idx, end_idx) of the sentence containing tokens[idx]."""
+def _compute_sentence_spans(
+    tokens: list[re.Match[str]],
+) -> tuple[list[tuple[int, int]], list[int]]:
+    """Compute [start, end) sentence spans and per-token sentence IDs once in O(N)."""
     sent_end_chars = (".", "؟", "?", "!", "؛")
-    start = idx
-    while start > 0:
-        prev_tok = tokens[start - 1].group(0)
-        if prev_tok.endswith(sent_end_chars):
-            break
-        start -= 1
-    end = idx + 1
-    while end < len(tokens):
-        if tokens[end - 1].group(0).endswith(sent_end_chars):
-            break
-        end += 1
-    return start, end
+    spans: list[tuple[int, int]] = []
+    tok_sent_id: list[int] = [0] * len(tokens)
+    cur_start = 0
+    for idx, tok_m in enumerate(tokens):
+        tok_sent_id[idx] = len(spans)
+        if tok_m.group(0).endswith(sent_end_chars):
+            spans.append((cur_start, idx + 1))
+            cur_start = idx + 1
+    if cur_start < len(tokens):
+        spans.append((cur_start, len(tokens)))
+    return spans, tok_sent_id
 
 
 def create_onnx_session_options(ort_module: Any = None) -> Any:
@@ -827,9 +830,11 @@ class ShekarNormalizerAdapter:
         if not text:
             return ""
 
-        # Apply canonical Perso-Arabic folds & strip Kashida/BOM/ZWSP before protecting words.
+        # Apply canonical Perso-Arabic folds, cap stacked combining marks, & strip
+        # Kashida/BOM/ZWSP BEFORE stashing diacritic/ZWNJ words so uncapped Zalgo
+        # runs can never bypass normalization while 1- and 2-mark forms stay protected.
         placeholders: dict[str, str] = {}
-        working = _fold_persian_chars(text)
+        working = _cap_combining_marks(_fold_persian_chars(text))
         # Tighten stray horizontal spaces around & between ZWNJs in a single idempotent pass.
         working = re.sub(rf"[ \t\f\v]*{ZWNJ}(?:[ \t\f\v]*{ZWNJ})*[ \t\f\v]*", ZWNJ, working)
         # Per-call alpha-only nonce prevents PUA placeholder injection & amplification bombs.
@@ -845,7 +850,7 @@ class ShekarNormalizerAdapter:
         # installed Shekar backend's RemoveDiacritics() can never strip explicit Kasra/Tanwin.
         def _protect_diacritic_word(match: re.Match[str]) -> str:
             marker = f"\ue100{nonce}d{_alpha_index(len(placeholders))}\ue101"
-            placeholders[marker] = match.group(0)
+            placeholders[marker] = _cap_combining_marks(match.group(0))
             return marker
 
         working = _DIACRITIC_WORD_RE.sub(_protect_diacritic_word, working)
@@ -1004,6 +1009,8 @@ class PersianG2pTinyAdapter:
 
         findings: list[dict[str, Any]] = []
         tokens = list(re.finditer(r"\S+", text))
+        sent_spans, tok_sent_id = _compute_sentence_spans(tokens)
+        sent_ctx_cache: dict[int, tuple[dict[int, str], Counter[str]]] = {}
         for idx, match in enumerate(tokens):
             raw = match.group(0)
             # Skip audio tags or IPA markers themselves.
@@ -1074,18 +1081,33 @@ class PersianG2pTinyAdapter:
                         break
 
             # Tier 2: sentence-wide stopword-filtered length-normalized context overlap
+            # (precomputed once per sentence in O(N); excludes only the current occurrence).
             if rec_idx is None and rules:
-                sent_start, sent_end = _sentence_bounds(tokens, idx)
-                ctx_tokens = {
-                    _fold_hamza_alef(
-                        normalize_persian(
-                            _ALL_DIACRITICS_RE.sub("", tokens[j].group(0).strip(_EDGE_PUNCT))
+                sid = tok_sent_id[idx]
+                cached = sent_ctx_cache.get(sid)
+                if cached is None:
+                    sent_start, sent_end = sent_spans[sid]
+                    norm_by_idx: dict[int, str] = {}
+                    counts: Counter[str] = Counter()
+                    for j in range(sent_start, sent_end):
+                        nt = _fold_hamza_alef(
+                            normalize_persian(
+                                _ALL_DIACRITICS_RE.sub("", tokens[j].group(0).strip(_EDGE_PUNCT))
+                            )
                         )
-                    )
-                    for j in range(sent_start, sent_end)
-                    if j != idx
-                } - _HOMOFAST_STOPWORDS - {""}
-                if ctx_tokens:
+                        norm_by_idx[j] = nt
+                        if nt and nt not in _HOMOFAST_STOPWORDS:
+                            counts[nt] += 1
+                    cached = (norm_by_idx, counts)
+                    sent_ctx_cache[sid] = cached
+
+                norm_by_idx, sent_counts = cached
+                cur_norm = norm_by_idx[idx]
+                has_other_ctx = len(sent_counts) > 1 or (
+                    len(sent_counts) == 1
+                    and (cur_norm not in sent_counts or sent_counts[cur_norm] > 1)
+                )
+                if has_other_ctx:
                     cand_clues: dict[int, set[str]] = {}
                     for _side, neighbors, cand_idx in rules:
                         filtered = set(neighbors) - _HOMOFAST_STOPWORDS
@@ -1093,7 +1115,11 @@ class PersianG2pTinyAdapter:
                             cand_clues.setdefault(cand_idx, set()).update(filtered)
                     scored: list[tuple[float, int, int]] = []
                     for cand_idx, clues in cand_clues.items():
-                        hits = len(ctx_tokens & clues)
+                        hits = 0
+                        for clue in clues:
+                            cnt = sent_counts.get(clue, 0)
+                            if (cnt > 1) if clue == cur_norm else (cnt > 0):
+                                hits += 1
                         if hits > 0:
                             scored.append((hits / float(len(clues)), hits, cand_idx))
                     if scored:
@@ -1301,7 +1327,7 @@ _SEMVER_RE = re.compile(
 _RANGE_RE = re.compile(
     rf"{_NUM_BOUNDARY}(?<![A-Za-z_/:.\-])"
     rf"({_SEP_NUM})(?:\s*[-–]\s*|—)({_SEP_NUM})"
-    rf"(?![0-9۰-۹٠-٩.,٬٫،\-])"
+    rf"(?![0-9۰-۹٠-٩\-]|[.,٬٫،]{_NUM_CHARS})"
     rf"(?:\s*(°\s*[CcFf](?![A-Za-z])|[%٪]|(?:(?i:km/h|khz|hz|ms|mm|cm|km|kg|gb|mb|tb|fps|px)|m)(?![A-Za-z])|[KkM](?![A-Za-z])))?"
 )
 _TEMP_RE = re.compile(rf"{_NUM_BOUNDARY}([+\-−]?{_SEP_NUM})\s*°\s*([CcFf])(?![A-Za-z])")
