@@ -38,10 +38,6 @@ def _has_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _non_empty_list(value: Any) -> bool:
-    return isinstance(value, list) and len(value) > 0
-
-
 def _is_kpi_number(value: Any) -> bool:
     if value is None or isinstance(value, bool):
         return False
