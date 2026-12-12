@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from persiancraft.core.domain import CompositionGraphV1, PluginKind, PluginManifest
+from persiancraft.core.security import redact_secrets
 from persiancraft.core.settings import Settings
 
 _DEFAULT_PROFILES: dict[str, dict[str, Any]] = {
@@ -37,6 +46,281 @@ _DEFAULT_PRESET_BY_PROFILE: dict[str, str] = {
 _DEFAULT_JPEG_QUALITY = 92
 _MIN_JPEG_QUALITY = 60
 _MAX_JPEG_QUALITY = 100
+_DEFAULT_RENDER_TIMEOUT_SECONDS = 300.0
+_MAX_RENDER_TIMEOUT_SECONDS = 3600.0
+_DEFAULT_PREVIEW_TIMEOUT_SECONDS = 120.0
+_MAX_PREVIEW_FRAMES = 16
+_MAX_CONTACT_SHEET_DIM = 6
+_MAX_CONTACT_SHEET_CELLS = 24
+_CONTACT_SHEET_RE = re.compile(r"^\s*([1-9]\d?)\s*[xX]\s*([1-9]\d?)\s*$")
+_PLAYWRIGHT_REVISION_RE = re.compile(r"chromium[^0-9]*(\d+)")
+_PLAYWRIGHT_SYSTEM_CACHE_ROOT = Path("/root/.cache/ms-playwright")
+_PREVIEW_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+
+
+def _is_executable_file(candidate: Path) -> bool:
+    try:
+        return candidate.is_file() and os.access(candidate, os.X_OK)
+    except OSError:
+        return False
+
+
+def _resolve_candidate_binary(raw: str | None) -> Path | None:
+    if not raw or not isinstance(raw, str):
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    path = Path(cleaned)
+    if _is_executable_file(path):
+        return path.resolve()
+    if "/" not in cleaned and "\\" not in cleaned:
+        found = shutil.which(cleaned)
+        if found:
+            found_path = Path(found)
+            if _is_executable_file(found_path):
+                return found_path.resolve()
+    return None
+
+
+def _playwright_revision_sort_key(path: Path) -> tuple[int, str]:
+    match = _PLAYWRIGHT_REVISION_RE.search(str(path))
+    rev = int(match.group(1)) if match else -1
+    return (rev, str(path))
+
+
+def resolve_chrome_binary(explicit: str | None = None) -> Path | None:
+    """Discover a real executable Chromium/Chrome binary across env, PATH, and Playwright cache."""
+    # 1. Explicit override, PERSIANCRAFT_CHROME_BIN, CHROME_PATH
+    for raw in (
+        explicit,
+        os.environ.get("PERSIANCRAFT_CHROME_BIN"),
+        os.environ.get("CHROME_PATH"),
+    ):
+        resolved = _resolve_candidate_binary(raw)
+        if resolved is not None:
+            return resolved
+
+    # 2. Standard system binaries on PATH
+    for name in ("chromium", "chromium-browser", "google-chrome"):
+        found = shutil.which(name)
+        if found:
+            candidate = Path(found)
+            if _is_executable_file(candidate):
+                return candidate.resolve()
+
+    # 3. Playwright browser cache globs (newest revision wins)
+    cache_roots: list[Path] = []
+    home_cache = Path.home() / ".cache" / "ms-playwright"
+    cache_roots.append(home_cache)
+    if home_cache != _PLAYWRIGHT_SYSTEM_CACHE_ROOT:
+        cache_roots.append(_PLAYWRIGHT_SYSTEM_CACHE_ROOT)
+
+    for root in cache_roots:
+        if not root.is_dir():
+            continue
+        try:
+            matches = list(root.glob("chromium*/chrome-linux*/chrome"))
+        except OSError:
+            continue
+        for match in sorted(matches, key=_playwright_revision_sort_key, reverse=True):
+            if _is_executable_file(match):
+                return match.resolve()
+
+    return None
+
+
+def _validate_preview_timestamps(
+    preview_frames: Sequence[int] | str | None,
+) -> list[int]:
+    """Validate preview frame timestamps (non-negative integer milliseconds)."""
+    if preview_frames is None:
+        return []
+
+    raw_items: list[Any]
+    if isinstance(preview_frames, str):
+        stripped = preview_frames.strip()
+        if not stripped:
+            return []
+        raw_items = [part.strip() for part in stripped.split(",")]
+    else:
+        raw_items = list(preview_frames)
+
+    if len(raw_items) > _MAX_PREVIEW_FRAMES:
+        raise ValueError(
+            f"Too many preview_frames ({len(raw_items)}); maximum allowed is {_MAX_PREVIEW_FRAMES}"
+        )
+
+    validated: list[int] = []
+    for item in raw_items:
+        if isinstance(item, bool):
+            raise ValueError(f"Invalid preview frame timestamp: {item!r}")
+        if isinstance(item, int):
+            ms = item
+        elif isinstance(item, str):
+            if not re.fullmatch(r"\d+", item):
+                raise ValueError(
+                    f"Invalid preview frame timestamp {item!r}; expected non-negative integer ms"
+                )
+            ms = int(item)
+        else:
+            raise ValueError(
+                f"Invalid preview frame timestamp {item!r}; expected non-negative integer ms"
+            )
+        if ms < 0:
+            raise ValueError(f"Preview frame timestamp must be >= 0, got {ms}")
+        validated.append(ms)
+    return validated
+
+
+def _validate_contact_sheet(contact_sheet: str | tuple[int, int] | None) -> str | None:
+    """Validate contact-sheet grid specification (`<cols>x<rows>`)."""
+    if contact_sheet is None:
+        return None
+
+    if isinstance(contact_sheet, tuple):
+        if len(contact_sheet) != 2:
+            raise ValueError(
+                f"Invalid contact_sheet tuple {contact_sheet!r}; expected (cols, rows)"
+            )
+        cols, rows = contact_sheet
+        if (
+            isinstance(cols, bool)
+            or isinstance(rows, bool)
+            or not isinstance(cols, int)
+            or not isinstance(rows, int)
+        ):
+            raise ValueError(
+                f"Invalid contact_sheet dimensions {contact_sheet!r}; expected positive integers"
+            )
+    elif isinstance(contact_sheet, str):
+        match = _CONTACT_SHEET_RE.fullmatch(contact_sheet)
+        if not match:
+            raise ValueError(
+                f"Invalid contact_sheet {contact_sheet!r}; expected '<cols>x<rows>' (e.g. '3x2')"
+            )
+        cols, rows = int(match.group(1)), int(match.group(2))
+    else:
+        raise ValueError(f"Invalid contact_sheet type: {type(contact_sheet).__name__}")
+
+    if not (1 <= cols <= _MAX_CONTACT_SHEET_DIM and 1 <= rows <= _MAX_CONTACT_SHEET_DIM):
+        raise ValueError(
+            f"contact_sheet dimensions {cols}x{rows} out of bounds "
+            f"(1..{_MAX_CONTACT_SHEET_DIM} per axis)"
+        )
+    if cols * rows > _MAX_CONTACT_SHEET_CELLS:
+        raise ValueError(
+            f"contact_sheet cell count {cols * rows} exceeds maximum {_MAX_CONTACT_SHEET_CELLS}"
+        )
+    return f"{cols}x{rows}"
+
+
+def _write_json_atomic(target_path: Path, payload: dict[str, Any]) -> None:
+    """Atomically persist JSON payload via temp file + fsync + os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(payload, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        if tmp_path is not None:
+            with contextlib.suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _compute_render_timeout(
+    bundle_payload: dict[str, Any],
+    timeout_seconds: float | None,
+) -> float:
+    """Determine subprocess timeout (default 300s, scaled up for longform videos)."""
+    if timeout_seconds is not None:
+        if isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
+            raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds!r}")
+        return float(timeout_seconds)
+
+    raw_dur: Any = None
+    graph = bundle_payload.get("composition_graph")
+    if isinstance(graph, dict):
+        raw_dur = graph.get("total_duration_ms")
+    if raw_dur is None:
+        canvas = bundle_payload.get("canvas")
+        if isinstance(canvas, dict):
+            raw_dur = canvas.get("total_duration_ms")
+    if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur > 60_000:
+        scaled = (float(raw_dur) / 1000.0) * 5.0 + 120.0
+        return min(_MAX_RENDER_TIMEOUT_SECONDS, max(_DEFAULT_RENDER_TIMEOUT_SECONDS, scaled))
+    return _DEFAULT_RENDER_TIMEOUT_SECONDS
+
+
+def _build_chrome_subprocess_env(chrome_path: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    chrome_str = str(chrome_path)
+    env["PERSIANCRAFT_CHROME_BIN"] = chrome_str
+    env["CHROME_BIN"] = chrome_str
+    geteuid = getattr(os, "geteuid", None)
+    if callable(geteuid) and geteuid() == 0:
+        env.setdefault("PERSIANCRAFT_CHROME_NO_SANDBOX", "1")
+    return env
+
+
+def _collect_preview_images(output_path: Path, stdout_text: str) -> list[Path]:
+    """Collect non-empty generated preview/contact-sheet image paths from disk & stdout JSON."""
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        try:
+            resolved = p.resolve()
+        except OSError:
+            return
+        if resolved not in seen and resolved.is_file() and resolved.stat().st_size > 0:
+            seen.add(resolved)
+            candidates.append(resolved)
+
+    if output_path.is_file():
+        _add(output_path)
+    elif output_path.is_dir():
+        for child in sorted(output_path.iterdir()):
+            if child.suffix.lower() in _PREVIEW_IMAGE_EXTS:
+                _add(child)
+
+    if stdout_text.strip():
+        try:
+            parsed = json.loads(stdout_text.strip().splitlines()[-1])
+        except ValueError:
+            try:
+                parsed = json.loads(stdout_text)
+            except ValueError:
+                parsed = None
+        if isinstance(parsed, dict):
+            for key in ("output_path", "contact_sheet", "contact_sheet_path"):
+                val = parsed.get(key)
+                if isinstance(val, str) and val.strip():
+                    _add(Path(val))
+            for key in ("images", "frames", "output_paths", "preview_paths"):
+                seq = parsed.get(key)
+                if isinstance(seq, list):
+                    for item in seq:
+                        if isinstance(item, str) and item.strip():
+                            _add(Path(item))
+                        elif isinstance(item, dict):
+                            for subk in ("path", "output_path", "file"):
+                                subval = item.get(subk)
+                                if isinstance(subval, str) and subval.strip():
+                                    _add(Path(subval))
+    return candidates
 
 
 def _validate_frame_format(frame_format: str) -> str:
@@ -124,12 +408,35 @@ class Chrome158CdpFfmpegBackend:
             description="Renders deterministic frames via Chrome CDP and encodes MP4 via FFmpeg.",
         )
 
+    def _resolve_cdp_pipe_script(self) -> Path:
+        primary = self._settings.base_dir / "renderer" / "engine" / "cdp_pipe.mjs"
+        if primary.is_file():
+            return primary
+        fallback = Path(__file__).resolve().parents[3] / "renderer" / "engine" / "cdp_pipe.mjs"
+        return fallback if fallback.is_file() else primary
+
     def healthcheck(self) -> dict[str, Any]:
+        node_bin = shutil.which("node")
+        ffmpeg_bin = shutil.which("ffmpeg")
+        cdp_pipe_path = self._resolve_cdp_pipe_script()
+        chrome_path = resolve_chrome_binary()
+
+        node_ok = node_bin is not None
+        ffmpeg_ok = ffmpeg_bin is not None
+        cdp_pipe_ok = cdp_pipe_path.is_file()
+        chrome_ok = chrome_path is not None
+
         return {
-            "ok": True,
+            "ok": bool(node_ok and ffmpeg_ok),
             "default_profile": self.manifest.config.get("default_profile", "6gb_studio"),
             "ram_budget_mb": self.manifest.ram_budget_mb,
             "requires_subprocess": True,
+            "live_render_ready": bool(node_ok and ffmpeg_ok and cdp_pipe_ok and chrome_ok),
+            "chromium_available": chrome_ok,
+            "chromium_path": str(chrome_path) if chrome_path else None,
+            "node_available": node_ok,
+            "ffmpeg_available": ffmpeg_ok,
+            "cdp_pipe_available": cdp_pipe_ok,
         }
 
     def _load_profile(self, profile: str) -> dict[str, Any]:
@@ -313,6 +620,283 @@ class Chrome158CdpFfmpegBackend:
         if dry_run:
             cli_args.append("--dry-run")
         return cli_args
+
+    def execute_render_bundle(
+        self,
+        bundle_payload: dict[str, Any],
+        output_mp4: Path,
+        *,
+        bundle_path: Path | None = None,
+        audio_path: Path | None = None,
+        assets_root: Path | None = None,
+        profile: str | None = None,
+        audio_stream_copy: bool = False,
+        frame_format: str = "jpeg",
+        jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+        preset: str | None = None,
+        port: int = 0,
+        chrome_bin: str | None = None,
+        timeout_seconds: float | None = None,
+    ) -> dict[str, Any]:
+        """Atomically persist bundle JSON and execute live CDP -> FFmpeg MP4 render."""
+        effective_timeout = _compute_render_timeout(bundle_payload, timeout_seconds)
+        node_bin = shutil.which("node")
+        if not node_bin:
+            raise RuntimeError("Node.js binary ('node') is required for live CDP rendering")
+
+        cdp_pipe_path = self._resolve_cdp_pipe_script()
+        if not cdp_pipe_path.is_file():
+            raise RuntimeError(f"CDP render script not found: {cdp_pipe_path}")
+
+        chrome_path = resolve_chrome_binary(chrome_bin)
+        if chrome_path is None:
+            raise RuntimeError(
+                "No executable Chromium/Chrome binary found. Install Chromium or set "
+                "PERSIANCRAFT_CHROME_BIN / CHROME_PATH."
+            )
+
+        resolved_output = Path(output_mp4).resolve()
+        resolved_output.parent.mkdir(parents=True, exist_ok=True)
+        resolved_bundle = (
+            Path(bundle_path).resolve()
+            if bundle_path is not None
+            else (resolved_output.parent / "render_bundle.json")
+        )
+        _write_json_atomic(resolved_bundle, bundle_payload)
+
+        cli_args = self.build_cdp_pipe_cli_args(
+            resolved_bundle,
+            resolved_output,
+            profile=profile,
+            audio_path=audio_path,
+            assets_root=assets_root,
+            audio_stream_copy=audio_stream_copy,
+            frame_format=frame_format,
+            jpeg_quality=jpeg_quality,
+            preset=preset,
+            port=port,
+            dry_run=False,
+        )
+        cmd = [node_bin, str(cdp_pipe_path), *cli_args]
+        env = _build_chrome_subprocess_env(chrome_path)
+
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(  # noqa: S603
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=effective_timeout,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"Live CDP render timed out after {effective_timeout:.1f}s for {resolved_output}"
+            ) from exc
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+
+        if proc.returncode != 0:
+            stderr_tail = redact_secrets((proc.stderr or proc.stdout or "").strip()[-1500:])
+            raise RuntimeError(
+                f"Live CDP render failed with exit code {proc.returncode}: {stderr_tail}"
+            )
+
+        if not resolved_output.is_file() or resolved_output.stat().st_size <= 0:
+            raise RuntimeError(
+                f"Live CDP render exited 0 but produced missing/empty MP4: {resolved_output}"
+            )
+
+        return {
+            "output_mp4": str(resolved_output),
+            "bundle_path": str(resolved_bundle),
+            "bytes": resolved_output.stat().st_size,
+            "elapsed_ms": elapsed_ms,
+            "chrome_path": str(chrome_path),
+        }
+
+    def execute_preview_frames(
+        self,
+        bundle_payload: dict[str, Any],
+        output_path: Path,
+        *,
+        preview_frames: Sequence[int] | str | None = None,
+        contact_sheet: str | tuple[int, int] | None = None,
+        bundle_path: Path | None = None,
+        assets_root: Path | None = None,
+        frame_format: str = "jpeg",
+        jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+        port: int = 0,
+        chrome_bin: str | None = None,
+        timeout_seconds: float = _DEFAULT_PREVIEW_TIMEOUT_SECONDS,
+    ) -> dict[str, Any]:
+        """Render selected preview frames and/or a contact-sheet image via cdp_pipe.mjs."""
+        validated_timestamps = _validate_preview_timestamps(preview_frames)
+        validated_sheet = _validate_contact_sheet(contact_sheet)
+        if not validated_timestamps and validated_sheet is None:
+            raise ValueError("At least one of preview_frames or contact_sheet must be provided")
+
+        validated_format = _validate_frame_format(frame_format)
+        validated_quality = _validate_jpeg_quality(jpeg_quality)
+        if isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
+            raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds!r}")
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            raise RuntimeError("Node.js binary ('node') is required for preview frame rendering")
+
+        cdp_pipe_path = self._resolve_cdp_pipe_script()
+        if not cdp_pipe_path.is_file():
+            raise RuntimeError(f"CDP render script not found: {cdp_pipe_path}")
+
+        chrome_path = resolve_chrome_binary(chrome_bin)
+        if chrome_path is None:
+            raise RuntimeError(
+                "No executable Chromium/Chrome binary found. Install Chromium or set "
+                "PERSIANCRAFT_CHROME_BIN / CHROME_PATH."
+            )
+
+        resolved_output = Path(output_path).resolve()
+        if resolved_output.is_dir():
+            default_ext = ".png" if validated_format == "png" else ".jpg"
+            default_name = (
+                f"contact_sheet{default_ext}"
+                if validated_sheet is not None
+                else f"preview{default_ext}"
+            )
+            target_file = resolved_output / default_name
+        else:
+            resolved_output.parent.mkdir(parents=True, exist_ok=True)
+            target_file = resolved_output
+
+        resolved_bundle = (
+            Path(bundle_path).resolve()
+            if bundle_path is not None
+            else (target_file.parent / "preview_bundle.json")
+        )
+        _write_json_atomic(resolved_bundle, bundle_payload)
+
+        # cdp_pipe.mjs keeps --preview-frames and --contact-sheet separate per invocation.
+        invocations: list[tuple[list[str], Path]] = []
+        base_args: list[str] = [
+            "--bundle",
+            str(resolved_bundle),
+            "--frame-format",
+            validated_format,
+            "--jpeg-quality",
+            str(validated_quality),
+        ]
+        if port > 0:
+            base_args.extend(["--port", str(port)])
+        if assets_root is not None:
+            base_args.extend(["--assets-root", str(assets_root)])
+
+        if validated_timestamps and validated_sheet is not None:
+            preview_ext = target_file.suffix or (".png" if validated_format == "png" else ".jpg")
+            preview_target = target_file.with_name(f"{target_file.stem}_preview{preview_ext}")
+            invocations.append(
+                (
+                    [
+                        *base_args,
+                        "--output",
+                        str(preview_target),
+                        "--preview-frames",
+                        ",".join(str(ms) for ms in validated_timestamps),
+                    ],
+                    preview_target,
+                )
+            )
+            invocations.append(
+                (
+                    [
+                        *base_args,
+                        "--output",
+                        str(target_file),
+                        "--contact-sheet",
+                        validated_sheet,
+                    ],
+                    target_file,
+                )
+            )
+        elif validated_timestamps:
+            invocations.append(
+                (
+                    [
+                        *base_args,
+                        "--output",
+                        str(target_file),
+                        "--preview-frames",
+                        ",".join(str(ms) for ms in validated_timestamps),
+                    ],
+                    target_file,
+                )
+            )
+        else:
+            assert validated_sheet is not None
+            invocations.append(
+                (
+                    [
+                        *base_args,
+                        "--output",
+                        str(target_file),
+                        "--contact-sheet",
+                        validated_sheet,
+                    ],
+                    target_file,
+                )
+            )
+
+        env = _build_chrome_subprocess_env(chrome_path)
+        t0 = time.monotonic()
+        generated_images: list[Path] = []
+        seen_images: set[Path] = set()
+
+        for cli_args, inv_output in invocations:
+            cmd = [node_bin, str(cdp_pipe_path), *cli_args]
+            try:
+                proc = subprocess.run(  # noqa: S603
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=float(timeout_seconds),
+                    env=env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"Preview render timed out after {float(timeout_seconds):.1f}s for "
+                    f"{inv_output}"
+                ) from exc
+
+            if proc.returncode != 0:
+                stderr_tail = redact_secrets((proc.stderr or proc.stdout or "").strip()[-1500:])
+                raise RuntimeError(
+                    f"Preview render failed with exit code {proc.returncode}: {stderr_tail}"
+                )
+
+            for img in _collect_preview_images(inv_output, proc.stdout or ""):
+                if img not in seen_images:
+                    seen_images.add(img)
+                    generated_images.append(img)
+
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+
+        if not generated_images:
+            raise RuntimeError(
+                f"Preview render exited 0 but produced no image files at {target_file}"
+            )
+
+        total_bytes = sum(img.stat().st_size for img in generated_images)
+        return {
+            "output_path": str(target_file),
+            "bundle_path": str(resolved_bundle),
+            "images": [str(img) for img in generated_images],
+            "bytes": total_bytes,
+            "preview_frames": validated_timestamps,
+            "contact_sheet": validated_sheet,
+            "elapsed_ms": elapsed_ms,
+            "chrome_path": str(chrome_path),
+        }
 
     def build_chrome_sandbox_flags(self, render_port: int) -> list[str]:
         """Build hardened headless Chrome 158 flags pinned to localhost render server only."""
