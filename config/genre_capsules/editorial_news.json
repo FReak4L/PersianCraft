@@ -1,0 +1,30 @@
+{
+  "id": "editorial_news",
+  "name": "Editorial Noir News Dispatch",
+  "description": "Authoritative vertical news and investigative dispatch pairing Ken Burns documentary photography with bold editorial typography.",
+  "default_lang": "fa",
+  "default_aspect_ratio": "9:16",
+  "default_format_profile": "shorts",
+  "default_safe_zone_profile": "universal",
+  "default_style_pack_id": "editorial_noir_gold",
+  "default_tone_id": "newsreader_doc",
+  "default_scene_type": "photo_kenburns",
+  "recommended_scene_types": [
+    "photo_kenburns",
+    "kinetic_typo",
+    "split_compare"
+  ],
+  "default_transition_in": "crossfade",
+  "default_transition_ms": 220,
+  "require_hero_approval": true,
+  "beat_structure_hints": [
+    "breaking_hook",
+    "verified_evidence",
+    "context_quote",
+    "impact_outlook"
+  ],
+  "default_beat_duration_ms": 2600,
+  "extensions": {
+    "target_platforms": ["youtube_shorts", "instagram_reels"]
+  }
+}

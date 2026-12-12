@@ -10,7 +10,11 @@ from persiancraft.providers.aligner import (
     MmsOnnxQ8Aligner,
 )
 from persiancraft.providers.audio import FfmpegTwoPassAudioMaster
-from persiancraft.providers.director import InteractiveHandoffDirector, ManualEditorDirector
+from persiancraft.providers.director import (
+    InteractiveHandoffDirector,
+    ManualEditorDirector,
+    MarkdownVideoDirector,
+)
 from persiancraft.providers.export import MultiPlatformExportProvider
 from persiancraft.providers.media import (
     CommercialMattingProvider,
@@ -41,6 +45,7 @@ def register_builtin_plugins(
     builtin_plugins = [
         # 1. Director
         InteractiveHandoffDirector(),
+        MarkdownVideoDirector(),
         ManualEditorDirector(),
         # 2. Voice
         ElevenLabsRestVoiceProvider(settings=settings),

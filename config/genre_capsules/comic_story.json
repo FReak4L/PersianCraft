@@ -1,0 +1,30 @@
+{
+  "id": "comic_story",
+  "name": "Manhwa Ink Comic Story",
+  "description": "Dramatic vertical comic storytelling featuring high-contrast ink panels, expressive kinetic typography, and suspenseful narrative pacing.",
+  "default_lang": "fa",
+  "default_aspect_ratio": "9:16",
+  "default_format_profile": "shorts",
+  "default_safe_zone_profile": "universal",
+  "default_style_pack_id": "manhwa_ink_comic",
+  "default_tone_id": "suspense_dramatic",
+  "default_scene_type": "kinetic_typo",
+  "recommended_scene_types": [
+    "kinetic_typo",
+    "photo_kenburns",
+    "whiteboard_stroke"
+  ],
+  "default_transition_in": "zoom_through",
+  "default_transition_ms": 240,
+  "require_hero_approval": true,
+  "beat_structure_hints": [
+    "cold_open_twist",
+    "rising_panel",
+    "reveal_punch",
+    "cliffhanger_outro"
+  ],
+  "default_beat_duration_ms": 2500,
+  "extensions": {
+    "target_platforms": ["youtube_shorts", "instagram_reels", "tiktok"]
+  }
+}

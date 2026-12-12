@@ -1,0 +1,31 @@
+{
+  "id": "finance_data",
+  "name": "Fintech & Macro Data Briefing",
+  "description": "Widescreen 16:9 financial, market, and macroeconomic briefing powered by animated KPI charts, split comparisons, and steady documentary narration.",
+  "default_lang": "fa",
+  "default_aspect_ratio": "16:9",
+  "default_format_profile": "longform",
+  "default_safe_zone_profile": "youtube_16x9",
+  "default_style_pack_id": "fintech_terminal",
+  "default_tone_id": "newsreader_doc",
+  "default_scene_type": "data_kpi_chart",
+  "recommended_scene_types": [
+    "data_kpi_chart",
+    "split_compare",
+    "kinetic_typo"
+  ],
+  "default_transition_in": "crossfade",
+  "default_transition_ms": 260,
+  "require_hero_approval": true,
+  "beat_structure_hints": [
+    "headline_metric",
+    "macro_context",
+    "chart_deep_dive",
+    "comparison_split",
+    "actionable_summary"
+  ],
+  "default_beat_duration_ms": 3200,
+  "extensions": {
+    "target_platforms": ["youtube_16x9", "aparat_16x9"]
+  }
+}
