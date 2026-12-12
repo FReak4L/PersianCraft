@@ -227,3 +227,97 @@ def test_json_free_form_dicts_are_not_inspected() -> None:
         _json_spec(scene_props={"anything": 1}, puppet_state={"pose": "x"})
     )
     assert fixed["beats"][0]["scene_props"] == {"anything": 1}
+
+
+# --------------------------------------------------------------------------------------
+# Linter safety net for specs that bypassed the input boundary (persisted / legacy)
+# --------------------------------------------------------------------------------------
+
+
+def _lint_rules(**beat_overrides: object) -> dict[str, str]:
+    from persiancraft.compositor.linter import ProjectLinter
+    from persiancraft.core.domain import ProjectSpecV1
+
+    data = _json_spec(**beat_overrides)
+    report = ProjectLinter().lint(ProjectSpecV1.model_validate(data))
+    return {issue.rule_id: issue.message for issue in report.issues}
+
+
+def test_linter_warns_on_unknown_scene_with_suggestion() -> None:
+    rules = _lint_rules(scene_type="kinetic_typography")
+    assert "Did you mean 'kinetic_typo'" in rules["R22_UNKNOWN_SCENE_OR_TONE"]
+
+
+def test_linter_warns_on_unknown_tone_tag() -> None:
+    rules = _lint_rules(tone_tag="excited_hook")
+    assert "has no effect" in rules["R22_UNKNOWN_SCENE_OR_TONE"]
+
+
+def test_linter_warns_when_more_than_two_audio_tags() -> None:
+    rules = _lint_rules(tts_text="[excited] سلام [laughs] به [whispers] همه")
+    assert "R21_AUDIO_TAG_LIMIT" in rules
+
+
+def test_linter_audio_tag_in_caption_says_where_to_move_it() -> None:
+    rules = _lint_rules(display_text="[excited] سلام")
+    assert "Move it to tts_text" in rules["R05_CAPTION_AUDIO_TAGS"]
+
+
+def test_linter_reads_tone_id_written_by_video_md() -> None:
+    from persiancraft.compositor.linter import _extract_project_tone_id
+    from persiancraft.core.domain import ProjectSpecV1
+
+    data = _json_spec()
+    data["extensions"] = {"tone_id": "newsreader_doc"}
+    assert _extract_project_tone_id(ProjectSpecV1.model_validate(data)) == "newsreader_doc"
+
+
+# --------------------------------------------------------------------------------------
+# MCP boundary: repairs are reported back to the model, bad JSON is refused with a path
+# --------------------------------------------------------------------------------------
+
+
+async def test_mcp_reports_repairs_and_refuses_unknown_json_fields(tmp_path: Path) -> None:
+    from persiancraft.core.container import build_container
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.mcp_server import PersianCraftMcpToolset
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    toolset = PersianCraftMcpToolset(container)
+    try:
+        created = await toolset.project_create_or_update(
+            video_md=_md("- caption: كتاب ها"), project_id="weak_md"
+        )
+        assert created["ok"] is True
+        assert any("read as 'display'" in r for r in created["input_repairs"])
+        assert any("arabic_letters_or_digits_folded" in r for r in created["input_repairs"])
+
+        bad = await toolset.project_create_or_update(spec_json=_json_spec(scene_tpye="x"))
+        assert bad["ok"] is False
+        assert bad["error"]["code"] == "invalid_input"
+        assert "beats[0].scene_tpye" in bad["error"]["message"]
+        assert bad["error"]["details"]["hint"]
+
+        good = await toolset.project_create_or_update(spec_json=_json_spec(displayText="سلام"))
+        assert good["ok"] is False  # display_text also present -> duplicate alias is refused
+        fixed = _json_spec()
+        fixed["beats"][0]["duration"] = 3000  # type: ignore[index]
+        ok = await toolset.project_create_or_update(spec_json=fixed)
+        assert ok["ok"] is True
+        assert any("duration -> target_duration_ms" in r for r in ok["input_repairs"])
+    finally:
+        await container.aclose()

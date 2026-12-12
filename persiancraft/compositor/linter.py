@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import difflib
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from persiancraft.compositor.graph import CompositionGraphBuilder, resolve_effective_spec
+from persiancraft.core.capsules import REGISTERED_SCENE_TYPES
 from persiancraft.core.domain import (
     AdCampaignSpec,
     BrandKitSpec,
@@ -147,9 +149,15 @@ def _extract_declared_project_assets(spec: ProjectSpecV1) -> tuple[bool, set[str
     return has_declared, declared
 
 
+MAX_AUDIO_TAGS_PER_BEAT = 2
+
 def _extract_project_tone_id(spec: ProjectSpecV1) -> str | None:
-    raw = spec.extensions.get("tone_preset")
-    return raw.strip().lower() if isinstance(raw, str) and raw.strip() else None
+    """Project tone: VIDEO.md writes extensions.tone_id; older specs use tone_preset."""
+    for key in ("tone_id", "tone_preset"):
+        raw = spec.extensions.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().lower()
+    return None
 
 
 def _time_windows_overlap(
@@ -453,7 +461,7 @@ class ProjectLinter:
                         beat_id=beat.id,
                         message=(
                             f"Audio tag or IPA marker leaked into caption display_text "
-                            f"for beat '{beat.id}'."
+                            f"for beat '{beat.id}'. Move it to tts_text."
                         ),
                     )
                 )
@@ -469,6 +477,56 @@ class ProjectLinter:
                         beat_id=beat.id,
                         message=(
                             f"Beat '{beat.id}' has empty text after stripping audio/IPA tags."
+                        ),
+                    )
+                )
+
+            # R21: More than two audio tags per beat (ElevenLabs keeps at most two per block)
+            _, tts_tags = strip_audio_tags(beat.tts_text)
+            if len(tts_tags) > MAX_AUDIO_TAGS_PER_BEAT:
+                issues.append(
+                    LinterIssue(
+                        rule_id="R21_AUDIO_TAG_LIMIT",
+                        severity="WARN",
+                        beat_id=beat.id,
+                        message=(
+                            f"Beat '{beat.id}' has {len(tts_tags)} audio tags in tts_text; "
+                            f"only {MAX_AUDIO_TAGS_PER_BEAT} are used. Keep the most important "
+                            "ones."
+                        ),
+                    )
+                )
+
+            # R22: Unknown scene type (renderer would silently fall back) / unknown tone tag
+            if beat.scene_type not in REGISTERED_SCENE_TYPES:
+                close = difflib.get_close_matches(
+                    beat.scene_type, sorted(REGISTERED_SCENE_TYPES), n=1
+                )
+                tip = f" Did you mean '{close[0]}'?" if close else ""
+                issues.append(
+                    LinterIssue(
+                        rule_id="R22_UNKNOWN_SCENE_OR_TONE",
+                        severity="WARN",
+                        beat_id=beat.id,
+                        message=(
+                            f"Beat '{beat.id}' scene_type '{beat.scene_type}' is not a "
+                            f"registered scene; the renderer falls back to a default.{tip}"
+                        ),
+                    )
+                )
+            if beat.tone_tag and beat.tone_tag.strip().lower() not in PERSIAN_TONE_PRESETS:
+                close = difflib.get_close_matches(
+                    beat.tone_tag.strip().lower(), sorted(PERSIAN_TONE_PRESETS), n=1
+                )
+                tip = f" Did you mean '{close[0]}'?" if close else ""
+                issues.append(
+                    LinterIssue(
+                        rule_id="R22_UNKNOWN_SCENE_OR_TONE",
+                        severity="WARN",
+                        beat_id=beat.id,
+                        message=(
+                            f"Beat '{beat.id}' tone_tag '{beat.tone_tag}' is not a tone preset, "
+                            f"so it has no effect.{tip}"
                         ),
                     )
                 )

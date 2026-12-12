@@ -71,6 +71,19 @@ Each bullet is `- key: value`. Only these keys exist:
 | `photo_kenburns` | `headline`, `caption`, `credit` (images only via declared assets) |
 | `kinetic_typo` | `headline`, `text`, `highlight_words: [...]` |
 
+## What the parser repairs for you, and what it refuses
+
+Every repair is listed in `input_repairs` in the `project_create_or_update` result.
+
+| You wrote | Result |
+|---|---|
+| `- duration:`, `- caption:`, `- text:`, `- narration:`, `- scene:`, `- tone:`, `- transition:`, `- camera:`, `- props:` | read as the canonical key, reported |
+| `aspect:`, `style:`, `genre:` in frontmatter | read as `aspect_ratio`, `style_pack_id`, `capsule`, reported |
+| Arabic `ي` / `ك`, Arabic digits `٠-٩` (lang `fa`) | folded to `ی` / `ک` / `۰-۹`, reported |
+| `می شود`, `نمی دانم`, `کتاب ها`, `رنگ های` (lang `fa`) | half-space inserted, reported |
+| `tone_id` without `audio_config` | the tone's voice settings are applied (explicit values win) |
+| any other unknown key, scene or tone | refused with "Did you mean …?" and the allowed list |
+
 ## Writing rules that keep quality high
 
 1. Persian letters only: `ی` and `ک`, never Arabic `ي` / `ك`. Use the half-space (ZWNJ, U+200C) in words like `می‌شه`, `کتاب‌ها`.

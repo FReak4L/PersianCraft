@@ -9,7 +9,7 @@ write good Persian content, call the tools in order, and report only what the to
 | # | Call | You get | Go on when |
 |---|---|---|---|
 | 1 | `catalog_list(kind="capsules")` | capsule ids + what each one is for | you picked one capsule |
-| 2 | `project_create_or_update(video_md=..., capsule_id=...)` | `project_id`, normalized `video_md` | `ok` is true |
+| 2 | `project_create_or_update(video_md=..., capsule_id=...)` | `project_id`, normalized `video_md`, `input_repairs` | `ok` is true (read `input_repairs`; they were applied for you) |
 | 3 | `project_lint(project_id)` | `passed`, issues with `rule_id` / `severity` | `passed` is true (fix every ERROR, re-save, re-lint) |
 | 4 | `preview_contact_sheet(project_id)` | `contact_sheet_path` | you looked at the image and it matches the script |
 | 5 | `estimate_credits(project_id)` | `credits_estimated` (spends 0) | the user accepts the cost |
