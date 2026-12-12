@@ -15,10 +15,10 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
 
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 
 from persiancraft.compositor.graph import resolve_effective_spec
 from persiancraft.core.capsules import REGISTERED_SCENE_TYPES, list_genre_capsules
@@ -80,6 +80,90 @@ DEFAULT_MULTI_ASPECT_RATIOS: tuple[AspectRatio, ...] = ("9:16", "16:9", "1:1", "
 VALID_CATALOG_KINDS: frozenset[str] = frozenset(
     {"all", "themes", "capsules", "plugins", "tones", "scenes"}
 )
+
+FrameFormat = Literal["jpeg", "png"]
+JpegQuality = Annotated[int, Field(ge=1, le=100, description="JPEG quality 1-100.")]
+GridSize = Annotated[int, Field(ge=1, le=6, description="Grid cells per side, 1-6.")]
+PromoMult = Annotated[float, Field(ge=0.0, le=2.0, description="Credit promo multiplier 0-2.")]
+CreditBudget = Annotated[
+    int, Field(ge=0, description="Max uncached TTS credits this call may spend (0 = no spend).")
+]
+
+AGENT_WORKFLOW_INSTRUCTIONS = """\
+PersianCraft Studio turns a Persian script into a finished short video.
+Golden workflow (follow in order; every step is one tool call):
+1. catalog_list(kind="capsules") -> choose a genre capsule; it fixes style, scenes, timing and tone.
+2. project_create_or_update(video_md=..., capsule_id=...) -> write only the content.
+   VIDEO.md grammar + one example per capsule: resource persiancraft://docs/video-md.
+3. project_lint(project_id) -> fix every ERROR issue and repeat until passed is true.
+4. preview_contact_sheet(project_id) -> open contact_sheet_path and check the frames.
+5. estimate_credits(project_id) -> read credits_estimated (0 spend).
+6. approve_and_render(project_id, approve_hero=true, contact_sheet_path=<step 4 path>,
+   expected_max_credits=<credits_estimated>, execute_render=true) -> done only when
+   video_ready is true.
+Rules: never say a video is finished unless video_ready is true; quote tool output fields,
+never invent numbers; on any error read error.details.hint and follow it; never raise
+expected_max_credits above what the user approved.
+"""
+
+ERROR_HINTS: dict[str, str] = {
+    "hero_approval_required": (
+        "Call preview_contact_sheet(project_id), check the image, then call "
+        "approve_and_render(project_id, approve_hero=true, contact_sheet_path=<returned "
+        "contact_sheet_path>)."
+    ),
+    "contact_sheet_required": (
+        "Call preview_contact_sheet(project_id) first and pass the returned "
+        "contact_sheet_path; it must be an existing file inside the studio data directory."
+    ),
+    "expected_max_credits_exceeded": (
+        "Run estimate_credits(project_id). If the user accepts the cost, retry with "
+        "expected_max_credits >= credits_estimated."
+    ),
+    "linter_failed": (
+        "Run project_lint(project_id), fix every issue with severity ERROR (see rule_id and "
+        "message), save with project_create_or_update, and retry."
+    ),
+    "qa_critic_failed": (
+        "Read details.issues, fix the project (contrast, safe zones, caption length), lint "
+        "again and retry. Do not report success."
+    ),
+    "validation_error": (
+        "The input does not match the schema; fix the fields named in the message. Prefer "
+        "video_md over spec_json (see resource persiancraft://docs/video-md)."
+    ),
+    "invalid_input": (
+        "Fix the parameter named in the message. Use catalog_list to see valid capsule, "
+        "tone and scene ids."
+    ),
+    "project_not_found": (
+        "Create the project with project_create_or_update first, or check the project_id."
+    ),
+    "invalid_aspect_ratio": "Use one of: 9:16, 16:9, 1:1, 4:5.",
+    "invalid_aspect_ratios": "Pass a non-empty list using only: 9:16, 16:9, 1:1, 4:5.",
+    "kill_switch_active": ("Spending is disabled by the operator. Do not retry; tell the user."),
+    "quota_cap_exceeded": ("The credit cap is reached. Do not retry today; tell the user."),
+    "split_render_worker_required": (
+        "This studio renders on a separate worker: call approve_and_render with "
+        "execute_render=false; the render worker produces the MP4."
+    ),
+    "split_render_worker_blocked": (
+        "Local previews are disabled on this node; ask the operator to enable the preview "
+        "queue (enable_file_queue) or run previews on the render worker."
+    ),
+}
+
+
+def _hint_for(code: str, details: dict[str, Any]) -> str | None:
+    """Return a short, actionable next step for a known error code."""
+    if code == "expected_max_credits_exceeded":
+        estimated = details.get("credits_estimated")
+        if isinstance(estimated, int) and not isinstance(estimated, bool):
+            return (
+                f"This run needs {estimated} credits. If the user accepts the cost, retry with "
+                f"expected_max_credits={estimated}."
+            )
+    return ERROR_HINTS.get(code)
 
 
 # ---------------------------------------------------------------------------
@@ -289,6 +373,31 @@ def _validate_optional_aspect_ratio(
     return _coerce_aspect_ratio(aspect_ratio)
 
 
+class _ContactSheetRequiredError(ValueError):
+    """Hero approval was requested without a real, studio-produced contact sheet."""
+
+
+def _video_ready(rendered_mp4_path: Any, qa_passed: bool) -> bool:
+    """True only when QA passed and the rendered MP4 exists on disk with content."""
+    if not qa_passed or not isinstance(rendered_mp4_path, str) or not rendered_mp4_path:
+        return False
+    candidate = Path(rendered_mp4_path)
+    return candidate.is_file() and candidate.stat().st_size > 0
+
+
+def _render_next_action(*, dry_run: bool, execute_render: bool, video_ready: bool) -> str:
+    if video_ready:
+        return "done: video_ready is true; report rendered_mp4_path to the user."
+    if dry_run:
+        return "dry run only: nothing was spent or rendered; re-run with dry_run=false."
+    if not execute_render:
+        return (
+            "render bundle exported but no MP4 was produced: re-run with execute_render=true, "
+            "or let the split render worker render it. Do not report the video as finished."
+        )
+    return "no playable MP4 found: inspect render_output and retry; do not report success."
+
+
 class PersianCraftMcpToolset:
     """Thin 10-tool MCP wrapper delegating 100% of domain logic to StudioContainer & Runner."""
 
@@ -325,6 +434,11 @@ class PersianCraftMcpToolset:
         status_code: int = 400,
         details: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        merged_details = dict(details or {})
+        if "hint" not in merged_details:
+            hint = _hint_for(code, merged_details)
+            if hint is not None:
+                merged_details["hint"] = hint
         return redact_value(
             {
                 "ok": False,
@@ -332,10 +446,23 @@ class PersianCraftMcpToolset:
                     "code": code,
                     "status_code": status_code,
                     "message": redact_secrets(message),
-                    "details": details or {},
+                    "details": merged_details,
                 },
             }
         )
+
+    def _resolve_contact_sheet_path(self, contact_sheet_path: str | None) -> str:
+        """Require an existing contact-sheet file inside the studio data directory."""
+        if not isinstance(contact_sheet_path, str) or not contact_sheet_path.strip():
+            raise _ContactSheetRequiredError("approve_hero=true requires contact_sheet_path.")
+        data_root = self.container.settings.resolved_data_dir().resolve()
+        candidate = Path(contact_sheet_path.strip()).expanduser().resolve()
+        if not candidate.is_relative_to(data_root) or not candidate.is_file():
+            raise _ContactSheetRequiredError(
+                "contact_sheet_path must be an existing contact sheet produced by "
+                "preview_contact_sheet."
+            )
+        return str(candidate)
 
     def _exception_to_error(
         self,
@@ -344,6 +471,13 @@ class PersianCraftMcpToolset:
         extra_details: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         extra = dict(extra_details or {})
+        if isinstance(exc, _ContactSheetRequiredError):
+            return self._error_response(
+                "contact_sheet_required",
+                str(exc),
+                status_code=412,
+                details={"credits_spent": 0, **extra},
+            )
         if isinstance(exc, PipelineExecutionError):
             merged = {**extra, **exc.details}
             return self._error_response(
@@ -451,7 +585,26 @@ class PersianCraftMcpToolset:
         project_id: str | None = None,
         capsule_id: str | None = None,
     ) -> dict[str, Any]:
-        """Create or update a persisted ProjectSpecV1 from VIDEO.md or canonical JSON."""
+        """Create or update a project from VIDEO.md (preferred) or canonical JSON.
+
+        Args:
+            video_md: VIDEO.md text (frontmatter + "## Beat" sections). Preferred input;
+                grammar and examples: resource persiancraft://docs/video-md.
+            spec_json: Full ProjectSpecV1 JSON (object or string). Advanced; use only when
+                you already have a valid spec. Provide exactly one of video_md / spec_json.
+            project_id: Optional safe id ([A-Za-z0-9_-], <=64). Derived from the title if
+                omitted.
+            capsule_id: Genre capsule id from catalog_list(kind="capsules"), for example
+                "persian_explainer". It sets style, scene type, timing and tone.
+
+        Returns:
+            {ok, project_id, beat_count, genre_capsule_id, require_hero_approval,
+            hero_approved, video_md (normalized)}. Next step: project_lint(project_id).
+
+        Example:
+            project_create_or_update(video_md="---\\ntitle: ...\\n---\\n## Beat b1 [hook]\\n...",
+            capsule_id="persian_explainer")
+        """
         has_video_md = video_md is not None
         has_spec_json = spec_json is not None
         if has_video_md == has_spec_json:
@@ -515,7 +668,17 @@ class PersianCraftMcpToolset:
         *,
         aspect_ratio: AspectRatio | None = None,
     ) -> dict[str, Any]:
-        """Run the 18-rule deterministic ProjectLinter against a persisted project."""
+        """Check a saved project with the deterministic linter (no spend).
+
+        Args:
+            project_id: Id returned by project_create_or_update.
+            aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
+
+        Returns:
+            {ok, passed, qa_report{issues[{rule_id, severity, beat_id, message}]}}.
+            Fix every ERROR issue and lint again until passed is true. WARN issues are
+            advisory.
+        """
         try:
             validated_aspect = _validate_optional_aspect_ratio(aspect_ratio)
             spec, brand_kit, ad_campaign = await asyncio.to_thread(
@@ -552,7 +715,18 @@ class PersianCraftMcpToolset:
         promo_mult: float = 1.0,
         aspect_ratio: AspectRatio | None = None,
     ) -> dict[str, Any]:
-        """Estimate uncached TTS credits via zero-spend dry-run plus live ledger summary."""
+        """Estimate the TTS credits a live run would spend (dry run, spends nothing).
+
+        Args:
+            project_id: Id of a saved project.
+            promo_mult: Credit multiplier 0-2 (1.0 = list price).
+            aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
+
+        Returns:
+            {ok, credits_estimated, blocks_total, blocks_cached, credits_spent: 0,
+            qa_passed, ledger_summary}. Pass credits_estimated as expected_max_credits to
+            approve_and_render once the user accepts the cost.
+        """
         try:
             validated_aspect = _validate_optional_aspect_ratio(aspect_ratio)
             res = await self.runner.run(
@@ -591,10 +765,21 @@ class PersianCraftMcpToolset:
         *,
         timestamps_ms: list[int] | str = "0",
         aspect_ratio: AspectRatio | None = None,
-        frame_format: str = "jpeg",
-        jpeg_quality: int = 85,
+        frame_format: FrameFormat = "jpeg",
+        jpeg_quality: JpegQuality = 85,
     ) -> dict[str, Any]:
-        """Render or queue zero-credit still preview frames at requested millisecond offsets."""
+        """Render still preview frames at given times (no credit spend).
+
+        Args:
+            project_id: Id of a saved project.
+            timestamps_ms: Millisecond offsets as a list or comma string, e.g. "0,1500".
+            aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
+            frame_format: "jpeg" or "png".
+            jpeg_quality: 1-100.
+
+        Returns:
+            {ok, mode ("rendered" or "queued"), images[paths], credits_spent: 0}.
+        """
         try:
             validated_aspect = _validate_optional_aspect_ratio(aspect_ratio)
             parsed_ts = _validate_preview_timestamps(timestamps_ms)
@@ -620,13 +805,24 @@ class PersianCraftMcpToolset:
         self,
         project_id: str,
         *,
-        cols: int = 3,
-        rows: int = 2,
+        cols: GridSize = 3,
+        rows: GridSize = 2,
         aspect_ratio: AspectRatio | None = None,
-        frame_format: str = "jpeg",
-        jpeg_quality: int = 85,
+        frame_format: FrameFormat = "jpeg",
+        jpeg_quality: JpegQuality = 85,
     ) -> dict[str, Any]:
-        """Render or queue a zero-credit cols x rows hero contact sheet for visual approval."""
+        """Render the hero contact sheet used for visual approval (no credit spend).
+
+        Args:
+            project_id: Id of a saved project.
+            cols: Columns 1-6. rows: Rows 1-6 (max 24 cells).
+            aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
+            frame_format: "jpeg" or "png". jpeg_quality: 1-100.
+
+        Returns:
+            {ok, mode, contact_sheet_path, credits_spent: 0}. Look at the image, then pass
+            contact_sheet_path to approve_and_render(approve_hero=true, ...).
+        """
         try:
             validated_aspect = _validate_optional_aspect_ratio(aspect_ratio)
             if (
@@ -659,25 +855,52 @@ class PersianCraftMcpToolset:
         self,
         project_id: str,
         *,
-        approve_hero: bool = True,
+        approve_hero: bool = False,
         contact_sheet_path: str | None = None,
         note: str | None = None,
         dry_run: bool = False,
         execute_render: bool = False,
         aspect_ratio: AspectRatio | None = None,
-        expected_max_credits: int = 0,
-        promo_mult: float = 1.0,
+        expected_max_credits: CreditBudget = 0,
+        promo_mult: PromoMult = 1.0,
         include_clean_plate: bool = False,
         include_hook_ab: bool = False,
     ) -> dict[str, Any]:
-        """Optionally persist hero approval and run the full modular pipeline."""
+        """Approve the hero contact sheet (optional) and run the full pipeline.
+
+        Preconditions: project_lint passed; for capsules that need approval you looked at
+        preview_contact_sheet output; the user accepted the estimate_credits cost.
+
+        Args:
+            project_id: Id of a saved project.
+            approve_hero: Record approval of the hero contact sheet. Requires
+                contact_sheet_path from preview_contact_sheet. Default false.
+            contact_sheet_path: Path returned by preview_contact_sheet.
+            note: Optional approval note.
+            dry_run: true = plan only, no spend, no render.
+            execute_render: true = render the MP4 in this process. Leave false on split
+                deployments where a separate render worker produces the MP4.
+            aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
+            expected_max_credits: Max uncached credits this call may spend (0 = none).
+            promo_mult: Credit multiplier 0-2.
+            include_clean_plate / include_hook_ab: Extra deliverables.
+
+        Returns:
+            {ok, final_stage, qa_passed, credits_spent, rendered_mp4_path, video_ready,
+            next_action, ...}. The video is finished only when video_ready is true.
+
+        Example:
+            approve_and_render("my_project", approve_hero=true,
+            contact_sheet_path="<path>", expected_max_credits=420, execute_render=true)
+        """
         try:
             validated_aspect = _validate_optional_aspect_ratio(aspect_ratio)
             if approve_hero:
+                resolved_sheet = self._resolve_contact_sheet_path(contact_sheet_path)
                 await asyncio.to_thread(
                     self.runner.approve_hero,
                     project_id,
-                    contact_sheet_path=contact_sheet_path,
+                    contact_sheet_path=resolved_sheet,
                     note=note,
                 )
             res = await self.runner.run(
@@ -707,9 +930,14 @@ class PersianCraftMcpToolset:
             if candidate_bundle.is_file():
                 render_bundle_path = str(candidate_bundle)
 
+        video_ready = _video_ready(rendered_mp4_path, res.qa_passed)
         return redact_value(
             {
                 "ok": True,
+                "video_ready": video_ready,
+                "next_action": _render_next_action(
+                    dry_run=res.dry_run, execute_render=execute_render, video_ready=video_ready
+                ),
                 "job_id": res.job_id,
                 "project_id": res.project_id,
                 "final_stage": res.final_stage.value,
@@ -737,10 +965,26 @@ class PersianCraftMcpToolset:
         dry_run: bool = False,
         execute_render: bool = False,
         hero_approved: bool = False,
-        expected_max_credits: int = 0,
-        promo_mult: float = 1.0,
+        expected_max_credits: CreditBudget = 0,
+        promo_mult: PromoMult = 1.0,
     ) -> dict[str, Any]:
-        """Run pipeline sequentially across multiple aspect ratios reusing Audio CAS at 0 cr."""
+        """Render one project in several aspect ratios, reusing cached audio (0 extra credits).
+
+        Run approve_and_render first; later ratios reuse its audio cache.
+
+        Args:
+            project_id: Id of a saved project.
+            aspect_ratios: Subset of ["9:16", "16:9", "1:1", "4:5"] (default: all four).
+            dry_run: true = plan only. execute_render: true = render MP4s in this process.
+            hero_approved: Operator override that skips the hero gate. Leave false; approve
+                through approve_and_render(approve_hero=true, contact_sheet_path=...) instead.
+            expected_max_credits: Max uncached credits per run (0 = none).
+            promo_mult: Credit multiplier 0-2.
+
+        Returns:
+            {ok, runs[{aspect_ratio, final_stage, qa_passed, rendered_mp4_path,
+            video_ready}], all_videos_ready, next_action, total_credits_spent}.
+        """
         raw_ratios: Sequence[str] = (
             DEFAULT_MULTI_ASPECT_RATIOS if aspect_ratios is None else aspect_ratios
         )
@@ -822,6 +1066,7 @@ class PersianCraftMcpToolset:
                     "credits_estimated": res.credits_estimated,
                     "credits_spent": res.credits_spent,
                     "rendered_mp4_path": render_manifest.get("output_mp4"),
+                    "video_ready": _video_ready(render_manifest.get("output_mp4"), res.qa_passed),
                 }
             )
 
@@ -834,6 +1079,12 @@ class PersianCraftMcpToolset:
                 "total_credits_spent": total_credits_spent,
                 "total_blocks_cached": total_blocks_cached,
                 "total_blocks_synthesized": total_blocks_synthesized,
+                "all_videos_ready": bool(runs) and all(r["video_ready"] for r in runs),
+                "next_action": _render_next_action(
+                    dry_run=dry_run,
+                    execute_render=execute_render,
+                    video_ready=bool(runs) and all(r["video_ready"] for r in runs),
+                ),
                 "runs": runs,
             }
         )
@@ -844,7 +1095,15 @@ class PersianCraftMcpToolset:
         *,
         aspect_ratio: AspectRatio | None = None,
     ) -> dict[str, Any]:
-        """Compile CompositionGraphV1 and return multi-platform publish & NLE timeline summary."""
+        """Build the publish sheet (titles, tags, platform specs) and NLE timeline summary.
+
+        Args:
+            project_id: Id of a saved project.
+            aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
+
+        Returns:
+            {ok, platform_manifest, nle_timeline_summary{fps, width, height, beat_count}}.
+        """
         try:
             validated_aspect = _validate_optional_aspect_ratio(aspect_ratio)
             spec, brand_kit, ad_campaign = await asyncio.to_thread(
@@ -899,7 +1158,15 @@ class PersianCraftMcpToolset:
         *,
         kind: Literal["all", "themes", "capsules", "plugins", "tones", "scenes"] = "all",
     ) -> dict[str, Any]:
-        """List validated themes, genre capsules, registered plugins, Persian tones, and scenes."""
+        """List the valid ids you may use: capsules, themes, tones, scenes, plugins.
+
+        Args:
+            kind: "all", "capsules", "themes", "tones", "scenes" or "plugins".
+
+        Returns:
+            {ok, capsules[...], themes[...], tones[...], scenes[...], plugins[...]}.
+            Call this before writing VIDEO.md; never invent ids.
+        """
         if kind not in VALID_CATALOG_KINDS:
             return self._error_response(
                 "invalid_catalog_kind",
@@ -928,7 +1195,12 @@ class PersianCraftMcpToolset:
         return redact_value(payload)
 
     async def studio_health(self) -> dict[str, Any]:
-        """Return live plugin health, credit ledger summary, resources, and runtime profile."""
+        """Report studio health: plugins, credit ledger, kill switch, RAM/disk, runtime profile.
+
+        Returns:
+            {ok, kill_switch_active, ledger_summary, resources, plugins_health,
+            split_render_worker}. If kill_switch_active is true, do not attempt live runs.
+        """
         try:
             plugins_health = await asyncio.to_thread(self.container.registry.healthcheck_all)
             ledger_summary = await asyncio.to_thread(self._build_ledger_summary)
@@ -981,11 +1253,51 @@ def create_fastmcp_server(
                 "Install with: pip install 'persiancraft-studio[mcp]'"
             )
 
-    mcp = resolved_cls(name)
+    mcp = resolved_cls(
+        name, **_supported_kwargs(resolved_cls, instructions=AGENT_WORKFLOW_INSTRUCTIONS)
+    )
     for tool_name in TOOL_NAMES:
         method = getattr(toolset, tool_name)
         mcp.tool(name=tool_name)(method)
+    register_resource = getattr(mcp, "resource", None)
+    if callable(register_resource):
+        for uri, doc_name in AGENT_DOC_RESOURCES.items():
+            register_resource(uri)(_make_doc_reader(doc_name))
     return mcp
+
+
+AGENT_DOC_RESOURCES: dict[str, str] = {
+    "persiancraft://docs/agent-workflow": "agent_workflow.md",
+    "persiancraft://docs/video-md": "video_md.md",
+}
+
+
+def _supported_kwargs(target: Any, **candidates: Any) -> dict[str, Any]:
+    """Keep only keyword arguments the target callable accepts (optional-extra tolerant)."""
+    try:
+        params = inspect.signature(target).parameters
+    except (TypeError, ValueError):
+        return {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return dict(candidates)
+    return {k: v for k, v in candidates.items() if k in params}
+
+
+def load_agent_doc(doc_name: str) -> str:
+    """Return a packaged agent guide (persiancraft/agent_docs/<doc_name>)."""
+    allowed = set(AGENT_DOC_RESOURCES.values())
+    if doc_name not in allowed:
+        raise ValueError(f"Unknown agent doc {doc_name!r}; expected one of: {sorted(allowed)}")
+    return (Path(__file__).resolve().parent / "agent_docs" / doc_name).read_text(encoding="utf-8")
+
+
+def _make_doc_reader(doc_name: str) -> Callable[[], str]:
+    def _read_doc() -> str:
+        return load_agent_doc(doc_name)
+
+    _read_doc.__name__ = f"read_{doc_name.replace('.', '_')}"
+    _read_doc.__doc__ = f"PersianCraft agent guide: {doc_name}"
+    return _read_doc
 
 
 def _resolve_mcp_token(expected_token: str | None = None) -> str:
