@@ -23,11 +23,16 @@ def _validate_channel(value: int, name: str) -> int:
     return value
 
 
+_SRGB_LUT: tuple[float, ...] = tuple(
+    (c / 255.0) / 12.92
+    if (c / 255.0) <= 0.04045
+    else float((((c / 255.0) + 0.055) / 1.055) ** 2.4)
+    for c in range(256)
+)
+
+
 def _srgb_channel_to_linear(channel: int) -> float:
-    c = channel / 255.0
-    if c <= 0.04045:
-        return c / 12.92
-    return float(((c + 0.055) / 1.055) ** 2.4)
+    return _SRGB_LUT[channel]
 
 
 def _cie_lab_f(t: float) -> float:
@@ -217,30 +222,36 @@ def compute_temporal_variance_mask(
     rows = len(first)
     cols = len(first[0])
 
+    frame_count = len(frame_luma_grids)
+    mean_grid: list[list[float]] = [[0.0] * cols for _ in range(rows)]
+    m2_grid: list[list[float]] = [[0.0] * cols for _ in range(rows)]
+
     for f_idx, grid in enumerate(frame_luma_grids):
         if len(grid) != rows:
             raise ValueError(f"Frame {f_idx} row count {len(grid)} != expected {rows}")
+        inv_n = 1.0 / (f_idx + 1)
         for r_idx, row in enumerate(grid):
             if len(row) != cols:
                 raise ValueError(
                     f"Frame {f_idx} row {r_idx} col count {len(row)} != expected {cols}"
                 )
-            for val in row:
+            m_row = mean_grid[r_idx]
+            m2_row = m2_grid[r_idx]
+            for c_idx, val in enumerate(row):
                 if isinstance(val, bool) or not isinstance(val, (int, float)):
                     raise ValueError(f"Non-numeric luma value at frame {f_idx}: {val!r}")
-                if not math.isfinite(float(val)):
+                fv = float(val)
+                if not math.isfinite(fv):
                     raise ValueError(f"Non-finite luma value at frame {f_idx}: {val!r}")
+                delta = fv - m_row[c_idx]
+                new_mean = m_row[c_idx] + delta * inv_n
+                m_row[c_idx] = new_mean
+                m2_row[c_idx] += delta * (fv - new_mean)
 
-    frame_count = len(frame_luma_grids)
-    raw_variance_grid: list[list[float]] = []
-    for r in range(rows):
-        row_vars: list[float] = []
-        for c in range(cols):
-            series = [float(frame[r][c]) for frame in frame_luma_grids]
-            mean_val = sum(series) / frame_count
-            var_val = sum((v - mean_val) ** 2 for v in series) / frame_count
-            row_vars.append(var_val)
-        raw_variance_grid.append(row_vars)
+    inv_frames = 1.0 / frame_count
+    raw_variance_grid: list[list[float]] = [
+        [max(0.0, m2 * inv_frames) for m2 in m2_row] for m2_row in m2_grid
+    ]
 
     if rows >= 3:
         split1 = rows // 3

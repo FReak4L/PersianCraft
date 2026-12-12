@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 import time
+import weakref
 from collections.abc import Generator
-from contextlib import contextmanager
-from datetime import UTC, datetime
+from contextlib import contextmanager, suppress
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
 from persiancraft.core.security import redact_value
 
@@ -153,6 +155,17 @@ _MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (2, "v2_disclosure_records", _V2_MIGRATION_SQL),
 )
 
+_COMPOSITE_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_projects_status_updated
+    ON projects(status, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_ad_campaigns_enabled_updated
+    ON ad_campaigns(enabled, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_overlay_templates_type_updated
+    ON overlay_templates(layer_type, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_job_steps_job_updated_step
+    ON job_steps(job_id, updated_at ASC, step_key ASC);
+"""
+
 _PAIRED_MIGRATION_RE = re.compile(r"^(\d{4})_([A-Za-z0-9_-]+)\.(up|undo)\.sql$")
 
 
@@ -250,16 +263,50 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def _safe_close_conn(conn: sqlite3.Connection) -> None:
+    """Best-effort rollback and close for a retired or explicitly closed SQLite connection."""
+    with suppress(sqlite3.Error):
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+    with suppress(sqlite3.Error):
+        conn.close()
+
+
+class _ThreadConnHolder:
+    """Thread-local owner of a SQLite connection with automatic close on thread retirement."""
+
+    __slots__ = ("__weakref__", "_finalizer", "conn")
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self._finalizer = weakref.finalize(self, _safe_close_conn, conn)
+
+    def close(self) -> None:
+        """Close the owned connection eagerly and detach its GC finalizer (idempotent)."""
+        if self._finalizer.detach() is not None:
+            _safe_close_conn(self.conn)
+
+
 class Database:
     """WAL-enabled SQLite 3 persistence layer with forward-only migrations and online backups."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._local = threading.local()
+        self._conns_lock = threading.Lock()
+        self._live_holders: weakref.WeakSet[_ThreadConnHolder] = weakref.WeakSet()
+        self._conn_gen: int = 0
+        self._init_wal_mode()
         self._apply_migrations()
 
+    def _init_wal_mode(self) -> None:
+        """Enable WAL journal mode once during initialization (persisted in DB header)."""
+        conn = self._get_thread_conn()
+        conn.execute("PRAGMA journal_mode=WAL;")
+
     def connect(self) -> sqlite3.Connection:
-        """Open a configured SQLite connection in explicit-transaction mode."""
+        """Open a fresh configured SQLite connection in explicit-transaction mode."""
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=5.0,
@@ -267,26 +314,101 @@ class Database:
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA journal_size_limit=67108864;")
+        conn.execute("PRAGMA cache_size=-16000;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA mmap_size=67108864;")
         return conn
+
+    def _get_thread_conn(self) -> sqlite3.Connection:
+        """Return this thread's persistent SQLite connection, reopening transparently if closed."""
+        holder: _ThreadConnHolder | None = getattr(self._local, "holder", None)
+        if holder is not None and getattr(self._local, "gen", -1) == self._conn_gen:
+            try:
+                _ = holder.conn.in_transaction
+                return holder.conn
+            except sqlite3.ProgrammingError:
+                with self._conns_lock:
+                    self._live_holders.discard(holder)
+                holder.close()
+                self._local.holder = None
+                holder = None
+
+        if holder is not None:
+            with self._conns_lock:
+                self._live_holders.discard(holder)
+            holder.close()
+            self._local.holder = None
+
+        new_conn = self.connect()
+        new_holder = _ThreadConnHolder(new_conn)
+        with self._conns_lock:
+            self._live_holders.add(new_holder)
+            gen = self._conn_gen
+        self._local.holder = new_holder
+        self._local.gen = gen
+        return new_conn
+
+    @contextmanager
+    def read_connection(self) -> Generator[sqlite3.Connection]:
+        """Yield the thread-local SQLite connection without closing it."""
+        conn = self._get_thread_conn()
+        was_in_tx = conn.in_transaction
+        try:
+            yield conn
+        except Exception:
+            if not was_in_tx and conn.in_transaction:
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
+            raise
+
+    def close_all(self) -> None:
+        """Close all tracked thread-local SQLite connections cleanly (idempotent)."""
+        with self._conns_lock:
+            self._conn_gen += 1
+            holders = list(self._live_holders)
+            self._live_holders.clear()
+        local_holder: _ThreadConnHolder | None = getattr(self._local, "holder", None)
+        self._local.holder = None
+        self._local.gen = -1
+        for holder in holders:
+            holder.close()
+        if local_holder is not None:
+            local_holder.close()
 
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Generator[sqlite3.Connection]:
-        """Context manager executing SQL inside a DEFERRED or IMMEDIATE transaction."""
-        conn = self.connect()
+        """Context manager executing SQL inside a DEFERRED/IMMEDIATE transaction (or SAVEPOINT)."""
+        conn = self._get_thread_conn()
+        if conn.in_transaction:
+            sp_depth = int(getattr(self._local, "sp_depth", 0)) + 1
+            self._local.sp_depth = sp_depth
+            sp_name = f"pc_sp_{sp_depth}"
+            conn.execute(f"SAVEPOINT {sp_name}")
+            try:
+                yield conn
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except Exception:
+                with suppress(sqlite3.Error):
+                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                raise
+            finally:
+                self._local.sp_depth = sp_depth - 1
+            return
+
+        conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
         try:
-            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             yield conn
             conn.execute("COMMIT")
         except Exception:
             if conn.in_transaction:
-                conn.execute("ROLLBACK")
+                with suppress(sqlite3.Error):
+                    conn.execute("ROLLBACK")
             raise
-        finally:
-            conn.close()
 
     def _apply_migrations(self) -> None:
         with self.transaction(immediate=True) as conn:
@@ -331,6 +453,8 @@ class Database:
                     ON revoked_tokens(expires_at)
                 """
             )
+            for stmt in _split_sql_statements(_COMPOSITE_INDEX_SQL):
+                conn.execute(stmt)
 
     @staticmethod
     def discover_paired_migrations(migrations_dir: Path) -> list[dict[str, Any]]:
@@ -416,12 +540,9 @@ class Database:
         }
 
     def get_schema_version(self) -> int:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
             return int(row["v"]) if row and row["v"] is not None else 0
-        finally:
-            conn.close()
 
     # ------------------------------------------------------------------
     # Compliance Disclosure Records CRUD (YouTube write-only synthetic media)
@@ -476,15 +597,12 @@ class Database:
 
     def get_disclosure_record(self, project_id: str) -> dict[str, Any] | None:
         """Retrieve a persisted disclosure record by project_id."""
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute(
                 "SELECT * FROM disclosure_records WHERE project_id = ?",
                 (project_id,),
             ).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
     # ------------------------------------------------------------------
     # Projects CRUD
@@ -534,18 +652,14 @@ class Database:
             return dict(row)
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
     def list_projects(
         self, *, status: str | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             if status is not None:
                 rows = conn.execute(
                     "SELECT * FROM projects WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
@@ -557,8 +671,6 @@ class Database:
                     (limit,),
                 ).fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     def delete_project(self, project_id: str) -> bool:
         with self.transaction(immediate=True) as conn:
@@ -586,20 +698,14 @@ class Database:
             return dict(row)
 
     def get_brand_kit(self, kit_id: str) -> dict[str, Any] | None:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute("SELECT * FROM brand_kits WHERE id = ?", (kit_id,)).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
     def list_brand_kits(self) -> list[dict[str, Any]]:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             rows = conn.execute("SELECT * FROM brand_kits ORDER BY updated_at DESC").fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     def delete_brand_kit(self, kit_id: str) -> bool:
         with self.transaction(immediate=True) as conn:
@@ -636,16 +742,12 @@ class Database:
             return dict(row)
 
     def get_ad_campaign(self, campaign_id: str) -> dict[str, Any] | None:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute("SELECT * FROM ad_campaigns WHERE id = ?", (campaign_id,)).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
     def list_ad_campaigns(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             if enabled_only:
                 rows = conn.execute(
                     "SELECT * FROM ad_campaigns WHERE enabled = 1 ORDER BY updated_at DESC"
@@ -655,8 +757,6 @@ class Database:
                     "SELECT * FROM ad_campaigns ORDER BY updated_at DESC"
                 ).fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     def delete_ad_campaign(self, campaign_id: str) -> bool:
         with self.transaction(immediate=True) as conn:
@@ -693,18 +793,14 @@ class Database:
             return dict(row)
 
     def get_overlay_template(self, template_id: str) -> dict[str, Any] | None:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute(
                 "SELECT * FROM overlay_templates WHERE id = ?", (template_id,)
             ).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
     def list_overlay_templates(self, *, layer_type: str | None = None) -> list[dict[str, Any]]:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             if layer_type is not None:
                 rows = conn.execute(
                     "SELECT * FROM overlay_templates WHERE layer_type = ? ORDER BY updated_at DESC",
@@ -715,8 +811,6 @@ class Database:
                     "SELECT * FROM overlay_templates ORDER BY updated_at DESC"
                 ).fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     def delete_overlay_template(self, template_id: str) -> bool:
         with self.transaction(immediate=True) as conn:
@@ -758,16 +852,12 @@ class Database:
             return dict(row)
 
     def get_pron_entry(self, term: str) -> dict[str, Any] | None:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute("SELECT * FROM pron_dict WHERE term = ?", (term,)).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
     def list_pron_entries(self, *, lang: str | None = None) -> list[dict[str, Any]]:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             if lang is not None:
                 rows = conn.execute(
                     "SELECT * FROM pron_dict WHERE lang = ? ORDER BY term ASC",
@@ -776,8 +866,6 @@ class Database:
             else:
                 rows = conn.execute("SELECT * FROM pron_dict ORDER BY term ASC").fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     def delete_pron_entry(self, term: str) -> bool:
         with self.transaction(immediate=True) as conn:
@@ -819,12 +907,9 @@ class Database:
             return dict(row)
 
     def get_media_blob(self, sha256: str) -> dict[str, Any] | None:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute("SELECT * FROM media_blobs WHERE sha256 = ?", (sha256,)).fetchone()
             return dict(row) if row else None
-        finally:
-            conn.close()
 
     def touch_media_blob(self, sha256: str) -> None:
         with self.transaction(immediate=True) as conn:
@@ -872,15 +957,12 @@ class Database:
             return dict(row)
 
     def get_job_steps(self, job_id: str) -> list[dict[str, Any]]:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM job_steps WHERE job_id = ? ORDER BY updated_at ASC, step_key ASC",
                 (job_id,),
             ).fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     # ------------------------------------------------------------------
     # Analytics Snapshots CRUD
@@ -925,8 +1007,7 @@ class Database:
     def list_analytics_snapshots(
         self, project_id: str, *, limit: int = 50
     ) -> list[dict[str, Any]]:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             rows = conn.execute(
                 """
                 SELECT * FROM analytics_snapshots
@@ -937,8 +1018,6 @@ class Database:
                 (project_id, limit),
             ).fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
 
     # ------------------------------------------------------------------
     # System Flags & Audit Log
@@ -959,8 +1038,7 @@ class Database:
             )
 
     def get_flag(self, key: str, default: Any = None) -> Any:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute(
                 "SELECT value_json FROM system_flags WHERE key = ?",
                 (key,),
@@ -968,8 +1046,6 @@ class Database:
             if row is None:
                 return default
             return json.loads(row["value_json"])
-        finally:
-            conn.close()
 
     def append_audit_log(
         self,
@@ -999,15 +1075,25 @@ class Database:
             return dict(row)
 
     def list_audit_logs(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
                 (limit,),
             ).fetchall()
             return [dict(r) for r in rows]
-        finally:
-            conn.close()
+
+    def prune_old_logs(self, retention_days: int = 30) -> int:
+        """Delete audit_log rows older than `retention_days` and return deleted row count."""
+        if (
+            isinstance(retention_days, bool)
+            or not isinstance(retention_days, int)
+            or retention_days < 0
+        ):
+            raise ValueError("retention_days must be a non-negative integer")
+        cutoff_iso = (datetime.now(UTC) - timedelta(days=retention_days)).isoformat()
+        with self.transaction(immediate=True) as conn:
+            cur = conn.execute("DELETE FROM audit_log WHERE created_at < ?", (cutoff_iso,))
+            return int(cur.rowcount)
 
     # ------------------------------------------------------------------
     # Durable Session Token Revocation
@@ -1033,15 +1119,12 @@ class Database:
         if not nonce:
             return False
         ts = time.time() if now is None else float(now)
-        conn = self.connect()
-        try:
+        with self.read_connection() as conn:
             row = conn.execute(
                 "SELECT 1 FROM revoked_tokens WHERE nonce = ? AND expires_at > ?",
                 (nonce, ts),
             ).fetchone()
             return row is not None
-        finally:
-            conn.close()
 
     def prune_revoked_tokens(self, now: float | None = None) -> int:
         """Delete expired rows from revoked_tokens and return the number deleted."""
@@ -1055,20 +1138,47 @@ class Database:
     # ------------------------------------------------------------------
     def wal_checkpoint(
         self,
-        mode: Literal["PASSIVE", "FULL", "RESTART", "TRUNCATE"] = "TRUNCATE",
+        mode: str = "PASSIVE",
     ) -> tuple[int, int, int]:
         """Run PRAGMA wal_checkpoint(mode) and return (busy, log_frames, checkpointed_frames)."""
         valid_modes = {"PASSIVE", "FULL", "RESTART", "TRUNCATE"}
-        if mode not in valid_modes:
+        mode_norm = mode.strip().upper() if isinstance(mode, str) else ""
+        if mode_norm not in valid_modes:
             raise ValueError(f"Unsupported WAL checkpoint mode: {mode}")
-        conn = self.connect()
-        try:
-            row = conn.execute(f"PRAGMA wal_checkpoint({mode});").fetchone()
+        with self.read_connection() as conn:
+            row = conn.execute(f"PRAGMA wal_checkpoint({mode_norm});").fetchone()
             if row is None:
                 return (0, 0, 0)
             return (int(row[0]), int(row[1]), int(row[2]))
+
+    def backup_to(
+        self,
+        backup_path: Path,
+        *,
+        pages: int = 100,
+        sleep: float = 0.05,
+    ) -> Path:
+        """Create a chunked non-blocking online SQLite backup at `backup_path`."""
+        target = Path(backup_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        src_conn = self.connect()
+        dst_conn: sqlite3.Connection | None = None
+        try:
+            dst_conn = sqlite3.connect(str(target))
+            src_conn.backup(dst_conn, pages=pages, sleep=sleep)
+            dst_conn.close()
+            dst_conn = None
+            return target
+        except Exception:
+            if dst_conn is not None:
+                with suppress(sqlite3.Error):
+                    dst_conn.close()
+            with suppress(OSError):
+                target.unlink(missing_ok=True)
+            raise
         finally:
-            conn.close()
+            with suppress(sqlite3.Error):
+                src_conn.close()
 
     def online_backup(self, backup_dir: Path, *, retain_days: int = 7) -> Path:
         """Create a consistent online SQLite backup and rotate backups older than `retain_days`."""
@@ -1077,14 +1187,7 @@ class Database:
 
         stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
         backup_path = backup_dir / f"persiancraft-backup-{stamp}.db"
-
-        src_conn = self.connect()
-        dst_conn = sqlite3.connect(str(backup_path))
-        try:
-            src_conn.backup(dst_conn)
-        finally:
-            dst_conn.close()
-            src_conn.close()
+        self.backup_to(backup_path)
 
         # Rotate backups older than retain_days
         cutoff_epoch = time.time() - (retain_days * 86400)

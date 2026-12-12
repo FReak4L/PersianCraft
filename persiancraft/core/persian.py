@@ -63,6 +63,10 @@ _PERSIAN_FOLD_TABLE = str.maketrans(
 _ZALGO_COMBINING_RE = re.compile(
     r"([\u064b-\u065f\u0670\u0300-\u036f]{2})[\u064b-\u065f\u0670\u0300-\u036f]+"
 )
+_ZWNJ_SPACE_RE = re.compile(rf"[ \t\f\v]*{ZWNJ}(?:[ \t\f\v]*{ZWNJ})*[ \t\f\v]*")
+_HORIZ_SPACE_RE = re.compile(r"[ \t\f\v]+")
+_NEWLINE_SPACE_RE = re.compile(r" *\r?\n *")
+_EZAFE_SUFFIXES: tuple[str, ...] = ("\u0650", "\u0647\u0654", "\u06c0", f"\u0647{ZWNJ}\u06cc")
 
 # Forward-binding short Persian particles/prepositions (must not be orphaned at line end).
 FORWARD_PARTICLES: frozenset[str] = frozenset(
@@ -142,11 +146,11 @@ def normalize_persian(text: str) -> str:
     # Cap stacked Zalgo combining marks to at most 2 per base glyph (idempotent).
     out = _cap_combining_marks(out)
     # Collapse stray horizontal spaces around & between ZWNJs in a single idempotent pass.
-    out = re.sub(rf"[ \t\f\v]*{ZWNJ}(?:[ \t\f\v]*{ZWNJ})*[ \t\f\v]*", ZWNJ, out)
+    out = _ZWNJ_SPACE_RE.sub(ZWNJ, out)
     # Collapse horizontal ASCII whitespace (preserving NBSP \u00A0 and intentional newlines).
-    out = re.sub(r"[ \t\f\v]+", " ", out)
+    out = _HORIZ_SPACE_RE.sub(" ", out)
     # Trim regular spaces around newlines without removing NBSP.
-    out = re.sub(r" *\r?\n *", "\n", out)
+    out = _NEWLINE_SPACE_RE.sub("\n", out)
     return out.strip(" \t\r\n")
 
 
@@ -221,6 +225,7 @@ def bind_persian_orphans(text: str) -> str:
     if not text:
         return ""
 
+    norm_cache: dict[str, tuple[str, str]] = {}
     bound_lines: list[str] = []
     for line in text.split("\n"):
         tokens = [tok for tok in line.split(" ") if tok]
@@ -228,18 +233,26 @@ def bind_persian_orphans(text: str) -> str:
             bound_lines.append("".join(tokens))
             continue
 
-        norm_tokens = [normalize_persian(tok) for tok in tokens]
-        core_tokens = [_strip_edge_punct(nt) for nt in norm_tokens]
+        left = tokens[0]
+        cached_left = norm_cache.get(left)
+        if cached_left is None:
+            left_norm = normalize_persian(left)
+            left_core = _strip_edge_punct(left_norm)
+            norm_cache[left] = (left_norm, left_core)
+        else:
+            left_norm, left_core = cached_left
 
-        out_parts: list[str] = [tokens[0]]
-        for idx in range(len(tokens) - 1):
-            left = tokens[idx]
-            right = tokens[idx + 1]
+        out_parts: list[str] = [left]
+        for idx in range(1, len(tokens)):
+            right = tokens[idx]
+            cached_right = norm_cache.get(right)
+            if cached_right is None:
+                right_norm = normalize_persian(right)
+                right_core = _strip_edge_punct(right_norm)
+                norm_cache[right] = (right_norm, right_core)
+            else:
+                right_norm, right_core = cached_right
 
-            left_norm = norm_tokens[idx]
-            right_norm = norm_tokens[idx + 1]
-            left_core = core_tokens[idx]
-            right_core = core_tokens[idx + 1]
             left_ends_sentence = left.endswith(_SENTENCE_END_PUNCT)
 
             bind = not left_ends_sentence and (
@@ -247,8 +260,8 @@ def bind_persian_orphans(text: str) -> str:
                 or left_norm in VERBAL_PREFIXES
                 or right_core in BACKWARD_PARTICLES
                 or right_norm.startswith(VERBAL_PREFIXES)
-                or left_norm.endswith(("\u0650", "\u0647\u0654", "\u06c0", f"\u0647{ZWNJ}\u06cc"))
-                or left_core.endswith(("\u0650", "\u0647\u0654", "\u06c0", f"\u0647{ZWNJ}\u06cc"))
+                or left_norm.endswith(_EZAFE_SUFFIXES)
+                or (left_core != left_norm and left_core.endswith(_EZAFE_SUFFIXES))
                 or bool(_NUM_ONLY_RE.fullmatch(left_core))
                 or (
                     right_core in _BARE_LIGHT_VERBS
@@ -260,6 +273,7 @@ def bind_persian_orphans(text: str) -> str:
 
             out_parts.append(NBSP if bind else " ")
             out_parts.append(right)
+            left, left_norm, left_core = right, right_norm, right_core
 
         bound_lines.append("".join(out_parts))
 

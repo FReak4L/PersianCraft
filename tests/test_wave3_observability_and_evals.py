@@ -55,15 +55,17 @@ def _make_settings(tmp_path: Path) -> Settings:
 
 def test_structured_json_logging_contextvars_and_secret_redaction() -> None:
     buf = io.StringIO()
+    pkg_logger = logging.getLogger("persiancraft")
+    prev_propagate = pkg_logger.propagate
     logger = configure_structured_logging(level=logging.INFO, stream=buf)
-    # Calling configure_structured_logging twice must not duplicate structured handlers.
-    logger = configure_structured_logging(level=logging.INFO, stream=buf)
-    structured_handlers = [
-        h for h in logger.handlers if getattr(h, "_persiancraft_structured", False)
-    ]
-    assert len(structured_handlers) == 1
-
     try:
+        # Calling configure_structured_logging twice must not duplicate structured handlers.
+        logger = configure_structured_logging(level=logging.INFO, stream=buf)
+        structured_handlers = [
+            h for h in logger.handlers if getattr(h, "_persiancraft_structured", False)
+        ]
+        assert len(structured_handlers) == 1
+
         ctx_secret = "sk_" + "live_ctx_dummy_000"
         msg_secret = "sk_" + "live_msg_dummy"
         raw_key = "raw_" + "key_xyz"
@@ -110,6 +112,7 @@ def test_structured_json_logging_contextvars_and_secret_redaction() -> None:
         for handler in list(logger.handlers):
             if getattr(handler, "_persiancraft_structured", False):
                 logger.removeHandler(handler)
+        logger.propagate = prev_propagate
     assert get_log_context() == {}
 
 
@@ -327,6 +330,7 @@ def test_rtl_and_wcag_22_aa_structural_invariants() -> None:
 def test_create_app_initializes_structured_json_logging_once(tmp_path: Path) -> None:
     logger = logging.getLogger("persiancraft")
     saved_handlers = list(logger.handlers)
+    prev_propagate = logger.propagate
     for h in list(logger.handlers):
         logger.removeHandler(h)
     try:
@@ -343,6 +347,7 @@ def test_create_app_initializes_structured_json_logging_once(tmp_path: Path) -> 
             logger.removeHandler(h)
         for h in saved_handlers:
             logger.addHandler(h)
+        logger.propagate = prev_propagate
 
 
 def test_request_id_rejects_secret_patterns_and_matches_log_context(tmp_path: Path) -> None:
@@ -352,24 +357,34 @@ def test_request_id_rejects_secret_patterns_and_matches_log_context(tmp_path: Pa
     assert re.fullmatch(r"[0-9a-f]{16}", resolved)
 
     buf = io.StringIO()
+    pkg_logger = logging.getLogger("persiancraft")
+    saved_handlers = list(pkg_logger.handlers)
+    prev_propagate = pkg_logger.propagate
     logger = configure_structured_logging(level=logging.INFO, stream=buf)
-    app = create_app(_make_settings(tmp_path))
+    try:
+        app = create_app(_make_settings(tmp_path))
 
-    @app.get("/_test_log_corr")
-    def _log_corr() -> dict[str, str]:
-        log_structured_event(logger, logging.INFO, "corr_probe")
-        return {"ok": "1"}
+        @app.get("/_test_log_corr")
+        def _log_corr() -> dict[str, str]:
+            log_structured_event(logger, logging.INFO, "corr_probe")
+            return {"ok": "1"}
 
-    with TestClient(app) as client:
-        resp = client.get("/_test_log_corr", headers={"X-Request-Id": secret_like_id})
-        assert resp.status_code == 200
-        echoed_id = resp.headers["X-Request-Id"]
-        assert echoed_id != secret_like_id
+        with TestClient(app) as client:
+            resp = client.get("/_test_log_corr", headers={"X-Request-Id": secret_like_id})
+            assert resp.status_code == 200
+            echoed_id = resp.headers["X-Request-Id"]
+            assert echoed_id != secret_like_id
 
-    lines = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
-    probe = [item for item in lines if item.get("event") == "corr_probe"]
-    assert len(probe) == 1
-    assert probe[0]["request_id"] == echoed_id
+        lines = [json.loads(line) for line in buf.getvalue().splitlines() if line.strip()]
+        probe = [item for item in lines if item.get("event") == "corr_probe"]
+        assert len(probe) == 1
+        assert probe[0]["request_id"] == echoed_id
+    finally:
+        for h in list(logger.handlers):
+            logger.removeHandler(h)
+        for h in saved_handlers:
+            logger.addHandler(h)
+        logger.propagate = prev_propagate
 
 
 def test_streaming_response_keeps_active_requests_until_body_completes(tmp_path: Path) -> None:

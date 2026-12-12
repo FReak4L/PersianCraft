@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import stat
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
@@ -63,17 +65,16 @@ PAID_AD_LAYER_TYPES: frozenset[OverlayLayerType] = frozenset(
 LayerSource = Literal["brand_kit", "ad_campaign", "project", "beat", "system"]
 
 
-def load_safe_zones(config_path: Path | None = None) -> dict[str, RectPx]:
-    """Load safe-zone profiles from JSON if present, falling back to DEFAULT_SAFE_ZONES."""
+@lru_cache(maxsize=32)
+def _load_safe_zones_cached(
+    resolved_path_str: str,
+    mtime_ns: int,
+    size: int,
+) -> dict[str, RectPx]:
+    """Parse and validate safe-zone JSON keyed by (resolved_path_str, mtime_ns, size)."""
+    _ = (mtime_ns, size)
     zones = {name: rect.model_copy() for name, rect in DEFAULT_SAFE_ZONES.items()}
-    if config_path is None:
-        return zones
-
-    path = Path(config_path)
-    if not path.is_file():
-        return zones
-
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw = json.loads(Path(resolved_path_str).read_text(encoding="utf-8"))
     if isinstance(raw, dict):
         container = raw.get("profiles") or raw.get("safe_zones") or raw
         if isinstance(container, dict):
@@ -85,6 +86,23 @@ def load_safe_zones(config_path: Path | None = None) -> dict[str, RectPx]:
                 if {"x", "y", "width", "height"} <= set(rect_data.keys()):
                     zones[str(key)] = RectPx.model_validate(rect_data)
     return zones
+
+
+def load_safe_zones(config_path: Path | None = None) -> dict[str, RectPx]:
+    """Load safe-zone profiles from JSON if present, falling back to DEFAULT_SAFE_ZONES."""
+    if config_path is None:
+        return {name: rect.model_copy() for name, rect in DEFAULT_SAFE_ZONES.items()}
+
+    path = Path(config_path)
+    try:
+        st = path.stat()
+    except OSError:
+        return {name: rect.model_copy() for name, rect in DEFAULT_SAFE_ZONES.items()}
+    if not stat.S_ISREG(st.st_mode):
+        return {name: rect.model_copy() for name, rect in DEFAULT_SAFE_ZONES.items()}
+
+    cached = _load_safe_zones_cached(str(path.resolve()), st.st_mtime_ns, st.st_size)
+    return {name: rect.model_copy() for name, rect in cached.items()}
 
 
 def resolve_layer_rect(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from typing import Annotated, Any
@@ -132,7 +133,7 @@ async def stream_job_events(
     """Stream redacted JSON Server-Sent Events (SSE) for a job ID."""
     events = runner.get_job_events(job_id)
     if not events:
-        step_rows = container.db.get_job_steps(job_id)
+        step_rows = await asyncio.to_thread(container.db.get_job_steps, job_id)
         events = [
             redact_value(
                 {

@@ -253,6 +253,15 @@ class ProjectLinter:
                 False,
             )
         )
+        self._g2p_adapter: Any = None
+
+    def _get_g2p_adapter(self) -> Any:
+        """Lazily create and reuse a single PersianG2pTinyAdapter across beats and lint calls."""
+        if self._g2p_adapter is None:
+            from persiancraft.providers.persian_nlp.adapters import PersianG2pTinyAdapter
+
+            self._g2p_adapter = PersianG2pTinyAdapter(use_onnx=False)
+        return self._g2p_adapter
 
     def _check_hook_durations(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> None:
         """R01: First beat / hook duration <= max_hook_duration_ms."""
@@ -468,11 +477,7 @@ class ProjectLinter:
                         )
 
                 if strict_homographs and stripped_tts:
-                    from persiancraft.providers.persian_nlp.adapters import PersianG2pTinyAdapter
-
-                    bare_homographs = PersianG2pTinyAdapter(
-                        use_onnx=False
-                    ).detect_ambiguous_homographs(
+                    bare_homographs = self._get_g2p_adapter().detect_ambiguous_homographs(
                         beat.tts_text,
                         high_risk_only=True,
                     )

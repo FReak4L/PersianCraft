@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import logging
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -27,7 +30,7 @@ from persiancraft.api.routers import (
 from persiancraft.api.routers import (
     plugins as plugins_router,
 )
-from persiancraft.core.container import build_container
+from persiancraft.core.container import StudioContainer, build_container
 from persiancraft.core.observability import (
     MetricsRegistry,
     bind_log_context,
@@ -40,10 +43,19 @@ from persiancraft.core.observability import (
 from persiancraft.core.settings import Settings
 from persiancraft.web import INDEX_HTML, STATIC_DIR
 
+logger = logging.getLogger(__name__)
+
 
 def _resolve_static_dir() -> Path:
     STATIC_DIR.mkdir(parents=True, exist_ok=True)
     return STATIC_DIR
+
+
+async def _run_maintenance_tick(container: StudioContainer) -> None:
+    """Execute one non-blocking periodic maintenance cycle (SQLite PASSIVE WAL checkpoint)."""
+    wal_checkpoint = getattr(container.db, "wal_checkpoint", None)
+    if callable(wal_checkpoint):
+        await asyncio.to_thread(wal_checkpoint, "PASSIVE")
 
 
 _DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
@@ -141,10 +153,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
         ensure_structured_logging()
-        app.state.container = build_container(cfg)
-        app.state.container.cas.gc_unreferenced()
-        yield
-        app.state.container.db.wal_checkpoint()
+        container = build_container(cfg)
+        app.state.container = container
+        await asyncio.to_thread(container.cas.gc_unreferenced)
+
+        async def _periodic_maintenance() -> None:
+            interval_s = max(5.0, float(getattr(cfg, "maintenance_interval_seconds", 300.0)))
+            while True:
+                await asyncio.sleep(interval_s)
+                try:
+                    await _run_maintenance_tick(container)
+                except Exception:  # pragma: no cover - defensive background isolation
+                    logger.warning("Periodic WAL maintenance tick failed", exc_info=True)
+
+        maintenance_task = asyncio.create_task(
+            _periodic_maintenance(),
+            name="persiancraft-maintenance",
+        )
+        app.state.maintenance_task = maintenance_task
+        try:
+            yield
+        finally:
+            maintenance_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await maintenance_task
+            wal_checkpoint = getattr(container.db, "wal_checkpoint", None)
+            if callable(wal_checkpoint):
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(wal_checkpoint)
+            await container.aclose()
 
     is_prod = cfg.env == "production"
     app = FastAPI(
