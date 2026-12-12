@@ -331,11 +331,7 @@ class Database:
                 _ = holder.conn.in_transaction
                 return holder.conn
             except sqlite3.ProgrammingError:
-                with self._conns_lock:
-                    self._live_holders.discard(holder)
-                holder.close()
-                self._local.holder = None
-                holder = None
+                pass
 
         if holder is not None:
             with self._conns_lock:
@@ -410,17 +406,30 @@ class Database:
                     conn.execute("ROLLBACK")
             raise
 
+    @staticmethod
+    def _ensure_schema_migrations_table(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+
+    @staticmethod
+    def _sync_user_version(conn: sqlite3.Connection) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
+        ).fetchone()
+        version = int(row["v"]) if row else 0
+        conn.execute(f"PRAGMA user_version = {version};")
+        return version
+
     def _apply_migrations(self) -> None:
         with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    applied_at TEXT NOT NULL
-                )
-                """
-            )
+            self._ensure_schema_migrations_table(conn)
             rows = conn.execute("SELECT version FROM schema_migrations").fetchall()
             applied = {int(r["version"]) for r in rows}
 
@@ -434,11 +443,7 @@ class Database:
                     (version, name, utc_now_iso()),
                 )
 
-            max_row = conn.execute(
-                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
-            ).fetchone()
-            max_ver = int(max_row["v"]) if max_row else 0
-            conn.execute(f"PRAGMA user_version = {max_ver};")
+            self._sync_user_version(conn)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS revoked_tokens (
@@ -461,8 +466,10 @@ class Database:
         """Validate and return all paired .up.sql/.undo.sql migrations in `migrations_dir`."""
         return discover_paired_migrations(migrations_dir)
 
-    def apply_paired_migration(self, version: int, migrations_dir: Path) -> dict[str, Any]:
-        """Apply a validated paired migration inside BEGIN IMMEDIATE and update user_version."""
+    def _exec_paired_migration_direction(
+        self, version: int, migrations_dir: Path, *, direction: str
+    ) -> dict[str, Any]:
+        """Execute either 'up' or 'undo' for a validated paired migration inside BEGIN IMMEDIATE."""
         if not isinstance(version, int) or version < 1:
             raise ValueError("version must be a positive integer")
         entries = discover_paired_migrations(migrations_dir)
@@ -470,79 +477,66 @@ class Database:
         if target is None:
             raise ValueError(f"Migration version {version} not found in {migrations_dir}")
 
-        sql = Path(target["up_path"]).read_text(encoding="utf-8")
+        is_up = direction == "up"
+        sql = Path(target["up_path" if is_up else "undo_path"]).read_text(encoding="utf-8")
         with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    applied_at TEXT NOT NULL
-                )
-                """
-            )
+            self._ensure_schema_migrations_table(conn)
             for stmt in _split_sql_statements(sql):
                 conn.execute(stmt)
-            conn.execute(
-                "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) "
-                "VALUES (?, ?, ?)",
-                (version, target["name"], utc_now_iso()),
-            )
-            row = conn.execute(
-                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
-            ).fetchone()
-            new_ver = int(row["v"]) if row else version
-            conn.execute(f"PRAGMA user_version = {new_ver};")
+            if is_up:
+                conn.execute(
+                    "INSERT OR REPLACE INTO schema_migrations(version, name, applied_at) "
+                    "VALUES (?, ?, ?)",
+                    (version, target["name"], utc_now_iso()),
+                )
+            else:
+                conn.execute("DELETE FROM schema_migrations WHERE version = ?", (version,))
+            new_ver = self._sync_user_version(conn)
 
         return {
-            "action": "apply",
+            "action": "apply" if is_up else "rollback",
             "version": version,
             "name": target["name"],
             "user_version": new_ver,
-            "applied": True,
+            "applied" if is_up else "rolled_back": True,
         }
+
+    def apply_paired_migration(self, version: int, migrations_dir: Path) -> dict[str, Any]:
+        """Apply a validated paired migration inside BEGIN IMMEDIATE and update user_version."""
+        return self._exec_paired_migration_direction(version, migrations_dir, direction="up")
 
     def rollback_paired_migration(self, version: int, migrations_dir: Path) -> dict[str, Any]:
         """Roll back a validated paired migration inside BEGIN IMMEDIATE and update user_version."""
-        if not isinstance(version, int) or version < 1:
-            raise ValueError("version must be a positive integer")
-        entries = discover_paired_migrations(migrations_dir)
-        target = next((e for e in entries if e["version"] == version), None)
-        if target is None:
-            raise ValueError(f"Migration version {version} not found in {migrations_dir}")
-
-        sql = Path(target["undo_path"]).read_text(encoding="utf-8")
-        with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS schema_migrations (
-                    version INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    applied_at TEXT NOT NULL
-                )
-                """
-            )
-            for stmt in _split_sql_statements(sql):
-                conn.execute(stmt)
-            conn.execute("DELETE FROM schema_migrations WHERE version = ?", (version,))
-            row = conn.execute(
-                "SELECT COALESCE(MAX(version), 0) AS v FROM schema_migrations"
-            ).fetchone()
-            new_ver = int(row["v"]) if row else 0
-            conn.execute(f"PRAGMA user_version = {new_ver};")
-
-        return {
-            "action": "rollback",
-            "version": version,
-            "name": target["name"],
-            "user_version": new_ver,
-            "rolled_back": True,
-        }
+        return self._exec_paired_migration_direction(version, migrations_dir, direction="undo")
 
     def get_schema_version(self) -> int:
         with self.read_connection() as conn:
             row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
             return int(row["v"]) if row and row["v"] is not None else 0
+
+    def _fetch_one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        with self.read_connection() as conn:
+            row = conn.execute(sql, params).fetchone()
+            return dict(row) if row else None
+
+    def _fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        with self.read_connection() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def _delete_rows(self, sql: str, params: tuple[Any, ...]) -> bool:
+        with self.transaction(immediate=True) as conn:
+            return conn.execute(sql, params).rowcount > 0
+
+    def _upsert_and_fetch(
+        self,
+        write_sql: str,
+        write_params: tuple[Any, ...],
+        select_sql: str,
+        select_params: tuple[Any, ...],
+    ) -> dict[str, Any]:
+        with self.transaction(immediate=True) as conn:
+            conn.execute(write_sql, write_params)
+            return dict(conn.execute(select_sql, select_params).fetchone())
 
     # ------------------------------------------------------------------
     # Compliance Disclosure Records CRUD (YouTube write-only synthetic media)
@@ -558,51 +552,43 @@ class Database:
         submitted_at: str | None = None,
     ) -> dict[str, Any]:
         """Persist or update write-only YouTube/C2PA/EU Art. 50 disclosure metadata."""
-        now = utc_now_iso()
-        with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO disclosure_records(
-                    project_id,
-                    youtube_contains_synthetic_media,
-                    c2pa_applied,
-                    eu_ai_act_art50,
-                    external_video_id,
-                    submitted_at,
-                    updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(project_id) DO UPDATE SET
-                    youtube_contains_synthetic_media = excluded.youtube_contains_synthetic_media,
-                    c2pa_applied = excluded.c2pa_applied,
-                    eu_ai_act_art50 = excluded.eu_ai_act_art50,
-                    external_video_id = excluded.external_video_id,
-                    submitted_at = excluded.submitted_at,
-                    updated_at = excluded.updated_at
-                """,
-                (
-                    project_id,
-                    1 if youtube_contains_synthetic_media else 0,
-                    1 if c2pa_applied else 0,
-                    1 if eu_ai_act_art50 else 0,
-                    external_video_id,
-                    submitted_at,
-                    now,
-                ),
-            )
-            row = conn.execute(
-                "SELECT * FROM disclosure_records WHERE project_id = ?",
-                (project_id,),
-            ).fetchone()
-            return dict(row)
+        return self._upsert_and_fetch(
+            """
+            INSERT INTO disclosure_records(
+                project_id,
+                youtube_contains_synthetic_media,
+                c2pa_applied,
+                eu_ai_act_art50,
+                external_video_id,
+                submitted_at,
+                updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(project_id) DO UPDATE SET
+                youtube_contains_synthetic_media = excluded.youtube_contains_synthetic_media,
+                c2pa_applied = excluded.c2pa_applied,
+                eu_ai_act_art50 = excluded.eu_ai_act_art50,
+                external_video_id = excluded.external_video_id,
+                submitted_at = excluded.submitted_at,
+                updated_at = excluded.updated_at
+            """,
+            (
+                project_id,
+                1 if youtube_contains_synthetic_media else 0,
+                1 if c2pa_applied else 0,
+                1 if eu_ai_act_art50 else 0,
+                external_video_id,
+                submitted_at,
+                utc_now_iso(),
+            ),
+            "SELECT * FROM disclosure_records WHERE project_id = ?",
+            (project_id,),
+        )
 
     def get_disclosure_record(self, project_id: str) -> dict[str, Any] | None:
         """Retrieve a persisted disclosure record by project_id."""
-        with self.read_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM disclosure_records WHERE project_id = ?",
-                (project_id,),
-            ).fetchone()
-            return dict(row) if row else None
+        return self._fetch_one(
+            "SELECT * FROM disclosure_records WHERE project_id = ?", (project_id,)
+        )
 
     # ------------------------------------------------------------------
     # Projects CRUD
@@ -648,69 +634,54 @@ class Database:
                     now,
                 ),
             )
-            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-            return dict(row)
+            return dict(
+                conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+            )
 
     def get_project(self, project_id: str) -> dict[str, Any] | None:
-        with self.read_connection() as conn:
-            row = conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
-            return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM projects WHERE id = ?", (project_id,))
 
     def list_projects(
         self, *, status: str | None = None, limit: int = 100
     ) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            if status is not None:
-                rows = conn.execute(
-                    "SELECT * FROM projects WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM projects ORDER BY updated_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-            return [dict(r) for r in rows]
+        if status is not None:
+            return self._fetch_all(
+                "SELECT * FROM projects WHERE status = ? ORDER BY updated_at DESC LIMIT ?",
+                (status, limit),
+            )
+        return self._fetch_all(
+            "SELECT * FROM projects ORDER BY updated_at DESC LIMIT ?", (limit,)
+        )
 
     def delete_project(self, project_id: str) -> bool:
-        with self.transaction(immediate=True) as conn:
-            cur = conn.execute("DELETE FROM projects WHERE id = ?", (project_id,))
-            return cur.rowcount > 0
+        return self._delete_rows("DELETE FROM projects WHERE id = ?", (project_id,))
 
     # ------------------------------------------------------------------
     # Brand Kits CRUD
     # ------------------------------------------------------------------
     def upsert_brand_kit(self, kit_id: str, name: str, spec_json: str) -> dict[str, Any]:
-        now = utc_now_iso()
-        with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO brand_kits(id, name, spec_json, updated_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    spec_json = excluded.spec_json,
-                    updated_at = excluded.updated_at
-                """,
-                (kit_id, name, spec_json, now),
-            )
-            row = conn.execute("SELECT * FROM brand_kits WHERE id = ?", (kit_id,)).fetchone()
-            return dict(row)
+        return self._upsert_and_fetch(
+            """
+            INSERT INTO brand_kits(id, name, spec_json, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                spec_json = excluded.spec_json,
+                updated_at = excluded.updated_at
+            """,
+            (kit_id, name, spec_json, utc_now_iso()),
+            "SELECT * FROM brand_kits WHERE id = ?",
+            (kit_id,),
+        )
 
     def get_brand_kit(self, kit_id: str) -> dict[str, Any] | None:
-        with self.read_connection() as conn:
-            row = conn.execute("SELECT * FROM brand_kits WHERE id = ?", (kit_id,)).fetchone()
-            return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM brand_kits WHERE id = ?", (kit_id,))
 
     def list_brand_kits(self) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            rows = conn.execute("SELECT * FROM brand_kits ORDER BY updated_at DESC").fetchall()
-            return [dict(r) for r in rows]
+        return self._fetch_all("SELECT * FROM brand_kits ORDER BY updated_at DESC")
 
     def delete_brand_kit(self, kit_id: str) -> bool:
-        with self.transaction(immediate=True) as conn:
-            cur = conn.execute("DELETE FROM brand_kits WHERE id = ?", (kit_id,))
-            return cur.rowcount > 0
+        return self._delete_rows("DELETE FROM brand_kits WHERE id = ?", (kit_id,))
 
     # ------------------------------------------------------------------
     # Ad Campaigns CRUD
@@ -723,45 +694,34 @@ class Database:
         enabled: bool,
         spec_json: str,
     ) -> dict[str, Any]:
-        now = utc_now_iso()
-        with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO ad_campaigns(id, name, sponsor_name, enabled, spec_json, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    sponsor_name = excluded.sponsor_name,
-                    enabled = excluded.enabled,
-                    spec_json = excluded.spec_json,
-                    updated_at = excluded.updated_at
-                """,
-                (campaign_id, name, sponsor_name, 1 if enabled else 0, spec_json, now),
-            )
-            row = conn.execute("SELECT * FROM ad_campaigns WHERE id = ?", (campaign_id,)).fetchone()
-            return dict(row)
+        return self._upsert_and_fetch(
+            """
+            INSERT INTO ad_campaigns(id, name, sponsor_name, enabled, spec_json, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                sponsor_name = excluded.sponsor_name,
+                enabled = excluded.enabled,
+                spec_json = excluded.spec_json,
+                updated_at = excluded.updated_at
+            """,
+            (campaign_id, name, sponsor_name, 1 if enabled else 0, spec_json, utc_now_iso()),
+            "SELECT * FROM ad_campaigns WHERE id = ?",
+            (campaign_id,),
+        )
 
     def get_ad_campaign(self, campaign_id: str) -> dict[str, Any] | None:
-        with self.read_connection() as conn:
-            row = conn.execute("SELECT * FROM ad_campaigns WHERE id = ?", (campaign_id,)).fetchone()
-            return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM ad_campaigns WHERE id = ?", (campaign_id,))
 
     def list_ad_campaigns(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            if enabled_only:
-                rows = conn.execute(
-                    "SELECT * FROM ad_campaigns WHERE enabled = 1 ORDER BY updated_at DESC"
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM ad_campaigns ORDER BY updated_at DESC"
-                ).fetchall()
-            return [dict(r) for r in rows]
+        if enabled_only:
+            return self._fetch_all(
+                "SELECT * FROM ad_campaigns WHERE enabled = 1 ORDER BY updated_at DESC"
+            )
+        return self._fetch_all("SELECT * FROM ad_campaigns ORDER BY updated_at DESC")
 
     def delete_ad_campaign(self, campaign_id: str) -> bool:
-        with self.transaction(immediate=True) as conn:
-            cur = conn.execute("DELETE FROM ad_campaigns WHERE id = ?", (campaign_id,))
-            return cur.rowcount > 0
+        return self._delete_rows("DELETE FROM ad_campaigns WHERE id = ?", (campaign_id,))
 
     # ------------------------------------------------------------------
     # Overlay Templates CRUD
@@ -773,49 +733,34 @@ class Database:
         layer_type: str,
         spec_json: str,
     ) -> dict[str, Any]:
-        now = utc_now_iso()
-        with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO overlay_templates(id, name, layer_type, spec_json, updated_at)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(id) DO UPDATE SET
-                    name = excluded.name,
-                    layer_type = excluded.layer_type,
-                    spec_json = excluded.spec_json,
-                    updated_at = excluded.updated_at
-                """,
-                (template_id, name, layer_type, spec_json, now),
-            )
-            row = conn.execute(
-                "SELECT * FROM overlay_templates WHERE id = ?", (template_id,)
-            ).fetchone()
-            return dict(row)
+        return self._upsert_and_fetch(
+            """
+            INSERT INTO overlay_templates(id, name, layer_type, spec_json, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                layer_type = excluded.layer_type,
+                spec_json = excluded.spec_json,
+                updated_at = excluded.updated_at
+            """,
+            (template_id, name, layer_type, spec_json, utc_now_iso()),
+            "SELECT * FROM overlay_templates WHERE id = ?",
+            (template_id,),
+        )
 
     def get_overlay_template(self, template_id: str) -> dict[str, Any] | None:
-        with self.read_connection() as conn:
-            row = conn.execute(
-                "SELECT * FROM overlay_templates WHERE id = ?", (template_id,)
-            ).fetchone()
-            return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM overlay_templates WHERE id = ?", (template_id,))
 
     def list_overlay_templates(self, *, layer_type: str | None = None) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            if layer_type is not None:
-                rows = conn.execute(
-                    "SELECT * FROM overlay_templates WHERE layer_type = ? ORDER BY updated_at DESC",
-                    (layer_type,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM overlay_templates ORDER BY updated_at DESC"
-                ).fetchall()
-            return [dict(r) for r in rows]
+        if layer_type is not None:
+            return self._fetch_all(
+                "SELECT * FROM overlay_templates WHERE layer_type = ? ORDER BY updated_at DESC",
+                (layer_type,),
+            )
+        return self._fetch_all("SELECT * FROM overlay_templates ORDER BY updated_at DESC")
 
     def delete_overlay_template(self, template_id: str) -> bool:
-        with self.transaction(immediate=True) as conn:
-            cur = conn.execute("DELETE FROM overlay_templates WHERE id = ?", (template_id,))
-            return cur.rowcount > 0
+        return self._delete_rows("DELETE FROM overlay_templates WHERE id = ?", (template_id,))
 
     # ------------------------------------------------------------------
     # Pronunciation Dictionary CRUD
@@ -830,47 +775,37 @@ class Database:
         lang: str = "fa",
         notes: str | None = None,
     ) -> dict[str, Any]:
-        now = utc_now_iso()
-        with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO pron_dict(
-                    term, rule_type, replacement, alphabet, lang, notes, updated_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(term) DO UPDATE SET
-                    rule_type = excluded.rule_type,
-                    replacement = excluded.replacement,
-                    alphabet = excluded.alphabet,
-                    lang = excluded.lang,
-                    notes = excluded.notes,
-                    updated_at = excluded.updated_at
-                """,
-                (term, rule_type, replacement, alphabet, lang, notes, now),
+        return self._upsert_and_fetch(
+            """
+            INSERT INTO pron_dict(
+                term, rule_type, replacement, alphabet, lang, notes, updated_at
             )
-            row = conn.execute("SELECT * FROM pron_dict WHERE term = ?", (term,)).fetchone()
-            return dict(row)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(term) DO UPDATE SET
+                rule_type = excluded.rule_type,
+                replacement = excluded.replacement,
+                alphabet = excluded.alphabet,
+                lang = excluded.lang,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at
+            """,
+            (term, rule_type, replacement, alphabet, lang, notes, utc_now_iso()),
+            "SELECT * FROM pron_dict WHERE term = ?",
+            (term,),
+        )
 
     def get_pron_entry(self, term: str) -> dict[str, Any] | None:
-        with self.read_connection() as conn:
-            row = conn.execute("SELECT * FROM pron_dict WHERE term = ?", (term,)).fetchone()
-            return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM pron_dict WHERE term = ?", (term,))
 
     def list_pron_entries(self, *, lang: str | None = None) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            if lang is not None:
-                rows = conn.execute(
-                    "SELECT * FROM pron_dict WHERE lang = ? ORDER BY term ASC",
-                    (lang,),
-                ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM pron_dict ORDER BY term ASC").fetchall()
-            return [dict(r) for r in rows]
+        if lang is not None:
+            return self._fetch_all(
+                "SELECT * FROM pron_dict WHERE lang = ? ORDER BY term ASC", (lang,)
+            )
+        return self._fetch_all("SELECT * FROM pron_dict ORDER BY term ASC")
 
     def delete_pron_entry(self, term: str) -> bool:
-        with self.transaction(immediate=True) as conn:
-            cur = conn.execute("DELETE FROM pron_dict WHERE term = ?", (term,))
-            return cur.rowcount > 0
+        return self._delete_rows("DELETE FROM pron_dict WHERE term = ?", (term,))
 
     # ------------------------------------------------------------------
     # Media Blobs CRUD
@@ -886,30 +821,34 @@ class Database:
         pinned: bool = False,
         last_used_at: str | None = None,
     ) -> dict[str, Any]:
-        ts = last_used_at or utc_now_iso()
-        with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO media_blobs(
-                    sha256, kind, path, size_bytes, ref_count, pinned, last_used_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(sha256) DO UPDATE SET
-                    kind = excluded.kind,
-                    path = excluded.path,
-                    size_bytes = excluded.size_bytes,
-                    ref_count = excluded.ref_count,
-                    pinned = excluded.pinned,
-                    last_used_at = excluded.last_used_at
-                """,
-                (sha256, kind, path, size_bytes, ref_count, 1 if pinned else 0, ts),
-            )
-            row = conn.execute("SELECT * FROM media_blobs WHERE sha256 = ?", (sha256,)).fetchone()
-            return dict(row)
+        return self._upsert_and_fetch(
+            """
+            INSERT INTO media_blobs(
+                sha256, kind, path, size_bytes, ref_count, pinned, last_used_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sha256) DO UPDATE SET
+                kind = excluded.kind,
+                path = excluded.path,
+                size_bytes = excluded.size_bytes,
+                ref_count = excluded.ref_count,
+                pinned = excluded.pinned,
+                last_used_at = excluded.last_used_at
+            """,
+            (
+                sha256,
+                kind,
+                path,
+                size_bytes,
+                ref_count,
+                1 if pinned else 0,
+                last_used_at or utc_now_iso(),
+            ),
+            "SELECT * FROM media_blobs WHERE sha256 = ?",
+            (sha256,),
+        )
 
     def get_media_blob(self, sha256: str) -> dict[str, Any] | None:
-        with self.read_connection() as conn:
-            row = conn.execute("SELECT * FROM media_blobs WHERE sha256 = ?", (sha256,)).fetchone()
-            return dict(row) if row else None
+        return self._fetch_one("SELECT * FROM media_blobs WHERE sha256 = ?", (sha256,))
 
     def touch_media_blob(self, sha256: str) -> None:
         with self.transaction(immediate=True) as conn:
@@ -919,9 +858,7 @@ class Database:
             )
 
     def delete_media_blob(self, sha256: str) -> bool:
-        with self.transaction(immediate=True) as conn:
-            cur = conn.execute("DELETE FROM media_blobs WHERE sha256 = ?", (sha256,))
-            return cur.rowcount > 0
+        return self._delete_rows("DELETE FROM media_blobs WHERE sha256 = ?", (sha256,))
 
     # ------------------------------------------------------------------
     # Job Steps CRUD
@@ -934,35 +871,28 @@ class Database:
         idempotency_key: str,
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        now = utc_now_iso()
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False) if payload else None
-        with self.transaction(immediate=True) as conn:
-            conn.execute(
-                """
-                INSERT INTO job_steps(
-                    job_id, step_key, stage, idempotency_key, payload_json, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(job_id, step_key) DO UPDATE SET
-                    stage = excluded.stage,
-                    idempotency_key = excluded.idempotency_key,
-                    payload_json = excluded.payload_json,
-                    updated_at = excluded.updated_at
-                """,
-                (job_id, step_key, stage, idempotency_key, payload_json, now),
-            )
-            row = conn.execute(
-                "SELECT * FROM job_steps WHERE job_id = ? AND step_key = ?",
-                (job_id, step_key),
-            ).fetchone()
-            return dict(row)
+        return self._upsert_and_fetch(
+            """
+            INSERT INTO job_steps(
+                job_id, step_key, stage, idempotency_key, payload_json, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(job_id, step_key) DO UPDATE SET
+                stage = excluded.stage,
+                idempotency_key = excluded.idempotency_key,
+                payload_json = excluded.payload_json,
+                updated_at = excluded.updated_at
+            """,
+            (job_id, step_key, stage, idempotency_key, payload_json, utc_now_iso()),
+            "SELECT * FROM job_steps WHERE job_id = ? AND step_key = ?",
+            (job_id, step_key),
+        )
 
     def get_job_steps(self, job_id: str) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM job_steps WHERE job_id = ? ORDER BY updated_at ASC, step_key ASC",
-                (job_id,),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        return self._fetch_all(
+            "SELECT * FROM job_steps WHERE job_id = ? ORDER BY updated_at ASC, step_key ASC",
+            (job_id,),
+        )
 
     # ------------------------------------------------------------------
     # Analytics Snapshots CRUD
@@ -998,26 +928,24 @@ class Database:
                     ts,
                 ),
             )
-            row = conn.execute(
-                "SELECT * FROM analytics_snapshots WHERE id = ?",
-                (cur.lastrowid,),
-            ).fetchone()
-            return dict(row)
+            return dict(
+                conn.execute(
+                    "SELECT * FROM analytics_snapshots WHERE id = ?", (cur.lastrowid,)
+                ).fetchone()
+            )
 
     def list_analytics_snapshots(
         self, project_id: str, *, limit: int = 50
     ) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM analytics_snapshots
-                WHERE project_id = ?
-                ORDER BY captured_at DESC
-                LIMIT ?
-                """,
-                (project_id, limit),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        return self._fetch_all(
+            """
+            SELECT * FROM analytics_snapshots
+            WHERE project_id = ?
+            ORDER BY captured_at DESC
+            LIMIT ?
+            """,
+            (project_id, limit),
+        )
 
     # ------------------------------------------------------------------
     # System Flags & Audit Log
@@ -1038,14 +966,8 @@ class Database:
             )
 
     def get_flag(self, key: str, default: Any = None) -> Any:
-        with self.read_connection() as conn:
-            row = conn.execute(
-                "SELECT value_json FROM system_flags WHERE key = ?",
-                (key,),
-            ).fetchone()
-            if row is None:
-                return default
-            return json.loads(row["value_json"])
+        row = self._fetch_one("SELECT value_json FROM system_flags WHERE key = ?", (key,))
+        return default if row is None else json.loads(row["value_json"])
 
     def append_audit_log(
         self,
@@ -1068,19 +990,14 @@ class Database:
                 """,
                 (actor, action, target, detail_json, now),
             )
-            row = conn.execute(
-                "SELECT * FROM audit_log WHERE id = ?",
-                (cur.lastrowid,),
-            ).fetchone()
-            return dict(row)
+            return dict(
+                conn.execute("SELECT * FROM audit_log WHERE id = ?", (cur.lastrowid,)).fetchone()
+            )
 
     def list_audit_logs(self, *, limit: int = 100) -> list[dict[str, Any]]:
-        with self.read_connection() as conn:
-            rows = conn.execute(
-                "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
-            return [dict(r) for r in rows]
+        return self._fetch_all(
+            "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
+        )
 
     def prune_old_logs(self, retention_days: int = 30) -> int:
         """Delete audit_log rows older than `retention_days` and return deleted row count."""

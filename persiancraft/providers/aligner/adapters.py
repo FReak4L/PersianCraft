@@ -406,6 +406,49 @@ def _raw_alignment_end_ms(raw_alignment: dict[str, Any]) -> int | None:
     return end_ms if end_ms >= 0 else None
 
 
+def _build_aligned_timeline(
+    source_aligner: str,
+    display_text: str,
+    parsed_words: list[dict[str, Any]],
+    known_duration_ms: int | None,
+) -> WordTimelineV1:
+    """Map aligned spoken words onto display tokens while preserving spoken-only tails."""
+    words, crosswalk = _map_crosswalk_to_display(display_text, parsed_words)
+    total_ms = _resolve_aligned_duration_ms(known_duration_ms, parsed_words, words)
+    return WordTimelineV1(
+        source_aligner=source_aligner,
+        total_duration_ms=total_ms,
+        words=words,
+        token_crosswalk=crosswalk,
+    )
+
+
+def _build_fallback_timeline(
+    source_aligner: str,
+    display_text: str,
+    *,
+    known_duration_ms: int | None = None,
+    drift_fallback: bool = False,
+) -> WordTimelineV1:
+    """Build a weighted fallback WordTimelineV1 with deterministic token crosswalk."""
+    fallback_words = _uniform_fallback_words(display_text, total_duration_ms=known_duration_ms)
+    total_ms = (
+        known_duration_ms
+        if known_duration_ms is not None and known_duration_ms > 0
+        else (fallback_words[-1].end_ms if fallback_words else 0)
+    )
+    extra: dict[str, Any] = {"drift_fallback": True} if drift_fallback else {}
+    return WordTimelineV1(
+        source_aligner=f"{source_aligner}:drift_fallback" if drift_fallback else source_aligner,
+        total_duration_ms=total_ms,
+        words=fallback_words,
+        token_crosswalk=[
+            {"tts_index": i, "tts_word": w.word, "display_word": w.display_word, **extra}
+            for i, w in enumerate(fallback_words)
+        ],
+    )
+
+
 class ElevenLabsNativeAligner:
     """Zero-overhead aligner turning ElevenLabs character timestamps into WordTimelineV1."""
 
@@ -458,52 +501,18 @@ class ElevenLabsNativeAligner:
                 duration_ok = True
             alignment_ok = words_valid and duration_ok
             if alignment_ok:
-                words, crosswalk = _map_crosswalk_to_display(display_text, parsed)
-                total_ms = _resolve_aligned_duration_ms(known_duration_ms, parsed, words)
-                return WordTimelineV1(
-                    source_aligner=self.manifest.id,
-                    total_duration_ms=total_ms,
-                    words=words,
-                    token_crosswalk=crosswalk,
+                return _build_aligned_timeline(
+                    self.manifest.id, display_text, parsed, known_duration_ms
                 )
-
-            fallback_words = _uniform_fallback_words(
-                display_text, total_duration_ms=known_duration_ms
-            )
-            total_ms = (
-                known_duration_ms
-                if known_duration_ms is not None and known_duration_ms > 0
-                else (fallback_words[-1].end_ms if fallback_words else 0)
-            )
-            return WordTimelineV1(
-                source_aligner=f"{self.manifest.id}:drift_fallback",
-                total_duration_ms=total_ms,
-                words=fallback_words,
-                token_crosswalk=[
-                    {
-                        "tts_index": i,
-                        "tts_word": w.word,
-                        "display_word": w.display_word,
-                        "drift_fallback": True,
-                    }
-                    for i, w in enumerate(fallback_words)
-                ],
+            return _build_fallback_timeline(
+                self.manifest.id,
+                display_text,
+                known_duration_ms=known_duration_ms,
+                drift_fallback=True,
             )
 
-        fallback_words = _uniform_fallback_words(display_text, total_duration_ms=known_duration_ms)
-        total_ms = (
-            known_duration_ms
-            if known_duration_ms is not None and known_duration_ms > 0
-            else (fallback_words[-1].end_ms if fallback_words else 0)
-        )
-        return WordTimelineV1(
-            source_aligner=self.manifest.id,
-            total_duration_ms=total_ms,
-            words=fallback_words,
-            token_crosswalk=[
-                {"tts_index": i, "tts_word": w.word, "display_word": w.display_word}
-                for i, w in enumerate(fallback_words)
-            ],
+        return _build_fallback_timeline(
+            self.manifest.id, display_text, known_duration_ms=known_duration_ms
         )
 
 
@@ -633,29 +642,12 @@ class FasterWhisperStableTsAligner:
             raw_items = self._extract_raw_word_items(raw_alignment)
             parsed = self._normalize_word_items(raw_items)
             if parsed:
-                words, crosswalk = _map_crosswalk_to_display(display_text, parsed)
-                total_ms = _resolve_aligned_duration_ms(known_duration_ms, parsed, words)
-                return WordTimelineV1(
-                    source_aligner=self.manifest.id,
-                    total_duration_ms=total_ms,
-                    words=words,
-                    token_crosswalk=crosswalk,
+                return _build_aligned_timeline(
+                    self.manifest.id, display_text, parsed, known_duration_ms
                 )
 
-        fallback_words = _uniform_fallback_words(display_text, total_duration_ms=known_duration_ms)
-        total_ms = (
-            known_duration_ms
-            if known_duration_ms is not None and known_duration_ms > 0
-            else (fallback_words[-1].end_ms if fallback_words else 0)
-        )
-        return WordTimelineV1(
-            source_aligner=self.manifest.id,
-            total_duration_ms=total_ms,
-            words=fallback_words,
-            token_crosswalk=[
-                {"tts_index": i, "tts_word": w.word, "display_word": w.display_word}
-                for i, w in enumerate(fallback_words)
-            ],
+        return _build_fallback_timeline(
+            self.manifest.id, display_text, known_duration_ms=known_duration_ms
         )
 
 
@@ -747,14 +739,4 @@ class MmsOnnxQ8Aligner:
                 ],
             )
 
-        fallback_words = _uniform_fallback_words(display_text)
-        total_ms = fallback_words[-1].end_ms if fallback_words else 0
-        return WordTimelineV1(
-            source_aligner=self.manifest.id,
-            total_duration_ms=total_ms,
-            words=fallback_words,
-            token_crosswalk=[
-                {"tts_index": i, "tts_word": w.word, "display_word": w.display_word}
-                for i, w in enumerate(fallback_words)
-            ],
-        )
+        return _build_fallback_timeline(self.manifest.id, display_text)

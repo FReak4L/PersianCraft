@@ -218,27 +218,37 @@ class CreditLedger:
             return True
         return bool(self.db.get_flag(KILL_SWITCH_FLAG_KEY, False))
 
+    def _sum_credits_since(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        since_iso: str | None = None,
+        project_id: str | None = None,
+        statuses: tuple[str, ...] = ("RESERVED", "COMMITTED"),
+    ) -> int:
+        """Sum credit_ledger spend/reservations filtered by statuses, optional cutoff & project."""
+        if not statuses:
+            return 0
+        clauses = [f"status IN ({', '.join('?' for _ in statuses)})"]
+        params: list[Any] = list(statuses)
+        if since_iso is not None:
+            clauses.append("created_at >= ?")
+            params.append(since_iso)
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        sql = (
+            "SELECT COALESCE(SUM(CASE "  # noqa: S608
+            "WHEN status = 'COMMITTED' THEN COALESCE(actual_credits, est_credits) "
+            "WHEN status = 'RESERVED' THEN est_credits ELSE 0 END), 0) AS total "
+            f"FROM credit_ledger WHERE {' AND '.join(clauses)}"
+        )
+        row = conn.execute(sql, tuple(params)).fetchone()
+        return int(row["total"]) if row and row["total"] is not None else 0
+
     def _daily_spent_or_reserved_on_conn(self, conn: sqlite3.Connection) -> int:
         cutoff = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
-        row = conn.execute(
-            """
-            SELECT COALESCE(
-                SUM(
-                    CASE
-                        WHEN status = 'COMMITTED' THEN COALESCE(actual_credits, est_credits)
-                        WHEN status = 'RESERVED' THEN est_credits
-                        ELSE 0
-                    END
-                ),
-                0
-            ) AS total
-            FROM credit_ledger
-            WHERE status IN ('RESERVED', 'COMMITTED')
-              AND created_at >= ?
-            """,
-            (cutoff,),
-        ).fetchone()
-        return int(row["total"]) if row and row["total"] is not None else 0
+        return self._sum_credits_since(conn, since_iso=cutoff)
 
     def daily_spent_or_reserved(self) -> int:
         """Return total credits COMMITTED or RESERVED within the rolling 24-hour window."""
@@ -251,25 +261,7 @@ class CreditLedger:
     ) -> int:
         if not project_id:
             return 0
-        row = conn.execute(
-            """
-            SELECT COALESCE(
-                SUM(
-                    CASE
-                        WHEN status = 'COMMITTED' THEN COALESCE(actual_credits, est_credits)
-                        WHEN status = 'RESERVED' THEN est_credits
-                        ELSE 0
-                    END
-                ),
-                0
-            ) AS total
-            FROM credit_ledger
-            WHERE project_id = ?
-              AND status IN ('RESERVED', 'COMMITTED')
-            """,
-            (project_id,),
-        ).fetchone()
-        return int(row["total"]) if row and row["total"] is not None else 0
+        return self._sum_credits_since(conn, project_id=project_id)
 
     def estimate_project_preflight(
         self,

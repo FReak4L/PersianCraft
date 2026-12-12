@@ -132,28 +132,6 @@ _BIDI_OVERRIDE_CODEPOINTS: frozenset[int] = frozenset(
 # Unicode UTS #55 line-break spoofing characters (NEL, Line Separator, Paragraph Separator)
 LINE_BREAK_SPOOF_CODEPOINTS: frozenset[int] = frozenset({0x0085, 0x2028, 0x2029})
 
-# Explicitly blocked IP networks (in addition to ipaddress properties)
-_BLOCKED_IPV4_NETS = (
-    ipaddress.ip_network("0.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("100.64.0.0/10"),
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("169.254.0.0/16"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("224.0.0.0/4"),
-    ipaddress.ip_network("240.0.0.0/4"),
-)
-
-_BLOCKED_IPV6_NETS = (
-    ipaddress.ip_network("::/128"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-    ipaddress.ip_network("fe80::/10"),
-    ipaddress.ip_network("fec0::/10"),
-    ipaddress.ip_network("ff00::/8"),
-)
-
 # Dangerous SVG constructs (XXE/DTD/XSS/SMIL/SSRF)
 _SVG_DTD_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("XML DOCTYPE declaration", re.compile(r"(?i)<!\s*doctype\b")),
@@ -239,24 +217,27 @@ _STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
 ) | {"message", "asctime"}
 
 
+def _redact_kv(key: Any, val: Any) -> Any:
+    """Redact a key/value pair, masking non-empty string values under sensitive keys."""
+    if (
+        isinstance(key, str)
+        and isinstance(val, str)
+        and val
+        and _SENSITIVE_DICT_KEY_RE.match(key.strip())
+    ):
+        return _REDACTED
+    return redact_value(val)
+
+
 def redact_value(value: Any) -> Any:
     """Recursively redact secrets from strings inside dicts, lists, and tuples."""
     if isinstance(value, str):
         return redact_secrets(value)
     if isinstance(value, dict):
-        redacted: dict[Any, Any] = {}
-        for k, v in value.items():
-            clean_key = redact_secrets(k) if isinstance(k, str) else k
-            if (
-                isinstance(k, str)
-                and _SENSITIVE_DICT_KEY_RE.match(k.strip())
-                and isinstance(v, str)
-                and v
-            ):
-                redacted[clean_key] = _REDACTED
-            else:
-                redacted[clean_key] = redact_value(v)
-        return redacted
+        return {
+            (redact_secrets(k) if isinstance(k, str) else k): _redact_kv(k, v)
+            for k, v in value.items()
+        }
     if isinstance(value, list):
         return [redact_value(item) for item in value]
     if isinstance(value, tuple):
@@ -274,7 +255,7 @@ class SecretRedactingFilter(logging.Filter):
             and len(record.args) == 5
         ):
             record.msg = redact_secrets(str(record.msg))
-            record.args = tuple(redact_value(arg) for arg in record.args)
+            record.args = redact_value(record.args)
         else:
             try:
                 rendered = record.getMessage()
@@ -288,21 +269,15 @@ class SecretRedactingFilter(logging.Filter):
                 and len(record.exc_info) == 3
                 and record.exc_info[0] is not None
             ):
-                formatted_exc = "".join(traceback.format_exception(*record.exc_info))
-                record.exc_text = redact_secrets(formatted_exc)
+                record.exc_text = "".join(traceback.format_exception(*record.exc_info))
             record.exc_info = None
         if record.exc_text:
             record.exc_text = redact_secrets(record.exc_text)
         if record.stack_info:
             record.stack_info = redact_secrets(record.stack_info)
-        for key in list(record.__dict__.keys()):
-            if key in _STANDARD_LOG_RECORD_ATTRS:
-                continue
-            val = record.__dict__[key]
-            if _SENSITIVE_DICT_KEY_RE.match(key.strip()) and isinstance(val, str) and val:
-                record.__dict__[key] = _REDACTED
-            else:
-                record.__dict__[key] = redact_value(val)
+        for key in tuple(record.__dict__):
+            if key not in _STANDARD_LOG_RECORD_ATTRS:
+                record.__dict__[key] = _redact_kv(key, record.__dict__[key])
         return True
 
 
@@ -466,21 +441,9 @@ def clear_revoked_tokens() -> None:
 
 def verify_session_token(token: str, secret: str) -> str | None:
     """Verify HMAC-SHA256 signature, expiry, and revocation status; return username or None."""
-    if not token or not secret or "." not in token:
+    if not _verify_token_hmac(token, secret):
         return None
-    parts = token.split(".")
-    if len(parts) != 2:
-        return None
-    payload_b64, sig_b64 = parts
-    expected_sig = _b64url_encode(
-        hmac.new(
-            secret.encode("utf-8"),
-            payload_b64.encode("ascii"),
-            hashlib.sha256,
-        ).digest()
-    )
-    if not hmac.compare_digest(expected_sig, sig_b64):
-        return None
+    payload_b64 = token.split(".", 1)[0]
     try:
         payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
     except Exception:
@@ -534,7 +497,7 @@ def _is_blocked_ip(ip_str: str) -> bool:
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
 
-    if (
+    return (
         not ip_obj.is_global
         or ip_obj.is_loopback
         or ip_obj.is_private
@@ -542,14 +505,8 @@ def _is_blocked_ip(ip_str: str) -> bool:
         or ip_obj.is_unspecified
         or ip_obj.is_multicast
         or ip_obj.is_reserved
-    ):
-        return True
-
-    if isinstance(ip_obj, ipaddress.IPv4Address):
-        return any(ip_obj in net for net in _BLOCKED_IPV4_NETS)
-    if ip_obj in ipaddress.ip_network("fec0::/10"):
-        return True
-    return any(ip_obj in net for net in _BLOCKED_IPV6_NETS)
+        or (isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.is_site_local)
+    )
 
 
 def _resolve_host_ips(

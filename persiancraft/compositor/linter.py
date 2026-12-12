@@ -42,20 +42,18 @@ UNSUPPORTED_PERSIAN_MODELS: frozenset[str] = frozenset(
     }
 )
 
-# ElevenLabs legacy premade voice IDs slated for deprecation/expiry.
-LEGACY_DEFAULT_VOICE_IDS: frozenset[str] = frozenset(
-    {
-        "21m00Tcm4TlvDq8ikWAM",  # Rachel (legacy)
-        "AZnzlk1XvdvUeBnXmlld",  # Domi (legacy)
-        "EXAVITQu4vr4xnSDxMaL",  # Bella (legacy)
-        "ErXwobaYiN019PkySvjV",  # Antoni (legacy)
-        "MF3mGyEYCl7XYWbV9V6O",  # Elli (legacy)
-        "TxGEqnHWrfWFTfGW9XjX",  # Josh (legacy)
-        "VR6AewLTigWG4xSOukaG",  # Arnold (legacy)
-        "pNInz6obpgDQGcFmaJgB",  # Adam (legacy)
-        "yoZ06aMxZJJ28mfd3POQ",  # Sam (legacy)
-    }
-)
+
+def _get_legacy_default_voice_ids() -> frozenset[str]:
+    """Lazily import legacy voice IDs from elevenlabs_rest to avoid circular imports."""
+    from persiancraft.providers.voice.elevenlabs_rest import LEGACY_DEFAULT_VOICE_IDS
+
+    return LEGACY_DEFAULT_VOICE_IDS
+
+
+def __getattr__(name: str) -> Any:
+    if name == "LEGACY_DEFAULT_VOICE_IDS":
+        return _get_legacy_default_voice_ids()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 LOCAL_VOICE_PROVIDERS: frozenset[str] = frozenset(
     {
@@ -80,6 +78,11 @@ _FORBIDDEN_LICENSE_RE = re.compile(
     re.IGNORECASE,
 )
 _UNSUPPORTED_V3_V4_SSML_RE = re.compile(r"<\s*(?:break|phoneme)\b", re.IGNORECASE)
+
+
+def _extract_project_tone_id(spec: ProjectSpecV1) -> str | None:
+    raw = spec.extensions.get("tone_preset")
+    return raw.strip().lower() if isinstance(raw, str) and raw.strip() else None
 
 
 def _time_windows_overlap(
@@ -229,8 +232,11 @@ class ProjectLinter:
         self.unsupported_persian_models: frozenset[str] = frozenset(
             cfg.get("unsupported_persian_models", UNSUPPORTED_PERSIAN_MODELS)
         )
-        self.legacy_voice_ids: frozenset[str] = frozenset(
-            cfg.get("legacy_voice_ids", LEGACY_DEFAULT_VOICE_IDS)
+        raw_legacy_voice_ids = cfg.get("legacy_voice_ids")
+        self.legacy_voice_ids: frozenset[str] = (
+            frozenset(raw_legacy_voice_ids)
+            if raw_legacy_voice_ids is not None
+            else _get_legacy_default_voice_ids()
         )
         self.local_voice_providers: frozenset[str] = frozenset(
             cfg.get("local_voice_providers", LOCAL_VOICE_PROVIDERS)
@@ -283,12 +289,7 @@ class ProjectLinter:
     def _check_beat_rules(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> float:
         """Evaluate per-beat rules: R02, R04, R05, R06, R07, R09, R16, R17, R18."""
         max_caption_cps = 0.0
-        raw_project_tone = spec.extensions.get("tone_preset")
-        project_tone_id = (
-            raw_project_tone.strip().lower()
-            if isinstance(raw_project_tone, str) and raw_project_tone.strip()
-            else None
-        )
+        project_tone_id = _extract_project_tone_id(spec)
         strict_homographs = bool(
             spec.extensions.get("strict_homograph_check", self.strict_homograph_check)
         )
@@ -632,6 +633,8 @@ class ProjectLinter:
         total_duration_ms: int,
         total_tts_chars: int,
         issues: list[LinterIssue],
+        *,
+        live_run: bool = False,
     ) -> None:
         """Evaluate project duration, disclosure, credit, and voice rules (R03/R11/R12/R14/R15)."""
         # R03: Total Shorts duration hard cap (3 min = 180,000ms)
@@ -655,7 +658,7 @@ class ProjectLinter:
             issues.append(
                 LinterIssue(
                     rule_id="R11_SYNTHETIC_DISCLOSURE_GATE",
-                    severity="WARN",
+                    severity="ERROR" if live_run else "WARN",
                     message=(
                         "Project requires YouTube synthetic media label, but "
                         "disclosure.studio_disclosure_confirmed is False."
@@ -742,6 +745,7 @@ class ProjectLinter:
         ad_campaign: AdCampaignSpec | None = None,
         safe_zones_path: Path | None = None,
         now: datetime | None = None,
+        live_run: bool = False,
     ) -> QAReportV1:
         """Evaluate all linter rules against ProjectSpecV1 and its CompositionGraphV1."""
         effective_spec = resolve_effective_spec(spec, brand_kit) if brand_kit is not None else spec
@@ -763,19 +767,14 @@ class ProjectLinter:
         max_caption_cps = self._check_beat_rules(effective_spec, issues)
         self._check_graph_rules(effective_spec, compiled_graph, issues)
         self._check_project_and_audio_rules(
-            effective_spec, total_duration_ms, total_tts_chars, issues
+            effective_spec, total_duration_ms, total_tts_chars, issues, live_run=live_run
         )
 
         error_count = sum(1 for issue in issues if issue.severity == "ERROR")
         warn_count = sum(1 for issue in issues if issue.severity == "WARN")
         info_count = sum(1 for issue in issues if issue.severity == "INFO")
 
-        raw_project_tone = effective_spec.extensions.get("tone_preset")
-        project_tone_id = (
-            raw_project_tone.strip().lower()
-            if isinstance(raw_project_tone, str) and raw_project_tone.strip()
-            else None
-        )
+        project_tone_id = _extract_project_tone_id(effective_spec)
         combined_spoken = "\n".join(
             (beat.tts_text if beat.tts_text.strip() else beat.display_text)
             for beat in effective_spec.beats
