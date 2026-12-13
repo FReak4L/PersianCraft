@@ -777,3 +777,144 @@ async def test_wave2_r2a_video_cas_lock_normalization_fresh_mtime_and_orphan_gc(
     lock_modes.clear()
     cas.materialize_plate(k_lock_chk, tmp_path / "mat" / "out.mp4")
     assert lock_modes == [False]
+
+
+def test_wave2_coderabbit_r1_video_cas_gc_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressions for CR R1 IDs 4906880058, 4906880064, 4906880066, 4906880073."""
+    import time
+
+    now = time.time()
+    age_30d = now - (30 * 86400)
+    age_5d = now - (5 * 86400)
+    age_1d = now - (1 * 86400)
+
+    payload_1k = valid_mp4_bytes() + b"\x00" * 900
+    src1 = tmp_path / "clip1.mp4"
+    src1.write_bytes(payload_1k)
+    src2 = tmp_path / "clip2.mp4"
+    src2.write_bytes(payload_1k + b"\x11" * 100)
+
+    # 1. ID 4906880058: failed meta unlink MUST NOT inflate evicted/freed counts or unlink blob
+    cas_fail = VideoContentAddressableStore(tmp_path / "cas_fail_unlink")
+    k_fail = "11" + "a" * 62
+    blob_fail = cas_fail.put_file(k_fail, src1, metadata={"tag": "fail"})
+    meta_fail = cas_fail.meta_path(k_fail)
+    os.utime(blob_fail, (age_30d, age_30d))
+    os.utime(meta_fail, (age_30d, age_30d))
+
+    attempted_unlinks: list[Path] = []
+
+    def _deny_all(path: Path) -> bool:
+        attempted_unlinks.append(path)
+        return False
+
+    monkeypatch.setattr(cas_fail, "_unlink_readonly_safe", _deny_all)
+    assert cas_fail.gc_lru_ttl(max_age_days=14, max_total_bytes=0) == 0
+    assert meta_fail in attempted_unlinks
+    assert blob_fail not in attempted_unlinks
+    assert meta_fail.exists() and blob_fail.exists()
+
+    # Partial failure: meta unlinks OK, blob unlink fails -> freed bytes is 0 so sibling LRU
+    # entry is STILL evicted to satisfy max_total_bytes.
+    cas_partial = VideoContentAddressableStore(tmp_path / "cas_partial_unlink")
+    k_stuck = "12" + "a" * 62
+    k_evictable = "13" + "b" * 62
+    blob_stuck = cas_partial.put_file(k_stuck, src1, metadata={"tag": "stuck"})
+    blob_evictable = cas_partial.put_file(k_evictable, src1, metadata={"tag": "evictable"})
+    os.utime(blob_stuck, (age_5d, age_5d))
+    os.utime(cas_partial.meta_path(k_stuck), (age_5d, age_5d))
+    os.utime(blob_evictable, (age_1d, age_1d))
+    os.utime(cas_partial.meta_path(k_evictable), (age_1d, age_1d))
+
+    real_unlink = VideoContentAddressableStore._unlink_readonly_safe
+
+    def _deny_stuck_blob(path: Path) -> bool:
+        if path == blob_stuck:
+            return False
+        return real_unlink(path)
+
+    monkeypatch.setattr(cas_partial, "_unlink_readonly_safe", _deny_stuck_blob)
+    evicted_partial = cas_partial.gc_lru_ttl(
+        max_age_days=14,
+        max_total_bytes=len(payload_1k) + 10,
+    )
+    assert evicted_partial == 2
+    assert blob_stuck.exists()
+    assert not blob_evictable.exists()
+
+    # 2. ID 4906880064: cross-key damaged sidecar MUST NOT delete sibling key's blob
+    cas_xkey = VideoContentAddressableStore(tmp_path / "cas_xkey")
+    k_victim = "aa" + "1" * 62
+    k_damaged = "aa" + "2" * 62
+    victim_blob = cas_xkey.put_file(k_victim, src1, metadata={"tag": "victim"})
+    damaged_meta = cas_xkey.meta_path(k_damaged)
+    damaged_meta.parent.mkdir(parents=True, exist_ok=True)
+    damaged_meta.write_text(
+        json.dumps(
+            {
+                "cache_key": k_damaged,
+                "ext": "mp4",
+                "filename": victim_blob.name,
+                "bytes": victim_blob.stat().st_size,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(damaged_meta, (age_30d, age_30d))
+
+    assert cas_xkey.lookup(k_damaged) is None
+    assert cas_xkey.gc_lru_ttl(max_age_days=14) == 1
+    assert not damaged_meta.exists()
+    assert victim_blob.exists()
+    assert cas_xkey.lookup(k_victim) == victim_blob
+
+    # 3. ID 4906880066: superseded blob after corrupt-sidecar repair is reclaimed as aged orphan
+    cas_rep = VideoContentAddressableStore(tmp_path / "cas_superseded")
+    k_rep = "bb" + "3" * 62
+    old_blob = cas_rep.put_file(k_rep, src1, metadata={"tag": "v1"})
+    rep_meta = cas_rep.meta_path(k_rep)
+    os.chmod(rep_meta, 0o644)
+    rep_meta.write_text("{corrupt-json", encoding="utf-8")
+    assert cas_rep.lookup(k_rep) is None
+    new_blob = cas_rep.put_file(k_rep, src2, metadata={"tag": "v2"})
+    assert old_blob != new_blob and old_blob.exists() and new_blob.exists()
+
+    os.utime(old_blob, (age_30d, age_30d))
+    assert cas_rep.gc_lru_ttl(max_age_days=14) == 1
+    assert not old_blob.exists()
+    assert new_blob.exists()
+    assert cas_rep.lookup(k_rep) == new_blob
+
+    # 4. ID 4906880073: fresh inactive orphan retained without byte cap, reclaimed under byte cap
+    cas_orp = VideoContentAddressableStore(tmp_path / "cas_orphan_budget")
+    k_orp = "cc" + "4" * 62
+    fresh_orphan = cas_orp.target_path(k_orp, ext="mp4")
+    fresh_orphan.parent.mkdir(parents=True, exist_ok=True)
+    fresh_orphan.write_bytes(payload_1k)
+    os.chmod(fresh_orphan, 0o444)
+
+    # Without max_total_bytes, age-based retention keeps the fresh orphan
+    assert cas_orp.gc_lru_ttl(max_age_days=14) == 0
+    assert fresh_orphan.exists()
+
+    # With max_total_bytes=0, retained inactive orphan is counted and evicted
+    assert cas_orp.gc_lru_ttl(max_age_days=14, max_total_bytes=0) == 1
+    assert not fresh_orphan.exists()
+
+    # Mixed budget: older fresh orphan + newer valid entry -> orphan evicted first, entry survives
+    k_orp_mix = "cc" + "5" * 62
+    k_entry_mix = "cc" + "6" * 62
+    mix_orphan = cas_orp.target_path(k_orp_mix, ext="mp4")
+    mix_orphan.write_bytes(payload_1k)
+    os.utime(mix_orphan, (age_5d, age_5d))
+    mix_entry = cas_orp.put_file(k_entry_mix, src1, metadata={"tag": "keep"})
+    os.utime(mix_entry, (age_1d, age_1d))
+    os.utime(cas_orp.meta_path(k_entry_mix), (age_1d, age_1d))
+
+    assert cas_orp.gc_lru_ttl(max_age_days=14, max_total_bytes=len(payload_1k) + 10) == 1
+    assert not mix_orphan.exists()
+    assert mix_entry.exists()
+    assert cas_orp.lookup(k_entry_mix) == mix_entry

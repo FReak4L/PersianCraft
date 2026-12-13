@@ -30,18 +30,51 @@ _STALE_TMP_MAX_AGE_SECONDS: float = 3600.0
 _V3_STABILITY_MAP_VERSION: int = 2
 
 
+_WAVE_SUBTYPE_PCM_GUID: bytes = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+
+
 def _is_riff_wave(data: bytes) -> bool:
     return len(data) >= 44 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+
+
+def _is_integer_pcm_wav(raw: bytes) -> bool:
+    """Return True iff `raw` is a RIFF/WAVE stream with an integer PCM `fmt ` chunk."""
+    if not _is_riff_wave(raw):
+        return False
+    offset = 12
+    total = len(raw)
+    while offset + 8 <= total:
+        cid = raw[offset : offset + 4]
+        csize = int.from_bytes(raw[offset + 4 : offset + 8], "little")
+        body_start = offset + 8
+        body_end = body_start + csize
+        if body_end > total:
+            return False
+        if cid == b"fmt ":
+            if csize < 16:
+                return False
+            cbody = raw[body_start:body_end]
+            fmt_tag = int.from_bytes(cbody[0:2], "little")
+            if fmt_tag == 1:
+                return True
+            if fmt_tag == 0xFFFE:
+                return len(cbody) >= 40 and cbody[24:40] == _WAVE_SUBTYPE_PCM_GUID
+            return False
+        offset = body_end + (csize & 1)
+    return False
 
 
 def encode_audio_to_flac_bytes(
     audio_bytes: bytes,
     *,
     output_format: str = "",
+    channels: int = 1,
     ffmpeg_bin: str | None = None,
 ) -> tuple[bytes, str] | None:
-    """Losslessly compress genuine RIFF/WAVE or s16le pcm_* payloads into RFC 9639 FLAC."""
+    """Losslessly compress integer PCM RIFF/WAVE or s16le pcm_* payloads into RFC 9639 FLAC."""
     if not isinstance(audio_bytes, (bytes, bytearray)) or not audio_bytes:
+        return None
+    if isinstance(channels, bool) or not isinstance(channels, int) or not (1 <= channels <= 8):
         return None
     raw = bytes(audio_bytes)
     fmt_clean = (output_format or "").strip().lower()
@@ -62,14 +95,30 @@ def encode_audio_to_flac_bytes(
     is_wav = _is_riff_wave(raw)
     input_args: list[str]
     if is_wav:
+        if not _is_integer_pcm_wav(raw):
+            return None
         input_args = ["-f", "wav", "-i", "pipe:0"]
     else:
         if pcm_match is None:
             return None
         sample_rate = int(pcm_match.group(1))
-        if not (8000 <= sample_rate <= 192000) or len(raw) < 2 or (len(raw) % 2) != 0:
+        frame_bytes = 2 * channels
+        if (
+            not (8000 <= sample_rate <= 192000)
+            or len(raw) < frame_bytes
+            or (len(raw) % frame_bytes) != 0
+        ):
             return None
-        input_args = ["-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0"]
+        input_args = [
+            "-f",
+            "s16le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(channels),
+            "-i",
+            "pipe:0",
+        ]
 
     exe = ffmpeg_bin or shutil.which("ffmpeg")
     if not exe:
@@ -481,14 +530,28 @@ class ContentAddressableStore:
         flac_meta: dict[str, Any] = {}
         output_format = str(meta_dict.get("output_format") or "").strip()
         is_pcm_format = output_format.lower().startswith("pcm_")
+        raw_channels = meta_dict.get("channels", 1)
+        if raw_channels is None:
+            raw_channels = 1
+        pcm_channels = (
+            raw_channels
+            if isinstance(raw_channels, int)
+            and not isinstance(raw_channels, bool)
+            and 1 <= raw_channels <= 8
+            else None
+        )
         if (
             auto_flac
             and clean_ext in _AUTO_FLAC_EXTS
-            and (_is_riff_wave(payload_bytes) or is_pcm_format)
+            and (
+                _is_integer_pcm_wav(payload_bytes)
+                or (is_pcm_format and pcm_channels is not None)
+            )
         ):
             encoded = encode_audio_to_flac_bytes(
                 payload_bytes,
                 output_format=output_format,
+                channels=pcm_channels if pcm_channels is not None else 1,
             )
             if encoded is not None:
                 flac_bytes, flac_ext = encoded

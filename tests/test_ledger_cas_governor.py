@@ -811,6 +811,170 @@ def test_wave2_r2a_cas_pcm_ff_samples_flac_fallback_and_gc_bool_rejection(
         db.close_all()
 
 
+def _make_ieee_float32_wav_bytes(*, sample_rate: int = 24000, duration_s: float = 0.5) -> bytes:
+    """Build a valid IEEE float32 RIFF/WAVE (fmt_tag=3) payload."""
+    n_samples = int(sample_rate * duration_s)
+    samples = [0.4 * math.sin(2.0 * math.pi * 440.0 * i / sample_rate) for i in range(n_samples)]
+    data_bytes = struct.pack(f"<{n_samples}f", *samples)
+    channels = 1
+    bits_per_sample = 32
+    block_align = channels * (bits_per_sample // 8)
+    byte_rate = sample_rate * block_align
+    fmt_body = struct.pack(
+        "<HHIIHH", 3, channels, sample_rate, byte_rate, block_align, bits_per_sample
+    )
+    fmt_chunk = b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body
+    data_chunk = b"data" + struct.pack("<I", len(data_bytes)) + data_bytes
+    riff_body = b"WAVE" + fmt_chunk + data_chunk
+    return b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body
+
+
+def _make_extensible_wav_bytes(subformat_guid: bytes, *, sample_rate: int = 24000) -> bytes:
+    """Build a minimal WAVE_FORMAT_EXTENSIBLE (0xFFFE) RIFF/WAVE payload."""
+    channels = 1
+    bits_per_sample = 16
+    block_align = 2
+    byte_rate = sample_rate * block_align
+    fmt_body = (
+        struct.pack(
+            "<HHIIHHH",
+            0xFFFE,
+            channels,
+            sample_rate,
+            byte_rate,
+            block_align,
+            bits_per_sample,
+            22,
+        )
+        + struct.pack("<HI", bits_per_sample, 0x4)
+        + subformat_guid
+    )
+    assert len(fmt_body) == 40
+    data_bytes = b"\x00\x00" * 1200
+    fmt_chunk = b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body
+    data_chunk = b"data" + struct.pack("<I", len(data_bytes)) + data_bytes
+    riff_body = b"WAVE" + fmt_chunk + data_chunk
+    return b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body
+
+
+def test_wave2_coderabbit_r1_cas_float32_wav_preserved_and_pcm_channels(tmp_path: Path) -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+
+    import persiancraft.core.cas as cas_mod
+    from persiancraft.providers.aligner.adapters import _flac_duration_ms
+
+    int_wav, _ = _make_sine_wav_bytes(sample_rate=24000, duration_s=0.5)
+    float32_wav = _make_ieee_float32_wav_bytes(sample_rate=24000, duration_s=0.5)
+    pcm_guid = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+    float_guid = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+    ext_pcm_wav = _make_extensible_wav_bytes(pcm_guid)
+    ext_float_wav = _make_extensible_wav_bytes(float_guid)
+
+    assert cas_mod._is_integer_pcm_wav(int_wav) is True
+    assert cas_mod._is_integer_pcm_wav(float32_wav) is False
+    assert cas_mod._is_integer_pcm_wav(ext_pcm_wav) is True
+    assert cas_mod._is_integer_pcm_wav(ext_float_wav) is False
+    assert cas_mod.encode_audio_to_flac_bytes(float32_wav) is None
+    assert cas_mod.encode_audio_to_flac_bytes(ext_float_wav) is None
+
+    # 0.5s stereo pcm_24000 (12000 frames * 2 channels = 24000 int16 samples = 48000 bytes)
+    n_frames = 12000
+    stereo_samples: list[int] = []
+    for i in range(n_frames):
+        left = int(12000 * math.sin(2.0 * math.pi * 440.0 * i / 24000))
+        right = int(12000 * math.sin(2.0 * math.pi * 880.0 * i / 24000))
+        stereo_samples.extend((left, right))
+    stereo_pcm = struct.pack(f"<{len(stereo_samples)}h", *stereo_samples)
+    assert len(stereo_pcm) == 48000
+
+    enc_stereo = cas_mod.encode_audio_to_flac_bytes(
+        stereo_pcm,
+        output_format="pcm_24000",
+        channels=2,
+    )
+    assert enc_stereo is not None
+    stereo_flac, stereo_ext = enc_stereo
+    assert stereo_ext == "flac"
+    assert stereo_flac.startswith(b"fLaC")
+    assert _flac_duration_ms(stereo_flac[:42]) == 500
+    assert ((stereo_flac[20] >> 1) & 0x07) + 1 == 2
+
+    # Invalid channel counts return None (fail safe)
+    for bad_ch in (0, -1, 9, True):
+        assert (
+            cas_mod.encode_audio_to_flac_bytes(
+                stereo_pcm,
+                output_format="pcm_24000",
+                channels=bad_ch,  # type: ignore[arg-type]
+            )
+            is None
+        )
+
+    db = Database(tmp_path / "data" / "cr1_cas.db")
+    try:
+        cas = ContentAddressableStore(tmp_path / "assets" / "audio_cas", db)
+
+        # 1. Float32 WAV stays untouched .wav (no lossy FLAC conversion)
+        k_float = "1a" * 32
+        e_float = cas.put_atomic(
+            k_float,
+            float32_wav,
+            {"words": []},
+            {"provider": "local_float"},
+            ext="wav",
+            pinned=False,
+        )
+        assert e_float["audio_path"].suffix == ".wav"
+        assert e_float["audio_path"].read_bytes() == float32_wav
+        assert "flac_compressed" not in e_float["meta"]
+
+        # 2. Integer s16 WAV still compresses losslessly to .flac
+        k_int = "2b" * 32
+        e_int = cas.put_atomic(
+            k_int,
+            int_wav,
+            {"words": []},
+            {"provider": "tiny_ava_v2"},
+            ext="wav",
+            pinned=False,
+        )
+        assert e_int["audio_path"].suffix == ".flac"
+        assert e_int["audio_path"].read_bytes().startswith(b"fLaC")
+        assert _flac_duration_ms(e_int["audio_path"].read_bytes()[:42]) == 500
+
+        # 3. Stereo pcm_24000 via put_atomic preserves channels=2 and 500ms duration
+        k_stereo = "3c" * 32
+        e_stereo = cas.put_atomic(
+            k_stereo,
+            stereo_pcm,
+            {"words": []},
+            {"provider": "elevenlabs_rest", "output_format": "pcm_24000", "channels": 2},
+            ext="pcm",
+            pinned=False,
+        )
+        assert e_stereo["audio_path"].suffix == ".flac"
+        stored_stereo = e_stereo["audio_path"].read_bytes()
+        assert stored_stereo.startswith(b"fLaC")
+        assert _flac_duration_ms(stored_stereo[:42]) == 500
+        assert ((stored_stereo[20] >> 1) & 0x07) + 1 == 2
+
+        # 4. Invalid meta channels skips auto-FLAC instead of corrupting audio as mono
+        k_bad_ch = "4d" * 32
+        e_bad_ch = cas.put_atomic(
+            k_bad_ch,
+            stereo_pcm,
+            {"words": []},
+            {"provider": "elevenlabs_rest", "output_format": "pcm_24000", "channels": 9},
+            ext="pcm",
+            pinned=False,
+        )
+        assert e_bad_ch["audio_path"].suffix == ".pcm"
+        assert e_bad_ch["audio_path"].read_bytes() == stereo_pcm
+    finally:
+        db.close_all()
+
+
 # ----------------------------------------------------------------------
 # ResourceGovernor tests
 # ----------------------------------------------------------------------

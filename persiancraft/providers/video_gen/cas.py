@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import threading
 import time
@@ -24,6 +25,7 @@ from typing import Any
 from persiancraft.providers.video_gen.models import ConditioningInput, VideoGenRequest
 
 _ALLOWED_VIDEO_EXTS: tuple[str, ...] = ("mp4", "webm", "mkv")
+_SAFE_BLOB_TAG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CAS_EXCLUDED_PROVIDER_PARAMS: frozenset[str] = frozenset({"workflow", "idempotency_key"})
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 _STALE_VIDEO_TMP_MAX_AGE_SECONDS: float = 3600.0
@@ -449,7 +451,7 @@ class VideoContentAddressableStore:
         raw_filename = meta.get("filename")
         if isinstance(raw_filename, str) and raw_filename.strip():
             fname = raw_filename.strip()
-            if "/" not in fname and "\\" not in fname and ".." not in fname:
+            if self._blob_belongs_to_key(fname, key):
                 candidate = shard / fname
                 if self._candidate_matches_meta(candidate, meta):
                     with suppress(OSError):
@@ -681,24 +683,87 @@ class VideoContentAddressableStore:
             pass
         return False
 
-    def _evict_entry(self, shard: Path, key: str, meta_path: Path, blob_path: Path | None) -> bool:
-        """Unlink `.meta.json` first so concurrent lookup() immediately misses, then blob."""
+    @staticmethod
+    def _blob_belongs_to_key(blob_name: str, key: str) -> bool:
+        """Return True iff `blob_name` is an owned video blob filename for `key`.
+
+        Accepts `<key>.<ext>`, `<key>.<tag>.<ext>`, and `<key>.<sha12>.<attempt8>.<ext>`
+        where `<ext>` is in `_ALLOWED_VIDEO_EXTS` and each tag matches `[A-Za-z0-9_-]+`.
+        """
+        if (
+            not blob_name
+            or "/" in blob_name
+            or "\\" in blob_name
+            or ".." in blob_name
+            or blob_name != blob_name.strip()
+        ):
+            return False
+        prefix = f"{key}."
+        if not blob_name.startswith(prefix):
+            return False
+        rest = blob_name[len(prefix) :]
+        parts = rest.split(".")
+        if not (1 <= len(parts) <= 3):
+            return False
+        if parts[-1].lower() not in _ALLOWED_VIDEO_EXTS:
+            return False
+        return all(bool(_SAFE_BLOB_TAG_RE.fullmatch(tag)) for tag in parts[:-1])
+
+    def _evict_entry(
+        self,
+        shard: Path,
+        key: str,
+        meta_path: Path,
+        blob_path: Path | None,
+        *,
+        expected_blob_bytes: int = 0,
+    ) -> tuple[bool, int]:
+        """Unlink `.meta.json` first so concurrent lookup() immediately misses, then owned blobs.
+
+        Returns `(evicted, actually_freed_blob_bytes)`. If `.meta.json` exists and cannot be
+        unlinked, stops immediately and returns `(False, 0)` without unlinking any blob.
+        """
         existed = meta_path.exists()
-        self._unlink_readonly_safe(meta_path)
-        if blob_path is not None and blob_path.exists():
-            self._unlink_readonly_safe(blob_path)
+        if existed and not self._unlink_readonly_safe(meta_path):
+            return (False, 0)
+
+        freed_bytes = 0
+        handled_paths: set[Path] = set()
+        if blob_path is not None and self._blob_belongs_to_key(blob_path.name, key):
+            handled_paths.add(blob_path)
+            if not blob_path.exists():
+                freed_bytes += max(0, expected_blob_bytes)
+            else:
+                try:
+                    blob_size = int(blob_path.stat().st_size)
+                except OSError:
+                    blob_size = max(0, expected_blob_bytes)
+                if self._unlink_readonly_safe(blob_path):
+                    freed_bytes += blob_size
+
         prefix = f"{key}."
         try:
             for sibling in shard.iterdir():
                 if (
-                    sibling.name.startswith(prefix)
-                    and not sibling.is_symlink()
-                    and sibling.is_file()
+                    sibling in handled_paths
+                    or sibling == meta_path
+                    or not sibling.name.startswith(prefix)
+                    or sibling.is_symlink()
+                    or not sibling.is_file()
                 ):
-                    self._unlink_readonly_safe(sibling)
+                    continue
+                if not self._blob_belongs_to_key(sibling.name, key):
+                    continue
+                try:
+                    sib_size = int(sibling.stat().st_size)
+                except OSError:
+                    sib_size = 0
+                if self._unlink_readonly_safe(sibling):
+                    freed_bytes += sib_size
+                    handled_paths.add(sibling)
         except OSError:
             pass
-        return existed
+        return (existed, freed_bytes)
 
     def gc_lru_ttl(
         self,
@@ -736,7 +801,7 @@ class VideoContentAddressableStore:
                     or any(c not in _HEX_CHARS for c in shard.name)
                 ):
                     continue
-                shard_meta_keys: set[str] = set()
+                referenced_blob_paths: set[Path] = set()
                 shard_candidates: list[Path] = []
                 for child in list(shard.iterdir()):
                     if child.is_symlink() or not child.is_file():
@@ -763,7 +828,6 @@ class VideoContentAddressableStore:
                         or any(c not in _HEX_CHARS for c in key)
                     ):
                         continue
-                    shard_meta_keys.add(key)
                     try:
                         meta_mtime = child.stat().st_mtime
                     except OSError:
@@ -772,17 +836,16 @@ class VideoContentAddressableStore:
                     meta = self.read_metadata(key) or {}
                     blob_path: Path | None = None
                     raw_filename = meta.get("filename")
-                    if (
-                        isinstance(raw_filename, str)
-                        and raw_filename.strip()
-                        and "/" not in raw_filename
-                        and "\\" not in raw_filename
-                        and ".." not in raw_filename
-                    ):
-                        cand = shard / raw_filename.strip()
-                        if cand.is_file() and not cand.is_symlink():
-                            blob_path = cand
-                    if blob_path is None:
+                    has_foreign_filename = False
+                    if isinstance(raw_filename, str) and raw_filename.strip():
+                        fname = raw_filename.strip()
+                        if self._blob_belongs_to_key(fname, key):
+                            cand = shard / fname
+                            if cand.is_file() and not cand.is_symlink():
+                                blob_path = cand
+                        else:
+                            has_foreign_filename = True
+                    if blob_path is None and not has_foreign_filename:
                         raw_ext = str(meta.get("ext") or "").lstrip(".").lower()
                         if raw_ext in _ALLOWED_VIDEO_EXTS:
                             cand = shard / f"{key}.{raw_ext}"
@@ -796,6 +859,7 @@ class VideoContentAddressableStore:
                             blob_stat = blob_path.stat()
                             size_bytes = int(blob_stat.st_size)
                             last_used_ts = max(meta_mtime, blob_stat.st_mtime)
+                            referenced_blob_paths.add(blob_path)
                         except OSError:
                             blob_path = None
 
@@ -804,6 +868,8 @@ class VideoContentAddressableStore:
                     )
 
                 for cand_blob in shard_candidates:
+                    if cand_blob in referenced_blob_paths:
+                        continue
                     cand_ext = cand_blob.suffix.lstrip(".").lower()
                     if cand_ext not in _ALLOWED_VIDEO_EXTS:
                         continue
@@ -812,42 +878,81 @@ class VideoContentAddressableStore:
                         len(key_prefix) != 64
                         or key_prefix[:2] != shard.name
                         or any(c not in _HEX_CHARS for c in key_prefix)
-                        or key_prefix in shard_meta_keys
+                        or not self._blob_belongs_to_key(cand_blob.name, key_prefix)
                         or key_prefix in active_keys
                     ):
                         continue
                     orphan_blobs.append(cand_blob)
 
             evicted = 0
+            retained_orphans: list[tuple[float, str, int, Path]] = []
             for orphan_path in orphan_blobs:
                 try:
-                    if orphan_path.stat().st_mtime < cutoff_ts and self._unlink_readonly_safe(
-                        orphan_path
-                    ):
-                        evicted += 1
+                    orphan_stat = orphan_path.stat()
                 except OSError:
                     continue
+                orphan_mtime = orphan_stat.st_mtime
+                orphan_size = int(orphan_stat.st_size)
+                if orphan_mtime < cutoff_ts:
+                    if self._unlink_readonly_safe(orphan_path):
+                        evicted += 1
+                    else:
+                        retained_orphans.append(
+                            (orphan_mtime, orphan_path.name, orphan_size, orphan_path)
+                        )
+                else:
+                    retained_orphans.append(
+                        (orphan_mtime, orphan_path.name, orphan_size, orphan_path)
+                    )
+
             surviving: list[tuple[float, str, int, Path, Path, Path | None, bool]] = []
             for entry in entries:
-                last_used_ts, key, _size_b, shard, meta_path, blob_path, is_active = entry
+                last_used_ts, key, size_b, shard, meta_path, blob_path, is_active = entry
                 if not is_active and last_used_ts < cutoff_ts:
-                    if self._evict_entry(shard, key, meta_path, blob_path):
+                    evicted_ok, _freed_b = self._evict_entry(
+                        shard,
+                        key,
+                        meta_path,
+                        blob_path,
+                        expected_blob_bytes=size_b,
+                    )
+                    if evicted_ok:
                         evicted += 1
+                    else:
+                        surviving.append(entry)
                 else:
                     surviving.append(entry)
 
             if max_total_bytes is not None:
-                total_bytes = sum(e[2] for e in surviving)
+                live_orphans = [item for item in retained_orphans if item[3].exists()]
+                total_bytes = sum(e[2] for e in surviving) + sum(o[2] for o in live_orphans)
                 if total_bytes > max_total_bytes:
-                    lru_candidates = sorted(
-                        (e for e in surviving if not e[6]),
-                        key=lambda e: (e[0], e[1]),
-                    )
-                    for _ts, key, size_b, shard, meta_path, blob_path, _act in lru_candidates:
+                    lru_candidates: list[tuple[float, str, str, Any]] = [
+                        (e[0], e[1], "entry", e) for e in surviving if not e[6]
+                    ]
+                    lru_candidates.extend((o[0], o[1], "orphan", o) for o in live_orphans)
+                    lru_candidates.sort(key=lambda item: (item[0], item[1]))
+                    for _ts, _sort_key, kind, payload in lru_candidates:
                         if total_bytes <= max_total_bytes:
                             break
-                        if self._evict_entry(shard, key, meta_path, blob_path):
-                            evicted += 1
-                            total_bytes = max(0, total_bytes - size_b)
+                        if kind == "entry":
+                            _e_ts, key, size_b, shard, meta_path, blob_path, _act = payload
+                            evicted_ok, freed_b = self._evict_entry(
+                                shard,
+                                key,
+                                meta_path,
+                                blob_path,
+                                expected_blob_bytes=size_b,
+                            )
+                            if evicted_ok:
+                                evicted += 1
+                            total_bytes = max(0, total_bytes - freed_b)
+                        else:
+                            _o_ts, _o_name, o_size, orphan_path = payload
+                            if not orphan_path.exists():
+                                continue
+                            if self._unlink_readonly_safe(orphan_path):
+                                evicted += 1
+                                total_bytes = max(0, total_bytes - o_size)
 
             return evicted

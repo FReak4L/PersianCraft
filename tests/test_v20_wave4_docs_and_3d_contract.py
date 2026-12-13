@@ -202,6 +202,18 @@ def test_readme_documents_all_scene_types_and_valid_doc_links() -> None:
     assert "MemoryMax=2.2G" in readme_text
 
 
+def test_docs_do_not_advertise_removed_opentimeline_export() -> None:
+    readme_text = README_PATH.read_text(encoding="utf-8")
+    guide_text = GUIDE_3D_PATH.read_text(encoding="utf-8")
+    for label, text in (("README.md", readme_text), ("OFFLINE_3D_BLENDER_WORKFLOW.md", guide_text)):
+        lower = text.lower()
+        assert "opentimelineexportprovider" not in lower, f"Stale OpenTimeline ref in {label}"
+        assert ".otio" not in lower, f"Stale .otio ref in {label}"
+        assert ".fcpxml" not in lower, f"Stale .fcpxml ref in {label}"
+    assert "MultiPlatformExportProvider" in readme_text
+    assert "export_nle_and_platforms" in readme_text
+
+
 # ---------------------------------------------------------------------------
 # C. End-to-End Offline 3D Plate Ingestion Contract (UserUploadMediaProvider)
 # ---------------------------------------------------------------------------

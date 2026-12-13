@@ -1880,7 +1880,7 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
                 }
             ],
         }
-        with pytest.raises(RuntimeError, match="intentional_stop_after_wiring_check"):
+        with pytest.raises(RuntimeError, match="UNKNOWN_OUTCOME"):
             await materialize_shot_manifest_plates(
                 manifest,
                 c_pb,

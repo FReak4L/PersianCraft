@@ -1225,13 +1225,15 @@ async def test_fastmcp_error_handling_middleware_redacts_secrets(
             ) -> None:
                 self.include_traceback = include_traceback
                 self.transform_errors = transform_errors
+                self.seen_contexts: list[Any] = []
 
-            def _transform_error(self, error: Exception) -> Exception:
+            def _transform_error(self, error: Exception, context: Any) -> Exception:
+                self.seen_contexts.append(context)
                 return _FakeMcpError(
                     _FakeErrorData(
                         code=-32603,
                         message=f"Internal error: {error}",
-                        data={"detail": str(error)},
+                        data={"detail": str(error), "context": context},
                     )
                 )
 
@@ -1240,7 +1242,7 @@ async def test_fastmcp_error_handling_middleware_redacts_secrets(
                     return await call_next(context)
                 except Exception as exc:
                     if self.transform_errors:
-                        raise self._transform_error(exc) from exc
+                        raise self._transform_error(exc, context) from exc
                     raise
 
         class _MwStubFastMCP:
@@ -1270,24 +1272,51 @@ async def test_fastmcp_error_handling_middleware_redacts_secrets(
 
         secret = "sk_live_" + "secret1234567890"
         raw_exc = RuntimeError(f"Provider rejected key {secret} during tool call")
+        direct_ctx = {"method": "tools/call", "request_id": "req-1"}
 
-        # 1. Direct _transform_error redacts message, str(err), and nested error.data
-        transformed = mw._transform_error(raw_exc)
+        # 1. Direct _transform_error forwards (error, context) to fastmcp 4.2.9 parent and redacts
+        transformed = mw._transform_error(raw_exc, direct_ctx)
         assert isinstance(transformed, _FakeMcpError)
+        assert mw.seen_contexts == [direct_ctx]
         assert secret not in str(transformed)
         assert secret not in transformed.error.message
         assert secret not in json.dumps(transformed.error.data)
         assert "[REDACTED]" in transformed.error.message
         assert "[REDACTED]" in json.dumps(transformed.error.data)
 
-        # 2. on_message catches & redacts exceptions raised down the middleware chain
+        # 2. on_message catches & redacts exceptions and forwards context to _transform_error
         async def _failing_call_next(_ctx: Any) -> Any:
             raise RuntimeError(f"Downstream auth failed: {secret}")
 
+        msg_ctx = {"method": "tools/call", "request_id": "req-2"}
         with pytest.raises(_FakeMcpError) as exc_info:
-            await mw.on_message({"method": "tools/call"}, _failing_call_next)
+            await mw.on_message(msg_ctx, _failing_call_next)
+        assert mw.seen_contexts[-1] is msg_ctx
         assert secret not in str(exc_info.value)
         assert secret not in exc_info.value.error.message
         assert "[REDACTED]" in exc_info.value.error.message
+
+        # 3. Graceful compatibility with 1-arg parent _transform_error(self, error) doubles
+        class _Legacy1ArgErrorHandlingMiddleware:
+            def __init__(
+                self, *, include_traceback: bool = True, transform_errors: bool = False
+            ) -> None:
+                self.include_traceback = include_traceback
+                self.transform_errors = transform_errors
+
+            def _transform_error(self, error: Exception) -> Exception:
+                return _FakeMcpError(
+                    _FakeErrorData(code=-32603, message=f"Legacy: {error}", data=None)
+                )
+
+        captured_mw.clear()
+        fake_mod.ErrorHandlingMiddleware = _Legacy1ArgErrorHandlingMiddleware  # type: ignore[attr-defined]
+        create_fastmcp_server(toolset, fastmcp_cls=_MwStubFastMCP)
+        assert len(captured_mw) == 1
+        legacy_mw = captured_mw[0]
+        legacy_err = legacy_mw._transform_error(raw_exc, direct_ctx)
+        assert isinstance(legacy_err, _FakeMcpError)
+        assert secret not in legacy_err.error.message
+        assert "[REDACTED]" in legacy_err.error.message
     finally:
         await container.aclose()

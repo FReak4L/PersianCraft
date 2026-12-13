@@ -1105,7 +1105,8 @@ class PersianCraftMcpToolset:
         *,
         aspect_ratio: AspectRatio | None = None,
     ) -> dict[str, Any]:
-        """Build the publish sheet (titles, tags, platform specs) and NLE timeline summary.
+        """Build multi-platform publish sheets (YouTube, Aparat, Telegram, disclosure checklists)
+        and a structured timeline summary.
 
         Args:
             project_id: Id of a saved project.
@@ -1393,10 +1394,16 @@ def create_fastmcp_server(
             if isinstance(eh_cls, type):
 
                 class _RedactingErrorHandlingMiddleware(eh_cls):
-                    def _transform_error(self, error: Exception) -> Exception:
+                    def _transform_error(
+                        self, error: Exception, *args: Any, **kwargs: Any
+                    ) -> Exception:
                         parent_transform = getattr(super(), "_transform_error", None)
                         transformed = (
-                            parent_transform(error) if callable(parent_transform) else error
+                            _invoke_parent_transform_error(
+                                parent_transform, error, *args, **kwargs
+                            )
+                            if callable(parent_transform)
+                            else error
                         )
                         return _redact_mcp_error(transformed)
 
@@ -1438,6 +1445,31 @@ AGENT_DOC_RESOURCES: dict[str, str] = {
     "persiancraft://docs/video-md": "video_md.md",
     "persiancraft://docs/tiers": "tiers.md",
 }
+
+
+def _invoke_parent_transform_error(
+    parent_transform: Any,
+    error: Exception,
+    *args: Any,
+    **kwargs: Any,
+) -> Exception:
+    """Forward `(error, *args, **kwargs)` to fastmcp 4.2.9+ parents, or 1-arg doubles."""
+    try:
+        sig = inspect.signature(parent_transform)
+    except (TypeError, ValueError):
+        return parent_transform(error, *args, **kwargs)
+    try:
+        sig.bind(error, *args, **kwargs)
+    except TypeError:
+        if args or kwargs:
+            try:
+                sig.bind(error)
+            except TypeError:
+                pass
+            else:
+                return parent_transform(error)
+        return parent_transform(error, *args, **kwargs)
+    return parent_transform(error, *args, **kwargs)
 
 
 def _supported_kwargs(target: Any, **candidates: Any) -> dict[str, Any]:

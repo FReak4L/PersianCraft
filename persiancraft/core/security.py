@@ -1496,6 +1496,55 @@ def sanitize_script_text(text: str, max_chars: int = 2500) -> str:
     return result
 
 
+_SVG_XML_DECL_RE = re.compile(rb"^<\?xml[\t\r\n ]", re.IGNORECASE)
+_SVG_ROOT_TAG_RE = re.compile(
+    rb"^<(?:[A-Za-z_][A-Za-z0-9._-]*:)?svg(?=[\s/>])",
+    re.IGNORECASE,
+)
+_SVG_ROOT_TAG_SEARCH_RE = re.compile(
+    rb"<(?:[A-Za-z_][A-Za-z0-9._-]*:)?svg(?=[\s/>])",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_svg_xml(data: bytes) -> bool:
+    """Return True if leading bytes contain an optional XML prolog followed by an <svg> root."""
+    sample = data[:65536]
+    if sample.startswith(b"\xef\xbb\xbf"):
+        sample = sample[3:]
+    pos = 0
+    n = len(sample)
+    while pos < n and sample[pos] in b" \t\r\n":
+        pos += 1
+    if pos < n and _SVG_XML_DECL_RE.match(sample, pos):
+        end = sample.find(b"?>", pos + 5)
+        if end == -1:
+            return False
+        pos = end + 2
+    for _ in range(64):
+        while pos < n and sample[pos] in b" \t\r\n":
+            pos += 1
+        if pos >= n:
+            return False
+        if sample.startswith(b"<!--", pos):
+            end = sample.find(b"-->", pos + 4)
+            if end == -1:
+                return False
+            pos = end + 3
+            continue
+        break
+    while pos < n and sample[pos] in b" \t\r\n":
+        pos += 1
+    if pos >= n:
+        return False
+    tail = sample[pos:]
+    if _SVG_ROOT_TAG_RE.match(tail):
+        return True
+    return tail.lower().startswith(b"<!doctype svg") and (
+        _SVG_ROOT_TAG_SEARCH_RE.search(tail) is not None
+    )
+
+
 def _detect_magic_format(data: bytes) -> tuple[str, str] | None:
     """Inspect leading bytes to identify allowed image/audio/video/SVG formats."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -1521,13 +1570,8 @@ def _detect_magic_format(data: bytes) -> tuple[str, str] | None:
     if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in _ISOBMFF_ALLOWED_BRANDS:
         return ("mp4", "video/mp4")
 
-    # SVG detection: UTF-8 text containing an <svg root element
-    sample = data[:4096].lstrip(b"\xef\xbb\xbf \t\r\n")
-    lower_sample = sample.lower()
-    if lower_sample.startswith(b"<svg") or (
-        (lower_sample.startswith(b"<?xml") or lower_sample.startswith(b"<!doctype svg"))
-        and b"<svg" in lower_sample
-    ):
+    # SVG detection: UTF-8 XML with optional XML declaration/comments and <svg> (or <ns:svg>) root
+    if _looks_like_svg_xml(data):
         return ("svg", "image/svg+xml")
 
     return None

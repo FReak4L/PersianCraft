@@ -842,3 +842,62 @@ def test_wave2_brand_pack_rejects_spoofed_magic_bytes_and_extension_mismatch(
             theme_pack=_minimal_valid_theme_v1(),
             assets={"fake": fake_png_file},
         )
+
+
+def test_brand_pack_svg_xml_prolog_comments_and_ns_prefix(tmp_path: Path) -> None:
+    comment_svg = b'<!-- logo --><svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>'
+    ns_svg = b'<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect/></s:svg>'
+    prolog_ns_svg = (
+        b'<?xml version="1.0" encoding="UTF-8"?><!-- brand -->'
+        b'<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect width="12" height="12"/></s:svg>'
+    )
+    comment_xss_svg = (
+        b'<!-- ok --><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    )
+
+    validate_svg_bytes(comment_svg)
+    validate_svg_bytes(ns_svg)
+    validate_svg_bytes(prolog_ns_svg)
+    with pytest.raises(BrandPackSecurityError):
+        validate_svg_bytes(comment_xss_svg)
+
+    theme_bytes = json.dumps(_minimal_valid_theme_v1()).encode("utf-8")
+    valid_zip = _build_raw_zip(
+        tmp_path / "prolog_svg_pack.zip",
+        [
+            (
+                "manifest.json",
+                _minimal_manifest_bytes(
+                    pack_id="prolog_svg_pack",
+                    assets={
+                        "logo": "assets/logo.svg",
+                        "badge": "assets/badge.svg",
+                        "mark": "assets/mark.svg",
+                    },
+                ),
+                None,
+            ),
+            ("theme_pack.json", theme_bytes, None),
+            ("assets/logo.svg", comment_svg, None),
+            ("assets/badge.svg", ns_svg, None),
+            ("assets/mark.svg", prolog_ns_svg, None),
+        ],
+    )
+    imp = import_brand_pack_zip(valid_zip, tmp_path / "out_prolog_svg")
+    assert imp["ok"] is True
+    assert imp["asset_count"] == 3
+
+    evil_zip = _build_raw_zip(
+        tmp_path / "comment_xss_svg.zip",
+        [
+            (
+                "manifest.json",
+                _minimal_manifest_bytes(assets={"logo": "assets/logo.svg"}),
+                None,
+            ),
+            ("theme_pack.json", theme_bytes, None),
+            ("assets/logo.svg", comment_xss_svg, None),
+        ],
+    )
+    with pytest.raises(BrandPackSecurityError):
+        import_brand_pack_zip(evil_zip, tmp_path / "out_comment_xss")

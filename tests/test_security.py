@@ -335,6 +335,50 @@ def test_validate_upload_bytes_rejects_xss_svgs(evil_svg: bytes) -> None:
         validate_upload_bytes("vector.svg", evil_svg)
 
 
+@pytest.mark.parametrize(
+    "valid_svg",
+    [
+        b'<!-- logo --><svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+        (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b"<!-- generated logo -->\n"
+            b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>'
+        ),
+        b'<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect/></s:svg>',
+        (
+            b'\xef\xbb\xbf<?xml version="1.0"?><!-- ns comment -->'
+            b'<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect width="8" height="8"/></s:svg>'
+        ),
+    ],
+)
+def test_validate_upload_bytes_accepts_svg_xml_prolog_comments_and_ns_prefix(
+    valid_svg: bytes,
+) -> None:
+    uuid_name, mime = validate_upload_bytes("logo.svg", valid_svg)
+    assert uuid_name.endswith(".svg")
+    assert mime == "image/svg+xml"
+
+
+@pytest.mark.parametrize(
+    "bad_prolog_svg",
+    [
+        b'<!-- ok --><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>',
+        b'<!-- ok --><s:svg xmlns:s="http://www.w3.org/2000/svg"><s:script>alert(1)</s:script></s:svg>',
+        (
+            b'<?xml version="1.0"?><!-- ok -->'
+            b'<s:svg xmlns:s="http://www.w3.org/2000/svg" onload="alert(1)"><s:rect/></s:svg>'
+        ),
+        b'<!-- ok --><html xmlns="http://www.w3.org/1999/xhtml"><svg/></html>',
+        b'<?php echo 1; ?><svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>',
+    ],
+)
+def test_validate_upload_bytes_rejects_prolog_wrapped_xss_and_non_svg(
+    bad_prolog_svg: bytes,
+) -> None:
+    with pytest.raises(SecurityViolationError):
+        validate_upload_bytes("evil.svg", bad_prolog_svg)
+
+
 def test_production_settings_fail_closed_and_systemd_admin_hash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

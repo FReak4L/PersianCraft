@@ -2,7 +2,7 @@
 
 **PersianCraft Studio** is a standalone, modular, Persian-first multi-aspect video studio engine (`9:16`, `16:9`, `1:1`, `4:5`) built to run reliably on a hardened **4–6 GiB CPU-only VPS** (`<70 MiB` idle control plane, **7 core runtime Python dependencies**, **0 npm runtime dependencies**).
 
-`v2.1.0` builds on the `v1.0` Zero-Trust core and `v2.0` studio engine with a single unified Chrome CDP stage, **10 pure-ESM scene plugins**, **9 `ThemePackV2` niches** (W3C DTCG), **6 declarative Genre Capsules**, lossless **`VIDEO.md`** authoring, a **`BEFORE_TTS_SPEND` 1-Hero-Shot Approval Gate**, an optional **10-tool `persiancraft-mcp`** server (`fastmcp>=4.2.9,<5.0.0`), zero-dep **`.otio` / `.fcpxml`** + **Aparat / Telegram** export, isolated still-only CPU ONNX matting, Zero-Trust portable **Brand Pack `.zip`** bundles, a Mobbin-informed Web Studio, and an offline GPU 3D asset lane.
+`v2.1.0` builds on the `v1.0` Zero-Trust core and `v2.0` studio engine with a single unified Chrome CDP stage, **10 pure-ESM scene plugins**, **9 `ThemePackV2` niches** (W3C DTCG), **6 declarative Genre Capsules**, lossless **`VIDEO.md`** authoring, a **`BEFORE_TTS_SPEND` 1-Hero-Shot Approval Gate**, an optional **10-tool `persiancraft-mcp`** server (`fastmcp>=4.2.9,<5.0.0`), multi-platform **YouTube / Reels / TikTok / Aparat / Telegram** publish-sheet export + structured timeline summaries, isolated still-only CPU ONNX matting, Zero-Trust portable **Brand Pack `.zip`** bundles, a Mobbin-informed Web Studio, and an offline GPU 3D asset lane.
 
 ---
 
@@ -16,7 +16,7 @@ flowchart TD
   HERO -->|"HTTP 412 until SQLite BEGIN IMMEDIATE digest approval"| TTS["ElevenLabs v4 / v4_turbo + Local Fallbacks + Audio CAS (1 Synthesis = 4 Aspects)"]
   TTS --> STAGE["Unified Chrome CDP Stage (0 npm deps): 10 Pure-ESM Scenes + 9 ThemePackV2 + @container"]
   STAGE --> FFM["Diskless image2pipe -> FFmpeg x264 (0.5s Closed GOP) + 2-Pass -14 LUFS MP4"]
-  FFM --> EXP["PluginKind.EXPORT: Shorts/16:9 + Reels + TikTok + Aparat + Telegram + .otio / .fcpxml"]
+  FFM --> EXP["PluginKind.EXPORT: Shorts/16:9 + Reels + TikTok + Aparat + Telegram + Timeline Summary"]
   BLENDER["Offline GPU Workstation: EL4CTEO/rust-blender-mcp (Apache-2.0)"] -.->|"Pre-rendered PNG/WebP/MP4 -> CAS (Zero Render-Time RPC)"| STAGE
 ```
 
@@ -75,7 +75,7 @@ All scenes run inside the single seekable Chrome CDP stage (`__PERSIANCRAFT_SEEK
 | Subsystem | Verified `v2.1.0` Implementation |
 | :--- | :--- |
 | **1-Hero-Shot Approval Gate** | When enabled via `PipelineRunOptions(require_hero_approval=True)`, `spec.extensions["require_hero_approval"] = True` (default on all 6 Genre Capsules), or a `HookEvent.BEFORE_TTS_SPEND` subscriber, the gate blocks live cloud synthesis with HTTP `412` (`hero_approval_required`, `0` credits spent) until a `3x2` contact sheet is approved and bound to the project revision digest via atomic SQLite `BEGIN IMMEDIATE`. Projects that leave `require_hero_approval` disabled proceed directly to synthesis without HTTP `412`. |
-| **Zero-Dep Agency & Iranian Export** | `OpenTimelineExportProvider` emits pure-stdlib **`.otio` v0.16** (`Timeline.1` / `Clip.2` JSON) + **FCPXML 1.10** DTD (zero C++ wheels) for DaVinci Resolve, Premiere Pro, and Kdenlive. `MultiPlatformExportProvider` covers YouTube Shorts/16:9, Instagram Reels/Feed, TikTok, **Aparat** (`16:9`), and **Telegram Channel** (1024-char ZWNJ-safe caption). |
+| **Multi-Platform & Iranian Export** | `MultiPlatformExportProvider` emits publish sheets and disclosure checklists for YouTube Shorts/16:9, Instagram Reels/Feed, TikTok, **Aparat** (`16:9`), and **Telegram Channel** (1024-char ZWNJ-safe caption), and `export_nle_and_platforms` returns those platform publish sheets alongside a structured timeline summary (`fps`, `width`, `height`, `beat_count`, `layer_count`). |
 | **Isolated Still-Only ONNX Matting** | `persiancraft/workers/onnx_matting.py` + `CommercialMattingProvider` run commercial-safe **`modnet`** (Apache-2.0, `4gb_safe`) and **`birefnet-general-lite`** (MIT, `6gb_studio`) strictly on still/keyframe images (`<= 4096x4096`, `<= 25 MiB`) with `enable_cpu_mem_arena=False`, CWE-367 `dir_fd` path hardening, CAS caching by `(image_sha256, model_id)`, and explicit block on non-commercial `bria-rmbg-2.0`. |
 | **Zero-Trust Brand Pack `.zip`** | `persiancraft/core/brand_pack.py` imports/exports portable theme + brand + asset `.zip` bundles under **7 archive guards** (CWE-22 path traversal, CWE-59 symlink/special-file rejection, encrypted-entry block, file-count cap `64`, per-member `10 MiB` & total `32 MiB` caps, `50x` decompression-ratio zip-bomb guard, and `defusedxml` SVG sanitization) verified by Hypothesis fuzzing. |
 | **Mobbin-Informed Web Studio** | RTL Admin Web Studio (`persiancraft/web/index.html`) with visual theme-pack picker, multi-aspect switcher & live safe-zone simulator, dual-pane script/storyboard view, Persian caption presets, Brand Kit drawer, and frame preview scrubbing. |
@@ -116,7 +116,7 @@ export PERSIANCRAFT_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token
 | 5 | `preview_contact_sheet` | Render/queue a zero-credit `cols x rows` hero contact sheet (`3x2`) |
 | 6 | `approve_and_render` | Atomically record hero approval and run the full modular render pipeline |
 | 7 | `render_multi_aspect` | Render multiple aspect ratios sequentially reusing Audio CAS (`0` extra TTS credits) |
-| 8 | `export_nle_and_platforms` | Export `.otio` v0.16, FCPXML 1.10, and Shorts/Reels/TikTok/Aparat/Telegram sheets |
+| 8 | `export_nle_and_platforms` | Export YouTube/Reels/TikTok/Aparat/Telegram publish sheets, disclosure checklists, and a structured timeline summary |
 | 9 | `catalog_list` | Inspect available themes, genre capsules, plugins, tones, and scenes |
 | 10 | `studio_health` | Return plugin health, credit ledger summary, resources, and runtime profile |
 
@@ -204,7 +204,7 @@ PersianCraft separates core orchestration from replaceable implementations throu
 | 6 | `audio_master` | `AudioMasterProvider` | 2-pass LUFS `-14.0` mastering, BGM & ad ducking |
 | 7 | `render` | `RenderBackend` | `CompositionGraphV1` -> hardened Chrome CDP + FFmpeg render args |
 | 8 | `qa_critic` | `QACriticProvider` | Safe-zone, RTL orthography, golden media & compliance linter |
-| 9 | `export` | `ExportPublishProvider` | Multi-platform sheets (incl. Aparat/Telegram) + `.otio`/`.fcpxml` |
+| 9 | `export` | `ExportPublishProvider` | Multi-platform publish sheets (YouTube, Reels, TikTok, Aparat, Telegram, disclosure checklists) & timeline summary |
 
 ### Registering a Custom Plugin & Lifecycle Hook
 
