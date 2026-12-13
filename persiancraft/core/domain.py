@@ -252,7 +252,7 @@ class SfxCue(BaseModel):
 class BeatSpec(BaseModel):
     """Single narrative beat (target 1.5-3.5s) with dual Persian tracks."""
 
-    id: str = Field(min_length=1, max_length=64)
+    id: str = Field(min_length=1, max_length=64, pattern=_SAFE_ID_PATTERN)
     index: int = Field(ge=0)
     is_hook: bool = False
     display_text: str = Field(min_length=1, max_length=600)
@@ -304,6 +304,15 @@ class WordTiming(BaseModel):
     end_ms: int = Field(ge=0)
     beat_id: str | None = None
     speaker_id: str = "narrator"
+
+    @model_validator(mode="after")
+    def _validate_timing_order(self) -> WordTiming:
+        if self.end_ms < self.start_ms:
+            raise ValueError(
+                f"end_ms ({self.end_ms}) must be greater than or equal to "
+                f"start_ms ({self.start_ms})"
+            )
+        return self
 
 
 class WordTimelineV1(BaseModel):

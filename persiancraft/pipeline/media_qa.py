@@ -13,8 +13,10 @@ import contextlib
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
+import stat as stat_mod
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -23,6 +25,7 @@ from typing import Any
 
 RECEIPT_SCHEMA = "persiancraft.qa_receipt.v1"
 _TIMEOUT_S = 180
+_MAX_RECEIPT_BYTES = 262_144  # 256 KiB cap for receipt JSON reads
 
 # Thresholds (kept small and explicit so a reviewer can reason about them).
 FPS_TOLERANCE = 0.5
@@ -545,9 +548,42 @@ def verify_receipt(
 ) -> tuple[bool, list[str]]:
     """Re-check a receipt: its own hash, and that the artifact on disk still matches it."""
     problems: list[str] = []
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
-        receipt = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fd = os.open(Path(receipt_path), open_flags)
+    except OSError as exc:
+        return False, [f"unreadable receipt: {exc}"]
+    try:
+        st = os.fstat(fd)
+        if not stat_mod.S_ISREG(st.st_mode):
+            return False, ["unreadable receipt: not a regular file"]
+        if st.st_size > _MAX_RECEIPT_BYTES:
+            return False, [
+                f"unreadable receipt: exceeds {_MAX_RECEIPT_BYTES} byte limit ({st.st_size} bytes)"
+            ]
+        chunks: list[bytes] = []
+        total_read = 0
+        max_read = _MAX_RECEIPT_BYTES + 1
+        while total_read < max_read:
+            chunk = os.read(fd, min(65_536, max_read - total_read))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total_read += len(chunk)
+        if total_read > _MAX_RECEIPT_BYTES:
+            return False, [f"unreadable receipt: exceeds {_MAX_RECEIPT_BYTES} byte limit"]
+        raw_bytes = b"".join(chunks)
+    except OSError as exc:
+        return False, [f"unreadable receipt: {exc}"]
+    finally:
+        os.close(fd)
+    try:
+        receipt = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         return False, [f"unreadable receipt: {exc}"]
     if not isinstance(receipt, dict):
         return False, ["receipt JSON must be an object"]

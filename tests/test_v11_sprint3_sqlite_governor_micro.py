@@ -738,7 +738,7 @@ async def test_observability_propagate_cached_secrets_and_dns_executor() -> None
         assert len(observed_threads) == 1
         assert observed_threads[0].startswith("pc-dns")
         executor = _get_dns_executor()
-        assert executor._max_workers == 4
+        assert executor._max_workers == 8
     finally:
         shutdown_dns_executor(wait=True)
     assert sec_mod._DNS_EXECUTOR is None

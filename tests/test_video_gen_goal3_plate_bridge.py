@@ -351,6 +351,7 @@ async def test_plate_bridge_end_to_end_cloud_cas_disclosure_and_local_bypass(
 
         mock_api_client = httpx.AsyncClient(transport=httpx.MockTransport(_api_handler))
         jenca_adapter = container.registry.get("jenca")
+        jenca_adapter.config.extra["allow_unverified_contract"] = True  # type: ignore[attr-defined]
         jenca_adapter.set_http_client(mock_api_client, allow_in_test=True)  # type: ignore[attr-defined]
 
         cdn_transport = httpx.MockTransport(
@@ -591,6 +592,7 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
 
         c_fail = httpx.AsyncClient(transport=httpx.MockTransport(_fail_handler))
         jenca = container.registry.get("jenca")
+        jenca.config.extra["allow_unverified_contract"] = True  # type: ignore[attr-defined]
         jenca.set_http_client(c_fail, allow_in_test=True)  # type: ignore[attr-defined]
 
         ref_img = tmp_path / "ref.png"
@@ -715,6 +717,7 @@ async def test_plate_bridge_post_success_download_failure_marks_unknown_outcome(
 
         mock_api = httpx.AsyncClient(transport=httpx.MockTransport(_ok_job_handler))
         jenca = container.registry.get("jenca")
+        jenca.config.extra["allow_unverified_contract"] = True  # type: ignore[attr-defined]
         jenca.set_http_client(mock_api, allow_in_test=True)  # type: ignore[attr-defined]
 
         # CDN returns non-video HTML -> detect_media_container raises SecurityViolationError
@@ -827,6 +830,7 @@ async def test_goal3_coderabbit_hardening_regressions(
             )
         )
         jenca = container.registry.get("jenca")
+        jenca.config.extra["allow_unverified_contract"] = True  # type: ignore[attr-defined]
         jenca.set_http_client(c_nourl, allow_in_test=True)  # type: ignore[attr-defined]
         with pytest.raises(RuntimeError, match="succeeded without download_url"):
             await materialize_shot_manifest_plates(
@@ -1280,6 +1284,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
     try:
         jenca = container.registry.get("jenca")
         assert jenca is not None
+        jenca.config.extra["allow_unverified_contract"] = True  # type: ignore[attr-defined]
 
         # 1. Conflicting explicit workflow_hash vs shot workflow graph rejected before routing
         wf_a = {"1": {"class_type": "KSampler", "inputs": {"seed": 11, "batch_size": 1}}}

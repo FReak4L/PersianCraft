@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from persiancraft.api.deps import ContainerDep, OperatorDep
 from persiancraft.core import capsules as capsules_mod
@@ -85,17 +85,21 @@ def list_plugins(
     _op: OperatorDep,
     kind: PluginKind | None = None,
     enabled_only: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     manifests = container.registry.list_manifests(kind=kind, enabled_only=enabled_only)
-    return {"count": len(manifests), "plugins": [m.model_dump() for m in manifests]}
+    redacted: dict[str, Any] = redact_value(
+        {"count": len(manifests), "plugins": [m.model_dump() for m in manifests]}
+    )
+    return redacted
 
 
 @router.get("/health")
 def plugins_health(
     container: ContainerDep,
     _op: OperatorDep,
-) -> dict:
-    return {"health": container.registry.healthcheck_all()}
+) -> dict[str, Any]:
+    redacted: dict[str, Any] = redact_value({"health": container.registry.healthcheck_all()})
+    return redacted
 
 
 @router.get("/catalog")
@@ -123,7 +127,7 @@ def configure_plugin(
     body: PluginConfigureRequest,
     container: ContainerDep,
     operator: OperatorDep,
-) -> dict:
+) -> dict[str, Any]:
     try:
         existing = container.registry.get(plugin_id)
     except PluginNotFoundError as exc:
@@ -197,6 +201,17 @@ def configure_plugin(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=redact_secrets(str(exc)),
         ) from exc
+    except ValidationError as exc:
+        raw_errors = json.loads(exc.json(include_url=False, include_input=False))
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=redact_value(raw_errors),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=redact_secrets(str(exc)),
+        ) from exc
 
     if is_non_commercial:
         runtime_opt_in: bool | None = None
@@ -215,6 +230,7 @@ def configure_plugin(
         operator,
         "configure_plugin",
         target=plugin_id,
-        detail=body.model_dump(exclude_none=True),
+        detail=redact_value(body.model_dump(exclude_none=True)),
     )
-    return {"plugin": updated.model_dump()}
+    redacted: dict[str, Any] = redact_value({"plugin": updated.model_dump()})
+    return redacted

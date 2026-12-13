@@ -30,7 +30,9 @@ from persiancraft.core.ledger import CreditLedger
 from persiancraft.core.plugins import PluginRegistry
 from persiancraft.core.security import (
     SecretRedactingFilter,
+    clear_revocation_store_if_matches,
     register_runtime_secret,
+    sanitize_exception_message,
     set_revocation_store,
 )
 from persiancraft.core.settings import Settings
@@ -38,7 +40,12 @@ from persiancraft.providers.builtin import register_builtin_plugins
 from persiancraft.providers.video_gen.cas import VideoContentAddressableStore
 from persiancraft.providers.video_gen.models import VideoProvidersCatalog
 from persiancraft.providers.video_gen.registry import get_registered_video_catalog
-from persiancraft.providers.video_gen.resilience import SlidingWindowRateLimiter
+from persiancraft.providers.video_gen.resilience import (
+    SlidingWindowRateLimiter,
+    VideoGenBulkheads,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class ProjectNotFoundError(LookupError):
@@ -121,6 +128,7 @@ class StudioContainer:
     video_rate_limiter: SlidingWindowRateLimiter = field(
         default_factory=lambda: SlidingWindowRateLimiter(max_requests=30, window_s=60.0)
     )
+    video_bulkheads: VideoGenBulkheads = field(default_factory=VideoGenBulkheads)
     video_providers_catalog: VideoProvidersCatalog | None = None
 
     def safe_zones_path(self) -> Path:
@@ -173,21 +181,92 @@ class StudioContainer:
         return spec, brand_kit, ad_campaign
 
     async def aclose(self) -> None:
-        """Idempotently signal shutdown, close HTTP pool, drain videogen DB pool, close DB & DNS."""
-        self.shutdown_event.set()
-        if not self.http_client.is_closed:
-            await self.http_client.aclose()
-        self.videogen_db_executor.shutdown(wait=True, cancel_futures=False)
-        close_all = getattr(self.db, "close_all", None)
-        if callable(close_all):
-            result = close_all()
-            if inspect.isawaitable(result):
-                await result
-        shutdown_dns = getattr(security_mod, "shutdown_dns_executor", None)
-        if callable(shutdown_dns):
-            result = shutdown_dns()
-            if inspect.isawaitable(result):
-                await result
+        """Idempotently close plugins, HTTP pool, executors, revocation binding, DB, and DNS."""
+        try:
+            try:
+                self.shutdown_event.set()
+            except Exception as exc:
+                logger.warning(
+                    "container.aclose(): shutdown_event.set() failed: %s",
+                    sanitize_exception_message(exc),
+                )
+
+            try:
+                manifests = self.registry.list_manifests(enabled_only=False)
+            except Exception as exc:
+                logger.warning(
+                    "container.aclose(): registry.list_manifests() failed: %s",
+                    sanitize_exception_message(exc),
+                )
+                manifests = []
+
+            for manifest in manifests:
+                try:
+                    plugin = self.registry.get(manifest.id)
+                    plugin_aclose = getattr(plugin, "aclose", None)
+                    if callable(plugin_aclose):
+                        res = plugin_aclose()
+                        if inspect.isawaitable(res):
+                            await res
+                except Exception as exc:
+                    logger.warning(
+                        "container.aclose(): plugin '%s' aclose() failed: %s",
+                        manifest.id,
+                        sanitize_exception_message(exc),
+                    )
+        finally:
+            try:
+                if not self.http_client.is_closed:
+                    await self.http_client.aclose()
+            except Exception as exc:
+                logger.warning(
+                    "container.aclose(): http_client.aclose() failed: %s",
+                    sanitize_exception_message(exc),
+                )
+
+            try:
+                await asyncio.to_thread(
+                    self.videogen_db_executor.shutdown,
+                    wait=True,
+                    cancel_futures=False,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "container.aclose(): videogen_db_executor.shutdown() failed: %s",
+                    sanitize_exception_message(exc),
+                )
+
+            try:
+                clear_revocation_store_if_matches(self.db)
+            except Exception as exc:
+                logger.warning(
+                    "container.aclose(): clear_revocation_store_if_matches() failed: %s",
+                    sanitize_exception_message(exc),
+                )
+
+            try:
+                close_all = getattr(self.db, "close_all", None)
+                if callable(close_all):
+                    result = close_all()
+                    if inspect.isawaitable(result):
+                        await result
+            except Exception as exc:
+                logger.warning(
+                    "container.aclose(): db.close_all() failed: %s",
+                    sanitize_exception_message(exc),
+                )
+
+            try:
+                shutdown_dns = getattr(security_mod, "shutdown_dns_executor", None)
+                if callable(shutdown_dns):
+                    result = shutdown_dns()
+                    if inspect.isawaitable(result):
+                        await result
+            except Exception as exc:
+                logger.warning(
+                    "container.aclose(): shutdown_dns_executor() failed: %s",
+                    sanitize_exception_message(exc),
+                )
 
 
 def build_container(settings: Settings | None = None) -> StudioContainer:
@@ -204,6 +283,10 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     admin_password_hash = cfg.get_admin_password_hash()
     if admin_password_hash:
         register_runtime_secret(admin_password_hash)
+    for video_pid in ("jenca", "fal", "wavespeed", "higgsfield", "runpod_comfy"):
+        video_key = cfg.get_provider_api_key(video_pid)
+        if video_key:
+            register_runtime_secret(video_key)
 
     # Install secret redaction filter on package, root, uvicorn & httpx loggers AND handlers
     # so propagated or non-propagated records (e.g. uvicorn.access, httpx) are always redacted.

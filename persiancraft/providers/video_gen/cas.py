@@ -6,17 +6,82 @@ import asyncio
 import errno
 import hashlib
 import json
+import math
 import os
 import shutil
 import unicodedata
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from persiancraft.providers.video_gen.models import ConditioningInput, VideoGenRequest
 
 _ALLOWED_VIDEO_EXTS: tuple[str, ...] = ("mp4", "webm", "mkv")
+
+
+def _format_jcs_float(val: float) -> str:
+    """Format a finite IEEE-754 float per RFC 8785 (JCS) / ES6 Number serialization."""
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite float not permitted in RFC 8785 JCS: {val!r}")
+    if val == 0.0:
+        return "0"
+    if val.is_integer() and abs(val) < 1e21:
+        return str(int(val))
+    dec = Decimal(repr(val))
+    sign = "-" if dec.is_signed() else ""
+    abs_dec = abs(dec)
+    if Decimal("1e-6") <= abs_dec < Decimal("1e21"):
+        text = format(abs_dec, "f")
+        if "." in text:
+            text = text.rstrip("0").rstrip(".")
+        return f"{sign}{text}"
+    exp = abs_dec.adjusted()
+    mantissa = abs_dec.scaleb(-exp)
+    m_text = format(mantissa, "f")
+    if "." in m_text:
+        m_text = m_text.rstrip("0").rstrip(".")
+    exp_sign = "+" if exp >= 0 else "-"
+    return f"{sign}{m_text}e{exp_sign}{abs(exp)}"
+
+
+def _jcs_canonicalize(value: Any) -> str:
+    """Serialize JSON value canonically per RFC 8785 (JCS) using stdlib only.
+
+    - Keys sorted lexicographically by UTF-16-BE code units (RFC 8785 §3.2.3).
+    - Rejects non-finite floats/Decimals (`allow_nan=False`).
+    - Normalizes `-0.0 -> 0` and finite integral floats -> `int`.
+    """
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return _format_jcs_float(value)
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"Non-finite Decimal not permitted in RFC 8785 JCS: {value!r}")
+        return _format_jcs_float(float(value))
+    if isinstance(value, str):
+        return json.dumps(value, ensure_ascii=False, allow_nan=False)
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_jcs_canonicalize(item) for item in value) + "]"
+    if isinstance(value, Mapping):
+        for k in value:
+            if not isinstance(k, str):
+                raise TypeError(
+                    f"RFC 8785 JCS object keys must be strings (got {type(k).__name__})"
+                )
+        sorted_items = sorted(value.items(), key=lambda kv: kv[0].encode("utf-16-be"))
+        parts = [
+            f"{json.dumps(k, ensure_ascii=False, allow_nan=False)}:{_jcs_canonicalize(v)}"
+            for k, v in sorted_items
+        ]
+        return "{" + ",".join(parts) + "}"
+    raise TypeError(f"Value of type {type(value).__name__!r} is not JSON-serializable for JCS")
 
 
 def derive_deterministic_seed(
@@ -117,6 +182,11 @@ def compute_video_cas_key(
     """
     prompt_nfc = unicodedata.normalize("NFC", req.prompt.strip())
     neg_prompt_nfc = unicodedata.normalize("NFC", req.negative_prompt.strip())
+    audio_prompt_nfc = (
+        unicodedata.normalize("NFC", req.audio_prompt.strip())
+        if req.audio_prompt
+        else ""
+    )
     duration_s_3dp = f"{req.duration_sec:.3f}"
     effective_conditioning = (
         [str(x) for x in conditioning_sha256s]
@@ -138,12 +208,18 @@ def compute_video_cas_key(
             duration_s_3dp=duration_s_3dp,
         )
     )
+    non_workflow_params = {
+        k: v for k, v in req.provider_params.items() if k != "workflow"
+    }
     canonical_obj = {
         "provider": provider,
         "model_id": model_id,
         "mode": req.mode,
         "prompt_nfc": prompt_nfc,
         "neg_prompt_nfc": neg_prompt_nfc,
+        "aspect_ratio": req.aspect_ratio.strip(),
+        "generate_audio": bool(req.generate_audio),
+        "audio_prompt_nfc": audio_prompt_nfc,
         "seed": effective_seed,
         "width": int(req.width),
         "height": int(req.height),
@@ -151,13 +227,9 @@ def compute_video_cas_key(
         "duration_s_3dp": duration_s_3dp,
         "conditioning_sha256s": effective_conditioning,
         "workflow_hash": str(workflow_hash),
+        "provider_params": non_workflow_params,
     }
-    raw = json.dumps(
-        canonical_obj,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
+    raw = _jcs_canonicalize(canonical_obj).encode("utf-8")
     return hashlib.sha256(raw).hexdigest(), effective_seed
 
 

@@ -183,7 +183,7 @@ class RoutingPolicyConfig(BaseModel):
     priority_order: list[str] = Field(
         default_factory=lambda: ["is_hook", "hero_or_climax", "explicit"]
     )
-    default_cloud_provider: str = "jenca"
+    default_cloud_provider: str = "fal"
 
 
 class VideoProvidersCatalog(BaseModel):

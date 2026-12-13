@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import os
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from persiancraft.core.security import (
     detect_media_container,
     redact_secrets,
     resolve_and_pin_external_url,
+    sanitize_exception_message,
 )
 from persiancraft.providers.video_gen.resilience import interruptible_sleep
 
@@ -237,8 +239,15 @@ async def download_video_with_expiry_retry(
     transport: httpx.AsyncBaseTransport | None = None,
     shutdown_event: asyncio.Event | None = None,
     backoffs_s: tuple[float, ...] = _CDN_RETRY_BACKOFFS_S,
+    heartbeat_lease: Callable[[], Awaitable[bool]] | None = None,
+    heartbeat_interval_s: float = 30.0,
 ) -> dict[str, Any]:
-    """Retry transient CDN GET failures at 0 credits while now < expires_at - 30s."""
+    """Retry transient CDN GET failures under ONE outer deadline with optional heartbeat lease."""
+    if total_timeout_s <= 0:
+        raise ValueError("total_timeout_s must be > 0")
+    if heartbeat_interval_s <= 0:
+        raise ValueError("heartbeat_interval_s must be > 0")
+
     expires_dt: datetime | None = None
     if download_url_expires_at:
         try:
@@ -248,50 +257,121 @@ async def download_video_with_expiry_retry(
         except ValueError:
             expires_dt = None
 
-    last_exc: Exception | None = None
-    for attempt in range(len(backoffs_s) + 1):
-        if attempt > 0 and expires_dt is not None:
-            safe_deadline = expires_dt - timedelta(seconds=30)
-            if datetime.now(UTC) >= safe_deadline:
-                break
-        try:
-            return await download_video_ssrf_safe(
-                url,
-                target_path,
-                max_bytes=max_bytes,
-                total_timeout_s=total_timeout_s,
-                resolver=resolver,
-                transport=transport,
-                shutdown_event=shutdown_event,
-            )
-        except SecurityViolationError:
-            raise
-        except VideoDownloadError as exc:
-            last_exc = exc
-            if exc.status_code is not None and exc.status_code not in _TRANSIENT_CDN_STATUS_CODES:
-                raise
-            if attempt >= len(backoffs_s):
-                break
-            sleep_s = backoffs_s[attempt]
-            if expires_dt is not None:
-                safe_deadline = expires_dt - timedelta(seconds=30)
-                if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
-                    break
-            interrupted = await interruptible_sleep(sleep_s, shutdown_event=shutdown_event)
-            if interrupted:
-                break
-        except (httpx.HTTPError, TimeoutError, OSError) as exc:
-            last_exc = exc
-            if attempt >= len(backoffs_s):
-                break
-            sleep_s = backoffs_s[attempt]
-            if expires_dt is not None:
-                safe_deadline = expires_dt - timedelta(seconds=30)
-                if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
-                    break
-            interrupted = await interruptible_sleep(sleep_s, shutdown_event=shutdown_event)
-            if interrupted:
-                break
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + total_timeout_s
 
-    assert last_exc is not None
-    raise last_exc
+    async def _download_loop() -> dict[str, Any]:
+        last_exc: Exception | None = None
+        for attempt in range(len(backoffs_s) + 1):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"CDN download exceeded total_timeout_s ({total_timeout_s}s)"
+                )
+            if attempt > 0 and expires_dt is not None:
+                safe_deadline = expires_dt - timedelta(seconds=30)
+                if datetime.now(UTC) >= safe_deadline:
+                    break
+            try:
+                return await download_video_ssrf_safe(
+                    url,
+                    target_path,
+                    max_bytes=max_bytes,
+                    total_timeout_s=remaining,
+                    resolver=resolver,
+                    transport=transport,
+                    shutdown_event=shutdown_event,
+                )
+            except SecurityViolationError:
+                raise
+            except VideoDownloadError as exc:
+                last_exc = exc
+                if (
+                    exc.status_code is not None
+                    and exc.status_code not in _TRANSIENT_CDN_STATUS_CODES
+                ):
+                    raise
+                if attempt >= len(backoffs_s):
+                    break
+                remaining_after = deadline - loop.time()
+                if remaining_after <= 0:
+                    raise TimeoutError(
+                        f"CDN download exceeded total_timeout_s ({total_timeout_s}s)"
+                    ) from exc
+                sleep_s = backoffs_s[attempt]
+                if expires_dt is not None:
+                    safe_deadline = expires_dt - timedelta(seconds=30)
+                    if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
+                        break
+                interrupted = await interruptible_sleep(
+                    min(sleep_s, remaining_after),
+                    shutdown_event=shutdown_event,
+                )
+                if interrupted:
+                    break
+            except (httpx.HTTPError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                remaining_after = deadline - loop.time()
+                if remaining_after <= 0:
+                    raise TimeoutError(
+                        f"CDN download exceeded total_timeout_s ({total_timeout_s}s)"
+                    ) from exc
+                if attempt >= len(backoffs_s):
+                    break
+                sleep_s = backoffs_s[attempt]
+                if expires_dt is not None:
+                    safe_deadline = expires_dt - timedelta(seconds=30)
+                    if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
+                        break
+                interrupted = await interruptible_sleep(
+                    min(sleep_s, remaining_after),
+                    shutdown_event=shutdown_event,
+                )
+                if interrupted:
+                    break
+
+        assert last_exc is not None
+        raise last_exc
+
+    async with asyncio.timeout(total_timeout_s):
+        if heartbeat_lease is None:
+            return await _download_loop()
+
+        async def _heartbeat_loop() -> None:
+            while True:
+                await asyncio.sleep(heartbeat_interval_s)
+                alive = await heartbeat_lease()
+                if not alive:
+                    raise VideoDownloadError(
+                        "Download aborted: reservation heartbeat lease lost"
+                    )
+
+        dl_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_download_loop())
+        hb_task: asyncio.Task[None] = asyncio.create_task(_heartbeat_loop())
+        try:
+            done, _pending = await asyncio.wait(
+                {dl_task, hb_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if hb_task in done and not hb_task.cancelled():
+                hb_exc = hb_task.exception()
+                if not dl_task.done():
+                    dl_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await dl_task
+                Path(target_path).unlink(missing_ok=True)
+                if hb_exc is not None:
+                    if isinstance(hb_exc, VideoDownloadError):
+                        raise hb_exc
+                    raise VideoDownloadError(
+                        "Download aborted: heartbeat lease error "
+                        f"({sanitize_exception_message(hb_exc)})"
+                    ) from hb_exc
+            return await dl_task
+        finally:
+            for task in (hb_task, dl_task):
+                if not task.done():
+                    task.cancel()
+            for task in (hb_task, dl_task):
+                with contextlib.suppress(BaseException):
+                    await task

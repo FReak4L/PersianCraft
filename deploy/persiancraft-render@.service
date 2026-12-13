@@ -1,21 +1,30 @@
 # ==============================================================================
-# PersianCraft Studio — Zero-Trust Offline Render Worker Unit (Dual-Unit Split)
+# PersianCraft Studio — Zero-Trust Offline Render Worker Template Unit (%i)
 # ==============================================================================
 # Runs headless Chromium CDP + FFmpeg inside an offline PrivateNetwork=yes
 # sandbox with ZERO credentials and real Linux user-namespace Chromium sandbox
 # enabled (PERSIANCRAFT_CHROME_NO_SANDBOX=0).
+#
+# Static User / Group & IPC Permissions:
+#   - User=persiancraft-render, Group=persiancraft-ipc
+#   - /var/lib/persiancraft/data   (0700, persiancraft-api only -> inaccessible)
+#   - /var/lib/persiancraft/assets (0750, read-only to persiancraft-ipc)
+#   - /var/lib/persiancraft/queue  (2770, setgid shared IPC for %i bundles/mp4)
+#
+# Start per job (template unit; NEVER enabled at boot):
+#   systemctl start persiancraft-render@<job_id>.service
 # Pair with: deploy/persiancraft-api.service
 # ==============================================================================
 
 [Unit]
-Description=PersianCraft Studio Offline Render Worker (Zero-Trust)
+Description=PersianCraft Studio Offline Render Worker (Job %i, Zero-Trust)
 Documentation=file:///opt/persiancraft/README.md
 After=persiancraft-api.service
 
 [Service]
 Type=oneshot
-DynamicUser=yes
-StateDirectory=persiancraft-render
+User=persiancraft-render
+Group=persiancraft-ipc
 CacheDirectory=persiancraft-render
 WorkingDirectory=/opt/persiancraft
 
@@ -23,18 +32,17 @@ WorkingDirectory=/opt/persiancraft
 Environment=PERSIANCRAFT_ENV=production
 Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
 Environment=PERSIANCRAFT_CHROME_NO_SANDBOX=0
-Environment=PERSIANCRAFT_DATA_DIR=/var/lib/persiancraft-render/data
-Environment=PERSIANCRAFT_ASSETS_ROOT=/var/lib/persiancraft-render/assets
+Environment=PERSIANCRAFT_QUEUE_DIR=/var/lib/persiancraft/queue
+Environment=PERSIANCRAFT_ASSETS_ROOT=/var/lib/persiancraft/assets
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 
-# Invoked per render job with explicit --bundle and --output paths (install as template
-# persiancraft-render@.service to pass job ID via %i).
+# Invoked per render job with template instance %i under shared IPC queue/
 ExecStart=/usr/bin/node /opt/persiancraft/renderer/engine/cdp_pipe.mjs \
-    --bundle /var/lib/persiancraft-render/data/bundle.json \
-    --output /var/lib/persiancraft-render/data/output.mp4
+    --bundle /var/lib/persiancraft/queue/%i/bundle.json \
+    --output /var/lib/persiancraft/queue/%i/output.mp4
 
-TimeoutStartSec=300s
+TimeoutStartSec=900s
 TimeoutStopSec=45s
 
 # --- cgroup v2 Resource Budget (Isolated Render Ceiling) ----------------------
@@ -44,7 +52,7 @@ MemoryMax=3.2G
 MemorySwapMax=256M
 CPUAccounting=yes
 CPUQuota=250%
-TasksMax=96
+TasksMax=256
 OOMPolicy=stop
 
 # --- Zero-Trust Network & Namespace Sandbox -----------------------------------
@@ -53,6 +61,8 @@ PrivateNetwork=yes
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
+ReadOnlyPaths=/var/lib/persiancraft/assets
+ReadWritePaths=/var/lib/persiancraft/queue
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
@@ -68,20 +78,17 @@ RestrictSUIDSGID=yes
 LockPersonality=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
-RestrictAddressFamilies=AF_UNIX AF_INET
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 SystemCallArchitectures=native
 SystemCallErrorNumber=EPERM
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @mount @raw-io @reboot @swap
-SystemCallFilter=chroot
+SystemCallFilter=chroot pivot_root unshare setns mount umount2
 ProtectProc=invisible
-InaccessiblePaths=-/opt/persiancraft/.env
+InaccessiblePaths=-/opt/persiancraft/.env -/var/lib/persiancraft/data
 UMask=0027
 
 # --- Structured Journal Logging -----------------------------------------------
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=persiancraft-render
-
-[Install]
-WantedBy=multi-user.target

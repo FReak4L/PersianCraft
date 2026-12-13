@@ -262,9 +262,9 @@ class CreditLedger:
         clauses = [f"status IN ({', '.join('?' for _ in statuses)})"]
         params: list[Any] = list(statuses)
         if spend_category == "video_gen":
-            clauses.append("provider LIKE 'video_gen:%'")
+            clauses.append("provider GLOB 'video_gen:*'")
         elif spend_category == "audio_llm":
-            clauses.append("provider NOT LIKE 'video_gen:%'")
+            clauses.append("provider NOT GLOB 'video_gen:*'")
         elif spend_category != "all":
             raise ValueError(f"Unsupported spend_category: {spend_category!r}")
         if since_iso is not None:
@@ -445,6 +445,13 @@ class CreditLedger:
         """Atomically reserve credits inside BEGIN IMMEDIATE, enforcing kill-switch and all caps."""
         if est_credits < 0 or char_count < 0:
             raise ValueError("est_credits and char_count must be non-negative")
+        cleaned_provider = provider.strip()
+        if not cleaned_provider:
+            raise ValueError("provider must be non-empty")
+        if cleaned_provider.lower().startswith(VIDEO_GEN_PROVIDER_PREFIX):
+            raise ValueError(
+                "video_gen:* providers must use reserve_with_intent(), not reserve()"
+            )
 
         self._maybe_reconcile_stale()
         reservation_id = f"res_{uuid.uuid4().hex}"
@@ -489,7 +496,7 @@ class CreditLedger:
                     reservation_id,
                     project_id,
                     block_hash,
-                    provider,
+                    cleaned_provider,
                     model_id,
                     est_credits,
                     now,
@@ -509,35 +516,36 @@ class CreditLedger:
         extra: dict[str, Any] | None = None,
     ) -> None:
         job_id = f"vg:{reservation_id}"
-        step_row = conn.execute(
+        step_rows = conn.execute(
             "SELECT step_key, payload_json FROM job_steps WHERE job_id = ? AND stage = ?",
             (job_id, VIDEO_GEN_INTENT_STAGE),
-        ).fetchone()
-        if step_row is None:
+        ).fetchall()
+        if not step_rows:
             return
-        try:
-            payload = json.loads(step_row["payload_json"]) if step_row["payload_json"] else {}
-        except ValueError:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        payload["status"] = status
-        payload["updated_at"] = now_iso
-        if extra:
-            payload.update(extra)
-        conn.execute(
-            """
-            UPDATE job_steps
-            SET payload_json = ?, updated_at = ?
-            WHERE job_id = ? AND step_key = ?
-            """,
-            (
-                json.dumps(payload, sort_keys=True, ensure_ascii=False),
-                now_iso,
-                job_id,
-                str(step_row["step_key"]),
-            ),
-        )
+        for step_row in step_rows:
+            try:
+                payload = json.loads(step_row["payload_json"]) if step_row["payload_json"] else {}
+            except ValueError:
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            payload["status"] = status
+            payload["updated_at"] = now_iso
+            if extra:
+                payload.update(extra)
+            conn.execute(
+                """
+                UPDATE job_steps
+                SET payload_json = ?, updated_at = ?
+                WHERE job_id = ? AND step_key = ?
+                """,
+                (
+                    json.dumps(payload, sort_keys=True, ensure_ascii=False),
+                    now_iso,
+                    job_id,
+                    str(step_row["step_key"]),
+                ),
+            )
 
     def reserve_with_intent(
         self,
@@ -555,14 +563,14 @@ class CreditLedger:
         """Atomically reserve video_gen credits + WAI job_steps intent in one BEGIN IMMEDIATE."""
         if est_credits < 0:
             raise ValueError("est_credits must be non-negative")
-        normalized_provider = (
-            provider_id
-            if provider_id.startswith(VIDEO_GEN_PROVIDER_PREFIX)
-            else f"{VIDEO_GEN_PROVIDER_PREFIX}{provider_id}"
-        )
-        short_provider = normalized_provider[len(VIDEO_GEN_PROVIDER_PREFIX) :]
+        cleaned_pid = provider_id.strip().lower()
+        if cleaned_pid.startswith(VIDEO_GEN_PROVIDER_PREFIX):
+            short_provider = cleaned_pid[len(VIDEO_GEN_PROVIDER_PREFIX) :].strip()
+        else:
+            short_provider = cleaned_pid
         if not short_provider:
             raise ValueError("provider_id must be non-empty")
+        normalized_provider = f"{VIDEO_GEN_PROVIDER_PREFIX}{short_provider}"
 
         self._maybe_reconcile_stale()
         reservation_id = f"res_{uuid.uuid4().hex}"
@@ -758,6 +766,65 @@ class CreditLedger:
             )
             return payload
 
+    def refresh_reserved_heartbeat(
+        self,
+        reservation_id: str,
+        *,
+        remote_job_id: str | None = None,
+        poll_cursor: dict[str, Any] | None = None,
+        extra_updates: dict[str, Any] | None = None,
+        step_key: str = "intent",
+    ) -> bool:
+        """Atomically refresh WAI heartbeat iff `credit_ledger` row is still `RESERVED`."""
+        now = utc_now_iso()
+        job_id = f"vg:{reservation_id}"
+        with self.db.transaction(immediate=True) as conn:
+            ledger_row = conn.execute(
+                "SELECT status FROM credit_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if ledger_row is None or str(ledger_row["status"]) != "RESERVED":
+                return False
+            step_rows = conn.execute(
+                "SELECT step_key, payload_json FROM job_steps WHERE job_id = ? AND step_key = ?",
+                (job_id, step_key),
+            ).fetchall()
+            if not step_rows:
+                step_rows = conn.execute(
+                    "SELECT step_key, payload_json FROM job_steps WHERE job_id = ? AND stage = ?",
+                    (job_id, VIDEO_GEN_INTENT_STAGE),
+                ).fetchall()
+            if not step_rows:
+                return False
+            for row in step_rows:
+                try:
+                    payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+                except ValueError:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                payload["heartbeat_at"] = now
+                if remote_job_id is not None:
+                    payload["remote_job_id"] = remote_job_id
+                if poll_cursor is not None:
+                    payload["poll_cursor"] = dict(poll_cursor)
+                if extra_updates:
+                    payload.update(extra_updates)
+                conn.execute(
+                    """
+                    UPDATE job_steps
+                    SET payload_json = ?, updated_at = ?
+                    WHERE job_id = ? AND step_key = ?
+                    """,
+                    (
+                        json.dumps(payload, sort_keys=True, ensure_ascii=False),
+                        now,
+                        job_id,
+                        str(row["step_key"]),
+                    ),
+                )
+            return True
+
     def mark_unknown_outcome(
         self,
         reservation_id: str,
@@ -784,11 +851,11 @@ class CreditLedger:
                     f"Cannot mark reservation '{reservation_id}' UNKNOWN_OUTCOME "
                     f"from state '{current_status}'"
                 )
-            effective_est = current_est
-            if reported_credits is not None and reported_credits > effective_est:
-                effective_est = int(reported_credits)
-            if current_status == "UNKNOWN_OUTCOME" and effective_est == current_est:
-                return
+            effective_est = (
+                max(current_est, int(reported_credits))
+                if reported_credits is not None
+                else current_est
+            )
             conn.execute(
                 """
                 UPDATE credit_ledger
@@ -962,7 +1029,9 @@ class CreditLedger:
 
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
-        cutoff_iso = (now_dt - timedelta(seconds=ttl_seconds)).isoformat()
+        query_ttl = min(ttl_seconds, video_gen_stale_ttl_s)
+        query_cutoff_iso = (now_dt - timedelta(seconds=query_ttl)).isoformat()
+        legacy_cutoff_iso = (now_dt - timedelta(seconds=ttl_seconds)).isoformat()
         transitioned = 0
         with self.db.transaction(immediate=True) as conn:
             rows = conn.execute(
@@ -972,42 +1041,51 @@ class CreditLedger:
                 WHERE status = 'RESERVED'
                   AND created_at < ?
                 """,
-                (cutoff_iso,),
+                (query_cutoff_iso,),
             ).fetchall()
             for row in rows:
                 res_id = str(row["reservation_id"])
                 proj_id = str(row["project_id"] or "")
-                if res_id in excluded or proj_id in excluded:
+                if res_id in excluded or proj_id in excluded or f"vg:{res_id}" in excluded:
                     continue
 
                 provider = str(row["provider"] or "")
-                step_row = conn.execute(
+                step_rows = conn.execute(
                     "SELECT step_key, payload_json, updated_at FROM job_steps "
                     "WHERE job_id = ? AND stage = ?",
                     (f"vg:{res_id}", VIDEO_GEN_INTENT_STAGE),
-                ).fetchone()
+                ).fetchall()
 
-                if step_row is not None or provider.startswith(VIDEO_GEN_PROVIDER_PREFIX):
+                if step_rows or provider.startswith(VIDEO_GEN_PROVIDER_PREFIX):
                     payload: dict[str, Any] = {}
-                    if step_row is not None and step_row["payload_json"]:
-                        try:
-                            parsed = json.loads(step_row["payload_json"])
-                            if isinstance(parsed, dict):
-                                payload = parsed
-                        except ValueError:
-                            payload = {}
+                    has_fresh_hb = False
+                    for step_row in step_rows:
+                        step_payload: dict[str, Any] = {}
+                        if step_row["payload_json"]:
+                            try:
+                                parsed = json.loads(step_row["payload_json"])
+                                if isinstance(parsed, dict):
+                                    step_payload = parsed
+                            except ValueError:
+                                step_payload = {}
+                        if not payload and step_payload:
+                            payload = step_payload
+                        hb_dt = _parse_iso_dt(step_payload.get("heartbeat_at")) or _parse_iso_dt(
+                            step_row["updated_at"]
+                        )
+                        if (
+                            hb_dt is not None
+                            and (now_dt - hb_dt).total_seconds()
+                            < VIDEO_GEN_HEARTBEAT_FRESH_SECONDS
+                        ):
+                            has_fresh_hb = True
+                            break
 
                     # Skip if cross-process heartbeat is fresh (<120s)
-                    hb_dt = _parse_iso_dt(payload.get("heartbeat_at")) or (
-                        _parse_iso_dt(step_row["updated_at"]) if step_row is not None else None
-                    )
-                    if (
-                        hb_dt is not None
-                        and (now_dt - hb_dt).total_seconds() < VIDEO_GEN_HEARTBEAT_FRESH_SECONDS
-                    ):
+                    if has_fresh_hb:
                         continue
 
-                    # Skip if still within long video_gen TTL (<= 1200s)
+                    # Skip if still within video_gen TTL
                     created_dt = _parse_iso_dt(row["created_at"])
                     if (
                         created_dt is not None
@@ -1060,7 +1138,9 @@ class CreditLedger:
                         )
                     continue
 
-                # Legacy non-video_gen reservation -> RELEASED
+                # Legacy non-video_gen reservation: enforce full ttl_seconds cutoff before RELEASED
+                if str(row["created_at"]) >= legacy_cutoff_iso:
+                    continue
                 cur = conn.execute(
                     """
                     UPDATE credit_ledger
@@ -1073,10 +1153,19 @@ class CreditLedger:
                 transitioned += int(cur.rowcount)
         return transitioned
 
-    def reconcile_unknown_outcomes(self, ttl_seconds: int = 1800) -> int:
+    def reconcile_unknown_outcomes(
+        self,
+        ttl_seconds: int = 1800,
+        *,
+        exclude_job_ids: set[str] | None = None,
+    ) -> int:
         """Fail-closed commit UNKNOWN_OUTCOME rows older than ttl_seconds with audit_log."""
         if ttl_seconds < 0:
             raise ValueError("ttl_seconds must be >= 0")
+        with self._reconcile_lock:
+            excluded = set(self._active_job_ids)
+        if exclude_job_ids:
+            excluded.update(exclude_job_ids)
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
         cutoff_iso = (now_dt - timedelta(seconds=ttl_seconds)).isoformat()
@@ -1093,6 +1182,38 @@ class CreditLedger:
             ).fetchall()
             for row in rows:
                 res_id = str(row["reservation_id"])
+                proj_id = str(row["project_id"] or "")
+                if res_id in excluded or proj_id in excluded or f"vg:{res_id}" in excluded:
+                    continue
+
+                step_rows = conn.execute(
+                    "SELECT payload_json, updated_at FROM job_steps "
+                    "WHERE job_id = ? AND stage = ?",
+                    (f"vg:{res_id}", VIDEO_GEN_INTENT_STAGE),
+                ).fetchall()
+                has_fresh_hb = False
+                for step_row in step_rows:
+                    step_payload: dict[str, Any] = {}
+                    if step_row["payload_json"]:
+                        try:
+                            parsed = json.loads(step_row["payload_json"])
+                            if isinstance(parsed, dict):
+                                step_payload = parsed
+                        except ValueError:
+                            step_payload = {}
+                    hb_dt = _parse_iso_dt(step_payload.get("heartbeat_at")) or _parse_iso_dt(
+                        step_row["updated_at"]
+                    )
+                    if (
+                        hb_dt is not None
+                        and (now_dt - hb_dt).total_seconds()
+                        < VIDEO_GEN_HEARTBEAT_FRESH_SECONDS
+                    ):
+                        has_fresh_hb = True
+                        break
+                if has_fresh_hb:
+                    continue
+
                 est = int(row["est_credits"])
                 cur = conn.execute(
                     """

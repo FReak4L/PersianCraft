@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import tempfile
 import time
+from collections.abc import Generator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -252,6 +255,15 @@ def build_semantic_audio_blocks(
     return blocks
 
 
+def _fsync_directory(dir_path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(str(dir_path), flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=".tmp_", dir=str(target_path.parent))
@@ -262,6 +274,7 @@ def _atomic_write_bytes(target_path: Path, data: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, target_path)
+        _fsync_directory(target_path.parent)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -286,7 +299,23 @@ class ContentAddressableStore:
     def __init__(self, cas_dir: Path, db: Database) -> None:
         self.cas_dir = Path(cas_dir)
         self.cas_dir.mkdir(parents=True, exist_ok=True)
+        self._lock_path = self.cas_dir / ".cas.lock"
         self.db = db
+
+    @contextmanager
+    def _cas_lock(self, *, exclusive: bool) -> Generator[None]:
+        """Acquire permanent never-unlinked `<cas_dir>/.cas.lock` strictly before DB txns."""
+        self.cas_dir.mkdir(parents=True, exist_ok=True)
+        mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        fd = os.open(str(self._lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, mode)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
     def _shard_dir(self, key: str) -> Path:
         return self.cas_dir / key[:2]
@@ -305,35 +334,36 @@ class ContentAddressableStore:
         return Path(blob["path"]).is_file()
 
     def get_entry(self, key: str) -> dict[str, Any] | None:
-        """Retrieve stored audio path, alignment, and metadata, touching last_used_at."""
+        """Retrieve stored audio path, alignment, and metadata under LOCK_SH, touching last_used."""
         if not key or not _SAFE_KEY_RE.match(key):
             return None
-        blob = self.db.get_media_blob(key)
-        if blob is None:
-            return None
-        audio_path = Path(blob["path"])
-        if not audio_path.is_file():
-            return None
+        with self._cas_lock(exclusive=False):
+            blob = self.db.get_media_blob(key)
+            if blob is None:
+                return None
+            audio_path = Path(blob["path"])
+            if not audio_path.is_file():
+                return None
 
-        align_path, meta_path = self._sidecar_paths(key)
-        alignment: dict[str, Any] = {}
-        meta: dict[str, Any] = {}
-        if align_path.is_file():
-            alignment = json.loads(align_path.read_text(encoding="utf-8"))
-        if meta_path.is_file():
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            align_path, meta_path = self._sidecar_paths(key)
+            alignment: dict[str, Any] = {}
+            meta: dict[str, Any] = {}
+            if align_path.is_file():
+                alignment = json.loads(align_path.read_text(encoding="utf-8"))
+            if meta_path.is_file():
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
-        self.db.touch_media_blob(key)
-        return {
-            "key": key,
-            "audio_path": audio_path,
-            "alignment": alignment,
-            "meta": meta,
-            "size_bytes": int(blob["size_bytes"]),
-            "ref_count": int(blob["ref_count"]),
-            "pinned": bool(blob["pinned"]),
-            "last_used_at": str(blob["last_used_at"]),
-        }
+            self.db.touch_media_blob(key)
+            return {
+                "key": key,
+                "audio_path": audio_path,
+                "alignment": alignment,
+                "meta": meta,
+                "size_bytes": int(blob["size_bytes"]),
+                "ref_count": int(blob["ref_count"]),
+                "pinned": bool(blob["pinned"]),
+                "last_used_at": str(blob["last_used_at"]),
+            }
 
     def put_atomic(
         self,
@@ -346,7 +376,11 @@ class ContentAddressableStore:
         pinned: bool = True,
         ref_count: int | None = None,
     ) -> dict[str, Any]:
-        """Atomically write audio + alignment + metadata sidecars and register in SQLite."""
+        """Atomically write audio + sidecars under LOCK_SH and register in SQLite.
+
+        Never unlinks already-promoted content-addressed blobs on DB error so concurrent
+        writers/readers can never lose an active blob.
+        """
         _validate_cas_key(key)
         clean_ext = _validate_ext(ext)
         if not audio_bytes:
@@ -370,17 +404,13 @@ class ContentAddressableStore:
             meta_payload, sort_keys=True, ensure_ascii=False, indent=2
         ).encode("utf-8")
 
-        newly_created_paths: list[Path] = []
-        try:
+        with self._cas_lock(exclusive=False):
             for target_path, payload in (
                 (audio_path, audio_bytes),
                 (align_path, align_bytes),
                 (meta_path, meta_bytes),
             ):
-                existed_before = target_path.exists()
                 _atomic_write_bytes(target_path, payload)
-                if not existed_before:
-                    newly_created_paths.append(target_path)
 
             effective_refs = ref_count if ref_count is not None else (1 if pinned else 0)
             blob = self.db.upsert_media_blob(
@@ -392,13 +422,6 @@ class ContentAddressableStore:
                 pinned=pinned,
                 last_used_at=utc_now_iso(),
             )
-        except Exception:
-            for file_path in newly_created_paths:
-                try:
-                    file_path.unlink(missing_ok=True)
-                except OSError:
-                    continue
-            raise
 
         return {
             "key": key,
@@ -447,77 +470,78 @@ class ContentAddressableStore:
         if max_total_bytes is not None and max_total_bytes < 0:
             raise ValueError("max_total_bytes must be >= 0")
 
-        self._sweep_stale_tmp_files()
+        with self._cas_lock(exclusive=True):
+            self._sweep_stale_tmp_files()
 
-        cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).isoformat()
-        to_unlink: list[tuple[str, Path]] = []
+            cutoff = (datetime.now(UTC) - timedelta(days=max_age_days)).isoformat()
+            to_unlink: list[tuple[str, Path]] = []
 
-        with self.db.transaction(immediate=True) as conn:
-            candidates = conn.execute(
-                """
-                SELECT sha256, path FROM media_blobs
-                WHERE pinned = 0
-                  AND ref_count <= 0
-                  AND last_used_at < ?
-                """,
-                (cutoff,),
-            ).fetchall()
-
-            for row in candidates:
-                key = str(row["sha256"])
-                audio_path = Path(str(row["path"]))
-                cur = conn.execute(
+            with self.db.transaction(immediate=True) as conn:
+                candidates = conn.execute(
                     """
-                    DELETE FROM media_blobs
-                    WHERE sha256 = ?
-                      AND pinned = 0
+                    SELECT sha256, path FROM media_blobs
+                    WHERE pinned = 0
                       AND ref_count <= 0
                       AND last_used_at < ?
                     """,
-                    (key, cutoff),
-                )
-                if cur.rowcount > 0:
-                    to_unlink.append((key, audio_path))
+                    (cutoff,),
+                ).fetchall()
 
-            if max_total_bytes is not None:
-                total_row = conn.execute(
-                    "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM media_blobs"
-                ).fetchone()
-                total_bytes = int(total_row["total"]) if total_row else 0
-                if total_bytes > max_total_bytes:
-                    lru_rows = conn.execute(
+                for row in candidates:
+                    key = str(row["sha256"])
+                    audio_path = Path(str(row["path"]))
+                    cur = conn.execute(
                         """
-                        SELECT sha256, path, size_bytes FROM media_blobs
-                        WHERE pinned = 0
+                        DELETE FROM media_blobs
+                        WHERE sha256 = ?
+                          AND pinned = 0
                           AND ref_count <= 0
-                        ORDER BY last_used_at ASC, sha256 ASC
-                        """
-                    ).fetchall()
-                    for row in lru_rows:
-                        if total_bytes <= max_total_bytes:
-                            break
-                        key = str(row["sha256"])
-                        audio_path = Path(str(row["path"]))
-                        size_b = int(row["size_bytes"])
-                        cur = conn.execute(
+                          AND last_used_at < ?
+                        """,
+                        (key, cutoff),
+                    )
+                    if cur.rowcount > 0:
+                        to_unlink.append((key, audio_path))
+
+                if max_total_bytes is not None:
+                    total_row = conn.execute(
+                        "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM media_blobs"
+                    ).fetchone()
+                    total_bytes = int(total_row["total"]) if total_row else 0
+                    if total_bytes > max_total_bytes:
+                        lru_rows = conn.execute(
                             """
-                            DELETE FROM media_blobs
-                            WHERE sha256 = ?
-                              AND pinned = 0
+                            SELECT sha256, path, size_bytes FROM media_blobs
+                            WHERE pinned = 0
                               AND ref_count <= 0
-                            """,
-                            (key,),
-                        )
-                        if cur.rowcount > 0:
-                            total_bytes = max(0, total_bytes - size_b)
-                            to_unlink.append((key, audio_path))
+                            ORDER BY last_used_at ASC, sha256 ASC
+                            """
+                        ).fetchall()
+                        for row in lru_rows:
+                            if total_bytes <= max_total_bytes:
+                                break
+                            key = str(row["sha256"])
+                            audio_path = Path(str(row["path"]))
+                            size_b = int(row["size_bytes"])
+                            cur = conn.execute(
+                                """
+                                DELETE FROM media_blobs
+                                WHERE sha256 = ?
+                                  AND pinned = 0
+                                  AND ref_count <= 0
+                                """,
+                                (key,),
+                            )
+                            if cur.rowcount > 0:
+                                total_bytes = max(0, total_bytes - size_b)
+                                to_unlink.append((key, audio_path))
 
-        for key, audio_path in to_unlink:
-            align_path, meta_path = self._sidecar_paths(key)
-            for file_path in (audio_path, align_path, meta_path):
-                try:
-                    file_path.unlink(missing_ok=True)
-                except OSError:
-                    continue
+            for key, audio_path in to_unlink:
+                align_path, meta_path = self._sidecar_paths(key)
+                for file_path in (audio_path, align_path, meta_path):
+                    try:
+                        file_path.unlink(missing_ok=True)
+                    except OSError:
+                        continue
 
-        return len(to_unlink)
+            return len(to_unlink)

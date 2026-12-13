@@ -3,22 +3,20 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
-import json
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
-from urllib.parse import urlparse
 
 from persiancraft.core.security import (
     SecurityViolationError,
-    _is_blocked_ip,
     redact_secrets,
     sanitize_exception_message,
+    validate_external_url,
 )
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
+from persiancraft.providers.video_gen.cas import _jcs_canonicalize
 from persiancraft.providers.video_gen.models import (
     CostEstimate,
     PollResult,
@@ -33,22 +31,41 @@ RUNPOD_QUEUE_DEADLINE_S: int = 300
 RUNPOD_MIN_EXECUTION_DEADLINE_S: int = 600
 RUNPOD_MAX_EXECUTION_DEADLINE_S: int = 900
 RUNPOD_POLL_CAP_S: float = 20.0
+_HTTPS_ONLY_PORTS: frozenset[int] = frozenset({443})
+_GLOBAL_BATCH_KEYS: frozenset[str] = frozenset(
+    {"batch_size", "num_samples", "num_videos", "batch_count"}
+)
+_SCOPED_BATCH_KEYS: frozenset[str] = frozenset({"amount", "repeat", "count", "batch"})
+_SCOPED_NODE_SUBSTRINGS: tuple[str, ...] = (
+    "latent",
+    "image",
+    "video",
+    "batch",
+    "repeat",
+    "img",
+)
+_SCOPED_MEDIA_INPUT_KEYS: frozenset[str] = frozenset({"samples", "images", "latent"})
+_VIDEO_FILE_EXTS: tuple[str, ...] = (".mp4", ".webm", ".mkv", ".mov")
 
 
-def _is_batch_guarded_class(class_type: str) -> bool:
+def _is_batch_guarded_class(class_type: str, inputs: Mapping[str, Any] | None = None) -> bool:
     low = class_type.strip().lower()
-    return (
-        "latent" in low
-        or low.startswith("empty")
-        or low == "repeatlatentbatch"
-    )
+    if low.startswith("empty") or any(sub in low for sub in _SCOPED_NODE_SUBSTRINGS):
+        return True
+    if inputs is not None:
+        return any(str(k).strip().lower() in _SCOPED_MEDIA_INPUT_KEYS for k in inputs)
+    return False
 
 
 def validate_comfyui_workflow_single_batch(workflow: Mapping[str, Any]) -> str:
-    """Reject batch_size > 1, amount > 1, or graph-linked batch values across all guarded nodes.
+    """Enforce literal integer 1 across global batch keys & media/repeat node batch keys.
 
-    Covers ALL `*Latent*`, `Empty*`, and `RepeatLatentBatch` ComfyUI nodes to prevent
-    silent multi-clip GPU spend multiplication. Returns canonical SHA-256 workflow hash.
+    - Across ALL nodes: rejects non-literal-1 `batch_size`, `num_samples`, `num_videos`,
+      `batch_count` (excluding `bool`, floats, strings, and `[node_id, idx]` graph links).
+    - Across latent/image/video/batch/repeat node classes (including Wan/Hunyuan/LTXV/
+      Kandinsky/RepeatImageBatch/RebatchImages) or nodes referencing `samples`/`images`/
+      `latent`: ALSO rejects non-literal-1 `amount`, `repeat`, `count`, `batch`.
+    Returns canonical SHA-256 workflow hash.
     """
     if not isinstance(workflow, Mapping) or not workflow:
         raise SecurityViolationError("ComfyUI workflow must be a non-empty JSON object")
@@ -57,37 +74,41 @@ def validate_comfyui_workflow_single_batch(workflow: Mapping[str, Any]) -> str:
         if not isinstance(node, Mapping):
             continue
         class_type = str(node.get("class_type") or "")
-        if not _is_batch_guarded_class(class_type):
-            continue
         inputs = node.get("inputs")
         if not isinstance(inputs, Mapping):
             continue
-        for field_name in ("batch_size", "amount"):
-            if field_name not in inputs:
+        scoped_node = _is_batch_guarded_class(class_type, inputs)
+        for field_name, val in inputs.items():
+            norm_key = str(field_name).strip().lower()
+            is_guarded_key = norm_key in _GLOBAL_BATCH_KEYS or (
+                scoped_node and norm_key in _SCOPED_BATCH_KEYS
+            )
+            if not is_guarded_key:
                 continue
-            val = inputs[field_name]
-            if isinstance(val, (list, tuple, dict, bool)):
-                raise SecurityViolationError(
-                    f"ComfyUI node '{node_id}' ({class_type}) has graph-linked or non-integer "
-                    f"'{field_name}' value; only literal 1 is permitted"
-                )
-            if not isinstance(val, int) or val != 1:
+            if type(val) is not int or val != 1:
                 raise SecurityViolationError(
                     f"ComfyUI node '{node_id}' ({class_type}) has {field_name}={val!r}; "
-                    "batch_size/amount > 1 or < 1 is forbidden"
+                    "only literal integer 1 is permitted"
                 )
 
-    canonical = json.dumps(
-        dict(workflow),
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
+    try:
+        canonical = _jcs_canonicalize(dict(workflow)).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise SecurityViolationError(f"ComfyUI workflow is not canonical JSON: {exc}") from exc
     return hashlib.sha256(canonical).hexdigest()
 
 
 class RunpodComfyVideoProvider(BaseVideoGenAdapter):
     """RunPod serverless ComfyUI adapter with strict single-batch workflow guard & 15m TTL."""
+
+    def __init__(
+        self,
+        *args: Any,
+        resolver: Callable[[str], Iterable[str]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._url_resolver = resolver
 
     def _auth_headers(self) -> dict[str, str]:
         api_key = self.get_api_key()
@@ -97,10 +118,17 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         return headers
 
     def effective_base_url(self) -> str | None:
-        return (self._config.base_url or "https://api.runpod.ai/v2/comfyui").strip().rstrip("/")
+        raw = self._config.base_url
+        return raw.strip().rstrip("/") if isinstance(raw, str) and raw.strip() else None
 
     def _endpoint_base(self) -> str:
-        raw = self.effective_base_url() or "https://api.runpod.ai/v2/comfyui"
+        raw = self.effective_base_url()
+        if not raw:
+            raise RuntimeError(
+                "RunPod ComfyUI endpoint base_url is not configured "
+                "(configure providers.runpod_comfy.base_url to "
+                "https://api.runpod.ai/v2/<endpoint_id>)"
+            )
         self._validate_base_url_allowlist(raw)
         return raw
 
@@ -126,10 +154,22 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             min(RUNPOD_MAX_EXECUTION_DEADLINE_S, parsed),
         )
 
-    def validate_request(self, req: VideoGenRequest) -> None:
+    def validate_request(
+        self,
+        req: VideoGenRequest,
+        *,
+        require_workflow: bool = False,
+        resolver: Callable[[str], Iterable[str]] | None = None,
+    ) -> None:
         super().validate_request(req)
+        eff_resolver = resolver if resolver is not None else self._url_resolver
         workflow = req.provider_params.get("workflow")
-        if workflow is not None:
+        if workflow is None:
+            if require_workflow:
+                raise SecurityViolationError(
+                    "RunPod ComfyUI submit_job requires a non-empty provider_params.workflow"
+                )
+        else:
             if not isinstance(workflow, Mapping):
                 raise SecurityViolationError("provider_params.workflow must be a JSON object")
             validate_comfyui_workflow_single_batch(workflow)
@@ -138,35 +178,26 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             source_videos = [c for c in req.conditioning if c.role == "source_video"]
             if not source_videos:
                 raise ValueError("RunPod v2v requires a source_video HTTPS conditioning input")
-            for sv in source_videos:
-                raw_url = sv.ref.strip()
-                parsed = urlparse(raw_url)
-                if parsed.scheme.lower() != "https" or not parsed.hostname:
-                    raise SecurityViolationError(
-                        "RunPod v2v source_video conditioning requires an external HTTPS URL"
-                    )
-                if parsed.username is not None or parsed.password is not None:
-                    raise SecurityViolationError(
-                        "Embedded credentials forbidden in RunPod source_video URL"
-                    )
-                if "%" in (parsed.netloc or "") or "%" in parsed.hostname:
-                    raise SecurityViolationError("IPv6 zone identifiers forbidden in URL")
-                port = 443 if parsed.port is None else parsed.port
-                if port != 443:
-                    raise SecurityViolationError(
-                        f"Port {port} forbidden for RunPod source_video URL (HTTPS 443 only)"
-                    )
-                host_low = parsed.hostname.lower().rstrip(".")
-                if host_low in {"localhost", "metadata.google.internal"} or host_low.endswith(
-                    (".local", ".internal", ".localhost")
-                ):
-                    raise SecurityViolationError(f"Restricted hostname '{parsed.hostname}'")
-                try:
-                    ip_obj = ipaddress.ip_address(host_low)
-                    if _is_blocked_ip(str(ip_obj)):
-                        raise SecurityViolationError(f"Restricted IP literal '{host_low}'")
-                except ValueError:
-                    pass
+        for cond in req.conditioning:
+            validate_external_url(
+                cond.ref,
+                resolver=eff_resolver,
+                allowed_ports=_HTTPS_ONLY_PORTS,
+            )
+        for media_key in ("source_video", "source_video_url", "image_url", "tail_image_url"):
+            raw_val = req.provider_params.get(media_key)
+            if isinstance(raw_val, str) and raw_val.strip():
+                validate_external_url(
+                    raw_val,
+                    resolver=eff_resolver,
+                    allowed_ports=_HTTPS_ONLY_PORTS,
+                )
+
+    async def prepare_submission(self, req: VideoGenRequest) -> VideoGenRequest:
+        """Enforce non-empty workflow & endpoint config BEFORE dispatch_started = True."""
+        self._endpoint_base()
+        self.validate_request(req, require_workflow=True)
+        return req
 
     async def probe_l1(self) -> ProbeResult:
         """L1 GET /health ONLY (0 cr; auth_verified=True on HTTP 200)."""
@@ -179,17 +210,21 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             )
 
         api_key = self.get_api_key()
-        if not api_key or self._outbound_blocked_in_test():
+        endpoint_url = self.effective_base_url()
+        if not api_key or not endpoint_url or self._outbound_blocked_in_test():
+            reason = (
+                "Skipped live L1 probe (unconfigured endpoint base_url or API key or test guard)"
+            )
             return ProbeResult(
                 provider_id=self._config.id,
                 level="L1",
                 ok=False,
-                configured=bool(api_key),
+                configured=bool(api_key and endpoint_url),
                 auth_verified=False,
                 credits_spent=0,
                 latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
                 pricing_stale=stale,
-                warnings=[*warnings, "Skipped live L1 probe (unconfigured or test network guard)"],
+                warnings=[*warnings, reason],
             )
 
         try:
@@ -282,18 +317,18 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         """Validate ComfyUI single-batch workflow, then submit non-idempotent POST /run."""
         if not self.get_api_key():
             raise RuntimeError("RunPod API key is not configured")
-        self.validate_request(req)
+        endpoint_base = self._endpoint_base()
+        self.validate_request(req, require_workflow=True)
 
         workflow = req.provider_params.get("workflow")
-        workflow_hash = ""
-        if workflow is not None and isinstance(workflow, Mapping):
-            workflow_hash = validate_comfyui_workflow_single_batch(workflow)
+        assert isinstance(workflow, Mapping)
+        workflow_hash = validate_comfyui_workflow_single_batch(workflow)
 
         exec_deadline_s = self._parse_execution_deadline_s(req)
 
         model_id = self._resolve_model_id(req)
         input_payload: dict[str, Any] = {
-            "workflow": dict(workflow) if isinstance(workflow, Mapping) else {},
+            "workflow": dict(workflow),
             "mode": req.mode,
             "prompt": req.prompt,
             "negative_prompt": req.negative_prompt,
@@ -313,13 +348,39 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
                 }
                 for c in req.conditioning
             ]
-            for cond in req.conditioning:
+            first_frame_ref: str | None = None
+            ref_image_ref: str | None = None
+            worker_images: list[dict[str, str]] = []
+            ext_by_mime = {
+                "image/png": "png",
+                "image/jpeg": "jpg",
+                "image/webp": "webp",
+            }
+            for idx, cond in enumerate(req.conditioning):
                 if cond.role == "source_video":
                     input_payload.setdefault("source_video_url", cond.ref)
-                elif cond.role in {"first_frame", "reference_image"}:
-                    input_payload.setdefault("image_url", cond.ref)
+                elif cond.role == "first_frame":
+                    if first_frame_ref is None:
+                        first_frame_ref = cond.ref
+                    ext = ext_by_mime.get(cond.mime_type.lower(), "png")
+                    worker_images.append({"name": f"first_frame_{idx}.{ext}", "image": cond.ref})
+                elif cond.role == "reference_image":
+                    if ref_image_ref is None:
+                        ref_image_ref = cond.ref
+                    ext = ext_by_mime.get(cond.mime_type.lower(), "png")
+                    worker_images.append(
+                        {"name": f"reference_image_{idx}.{ext}", "image": cond.ref}
+                    )
                 elif cond.role == "last_frame":
                     input_payload.setdefault("tail_image_url", cond.ref)
+                    ext = ext_by_mime.get(cond.mime_type.lower(), "png")
+                    worker_images.append({"name": f"last_frame_{idx}.{ext}", "image": cond.ref})
+            if first_frame_ref is not None:
+                input_payload["image_url"] = first_frame_ref
+            elif ref_image_ref is not None:
+                input_payload["image_url"] = ref_image_ref
+            if worker_images:
+                input_payload["images"] = worker_images
 
         payload: dict[str, Any] = {
             "input": input_payload,
@@ -329,7 +390,7 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         }
         resp = await self._request_control_plane(
             "POST",
-            f"{self._endpoint_base()}/run",
+            f"{endpoint_base}/run",
             headers=self._auth_headers(),
             json_body=payload,
             read_timeout_s=self._timeout_profile.submit_read_s,
@@ -349,8 +410,8 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             provider_id=self._config.id,
             remote_job_id=job_id,
             poll_cursor={
-                "status_url": f"{self._endpoint_base()}/status/{job_id}",
-                "cancel_url": f"{self._endpoint_base()}/cancel/{job_id}",
+                "status_url": f"{endpoint_base}/status/{job_id}",
+                "cancel_url": f"{endpoint_base}/cancel/{job_id}",
                 "queue_deadline_s": RUNPOD_QUEUE_DEADLINE_S,
                 "execution_deadline_s": exec_deadline_s,
                 "poll_cap_s": RUNPOD_POLL_CAP_S,
@@ -363,10 +424,8 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
     async def poll_job(self, job: SubmittedJob) -> PollResult:
         if not self.get_api_key():
             raise RuntimeError("RunPod API key is not configured")
-        status_url = str(
-            job.poll_cursor.get("status_url")
-            or f"{self._endpoint_base()}/status/{job.remote_job_id}"
-        )
+        cursor_status = str(job.poll_cursor.get("status_url") or "").strip()
+        status_url = cursor_status or f"{self._endpoint_base()}/status/{job.remote_job_id}"
         resp = await self._request_control_plane(
             "GET",
             status_url,
@@ -374,7 +433,8 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         )
         if resp.status_code != 200:
             raise RuntimeError(f"RunPod poll_job failed with HTTP {resp.status_code}")
-        body = resp.json() if isinstance(resp.json(), dict) else {}
+        raw_body = resp.json()
+        body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
         raw_status = str(body.get("status", "IN_QUEUE")).strip().upper()
         status_map: dict[str, PollStatus] = {
             "IN_QUEUE": "queued",
@@ -387,6 +447,7 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         norm_status: PollStatus = status_map.get(raw_status, "running")
 
         dl_url: str | None = None
+        parsed_images: list[dict[str, Any]] = []
         output = body.get("output")
         if isinstance(output, dict):
             if output.get("video_url"):
@@ -397,6 +458,45 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
                     dl_url = str(first["url"])
                 elif isinstance(first, str):
                     dl_url = first
+            if isinstance(output.get("images"), list) and output["images"]:
+                preferred_video_url: str | None = None
+                fallback_url: str | None = None
+                for item in output["images"]:
+                    if isinstance(item, dict):
+                        filename = str(item.get("filename") or "")
+                        item_type = str(item.get("type") or "").strip().lower()
+                        raw_data = item.get("data")
+                        raw_url = item.get("url")
+                        candidate_url: str | None = None
+                        if isinstance(raw_url, str) and raw_url.strip():
+                            candidate_url = raw_url.strip()
+                        elif isinstance(raw_data, str) and (
+                            (item_type == "s3_url" and raw_data.strip())
+                            or raw_data.strip().lower().startswith("https://")
+                        ):
+                            candidate_url = raw_data.strip()
+                        entry: dict[str, Any] = {
+                            "filename": filename,
+                            "type": item_type or ("s3_url" if candidate_url else "unknown"),
+                        }
+                        if candidate_url is not None:
+                            entry["url"] = candidate_url
+                            if filename.lower().endswith(_VIDEO_FILE_EXTS):
+                                if preferred_video_url is None:
+                                    preferred_video_url = candidate_url
+                            elif fallback_url is None:
+                                fallback_url = candidate_url
+                        elif item_type == "base64" and isinstance(raw_data, str):
+                            entry["data_len"] = len(raw_data)
+                        parsed_images.append(entry)
+                    elif (
+                        isinstance(item, str)
+                        and item.strip().lower().startswith("https://")
+                        and fallback_url is None
+                    ):
+                        fallback_url = item.strip()
+                if dl_url is None:
+                    dl_url = preferred_video_url or fallback_url
 
         actual_usd: Decimal | None = None
         if body.get("executionTime") is not None:
@@ -408,6 +508,10 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             except InvalidOperation:
                 actual_usd = None
 
+        raw_meta: dict[str, Any] = {"provider_status": raw_status}
+        if parsed_images:
+            raw_meta["output_images"] = parsed_images
+
         return PollResult(
             status=norm_status,
             remote_job_id=job.remote_job_id,
@@ -416,16 +520,21 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             download_url_expires_at=self._default_expiry_iso() if dl_url else None,
             actual_cost_usd=actual_usd,
             error=redact_secrets(str(body["error"])) if body.get("error") else None,
-            raw_metadata={"provider_status": raw_status},
+            raw_metadata=raw_meta,
         )
 
     async def cancel_job(self, job: SubmittedJob) -> bool:
-        cancel_url = str(
-            job.poll_cursor.get("cancel_url")
-            or f"{self._endpoint_base()}/cancel/{job.remote_job_id}"
-        )
         if not self.get_api_key():
             return False
+        cursor_cancel = str(job.poll_cursor.get("cancel_url") or "").strip()
+        if cursor_cancel:
+            cancel_url = cursor_cancel
+        else:
+            endpoint_base = self.effective_base_url()
+            if not endpoint_base:
+                return False
+            self._validate_base_url_allowlist(endpoint_base)
+            cancel_url = f"{endpoint_base}/cancel/{job.remote_job_id}"
         resp = await self._request_control_plane(
             "POST",
             cancel_url,

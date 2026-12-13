@@ -7,7 +7,7 @@ import math
 import random
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -16,6 +16,10 @@ import httpx
 
 class CircuitBreakerOpenError(RuntimeError):
     """Raised when a provider circuit breaker is open and refusing outbound calls."""
+
+    def __init__(self, message: str, *, retry_after_s: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after_s = retry_after_s
 
 
 @dataclass(frozen=True)
@@ -76,6 +80,7 @@ class SlidingWindowCircuitBreaker:
         self._lock = threading.Lock()
         self._samples: deque[tuple[float, bool]] = deque()
         self._state: str = "closed"
+        self._generation: int = 0
         self._opened_at: float = 0.0
         self._half_open_ok_count: int = 0
         self._half_open_in_flight: int = 0
@@ -87,65 +92,103 @@ class SlidingWindowCircuitBreaker:
         while self._samples and self._samples[0][0] < cutoff:
             self._samples.popleft()
 
+    def _maybe_transition_open_to_half_open_locked(self, now: float) -> None:
+        if self._state == "open" and (now - self._opened_at) >= self.open_cooldown_s:
+            self._state = "half_open"
+            self._generation += 1
+            self._half_open_ok_count = 0
+            self._half_open_in_flight = 0
+            self._half_open_probe_token = 0
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def remaining_cooldown_s(self) -> float:
+        """Return remaining cooldown seconds while open (0.0 otherwise)."""
+        with self._lock:
+            if self._state != "open":
+                return 0.0
+            now = float(self._clock())
+            return max(0.0, self.open_cooldown_s - (now - self._opened_at))
+
     @property
     def state(self) -> str:
         with self._lock:
             now = float(self._clock())
-            if self._state == "open" and (now - self._opened_at) >= self.open_cooldown_s:
-                self._state = "half_open"
-                self._half_open_ok_count = 0
-                self._half_open_in_flight = 0
-                self._half_open_probe_token = 0
+            self._maybe_transition_open_to_half_open_locked(now)
             return self._state
 
-    def acquire_request_token(self) -> tuple[bool, int | None]:
-        """Admit a request and return `(allowed, half_open_probe_token)`.
+    def acquire_request_context(self) -> tuple[bool, int | None, int]:
+        """Atomically admit a request and return `(allowed, half_open_probe_token, generation)`.
 
         When the breaker is HALF_OPEN, at most one recovery probe is admitted at a time
-        and receives a unique positive integer token so stale completions cannot release
-        or close another probe's slot.
+        and receives a unique positive integer token bound to the current generation so
+        stale completions cannot release, pollute, or close another epoch's state.
         """
         with self._lock:
             now = float(self._clock())
+            self._maybe_transition_open_to_half_open_locked(now)
             if self._state == "open":
-                if (now - self._opened_at) >= self.open_cooldown_s:
-                    self._state = "half_open"
-                    self._half_open_ok_count = 0
-                    self._half_open_in_flight = 1
-                    self._token_seq += 1
-                    self._half_open_probe_token = self._token_seq
-                    return True, self._half_open_probe_token
-                return False, None
+                return False, None, self._generation
             if self._state == "half_open":
                 if self._half_open_in_flight >= 1:
-                    return False, None
+                    return False, None, self._generation
                 self._half_open_in_flight = 1
                 self._token_seq += 1
                 self._half_open_probe_token = self._token_seq
-                return True, self._half_open_probe_token
-            return True, None
+                return True, self._half_open_probe_token, self._generation
+            return True, None, self._generation
+
+    def acquire_request_token(self) -> tuple[bool, int | None]:
+        """Admit a request and return `(allowed, half_open_probe_token)`."""
+        allowed, token, _ = self.acquire_request_context()
+        return allowed, token
 
     def allow_request(self) -> bool:
         allowed, _ = self.acquire_request_token()
         return allowed
 
-    def release_half_open_probe(self, probe_token: int | None = None) -> None:
-        """Release an in-flight half-open probe slot only if owned by `probe_token`."""
+    def release_half_open_probe(
+        self,
+        probe_token: int | None = None,
+        *,
+        generation: int | None = None,
+    ) -> None:
+        """Release an in-flight half-open probe slot only if owned by `probe_token` & generation."""
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
             if self._state != "half_open" or self._half_open_in_flight <= 0:
                 return
-            if probe_token is not None and probe_token != self._half_open_probe_token:
+            if (
+                probe_token is None
+                or self._half_open_probe_token == 0
+                or probe_token != self._half_open_probe_token
+            ):
                 return
             self._half_open_in_flight = 0
             self._half_open_probe_token = 0
 
-    def record_success(self, *, probe_token: int | None = None) -> None:
+    def record_success(
+        self,
+        *,
+        probe_token: int | None = None,
+        generation: int | None = None,
+    ) -> None:
         with self._lock:
+            if generation is not None and generation != self._generation:
+                return
+            if self._state == "open":
+                return
             now = float(self._clock())
-            self._prune(now)
-            self._samples.append((now, True))
             if self._state == "half_open":
-                if probe_token is not None and probe_token != self._half_open_probe_token:
+                if (
+                    probe_token is None
+                    or self._half_open_probe_token == 0
+                    or probe_token != self._half_open_probe_token
+                ):
                     return
                 if self._half_open_in_flight > 0:
                     self._half_open_in_flight -= 1
@@ -156,32 +199,54 @@ class SlidingWindowCircuitBreaker:
                     and self._half_open_in_flight == 0
                 ):
                     self._state = "closed"
+                    self._generation += 1
                     self._half_open_ok_count = 0
+                    self._half_open_in_flight = 0
                     self._samples.clear()
-
-    def record_failure(self, *, probe_token: int | None = None) -> None:
-        with self._lock:
-            now = float(self._clock())
+                return
             self._prune(now)
-            self._samples.append((now, False))
+            self._samples.append((now, True))
+
+    def record_failure(
+        self,
+        *,
+        probe_token: int | None = None,
+        generation: int | None = None,
+    ) -> None:
+        with self._lock:
+            if generation is not None and generation != self._generation:
+                return
+            if self._state == "open":
+                return
+            now = float(self._clock())
             if self._state == "half_open":
-                if probe_token is not None and probe_token != self._half_open_probe_token:
+                if (
+                    probe_token is None
+                    or self._half_open_probe_token == 0
+                    or probe_token != self._half_open_probe_token
+                ):
                     return
                 self._state = "open"
+                self._generation += 1
                 self._opened_at = now
                 self._half_open_ok_count = 0
                 self._half_open_in_flight = 0
                 self._half_open_probe_token = 0
+                self._samples.clear()
                 return
+            self._prune(now)
+            self._samples.append((now, False))
             total = len(self._samples)
             if total >= self.min_samples:
                 failures = sum(1 for _, ok in self._samples if not ok)
                 if (failures / total) >= self.failure_threshold:
                     self._state = "open"
+                    self._generation += 1
                     self._opened_at = now
                     self._half_open_ok_count = 0
                     self._half_open_in_flight = 0
                     self._half_open_probe_token = 0
+                    self._samples.clear()
 
 
 class AsyncTokenBucket:
@@ -244,31 +309,51 @@ class AsyncTokenBucket:
 
 
 class SlidingWindowRateLimiter:
-    """Per-key sliding-window HTTP rate limiter returning numeric Retry-After seconds."""
+    """Bounded-memory per-key sliding-window HTTP rate limiter (OrderedDict LRU + TTL)."""
 
     def __init__(
         self,
         *,
         max_requests: int = 30,
         window_s: float = 60.0,
+        max_keys: int = 4096,
         clock: Callable[[], float] | None = None,
     ) -> None:
         if max_requests < 1 or window_s <= 0:
             raise ValueError("max_requests must be >= 1 and window_s > 0")
+        if max_keys < 1:
+            raise ValueError("max_keys must be >= 1")
         self.max_requests = int(max_requests)
         self.window_s = float(window_s)
+        self.max_keys = int(max_keys)
         self._clock = clock or time.monotonic
         self._lock = threading.Lock()
-        self._buckets: dict[str, deque[float]] = {}
+        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
     def check(self, key: str) -> tuple[bool, int]:
         """Record a hit if under budget; return `(allowed, retry_after_seconds)`."""
         with self._lock:
             now = float(self._clock())
             cutoff = now - self.window_s
-            dq = self._buckets.setdefault(key, deque())
-            while dq and dq[0] <= cutoff:
-                dq.popleft()
+            # Amortized O(1) LRU-head TTL eviction of expired idle keys
+            while self._buckets:
+                _oldest_key, oldest_dq = next(iter(self._buckets.items()))
+                if not oldest_dq or oldest_dq[-1] <= cutoff:
+                    self._buckets.popitem(last=False)
+                else:
+                    break
+
+            dq = self._buckets.get(key)
+            if dq is not None:
+                while dq and dq[0] <= cutoff:
+                    dq.popleft()
+                self._buckets.move_to_end(key)
+            else:
+                while len(self._buckets) >= self.max_keys:
+                    self._buckets.popitem(last=False)
+                dq = deque()
+                self._buckets[key] = dq
+
             if len(dq) >= self.max_requests:
                 oldest = dq[0]
                 retry_after = max(1, math.ceil((oldest + self.window_s) - now))

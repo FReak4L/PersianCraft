@@ -230,7 +230,7 @@ async def probe_video_provider(
 
     try:
         if body.level == "L0":
-            result: ProbeResult = adapter.probe_l0()
+            result: ProbeResult = await asyncio.to_thread(adapter.probe_l0)
             return redact_value(result.model_dump(mode="json"))
 
         if body.level == "L1":
@@ -289,7 +289,11 @@ async def quote_video_request(
             conditioning_sha256s=body.conditioning_sha256s,
             workflow_hash=eff_wf_hash,
         )
-        cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
+        cas_path = (
+            await asyncio.to_thread(container.video_cas.lookup, cache_key)
+            if body.check_cas
+            else None
+        )
         if cas_path is not None:
             estimate = CostEstimate(
                 provider_id=adapter.config.id,
@@ -359,7 +363,11 @@ async def quote_manifest_preflight(
             ) from exc
 
     if body.apply_routing_policy and body.beats:
-        catalog = _get_video_catalog(container)
+        catalog = (
+            container.video_providers_catalog
+            if container.video_providers_catalog is not None
+            else await asyncio.to_thread(_get_video_catalog, container)
+        )
         candidates = [
             BeatRoutingCandidate(
                 beat_id=item.beat_id,
@@ -373,7 +381,8 @@ async def quote_manifest_preflight(
             for idx, item in enumerate(body.beats)
         ]
         try:
-            decisions = route_manifest_beats(
+            decisions = await asyncio.to_thread(
+                route_manifest_beats,
                 candidates,
                 policy=catalog.routing_policy,
                 providers=catalog.providers,
@@ -418,7 +427,11 @@ async def quote_manifest_preflight(
                     conditioning_sha256s=item.conditioning_sha256s,
                     workflow_hash=beat_wf_hashes[idx],
                 )
-            cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
+            cas_path = (
+                await asyncio.to_thread(container.video_cas.lookup, cache_key)
+                if body.check_cas
+                else None
+            )
             if cas_path is not None:
                 cas_hits += 1
                 beat_quotes.append(

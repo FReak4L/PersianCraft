@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import functools
 import hashlib
 import hmac
@@ -11,6 +12,7 @@ import html
 import ipaddress
 import json
 import logging
+import math
 import re
 import secrets
 import socket
@@ -20,7 +22,7 @@ import traceback
 import unicodedata
 import uuid
 from collections.abc import Callable, Iterable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, quote_plus, urlparse, urlunparse
@@ -47,7 +49,13 @@ _RUNTIME_SECRET_VARIANTS_SORTED: tuple[str, ...] = ()
 
 _DNS_EXECUTOR_LOCK = threading.Lock()
 _DNS_EXECUTOR: ThreadPoolExecutor | None = None
-_DNS_EXECUTOR_MAX_WORKERS = 4
+_DNS_EXECUTOR_MAX_WORKERS = 8
+
+_DNS_CACHE_TTL_SECONDS = 30.0
+_DNS_CACHE_MAX_ENTRIES = 512
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: dict[tuple[str, int], tuple[float, tuple[str, ...]]] = {}
+_DNS_INFLIGHT: dict[tuple[str, int], Future[tuple[str, ...]]] = {}
 
 _REVOKED_TOKENS_LOCK = threading.Lock()
 _REVOKED_TOKENS: dict[str, float] = {}
@@ -73,10 +81,10 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         rf"\1{_REDACTED}",
     ),
-    # Video-gen and generic API key header/kv/json forms
+    # Video-gen (jenca, fal, wavespeed, higgsfield, runpod/runpod_comfy) & generic API key forms
     (
         re.compile(
-            r"""(?i)(["']?(?:x-fal-key|x-runpod-api-key|x-higgsfield-key|api-key)["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
+            r"""(?i)(["']?(?:x-(?:jenca|fal|wavespeed|higgsfield|runpod(?:[_-]comfy)?)[_-](?:api[_-])?key|(?:jenca|fal|wavespeed|higgsfield|runpod(?:[_-]comfy)?)[_-](?:api[_-])?key|api[_-]key)["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
         ),
         rf"\1{_REDACTED}",
     ),
@@ -116,7 +124,7 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     # Sensitive URL query parameters (API keys, presigned signatures, tokens)
     (
         re.compile(
-            r"""(?i)([?&](?:key|api_key|apikey|token|access_token|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|auth|secret|fal_key|runpod_api_key|jwt|sas)=)([^&\s"']+)""",
+            r"""(?i)([?&](?:key|api_key|apikey|token|access_token|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|auth|secret|jenca_api_key|jenca_key|fal_key|fal_api_key|wavespeed_api_key|wavespeed_key|higgsfield_api_key|higgsfield_key|runpod_api_key|runpod_comfy_api_key|runpod_key|jwt|sas)=)([^&\s"']+)""",
         ),
         rf"\1{_REDACTED}",
     ),
@@ -273,7 +281,8 @@ def redact_secrets(text: str) -> str:
 
 
 _SENSITIVE_DICT_KEY_RE = re.compile(
-    r"(?i)^(?:xi-api-key|x-(?:goog-)?api-key|x-fal-key|x-runpod-api-key|x-higgsfield-key|"
+    r"(?i)^(?:xi-api-key|x-(?:goog-)?api-key|"
+    r"(?:(?:persiancraft|x)[_-])?(?:jenca|fal|wavespeed|higgsfield|runpod(?:[_-]comfy)?)[_-](?:api[_-])?key|"
     r"authorization|api[_-]?key|.*secret.*|.*password.*|.*passwd.*|"
     r"(?:access|refresh|session|auth|bearer|csrf)[_-]?token|token|cookie|set-cookie)$"
 )
@@ -284,7 +293,7 @@ _STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
 
 
 def sanitize_exception_message(exc: BaseException) -> str:
-    """Walk exception chain (__cause__/__context__) with cycle guard and redact every frame."""
+    """Walk exception chain (__cause__/__context__/ExceptionGroup) with cycle guard & redact."""
     seen: set[int] = set()
     parts: list[str] = []
     queue: list[BaseException] = [exc]
@@ -296,6 +305,10 @@ def sanitize_exception_message(exc: BaseException) -> str:
         seen.add(obj_id)
         msg = redact_secrets(str(cur))
         parts.append(f"{type(cur).__name__}: {msg}" if msg else type(cur).__name__)
+        if isinstance(cur, BaseExceptionGroup):
+            for sub_exc in cur.exceptions:
+                if isinstance(sub_exc, BaseException) and id(sub_exc) not in seen:
+                    queue.append(sub_exc)
         cause = getattr(cur, "__cause__", None)
         context = getattr(cur, "__context__", None)
         if isinstance(cause, BaseException) and id(cause) not in seen:
@@ -349,6 +362,12 @@ def redact_value(value: Any) -> Any:
         ]
         formatted_pairs = ", ".join(f"({k!r}, {v!r})" for k, v in sanitized_pairs)
         return redact_secrets(f"Headers([{formatted_pairs}])")
+    if isinstance(value, httpx.Request):
+        redacted_url = redact_secrets(str(value.url))
+        redacted_headers = redact_value(value.headers)
+        return redact_secrets(
+            f"Request({value.method!r}, {redacted_url!r}, headers={redacted_headers})"
+        )
     if isinstance(value, (httpx.URL, Path)):
         return redact_secrets(str(value))
     if isinstance(value, dict):
@@ -360,6 +379,10 @@ def redact_value(value: Any) -> Any:
         return [redact_value(item) for item in value]
     if isinstance(value, tuple):
         return tuple(redact_value(item) for item in value)
+    if isinstance(value, set):
+        return {redact_value(item) for item in value}
+    if isinstance(value, frozenset):
+        return frozenset(redact_value(item) for item in value)
     return value
 
 
@@ -461,7 +484,13 @@ def _extract_token_nonce_and_exp(token: str) -> tuple[str, float] | None:
         return None
     nonce = payload.get("n")
     exp = payload.get("exp")
-    if not isinstance(nonce, str) or not nonce or not isinstance(exp, (int, float)):
+    if (
+        not isinstance(nonce, str)
+        or not nonce
+        or isinstance(exp, bool)
+        or not isinstance(exp, (int, float))
+        or not math.isfinite(float(exp))
+    ):
         return None
     return nonce, float(exp)
 
@@ -477,6 +506,14 @@ def set_revocation_store(store: Any | None) -> None:
     global _REVOCATION_STORE
     with _REVOKED_TOKENS_LOCK:
         _REVOCATION_STORE = store
+
+
+def clear_revocation_store_if_matches(store: Any) -> None:
+    """Clear the persistent revocation store iff it currently references `store`."""
+    global _REVOCATION_STORE
+    with _REVOKED_TOKENS_LOCK:
+        if _REVOCATION_STORE is store:
+            _REVOCATION_STORE = None
 
 
 def _verify_token_hmac(token: str, secret: str) -> bool:
@@ -499,8 +536,9 @@ def _verify_token_hmac(token: str, secret: str) -> bool:
 def revoke_session_token(token: str, *, secret: str | None = None) -> None:
     """Revoke a session token server-side by storing its nonce and expiry until expiration.
 
-    When `secret` is provided, verifies the token HMAC first so unauthenticated callers
-    cannot flood the revocation table with forged tokens.
+    When `secret` is provided and HMAC verification succeeds, retains the full token `exp`.
+    When `secret is None`, caps TTL at `_MAX_REVOCATION_TTL_SECONDS` to prevent unverified
+    permanent-pin memory/DB DoS.
     """
     if secret is not None and not _verify_token_hmac(token, secret):
         return
@@ -509,19 +547,19 @@ def revoke_session_token(token: str, *, secret: str | None = None) -> None:
         return
     nonce, exp = extracted
     now = time.time()
-    capped_exp = min(exp, now + _MAX_REVOCATION_TTL_SECONDS)
-    if capped_exp <= now:
+    effective_exp = exp if secret is not None else min(exp, now + _MAX_REVOCATION_TTL_SECONDS)
+    if effective_exp <= now:
         return
     with _REVOKED_TOKENS_LOCK:
         store = _REVOCATION_STORE
     if store is not None and callable(getattr(store, "revoke_token", None)):
-        store.revoke_token(nonce, capped_exp)
+        store.revoke_token(nonce, effective_exp)
     with _REVOKED_TOKENS_LOCK:
         _prune_revoked_tokens_locked(now)
         if len(_REVOKED_TOKENS) >= _MAX_REVOKED_TOKENS and nonce not in _REVOKED_TOKENS:
             oldest_nonce = min(_REVOKED_TOKENS.items(), key=lambda item: item[1])[0]
             del _REVOKED_TOKENS[oldest_nonce]
-        _REVOKED_TOKENS[nonce] = capped_exp
+        _REVOKED_TOKENS[nonce] = effective_exp
 
 
 def is_token_revoked(token: str) -> bool:
@@ -537,10 +575,21 @@ def is_token_revoked(token: str) -> bool:
         if nonce in _REVOKED_TOKENS:
             return True
         store = _REVOCATION_STORE
-    if (
-        store is not None
-        and callable(getattr(store, "is_token_revoked", None))
-        and bool(store.is_token_revoked(nonce, now))
+    if store is None:
+        return False
+    get_expiry = getattr(store, "get_revoked_token_expiry", None)
+    if callable(get_expiry):
+        persisted_exp = get_expiry(nonce, now)
+        if persisted_exp is None:
+            return False
+        cache_exp = float(persisted_exp)
+        if cache_exp > now:
+            with _REVOKED_TOKENS_LOCK:
+                if len(_REVOKED_TOKENS) < _MAX_REVOKED_TOKENS:
+                    _REVOKED_TOKENS[nonce] = cache_exp
+        return True
+    if callable(getattr(store, "is_token_revoked", None)) and bool(
+        store.is_token_revoked(nonce, now)
     ):
         capped_exp = min(exp, now + _MAX_REVOCATION_TTL_SECONDS)
         if capped_exp > now:
@@ -662,6 +711,132 @@ def _is_blocked_ip(ip_str: str) -> bool:
     )
 
 
+def _prune_dns_cache_locked(now: float) -> None:
+    expired = [k for k, (exp, _ips) in _DNS_CACHE.items() if exp <= now]
+    for k in expired:
+        del _DNS_CACHE[k]
+    while len(_DNS_CACHE) >= _DNS_CACHE_MAX_ENTRIES:
+        oldest_key = min(_DNS_CACHE.items(), key=lambda item: item[1][0])[0]
+        del _DNS_CACHE[oldest_key]
+
+
+def clear_dns_cache() -> None:
+    """Clear the short-TTL default-resolver DNS cache (primarily for test isolation)."""
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE.clear()
+
+
+def _do_default_dns_lookup(
+    hostname: str,
+    port: int,
+    cache_key: tuple[str, int],
+    fut: Future[tuple[str, ...]],
+) -> None:
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        ips = tuple(str(info[4][0]) for info in infos)
+    except Exception as exc:
+        with _DNS_CACHE_LOCK:
+            if _DNS_INFLIGHT.get(cache_key) is fut:
+                del _DNS_INFLIGHT[cache_key]
+        if not fut.done():
+            fut.set_exception(exc)
+        return
+
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        if ips:
+            _prune_dns_cache_locked(now)
+            _DNS_CACHE[cache_key] = (now + _DNS_CACHE_TTL_SECONDS, ips)
+        if _DNS_INFLIGHT.get(cache_key) is fut:
+            del _DNS_INFLIGHT[cache_key]
+    if not fut.done():
+        fut.set_result(ips)
+
+
+def _resolve_default_dns_sync(hostname: str, port: int) -> list[str]:
+    """Coalesce synchronous default-resolver DNS lookups via single-flight + short-TTL cache."""
+    cache_key = (hostname.lower().rstrip("."), port)
+    now = time.monotonic()
+    leader_fut: Future[tuple[str, ...]] | None = None
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_CACHE.get(cache_key)
+        if cached is not None and now < cached[0]:
+            return list(cached[1])
+        existing = _DNS_INFLIGHT.get(cache_key)
+        if existing is None:
+            leader_fut = Future()
+            _DNS_INFLIGHT[cache_key] = leader_fut
+            wait_fut = leader_fut
+        else:
+            wait_fut = existing
+    if leader_fut is not None:
+        _do_default_dns_lookup(hostname, port, cache_key, leader_fut)
+    return list(wait_fut.result())
+
+
+async def _resolve_default_dns_async(hostname: str, port: int) -> list[str]:
+    """Coalesce async default-resolver DNS lookups so duplicate hosts never starve _DNS_EXECUTOR."""
+    cache_key = (hostname.lower().rstrip("."), port)
+    now = time.monotonic()
+    leader_fut: Future[tuple[str, ...]] | None = None
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_CACHE.get(cache_key)
+        if cached is not None and now < cached[0]:
+            return list(cached[1])
+        existing = _DNS_INFLIGHT.get(cache_key)
+        if existing is None:
+            leader_fut = Future()
+            _DNS_INFLIGHT[cache_key] = leader_fut
+            wait_fut = leader_fut
+        else:
+            wait_fut = existing
+    if leader_fut is not None:
+        try:
+            exec_fut = _get_dns_executor().submit(
+                _do_default_dns_lookup, hostname, port, cache_key, leader_fut
+            )
+        except Exception as exc:
+            with _DNS_CACHE_LOCK:
+                if _DNS_INFLIGHT.get(cache_key) is leader_fut:
+                    del _DNS_INFLIGHT[cache_key]
+            if not leader_fut.done():
+                leader_fut.set_exception(exc)
+            raise
+
+        def _on_exec_done(submitted_fut: Future[Any]) -> None:
+            if submitted_fut.cancelled():
+                with _DNS_CACHE_LOCK:
+                    if _DNS_INFLIGHT.get(cache_key) is leader_fut:
+                        del _DNS_INFLIGHT[cache_key]
+                if not leader_fut.done():
+                    leader_fut.set_exception(RuntimeError("DNS lookup cancelled during shutdown"))
+
+        exec_fut.add_done_callback(_on_exec_done)
+
+    loop = asyncio.get_running_loop()
+    waiter: asyncio.Future[tuple[str, ...]] = loop.create_future()
+
+    def _on_done(done_fut: Future[tuple[str, ...]]) -> None:
+        def _resolve() -> None:
+            if waiter.done():
+                return
+            if done_fut.cancelled():
+                waiter.cancel()
+                return
+            exc = done_fut.exception()
+            if exc is not None:
+                waiter.set_exception(exc)
+            else:
+                waiter.set_result(done_fut.result())
+
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(_resolve)
+
+    wait_fut.add_done_callback(_on_done)
+    return list(await waiter)
+
+
 def _resolve_host_ips(
     hostname: str,
     port: int,
@@ -676,8 +851,7 @@ def _resolve_host_ips(
 
     try:
         if resolver is None:
-            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
-            ips = [str(info[4][0]) for info in infos]
+            ips = _resolve_default_dns_sync(hostname, port)
         else:
             resolved = resolver(hostname)
             if isinstance(resolved, str):
@@ -708,13 +882,12 @@ def _resolve_host_ips(
     return ips
 
 
-def validate_external_url(
+def _parse_and_validate_url_syntax(
     url: str,
     *,
-    resolver: Callable[[str], Any] | None = None,
     allowed_ports: frozenset[int] | None = None,
-) -> str:
-    """Validate that a URL is HTTPS and resolves strictly to public, non-internal IPs."""
+) -> tuple[str, Any, str, int]:
+    """Validate URL syntax, HTTPS scheme, host allowlist, and port without touching DNS."""
     if not isinstance(url, str) or not url.strip():
         raise SecurityViolationError("URL must be a non-empty string")
 
@@ -754,6 +927,21 @@ def validate_external_url(
             f"Port {port} is not allowed (permitted: {sorted(allowed_ports)})"
         )
 
+    return cleaned, parsed, hostname, port
+
+
+def validate_external_url(
+    url: str,
+    *,
+    resolver: Callable[[str], Any] | None = None,
+    allowed_ports: frozenset[int] | None = None,
+) -> str:
+    """Validate that a URL is HTTPS and resolves strictly to public, non-internal IPs."""
+    cleaned, _parsed, hostname, port = _parse_and_validate_url_syntax(
+        url,
+        allowed_ports=allowed_ports,
+    )
+
     ips = _resolve_host_ips(hostname, port, resolver)
 
     for ip_str in ips:
@@ -775,7 +963,7 @@ def resolve_and_pin_external_url(
     resolver: Callable[[str], Iterable[str]] | None = None,
     allowed_ports: frozenset[int] | None = None,
 ) -> dict[str, Any]:
-    """Validate URL via SSRF guard once and pin the first verified public IP."""
+    """Validate URL via SSRF guard once and pin verified public IPs (IPv4 first, then IPv6)."""
     if not isinstance(url, str) or not url.strip():
         raise SecurityViolationError("URL must be a non-empty string")
 
@@ -808,31 +996,46 @@ def resolve_and_pin_external_url(
         # Hostname was an IP literal already verified by validate_external_url.
         captured_ips.append(hostname)
 
-    first_ip = captured_ips[0]
-    try:
-        ip_obj = ipaddress.ip_address(first_ip)
-    except ValueError as exc:
-        raise SecurityViolationError(f"Invalid pinned IP '{first_ip}'") from exc
+    ipv4_objs: list[ipaddress.IPv4Address] = []
+    ipv6_objs: list[ipaddress.IPv6Address] = []
+    seen_ips: set[str] = set()
+    for raw_ip in captured_ips:
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise SecurityViolationError(f"Invalid pinned IP '{raw_ip}'") from exc
+        if _is_blocked_ip(str(ip_obj)):
+            raise SecurityViolationError(
+                f"SSRF blocked: host '{hostname}' resolved to restricted IP '{raw_ip}'"
+            )
+        canon = str(ip_obj)
+        if canon in seen_ips:
+            continue
+        seen_ips.add(canon)
+        if isinstance(ip_obj, ipaddress.IPv4Address):
+            ipv4_objs.append(ip_obj)
+        else:
+            ipv6_objs.append(ip_obj)
 
-    if _is_blocked_ip(str(ip_obj)):
-        raise SecurityViolationError(
-            f"SSRF blocked: host '{hostname}' resolved to restricted IP '{first_ip}'"
-        )
-
-    pinned_ip = f"[{ip_obj}]" if isinstance(ip_obj, ipaddress.IPv6Address) else str(ip_obj)
+    ordered_ips: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = [*ipv4_objs, *ipv6_objs]
     explicit_port = parsed.port
     port = 443 if explicit_port is None else explicit_port
-    pinned_netloc = f"{pinned_ip}:{explicit_port}" if explicit_port is not None else pinned_ip
-    pinned_url = urlunparse(
-        (
-            parsed.scheme.lower(),
-            pinned_netloc,
-            parsed.path,
-            parsed.params,
-            parsed.query,
-            "",
+
+    pinned_candidates: list[dict[str, str]] = []
+    for ip_obj in ordered_ips:
+        cand_ip = f"[{ip_obj}]" if isinstance(ip_obj, ipaddress.IPv6Address) else str(ip_obj)
+        cand_netloc = f"{cand_ip}:{explicit_port}" if explicit_port is not None else cand_ip
+        cand_url = urlunparse(
+            (
+                parsed.scheme.lower(),
+                cand_netloc,
+                parsed.path,
+                parsed.params,
+                parsed.query,
+                "",
+            )
         )
-    )
+        pinned_candidates.append({"pinned_ip": cand_ip, "pinned_url": cand_url})
 
     try:
         orig_ip = ipaddress.ip_address(hostname)
@@ -855,8 +1058,9 @@ def resolve_and_pin_external_url(
 
     return {
         "original_url": cleaned,
-        "pinned_url": pinned_url,
-        "pinned_ip": pinned_ip,
+        "pinned_url": pinned_candidates[0]["pinned_url"],
+        "pinned_ip": pinned_candidates[0]["pinned_ip"],
+        "pinned_candidates": pinned_candidates,
         "hostname": hostname,
         "port": port,
         "host_header": host_header,
@@ -865,7 +1069,7 @@ def resolve_and_pin_external_url(
 
 
 def _get_dns_executor() -> ThreadPoolExecutor:
-    """Lazily initialize the dedicated bounded 4-thread DNS resolution pool."""
+    """Lazily initialize the dedicated bounded 8-thread DNS resolution pool."""
     global _DNS_EXECUTOR
     executor = _DNS_EXECUTOR
     if executor is not None:
@@ -880,13 +1084,63 @@ def _get_dns_executor() -> ThreadPoolExecutor:
 
 
 def shutdown_dns_executor(*, wait: bool = False) -> None:
-    """Shut down the dedicated DNS executor cleanly (idempotent)."""
+    """Shut down the dedicated DNS executor, clear cache, and fail pending in-flight waiters."""
     global _DNS_EXECUTOR
     with _DNS_EXECUTOR_LOCK:
         executor = _DNS_EXECUTOR
         _DNS_EXECUTOR = None
+    with _DNS_CACHE_LOCK:
+        _DNS_CACHE.clear()
+        orphaned = list(_DNS_INFLIGHT.values())
+        _DNS_INFLIGHT.clear()
+    for fut in orphaned:
+        if not fut.done():
+            with contextlib.suppress(Exception):
+                fut.set_exception(RuntimeError("DNS executor shut down"))
     if executor is not None:
         executor.shutdown(wait=wait, cancel_futures=True)
+
+
+async def _resolve_and_pin_external_url_async(
+    url: str,
+    *,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    allowed_ports: frozenset[int] | None = None,
+) -> dict[str, Any]:
+    """Resolve and pin URL off-loop, coalescing default-resolver lookups without pool starvation."""
+    if resolver is not None:
+        loop = asyncio.get_running_loop()
+        dns_call = functools.partial(
+            resolve_and_pin_external_url,
+            url,
+            resolver=resolver,
+            allowed_ports=allowed_ports,
+        )
+        return await loop.run_in_executor(_get_dns_executor(), dns_call)
+
+    _cleaned, _parsed, hostname, port = _parse_and_validate_url_syntax(
+        url,
+        allowed_ports=allowed_ports,
+    )
+    try:
+        ipaddress.ip_address(hostname)
+        return resolve_and_pin_external_url(url, resolver=None, allowed_ports=allowed_ports)
+    except ValueError:
+        pass
+
+    try:
+        resolved_ips = await _resolve_default_dns_async(hostname, port)
+    except SecurityViolationError:
+        raise
+    except Exception as exc:
+        raise SecurityViolationError(f"Failed to resolve host '{hostname}': {exc}") from exc
+    if not resolved_ips:
+        raise SecurityViolationError(f"Host '{hostname}' did not resolve to any IP address")
+    return resolve_and_pin_external_url(
+        url,
+        resolver=lambda _host: resolved_ips,
+        allowed_ports=allowed_ports,
+    )
 
 
 async def ssrf_safe_fetch(
@@ -898,8 +1152,9 @@ async def ssrf_safe_fetch(
     max_bytes: int = 10 * 1024 * 1024,
     resolver: Callable[[str], Iterable[str]] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
+    allowed_ports: frozenset[int] = frozenset({443}),
 ) -> dict[str, Any]:
-    """Fetch an external HTTPS URL with off-loop DNS pinning, SNI, no redirects, and size cap."""
+    """Fetch an external HTTPS URL with off-loop DNS pinning, IPv4-first fallback, and size cap."""
     if max_bytes < 1:
         raise ValueError("max_bytes must be >= 1")
     if timeout <= 0:
@@ -908,95 +1163,121 @@ async def ssrf_safe_fetch(
     if not cleaned_method:
         raise ValueError("HTTP method must be non-empty")
 
-    # Offload potentially blocking DNS resolution onto a dedicated 4-thread executor.
+    phase = "dns"
     try:
-        loop = asyncio.get_running_loop()
-        dns_call = functools.partial(resolve_and_pin_external_url, url, resolver=resolver)
-        pinned = await asyncio.wait_for(
-            loop.run_in_executor(_get_dns_executor(), dns_call),
-            timeout=timeout,
-        )
+        async with asyncio.timeout(timeout):
+            pinned = await _resolve_and_pin_external_url_async(
+                url,
+                resolver=resolver,
+                allowed_ports=allowed_ports,
+            )
+            phase = "http"
+
+            req_headers: dict[str, str] = {}
+            if headers:
+                for key, value in headers.items():
+                    lower_k = key.lower()
+                    if lower_k in {"host", "accept-encoding"}:
+                        continue
+                    req_headers[key] = value
+            req_headers["Host"] = pinned["host_header"]
+            # Disable automatic compression so decompression bombs cannot exceed max_bytes.
+            req_headers["Accept-Encoding"] = "identity"
+
+            sni_value = str(pinned["sni_hostname"])
+            candidates: list[dict[str, str]] = list(pinned["pinned_candidates"])
+            client_timeout = (
+                httpx.Timeout(timeout, connect=min(timeout / len(candidates), 5.0))
+                if len(candidates) > 1
+                else timeout
+            )
+
+            async with httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=client_timeout,
+                transport=transport,
+                trust_env=False,
+            ) as client:
+                for idx, candidate in enumerate(candidates):
+                    cand_url = str(candidate["pinned_url"])
+                    cand_ip = str(candidate["pinned_ip"])
+                    has_next = idx + 1 < len(candidates)
+                    headers_received = False
+                    try:
+                        async with client.stream(
+                            method=cleaned_method,
+                            url=cand_url,
+                            headers=req_headers,
+                            extensions={"sni_hostname": sni_value},
+                        ) as resp:
+                            headers_received = True
+                            if 300 <= resp.status_code < 400:
+                                raise SecurityViolationError(
+                                    f"SSRF blocked: redirect status {resp.status_code} is forbidden"
+                                )
+
+                            raw_encoding = (
+                                (resp.headers.get("content-encoding") or "").strip().lower()
+                            )
+                            if raw_encoding and raw_encoding != "identity":
+                                raise SecurityViolationError(
+                                    f"Compressed Content-Encoding '{raw_encoding}' rejected to "
+                                    "prevent unbounded decompression beyond max_bytes"
+                                )
+
+                            content_length_raw = resp.headers.get("content-length")
+                            if content_length_raw is not None:
+                                try:
+                                    declared_len = int(content_length_raw.strip())
+                                except ValueError:
+                                    declared_len = -1
+                                if declared_len > max_bytes:
+                                    raise SecurityViolationError(
+                                        f"Response Content-Length ({declared_len} bytes) exceeds "
+                                        f"max_bytes ({max_bytes})"
+                                    )
+
+                            # Stream raw wire bytes so httpx never inflates compressed streams.
+                            buf = bytearray()
+                            if resp.is_stream_consumed:
+                                raw_bytes = resp.content
+                                if len(raw_bytes) > max_bytes:
+                                    raise SecurityViolationError(
+                                        "Response body exceeded max_bytes limit "
+                                        f"({max_bytes} bytes)"
+                                    )
+                                buf.extend(raw_bytes)
+                            else:
+                                async for chunk in resp.aiter_raw():
+                                    if len(buf) + len(chunk) > max_bytes:
+                                        raise SecurityViolationError(
+                                            f"Response body exceeded max_bytes limit "
+                                            f"({max_bytes} bytes)"
+                                        )
+                                    buf.extend(chunk)
+
+                            return {
+                                "status_code": resp.status_code,
+                                "headers": dict(resp.headers),
+                                "content": bytes(buf),
+                                "pinned_ip": cand_ip,
+                                "original_host": pinned["hostname"],
+                                "url": pinned["original_url"],
+                            }
+                    except (httpx.ConnectError, httpx.ConnectTimeout, OSError):
+                        if not headers_received and has_next:
+                            continue
+                        raise
+
+                raise SecurityViolationError(
+                    f"No reachable pinned IP candidates for '{redact_secrets(url)}'"
+                )
     except TimeoutError as exc:
-        raise SecurityViolationError(
-            f"DNS resolution timed out after {timeout}s for '{redact_secrets(url)}'"
-        ) from exc
-
-    req_headers: dict[str, str] = {}
-    if headers:
-        for key, value in headers.items():
-            lower_k = key.lower()
-            if lower_k in {"host", "accept-encoding"}:
-                continue
-            req_headers[key] = value
-    req_headers["Host"] = pinned["host_header"]
-    # Disable automatic compression so decompression bombs cannot exceed max_bytes in memory.
-    req_headers["Accept-Encoding"] = "identity"
-
-    sni_value = str(pinned["sni_hostname"])
-
-    async with (
-        httpx.AsyncClient(
-            follow_redirects=False,
-            timeout=timeout,
-            transport=transport,
-            trust_env=False,
-        ) as client,
-        client.stream(
-            method=cleaned_method,
-            url=pinned["pinned_url"],
-            headers=req_headers,
-            extensions={"sni_hostname": sni_value},
-        ) as resp,
-    ):
-        if 300 <= resp.status_code < 400:
+        if phase == "dns":
             raise SecurityViolationError(
-                f"SSRF blocked: redirect status {resp.status_code} is forbidden"
-            )
-
-        raw_encoding = (resp.headers.get("content-encoding") or "").strip().lower()
-        if raw_encoding and raw_encoding != "identity":
-            raise SecurityViolationError(
-                f"Compressed Content-Encoding '{raw_encoding}' rejected to prevent "
-                "unbounded decompression beyond max_bytes"
-            )
-
-        content_length_raw = resp.headers.get("content-length")
-        if content_length_raw is not None:
-            try:
-                declared_len = int(content_length_raw.strip())
-            except ValueError:
-                declared_len = -1
-            if declared_len > max_bytes:
-                raise SecurityViolationError(
-                    f"Response Content-Length ({declared_len} bytes) exceeds "
-                    f"max_bytes ({max_bytes})"
-                )
-
-        # Stream raw wire bytes so httpx never inflates compressed streams before cap checks.
-        buf = bytearray()
-        if resp.is_stream_consumed:
-            raw_bytes = resp.content
-            if len(raw_bytes) > max_bytes:
-                raise SecurityViolationError(
-                    f"Response body exceeded max_bytes limit ({max_bytes} bytes)"
-                )
-            buf.extend(raw_bytes)
-        else:
-            async for chunk in resp.aiter_raw():
-                if len(buf) + len(chunk) > max_bytes:
-                    raise SecurityViolationError(
-                        f"Response body exceeded max_bytes limit ({max_bytes} bytes)"
-                    )
-                buf.extend(chunk)
-
-        return {
-            "status_code": resp.status_code,
-            "headers": dict(resp.headers),
-            "content": bytes(buf),
-            "pinned_ip": pinned["pinned_ip"],
-            "original_host": pinned["hostname"],
-            "url": pinned["original_url"],
-        }
+                f"DNS resolution timed out after {timeout}s for '{redact_secrets(url)}'"
+            ) from exc
+        raise
 
 
 def has_spoofed_line_breaks(text: str) -> bool:

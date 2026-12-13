@@ -47,17 +47,11 @@ class FalVideoProvider(BaseVideoGenAdapter):
         self._validate_base_url_allowlist(raw)
         return raw
 
-    def _resolve_model_id(self, req: VideoGenRequest) -> str:
-        if req.model_id and req.model_id.strip():
-            return req.model_id.strip()
-        if req.mode == "t2v":
-            t2v_default = self._config.extra.get("t2v_default_model")
-            if isinstance(t2v_default, str) and t2v_default.strip():
-                return t2v_default.strip()
-            for mid, mp in self._config.pricing.items():
-                if "t2v" in mp.supported_modes:
-                    return mid
-        return super()._resolve_model_id(req)
+    @staticmethod
+    def _queue_app_base_path(model_id: str) -> str:
+        """Return Fal queue base `{owner}/{app}` without model subpath for fallback URLs."""
+        parts = [p for p in model_id.split("/") if p]
+        return "/".join(parts[:2]) if len(parts) >= 2 else model_id
 
     def validate_request(self, req: VideoGenRequest) -> None:
         super().validate_request(req)
@@ -68,7 +62,19 @@ class FalVideoProvider(BaseVideoGenAdapter):
                 f"Fal model '{model_id}' does not support mode '{req.mode}' "
                 f"(supported: {pricing.supported_modes})"
             )
-        needs_image = "image-to-video" in model_id.lower() or req.mode in {"i2v", "flf2v"}
+        if req.generate_audio and pricing is not None and not pricing.supports_native_audio:
+            raise ValueError(
+                f"Fal model '{model_id}' does not support native audio (generate_audio=True)"
+            )
+        low_mid = model_id.lower()
+        if "kling-video/v2.1" in low_mid:
+            rounded = int(round(req.duration_sec))
+            if abs(req.duration_sec - rounded) > 1e-6 or str(rounded) not in {"5", "10"}:
+                raise ValueError(
+                    f"Fal model '{model_id}' accepts duration 5 or 10 seconds "
+                    f"(got {req.duration_sec})"
+                )
+        needs_image = "image-to-video" in low_mid or req.mode in {"i2v", "flf2v"}
         has_image = any(
             cond.role in {"first_frame", "reference_image"} for cond in req.conditioning
         )
@@ -177,10 +183,53 @@ class FalVideoProvider(BaseVideoGenAdapter):
     ) -> CostEstimate:
         self.validate_request(req)
         fallback = self._estimate_from_rate_card(req)
+        model_id = self._resolve_model_id(req)
+        if req.generate_audio:
+            fallback.details["generate_audio"] = True
+            audio_rates = self._config.extra.get("audio_usd_per_second")
+            audio_mults = self._config.extra.get("audio_price_multipliers")
+            if isinstance(audio_rates, dict) and model_id in audio_rates:
+                try:
+                    aud_rate = Decimal(str(audio_rates[model_id]))
+                    if aud_rate.is_finite() and aud_rate >= 0:
+                        pricing = self._config.pricing.get(model_id)
+                        fx = pricing.fx_buffer if pricing is not None else Decimal("1.0")
+                        flat = pricing.usd_flat if pricing is not None else Decimal("0")
+                        eff = ((flat + aud_rate * Decimal(str(req.duration_sec))) * fx).quantize(
+                            Decimal("0.000001")
+                        )
+                        fallback = fallback.model_copy(
+                            update={
+                                "estimated_usd": eff,
+                                "estimated_credits": usd_to_canonical_credits(eff),
+                                "details": {
+                                    **fallback.details,
+                                    "audio_usd_per_second": str(aud_rate),
+                                },
+                            }
+                        )
+                except InvalidOperation:
+                    pass
+            elif isinstance(audio_mults, dict) and model_id in audio_mults:
+                try:
+                    mult = Decimal(str(audio_mults[model_id]))
+                    if mult.is_finite() and mult >= Decimal("1"):
+                        eff = (fallback.estimated_usd * mult).quantize(Decimal("0.000001"))
+                        fallback = fallback.model_copy(
+                            update={
+                                "estimated_usd": eff,
+                                "estimated_credits": usd_to_canonical_credits(eff),
+                                "details": {
+                                    **fallback.details,
+                                    "audio_price_multiplier": str(mult),
+                                },
+                            }
+                        )
+                except InvalidOperation:
+                    pass
         if not live_estimate or not self.get_api_key() or self._outbound_blocked_in_test():
             return fallback
 
-        model_id = self._resolve_model_id(req)
         try:
             resp = await self._request_control_plane(
                 "GET",
@@ -230,6 +279,27 @@ class FalVideoProvider(BaseVideoGenAdapter):
                 return fallback
 
             unit_price_raw = matched_row.get("unit_price")
+            live_warnings: list[str] = []
+            if req.generate_audio:
+                audio_price_key = next(
+                    (
+                        k
+                        for k in (
+                            "unit_price_with_audio",
+                            "audio_unit_price",
+                            "with_audio_unit_price",
+                        )
+                        if matched_row.get(k) is not None
+                    ),
+                    None,
+                )
+                if audio_price_key is not None:
+                    unit_price_raw = matched_row[audio_price_key]
+                else:
+                    live_warnings.append(
+                        "generate_audio=True requested; live Fal pricing row omits separate "
+                        "audio surcharge (using base unit_price)"
+                    )
             unit = str(matched_row.get("unit") or "").strip().lower()
             per_second_units = {"second", "seconds", "sec", "video_second", "video_seconds"}
             flat_units = {"video", "request", "generation", "job"}
@@ -266,7 +336,13 @@ class FalVideoProvider(BaseVideoGenAdapter):
                 estimated_credits=usd_to_canonical_credits(usd),
                 source="live_estimate_api",
                 pricing_stale=is_pricing_stale(self._config.pricing_updated_at),
-                details={"unit": unit, "unit_price": str(unit_price), "currency": currency},
+                warnings=live_warnings,
+                details={
+                    "unit": unit,
+                    "unit_price": str(unit_price),
+                    "currency": currency,
+                    "generate_audio": req.generate_audio,
+                },
             )
         return fallback
 
@@ -288,13 +364,21 @@ class FalVideoProvider(BaseVideoGenAdapter):
             payload["seed"] = req.seed
         if req.generate_audio:
             payload["generate_audio"] = True
+        first_frame_ref: str | None = None
+        ref_image_ref: str | None = None
         for cond in req.conditioning:
-            if cond.role in {"first_frame", "reference_image"}:
-                payload.setdefault("image_url", cond.ref)
-            elif cond.role == "last_frame":
+            if cond.role == "first_frame" and first_frame_ref is None:
+                first_frame_ref = cond.ref
+            elif cond.role == "reference_image" and ref_image_ref is None:
+                ref_image_ref = cond.ref
+            elif cond.role == "last_frame" and "tail_image_url" not in payload:
                 payload["tail_image_url"] = cond.ref
-            elif cond.role == "source_video":
+            elif cond.role == "source_video" and "video_url" not in payload:
                 payload["video_url"] = cond.ref
+        if first_frame_ref is not None:
+            payload["image_url"] = first_frame_ref
+        elif ref_image_ref is not None:
+            payload["image_url"] = ref_image_ref
 
         resp = await self._request_control_plane(
             "POST",
@@ -314,14 +398,15 @@ class FalVideoProvider(BaseVideoGenAdapter):
         if not req_id:
             raise RuntimeError("Fal submit_job response missing request_id")
 
+        app_base = self._queue_app_base_path(model_id)
         status_url = str(
-            body.get("status_url") or f"{self._queue_base()}/{model_id}/requests/{req_id}/status"
+            body.get("status_url") or f"{self._queue_base()}/{app_base}/requests/{req_id}/status"
         )
         response_url = str(
-            body.get("response_url") or f"{self._queue_base()}/{model_id}/requests/{req_id}"
+            body.get("response_url") or f"{self._queue_base()}/{app_base}/requests/{req_id}"
         )
         cancel_url = str(
-            body.get("cancel_url") or f"{self._queue_base()}/{model_id}/requests/{req_id}/cancel"
+            body.get("cancel_url") or f"{self._queue_base()}/{app_base}/requests/{req_id}/cancel"
         )
         self._validate_base_url_allowlist(status_url)
         self._validate_base_url_allowlist(response_url)
@@ -353,7 +438,7 @@ class FalVideoProvider(BaseVideoGenAdapter):
             status_url,
             headers=self._auth_headers(),
         )
-        if resp.status_code != 200:
+        if resp.status_code not in {200, 202}:
             raise RuntimeError(f"Fal poll_job status check failed with HTTP {resp.status_code}")
         body = resp.json() if isinstance(resp.json(), dict) else {}
         raw_status = str(body.get("status", "IN_QUEUE")).strip().upper()
@@ -365,6 +450,7 @@ class FalVideoProvider(BaseVideoGenAdapter):
             "COMPLETED": "succeeded",
             "FAILED": "failed",
             "CANCELLED": "cancelled",
+            "CANCELED": "cancelled",
         }
         norm_status: PollStatus = status_map.get(raw_status, "running")
         if norm_status != "succeeded":

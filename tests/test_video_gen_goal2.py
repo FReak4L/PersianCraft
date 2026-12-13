@@ -68,9 +68,9 @@ def _valid_mp4() -> bytes:
 async def test_fal_adapter_key_auth_poll_cursor_and_l1_l2(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("FAL_KEY", "fal_id_123456:fal_secret_abcdef")
     cfg = _settings(tmp_path)
     cat = load_video_providers_catalog(cfg)
-    monkeypatch.setenv("FAL_KEY", "fal_id_123456:fal_secret_abcdef")
 
     seen_auth: list[str] = []
 
@@ -223,9 +223,9 @@ async def test_fal_adapter_key_auth_poll_cursor_and_l1_l2(
 async def test_wavespeed_adapter_balance_fallback_and_zero_post_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("WAVESPEED_API_KEY", "test-wavespeed-" + "00000000")
     cfg = _settings(tmp_path)
     cat = load_video_providers_catalog(cfg)
-    monkeypatch.setenv("WAVESPEED_API_KEY", "test-wavespeed-" + "00000000")
 
     post_attempts = [0]
 
@@ -324,18 +324,29 @@ async def test_wavespeed_adapter_balance_fallback_and_zero_post_retry(
 async def test_higgsfield_adapter_l1_and_http_200_nsfw_detection(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "test-hf-id:test-hf-secret-" + "00000000")
     cfg = _settings(tmp_path)
     cat = load_video_providers_catalog(cfg)
-    monkeypatch.setenv("HIGGSFIELD_API_KEY", "test-higgsfield-" + "00000000")
 
     def _handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("authorization") == (
+            "Key test-hf-id:test-hf-secret-" + "00000000"
+        )
+        assert "x-higgsfield-key" not in {k.lower() for k in request.headers}
         if request.url.path == "/v1/jobs" and request.method == "GET":
             return httpx.Response(200, json={"jobs": []})
-        if request.url.path == "/v1/jobs" and request.method == "POST":
-            return httpx.Response(201, json={"id": "hf-job-1"})
-        if request.url.path == "/v1/jobs/hf-job-1":
+        if request.url.path == "/higgsfield-dop-standard" and request.method == "POST":
+            return httpx.Response(
+                201,
+                json={
+                    "request_id": "hf-job-1",
+                    "status_url": "https://api.higgsfield.ai/requests/hf-job-1/status",
+                    "cancel_url": "https://api.higgsfield.ai/requests/hf-job-1/cancel",
+                },
+            )
+        if request.url.path == "/requests/hf-job-1/status":
             return httpx.Response(200, json={"status": "nsfw", "jobs": [{"status": "nsfw"}]})
-        if request.url.path == "/v1/jobs/hf-job-ok":
+        if request.url.path == "/requests/hf-job-ok/status":
             return httpx.Response(
                 200,
                 json={
@@ -363,7 +374,9 @@ async def test_higgsfield_adapter_l1_and_http_200_nsfw_detection(
         ok_job = sub.model_copy(
             update={
                 "remote_job_id": "hf-job-ok",
-                "poll_cursor": {"status_url": "https://platform.higgsfield.ai/v1/jobs/hf-job-ok"},
+                "poll_cursor": {
+                    "status_url": "https://api.higgsfield.ai/requests/hf-job-ok/status"
+                },
             }
         )
         poll_ok = await hf.poll_job(ok_job)
@@ -402,9 +415,12 @@ async def test_runpod_comfy_health_deadlines_and_exhaustive_batch_guard(
         with pytest.raises(SecurityViolationError):
             validate_comfyui_workflow_single_batch(bad)
 
+    monkeypatch.setenv("RUNPOD_API_KEY", "test-runpod-" + "00000000")
     cfg = _settings(tmp_path)
     cat = load_video_providers_catalog(cfg)
-    monkeypatch.setenv("RUNPOD_API_KEY", "test-runpod-" + "00000000")
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/comfyui"}
+    )
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/health"):
@@ -426,7 +442,7 @@ async def test_runpod_comfy_health_deadlines_and_exhaustive_batch_guard(
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
     try:
-        rp = RunpodComfyVideoProvider(cat.providers["runpod_comfy"], cfg, http_client=client)
+        rp = RunpodComfyVideoProvider(rp_cfg, cfg, http_client=client)
         assert rp.config.retention_ttl_s == 900
         l1 = await rp.probe_l1()
         assert l1.ok is True and l1.auth_verified is True
@@ -628,12 +644,15 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
 async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    cfg = _settings(tmp_path)
-    cat = load_video_providers_catalog(cfg)
-
-    # Clear all 4 cloud keys -> L1 returns configured=False with 0 network; submit/poll fail cleanly
+    # Clear all 4 cloud keys BEFORE constructing Settings -> L1 returns configured=False
     for env_k in ("FAL_KEY", "WAVESPEED_API_KEY", "HIGGSFIELD_API_KEY", "RUNPOD_API_KEY"):
         monkeypatch.delenv(env_k, raising=False)
+    cfg = _settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/comfyui"}
+    )
+    offline_resolver = lambda _h: ["93.184.216.34"]  # noqa: E731
 
     req = VideoGenRequest(
         prompt="cutaway test",
@@ -654,6 +673,13 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
             ),
         ],
     )
+    req_rp = req.model_copy(
+        update={
+            "provider_params": {
+                "workflow": {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}
+            }
+        }
+    )
 
     for cls, pid in (
         (FalVideoProvider, "fal"),
@@ -670,19 +696,20 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
     # Exercise 401/500/fallback/in-progress branches on Fal, Wavespeed, Higgsfield, RunPod
     monkeypatch.setenv("FAL_KEY", "test-fal-id:" + "00000000")
     monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-" + "11111111")
-    monkeypatch.setenv("HIGGSFIELD_API_KEY", "test-hf-" + "11111111")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "test-hf-id:test-hf-" + "11111111")
     monkeypatch.setenv("RUNPOD_API_KEY", "test-rp-" + "11111111")
+    cfg_authed = _settings(tmp_path)
 
     # 401 auth failures across all 4 providers
     c401 = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(401)))
     try:
-        for cls, pid in (
-            (FalVideoProvider, "fal"),
-            (WavespeedVideoProvider, "wavespeed"),
-            (HiggsfieldVideoProvider, "higgsfield"),
-            (RunpodComfyVideoProvider, "runpod_comfy"),
+        for cls, pcfg, kw in (
+            (FalVideoProvider, cat.providers["fal"], {}),
+            (WavespeedVideoProvider, cat.providers["wavespeed"], {}),
+            (HiggsfieldVideoProvider, cat.providers["higgsfield"], {}),
+            (RunpodComfyVideoProvider, rp_cfg, {"resolver": offline_resolver}),
         ):
-            ad = cls(cat.providers[pid], cfg, http_client=c401)
+            ad = cls(pcfg, cfg_authed, http_client=c401, **kw)
             r = await ad.probe_l1()
             assert r.ok is False and r.auth_verified is False
     finally:
@@ -691,21 +718,21 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
     # 500 server error & fallback branches
     c500 = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(500)))
     try:
-        for cls, pid in (
-            (FalVideoProvider, "fal"),
-            (WavespeedVideoProvider, "wavespeed"),
-            (HiggsfieldVideoProvider, "higgsfield"),
-            (RunpodComfyVideoProvider, "runpod_comfy"),
+        for cls, pcfg, kw, submit_r in (
+            (FalVideoProvider, cat.providers["fal"], {}, req),
+            (WavespeedVideoProvider, cat.providers["wavespeed"], {}, req),
+            (HiggsfieldVideoProvider, cat.providers["higgsfield"], {}, req),
+            (RunpodComfyVideoProvider, rp_cfg, {"resolver": offline_resolver}, req_rp),
         ):
-            ad = cls(cat.providers[pid], cfg, http_client=c500)
+            ad = cls(pcfg, cfg_authed, http_client=c500, **kw)
             ad._timeout_profile = ad._timeout_profile.__class__(
                 retry_max_attempts=0, retry_base_s=0.001, retry_cap_s=0.001
             )
             r = await ad.probe_l1()
             assert r.ok is False
             with pytest.raises(RuntimeError):
-                await ad.submit_job(req)
-        fal_500 = FalVideoProvider(cat.providers["fal"], cfg, http_client=c500)
+                await ad.submit_job(submit_r)
+        fal_500 = FalVideoProvider(cat.providers["fal"], cfg_authed, http_client=c500)
         fal_500._timeout_profile = fal_500._timeout_profile.__class__(
             retry_max_attempts=0, retry_base_s=0.001, retry_cap_s=0.001
         )
@@ -720,15 +747,15 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
             return httpx.Response(404)
         if request.url.path == "/v1/models":
             return httpx.Response(200, json={"models": []})
-        if request.url.path == "/v1/jobs/mod-nsfw":
+        if request.url.path == "/requests/mod-nsfw/status":
             return httpx.Response(200, json={"status": "completed", "moderation": {"nsfw": True}})
-        if request.url.path == "/v1/jobs/inprog":
+        if request.url.path == "/requests/inprog/status":
             return httpx.Response(200, json={"status": "in_progress"})
         return httpx.Response(404)
 
     c_hf = httpx.AsyncClient(transport=httpx.MockTransport(_hf_fb))
     try:
-        hf = HiggsfieldVideoProvider(cat.providers["higgsfield"], cfg, http_client=c_hf)
+        hf = HiggsfieldVideoProvider(cat.providers["higgsfield"], cfg_authed, http_client=c_hf)
         l1_fb = await hf.probe_l1()
         assert l1_fb.ok is True and l1_fb.auth_verified is False
         from persiancraft.providers.video_gen.models import SubmittedJob
@@ -737,7 +764,7 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
             SubmittedJob(
                 provider_id="higgsfield",
                 remote_job_id="mod-nsfw",
-                poll_cursor={"status_url": "https://platform.higgsfield.ai/v1/jobs/mod-nsfw"},
+                poll_cursor={"status_url": "https://api.higgsfield.ai/requests/mod-nsfw/status"},
             )
         )
         assert p_nsfw.status == "nsfw_blocked"
@@ -745,7 +772,7 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
             SubmittedJob(
                 provider_id="higgsfield",
                 remote_job_id="inprog",
-                poll_cursor={"status_url": "https://platform.higgsfield.ai/v1/jobs/inprog"},
+                poll_cursor={"status_url": "https://api.higgsfield.ai/requests/inprog/status"},
             )
         )
         assert p_run.status == "running"
@@ -760,7 +787,7 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
 
     c_fal = httpx.AsyncClient(transport=httpx.MockTransport(_fal_run))
     try:
-        f_ad = FalVideoProvider(cat.providers["fal"], cfg, http_client=c_fal)
+        f_ad = FalVideoProvider(cat.providers["fal"], cfg_authed, http_client=c_fal)
         l1_401 = await f_ad.probe_l1()
         assert l1_401.ok is False and "401" in (l1_401.error or "")
         from persiancraft.providers.video_gen.models import SubmittedJob
@@ -789,7 +816,9 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
         )
     )
     try:
-        rp = RunpodComfyVideoProvider(cat.providers["runpod_comfy"], cfg, http_client=rp_client)
+        rp = RunpodComfyVideoProvider(
+            rp_cfg, cfg_authed, http_client=rp_client, resolver=offline_resolver
+        )
         est_rp = await rp.estimate_l2(
             VideoGenRequest(
                 prompt="ok",
@@ -977,9 +1006,12 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
     """RunPod rejects null execution_deadline_s in preflight and sends executionTimeout + v2v."""
     import json as _json
 
+    monkeypatch.setenv("RUNPOD_API_KEY", "test-rp-policy-" + "00000000")
     cfg = _settings(tmp_path / "rp_pol")
     cat = load_video_providers_catalog(cfg)
-    monkeypatch.setenv("RUNPOD_API_KEY", "test-rp-policy-" + "00000000")
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/comfyui"}
+    )
     seen_rp_body: list[str] = []
 
     def _rp_handler(request: httpx.Request) -> httpx.Response:
@@ -990,7 +1022,12 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
 
     c_rp = httpx.AsyncClient(transport=httpx.MockTransport(_rp_handler))
     try:
-        rp = RunpodComfyVideoProvider(cat.providers["runpod_comfy"], cfg, http_client=c_rp)
+        rp = RunpodComfyVideoProvider(
+            rp_cfg,
+            cfg,
+            http_client=c_rp,
+            resolver=lambda _h: ["93.184.216.34"],
+        )
         with pytest.raises(ValueError, match="execution_deadline_s"):
             await rp.estimate_l2(
                 VideoGenRequest(
@@ -1012,7 +1049,12 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
                         mime_type="video/mp4",
                     )
                 ],
-                provider_params={"execution_deadline_s": 750},
+                provider_params={
+                    "execution_deadline_s": 750,
+                    "workflow": {
+                        "1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}
+                    },
+                },
             )
         )
         sent = _json.loads(seen_rp_body[0])
@@ -1058,6 +1100,7 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
 
     # Wavespeed timeout/deleted terminal statuses and negative cost_usd sanitization
     monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-term-" + "00000000")
+    cfg_ws = _settings(tmp_path / "ws_term")
     ws_responses = iter(
         [
             {"data": {"status": "timeout", "error": "worker timed out"}},
@@ -1077,7 +1120,7 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
     try:
         from persiancraft.providers.video_gen.models import SubmittedJob
 
-        ws = WavespeedVideoProvider(cat.providers["wavespeed"], cfg, http_client=c_ws)
+        ws = WavespeedVideoProvider(cat.providers["wavespeed"], cfg_ws, http_client=c_ws)
         dummy_job = SubmittedJob(
             provider_id="wavespeed",
             remote_job_id="ws-t1",

@@ -1,4 +1,4 @@
-"""Higgsfield Video-Gen adapter (L1 /v1/jobs?limit=1, HTTP 200 NSFW detection, 7d retention)."""
+"""Higgsfield Video-Gen adapter (api.higgsfield.ai, Authorization: Key, HTTP 200 NSFW, 7d TTL)."""
 
 from __future__ import annotations
 
@@ -33,24 +33,93 @@ def _is_higgsfield_nsfw(body: dict[str, Any]) -> bool:
     return bool(isinstance(moderation, dict) and moderation.get("nsfw") is True)
 
 
+def _extract_higgsfield_video_url(obj: dict[str, Any]) -> str | None:
+    """Extract video URL from Higgsfield Dec-2026 response shapes including nested jobs[]."""
+    video_obj = obj.get("video")
+    if isinstance(video_obj, dict):
+        v_url = video_obj.get("url")
+        if isinstance(v_url, str) and v_url.strip():
+            return v_url.strip()
+    payload = obj.get("payload")
+    if isinstance(payload, dict):
+        p_video = payload.get("video")
+        if isinstance(p_video, dict):
+            pv_url = p_video.get("url")
+            if isinstance(pv_url, str) and pv_url.strip():
+                return pv_url.strip()
+        p_vurl = payload.get("video_url")
+        if isinstance(p_vurl, str) and p_vurl.strip():
+            return p_vurl.strip()
+    results = obj.get("results")
+    if isinstance(results, dict):
+        raw_obj = results.get("raw")
+        if isinstance(raw_obj, dict):
+            r_url = raw_obj.get("url")
+            if isinstance(r_url, str) and r_url.strip():
+                return r_url.strip()
+    top_vurl = obj.get("video_url")
+    if isinstance(top_vurl, str) and top_vurl.strip():
+        return top_vurl.strip()
+    jobs = obj.get("jobs")
+    if isinstance(jobs, list):
+        for item in jobs:
+            if isinstance(item, dict):
+                nested = _extract_higgsfield_video_url(item)
+                if nested:
+                    return nested
+    return None
+
+
+def _extract_higgsfield_raw_status(body: dict[str, Any]) -> str:
+    """Extract normalized lowercase raw status from top-level or nested jobs[]."""
+    top = body.get("status")
+    if isinstance(top, str) and top.strip():
+        return top.strip().lower()
+    jobs = body.get("jobs")
+    if isinstance(jobs, list):
+        statuses = [
+            str(item.get("status", "")).strip().lower()
+            for item in jobs
+            if isinstance(item, dict) and str(item.get("status", "")).strip()
+        ]
+        if statuses:
+            if any(s in {"failed", "error"} for s in statuses):
+                return "failed"
+            if any(s in {"canceled", "cancelled"} for s in statuses):
+                return "canceled"
+            if all(s in {"completed", "succeeded"} for s in statuses):
+                return "completed"
+            return next((s for s in statuses if s not in {"completed", "succeeded"}), "running")
+    return "queued"
+
+
 class HiggsfieldVideoProvider(BaseVideoGenAdapter):
-    """Higgsfield cloud video-gen adapter with HTTP 200 NSFW payload inspection & 7d retention."""
+    """Higgsfield cloud video-gen adapter using `Authorization: Key` & `api.higgsfield.ai`."""
 
     def _auth_headers(self) -> dict[str, str]:
         api_key = self.get_api_key()
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         if api_key:
-            headers["x-higgsfield-key"] = api_key
-            headers["Authorization"] = f"Bearer {api_key}"
+            headers["Authorization"] = f"Key {api_key}"
         return headers
 
     def effective_base_url(self) -> str | None:
-        return (self._config.base_url or "https://platform.higgsfield.ai").strip().rstrip("/")
+        return (self._config.base_url or "https://api.higgsfield.ai").strip().rstrip("/")
 
     def _base_url(self) -> str:
-        raw = self.effective_base_url() or "https://platform.higgsfield.ai"
+        raw = self.effective_base_url() or "https://api.higgsfield.ai"
         self._validate_base_url_allowlist(raw)
         return raw
+
+    def validate_request(self, req: VideoGenRequest) -> None:
+        super().validate_request(req)
+        model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
+        pricing = self._config.pricing.get(model_id)
+        if pricing is not None and req.mode not in pricing.supported_modes:
+            raise ValueError(
+                f"Higgsfield model '{model_id}' does not support mode '{req.mode}' "
+                f"(supported: {pricing.supported_modes})"
+            )
 
     async def probe_l1(self) -> ProbeResult:
         """L1 GET /v1/jobs?limit=1 (auth_verified=True on 200, else public catalog fallback)."""
@@ -163,33 +232,57 @@ class HiggsfieldVideoProvider(BaseVideoGenAdapter):
         live_estimate: bool = False,
     ) -> CostEstimate:
         _ = live_estimate
+        self.validate_request(req)
         return self._estimate_from_rate_card(req)
 
     async def submit_job(self, req: VideoGenRequest) -> SubmittedJob:
         if not self.get_api_key():
             raise RuntimeError("Higgsfield API key is not configured")
-        model_id = self._resolve_model_id(req)
+        self.validate_request(req)
+        model_path = self._validate_url_path_model_id(self._resolve_model_id(req))
+        duration_val: int | float = (
+            int(round(req.duration_sec))
+            if abs(req.duration_sec - round(req.duration_sec)) <= 1e-6
+            else req.duration_sec
+        )
         payload: dict[str, Any] = {
-            "model": model_id,
-            "mode": req.mode,
             "prompt": req.prompt,
-            "duration_sec": req.duration_sec,
+            "mode": req.mode,
+            "duration": duration_val,
             "aspect_ratio": req.aspect_ratio,
         }
         if req.negative_prompt:
             payload["negative_prompt"] = req.negative_prompt
         if req.seed is not None:
             payload["seed"] = req.seed
+        first_frame_ref: str | None = None
+        ref_image_ref: str | None = None
         for cond in req.conditioning:
-            if cond.role in {"first_frame", "reference_image"}:
-                payload.setdefault("input_image_url", cond.ref)
-            elif cond.role == "source_video":
-                payload["input_video_url"] = cond.ref
+            if cond.role == "first_frame" and first_frame_ref is None:
+                first_frame_ref = cond.ref
+            elif cond.role == "reference_image" and ref_image_ref is None:
+                ref_image_ref = cond.ref
+            elif cond.role == "last_frame" and "last_image_url" not in payload:
+                payload["last_image_url"] = cond.ref
+            elif cond.role == "source_video" and "video_url" not in payload:
+                payload["video_url"] = cond.ref
+        if first_frame_ref is not None:
+            payload["image_url"] = first_frame_ref
+        elif ref_image_ref is not None:
+            payload["image_url"] = ref_image_ref
 
+        headers = self._auth_headers()
+        raw_idem = req.provider_params.get("idempotency_key")
+        if isinstance(raw_idem, str):
+            cleaned_idem = raw_idem.strip()
+            if cleaned_idem and "\r" not in cleaned_idem and "\n" not in cleaned_idem:
+                headers["Idempotency-Key"] = cleaned_idem
+
+        base = self._base_url()
         resp = await self._request_control_plane(
             "POST",
-            f"{self._base_url()}/v1/jobs",
-            headers=self._auth_headers(),
+            f"{base}/{model_path}",
+            headers=headers,
             json_body=payload,
             read_timeout_s=self._timeout_profile.submit_read_s,
             retry_idempotent=False,
@@ -199,16 +292,25 @@ class HiggsfieldVideoProvider(BaseVideoGenAdapter):
                 f"Higgsfield submit_job failed with HTTP {resp.status_code}: "
                 f"{redact_secrets(resp.text[:200])}"
             )
-        body = resp.json()
-        job_id = str(body.get("id") or body.get("job_set_id") or "").strip()
+        raw_body = resp.json()
+        body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
+        job_id = str(
+            body.get("request_id") or body.get("id") or body.get("job_set_id") or ""
+        ).strip()
         if not job_id:
             raise RuntimeError("Higgsfield submit_job response missing job id")
+
+        status_url = str(body.get("status_url") or f"{base}/requests/{job_id}/status").strip()
+        cancel_url = str(body.get("cancel_url") or f"{base}/requests/{job_id}/cancel").strip()
+        self._validate_base_url_allowlist(status_url)
+        self._validate_base_url_allowlist(cancel_url)
+
         return SubmittedJob(
             provider_id=self._config.id,
             remote_job_id=job_id,
-            poll_cursor={"status_url": f"{self._base_url()}/v1/jobs/{job_id}"},
+            poll_cursor={"status_url": status_url, "cancel_url": cancel_url},
             submitted_at=datetime.now(UTC).isoformat(),
-            model_id=model_id,
+            model_id=model_path,
         )
 
     async def poll_job(self, job: SubmittedJob) -> PollResult:
@@ -216,52 +318,54 @@ class HiggsfieldVideoProvider(BaseVideoGenAdapter):
         if not self.get_api_key():
             raise RuntimeError("Higgsfield API key is not configured")
         status_url = str(
-            job.poll_cursor.get("status_url") or f"{self._base_url()}/v1/jobs/{job.remote_job_id}"
-        )
+            job.poll_cursor.get("status_url")
+            or f"{self._base_url()}/requests/{job.remote_job_id}/status"
+        ).strip()
         resp = await self._request_control_plane(
             "GET",
             status_url,
             headers=self._auth_headers(),
         )
-        if resp.status_code != 200:
+        if resp.status_code not in {200, 202}:
             raise RuntimeError(f"Higgsfield poll_job failed with HTTP {resp.status_code}")
-        body = resp.json() if isinstance(resp.json(), dict) else {}
+        raw_body = resp.json()
+        body: dict[str, Any] = raw_body if isinstance(raw_body, dict) else {}
 
-        # Explicit HTTP 200 NSFW JSON detection
+        # Explicit HTTP 200 NSFW JSON detection (always unbilled -> actual_cost_usd=None)
         if _is_higgsfield_nsfw(body):
             return PollResult(
                 status="nsfw_blocked",
                 remote_job_id=job.remote_job_id,
+                actual_cost_usd=None,
                 error="Provider returned HTTP 200 with status='nsfw' moderation rejection",
                 raw_metadata={"provider_status": "nsfw"},
             )
 
-        raw_status = str(body.get("status", "queued")).strip().lower()
+        raw_status = _extract_higgsfield_raw_status(body)
         status_map: dict[str, PollStatus] = {
             "queued": "queued",
+            "in_queue": "queued",
             "pending": "queued",
             "in_progress": "running",
             "running": "running",
+            "processing": "running",
             "completed": "succeeded",
             "succeeded": "succeeded",
             "failed": "failed",
+            "error": "failed",
+            "canceled": "cancelled",
             "cancelled": "cancelled",
         }
         norm_status: PollStatus = status_map.get(raw_status, "running")
 
-        dl_url: str | None = None
-        results = body.get("results")
-        if isinstance(results, dict):
-            raw_obj = results.get("raw")
-            if isinstance(raw_obj, dict) and raw_obj.get("url"):
-                dl_url = str(raw_obj["url"])
-        if not dl_url and body.get("video_url"):
-            dl_url = str(body["video_url"])
+        dl_url = _extract_higgsfield_video_url(body)
 
         actual_usd: Decimal | None = None
         if body.get("actual_cost_usd") is not None:
             try:
-                actual_usd = Decimal(str(body["actual_cost_usd"]))
+                parsed_cost = Decimal(str(body["actual_cost_usd"]))
+                if parsed_cost.is_finite() and parsed_cost >= 0:
+                    actual_usd = parsed_cost
             except InvalidOperation:
                 actual_usd = None
 
@@ -275,3 +379,20 @@ class HiggsfieldVideoProvider(BaseVideoGenAdapter):
             error=redact_secrets(str(body["error"])) if body.get("error") else None,
             raw_metadata={"provider_status": raw_status},
         )
+
+    async def cancel_job(self, job: SubmittedJob) -> bool:
+        """Cancel an in-flight Higgsfield job via allowlisted cancel_url."""
+        if not self.get_api_key():
+            return False
+        cancel_url = str(
+            job.poll_cursor.get("cancel_url")
+            or f"{self._base_url()}/requests/{job.remote_job_id}/cancel"
+        ).strip()
+        self._validate_base_url_allowlist(cancel_url)
+        resp = await self._request_control_plane(
+            "POST",
+            cancel_url,
+            headers=self._auth_headers(),
+            retry_idempotent=False,
+        )
+        return 200 <= resp.status_code < 300

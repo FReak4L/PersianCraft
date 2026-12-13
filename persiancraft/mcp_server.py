@@ -14,6 +14,7 @@ import json
 import os
 import sys
 from collections.abc import Callable, Sequence
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from urllib.parse import urlparse
@@ -406,13 +407,43 @@ class PersianCraftMcpToolset:
             }
         )
 
+    def _allowed_studio_roots(self) -> tuple[Path, ...]:
+        """Return deduplicated canonical roots for studio data and symlinked renders/."""
+        data_dir = self.container.settings.resolved_data_dir()
+        data_root = data_dir.resolve()
+        roots: list[Path] = [data_root]
+        renders_dir = data_dir / "renders"
+        try:
+            if renders_dir.is_symlink():
+                renders_root = renders_dir.resolve(strict=True)
+                if not renders_root.is_dir():
+                    return tuple(roots)
+            else:
+                renders_root = renders_dir.resolve()
+        except (OSError, RuntimeError):
+            return tuple(roots)
+        if renders_root not in roots:
+            roots.append(renders_root)
+        return tuple(roots)
+
     def _resolve_contact_sheet_path(self, contact_sheet_path: str | None) -> str:
-        """Require an existing contact-sheet file inside the studio data directory."""
+        """Require an existing contact-sheet file inside the studio data or renders roots."""
         if not isinstance(contact_sheet_path, str) or not contact_sheet_path.strip():
             raise _ContactSheetRequiredError("approve_hero=true requires contact_sheet_path.")
-        data_root = self.container.settings.resolved_data_dir().resolve()
-        candidate = Path(contact_sheet_path.strip()).expanduser().resolve()
-        if not candidate.is_relative_to(data_root) or not candidate.is_file():
+        try:
+            allowed_roots = self._allowed_studio_roots()
+            data_root = allowed_roots[0]
+            raw = Path(contact_sheet_path.strip()).expanduser()
+            candidate = (raw if raw.is_absolute() else (data_root / raw)).resolve()
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise _ContactSheetRequiredError(
+                "contact_sheet_path must be an existing contact sheet produced by "
+                "preview_contact_sheet."
+            ) from exc
+        if (
+            not any(candidate.is_relative_to(root) for root in allowed_roots)
+            or not candidate.is_file()
+        ):
             raise _ContactSheetRequiredError(
                 "contact_sheet_path must be an existing contact sheet produced by "
                 "preview_contact_sheet."
@@ -1199,6 +1230,7 @@ class PersianCraftMcpToolset:
             do not attempt live runs.
         """
         receipt_verification: dict[str, Any] | None = None
+        candidate_receipt: Path | None = None
         if receipt_path is not None:
             if not isinstance(receipt_path, str) or not receipt_path.strip():
                 return self._error_response(
@@ -1207,7 +1239,8 @@ class PersianCraftMcpToolset:
                     status_code=400,
                 )
             try:
-                data_root = self.container.settings.resolved_data_dir().resolve()
+                allowed_roots = self._allowed_studio_roots()
+                data_root = allowed_roots[0]
                 raw = Path(receipt_path.strip()).expanduser()
                 candidate = (raw if raw.is_absolute() else (data_root / raw)).resolve()
             except (OSError, RuntimeError, ValueError) as exc:
@@ -1216,20 +1249,31 @@ class PersianCraftMcpToolset:
                     f"invalid receipt_path: {exc}",
                     status_code=400,
                 )
-            if not candidate.is_relative_to(data_root):
+            if not any(candidate.is_relative_to(root) for root in allowed_roots):
                 return self._error_response(
                     "invalid_argument",
                     "receipt_path must reside inside the studio data directory.",
                     status_code=400,
                 )
-            ok, problems = await asyncio.to_thread(verify_receipt, candidate)
-            receipt_verification = {
-                "ok": ok,
-                "problems": problems,
-                "receipt_path": str(candidate),
-            }
+            if not (
+                fnmatch(candidate.name, "qa_receipt*.json")
+                or fnmatch(candidate.name, "*.qa.json")
+            ):
+                return self._error_response(
+                    "invalid_argument",
+                    "receipt_path filename must match qa_receipt*.json or *.qa.json.",
+                    status_code=400,
+                )
+            candidate_receipt = candidate
 
         try:
+            if candidate_receipt is not None:
+                ok, problems = await asyncio.to_thread(verify_receipt, candidate_receipt)
+                receipt_verification = {
+                    "ok": ok,
+                    "problems": problems,
+                    "receipt_path": str(candidate_receipt),
+                }
             plugins_health = await asyncio.to_thread(self.container.registry.healthcheck_all)
             ledger_summary = await asyncio.to_thread(self._build_ledger_summary)
             resources = await asyncio.to_thread(
