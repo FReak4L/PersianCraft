@@ -44,8 +44,11 @@ class HiggsfieldVideoProvider(BaseVideoGenAdapter):
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
+    def effective_base_url(self) -> str | None:
+        return (self._config.base_url or "https://platform.higgsfield.ai").strip().rstrip("/")
+
     def _base_url(self) -> str:
-        raw = (self._config.base_url or "https://platform.higgsfield.ai").rstrip("/")
+        raw = self.effective_base_url() or "https://platform.higgsfield.ai"
         self._validate_base_url_allowlist(raw)
         return raw
 

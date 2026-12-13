@@ -30,10 +30,52 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
+    def effective_base_url(self) -> str | None:
+        return (self._config.base_url or "https://api.wavespeed.ai").strip().rstrip("/")
+
     def _base_url(self) -> str:
-        raw = (self._config.base_url or "https://api.wavespeed.ai").rstrip("/")
+        raw = self.effective_base_url() or "https://api.wavespeed.ai"
         self._validate_base_url_allowlist(raw)
         return raw
+
+    def _resolve_model_id(self, req: VideoGenRequest) -> str:
+        if req.model_id and req.model_id.strip():
+            return req.model_id.strip()
+        if req.mode == "t2v":
+            t2v_default = self._config.extra.get("t2v_default_model")
+            if isinstance(t2v_default, str) and t2v_default.strip():
+                return t2v_default.strip()
+            for mid, mp in self._config.pricing.items():
+                if "t2v" in mp.supported_modes:
+                    return mid
+        return super()._resolve_model_id(req)
+
+    def validate_request(self, req: VideoGenRequest) -> None:
+        super().validate_request(req)
+        model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
+        pricing = self._config.pricing.get(model_id)
+        if pricing is not None and req.mode not in pricing.supported_modes:
+            raise ValueError(
+                f"Wavespeed model '{model_id}' does not support mode '{req.mode}' "
+                f"(supported: {pricing.supported_modes})"
+            )
+        low_mid = model_id.lower()
+        if "i2v" in low_mid or req.mode == "i2v":
+            has_image = any(
+                cond.role in {"first_frame", "reference_image"} for cond in req.conditioning
+            )
+            if not has_image:
+                raise ValueError(
+                    f"Wavespeed model '{model_id}' requires a first_frame or "
+                    "reference_image conditioning input"
+                )
+        if "wan-2.2" in low_mid:
+            rounded = int(round(req.duration_sec))
+            if abs(req.duration_sec - rounded) > 1e-6 or rounded not in {5, 8}:
+                raise ValueError(
+                    f"Wavespeed model '{model_id}' accepts duration 5 or 8 seconds "
+                    f"(got {req.duration_sec})"
+                )
 
     async def probe_l1(self) -> ProbeResult:
         """L1 GET /api/v3/balance (auth_verified=True on 200, else public catalog fallback)."""
@@ -157,12 +199,14 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
         live_estimate: bool = False,
     ) -> CostEstimate:
         _ = live_estimate
+        self.validate_request(req)
         return self._estimate_from_rate_card(req)
 
     async def submit_job(self, req: VideoGenRequest) -> SubmittedJob:
         """Strictly non-idempotent POST (ZERO auto-retry) returning prediction ID & cursor."""
         if not self.get_api_key():
             raise RuntimeError("Wavespeed API key is not configured")
+        self.validate_request(req)
         model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
         payload: dict[str, Any] = {
             "prompt": req.prompt,
@@ -245,8 +289,11 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
             "completed": "succeeded",
             "succeeded": "succeeded",
             "failed": "failed",
+            "timeout": "failed",
+            "timed_out": "failed",
             "canceled": "cancelled",
             "cancelled": "cancelled",
+            "deleted": "cancelled",
         }
         norm_status: PollStatus = status_map.get(raw_status, "running")
         outputs = data.get("outputs")
@@ -259,7 +306,9 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
         actual_usd: Decimal | None = None
         if data.get("cost_usd") is not None:
             try:
-                actual_usd = Decimal(str(data["cost_usd"]))
+                parsed_cost = Decimal(str(data["cost_usd"]))
+                if parsed_cost.is_finite() and parsed_cost >= 0:
+                    actual_usd = parsed_cost
             except InvalidOperation:
                 actual_usd = None
 

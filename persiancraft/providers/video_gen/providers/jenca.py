@@ -60,7 +60,11 @@ def validate_jenca_conditioning(
             )
         if not item.ref.lower().startswith("https://"):
             path = Path(item.ref)
-            if path.is_file() and path.stat().st_size > JENCA_MAX_IMAGE_UPLOAD_BYTES:
+            if not path.is_file():
+                raise ValueError(
+                    f"Jenca local image conditioning file not found: '{item.ref}'"
+                )
+            if path.stat().st_size > JENCA_MAX_IMAGE_UPLOAD_BYTES:
                 raise SecurityViolationError(
                     f"Jenca image upload exceeds 8 MB limit ({path.stat().st_size} bytes)"
                 )
@@ -72,6 +76,50 @@ def validate_jenca_conditioning(
 
 class JencaVideoProvider(BaseVideoGenAdapter):
     """Jenca AI Video-Gen REST adapter with VND FX buffer and strict conditioning guards."""
+
+    def effective_base_url(self) -> str | None:
+        return (self._config.base_url or "https://api.jenca.ai").strip().rstrip("/")
+
+    def validate_request(self, req: VideoGenRequest) -> None:
+        super().validate_request(req)
+        validate_jenca_conditioning(req.conditioning)
+        if req.webhook_url:
+            validate_external_url(req.webhook_url, allowed_ports=_HTTPS_PORTS)
+
+    async def _upload_local_image(self, item: ConditioningInput) -> str:
+        """Upload a validated local image (<=8MB) to /v1/media/upload and return provider ref."""
+        path = Path(item.ref)
+        if not path.is_file():
+            raise ValueError(f"Jenca local image conditioning file not found: '{item.ref}'")
+        size = path.stat().st_size
+        if size > JENCA_MAX_IMAGE_UPLOAD_BYTES:
+            raise SecurityViolationError(
+                f"Jenca image upload exceeds 8 MB limit ({size} bytes)"
+            )
+        headers: dict[str, str] = {"Accept": "application/json"}
+        api_key = self.get_api_key()
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        resp = await self._request_control_plane(
+            "POST",
+            f"{self._base_url()}/v1/media/upload",
+            headers=headers,
+            files={"file": (path.name, path.read_bytes(), item.mime_type)},
+            read_timeout_s=self._timeout_profile.submit_read_s,
+            retry_idempotent=False,
+        )
+        if resp.status_code not in {200, 201}:
+            raise RuntimeError(
+                f"Jenca /v1/media/upload failed with HTTP {resp.status_code}: "
+                f"{redact_secrets(resp.text[:200])}"
+            )
+        body = resp.json() if isinstance(resp.json(), dict) else {}
+        uploaded_ref = str(
+            body.get("url") or body.get("media_id") or body.get("id") or ""
+        ).strip()
+        if not uploaded_ref:
+            raise RuntimeError("Jenca /v1/media/upload response missing media reference")
+        return uploaded_ref
 
     def _auth_headers(self) -> dict[str, str]:
         api_key = self.get_api_key()
@@ -278,11 +326,15 @@ class JencaVideoProvider(BaseVideoGenAdapter):
                 except (InvalidOperation, ZeroDivisionError):
                     raw_usd = None
 
-        if raw_usd is None or raw_usd < 0:
+        if raw_usd is None or not raw_usd.is_finite() or raw_usd < 0:
             fallback.warnings.append("Unparseable live estimate payload; fell back to rate card")
             return fallback
 
-        buffered_usd = (raw_usd * JENCA_VND_FX_BUFFER).quantize(Decimal("0.000001"))
+        try:
+            buffered_usd = (raw_usd * JENCA_VND_FX_BUFFER).quantize(Decimal("0.000001"))
+        except InvalidOperation:
+            fallback.warnings.append("Live estimate overflow/non-finite; fell back to rate card")
+            return fallback
         return CostEstimate(
             provider_id=self._config.id,
             model_id=model_id,
@@ -302,6 +354,14 @@ class JencaVideoProvider(BaseVideoGenAdapter):
         if not self.get_api_key():
             raise RuntimeError("Jenca API key is not configured")
         cond_info = validate_jenca_conditioning(req.conditioning)
+        resolved_image_refs: list[str] = []
+        for item in req.conditioning:
+            if item.role == "source_video":
+                continue
+            if item.ref.lower().startswith("https://"):
+                resolved_image_refs.append(item.ref)
+            else:
+                resolved_image_refs.append(await self._upload_local_image(item))
         model_id = self._resolve_model_id(req)
         payload: dict[str, Any] = {
             "model": model_id,
@@ -315,8 +375,8 @@ class JencaVideoProvider(BaseVideoGenAdapter):
         }
         if req.seed is not None:
             payload["seed"] = req.seed
-        if cond_info["image_refs"]:
-            payload["image_refs"] = cond_info["image_refs"]
+        if resolved_image_refs:
+            payload["image_refs"] = resolved_image_refs
         if cond_info["video_urls"]:
             payload["video_urls"] = cond_info["video_urls"]
         if req.webhook_url:
@@ -381,7 +441,9 @@ class JencaVideoProvider(BaseVideoGenAdapter):
         actual_usd: Decimal | None = None
         if body.get("actual_cost_usd") is not None:
             try:
-                actual_usd = Decimal(str(body["actual_cost_usd"]))
+                parsed_cost = Decimal(str(body["actual_cost_usd"]))
+                if parsed_cost.is_finite() and parsed_cost >= 0:
+                    actual_usd = parsed_cost
             except InvalidOperation:
                 actual_usd = None
         dl_url = body.get("video_url") or body.get("download_url")

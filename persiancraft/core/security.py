@@ -347,7 +347,8 @@ def redact_value(value: Any) -> Any:
             )
             for k, v in value.multi_items()
         ]
-        return redact_secrets(str(httpx.Headers(sanitized_pairs)))
+        formatted_pairs = ", ".join(f"({k!r}, {v!r})" for k, v in sanitized_pairs)
+        return redact_secrets(f"Headers([{formatted_pairs}])")
     if isinstance(value, (httpx.URL, Path)):
         return redact_secrets(str(value))
     if isinstance(value, dict):
@@ -743,9 +744,10 @@ def validate_external_url(
         raise SecurityViolationError(f"Restricted hostname '{hostname}' is forbidden")
 
     try:
-        port = parsed.port or 443
+        explicit_port = parsed.port
     except ValueError as exc:
         raise SecurityViolationError(f"Invalid URL port: {exc}") from exc
+    port = 443 if explicit_port is None else explicit_port
 
     if allowed_ports is not None and port not in allowed_ports:
         raise SecurityViolationError(
@@ -780,9 +782,10 @@ def resolve_and_pin_external_url(
     cleaned_pre = url.strip()
     parsed_pre = urlparse(cleaned_pre)
     try:
-        pre_port = parsed_pre.port or 443
+        pre_explicit_port = parsed_pre.port
     except ValueError as exc:
         raise SecurityViolationError(f"Invalid URL port: {exc}") from exc
+    pre_port = 443 if pre_explicit_port is None else pre_explicit_port
 
     captured_ips: list[str] = []
 
@@ -818,7 +821,7 @@ def resolve_and_pin_external_url(
 
     pinned_ip = f"[{ip_obj}]" if isinstance(ip_obj, ipaddress.IPv6Address) else str(ip_obj)
     explicit_port = parsed.port
-    port = explicit_port or 443
+    port = 443 if explicit_port is None else explicit_port
     pinned_netloc = f"{pinned_ip}:{explicit_port}" if explicit_port is not None else pinned_ip
     pinned_url = urlunparse(
         (

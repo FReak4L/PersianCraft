@@ -31,10 +31,15 @@ DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S: float = 180.0
 DEFAULT_DOWNLOAD_READ_TIMEOUT_S: float = 30.0
 DEFAULT_DOWNLOAD_CONNECT_TIMEOUT_S: float = 5.0
 _CDN_RETRY_BACKOFFS_S: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+_TRANSIENT_CDN_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 
 
 class VideoDownloadError(RuntimeError):
     """Raised when an external video CDN download fails after validation."""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
 
 
 def _build_isolated_cdn_client(
@@ -125,6 +130,8 @@ async def download_video_ssrf_safe(
                 }
                 sni_hostname = str(pinned["sni_hostname"])
 
+                # Never carry CDN cookies across redirect hops (CWE-201).
+                client.cookies.clear()
                 async with client.stream(
                     method="GET",
                     url=str(pinned["pinned_url"]),
@@ -154,7 +161,8 @@ async def download_video_ssrf_safe(
                     if resp.status_code != 200:
                         raise VideoDownloadError(
                             f"CDN download failed with HTTP {resp.status_code} for "
-                            f"'{redact_secrets(current_original_url)}'"
+                            f"'{redact_secrets(current_original_url)}'",
+                            status_code=resp.status_code,
                         )
 
                     raw_encoding = (resp.headers.get("content-encoding") or "").strip().lower()
@@ -242,6 +250,10 @@ async def download_video_with_expiry_retry(
 
     last_exc: Exception | None = None
     for attempt in range(len(backoffs_s) + 1):
+        if attempt > 0 and expires_dt is not None:
+            safe_deadline = expires_dt - timedelta(seconds=30)
+            if datetime.now(UTC) >= safe_deadline:
+                break
         try:
             return await download_video_ssrf_safe(
                 url,
@@ -254,7 +266,21 @@ async def download_video_with_expiry_retry(
             )
         except SecurityViolationError:
             raise
-        except (VideoDownloadError, httpx.HTTPError, TimeoutError, OSError) as exc:
+        except VideoDownloadError as exc:
+            last_exc = exc
+            if exc.status_code is not None and exc.status_code not in _TRANSIENT_CDN_STATUS_CODES:
+                raise
+            if attempt >= len(backoffs_s):
+                break
+            sleep_s = backoffs_s[attempt]
+            if expires_dt is not None:
+                safe_deadline = expires_dt - timedelta(seconds=30)
+                if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
+                    break
+            interrupted = await interruptible_sleep(sleep_s, shutdown_event=shutdown_event)
+            if interrupted:
+                break
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
             last_exc = exc
             if attempt >= len(backoffs_s):
                 break

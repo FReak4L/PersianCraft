@@ -36,6 +36,12 @@ from persiancraft.providers.video_gen.router_policy import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _isolate_systemd_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent host systemd CREDENTIALS_DIRECTORY from overriding test provider keys."""
+    monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
+
+
 def _settings(tmp_path: Path, **kw: Any) -> Settings:
     base: dict[str, Any] = {
         "env": "test",
@@ -145,20 +151,60 @@ async def test_fal_adapter_key_auth_poll_cursor_and_l1_l2(
     finally:
         await client.aclose()
 
-    # Key-enforced endpoint returning 404 keeps ok=True, auth_verified=False; 401 -> ok=False
-    c_unver = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda r: httpx.Response(200, json={"prices": []})
-            if r.url.path == "/v1/models/pricing"
-            else httpx.Response(404)
-        )
+    # Fal /v1/models/pricing is key-enforced: 200 verifies auth; 401 rejects cleanly
+    c_ok = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json={"prices": []}))
     )
+    c_401 = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(401)))
     try:
-        f2 = FalVideoProvider(cat.providers["fal"], cfg, http_client=c_unver)
+        f2 = FalVideoProvider(cat.providers["fal"], cfg, http_client=c_ok)
         res2 = await f2.probe_l1()
-        assert res2.ok is True and res2.auth_verified is False
+        assert res2.ok is True and res2.auth_verified is True
+
+        f3 = FalVideoProvider(cat.providers["fal"], cfg, http_client=c_401)
+        res3 = await f3.probe_l1()
+        assert res3.ok is False and res3.auth_verified is False
+
+        # Fal T2V selects supported text-to-video model; rejects I2V-only model without image
+        t2v_est = await f2.estimate_l2(
+            VideoGenRequest(prompt="engine cutaway", mode="t2v", duration_sec=5.0),
+            live_estimate=False,
+        )
+        assert t2v_est.model_id == "fal-ai/kling-video/v2.1/master/text-to-video"
+        with pytest.raises(ValueError, match="does not support mode"):
+            await f2.estimate_l2(
+                VideoGenRequest(
+                    prompt="bad",
+                    mode="t2v",
+                    model_id="fal-ai/kling-video/v2.1/standard/image-to-video",
+                    duration_sec=5.0,
+                )
+            )
     finally:
-        await c_unver.aclose()
+        await c_ok.aclose()
+        await c_401.aclose()
+
+    # Fal live pricing rejects non-USD currency, unknown units, and NaN -> falls back to rate card
+    t2v_mid = "fal-ai/kling-video/v2.1/master/text-to-video"
+    for bad_price_row in (
+        {"endpoint_id": t2v_mid, "unit_price": "0.10", "unit": "second", "currency": "EUR"},
+        {"endpoint_id": t2v_mid, "unit_price": "0.10", "unit": "megapixel", "currency": "USD"},
+        {"endpoint_id": t2v_mid, "unit_price": "NaN", "unit": "second", "currency": "USD"},
+    ):
+        c_badp = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r, row=bad_price_row: httpx.Response(200, json={"prices": [row]})
+            )
+        )
+        try:
+            f_bp = FalVideoProvider(cat.providers["fal"], cfg, http_client=c_badp)
+            est_bp = await f_bp.estimate_l2(
+                VideoGenRequest(prompt="test", mode="t2v", duration_sec=5.0),
+                live_estimate=True,
+            )
+            assert est_bp.source == "rate_card"
+        finally:
+            await c_badp.aclose()
 
 
 # ---------------------------------------------------------------------------
@@ -213,7 +259,23 @@ async def test_wavespeed_adapter_balance_fallback_and_zero_post_retry(
 
         req = VideoGenRequest(prompt="cutaway battery cell", mode="t2v", duration_sec=5.0)
         l2 = await ws.estimate_l2(req)
-        assert l2.estimated_usd == Decimal("0.250000")
+        assert l2.model_id == "wavespeed-ai/wan-2.2/t2v-720p"
+        assert l2.estimated_usd == Decimal("0.300000")
+
+        # Validate WaveSpeed Wan 2.2 constraints: duration in {5, 8} and image required for I2V
+        with pytest.raises(ValueError, match="5 or 8"):
+            await ws.estimate_l2(
+                VideoGenRequest(prompt="bad dur", mode="t2v", duration_sec=6.0)
+            )
+        with pytest.raises(ValueError, match="requires a first_frame"):
+            await ws.estimate_l2(
+                VideoGenRequest(
+                    prompt="missing img",
+                    mode="i2v",
+                    model_id="wavespeed-ai/wan-2.2/i2v-720p",
+                    duration_sec=5.0,
+                )
+            )
 
         # Non-idempotent POST MUST NOT auto-retry on 503!
         with pytest.raises(RuntimeError, match="HTTP 503"):
@@ -408,9 +470,10 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
 
     cas = VideoContentAddressableStore(tmp_path / "video_cas")
     cached_req = VideoGenRequest(prompt="cached beat prompt", mode="t2v", duration_sec=5.0)
+    fal_t2v_model = str(cat.providers["fal"].extra["t2v_default_model"])
     cached_key, _ = compute_video_cas_key(
         provider="fal",
-        model_id=cat.providers["fal"].default_model,
+        model_id=fal_t2v_model,
         req=cached_req,
     )
     src = tmp_path / "c.mp4"
@@ -565,7 +628,7 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
 
     req = VideoGenRequest(
         prompt="cutaway test",
-        mode="v2v",
+        mode="i2v",
         duration_sec=5.0,
         negative_prompt="blurry",
         seed=9,
@@ -683,8 +746,6 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
     # Fal IN_PROGRESS poll & RunPod estimate_l2 workflow check & videos list extraction
     def _fal_run(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/models/pricing":
-            return httpx.Response(200, json={"prices": []})
-        if request.url.path == "/v1/models/requests":
             return httpx.Response(401)
         return httpx.Response(200, json={"status": "IN_PROGRESS"})
 
@@ -834,3 +895,189 @@ def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
         assigned = [b["provider_id"] for b in r_dup.json()["beats"]]
         assert assigned.count("jenca") == 3
         assert assigned.count("blender_local") == 1
+
+    # Routing rejects paid fallback_provider & honors custom priority_order
+    bad_policy = cat.routing_policy.model_copy(
+        update={"max_ai_beats_per_project": 0, "fallback_provider": "jenca"}
+    )
+    with pytest.raises(ValueError, match="free_local"):
+        route_manifest_beats(
+            [
+                BeatRoutingCandidate(
+                    beat_id="b1",
+                    request=VideoGenRequest(prompt="x", mode="t2v", duration_sec=5.0),
+                    requested_provider="jenca",
+                )
+            ],
+            policy=bad_policy,
+            providers=cat.providers,
+        )
+
+    custom_policy = cat.routing_policy.model_copy(
+        update={
+            "max_ai_beats_per_project": 1,
+            "priority_order": ["hero_or_climax", "is_hook", "explicit"],
+        }
+    )
+    custom_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="hook_first",
+                request=VideoGenRequest(prompt="h", mode="t2v", duration_sec=5.0),
+                requested_provider="jenca",
+                is_hook=True,
+            ),
+            BeatRoutingCandidate(
+                beat_id="hero_second",
+                request=VideoGenRequest(prompt="c", mode="t2v", duration_sec=5.0),
+                requested_provider="jenca",
+                scene_role="hero",
+            ),
+        ],
+        policy=custom_policy,
+        providers=cat.providers,
+    )
+    custom_map = {d.beat_id: d for d in custom_decs}
+    assert custom_map["hero_second"].assigned_provider == "jenca"
+    assert custom_map["hook_first"].assigned_provider == "blender_local"
+
+    # Tiny-duration uncached paid beat still triggers video_budget_enabled=False 402 preflight
+    cfg_disabled = _settings(tmp_path / "budget_off", video_budget_enabled=False)
+    app_off = create_app(cfg_disabled)
+    with TestClient(app_off) as c_off:
+        r_tiny = c_off.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "p-tiny",
+                "beats": [
+                    {
+                        "beat_id": "b_tiny",
+                        "provider_id": "jenca",
+                        "request": {"prompt": "tiny", "mode": "t2v", "duration_sec": 0.000001},
+                    }
+                ],
+            },
+        )
+        assert r_tiny.status_code == 402
+
+
+@pytest.mark.asyncio
+async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RunPod rejects null execution_deadline_s in preflight and sends executionTimeout + v2v."""
+    import json as _json
+
+    cfg = _settings(tmp_path / "rp_pol")
+    cat = load_video_providers_catalog(cfg)
+    monkeypatch.setenv("RUNPOD_API_KEY", "test-rp-policy-" + "00000000")
+    seen_rp_body: list[str] = []
+
+    def _rp_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/run"):
+            seen_rp_body.append(request.read().decode("utf-8"))
+            return httpx.Response(200, json={"id": "rp-pol-1"})
+        return httpx.Response(200, json={"status": "COMPLETED"})
+
+    c_rp = httpx.AsyncClient(transport=httpx.MockTransport(_rp_handler))
+    try:
+        rp = RunpodComfyVideoProvider(cat.providers["runpod_comfy"], cfg, http_client=c_rp)
+        with pytest.raises(ValueError, match="execution_deadline_s"):
+            await rp.estimate_l2(
+                VideoGenRequest(
+                    prompt="bad dl",
+                    mode="t2v",
+                    duration_sec=5.0,
+                    provider_params={"execution_deadline_s": None},
+                )
+            )
+        await rp.submit_job(
+            VideoGenRequest(
+                prompt="v2v runpod",
+                mode="v2v",
+                duration_sec=5.0,
+                conditioning=[
+                    ConditioningInput(
+                        role="source_video",
+                        ref="https://cdn.example.com/plate.mp4",
+                        mime_type="video/mp4",
+                    )
+                ],
+                provider_params={"execution_deadline_s": 750},
+            )
+        )
+        sent = _json.loads(seen_rp_body[0])
+        assert sent["policy"]["executionTimeout"] == 750_000
+        assert sent["input"]["mode"] == "v2v"
+        assert sent["input"]["source_video_url"] == "https://cdn.example.com/plate.mp4"
+
+        # RunPod v2v rejects missing source_video and unsafe URLs (http, userinfo, port, loopback)
+        with pytest.raises(ValueError, match="requires a source_video"):
+            rp.validate_request(VideoGenRequest(prompt="no sv", mode="v2v", duration_sec=5.0))
+        for bad_url in (
+            "http://cdn.example.com/v.mp4",
+            "https://user:pass@cdn.example.com/v.mp4",
+            "https://cdn.example.com:8443/v.mp4",
+            "https://localhost/v.mp4",
+            "https://127.0.0.1/v.mp4",
+        ):
+            with pytest.raises(SecurityViolationError):
+                rp.validate_request(
+                    VideoGenRequest(
+                        prompt="bad sv",
+                        mode="v2v",
+                        duration_sec=5.0,
+                        conditioning=[
+                            ConditioningInput(
+                                role="source_video", ref=bad_url, mime_type="video/mp4"
+                            )
+                        ],
+                    )
+                )
+        for bad_dl in (True, "abc", 0, -5):
+            with pytest.raises(ValueError, match="execution_deadline_s"):
+                rp.validate_request(
+                    VideoGenRequest(
+                        prompt="bad dl",
+                        mode="t2v",
+                        duration_sec=5.0,
+                        provider_params={"execution_deadline_s": bad_dl},
+                    )
+                )
+    finally:
+        await c_rp.aclose()
+
+    # Wavespeed timeout/deleted terminal statuses and negative cost_usd sanitization
+    monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-term-" + "00000000")
+    ws_responses = iter(
+        [
+            {"data": {"status": "timeout", "error": "worker timed out"}},
+            {"data": {"status": "deleted"}},
+            {
+                "data": {
+                    "status": "completed",
+                    "outputs": ["https://cdn.wavespeed.ai/ok.mp4"],
+                    "cost_usd": "-0.50",
+                }
+            },
+        ]
+    )
+    c_ws = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, json=next(ws_responses)))
+    )
+    try:
+        from persiancraft.providers.video_gen.models import SubmittedJob
+
+        ws = WavespeedVideoProvider(cat.providers["wavespeed"], cfg, http_client=c_ws)
+        dummy_job = SubmittedJob(
+            provider_id="wavespeed",
+            remote_job_id="ws-t1",
+            poll_cursor={"status_url": "https://api.wavespeed.ai/api/v3/predictions/ws-t1/result"},
+        )
+        assert (await ws.poll_job(dummy_job)).status == "failed"
+        assert (await ws.poll_job(dummy_job)).status == "cancelled"
+        ok_poll = await ws.poll_job(dummy_job)
+        assert ok_poll.status == "succeeded" and ok_poll.actual_cost_usd is None
+    finally:
+        await c_ws.aclose()
+

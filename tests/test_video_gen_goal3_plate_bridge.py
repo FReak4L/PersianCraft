@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ import httpx
 import pytest
 
 from persiancraft.core.container import build_container
+from persiancraft.core.security import SecurityViolationError
 from persiancraft.core.settings import Settings
 from persiancraft.pipeline.media_qa import (
     build_silent_plate_expectations,
@@ -570,9 +572,15 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
     container = build_container(cfg)
     try:
         poll_count = [0]
+        uploaded_count = [0]
+        seen_submit_payloads: list[dict[str, Any]] = []
 
         def _fail_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/media/upload" and request.method == "POST":
+                uploaded_count[0] += 1
+                return httpx.Response(200, json={"url": "https://cdn.jenca.ai/uploads/ref1.png"})
             if request.url.path == "/v1/jobs" and request.method == "POST":
+                seen_submit_payloads.append(json.loads(request.content.decode("utf-8")))
                 return httpx.Response(202, json={"job_id": "jc-fail-1"})
             if request.url.path == "/v1/jobs/jc-fail-1":
                 poll_count[0] += 1
@@ -622,6 +630,11 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
         )
         with pytest.raises(RuntimeError, match="ended with status 'failed'"):
             await materialize_shot_manifest_plates(manifest_file, container, opts)
+        # Local image was uploaded via /v1/media/upload and derived seed was forwarded
+        assert uploaded_count[0] == 1
+        assert len(seen_submit_payloads) == 1
+        assert seen_submit_payloads[0]["image_refs"] == ["https://cdn.jenca.ai/uploads/ref1.png"]
+        assert isinstance(seen_submit_payloads[0]["seed"], int)
         # Failed job released credits cleanly -> 0 used
         used_fail = container.ledger.project_spent_or_reserved(
             "proj-fail", spend_category="video_gen"
@@ -668,6 +681,12 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
             "proj-hang", spend_category="video_gen"
         )
         assert used_hang > 0
+        with container.db.read_connection() as conn:
+            hang_rows = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                ("proj-hang",),
+            ).fetchall()
+        assert len(hang_rows) == 1 and hang_rows[0]["status"] == "UNKNOWN_OUTCOME"
         await c_hang.aclose()
     finally:
         await container.aclose()
@@ -699,14 +718,20 @@ async def test_plate_bridge_post_success_download_failure_marks_unknown_outcome(
         jenca.set_http_client(mock_api, allow_in_test=True)  # type: ignore[attr-defined]
 
         # CDN returns non-video HTML -> detect_media_container raises SecurityViolationError
-        bad_cdn = httpx.MockTransport(lambda _r: httpx.Response(200, content=b"<html>bad</html>"))
+        cdn_calls = [0]
+
+        def _bad_cdn_handler(_r: httpx.Request) -> httpx.Response:
+            cdn_calls[0] += 1
+            return httpx.Response(200, content=b"<html>bad</html>")
+
+        bad_cdn = httpx.MockTransport(_bad_cdn_handler)
         opts = PlateBridgeOptions(
             project_id="proj-dlfail",
             output_dir=tmp_path / "out_dlfail",
             run_qa=False,
             poll_base_s=0.005,
         )
-        with pytest.raises(Exception):  # noqa: B017
+        with pytest.raises(SecurityViolationError):
             await materialize_shot_manifest_plates(
                 {
                     "subject_id": "dlfail_sub",
@@ -726,6 +751,7 @@ async def test_plate_bridge_post_success_download_failure_marks_unknown_outcome(
                 resolver=lambda _h: ["93.184.216.34"],
                 cdn_transport=bad_cdn,
             )
+        assert cdn_calls[0] == 1
 
         # Ledger row MUST transition immediately to UNKNOWN_OUTCOME (NOT left dangling in RESERVED!)
         with container.db.read_connection() as conn:
@@ -738,3 +764,381 @@ async def test_plate_bridge_post_success_download_failure_marks_unknown_outcome(
         await mock_api.aclose()
     finally:
         await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_goal3_coderabbit_hardening_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify conditioning CAS isolation, pre-dispatch zero-credit reject, missing-URL fail-closed,
+    local_render_required, QA PASS-only, short-plate reject, and stdlib Blender importability."""
+    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-cr3-" + "00000000")
+    cfg = _settings(tmp_path / "cr3")
+    container = build_container(cfg)
+    try:
+        # 1. Pre-dispatch rejection (local V2V source) MUST NOT reserve credits or UNKNOWN
+        local_v2v = tmp_path / "local.mp4"
+        local_v2v.write_bytes(b"dummy-local-video")
+        with pytest.raises(SecurityViolationError, match="external HTTPS"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "predisp",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_bad_v2v",
+                            "duration_s": 2.0,
+                            "mode": "v2v",
+                            "provider_id": "jenca",
+                            "prompt": "bad local v2v",
+                            "conditioning": [
+                                {
+                                    "role": "source_video",
+                                    "ref": str(local_v2v),
+                                    "mime_type": "video/mp4",
+                                }
+                            ],
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-predisp",
+                    output_dir=tmp_path / "out_predisp",
+                    run_qa=False,
+                ),
+            )
+        with container.db.read_connection() as conn:
+            assert (
+                conn.execute(
+                    "SELECT COUNT(*) FROM credit_ledger WHERE project_id = ?",
+                    ("proj-predisp",),
+                ).fetchone()[0]
+                == 0
+            )
+
+        # 2. Provider succeeded with NO download_url -> MUST mark UNKNOWN_OUTCOME (not RELEASED)
+        c_nourl = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(202, json={"job_id": "jc-nourl"})
+                if r.method == "POST"
+                else httpx.Response(200, json={"status": "completed"})
+            )
+        )
+        jenca = container.registry.get("jenca")
+        jenca.set_http_client(c_nourl, allow_in_test=True)  # type: ignore[attr-defined]
+        with pytest.raises(RuntimeError, match="succeeded without download_url"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "nourl_sub",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_nourl",
+                            "duration_s": 2.0,
+                            "provider_id": "jenca",
+                            "prompt": "missing url",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-nourl",
+                    output_dir=tmp_path / "out_nourl",
+                    run_qa=False,
+                    poll_base_s=0.005,
+                ),
+            )
+        with container.db.read_connection() as conn:
+            st = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                ("proj-nourl",),
+            ).fetchone()["status"]
+        assert st == "UNKNOWN_OUTCOME"
+        await c_nourl.aclose()
+
+        # 3. blender_local without source_video returns local_render_required & ignores stale files
+        stale_dir = tmp_path / "stale_out"
+        stale_dir.mkdir(parents=True, exist_ok=True)
+        (stale_dir / "s_loc.mp4").write_bytes(b"stale")
+        (stale_dir / "s_loc.qa.json").write_text("{}", encoding="utf-8")
+        loc_res = await materialize_shot_manifest_plates(
+            {
+                "subject_id": "loc_sub",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [
+                    {
+                        "id": "s_loc",
+                        "duration_s": 2.0,
+                        "provider_id": "blender_local",
+                        "prompt": "unrendered local",
+                    }
+                ],
+            },
+            container,
+            PlateBridgeOptions(project_id="proj-loc", output_dir=stale_dir, run_qa=False),
+        )
+        loc_shot = loc_res["shots"][0]
+        assert loc_shot["status"] == "local_render_required"
+        assert loc_shot["plate_mp4"] is None
+        assert loc_shot["qa_receipt"] is None
+
+        # 4. Two otherwise identical I2V shots with DIFFERENT first frames NEVER share a CAS key
+        if FFMPEG and FFPROBE:
+            moving_src = _gen_moving_mp4(tmp_path / "cond_src.mp4", duration_s=2.0)
+            moving_bytes = moving_src.read_bytes()
+            f1 = tmp_path / "frame1.png"
+            f2 = tmp_path / "frame2.png"
+            f1.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x01" * 32)
+            f2.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x02" * 32)
+            submit_calls = [0]
+
+            def _cond_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/v1/media/upload":
+                    return httpx.Response(
+                        200, json={"url": f"https://cdn.jenca.ai/u/{submit_calls[0]}.png"}
+                    )
+                if request.url.path == "/v1/jobs" and request.method == "POST":
+                    submit_calls[0] += 1
+                    return httpx.Response(202, json={"job_id": f"jc-cond-{submit_calls[0]}"})
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "succeeded",
+                        "video_url": "https://cdn.jenca.ai/out.mp4",
+                    },
+                )
+
+            c_cond = httpx.AsyncClient(transport=httpx.MockTransport(_cond_handler))
+            jenca.set_http_client(c_cond, allow_in_test=True)  # type: ignore[attr-defined]
+            res_cond = await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "cond_sub",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_f1",
+                            "duration_s": 2.0,
+                            "mode": "i2v",
+                            "provider_id": "jenca",
+                            "prompt": "same prompt",
+                            "conditioning": [
+                                {"role": "first_frame", "ref": str(f1), "mime_type": "image/png"}
+                            ],
+                        },
+                        {
+                            "id": "s_f2",
+                            "duration_s": 2.0,
+                            "mode": "i2v",
+                            "provider_id": "jenca",
+                            "prompt": "same prompt",
+                            "conditioning": [
+                                {"role": "first_frame", "ref": str(f2), "mime_type": "image/png"}
+                            ],
+                        },
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-cond",
+                    output_dir=tmp_path / "out_cond",
+                    run_qa=False,
+                    poll_base_s=0.005,
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(200, content=moving_bytes)
+                ),
+            )
+            assert submit_calls[0] == 2
+            assert res_cond["shots"][0]["cas_key"] != res_cond["shots"][1]["cas_key"]
+            await c_cond.aclose()
+
+            # 5. Short source (1s = 30 frames) rejected when 2s (60 frames) requested
+            short_src = _gen_moving_mp4(tmp_path / "short_1s.mp4", duration_s=1.0)
+            with pytest.raises(ValueError, match="shorter than requested"):
+                normalize_video_plate(
+                    short_src,
+                    tmp_path / "short_out.mp4",
+                    fps=30,
+                    width=360,
+                    height=640,
+                    n_frames=60,
+                    profile="4gb_safe",
+                )
+            assert not (tmp_path / "short_out.mp4").exists()
+
+            # 6. run_qa=True MUST reject UNVERIFIED (FFmpeg present, FFprobe missing from PATH)
+            real_which = shutil.which
+            monkeypatch.setattr(
+                shutil,
+                "which",
+                lambda name, *a, **kw: None if name == "ffprobe" else real_which(name, *a, **kw),
+            )
+            try:
+                with pytest.raises(RuntimeError, match="verdict=UNVERIFIED"):
+                    await materialize_shot_manifest_plates(
+                        {
+                            "subject_id": "unver_sub",
+                            "fps": 30,
+                            "resolution": [360, 640],
+                            "shots": [
+                                {
+                                    "id": "s_unver",
+                                    "duration_s": 2.0,
+                                    "provider_id": "blender_local",
+                                    "source_video": str(moving_src),
+                                    "prompt": "unverified qa",
+                                }
+                            ],
+                        },
+                        container,
+                        PlateBridgeOptions(
+                            project_id="proj-unver",
+                            output_dir=tmp_path / "out_unver",
+                            run_qa=True,
+                        ),
+                    )
+            finally:
+                monkeypatch.setattr(shutil, "which", real_which)
+
+            # 6b. Stale qa_receipt on disk is NOT returned when a subsequent run uses run_qa=False
+            stale_qa_dir = tmp_path / "out_stale_qa"
+            stale_qa_dir.mkdir(parents=True, exist_ok=True)
+            (stale_qa_dir / "s_noqa.qa.json").write_text('{"verdict":"PASS"}', encoding="utf-8")
+            noqa_res = await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "noqa_sub",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_noqa",
+                            "duration_s": 2.0,
+                            "provider_id": "blender_local",
+                            "source_video": str(moving_src),
+                            "prompt": "noqa run",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-noqa",
+                    output_dir=stale_qa_dir,
+                    run_qa=False,
+                ),
+            )
+            assert noqa_res["shots"][0]["qa_receipt"] is None
+
+            # 6c. Terminal failure WITH positive reported cost marks UNKNOWN_OUTCOME (not RELEASED)
+            c_billed_fail = httpx.AsyncClient(
+                transport=httpx.MockTransport(
+                    lambda r: httpx.Response(202, json={"job_id": "jc-bf-1"})
+                    if r.method == "POST"
+                    else httpx.Response(
+                        200, json={"status": "failed", "actual_cost_usd": "0.15", "error": "oom"}
+                    )
+                )
+            )
+            jenca.set_http_client(c_billed_fail, allow_in_test=True)  # type: ignore[attr-defined]
+            with pytest.raises(RuntimeError, match="UNKNOWN_OUTCOME"):
+                await materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "bf_sub",
+                        "fps": 30,
+                        "resolution": [360, 640],
+                        "shots": [
+                            {
+                                "id": "s_bf",
+                                "duration_s": 2.0,
+                                "provider_id": "jenca",
+                                "prompt": "billed failure",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-bf",
+                        output_dir=tmp_path / "out_bf",
+                        run_qa=False,
+                        poll_base_s=0.005,
+                    ),
+                )
+            with container.db.read_connection() as conn:
+                bf_st = conn.execute(
+                    "SELECT status FROM credit_ledger WHERE project_id = ?",
+                    ("proj-bf",),
+                ).fetchone()["status"]
+            assert bf_st == "UNKNOWN_OUTCOME"
+            await c_billed_fail.aclose()
+    finally:
+        await container.aclose()
+
+    # 7. Standalone stdlib-only Python (simulating Blender's bundled Python without httpx/argon2)
+    # MUST be able to import scripts/blender_cutaway/render_cutaway_manifest.py cleanly.
+    repo_root = Path(__file__).resolve().parents[1]
+    probe_code = (
+        "import sys; "
+        f"sys.path.insert(0, {str(repo_root)!r}); "
+        "import scripts.blender_cutaway.render_cutaway_manifest as m; "
+        "assert callable(m.validate_shot_manifest) and callable(m.mux_frames_to_mp4); "
+        "print('BLENDER_STDLIB_IMPORT_OK')"
+    )
+    proc = subprocess.run(  # noqa: S603 - fixed local python probe
+        [sys.executable, "-S", "-c", probe_code],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "BLENDER_STDLIB_IMPORT_OK" in proc.stdout
+
+    # 8. media_qa catches unknown-codec audio stream (has_audio=True even when acodec=None)
+    from persiancraft.pipeline import media_qa as mqa
+
+    monkeypatch.setattr(
+        mqa,
+        "probe_media",
+        lambda _p, _b, **_kw: {
+            "width": 360,
+            "height": 640,
+            "fps": 30.0,
+            "duration_s": 2.0,
+            "video_duration_s": 2.0,
+            "video_start_s": 0.0,
+            "vcodec": "h264",
+            "pix_fmt": "yuv420p",
+            "has_audio": True,
+            "acodec": None,
+            "sample_rate": None,
+            "channels": None,
+        },
+    )
+    monkeypatch.setattr(
+        mqa,
+        "measure_video",
+        lambda _p, _b, _d, **_kw: {
+            "black_longest_s": 0.0,
+            "black_ratio": 0.0,
+            "freeze_longest_s": 0.0,
+        },
+    )
+    fake_plate = tmp_path / "unknown_acodec.mp4"
+    fake_plate.write_bytes(b"0" * 64)
+    qa_unknown_audio = run_silent_plate_qa(
+        fake_plate,
+        width=360,
+        height=640,
+        fps=30.0,
+        duration_s=2.0,
+        ffmpeg_bin="/bin/true",
+        ffprobe_bin="/bin/true",
+    )
+    assert qa_unknown_audio["verdict"] == "FAIL"
+    assert "audio_stream_forbidden" in qa_unknown_audio["failed_ids"]
+

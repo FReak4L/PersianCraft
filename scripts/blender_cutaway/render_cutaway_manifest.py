@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import math
 import re
@@ -40,13 +41,26 @@ try:
 except ImportError:  # pragma: no cover - outside Blender runtime
     _MathutilsVector = None
 
-from persiancraft.providers.render.plate_mux import (  # noqa: E402
-    build_plate_mux_ffmpeg_args,
-    mux_frames_to_mp4,
-    resolve_safe_asset_path,
-    validate_shot_manifest,
-    write_anchors_envelope,
-)
+try:
+    from persiancraft.providers.render.plate_mux import (  # noqa: E402
+        build_plate_mux_ffmpeg_args,
+        mux_frames_to_mp4,
+        resolve_safe_asset_path,
+        validate_shot_manifest,
+        write_anchors_envelope,
+    )
+except ImportError:  # pragma: no cover - standalone Blender Python without app deps
+    _plate_mux_file = Path(_REPO_ROOT) / "persiancraft" / "providers" / "render" / "plate_mux.py"
+    _spec = importlib.util.spec_from_file_location("_persiancraft_plate_mux", _plate_mux_file)
+    if _spec is None or _spec.loader is None:
+        raise
+    _plate_mux_mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_plate_mux_mod)
+    build_plate_mux_ffmpeg_args = _plate_mux_mod.build_plate_mux_ffmpeg_args
+    mux_frames_to_mp4 = _plate_mux_mod.mux_frames_to_mp4
+    resolve_safe_asset_path = _plate_mux_mod.resolve_safe_asset_path
+    validate_shot_manifest = _plate_mux_mod.validate_shot_manifest
+    write_anchors_envelope = _plate_mux_mod.write_anchors_envelope
 from scripts.blender_cutaway.build_cutaway_studio_master import configure_studio_scene  # noqa: E402
 
 __all__ = [

@@ -5,16 +5,21 @@ from __future__ import annotations
 import importlib
 import re
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from persiancraft.core.plugins import PluginRegistry
 from persiancraft.core.security import SecurityViolationError, register_runtime_secret
 from persiancraft.core.settings import Settings
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
 from persiancraft.providers.video_gen.config import load_video_providers_catalog
+from persiancraft.providers.video_gen.models import VideoProvidersCatalog
 
 ALLOWED_ADAPTER_MODULE_PREFIX = "persiancraft.providers.video_gen.providers."
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_MODULE_RE = re.compile(r"^[A-Za-z0-9_.]+$")
+_CATALOG_BY_REGISTRY: WeakKeyDictionary[PluginRegistry, VideoProvidersCatalog] = (
+    WeakKeyDictionary()
+)
 
 
 def _validate_adapter_path(adapter_module: str, adapter_class: str) -> None:
@@ -44,6 +49,14 @@ def load_video_gen_plugins(
 
     for provider_id, cfg in catalog.providers.items():
         _validate_adapter_path(cfg.adapter_module, cfg.adapter_class)
+        try:
+            existing_plugin = registry.get(provider_id)
+        except KeyError:
+            existing_plugin = None
+        if existing_plugin is not None and not isinstance(existing_plugin, BaseVideoGenAdapter):
+            raise SecurityViolationError(
+                f"Video provider '{provider_id}' collides with existing non-video plugin"
+            )
         module = importlib.import_module(cfg.adapter_module)
         cls = getattr(module, cfg.adapter_class, None)
         if cls is None or not isinstance(cls, type) or not issubclass(cls, BaseVideoGenAdapter):
@@ -58,4 +71,10 @@ def load_video_gen_plugins(
         registry.register(adapter, replace=True)
         loaded.append(adapter)
 
+    _CATALOG_BY_REGISTRY[registry] = catalog
     return loaded
+
+
+def get_registered_video_catalog(registry: PluginRegistry) -> VideoProvidersCatalog | None:
+    """Return the startup-validated VideoProvidersCatalog snapshot attached to a registry."""
+    return _CATALOG_BY_REGISTRY.get(registry)

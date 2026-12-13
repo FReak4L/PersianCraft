@@ -14,7 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from persiancraft.providers.video_gen.models import VideoGenRequest
+from persiancraft.providers.video_gen.models import ConditioningInput, VideoGenRequest
 
 _ALLOWED_VIDEO_EXTS: tuple[str, ...] = ("mp4", "webm", "mkv")
 
@@ -51,6 +51,36 @@ def derive_deterministic_seed(
     return int.from_bytes(hashlib.sha256(payload).digest()[:4], "big") & 0x7FFF_FFFF
 
 
+def compute_conditioning_digests(
+    conditioning: Sequence[ConditioningInput],
+    *,
+    require_existing_files: bool = False,
+) -> tuple[str, ...]:
+    """Derive deterministic, role- and order-preserving digests for conditioning inputs."""
+    digests: list[str] = []
+    for idx, item in enumerate(conditioning):
+        raw_ref = item.ref.strip()
+        weight_part = "" if item.weight is None else f":w={item.weight:.4f}"
+        if raw_ref.lower().startswith(("https://", "http://")):
+            url_hash = hashlib.sha256(raw_ref.encode("utf-8")).hexdigest()
+            digests.append(f"{idx}:{item.role}:url:{url_hash}:{item.mime_type}{weight_part}")
+        else:
+            candidate = Path(raw_ref)
+            if candidate.is_file():
+                file_hash = _sha256_file(candidate)
+                digests.append(f"{idx}:{item.role}:file:{file_hash}:{item.mime_type}{weight_part}")
+            elif require_existing_files:
+                raise ValueError(
+                    f"Conditioning input '{item.role}' local file not found: {raw_ref}"
+                )
+            else:
+                path_hash = hashlib.sha256(raw_ref.encode("utf-8")).hexdigest()
+                digests.append(
+                    f"{idx}:{item.role}:unverified:{path_hash}:{item.mime_type}{weight_part}"
+                )
+    return tuple(digests)
+
+
 def compute_video_cas_key(
     *,
     provider: str,
@@ -62,11 +92,17 @@ def compute_video_cas_key(
     """Compute canonical SHA-256 Video CAS key and effective deterministic seed.
 
     Intentionally excludes narration, captions, and shot_id so script/subtitle
-    re-renders achieve 0-credit CAS hits.
+    re-renders achieve 0-credit CAS hits. Always binds effective conditioning
+    inputs (role, order, and content/URL digest) into the key.
     """
     prompt_nfc = unicodedata.normalize("NFC", req.prompt.strip())
     neg_prompt_nfc = unicodedata.normalize("NFC", req.negative_prompt.strip())
     duration_s_3dp = f"{req.duration_sec:.3f}"
+    effective_conditioning = (
+        [str(x) for x in conditioning_sha256s]
+        if conditioning_sha256s
+        else list(compute_conditioning_digests(req.conditioning, require_existing_files=False))
+    )
     effective_seed = (
         req.seed
         if req.seed is not None
@@ -93,7 +129,7 @@ def compute_video_cas_key(
         "height": int(req.height),
         "fps": int(req.fps),
         "duration_s_3dp": duration_s_3dp,
-        "conditioning_sha256s": sorted(str(x) for x in conditioning_sha256s),
+        "conditioning_sha256s": effective_conditioning,
         "workflow_hash": str(workflow_hash),
     }
     raw = json.dumps(
@@ -150,8 +186,10 @@ class VideoContentAddressableStore:
         return self._shard_dir(key) / f"{key}.meta.json"
 
     def lookup(self, cache_key: str) -> Path | None:
-        """Return cached video path if present and non-empty, else None."""
+        """Return cached video path only when both media file and valid `.meta.json` exist."""
         key = self._validate_key(cache_key)
+        if self.read_metadata(key) is None:
+            return None
         shard = self._shard_dir(key)
         for ext in _ALLOWED_VIDEO_EXTS:
             candidate = shard / f"{key}.{ext}"
@@ -187,31 +225,30 @@ class VideoContentAddressableStore:
             return existing
 
         tmp_video = target.parent / f".{key}.{uuid.uuid4().hex}.tmp"
-        try:
-            shutil.copy2(src_path, tmp_video)
-            os.chmod(tmp_video, 0o444)
-            os.replace(tmp_video, target)
-        except BaseException:
-            tmp_video.unlink(missing_ok=True)
-            raise
-
-        meta_payload: dict[str, Any] = dict(metadata or {})
-        meta_payload.setdefault("cache_key", key)
-        meta_payload.setdefault("ext", ext.lstrip(".").lower())
-        meta_payload.setdefault("bytes", target.stat().st_size)
-        meta_payload.setdefault("sha256", _sha256_file(target))
-
         meta_file = self.meta_path(key)
         tmp_meta = meta_file.parent / f".{key}.{uuid.uuid4().hex}.meta.tmp"
         try:
+            shutil.copy2(src_path, tmp_video)
+            os.chmod(tmp_video, 0o444)
+
+            meta_payload: dict[str, Any] = dict(metadata or {})
+            meta_payload.setdefault("cache_key", key)
+            meta_payload.setdefault("ext", ext.lstrip(".").lower())
+            meta_payload.setdefault("bytes", tmp_video.stat().st_size)
+            meta_payload.setdefault("sha256", _sha256_file(tmp_video))
+
             tmp_meta.write_text(
                 json.dumps(meta_payload, sort_keys=True, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             os.chmod(tmp_meta, 0o444)
+            # Publish provenance sidecar BEFORE exposing the video file so lookup() can
+            # never observe a cached clip lacking synthetic-media provenance metadata.
             os.replace(tmp_meta, meta_file)
+            os.replace(tmp_video, target)
         except BaseException:
             tmp_meta.unlink(missing_ok=True)
+            tmp_video.unlink(missing_ok=True)
             raise
 
         return target

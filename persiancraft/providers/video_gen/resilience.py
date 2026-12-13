@@ -78,6 +78,7 @@ class SlidingWindowCircuitBreaker:
         self._state: str = "closed"
         self._opened_at: float = 0.0
         self._half_open_ok_count: int = 0
+        self._half_open_in_flight: int = 0
 
     def _prune(self, now: float) -> None:
         cutoff = now - self.window_s
@@ -91,6 +92,7 @@ class SlidingWindowCircuitBreaker:
             if self._state == "open" and (now - self._opened_at) >= self.open_cooldown_s:
                 self._state = "half_open"
                 self._half_open_ok_count = 0
+                self._half_open_in_flight = 0
             return self._state
 
     def allow_request(self) -> bool:
@@ -100,9 +102,21 @@ class SlidingWindowCircuitBreaker:
                 if (now - self._opened_at) >= self.open_cooldown_s:
                     self._state = "half_open"
                     self._half_open_ok_count = 0
+                    self._half_open_in_flight = 1
                     return True
                 return False
+            if self._state == "half_open":
+                if self._half_open_in_flight >= 1:
+                    return False
+                self._half_open_in_flight = 1
+                return True
             return True
+
+    def release_half_open_probe(self) -> None:
+        """Release an in-flight half-open probe slot if a request was cancelled before outcome."""
+        with self._lock:
+            if self._state == "half_open" and self._half_open_in_flight > 0:
+                self._half_open_in_flight -= 1
 
     def record_success(self) -> None:
         with self._lock:
@@ -110,8 +124,13 @@ class SlidingWindowCircuitBreaker:
             self._prune(now)
             self._samples.append((now, True))
             if self._state == "half_open":
+                if self._half_open_in_flight > 0:
+                    self._half_open_in_flight -= 1
                 self._half_open_ok_count += 1
-                if self._half_open_ok_count >= self.half_open_successes:
+                if (
+                    self._half_open_ok_count >= self.half_open_successes
+                    and self._half_open_in_flight == 0
+                ):
                     self._state = "closed"
                     self._half_open_ok_count = 0
                     self._samples.clear()
@@ -125,6 +144,7 @@ class SlidingWindowCircuitBreaker:
                 self._state = "open"
                 self._opened_at = now
                 self._half_open_ok_count = 0
+                self._half_open_in_flight = 0
                 return
             total = len(self._samples)
             if total >= self.min_samples:
@@ -133,6 +153,7 @@ class SlidingWindowCircuitBreaker:
                     self._state = "open"
                     self._opened_at = now
                     self._half_open_ok_count = 0
+                    self._half_open_in_flight = 0
 
 
 class AsyncTokenBucket:
@@ -184,6 +205,8 @@ class AsyncTokenBucket:
     ) -> bool:
         """Wait until tokens are available or shutdown_event fires. Returns False on shutdown."""
         while True:
+            if shutdown_event is not None and shutdown_event.is_set():
+                return False
             allowed, wait_s = self.try_acquire(tokens)
             if allowed:
                 return True

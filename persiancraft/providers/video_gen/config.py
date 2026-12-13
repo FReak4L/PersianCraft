@@ -99,6 +99,12 @@ def load_video_providers_catalog(
         for pid, pcfg in providers_raw.items():
             if isinstance(pcfg, dict):
                 entry = dict(pcfg)
+                explicit_id = entry.get("id")
+                if explicit_id is not None and str(explicit_id) != pid:
+                    raise ValueError(
+                        f"Video provider catalog key '{pid}' does not match "
+                        f"explicit provider id '{explicit_id}'"
+                    )
                 entry.setdefault("id", pid)
                 normalized_providers[pid] = entry
         raw_data["providers"] = normalized_providers

@@ -18,10 +18,35 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from persiancraft.core.security import SecurityViolationError, detect_media_container
-
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ALLOWED_FPS = frozenset({24, 25, 30, 50, 60})
+_ISOBMFF_BRANDS: frozenset[bytes] = frozenset(
+    {b"isom", b"iso2", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ", b"qt  "}
+)
+_EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+
+
+def _sniff_container_kind(media_path: Path) -> Literal["mp4", "webm", "matroska"] | None:
+    """Pure-stdlib container sniff so Blender's bundled Python needs zero app dependencies."""
+    try:
+        with Path(media_path).open("rb") as fh:
+            head = fh.read(4112)
+    except OSError:
+        return None
+    if len(head) >= 16 and head[4:8] == b"ftyp":
+        box_size = int.from_bytes(head[0:4], "big")
+        if 16 <= box_size <= 4096 and len(head) >= box_size:
+            if head[8:12] in _ISOBMFF_BRANDS:
+                return "mp4"
+            for off in range(16, box_size - 3, 4):
+                if head[off : off + 4] in _ISOBMFF_BRANDS:
+                    return "mp4"
+    if head.startswith(_EBML_MAGIC):
+        if b"webm" in head[:128]:
+            return "webm"
+        if b"matroska" in head[:128]:
+            return "matroska"
+    return None
 
 # Profile-aware libx264 caps matching persiancraft/providers/render/cdp_ffmpeg.py:32-43
 _PLATE_ENCODE_PROFILES: dict[str, dict[str, Any]] = {
@@ -334,10 +359,7 @@ def build_video_plate_normalize_ffmpeg_args(
 
     detected = container_hint
     if detected is None and Path(input_video).is_file():
-        try:
-            detected = detect_media_container(input_video)
-        except SecurityViolationError:
-            detected = None
+        detected = _sniff_container_kind(Path(input_video))
 
     pre_input: list[str] = [
         "ffmpeg",
@@ -406,10 +428,7 @@ def safe_ffprobe_args(
     """Build hardened ffprobe argv: -protocol_whitelist file,pipe and MP4-only -enable_drefs 0."""
     detected = container_hint
     if detected is None and Path(media_path).is_file():
-        try:
-            detected = detect_media_container(media_path)
-        except SecurityViolationError:
-            detected = None
+        detected = _sniff_container_kind(Path(media_path))
 
     args = [ffprobe_bin, "-v", "error", "-protocol_whitelist", "file,pipe"]
     if detected == "mp4":
@@ -418,11 +437,68 @@ def safe_ffprobe_args(
     return args
 
 
+def _count_staged_video_frames(
+    staged_mp4: Path,
+    *,
+    ffprobe_bin: str | None = None,
+    timeout_s: int = 30,
+) -> int | None:
+    """Count decoded video frames in a staged MP4 via hardened ffprobe."""
+    resolved_ffprobe = ffprobe_bin or shutil.which("ffprobe")
+    if not resolved_ffprobe:
+        return None
+    cmd = [
+        resolved_ffprobe,
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-enable_drefs",
+        "0",
+        "-select_streams",
+        "v:0",
+        "-count_frames",
+        "-show_entries",
+        "stream=nb_frames,nb_read_frames",
+        "-of",
+        "json",
+        str(staged_mp4),
+    ]
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, shell=False
+            cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            shell=False,
+            timeout=timeout_s,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    try:
+        data = json.loads(proc.stdout or "{}")
+    except json.JSONDecodeError:
+        return None
+    streams = data.get("streams") if isinstance(data, dict) else None
+    if not isinstance(streams, list) or not streams or not isinstance(streams[0], dict):
+        return None
+    vstream = streams[0]
+    for key in ("nb_read_frames", "nb_frames"):
+        raw = vstream.get(key)
+        if raw is not None and str(raw).strip().isdigit():
+            return int(str(raw).strip())
+    return None
+
+
 def _run_ffmpeg_atomic(
     cmd: list[str],
     output_mp4: Path,
     *,
     ffmpeg_bin: str | None = None,
+    ffprobe_bin: str | None = None,
+    expected_n_frames: int | None = None,
     timeout_s: int = 300,
 ) -> Path:
     resolved_ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
@@ -445,6 +521,17 @@ def _run_ffmpeg_atomic(
             raise RuntimeError(
                 f"FFmpeg failed (rc={proc.returncode}): {(proc.stderr or '').strip()[:400]}"
             )
+        if expected_n_frames is not None and expected_n_frames > 0:
+            actual_frames = _count_staged_video_frames(
+                staged,
+                ffprobe_bin=ffprobe_bin,
+                timeout_s=min(30, timeout_s),
+            )
+            if actual_frames is not None and actual_frames < expected_n_frames:
+                raise ValueError(
+                    f"Normalized plate is shorter than requested "
+                    f"({actual_frames} frames < {expected_n_frames} required)"
+                )
         os.replace(staged, dest)
         return dest
     finally:
@@ -487,6 +574,7 @@ def normalize_video_plate(
     profile: Literal["4gb_safe", "6gb_studio"] = "6gb_studio",
     container_hint: Literal["mp4", "webm", "matroska"] | None = None,
     ffmpeg_bin: str | None = None,
+    ffprobe_bin: str | None = None,
     timeout_s: int = 300,
 ) -> Path:
     """Atomically normalize an input video clip into a Rec. 709 silent plate MP4."""
@@ -500,7 +588,14 @@ def normalize_video_plate(
         profile=profile,
         container_hint=container_hint,
     )
-    return _run_ffmpeg_atomic(cmd, output_mp4, ffmpeg_bin=ffmpeg_bin, timeout_s=timeout_s)
+    return _run_ffmpeg_atomic(
+        cmd,
+        output_mp4,
+        ffmpeg_bin=ffmpeg_bin,
+        ffprobe_bin=ffprobe_bin,
+        expected_n_frames=n_frames,
+        timeout_s=timeout_s,
+    )
 
 
 def write_anchors_envelope(

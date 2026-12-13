@@ -42,15 +42,49 @@ class RoutedBeatDecision:
     reason: str
 
 
-def _priority_rank(candidate: BeatRoutingCandidate) -> int:
-    """Lower rank wins AI quota first: is_hook(0) -> hero/climax(1) -> explicit(2) -> other(3)."""
-    if candidate.is_hook:
-        return 0
-    if candidate.scene_role.strip().lower() in {"hero", "climax"}:
-        return 1
-    if candidate.requested_provider and candidate.requested_provider.strip():
-        return 2
-    return 3
+def _matches_priority_bucket(candidate: BeatRoutingCandidate, bucket: str) -> bool:
+    norm = bucket.strip().lower()
+    if norm == "is_hook":
+        return bool(candidate.is_hook)
+    if norm == "hero_or_climax":
+        return candidate.scene_role.strip().lower() in {"hero", "climax"}
+    if norm == "explicit":
+        return bool(candidate.requested_provider and candidate.requested_provider.strip())
+    return False
+
+
+def _priority_rank(
+    candidate: BeatRoutingCandidate,
+    priority_order: Sequence[str] = ("is_hook", "hero_or_climax", "explicit"),
+) -> tuple[int, str]:
+    """Lower rank wins AI quota first according to configured `priority_order`."""
+    reason_by_bucket = {
+        "is_hook": "ai_quota_hook_priority",
+        "hero_or_climax": "ai_quota_hero_or_climax_priority",
+        "explicit": "ai_quota_explicit_provider",
+    }
+    for rank, bucket in enumerate(priority_order):
+        if _matches_priority_bucket(candidate, bucket):
+            return rank, reason_by_bucket.get(bucket.strip().lower(), "ai_quota_default_cloud")
+    return len(priority_order), "ai_quota_default_cloud"
+
+
+def _resolve_config_model_id(cfg: VideoProviderConfig, req: VideoGenRequest) -> str:
+    """Resolve canonical model ID matching adapter mode-aware defaults & trimming."""
+    if req.model_id and req.model_id.strip():
+        return req.model_id.strip()
+    if req.mode == "t2v":
+        t2v_default = cfg.extra.get("t2v_default_model")
+        if isinstance(t2v_default, str) and t2v_default.strip():
+            return t2v_default.strip()
+        for mid, mp in cfg.pricing.items():
+            if "t2v" in mp.supported_modes:
+                return mid
+    if cfg.default_model and cfg.default_model.strip():
+        return cfg.default_model.strip()
+    if cfg.pricing:
+        return next(iter(cfg.pricing))
+    return "default"
 
 
 def route_manifest_beats(
@@ -70,12 +104,17 @@ def route_manifest_beats(
     - At most `policy.max_ai_beats_per_project` uncached beats stay on paid cloud;
       the remainder route to `policy.fallback_provider` (`blender_local`, 0 cr).
     """
-    fallback_id = policy.fallback_provider
+    fallback_id = policy.fallback_provider.strip()
     fallback_cfg = providers.get(fallback_id)
-    fallback_model = fallback_cfg.default_model if fallback_cfg else "blender_4_5_cutaway"
+    if fallback_cfg is None or fallback_cfg.billing_mode != "free_local":
+        raise ValueError(
+            f"Routing fallback_provider '{fallback_id}' must resolve to a registered "
+            "'free_local' provider"
+        )
+    fallback_model = fallback_cfg.default_model or "blender_4_5_cutaway"
 
     decisions: list[RoutedBeatDecision | None] = [None] * len(beats)
-    uncached_cloud_indices: list[tuple[int, int, str, str, str]] = []
+    uncached_cloud_indices: list[tuple[int, int, str, str, str, str]] = []
 
     for idx, beat in enumerate(beats):
         target_id = (beat.requested_provider or policy.default_cloud_provider).strip()
@@ -83,9 +122,9 @@ def route_manifest_beats(
         if cfg is None or cfg.billing_mode == "free_local":
             assigned = target_id if cfg is not None else fallback_id
             model_id = (
-                beat.request.model_id
-                or (cfg.default_model if cfg is not None else fallback_model)
-                or "default"
+                _resolve_config_model_id(cfg, beat.request)
+                if cfg is not None
+                else fallback_model
             )
             cas_key, _ = compute_video_cas_key(
                 provider=assigned,
@@ -106,7 +145,7 @@ def route_manifest_beats(
             )
             continue
 
-        model_id = beat.request.model_id or cfg.default_model or "default"
+        model_id = _resolve_config_model_id(cfg, beat.request)
         cas_key, _ = compute_video_cas_key(
             provider=target_id,
             model_id=model_id,
@@ -126,21 +165,17 @@ def route_manifest_beats(
             )
             continue
 
-        uncached_cloud_indices.append((_priority_rank(beat), idx, target_id, model_id, cas_key))
+        rank, rank_reason = _priority_rank(beat, policy.priority_order)
+        uncached_cloud_indices.append((rank, idx, target_id, model_id, cas_key, rank_reason))
 
     # Stable sort by priority tier, preserving beat order within ties
     uncached_cloud_indices.sort(key=lambda item: (item[0], item[1]))
     ai_slots_used = 0
 
-    for rank, idx, target_id, model_id, cas_key in uncached_cloud_indices:
+    for _rank, idx, target_id, model_id, cas_key, rank_reason in uncached_cloud_indices:
         beat = beats[idx]
         if ai_slots_used < policy.max_ai_beats_per_project:
             ai_slots_used += 1
-            reason_map = {
-                0: "ai_quota_hook_priority",
-                1: "ai_quota_hero_or_climax_priority",
-                2: "ai_quota_explicit_provider",
-            }
             decisions[idx] = RoutedBeatDecision(
                 beat_id=beat.beat_id,
                 assigned_provider=target_id,
@@ -148,7 +183,7 @@ def route_manifest_beats(
                 cas_key=cas_key,
                 cas_hit=False,
                 consumes_ai_quota=True,
-                reason=reason_map.get(rank, "ai_quota_default_cloud"),
+                reason=rank_reason,
             )
         else:
             fb_key, _ = compute_video_cas_key(

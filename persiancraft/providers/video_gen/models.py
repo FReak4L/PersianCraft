@@ -7,7 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 VideoGenMode = Literal["t2v", "i2v", "v2v", "flf2v", "extend"]
 BillingMode = Literal["free_local", "paid_cloud"]
@@ -102,9 +102,16 @@ class PollResult(BaseModel):
     progress_pct: float | None = Field(default=None, ge=0.0, le=100.0)
     download_url: str | None = None
     download_url_expires_at: str | None = None
-    actual_cost_usd: Decimal | None = None
+    actual_cost_usd: Decimal | None = Field(default=None, ge=Decimal("0"))
     error: str | None = None
     raw_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("actual_cost_usd")
+    @classmethod
+    def _validate_actual_cost_usd(cls, v: Decimal | None) -> Decimal | None:
+        if v is not None and (not v.is_finite() or v < 0):
+            raise ValueError("actual_cost_usd must be finite and non-negative")
+        return v
 
 
 class VideoGenResult(BaseModel):

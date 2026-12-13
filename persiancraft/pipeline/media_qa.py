@@ -198,6 +198,7 @@ def probe_media(
         "video_start_s": round(video_start_s, 3),
         "vcodec": video.get("codec_name"),
         "pix_fmt": video.get("pix_fmt"),
+        "has_audio": audio is not None,
         "acodec": audio.get("codec_name") if audio else None,
         "sample_rate": _safe_int(audio.get("sample_rate")) if audio else None,
         "channels": _safe_int(audio.get("channels")) if audio else None,
@@ -475,10 +476,11 @@ def _measure_checks(
                 severity="error" if expect.freeze_is_error else "warn",
             )
         )
-    has_audio = probe.get("acodec") is not None
+    has_audio = bool(probe.get("has_audio")) or (probe.get("acodec") is not None)
     if expect.forbid_audio:
+        audio_actual = probe.get("acodec") or ("audio_stream_present" if has_audio else None)
         checks.append(
-            _check("audio_stream_forbidden", probe.get("acodec"), None, "==", not has_audio)
+            _check("audio_stream_forbidden", audio_actual, None, "==", not has_audio)
         )
     if expect.require_audio:
         checks.append(_check("audio_stream", has_audio, True, "==", has_audio))

@@ -607,6 +607,56 @@ class CreditLedger:
                     f"video_daily_credit_cap ({self.settings.video_daily_credit_cap})"
                 )
 
+            existing_step = conn.execute(
+                """
+                SELECT job_id, step_key, payload_json
+                FROM job_steps
+                WHERE idempotency_key = ?
+                """,
+                (idem_key,),
+            ).fetchone()
+            if existing_step is not None:
+                existing_job_id = str(existing_step["job_id"])
+                existing_step_key = str(existing_step["step_key"])
+                existing_res_id = (
+                    existing_job_id[3:]
+                    if existing_job_id.startswith("vg:")
+                    else existing_job_id
+                )
+                try:
+                    existing_payload = json.loads(existing_step["payload_json"] or "{}")
+                    if isinstance(existing_payload, dict) and existing_payload.get(
+                        "reservation_id"
+                    ):
+                        existing_res_id = str(existing_payload["reservation_id"])
+                except json.JSONDecodeError:
+                    existing_payload = {}
+                existing_ledger = conn.execute(
+                    "SELECT status FROM credit_ledger WHERE reservation_id = ?",
+                    (existing_res_id,),
+                ).fetchone()
+                existing_status = (
+                    str(existing_ledger["status"]) if existing_ledger is not None else "UNKNOWN"
+                )
+                if existing_status == "RELEASED":
+                    # Preserve prior audit record under an archived idempotency key so
+                    # a verified retry after an unbilled failure/release can proceed.
+                    archived_key = f"{idem_key}:released:{existing_res_id}"
+                    conn.execute(
+                        """
+                        UPDATE job_steps
+                        SET idempotency_key = ?
+                        WHERE job_id = ? AND step_key = ?
+                        """,
+                        (archived_key, existing_job_id, existing_step_key),
+                    )
+                else:
+                    raise CreditGovernorError(
+                        f"Existing intent for idempotency_key '{idem_key}' "
+                        f"(reservation '{existing_res_id}', status='{existing_status}') "
+                        "prevents duplicate dispatch; reconcile before retrying"
+                    )
+
             conn.execute(
                 """
                 INSERT INTO credit_ledger(
@@ -1091,8 +1141,8 @@ class CreditLedger:
             raise ValueError("operator_id must be non-empty")
         if resolution not in {"release", "commit"}:
             raise ValueError(f"Unsupported resolution: {resolution!r}")
-        if actual_usd is not None and actual_usd < 0:
-            raise ValueError("actual_usd must be non-negative")
+        if actual_usd is not None and (not actual_usd.is_finite() or actual_usd < 0):
+            raise ValueError("actual_usd must be finite and non-negative")
 
         now_iso = utc_now_iso()
         with self.db.transaction(immediate=True) as conn:
@@ -1102,10 +1152,27 @@ class CreditLedger:
             ).fetchone()
             if row is None:
                 raise CreditGovernorError(f"Reservation '{reservation_id}' not found")
-            if row["status"] != "UNKNOWN_OUTCOME":
+            current_status = str(row["status"])
+            provisional_fail_closed = False
+            if current_status == "COMMITTED":
+                step_row = conn.execute(
+                    "SELECT payload_json FROM job_steps WHERE job_id = ? AND step_key = 'intent'",
+                    (f"vg:{reservation_id}",),
+                ).fetchone()
+                if step_row is not None and step_row["payload_json"]:
+                    try:
+                        step_payload = json.loads(step_row["payload_json"])
+                        if (
+                            isinstance(step_payload, dict)
+                            and step_payload.get("status") == "COMMITTED_FAIL_CLOSED"
+                        ):
+                            provisional_fail_closed = True
+                    except json.JSONDecodeError:
+                        provisional_fail_closed = False
+            if current_status != "UNKNOWN_OUTCOME" and not provisional_fail_closed:
                 raise CreditGovernorError(
-                    f"Reservation '{reservation_id}' is in state '{row['status']}', "
-                    "expected 'UNKNOWN_OUTCOME'"
+                    f"Reservation '{reservation_id}' is in state '{current_status}', "
+                    "expected 'UNKNOWN_OUTCOME' or provisional 'COMMITTED_FAIL_CLOSED'"
                 )
             if resolution == "release":
                 new_status = "RELEASED"

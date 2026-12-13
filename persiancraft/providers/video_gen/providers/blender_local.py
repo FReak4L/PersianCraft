@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
+import os
 import shutil
+import signal
 import time
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -31,8 +34,9 @@ class BlenderLocalVideoProvider(BaseVideoGenAdapter):
             found = shutil.which(configured_bin.strip())
             if found:
                 return found
-            if Path(configured_bin.strip()).is_file():
-                return configured_bin.strip()
+            candidate = Path(configured_bin.strip())
+            if candidate.is_file():
+                return str(candidate.resolve())
         return shutil.which("blender")
 
     async def probe_l1(self) -> ProbeResult:
@@ -61,12 +65,18 @@ class BlenderLocalVideoProvider(BaseVideoGenAdapter):
                 "--version",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
             stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
         except TimeoutError:
             if proc is not None and proc.returncode is None:
-                proc.kill()
-                await proc.wait()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except (ProcessLookupError, PermissionError, OSError):
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                with contextlib.suppress(TimeoutError, ProcessLookupError):
+                    await asyncio.wait_for(proc.wait(), timeout=5.0)
             return ProbeResult(
                 provider_id=self._config.id,
                 level="L1",

@@ -36,6 +36,8 @@ from persiancraft.core.security import (
 from persiancraft.core.settings import Settings
 from persiancraft.providers.builtin import register_builtin_plugins
 from persiancraft.providers.video_gen.cas import VideoContentAddressableStore
+from persiancraft.providers.video_gen.models import VideoProvidersCatalog
+from persiancraft.providers.video_gen.registry import get_registered_video_catalog
 from persiancraft.providers.video_gen.resilience import SlidingWindowRateLimiter
 
 
@@ -119,6 +121,7 @@ class StudioContainer:
     video_rate_limiter: SlidingWindowRateLimiter = field(
         default_factory=lambda: SlidingWindowRateLimiter(max_requests=30, window_s=60.0)
     )
+    video_providers_catalog: VideoProvidersCatalog | None = None
 
     def safe_zones_path(self) -> Path:
         return self.settings.resolved_config_dir() / "safe_zones.json"
@@ -312,4 +315,5 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         video_cas=video_cas,
         shutdown_event=shutdown_event,
         videogen_db_executor=videogen_db_executor,
+        video_providers_catalog=get_registered_video_catalog(registry),
     )

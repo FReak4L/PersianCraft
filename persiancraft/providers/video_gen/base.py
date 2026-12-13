@@ -170,10 +170,23 @@ class BaseVideoGenAdapter(ABC):
             self._config.api_key_env,
         )
 
+    def effective_base_url(self) -> str | None:
+        """Return the effective control-plane HTTPS endpoint used for readiness and requests."""
+        raw = self._config.base_url
+        return raw.strip().rstrip("/") if isinstance(raw, str) and raw.strip() else None
+
     def is_configured(self) -> bool:
         if self._config.billing_mode == "free_local":
             return True
-        return bool(self.get_api_key() and self._config.base_url)
+        return bool(self.get_api_key() and self.effective_base_url())
+
+    def validate_request(self, req: VideoGenRequest) -> None:
+        """Pre-dispatch request validation run BEFORE reserving credits or dispatching."""
+        if self.supported_modes and req.mode not in self.supported_modes:
+            raise ValueError(
+                f"Provider '{self._config.id}' does not support mode '{req.mode}' "
+                f"(supported: {sorted(self.supported_modes)})"
+            )
 
     def _outbound_blocked_in_test(self) -> bool:
         return (
@@ -260,13 +273,17 @@ class BaseVideoGenAdapter(ABC):
                 f"pricing_updated_at ({self._config.pricing_updated_at}) is older than 30 days"
             )
         configured = self.is_configured()
+        endpoint_url = self.effective_base_url()
         if not configured and self._config.billing_mode == "paid_cloud":
-            warnings.append(
-                f"API credential not configured (env: {self._config.api_key_env or 'unset'})"
-            )
-        if self._config.billing_mode == "paid_cloud" and self._config.base_url:
+            if not self.get_api_key():
+                warnings.append(
+                    f"API credential not configured (env: {self._config.api_key_env or 'unset'})"
+                )
+            elif not endpoint_url:
+                warnings.append(f"Provider '{self._config.id}' base_url is not configured")
+        if self._config.billing_mode == "paid_cloud" and endpoint_url:
             try:
-                self._validate_base_url_allowlist(self._config.base_url)
+                self._validate_base_url_allowlist(endpoint_url)
             except SecurityViolationError as exc:
                 return ProbeResult(
                     provider_id=self._config.id,
@@ -340,15 +357,9 @@ class BaseVideoGenAdapter(ABC):
             )
 
         if pricing is None:
-            return CostEstimate(
-                provider_id=self._config.id,
-                model_id=model_id,
-                billing_mode=self._config.billing_mode,
-                estimated_usd=Decimal("0"),
-                estimated_credits=0,
-                source="rate_card",
-                pricing_stale=True,
-                warnings=[*warnings, "No rate card configured for provider"],
+            raise ValueError(
+                f"No rate card pricing configured for paid provider '{self._config.id}' "
+                f"(model='{model_id}')"
             )
 
         duration_dec = Decimal(str(req.duration_sec))
@@ -383,6 +394,7 @@ class BaseVideoGenAdapter(ABC):
         *,
         headers: dict[str, str] | None = None,
         json_body: dict[str, Any] | None = None,
+        files: Any = None,
         params: dict[str, Any] | None = None,
         read_timeout_s: float | None = None,
         retry_idempotent: bool | None = None,
@@ -393,11 +405,6 @@ class BaseVideoGenAdapter(ABC):
                 f"Outbound network disabled in test mode for provider '{self._config.id}'"
             )
         self._validate_base_url_allowlist(url)
-
-        if not self.circuit_breaker.allow_request():
-            raise CircuitBreakerOpenError(
-                f"Circuit breaker open for video provider '{self._config.id}'"
-            )
 
         upper_method = method.strip().upper()
         allow_retry = (upper_method == "GET") if retry_idempotent is None else retry_idempotent
@@ -414,6 +421,7 @@ class BaseVideoGenAdapter(ABC):
         )
         sleep_prev = self._timeout_profile.retry_base_s
         last_exc: Exception | None = None
+        last_resp: httpx.Response | None = None
 
         try:
             for attempt in range(max_attempts):
@@ -424,18 +432,33 @@ class BaseVideoGenAdapter(ABC):
                 if not acquired:
                     raise RuntimeError("Request cancelled due to server shutdown")
 
+                if not self.circuit_breaker.allow_request():
+                    if attempt > 0:
+                        if last_resp is not None:
+                            return last_resp
+                        if last_exc is not None:
+                            raise last_exc
+                    raise CircuitBreakerOpenError(
+                        f"Circuit breaker open for video provider '{self._config.id}'"
+                    )
+
+                outcome_recorded = False
+                resp: httpx.Response | None = None
                 try:
                     resp = await client.request(
                         upper_method,
                         url,
                         headers=headers,
                         json=json_body,
+                        files=files,
                         params=params,
                         timeout=timeout,
                     )
                 except (httpx.HTTPError, TimeoutError) as exc:
                     self.circuit_breaker.record_failure()
+                    outcome_recorded = True
                     last_exc = RuntimeError(sanitize_exception_message(exc))
+                    last_resp = None
                     if attempt + 1 >= max_attempts:
                         raise last_exc from exc
                     sleep_prev = decorrelated_jitter_sleep(
@@ -446,9 +469,15 @@ class BaseVideoGenAdapter(ABC):
                     if await interruptible_sleep(sleep_prev, shutdown_event=self._shutdown_event):
                         raise last_exc from exc
                     continue
+                finally:
+                    if not outcome_recorded and resp is None:
+                        # Release half-open probe slot if request was cancelled before outcome.
+                        self.circuit_breaker.release_half_open_probe()
 
                 if resp.status_code in _RETRYABLE_STATUS_CODES:
                     self.circuit_breaker.record_failure()
+                    last_resp = resp
+                    last_exc = None
                     if attempt + 1 < max_attempts:
                         sleep_prev = decorrelated_jitter_sleep(
                             sleep_prev,
@@ -471,6 +500,8 @@ class BaseVideoGenAdapter(ABC):
             if owns_client:
                 await client.aclose()
 
+        if last_resp is not None:
+            return last_resp
         assert last_exc is not None
         raise last_exc
 

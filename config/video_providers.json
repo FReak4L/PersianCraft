@@ -101,7 +101,16 @@
           "fx_buffer": "1.0",
           "min_duration_sec": 5.0,
           "max_duration_sec": 10.0,
-          "supported_modes": ["t2v", "i2v", "flf2v"],
+          "supported_modes": ["i2v", "flf2v"],
+          "supports_native_audio": true
+        },
+        "fal-ai/kling-video/v2.1/master/text-to-video": {
+          "usd_per_second": "0.28",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 10.0,
+          "supported_modes": ["t2v"],
           "supports_native_audio": true
         }
       },
@@ -114,7 +123,7 @@
       "license": "Commercial-Cloud-API",
       "extra": {
         "queue_base_url": "https://queue.fal.run",
-        "auth_probe_path": "/v1/models/requests"
+        "t2v_default_model": "fal-ai/kling-video/v2.1/master/text-to-video"
       }
     },
     "wavespeed": {
@@ -133,12 +142,21 @@
       "supports_native_audio": false,
       "pricing": {
         "wavespeed-ai/wan-2.2/i2v-720p": {
-          "usd_per_second": "0.05",
+          "usd_per_second": "0.06",
           "usd_flat": "0",
           "fx_buffer": "1.0",
-          "min_duration_sec": 2.0,
-          "max_duration_sec": 10.0,
-          "supported_modes": ["t2v", "i2v", "v2v"],
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 8.0,
+          "supported_modes": ["i2v"],
+          "supports_native_audio": false
+        },
+        "wavespeed-ai/wan-2.2/t2v-720p": {
+          "usd_per_second": "0.06",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 8.0,
+          "supported_modes": ["t2v"],
           "supports_native_audio": false
         }
       },
@@ -149,7 +167,9 @@
       "poll_cap_s": 15.0,
       "commercial_safe": true,
       "license": "Commercial-Cloud-API",
-      "extra": {}
+      "extra": {
+        "t2v_default_model": "wavespeed-ai/wan-2.2/t2v-720p"
+      }
     },
     "higgsfield": {
       "id": "higgsfield",

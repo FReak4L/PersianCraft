@@ -22,10 +22,12 @@ from persiancraft.providers.video_gen.models import (
     ProbeLevel,
     ProbeResult,
     VideoGenRequest,
+    VideoProvidersCatalog,
     is_pricing_stale,
 )
 from persiancraft.providers.video_gen.router_policy import (
     BeatRoutingCandidate,
+    RoutedBeatDecision,
     route_manifest_beats,
 )
 
@@ -114,13 +116,20 @@ def _get_video_adapter(container: ContainerDep, provider_id: str) -> BaseVideoGe
     return plugin
 
 
+def _get_video_catalog(container: ContainerDep) -> VideoProvidersCatalog:
+    """Reuse the startup-validated provider catalog snapshot (zero per-request DNS/disk reload)."""
+    if container.video_providers_catalog is not None:
+        return container.video_providers_catalog
+    return load_video_providers_catalog(container.settings)
+
+
 @router.get("/catalog")
 def list_video_providers_catalog(
     container: ContainerDep,
     _operator: OperatorDep,
 ) -> dict[str, Any]:
     """Return redacted video-gen provider catalog, health status, and routing policy (0 network)."""
-    catalog = load_video_providers_catalog(container.settings)
+    catalog = _get_video_catalog(container)
     items: list[dict[str, Any]] = []
     for manifest in container.registry.list_manifests(kind=PluginKind.MEDIA, enabled_only=False):
         plugin = container.registry.get(manifest.id)
@@ -230,7 +239,7 @@ async def quote_video_request(
     """Compute a zero-credit CAS-aware cost quote for one video generation request."""
     _enforce_rate_limit(container, operator, "quote")
     adapter = _get_video_adapter(container, body.provider_id)
-    model_id = body.request.model_id or adapter.config.default_model or "default"
+    model_id = adapter._resolve_model_id(body.request)
 
     try:
         cache_key, effective_seed = compute_video_cas_key(
@@ -297,10 +306,9 @@ async def quote_manifest_preflight(
     cas_hits = 0
     uncached_paid_beats = 0
 
-    routed_providers: dict[int, str] = {}
-    routed_reasons: dict[int, str] = {}
+    routed_decisions: dict[int, RoutedBeatDecision] = {}
     if body.apply_routing_policy and body.beats:
-        catalog = load_video_providers_catalog(container.settings)
+        catalog = _get_video_catalog(container)
         candidates = [
             BeatRoutingCandidate(
                 beat_id=item.beat_id,
@@ -313,18 +321,24 @@ async def quote_manifest_preflight(
             )
             for item in body.beats
         ]
-        decisions = route_manifest_beats(
-            candidates,
-            policy=catalog.routing_policy,
-            providers=catalog.providers,
-            cas=container.video_cas if body.check_cas else None,
-        )
+        try:
+            decisions = route_manifest_beats(
+                candidates,
+                policy=catalog.routing_policy,
+                providers=catalog.providers,
+                cas=container.video_cas if body.check_cas else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=redact_secrets(str(exc)),
+            ) from exc
         for idx, dec in enumerate(decisions):
-            routed_providers[idx] = dec.assigned_provider
-            routed_reasons[idx] = dec.reason
+            routed_decisions[idx] = dec
 
     for idx, item in enumerate(body.beats):
-        effective_provider_id = routed_providers.get(idx, item.provider_id)
+        routed_dec = routed_decisions.get(idx)
+        effective_provider_id = routed_dec.assigned_provider if routed_dec else item.provider_id
         try:
             adapter = _get_video_adapter(container, effective_provider_id)
         except HTTPException as exc:
@@ -333,16 +347,26 @@ async def quote_manifest_preflight(
                 detail=f"Beat '{item.beat_id}': {exc.detail}",
             ) from exc
 
-        model_id = item.request.model_id or adapter.config.default_model or "default"
-        routing_reason = routed_reasons.get(idx)
+        model_id = routed_dec.model_id if routed_dec else adapter._resolve_model_id(item.request)
+        routing_reason = routed_dec.reason if routed_dec else None
         try:
-            cache_key, effective_seed = compute_video_cas_key(
-                provider=adapter.config.id,
-                model_id=model_id,
-                req=item.request,
-                conditioning_sha256s=item.conditioning_sha256s,
-                workflow_hash=item.workflow_hash,
-            )
+            if routed_dec is not None:
+                cache_key = routed_dec.cas_key
+                _, effective_seed = compute_video_cas_key(
+                    provider=adapter.config.id,
+                    model_id=model_id,
+                    req=item.request,
+                    conditioning_sha256s=item.conditioning_sha256s,
+                    workflow_hash=item.workflow_hash,
+                )
+            else:
+                cache_key, effective_seed = compute_video_cas_key(
+                    provider=adapter.config.id,
+                    model_id=model_id,
+                    req=item.request,
+                    conditioning_sha256s=item.conditioning_sha256s,
+                    workflow_hash=item.workflow_hash,
+                )
             cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
             if cas_path is not None:
                 cas_hits += 1
@@ -379,15 +403,17 @@ async def quote_manifest_preflight(
                 )
                 continue
 
-            est = await adapter.estimate_l2(item.request, live_estimate=False)
+            req_for_est = item.request.model_copy(update={"model_id": model_id})
+            est = await adapter.estimate_l2(req_for_est, live_estimate=False)
         except (SecurityViolationError, ValueError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Beat '{item.beat_id}': {redact_secrets(str(exc))}",
             ) from exc
-        if est.estimated_credits > 0:
-            uncached_paid_beats += 1
-        total_video_credits += est.estimated_credits
+        # Every uncached paid_cloud beat reserves at least 1 credit at execution time.
+        reserved_credits = max(1, est.estimated_credits)
+        uncached_paid_beats += 1
+        total_video_credits += reserved_credits
         total_video_usd += est.estimated_usd
         beat_quotes.append(
             {
@@ -399,7 +425,7 @@ async def quote_manifest_preflight(
                 "cas_key": cache_key,
                 "effective_seed": effective_seed,
                 "estimated_usd": str(est.estimated_usd),
-                "estimated_credits": est.estimated_credits,
+                "estimated_credits": reserved_credits,
                 **({"routing_reason": routing_reason} if routing_reason else {}),
             }
         )
@@ -448,7 +474,7 @@ async def quote_manifest_preflight(
             f"Total manifest credits ({total_credits}) exceed expected_max_credits "
             f"({body.expected_max_credits})"
         )
-    if total_video_credits > 0:
+    if uncached_paid_beats > 0 or total_video_credits > 0:
         if kill_switch_active:
             block_reasons.append("Synthesis kill-switch is active for paid cloud video generation")
         if not cfg.video_budget_enabled:

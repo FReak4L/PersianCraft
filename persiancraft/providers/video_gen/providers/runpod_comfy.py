@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import json
 import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from urllib.parse import urlparse
 
 from persiancraft.core.security import (
     SecurityViolationError,
+    _is_blocked_ip,
     redact_secrets,
     sanitize_exception_message,
 )
@@ -93,10 +96,77 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             headers["Authorization"] = f"Bearer {api_key}"
         return headers
 
+    def effective_base_url(self) -> str | None:
+        return (self._config.base_url or "https://api.runpod.ai/v2/comfyui").strip().rstrip("/")
+
     def _endpoint_base(self) -> str:
-        raw = (self._config.base_url or "https://api.runpod.ai/v2/comfyui").rstrip("/")
+        raw = self.effective_base_url() or "https://api.runpod.ai/v2/comfyui"
         self._validate_base_url_allowlist(raw)
         return raw
+
+    @staticmethod
+    def _parse_execution_deadline_s(req: VideoGenRequest) -> int:
+        if "execution_deadline_s" not in req.provider_params:
+            return RUNPOD_MIN_EXECUTION_DEADLINE_S
+        raw = req.provider_params["execution_deadline_s"]
+        if raw is None or isinstance(raw, bool):
+            raise ValueError("RunPod execution_deadline_s must be a positive integer")
+        if isinstance(raw, int):
+            parsed = raw
+        elif isinstance(raw, str) and raw.strip().isdigit():
+            parsed = int(raw.strip())
+        else:
+            raise ValueError(
+                f"RunPod execution_deadline_s must be a positive integer (got {raw!r})"
+            )
+        if parsed <= 0:
+            raise ValueError("RunPod execution_deadline_s must be > 0")
+        return max(
+            RUNPOD_MIN_EXECUTION_DEADLINE_S,
+            min(RUNPOD_MAX_EXECUTION_DEADLINE_S, parsed),
+        )
+
+    def validate_request(self, req: VideoGenRequest) -> None:
+        super().validate_request(req)
+        workflow = req.provider_params.get("workflow")
+        if workflow is not None:
+            if not isinstance(workflow, Mapping):
+                raise SecurityViolationError("provider_params.workflow must be a JSON object")
+            validate_comfyui_workflow_single_batch(workflow)
+        self._parse_execution_deadline_s(req)
+        if req.mode == "v2v":
+            source_videos = [c for c in req.conditioning if c.role == "source_video"]
+            if not source_videos:
+                raise ValueError("RunPod v2v requires a source_video HTTPS conditioning input")
+            for sv in source_videos:
+                raw_url = sv.ref.strip()
+                parsed = urlparse(raw_url)
+                if parsed.scheme.lower() != "https" or not parsed.hostname:
+                    raise SecurityViolationError(
+                        "RunPod v2v source_video conditioning requires an external HTTPS URL"
+                    )
+                if parsed.username is not None or parsed.password is not None:
+                    raise SecurityViolationError(
+                        "Embedded credentials forbidden in RunPod source_video URL"
+                    )
+                if "%" in (parsed.netloc or "") or "%" in parsed.hostname:
+                    raise SecurityViolationError("IPv6 zone identifiers forbidden in URL")
+                port = 443 if parsed.port is None else parsed.port
+                if port != 443:
+                    raise SecurityViolationError(
+                        f"Port {port} forbidden for RunPod source_video URL (HTTPS 443 only)"
+                    )
+                host_low = parsed.hostname.lower().rstrip(".")
+                if host_low in {"localhost", "metadata.google.internal"} or host_low.endswith(
+                    (".local", ".internal", ".localhost")
+                ):
+                    raise SecurityViolationError(f"Restricted hostname '{parsed.hostname}'")
+                try:
+                    ip_obj = ipaddress.ip_address(host_low)
+                    if _is_blocked_ip(str(ip_obj)):
+                        raise SecurityViolationError(f"Restricted IP literal '{host_low}'")
+                except ValueError:
+                    pass
 
     async def probe_l1(self) -> ProbeResult:
         """L1 GET /health ONLY (0 cr; auth_verified=True on HTTP 200)."""
@@ -205,45 +275,57 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         live_estimate: bool = False,
     ) -> CostEstimate:
         _ = live_estimate
-        workflow = req.provider_params.get("workflow")
-        if workflow is not None:
-            if not isinstance(workflow, Mapping):
-                raise SecurityViolationError("provider_params.workflow must be a JSON object")
-            validate_comfyui_workflow_single_batch(workflow)
+        self.validate_request(req)
         return self._estimate_from_rate_card(req)
 
     async def submit_job(self, req: VideoGenRequest) -> SubmittedJob:
         """Validate ComfyUI single-batch workflow, then submit non-idempotent POST /run."""
         if not self.get_api_key():
             raise RuntimeError("RunPod API key is not configured")
+        self.validate_request(req)
 
         workflow = req.provider_params.get("workflow")
         workflow_hash = ""
-        if workflow is not None:
-            if not isinstance(workflow, Mapping):
-                raise SecurityViolationError("provider_params.workflow must be a JSON object")
+        if workflow is not None and isinstance(workflow, Mapping):
             workflow_hash = validate_comfyui_workflow_single_batch(workflow)
 
-        raw_exec_dl = int(
-            req.provider_params.get("execution_deadline_s", RUNPOD_MIN_EXECUTION_DEADLINE_S)
-        )
-        exec_deadline_s = max(
-            RUNPOD_MIN_EXECUTION_DEADLINE_S,
-            min(RUNPOD_MAX_EXECUTION_DEADLINE_S, raw_exec_dl),
-        )
+        exec_deadline_s = self._parse_execution_deadline_s(req)
 
         model_id = self._resolve_model_id(req)
+        input_payload: dict[str, Any] = {
+            "workflow": dict(workflow) if isinstance(workflow, Mapping) else {},
+            "mode": req.mode,
+            "prompt": req.prompt,
+            "negative_prompt": req.negative_prompt,
+            "duration_sec": req.duration_sec,
+            "width": req.width,
+            "height": req.height,
+            "fps": req.fps,
+            "seed": req.seed,
+        }
+        if req.conditioning:
+            input_payload["conditioning"] = [
+                {
+                    "role": c.role,
+                    "ref": c.ref,
+                    "mime_type": c.mime_type,
+                    **({"weight": c.weight} if c.weight is not None else {}),
+                }
+                for c in req.conditioning
+            ]
+            for cond in req.conditioning:
+                if cond.role == "source_video":
+                    input_payload.setdefault("source_video_url", cond.ref)
+                elif cond.role in {"first_frame", "reference_image"}:
+                    input_payload.setdefault("image_url", cond.ref)
+                elif cond.role == "last_frame":
+                    input_payload.setdefault("tail_image_url", cond.ref)
+
         payload: dict[str, Any] = {
-            "input": {
-                "workflow": dict(workflow) if isinstance(workflow, Mapping) else {},
-                "prompt": req.prompt,
-                "negative_prompt": req.negative_prompt,
-                "duration_sec": req.duration_sec,
-                "width": req.width,
-                "height": req.height,
-                "fps": req.fps,
-                "seed": req.seed,
-            }
+            "input": input_payload,
+            "policy": {
+                "executionTimeout": exec_deadline_s * 1000,
+            },
         }
         resp = await self._request_control_plane(
             "POST",
@@ -321,7 +403,7 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             try:
                 exec_sec = Decimal(str(body["executionTime"])) / Decimal("1000")
                 gpu_rate = Decimal(str(self._config.extra.get("gpu_usd_per_sec", "0.0005")))
-                if exec_sec > 0 and gpu_rate > 0:
+                if exec_sec.is_finite() and gpu_rate.is_finite() and exec_sec > 0 and gpu_rate > 0:
                     actual_usd = (exec_sec * gpu_rate).quantize(Decimal("0.000001"))
             except InvalidOperation:
                 actual_usd = None

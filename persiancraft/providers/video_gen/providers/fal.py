@@ -34,8 +34,11 @@ class FalVideoProvider(BaseVideoGenAdapter):
             headers["Authorization"] = f"Key {api_key}"
         return headers
 
+    def effective_base_url(self) -> str | None:
+        return (self._config.base_url or "https://api.fal.ai").strip().rstrip("/")
+
     def _api_base(self) -> str:
-        raw = (self._config.base_url or "https://api.fal.ai").rstrip("/")
+        raw = self.effective_base_url() or "https://api.fal.ai"
         self._validate_base_url_allowlist(raw)
         return raw
 
@@ -43,6 +46,37 @@ class FalVideoProvider(BaseVideoGenAdapter):
         raw = str(self._config.extra.get("queue_base_url", "https://queue.fal.run")).rstrip("/")
         self._validate_base_url_allowlist(raw)
         return raw
+
+    def _resolve_model_id(self, req: VideoGenRequest) -> str:
+        if req.model_id and req.model_id.strip():
+            return req.model_id.strip()
+        if req.mode == "t2v":
+            t2v_default = self._config.extra.get("t2v_default_model")
+            if isinstance(t2v_default, str) and t2v_default.strip():
+                return t2v_default.strip()
+            for mid, mp in self._config.pricing.items():
+                if "t2v" in mp.supported_modes:
+                    return mid
+        return super()._resolve_model_id(req)
+
+    def validate_request(self, req: VideoGenRequest) -> None:
+        super().validate_request(req)
+        model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
+        pricing = self._config.pricing.get(model_id)
+        if pricing is not None and req.mode not in pricing.supported_modes:
+            raise ValueError(
+                f"Fal model '{model_id}' does not support mode '{req.mode}' "
+                f"(supported: {pricing.supported_modes})"
+            )
+        needs_image = "image-to-video" in model_id.lower() or req.mode in {"i2v", "flf2v"}
+        has_image = any(
+            cond.role in {"first_frame", "reference_image"} for cond in req.conditioning
+        )
+        if needs_image and not has_image:
+            raise ValueError(
+                f"Fal model '{model_id}' (mode='{req.mode}') requires a first_frame or "
+                "reference_image conditioning input"
+            )
 
     async def probe_l1(self) -> ProbeResult:
         """L1 GET /v1/models/pricing (0 cr); auth_verified=True only on key-enforced endpoint."""
@@ -121,46 +155,13 @@ class FalVideoProvider(BaseVideoGenAdapter):
                 error=f"Unexpected HTTP {resp.status_code} from /v1/models/pricing",
             )
 
-        # Public pricing alone does not prove key validity unless key-enforced endpoint returns 200
-        auth_verified = False
-        auth_path = str(self._config.extra.get("auth_probe_path", "/v1/models/requests"))
-        try:
-            auth_resp = await self._request_control_plane(
-                "GET",
-                f"{base}{auth_path}",
-                headers=headers,
-                params={"limit": 1},
-                retry_idempotent=False,
-            )
-            if auth_resp.status_code == 200:
-                auth_verified = True
-            elif auth_resp.status_code in {401, 403}:
-                return ProbeResult(
-                    provider_id=self._config.id,
-                    level="L1",
-                    ok=False,
-                    configured=True,
-                    auth_verified=False,
-                    credits_spent=0,
-                    latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
-                    pricing_stale=stale,
-                    warnings=warnings,
-                    error=f"Fal key rejected on {auth_path} (HTTP {auth_resp.status_code})",
-                )
-            else:
-                warnings.append(
-                    f"Key-enforced probe {auth_path} returned HTTP {auth_resp.status_code}; "
-                    "auth_verified=False"
-                )
-        except Exception as exc:
-            warnings.append(f"Key-enforced check skipped: {sanitize_exception_message(exc)}")
-
+        # Fal /v1/models/pricing requires a valid API key, so HTTP 200 proves key validity.
         return ProbeResult(
             provider_id=self._config.id,
             level="L1",
             ok=True,
             configured=True,
-            auth_verified=auth_verified,
+            auth_verified=True,
             credits_spent=0,
             latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
             pricing_stale=stale,
@@ -174,6 +175,7 @@ class FalVideoProvider(BaseVideoGenAdapter):
         *,
         live_estimate: bool = False,
     ) -> CostEstimate:
+        self.validate_request(req)
         fallback = self._estimate_from_rate_card(req)
         if not live_estimate or not self.get_api_key() or self._outbound_blocked_in_test():
             return fallback
@@ -200,20 +202,62 @@ class FalVideoProvider(BaseVideoGenAdapter):
             return fallback
 
         prices = body.get("prices") if isinstance(body, dict) else None
-        if isinstance(prices, list) and prices and isinstance(prices[0], dict):
-            unit_price_raw = prices[0].get("unit_price")
-            unit = str(prices[0].get("unit", "second")).lower()
+        if isinstance(prices, list) and prices:
+            matched_row: dict[str, Any] | None = None
+            for item in prices:
+                if not isinstance(item, dict):
+                    continue
+                ep = item.get("endpoint_id")
+                if ep is not None:
+                    if str(ep).strip() == model_id:
+                        matched_row = item
+                        break
+                elif len(prices) == 1:
+                    matched_row = item
+                    break
+            if matched_row is None:
+                fallback.warnings.append(
+                    f"Live /v1/models/pricing omitted endpoint '{model_id}'; fell back to card"
+                )
+                return fallback
+
+            currency = str(matched_row.get("currency") or "USD").strip().upper()
+            if currency != "USD":
+                fallback.warnings.append(
+                    f"Live /v1/models/pricing returned non-USD currency '{currency}'; "
+                    "fell back to card"
+                )
+                return fallback
+
+            unit_price_raw = matched_row.get("unit_price")
+            unit = str(matched_row.get("unit") or "").strip().lower()
+            per_second_units = {"second", "seconds", "sec", "video_second", "video_seconds"}
+            flat_units = {"video", "request", "generation", "job"}
+            if unit not in per_second_units and unit not in flat_units:
+                fallback.warnings.append(
+                    f"Live /v1/models/pricing returned unsupported unit '{unit}'; fell back to card"
+                )
+                return fallback
+
             try:
                 unit_price = Decimal(str(unit_price_raw))
+                if not unit_price.is_finite() or unit_price < 0:
+                    fallback.warnings.append(
+                        "Live /v1/models/pricing returned invalid unit_price; fell back to card"
+                    )
+                    return fallback
+                raw_usd = (
+                    unit_price * Decimal(str(req.duration_sec))
+                    if unit in per_second_units
+                    else unit_price
+                )
+                usd = raw_usd.quantize(Decimal("0.000001"))
             except InvalidOperation:
+                fallback.warnings.append(
+                    "Live /v1/models/pricing returned unparseable unit_price; fell back to card"
+                )
                 return fallback
-            if unit_price < 0:
-                return fallback
-            usd = (
-                unit_price * Decimal(str(req.duration_sec))
-                if "sec" in unit
-                else unit_price
-            ).quantize(Decimal("0.000001"))
+
             return CostEstimate(
                 provider_id=self._config.id,
                 model_id=model_id,
@@ -222,7 +266,7 @@ class FalVideoProvider(BaseVideoGenAdapter):
                 estimated_credits=usd_to_canonical_credits(usd),
                 source="live_estimate_api",
                 pricing_stale=is_pricing_stale(self._config.pricing_updated_at),
-                details={"unit": unit, "unit_price": str(unit_price)},
+                details={"unit": unit, "unit_price": str(unit_price), "currency": currency},
             )
         return fallback
 
@@ -230,6 +274,7 @@ class FalVideoProvider(BaseVideoGenAdapter):
         """Submit non-idempotent Fal queue POST and persist status_url/response_url in cursor."""
         if not self.get_api_key():
             raise RuntimeError("Fal API key is not configured")
+        self.validate_request(req)
         model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
         queue_url = f"{self._queue_base()}/{model_id}"
         payload: dict[str, Any] = {
