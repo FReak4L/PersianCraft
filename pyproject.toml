@@ -24,6 +24,11 @@ dev = [
 mcp = [
     "fastmcp>=4.2.9,<5.0.0",
 ]
+cutaway = [
+    "skia-python>=144.1",
+    "skia-harfbuzz>=0.1.0",
+    "pictex>=0.1.0",
+]
 
 [project.scripts]
 persiancraft = "persiancraft.cli:main"

@@ -1432,6 +1432,8 @@ export function parseCliArgs(argv) {
   let bundlePath = "";
   let outputPath = "";
   let dryRun = false;
+  let transparent = false;
+  let explicitFrameFormat = false;
   let port = 0;
   let profile = "6gb_studio";
   let audioOverride = null;
@@ -1451,6 +1453,8 @@ export function parseCliArgs(argv) {
       outputPath = argv[++i];
     } else if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--transparent") {
+      transparent = true;
     } else if (arg === "--port" && i + 1 < argv.length) {
       port = Number(argv[++i]);
     } else if (arg === "--profile" && i + 1 < argv.length) {
@@ -1462,6 +1466,7 @@ export function parseCliArgs(argv) {
     } else if (arg === "--audio-copy-verified") {
       audioCopyVerified = true;
     } else if (arg === "--frame-format" && i + 1 < argv.length) {
+      explicitFrameFormat = true;
       rawFrameFormat = argv[++i];
     } else if (arg === "--jpeg-quality" && i + 1 < argv.length) {
       rawJpegQuality = argv[++i];
@@ -1489,6 +1494,9 @@ export function parseCliArgs(argv) {
     throw new Error("Cannot combine --preview-frames and --contact-sheet in the same invocation");
   }
 
+  if (transparent && !explicitFrameFormat) {
+    rawFrameFormat = "png";
+  }
   const frameFormat = resolveFrameFormat(rawFrameFormat);
   const jpegQuality = resolveJpegQuality(rawJpegQuality);
   const preset = resolveX264Preset(profile, rawPreset);
@@ -1499,6 +1507,7 @@ export function parseCliArgs(argv) {
     bundlePath,
     outputPath,
     dryRun,
+    transparent,
     port,
     profile,
     audioOverride,
@@ -1783,6 +1792,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       deviceScaleFactor: 1,
       mobile: false,
     });
+    if (cli.transparent) {
+      await cdp.send("Emulation.setDefaultBackgroundColorOverride", {
+        color: { r: 0, g: 0, b: 0, a: 0 },
+      });
+    }
     const captureState = { useBeginFrame: true };
     try {
       await cdp.send("HeadlessExperimental.enable");
@@ -1820,6 +1834,13 @@ export async function runCli(argv = process.argv.slice(2)) {
       `window.__PERSIANCRAFT_LOAD__(${bundleJsonLiteral})`,
       "__PERSIANCRAFT_LOAD__",
     );
+    if (cli.transparent) {
+      await runStageExpression(
+        cdp,
+        'document.documentElement.style.background = "transparent"; document.body.style.background = "transparent";',
+        "set transparent stage background",
+      );
+    }
 
     const frameIntervalMs = 1000 / validated.fps;
     const baseTicksMs = Date.now();

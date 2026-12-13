@@ -52,16 +52,17 @@ All scenes run inside the single seekable Chrome CDP stage (`__PERSIANCRAFT_SEEK
 | `comic_drama` | Illustrated storytelling | Multi-panel framed ink artwork with dramatic speech beats |
 | `product_showcase` | E-commerce & launch reels | Hero product plate, spec badges, and Persian pricing card |
 
-### 3. 8 `ThemePackV2` Niches & 5 Declarative Genre Capsules
+### 3. 9 `ThemePackV2` Niches & 6 Declarative Genre Capsules
 
 `persiancraft/core/themes.py` validates W3C DTCG v2.0 packs and automatically upcasts v1.0 packs into strict `--sc-*` CSS custom properties with CSS-injection guards.
 
-- **8 Style Packs (`config/style_packs/*.json`):** `blueprint_puppet`, `cutaway`, `editorial_noir_gold`, `fintech_terminal`, `manhwa_ink_comic`, `retro_desk`, `swiss_minimal_paper`, `terminal_obsidian`.
-- **5 Genre Capsules (`config/genre_capsules/*.json`):**
+- **9 Style Packs (`config/style_packs/*.json`):** `blueprint_puppet`, `cutaway`, `cutaway_studio`, `editorial_noir_gold`, `fintech_terminal`, `manhwa_ink_comic`, `retro_desk`, `swiss_minimal_paper`, `terminal_obsidian`.
+- **6 Genre Capsules (`config/genre_capsules/*.json`):**
 
 | Capsule ID | Default Style Pack | Default Aspect | Default Use Case |
 | :--- | :--- | :--- | :--- |
 | `persian_explainer` | `blueprint_puppet` | `9:16` | Persian whiteboard & technical Shorts explainers |
+| `cutaway_explainer` | `cutaway_studio` | `9:16` | Mechanical & engineering 3D cutaway explainers |
 | `finance_data` | `fintech_terminal` | `16:9` | Macro, crypto, and quantitative data briefings |
 | `editorial_news` | `editorial_noir_gold` | `9:16` | High-contrast editorial news dispatches & essays |
 | `comic_story` | `manhwa_ink_comic` | `9:16` | Illustrated comic-drama storytelling |

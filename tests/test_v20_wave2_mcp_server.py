@@ -370,11 +370,11 @@ async def test_full_agentic_workflow_end_to_end(
         assert cloned["project_id"] == "proj_mcp_json_clone"
         assert cloned["beat_count"] == 2
 
-        # Step 10a: catalog_list returns 8 themes, 5 capsules, 10 scenes, 5 tones, and plugins
+        # Step 10a: catalog_list returns 9 themes, 6 capsules, 10 scenes, 5 tones, and plugins
         catalog = await toolset.catalog_list(kind="all")
         assert catalog["ok"] is True
-        assert len(catalog["themes"]) == 8
-        assert len(catalog["capsules"]) == 5
+        assert len(catalog["themes"]) == 9
+        assert len(catalog["capsules"]) == 6
         assert len(catalog["scenes"]) == 10
         assert len(catalog["tones"]) == 5
         assert len(catalog["plugins"]) >= 9
@@ -382,7 +382,7 @@ async def test_full_agentic_workflow_end_to_end(
         caps_only = await toolset.catalog_list(kind="capsules")
         assert caps_only["ok"] is True
         assert set(caps_only.keys()) == {"ok", "kind", "capsules"}
-        assert len(caps_only["capsules"]) == 5
+        assert len(caps_only["capsules"]) == 6
 
         # Step 10b: studio_health returns ok=True and live telemetry
         health = await toolset.studio_health()

@@ -1676,7 +1676,7 @@ class ParsiNormTtsVerbalizer:
             out,
         )
 
-        # 6. Number + measurement unit (9mm, 120km/h, 16GB, 100ms, 48kHz, 1080px)
+        # 6. Number + measurement unit (5mm, 120km/h, 16GB, 100ms, 48kHz, 1080px)
         out = _NUM_UNIT_RE.sub(
             lambda m: (
                 f"{persian_number_to_words(m.group(1))} "
