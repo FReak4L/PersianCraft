@@ -261,7 +261,8 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
     custom_data = json.loads(anc_custom.read_text(encoding="utf-8"))
     assert custom_data["frames"][0]["anchors"][0]["id"] == "a1"
 
-    # 2. plate_bridge: Path manifest, queued->failed release, and poll exception -> UNKNOWN_OUTCOME
+    # 2. plate_bridge: Path manifest, failed without zero-spend -> UNKNOWN_OUTCOME,
+    #    failed with confirmed $0 -> RELEASED, and poll timeout -> UNKNOWN_OUTCOME
     monkeypatch.setenv("JENCA_API_KEY", "test-jenca-err-" + "00000000")
     cfg = isolated_settings(tmp_path / "pb_err")
     container = build_container(cfg)
@@ -324,19 +325,78 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
             poll_base_s=0.005,
             heartbeat_interval_s=0.001,
         )
-        with pytest.raises(RuntimeError, match="ended with status 'failed'"):
+        with pytest.raises(RuntimeError, match="ended with status 'failed'.*UNKNOWN_OUTCOME"):
             await materialize_shot_manifest_plates(manifest_file, container, opts)
         # Local image was uploaded via /v1/media/upload and derived seed was forwarded
         assert uploaded_count[0] == 1
         assert len(seen_submit_payloads) == 1
         assert seen_submit_payloads[0]["image_refs"] == ["https://cdn.jenca.ai/uploads/ref1.png"]
         assert isinstance(seen_submit_payloads[0]["seed"], int)
-        # Failed job released credits cleanly -> 0 used
+        # Failed job without zero-spend confirmation fails closed to UNKNOWN_OUTCOME
         used_fail = container.ledger.project_spent_or_reserved(
             "proj-fail", spend_category="video_gen"
         )
-        assert used_fail == 0
+        assert used_fail > 0
+        with container.db.read_connection() as conn:
+            fail_rows = conn.execute(
+                "SELECT status, est_credits FROM credit_ledger WHERE project_id = ?",
+                ("proj-fail",),
+            ).fetchall()
+        assert len(fail_rows) == 1
+        assert fail_rows[0]["status"] == "UNKNOWN_OUTCOME"
+        assert used_fail == fail_rows[0]["est_credits"]
         await c_fail.aclose()
+
+        # Confirmed zero-spend terminal failure releases credits cleanly -> 0 used
+        c_fail_zero = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(202, json={"job_id": "jc-fail-zero-1"})
+                if r.method == "POST"
+                else httpx.Response(
+                    200,
+                    json={"status": "failed", "actual_cost_usd": "0", "error": "oom"},
+                )
+            )
+        )
+        jenca.set_http_client(c_fail_zero, allow_in_test=True)  # type: ignore[attr-defined]
+        opts_fail_zero = PlateBridgeOptions(
+            project_id="proj-fail-zero",
+            output_dir=tmp_path / "out_fail_zero",
+            run_qa=False,
+            poll_base_s=0.005,
+            heartbeat_interval_s=0.001,
+        )
+        with pytest.raises(RuntimeError, match="ended with status 'failed': oom"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "err_zero_test",
+                    "fps": 30,
+                    "resolution": [1920, 1080],
+                    "shots": [
+                        {
+                            "id": "s_fail_zero",
+                            "duration_s": 2.0,
+                            "provider_id": "jenca",
+                            "prompt": "test confirmed zero fail",
+                        }
+                    ],
+                },
+                container,
+                opts_fail_zero,
+            )
+        assert (
+            container.ledger.project_spent_or_reserved(
+                "proj-fail-zero", spend_category="video_gen"
+            )
+            == 0
+        )
+        with container.db.read_connection() as conn:
+            zero_rows = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                ("proj-fail-zero",),
+            ).fetchall()
+        assert len(zero_rows) == 1 and zero_rows[0]["status"] == "RELEASED"
+        await c_fail_zero.aclose()
 
         # Poll timeout -> fails closed to UNKNOWN_OUTCOME (counts toward video_gen cap!)
         c_hang = httpx.AsyncClient(

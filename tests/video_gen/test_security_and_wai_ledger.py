@@ -196,25 +196,33 @@ def test_systemd_credential_validation_and_httpcore_logger_filter(
     cred_dir = tmp_path / "creds"
     cred_dir.mkdir()
     (cred_dir / "jenca_api_key").write_text("cred_jenca_super_secret\n", encoding="utf-8")
+    (tmp_path / "jenca_api_key").write_text("traversal_secret\n", encoding="utf-8")
+    (cred_dir / "Bad-Name").write_text("invalid_name_secret\n", encoding="utf-8")
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
     monkeypatch.setenv("JENCA_API_KEY", "env_fallback_secret")
 
     assert _read_systemd_credential("jenca_api_key") == "cred_jenca_super_secret"
-    # Reject traversal or invalid chars
+    # Reject traversal or invalid chars even when target files exist on disk
     assert _read_systemd_credential("../jenca_api_key") is None
     assert _read_systemd_credential("Bad-Name") is None
 
     cfg = isolated_settings(tmp_path)
     assert cfg.get_provider_api_key("jenca", "JENCA_API_KEY") == "cred_jenca_super_secret"
 
-    container = build_container(cfg)
+    httpcore_logger = logging.getLogger("httpcore")
+    orig_filters = list(httpcore_logger.filters)
+    httpcore_logger.filters[:] = []
+    container = None
     try:
-        httpcore_logger = logging.getLogger("httpcore")
+        assert not any(isinstance(f, SecretRedactingFilter) for f in httpcore_logger.filters)
+        container = build_container(cfg)
         assert any(isinstance(f, SecretRedactingFilter) for f in httpcore_logger.filters)
         # Startup registered video provider secret
         assert "cred_jenca_super_secret" not in redact_secrets("msg cred_jenca_super_secret")
     finally:
-        asyncio.run(container.aclose())
+        httpcore_logger.filters[:] = orig_filters
+        if container is not None:
+            asyncio.run(container.aclose())
 
 
 def test_canonical_decimal_credits_and_spend_partitioning(tmp_path: Path) -> None:

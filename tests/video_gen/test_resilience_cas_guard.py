@@ -436,24 +436,34 @@ async def test_goal1_coderabbit_hardening_regressions(
         await c_503.aclose()
 
     # Jenca rejects negative/NaN actual_cost_usd & non-finite live estimate cleanly
-    c_nan = httpx.AsyncClient(
-        transport=httpx.MockTransport(
-            lambda r: httpx.Response(200, json={"estimated_usd": "NaN"})
-            if r.url.path == "/v1/jobs/estimate"
-            else httpx.Response(
-                200,
-                json={
-                    "status": "completed",
-                    "video_url": "https://cdn.jenca.ai/o.mp4",
-                    "actual_cost_usd": "-1.5",
-                },
-            )
+    estimate_post_calls = [0]
+
+    def _nan_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/jobs/estimate" and request.method == "POST":
+            estimate_post_calls[0] += 1
+            return httpx.Response(200, json={"estimated_usd": "NaN"})
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "video_url": "https://cdn.jenca.ai/o.mp4",
+                "actual_cost_usd": "-1.5",
+            },
         )
-    )
+
+    c_nan = httpx.AsyncClient(transport=httpx.MockTransport(_nan_handler))
     try:
         from persiancraft.providers.video_gen.models import SubmittedJob
 
-        j_nan = JencaVideoProvider(cat_valid.providers["jenca"], cfg_bad, http_client=c_nan)
+        jenca_nan_cfg = cat_valid.providers["jenca"].model_copy(
+            update={
+                "extra": {
+                    **cat_valid.providers["jenca"].extra,
+                    "allow_unverified_contract": True,
+                }
+            }
+        )
+        j_nan = JencaVideoProvider(jenca_nan_cfg, cfg_bad, http_client=c_nan)
         j_nan._allow_network_in_test = True
         j_nan._settings = cfg_bad.model_copy(update={})
         # Use env key cleanly via monkeypatch-free config test via poll_job & estimate_l2
@@ -462,7 +472,9 @@ async def test_goal1_coderabbit_hardening_regressions(
             VideoGenRequest(prompt="nan test", mode="t2v", duration_sec=5.0),
             live_estimate=True,
         )
+        assert estimate_post_calls[0] == 1
         assert est_nan.source == "rate_card"
+        assert any("Unparseable live estimate payload" in w for w in est_nan.warnings)
         poll_neg = await j_nan.poll_job(
             SubmittedJob(
                 provider_id="jenca",

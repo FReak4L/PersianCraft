@@ -154,22 +154,15 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         # Drop an UNSETTLED (UNKNOWN_OUTCOME) staged clip under shot_b's REAL computed CAS key
         # to prove unsettled clips are NEVER promoted into CAS during pre-routing recovery!
         from persiancraft.providers.video_gen.cas import compute_video_cas_key as _cvck
-        from persiancraft.providers.video_gen.models import VideoGenRequest as _VGR
 
-        shot_b_model = jenca._resolve_model_id(  # type: ignore[attr-defined]
-            _VGR(prompt=shot_b["prompt"], mode="t2v", duration_sec=2.0)
-        )
+        shot_b_req = pb._build_shot_request(shot_b, width=360, height=640, fps=30)
+        assert shot_b_req.width == 360 and shot_b_req.height == 640
+        assert shot_b_req.aspect_ratio == "360:640"
+        shot_b_model = jenca._resolve_model_id(shot_b_req)  # type: ignore[attr-defined]
         shot_b_key, _ = _cvck(
             provider="jenca",
             model_id=shot_b_model,
-            req=_VGR(
-                prompt=shot_b["prompt"],
-                mode="t2v",
-                duration_sec=2.0,
-                aspect_ratio="9:16",
-                resolution="360x640",
-                fps=30,
-            ),
+            req=shot_b_req,
         )
         unsettled_res = container.ledger.reserve_with_intent(
             "proj-slot", "c" * 64, "jenca", shot_b_model, 100
@@ -194,6 +187,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
             cdn_transport=cdn_ok,
         )
         by_id = {s["shot_id"]: s for s in res_both["shots"]}
+        assert by_id["shot_b"]["cas_key"] == shot_b_key
         assert by_id["shot_a"]["cas_hit"] is True
         assert by_id["shot_a"]["provider_id"] == "jenca"
         assert by_id["shot_b"]["cas_hit"] is False
@@ -206,7 +200,10 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         # 3. Cancelled reserve_with_intent hands release to retained task (survives double-cancel)
         res_started = threading.Event()
         res_release_gate = threading.Event()
+        cleanup_entered = asyncio.Event()
+        cleanup_done = asyncio.Event()
         real_reserve = container.ledger.reserve_with_intent
+        real_cleanup = pb._cleanup_cancelled_reservation
         created_res_ids: list[str] = []
 
         def _blocking_reserve(*args: Any, **kwargs: Any) -> str:
@@ -216,39 +213,57 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
             created_res_ids.append(rid)
             return rid
 
+        async def _spy_cleanup(*args: Any, **kwargs: Any) -> None:
+            cleanup_entered.set()
+            try:
+                await real_cleanup(*args, **kwargs)
+            finally:
+                cleanup_done.set()
+
         monkeypatch.setattr(container.ledger, "reserve_with_intent", _blocking_reserve)
-        task_res = asyncio.create_task(
-            materialize_shot_manifest_plates(
-                {
-                    "subject_id": "cancel_res",
-                    "fps": 30,
-                    "resolution": [360, 640],
-                    "shots": [
-                        {
-                            "id": "s_cancel_res",
-                            "duration_s": 2.0,
-                            "provider_id": "jenca",
-                            "prompt": "cancel during reserve",
-                        }
-                    ],
-                },
-                container,
-                PlateBridgeOptions(
-                    project_id="proj-cancel-res",
-                    output_dir=tmp_path / "out_cancel_res",
-                    run_qa=False,
-                ),
+        monkeypatch.setattr(pb, "_cleanup_cancelled_reservation", _spy_cleanup)
+        try:
+            task_res = asyncio.create_task(
+                materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "cancel_res",
+                        "fps": 30,
+                        "resolution": [360, 640],
+                        "shots": [
+                            {
+                                "id": "s_cancel_res",
+                                "duration_s": 2.0,
+                                "provider_id": "jenca",
+                                "prompt": "cancel during reserve",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-cancel-res",
+                        output_dir=tmp_path / "out_cancel_res",
+                        run_qa=False,
+                    ),
+                )
             )
-        )
-        await _wait_event_or_fail(res_started, task_res)
-        task_res.cancel()
-        task_res.cancel()  # double cancel
-        with pytest.raises(asyncio.CancelledError):
-            await task_res
-        res_release_gate.set()
-        if pb._RETAINED_CLEANUP_TASKS:
-            await asyncio.gather(*list(pb._RETAINED_CLEANUP_TASKS))
-        monkeypatch.setattr(container.ledger, "reserve_with_intent", real_reserve)
+            await _wait_event_or_fail(res_started, task_res)
+            task_res.cancel()
+            await asyncio.wait_for(cleanup_entered.wait(), timeout=5.0)
+            if not task_res.done():
+                task_res.cancel()  # second cancel after cancellation handling started
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task_res, timeout=2.0)
+            # Caller exited without waiting for the blocked reserve worker
+            assert not res_release_gate.is_set()
+            assert len(created_res_ids) == 0
+            res_release_gate.set()
+            await asyncio.wait_for(cleanup_done.wait(), timeout=5.0)
+            if pb._RETAINED_CLEANUP_TASKS:
+                await asyncio.gather(*list(pb._RETAINED_CLEANUP_TASKS))
+        finally:
+            res_release_gate.set()
+            monkeypatch.setattr(pb, "_cleanup_cancelled_reservation", real_cleanup)
+            monkeypatch.setattr(container.ledger, "reserve_with_intent", real_reserve)
         assert len(created_res_ids) == 1
         row_rel = container.ledger.get_reservation(created_res_ids[0])
         assert row_rel is not None and row_rel["status"] == "RELEASED"
@@ -371,46 +386,55 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         # 6. Cancelled normalize_video_plate cleans up staged file AFTER worker finishes
         norm_started = threading.Event()
         norm_gate = threading.Event()
+        norm_written = threading.Event()
         real_norm = pb.normalize_video_plate
 
         def _slow_norm(src_p: Path, dst_p: Path, **kwargs: Any) -> Path:
             norm_started.set()
             norm_gate.wait(timeout=5.0)
             dst_p.write_bytes(moving_bytes)
+            norm_written.set()
             return dst_p
 
         monkeypatch.setattr(pb, "normalize_video_plate", _slow_norm)
         out_norm_cancel = tmp_path / "out_norm_cancel"
-        task_norm = asyncio.create_task(
-            materialize_shot_manifest_plates(
-                {
-                    "subject_id": "norm_cancel",
-                    "fps": 30,
-                    "resolution": [360, 640],
-                    "shots": [
-                        {
-                            "id": "s_nc",
-                            "duration_s": 2.0,
-                            "provider_id": "blender_local",
-                            "source_video": str(moving_src),
-                            "prompt": "cancel during normalize",
-                        }
-                    ],
-                },
-                container,
-                PlateBridgeOptions(
-                    project_id="proj-nc", output_dir=out_norm_cancel, run_qa=True
-                ),
+        try:
+            task_norm = asyncio.create_task(
+                materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "norm_cancel",
+                        "fps": 30,
+                        "resolution": [360, 640],
+                        "shots": [
+                            {
+                                "id": "s_nc",
+                                "duration_s": 2.0,
+                                "provider_id": "blender_local",
+                                "source_video": str(moving_src),
+                                "prompt": "cancel during normalize",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-nc", output_dir=out_norm_cancel, run_qa=True
+                    ),
+                )
             )
-        )
-        await _wait_event_or_fail(norm_started, task_norm)
-        task_norm.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task_norm
-        norm_gate.set()
-        if pb._RETAINED_CLEANUP_TASKS:
-            await asyncio.gather(*list(pb._RETAINED_CLEANUP_TASKS))
-        monkeypatch.setattr(pb, "normalize_video_plate", real_norm)
+            await _wait_event_or_fail(norm_started, task_norm)
+            task_norm.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task_norm
+            pending_norm_cleanup = list(pb._RETAINED_CLEANUP_TASKS)
+            norm_gate.set()
+            assert await asyncio.to_thread(norm_written.wait, 5.0)
+            if pending_norm_cleanup:
+                await asyncio.gather(*pending_norm_cleanup)
+            if pb._RETAINED_CLEANUP_TASKS:
+                await asyncio.gather(*list(pb._RETAINED_CLEANUP_TASKS))
+        finally:
+            norm_gate.set()
+            monkeypatch.setattr(pb, "normalize_video_plate", real_norm)
         assert not list(out_norm_cancel.glob("*.qa_staged*"))
         assert not (out_norm_cancel / "s_nc.mp4").exists()
 

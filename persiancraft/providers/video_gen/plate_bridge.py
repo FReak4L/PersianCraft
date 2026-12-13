@@ -1198,14 +1198,12 @@ async def materialize_shot_manifest_plates(
                                 poll_res.actual_cost_usd is not None
                                 and poll_res.actual_cost_usd == Decimal("0")
                             )
-                            if reported_credits is not None or (
-                                poll_res.status == "cancelled" and not confirmed_zero_spend
-                            ):
+                            if not confirmed_zero_spend:
                                 reason_str = (
                                     f"terminal_{poll_res.status}_with_reported_cost:"
                                     f"{poll_res.actual_cost_usd}"
                                     if reported_credits is not None
-                                    else "terminal_cancelled_without_zero_spend_evidence"
+                                    else f"terminal_{poll_res.status}_without_zero_spend_evidence"
                                 )
                                 await _record_unknown_outcome_shielded(
                                     container,

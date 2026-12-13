@@ -1520,7 +1520,7 @@ def _eval_c2pa_v21_eu_art50_and_youtube_rmw(
     existing = dict(inp.get("existing_youtube_status", {}))
     snapshot = dict(existing)
     merged = build_youtube_status_update_payload(existing, contains_synthetic_media=True)
-    if existing != snapshot or "containsSyntheticMedia" in existing:
+    if existing != snapshot:
         return False, "build_youtube_status_update_payload mutated input existing_status dict"
 
     for field in exp.get("preserved_youtube_fields", []):

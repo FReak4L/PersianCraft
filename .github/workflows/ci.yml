@@ -43,10 +43,18 @@ jobs:
         run: uv sync --locked --python 3.12 --extra dev
 
       - name: Ensure FFmpeg & Vazirmatn font are installed for media QA & scoped coverage
+        shell: bash
         run: |
+          pkgs=()
           if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            pkgs+=(ffmpeg)
+          fi
+          if ! dpkg -s fonts-vazirmatn >/dev/null 2>&1 && ! (command -v fc-list >/dev/null 2>&1 && fc-list : family | grep -i vazirmatn >/dev/null); then
+            pkgs+=(fonts-vazirmatn)
+          fi
+          if [ "${#pkgs[@]}" -gt 0 ]; then
             sudo apt-get update -qq
-            sudo apt-get install -y -qq ffmpeg fonts-vazirmatn
+            sudo apt-get install -y -qq "${pkgs[@]}"
           fi
           ffmpeg -version | head -n 1
 
