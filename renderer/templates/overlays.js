@@ -1288,19 +1288,8 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
       const words = Array.isArray(timeline?.words) ? timeline.words : [];
 
       if (words.length > 0) {
-        const activeIdx = findActiveWordIndex(timeline, timeMs);
         const chunkSize = Math.max(1, Number(props.max_words_per_chunk || 3));
-
-        let anchorIdx = activeIdx;
-        if (anchorIdx < 0) {
-          // Find the most recent spoken word so captions stay steady between brief pauses
-          for (let i = words.length - 1; i >= 0; i -= 1) {
-            if (Number(words[i].start_ms ?? 0) <= timeMs) {
-              anchorIdx = i;
-              break;
-            }
-          }
-        }
+        const { activeIdx, anchorIdx } = getActiveCaptionAnchorIdx(words, timeMs, timeline);
 
         if (anchorIdx >= 0) {
           const chunks = computeCaptionChunks(words, chunkSize);
@@ -1472,6 +1461,62 @@ function clearChildren(rootEl) {
   }
 }
 
+function getActiveCaptionAnchorIdx(words, timeMs, timeline) {
+  const activeIdx = findActiveWordIndex(timeline, timeMs);
+  let anchorIdx = activeIdx;
+  if (anchorIdx < 0) {
+    // Find the most recent spoken word so captions stay steady between brief pauses
+    for (let i = words.length - 1; i >= 0; i -= 1) {
+      if (Number(words[i].start_ms ?? 0) <= timeMs) {
+        anchorIdx = i;
+        break;
+      }
+    }
+  }
+  return { activeIdx, anchorIdx };
+}
+
+/**
+ * Return the space-joined display words of the active caption chunk at `timeMs`.
+ *
+ * @param {object | null | undefined} timeline
+ * @param {number} timeMs
+ * @param {number} [chunkSize=3]
+ * @returns {string}
+ */
+export function getActiveCaptionChunkText(timeline, timeMs, chunkSize = 3) {
+  const words = Array.isArray(timeline?.words) ? timeline.words : [];
+  if (words.length === 0) {
+    return "";
+  }
+  const { anchorIdx } = getActiveCaptionAnchorIdx(words, timeMs, timeline);
+  if (anchorIdx < 0) {
+    return "";
+  }
+  const chunks = computeCaptionChunks(words, Math.max(1, Number(chunkSize || 3)));
+  const activeChunk =
+    chunks.find((c) => anchorIdx >= c.start && anchorIdx < c.end) ||
+    chunks[chunks.length - 1];
+  const parts = [];
+  for (let wi = activeChunk.start; wi < activeChunk.end; wi += 1) {
+    const w = words[wi];
+    const txt = String(w?.display_word || w?.word || "").trim();
+    if (txt) {
+      parts.push(txt);
+    }
+  }
+  return parts.join(" ");
+}
+
+function normalizeCaptionCompareText(text) {
+  return String(text || "")
+    .replace(/\[[^\]]+\]/g, " ")
+    .replace(/[\u064B-\u065F\u0670]/g, "")
+    .replace(/[،؛؟.!,?:;«»"'()[\]{}]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
 /**
  * Render all active layers of `CompositionGraphV1` into `rootEl` at `timeMs`.
  *
@@ -1479,13 +1524,18 @@ function clearChildren(rootEl) {
  * @param {object} graph
  * @param {number} timeMs
  * @param {object | null} [timeline=null]
+ * @param {object} [options]
+ * @param {boolean} [options.suppressSystemCaptions=false]
+ * @param {string} [options.suppressCaptionText=""]
  * @returns {{ renderedIds: string[], count: number }}
  */
-export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null) {
+export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, options = {}) {
   if (!rootEl) {
     throw new TypeError("rootEl is required");
   }
   clearChildren(rootEl);
+
+  const suppressSystemCaptions = Boolean(options?.suppressSystemCaptions);
 
   const layers = Array.isArray(graph?.layers) ? graph.layers : [];
   const doc = rootEl.ownerDocument || (typeof document !== "undefined" ? document : null);
@@ -1510,6 +1560,31 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null) 
 
   for (const layer of ordered) {
     if (!isLayerVisibleAt(layer, timeMs)) {
+      continue;
+    }
+    let shouldSkipSystemCaptions = false;
+    if (
+      suppressSystemCaptions &&
+      String(layer.id || "") === "system_rtl_captions" &&
+      (!layer.source || layer.source === "system")
+    ) {
+      const chunkSize = Math.max(1, Number(layer.props?.max_words_per_chunk || 3));
+      const normHeadline = normalizeCaptionCompareText(options?.suppressCaptionText);
+      const activeText =
+        Array.isArray(timeline?.words) && timeline.words.length > 0 && normHeadline
+          ? getActiveCaptionChunkText(timeline, timeMs, chunkSize)
+          : "";
+      const normActive = normalizeCaptionCompareText(activeText);
+      if (!normHeadline || !normActive) {
+        shouldSkipSystemCaptions = true;
+      } else {
+        const headlineWords = new Set(normHeadline.split(" ").filter(Boolean));
+        const activeWords = normActive.split(" ").filter(Boolean);
+        shouldSkipSystemCaptions =
+          activeWords.length > 0 && activeWords.every((word) => headlineWords.has(word));
+      }
+    }
+    if (shouldSkipSystemCaptions) {
       continue;
     }
 

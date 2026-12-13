@@ -38,17 +38,32 @@ def _has_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
-def _is_kpi_number(value: Any) -> bool:
+_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫", "01234567890123456789.")
+
+
+def _parse_kpi_number(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
-        return False
+        return None
     if isinstance(value, (int, float)):
-        return math.isfinite(float(value))
+        num = float(value)
+        return num if math.isfinite(num) else None
     if isinstance(value, str) and value.strip():
         try:
-            return math.isfinite(float(value.strip()))
+            num = float(value.strip().translate(_DIGITS))
+            return num if math.isfinite(num) else None
         except ValueError:
-            return False
-    return False
+            return None
+    return None
+
+
+def _is_kpi_number(value: Any) -> bool:
+    return _parse_kpi_number(value) is not None
+
+
+def _active_kpi_operand(props: dict[str, Any]) -> Any:
+    if "target" in props and props["target"] is not None:
+        return props["target"]
+    return props.get("value")
 
 
 def _valid_compare_slot(slot: Any) -> bool:
@@ -95,6 +110,28 @@ def _has_substantive_bars(items: Any) -> bool:
     return False
 
 
+def _normalize_bar_items(items: list[Any]) -> list[Any]:
+    normalized: list[Any] = []
+    changed = False
+    for item in items:
+        if isinstance(item, str):
+            parsed = _parse_kpi_number(item)
+            if parsed is not None:
+                normalized.append(parsed)
+                changed = True
+                continue
+        elif isinstance(item, dict) and isinstance(item.get("value"), str):
+            parsed = _parse_kpi_number(item["value"])
+            if parsed is not None:
+                item_copy = dict(item)
+                item_copy["value"] = parsed
+                normalized.append(item_copy)
+                changed = True
+                continue
+        normalized.append(item)
+    return normalized if changed else items
+
+
 def _has_substantive_code(props: dict[str, Any]) -> bool:
     if _has_text(props.get("code")):
         return True
@@ -108,7 +145,6 @@ def _has_substantive_code(props: dict[str, Any]) -> bool:
     )
 
 
-_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫", "01234567890123456789.")
 _KPI_NUM_RE = re.compile(
     r"(?P<sign>[-+\u2212])?(?P<num>(?:\d{1,3}(?:[,٬_]\d{3})+|\d+)(?:\.(?P<frac>\d+))?(?:[eE][+-]?\d+)?)"
 )
@@ -163,6 +199,9 @@ def normalize_scene_props(scene_type: str, scene_props: dict[str, Any]) -> dict[
                     props[slot] = {"title": str(value).strip()}
                     break
     if scene_type == "data_kpi_chart":
+        for list_key in ("bars", "series"):
+            if isinstance(props.get(list_key), list):
+                props[list_key] = _normalize_bar_items(props[list_key])
         has_list = _has_substantive_bars(props.get("bars")) or _has_substantive_bars(
             props.get("series")
         )
@@ -170,7 +209,7 @@ def normalize_scene_props(scene_type: str, scene_props: dict[str, Any]) -> dict[
             not has_list
             and not props.get("chart_type")
             and not props.get("mode")
-            and (_is_kpi_number(props.get("value")) or _is_kpi_number(props.get("target")))
+            and _is_kpi_number(_active_kpi_operand(props))
         ):
             props["chart_type"] = "kpi_counter"
         has_kpi_key = "kpi_value" in props
@@ -218,6 +257,13 @@ def normalize_scene_props(scene_type: str, scene_props: dict[str, Any]) -> dict[
                             props["prefix"] = combined_prefix
                         if raw_suffix and "suffix" not in props:
                             props["suffix"] = raw_suffix
+        counter_mode = str(props.get("chart_type") or props.get("mode") or "").lower()
+        if counter_mode == "kpi_counter":
+            for num_key in ("target", "value"):
+                if isinstance(props.get(num_key), str):
+                    parsed_num = _parse_kpi_number(props[num_key])
+                    if parsed_num is not None:
+                        props[num_key] = parsed_num
         label = props.get("kpi_label")
         if _has_text(label) and not any(_has_text(props.get(k)) for k in _TEXT_KEYS):
             props["headline"] = str(label).strip()
@@ -241,6 +287,8 @@ def fill_scene_text_defaults(
         return props
     if not any(_has_text(props.get(key)) for key in _TEXT_KEYS):
         props["headline"] = caption
+        if scene_type == "kinetic_typo":
+            props["_headline_from_caption"] = True
     if scene_type == "comic_drama" and not any(
         _has_text(props.get(key)) for key in ("caption", "subtitle")
     ):
@@ -262,7 +310,7 @@ def missing_scene_content(scene_type: str, scene_props: dict[str, Any]) -> str |
     if scene_type == "data_kpi_chart":
         mode = str(props.get("chart_type") or props.get("mode") or "bar_stagger").lower()
         if mode == "kpi_counter":
-            if not (_is_kpi_number(props.get("value")) or _is_kpi_number(props.get("target"))):
+            if not _is_kpi_number(_active_kpi_operand(props)):
                 return "value"
         elif not (
             _has_substantive_bars(props.get("bars"))

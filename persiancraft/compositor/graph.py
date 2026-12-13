@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import stat
 from datetime import datetime
 from functools import lru_cache
@@ -367,6 +369,18 @@ def _clamp_beat_time_window(
     return TimeWindowMs(start_ms=clamped_start, end_ms=clamped_end)
 
 
+def _safe_beat_overlay_base(beat_id: str, layer_id: str) -> str:
+    """Build a `_SAFE_ID_PATTERN`-compliant base overlay ID (<=56 chars for collision suffixes)."""
+    safe_beat = re.sub(r"[^A-Za-z0-9_-]+", "_", beat_id).strip("_") or "beat"
+    safe_layer = re.sub(r"[^A-Za-z0-9_-]+", "_", layer_id).strip("_") or "layer"
+    raw_base = f"{safe_beat}__{safe_layer}"
+    if safe_beat == beat_id and safe_layer == layer_id and len(raw_base) <= 56:
+        return raw_base
+    digest = hashlib.sha256(f"{beat_id}:{layer_id}".encode()).hexdigest()[:8]
+    prefix = raw_base[: 56 - 9].rstrip("_") or "beat"
+    return f"{prefix}_{digest}"
+
+
 class CompositionGraphBuilder:
     """Compiles 5 modular overlay sources into a deterministic safe-zone-validated graph."""
 
@@ -440,23 +454,50 @@ class CompositionGraphBuilder:
                 merged[layer.id] = (layer, "project")
 
         # 4. Per-beat overlays clamped/offset to cumulative [beat_start_ms, beat_end_ms]
+        beat_overlay_keys: dict[tuple[str, str], str] = {}
+        owner_by_key: dict[str, tuple[str, str]] = {}
         cursor_ms = 0
         for beat in spec.beats:
             beat_start_ms = cursor_ms
             beat_end_ms = cursor_ms + beat.target_duration_ms
             for layer in beat.beat_overlays:
+                ownership = (beat.id, layer.id)
                 if not layer.enabled:
-                    merged.pop(layer.id, None)
+                    if ownership in beat_overlay_keys:
+                        allocated_key = beat_overlay_keys.pop(ownership)
+                        owner_by_key.pop(allocated_key, None)
+                        merged.pop(allocated_key, None)
+                    elif layer.id in merged and merged[layer.id][1] != "beat":
+                        merged.pop(layer.id, None)
                     continue
                 clamped_window = _clamp_beat_time_window(
                     layer.time_window, beat_start_ms, beat_end_ms
                 )
                 beat_props = dict(layer.props)
                 beat_props.setdefault("beat_id", beat.id)
+                if ownership in beat_overlay_keys:
+                    target_id = beat_overlay_keys[ownership]
+                elif layer.id not in merged or merged[layer.id][1] != "beat":
+                    target_id = layer.id
+                else:
+                    base_id = _safe_beat_overlay_base(beat.id, layer.id)
+                    candidate = base_id
+                    suffix = 2
+                    while candidate in merged:
+                        suffix_tag = f"_{suffix}"
+                        candidate = f"{base_id[: 64 - len(suffix_tag)]}{suffix_tag}"
+                        suffix += 1
+                    target_id = candidate
+                beat_overlay_keys[ownership] = target_id
+                owner_by_key[target_id] = ownership
                 clamped_layer = layer.model_copy(
-                    update={"time_window": clamped_window, "props": beat_props}
+                    update={
+                        "id": target_id,
+                        "time_window": clamped_window,
+                        "props": beat_props,
+                    }
                 )
-                merged[clamped_layer.id] = (clamped_layer, "beat")
+                merged[target_id] = (clamped_layer, "beat")
             cursor_ms = beat_end_ms
 
         # 5. System RTL captions layer (unless user/brand/project already defined one)

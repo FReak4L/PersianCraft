@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from pydantic import Field, ValidationError
 
 from persiancraft.compositor.graph import resolve_effective_spec
+from persiancraft.compositor.scene_content import SCENE_CONTENT_HINTS
 from persiancraft.core.agent_hints import hint_for
 from persiancraft.core.capsules import REGISTERED_SCENE_TYPES, list_genre_capsules
 from persiancraft.core.container import (
@@ -52,6 +53,7 @@ from persiancraft.core.security import (
 )
 from persiancraft.core.strict_input import prepare_project_input
 from persiancraft.core.themes import list_theme_packs
+from persiancraft.pipeline.media_qa import verify_receipt
 from persiancraft.pipeline.preview_queue import FileQueuePreviewDispatcher
 from persiancraft.pipeline.runner import (
     ModularPipelineRunner,
@@ -80,7 +82,7 @@ MCP_TOKEN_ENV_VAR = "PERSIANCRAFT_MCP_TOKEN"  # noqa: S105
 MIN_MCP_TOKEN_LENGTH = 16
 DEFAULT_MULTI_ASPECT_RATIOS: tuple[AspectRatio, ...] = ("9:16", "16:9", "1:1", "4:5")
 VALID_CATALOG_KINDS: frozenset[str] = frozenset(
-    {"all", "themes", "capsules", "plugins", "tones", "scenes"}
+    {"all", "themes", "capsules", "plugins", "tones", "scenes", "schema"}
 )
 
 FrameFormat = Literal["jpeg", "png"]
@@ -476,8 +478,19 @@ class PersianCraftMcpToolset:
                 "plugin_not_found", str(exc), status_code=404, details=extra
             )
         if isinstance(exc, ValidationError):
+            validation_errors = [
+                {
+                    "field": ".".join(str(part) for part in err.get("loc", ())),
+                    "message": str(err.get("msg", "")),
+                    "type": str(err.get("type", "")),
+                }
+                for err in exc.errors()
+            ]
             return self._error_response(
-                "validation_error", str(exc), status_code=422, details=extra
+                "validation_error",
+                str(exc),
+                status_code=422,
+                details={**extra, "validation_errors": validation_errors},
             )
         if isinstance(exc, (ValueError, FileNotFoundError)):
             return self._error_response("invalid_input", str(exc), status_code=400, details=extra)
@@ -1130,15 +1143,17 @@ class PersianCraftMcpToolset:
     async def catalog_list(
         self,
         *,
-        kind: Literal["all", "themes", "capsules", "plugins", "tones", "scenes"] = "all",
+        kind: Literal["all", "themes", "capsules", "plugins", "tones", "scenes", "schema"] = "all",
     ) -> dict[str, Any]:
-        """List the valid ids you may use: capsules, themes, tones, scenes, plugins.
+        """List the valid ids you may use: capsules, themes, tones, scenes, plugins (or schema).
 
         Args:
-            kind: "all", "capsules", "themes", "tones", "scenes" or "plugins".
+            kind: "all", "capsules", "themes", "tones", "scenes", "plugins", or opt-in "schema"
+                (excluded from "all" to keep responses compact).
 
         Returns:
-            {ok, capsules[...], themes[...], tones[...], scenes[...], plugins[...]}.
+            {ok, capsules[...], themes[...], tones[...], scenes[...], plugins[...]} (or for
+            kind="schema": {ok, kind, project_spec_schema, scene_props_contracts}).
             Call this before writing VIDEO.md; never invent ids.
         """
         if kind not in VALID_CATALOG_KINDS:
@@ -1163,18 +1178,57 @@ class PersianCraftMcpToolset:
                 payload["tones"] = [p.model_dump(mode="json") for p in list_tone_presets()]
             if kind in {"all", "scenes"}:
                 payload["scenes"] = sorted(REGISTERED_SCENE_TYPES)
+            if kind == "schema":
+                payload["project_spec_schema"] = ProjectSpecV1.model_json_schema()
+                payload["scene_props_contracts"] = dict(SCENE_CONTENT_HINTS)
         except Exception as exc:
             return self._exception_to_error(exc)
 
         return redact_value(payload)
 
-    async def studio_health(self) -> dict[str, Any]:
+    async def studio_health(self, receipt_path: str | None = None) -> dict[str, Any]:
         """Report studio health: plugins, credit ledger, kill switch, RAM/disk, runtime profile.
+
+        Args:
+            receipt_path: Optional path to a `qa_receipt.json` inside the studio data dir
+                to verify against its SHA-256 and rendered artifact.
 
         Returns:
             {ok, kill_switch_active, ledger_summary, resources, plugins_health,
-            split_render_worker}. If kill_switch_active is true, do not attempt live runs.
+            split_render_worker, receipt_verification?}. If kill_switch_active is true,
+            do not attempt live runs.
         """
+        receipt_verification: dict[str, Any] | None = None
+        if receipt_path is not None:
+            if not isinstance(receipt_path, str) or not receipt_path.strip():
+                return self._error_response(
+                    "invalid_argument",
+                    "receipt_path must be a non-empty path.",
+                    status_code=400,
+                )
+            try:
+                data_root = self.container.settings.resolved_data_dir().resolve()
+                raw = Path(receipt_path.strip()).expanduser()
+                candidate = (raw if raw.is_absolute() else (data_root / raw)).resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
+                return self._error_response(
+                    "invalid_argument",
+                    f"invalid receipt_path: {exc}",
+                    status_code=400,
+                )
+            if not candidate.is_relative_to(data_root):
+                return self._error_response(
+                    "invalid_argument",
+                    "receipt_path must reside inside the studio data directory.",
+                    status_code=400,
+                )
+            ok, problems = await asyncio.to_thread(verify_receipt, candidate)
+            receipt_verification = {
+                "ok": ok,
+                "problems": problems,
+                "receipt_path": str(candidate),
+            }
+
         try:
             plugins_health = await asyncio.to_thread(self.container.registry.healthcheck_all)
             ledger_summary = await asyncio.to_thread(self._build_ledger_summary)
@@ -1185,18 +1239,19 @@ class PersianCraftMcpToolset:
         except Exception as exc:
             return self._exception_to_error(exc)
 
-        return redact_value(
-            {
-                "ok": True,
-                "runtime_profile": self.container.settings.runtime_profile,
-                "split_render_worker": self.container.settings.split_render_worker,
-                "fastmcp_installed": fastmcp_installed,
-                "kill_switch_active": bool(ledger_summary["kill_switch_active"]),
-                "ledger_summary": ledger_summary,
-                "resources": resources,
-                "plugins_health": plugins_health,
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "runtime_profile": self.container.settings.runtime_profile,
+            "split_render_worker": self.container.settings.split_render_worker,
+            "fastmcp_installed": fastmcp_installed,
+            "kill_switch_active": bool(ledger_summary["kill_switch_active"]),
+            "ledger_summary": ledger_summary,
+            "resources": resources,
+            "plugins_health": plugins_health,
+        }
+        if receipt_verification is not None:
+            payload["receipt_verification"] = receipt_verification
+        return redact_value(payload)
 
 
 # ---------------------------------------------------------------------------
@@ -1243,6 +1298,7 @@ def create_fastmcp_server(
 AGENT_DOC_RESOURCES: dict[str, str] = {
     "persiancraft://docs/agent-workflow": "agent_workflow.md",
     "persiancraft://docs/video-md": "video_md.md",
+    "persiancraft://docs/tiers": "tiers.md",
 }
 
 

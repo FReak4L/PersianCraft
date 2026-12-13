@@ -454,18 +454,20 @@ export function renderScene(ctx, sceneHostEl, state) {
       monolith.style.gap = `${Math.round(minDim * 0.016)}px`;
       monolith.style.transform = `translate3d(0, ${floatY.toFixed(2)}px, 0) scale(${heroScale.toFixed(4)})`;
 
-      const monoAccent = doc.createElement("div");
-      monoAccent.className = "sc-product-monolith-kicker";
-      monoAccent.setAttribute("dir", "rtl");
-      monoAccent.setAttribute("lang", "fa");
-      monoAccent.textContent = badge || "نسخه ویژه استودیو";
-      monoAccent.style.padding = "4px 16px";
-      monoAccent.style.borderRadius = "999px";
-      monoAccent.style.background = palette.primary;
-      monoAccent.style.color = "#ffffff";
-      monoAccent.style.fontSize = `${Math.round(clamp(minDim * 0.024, 14, 26))}px`;
-      monoAccent.style.fontWeight = "800";
-      monolith.appendChild(monoAccent);
+      if (badge) {
+        const monoAccent = doc.createElement("div");
+        monoAccent.className = "sc-product-monolith-kicker";
+        monoAccent.setAttribute("dir", "rtl");
+        monoAccent.setAttribute("lang", "fa");
+        monoAccent.textContent = badge;
+        monoAccent.style.padding = "4px 16px";
+        monoAccent.style.borderRadius = "999px";
+        monoAccent.style.background = palette.primary;
+        monoAccent.style.color = "#ffffff";
+        monoAccent.style.fontSize = `${Math.round(clamp(minDim * 0.024, 14, 26))}px`;
+        monoAccent.style.fontWeight = "800";
+        monolith.appendChild(monoAccent);
+      }
 
       const monoTitle = doc.createElement("div");
       monoTitle.className = "sc-product-monolith-title";

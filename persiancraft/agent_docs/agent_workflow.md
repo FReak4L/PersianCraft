@@ -39,7 +39,7 @@ audio and spends 0 extra credits; done when `all_videos_ready` is true. Publishi
 5. On an error, read `error.code` and `error.details.hint` and do what the hint says.
    If the code is `kill_switch_active` or `quota_cap_exceeded`, stop and tell the user.
 6. Small or fast models must not judge visual quality on their own. Show the contact sheet
-   to the user (or a stronger reviewer) and let them approve.
+   to the user (or a stronger reviewer) and let them approve (see `persiancraft://docs/tiers`).
 
 ## Writing Persian that passes lint the first time
 

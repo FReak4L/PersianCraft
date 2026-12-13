@@ -25,6 +25,7 @@ from persiancraft.core.ledger import (
 from persiancraft.core.persian_tones import list_tone_presets
 from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.core.settings import Settings
+from persiancraft.pipeline.media_qa import verify_receipt
 from persiancraft.pipeline.preview_queue import (
     DEFAULT_STALE_MAX_AGE_SECONDS,
     PreviewQueueWorker,
@@ -189,6 +190,17 @@ def _build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_STALE_MAX_AGE_SECONDS,
         help="Purge stale queue files older than this many seconds (default: 3600)",
+    )
+
+    vr = sub.add_parser(
+        "verify-receipt",
+        help="Verify a post-render qa_receipt.json against its SHA-256 and rendered artifact",
+    )
+    vr.add_argument("receipt_path", help="Path to qa_receipt.json")
+    vr.add_argument(
+        "--expected-artifact",
+        default=None,
+        help="Optional expected rendered artifact path that the receipt must reference",
     )
     return parser
 
@@ -551,6 +563,20 @@ def _cmd_preview_worker(container: StudioContainer, args: argparse.Namespace) ->
         return 4
 
 
+def _cmd_verify_receipt(_container: StudioContainer, args: argparse.Namespace) -> int:
+    receipt_path = Path(args.receipt_path)
+    expected_artifact = Path(args.expected_artifact) if args.expected_artifact else None
+    ok, problems = verify_receipt(receipt_path, expected_artifact=expected_artifact)
+    _print_json(
+        {
+            "ok": ok,
+            "problems": problems,
+            "receipt_path": str(receipt_path),
+        }
+    )
+    return 0 if ok else 4
+
+
 _COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int]] = {
     "init-db": _cmd_init_db,
     "health": _cmd_health,
@@ -561,6 +587,7 @@ _COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int
     "smoke-test-elevenlabs": _cmd_smoke_test_elevenlabs,
     "render": _cmd_render,
     "preview-worker": _cmd_preview_worker,
+    "verify-receipt": _cmd_verify_receipt,
 }
 
 

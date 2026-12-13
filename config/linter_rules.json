@@ -119,5 +119,30 @@
       "max_chars_per_request": 25000,
       "max_beat_pause_ms": 15000
     }
+  },
+  "canonical_rule_ids": {
+    "R01_HOOK_DURATION": "Hook beat duration <= max_hook_duration_ms",
+    "R02_MAX_BEAT_PAUSE": "Beat duration / pause bounds",
+    "R03_TOTAL_DURATION_CAP": "Total project duration hard cap",
+    "R04_ARABIC_CODEPOINTS": "Unnormalized Arabic Yeh/Kaf codepoints in Persian tracks",
+    "R05_CAPTION_AUDIO_TAGS": "Audio tag or IPA marker leaked into display_text",
+    "R06_BIDI_UNISOLATED": "Mixed RTL+LTR BiDi isolation check",
+    "R07_LINE_LENGTH_OVERFLOW": "Wrapped Persian caption line count & line length overflow",
+    "R08_SAFE_ZONE_VIOLATION": "Strict overlay safe-zone boundary violation",
+    "R09_TASL_LICENSE_GUARD": "Mandatory CC/open TASL attribution on real_photo beats",
+    "R10_PAID_PROMOTION_DISCLOSURE": "Paid promotion disclosure required for active ad campaign",
+    "R11_SYNTHETIC_DISCLOSURE_GATE": "YouTube synthetic-media studio disclosure confirmation",
+    "R12_CHAR_BUDGET_CAP": "Total TTS character budget cap",
+    "R13_OVERLAY_Z_COLLISION": "Same z_index opaque overlay spatial + temporal collision",
+    "R14_PERSIAN_MODEL_SUPPORT": "Persian TTS model support & unsupported SSML tag guard",
+    "R15_LEGACY_VOICE_EXPIRY": "Empty or legacy cloud voice ID expiry warning",
+    "R16_EMPTY_AFTER_TAG_STRIP": "Spoken/display track empty after stripping audio/IPA tags",
+    "R17_CAPTION_READING_SPEED": "Persian caption reading speed (CPS)",
+    "R18_TONE_REGISTER_CONSISTENCY": "Tone register consistency & optional strict homograph check",
+    "R19_CONTINUITY_BIBLE": "Declared asset bible & comic_drama speaker continuity",
+    "R20_SCENE_VARIETY_PACING": "Scene variety monotony & long 9:16 short shots",
+    "R21_AUDIO_TAG_LIMIT": "More than two audio tags per beat in tts_text",
+    "R22_UNKNOWN_SCENE_OR_TONE": "Unregistered scene_type or non-preset tone_id/tone_tag",
+    "R23_SCENE_CONTENT_MISSING": "List/code scene missing required scene_props content"
   }
 }
