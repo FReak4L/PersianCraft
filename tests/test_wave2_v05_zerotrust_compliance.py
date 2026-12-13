@@ -75,7 +75,7 @@ def test_dual_unit_systemd_hardening_invariants() -> None:
     api_unit = DEPLOY_DIR / "persiancraft-api.service"
     render_unit = DEPLOY_DIR / "persiancraft-render@.service"
 
-    assert legacy_unit.is_file()
+    assert not legacy_unit.exists()
     assert not (DEPLOY_DIR / "persiancraft.service").exists()
     assert not (DEPLOY_DIR / "persiancraft-render.service").exists()
     assert api_unit.is_file()

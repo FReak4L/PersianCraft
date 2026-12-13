@@ -34,7 +34,7 @@ flowchart TD
 
 ```mermaid
 flowchart TD
-    subgraph host["Standalone Host Boundary (systemd cgroup v2: MemoryMax=3.4G)"]
+    subgraph host["Standalone Host Boundary (Dual-Unit systemd cgroup v2: api 1.6G / render@ 3.2G)"]
         api["FastAPI & Studio Web UI Container (Uvicorn Single Worker, Argon2id Auth)"]
         core["Core Orchestrator (ProjectSpecV1, PluginRegistry, HookBus, JobStage FSM)"]
         overlay["Composable Overlay & Ad Engine (BrandKit + AdCampaign + Safe-Zone Linter -> CompositionGraphV1)"]
@@ -248,7 +248,7 @@ stateDiagram-v2
 
 ## 6 GiB Studio vs 4 GiB Safe RAM Budget
 
-PersianCraft Studio is engineered to coexist cleanly on a single VPS without starving host services or triggering kernel OOM kills. Enforced at both the OS boundary (`deploy/persiancraft.service` cgroup v2 limits) and application admission layer (`Settings` Resource Governor).
+PersianCraft Studio is engineered to coexist cleanly on a single VPS without starving host services or triggering kernel OOM kills. Enforced at both the OS boundary (`deploy/persiancraft-api.service` and `deploy/persiancraft-render@.service` cgroup v2 limits) and application admission layer (`Settings` Resource Governor).
 
 | Subsystem / Boundary | `4gb_safe` Profile | `6gb_studio` Profile (Default) | Enforcement Mechanism |
 | --- | --- | --- | --- |
@@ -258,9 +258,9 @@ PersianCraft Studio is engineered to coexist cleanly on a single VPS without sta
 | Optional Local Foreground Matting (BiRefNet) | Disabled (insufficient headroom) | Admitted only when free RAM >= `2.6 GiB` | `PERSIANCRAFT_BIREFNET_MIN_FREE_RAM_GIB=2.6` |
 | Minimum Free RAM Admission Floor | `400 MiB` | `400 MiB` | `PERSIANCRAFT_MIN_FREE_RAM_MIB=400` |
 | Minimum Free Disk Admission Floor | `2.0 GiB` | `2.0 GiB` | `PERSIANCRAFT_MIN_FREE_DISK_GIB=2.0` |
-| systemd Soft Memory Throttle (`MemoryHigh`) | `1.8G` (operator override) | `2.8G` | `deploy/persiancraft.service` |
-| systemd Hard Memory Ceiling (`MemoryMax`) | `2.2G` (operator override) | `3.4G` | `deploy/persiancraft.service` (`OOMPolicy=stop`) |
-| systemd Swap Cap (`MemorySwapMax`) | `512M` | `512M` | Prevents swap thrashing during video encode |
+| systemd Soft Memory Throttle (`MemoryHigh`) | `1.2G` api / `1.8G` render (operator override) | `1.2G` api / `2.6G` render | `deploy/persiancraft-api.service` & `deploy/persiancraft-render@.service` |
+| systemd Hard Memory Ceiling (`MemoryMax`) | `1.6G` api / `2.2G` render (operator override) | `1.6G` api / `3.2G` render | `deploy/persiancraft-api.service` & `deploy/persiancraft-render@.service` (`OOMPolicy=stop`) |
+| systemd Swap Cap (`MemorySwapMax`) | `256M` per unit | `256M` per unit | Prevents swap thrashing during video encode |
 
 ### Key Isolation Invariants
 1. **Standalone Footprint**: All code, configs, SQLite WAL databases, CAS audio blocks, uploads, and backups live strictly inside `/opt/persiancraft/`.

@@ -16,6 +16,7 @@ from evals.harness import DEFAULT_CASES_PATH, EVALUATORS, run_eval_suite
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+RENDER_STUDIO_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "render-studio.yml"
 NIGHTLY_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "nightly-deep-qa.yml"
 UV_LOCK_PATH = REPO_ROOT / "uv.lock"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
@@ -90,19 +91,22 @@ def test_ci_workflow_locked_sync_dual_coverage_and_full_esm_sweep() -> None:
     ]
     assert len(esm_runs) == 1
     esm_script = esm_runs[0]
-    assert "shopt -s nullglob" in esm_script
-    assert "renderer/engine/*.mjs" in esm_script
-    assert "renderer/scenes/*.mjs" in esm_script
-    assert "renderer/templates/*.js" in esm_script
+    assert "find renderer " in esm_script
+    assert "-path '*/node_modules'" in esm_script
+    assert "-name '*.mjs' -o -name '*.js'" in esm_script
+    assert "xargs -0 -n1 node --check" in esm_script
+    assert "find renderer/engine " in esm_script
+    assert "find renderer/scenes " in esm_script
+    assert "find renderer/templates " in esm_script
+    assert "renderer/engine/*.mjs" not in esm_script
 
     esm_files = sorted(
         [
-            *(REPO_ROOT / "renderer" / "engine").glob("*.mjs"),
-            *(REPO_ROOT / "renderer" / "scenes").glob("*.mjs"),
-            *(REPO_ROOT / "renderer" / "templates").glob("*.js"),
+            *(REPO_ROOT / "renderer").rglob("*.mjs"),
+            *(REPO_ROOT / "renderer").rglob("*.js"),
         ]
     )
-    assert len(esm_files) >= 15, f"Expected full renderer ESM suite, found {len(esm_files)}"
+    assert len(esm_files) >= 16, f"Expected full renderer ESM suite, found {len(esm_files)}"
     node_bin = shutil.which("node")
     if node_bin is not None:
         for esm_file in esm_files:
@@ -136,12 +140,59 @@ def test_nightly_deep_qa_workflow_uses_locked_sync_and_sbom_export() -> None:
     assert "--format cyclonedx1.5" in sbom_runs
     assert "--preview-features sbom-export" in sbom_runs
 
+    osv_steps = workflow["jobs"]["osv-dependency-audit"]["steps"]
+    osv_runs = "\n".join(str(step.get("run") or "") for step in osv_steps)
+    assert "go install" not in raw, "nightly-deep-qa.yml must not use uncached go install"
+    assert (
+        "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64"
+        in osv_runs
+    )
+    assert "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8" in osv_runs
+    assert "7e07392792f013c036543008bb744272e384a88421a43a2b3dafa6da954589a6" in osv_runs
+    assert "sha256sum -c -" in osv_runs
+    assert "gh attestation verify" in osv_runs
+    assert "--repo google/osv-scanner" in osv_runs
+    assert "--predicate-type https://slsa.dev/provenance/v0.2" in osv_runs
+    assert (
+        "--signer-workflow "
+        "slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml"
+        in osv_runs
+    )
+    assert "--source-ref refs/tags/v2.7.1" in osv_runs
+    assert "--deny-self-hosted-runners" in osv_runs
+    assert "scan --lockfile=uv.lock" in osv_runs
+
+
+def test_render_studio_workflow_uses_locked_no_dev_sync() -> None:
+    raw = RENDER_STUDIO_WORKFLOW.read_text(encoding="utf-8")
+    assert "uv venv --python 3.12 .venv" not in raw
+    assert "uv pip install --python .venv/bin/python -e ." not in raw
+
+    workflow = _load_yaml(RENDER_STUDIO_WORKFLOW)
+    steps = workflow["jobs"]["run-studio-pipeline"]["steps"]
+    step_runs = "\n".join(str(step.get("run") or "") for step in steps)
+    assert "uv sync --locked --python 3.12 --no-dev" in step_runs
+
 
 def test_uv_lock_matches_pyproject_version_and_extras() -> None:
     pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
     lock_data = tomllib.loads(UV_LOCK_PATH.read_text(encoding="utf-8"))
 
     project_version = pyproject["project"]["version"]
+    assert pyproject.get("tool", {}).get("uv", {}).get("exclude-newer") == "7 days"
+    pkg_overrides = pyproject.get("tool", {}).get("uv", {}).get("exclude-newer-package", {})
+    assert pkg_overrides == {
+        "fastmcp": "2026-12-12T01:00:00Z",
+        "fastmcp-slim": "2026-12-12T01:00:00Z",
+    }
+    assert lock_data.get("options", {}).get("exclude-newer-span") == "P7D"
+
+    pyproject_cutaway = pyproject["project"]["optional-dependencies"]["cutaway"]
+    assert any(spec.startswith("skia-python") for spec in pyproject_cutaway)
+    assert not any(
+        spec.startswith(("skia-harfbuzz", "pictex")) for spec in pyproject_cutaway
+    )
+
     pkg_entries = [
         pkg
         for pkg in lock_data.get("package", [])
@@ -153,9 +204,13 @@ def test_uv_lock_matches_pyproject_version_and_extras() -> None:
     opt_deps = pkg_entries[0].get("optional-dependencies", {})
     assert "cutaway" in opt_deps
     assert "nlp-onnx" in opt_deps
-    assert {"skia-python", "skia-harfbuzz", "pictex"} <= {
-        dep["name"] for dep in opt_deps["cutaway"]
-    }
+    cutaway_names = {dep["name"] for dep in opt_deps["cutaway"]}
+    assert "skia-python" in cutaway_names
+    assert "skia-harfbuzz" not in cutaway_names
+    assert "pictex" not in cutaway_names
+    all_locked_names = {pkg.get("name") for pkg in lock_data.get("package", [])}
+    assert "skia-harfbuzz" not in all_locked_names
+    assert "pictex" not in all_locked_names
     assert {"onnxruntime", "numpy"} <= {dep["name"] for dep in opt_deps["nlp-onnx"]}
 
     uv_bin = shutil.which("uv")

@@ -49,10 +49,31 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Run OSV-Scanner Dependency Vulnerability Audit
+      - name: Install & verify SLSA3-attested OSV-Scanner v2.7.1 and run lockfile audit
+        shell: bash
         run: |
-          go install github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1
-          "$(go env GOPATH)/bin/osv-scanner" scan --lockfile=uv.lock
+          set -euo pipefail
+          osv_dir="$(mktemp -d)"
+          trap 'rm -rf "$osv_dir"' EXIT
+          osv_bin="${osv_dir}/osv-scanner_linux_amd64"
+          osv_bundle="${osv_dir}/multiple.intoto.jsonl"
+          curl -fsSL -o "${osv_bin}" \
+            "https://github.com/google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64"
+          curl -fsSL -o "${osv_bundle}" \
+            "https://github.com/google/osv-scanner/releases/download/v2.7.1/multiple.intoto.jsonl"
+          printf '%s  %s\n%s  %s\n' \
+            "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8" "${osv_bin}" \
+            "7e07392792f013c036543008bb744272e384a88421a43a2b3dafa6da954589a6" "${osv_bundle}" \
+            | sha256sum -c -
+          gh attestation verify "${osv_bin}" \
+            --repo google/osv-scanner \
+            --bundle "${osv_bundle}" \
+            --predicate-type https://slsa.dev/provenance/v0.2 \
+            --signer-workflow slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml \
+            --source-ref refs/tags/v2.7.1 \
+            --deny-self-hosted-runners
+          chmod +x "${osv_bin}"
+          "${osv_bin}" scan --lockfile=uv.lock
 
   cyclonedx-sbom:
     name: CycloneDX 1.5 SBOM Export & Artifact

@@ -5,7 +5,7 @@
 | **Status** | Accepted |
 | **Date** | 2026-12-11 |
 | **Scope** | Secret management, admin authentication, billing safety, fail-closed credit ledger |
-| **Related Contracts** | `Settings`, `CreditReservation` (`CreditLedgerEntry`), `JobStage.BUDGET_RESERVED`, `deploy/persiancraft.service` |
+| **Related Contracts** | `Settings`, `CreditReservation` (`CreditLedgerEntry`), `JobStage.BUDGET_RESERVED`, `deploy/persiancraft-api.service`, `deploy/persiancraft-render@.service` |
 
 ## Context
 
@@ -51,10 +51,10 @@ Every paid cloud synthesis call executes a strict 2-phase protocol against SQLit
 - **Positive**: Zero plaintext production secrets in `/opt/persiancraft/`.
 - **Positive**: Concurrent requests cannot race past `daily_credit_cap` due to SQLite `BEGIN IMMEDIATE` serialization.
 - **Positive**: Flipping `PERSIANCRAFT_SYNTHESIS_KILL_SWITCH=true` halts all paid calls immediately while preserving `CAS_HIT` previews and overlay re-renders.
-- **Trade-off**: Production secret rotation requires re-sealing with `systemd-creds encrypt` and restarting `persiancraft.service`.
+- **Trade-off**: Production secret rotation requires re-sealing with `systemd-creds encrypt` and restarting `persiancraft-api.service` (the offline render worker `deploy/persiancraft-render@.service` holds zero credentials).
 
 ## Verification Criteria
 
 - `Settings.get_elevenlabs_api_key()` prefers `$CREDENTIALS_DIRECTORY/elevenlabs_api_key` over `PERSIANCRAFT_ELEVENLABS_API_KEY`.
-- `deploy/persiancraft.service` includes `LoadCredentialEncrypted`, `MemoryMax=3.4G`, `PrivateTmp=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, and restricted `ReadWritePaths`.
+- `deploy/persiancraft-api.service` includes `LoadCredentialEncrypted`, `MemoryMax=1.6G`, `PrivateTmp=yes`, `ProtectSystem=strict`, `NoNewPrivileges=yes`, `InaccessiblePaths` blocking `.env` and Chrome/FFmpeg, and restricted `ReadWritePaths`; `deploy/persiancraft-render@.service` enforces `PrivateNetwork=yes`, `MemoryMax=3.2G`, and zero credentials.
 - Credit Governor tests verify rejection on kill-switch, per-request cap, per-job cap, daily cap, and automatic `RELEASED` transition on simulated HTTP error.
