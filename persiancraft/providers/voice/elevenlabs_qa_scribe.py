@@ -295,10 +295,14 @@ class ElevenLabsScribeV3Client:
         files = {"file": (filename, audio_bytes, _guess_audio_mime(filename))}
 
         if client is not None:
-            resp = await client.post(url, data=form_data, files=files, headers=headers)
+            resp = await client.post(
+                url, data=form_data, files=files, headers=headers, follow_redirects=False
+            )
         else:
-            async with httpx.AsyncClient(timeout=120.0) as owned_client:
-                resp = await owned_client.post(url, data=form_data, files=files, headers=headers)
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.post(
+                    url, data=form_data, files=files, headers=headers, follow_redirects=False
+                )
         resp.raise_for_status()
         body = resp.json()
         result = dict(body) if isinstance(body, dict) else {"response": body}
@@ -323,10 +327,12 @@ class ElevenLabsScribeV3Client:
         files = {"file": (filename, audio_bytes, _guess_audio_mime(filename))}
 
         if client is not None:
-            resp = await client.post(url, files=files, headers=headers)
+            resp = await client.post(url, files=files, headers=headers, follow_redirects=False)
         else:
-            async with httpx.AsyncClient(timeout=60.0) as owned_client:
-                resp = await owned_client.post(url, files=files, headers=headers)
+            async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.post(
+                    url, files=files, headers=headers, follow_redirects=False
+                )
         resp.raise_for_status()
         body = resp.json()
         result = dict(body) if isinstance(body, dict) else {"response": body}

@@ -9,6 +9,7 @@ import stat
 import subprocess
 import sys
 import types
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,7 @@ from persiancraft.core.security import (
     register_runtime_secret,
 )
 from persiancraft.core.settings import Settings
+from persiancraft.pipeline.media_qa import RECEIPT_SCHEMA, _canonical_sha256, sha256_file
 from persiancraft.pipeline.runner import (
     ModularPipelineRunner,
     PipelineExecutionError,
@@ -44,14 +46,22 @@ def _stub_post_render_media_qa(monkeypatch: pytest.MonkeyPatch) -> None:
     """
 
     def _pass(video_path: Path, _expect: Any, **_kwargs: Any) -> dict[str, Any]:
-        return {
+        resolved = Path(video_path).resolve()
+        receipt: dict[str, Any] = {
+            "schema": RECEIPT_SCHEMA,
+            "created_utc": datetime.now(UTC).isoformat(),
             "verdict": "PASS",
             "failed_ids": [],
             "warning_ids": [],
             "checks": [],
-            "artifact": {"path": str(video_path), "sha256": "0" * 64},
-            "receipt_sha256": "1" * 64,
+            "artifact": {
+                "path": str(resolved),
+                "bytes": resolved.stat().st_size,
+                "sha256": sha256_file(resolved),
+            },
         }
+        receipt["receipt_sha256"] = _canonical_sha256(receipt)
+        return receipt
 
     monkeypatch.setattr("persiancraft.pipeline.runner.run_media_qa", _pass)
 

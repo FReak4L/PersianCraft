@@ -41,9 +41,13 @@ def _make_video(
     cmd = [FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", f"{video_src}:d={seconds}"]
     if audio is not None:
         cmd += ["-f", "lavfi", "-i", f"{audio}:d={seconds}", "-af", audio_filter]
-    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-shortest"]
+    cmd += [
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-shortest",
+    ]  # fmt: skip
     if audio is not None:
-        cmd += ["-c:a", "aac", "-b:a", "96k"]
+        cmd += ["-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "96k"]
     cmd.append(str(path))
     subprocess.run(cmd, check=True, timeout=60)  # noqa: S603
     return path
@@ -221,7 +225,7 @@ async def test_mcp_live_render_with_wrong_length_is_refused(
     assert "duration_s" in res["error"]["details"]["media_qa_failed_ids"]
     assert res["error"]["details"]["hint"]
     receipt_path = Path(res["error"]["details"]["qa_receipt_path"])
-    assert verify_receipt(receipt_path) == (True, [])
+    assert verify_receipt(receipt_path) == (False, ["receipt verdict is not PASS (got 'FAIL')"])
 
 
 @requires_ffmpeg
@@ -260,7 +264,10 @@ def test_digital_silence_anullsrc_emits_strict_json_and_fails_loudness(tmp_path:
     raw_text = out_path.read_text(encoding="utf-8")
     assert "Infinity" not in raw_text and "NaN" not in raw_text
     json.loads(raw_text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
-    assert verify_receipt(out_path, expected_artifact=video) == (True, [])
+    assert verify_receipt(out_path, expected_artifact=video) == (
+        False,
+        ["receipt verdict is not PASS (got 'FAIL')"],
+    )
 
 
 def test_measure_loudness_maps_inf_and_nan_to_none(
@@ -651,7 +658,7 @@ async def test_runner_checkpoints_media_qa_pass_and_unverified_and_multi_aspect_
 
     def _stub_qa(path: Path, _expect: MediaExpectations, **_kw: Any) -> dict[str, Any]:
         v = verdict_box["verdict"]
-        return {
+        receipt: dict[str, Any] = {
             "schema": RECEIPT_SCHEMA,
             "created_utc": datetime.now(UTC).isoformat(),
             "artifact": {
@@ -663,8 +670,9 @@ async def test_runner_checkpoints_media_qa_pass_and_unverified_and_multi_aspect_
             "verdict": v,
             "failed_ids": ["audio_stream"] if v == "FAIL" else [],
             "warning_ids": [],
-            "receipt_sha256": "deadbeef",
         }
+        receipt["receipt_sha256"] = _canonical_sha256(receipt)
+        return receipt
 
     monkeypatch.setattr(runner_mod, "run_media_qa", _stub_qa)
 
@@ -826,10 +834,15 @@ def test_verify_receipt_handles_invalid_utf8_max_timestamp_and_permission_error(
     assert ok_ts is False
     assert any("receipt_sha256 mismatch" in p for p in problems_ts)
 
-    def _deny(_path: Path) -> str:
-        raise PermissionError("denied")
+    orig_open = media_qa.os.open
+    target_art = str(artifact.resolve())
 
-    monkeypatch.setattr(media_qa, "sha256_file", _deny)
+    def _deny_artifact_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        if str(path) == target_art:
+            raise PermissionError("denied")
+        return orig_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(media_qa.os, "open", _deny_artifact_open)
     ok_perm, problems_perm = verify_receipt(max_ts_path)
     assert ok_perm is False
     assert any("unreadable artifact" in p for p in problems_perm)
@@ -879,7 +892,7 @@ async def test_runner_replaces_stale_finalize_checkpoint_on_same_job_rerun(
 
     def _stub_qa(path: Path, _expect: MediaExpectations, **_kw: Any) -> dict[str, Any]:
         v = state["verdict"]
-        return {
+        receipt: dict[str, Any] = {
             "schema": RECEIPT_SCHEMA,
             "created_utc": datetime.now(UTC).isoformat(),
             "artifact": {
@@ -891,8 +904,9 @@ async def test_runner_replaces_stale_finalize_checkpoint_on_same_job_rerun(
             "verdict": v,
             "failed_ids": ["black_longest_s"] if v == "FAIL" else [],
             "warning_ids": [],
-            "receipt_sha256": "deadbeef",
         }
+        receipt["receipt_sha256"] = _canonical_sha256(receipt)
+        return receipt
 
     monkeypatch.setattr(runner_mod, "run_media_qa", _stub_qa)
 
@@ -1038,7 +1052,7 @@ def test_video_duration_used_for_black_ratio_and_zero_byte_fails_verifiable_and_
     assert zero_receipt["artifact"]["bytes"] == 0
     assert len(zero_receipt["artifact"]["sha256"]) == 64
     zero_path = write_receipt(zero_receipt, tmp_path / "zero.qa_receipt.json")
-    assert verify_receipt(zero_path) == (True, [])
+    assert verify_receipt(zero_path) == (False, ["receipt verdict is not PASS (got 'FAIL')"])
 
     # (b) Symlink self-loop handled cleanly by verify_receipt with expected_artifact
     loop = tmp_path / "loop.mp4"

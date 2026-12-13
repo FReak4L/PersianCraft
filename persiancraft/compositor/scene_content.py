@@ -66,17 +66,63 @@ def _active_kpi_operand(props: dict[str, Any]) -> Any:
     return props.get("value")
 
 
+_COMPARE_PLACEHOLDER_VALUES: frozenset[str] = frozenset(
+    {
+        "...",
+        "…",
+        "-",
+        "—",
+        "todo",
+        "tbd",
+        "placeholder",
+        "sample",
+        "روش سنتی",
+        "روش هوشمند",
+        "گزینه اول",
+        "گزینه دوم",
+    }
+)
+_PUNCT_ONLY_RE = re.compile(r"^[\W_]+$")
+
+
+def _has_substantive_compare_text(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned:
+        return False
+    if cleaned.casefold() in _COMPARE_PLACEHOLDER_VALUES:
+        return False
+    return _PUNCT_ONLY_RE.match(cleaned) is None
+
+
+def _coerce_compare_slot_scalar(value: Any) -> dict[str, str] | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return {"title": str(value)}
+    if isinstance(value, str) and _has_substantive_compare_text(value):
+        return {"title": value.strip()}
+    return None
+
+
 def _valid_compare_slot(slot: Any) -> bool:
     if not isinstance(slot, dict):
         return False
     points = slot.get("points")
     bullets = slot.get("bullets")
-    has_points = isinstance(points, list) and any(_has_text(item) for item in points)
-    has_bullets = isinstance(bullets, list) and any(_has_text(item) for item in bullets)
+    has_points = isinstance(points, list) and any(
+        _has_substantive_compare_text(item) for item in points
+    )
+    has_bullets = isinstance(bullets, list) and any(
+        _has_substantive_compare_text(item) for item in bullets
+    )
     return (
-        _has_text(slot.get("title"))
-        or _has_text(slot.get("label"))
-        or _has_text(slot.get("description"))
+        _has_substantive_compare_text(slot.get("title"))
+        or _has_substantive_compare_text(slot.get("label"))
+        or _has_substantive_compare_text(slot.get("description"))
         or has_points
         or has_bullets
     )
@@ -184,19 +230,21 @@ def normalize_scene_props(scene_type: str, scene_props: dict[str, Any]) -> dict[
             ("slot_a", ("left", "before", "left_title")),
             ("slot_b", ("right", "after", "right_title")),
         ):
-            if _valid_compare_slot(props.get(slot)):
+            existing_slot = props.get(slot)
+            if _valid_compare_slot(existing_slot):
+                continue
+            coerced_direct = _coerce_compare_slot_scalar(existing_slot)
+            if coerced_direct is not None:
+                props[slot] = coerced_direct
                 continue
             for key in keys:
                 value = props.get(key)
-                if _valid_compare_slot(value):
-                    props[slot] = value
+                if isinstance(value, dict) and _valid_compare_slot(value):
+                    props[slot] = dict(value)
                     break
-                if (
-                    isinstance(value, (str, int, float))
-                    and not isinstance(value, bool)
-                    and str(value).strip()
-                ):
-                    props[slot] = {"title": str(value).strip()}
+                coerced_alias = _coerce_compare_slot_scalar(value)
+                if coerced_alias is not None:
+                    props[slot] = coerced_alias
                     break
     if scene_type == "data_kpi_chart":
         for list_key in ("bars", "series"):

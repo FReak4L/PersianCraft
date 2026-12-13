@@ -368,17 +368,45 @@ class AudioConfigSpec(BaseModel):
     seed: int | None = Field(default=42, ge=0, le=4294967295)
 
 
+C2PA_MIN_SPEC_VERSION = "2.1"
+_C2PA_VERSION_RE = re.compile(
+    r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?"
+)
+IPTC_TRAINED_ALGORITHMIC_MEDIA_URI = (
+    "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
+)
+EU_AI_ACT_ART50_ENFORCEABLE_DATE = "2026-08-02"
+
+
 class DisclosureProfile(BaseModel):
-    """YouTube 2026 Synthetic Media, C2PA, EU AI Act Art. 50 & Paid Promotion profile."""
+    """YouTube 2026 Synthetic Media, C2PA >= 2.1, EU AI Act Art. 50 & Paid Promotion profile."""
 
     voice_provenance: VoiceProvenance = VoiceProvenance.OWN_CLONE
     realistic_synthetic_visuals: bool = False
     has_paid_product_placement: bool = False
     studio_disclosure_confirmed: bool = False
     c2pa_explicit_opt_in: bool = False
+    c2pa_spec_version: str = C2PA_MIN_SPEC_VERSION
     eu_ai_act_art50_enabled: bool = False
     preserve_audio_provenance_watermark: bool = True
     youtube_synthetic_media_submitted: bool = False
+
+    @field_validator("c2pa_spec_version")
+    @classmethod
+    def _validate_c2pa_spec_version(cls, value: str) -> str:
+        cleaned = value.strip()
+        if _C2PA_VERSION_RE.fullmatch(cleaned) is None:
+            raise ValueError(
+                f"c2pa_spec_version must be a strict ASCII numeric version >= "
+                f"{C2PA_MIN_SPEC_VERSION}, got {value!r}"
+            )
+        parts = cleaned.split(".")
+        major, minor = int(parts[0]), int(parts[1])
+        if (major, minor) < (2, 1):
+            raise ValueError(
+                f"c2pa_spec_version must be >= {C2PA_MIN_SPEC_VERSION}, got {cleaned!r}"
+            )
+        return cleaned
 
     @model_validator(mode="after")
     def _validate_eu_art50_provenance(self) -> DisclosureProfile:
@@ -395,6 +423,28 @@ class DisclosureProfile(BaseModel):
             VoiceProvenance.STOCK_AI,
             VoiceProvenance.LICENSED_THIRD_PARTY,
         )
+
+    def build_c2pa_actions_assertion(self) -> dict[str, Any]:
+        """Build a C2PA >= 2.1 ``c2pa.actions.v2`` assertion with IPTC trainedAlgorithmicMedia."""
+        is_synthetic = (
+            self.requires_youtube_synthetic_label()
+            or self.voice_provenance == VoiceProvenance.OWN_CLONE
+        )
+        action_entry: dict[str, Any] = {"action": "c2pa.created"}
+        if is_synthetic:
+            action_entry["digitalSourceType"] = IPTC_TRAINED_ALGORITHMIC_MEDIA_URI
+        return {
+            "spec_version": self.c2pa_spec_version,
+            "label": "c2pa.actions.v2",
+            "data": {"actions": [action_entry]},
+            "eu_ai_act_art50": {
+                "enabled": bool(self.eu_ai_act_art50_enabled),
+                "enforceable_since": EU_AI_ACT_ART50_ENFORCEABLE_DATE,
+                "preserve_audio_provenance_watermark": bool(
+                    self.preserve_audio_provenance_watermark
+                ),
+            },
+        }
 
 
 class ProjectMeta(BaseModel):

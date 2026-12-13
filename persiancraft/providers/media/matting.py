@@ -78,7 +78,8 @@ class CommercialMattingProvider:
     OPT_IN_UNRESTRICTED_MATTING_MODELS = OPT_IN_UNRESTRICTED_MATTING_MODELS
     _ALLOWED_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
-    def __init__(self) -> None:
+    def __init__(self, *, allow_unrestricted_licenses: bool = False) -> None:
+        self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
         self.manifest = PluginManifest(
             id="commercial_matting",
             kind=PluginKind.MEDIA,
@@ -121,7 +122,7 @@ class CommercialMattingProvider:
         requested_model: str | None = None,
         *,
         allow_4gb_override: bool = False,
-        allow_unrestricted_licenses: bool = False,
+        allow_unrestricted_licenses: bool | None = None,
         available_ram_gib: float | None = None,
         bria_min_free_ram_gib: float = 3.5,
     ) -> dict[str, Any]:
@@ -149,8 +150,13 @@ class CommercialMattingProvider:
             candidate_raw = requested_model
 
         normalized = candidate_raw.strip().lower()
+        effective_unrestricted = (
+            self.allow_unrestricted_licenses
+            if allow_unrestricted_licenses is None
+            else bool(allow_unrestricted_licenses)
+        )
         if normalized in self.OPT_IN_UNRESTRICTED_MATTING_MODELS:
-            if not allow_unrestricted_licenses:
+            if not effective_unrestricted:
                 raise ValueError(
                     f"Model '{normalized}' is blocked: {self.BLOCKED_MATTING_MODELS[normalized]}"
                 )
@@ -218,7 +224,7 @@ class CommercialMattingProvider:
         asset_ref: str,
         metadata: dict[str, Any],
         *,
-        allow_unrestricted_licenses: bool = False,
+        allow_unrestricted_licenses: bool | None = None,
     ) -> dict[str, Any]:
         """Validate a matting input image path, extension, and optional requested model."""
         errors: list[str] = []
@@ -231,8 +237,11 @@ class CommercialMattingProvider:
         requested_model = metadata.get("model")
         profile = str(metadata.get("runtime_profile", "4gb_safe"))
         allow_override = bool(metadata.get("allow_4gb_override", False))
-        allow_unrestricted = bool(
-            allow_unrestricted_licenses or metadata.get("allow_unrestricted_licenses", False)
+        # Fail-closed: untrusted asset metadata MUST NEVER escalate license permissions.
+        allow_unrestricted = (
+            self.allow_unrestricted_licenses
+            if allow_unrestricted_licenses is None
+            else bool(allow_unrestricted_licenses)
         )
         available_ram_gib = metadata.get("available_ram_gib")
         bria_min_free_ram_gib = metadata.get("bria_min_free_ram_gib", 3.5)

@@ -73,7 +73,7 @@ def register_builtin_plugins(
         # 4. Media
         HeroArtMediaProvider(),
         RealPhotoTaslProvider(),
-        CommercialMattingProvider(),
+        CommercialMattingProvider(allow_unrestricted_licenses=effective_unrestricted),
         VectorMotionProvider(),
         UserUploadMediaProvider(),
         # 5. Overlay

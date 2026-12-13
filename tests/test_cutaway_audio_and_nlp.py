@@ -356,9 +356,13 @@ def test_master_3stem_50ms_ramps_vocal_pocket_and_alimiter_real_ffmpeg(tmp_path:
     assert "equalizer=f=3000:t=q:w=1.0:g=-3.0" in fg
     assert "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo" in fg
     assert "amix=inputs=3:duration=first:normalize=0:dropout_transition=0" in fg
-    assert "alimiter=limit=0.891:attack=5:release=50:level=disabled:latency=1" in fg
+    assert "alimiter=limit=0.841395:attack=5:release=50:level=disabled:latency=1" in fg
     assert fg.index("apad=whole_dur=1.500") < fg.index("amix=")
-    assert fg.index("alimiter=limit=0.891") < fg.index("loudnorm=")
+    assert (
+        fg.index("loudnorm=")
+        < fg.index("aresample=48000")
+        < fg.index("alimiter=limit=0.841395")
+    )
 
     p1_cmd = master.build_pass1_analysis_args(voice_wav, spec, bgm_path=bgm_wav, sfx_path=sfx_wav)
     p1_cmd[0] = FFMPEG_BIN

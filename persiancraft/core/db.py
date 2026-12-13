@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -425,8 +425,13 @@ class Database:
         while True:
             holder = self._get_thread_holder()
             with holder.lock:
-                if holder.active_depth == 0 and (holder.closed or holder.gen != self._conn_gen):
-                    continue
+                if holder.active_depth == 0:
+                    if holder.closed or holder.gen != self._conn_gen:
+                        continue
+                    try:
+                        _ = holder.conn.in_transaction
+                    except sqlite3.ProgrammingError:
+                        continue
                 holder.active_depth += 1
                 try:
                     yield holder
@@ -653,9 +658,13 @@ class Database:
                 external_video_id = COALESCE(
                     excluded.external_video_id, disclosure_records.external_video_id
                 ),
-                submitted_at = COALESCE(
-                    excluded.submitted_at, disclosure_records.submitted_at
-                ),
+                submitted_at = CASE
+                    WHEN excluded.submitted_at IS NOT NULL THEN excluded.submitted_at
+                    WHEN excluded.external_video_id IS NOT NULL
+                        AND excluded.external_video_id IS NOT disclosure_records.external_video_id
+                    THEN NULL
+                    ELSE disclosure_records.submitted_at
+                END,
                 updated_at = excluded.updated_at
             """
 
@@ -681,6 +690,11 @@ class Database:
         submitted_at: str | None = None,
     ) -> dict[str, Any]:
         """Persist or update write-only YouTube/C2PA/EU Art. 50 disclosure metadata."""
+        if submitted_at is not None and not (external_video_id and external_video_id.strip()):
+            raise ValueError(
+                "submitted_at requires external_video_id so submission evidence "
+                "remains bound to a specific video"
+            )
         return self._upsert_and_fetch(
             self._DISCLOSURE_UPSERT_SQL,
             (
@@ -696,8 +710,32 @@ class Database:
             (project_id,),
         )
 
-    def mark_youtube_synthetic_media(self, project_id: str) -> dict[str, Any]:
-        """Set youtube_contains_synthetic_media=1 while preserving existing C2PA/EU flags."""
+    def mark_youtube_synthetic_media(
+        self,
+        project_id: str,
+        *,
+        existing_youtube_status: Mapping[str, Any] | None = None,
+        external_video_id: str | None = None,
+        submitted_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Set youtube_contains_synthetic_media=1 while preserving existing disclosure flags.
+
+        When ``existing_youtube_status`` is supplied, also attaches a read-modify-write
+        ``youtube_status_update_payload`` dict that preserves existing YouTube status fields
+        (``privacyStatus``, ``embeddable``, ``publicStatsViewable``, ``license``, etc.).
+        """
+        if existing_youtube_status is not None and not isinstance(
+            existing_youtube_status, Mapping
+        ):
+            raise TypeError(
+                "existing_youtube_status must be a Mapping or None, "
+                f"got {type(existing_youtube_status).__name__}"
+            )
+        if submitted_at is not None and not (external_video_id and external_video_id.strip()):
+            raise ValueError(
+                "submitted_at requires external_video_id so submission evidence "
+                "remains bound to a specific video"
+            )
         sql = """
             INSERT INTO disclosure_records(
                 project_id,
@@ -707,17 +745,34 @@ class Database:
                 external_video_id,
                 submitted_at,
                 updated_at
-            ) VALUES (?, 1, 0, 0, NULL, NULL, ?)
+            ) VALUES (?, 1, 0, 0, ?, ?, ?)
             ON CONFLICT(project_id) DO UPDATE SET
                 youtube_contains_synthetic_media = 1,
+                external_video_id = COALESCE(
+                    excluded.external_video_id, disclosure_records.external_video_id
+                ),
+                submitted_at = CASE
+                    WHEN excluded.submitted_at IS NOT NULL THEN excluded.submitted_at
+                    WHEN excluded.external_video_id IS NOT NULL
+                        AND excluded.external_video_id IS NOT disclosure_records.external_video_id
+                    THEN NULL
+                    ELSE disclosure_records.submitted_at
+                END,
                 updated_at = excluded.updated_at
         """
-        return self._upsert_and_fetch(
+        record = self._upsert_and_fetch(
             sql,
-            (project_id, utc_now_iso()),
+            (project_id, external_video_id, submitted_at, utc_now_iso()),
             "SELECT * FROM disclosure_records WHERE project_id = ?",
             (project_id,),
         )
+        if existing_youtube_status is not None:
+            merged_status = dict(existing_youtube_status)
+            if not merged_status.get("privacyStatus"):
+                merged_status["privacyStatus"] = "private"
+            merged_status["containsSyntheticMedia"] = True
+            record = {**record, "youtube_status_update_payload": merged_status}
+        return record
 
     def finalize_live_export_with_disclosure(
         self,
@@ -735,6 +790,11 @@ class Database:
         submitted_at: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Atomically persist disclosure metadata and export finalize job step in one txn."""
+        if submitted_at is not None and not (external_video_id and external_video_id.strip()):
+            raise ValueError(
+                "submitted_at requires external_video_id so submission evidence "
+                "remains bound to a specific video"
+            )
         now = utc_now_iso()
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False) if payload else None
         with self.transaction(immediate=True) as conn:
