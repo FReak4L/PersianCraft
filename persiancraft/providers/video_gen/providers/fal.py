@@ -230,7 +230,7 @@ class FalVideoProvider(BaseVideoGenAdapter):
         """Submit non-idempotent Fal queue POST and persist status_url/response_url in cursor."""
         if not self.get_api_key():
             raise RuntimeError("Fal API key is not configured")
-        model_id = self._resolve_model_id(req).lstrip("/")
+        model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
         queue_url = f"{self._queue_base()}/{model_id}"
         payload: dict[str, Any] = {
             "prompt": req.prompt,

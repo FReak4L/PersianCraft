@@ -42,6 +42,8 @@ _PASSWORD_HASHER = PasswordHasher()
 _RUNTIME_SECRETS_LOCK = threading.Lock()
 _RUNTIME_SECRETS: set[str] = set()
 _RUNTIME_SECRETS_SORTED: tuple[str, ...] = ()
+_RUNTIME_SECRET_VARIANTS: set[str] = set()
+_RUNTIME_SECRET_VARIANTS_SORTED: tuple[str, ...] = ()
 
 _DNS_EXECUTOR_LOCK = threading.Lock()
 _DNS_EXECUTOR: ThreadPoolExecutor | None = None
@@ -224,25 +226,32 @@ def _expand_runtime_secret_variants(cleaned: str) -> set[str]:
 
 def register_runtime_secret(secret_value: str) -> None:
     """Register a runtime secret value (and encoded variants) so `redact_secrets` strips it."""
-    global _RUNTIME_SECRETS_SORTED
+    global _RUNTIME_SECRETS_SORTED, _RUNTIME_SECRET_VARIANTS_SORTED
     cleaned = secret_value.strip()
     if len(cleaned) >= 4:
         variants = _expand_runtime_secret_variants(cleaned)
         with _RUNTIME_SECRETS_LOCK:
-            before = len(_RUNTIME_SECRETS)
-            _RUNTIME_SECRETS.update(variants)
-            if len(_RUNTIME_SECRETS) != before:
+            if cleaned not in _RUNTIME_SECRETS:
+                _RUNTIME_SECRETS.add(cleaned)
                 _RUNTIME_SECRETS_SORTED = tuple(
                     sorted(_RUNTIME_SECRETS, key=len, reverse=True)
+                )
+            before_var = len(_RUNTIME_SECRET_VARIANTS)
+            _RUNTIME_SECRET_VARIANTS.update(variants)
+            if len(_RUNTIME_SECRET_VARIANTS) != before_var:
+                _RUNTIME_SECRET_VARIANTS_SORTED = tuple(
+                    sorted(_RUNTIME_SECRET_VARIANTS, key=len, reverse=True)
                 )
 
 
 def clear_runtime_secrets() -> None:
     """Clear registered runtime secrets (primarily for test isolation)."""
-    global _RUNTIME_SECRETS_SORTED
+    global _RUNTIME_SECRETS_SORTED, _RUNTIME_SECRET_VARIANTS_SORTED
     with _RUNTIME_SECRETS_LOCK:
         _RUNTIME_SECRETS.clear()
         _RUNTIME_SECRETS_SORTED = ()
+        _RUNTIME_SECRET_VARIANTS.clear()
+        _RUNTIME_SECRET_VARIANTS_SORTED = ()
 
 
 def redact_secrets(text: str) -> str:
@@ -251,7 +260,7 @@ def redact_secrets(text: str) -> str:
         return text
 
     result = text
-    runtime_values = _RUNTIME_SECRETS_SORTED
+    runtime_values = _RUNTIME_SECRET_VARIANTS_SORTED or _RUNTIME_SECRETS_SORTED
 
     for secret_val in runtime_values:
         if secret_val in result:

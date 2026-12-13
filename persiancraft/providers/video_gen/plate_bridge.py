@@ -356,6 +356,20 @@ async def materialize_shot_manifest_plates(
                             "container": dl_info["container"],
                         },
                     )
+                except Exception as exc:
+                    dl_reason = (
+                        f"post_success_download_error:{type(exc).__name__}: {str(exc)[:140]}"
+                    )
+                    await loop.run_in_executor(
+                        container.videogen_db_executor,
+                        functools.partial(
+                            container.ledger.mark_unknown_outcome,
+                            reservation_id,
+                            reason=dl_reason,
+                            remote_job_id=submitted.remote_job_id,
+                        ),
+                    )
+                    raise
                 finally:
                     dl_tmp.unlink(missing_ok=True)
 

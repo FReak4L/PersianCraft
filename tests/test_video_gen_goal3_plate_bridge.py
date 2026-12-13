@@ -671,3 +671,70 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
         await c_hang.aclose()
     finally:
         await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_plate_bridge_post_success_download_failure_marks_unknown_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-dlfail-" + "00000000")
+    cfg = _settings(tmp_path / "dlfail")
+    container = build_container(cfg)
+    try:
+        def _ok_job_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/jobs" and request.method == "POST":
+                return httpx.Response(202, json={"job_id": "jc-dlfail-1"})
+            if request.url.path == "/v1/jobs/jc-dlfail-1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "succeeded",
+                        "video_url": "https://cdn.jenca.ai/render/corrupt.mp4",
+                    },
+                )
+            return httpx.Response(404)
+
+        mock_api = httpx.AsyncClient(transport=httpx.MockTransport(_ok_job_handler))
+        jenca = container.registry.get("jenca")
+        jenca.set_http_client(mock_api, allow_in_test=True)  # type: ignore[attr-defined]
+
+        # CDN returns non-video HTML -> detect_media_container raises SecurityViolationError
+        bad_cdn = httpx.MockTransport(lambda _r: httpx.Response(200, content=b"<html>bad</html>"))
+        opts = PlateBridgeOptions(
+            project_id="proj-dlfail",
+            output_dir=tmp_path / "out_dlfail",
+            run_qa=False,
+            poll_base_s=0.005,
+        )
+        with pytest.raises(Exception):  # noqa: B017
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "dlfail_sub",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_dlfail",
+                            "duration_s": 2.0,
+                            "provider_id": "jenca",
+                            "prompt": "corrupt cdn test",
+                        }
+                    ],
+                },
+                container,
+                opts,
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=bad_cdn,
+            )
+
+        # Ledger row MUST transition immediately to UNKNOWN_OUTCOME (NOT left dangling in RESERVED!)
+        with container.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                ("proj-dlfail",),
+            ).fetchall()
+        assert len(rows) == 1
+        assert rows[0]["status"] == "UNKNOWN_OUTCOME"
+        await mock_api.aclose()
+    finally:
+        await container.aclose()

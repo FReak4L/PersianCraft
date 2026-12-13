@@ -15,6 +15,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
+from persiancraft.core import security as security_mod
 from persiancraft.core.security import (
     SecurityViolationError,
     detect_media_container,
@@ -112,7 +113,10 @@ async def download_video_ssrf_safe(
                     resolver=resolver,
                     allowed_ports=_HTTPS_ONLY_PORTS,
                 )
-                pinned = await loop.run_in_executor(None, pin_fn)
+                pinned = await loop.run_in_executor(
+                    security_mod._get_dns_executor(),
+                    pin_fn,
+                )
 
                 # Strip ALL auth/cookie/provider headers; send only pinned Host & identity encoding
                 req_headers = {

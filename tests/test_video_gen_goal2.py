@@ -760,3 +760,77 @@ async def test_goal2_adapter_error_paths_unconfigured_and_local_routing(
     )
     assert local_dec[0].assigned_provider == "blender_local"
     assert local_dec[0].consumes_ai_quota is False
+
+
+def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
+    tmp_path: Path,
+) -> None:
+    cfg = _settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+    fal = FalVideoProvider(cat.providers["fal"], cfg)
+
+    # _validate_base_url_allowlist rejects userinfo, % zone-ID, and non-443 ports
+    for bad_url in (
+        "https://user:pass@api.fal.ai/v1/models",
+        "https://api.fal.ai:8443/v1/models",
+        "https://api.fal.ai%2500/v1/models",
+    ):
+        with pytest.raises(SecurityViolationError):
+            fal._validate_base_url_allowlist(bad_url)
+
+    # _validate_url_path_model_id rejects traversal, query/fragment injection, whitespace
+    for bad_mid in ("../evil", "fal-ai/kling?x=1", "fal-ai/kling#frag", "fal ai/bad"):
+        with pytest.raises(SecurityViolationError):
+            fal._validate_url_path_model_id(bad_mid)
+
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        # Invalid RunPod workflow in /quote-manifest returns 422 (never HTTP 500)
+        r422 = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "p-bad-wf",
+                "beats": [
+                    {
+                        "beat_id": "b1",
+                        "provider_id": "runpod_comfy",
+                        "request": {
+                            "prompt": "bad batch",
+                            "mode": "t2v",
+                            "duration_sec": 4.0,
+                            "provider_params": {
+                                "workflow": {
+                                    "1": {
+                                        "class_type": "EmptyLatentImage",
+                                        "inputs": {"batch_size": 4},
+                                    }
+                                }
+                            },
+                        },
+                    }
+                ],
+            },
+        )
+        assert r422.status_code == 422
+
+        # Duplicate beat_id items do not overwrite each other under apply_routing_policy=True
+        r_dup = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "p-dup-id",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "same_id",
+                        "provider_id": "jenca",
+                        "is_hook": i == 0,
+                        "request": {"prompt": f"shot {i}", "mode": "t2v", "duration_sec": 3.0},
+                    }
+                    for i in range(4)
+                ],
+            },
+        )
+        assert r_dup.status_code == 200
+        assigned = [b["provider_id"] for b in r_dup.json()["beats"]]
+        assert assigned.count("jenca") == 3
+        assert assigned.count("blender_local") == 1

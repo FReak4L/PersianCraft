@@ -163,7 +163,7 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
         """Strictly non-idempotent POST (ZERO auto-retry) returning prediction ID & cursor."""
         if not self.get_api_key():
             raise RuntimeError("Wavespeed API key is not configured")
-        model_id = self._resolve_model_id(req).lstrip("/")
+        model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
         payload: dict[str, Any] = {
             "prompt": req.prompt,
             "duration": int(round(req.duration_sec)),

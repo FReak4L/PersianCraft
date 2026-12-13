@@ -297,8 +297,8 @@ async def quote_manifest_preflight(
     cas_hits = 0
     uncached_paid_beats = 0
 
-    routed_providers: dict[str, str] = {}
-    routed_reasons: dict[str, str] = {}
+    routed_providers: dict[int, str] = {}
+    routed_reasons: dict[int, str] = {}
     if body.apply_routing_policy and body.beats:
         catalog = load_video_providers_catalog(container.settings)
         candidates = [
@@ -319,12 +319,12 @@ async def quote_manifest_preflight(
             providers=catalog.providers,
             cas=container.video_cas if body.check_cas else None,
         )
-        for dec in decisions:
-            routed_providers[dec.beat_id] = dec.assigned_provider
-            routed_reasons[dec.beat_id] = dec.reason
+        for idx, dec in enumerate(decisions):
+            routed_providers[idx] = dec.assigned_provider
+            routed_reasons[idx] = dec.reason
 
-    for item in body.beats:
-        effective_provider_id = routed_providers.get(item.beat_id, item.provider_id)
+    for idx, item in enumerate(body.beats):
+        effective_provider_id = routed_providers.get(idx, item.provider_id)
         try:
             adapter = _get_video_adapter(container, effective_provider_id)
         except HTTPException as exc:
@@ -334,51 +334,57 @@ async def quote_manifest_preflight(
             ) from exc
 
         model_id = item.request.model_id or adapter.config.default_model or "default"
-        cache_key, effective_seed = compute_video_cas_key(
-            provider=adapter.config.id,
-            model_id=model_id,
-            req=item.request,
-            conditioning_sha256s=item.conditioning_sha256s,
-            workflow_hash=item.workflow_hash,
-        )
-        routing_reason = routed_reasons.get(item.beat_id)
-        cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
-        if cas_path is not None:
-            cas_hits += 1
-            beat_quotes.append(
-                {
-                    "beat_id": item.beat_id,
-                    "provider_id": adapter.config.id,
-                    "model_id": model_id,
-                    "billing_mode": adapter.config.billing_mode,
-                    "cas_hit": True,
-                    "cas_key": cache_key,
-                    "effective_seed": effective_seed,
-                    "estimated_usd": "0",
-                    "estimated_credits": 0,
-                    **({"routing_reason": routing_reason} if routing_reason else {}),
-                }
+        routing_reason = routed_reasons.get(idx)
+        try:
+            cache_key, effective_seed = compute_video_cas_key(
+                provider=adapter.config.id,
+                model_id=model_id,
+                req=item.request,
+                conditioning_sha256s=item.conditioning_sha256s,
+                workflow_hash=item.workflow_hash,
             )
-            continue
+            cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
+            if cas_path is not None:
+                cas_hits += 1
+                beat_quotes.append(
+                    {
+                        "beat_id": item.beat_id,
+                        "provider_id": adapter.config.id,
+                        "model_id": model_id,
+                        "billing_mode": adapter.config.billing_mode,
+                        "cas_hit": True,
+                        "cas_key": cache_key,
+                        "effective_seed": effective_seed,
+                        "estimated_usd": "0",
+                        "estimated_credits": 0,
+                        **({"routing_reason": routing_reason} if routing_reason else {}),
+                    }
+                )
+                continue
 
-        if adapter.config.billing_mode == "free_local":
-            beat_quotes.append(
-                {
-                    "beat_id": item.beat_id,
-                    "provider_id": adapter.config.id,
-                    "model_id": model_id,
-                    "billing_mode": "free_local",
-                    "cas_hit": False,
-                    "cas_key": cache_key,
-                    "effective_seed": effective_seed,
-                    "estimated_usd": "0",
-                    "estimated_credits": 0,
-                    **({"routing_reason": routing_reason} if routing_reason else {}),
-                }
-            )
-            continue
+            if adapter.config.billing_mode == "free_local":
+                beat_quotes.append(
+                    {
+                        "beat_id": item.beat_id,
+                        "provider_id": adapter.config.id,
+                        "model_id": model_id,
+                        "billing_mode": "free_local",
+                        "cas_hit": False,
+                        "cas_key": cache_key,
+                        "effective_seed": effective_seed,
+                        "estimated_usd": "0",
+                        "estimated_credits": 0,
+                        **({"routing_reason": routing_reason} if routing_reason else {}),
+                    }
+                )
+                continue
 
-        est = await adapter.estimate_l2(item.request, live_estimate=False)
+            est = await adapter.estimate_l2(item.request, live_estimate=False)
+        except (SecurityViolationError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Beat '{item.beat_id}': {redact_secrets(str(exc))}",
+            ) from exc
         if est.estimated_credits > 0:
             uncached_paid_beats += 1
         total_video_credits += est.estimated_credits

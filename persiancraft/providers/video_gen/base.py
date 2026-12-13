@@ -183,18 +183,55 @@ class BaseVideoGenAdapter(ABC):
         )
 
     def _validate_base_url_allowlist(self, url: str) -> None:
-        """Ensure control-plane URL host stays inside the provider's allowlist when configured."""
+        """Ensure control-plane URL is HTTPS:443 with no userinfo/zone-ID and allowlisted host."""
         parsed = urlparse(url)
         if parsed.scheme.lower() != "https":
             raise SecurityViolationError(
                 f"Provider '{self._config.id}' requires HTTPS base_url"
             )
+        if parsed.username is not None or parsed.password is not None:
+            raise SecurityViolationError(
+                f"Embedded credentials forbidden in URL for provider '{self._config.id}'"
+            )
+        if "%" in (parsed.netloc or "") or "%" in (parsed.hostname or ""):
+            raise SecurityViolationError(
+                f"IPv6 zone identifiers/percent-encoded hosts forbidden for '{self._config.id}'"
+            )
+        try:
+            port = parsed.port
+        except ValueError as exc:
+            raise SecurityViolationError(
+                f"Invalid URL port for provider '{self._config.id}'"
+            ) from exc
+        if port not in {None, 443}:
+            raise SecurityViolationError(
+                f"Port {port} forbidden for provider '{self._config.id}' (HTTPS port 443 only)"
+            )
         host = (parsed.hostname or "").lower().rstrip(".")
+        if not host:
+            raise SecurityViolationError(
+                f"Missing hostname in URL for provider '{self._config.id}'"
+            )
         allowlist = [h.lower().rstrip(".") for h in self._config.base_url_allowlist if h.strip()]
         if allowlist and host not in allowlist:
             raise SecurityViolationError(
                 f"Host '{host}' is not in base_url_allowlist for provider '{self._config.id}'"
             )
+
+    @staticmethod
+    def _validate_url_path_model_id(model_id: str) -> str:
+        """Reject traversal, query/fragment injection, whitespace, or control chars in model_id."""
+        cleaned = model_id.strip().lstrip("/")
+        if (
+            not cleaned
+            or ".." in cleaned.split("/")
+            or any(c in cleaned for c in ("?", "#", "\\", "\x00"))
+            or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+        ):
+            raise SecurityViolationError(
+                f"Unsafe model_id '{redact_secrets(model_id)}' rejected for URL interpolation"
+            )
+        return cleaned
 
     def healthcheck(self) -> dict[str, Any]:
         """Synchronous zero-network health check (< 5 ms) required by MediaProvider."""

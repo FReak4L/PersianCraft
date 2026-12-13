@@ -59,9 +59,11 @@ async def _run_maintenance_tick(container: StudioContainer) -> None:
     if callable(wal_checkpoint):
         await asyncio.to_thread(wal_checkpoint, "PASSIVE")
     reconcile_unknown = getattr(container.ledger, "reconcile_unknown_outcomes", None)
-    if callable(reconcile_unknown):
+    shutdown_evt = getattr(container, "shutdown_event", None)
+    if callable(reconcile_unknown) and not (shutdown_evt is not None and shutdown_evt.is_set()):
         loop = asyncio.get_running_loop()
-        await loop.run_in_executor(container.videogen_db_executor, reconcile_unknown)
+        with contextlib.suppress(RuntimeError):
+            await loop.run_in_executor(container.videogen_db_executor, reconcile_unknown)
 
 
 _DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
