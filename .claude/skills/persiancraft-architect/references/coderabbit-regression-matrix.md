@@ -1,0 +1,14 @@
+# Open & Partial CodeRabbit Items Across PRs #27–#37 (Verified @ `main @ c7160ed`)
+
+| PR | Item | Repo-Relative `file:line` | Live Status | Required Action |
+|---|---|---|---|---|
+| #27 | R23 unselected `hook_variants` & `split_compare` `metric`/`value` | `persiancraft/compositor/linter.py:846-866`, `persiancraft/compositor/scene_content.py:69-82` | OPEN | Scope R23 to selected hook; validate `split_compare` slots |
+| #29 | R19/R20 skip `hook_variants` | `persiancraft/compositor/linter.py:995,1066,1136-1169` | OPEN | Apply R19/R20 across active hook text |
+| #29 | `studio_health` unbounded read + symlinked `renders/` | `persiancraft/mcp_server.py:409-420,1202-1240`, `persiancraft/pipeline/media_qa.py:543-552` | OPEN | Canonical `(data_root, renders_root)`, `fstat` `S_ISREG` `<= 256 KiB`, filename allowlist, `verify_receipt` in `try` |
+| #30 | `video_plate` delegation skips `validateBundle()` & contact sheets; `sponsor_banner` | `renderer/engine/cdp_pipe.mjs:1751-1800`, `persiancraft/providers/render/cdp_ffmpeg.py:708-714,2203-2237` | OPEN | Run `validateBundle()` first; support `video_plate` contact sheets; guard `sponsor_banner` |
+| #31 | `#18` `uv.lock` extras; `#26` PLS `str` encode; `#27` RO OAuth dir; `#32` `bgm_id`/`sfx_id` preflight | `persiancraft/providers/persian_nlp/adapters.py:1948-2011`, `persiancraft/providers/voice/elevenlabs_rest.py:613-681`, `persiancraft/pipeline/runner.py:719-765,2622-2655` | OPEN | Fix code items in Track C; sync `uv.lock` strictly post-PR #32 |
+| #33 | `#8b` imported `.glb`/`.obj` never gets `apply_cutaway_boolean` | `scripts/blender_cutaway/render_cutaway_manifest.py:690-716` | OPEN | Attach watertight-checked `MANIFOLD`/`EXACT` Boolean |
+| #34 | `#1` NBSP beat-ID drift | `persiancraft/pipeline/runner.py:1816-1844` | PARTIAL | Normalize NBSP and skip deleted crosswalk rows before beat tokenization |
+| #35 | `#1b` R24 ZWNJ; `#2` crosswalk beat shift; `#7` `preview_queue` graph precedence; `#8/#9/#12/#13` ASS/CDP | `persiancraft/compositor/linter.py:533-551`, `persiancraft/pipeline/preview_queue.py:594-619`, `persiancraft/providers/render/ass_captions.py:296-311`, `persiancraft/providers/render/cdp_ffmpeg.py:894,930,1744-1771` | OPEN | Close all 7 items with atomic regression tests |
+| #36 | `#6` linear cutaway telemetry; colliding `Body.001`; deterministic tmp race | `scripts/blender_cutaway/render_cutaway_manifest.py:97-113,282-305,365-376,521-604,775-777,837-940` | OPEN | `depsgraph` eval, unified asset-scoped lookup, UUID staging, omit `plate_mp4` on `run_ffmpeg=False` |
+| #37 | `#2` Jenca upload after `dispatch_started=True`; `#6` no download-phase heartbeat | `persiancraft/providers/video_gen/providers/jenca.py:357-364`, `persiancraft/providers/video_gen/plate_bridge.py:703-705,775-798` | PARTIAL | Hoist upload pre-dispatch via `prepare_submission()`; run 30 s `heartbeat_lease` during downloads |
