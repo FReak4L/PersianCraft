@@ -23,8 +23,11 @@
 # Dual-unit Zero-Trust installation (split API + persiancraft-render@.service worker):
 #   1. If upgrading from a legacy single-unit host, stop and disable it BEFORE copying state so
 #      SQLite WAL/assets are quiescent and 127.0.0.1:8765 is released:
-#        sudo systemctl disable --now persiancraft.service || true
-#        ! sudo systemctl is-active --quiet persiancraft.service
+#        if systemctl cat persiancraft.service >/dev/null 2>&1; then
+#          sudo systemctl disable --now persiancraft.service
+#          rc=0; state="$(systemctl is-active persiancraft.service)" || rc=$?
+#          test "$rc" -eq 3 && test "$state" = "inactive"
+#        fi
 #   2. Migrate any secrets from /opt/persiancraft/.env into LoadCredentialEncrypted credentials
 #      and non-secret values into Environment= drop-ins, then remove or relocate legacy .env
 #      (e.g. `sudo mv /opt/persiancraft/.env /root/persiancraft.env.bak && sudo chmod 0600 /root/persiancraft.env.bak`)
@@ -40,7 +43,8 @@
 #   5. cp deploy/persiancraft-api.service deploy/persiancraft-render@.service \
 #        /etc/systemd/system/ && systemctl daemon-reload
 #   6. systemctl enable --now persiancraft-api.service && \
-#        curl -fsS http://127.0.0.1:8765/health/ready
+#        curl --retry 10 --retry-delay 1 --retry-all-errors -fsS \
+#          http://127.0.0.1:8765/api/v1/health/ready
 #
 # Optional Cloud Video-Gen Provider Keys (configure via drop-in, never .env):
 #   sudo systemctl edit persiancraft-api.service
