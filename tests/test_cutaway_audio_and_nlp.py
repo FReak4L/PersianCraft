@@ -183,6 +183,7 @@ async def test_elevenlabs_previous_request_ids_last_three_generate_sfx_and_oauth
 
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
     monkeypatch.delenv("PERSIANCRAFT_ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.setattr(Settings, "get_elevenlabs_api_key", lambda _self: None)
 
     token_file = tmp_path / "oauth_tokens.json"
     token_file.write_text(
@@ -461,7 +462,8 @@ def test_runner_preserves_sample_rate_and_channels_and_wires_bgm_sfx(tmp_path: P
         assets_root=assets_root,
     )
     assert out_m4a is not None and out_m4a.is_file()
-    assert copy_ok is True
+    if shutil.which("ffprobe") is not None:
+        assert copy_ok is True
     sfx_bus_path = render_dir / "sfx_bus.wav"
     assert sfx_bus_path.is_file()
     # min_duration_s=1.0 (post-atempo) must NOT be divided by atempo=1.2 again!
@@ -825,6 +827,7 @@ async def test_oauth_refresh_rejects_non_dict_and_non_string_access_token(
 
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
     monkeypatch.delenv("PERSIANCRAFT_ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.setattr(Settings, "get_elevenlabs_api_key", lambda _self: None)
 
     oauth_path = tmp_path / "oauth.json"
     for bad_payload in (["not-an-object"], {"access_token": True}, {"access_token": "   "}):
@@ -955,3 +958,107 @@ async def test_master_live_audio_raises_runtime_error_on_ffmpeg_failure(
         assert steps["render"]["stage"] == JobStage.FAILED.value
     finally:
         await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_elevenlabs_disables_redirects_and_updates_symlinked_oauth_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
+
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.setattr(Settings, "get_elevenlabs_api_key", lambda _self: None)
+
+    target_dir = tmp_path / "real_state"
+    target_dir.mkdir(parents=True)
+    real_tok = target_dir / "tokens.json"
+    real_tok.write_text(
+        json.dumps(
+            {
+                "access_token": "expired_tok",
+                "refresh_token": "rt_secret",
+                "token_endpoint": "https://api.elevenlabs.io/v1/oauth/token",
+                "expires_at": int(time.time()) - 120,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.chmod(real_tok, 0o600)
+    symlink_tok = tmp_path / "symlink_tokens.json"
+    symlink_tok.symlink_to(real_tok)
+
+    provider = ElevenLabsRestVoiceProvider(
+        Settings(
+            env="test",
+            data_dir=tmp_path / "data",
+            assets_dir=tmp_path / "assets",
+            backups_dir=tmp_path / "backups",
+            elevenlabs_oauth_token_path=symlink_tok,
+        )
+    )
+
+    seen_urls: list[str] = []
+
+    def _redirect_handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return httpx.Response(302, headers={"Location": "https://evil.example/steal"})
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await provider._build_auth_headers(transport=httpx.MockTransport(_redirect_handler))
+    assert len(seen_urls) == 1
+
+    seen_urls.clear()
+    with pytest.raises(httpx.HTTPStatusError):
+        await provider.generate_sfx(
+            "brass click",
+            api_key="xi-secret",
+            transport=httpx.MockTransport(_redirect_handler),
+        )
+    assert len(seen_urls) == 1
+
+    def _ok_refresh(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"access_token": "fresh_symlink_tok", "expires_in": 3600})
+
+    headers = await provider._build_auth_headers(transport=httpx.MockTransport(_ok_refresh))
+    assert headers == {"Authorization": "Bearer fresh_symlink_tok"}
+    assert symlink_tok.is_symlink()
+    assert json.loads(real_tok.read_text(encoding="utf-8"))["access_token"] == "fresh_symlink_tok"
+
+
+def test_pass1_loudnorm_min_duration_s_parity_and_pcm_metadata_validation() -> None:
+    import math
+
+    from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1
+    from persiancraft.pipeline.runner import _infer_pcm_channels, _infer_pcm_sample_rate
+    from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
+
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="pass1_pad", title="تست"),
+        beats=[BeatSpec(id="b1", index=0, is_hook=True, display_text="سلام", tts_text="سلام")],
+    )
+    master = FfmpegTwoPassAudioMaster()
+    p1 = " ".join(
+        master.build_pass1_analysis_args(
+            Path("voice.wav"),
+            spec,
+            min_duration_s=3.5,
+        )
+    )
+    assert "apad=whole_dur=3.500" in p1
+
+    # Non-finite, bool, and non-positive PCM metadata values fall back safely
+    spec_pcm = ProjectSpecV1(
+        project_meta=ProjectMeta(id="pcm_meta", title="تست"),
+        beats=[BeatSpec(id="b1", index=0, is_hook=True, display_text="سلام", tts_text="سلام")],
+        extensions={"output_format": "pcm_44100"},
+    )
+    assert _infer_pcm_sample_rate({"sample_rate_hz": math.nan}, spec_pcm) == 44100
+    assert _infer_pcm_sample_rate({"sample_rate_hz": math.inf}, spec_pcm) == 44100
+    assert _infer_pcm_sample_rate({"sample_rate_hz": True}, spec_pcm) == 44100
+    assert _infer_pcm_sample_rate({"sample_rate_hz": -16000}, spec_pcm) == 44100
+    assert _infer_pcm_channels({"channels": math.nan}) == 1
+    assert _infer_pcm_channels({"channels": math.inf}) == 1
+    assert _infer_pcm_channels({"channels": True}) == 1
+    assert _infer_pcm_channels({"channels": 0}) == 1

@@ -442,7 +442,12 @@ def _build_timed_render_beats(
 
 def _infer_pcm_sample_rate(artifact: dict[str, Any], spec: ProjectSpecV1) -> int:
     raw_sr = artifact.get("sample_rate_hz")
-    if isinstance(raw_sr, (int, float)) and not isinstance(raw_sr, bool):
+    if (
+        isinstance(raw_sr, (int, float))
+        and not isinstance(raw_sr, bool)
+        and math.isfinite(raw_sr)
+        and int(raw_sr) > 0
+    ):
         sr = int(raw_sr)
         if 8000 <= sr <= 96000:
             return sr
@@ -461,7 +466,12 @@ def _infer_pcm_sample_rate(artifact: dict[str, Any], spec: ProjectSpecV1) -> int
 
 def _infer_pcm_channels(artifact: dict[str, Any]) -> int:
     raw_ch = artifact.get("channels")
-    if isinstance(raw_ch, (int, float)) and not isinstance(raw_ch, bool):
+    if (
+        isinstance(raw_ch, (int, float))
+        and not isinstance(raw_ch, bool)
+        and math.isfinite(raw_ch)
+        and int(raw_ch) > 0
+    ):
         ch = int(raw_ch)
         if ch in (1, 2):
             return ch
@@ -808,6 +818,7 @@ def _master_live_audio_for_render(
                     bgm_path=bgm_path,
                     sfx_path=sfx_path,
                     ad_duck_windows=ad_duck_windows,
+                    min_duration_s=min_duration_s,
                 )
             )
             if pass1_args and pass1_args[0] == "ffmpeg":

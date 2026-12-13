@@ -591,9 +591,15 @@ class ElevenLabsRestVoiceProvider:
             return {"xi-api-key": cleaned}
 
         oauth_path = self._settings.elevenlabs_oauth_token_path
-        if oauth_path is not None and oauth_path.is_file():
-            async with self._get_oauth_refresh_lock(oauth_path):
-                token_data = json.loads(oauth_path.read_text(encoding="utf-8"))
+        if oauth_path is not None:
+            token_path = oauth_path.resolve()
+            if not token_path.is_file():
+                token_path = None
+        else:
+            token_path = None
+        if token_path is not None:
+            async with self._get_oauth_refresh_lock(token_path):
+                token_data = json.loads(token_path.read_text(encoding="utf-8"))
                 if not isinstance(token_data, dict):
                     raise ValueError("Invalid OAuth token file format: expected JSON object")
 
@@ -613,10 +619,10 @@ class ElevenLabsRestVoiceProvider:
                         token_data.get("token_endpoint") or token_data.get("token_url") or ""
                     ).strip()
                     token_url = self._validate_oauth_token_url(raw_token_url)
-                    if not os.access(oauth_path.parent, os.W_OK):
+                    if not os.access(token_path.parent, os.W_OK):
                         raise PermissionError(
                             f"OAuth token directory is not writable for refresh persist: "
-                            f"{oauth_path.parent}"
+                            f"{token_path.parent}"
                         )
                     form_data: dict[str, str] = {
                         "grant_type": "refresh_token",
@@ -633,12 +639,16 @@ class ElevenLabsRestVoiceProvider:
                         None if transport is not None else self._get_reusable_client(client)
                     )
                     if active_client is not None:
-                        resp = await active_client.post(token_url, data=form_data)
+                        resp = await active_client.post(
+                            token_url, data=form_data, follow_redirects=False
+                        )
                     else:
                         async with httpx.AsyncClient(
-                            timeout=30.0, transport=transport
+                            timeout=30.0, transport=transport, follow_redirects=False
                         ) as owned_client:
-                            resp = await owned_client.post(token_url, data=form_data)
+                            resp = await owned_client.post(
+                                token_url, data=form_data, follow_redirects=False
+                            )
                     resp.raise_for_status()
                     refreshed = resp.json()
                     if not isinstance(refreshed, dict):
@@ -672,7 +682,7 @@ class ElevenLabsRestVoiceProvider:
                     updated_data["obtained_at"] = now_ts
                     updated_data["expires_in"] = expires_in
                     updated_data["expires_at"] = now_ts + expires_in
-                    self._write_json_atomic_0600(oauth_path, updated_data)
+                    self._write_json_atomic_0600(token_path, updated_data)
 
                 if access_token:
                     return {"Authorization": f"Bearer {access_token}"}
@@ -907,12 +917,16 @@ class ElevenLabsRestVoiceProvider:
         active_client = None if transport is not None else self._get_reusable_client(client)
         async with hold_product_semaphore("sfx"):
             if active_client is not None:
-                resp = await active_client.post(url, json=payload, headers=headers)
+                resp = await active_client.post(
+                    url, json=payload, headers=headers, follow_redirects=False
+                )
             else:
                 async with httpx.AsyncClient(
-                    timeout=60.0, transport=transport
+                    timeout=60.0, transport=transport, follow_redirects=False
                 ) as owned_client:
-                    resp = await owned_client.post(url, json=payload, headers=headers)
+                    resp = await owned_client.post(
+                        url, json=payload, headers=headers, follow_redirects=False
+                    )
         resp.raise_for_status()
         return bytes(resp.content)
 

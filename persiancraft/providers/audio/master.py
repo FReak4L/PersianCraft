@@ -335,11 +335,7 @@ class FfmpegTwoPassAudioMaster:
 
         voice_pad = (
             [f"apad=whole_dur={float(min_duration_s):.3f}"]
-            if (
-                not print_format_json
-                and min_duration_s is not None
-                and float(min_duration_s) > 0.0
-            )
+            if min_duration_s is not None and float(min_duration_s) > 0.0
             else []
         )
         output_tail = [] if print_format_json else ["aformat=sample_fmts=s32", "aresample=48000"]
@@ -440,6 +436,7 @@ class FfmpegTwoPassAudioMaster:
         bgm_path: Path | None = None,
         sfx_path: Path | None = None,
         ad_duck_windows: list[dict[str, Any]] | None = None,
+        min_duration_s: float | None = None,
         use_librubberband: bool = False,
         smart_pacing: bool = False,
         smart_pacing_max_silence_ms: int = 450,
@@ -456,6 +453,7 @@ class FfmpegTwoPassAudioMaster:
             has_sfx=has_sfx,
             measured_loudnorm=None,
             use_librubberband=use_librubberband,
+            min_duration_s=min_duration_s,
             lra=None,
             dual_mono=True,
             print_format_json=True,
