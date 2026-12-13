@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.0.0](https://github.com/FReak4L/PersianCraft/compare/persiancraft-studio-v1.0.0...persiancraft-studio-v2.0.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **mcp:** approve_and_render now defaults to approve_hero=false and requires an existing contact_sheet_path inside the studio data dir when approving.
+
+### Features
+
+* **ecosystem:** suppress kinetic_typo duplicate captions, namespace beat overlays, lint hook_variants, expose schema/tiers ([#29](https://github.com/FReak4L/PersianCraft/issues/29)) ([588dcb4](https://github.com/FReak4L/PersianCraft/commit/588dcb4d563abe393d44ed5e48e8cae701072e62))
+* **input:** forgiving-but-strict inputs for small models (did-you-mean, Persian repair, working tones) ([#25](https://github.com/FReak4L/PersianCraft/issues/25)) ([0bc8895](https://github.com/FReak4L/PersianCraft/commit/0bc889533d2917945ca82b6bd8a6b4c027c44496))
+* **mcp:** agent-safe surface for any model tier (approval gate, video_ready, hints, AGENTS.md) ([#24](https://github.com/FReak4L/PersianCraft/issues/24)) ([2d22208](https://github.com/FReak4L/PersianCraft/commit/2d2220823eef5a4aa64d97cd9c9008373bfa5d94))
+* **qa:** post-render media QA + tamper-evident QA receipt; video_ready needs PASS ([#26](https://github.com/FReak4L/PersianCraft/issues/26)) ([9a5c742](https://github.com/FReak4L/PersianCraft/commit/9a5c742d6ba4c3476e06919cc6d87853a3e3e63c))
+
+
+### Bug Fixes
+
+* **scenes:** never render template sample text; R23 + headline fallback + natural prop names ([#27](https://github.com/FReak4L/PersianCraft/issues/27)) ([739c0b8](https://github.com/FReak4L/PersianCraft/commit/739c0b8f630fc99c7008960697df0c6afe3cdeb5))
+
 ## [1.0.0](https://github.com/FReak4L/PersianCraft/compare/persiancraft-studio-v0.1.0...persiancraft-studio-v1.0.0) (2026-12-12)
 
 
