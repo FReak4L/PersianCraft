@@ -486,12 +486,14 @@ def _extract_beat_callouts(
         if start_val is not None and end_val is not None and end_val > start_val:
             start_ms = max(0, int(round(start_val)))
             end_ms = max(start_ms + 10, int(round(end_val)))
+        elif dur_val is not None and dur_val > 0:
+            start_ms = max(0, int(round(start_val))) if start_val is not None else cursor_ms
+            end_ms = start_ms + max(10, int(round(dur_val)))
         elif beat_id in word_bounds_by_beat:
             start_ms, end_ms = word_bounds_by_beat[beat_id]
         else:
             start_ms = max(0, int(round(start_val))) if start_val is not None else cursor_ms
-            dur_ms = max(10, int(round(dur_val))) if dur_val is not None and dur_val > 0 else 2500
-            end_ms = start_ms + dur_ms
+            end_ms = start_ms + 2500
         cursor_ms = max(cursor_ms, end_ms)
 
         callout_str = sanitize_ass_overlay_text(raw_callout)

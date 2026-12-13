@@ -1349,3 +1349,80 @@ def test_cr39_14_failed_requested_geonodes_write_propagates_error(tmp_path: Path
         render_manifest(fake_bpy, bad_manifest, output_dir=tmp_path / "out", run_ffmpeg=False)
 
 
+def test_cr39_r2_9_bmesh_transient_face_wrappers_classify_closed_mesh_watertight() -> None:
+    """R2-#9: Transient Python BMFace wrappers with distinct id() still classify accurately."""
+    tet_a = [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)]
+    tet_b_pinch = [(0, 5, 4), (0, 4, 6), (0, 6, 5), (4, 5, 6)]
+
+    class _TransientFaceWrapper:
+        """Simulates Blender BMFace wrappers allocated fresh per traversal."""
+
+        def __init__(self, idx: int) -> None:
+            self.index = idx
+
+    def _make_transient_bm(tris: list[tuple[int, int, int]]) -> Any:
+        v_to_fids: dict[int, list[int]] = {}
+        e_to_fids: dict[tuple[int, int], list[int]] = {}
+        v_to_ekeys: dict[int, set[tuple[int, int]]] = {}
+        for fidx, tri in enumerate(tris):
+            for vid in tri:
+                v_to_fids.setdefault(vid, []).append(fidx)
+            for i in range(len(tri)):
+                u, w = tri[i], tri[(i + 1) % len(tri)]
+                ekey = (min(u, w), max(u, w))
+                e_to_fids.setdefault(ekey, []).append(fidx)
+                v_to_ekeys.setdefault(u, set()).add(ekey)
+                v_to_ekeys.setdefault(w, set()).add(ekey)
+
+        class _EdgeProxy:
+            def __init__(self, fids: list[int]) -> None:
+                self._fids = fids
+                self.is_contiguous = True
+
+            @property
+            def link_faces(self) -> list[_TransientFaceWrapper]:
+                return [_TransientFaceWrapper(fid) for fid in self._fids]
+
+        edge_proxies = {k: _EdgeProxy(fids) for k, fids in e_to_fids.items()}
+
+        class _VertProxy:
+            def __init__(self, vid: int) -> None:
+                self._fids = v_to_fids[vid]
+                self._edges = [edge_proxies[k] for k in v_to_ekeys[vid]]
+
+            @property
+            def link_faces(self) -> list[_TransientFaceWrapper]:
+                return [_TransientFaceWrapper(fid) for fid in self._fids]
+
+            @property
+            def link_edges(self) -> list[_EdgeProxy]:
+                return self._edges
+
+        class _FaceSeq(list[Any]):
+            def index_update(self) -> None:
+                pass
+
+        class _TransientBM:
+            def __init__(self) -> None:
+                self.verts = [_VertProxy(vid) for vid in v_to_fids]
+                self.edges = list(edge_proxies.values())
+                self.faces = _FaceSeq(_TransientFaceWrapper(i) for i in range(len(tris)))
+                self.freed = False
+
+            def from_mesh(self, _m: Any) -> None:
+                pass
+
+            def free(self) -> None:
+                self.freed = True
+
+        return _TransientBM()
+
+    bm_closed = _make_transient_bm(tet_a)
+    bm_pinch = _make_transient_bm(tet_a + tet_b_pinch)
+    assert is_mesh_watertight(object(), bmesh_mod=SimpleNamespace(new=lambda: bm_closed)) is True
+    assert bm_closed.freed is True
+    assert is_mesh_watertight(object(), bmesh_mod=SimpleNamespace(new=lambda: bm_pinch)) is False
+    assert bm_pinch.freed is True
+
+
+

@@ -1752,6 +1752,28 @@ def test_cr39_3_4_5_video_plate_contact_sheet_timing_landscape_and_clamped_seeks
     assert res_clamped["timestamps_ms"][-1] == 950
 
 
+def _is_pid_running(pid: int) -> bool:
+    """Return True iff pid exists and is not in Linux zombie/dead state (Z/X)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            stat_text = stat_path.read_text(encoding="utf-8", errors="ignore")
+            rparen = stat_text.rfind(")")
+            if rparen != -1:
+                fields = stat_text[rparen + 1 :].split()
+                if fields and fields[0] in {"Z", "X", "x"}:
+                    return False
+        except OSError:
+            return False
+    return True
+
+
 def test_cr39_6_delegated_contact_sheet_deadline_and_descendant_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1826,9 +1848,7 @@ time.sleep(30)
     for label, pid in pids.items():
         alive = True
         for _ in range(20):
-            try:
-                os.kill(int(pid), 0)
-            except ProcessLookupError:
+            if not _is_pid_running(int(pid)):
                 alive = False
                 break
             time.sleep(0.05)
@@ -2027,4 +2047,315 @@ def test_cr39_9_transparent_ffmpeg_pixel_cap_preserves_64mib_max_alloc_and_stdou
     rep_4k = json.loads(ok_4k.stdout)
     ff_args = rep_4k["ffmpeg_args"]
     assert ff_args[ff_args.index("-max_alloc") + 1] == "67108864"
+
+
+# ---------------------------------------------------------------------------
+# PR #39 CodeRabbit Round 2 Remediation Regression Suite
+# ---------------------------------------------------------------------------
+def test_cr39_r2_1_early_beat_words_do_not_shift_next_plate_callout() -> None:
+    """R2-#1: Earlier beat word timing (0..500ms) never shifts beat 2's 1000..2000ms callout."""
+    from persiancraft.providers.render.ass_captions import build_ass_subtitles
+
+    graph = _make_9x16_graph()
+    timeline = {
+        "words": [
+            {"word": "اول", "start_ms": 0, "end_ms": 500, "beat_id": "b1"},
+        ]
+    }
+    beats = [
+        {"id": "b1", "target_duration_ms": 1000},
+        {
+            "id": "b2",
+            "target_duration_ms": 1000,
+            "scene_props": {"callout_title": "بیت دوم"},
+        },
+    ]
+    ass_text = build_ass_subtitles(timeline, graph, beats=beats)
+    callouts = [ln for ln in ass_text.splitlines() if ",Callout," in ln]
+    assert len(callouts) == 1
+    assert ",0:00:01.00,0:00:02.00,Callout," in callouts[0]
+
+
+def test_cr39_r2_2_3_4_5_numeric_string_canvas_single_sigterm_probe_budget_and_format(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-#2 string canvas, R2-#3 single SIGTERM, R2-#4 probe deadline, R2-#5 format metadata."""
+    import signal as sig_mod
+
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    # R2-#2: Numeric strings like "640", "360", "30" match Node CLI normalization
+    assert cdp_ffmpeg._resolve_bundle_canvas(
+        {"canvas": {"width": "640", "height": "360", "fps": "30"}}
+    ) == (640, 360, 30)
+    assert cdp_ffmpeg._resolve_bundle_canvas(
+        {
+            "composition_graph": {"width": "1280", "height": "720", "fps": "24"},
+            "canvas": {"width": 360, "height": 640, "fps": 60},
+        }
+    ) == (1280, 720, 24)
+    assert cdp_ffmpeg._positive_int_value("640.5") is None
+    assert cdp_ffmpeg._positive_int_value("bad") is None
+
+    # R2-#3: _signal_proc_tree does not send a second SIGTERM when killpg succeeds
+    if os.name == "posix":
+        calls: list[str] = []
+
+        class _MockProc:
+            pid = 424242
+
+            def terminate(self) -> None:
+                calls.append("terminate")
+
+            def kill(self) -> None:
+                calls.append("kill")
+
+        monkeypatch.setattr(cdp_ffmpeg.os, "killpg", lambda p, s: calls.append(f"killpg:{p}:{s}"))
+        cdp_ffmpeg._signal_proc_tree(_MockProc(), sig_mod.SIGTERM)  # type: ignore[arg-type]
+        assert calls == [f"killpg:424242:{sig_mod.SIGTERM}"]
+
+        calls.clear()
+
+        def _fail_killpg(_p: int, _s: int) -> None:
+            raise OSError("no group")
+
+        monkeypatch.setattr(cdp_ffmpeg.os, "killpg", _fail_killpg)
+        cdp_ffmpeg._signal_proc_tree(_MockProc(), sig_mod.SIGTERM)  # type: ignore[arg-type]
+        assert calls == ["terminate"]
+        monkeypatch.undo()
+
+    # R2-#4 & R2-#5: Contact sheet probe obeys remaining deadline & reports actual encoded format
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=tmp_path)
+    )
+    bundle = {
+        "render_backend": "video_plate",
+        "canvas": {"width": "640", "height": "360", "fps": "30"},
+        "beats": [{"id": "b1", "target_duration_ms": 1000, "visual_mode": "video_plate"}],
+    }
+    monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda n: f"/usr/bin/{n}")
+    with pytest.raises(ValueError, match="Unsupported contact-sheet output extension"):
+        backend.execute_video_plate_contact_sheet(
+            bundle, tmp_path / "bad.gif", contact_sheet="1x1", frame_format="png"
+        )
+
+    probe_timeouts: list[float] = []
+
+    def _slow_render(_payload: dict[str, Any], out_mp4: Path, **_kw: Any) -> dict[str, Any]:
+        out_mp4.write_bytes(b"FAKE")
+        return {"output_mp4": str(out_mp4), "hud_mode": "ass_only", "segment_durations_ms": [1000]}
+
+    def _spy_probe(_p: Path, _ff: str | None = None, *, timeout_seconds: float = 15.0) -> int:
+        probe_timeouts.append(timeout_seconds)
+        return 1000
+
+    def _fake_ff(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        Path(cmd[-1]).write_bytes(b"\xff\xd8\xff\xe0fake-jpeg")
+        return 0, "", ""
+
+    monkeypatch.setattr(backend, "execute_video_plate_render", _slow_render)
+    monkeypatch.setattr(cdp_ffmpeg, "_probe_media_duration_ms", _spy_probe)
+    monkeypatch.setattr(cdp_ffmpeg, "_run_ffmpeg_subprocess", _fake_ff)
+
+    res = backend.execute_video_plate_contact_sheet(
+        bundle,
+        tmp_path / "sheet.jpg",
+        contact_sheet="1x1",
+        frame_format="png",
+        timeout_seconds=2.0,
+    )
+    # R2-#4: Probe timeout was capped to remaining sheet deadline (<= 2.0s, not 15s)
+    assert len(probe_timeouts) == 1 and 0.0 < probe_timeouts[0] <= 2.0
+    # R2-#5: Explicit .jpg output reports actual encoded format "jpeg" (not mismatched "png")
+    assert res["frame_format"] == "jpeg"
+
+
+def test_cr39_r2_6_local_mxf_normalization_and_ffconcat_fail_closed(tmp_path: Path) -> None:
+    """R2-#6: Local MXF sources pin -f mxf cleanly while spoofed ffconcat MXF fails closed."""
+    from persiancraft.providers.render import plate_mux
+
+    mxf_hdr = b"\x06\x0e\x2b\x34\x02\x05\x01\x01\x0d\x01\x02\x01\x01\x02\x04\x00" + b"\x00" * 32
+    fake_mxf = tmp_path / "broadcast.bin"
+    fake_mxf.write_bytes(mxf_hdr)
+    assert plate_mux.detect_video_container(fake_mxf) == "mxf"
+    mxf_args = plate_mux.hardened_video_input_args(fake_mxf, default_container="mp4")
+    assert mxf_args[mxf_args.index("-f") + 1] == "mxf"
+    assert "-enable_drefs" not in mxf_args
+
+    if FFMPEG_BIN and FFPROBE_BIN:
+        real_mxf = tmp_path / "clip.mxf"
+        mk = subprocess.run(  # noqa: S603
+            [
+                FFMPEG_BIN,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x16a34a:s=720x576:r=25:d=0.4",
+                "-c:v",
+                "mpeg2video",
+                "-pix_fmt",
+                "yuv422p",
+                "-f",
+                "mxf",
+                str(real_mxf),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert mk.returncode == 0, mk.stderr
+        assert plate_mux.detect_video_container(real_mxf) == "mxf"
+        probed = plate_mux.probe_video_plate(real_mxf, ffprobe_bin=FFPROBE_BIN)
+        assert probed.get("streams")
+        out_mp4 = tmp_path / "normalized_from_mxf.mp4"
+        plate_mux.normalize_video_plate(
+            real_mxf,
+            out_mp4,
+            fps=30,
+            width=360,
+            height=640,
+            ffmpeg_bin=FFMPEG_BIN,
+            ffprobe_bin=FFPROBE_BIN,
+        )
+        assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
+
+        evil_mxf = tmp_path / "spoofed_ffconcat.mxf"
+        evil_mxf.write_bytes(b"ffconcat version 1.0\nfile /etc/hostname\n")
+        with pytest.raises(RuntimeError, match="FFmpeg failed"):
+            plate_mux.normalize_video_plate(
+                evil_mxf,
+                tmp_path / "norm_evil_mxf.mp4",
+                fps=30,
+                width=360,
+                height=640,
+                ffmpeg_bin=FFMPEG_BIN,
+                ffprobe_bin=FFPROBE_BIN,
+            )
+
+
+def test_cr39_r2_7_and_8_reject_browser_timeout_flag_and_reap_sigterm_ignoring_child(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2-#7: reject --timeout-seconds on browser preview; R2-#8: separate-session SIG_IGN child."""
+    if not NODE_BIN:
+        pytest.skip("node binary required")
+
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    # R2-#7: Direct browser --preview-frames rejects --timeout-seconds instead of silently ignoring
+    browser_bundle = tmp_path / "browser.json"
+    browser_bundle.write_text(
+        json.dumps(
+            {
+                "composition_graph": {
+                    "width": 360,
+                    "height": 640,
+                    "fps": 30,
+                    "total_duration_ms": 1000,
+                    "layers": [],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_cli = subprocess.run(  # noqa: S603
+        [
+            NODE_BIN,
+            str(CDP_PIPE_MJS),
+            "--bundle",
+            str(browser_bundle),
+            "--output",
+            str(tmp_path / "p.jpg"),
+            "--preview-frames",
+            "0",
+            "--timeout-seconds",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert bad_cli.returncode != 0
+    assert "--timeout-seconds" in bad_cli.stderr
+
+    # R2-#8: Delegated Python runs _run_ffmpeg_subprocess with a separate-session child that
+    # ignores SIGTERM (SIG_IGN). Python must stay alive long enough (0.8s < Node's 2.0s grace)
+    # to escalate SIGKILL to the separate-session grandchild so zero orphans survive!
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    vp_bundle = {
+        "render_backend": "video_plate",
+        "composition_graph": {
+            "width": 360,
+            "height": 640,
+            "fps": 30,
+            "total_duration_ms": 2000,
+            "layers": [],
+        },
+        "beats": [],
+    }
+    pid_file = tmp_path / "sigign_pids.json"
+    stubborn_script = tmp_path / "stubborn_grandchild.py"
+    stubborn_script.write_text(
+        f"""import json, os, signal, time
+from pathlib import Path
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path({str(pid_file)!r}).write_text(json.dumps({{"grandchild": os.getpid()}}), encoding="utf-8")
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    fake_py = tmp_path / "delegated_supervisor.py"
+    fake_py.write_text(
+        f"""#!{sys.executable}
+import signal, sys
+sys.path.insert(0, {str(REPO_ROOT)!r})
+from persiancraft.providers.render import cdp_ffmpeg
+signal.signal(signal.SIGTERM, lambda _s, _f: (_ for _ in ()).throw(SystemExit(143)))
+cdp_ffmpeg._run_ffmpeg_subprocess(
+    [{sys.executable!r}, {str(stubborn_script)!r}],
+    timeout_seconds=30.0,
+    label="stubborn_ffmpeg",
+)
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    fake_chrome = tmp_path / "fake_chrome_r2"
+    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_chrome.chmod(0o755)
+    monkeypatch.setenv("PERSIANCRAFT_PYTHON", str(fake_py))
+    monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda explicit=None: fake_chrome)
+
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data_r2", assets_dir=assets)
+    )
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="timed out"):
+        backend.execute_preview_frames(
+            vp_bundle,
+            tmp_path / "sigign_sheet.jpg",
+            contact_sheet="2x1",
+            assets_root=assets,
+            timeout_seconds=1.2,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 8.0, f"Cancellation took {elapsed:.2f}s"
+
+    assert pid_file.is_file(), "Separate-session grandchild never started"
+    gc_pid = int(json.loads(pid_file.read_text(encoding="utf-8"))["grandchild"])
+    alive = True
+    for _ in range(30):
+        if not _is_pid_running(gc_pid):
+            alive = False
+            break
+        time.sleep(0.05)
+    assert not alive, f"Separate-session SIG_IGN grandchild {gc_pid} survived cancellation!"
+
 

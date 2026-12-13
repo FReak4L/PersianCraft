@@ -75,6 +75,9 @@ _DEFAULT_RENDER_TIMEOUT_SECONDS = 300.0
 _MAX_RENDER_TIMEOUT_SECONDS = 3600.0
 _DEFAULT_PREVIEW_TIMEOUT_SECONDS = 120.0
 _GRACEFUL_TERMINATE_WAIT_SECONDS = 3.0
+_FFMPEG_GRACEFUL_TERMINATE_SECONDS = 0.8
+_FFMPEG_POST_KILL_WAIT_SECONDS = 0.5
+_FFMPEG_GROUP_SETTLE_SECONDS = 0.5
 _POST_KILL_WAIT_SECONDS = 2.0
 _POST_KILL_DRAIN_TIMEOUT_SECONDS = 1.0
 _GROUP_SETTLE_WAIT_SECONDS = 1.0
@@ -618,10 +621,20 @@ def _coerce_non_neg_ms(value: Any, label: str) -> int:
     return val
 
 
-def _probe_media_duration_ms(media_path: Path, ffprobe_bin: str | None = None) -> int | None:
+def _probe_media_duration_ms(
+    media_path: Path,
+    ffprobe_bin: str | None = None,
+    *,
+    timeout_seconds: float = 15.0,
+) -> int | None:
     ffprobe = ffprobe_bin or shutil.which("ffprobe")
     if not ffprobe:
         return None
+    if timeout_seconds <= 0:
+        raise VideoPlateRenderError(
+            f"Timed out before probing duration for '{media_path.name}'",
+            code="video_plate_render_failed",
+        )
     try:
         proc = subprocess.run(  # noqa: S603
             [
@@ -639,7 +652,7 @@ def _probe_media_duration_ms(media_path: Path, ffprobe_bin: str | None = None) -
             capture_output=True,
             text=True,
             check=False,
-            timeout=15,
+            timeout=float(timeout_seconds),
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         raise VideoPlateRenderError(
@@ -741,12 +754,28 @@ def _finite_ms_value(val: Any) -> float | None:
 
 
 def _positive_int_value(val: Any) -> int | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
+    if isinstance(val, bool) or val is None:
         return None
-    if not math.isfinite(val):
-        return None
-    ival = int(val)
-    return ival if ival > 0 else None
+    if isinstance(val, int):
+        return val if val > 0 else None
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            return None
+        ival = int(val)
+        return ival if ival > 0 else None
+    if isinstance(val, str):
+        cleaned = val.strip()
+        if not cleaned:
+            return None
+        try:
+            fval = float(cleaned)
+        except ValueError:
+            return None
+        if not math.isfinite(fval) or not fval.is_integer():
+            return None
+        ival = int(fval)
+        return ival if ival > 0 else None
+    return None
 
 
 def _resolve_bundle_canvas(bundle_payload: Mapping[str, Any]) -> tuple[int, int, int]:
@@ -1348,12 +1377,18 @@ def _build_chrome_subprocess_env(chrome_path: Path) -> dict[str, str]:
 
 
 def _signal_proc_tree(proc: subprocess.Popen[Any], sig: int) -> None:
-    """Signal a subprocess's isolated POSIX process group (when present) plus the process."""
+    """Signal isolated POSIX process group; fall back to direct signal only if group fails."""
+    group_signaled = False
     if os.name == "posix":
         pid = getattr(proc, "pid", None)
         if isinstance(pid, int) and pid > 0:
-            with contextlib.suppress(OSError):
+            try:
                 os.killpg(pid, sig)
+                group_signaled = True
+            except OSError:
+                pass
+    if group_signaled and sig == signal.SIGTERM:
+        return
     with contextlib.suppress(OSError):
         if sig == signal.SIGTERM:
             proc.terminate()
@@ -1474,20 +1509,22 @@ def _run_ffmpeg_subprocess(
     except subprocess.TimeoutExpired as exc:
         _signal_proc_tree(proc, signal.SIGTERM)
         try:
-            stdout_tail, stderr_tail = proc.communicate(timeout=1.5)
+            stdout_tail, stderr_tail = proc.communicate(
+                timeout=_FFMPEG_GRACEFUL_TERMINATE_SECONDS
+            )
         except subprocess.TimeoutExpired:
             _signal_proc_tree(proc, signal.SIGKILL)
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                proc.wait(timeout=_POST_KILL_WAIT_SECONDS)
-            _wait_for_proc_group_exit(pid, _GROUP_SETTLE_WAIT_SECONDS)
+                proc.wait(timeout=_FFMPEG_POST_KILL_WAIT_SECONDS)
+            _wait_for_proc_group_exit(pid, _FFMPEG_GROUP_SETTLE_SECONDS)
             try:
                 stdout_tail, stderr_tail = proc.communicate(
-                    timeout=_POST_KILL_DRAIN_TIMEOUT_SECONDS
+                    timeout=_FFMPEG_POST_KILL_WAIT_SECONDS
                 )
             except subprocess.TimeoutExpired:
                 _close_proc_pipes(proc)
                 stdout_tail, stderr_tail = "", ""
-        _wait_for_proc_group_exit(pid, _GROUP_SETTLE_WAIT_SECONDS)
+        _wait_for_proc_group_exit(pid, _FFMPEG_GROUP_SETTLE_SECONDS)
         detail = redact_secrets((stderr_tail or stdout_tail or "").strip()[-800:])
         msg = redact_secrets(f"{label} timed out after {timeout_seconds:.1f}s")
         if detail:
@@ -1496,12 +1533,12 @@ def _run_ffmpeg_subprocess(
     except BaseException:
         _signal_proc_tree(proc, signal.SIGTERM)
         try:
-            proc.wait(timeout=1.5)
+            proc.wait(timeout=_FFMPEG_GRACEFUL_TERMINATE_SECONDS)
         except subprocess.TimeoutExpired:
             _signal_proc_tree(proc, signal.SIGKILL)
             with contextlib.suppress(OSError, subprocess.TimeoutExpired):
-                proc.wait(timeout=_POST_KILL_WAIT_SECONDS)
-        _wait_for_proc_group_exit(pid, _GROUP_SETTLE_WAIT_SECONDS)
+                proc.wait(timeout=_FFMPEG_POST_KILL_WAIT_SECONDS)
+        _wait_for_proc_group_exit(pid, _FFMPEG_GROUP_SETTLE_SECONDS)
         _close_proc_pipes(proc)
         raise
     return (
@@ -2089,7 +2126,15 @@ class Chrome158CdpFfmpegBackend:
                 raise RuntimeError(
                     f"Preview render for {inv_output} timed out after {float(timeout_seconds):.1f}s"
                 )
-            inv_args = [*cli_args, "--timeout-seconds", f"{inv_timeout:.3f}"]
+            is_delegated_video_plate = (
+                bundle_payload.get("render_backend") == "video_plate"
+                and "--contact-sheet" in cli_args
+            )
+            inv_args = (
+                [*cli_args, "--timeout-seconds", f"{inv_timeout:.3f}"]
+                if is_delegated_video_plate
+                else list(cli_args)
+            )
             cmd = [node_bin, str(cdp_pipe_path), *inv_args]
             proc = _run_cdp_subprocess(
                 cmd,
@@ -2248,12 +2293,31 @@ class Chrome158CdpFfmpegBackend:
                     "height": height,
                     "fps": fps,
                 }
+            ass_beats: list[Any] | None = None
+            if hud_mode == "ass_only":
+                ass_beats = []
+                seg_cursor = 0
+                for b_idx, beat_obj in enumerate(beats):
+                    seg_dur = (
+                        int(plate_segments[b_idx]["duration_ms"])
+                        if b_idx < len(plate_segments)
+                        else 2500
+                    )
+                    seg_start = seg_cursor
+                    seg_end = seg_cursor + seg_dur
+                    seg_cursor = seg_end
+                    if isinstance(beat_obj, Mapping):
+                        ass_beats.append(
+                            {**dict(beat_obj), "start_ms": seg_start, "end_ms": seg_end}
+                        )
+                    else:
+                        ass_beats.append(beat_obj)
             ass_text = build_ass_subtitles(
                 timeline if isinstance(timeline, dict) else {"words": []},
                 graph_dict,
                 bundle_payload.get("theme_pack"),
                 fonts_dir=fonts_dir,
-                beats=beats if hud_mode == "ass_only" else None,
+                beats=ass_beats,
             )
             ass_path = write_ass_subtitles(ass_text, resolved_output.parent / "captions.ass")
 
@@ -2322,12 +2386,12 @@ class Chrome158CdpFfmpegBackend:
                 return
             with contextlib.suppress(Exception):
                 if proc_obj.poll() is None:
-                    proc_obj.terminate()
+                    _signal_proc_tree(proc_obj, signal.SIGTERM)
                     with contextlib.suppress(subprocess.TimeoutExpired):
-                        proc_obj.wait(timeout=2)
+                        proc_obj.wait(timeout=_FFMPEG_GRACEFUL_TERMINATE_SECONDS)
                 if proc_obj.poll() is None:
-                    proc_obj.kill()
-                proc_obj.wait(timeout=3)
+                    _signal_proc_tree(proc_obj, signal.SIGKILL)
+                proc_obj.wait(timeout=_FFMPEG_POST_KILL_WAIT_SECONDS)
 
         if hud_mode == "cdp_transparent":
             node_bin = shutil.which("node")
@@ -2611,6 +2675,21 @@ class Chrome158CdpFfmpegBackend:
         beats = bundle_payload.get("beats") or []
 
         resolved_output = Path(output_path).resolve()
+        out_ext = resolved_output.suffix.lower()
+        if out_ext in {".jpg", ".jpeg"}:
+            actual_format = "jpeg"
+            stage_ext = out_ext
+        elif out_ext == ".png":
+            actual_format = "png"
+            stage_ext = ".png"
+        elif not out_ext:
+            actual_format = validated_format
+            stage_ext = ".png" if validated_format == "png" else ".jpg"
+        else:
+            raise ValueError(
+                f"Unsupported contact-sheet output extension {out_ext!r}; "
+                "expected .jpg, .jpeg, or .png"
+            )
         resolved_output.parent.mkdir(parents=True, exist_ok=True)
         caller_bundle_path = str(Path(bundle_path).resolve()) if bundle_path is not None else None
         t0 = time.monotonic()
@@ -2665,7 +2744,26 @@ class Chrome158CdpFfmpegBackend:
                 if seg_durs
                 else (int(raw_tot) if isinstance(raw_tot, (int, float)) and raw_tot > 0 else 5000)
             )
-            actual_dur_ms = _probe_media_duration_ms(tmp_mp4) or fallback_dur_ms
+            probe_remaining = deadline - time.monotonic()
+            if probe_remaining <= 0:
+                raise VideoPlateRenderError(
+                    f"FFmpeg video_plate contact-sheet timed out after {effective_timeout:.1f}s",
+                    code="video_plate_render_failed",
+                )
+            probed_dur_ms: int | None = None
+            try:
+                probed_dur_ms = _probe_media_duration_ms(
+                    tmp_mp4, timeout_seconds=min(15.0, probe_remaining)
+                )
+            except VideoPlateRenderError:
+                if deadline - time.monotonic() <= 0:
+                    raise VideoPlateRenderError(
+                        "FFmpeg video_plate contact-sheet timed out during duration probe "
+                        f"after {effective_timeout:.1f}s",
+                        code="video_plate_render_failed",
+                    ) from None
+                probed_dur_ms = None
+            actual_dur_ms = probed_dur_ms or fallback_dur_ms
             max_seek_s = max(0.0, (actual_dur_ms / 1000.0) - (1.5 / max(1, fps)))
             raw_tile_w = min(360, max(64, width))
             tile_w = max(64, raw_tile_w - (raw_tile_w % 2))
@@ -2707,10 +2805,8 @@ class Chrome158CdpFfmpegBackend:
             cmd.extend(
                 ["-filter_complex", ";".join(filter_parts), "-map", "[sheet]", "-frames:v", "1"]
             )
-            out_ext = resolved_output.suffix.lower()
-            if out_ext in {".jpg", ".jpeg"} or (not out_ext and validated_format == "jpeg"):
+            if actual_format == "jpeg":
                 cmd.extend(["-q:v", "3"])
-            stage_ext = out_ext or (".png" if validated_format == "png" else ".jpg")
             staged_sheet = (
                 resolved_output.parent / f".{resolved_output.name}.{uuid.uuid4().hex}{stage_ext}"
             )
@@ -2749,7 +2845,7 @@ class Chrome158CdpFfmpegBackend:
             "rows": rows,
             "tile_count": tile_count,
             "timestamps_ms": effective_timestamps_ms,
-            "frame_format": validated_format,
+            "frame_format": actual_format,
             "bytes": resolved_output.stat().st_size,
             "elapsed_ms": elapsed_ms,
             "hud_mode": render_res.get("hud_mode"),

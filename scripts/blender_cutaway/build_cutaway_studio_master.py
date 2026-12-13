@@ -135,6 +135,11 @@ def _are_directed_half_edges_watertight(face_loops: list[list[int]]) -> bool:
 
 def _bmesh_vertices_single_face_fan(bm: Any) -> bool:
     """Return True iff every bmesh vertex with incident faces forms one connected face fan."""
+    bm_faces = getattr(bm, "faces", None)
+    if bm_faces is not None and hasattr(bm_faces, "index_update"):
+        with contextlib.suppress(TypeError, AttributeError):
+            bm_faces.index_update()
+
     bm_verts = getattr(bm, "verts", None)
     if bm_verts is not None:
         checked_any_link_info = False
@@ -146,31 +151,51 @@ def _bmesh_vertices_single_face_fan(bm: Any) -> bool:
             if link_faces is None or link_edges is None:
                 continue
             checked_any_link_info = True
-            face_ids = {id(f) for f in link_faces}
-            if not face_ids:
+            retained_faces = list(link_faces)
+            if not retained_faces:
                 continue
-            adj: dict[int, set[int]] = {fid: set() for fid in face_ids}
+            raw_indices = [getattr(f, "index", None) for f in retained_faces]
+            use_indices = all(
+                isinstance(idx, int) and not isinstance(idx, bool) and idx >= 0
+                for idx in raw_indices
+            ) and len({int(idx) for idx in raw_indices}) == len(retained_faces)
+            if use_indices:
+                key_fn: Any = lambda f: int(f.index)  # noqa: E731
+            else:
+                all_hashable = True
+                for f in retained_faces:
+                    try:
+                        hash(f)
+                    except TypeError:
+                        all_hashable = False
+                        break
+                key_fn = (lambda f: f) if all_hashable else id
+
+            face_keys = {key_fn(f) for f in retained_faces}
+            if not face_keys:
+                continue
+            adj: dict[Any, set[Any]] = {fkey: set() for fkey in face_keys}
             for edge in link_edges:
-                e_fids = [id(f) for f in getattr(edge, "link_faces", ()) if id(f) in face_ids]
-                if len(e_fids) == 2:
-                    f0, f1 = e_fids
+                edge_faces = list(getattr(edge, "link_faces", ()))
+                e_fkeys = [key_fn(f) for f in edge_faces if key_fn(f) in face_keys]
+                if len(e_fkeys) == 2:
+                    f0, f1 = e_fkeys
                     adj[f0].add(f1)
                     adj[f1].add(f0)
-            start_fid = next(iter(face_ids))
-            seen: set[int] = {start_fid}
-            stack = [start_fid]
+            start_fkey = next(iter(face_keys))
+            seen: set[Any] = {start_fkey}
+            stack = [start_fkey]
             while stack:
                 cur = stack.pop()
                 for nbr in adj[cur]:
                     if nbr not in seen:
                         seen.add(nbr)
                         stack.append(nbr)
-            if len(seen) != len(face_ids):
+            if len(seen) != len(face_keys):
                 return False
         if checked_any_link_info:
             return True
 
-    bm_faces = getattr(bm, "faces", None)
     if bm_faces:
         first_face = bm_faces[0]
         if hasattr(first_face, "verts"):

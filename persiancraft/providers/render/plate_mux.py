@@ -21,12 +21,27 @@ from typing import Any, Literal
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ALLOWED_FPS = frozenset({24, 25, 30, 50, 60})
 _ISOBMFF_BRANDS: frozenset[bytes] = frozenset(
-    {b"isom", b"iso2", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ", b"qt  "}
+    {
+        b"isom",
+        b"iso2",
+        b"iso5",
+        b"iso6",
+        b"mp41",
+        b"mp42",
+        b"avc1",
+        b"M4V ",
+        b"qt  ",
+        b"3gp4",
+        b"3gp5",
+        b"3gp6",
+        b"3g2a",
+    }
 )
 _EBML_MAGIC = b"\x1a\x45\xdf\xa3"
 _ASF_MAGIC = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+_MXF_PARTITION_PACK_PREFIX = b"\x06\x0e\x2b\x34\x02\x05\x01\x01\x0d\x01\x02\x01\x01"
 VideoContainerKind = Literal[
-    "mp4", "webm", "matroska", "avi", "ogg", "flv", "mpegts", "mpeg", "asf"
+    "mp4", "webm", "matroska", "avi", "ogg", "flv", "mpegts", "mpeg", "asf", "mxf"
 ]
 HARDENED_FFMPEG_GLOBAL_ARGS: tuple[str, ...] = ("-max_alloc", "67108864")
 _CONTAINER_TO_DEMUXER: dict[str, str] = {
@@ -39,11 +54,14 @@ _CONTAINER_TO_DEMUXER: dict[str, str] = {
     "mpegts": "mpegts",
     "mpeg": "mpeg",
     "asf": "asf",
+    "mxf": "mxf",
 }
 _SUFFIX_TO_CONTAINER: dict[str, VideoContainerKind] = {
     ".mp4": "mp4",
     ".mov": "mp4",
     ".m4v": "mp4",
+    ".3gp": "mp4",
+    ".3g2": "mp4",
     ".webm": "webm",
     ".mkv": "matroska",
     ".avi": "avi",
@@ -57,6 +75,7 @@ _SUFFIX_TO_CONTAINER: dict[str, VideoContainerKind] = {
     ".mpeg": "mpeg",
     ".wmv": "asf",
     ".asf": "asf",
+    ".mxf": "mxf",
 }
 
 
@@ -94,6 +113,8 @@ def _sniff_container_kind(media_path: Path) -> VideoContainerKind | None:
         return "mpegts"
     if head.startswith(b"\x00\x00\x01\xba"):
         return "mpeg"
+    if _MXF_PARTITION_PACK_PREFIX in head:
+        return "mxf"
     return None
 
 

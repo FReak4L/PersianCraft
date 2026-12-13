@@ -1782,12 +1782,18 @@ export async function runCli(argv = process.argv.slice(2)) {
     );
   }
 
-  if (
+  const isDelegatedVideoPlate =
     !cli.transparent &&
-    !cli.dryRun &&
     (mode === "video" || mode === "contact_sheet") &&
-    rawJson?.render_backend === "video_plate"
-  ) {
+    rawJson?.render_backend === "video_plate";
+
+  if (cli.timeoutSeconds !== null && !isDelegatedVideoPlate) {
+    throw new Error(
+      "--timeout-seconds is only supported for delegated video_plate video/contact-sheet renders",
+    );
+  }
+
+  if (isDelegatedVideoPlate && !cli.dryRun) {
     const venvPy = path.resolve(RENDERER_ROOT, "..", ".venv", "bin", "python");
     const pyBin = process.env.PERSIANCRAFT_PYTHON || (fs.existsSync(venvPy) ? venvPy : "python3");
     const pyArgs = [
@@ -1829,14 +1835,14 @@ export async function runCli(argv = process.argv.slice(2)) {
         return;
       }
       shuttingDown = true;
-      terminateChildProcess(pyProc, { processGroup: true, graceMs: 1500 })
+      terminateChildProcess(pyProc, { processGroup: true, graceMs: 2000 })
         .catch(() => {})
         .finally(() => {
           process.exit(signalName === "SIGINT" ? 130 : 143);
         });
     };
-    process.once("SIGTERM", handleDelegatedSignal);
-    process.once("SIGINT", handleDelegatedSignal);
+    process.on("SIGTERM", handleDelegatedSignal);
+    process.on("SIGINT", handleDelegatedSignal);
     try {
       pyProc = spawn(pyBin, pyArgs, {
         shell: false,
@@ -1872,7 +1878,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     } finally {
       process.off("SIGTERM", handleDelegatedSignal);
       process.off("SIGINT", handleDelegatedSignal);
-      await terminateChildProcess(pyProc, { processGroup: true, graceMs: 1500 });
+      await terminateChildProcess(pyProc, { processGroup: true, graceMs: 2000 });
     }
     return {
       dry_run: false,
