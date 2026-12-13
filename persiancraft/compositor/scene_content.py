@@ -110,6 +110,28 @@ def _has_substantive_bars(items: Any) -> bool:
     return False
 
 
+def _normalize_bar_items(items: list[Any]) -> list[Any]:
+    normalized: list[Any] = []
+    changed = False
+    for item in items:
+        if isinstance(item, str):
+            parsed = _parse_kpi_number(item)
+            if parsed is not None:
+                normalized.append(parsed)
+                changed = True
+                continue
+        elif isinstance(item, dict) and isinstance(item.get("value"), str):
+            parsed = _parse_kpi_number(item["value"])
+            if parsed is not None:
+                item_copy = dict(item)
+                item_copy["value"] = parsed
+                normalized.append(item_copy)
+                changed = True
+                continue
+        normalized.append(item)
+    return normalized if changed else items
+
+
 def _has_substantive_code(props: dict[str, Any]) -> bool:
     if _has_text(props.get("code")):
         return True
@@ -177,6 +199,9 @@ def normalize_scene_props(scene_type: str, scene_props: dict[str, Any]) -> dict[
                     props[slot] = {"title": str(value).strip()}
                     break
     if scene_type == "data_kpi_chart":
+        for list_key in ("bars", "series"):
+            if isinstance(props.get(list_key), list):
+                props[list_key] = _normalize_bar_items(props[list_key])
         has_list = _has_substantive_bars(props.get("bars")) or _has_substantive_bars(
             props.get("series")
         )
@@ -233,7 +258,7 @@ def normalize_scene_props(scene_type: str, scene_props: dict[str, Any]) -> dict[
                         if raw_suffix and "suffix" not in props:
                             props["suffix"] = raw_suffix
         counter_mode = str(props.get("chart_type") or props.get("mode") or "").lower()
-        if not has_list and counter_mode == "kpi_counter":
+        if counter_mode == "kpi_counter":
             for num_key in ("target", "value"):
                 if isinstance(props.get(num_key), str):
                     parsed_num = _parse_kpi_number(props[num_key])

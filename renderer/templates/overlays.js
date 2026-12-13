@@ -1516,7 +1516,11 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
     if (!isLayerVisibleAt(layer, timeMs)) {
       continue;
     }
-    if (suppressSystemCaptions && String(layer.id || "") === "system_rtl_captions") {
+    if (
+      suppressSystemCaptions &&
+      String(layer.id || "") === "system_rtl_captions" &&
+      (!layer.source || layer.source === "system")
+    ) {
       continue;
     }
 

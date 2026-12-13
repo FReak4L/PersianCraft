@@ -392,7 +392,222 @@ async def test_e4_validation_error_details_schema_catalog_and_tiers(tmp_path: Pa
     tiers_doc = load_agent_doc("tiers.md")
     root_tiers = (REPO_ROOT / "TIERS.md").read_text(encoding="utf-8")
     assert tiers_doc == root_tiers
+    assert "verdict" in root_tiers and "artifact.sha256" in root_tiers
+    assert "verify-receipt" in root_tiers and "studio_health(receipt_path=...)" in root_tiers
     assert "TIERS.md" in (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert "persiancraft://docs/tiers" in load_agent_doc("agent_workflow.md")
     any_type_check: dict[str, Any] = schema_cat
     assert any_type_check["kind"] == "schema"
+
+
+def test_e2_beat_overlay_safe_id_and_authoritative_ownership() -> None:
+    base_ov = OverlayLayerSpec(
+        id="callout",
+        layer_type=OverlayLayerType.LOWER_THIRD,
+        plugin_id="builtin_badge",
+        anchor=AnchorPosition.CUSTOM_RECT,
+        rect=RectPx(x=100, y=300, width=200, height=80),
+        time_window=TimeWindowMs(start_ms=0, end_ms=1000),
+        props={"text": "A"},
+    )
+    long_beat_id = "long_beat_" + ("x" * 54)
+    assert len(long_beat_id) == 64
+
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="e2_own", title="آزمون مالکیت"),
+        beats=[
+            BeatSpec(
+                id="b1",
+                index=0,
+                is_hook=True,
+                display_text="یک",
+                tts_text="یک",
+                target_duration_ms=1000,
+                beat_overlays=[base_ov],
+            ),
+            BeatSpec(
+                id="beat 2",
+                index=1,
+                display_text="دو",
+                tts_text="دو",
+                target_duration_ms=1000,
+                beat_overlays=[base_ov.model_copy(update={"props": {"text": "B2"}})],
+            ),
+            BeatSpec(
+                id=long_beat_id,
+                index=2,
+                display_text="سه",
+                tts_text="سه",
+                target_duration_ms=1000,
+                beat_overlays=[base_ov.model_copy(update={"props": {"text": "B3"}})],
+            ),
+            BeatSpec(
+                id="b4",
+                index=3,
+                display_text="چهار",
+                tts_text="چهار",
+                target_duration_ms=1000,
+                beat_overlays=[
+                    base_ov.model_copy(update={"props": {"beat_id": "legacy", "text": "B4"}}),
+                    base_ov.model_copy(update={"id": "b4__callout", "props": {"text": "LIT"}}),
+                    base_ov.model_copy(update={"enabled": False}),
+                ],
+            ),
+        ],
+    )
+    graph = CompositionGraphBuilder().compile(spec)
+    for layer in graph.layers:
+        validated = OverlayLayerSpec.model_validate(
+            {
+                "id": layer.id,
+                "layer_type": layer.layer_type,
+                "plugin_id": layer.plugin_id,
+                "anchor": AnchorPosition.CUSTOM_RECT,
+                "rect": layer.rect,
+                "time_window": layer.time_window,
+            }
+        )
+        assert validated.id == layer.id
+
+    by_id = {layer.id: layer for layer in graph.layers}
+    assert by_id["callout"].props["beat_id"] == "b1"
+    assert any(lyr.props.get("beat_id") == "beat 2" for lyr in graph.layers)
+    assert any(lyr.props.get("beat_id") == long_beat_id for lyr in graph.layers)
+    assert not any(lyr.props.get("text") == "B4" for lyr in graph.layers)
+    assert any(lyr.props.get("text") == "LIT" for lyr in graph.layers)
+
+
+def test_e1_project_owned_rtl_captions_not_suppressed_on_kinetic_typo() -> None:
+    if NODE_BIN is None:
+        pytest.skip("node binary unavailable")
+    overlays_url = (REPO_ROOT / "renderer" / "templates" / "overlays.js").as_uri()
+    script = f"""
+import assert from "node:assert/strict";
+import {{ renderCompositionLayers }} from {json.dumps(overlays_url)};
+
+class Node {{
+  constructor(tag = "") {{
+    this.tagName = tag.toLowerCase();
+    this.children = [];
+    this.attributes = {{}};
+    this.style = {{}};
+    this.className = "";
+    this._text = "";
+    this.ownerDocument = doc;
+  }}
+  get firstChild() {{ return this.children[0] || null; }}
+  set textContent(v) {{ this._text = String(v); this.children = []; }}
+  get textContent() {{
+    return this.children.length ? this.children.map((c) => c.textContent).join("") : this._text;
+  }}
+  setAttribute(k, v) {{ this.attributes[k] = String(v); }}
+  getAttribute(k) {{ return this.attributes[k] ?? null; }}
+  appendChild(c) {{ this.children.push(c); return c; }}
+  removeChild(c) {{
+    const i = this.children.indexOf(c);
+    if (i >= 0) this.children.splice(i, 1);
+    return c;
+  }}
+  replaceChildren() {{ this.children = []; }}
+}}
+const doc = {{
+  createElement: (t) => new Node(t),
+  createTextNode: (txt) => {{ const n = new Node("#text"); n._text = String(txt); return n; }},
+}};
+const root = doc.createElement("div");
+const graph = {{
+  width: 1080,
+  height: 1920,
+  fps: 60,
+  total_duration_ms: 3000,
+  layers: [{{
+    id: "system_rtl_captions",
+    source: "project",
+    layer_type: "rtl_captions",
+    z_index: 90,
+    rect: {{ x: 60, y: 1400, width: 840, height: 220 }},
+    time_window: {{ start_ms: 0, end_ms: 3000 }},
+    props: {{ lang: "fa" }},
+  }}],
+}};
+const res = renderCompositionLayers(root, graph, 500, null, {{
+  suppressSystemCaptions: true,
+}});
+assert.deepEqual(res.renderedIds, ["system_rtl_captions"]);
+"""
+    proc = subprocess.run(  # noqa: S603
+        [NODE_BIN, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+
+async def test_receipt_verification_via_mcp_studio_health_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from datetime import UTC, datetime
+
+    from persiancraft.cli import main as cli_main
+    from persiancraft.pipeline.media_qa import (
+        RECEIPT_SCHEMA,
+        _canonical_sha256,
+        sha256_file,
+        write_receipt,
+    )
+
+    settings = _settings(tmp_path)
+    container = build_container(settings)
+    toolset = PersianCraftMcpToolset(container)
+    try:
+        artifact = settings.resolved_data_dir() / "renders" / "out.mp4"
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_bytes(b"valid-mp4-bytes")
+        stat = artifact.stat()
+        receipt_path = settings.resolved_data_dir() / "renders" / "qa_receipt.json"
+        receipt: dict[str, Any] = {
+            "schema": RECEIPT_SCHEMA,
+            "created_utc": datetime.now(UTC).isoformat(),
+            "verdict": "PASS",
+            "artifact": {
+                "path": str(artifact.resolve()),
+                "bytes": stat.st_size,
+                "sha256": sha256_file(artifact),
+            },
+            "checks": [],
+        }
+        receipt["receipt_sha256"] = _canonical_sha256(receipt)
+        write_receipt(receipt, receipt_path)
+
+        ok_res = await toolset.studio_health(receipt_path=str(receipt_path))
+        assert ok_res["ok"] is True
+        assert ok_res["receipt_verification"]["ok"] is True
+        assert ok_res["receipt_verification"]["problems"] == []
+
+        outside = tmp_path / "outside.json"
+        outside.write_text("{}", encoding="utf-8")
+        trav_res = await toolset.studio_health(receipt_path=str(outside))
+        assert trav_res["ok"] is False
+        assert trav_res["error"]["code"] == "invalid_argument"
+
+        # CLI verify-receipt: exit 0 on valid receipt before tampering
+        monkeypatch.setenv("PERSIANCRAFT_DATA_DIR", str(settings.resolved_data_dir()))
+        assert cli_main(["verify-receipt", str(receipt_path)]) == 0
+        cli_ok = json.loads(capsys.readouterr().out)
+        assert cli_ok["ok"] is True
+
+        # Tamper artifact -> receipt verification fails via MCP & CLI
+        artifact.write_bytes(b"tampered-mp4-bytes")
+        bad_res = await toolset.studio_health(receipt_path=str(receipt_path))
+        assert bad_res["ok"] is True
+        assert bad_res["receipt_verification"]["ok"] is False
+        assert bad_res["receipt_verification"]["problems"]
+
+        assert cli_main(["verify-receipt", str(receipt_path)]) == 4
+        cli_bad = json.loads(capsys.readouterr().out)
+        assert cli_bad["ok"] is False and cli_bad["problems"]
+    finally:
+        await container.aclose()
+

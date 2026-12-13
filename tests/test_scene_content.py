@@ -346,3 +346,26 @@ def test_kpi_counter_persian_string_and_target_precedence() -> None:
     assert missing_scene_content("data_kpi_chart", {"value": 42, "target": None}) is None
 
 
+def test_kpi_bars_persian_strings_and_explicit_counter_with_bars() -> None:
+    from persiancraft.compositor.scene_content import normalize_scene_props
+
+    orig_bar = {"label": "الف", "value": "۴۲٫۵"}
+    orig_bars = [orig_bar, "۱۰"]
+    norm_bars = normalize_scene_props("data_kpi_chart", {"bars": orig_bars})
+    assert norm_bars["bars"][0]["value"] == 42.5
+    assert norm_bars["bars"][1] == 10.0
+    assert orig_bar["value"] == "۴۲٫۵"
+    assert missing_scene_content("data_kpi_chart", {"bars": orig_bars}) is None
+
+    explicit_with_bars = normalize_scene_props(
+        "data_kpi_chart",
+        {"chart_type": "kpi_counter", "target": "۴۲٫۵", "bars": [{"value": 1}]},
+    )
+    assert explicit_with_bars["target"] == 42.5
+    assert missing_scene_content(
+        "data_kpi_chart",
+        {"chart_type": "kpi_counter", "target": "۴۲٫۵", "bars": [{"value": 1}]},
+    ) is None
+
+
+

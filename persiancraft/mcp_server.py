@@ -53,6 +53,7 @@ from persiancraft.core.security import (
 )
 from persiancraft.core.strict_input import prepare_project_input
 from persiancraft.core.themes import list_theme_packs
+from persiancraft.pipeline.media_qa import verify_receipt
 from persiancraft.pipeline.preview_queue import FileQueuePreviewDispatcher
 from persiancraft.pipeline.runner import (
     ModularPipelineRunner,
@@ -1185,13 +1186,42 @@ class PersianCraftMcpToolset:
 
         return redact_value(payload)
 
-    async def studio_health(self) -> dict[str, Any]:
+    async def studio_health(self, receipt_path: str | None = None) -> dict[str, Any]:
         """Report studio health: plugins, credit ledger, kill switch, RAM/disk, runtime profile.
+
+        Args:
+            receipt_path: Optional path to a `qa_receipt.json` inside the studio data dir
+                to verify against its SHA-256 and rendered artifact.
 
         Returns:
             {ok, kill_switch_active, ledger_summary, resources, plugins_health,
-            split_render_worker}. If kill_switch_active is true, do not attempt live runs.
+            split_render_worker, receipt_verification?}. If kill_switch_active is true,
+            do not attempt live runs.
         """
+        receipt_verification: dict[str, Any] | None = None
+        if receipt_path is not None:
+            if not isinstance(receipt_path, str) or not receipt_path.strip():
+                return self._error_response(
+                    "invalid_argument",
+                    "receipt_path must be a non-empty path.",
+                    status_code=400,
+                )
+            data_root = self.container.settings.resolved_data_dir().resolve()
+            raw = Path(receipt_path.strip()).expanduser()
+            candidate = (raw if raw.is_absolute() else (data_root / raw)).resolve()
+            if not candidate.is_relative_to(data_root):
+                return self._error_response(
+                    "invalid_argument",
+                    "receipt_path must reside inside the studio data directory.",
+                    status_code=400,
+                )
+            ok, problems = await asyncio.to_thread(verify_receipt, candidate)
+            receipt_verification = {
+                "ok": ok,
+                "problems": problems,
+                "receipt_path": str(candidate),
+            }
+
         try:
             plugins_health = await asyncio.to_thread(self.container.registry.healthcheck_all)
             ledger_summary = await asyncio.to_thread(self._build_ledger_summary)
@@ -1202,18 +1232,19 @@ class PersianCraftMcpToolset:
         except Exception as exc:
             return self._exception_to_error(exc)
 
-        return redact_value(
-            {
-                "ok": True,
-                "runtime_profile": self.container.settings.runtime_profile,
-                "split_render_worker": self.container.settings.split_render_worker,
-                "fastmcp_installed": fastmcp_installed,
-                "kill_switch_active": bool(ledger_summary["kill_switch_active"]),
-                "ledger_summary": ledger_summary,
-                "resources": resources,
-                "plugins_health": plugins_health,
-            }
-        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "runtime_profile": self.container.settings.runtime_profile,
+            "split_render_worker": self.container.settings.split_render_worker,
+            "fastmcp_installed": fastmcp_installed,
+            "kill_switch_active": bool(ledger_summary["kill_switch_active"]),
+            "ledger_summary": ledger_summary,
+            "resources": resources,
+            "plugins_health": plugins_health,
+        }
+        if receipt_verification is not None:
+            payload["receipt_verification"] = receipt_verification
+        return redact_value(payload)
 
 
 # ---------------------------------------------------------------------------
