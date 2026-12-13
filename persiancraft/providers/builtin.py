@@ -29,6 +29,7 @@ from persiancraft.providers.media import (
 from persiancraft.providers.overlays import BuiltinOverlayProvider, SponsorAdOverlayProvider
 from persiancraft.providers.qa import DeterministicQaCritic
 from persiancraft.providers.render import Chrome158CdpFfmpegBackend
+from persiancraft.providers.video_gen.registry import load_video_gen_plugins
 from persiancraft.providers.voice import (
     Ava82mFallbackProvider,
     ElevenLabsMcpVoiceProvider,
@@ -91,6 +92,8 @@ def register_builtin_plugins(
 
     for plugin in builtin_plugins:
         registry.register(plugin, replace=True)
+
+    load_video_gen_plugins(registry, settings)
 
     plugins_config = settings.resolved_config_dir() / "plugins.json"
     registry.apply_config_file(plugins_config)

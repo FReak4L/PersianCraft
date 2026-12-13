@@ -60,6 +60,18 @@ def _load_safe_zones_catalog(config_dir: Path) -> dict[str, Any]:
     return raw if isinstance(raw, dict) else {}
 
 
+_IMMUTABLE_CONFIG_PATCH_KEYS: frozenset[str] = frozenset(
+    {
+        "commercial_safe",
+        "base_url",
+        "base_url_allowlist",
+        "adapter_module",
+        "adapter_class",
+        "api_key_env",
+    }
+)
+
+
 class PluginConfigureRequest(BaseModel):
     enabled: bool | None = None
     priority: int | None = Field(default=None, ge=0, le=1000)
@@ -122,10 +134,16 @@ def configure_plugin(
 
     is_non_commercial = existing.manifest.config.get("commercial_safe") is False
     if body.config_patch is not None:
-        if "commercial_safe" in body.config_patch:
+        forbidden_keys = sorted(
+            k for k in body.config_patch if str(k).strip().lower() in _IMMUTABLE_CONFIG_PATCH_KEYS
+        )
+        if forbidden_keys:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-                detail="commercial_safe is immutable and cannot be modified via config_patch",
+                detail=(
+                    f"{', '.join(forbidden_keys)} is immutable and cannot be modified "
+                    "via config_patch"
+                ),
             )
         if "rules_file" in body.config_patch:
             raw_rules_file = body.config_patch["rules_file"]

@@ -620,6 +620,29 @@ class Database:
             (project_id,),
         )
 
+    def mark_youtube_synthetic_media(self, project_id: str) -> dict[str, Any]:
+        """Set youtube_contains_synthetic_media=1 while preserving existing C2PA/EU flags."""
+        sql = """
+            INSERT INTO disclosure_records(
+                project_id,
+                youtube_contains_synthetic_media,
+                c2pa_applied,
+                eu_ai_act_art50,
+                external_video_id,
+                submitted_at,
+                updated_at
+            ) VALUES (?, 1, 0, 0, NULL, NULL, ?)
+            ON CONFLICT(project_id) DO UPDATE SET
+                youtube_contains_synthetic_media = 1,
+                updated_at = excluded.updated_at
+        """
+        return self._upsert_and_fetch(
+            sql,
+            (project_id, utc_now_iso()),
+            "SELECT * FROM disclosure_records WHERE project_id = ?",
+            (project_id,),
+        )
+
     def finalize_live_export_with_disclosure(
         self,
         *,
@@ -1028,6 +1051,25 @@ class Database:
         return self._fetch_all(
             "SELECT * FROM job_steps WHERE job_id = ? ORDER BY updated_at ASC, step_key ASC",
             (job_id,),
+        )
+
+    def list_job_steps_by_stage(
+        self,
+        stage: str,
+        *,
+        older_than_iso: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List persisted job_steps for a given stage, optionally filtered by updated_at cutoff."""
+        if older_than_iso is not None:
+            return self._fetch_all(
+                "SELECT * FROM job_steps WHERE stage = ? AND updated_at < ? "
+                "ORDER BY updated_at ASC, job_id ASC, step_key ASC",
+                (stage, older_than_iso),
+            )
+        return self._fetch_all(
+            "SELECT * FROM job_steps WHERE stage = ? "
+            "ORDER BY updated_at ASC, job_id ASC, step_key ASC",
+            (stage,),
         )
 
     # ------------------------------------------------------------------

@@ -52,6 +52,36 @@ class MediaExpectations:
     duration_s: float
     target_lufs: float | None = -14.0
     require_audio: bool = True
+    forbid_audio: bool = False
+    duration_tolerance_s: float | None = None
+    freeze_threshold_s: float | None = None
+    freeze_is_error: bool = False
+    timeout_s: int = _TIMEOUT_S
+
+
+def build_silent_plate_expectations(
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    duration_s: float,
+) -> MediaExpectations:
+    """Calibrated silent-plate QA profile (acodec None, tight duration, hard freeze error, 30s)."""
+    safe_fps = max(1.0, float(fps))
+    safe_dur = max(0.05, float(duration_s))
+    return MediaExpectations(
+        width=int(width),
+        height=int(height),
+        fps=safe_fps,
+        duration_s=safe_dur,
+        target_lufs=None,
+        require_audio=False,
+        forbid_audio=True,
+        duration_tolerance_s=max(2.0 / safe_fps, 0.05),
+        freeze_threshold_s=min(1.5, 0.5 * safe_dur),
+        freeze_is_error=True,
+        timeout_s=30,
+    )
 
 
 def sha256_file(path: Path) -> str:
@@ -70,17 +100,17 @@ def _canonical_sha256(payload: dict[str, Any]) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
-def _run(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+def _run(cmd: list[str], *, timeout_s: int = _TIMEOUT_S) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(  # noqa: S603 - fixed argv, no shell
-            cmd, capture_output=True, text=True, check=False, shell=False, timeout=_TIMEOUT_S
+            cmd, capture_output=True, text=True, check=False, shell=False, timeout=timeout_s
         )
     except subprocess.TimeoutExpired:
         return subprocess.CompletedProcess(
             args=cmd,
             returncode=124,
             stdout="",
-            stderr=f"command timed out after {_TIMEOUT_S}s",
+            stderr=f"command timed out after {timeout_s}s",
         )
     except OSError as exc:
         return subprocess.CompletedProcess(
@@ -121,11 +151,15 @@ def _ratio(value: str | None) -> float:
     return out if math.isfinite(out) else 0.0
 
 
-def probe_media(path: Path, ffprobe_bin: str) -> dict[str, Any]:
+def probe_media(
+    path: Path,
+    ffprobe_bin: str,
+    *,
+    timeout_s: int = _TIMEOUT_S,
+) -> dict[str, Any]:
     """Return basic stream facts via ffprobe, or {"error": ...} if the file is unreadable."""
-    proc = _run(
-        [ffprobe_bin, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]
-    )
+    cmd = [ffprobe_bin, "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]
+    proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
     if proc.returncode != 0:
         return {"error": (proc.stderr or f"ffprobe exited {proc.returncode}").strip()[:300]}
     try:
@@ -164,6 +198,7 @@ def probe_media(path: Path, ffprobe_bin: str) -> dict[str, Any]:
         "video_start_s": round(video_start_s, 3),
         "vcodec": video.get("codec_name"),
         "pix_fmt": video.get("pix_fmt"),
+        "has_audio": audio is not None,
         "acodec": audio.get("codec_name") if audio else None,
         "sample_rate": _safe_int(audio.get("sample_rate")) if audio else None,
         "channels": _safe_int(audio.get("channels")) if audio else None,
@@ -171,23 +206,28 @@ def probe_media(path: Path, ffprobe_bin: str) -> dict[str, Any]:
 
 
 def measure_video(
-    path: Path, ffmpeg_bin: str, duration_s: float, *, start_s: float = 0.0
+    path: Path,
+    ffmpeg_bin: str,
+    duration_s: float,
+    *,
+    start_s: float = 0.0,
+    freeze_threshold_s: float = WARN_FREEZE_S,
+    timeout_s: int = _TIMEOUT_S,
 ) -> dict[str, Any]:
     """Black and frozen stretches in one decode pass."""
     if duration_s <= 0:
         return {"error": "non-positive duration_s"}
     video_filters = (
-        f"freezedetect=n=0.001:d={WARN_FREEZE_S},"
+        f"freezedetect=n=0.001:d={freeze_threshold_s},"
         "tpad=stop_mode=add:stop=1:color=white,"
         "blackdetect=d=0:pic_th=0.98:pix_th=0.10"
     )
-    proc = _run(
-        [
-            ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-an",
-            "-vf", video_filters,
-            "-f", "null", "-",
-        ]
-    )  # fmt: skip
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-an",
+        "-vf", video_filters,
+        "-f", "null", "-",
+    ]  # fmt: skip
+    proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
     if proc.returncode != 0:
         return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
     text = proc.stderr or ""
@@ -210,13 +250,17 @@ def measure_video(
     }
 
 
-def measure_loudness(path: Path, ffmpeg_bin: str) -> dict[str, Any]:
-    proc = _run(
-        [
-            ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
-            "-af", "ebur128=peak=true", "-f", "null", "-",
-        ]
-    )  # fmt: skip
+def measure_loudness(
+    path: Path,
+    ffmpeg_bin: str,
+    *,
+    timeout_s: int = _TIMEOUT_S,
+) -> dict[str, Any]:
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
+        "-af", "ebur128=peak=true", "-f", "null", "-",
+    ]  # fmt: skip
+    proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
     if proc.returncode != 0:
         return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
     text = proc.stderr or ""
@@ -288,7 +332,11 @@ def run_media_qa(
         if not ffmpeg_bin or not ffprobe_bin:
             verdict_override = "UNVERIFIED"
         else:
-            probe = probe_media(path, ffprobe_bin)
+            probe = (
+                probe_media(path, ffprobe_bin)
+                if expect.timeout_s == _TIMEOUT_S
+                else probe_media(path, ffprobe_bin, timeout_s=expect.timeout_s)
+            )
             if "error" in probe:
                 checks.append(_check("readable", probe["error"], "decodable", "==", False))
             else:
@@ -314,6 +362,35 @@ def run_media_qa(
     return receipt
 
 
+def run_silent_plate_qa(
+    plate_mp4: Path,
+    *,
+    width: int,
+    height: int,
+    fps: float,
+    duration_s: float,
+    spec_sha256: str | None = None,
+    tool_version: str = "plate_bridge",
+    ffmpeg_bin: str | None = None,
+    ffprobe_bin: str | None = None,
+) -> dict[str, Any]:
+    """Run calibrated post-normalization silent-plate QA returning a signed receipt."""
+    expect = build_silent_plate_expectations(
+        width=width,
+        height=height,
+        fps=fps,
+        duration_s=duration_s,
+    )
+    return run_media_qa(
+        plate_mp4,
+        expect,
+        spec_sha256=spec_sha256,
+        tool_version=tool_version,
+        ffmpeg_bin=ffmpeg_bin,
+        ffprobe_bin=ffprobe_bin,
+    )
+
+
 def _measure_checks(
     path: Path, probe: dict[str, Any], expect: MediaExpectations, ffmpeg_bin: str
 ) -> list[dict[str, Any]]:
@@ -333,7 +410,11 @@ def _measure_checks(
             abs(probe["fps"] - expect.fps) <= FPS_TOLERANCE,
         ),
     ]
-    tolerance = max(DURATION_TOLERANCE_S, expect.duration_s * DURATION_TOLERANCE_RATIO)
+    tolerance = (
+        expect.duration_tolerance_s
+        if expect.duration_tolerance_s is not None
+        else max(DURATION_TOLERANCE_S, expect.duration_s * DURATION_TOLERANCE_RATIO)
+    )
     checks.append(
         _check(
             "duration_s",
@@ -353,12 +434,17 @@ def _measure_checks(
             video_dur > 0 and abs(video_dur - expect.duration_s) <= tolerance,
         )
     )
-    video = measure_video(
-        path,
-        ffmpeg_bin,
-        video_dur,
-        start_s=float(probe.get("video_start_s") or 0.0),
+    freeze_limit = (
+        expect.freeze_threshold_s
+        if expect.freeze_threshold_s is not None
+        else WARN_FREEZE_S
     )
+    video_kwargs: dict[str, Any] = {"start_s": float(probe.get("video_start_s") or 0.0)}
+    if expect.freeze_threshold_s is not None:
+        video_kwargs["freeze_threshold_s"] = freeze_limit
+    if expect.timeout_s != _TIMEOUT_S:
+        video_kwargs["timeout_s"] = expect.timeout_s
+    video = measure_video(path, ffmpeg_bin, video_dur, **video_kwargs)
     if "error" in video:
         checks.append(_check("video_decode", video["error"], "decodable", "==", False))
     else:
@@ -384,17 +470,26 @@ def _measure_checks(
             _check(
                 "freeze_longest_s",
                 video["freeze_longest_s"],
-                WARN_FREEZE_S,
+                freeze_limit,
                 "<",
-                video["freeze_longest_s"] < WARN_FREEZE_S,
-                severity="warn",
+                video["freeze_longest_s"] < freeze_limit,
+                severity="error" if expect.freeze_is_error else "warn",
             )
         )
-    has_audio = probe.get("acodec") is not None
+    has_audio = bool(probe.get("has_audio")) or (probe.get("acodec") is not None)
+    if expect.forbid_audio:
+        audio_actual = probe.get("acodec") or ("audio_stream_present" if has_audio else None)
+        checks.append(
+            _check("audio_stream_forbidden", audio_actual, None, "==", not has_audio)
+        )
     if expect.require_audio:
         checks.append(_check("audio_stream", has_audio, True, "==", has_audio))
     if has_audio and expect.target_lufs is not None:
-        loud = measure_loudness(path, ffmpeg_bin)
+        loud = (
+            measure_loudness(path, ffmpeg_bin)
+            if expect.timeout_s == _TIMEOUT_S
+            else measure_loudness(path, ffmpeg_bin, timeout_s=expect.timeout_s)
+        )
         if "error" in loud:
             checks.append(_check("audio_decode", loud["error"], "decodable", "==", False))
         else:
@@ -421,13 +516,27 @@ def _measure_checks(
     return checks
 
 
+def rebind_receipt_artifact(receipt: dict[str, Any], final_artifact: Path) -> dict[str, Any]:
+    """Re-point a staged QA receipt to its published `final_artifact` path and refresh hash."""
+    updated = dict(receipt)
+    art = dict(updated.get("artifact") or {})
+    art["path"] = str(Path(final_artifact).resolve())
+    updated["artifact"] = art
+    updated["receipt_sha256"] = _canonical_sha256(updated)
+    return updated
+
+
 def write_receipt(receipt: dict[str, Any], receipt_path: Path) -> Path:
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = receipt_path.with_suffix(receipt_path.suffix + ".tmp")
-    tmp.write_text(
-        json.dumps(receipt, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
-    )
-    tmp.replace(receipt_path)
+    try:
+        tmp.write_text(
+            json.dumps(receipt, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
+        )
+        tmp.replace(receipt_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return receipt_path
 
 

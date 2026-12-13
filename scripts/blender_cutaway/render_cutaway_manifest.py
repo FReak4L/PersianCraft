@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import math
 import re
@@ -40,19 +41,39 @@ try:
 except ImportError:  # pragma: no cover - outside Blender runtime
     _MathutilsVector = None
 
+try:
+    from persiancraft.providers.render.plate_mux import (  # noqa: E402
+        build_plate_mux_ffmpeg_args,
+        mux_frames_to_mp4,
+        resolve_safe_asset_path,
+        validate_shot_manifest,
+        write_anchors_envelope,
+    )
+except ImportError:  # pragma: no cover - standalone Blender Python without app deps
+    _plate_mux_file = Path(_REPO_ROOT) / "persiancraft" / "providers" / "render" / "plate_mux.py"
+    _spec = importlib.util.spec_from_file_location("_persiancraft_plate_mux", _plate_mux_file)
+    if _spec is None or _spec.loader is None:
+        raise
+    _plate_mux_mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_plate_mux_mod)
+    build_plate_mux_ffmpeg_args = _plate_mux_mod.build_plate_mux_ffmpeg_args
+    mux_frames_to_mp4 = _plate_mux_mod.mux_frames_to_mp4
+    resolve_safe_asset_path = _plate_mux_mod.resolve_safe_asset_path
+    validate_shot_manifest = _plate_mux_mod.validate_shot_manifest
+    write_anchors_envelope = _plate_mux_mod.write_anchors_envelope
 from scripts.blender_cutaway.build_cutaway_studio_master import configure_studio_scene  # noqa: E402
 
 __all__ = [
     "build_plate_mux_ffmpeg_args",
     "main",
+    "mux_frames_to_mp4",
     "project_anchors_to_2d",
     "render_manifest",
     "resolve_safe_asset_path",
     "validate_shot_manifest",
+    "write_anchors_envelope",
 ]
 
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
-_ALLOWED_FPS = frozenset({24, 25, 30, 50, 60})
 _RIG_OBJECT_NAMES = frozenset(
     {
         "Rig_Camera",
@@ -65,185 +86,6 @@ _RIG_OBJECT_NAMES = frozenset(
         "Cutaway_Cutter",
     }
 )
-
-
-def resolve_safe_asset_path(raw_path: str, *, base_dir: Path) -> Path:
-    """Resolve an asset path strictly inside ``base_dir``, blocking path traversal."""
-    if not isinstance(raw_path, str) or not raw_path.strip() or "\x00" in raw_path:
-        raise ValueError(f"Invalid manifest asset_path: {raw_path!r}")
-    root = base_dir.resolve()
-    candidate = Path(raw_path)
-    if candidate.is_absolute():
-        raise ValueError(f"Manifest asset_path must be relative, got absolute path: {raw_path!r}")
-    resolved = (root / candidate).resolve()
-    if not resolved.is_relative_to(root):
-        raise ValueError(f"Manifest asset_path escapes base directory '{root}': {raw_path!r}")
-    return resolved
-
-
-def validate_shot_manifest(
-    manifest: Mapping[str, Any],
-    *,
-    base_dir: Path | None = None,
-) -> dict[str, Any]:
-    """Validate and normalize a ``shot_manifest.json`` mapping."""
-    if not isinstance(manifest, Mapping):
-        raise ValueError("shot_manifest must be a JSON object")
-
-    subject_id = str(manifest.get("subject_id") or "").strip()
-    if not _SAFE_ID_RE.fullmatch(subject_id):
-        raise ValueError(
-            f"Invalid subject_id {subject_id!r}: must match ^[A-Za-z0-9_-]{{1,64}}$"
-        )
-
-    fps = manifest.get("fps", 60)
-    if isinstance(fps, bool) or not isinstance(fps, int) or fps not in _ALLOWED_FPS:
-        raise ValueError(f"Invalid manifest fps {fps!r}; expected one of {sorted(_ALLOWED_FPS)}")
-
-    raw_res = manifest.get("resolution", [1080, 1920])
-    if isinstance(raw_res, list | tuple) and len(raw_res) == 2:
-        width, height = int(raw_res[0]), int(raw_res[1])
-    elif isinstance(raw_res, Mapping):
-        width = int(raw_res.get("width", 1080))
-        height = int(raw_res.get("height", 1920))
-    else:
-        raise ValueError(f"Invalid manifest resolution: {raw_res!r}")
-    if not (16 <= width <= 4096 and 16 <= height <= 4096):
-        raise ValueError(f"Manifest resolution out of bounds: {width}x{height}")
-    if width % 2 != 0 or height % 2 != 0:
-        raise ValueError(
-            f"Manifest resolution must have even dimensions for yuv420p: {width}x{height}"
-        )
-
-    raw_manifest_asset = manifest.get("asset_path")
-    safe_manifest_asset: str | None = None
-    if raw_manifest_asset is not None and str(raw_manifest_asset).strip():
-        raw_manifest_asset_str = str(raw_manifest_asset).strip()
-        if base_dir is not None:
-            resolve_safe_asset_path(raw_manifest_asset_str, base_dir=base_dir)
-        elif (
-            Path(raw_manifest_asset_str).is_absolute()
-            or ".." in Path(raw_manifest_asset_str).parts
-        ):
-            raise ValueError(f"Unsafe manifest asset_path: {raw_manifest_asset_str!r}")
-        safe_manifest_asset = raw_manifest_asset_str
-
-    raw_shots = manifest.get("shots")
-    if not isinstance(raw_shots, list) or not raw_shots:
-        raise ValueError("Manifest 'shots' must be a non-empty list")
-
-    validated_shots: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    for idx, raw_shot in enumerate(raw_shots):
-        if not isinstance(raw_shot, Mapping):
-            raise ValueError(f"shots[{idx}] must be an object")
-        shot_id = str(raw_shot.get("id") or "").strip()
-        if not _SAFE_ID_RE.fullmatch(shot_id):
-            raise ValueError(
-                f"shots[{idx}].id {shot_id!r} must match ^[A-Za-z0-9_-]{{1,64}}$"
-            )
-        if shot_id in seen_ids:
-            raise ValueError(f"Duplicate shot id in manifest: {shot_id!r}")
-        seen_ids.add(shot_id)
-
-        raw_dur = raw_shot.get("duration_s", 0.0)
-        if isinstance(raw_dur, bool) or not isinstance(raw_dur, int | float):
-            raise ValueError(f"shots[{idx}].duration_s must be numeric, got {raw_dur!r}")
-        duration_s = float(raw_dur)
-        if not math.isfinite(duration_s) or duration_s <= 0.0 or duration_s > 300.0:
-            raise ValueError(
-                f"shots[{idx}].duration_s must be finite in (0, 300], got {duration_s}"
-            )
-
-        raw_cut = raw_shot.get("cutaway_plane_pct", 50.0)
-        if isinstance(raw_cut, bool) or not isinstance(raw_cut, int | float):
-            raise ValueError(f"shots[{idx}].cutaway_plane_pct must be numeric, got {raw_cut!r}")
-        cutaway_pct = float(raw_cut)
-        if not math.isfinite(cutaway_pct) or not (0.0 <= cutaway_pct <= 100.0):
-            raise ValueError(
-                f"shots[{idx}].cutaway_plane_pct must be finite in [0, 100], got {cutaway_pct}"
-            )
-
-        raw_cut_end = raw_shot.get("cutaway_plane_pct_end")
-        cutaway_pct_end: float | None = None
-        if raw_cut_end is not None:
-            if isinstance(raw_cut_end, bool) or not isinstance(raw_cut_end, int | float):
-                raise ValueError(
-                    f"shots[{idx}].cutaway_plane_pct_end must be numeric, got {raw_cut_end!r}"
-                )
-            cutaway_pct_end = float(raw_cut_end)
-            if not math.isfinite(cutaway_pct_end) or not (0.0 <= cutaway_pct_end <= 100.0):
-                raise ValueError(
-                    f"shots[{idx}].cutaway_plane_pct_end must be finite in [0, 100], "
-                    f"got {cutaway_pct_end}"
-                )
-
-        raw_asset = raw_shot.get("asset_path")
-        safe_asset: str | None = None
-        if raw_asset is not None and str(raw_asset).strip():
-            raw_asset_str = str(raw_asset).strip()
-            if base_dir is not None:
-                resolve_safe_asset_path(raw_asset_str, base_dir=base_dir)
-            elif Path(raw_asset_str).is_absolute() or ".." in Path(raw_asset_str).parts:
-                raise ValueError(f"Unsafe shots[{idx}].asset_path: {raw_asset_str!r}")
-            safe_asset = raw_asset_str
-
-        anchors = raw_shot.get("anchors", [])
-        if not isinstance(anchors, list):
-            raise ValueError(f"shots[{idx}].anchors must be a list")
-
-        part_transforms = raw_shot.get("part_transforms", [])
-        if not isinstance(part_transforms, list):
-            raise ValueError(f"shots[{idx}].part_transforms must be a list")
-
-        camera_track = raw_shot.get("camera_track", {})
-        if not isinstance(camera_track, Mapping | list):
-            raise ValueError(f"shots[{idx}].camera_track must be an object or list")
-
-        visible_objects = raw_shot.get("visible_objects", [])
-        if not isinstance(visible_objects, list) or not all(
-            isinstance(v, str) for v in visible_objects
-        ):
-            raise ValueError(f"shots[{idx}].visible_objects must be a list of strings")
-
-        hidden_objects = raw_shot.get("hidden_objects", [])
-        if not isinstance(hidden_objects, list) or not all(
-            isinstance(v, str) for v in hidden_objects
-        ):
-            raise ValueError(f"shots[{idx}].hidden_objects must be a list of strings")
-
-        geonodes_params = raw_shot.get("geonodes_params", [])
-        if not isinstance(geonodes_params, list) or not all(
-            isinstance(item, Mapping) for item in geonodes_params
-        ):
-            raise ValueError(f"shots[{idx}].geonodes_params must be a list of objects")
-
-        plate_loop = raw_shot.get("plate_loop", False)
-        if not isinstance(plate_loop, bool):
-            raise ValueError(f"shots[{idx}].plate_loop must be a boolean")
-
-        shot_copy = dict(raw_shot)
-        shot_copy["id"] = shot_id
-        shot_copy["duration_s"] = duration_s
-        shot_copy["cutaway_plane_pct"] = cutaway_pct
-        shot_copy["cutaway_plane_pct_end"] = cutaway_pct_end
-        shot_copy["asset_path"] = safe_asset
-        shot_copy["anchors"] = list(anchors)
-        shot_copy["part_transforms"] = list(part_transforms)
-        shot_copy["visible_objects"] = list(visible_objects)
-        shot_copy["hidden_objects"] = list(hidden_objects)
-        shot_copy["geonodes_params"] = [dict(gp) for gp in geonodes_params]
-        shot_copy["plate_loop"] = plate_loop
-        validated_shots.append(shot_copy)
-
-    normalized = dict(manifest)
-    normalized["subject_id"] = subject_id
-    normalized["fps"] = fps
-    normalized["resolution"] = [width, height]
-    if safe_manifest_asset is not None:
-        normalized["asset_path"] = safe_manifest_asset
-    normalized["shots"] = validated_shots
-    return normalized
 
 
 def _to_vector3(coords: list[float] | tuple[float, float, float]) -> Any:
@@ -301,70 +143,6 @@ def project_anchors_to_2d(
             }
         )
     return projected
-
-
-def build_plate_mux_ffmpeg_args(
-    frames_pattern: Path,
-    output_mp4: Path,
-    *,
-    fps: int,
-    width: int,
-    height: int,
-    n_frames: int | None = None,
-    input_fps: float | None = None,
-) -> list[str]:
-    """Build explicit Rec. 709 FFmpeg command muxing rendered PNG frames to plate MP4.
-
-    Enforces ``bt709``, ``yuv420p``, closed 0.5s GOP, ``+faststart``, and strictly
-    avoids ``-use_editlist 0``.
-    """
-    gop_frames = max(1, int(fps) // 2)
-    eff_in_fps = float(fps) if input_fps is None else float(input_fps)
-    in_fps_str = str(int(eff_in_fps)) if eff_in_fps.is_integer() else f"{eff_in_fps:.6g}"
-    frame_limit_args = ["-frames:v", str(int(n_frames))] if n_frames is not None else []
-    return [
-        "ffmpeg",
-        "-y",
-        "-protocol_whitelist",
-        "file,pipe",
-        "-framerate",
-        in_fps_str,
-        "-i",
-        str(frames_pattern),
-        *frame_limit_args,
-        "-vf",
-        f"scale={int(width)}:{int(height)}:flags=lanczos:"
-        "out_color_matrix=bt709:out_range=tv,format=yuv420p",
-        "-r",
-        str(int(fps)),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "16",
-        "-g",
-        str(gop_frames),
-        "-keyint_min",
-        str(gop_frames),
-        "-sc_threshold",
-        "0",
-        "-x264-params",
-        "open-gop=0",
-        "-pix_fmt",
-        "yuv420p",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_range",
-        "tv",
-        "-movflags",
-        "+faststart",
-        str(output_mp4),
-    ]
 
 
 def _import_shot_asset(bpy_mod: Any, asset_file: Path) -> None:

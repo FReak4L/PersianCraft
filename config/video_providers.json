@@ -1,0 +1,245 @@
+{
+  "schema_version": "1.0",
+  "routing_policy": {
+    "max_ai_beats_per_project": 3,
+    "fallback_provider": "blender_local",
+    "priority_order": ["is_hook", "hero_or_climax", "explicit"],
+    "default_cloud_provider": "jenca"
+  },
+  "providers": {
+    "blender_local": {
+      "id": "blender_local",
+      "name": "Blender 4.5 Local 3D Cutaway",
+      "adapter_module": "persiancraft.providers.video_gen.providers.blender_local",
+      "adapter_class": "BlenderLocalVideoProvider",
+      "billing_mode": "free_local",
+      "api_key_env": null,
+      "default_enabled": false,
+      "default_priority": 60,
+      "base_url": null,
+      "base_url_allowlist": [],
+      "default_model": "blender_4_5_cutaway",
+      "supported_modes": ["t2v", "i2v", "v2v"],
+      "supports_native_audio": false,
+      "pricing": {
+        "blender_4_5_cutaway": {
+          "usd_per_second": "0",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 0.5,
+          "max_duration_sec": 60.0,
+          "supported_modes": ["t2v", "i2v", "v2v"],
+          "supports_native_audio": false
+        }
+      },
+      "pricing_updated_at": "2026-12-13",
+      "retention_ttl_s": null,
+      "rate_limit_requests": 120,
+      "rate_limit_window_s": 60.0,
+      "poll_cap_s": 5.0,
+      "commercial_safe": true,
+      "license": "GPL-3.0-Output-Commercial-Safe",
+      "extra": {
+        "blender_bin": "blender"
+      }
+    },
+    "jenca": {
+      "id": "jenca",
+      "name": "Jenca Cloud Video-Gen",
+      "adapter_module": "persiancraft.providers.video_gen.providers.jenca",
+      "adapter_class": "JencaVideoProvider",
+      "billing_mode": "paid_cloud",
+      "api_key_env": "JENCA_API_KEY",
+      "default_enabled": false,
+      "default_priority": 70,
+      "base_url": "https://api.jenca.ai",
+      "base_url_allowlist": ["api.jenca.ai"],
+      "default_model": "jenca-kling-v2-std",
+      "supported_modes": ["t2v", "i2v", "v2v"],
+      "supports_native_audio": false,
+      "pricing": {
+        "jenca-kling-v2-std": {
+          "usd_per_second": "0.06",
+          "usd_flat": "0",
+          "fx_buffer": "1.05",
+          "min_duration_sec": 2.0,
+          "max_duration_sec": 10.0,
+          "supported_modes": ["t2v", "i2v", "v2v"],
+          "supports_native_audio": false
+        }
+      },
+      "pricing_updated_at": "2026-12-13",
+      "retention_ttl_s": 3600,
+      "rate_limit_requests": 20,
+      "rate_limit_window_s": 60.0,
+      "poll_cap_s": 15.0,
+      "commercial_safe": true,
+      "license": "Commercial-Cloud-API",
+      "extra": {
+        "account_probe_path": "/v1/account",
+        "vnd_per_usd": "25500"
+      }
+    },
+    "fal": {
+      "id": "fal",
+      "name": "Fal.ai Queue Video-Gen",
+      "adapter_module": "persiancraft.providers.video_gen.providers.fal",
+      "adapter_class": "FalVideoProvider",
+      "billing_mode": "paid_cloud",
+      "api_key_env": "FAL_KEY",
+      "default_enabled": false,
+      "default_priority": 75,
+      "base_url": "https://api.fal.ai",
+      "base_url_allowlist": ["api.fal.ai", "queue.fal.run"],
+      "default_model": "fal-ai/kling-video/v2.1/standard/image-to-video",
+      "supported_modes": ["t2v", "i2v", "v2v", "flf2v"],
+      "supports_native_audio": true,
+      "pricing": {
+        "fal-ai/kling-video/v2.1/standard/image-to-video": {
+          "usd_per_second": "0.07",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 10.0,
+          "supported_modes": ["i2v", "flf2v"],
+          "supports_native_audio": true
+        },
+        "fal-ai/kling-video/v2.1/master/text-to-video": {
+          "usd_per_second": "0.28",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 10.0,
+          "supported_modes": ["t2v"],
+          "supports_native_audio": true
+        }
+      },
+      "pricing_updated_at": "2026-12-13",
+      "retention_ttl_s": 3600,
+      "rate_limit_requests": 30,
+      "rate_limit_window_s": 60.0,
+      "poll_cap_s": 15.0,
+      "commercial_safe": true,
+      "license": "Commercial-Cloud-API",
+      "extra": {
+        "queue_base_url": "https://queue.fal.run",
+        "t2v_default_model": "fal-ai/kling-video/v2.1/master/text-to-video"
+      }
+    },
+    "wavespeed": {
+      "id": "wavespeed",
+      "name": "Wavespeed.ai Video-Gen",
+      "adapter_module": "persiancraft.providers.video_gen.providers.wavespeed",
+      "adapter_class": "WavespeedVideoProvider",
+      "billing_mode": "paid_cloud",
+      "api_key_env": "WAVESPEED_API_KEY",
+      "default_enabled": false,
+      "default_priority": 80,
+      "base_url": "https://api.wavespeed.ai",
+      "base_url_allowlist": ["api.wavespeed.ai"],
+      "default_model": "wavespeed-ai/wan-2.2/i2v-720p",
+      "supported_modes": ["t2v", "i2v", "v2v"],
+      "supports_native_audio": false,
+      "pricing": {
+        "wavespeed-ai/wan-2.2/i2v-720p": {
+          "usd_per_second": "0.06",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 8.0,
+          "supported_modes": ["i2v"],
+          "supports_native_audio": false
+        },
+        "wavespeed-ai/wan-2.2/t2v-720p": {
+          "usd_per_second": "0.06",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 8.0,
+          "supported_modes": ["t2v"],
+          "supports_native_audio": false
+        }
+      },
+      "pricing_updated_at": "2026-12-13",
+      "retention_ttl_s": 86400,
+      "rate_limit_requests": 30,
+      "rate_limit_window_s": 60.0,
+      "poll_cap_s": 15.0,
+      "commercial_safe": true,
+      "license": "Commercial-Cloud-API",
+      "extra": {
+        "t2v_default_model": "wavespeed-ai/wan-2.2/t2v-720p"
+      }
+    },
+    "higgsfield": {
+      "id": "higgsfield",
+      "name": "Higgsfield Cloud Video-Gen",
+      "adapter_module": "persiancraft.providers.video_gen.providers.higgsfield",
+      "adapter_class": "HiggsfieldVideoProvider",
+      "billing_mode": "paid_cloud",
+      "api_key_env": "HIGGSFIELD_API_KEY",
+      "default_enabled": false,
+      "default_priority": 85,
+      "base_url": "https://platform.higgsfield.ai",
+      "base_url_allowlist": ["platform.higgsfield.ai"],
+      "default_model": "higgsfield-dop-standard",
+      "supported_modes": ["t2v", "i2v", "v2v"],
+      "supports_native_audio": false,
+      "pricing": {
+        "higgsfield-dop-standard": {
+          "usd_per_second": "0.08",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 3.0,
+          "max_duration_sec": 10.0,
+          "supported_modes": ["t2v", "i2v", "v2v"],
+          "supports_native_audio": false
+        }
+      },
+      "pricing_updated_at": "2026-12-13",
+      "retention_ttl_s": 604800,
+      "rate_limit_requests": 20,
+      "rate_limit_window_s": 60.0,
+      "poll_cap_s": 15.0,
+      "commercial_safe": true,
+      "license": "Commercial-Cloud-API",
+      "extra": {}
+    },
+    "runpod_comfy": {
+      "id": "runpod_comfy",
+      "name": "RunPod Serverless ComfyUI",
+      "adapter_module": "persiancraft.providers.video_gen.providers.runpod_comfy",
+      "adapter_class": "RunpodComfyVideoProvider",
+      "billing_mode": "paid_cloud",
+      "api_key_env": "RUNPOD_API_KEY",
+      "default_enabled": false,
+      "default_priority": 90,
+      "base_url": "https://api.runpod.ai/v2/comfyui",
+      "base_url_allowlist": ["api.runpod.ai"],
+      "default_model": "comfyui-wan22-l40s",
+      "supported_modes": ["t2v", "i2v", "v2v", "flf2v", "extend"],
+      "supports_native_audio": false,
+      "pricing": {
+        "comfyui-wan22-l40s": {
+          "usd_per_second": "0.025",
+          "usd_flat": "0.02",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 1.0,
+          "max_duration_sec": 20.0,
+          "supported_modes": ["t2v", "i2v", "v2v", "flf2v", "extend"],
+          "supports_native_audio": false
+        }
+      },
+      "pricing_updated_at": "2026-12-13",
+      "retention_ttl_s": 900,
+      "rate_limit_requests": 20,
+      "rate_limit_window_s": 60.0,
+      "poll_cap_s": 20.0,
+      "commercial_safe": true,
+      "license": "Commercial-Cloud-API",
+      "extra": {
+        "gpu_usd_per_sec": "0.0005"
+      }
+    }
+  }
+}

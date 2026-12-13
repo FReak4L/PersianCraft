@@ -175,3 +175,33 @@ require_hero_approval: true
 3. **Hero Contact Sheet (`0` ElevenLabs credits):** Call `preview_contact_sheet(project_id="watch_3d_launch_fa", cols=3, rows=2)` to inspect the 3D plate alpha edges, drop-shadow contrast, and `depth_cutout` layering before spending a single TTS credit.
 4. **Approve & Render:** Once the contact sheet passes visual review, call `approve_and_render(project_id="watch_3d_launch_fa", approve_hero=True, execute_render=True, expected_max_credits=500)` — optionally followed by `render_multi_aspect(project_id="watch_3d_launch_fa", aspect_ratios=["4:5", "9:16", "16:9", "1:1"])` which reuses Block-Level Audio CAS at **0 extra TTS credits** for aspects 2–4.
 5. **Agency & Iranian Platform Export:** Call `export_nle_and_platforms(project_id="watch_3d_launch_fa")` to emit zero-dep `.otio` (v0.16 JSON) + `.fcpxml` (1.10) agency timelines alongside YouTube, Instagram, TikTok, **Aparat**, and **Telegram Channel** publish sheets.
+
+
+---
+
+## 6. External Plate Materializer & 3D-to-V2V Handoff (`plate_bridge.py` + `plate_mux.py`)
+
+PersianCraft supports hybrid **3D-to-V2V** and **modular AI Video-Gen** plate materialization strictly **outside** the FastAPI API process (`persiancraft/api/` never invokes `ffmpeg`, `ffprobe`, or `run_media_qa()`).
+
+### 6.1 Shared Rec. 709 Plate Normalizer (`persiancraft/providers/render/plate_mux.py`)
+
+Both `scripts/blender_cutaway/render_cutaway_manifest.py` (PNG sequences -> MP4 via `mux_frames_to_mp4` with `-framerate` strictly before `-i`) and `persiancraft/providers/video_gen/plate_bridge.py` (AI video clips -> normalized silent plates via `normalize_video_plate`, **never** passing `-framerate` on video inputs) share one canonical Rec. 709 contract:
+
+- **Color & Pixel Format:** `bt709` (`colorspace`, `color_primaries`, `color_trc`), TV range (`-color_range tv`), `yuv420p`, `setsar=1`.
+- **Seek & Loop Hygiene:** Closed 0.5s GOP (`-g fps//2 -keyint_min fps//2 -sc_threshold 0 -x264-params open-gop=0:rc-lookahead=...`), `-movflags +faststart`, explicit `-an` (silent plate), and **never** `-use_editlist 0`.
+- **Profile-Aware VPS Caps:** `4gb_safe` (`threads=2`, `rc-lookahead=20`, `veryfast`) and `6gb_studio` (`threads=3`, `rc-lookahead=30`, `faster`).
+- **Anchors Envelope (`<shot_id>_anchors.json`):** Written atomically via `write_anchors_envelope()` with `"anchors"` strictly per-frame inside `"frames"` (`{"subject_id", "shot_id", "fps", "resolution", "frames": [{"frame", "time_s", "telemetry", "anchors": []}]}`), never top-level.
+
+### 6.2 Hybrid Cost Routing & 3D-to-V2V Workflow
+
+1. **Pre-Flight Zero-Credit Check (`0` credits):** Use `POST /api/v1/video-providers/probe` (`L0/L1/L2`) and `POST /api/v1/video-providers/quote-manifest` (`apply_routing_policy=true`) to verify credentials, check Video CAS (`assets/video_cas/`) hits, and confirm total `Audio + Uncached Video` credits stay within `video_max_credits_per_job` and `video_daily_credit_cap`.
+2. **Hybrid 3-Beat AI Cap:** `config/video_providers.json` caps uncached paid AI beats at `max_ai_beats_per_project: 3` (`is_hook` -> `hero`/`climax` -> explicit). Video CAS hits cost `0` credits and do not consume the cap; all remaining beats route automatically to `blender_local` (`$0`, bypassing `CreditLedger` and `synthesis_kill_switch`).
+3. **3D-to-V2V Conditioning Handoff:** Render structural hero geometry offline in headless Blender (`blender_local` -> Rec. 709 plate MP4), then optionally pass an HTTPS-hosted reference plate (`mode: "v2v"`, `conditioning: [{"role": "source_video", ...}]`) to a cloud video-gen provider (`jenca`, `fal`, `wavespeed`, `higgsfield`, or `runpod_comfy`) for stylistic enhancement while preserving exact 3D camera motion.
+4. **Post-Normalization Silent-Plate QA:** Every materialized plate is verified via `run_silent_plate_qa()` (`has_audio is False`, `acodec is None`, duration tolerance `max(2/fps, 0.05s)`, `freeze_longest_s < min(1.5, 0.5*duration_s)` enforced as a **hard error**, `30s` subprocess timeout) and persisted alongside a tamper-evident `<shot_id>.qa.json` receipt. Every `paid_cloud` AI clip automatically records `youtube_contains_synthetic_media=True` in `disclosure_records`.
+
+### 6.3 Safe SQLite Rollback / Downgrade Procedure
+
+Because `video_gen` reuses `SCHEMA_VERSION = 2` (`credit_ledger` rows prefixed `video_gen:*` + `job_steps` WAI intents), rolling back to an older PersianCraft release that predates `video_gen` requires draining and archiving video accounting **before** the older binary opens the SQLite database:
+
+1. **Drain & Reconcile Active Intents:** Stop all new `plate_bridge` submissions and keep the current release's API maintenance running until every abandoned or stale `RESERVED` `video_gen:*` row transitions to `UNKNOWN_OUTCOME` (note: `POST /api/v1/video-providers/reconcile-unknown` accepts `UNKNOWN_OUTCOME` and provisional `COMMITTED_FAIL_CLOSED` rows and returns HTTP `409` for `RESERVED`). Reconcile every `UNKNOWN_OUTCOME` row via `POST /api/v1/video-providers/reconcile-unknown`, then verify zero unresolved rows remain (`SELECT COUNT(*) FROM credit_ledger WHERE provider LIKE 'video_gen:%' AND status IN ('RESERVED','UNKNOWN_OUTCOME');` == `0`) before copying the database.
+2. **Backup & Isolate Video Ledger Rows:** Back up the configured absolute database path (default `<repo>/data/persiancraft.db`, resolved from `Settings.resolved_db_path()`, **not** a relative `persiancraft.db` filename): `sqlite3 /abs/path/to/data/persiancraft.db ".backup /abs/path/to/backup_pre_downgrade.db"`. Verify the backup contains the expected `credit_ledger` (`provider LIKE 'video_gen:%'`) and `job_steps` (`stage = 'video_gen_intent'`) rows before exporting and pruning those archived rows from the downgraded DB copy so settled `video_gen:*` history cannot count against legacy audio/LLM credit caps on older releases.

@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+_CREDENTIAL_NAME_RE = re.compile(r"^[a-z0-9_]+$")
+
 
 def _read_systemd_credential(name: str) -> str | None:
     """Read a secret from $CREDENTIALS_DIRECTORY (systemd LoadCredentialEncrypted) if present."""
+    if not isinstance(name, str) or not _CREDENTIAL_NAME_RE.fullmatch(name):
+        return None
     cred_dir = os.environ.get("CREDENTIALS_DIRECTORY")
     if not cred_dir:
         return None
@@ -68,6 +73,12 @@ class Settings(BaseSettings):
     daily_credit_cap: int = 15000
     synthesis_kill_switch: bool = False
 
+    # Opt-in AI Video-Gen Credit Governor defaults (zero-migration partitioned spend)
+    video_budget_enabled: bool = False
+    video_max_credits_per_job: int = 25000
+    video_daily_credit_cap: int = 100000
+    allow_manifest_cap_override: bool = False
+
     # Resource Governor defaults
     min_free_disk_gib: float = 2.0
     min_free_ram_mib: int = 400
@@ -92,11 +103,31 @@ class Settings(BaseSettings):
     def resolved_cas_dir(self) -> Path:
         return self.resolved_assets_dir() / "audio_cas"
 
+    def resolved_video_cas_dir(self) -> Path:
+        return self.resolved_assets_dir() / "video_cas"
+
     def resolved_uploads_dir(self) -> Path:
         return self.resolved_assets_dir() / "uploads"
 
     def resolved_backups_dir(self) -> Path:
         return self.backups_dir or (self.base_dir / "backups")
+
+    def get_provider_api_key(
+        self,
+        provider_id: str,
+        env_var: str | None = None,
+    ) -> str | None:
+        """Resolve a video-provider API key from systemd credentials first, then env fallback."""
+        normalized_id = provider_id.strip().lower()
+        cred_name = f"{normalized_id}_api_key"
+        from_cred = _read_systemd_credential(cred_name)
+        if from_cred:
+            return from_cred
+        if env_var:
+            raw_env = os.environ.get(env_var, "").strip()
+            if raw_env:
+                return raw_env
+        return None
 
     def get_elevenlabs_api_key(self) -> str | None:
         """Resolve ElevenLabs API key prioritizing systemd LoadCredentialEncrypted."""

@@ -27,6 +27,7 @@ from persiancraft.api.routers import (
     hooks,
     jobs,
     projects,
+    video_providers,
 )
 from persiancraft.api.routers import (
     plugins as plugins_router,
@@ -53,10 +54,26 @@ def _resolve_static_dir() -> Path:
 
 
 async def _run_maintenance_tick(container: StudioContainer) -> None:
-    """Execute one non-blocking periodic maintenance cycle (SQLite PASSIVE WAL checkpoint)."""
+    """Run one non-blocking maintenance cycle (WAL checkpoint + ledger reconciliation)."""
     wal_checkpoint = getattr(container.db, "wal_checkpoint", None)
     if callable(wal_checkpoint):
         await asyncio.to_thread(wal_checkpoint, "PASSIVE")
+    reconcile_stale = getattr(container.ledger, "reconcile_stale_reservations", None)
+    reconcile_unknown = getattr(container.ledger, "reconcile_unknown_outcomes", None)
+    shutdown_evt = getattr(container, "shutdown_event", None)
+    if (callable(reconcile_stale) or callable(reconcile_unknown)) and not (
+        shutdown_evt is not None and shutdown_evt.is_set()
+    ):
+
+        def _reconcile_all() -> None:
+            if callable(reconcile_stale):
+                reconcile_stale()
+            if callable(reconcile_unknown):
+                reconcile_unknown()
+
+        loop = asyncio.get_running_loop()
+        with contextlib.suppress(RuntimeError):
+            await loop.run_in_executor(container.videogen_db_executor, _reconcile_all)
 
 
 _DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
@@ -258,6 +275,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(audio.router)
     app.include_router(hooks.router)
     app.include_router(jobs.router)
+    app.include_router(video_providers.router)
     return app
 
 

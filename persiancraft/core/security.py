@@ -21,14 +21,16 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
-from urllib.parse import urlparse, urlunparse
+from pathlib import Path
+from typing import Any, Literal
+from urllib.parse import quote, quote_plus, urlparse, urlunparse
 
 import httpx
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from defusedxml import DefusedXmlException
 from defusedxml import ElementTree as DefusedET
+from pydantic import SecretStr
 
 
 class SecurityViolationError(Exception):
@@ -40,6 +42,8 @@ _PASSWORD_HASHER = PasswordHasher()
 _RUNTIME_SECRETS_LOCK = threading.Lock()
 _RUNTIME_SECRETS: set[str] = set()
 _RUNTIME_SECRETS_SORTED: tuple[str, ...] = ()
+_RUNTIME_SECRET_VARIANTS: set[str] = set()
+_RUNTIME_SECRET_VARIANTS_SORTED: tuple[str, ...] = ()
 
 _DNS_EXECUTOR_LOCK = threading.Lock()
 _DNS_EXECUTOR: ThreadPoolExecutor | None = None
@@ -69,10 +73,17 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         rf"\1{_REDACTED}",
     ),
-    # Authorization header/kv/json forms (including Bearer/Basic/Token schemes)
+    # Video-gen and generic API key header/kv/json forms
     (
         re.compile(
-            r"""(?i)(["']?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token)\s+)([^\s"',;}\]]+)""",
+            r"""(?i)(["']?(?:x-fal-key|x-runpod-api-key|x-higgsfield-key|api-key)["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)""",
+        ),
+        rf"\1{_REDACTED}",
+    ),
+    # Authorization header/kv/json forms (including Bearer/Basic/Token/Key/ApiKey/Digest schemes)
+    (
+        re.compile(
+            r"""(?i)(["']?authorization["']?\s*[:=]\s*["']?(?:bearer|basic|token|key|apikey|digest)\s+)([^\s"',;}\]]+)""",
         ),
         rf"\1{_REDACTED}",
     ),
@@ -87,15 +98,25 @@ _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(r"(?i)\b(bearer\s+)([A-Za-z0-9._~+/=-]+)"),
         rf"\1{_REDACTED}",
     ),
+    # Standalone Key / ApiKey tokens (e.g. Fal.ai "Key id:secret")
+    (
+        re.compile(r"(?i)(?<![A-Za-z0-9_])((?:key|apikey)\s+)([A-Za-z0-9_\-:.+/=]{8,})"),
+        rf"\1{_REDACTED}",
+    ),
+    # URL embedded userinfo credentials (scheme://user[:pass]@host)
+    (
+        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+(?::[^/\s@]*)?)@"),
+        rf"\1{_REDACTED}@",
+    ),
     # Session cookie value
     (
         re.compile(r"""(?i)(persiancraft_session=)([^;\s"']+)"""),
         rf"\1{_REDACTED}",
     ),
-    # Sensitive URL query parameters (API keys, signatures, tokens)
+    # Sensitive URL query parameters (API keys, presigned signatures, tokens)
     (
         re.compile(
-            r"""(?i)([?&](?:key|api_key|token|sig|signature|x-amz-signature|x-amz-credential)=)([^&\s"']+)""",
+            r"""(?i)([?&](?:key|api_key|apikey|token|access_token|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|x-goog-signature|x-goog-credential|x-goog-security-token|auth|secret|fal_key|runpod_api_key|jwt|sas)=)([^&\s"']+)""",
         ),
         rf"\1{_REDACTED}",
     ),
@@ -167,25 +188,70 @@ _SVG_FORBIDDEN_SCHEMES: tuple[str, ...] = (
 )
 
 
+_PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
+
+
+def _expand_runtime_secret_variants(cleaned: str) -> set[str]:
+    """Generate raw, percent-encoded, Base64, and colon-split variants of a secret."""
+    variants: set[str] = set()
+
+    def _add_token_forms(tok: str) -> None:
+        if len(tok) < 4:
+            return
+        variants.add(tok)
+        quoted = quote(tok, safe="")
+        quoted_plus = quote_plus(tok)
+        for enc in (quoted, quoted_plus):
+            if len(enc) >= 4:
+                variants.add(enc)
+                pct_lower = _PCT_HEX_RE.sub(lambda m: m.group(0).lower(), enc)
+                variants.add(pct_lower)
+                if len(enc) >= 8:
+                    variants.add(enc.lower())
+        b64 = base64.b64encode(tok.encode("utf-8")).decode("ascii")
+        b64_unpadded = b64.rstrip("=")
+        if len(b64) >= 4:
+            variants.add(b64)
+        if len(b64_unpadded) >= 4:
+            variants.add(b64_unpadded)
+
+    _add_token_forms(cleaned)
+    if ":" in cleaned:
+        for part in cleaned.split(":"):
+            stripped_part = part.strip()
+            if len(stripped_part) >= 8:
+                _add_token_forms(stripped_part)
+    return variants
+
+
 def register_runtime_secret(secret_value: str) -> None:
-    """Register a runtime secret value so `redact_secrets` strips it everywhere."""
-    global _RUNTIME_SECRETS_SORTED
+    """Register a runtime secret value (and encoded variants) so `redact_secrets` strips it."""
+    global _RUNTIME_SECRETS_SORTED, _RUNTIME_SECRET_VARIANTS_SORTED
     cleaned = secret_value.strip()
     if len(cleaned) >= 4:
+        variants = _expand_runtime_secret_variants(cleaned)
         with _RUNTIME_SECRETS_LOCK:
             if cleaned not in _RUNTIME_SECRETS:
                 _RUNTIME_SECRETS.add(cleaned)
                 _RUNTIME_SECRETS_SORTED = tuple(
                     sorted(_RUNTIME_SECRETS, key=len, reverse=True)
                 )
+            before_var = len(_RUNTIME_SECRET_VARIANTS)
+            _RUNTIME_SECRET_VARIANTS.update(variants)
+            if len(_RUNTIME_SECRET_VARIANTS) != before_var:
+                _RUNTIME_SECRET_VARIANTS_SORTED = tuple(
+                    sorted(_RUNTIME_SECRET_VARIANTS, key=len, reverse=True)
+                )
 
 
 def clear_runtime_secrets() -> None:
     """Clear registered runtime secrets (primarily for test isolation)."""
-    global _RUNTIME_SECRETS_SORTED
+    global _RUNTIME_SECRETS_SORTED, _RUNTIME_SECRET_VARIANTS_SORTED
     with _RUNTIME_SECRETS_LOCK:
         _RUNTIME_SECRETS.clear()
         _RUNTIME_SECRETS_SORTED = ()
+        _RUNTIME_SECRET_VARIANTS.clear()
+        _RUNTIME_SECRET_VARIANTS_SORTED = ()
 
 
 def redact_secrets(text: str) -> str:
@@ -194,7 +260,7 @@ def redact_secrets(text: str) -> str:
         return text
 
     result = text
-    runtime_values = _RUNTIME_SECRETS_SORTED
+    runtime_values = _RUNTIME_SECRET_VARIANTS_SORTED or _RUNTIME_SECRETS_SORTED
 
     for secret_val in runtime_values:
         if secret_val in result:
@@ -207,9 +273,9 @@ def redact_secrets(text: str) -> str:
 
 
 _SENSITIVE_DICT_KEY_RE = re.compile(
-    r"(?i)^(?:xi-api-key|x-(?:goog-)?api-key|authorization|api[_-]?key|.*secret.*|"
-    r".*password.*|.*passwd.*|(?:access|refresh|session|auth|bearer|csrf)[_-]?token|"
-    r"token|cookie|set-cookie)$"
+    r"(?i)^(?:xi-api-key|x-(?:goog-)?api-key|x-fal-key|x-runpod-api-key|x-higgsfield-key|"
+    r"authorization|api[_-]?key|.*secret.*|.*password.*|.*passwd.*|"
+    r"(?:access|refresh|session|auth|bearer|csrf)[_-]?token|token|cookie|set-cookie)$"
 )
 
 _STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
@@ -217,22 +283,74 @@ _STANDARD_LOG_RECORD_ATTRS: frozenset[str] = frozenset(
 ) | {"message", "asctime"}
 
 
+def sanitize_exception_message(exc: BaseException) -> str:
+    """Walk exception chain (__cause__/__context__) with cycle guard and redact every frame."""
+    seen: set[int] = set()
+    parts: list[str] = []
+    queue: list[BaseException] = [exc]
+    while queue:
+        cur = queue.pop(0)
+        obj_id = id(cur)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        msg = redact_secrets(str(cur))
+        parts.append(f"{type(cur).__name__}: {msg}" if msg else type(cur).__name__)
+        cause = getattr(cur, "__cause__", None)
+        context = getattr(cur, "__context__", None)
+        if isinstance(cause, BaseException) and id(cause) not in seen:
+            queue.append(cause)
+        if isinstance(context, BaseException) and id(context) not in seen:
+            queue.append(context)
+    return redact_secrets(" | ".join(parts))
+
+
+def _is_non_empty_sensitive_value(val: Any) -> bool:
+    if isinstance(val, SecretStr):
+        return bool(val.get_secret_value())
+    if val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, (str, bytes, bytearray, list, tuple, dict, set, frozenset)):
+        return len(val) > 0
+    return True
+
+
 def _redact_kv(key: Any, val: Any) -> Any:
-    """Redact a key/value pair, masking non-empty string values under sensitive keys."""
-    if (
-        isinstance(key, str)
-        and isinstance(val, str)
-        and val
-        and _SENSITIVE_DICT_KEY_RE.match(key.strip())
-    ):
-        return _REDACTED
+    """Redact a key/value pair, masking any non-empty value under sensitive keys."""
+    if isinstance(key, str) and _SENSITIVE_DICT_KEY_RE.match(key.strip()):
+        if isinstance(val, SecretStr):
+            return _REDACTED
+        if _is_non_empty_sensitive_value(val):
+            return _REDACTED
     return redact_value(val)
 
 
 def redact_value(value: Any) -> Any:
-    """Recursively redact secrets from strings inside dicts, lists, and tuples."""
+    """Recursively redact secrets while preserving primitive scalars and scrubbing rich objects."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, SecretStr):
+        return _REDACTED
+    if isinstance(value, (bytes, bytearray)):
+        return redact_secrets(bytes(value).decode("utf-8", errors="replace"))
     if isinstance(value, str):
         return redact_secrets(value)
+    if isinstance(value, BaseException):
+        return sanitize_exception_message(value)
+    if isinstance(value, httpx.Headers):
+        sanitized_pairs = [
+            (
+                redact_secrets(k),
+                _REDACTED
+                if (_SENSITIVE_DICT_KEY_RE.match(k.strip()) and bool(v))
+                else redact_secrets(v),
+            )
+            for k, v in value.multi_items()
+        ]
+        formatted_pairs = ", ".join(f"({k!r}, {v!r})" for k, v in sanitized_pairs)
+        return redact_secrets(f"Headers([{formatted_pairs}])")
+    if isinstance(value, (httpx.URL, Path)):
+        return redact_secrets(str(value))
     if isinstance(value, dict):
         return {
             (redact_secrets(k) if isinstance(k, str) else k): _redact_kv(k, v)
@@ -492,10 +610,45 @@ def verify_csrf_token(csrf_token: str, session_token: str, secret: str) -> bool:
     return hmac.compare_digest(expected_mac, provided_mac)
 
 
+_BLOCKED_IPV4_NETWORKS: tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("100.64.0.0/10"),  # CGNAT (RFC 6598)
+)
+
+_BLOCKED_IPV6_NETWORKS: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 well-known prefix (RFC 6052)
+    ipaddress.IPv6Network("64:ff9b:1::/48"),  # NAT64 local-use prefix (RFC 8215)
+    ipaddress.IPv6Network("2002::/16"),  # 6to4 (RFC 3056)
+    ipaddress.IPv6Network("2001::/32"),  # Teredo (RFC 4380)
+)
+
+_BLOCKED_HOSTNAMES: frozenset[str] = frozenset(
+    {
+        "localhost",
+        "metadata.google.internal",
+        "metadata.goog",
+        "metadata",
+        "instance-data",
+    }
+)
+
+_BLOCKED_HOST_SUFFIXES: tuple[str, ...] = (".localhost", ".local", ".internal")
+
+
 def _is_blocked_ip(ip_str: str) -> bool:
+    if "%" in ip_str:
+        return True
     ip_obj = ipaddress.ip_address(ip_str)
     if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
         ip_obj = ip_obj.ipv4_mapped
+
+    if isinstance(ip_obj, ipaddress.IPv4Address) and any(
+        ip_obj in net for net in _BLOCKED_IPV4_NETWORKS
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv6Address) and any(
+        ip_obj in net for net in _BLOCKED_IPV6_NETWORKS
+    ):
+        return True
 
     return (
         not ip_obj.is_global
@@ -559,6 +712,7 @@ def validate_external_url(
     url: str,
     *,
     resolver: Callable[[str], Any] | None = None,
+    allowed_ports: frozenset[int] | None = None,
 ) -> str:
     """Validate that a URL is HTTPS and resolves strictly to public, non-internal IPs."""
     if not isinstance(url, str) or not url.strip():
@@ -573,18 +727,33 @@ def validate_external_url(
     if parsed.username is not None or parsed.password is not None:
         raise SecurityViolationError("Embedded credentials in URLs are forbidden")
 
+    if "%" in (parsed.netloc or ""):
+        raise SecurityViolationError(
+            "IPv6 zone identifiers and percent-encoded hosts are forbidden"
+        )
+
     hostname = parsed.hostname
     if not hostname:
         raise SecurityViolationError("URL must contain a valid hostname")
 
+    if "%" in hostname:
+        raise SecurityViolationError("IPv6 zone identifiers in hostname are forbidden")
+
     host_lower = hostname.lower().rstrip(".")
-    if host_lower == "localhost" or host_lower.endswith(".localhost"):
-        raise SecurityViolationError(f"Loopback hostname '{hostname}' is forbidden")
+    if host_lower in _BLOCKED_HOSTNAMES or host_lower.endswith(_BLOCKED_HOST_SUFFIXES):
+        raise SecurityViolationError(f"Restricted hostname '{hostname}' is forbidden")
 
     try:
-        port = parsed.port or 443
+        explicit_port = parsed.port
     except ValueError as exc:
         raise SecurityViolationError(f"Invalid URL port: {exc}") from exc
+    port = 443 if explicit_port is None else explicit_port
+
+    if allowed_ports is not None and port not in allowed_ports:
+        raise SecurityViolationError(
+            f"Port {port} is not allowed (permitted: {sorted(allowed_ports)})"
+        )
+
     ips = _resolve_host_ips(hostname, port, resolver)
 
     for ip_str in ips:
@@ -604,6 +773,7 @@ def resolve_and_pin_external_url(
     url: str,
     *,
     resolver: Callable[[str], Iterable[str]] | None = None,
+    allowed_ports: frozenset[int] | None = None,
 ) -> dict[str, Any]:
     """Validate URL via SSRF guard once and pin the first verified public IP."""
     if not isinstance(url, str) or not url.strip():
@@ -612,9 +782,10 @@ def resolve_and_pin_external_url(
     cleaned_pre = url.strip()
     parsed_pre = urlparse(cleaned_pre)
     try:
-        pre_port = parsed_pre.port or 443
+        pre_explicit_port = parsed_pre.port
     except ValueError as exc:
         raise SecurityViolationError(f"Invalid URL port: {exc}") from exc
+    pre_port = 443 if pre_explicit_port is None else pre_explicit_port
 
     captured_ips: list[str] = []
 
@@ -623,7 +794,11 @@ def resolve_and_pin_external_url(
         captured_ips.extend(resolved_ips)
         return resolved_ips
 
-    cleaned = validate_external_url(url, resolver=_capturing_resolver)
+    cleaned = validate_external_url(
+        url,
+        resolver=_capturing_resolver,
+        allowed_ports=allowed_ports,
+    )
     parsed = urlparse(cleaned)
     hostname = parsed.hostname
     if not hostname:
@@ -646,7 +821,7 @@ def resolve_and_pin_external_url(
 
     pinned_ip = f"[{ip_obj}]" if isinstance(ip_obj, ipaddress.IPv6Address) else str(ip_obj)
     explicit_port = parsed.port
-    port = explicit_port or 443
+    port = 443 if explicit_port is None else explicit_port
     pinned_netloc = f"{pinned_ip}:{explicit_port}" if explicit_port is not None else pinned_ip
     pinned_url = urlunparse(
         (
@@ -1108,3 +1283,112 @@ def validate_upload_bytes(
 
     uuid_filename = f"{uuid.uuid4().hex}.{ext}"
     return uuid_filename, mime
+
+
+_ISOBMFF_ALLOWED_BRANDS: frozenset[bytes] = frozenset(
+    {
+        b"isom",
+        b"iso2",
+        b"iso5",
+        b"iso6",
+        b"mp41",
+        b"mp42",
+        b"avc1",
+        b"M4V ",
+        b"qt  ",
+    }
+)
+_EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+_MAX_CONTAINER_HEADER_BYTES = 4096
+
+
+def _read_ebml_vint(data: bytes, pos: int, *, keep_marker: bool) -> tuple[int, int]:
+    """Decode an EBML VINT starting at `pos`; return `(value, next_pos)` or raise."""
+    if pos >= len(data):
+        raise SecurityViolationError("Truncated EBML VINT header")
+    first = data[pos]
+    if first == 0:
+        raise SecurityViolationError("Invalid EBML VINT leading zero byte")
+    width = 1
+    mask = 0x80
+    while width <= 8 and (first & mask) == 0:
+        width += 1
+        mask >>= 1
+    max_width = 4 if keep_marker else 8
+    if width > max_width or pos + width > len(data):
+        raise SecurityViolationError("Malformed or truncated EBML VINT")
+    raw_val = int.from_bytes(data[pos : pos + width], "big")
+    if keep_marker:
+        return raw_val, pos + width
+    marker_mask = 1 << (7 * width)
+    val = raw_val & (marker_mask - 1)
+    # All-ones data bits mean unknown/indefinite size in EBML (forbidden in header sniff)
+    if val == (marker_mask - 1):
+        raise SecurityViolationError("Indefinite EBML VINT size is not allowed")
+    return val, pos + width
+
+
+def detect_media_container(
+    path_or_head: Path | str | bytes | bytearray,
+) -> Literal["mp4", "webm", "matroska"]:
+    """Strictly sniff downloaded video container headers (ISOBMFF MP4 or EBML WebM/Matroska)."""
+    if isinstance(path_or_head, (Path, str)):
+        target = Path(path_or_head)
+        try:
+            with target.open("rb") as fh:
+                head = fh.read(_MAX_CONTAINER_HEADER_BYTES + 16)
+        except OSError as exc:
+            raise SecurityViolationError(f"Unable to read media container header: {exc}") from exc
+    elif isinstance(path_or_head, (bytes, bytearray)):
+        head = bytes(path_or_head[: _MAX_CONTAINER_HEADER_BYTES + 16])
+    else:
+        raise SecurityViolationError("path_or_head must be a Path, str, or bytes")
+
+    if len(head) < 12:
+        raise SecurityViolationError("Media header too short to identify container")
+
+    # 1. ISOBMFF (MP4 / QuickTime)
+    if len(head) >= 16 and head[4:8] == b"ftyp":
+        box_size = int.from_bytes(head[0:4], "big")
+        if not (16 <= box_size <= _MAX_CONTAINER_HEADER_BYTES):
+            raise SecurityViolationError(
+                f"Invalid ISOBMFF ftyp box size ({box_size}); expected 16..4096"
+            )
+        if len(head) < box_size:
+            raise SecurityViolationError("Truncated ISOBMFF ftyp box")
+        major_brand = head[8:12]
+        if major_brand in _ISOBMFF_ALLOWED_BRANDS:
+            return "mp4"
+        for off in range(16, box_size - 3, 4):
+            if head[off : off + 4] in _ISOBMFF_ALLOWED_BRANDS:
+                return "mp4"
+        raise SecurityViolationError(
+            f"Unsupported ISOBMFF ftyp major/compatible brands ({major_brand!r})"
+        )
+
+    # 2. EBML (WebM / Matroska)
+    if head.startswith(_EBML_MAGIC):
+        header_size, pos = _read_ebml_vint(head, 4, keep_marker=False)
+        if not (1 <= header_size <= _MAX_CONTAINER_HEADER_BYTES):
+            raise SecurityViolationError(
+                f"Invalid EBML header size ({header_size}); expected 1..4096"
+            )
+        end = pos + header_size
+        if end > len(head):
+            raise SecurityViolationError("Truncated EBML header payload")
+        while pos < end:
+            elem_id, pos = _read_ebml_vint(head, pos, keep_marker=True)
+            data_size, pos = _read_ebml_vint(head, pos, keep_marker=False)
+            if pos + data_size > end:
+                raise SecurityViolationError("EBML child element overflows header boundary")
+            if elem_id == 0x4282:  # DocType
+                doc_type = head[pos : pos + data_size].rstrip(b"\x00")
+                if doc_type == b"webm":
+                    return "webm"
+                if doc_type == b"matroska":
+                    return "matroska"
+                raise SecurityViolationError(f"Unsupported EBML DocType ({doc_type!r})")
+            pos += data_size
+        raise SecurityViolationError("EBML header missing required DocType (0x4282) element")
+
+    raise SecurityViolationError("Unsupported or unrecognized video media container")

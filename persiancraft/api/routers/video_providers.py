@@ -1,0 +1,590 @@
+"""Authenticated, rate-limited zero-credit Video-Gen API checker & manifest pre-flight routes."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from decimal import Decimal
+from typing import Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+
+from persiancraft.api.deps import ContainerDep, OperatorDep, require_operator
+from persiancraft.core.domain import PluginKind
+from persiancraft.core.ledger import CreditGovernorError
+from persiancraft.core.plugins import PluginNotFoundError
+from persiancraft.core.security import SecurityViolationError, redact_secrets, redact_value
+from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
+from persiancraft.providers.video_gen.cas import compute_video_cas_key
+from persiancraft.providers.video_gen.config import load_video_providers_catalog
+from persiancraft.providers.video_gen.models import (
+    CostEstimate,
+    ProbeLevel,
+    ProbeResult,
+    VideoGenRequest,
+    VideoProvidersCatalog,
+    is_pricing_stale,
+)
+from persiancraft.providers.video_gen.providers.runpod_comfy import (
+    validate_comfyui_workflow_single_batch,
+)
+from persiancraft.providers.video_gen.router_policy import (
+    BeatRoutingCandidate,
+    RoutedBeatDecision,
+    route_manifest_beats,
+)
+
+router = APIRouter(
+    prefix="/api/v1/video-providers",
+    tags=["video-providers"],
+    dependencies=[Depends(require_operator)],
+)
+
+
+class ProbeProviderRequest(BaseModel):
+    provider_id: str = Field(min_length=1, max_length=64)
+    level: ProbeLevel = "L0"
+    sample_request: VideoGenRequest | None = None
+
+
+class QuoteProviderRequest(BaseModel):
+    provider_id: str = Field(min_length=1, max_length=64)
+    request: VideoGenRequest
+    check_cas: bool = True
+    live_estimate: bool = False
+    conditioning_sha256s: list[str] = Field(default_factory=list, max_length=16)
+    workflow_hash: str = Field(default="", max_length=128)
+
+
+class ManifestBeatQuoteItem(BaseModel):
+    beat_id: str = Field(min_length=1, max_length=64)
+    provider_id: str = Field(min_length=1, max_length=64)
+    request: VideoGenRequest
+    is_hook: bool = False
+    scene_role: str = Field(default="body", max_length=32)
+    conditioning_sha256s: list[str] = Field(default_factory=list, max_length=16)
+    workflow_hash: str = Field(default="", max_length=128)
+
+
+class QuoteManifestRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=128)
+    beats: list[ManifestBeatQuoteItem] = Field(default_factory=list, max_length=64)
+    audio_credits: int = Field(default=0, ge=0, le=10_000_000)
+    expected_max_credits: int | None = Field(default=None, ge=0, le=10_000_000)
+    check_cas: bool = True
+    apply_routing_policy: bool = False
+
+
+class ReconcileUnknownRequest(BaseModel):
+    step_id: str = Field(min_length=1, max_length=128)
+    resolution: Literal["release", "commit"]
+    evidence_ref: str = Field(min_length=1, max_length=512)
+    actual_usd: Decimal | None = Field(
+        default=None,
+        ge=Decimal("0"),
+        le=Decimal("10000"),
+        allow_inf_nan=False,
+    )
+
+
+def _enforce_rate_limit(container: ContainerDep, operator: str, endpoint: str) -> None:
+    allowed, retry_after = container.video_rate_limiter.check(f"{operator}:{endpoint}")
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Rate limit exceeded for {endpoint}; retry after {retry_after}s",
+            headers={"Retry-After": str(int(retry_after))},
+        )
+
+
+def _get_video_adapter(container: ContainerDep, provider_id: str) -> BaseVideoGenAdapter:
+    cleaned = provider_id.strip()
+    if not cleaned:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail="provider_id must be non-empty",
+        )
+    try:
+        plugin = container.registry.get(cleaned)
+    except PluginNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=redact_secrets(str(exc)),
+        ) from exc
+    if not isinstance(plugin, BaseVideoGenAdapter):
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Plugin '{cleaned}' is not a video_gen provider",
+        )
+    return plugin
+
+
+def _get_video_catalog(container: ContainerDep) -> VideoProvidersCatalog:
+    """Reuse the startup-validated provider catalog snapshot (zero per-request DNS/disk reload)."""
+    if container.video_providers_catalog is not None:
+        return container.video_providers_catalog
+    return load_video_providers_catalog(container.settings)
+
+
+def _validate_http_quote_conditioning(
+    req: VideoGenRequest,
+    conditioning_sha256s: list[str],
+) -> None:
+    """Block server-local filesystem path probing via HTTP quote endpoints (CWE-400)."""
+    if conditioning_sha256s:
+        return
+    for item in req.conditioning:
+        ref = item.ref.strip()
+        if ref.lower().startswith("https://"):
+            continue
+        if ref.startswith("/") or ".." in ref or "\\" in ref:
+            raise SecurityViolationError(
+                "HTTP quote conditioning cannot reference server filesystem paths; "
+                "supply precomputed conditioning_sha256s or an HTTPS URL"
+            )
+
+
+def _derive_effective_workflow_hash(req: VideoGenRequest, explicit_hash: str) -> str:
+    """Derive canonical workflow hash from validated RunPod ComfyUI graph; reject conflicts."""
+    cleaned = explicit_hash.strip()
+    workflow = req.provider_params.get("workflow")
+    if workflow is not None:
+        if not isinstance(workflow, Mapping):
+            raise SecurityViolationError("provider_params.workflow must be a JSON object")
+        derived = validate_comfyui_workflow_single_batch(workflow)
+        if cleaned and cleaned != derived:
+            raise ValueError(
+                "Explicit workflow_hash does not match canonical provider_params.workflow hash"
+            )
+        return derived
+    return cleaned
+
+
+@router.get("/catalog")
+def list_video_providers_catalog(
+    container: ContainerDep,
+    _operator: OperatorDep,
+) -> dict[str, Any]:
+    """Return redacted video-gen provider catalog, health status, and routing policy (0 network)."""
+    catalog = _get_video_catalog(container)
+    items: list[dict[str, Any]] = []
+    for manifest in container.registry.list_manifests(kind=PluginKind.MEDIA, enabled_only=False):
+        plugin = container.registry.get(manifest.id)
+        if not isinstance(plugin, BaseVideoGenAdapter):
+            continue
+        cfg = plugin.config
+        items.append(
+            {
+                "id": cfg.id,
+                "name": cfg.name,
+                "enabled": manifest.enabled,
+                "priority": manifest.priority,
+                "billing_mode": cfg.billing_mode,
+                "configured": plugin.is_configured(),
+                "default_model": cfg.default_model,
+                "supported_modes": sorted(plugin.supported_modes),
+                "supports_native_audio": plugin.supports_native_audio,
+                "pricing_updated_at": cfg.pricing_updated_at,
+                "pricing_stale": is_pricing_stale(cfg.pricing_updated_at),
+                "retention_ttl_s": cfg.retention_ttl_s,
+                "base_url_allowlist": list(cfg.base_url_allowlist),
+                "circuit_state": plugin.circuit_breaker.state,
+                "models": {
+                    m_id: {
+                        "usd_per_second": str(m_price.usd_per_second),
+                        "usd_flat": str(m_price.usd_flat),
+                        "fx_buffer": str(m_price.fx_buffer),
+                        "supported_modes": list(m_price.supported_modes),
+                        "supports_native_audio": m_price.supports_native_audio,
+                    }
+                    for m_id, m_price in cfg.pricing.items()
+                },
+            }
+        )
+    payload = {
+        "schema_version": catalog.schema_version,
+        "count": len(items),
+        "routing_policy": catalog.routing_policy.model_dump(mode="json"),
+        "providers": items,
+        "video_budget": {
+            "video_budget_enabled": container.settings.video_budget_enabled,
+            "video_max_credits_per_job": container.settings.video_max_credits_per_job,
+            "video_daily_credit_cap": container.settings.video_daily_credit_cap,
+            "allow_manifest_cap_override": container.settings.allow_manifest_cap_override,
+        },
+    }
+    redacted: dict[str, Any] = redact_value(payload)
+    return redacted
+
+
+@router.post("/probe")
+async def probe_video_provider(
+    body: ProbeProviderRequest,
+    container: ContainerDep,
+    operator: OperatorDep,
+) -> dict[str, Any]:
+    """Run a zero-credit L0/L1/L2 health & readiness check for one video provider."""
+    _enforce_rate_limit(container, operator, "probe")
+    adapter = _get_video_adapter(container, body.provider_id)
+
+    try:
+        if body.level == "L0":
+            result: ProbeResult = adapter.probe_l0()
+            return redact_value(result.model_dump(mode="json"))
+
+        if body.level == "L1":
+            result = await adapter.probe_l1()
+            return redact_value(result.model_dump(mode="json"))
+
+        # L2 zero-credit estimate probe
+        req = body.sample_request or VideoGenRequest(
+            prompt="3D cutaway mechanical showcase",
+            mode="t2v",
+            duration_sec=5.0,
+        )
+        estimate = await adapter.estimate_l2(req, live_estimate=True)
+        probe_res = ProbeResult(
+            provider_id=adapter.config.id,
+            level="L2",
+            ok=True,
+            configured=adapter.is_configured(),
+            auth_verified=estimate.source == "live_estimate_api",
+            credits_spent=0,
+            pricing_stale=estimate.pricing_stale,
+            warnings=list(estimate.warnings),
+            details={"estimate": estimate.model_dump(mode="json")},
+        )
+        return redact_value(probe_res.model_dump(mode="json"))
+    except SecurityViolationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=redact_secrets(str(exc)),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=redact_secrets(str(exc)),
+        ) from exc
+
+
+@router.post("/quote")
+async def quote_video_request(
+    body: QuoteProviderRequest,
+    container: ContainerDep,
+    operator: OperatorDep,
+) -> dict[str, Any]:
+    """Compute a zero-credit CAS-aware cost quote for one video generation request."""
+    _enforce_rate_limit(container, operator, "quote")
+    adapter = _get_video_adapter(container, body.provider_id)
+    model_id = adapter._resolve_model_id(body.request)
+
+    try:
+        _validate_http_quote_conditioning(body.request, body.conditioning_sha256s)
+        eff_wf_hash = _derive_effective_workflow_hash(body.request, body.workflow_hash)
+        cache_key, effective_seed = compute_video_cas_key(
+            provider=adapter.config.id,
+            model_id=model_id,
+            req=body.request,
+            conditioning_sha256s=body.conditioning_sha256s,
+            workflow_hash=eff_wf_hash,
+        )
+        cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
+        if cas_path is not None:
+            estimate = CostEstimate(
+                provider_id=adapter.config.id,
+                model_id=model_id,
+                billing_mode=adapter.config.billing_mode,
+                estimated_usd=Decimal("0"),
+                estimated_credits=0,
+                source="cas_hit",
+                pricing_stale=is_pricing_stale(adapter.config.pricing_updated_at),
+                details={"cas_key": cache_key, "effective_seed": effective_seed},
+            )
+            return redact_value(
+                {
+                    "cas_hit": True,
+                    "cas_key": cache_key,
+                    "effective_seed": effective_seed,
+                    "estimate": estimate.model_dump(mode="json"),
+                }
+            )
+
+        estimate = await adapter.estimate_l2(body.request, live_estimate=body.live_estimate)
+        return redact_value(
+            {
+                "cas_hit": False,
+                "cas_key": cache_key,
+                "effective_seed": effective_seed,
+                "estimate": estimate.model_dump(mode="json"),
+            }
+        )
+    except SecurityViolationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=redact_secrets(str(exc)),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=redact_secrets(str(exc)),
+        ) from exc
+
+
+@router.post("/quote-manifest")
+async def quote_manifest_preflight(
+    body: QuoteManifestRequest,
+    container: ContainerDep,
+    operator: OperatorDep,
+) -> dict[str, Any]:
+    """Sum Audio + Uncached Video CAS credits before ANY paid call; fail fast with HTTP 402."""
+    _enforce_rate_limit(container, operator, "quote_manifest")
+
+    beat_quotes: list[dict[str, Any]] = []
+    total_video_credits = 0
+    total_video_usd = Decimal("0")
+    cas_hits = 0
+    uncached_paid_beats = 0
+
+    routed_decisions: dict[int, RoutedBeatDecision] = {}
+    beat_wf_hashes: dict[int, str] = {}
+    for idx, item in enumerate(body.beats):
+        try:
+            _validate_http_quote_conditioning(item.request, item.conditioning_sha256s)
+            beat_wf_hashes[idx] = _derive_effective_workflow_hash(item.request, item.workflow_hash)
+        except (SecurityViolationError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Beat '{item.beat_id}': {redact_secrets(str(exc))}",
+            ) from exc
+
+    if body.apply_routing_policy and body.beats:
+        catalog = _get_video_catalog(container)
+        candidates = [
+            BeatRoutingCandidate(
+                beat_id=item.beat_id,
+                request=item.request,
+                requested_provider=item.provider_id,
+                is_hook=item.is_hook,
+                scene_role=item.scene_role,
+                conditioning_sha256s=tuple(item.conditioning_sha256s),
+                workflow_hash=beat_wf_hashes[idx],
+            )
+            for idx, item in enumerate(body.beats)
+        ]
+        try:
+            decisions = route_manifest_beats(
+                candidates,
+                policy=catalog.routing_policy,
+                providers=catalog.providers,
+                cas=container.video_cas if body.check_cas else None,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=redact_secrets(str(exc)),
+            ) from exc
+        for idx, dec in enumerate(decisions):
+            routed_decisions[idx] = dec
+
+    for idx, item in enumerate(body.beats):
+        routed_dec = routed_decisions.get(idx)
+        effective_provider_id = routed_dec.assigned_provider if routed_dec else item.provider_id
+        try:
+            adapter = _get_video_adapter(container, effective_provider_id)
+        except HTTPException as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Beat '{item.beat_id}': {exc.detail}",
+            ) from exc
+
+        model_id = routed_dec.model_id if routed_dec else adapter._resolve_model_id(item.request)
+        routing_reason = routed_dec.reason if routed_dec else None
+        try:
+            if routed_dec is not None:
+                cache_key = routed_dec.cas_key
+                _, effective_seed = compute_video_cas_key(
+                    provider=adapter.config.id,
+                    model_id=model_id,
+                    req=item.request,
+                    conditioning_sha256s=item.conditioning_sha256s,
+                    workflow_hash=beat_wf_hashes[idx],
+                )
+            else:
+                cache_key, effective_seed = compute_video_cas_key(
+                    provider=adapter.config.id,
+                    model_id=model_id,
+                    req=item.request,
+                    conditioning_sha256s=item.conditioning_sha256s,
+                    workflow_hash=beat_wf_hashes[idx],
+                )
+            cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
+            if cas_path is not None:
+                cas_hits += 1
+                beat_quotes.append(
+                    {
+                        "beat_id": item.beat_id,
+                        "provider_id": adapter.config.id,
+                        "model_id": model_id,
+                        "billing_mode": adapter.config.billing_mode,
+                        "cas_hit": True,
+                        "cas_key": cache_key,
+                        "effective_seed": effective_seed,
+                        "estimated_usd": "0",
+                        "estimated_credits": 0,
+                        **({"routing_reason": routing_reason} if routing_reason else {}),
+                    }
+                )
+                continue
+
+            if adapter.config.billing_mode == "free_local":
+                beat_quotes.append(
+                    {
+                        "beat_id": item.beat_id,
+                        "provider_id": adapter.config.id,
+                        "model_id": model_id,
+                        "billing_mode": "free_local",
+                        "cas_hit": False,
+                        "cas_key": cache_key,
+                        "effective_seed": effective_seed,
+                        "estimated_usd": "0",
+                        "estimated_credits": 0,
+                        **({"routing_reason": routing_reason} if routing_reason else {}),
+                    }
+                )
+                continue
+
+            req_for_est = item.request.model_copy(update={"model_id": model_id})
+            est = await adapter.estimate_l2(req_for_est, live_estimate=False)
+        except (SecurityViolationError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Beat '{item.beat_id}': {redact_secrets(str(exc))}",
+            ) from exc
+        # Every uncached paid_cloud beat reserves at least 1 credit at execution time.
+        reserved_credits = max(1, est.estimated_credits)
+        uncached_paid_beats += 1
+        total_video_credits += reserved_credits
+        total_video_usd += est.estimated_usd
+        beat_quotes.append(
+            {
+                "beat_id": item.beat_id,
+                "provider_id": adapter.config.id,
+                "model_id": est.model_id,
+                "billing_mode": est.billing_mode,
+                "cas_hit": False,
+                "cas_key": cache_key,
+                "effective_seed": effective_seed,
+                "estimated_usd": str(est.estimated_usd),
+                "estimated_credits": reserved_credits,
+                **({"routing_reason": routing_reason} if routing_reason else {}),
+            }
+        )
+
+    loop = asyncio.get_running_loop()
+
+    def _read_ledger_state() -> tuple[int, int, bool]:
+        proj_used = container.ledger.project_spent_or_reserved(
+            body.project_id,
+            spend_category="video_gen",
+        )
+        daily_used = container.ledger.daily_spent_or_reserved(spend_category="video_gen")
+        ks_active = container.ledger.is_kill_switch_active()
+        return proj_used, daily_used, ks_active
+
+    project_video_used, daily_video_used, kill_switch_active = await loop.run_in_executor(
+        container.videogen_db_executor,
+        _read_ledger_state,
+    )
+
+    total_credits = body.audio_credits + total_video_credits
+    cfg = container.settings
+    summary: dict[str, Any] = {
+        "project_id": body.project_id,
+        "audio_credits": body.audio_credits,
+        "video_credits": total_video_credits,
+        "total_credits": total_credits,
+        "total_video_usd": str(total_video_usd.quantize(Decimal("0.000001"))),
+        "cas_hits": cas_hits,
+        "uncached_paid_beats": uncached_paid_beats,
+        "beats": beat_quotes,
+        "caps": {
+            "video_budget_enabled": cfg.video_budget_enabled,
+            "video_project_used_credits": project_video_used,
+            "video_max_credits_per_job": cfg.video_max_credits_per_job,
+            "video_daily_used_credits": daily_video_used,
+            "video_daily_credit_cap": cfg.video_daily_credit_cap,
+            "expected_max_credits": body.expected_max_credits,
+            "kill_switch_active": kill_switch_active,
+        },
+    }
+
+    block_reasons: list[str] = []
+    if body.expected_max_credits is not None and total_credits > body.expected_max_credits:
+        block_reasons.append(
+            f"Total manifest credits ({total_credits}) exceed expected_max_credits "
+            f"({body.expected_max_credits})"
+        )
+    if uncached_paid_beats > 0 or total_video_credits > 0:
+        if kill_switch_active:
+            block_reasons.append("Synthesis kill-switch is active for paid cloud video generation")
+        if not cfg.video_budget_enabled:
+            block_reasons.append(
+                "Paid cloud video budget is disabled (video_budget_enabled=False)"
+            )
+        if project_video_used + total_video_credits > cfg.video_max_credits_per_job:
+            block_reasons.append(
+                f"Video job credits ({project_video_used} + {total_video_credits}) exceed "
+                f"video_max_credits_per_job ({cfg.video_max_credits_per_job})"
+            )
+        if daily_video_used + total_video_credits > cfg.video_daily_credit_cap:
+            block_reasons.append(
+                f"Rolling 24h video credits ({daily_video_used} + {total_video_credits}) exceed "
+                f"video_daily_credit_cap ({cfg.video_daily_credit_cap})"
+            )
+
+    if block_reasons:
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail=redact_value({"reasons": block_reasons, "preflight": summary}),
+        )
+
+    return redact_value({"ok": True, **summary})
+
+
+@router.post("/reconcile-unknown")
+async def reconcile_unknown_outcome_route(
+    body: ReconcileUnknownRequest,
+    container: ContainerDep,
+    operator: OperatorDep,
+) -> dict[str, Any]:
+    """Operator-audited resolution (release/commit) of an UNKNOWN_OUTCOME video_gen ledger row."""
+    _enforce_rate_limit(container, operator, "reconcile_unknown")
+    loop = asyncio.get_running_loop()
+
+    def _run_reconcile() -> dict[str, Any]:
+        return container.ledger.reconcile_operator_unknown(
+            step_id=body.step_id,
+            resolution=body.resolution,
+            evidence_ref=body.evidence_ref,
+            operator_id=operator,
+            actual_usd=body.actual_usd,
+        )
+
+    try:
+        result = await loop.run_in_executor(container.videogen_db_executor, _run_reconcile)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=redact_secrets(str(exc)),
+        ) from exc
+    except CreditGovernorError as exc:
+        msg = redact_secrets(str(exc))
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if "not found" in msg.lower()
+            else status.HTTP_409_CONFLICT
+        )
+        raise HTTPException(status_code=code, detail=msg) from exc
+
+    return redact_value({"ok": True, **result})
