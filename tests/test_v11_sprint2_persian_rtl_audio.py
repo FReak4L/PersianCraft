@@ -712,10 +712,15 @@ def test_cr15_verbalizer_lowercase_m_vs_uppercase_M_and_signed_units_km() -> Non
 def test_cr15_master_true_peak_none_zero_and_invalid_overrides() -> None:
     master = FfmpegTwoPassAudioMaster()
 
-    # None override falls back to manifest config (-1.0), and default (-1.5) when unconfigured
+    # None override falls back to manifest config (-1.5), and default (-1.5) when unconfigured
     spec_none = _make_spec(extensions={"true_peak_dbtp": None})
     fg_none = ",".join(master.build_master_filtergraph(spec_none, has_bgm=False))
-    assert "TP=-1.0" in fg_none
+    assert "TP=-1.5" in fg_none
+
+    master_custom = FfmpegTwoPassAudioMaster()
+    master_custom.manifest.config["true_peak_dbtp"] = -1.2
+    fg_custom = ",".join(master_custom.build_master_filtergraph(spec_none, has_bgm=False))
+    assert "TP=-1.2" in fg_custom
 
     master_default = FfmpegTwoPassAudioMaster()
     master_default.manifest.config.pop("true_peak_dbtp", None)

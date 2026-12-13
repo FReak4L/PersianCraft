@@ -531,24 +531,35 @@ class ProjectLinter:
                 )
 
             # R24: Display/TTS spoken word parity on video_plate beats (non-blocking WARN)
+            # Treat Persian ZWNJ (\u200c) consistently with whitespace so ZWNJ vs space
+            # differences (e.g. "می‌خواند" vs "می خواند") never cause false positives.
             if beat.visual_mode == "video_plate" and stripped_display and stripped_tts:
-                d_words = [t for t in stripped_display.split() if re.sub(r"[\W_]+", "", t)]
-                t_words = [t for t in stripped_tts.split() if re.sub(r"[\W_]+", "", t)]
-                parity_diff = abs(len(d_words) - len(t_words)) / max(1, len(t_words))
-                if parity_diff > 0.35:
-                    issues.append(
-                        LinterIssue(
-                            rule_id="R24_DISPLAY_TTS_PARITY",
-                            severity="WARN",
-                            beat_id=beat_label,
-                            message=(
-                                f"Beat '{beat_label}' display_text ({len(d_words)} words) "
-                                f"diverges from spoken tts_text ({len(t_words)} words, "
-                                f"{parity_diff:.0%}); keep display_text synchronized with "
-                                "narration and put short titles in scene_props.callout_title."
-                            ),
+                d_words = [
+                    t
+                    for t in re.split(r"[\s\u200c]+", stripped_display)
+                    if re.sub(r"[\W_]+", "", t)
+                ]
+                t_words = [
+                    t
+                    for t in re.split(r"[\s\u200c]+", stripped_tts)
+                    if re.sub(r"[\W_]+", "", t)
+                ]
+                if d_words or t_words:
+                    parity_diff = abs(len(d_words) - len(t_words)) / max(1, len(t_words))
+                    if parity_diff > 0.35:
+                        issues.append(
+                            LinterIssue(
+                                rule_id="R24_DISPLAY_TTS_PARITY",
+                                severity="WARN",
+                                beat_id=beat_label,
+                                message=(
+                                    f"Beat '{beat_label}' display_text ({len(d_words)} words) "
+                                    f"diverges from spoken tts_text ({len(t_words)} words, "
+                                    f"{parity_diff:.0%}); keep display_text synchronized with "
+                                    "narration and put short titles in scene_props.callout_title."
+                                ),
+                            )
                         )
-                    )
 
             # R22: Unknown scene type (renderer would silently fall back) / unknown tone tag
             if beat.scene_type not in REGISTERED_SCENE_TYPES:
@@ -859,7 +870,7 @@ class ProjectLinter:
                     message=(
                         f"Beat '{beat_label}' uses scene '{beat.scene_type}' without {missing}, so "
                         "it would show the template's sample content. Add "
-                        f"{SCENE_CONTENT_HINTS[beat.scene_type]}, or use scene_type "
+                        f"{SCENE_CONTENT_HINTS.get(beat.scene_type, missing)}, or use scene_type "
                         "kinetic_typo for a text-only beat."
                     ),
                 )
@@ -992,7 +1003,7 @@ class ProjectLinter:
         has_declared_assets, declared_assets = _extract_declared_project_assets(spec)
 
         # R19 (a): Image-dependent scene asset reference & asset bible continuity
-        for beat in spec.beats:
+        for beat_label, beat in _iter_all_beats(spec):
             if beat.scene_type not in _IMAGE_DEPENDENT_SCENE_TYPES:
                 continue
 
@@ -1013,9 +1024,9 @@ class ProjectLinter:
                             LinterIssue(
                                 rule_id="R19_CONTINUITY_BIBLE",
                                 severity="WARN",
-                                beat_id=beat.id,
+                                beat_id=beat_label,
                                 message=(
-                                    f"Scene '{beat.id}' ({beat.scene_type}) has missing/empty "
+                                    f"Scene '{beat_label}' ({beat.scene_type}) has missing/empty "
                                     f"{source_label}.{key}; bind an asset ID before TTS/render."
                                 ),
                             )
@@ -1033,10 +1044,11 @@ class ProjectLinter:
                             LinterIssue(
                                 rule_id="R19_CONTINUITY_BIBLE",
                                 severity="WARN",
-                                beat_id=beat.id,
+                                beat_id=beat_label,
                                 message=(
-                                    f"Scene '{beat.id}' ({beat.scene_type}) references undeclared "
-                                    f"{source_label}.{key}='{cleaned_ref}' missing from assets."
+                                    f"Scene '{beat_label}' ({beat.scene_type}) references "
+                                    f"undeclared {source_label}.{key}='{cleaned_ref}' missing "
+                                    "from assets."
                                 ),
                             )
                         )
@@ -1053,17 +1065,18 @@ class ProjectLinter:
                             LinterIssue(
                                 rule_id="R19_CONTINUITY_BIBLE",
                                 severity="WARN",
-                                beat_id=beat.id,
+                                beat_id=beat_label,
                                 message=(
-                                    f"Scene '{beat.id}' ({beat.scene_type}) references undeclared "
-                                    f"asset_ref '{cleaned_ref}' not found in project assets."
+                                    f"Scene '{beat_label}' ({beat.scene_type}) references "
+                                    f"undeclared asset_ref '{cleaned_ref}' not found in "
+                                    "project assets."
                                 ),
                             )
                         )
 
-        # R19 (b): comic_drama speaker name continuity (blank, whitespace, Kaf/Yeh drift)
+        # R19 (b): comic_drama speaker name continuity (blank, whitespace, Kaf/Yeh & ZWNJ drift)
         canonical_speakers: dict[str, dict[str, list[str]]] = {}
-        for beat in spec.beats:
+        for beat_label, beat in _iter_all_beats(spec):
             if beat.scene_type != "comic_drama":
                 continue
 
@@ -1085,9 +1098,9 @@ class ProjectLinter:
                         LinterIssue(
                             rule_id="R19_CONTINUITY_BIBLE",
                             severity="WARN",
-                            beat_id=beat.id,
+                            beat_id=beat_label,
                             message=(
-                                f"Comic scene '{beat.id}' has a blank speaker label at "
+                                f"Comic scene '{beat_label}' has a blank speaker label at "
                                 f"{label_path}; specify a consistent character name."
                             ),
                         )
@@ -1099,18 +1112,20 @@ class ProjectLinter:
                         LinterIssue(
                             rule_id="R19_CONTINUITY_BIBLE",
                             severity="WARN",
-                            beat_id=beat.id,
+                            beat_id=beat_label,
                             message=(
-                                f"Comic scene '{beat.id}' has untrimmed whitespace in speaker "
+                                f"Comic scene '{beat_label}' has untrimmed whitespace in speaker "
                                 f"label {raw_speaker!r} at {label_path}."
                             ),
                         )
                     )
 
                 trimmed = raw_speaker.strip()
-                canonical = normalize_persian(trimmed).casefold()
+                canonical = re.sub(
+                    r"[\s\u200c]+", " ", normalize_persian(trimmed)
+                ).strip().casefold()
                 variants = canonical_speakers.setdefault(canonical, {})
-                variants.setdefault(trimmed, []).append(beat.id)
+                variants.setdefault(trimmed, []).append(beat_label)
 
         for variants in canonical_speakers.values():
             if len(variants) <= 1:
@@ -1127,16 +1142,18 @@ class ProjectLinter:
                     message=(
                         f"Inconsistent comic_drama speaker spelling across scenes "
                         f"{', '.join(affected_scene_ids)}: {spellings} "
-                        "(normalize Persian Kaf/Yeh and naming across scenes)."
+                        "(normalize Persian Kaf/Yeh, ZWNJ, and naming across scenes)."
                     ),
                 )
             )
 
         # R20: Scene variety monotony (>=4 identical scene_type) & long 9:16 short shots (>12s)
+        main_monotonous_type: str | None = None
         if len(spec.beats) >= 4:
             scene_types = {beat.scene_type for beat in spec.beats}
             if len(scene_types) == 1:
                 only_type = next(iter(scene_types))
+                main_monotonous_type = only_type
                 issues.append(
                     LinterIssue(
                         rule_id="R20_SCENE_VARIETY_PACING",
@@ -1149,19 +1166,43 @@ class ProjectLinter:
                     )
                 )
 
+        non_hook_beats = [b for b in spec.beats if not b.is_hook]
+        for v_idx, variant in enumerate(spec.hook_variants):
+            if not variant:
+                continue
+            candidate_beats = [*variant, *non_hook_beats]
+            if len(candidate_beats) >= 4:
+                variant_types = {beat.scene_type for beat in candidate_beats}
+                if len(variant_types) == 1:
+                    only_type = next(iter(variant_types))
+                    if only_type != main_monotonous_type:
+                        issues.append(
+                            LinterIssue(
+                                rule_id="R20_SCENE_VARIETY_PACING",
+                                severity="WARN",
+                                beat_id=f"hook_variant[{v_idx}].{variant[0].id}",
+                                message=(
+                                    f"Hook variant {v_idx} produces {len(candidate_beats)} scenes "
+                                    f"all using the exact same scene_type '{only_type}'; mix at "
+                                    "least 2 visual scene types to protect retention."
+                                ),
+                            )
+                        )
+
         if (
             spec.project_meta.aspect_ratio == "9:16"
             and spec.project_meta.format_profile == "shorts"
         ):
-            for beat in spec.beats:
+            for beat_label, beat in _iter_all_beats(spec):
                 if beat.target_duration_ms > _SHORT_MAX_SCENE_DURATION_MS:
                     issues.append(
                         LinterIssue(
                             rule_id="R20_SCENE_VARIETY_PACING",
                             severity="WARN",
-                            beat_id=beat.id,
+                            beat_id=beat_label,
                             message=(
-                                f"Scene '{beat.id}' lasts {beat.target_duration_ms / 1000.0:.1f}s "
+                                f"Scene '{beat_label}' lasts "
+                                f"{beat.target_duration_ms / 1000.0:.1f}s "
                                 "(> 12.0s) without a beat/cut change in a 9:16 vertical short; "
                                 "split into shorter 2-4s beats or insert a visual cut."
                             ),

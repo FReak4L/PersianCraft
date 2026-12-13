@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -17,6 +18,52 @@ __all__ = [
 ]
 
 _ASSET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ALLOWED_RAW_PCM_FORMATS: frozenset[str] = frozenset(
+    {
+        "s8",
+        "u8",
+        "s16le",
+        "s16be",
+        "u16le",
+        "u16be",
+        "s24le",
+        "s24be",
+        "u24le",
+        "u24be",
+        "s32le",
+        "s32be",
+        "u32le",
+        "u32be",
+        "f32le",
+        "f32be",
+        "f64le",
+        "f64be",
+        "mulaw",
+        "alaw",
+    }
+)
+_ALLOWED_CONTAINER_AUDIO_FORMATS: frozenset[str] = frozenset(
+    {
+        "wav",
+        "mp3",
+        "ogg",
+        "opus",
+        "flac",
+        "aac",
+        "adts",
+        "aiff",
+        "caf",
+        "m4a",
+        "mov",
+        "mp4",
+        "matroska",
+        "webm",
+    }
+)
+_ALLOWED_AUDIO_INPUT_FORMATS: frozenset[str] = (
+    _ALLOWED_RAW_PCM_FORMATS | _ALLOWED_CONTAINER_AUDIO_FORMATS
+)
+_IEEE_FLOAT_SUBFORMAT_GUID = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 _ALLOWED_KINDS = ("sfx", "bgm")
 _RESOLVE_EXTS = (".wav", ".flac", ".m4a", ".mp3", ".ogg", ".aac")
 
@@ -79,9 +126,67 @@ class SfxVault:
             return False
         if raw[:4] in (b"RIFF", b"OggS", b"fLaC", b"FORM") or raw[:3] == b"ID3":
             return True
-        if raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0:
+        if len(raw) >= 8 and raw[4:8] == b"ftyp":
             return True
-        return len(raw) >= 8 and raw[4:8] == b"ftyp"
+        # ADTS AAC frame header (12-bit sync 0xFFF, Layer 00, valid profile/sr_idx/channels/len)
+        if len(raw) >= 7 and raw[0] == 0xFF and (raw[1] & 0xF6) == 0xF0:
+            adts_profile = (raw[2] >> 6) & 0x03
+            adts_sr_idx = (raw[2] >> 2) & 0x0F
+            adts_chan_cfg = ((raw[2] & 0x01) << 2) | ((raw[3] >> 6) & 0x03)
+            adts_frame_len = ((raw[3] & 0x03) << 11) | (raw[4] << 3) | (raw[5] >> 5)
+            if (
+                adts_profile != 3
+                and adts_sr_idx <= 12
+                and 1 <= adts_chan_cfg <= 7
+                and 7 <= adts_frame_len <= len(raw)
+            ):
+                return True
+        # Bare MPEG Audio Layer II/III (MP2/MP3) frame header; excludes Layer 0 (reserved) and
+        # Layer I (0xFF 0xFF false positives on raw s16le PCM starting with -1).
+        if raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0:
+            mpeg_ver = (raw[1] >> 3) & 0x03
+            mpeg_layer = (raw[1] >> 1) & 0x03
+            bitrate_idx = (raw[2] >> 4) & 0x0F
+            sr_idx = (raw[2] >> 2) & 0x03
+            if (
+                mpeg_ver != 0x01
+                and mpeg_layer in (1, 2)
+                and bitrate_idx not in (0x00, 0x0F)
+                and sr_idx != 0x03
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _validate_normalized_wav(wav_path: Path) -> bool:
+        """Verify FFmpeg produced a valid 48 kHz stereo IEEE float32 WAV with >= 1 audio frame."""
+        if not wav_path.is_file():
+            return False
+        data = wav_path.read_bytes()
+        if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+            return False
+        pos = 12
+        fmt_ok = False
+        data_size = 0
+        while pos + 8 <= len(data):
+            cid = data[pos : pos + 4]
+            csize = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
+            cbody = data[pos + 8 : pos + 8 + csize]
+            if cid == b"fmt " and len(cbody) == csize and len(cbody) >= 16:
+                fmt_tag, channels, sr, _br, _ba, bits = struct.unpack("<HHIIHH", cbody[:16])
+                is_ieee_f32 = fmt_tag == 3 or (
+                    fmt_tag == 0xFFFE
+                    and len(cbody) >= 40
+                    and cbody[24:40] == _IEEE_FLOAT_SUBFORMAT_GUID
+                )
+                fmt_ok = is_ieee_f32 and channels == 2 and sr == 48000 and bits == 32
+            elif cid == b"data":
+                if len(cbody) != csize:
+                    return False
+                data_size = csize
+                break
+            pos += 8 + csize + (csize & 1)
+        return fmt_ok and data_size > 0 and (data_size % 8 == 0)
 
     def ingest_to_48k_stereo_wav(
         self,
@@ -93,6 +198,42 @@ class SfxVault:
         raw_channels: int = 1,
     ) -> Path:
         """Transcode raw audio bytes or a local file to 48 kHz stereo float32 WAV atomically."""
+        if input_format is not None:
+            if not isinstance(input_format, str):
+                raise ValueError(f"Invalid input_format {input_format!r}")
+            cleaned_input_format: str | None = input_format.strip().lower()
+            if cleaned_input_format not in _ALLOWED_AUDIO_INPUT_FORMATS:
+                raise ValueError(
+                    f"Unsupported or unsafe input_format {input_format!r}; "
+                    "expected an allowed audio/PCM demuxer"
+                )
+        else:
+            cleaned_input_format = None
+
+        if (
+            isinstance(raw_sample_rate, bool)
+            or not isinstance(raw_sample_rate, int)
+            or raw_sample_rate <= 0
+        ):
+            raise ValueError(f"raw_sample_rate must be a positive integer, got {raw_sample_rate!r}")
+        if (
+            isinstance(raw_channels, bool)
+            or not isinstance(raw_channels, int)
+            or not (1 <= raw_channels <= 8)
+        ):
+            raise ValueError(f"raw_channels must be an integer in 1..8, got {raw_channels!r}")
+
+        if isinstance(source, (bytes, bytearray)):
+            raw_bytes: bytes | None = bytes(source)
+            if not raw_bytes:
+                raise ValueError("Audio source bytes must be non-empty")
+            source_path: Path | None = None
+        else:
+            raw_bytes = None
+            source_path = Path(source).resolve()
+            if not source_path.is_file():
+                raise FileNotFoundError(f"Audio source file not found: {source_path}")
+
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg is None:
             raise RuntimeError("FFmpeg is required to normalize vault audio to 48 kHz stereo WAV")
@@ -111,34 +252,51 @@ class SfxVault:
 
         try:
             in_fmt_args: list[str] = []
-            if isinstance(source, (bytes, bytearray)):
-                raw_bytes = bytes(source)
-                if input_format is not None or not self._is_self_describing_audio(raw_bytes):
+            if raw_bytes is not None:
+                if cleaned_input_format is not None:
+                    in_fmt_args = ["-f", cleaned_input_format]
+                    if cleaned_input_format in _ALLOWED_RAW_PCM_FORMATS:
+                        in_fmt_args.extend(
+                            ["-ar", str(raw_sample_rate), "-ac", str(raw_channels)]
+                        )
+                elif not self._is_self_describing_audio(raw_bytes):
                     in_fmt_args = [
                         "-f",
-                        input_format or "s16le",
+                        "s16le",
                         "-ar",
-                        str(int(raw_sample_rate)),
+                        str(raw_sample_rate),
                         "-ac",
-                        str(int(raw_channels)),
+                        str(raw_channels),
                     ]
                 fd, src_str = tempfile.mkstemp(
                     prefix=".raw_sfx_", suffix=".bin", dir=str(dest.parent)
                 )
                 tmp_src_path = Path(src_str)
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(raw_bytes)
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(raw_bytes)
+                except Exception:
+                    if tmp_src_path.exists():
+                        tmp_src_path.unlink(missing_ok=True)
+                    raise
                 input_path = tmp_src_path
             else:
-                input_path = Path(source).resolve()
-                if input_format is not None or input_path.suffix.lower() == ".pcm":
+                assert source_path is not None
+                input_path = source_path
+                if cleaned_input_format is not None:
+                    in_fmt_args = ["-f", cleaned_input_format]
+                    if cleaned_input_format in _ALLOWED_RAW_PCM_FORMATS:
+                        in_fmt_args.extend(
+                            ["-ar", str(raw_sample_rate), "-ac", str(raw_channels)]
+                        )
+                elif input_path.suffix.lower() == ".pcm":
                     in_fmt_args = [
                         "-f",
-                        input_format or "s16le",
+                        "s16le",
                         "-ar",
-                        str(int(raw_sample_rate)),
+                        str(raw_sample_rate),
                         "-ac",
-                        str(int(raw_channels)),
+                        str(raw_channels),
                     ]
 
             proc = subprocess.run(  # noqa: S603
@@ -165,11 +323,7 @@ class SfxVault:
                 check=False,
                 timeout=60,
             )
-            if (
-                proc.returncode != 0
-                or not tmp_out_path.is_file()
-                or tmp_out_path.stat().st_size == 0
-            ):
+            if proc.returncode != 0 or not self._validate_normalized_wav(tmp_out_path):
                 raise RuntimeError(
                     "FFmpeg failed normalizing audio asset to 48kHz stereo WAV: "
                     f"{proc.stderr.strip()}"

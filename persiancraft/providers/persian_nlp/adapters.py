@@ -808,12 +808,14 @@ def _compute_sentence_spans(
 
 
 def create_onnx_session_options(ort_module: Any = None) -> Any:
-    """Create ONNX Runtime SessionOptions with OOM-safe enable_cpu_mem_arena=False."""
+    """Create ONNX Runtime SessionOptions with OOM-safe mem-arena & mem-pattern disabled."""
     ort = ort_module if ort_module is not None else _ort_mod
     if ort is None:
         return None
     sess_options = ort.SessionOptions()
     sess_options.enable_cpu_mem_arena = False
+    with contextlib.suppress(AttributeError):
+        sess_options.enable_mem_pattern = False
     if hasattr(sess_options, "intra_op_num_threads"):
         sess_options.intra_op_num_threads = 1
     if hasattr(sess_options, "inter_op_num_threads"):
@@ -998,8 +1000,20 @@ class PersianG2pTinyAdapter:
             and self.model_path is not None
             and self.model_path.is_dir()
         ):
-            self.encoder_path = self.model_path / "g2p_encoder.onnx"
-            self.decoder_path = self.model_path / "g2p_decoder.onnx"
+            for enc_name, dec_name in (
+                ("g2p_encoder.onnx", "g2p_decoder.onnx"),
+                ("encoder_model.onnx", "decoder_model_merged.onnx"),
+                ("encoder_model.onnx", "decoder_model.onnx"),
+            ):
+                cand_enc = self.model_path / enc_name
+                cand_dec = self.model_path / dec_name
+                if cand_enc.is_file() and cand_dec.is_file():
+                    self.encoder_path = cand_enc
+                    self.decoder_path = cand_dec
+                    break
+            else:
+                self.encoder_path = self.model_path / "g2p_encoder.onnx"
+                self.decoder_path = self.model_path / "g2p_decoder.onnx"
 
         self._ort = ort_module if ort_module is not None else _ort_mod
         self.session: Any = None
@@ -1009,37 +1023,81 @@ class PersianG2pTinyAdapter:
         self.backend: str = "pure_python"
 
         if use_onnx and self._ort is not None:
-            if (
-                self.encoder_path is not None
-                and self.decoder_path is not None
-                and self.encoder_path.is_file()
-                and self.decoder_path.is_file()
-            ):
-                self.session_options = create_onnx_session_options(self._ort)
-                self.encoder_session = self._ort.InferenceSession(
-                    str(self.encoder_path),
-                    sess_options=self.session_options,
-                    providers=["CPUExecutionProvider"],
-                )
-                self.decoder_session = self._ort.InferenceSession(
-                    str(self.decoder_path),
-                    sess_options=self.session_options,
-                    providers=["CPUExecutionProvider"],
-                )
-                self.backend = "onnx_2graph"
-            elif self.model_path is not None and self.model_path.is_file():
-                self.session_options = create_onnx_session_options(self._ort)
-                self.session = self._ort.InferenceSession(
-                    str(self.model_path),
-                    sess_options=self.session_options,
-                    providers=["CPUExecutionProvider"],
-                )
-                self.backend = "onnx"
+            try:
+                if (
+                    self.encoder_path is not None
+                    and self.decoder_path is not None
+                    and self.encoder_path.is_file()
+                    and self.decoder_path.is_file()
+                ):
+                    opts = create_onnx_session_options(self._ort)
+                    enc_sess = self._ort.InferenceSession(
+                        str(self.encoder_path),
+                        sess_options=opts,
+                        providers=["CPUExecutionProvider"],
+                    )
+                    dec_sess = self._ort.InferenceSession(
+                        str(self.decoder_path),
+                        sess_options=opts,
+                        providers=["CPUExecutionProvider"],
+                    )
+                    self.session_options = opts
+                    self.encoder_session = enc_sess
+                    self.decoder_session = dec_sess
+                    self.backend = "onnx_2graph"
+                elif self.model_path is not None and self.model_path.is_file():
+                    opts = create_onnx_session_options(self._ort)
+                    sess = self._ort.InferenceSession(
+                        str(self.model_path),
+                        sess_options=opts,
+                        providers=["CPUExecutionProvider"],
+                    )
+                    self.session_options = opts
+                    self.session = sess
+                    self.backend = "onnx"
+            except Exception:
+                self.session = None
+                self.encoder_session = None
+                self.decoder_session = None
+                self.session_options = None
+                self.backend = "pure_python"
 
     def _as_int64_batch(self, rows: list[list[int]]) -> Any:
         if _np_mod is not None:
             return _np_mod.asarray(rows, dtype=_np_mod.int64)
         return rows
+
+    def _as_bool_1d(self, value: bool) -> Any:
+        if _np_mod is not None:
+            return _np_mod.asarray([bool(value)], dtype=_np_mod.bool_)
+        return [bool(value)]
+
+    @staticmethod
+    def _make_empty_past_tensor(input_meta: Any) -> Any:
+        raw_shape = getattr(input_meta, "shape", None)
+        raw_type = str(getattr(input_meta, "type", "") or "").lower()
+        dims: list[int] = []
+        if isinstance(raw_shape, (list, tuple)) and len(raw_shape) >= 2:
+            for idx, dim in enumerate(raw_shape):
+                if isinstance(dim, int) and dim >= 0:
+                    dims.append(1 if (idx == 0 and dim == 0) else dim)
+                else:
+                    dim_str = str(dim or "").lower()
+                    if idx == 0:
+                        dims.append(1)
+                    elif idx == 2 or any(k in dim_str for k in ("seq", "past", "len")):
+                        dims.append(0)
+                    else:
+                        dims.append(1)
+        else:
+            dims = [1, 1, 0, 1]
+
+        if _np_mod is not None:
+            dtype = _np_mod.float16 if "float16" in raw_type else _np_mod.float32
+            return _np_mod.zeros(tuple(dims), dtype=dtype)
+
+        num_heads = dims[1] if len(dims) > 1 and dims[1] > 0 else 1
+        return [[[] for _ in range(num_heads)]]
 
     def predict_phonemes_onnx(
         self,
@@ -1047,7 +1105,7 @@ class PersianG2pTinyAdapter:
         *,
         max_length: int = 128,
     ) -> str | None:
-        """Run greedy ByT5 2-graph encoder+decoder ONNX phoneme inference, or None."""
+        """Run greedy ByT5 2-graph (or Optimum merged KV-cache) ONNX phoneme inference."""
         if (
             self.backend != "onnx_2graph"
             or self.encoder_session is None
@@ -1063,8 +1121,10 @@ class PersianG2pTinyAdapter:
             getattr(inp, "name", "") for inp in self.encoder_session.get_inputs()
         }
         enc_feeds: dict[str, Any] = {}
-        enc_id_key = "input_ids" if "input_ids" in enc_input_names else next(
-            (n for n in enc_input_names if n), "input_ids"
+        enc_id_key = (
+            "input_ids"
+            if "input_ids" in enc_input_names
+            else next((n for n in enc_input_names if n), "input_ids")
         )
         enc_feeds[enc_id_key] = self._as_int64_batch([enc_tokens])
         if "attention_mask" in enc_input_names:
@@ -1073,9 +1133,8 @@ class PersianG2pTinyAdapter:
         enc_outputs = self.encoder_session.run(None, enc_feeds)
         enc_hidden = enc_outputs[0]
 
-        dec_input_names = {
-            getattr(inp, "name", "") for inp in self.decoder_session.get_inputs()
-        }
+        dec_inputs = list(self.decoder_session.get_inputs())
+        dec_input_names = {getattr(inp, "name", "") for inp in dec_inputs}
         dec_id_key = (
             "decoder_input_ids" if "decoder_input_ids" in dec_input_names else "input_ids"
         )
@@ -1085,18 +1144,50 @@ class PersianG2pTinyAdapter:
             else "encoder_outputs"
         )
 
+        use_merged_kv_cache = "use_cache_branch" in dec_input_names
+        past_inputs: dict[str, Any] = {}
+        empty_past: dict[str, Any] = {}
+        dec_output_names: list[str] = []
+        logits_idx = 0
+        if use_merged_kv_cache:
+            for inp in dec_inputs:
+                name = str(getattr(inp, "name", "") or "")
+                if name.startswith(("past_key_values.", "past.")):
+                    past_inputs[name] = inp
+                    empty_past[name] = self._make_empty_past_tensor(inp)
+            get_outputs_fn = getattr(self.decoder_session, "get_outputs", None)
+            if callable(get_outputs_fn):
+                dec_output_names = [str(getattr(out, "name", "") or "") for out in get_outputs_fn()]
+                if "logits" in dec_output_names:
+                    logits_idx = dec_output_names.index("logits")
+
+        encoder_kv_cache: dict[str, Any] = {}
+        decoder_kv_cache: dict[str, Any] = {}
         dec_ids = [0]
-        for _ in range(max(1, int(max_length))):
+
+        for step in range(max(1, int(max_length))):
+            step_ids = [dec_ids[-1]] if use_merged_kv_cache else dec_ids
             dec_feeds: dict[str, Any] = {
-                dec_id_key: self._as_int64_batch([dec_ids]),
+                dec_id_key: self._as_int64_batch([step_ids]),
                 hidden_key: enc_hidden,
             }
             if "encoder_attention_mask" in dec_input_names:
                 dec_feeds["encoder_attention_mask"] = self._as_int64_batch(
                     [[1] * len(enc_tokens)]
                 )
+            if use_merged_kv_cache:
+                use_cache = step > 0
+                dec_feeds["use_cache_branch"] = self._as_bool_1d(use_cache)
+                for past_name in past_inputs:
+                    if use_cache and past_name in encoder_kv_cache:
+                        dec_feeds[past_name] = encoder_kv_cache[past_name]
+                    elif use_cache and past_name in decoder_kv_cache:
+                        dec_feeds[past_name] = decoder_kv_cache[past_name]
+                    else:
+                        dec_feeds[past_name] = empty_past[past_name]
+
             dec_outputs = self.decoder_session.run(None, dec_feeds)
-            logits_root = dec_outputs[0]
+            logits_root = dec_outputs[logits_idx]
             step_logits = logits_root[0]
             if getattr(step_logits, "ndim", 1) == 2 or (
                 len(step_logits) > 0 and hasattr(step_logits[0], "__len__")
@@ -1107,6 +1198,27 @@ class PersianG2pTinyAdapter:
             if best_id == 1:
                 break
             dec_ids.append(best_id)
+
+            if use_merged_kv_cache and dec_output_names:
+                for out_name, out_tensor in zip(dec_output_names, dec_outputs, strict=False):
+                    if out_name.startswith("present."):
+                        suffix = out_name[len("present.") :]
+                    elif out_name.startswith("present_key_values."):
+                        suffix = out_name[len("present_key_values.") :]
+                    else:
+                        continue
+                    past_key = (
+                        f"past.{suffix}"
+                        if f"past.{suffix}" in past_inputs
+                        else f"past_key_values.{suffix}"
+                    )
+                    if ".encoder." in out_name:
+                        # Optimum merged ByT5 emits valid encoder KV tensors ONLY on Step 0
+                        # (use_cache_branch=False); freeze them and never overwrite on Step >= 1!
+                        if step == 0:
+                            encoder_kv_cache[past_key] = out_tensor
+                    else:
+                        decoder_kv_cache[past_key] = out_tensor
 
         out_bytes = bytes(tid - 3 for tid in dec_ids[1:] if 3 <= tid <= 258)
         return out_bytes.decode("utf-8", errors="replace")
@@ -1941,18 +2053,17 @@ def _split_pls_tag(tag: str) -> tuple[str, str]:
 
 def parse_pls_lexicon(source: str | Path | bytes) -> list[dict[str, str]]:
     """Parse W3C PLS XML (XXE/DTD blocked via defusedxml) into ElevenLabs pronunciation rules."""
+    xml_input: str | bytes
     if isinstance(source, Path):
-        raw_xml: bytes = source.read_bytes()
-    elif isinstance(source, bytes):
-        raw_xml = source
-    elif isinstance(source, str):
-        raw_xml = source.encode("utf-8")
+        xml_input = source.read_bytes()
+    elif isinstance(source, (bytes, str)):
+        xml_input = source
     else:
         raise ValueError(f"Unsupported PLS lexicon source type: {type(source).__name__}")
 
     try:
         root = DefusedET.fromstring(
-            raw_xml, forbid_dtd=True, forbid_entities=True, forbid_external=True
+            xml_input, forbid_dtd=True, forbid_entities=True, forbid_external=True
         )
     except (DefusedXmlException, ET.ParseError, LookupError, ValueError, UnicodeDecodeError) as exc:
         raise ValueError(f"Unsafe or malformed PLS XML lexicon: {exc}") from exc
@@ -1969,8 +2080,7 @@ def parse_pls_lexicon(source: str | Path | bytes) -> list[dict[str, str]]:
         if child_local != "lexeme" or child_ns not in ("", _PLS_NS):
             continue
         graphemes: list[str] = []
-        aliases: list[tuple[bool, str]] = []
-        phonemes: list[tuple[bool, str, str]] = []
+        pronunciations: list[tuple[bool, dict[str, str]]] = []
 
         for sub in child:
             sub_ns, tag_name = _split_pls_tag(sub.tag)
@@ -1983,31 +2093,32 @@ def parse_pls_lexicon(source: str | Path | bytes) -> list[dict[str, str]]:
             if tag_name == "grapheme":
                 graphemes.append(text_val)
             elif tag_name == "alias":
-                aliases.append((is_pref, text_val))
+                pronunciations.append(
+                    (
+                        is_pref,
+                        {
+                            "rule_type": "alias",
+                            "replacement": text_val,
+                        },
+                    )
+                )
             elif tag_name == "phoneme":
                 alphabet = str(sub.attrib.get("alphabet") or default_alphabet).strip() or "ipa"
-                phonemes.append((is_pref, text_val, alphabet))
+                pronunciations.append(
+                    (
+                        is_pref,
+                        {
+                            "rule_type": "phoneme",
+                            "replacement": text_val,
+                            "alphabet": alphabet,
+                        },
+                    )
+                )
 
-        aliases.sort(key=lambda item: not item[0])
-        phonemes.sort(key=lambda item: not item[0])
+        pronunciations.sort(key=lambda item: not item[0])
 
         for term in graphemes:
-            for _pref, alias_val in aliases:
-                entries.append(
-                    {
-                        "term": term,
-                        "rule_type": "alias",
-                        "replacement": alias_val,
-                    }
-                )
-            for _pref, phoneme_val, alphabet in phonemes:
-                entries.append(
-                    {
-                        "term": term,
-                        "rule_type": "phoneme",
-                        "replacement": phoneme_val,
-                        "alphabet": alphabet,
-                    }
-                )
+            for _pref, rule_fields in pronunciations:
+                entries.append({"term": term, **rule_fields})
 
     return entries

@@ -220,8 +220,8 @@ class ElevenLabsMusicProvider:
             raise ValueError("duration_ms must be strictly positive")
 
         cleaned_model = model_id.strip()
-        if cleaned_model in DEPRECATED_MUSIC_MODELS:
-            sunset = ELEVENLABS_DEPRECATED_MODELS.get(cleaned_model, "2027-01-31")
+        if cleaned_model.lower() in DEPRECATED_MUSIC_MODELS:
+            sunset = ELEVENLABS_DEPRECATED_MODELS.get(cleaned_model.lower(), "2027-01-31")
             raise ValueError(
                 f"Music model '{cleaned_model}' is deprecated (sunsets {sunset}); "
                 f"use '{MUSIC_MODEL_ID}' instead"
@@ -340,10 +340,16 @@ class ElevenLabsMusicProvider:
 
         async with get_product_semaphore("music"):
             if client is not None:
-                resp = await client.post(url, json=payload, headers=headers)
+                resp = await client.post(
+                    url, json=payload, headers=headers, follow_redirects=False
+                )
             else:
-                async with httpx.AsyncClient(timeout=120.0) as owned_client:
-                    resp = await owned_client.post(url, json=payload, headers=headers)
+                async with httpx.AsyncClient(
+                    timeout=120.0, follow_redirects=False
+                ) as owned_client:
+                    resp = await owned_client.post(
+                        url, json=payload, headers=headers, follow_redirects=False
+                    )
         resp.raise_for_status()
 
         audio_bytes, content_type, composition_metadata = _extract_music_detailed_response(resp)
@@ -423,8 +429,8 @@ class ElevenLabsMusicProvider:
 
         for idx, spec in enumerate(sfx_specs):
             model_id = str(spec.get("model_id") or SFX_MODEL_ID).strip()
-            if model_id in DEPRECATED_SFX_MODELS:
-                sunset = ELEVENLABS_DEPRECATED_MODELS.get(model_id, "2027-03-01")
+            if model_id.lower() in DEPRECATED_SFX_MODELS:
+                sunset = ELEVENLABS_DEPRECATED_MODELS.get(model_id.lower(), "2027-03-01")
                 raise ValueError(
                     f"SFX model '{model_id}' is deprecated (sunsets {sunset}); "
                     f"use '{SFX_MODEL_ID}' instead"
@@ -466,8 +472,8 @@ class ElevenLabsMusicProvider:
 
         for idx, spec in enumerate(music_specs):
             model_id = str(spec.get("model_id") or MUSIC_MODEL_ID).strip()
-            if model_id in DEPRECATED_MUSIC_MODELS:
-                sunset = ELEVENLABS_DEPRECATED_MODELS.get(model_id, "2027-01-31")
+            if model_id.lower() in DEPRECATED_MUSIC_MODELS:
+                sunset = ELEVENLABS_DEPRECATED_MODELS.get(model_id.lower(), "2027-01-31")
                 raise ValueError(
                     f"Music model '{model_id}' is deprecated (sunsets {sunset}); "
                     f"use '{MUSIC_MODEL_ID}' instead"

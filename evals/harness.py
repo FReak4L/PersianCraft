@@ -903,27 +903,43 @@ def _eval_cancelled_error_credit_release(
                     row_res = conn.execute(
                         "SELECT COUNT(*) AS cnt FROM credit_ledger WHERE status = 'RESERVED'"
                     ).fetchone()
+                    row_unk = conn.execute(
+                        "SELECT COUNT(*) AS cnt FROM credit_ledger WHERE status = 'UNKNOWN_OUTCOME'"
+                    ).fetchone()
                     row_rel = conn.execute(
                         "SELECT COUNT(*) AS cnt FROM credit_ledger WHERE status = 'RELEASED'"
                     ).fetchone()
                     reserved_after = int(row_res["cnt"]) if row_res else 0
+                    unknown_after = int(row_unk["cnt"]) if row_unk else 0
                     released_after = int(row_rel["cnt"]) if row_rel else 0
 
+                est_credits = container.ledger.estimate_tts_credits(tts_text, "eleven_v4_turbo")
                 daily_after = container.ledger.daily_spent_or_reserved()
                 if reserved_after != int(exp.get("reserved_after_cancel", 0)):
                     return (
                         False,
                         f"Leaked RESERVED rows after cancellation: {reserved_after}",
                     )
-                if released_after < int(exp.get("min_released_after_cancel", 1)):
+                min_unknown = int(exp.get("min_unknown_outcome_after_cancel", 1))
+                if unknown_after < min_unknown:
                     return (
                         False,
-                        f"Expected RELEASED row after cancellation, got {released_after}",
+                        f"Expected >= {min_unknown} UNKNOWN_OUTCOME row after post-dispatch "
+                        f"cancellation, got {unknown_after}",
                     )
-                if daily_after != int(exp.get("daily_spent_after_cancel", 0)):
+                expected_released = int(exp.get("released_after_cancel", 0))
+                if released_after != expected_released:
                     return (
                         False,
-                        f"Expected daily_spent_or_reserved=0 after cancel, got {daily_after}",
+                        f"Expected {expected_released} RELEASED rows after post-dispatch "
+                        f"cancellation, got {released_after}",
+                    )
+                min_daily = max(est_credits, int(exp.get("min_daily_spent_after_cancel", 0)))
+                if daily_after < min_daily:
+                    return (
+                        False,
+                        f"Expected conservative daily_spent_or_reserved >= {min_daily} "
+                        f"after post-dispatch cancel, got {daily_after}",
                     )
 
                 return True, ""

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import binascii
 import contextlib
+import functools
 import hashlib
 import importlib
 import inspect
@@ -15,6 +17,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import uuid
 import wave
 from collections import OrderedDict, deque
@@ -57,8 +60,14 @@ from persiancraft.core.domain import (
 from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernorError
 from persiancraft.core.hooks import HookEvent
 from persiancraft.core.ledger import CreditGovernorError, KillSwitchActiveError
+from persiancraft.core.persian import normalize_persian, strip_audio_tags
 from persiancraft.core.security import redact_secrets, redact_value
-from persiancraft.pipeline.media_qa import MediaExpectations, run_media_qa, write_receipt
+from persiancraft.pipeline.media_qa import (
+    MediaExpectations,
+    run_media_qa,
+    verify_receipt,
+    write_receipt,
+)
 from persiancraft.providers.audio.master import (
     parse_loudnorm_pass1_json,
     resolve_effective_post_atempo,
@@ -72,6 +81,8 @@ from persiancraft.providers.voice.elevenlabs_rest import (
 )
 
 _SAFE_JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ASCII_WS_RE = re.compile(r"[ \t\r\n]+")
+_NBSP_SPACE_RE = re.compile(r"[\u00a0\u202f\u2007]")
 logger = logging.getLogger(__name__)
 
 _SPONSOR_OVERLAY_TYPES: frozenset[OverlayLayerType] = frozenset(
@@ -1027,6 +1038,53 @@ class PipelineExecutionError(RuntimeError):
         self.details = redact_value(details) if details is not None else {}
 
 
+class PolicyViolationError(PipelineExecutionError):
+    """Raised when a required compliance/policy plugin is disabled or violated (fail-closed)."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 403,
+        code: str = "policy_violation",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code, code=code, details=details)
+
+
+class _PreDispatchCancelError(asyncio.CancelledError):
+    """Internal cancellation raised when a queued block aborts before provider dispatch."""
+
+
+_AMBIGUOUS_TTS_ERROR_CLASSES: frozenset[str] = frozenset(
+    {
+        "TimeoutException",
+        "ReadTimeout",
+        "WriteTimeout",
+        "ConnectTimeout",
+        "PoolTimeout",
+        "RemoteProtocolError",
+        "ReadError",
+        "WriteError",
+        "NetworkError",
+        "TransportError",
+        "StreamError",
+        "DecodingError",
+    }
+)
+
+
+def _is_ambiguous_tts_failure(exc: BaseException) -> bool:
+    """Return True when cloud TTS billing outcome is ambiguous (5xx/408/transport/parse)."""
+    if isinstance(exc, (TimeoutError, ConnectionError, json.JSONDecodeError, binascii.Error)):
+        return True
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    if isinstance(status_code, int) and not isinstance(status_code, bool):
+        return status_code >= 500 or status_code == 408
+    return any(cls.__name__ in _AMBIGUOUS_TTS_ERROR_CLASSES for cls in type(exc).__mro__)
+
+
 class PipelineRunOptions(BaseModel):
     """Operator-supplied execution controls for a modular pipeline run."""
 
@@ -1073,8 +1131,8 @@ def _sanitize_cas_ext(raw_ext: str) -> str:
     return "flac"
 
 
-async def _await_uninterruptibly[T](task: asyncio.Task[T]) -> T:
-    """Await a Task to completion even if repeated CancelledError arrives."""
+async def _await_uninterruptibly[T](task: asyncio.Future[T]) -> T:
+    """Await a Future/Task to completion even if repeated CancelledError arrives."""
     while True:
         try:
             return await asyncio.shield(task)
@@ -1381,7 +1439,7 @@ class ModularPipelineRunner:
         stage: JobStage,
         payload: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        return await asyncio.to_thread(
+        return await _run_in_thread_held_until_settled(
             self._persist_step,
             job_id,
             step_key,
@@ -1494,6 +1552,113 @@ class ModularPipelineRunner:
 
         return self.container.registry.resolve(PluginKind.OVERLAY)
 
+    async def _validate_audio_assets_preflight(
+        self,
+        ctx: _RunContext,
+        spec: ProjectSpecV1,
+        *,
+        require_files: bool,
+    ) -> None:
+        """Validate requested bgm_id and sfx_id references before any paid TTS spend."""
+        assets_root = self.container.settings.resolved_assets_dir()
+        vault = SfxVault(assets_root / "audio")
+
+        raw_bgm_id = getattr(spec.audio_config, "bgm_id", None)
+        if (
+            isinstance(raw_bgm_id, str)
+            and raw_bgm_id.strip()
+            and raw_bgm_id.strip().lower() != "none"
+        ):
+            clean_bgm = raw_bgm_id.strip()
+            try:
+                resolved_bgm = await asyncio.to_thread(vault.resolve, clean_bgm, kind="bgm")
+            except ValueError as exc:
+                await self._checkpoint_stage(
+                    ctx,
+                    "audio_preflight",
+                    JobStage.FAILED,
+                    "audio_preflight_rejected",
+                    {"reason": "invalid_audio_asset_id", "kind": "bgm", "asset_id": clean_bgm},
+                )
+                raise PipelineExecutionError(
+                    str(exc),
+                    status_code=422,
+                    code="invalid_audio_asset_id",
+                    details={"kind": "bgm", "asset_id": clean_bgm},
+                ) from exc
+            if require_files and resolved_bgm is None:
+                msg = (
+                    f"Requested bgm_id '{clean_bgm}' could not be resolved in local audio vault "
+                    f"({assets_root / 'audio' / 'bgm'})"
+                )
+                await self._checkpoint_stage(
+                    ctx,
+                    "audio_preflight",
+                    JobStage.FAILED,
+                    "audio_preflight_rejected",
+                    {"reason": "missing_audio_asset", "kind": "bgm", "asset_id": clean_bgm},
+                )
+                raise PipelineExecutionError(
+                    msg,
+                    status_code=422,
+                    code="missing_audio_asset",
+                    details={"kind": "bgm", "asset_id": clean_bgm},
+                )
+
+        all_beats = list(spec.beats)
+        for variant in spec.hook_variants:
+            all_beats.extend(variant)
+        for beat in all_beats:
+            for cue in getattr(beat, "sfx_cues", None) or []:
+                raw_sfx_id = getattr(cue, "sfx_id", None)
+                if not isinstance(raw_sfx_id, str) or not raw_sfx_id.strip():
+                    continue
+                clean_sfx = raw_sfx_id.strip()
+                try:
+                    resolved_sfx = await asyncio.to_thread(vault.resolve, clean_sfx, kind="sfx")
+                except ValueError as exc:
+                    await self._checkpoint_stage(
+                        ctx,
+                        "audio_preflight",
+                        JobStage.FAILED,
+                        "audio_preflight_rejected",
+                        {
+                            "reason": "invalid_audio_asset_id",
+                            "kind": "sfx",
+                            "asset_id": clean_sfx,
+                            "beat_id": beat.id,
+                        },
+                    )
+                    raise PipelineExecutionError(
+                        str(exc),
+                        status_code=422,
+                        code="invalid_audio_asset_id",
+                        details={"kind": "sfx", "asset_id": clean_sfx, "beat_id": beat.id},
+                    ) from exc
+                if require_files and resolved_sfx is None:
+                    msg = (
+                        f"Requested sfx_id '{clean_sfx}' on beat '{beat.id}' could not be "
+                        f"resolved in local audio vault ({assets_root / 'audio' / 'sfx'})"
+                    )
+                    await self._checkpoint_stage(
+                        ctx,
+                        "audio_preflight",
+                        JobStage.FAILED,
+                        "audio_preflight_rejected",
+                        {
+                            "reason": "missing_audio_asset",
+                            "kind": "sfx",
+                            "asset_id": clean_sfx,
+                            "beat_id": beat.id,
+                        },
+                    )
+                    raise PipelineExecutionError(
+                        msg,
+                        status_code=422,
+                        code="missing_audio_asset",
+                        details={"kind": "sfx", "asset_id": clean_sfx, "beat_id": beat.id},
+                    )
+
     def _validate_media_assets(self, spec: ProjectSpecV1) -> tuple[list[str], list[dict[str, Any]]]:
         media_chain = self.container.registry.resolve_chain(PluginKind.MEDIA)
         by_id = {p.manifest.id: p for p in media_chain}
@@ -1508,9 +1673,19 @@ class ModularPipelineRunner:
         used_ids: set[str] = set()
         validations: list[dict[str, Any]] = []
 
-        for beat in spec.beats:
+        all_beats = [*spec.beats, *(b for variant in spec.hook_variants for b in variant)]
+        for beat in all_beats:
             target_id = mode_to_plugin.get(beat.visual_mode)
             plugin = by_id.get(target_id) if target_id else None
+            if beat.visual_mode == "real_photo" and plugin is None:
+                raise PolicyViolationError(
+                    f"Beat '{beat.id}' requires visual_mode='real_photo', but compliance "
+                    "plugin 'real_photo_tasl' is disabled or unavailable; refusing fallback "
+                    "to hero_art",
+                    status_code=403,
+                    code="real_photo_tasl_disabled",
+                    details={"beat_id": beat.id, "required_plugin": "real_photo_tasl"},
+                )
             if plugin is None and media_chain:
                 plugin = media_chain[0]
             if plugin is None:
@@ -1813,16 +1988,60 @@ class ModularPipelineRunner:
                 raw_alignment=block_raw_alignment,
             )
 
-            token_beat_ids: list[str] = [
-                b.id for b in block_beats for _ in b.display_text.split()
-            ]
-            emitted_crosswalk = [
+            ascii_token_beat_ids: list[str] = []
+            ws_token_beat_ids: list[str] = []
+            for b in block_beats:
+                stripped_b, _ = strip_audio_tags(b.display_text)
+                norm_b = normalize_persian(stripped_b)
+                for _tok in _ASCII_WS_RE.split(norm_b):
+                    if _tok:
+                        ascii_token_beat_ids.append(b.id)
+                for _tok in _NBSP_SPACE_RE.sub(" ", norm_b).split():
+                    if _tok:
+                        ws_token_beat_ids.append(b.id)
+
+            indexed_crosswalk = [
                 entry
                 for entry in (block_timeline.token_crosswalk or [])
                 if isinstance(entry, dict)
                 and isinstance(entry.get("display_index"), int)
                 and not isinstance(entry.get("display_index"), bool)
             ]
+            emitted_crosswalk = [
+                entry
+                for entry in indexed_crosswalk
+                if isinstance(entry.get("tts_indices"), list)
+                and len(entry["tts_indices"]) > 0
+                and (
+                    "display_token" not in entry
+                    or bool(str(entry.get("display_token") or "").strip())
+                )
+            ]
+            if indexed_crosswalk:
+                expected_disp_len = max(e["display_index"] for e in indexed_crosswalk) + 1
+                if len(ascii_token_beat_ids) == expected_disp_len:
+                    token_beat_ids = ascii_token_beat_ids
+                elif len(ws_token_beat_ids) == expected_disp_len:
+                    token_beat_ids = ws_token_beat_ids
+                else:
+                    has_nbsp_in_tokens = any(
+                        _NBSP_SPACE_RE.search(str(e.get("display_token") or ""))
+                        for e in indexed_crosswalk
+                    )
+                    token_beat_ids = (
+                        ascii_token_beat_ids if has_nbsp_in_tokens else ws_token_beat_ids
+                    )
+            elif len(ws_token_beat_ids) == len(block_timeline.words):
+                token_beat_ids = ws_token_beat_ids
+            elif len(ascii_token_beat_ids) == len(block_timeline.words):
+                token_beat_ids = ascii_token_beat_ids
+            else:
+                has_nbsp_in_words = any(
+                    _NBSP_SPACE_RE.search(w.display_word) for w in block_timeline.words
+                )
+                token_beat_ids = (
+                    ascii_token_beat_ids if has_nbsp_in_words else ws_token_beat_ids
+                )
             default_speaker = block_beats[0].speaker_id if block_beats else "narrator"
 
             max_word_end = 0
@@ -1940,14 +2159,59 @@ class ModularPipelineRunner:
         synthesizer: Callable[..., Any] | None,
         *,
         previous_request_ids: list[str] | None = None,
+        cancel_event: threading.Event | None = None,
+        on_dispatch: Callable[[], None] | None = None,
+        try_begin_dispatch: Callable[[], bool] | None = None,
     ) -> Any:
+        async def _call_guarded(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            target_fn: Any = fn
+            while isinstance(target_fn, functools.partial):
+                target_fn = target_fn.func
+            is_async_fn = inspect.iscoroutinefunction(target_fn) or (
+                callable(target_fn)
+                and not inspect.isclass(target_fn)
+                and inspect.iscoroutinefunction(target_fn.__call__)
+            )
+            if is_async_fn:
+                if try_begin_dispatch is not None:
+                    if not try_begin_dispatch():
+                        raise _PreDispatchCancelError(
+                            "TTS block cancelled before async dispatch"
+                        )
+                else:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _PreDispatchCancelError(
+                            "TTS block cancelled before async dispatch"
+                        )
+                    if on_dispatch is not None:
+                        on_dispatch()
+                return await _call_with_supported_kwargs(fn, *args, **kwargs)
+
+            def _run_sync() -> Any:
+                if try_begin_dispatch is not None:
+                    if not try_begin_dispatch():
+                        raise _PreDispatchCancelError(
+                            "TTS block cancelled before thread dispatch"
+                        )
+                else:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _PreDispatchCancelError(
+                            "TTS block cancelled before thread dispatch"
+                        )
+                    if on_dispatch is not None:
+                        on_dispatch()
+                return _call_with_supported_kwargs(fn, *args, **kwargs)
+
+            res = await asyncio.to_thread(_run_sync)
+            return await res if inspect.isawaitable(res) else res
+
         if synthesizer is not None:
-            return await _call_async_or_thread(
+            return await _call_guarded(
                 synthesizer, block, previous_request_ids=previous_request_ids
             )
         synth_fn = getattr(voice_provider, "synthesize", None)
         if callable(synth_fn):
-            return await _call_async_or_thread(
+            return await _call_guarded(
                 synth_fn,
                 block,
                 audio_config=spec.audio_config,
@@ -1972,6 +2236,8 @@ class ModularPipelineRunner:
         default_ext: str,
         synthesizer: Callable[..., Any] | None,
         previous_request_ids: list[str] | None = None,
+        cancel_event: threading.Event | None = None,
+        first_error: list[Exception] | None = None,
     ) -> tuple[dict[str, Any], bool, int]:
         """Process one audio block under a per-cache_key lock to prevent concurrent double-spend."""
         step_key = f"audio_block_{block.block_index}"
@@ -2130,11 +2396,18 @@ class ModularPipelineRunner:
             put_task: asyncio.Task[dict[str, Any]] | None = None
             commit_task: asyncio.Task[None] | None = None
             reserve_rejected = False
+            dispatched = False
+            synth_returned = False
+            local_cancelled = False
+            dispatch_lock = threading.Lock()
             cas_published = False
             committed = False
+            marked_unknown = False
             actual_credits = block_est
 
             try:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise _PreDispatchCancelError("TTS block cancelled before credit reservation")
                 with contextlib.ExitStack() as active_stack:
                     active_stack.enter_context(self.container.ledger.track_active_job(ctx.job_id))
                     try:
@@ -2180,6 +2453,8 @@ class ModularPipelineRunner:
                                 "est_credits": block_est,
                             },
                         )
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise _PreDispatchCancelError("TTS block cancelled before cloud call")
                         await self._checkpoint_stage(
                             ctx,
                             step_key,
@@ -2192,14 +2467,40 @@ class ModularPipelineRunner:
                             },
                         )
 
+                        def _try_begin_dispatch() -> bool:
+                            nonlocal dispatched
+                            with dispatch_lock:
+                                if local_cancelled or (
+                                    cancel_event is not None and cancel_event.is_set()
+                                ):
+                                    return False
+                                dispatched = True
+                                return True
+
                         async with hold_product_semaphore("tts"):
-                            raw_output = await self._invoke_synthesizer(
-                                block,
-                                spec,
-                                voice_provider,
-                                synthesizer,
-                                previous_request_ids=previous_request_ids,
-                            )
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise _PreDispatchCancelError(
+                                    "TTS block cancelled before provider dispatch"
+                                )
+                            try:
+                                raw_output = await self._invoke_synthesizer(
+                                    block,
+                                    spec,
+                                    voice_provider,
+                                    synthesizer,
+                                    previous_request_ids=previous_request_ids,
+                                    cancel_event=cancel_event,
+                                    try_begin_dispatch=_try_begin_dispatch,
+                                )
+                                synth_returned = True
+                            except BaseException:
+                                # Atomically halt local thread dispatch and queued siblings
+                                # BEFORE releasing the TTS semaphore slot.
+                                with dispatch_lock:
+                                    local_cancelled = True
+                                    if cancel_event is not None:
+                                        cancel_event.set()
+                                raise
                         audio_bytes, alignment_dict, actual_credits, block_ext, extra_meta = (
                             _normalize_synthesis_output(
                                 raw_output, default_credits=block_est, default_ext=default_ext
@@ -2249,6 +2550,29 @@ class ModularPipelineRunner:
                         await asyncio.shield(commit_task)
                         committed = True
                     except BaseException as exc:
+                        if (
+                            first_error is not None
+                            and not first_error
+                            and isinstance(exc, Exception)
+                        ):
+                            first_error.append(
+                                exc
+                                if isinstance(exc, (PipelineExecutionError, CreditGovernorError))
+                                else PipelineExecutionError(
+                                    f"Audio block {block.block_index} synthesis failed: {exc}",
+                                    status_code=422,
+                                    code="audio_synthesis_failed",
+                                    details={
+                                        "block_index": block.block_index,
+                                        "error_type": type(exc).__name__,
+                                    },
+                                )
+                            )
+                        with dispatch_lock:
+                            local_cancelled = True
+                            if cancel_event is not None:
+                                cancel_event.set()
+                            was_dispatched = dispatched
                         if reserve_rejected:
                             raise
                         if reservation_id is None and reserve_task is not None:
@@ -2270,6 +2594,26 @@ class ModularPipelineRunner:
                                             actual_credits,
                                         )
                                     committed = True
+                            elif (was_dispatched or synth_returned) and (
+                                synth_returned
+                                or isinstance(exc, asyncio.CancelledError)
+                                or not isinstance(exc, Exception)
+                                or put_task is not None
+                                or _is_ambiguous_tts_failure(exc)
+                            ):
+                                if isinstance(exc, asyncio.CancelledError):
+                                    reason = "tts_cancelled_after_dispatch"
+                                elif synth_returned:
+                                    reason = f"tts_post_response_failure:{type(exc).__name__}"
+                                else:
+                                    reason = f"tts_ambiguous_after_dispatch:{type(exc).__name__}"
+                                with contextlib.suppress(CreditGovernorError):
+                                    await _run_in_thread_uninterruptibly(
+                                        self.container.ledger.mark_unknown_outcome,
+                                        reservation_id,
+                                        reason=reason,
+                                    )
+                                    marked_unknown = True
                             else:
                                 with contextlib.suppress(CreditGovernorError):
                                     await _run_in_thread_uninterruptibly(
@@ -2306,7 +2650,7 @@ class ModularPipelineRunner:
                         0,
                         ctx.reserved_or_committed_credits + (actual_credits - budget_claimed),
                     )
-                else:
+                elif not marked_unknown:
                     ctx.reserved_or_committed_credits = max(
                         0,
                         ctx.reserved_or_committed_credits - budget_claimed,
@@ -2619,6 +2963,13 @@ class ModularPipelineRunner:
                 msg, status_code=409, code="preflight_rejected", details={"reasons": reasons}
             )
 
+        # Domain 8 (pre-TTS): Validate bgm_id and sfx_id references BEFORE any paid TTS spend.
+        await self._validate_audio_assets_preflight(
+            ctx,
+            spec,
+            require_files=bool((not ctx.opts.dry_run) and ctx.opts.execute_render),
+        )
+
         # Contract 4 (pre-TTS): Validate media assets BEFORE paid cloud TTS.
         media_plugins_used, media_validations = await asyncio.to_thread(
             self._validate_media_assets, spec
@@ -2746,6 +3097,8 @@ class ModularPipelineRunner:
         )
 
         block_results: list[tuple[dict[str, Any], bool, int]] = []
+        cancel_event = threading.Event()
+        first_error: list[Exception] = []
         if (not ctx.opts.dry_run) and (not preflight.stitching_eligible):
             tasks = [
                 asyncio.create_task(
@@ -2757,46 +3110,62 @@ class ModularPipelineRunner:
                         default_ext=default_ext,
                         synthesizer=synthesizer,
                         previous_request_ids=None,
+                        cancel_event=cancel_event,
+                        first_error=first_error,
                     )
                 )
                 for block in preflight.blocks
             ]
             try:
                 block_results = list(await asyncio.gather(*tasks))
-            except BaseException:
+            except BaseException as exc:
+                cancel_event.set()
                 for task in tasks:
                     if not task.done():
                         task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                outcomes = await _await_uninterruptibly(
+                    asyncio.gather(*tasks, return_exceptions=True)
+                )
+                if isinstance(exc, _PreDispatchCancelError):
+                    for item in outcomes:
+                        if isinstance(item, Exception):
+                            raise item from None
+                    if first_error:
+                        raise first_error[0] from None
                 raise
         else:
             body_request_ids: list[str] = []
-            for block in preflight.blocks:
-                prev_ids: list[str] | None = (
-                    list(body_request_ids[-3:])
-                    if (
-                        not ctx.opts.dry_run
-                        and preflight.stitching_eligible
-                        and not block.is_hook_block
-                        and body_request_ids
+            try:
+                for block in preflight.blocks:
+                    prev_ids: list[str] | None = (
+                        list(body_request_ids[-3:])
+                        if (
+                            not ctx.opts.dry_run
+                            and preflight.stitching_eligible
+                            and not block.is_hook_block
+                            and body_request_ids
+                        )
+                        else None
                     )
-                    else None
-                )
-                res = await self._process_audio_block(
-                    ctx=ctx,
-                    block=block,
-                    spec=preflight.spec,
-                    voice_provider=voice_provider,
-                    default_ext=default_ext,
-                    synthesizer=synthesizer,
-                    previous_request_ids=prev_ids,
-                )
-                block_results.append(res)
-                # Keep Hook block strictly isolated; chain Body request_ids only.
-                if preflight.stitching_eligible and not block.is_hook_block:
-                    block_req_id = str(res[0].get("request_id") or "").strip()
-                    if block_req_id:
-                        body_request_ids.append(block_req_id)
+                    res = await self._process_audio_block(
+                        ctx=ctx,
+                        block=block,
+                        spec=preflight.spec,
+                        voice_provider=voice_provider,
+                        default_ext=default_ext,
+                        synthesizer=synthesizer,
+                        previous_request_ids=prev_ids,
+                        cancel_event=cancel_event,
+                    )
+                    block_results.append(res)
+                    # Keep Hook block strictly isolated; chain Body request_ids only.
+                    if preflight.stitching_eligible and not block.is_hook_block:
+                        block_req_id = str(res[0].get("request_id") or "").strip()
+                        if block_req_id:
+                            body_request_ids.append(block_req_id)
+            except BaseException:
+                cancel_event.set()
+                raise
 
         block_artifacts: list[dict[str, Any]] = []
         blocks_cached = 0
@@ -2996,6 +3365,7 @@ class ModularPipelineRunner:
                 "output_mp4": None,
                 "output_bytes": 0,
             }
+            media_qa_unverified = False
 
             has_video_plate_eff = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
             render_bundle: dict[str, Any] = {
@@ -3263,17 +3633,76 @@ class ModularPipelineRunner:
                             "run_credits_spent": tts_state.credits_spent,
                         },
                     ) from exc
+                raw_artifact = (
+                    media_receipt.get("artifact") if isinstance(media_receipt, dict) else None
+                )
+                artifact_sha256 = (
+                    raw_artifact.get("sha256") if isinstance(raw_artifact, dict) else None
+                )
+                raw_failed = (
+                    media_receipt.get("failed_ids") if isinstance(media_receipt, dict) else None
+                )
+                raw_warn = (
+                    media_receipt.get("warning_ids") if isinstance(media_receipt, dict) else None
+                )
+                verdict = media_receipt.get("verdict") if isinstance(media_receipt, dict) else None
                 media_summary = {
                     "qa_receipt_path": str(receipt_path),
-                    "media_qa_verdict": media_receipt["verdict"],
-                    "media_qa_failed_ids": list(media_receipt["failed_ids"]),
-                    "media_qa_warning_ids": list(media_receipt["warning_ids"]),
-                    "artifact_sha256": media_receipt["artifact"].get("sha256"),
-                    "receipt_sha256": media_receipt["receipt_sha256"],
+                    "media_qa_verdict": verdict,
+                    "media_qa_failed_ids": list(raw_failed) if isinstance(raw_failed, list) else [],
+                    "media_qa_warning_ids": list(raw_warn) if isinstance(raw_warn, list) else [],
+                    "artifact_sha256": artifact_sha256,
+                    "receipt_sha256": (
+                        media_receipt.get("receipt_sha256")
+                        if isinstance(media_receipt, dict)
+                        else None
+                    ),
                 }
                 render_manifest.update(media_summary)
                 export_manifest.update(media_summary)
-                if media_receipt["verdict"] == "FAIL":
+                if verdict == "PASS":
+                    ok_receipt, receipt_problems = await _run_in_thread_held_until_settled(
+                        verify_receipt,
+                        receipt_path,
+                        expected_artifact=Path(rendered_mp4),
+                    )
+                    if not ok_receipt:
+                        fail_details = {
+                            **media_summary,
+                            "receipt_verification_problems": receipt_problems,
+                            "run_credits_spent": tts_state.credits_spent,
+                        }
+                        await _best_effort_checkpoint(
+                            "media_qa",
+                            JobStage.FAILED,
+                            "media_qa_failed",
+                            fail_details,
+                        )
+                        await _checkpoint_finalize_media_qa_failed()
+                        raise PipelineExecutionError(
+                            "QA receipt verification failed: " + "; ".join(receipt_problems),
+                            status_code=422,
+                            code="media_qa_failed",
+                            details=fail_details,
+                        )
+                    await self._checkpoint_stage(
+                        ctx,
+                        "media_qa",
+                        JobStage.QA_PASS,
+                        "media_qa_passed",
+                        media_summary,
+                    )
+                elif verdict == "UNVERIFIED":
+                    media_qa_unverified = True
+                    qa_passed = False
+                    await self._checkpoint_stage(
+                        ctx,
+                        "media_qa",
+                        JobStage.RENDERED,
+                        "media_qa_unverified",
+                        media_summary,
+                    )
+                else:
                     fail_details = {
                         **media_summary,
                         "run_credits_spent": tts_state.credits_spent,
@@ -3285,28 +3714,12 @@ class ModularPipelineRunner:
                         fail_details,
                     )
                     await _checkpoint_finalize_media_qa_failed()
+                    failed_list = media_receipt.get("failed_ids") or [str(verdict)]
                     raise PipelineExecutionError(
-                        "Rendered video failed media QA: "
-                        + ", ".join(media_receipt["failed_ids"]),
+                        "Rendered video failed media QA: " + ", ".join(str(x) for x in failed_list),
                         status_code=422,
                         code="media_qa_failed",
                         details=fail_details,
-                    )
-                if media_receipt["verdict"] == "UNVERIFIED":
-                    await self._checkpoint_stage(
-                        ctx,
-                        "media_qa",
-                        JobStage.RENDERED,
-                        "media_qa_unverified",
-                        media_summary,
-                    )
-                else:
-                    await self._checkpoint_stage(
-                        ctx,
-                        "media_qa",
-                        JobStage.QA_PASS,
-                        "media_qa_passed",
-                        media_summary,
                     )
 
         if not render_checkpointed:
@@ -3351,7 +3764,9 @@ class ModularPipelineRunner:
             stage=JobStage.MASTERED,
         )
 
-        if not qa_passed:
+        if media_qa_unverified:
+            final_stage = JobStage.RENDERED
+        elif not qa_passed:
             final_stage = JobStage.FAILED
         elif ctx.opts.dry_run:
             final_stage = JobStage.QA_PASS
@@ -3361,7 +3776,7 @@ class ModularPipelineRunner:
         # Persist write-only YouTube/C2PA/EU Art. 50 disclosure state atomically with finalize
         # step on live export only, recording c2pa_applied only when actual embedding succeeded.
         c2pa_applied = bool(export_manifest.get("c2pa_applied", False))
-        disclosure_persisted = not ctx.opts.dry_run and qa_passed
+        disclosure_persisted = not ctx.opts.dry_run and qa_passed and not media_qa_unverified
         export_manifest["disclosure_persisted"] = disclosure_persisted
         finalize_payload: dict[str, Any] = {
             "dry_run": ctx.opts.dry_run,
@@ -3427,7 +3842,7 @@ class ModularPipelineRunner:
             },
         )
 
-        if not qa_passed and not ctx.opts.dry_run:
+        if not qa_passed and not media_qa_unverified and not ctx.opts.dry_run:
             qa_errors = [i.model_dump() for i in qa_critic_report.issues if i.severity == "ERROR"]
             raise PipelineExecutionError(
                 "QA critic failed; refusing live export",

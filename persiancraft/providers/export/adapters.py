@@ -7,12 +7,14 @@ import os
 import re
 import tempfile
 import xml.etree.ElementTree as ET
+from collections.abc import Mapping
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
 from persiancraft.core.domain import (
+    EU_AI_ACT_ART50_ENFORCEABLE_DATE,
     CompositionGraphV1,
     PluginKind,
     PluginManifest,
@@ -77,6 +79,31 @@ def resolve_publish_sheet_exporter(registry: PluginRegistry) -> Any | None:
         ):
             return plugin
     return None
+
+
+def build_youtube_status_update_payload(
+    existing_status: Mapping[str, Any] | None,
+    *,
+    contains_synthetic_media: bool,
+    privacy_status: str | None = None,
+) -> dict[str, Any]:
+    """Build a YouTube ``videos.update(part="status")`` payload via read-modify-write.
+
+    Preserves existing status fields (``privacyStatus``, ``embeddable``,
+    ``publicStatsViewable``, ``license``, etc.) so updating ``containsSyntheticMedia``
+    never clobbers previously configured YouTube metadata.
+    """
+    if existing_status is not None and not isinstance(existing_status, Mapping):
+        raise TypeError(
+            f"existing_status must be a Mapping or None, got {type(existing_status).__name__}"
+        )
+    merged: dict[str, Any] = dict(existing_status) if existing_status is not None else {}
+    if privacy_status is not None:
+        merged["privacyStatus"] = privacy_status
+    elif not merged.get("privacyStatus"):
+        merged["privacyStatus"] = "private"
+    merged["containsSyntheticMedia"] = bool(contains_synthetic_media)
+    return merged
 
 
 def _truncate_persian_caption(
@@ -358,6 +385,13 @@ class MultiPlatformExportProvider:
                 "privacyStatus": "private",
                 "containsSyntheticMedia": requires_synthetic,
             },
+            "api_v3_status_update_strategy": "read_modify_write",
+            "api_v3_preserved_status_fields": [
+                "privacyStatus",
+                "embeddable",
+                "publicStatsViewable",
+                "license",
+            ],
             "api_v3_paid_placement_details": {
                 "hasPaidProductPlacement": paid_placement,
             },
@@ -368,9 +402,14 @@ class MultiPlatformExportProvider:
             ),
         }
 
+        c2pa_actions = spec.disclosure.build_c2pa_actions_assertion()
+        primary_action = c2pa_actions["data"]["actions"][0]
         c2pa_policy: dict[str, Any] = {
             "inject_c2pa": bool(spec.disclosure.c2pa_explicit_opt_in),
             "exempt_from_mandatory_c2pa": not requires_synthetic,
+            "spec_version": spec.disclosure.c2pa_spec_version,
+            "actions_assertion": c2pa_actions,
+            "digital_source_type": primary_action.get("digitalSourceType"),
             "irreversible_studio_warning": (
                 "WARNING: Embedding C2PA metadata triggers an irreversible synthetic-media "
                 "label in YouTube Studio even for exempt creator-clone or animation videos. "
@@ -389,8 +428,9 @@ class MultiPlatformExportProvider:
         eu_checklist: list[str] = []
         if eu_enabled:
             eu_checklist.append(
-                "EU AI Act Art. 50 (enforceable 2026-08-02): disclose AI-generated or "
-                "manipulated audio/visual content clearly prior to EU publication."
+                f"EU AI Act Art. 50 (enforceable {EU_AI_ACT_ART50_ENFORCEABLE_DATE}): "
+                "disclose AI-generated or manipulated audio/visual content clearly prior "
+                "to EU publication."
             )
             if spec.disclosure.preserve_audio_provenance_watermark:
                 eu_checklist.append(
@@ -403,7 +443,7 @@ class MultiPlatformExportProvider:
 
         eu_ai_act_art50: dict[str, Any] = {
             "enabled": eu_enabled,
-            "enforceable_since": "2026-08-02",
+            "enforceable_since": EU_AI_ACT_ART50_ENFORCEABLE_DATE,
             "requires_disclosure_marker": eu_requires_marker,
             "preserve_audio_provenance_watermark": bool(
                 spec.disclosure.preserve_audio_provenance_watermark

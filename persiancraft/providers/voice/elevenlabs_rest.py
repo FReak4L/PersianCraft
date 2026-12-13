@@ -7,6 +7,7 @@ import base64
 import contextvars
 import ipaddress
 import json
+import math
 import os
 import re
 import tempfile
@@ -405,6 +406,33 @@ async def hold_product_semaphore(product: str) -> AsyncGenerator[None]:
             _HELD_PRODUCT_SEMAPHORES.reset(token)
 
 
+_MAX_OAUTH_EXPIRES_IN_SECONDS: int = 365 * 86400
+
+
+def _parse_finite_positive_expires_in(raw: Any, default: int = 3600) -> int:
+    """Parse OAuth expires_in safely, falling back to default on bool/NaN/Inf/overflow/<=0."""
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, (int, float)):
+        try:
+            val = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return default
+    elif isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return default
+        try:
+            val = float(stripped)
+        except (ValueError, OverflowError):
+            return default
+    else:
+        return default
+    if not math.isfinite(val) or val <= 0.0:
+        return default
+    return min(_MAX_OAUTH_EXPIRES_IN_SECONDS, max(1, int(val)))
+
+
 def _parse_optional_int(value: str | None) -> int | None:
     if value is None:
         return None
@@ -551,6 +579,9 @@ class ElevenLabsRestVoiceProvider:
     _OAUTH_REFRESH_LOCKS: weakref.WeakKeyDictionary[
         asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]
     ] = weakref.WeakKeyDictionary()
+    # Per-resolved-path in-memory fallback cache when disk persistence fails on RO filesystems.
+    # Maps resolved token_path -> (disk_fingerprint, updated_token_data).
+    _OAUTH_MEM_TOKEN_CACHE: dict[Path, tuple[tuple[str, str, float, float], dict[str, Any]]] = {}
 
     @classmethod
     def _get_oauth_refresh_lock(cls, oauth_path: Path) -> asyncio.Lock:
@@ -567,15 +598,61 @@ class ElevenLabsRestVoiceProvider:
         return lock
 
     @staticmethod
+    def _is_oauth_path_writable(token_path: Path) -> bool:
+        parent = token_path.parent
+        if not os.access(parent, os.W_OK):
+            return False
+        st_rdonly = getattr(os, "ST_RDONLY", 0)
+        if st_rdonly and hasattr(os, "statvfs"):
+            try:
+                if os.statvfs(parent).f_flag & st_rdonly:
+                    return False
+            except OSError:
+                return False
+        return not (token_path.exists() and not os.access(token_path, os.W_OK))
+
+    @staticmethod
     def _parse_oauth_expiry(token_data: Mapping[str, Any]) -> float:
         expires_at_raw = token_data.get("expires_at")
-        if expires_at_raw is not None:
-            return float(expires_at_raw)
-        if token_data.get("obtained_at") is not None:
-            obtained = float(token_data["obtained_at"])
-            exp_in = float(token_data.get("expires_in") or 3600)
-            return obtained + exp_in
+        if expires_at_raw is not None and not isinstance(expires_at_raw, bool):
+            try:
+                exp_at = float(expires_at_raw)
+            except (TypeError, ValueError, OverflowError):
+                exp_at = 0.0
+            if math.isfinite(exp_at) and exp_at > 0.0:
+                return exp_at
+        obtained_raw = token_data.get("obtained_at")
+        if obtained_raw is not None and not isinstance(obtained_raw, bool):
+            try:
+                obtained = float(obtained_raw)
+            except (TypeError, ValueError, OverflowError):
+                obtained = 0.0
+            if math.isfinite(obtained) and obtained > 0.0:
+                exp_in = _parse_finite_positive_expires_in(
+                    token_data.get("expires_in"), default=3600
+                )
+                return obtained + float(exp_in)
         return 0.0
+
+    @classmethod
+    def _oauth_disk_fingerprint(
+        cls, token_data: Mapping[str, Any]
+    ) -> tuple[str, str, float, float]:
+        raw_obt = token_data.get("obtained_at")
+        obtained_f = 0.0
+        if raw_obt is not None and not isinstance(raw_obt, bool):
+            try:
+                cand = float(raw_obt)
+                if math.isfinite(cand) and cand > 0.0:
+                    obtained_f = cand
+            except (TypeError, ValueError, OverflowError):
+                obtained_f = 0.0
+        return (
+            str(token_data.get("access_token") or "").strip(),
+            str(token_data.get("refresh_token") or "").strip(),
+            cls._parse_oauth_expiry(token_data),
+            obtained_f,
+        )
 
     async def _build_auth_headers(
         self,
@@ -599,9 +676,23 @@ class ElevenLabsRestVoiceProvider:
             token_path = None
         if token_path is not None:
             async with self._get_oauth_refresh_lock(token_path):
-                token_data = json.loads(token_path.read_text(encoding="utf-8"))
-                if not isinstance(token_data, dict):
+                disk_data = json.loads(token_path.read_text(encoding="utf-8"))
+                if not isinstance(disk_data, dict):
                     raise ValueError("Invalid OAuth token file format: expected JSON object")
+
+                disk_fp = self._oauth_disk_fingerprint(disk_data)
+                token_data: dict[str, Any] = disk_data
+                cached_entry = self._OAUTH_MEM_TOKEN_CACHE.get(token_path)
+                if cached_entry is not None:
+                    cached_disk_fp, mem_data = cached_entry
+                    if cached_disk_fp == disk_fp:
+                        mem_exp = self._parse_oauth_expiry(mem_data)
+                        disk_exp = disk_fp[2]
+                        mem_obt = self._oauth_disk_fingerprint(mem_data)[3]
+                        if (mem_exp, mem_obt) >= (disk_exp, disk_fp[3]):
+                            token_data = dict(mem_data)
+                    else:
+                        self._OAUTH_MEM_TOKEN_CACHE.pop(token_path, None)
 
                 access_token = str(token_data.get("access_token") or "").strip()
                 refresh_token = str(token_data.get("refresh_token") or "").strip()
@@ -610,20 +701,24 @@ class ElevenLabsRestVoiceProvider:
                 if refresh_token:
                     register_runtime_secret(refresh_token)
 
+                now_f = time.time()
                 expires_at = self._parse_oauth_expiry(token_data)
+                still_unexpired = bool(access_token) and expires_at > 0.0 and now_f < expires_at
                 needs_refresh = not access_token or (
-                    expires_at > 0.0 and time.time() >= expires_at - 120.0
+                    expires_at > 0.0 and now_f >= expires_at - 120.0
                 )
                 if needs_refresh and refresh_token:
-                    raw_token_url = str(
-                        token_data.get("token_endpoint") or token_data.get("token_url") or ""
-                    ).strip()
-                    token_url = self._validate_oauth_token_url(raw_token_url)
-                    if not os.access(token_path.parent, os.W_OK):
+                    if not self._is_oauth_path_writable(token_path):
+                        if still_unexpired:
+                            return {"Authorization": f"Bearer {access_token}"}
                         raise PermissionError(
                             f"OAuth token directory is not writable for refresh persist: "
                             f"{token_path.parent}"
                         )
+                    raw_token_url = str(
+                        token_data.get("token_endpoint") or token_data.get("token_url") or ""
+                    ).strip()
+                    token_url = self._validate_oauth_token_url(raw_token_url)
                     form_data: dict[str, str] = {
                         "grant_type": "refresh_token",
                         "refresh_token": refresh_token,
@@ -671,18 +766,21 @@ class ElevenLabsRestVoiceProvider:
                         register_runtime_secret(new_refresh)
                         updated_data["refresh_token"] = new_refresh
                     now_ts = int(time.time())
-                    raw_exp_in = refreshed.get("expires_in")
-                    expires_in = (
-                        int(raw_exp_in)
-                        if isinstance(raw_exp_in, (int, float))
-                        and not isinstance(raw_exp_in, bool)
-                        and raw_exp_in > 0
-                        else 3600
+                    expires_in = _parse_finite_positive_expires_in(
+                        refreshed.get("expires_in"), default=3600
                     )
                     updated_data["obtained_at"] = now_ts
                     updated_data["expires_in"] = expires_in
                     updated_data["expires_at"] = now_ts + expires_in
-                    self._write_json_atomic_0600(token_path, updated_data)
+                    try:
+                        self._write_json_atomic_0600(token_path, updated_data)
+                        self._OAUTH_MEM_TOKEN_CACHE.pop(token_path, None)
+                    except (PermissionError, OSError):
+                        # Preserve rotated access/refresh tokens in memory so subsequent calls
+                        # never re-send a revoked refresh_token against an unwritable filesystem.
+                        self._OAUTH_MEM_TOKEN_CACHE[token_path] = (disk_fp, dict(updated_data))
+                        if not still_unexpired:
+                            raise
 
                 if access_token:
                     return {"Authorization": f"Bearer {access_token}"}
@@ -719,9 +817,10 @@ class ElevenLabsRestVoiceProvider:
         base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         ws_base = "wss://" + base_url[len("https://") :]
 
-        quoted_model = urllib.parse.quote(model_id.strip(), safe="")
+        cleaned_model = (model_id or "").strip()
+        quoted_model = urllib.parse.quote(cleaned_model, safe="")
         quoted_format = urllib.parse.quote(output_format.strip(), safe="")
-        is_v4 = model_id == "eleven_v4" or model_id.startswith("eleven_v4")
+        is_v4 = cleaned_model.lower().startswith("eleven_v4")
         if is_v4:
             # eleven_v4 / eleven_v4_turbo MUST use /v1/text-to-dialogue/stream-input
             return (
@@ -795,9 +894,10 @@ class ElevenLabsRestVoiceProvider:
         effects_spec: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Build ElevenLabs TTS JSON body enforcing v4/v3 model-specific API constraints."""
-        model_id = config.model_id
-        is_v3 = model_id == "eleven_v3" or model_id.startswith("eleven_v3")
-        is_v4 = model_id in {"eleven_v4", "eleven_v4_turbo"} or model_id.startswith("eleven_v4")
+        model_id = (config.model_id or "").strip()
+        model_lower = model_id.lower()
+        is_v3 = model_lower.startswith("eleven_v3")
+        is_v4 = model_lower.startswith("eleven_v4")
 
         sanitized_text = _sanitize_tts_text_for_model(text, supports_audio_tags=is_v3 or is_v4)
 
@@ -957,10 +1057,10 @@ class ElevenLabsRestVoiceProvider:
 
         active_client = self._get_reusable_client(client)
         if active_client is not None:
-            resp = await active_client.get(url, headers=headers)
+            resp = await active_client.get(url, headers=headers, follow_redirects=False)
         else:
-            async with httpx.AsyncClient(timeout=30.0) as owned_client:
-                resp = await owned_client.get(url, headers=headers)
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.get(url, headers=headers, follow_redirects=False)
         resp.raise_for_status()
         body = resp.json()
 
@@ -1024,10 +1124,14 @@ class ElevenLabsRestVoiceProvider:
 
         active_client = self._get_reusable_client(client)
         if active_client is not None:
-            resp = await active_client.post(url, json=payload, headers=headers)
+            resp = await active_client.post(
+                url, json=payload, headers=headers, follow_redirects=False
+            )
         else:
-            async with httpx.AsyncClient(timeout=60.0) as owned_client:
-                resp = await owned_client.post(url, json=payload, headers=headers)
+            async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.post(
+                    url, json=payload, headers=headers, follow_redirects=False
+                )
         resp.raise_for_status()
 
         return {
@@ -1059,10 +1163,14 @@ class ElevenLabsRestVoiceProvider:
 
         active_client = self._get_reusable_client(client)
         if active_client is not None:
-            resp = await active_client.post(url, json=payload, headers=headers)
+            resp = await active_client.post(
+                url, json=payload, headers=headers, follow_redirects=False
+            )
         else:
-            async with httpx.AsyncClient(timeout=30.0) as owned_client:
-                resp = await owned_client.post(url, json=payload, headers=headers)
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.post(
+                    url, json=payload, headers=headers, follow_redirects=False
+                )
         resp.raise_for_status()
         body = resp.json()
         result = dict(body) if isinstance(body, dict) else {"response": body}
@@ -1261,12 +1369,16 @@ class ElevenLabsRestVoiceProvider:
         active_client = None if transport is not None else self._get_reusable_client(client)
         async with hold_product_semaphore("tts"):
             if active_client is not None:
-                resp = await active_client.post(url, json=payload, headers=headers)
+                resp = await active_client.post(
+                    url, json=payload, headers=headers, follow_redirects=False
+                )
             else:
                 async with httpx.AsyncClient(
-                    timeout=60.0, transport=transport
+                    timeout=60.0, transport=transport, follow_redirects=False
                 ) as owned_client:
-                    resp = await owned_client.post(url, json=payload, headers=headers)
+                    resp = await owned_client.post(
+                        url, json=payload, headers=headers, follow_redirects=False
+                    )
         resp.raise_for_status()
         body = resp.json()
 
@@ -1323,10 +1435,14 @@ class ElevenLabsRestVoiceProvider:
         }
         active_client = self._get_reusable_client()
         if active_client is not None:
-            resp = await active_client.post(url, json=payload, headers=headers, timeout=15.0)
+            resp = await active_client.post(
+                url, json=payload, headers=headers, timeout=15.0, follow_redirects=False
+            )
         else:
-            async with httpx.AsyncClient(timeout=15.0) as owned_client:
-                resp = await owned_client.post(url, json=payload, headers=headers)
+            async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.post(
+                    url, json=payload, headers=headers, follow_redirects=False
+                )
         char_cost_raw = resp.headers.get("character-cost")
         char_cost = int(char_cost_raw) if char_cost_raw and char_cost_raw.isdigit() else None
         return {

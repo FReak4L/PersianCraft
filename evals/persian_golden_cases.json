@@ -322,7 +322,7 @@
     },
     {
       "id": "case_17_cancelled_error_credit_release",
-      "name": "CancelledError mid-synthesis propagates and immediately releases RESERVED credit ledger row",
+      "name": "CancelledError post-dispatch propagates and transitions RESERVED credit ledger row fail-closed to UNKNOWN_OUTCOME",
       "evaluator": "cancelled_error_credit_release",
       "input": {
         "project_id": "eval_cancel_proj",
@@ -334,8 +334,9 @@
         "cancelled_propagated": true,
         "min_reserved_before_cancel": 1,
         "reserved_after_cancel": 0,
-        "min_released_after_cancel": 1,
-        "daily_spent_after_cancel": 0
+        "min_unknown_outcome_after_cancel": 1,
+        "released_after_cancel": 0,
+        "min_daily_spent_after_cancel": 1
       }
     },
     {

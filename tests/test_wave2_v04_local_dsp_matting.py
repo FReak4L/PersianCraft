@@ -580,7 +580,7 @@ def test_audio_master_loudnorm_parser_librubberband_whitelist_and_live_two_pass(
     af_pass1 = pass1_args[pass1_args.index("-af") + 1]
     assert "rubberband=tempo=1.050:formant=preserved" in af_pass1
     assert "atempo=" not in af_pass1
-    assert "loudnorm=I=-14:TP=-1.0:LRA=11:dual_mono=true:print_format=json" in af_pass1
+    assert "loudnorm=I=-14:TP=-1.5:LRA=11:dual_mono=true:print_format=json" in af_pass1
 
     # Pass 2 args: linear=true:dual_mono=true, LRA=11, protocol_whitelist before -i
     pass2_args = master.build_master_ffmpeg_args(
@@ -594,7 +594,7 @@ def test_audio_master_loudnorm_parser_librubberband_whitelist_and_live_two_pass(
     assert pass2_args.index("-protocol_whitelist") < pass2_args.index("-i")
     af_pass2 = pass2_args[pass2_args.index("-af") + 1]
     assert "rubberband=tempo=1.050:formant=preserved" in af_pass2
-    assert "loudnorm=I=-14:TP=-1.0:LRA=11:linear=true:dual_mono=true:" in af_pass2
+    assert "loudnorm=I=-14:TP=-1.5:LRA=11:linear=true:dual_mono=true:" in af_pass2
 
     # Real live FFmpeg 2-pass loudnorm smoke test on generated 1s 440Hz sine WAV
     ffmpeg_bin = shutil.which("ffmpeg")

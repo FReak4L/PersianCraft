@@ -605,10 +605,20 @@ def plan_contact_sheet_timestamps(
         cols, rows = int(contact_sheet[0]), int(contact_sheet[1])
     else:
         raise ValueError(f"Unsupported contact_sheet specification: {contact_sheet!r}")
-    canvas = bundle_payload.get("canvas") or {}
-    comp_graph = bundle_payload.get("composition_graph") or {}
-    total_ms = canvas.get("total_duration_ms") or comp_graph.get("total_duration_ms")
-    fps = int(canvas.get("fps") or comp_graph.get("fps") or 60)
+    raw_comp_graph = bundle_payload.get("composition_graph")
+    raw_graph = bundle_payload.get("graph")
+    raw_canvas = bundle_payload.get("canvas")
+    graph_sources = [
+        g
+        for g in (raw_comp_graph, raw_graph, raw_canvas, bundle_payload)
+        if isinstance(g, dict)
+    ]
+    total_ms = next(
+        (g.get("total_duration_ms") for g in graph_sources if g.get("total_duration_ms")),
+        None,
+    )
+    raw_fps = next((val for g in graph_sources if (val := g.get("fps"))), None)
+    fps = int(raw_fps) if raw_fps else 60
     return compute_beat_midpoint_timestamps(
         bundle_payload.get("beats"),
         max(1, cols * rows),

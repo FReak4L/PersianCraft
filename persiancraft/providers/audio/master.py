@@ -139,7 +139,7 @@ def parse_loudnorm_pass1_json(stderr_text: str) -> dict[str, Any]:
 
 
 class FfmpegTwoPassAudioMaster:
-    """Two-pass FFmpeg audio mastering pipeline targeting -14 LUFS / -1.0 dBTP @ 48 kHz."""
+    """Two-pass FFmpeg audio mastering pipeline (-14 LUFS / <= -1.0 dBTP @ 48 kHz stereo)."""
 
     def __init__(self) -> None:
         self.manifest = PluginManifest(
@@ -165,7 +165,7 @@ class FfmpegTwoPassAudioMaster:
             ],
             config={
                 "target_lufs": -14.0,
-                "true_peak_dbtp": -1.0,
+                "true_peak_dbtp": -1.5,
                 "lra": 7.0,
                 "two_pass_lra": 11.0,
                 "sample_rate_hz": 48000,
@@ -236,6 +236,8 @@ class FfmpegTwoPassAudioMaster:
         raw_tp = spec.extensions.get("true_peak_dbtp")
         if raw_tp is None:
             raw_tp = getattr(spec.audio_config, "target_true_peak", None)
+        if raw_tp is None:
+            raw_tp = getattr(spec.audio_config, "true_peak_db", None)
         if raw_tp is None:
             raw_tp = self.manifest.config.get("true_peak_dbtp")
         if raw_tp is None:
@@ -338,20 +340,28 @@ class FfmpegTwoPassAudioMaster:
             if min_duration_s is not None and float(min_duration_s) > 0.0
             else []
         )
-        output_tail = [] if print_format_json else ["aformat=sample_fmts=s32", "aresample=48000"]
-        limiter_filter = "alimiter=limit=0.891:attack=5:release=50:level=disabled:latency=1"
+        stem_norm = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+        limiter_filter = "alimiter=limit=0.841395:attack=5:release=50:level=disabled:latency=1"
+        output_tail = (
+            []
+            if print_format_json
+            else [
+                "aresample=48000",
+                limiter_filter,
+                "aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo",
+            ]
+        )
 
         if not has_bgm and not has_sfx:
             return [
                 *voice_chain,
                 *voice_pad,
+                stem_norm,
                 *ad_duck_filters,
-                limiter_filter,
                 loudnorm_filter,
                 *output_tail,
             ]
 
-        stem_norm = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
         voice_pre_mix = f"{','.join([*voice_chain, *voice_pad])},{stem_norm}"
         if not has_bgm and has_sfx:
             voice_seg = f"[0:a]{voice_pre_mix}[v_mix]"
@@ -359,7 +369,6 @@ class FfmpegTwoPassAudioMaster:
             post_mix = [
                 "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
                 *ad_duck_filters,
-                limiter_filter,
                 loudnorm_filter,
                 *output_tail,
             ]
@@ -368,11 +377,13 @@ class FfmpegTwoPassAudioMaster:
 
         # Multi-input -filter_complex graph with explicit pads:
         # split processed voice into sidechain trigger [v_sc] and mix bus [v_mix],
-        # duck BGM [1:a] against [v_sc] with 3 kHz vocal pocket & -14 dB bed, then mix -> [out].
+        # normalize BGM [1:a] to 48 kHz stereo fltp BEFORE sidechaincompress & 3 kHz pocket,
+        # apply -14 dB bed, then mix -> loudnorm -> aresample=48000 -> alimiter -> s32 stereo [out].
         ratio = max(2.0, min(12.0, abs(ac.duck_db) / 3.0))
         voice_seg = f"[0:a]{voice_pre_mix},asplit=2[v_sc][v_mix]"
+        bgm_in_seg = f"[1:a]{stem_norm}[bgm_in]"
         bgm_seg = (
-            f"[1:a][v_sc]sidechaincompress=detection=rms:threshold=0.04:ratio={ratio:.1f}"
+            f"[bgm_in][v_sc]sidechaincompress=detection=rms:threshold=0.04:ratio={ratio:.1f}"
             ":knee=4:attack=20:release=300:makeup=1,"
             "equalizer=f=3000:t=q:w=1.0:g=-3.0,"
             f"{stem_norm},"
@@ -382,23 +393,21 @@ class FfmpegTwoPassAudioMaster:
             post_mix = [
                 "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
                 *ad_duck_filters,
-                limiter_filter,
                 loudnorm_filter,
                 *output_tail,
             ]
             mix_seg = f"[v_mix][bgm]{','.join(post_mix)}[out]"
-            return [voice_seg, bgm_seg, mix_seg]
+            return [voice_seg, bgm_in_seg, bgm_seg, mix_seg]
 
         sfx_seg = f"[2:a]{stem_norm}[sfx]"
         post_mix = [
             "amix=inputs=3:duration=first:normalize=0:dropout_transition=0",
             *ad_duck_filters,
-            limiter_filter,
             loudnorm_filter,
             *output_tail,
         ]
         mix_seg = f"[v_mix][bgm][sfx]{','.join(post_mix)}[out]"
-        return [voice_seg, bgm_seg, sfx_seg, mix_seg]
+        return [voice_seg, bgm_in_seg, bgm_seg, sfx_seg, mix_seg]
 
     def build_master_filtergraph(
         self,
@@ -544,6 +553,8 @@ class FfmpegTwoPassAudioMaster:
             [
                 "-ar",
                 "48000",
+                "-ac",
+                "2",
                 "-c:a",
                 "aac",
                 "-b:a",

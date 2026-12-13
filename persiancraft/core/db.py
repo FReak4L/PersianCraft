@@ -8,7 +8,7 @@ import sqlite3
 import threading
 import time
 import weakref
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -294,16 +294,18 @@ def _safe_close_conn(conn: sqlite3.Connection) -> None:
 class _ThreadConnHolder:
     """Thread-local owner of a SQLite connection with automatic close on thread retirement."""
 
-    __slots__ = ("__weakref__", "_finalizer", "conn")
+    __slots__ = ("__weakref__", "_finalizer", "conn", "lock")
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self.conn = conn
+        self.lock = threading.RLock()
         self._finalizer = weakref.finalize(self, _safe_close_conn, conn)
 
     def close(self) -> None:
         """Close the owned connection eagerly and detach its GC finalizer (idempotent)."""
-        if self._finalizer.detach() is not None:
-            _safe_close_conn(self.conn)
+        with self.lock:
+            if self._finalizer.detach() is not None:
+                _safe_close_conn(self.conn)
 
 
 class Database:
@@ -342,15 +344,16 @@ class Database:
         conn.execute("PRAGMA mmap_size=67108864;")
         return conn
 
-    def _get_thread_conn(self) -> sqlite3.Connection:
-        """Return this thread's persistent SQLite connection, reopening transparently if closed."""
+    def _get_thread_holder(self) -> _ThreadConnHolder:
+        """Return this thread's persistent SQLite holder, reopening transparently if closed."""
         holder: _ThreadConnHolder | None = getattr(self._local, "holder", None)
         if holder is not None and getattr(self._local, "gen", -1) == self._conn_gen:
-            try:
-                _ = holder.conn.in_transaction
-                return holder.conn
-            except sqlite3.ProgrammingError:
-                pass
+            with holder.lock:
+                try:
+                    _ = holder.conn.in_transaction
+                    return holder
+                except sqlite3.ProgrammingError:
+                    pass
 
         if holder is not None:
             with self._conns_lock:
@@ -365,20 +368,53 @@ class Database:
             gen = self._conn_gen
         self._local.holder = new_holder
         self._local.gen = gen
-        return new_conn
+        return new_holder
+
+    def _get_thread_conn(self) -> sqlite3.Connection:
+        """Return this thread's persistent SQLite connection, reopening transparently if closed."""
+        return self._get_thread_holder().conn
+
+    @contextmanager
+    def _locked_thread_conn(self) -> Generator[sqlite3.Connection]:
+        """Acquire this thread's live SQLite connection while holding its per-holder RLock."""
+        depth = int(getattr(self._local, "lock_depth", 0))
+        if depth > 0:
+            active_holder: _ThreadConnHolder | None = getattr(self._local, "holder", None)
+            if active_holder is not None:
+                with active_holder.lock:
+                    self._local.lock_depth = depth + 1
+                    try:
+                        yield active_holder.conn
+                    finally:
+                        self._local.lock_depth = depth
+                return
+
+        while True:
+            holder = self._get_thread_holder()
+            with holder.lock:
+                try:
+                    _ = holder.conn.in_transaction
+                except sqlite3.ProgrammingError:
+                    continue
+                self._local.lock_depth = depth + 1
+                try:
+                    yield holder.conn
+                finally:
+                    self._local.lock_depth = depth
+                return
 
     @contextmanager
     def read_connection(self) -> Generator[sqlite3.Connection]:
         """Yield the thread-local SQLite connection without closing it."""
-        conn = self._get_thread_conn()
-        was_in_tx = conn.in_transaction
-        try:
-            yield conn
-        except Exception:
-            if not was_in_tx and conn.in_transaction:
-                with suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK")
-            raise
+        with self._locked_thread_conn() as conn:
+            was_in_tx = conn.in_transaction
+            try:
+                yield conn
+            except Exception:
+                if not was_in_tx and conn.in_transaction:
+                    with suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
+                raise
 
     def close_all(self) -> None:
         """Close all tracked thread-local SQLite connections cleanly (idempotent)."""
@@ -397,33 +433,33 @@ class Database:
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Generator[sqlite3.Connection]:
         """Context manager executing SQL inside a DEFERRED/IMMEDIATE transaction (or SAVEPOINT)."""
-        conn = self._get_thread_conn()
-        if conn.in_transaction:
-            sp_depth = int(getattr(self._local, "sp_depth", 0)) + 1
-            self._local.sp_depth = sp_depth
-            sp_name = f"pc_sp_{sp_depth}"
-            conn.execute(f"SAVEPOINT {sp_name}")
+        with self._locked_thread_conn() as conn:
+            if conn.in_transaction:
+                sp_depth = int(getattr(self._local, "sp_depth", 0)) + 1
+                self._local.sp_depth = sp_depth
+                sp_name = f"pc_sp_{sp_depth}"
+                conn.execute(f"SAVEPOINT {sp_name}")
+                try:
+                    yield conn
+                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                except Exception:
+                    with suppress(sqlite3.Error):
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                        conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                    raise
+                finally:
+                    self._local.sp_depth = sp_depth - 1
+                return
+
+            conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             try:
                 yield conn
-                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                conn.execute("COMMIT")
             except Exception:
-                with suppress(sqlite3.Error):
-                    conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
-                    conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+                if conn.in_transaction:
+                    with suppress(sqlite3.Error):
+                        conn.execute("ROLLBACK")
                 raise
-            finally:
-                self._local.sp_depth = sp_depth - 1
-            return
-
-        conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-        try:
-            yield conn
-            conn.execute("COMMIT")
-        except Exception:
-            if conn.in_transaction:
-                with suppress(sqlite3.Error):
-                    conn.execute("ROLLBACK")
-            raise
 
     @staticmethod
     def _ensure_schema_migrations_table(conn: sqlite3.Connection) -> None:
@@ -620,8 +656,27 @@ class Database:
             (project_id,),
         )
 
-    def mark_youtube_synthetic_media(self, project_id: str) -> dict[str, Any]:
-        """Set youtube_contains_synthetic_media=1 while preserving existing C2PA/EU flags."""
+    def mark_youtube_synthetic_media(
+        self,
+        project_id: str,
+        *,
+        existing_youtube_status: Mapping[str, Any] | None = None,
+        external_video_id: str | None = None,
+        submitted_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Set youtube_contains_synthetic_media=1 while preserving existing disclosure flags.
+
+        When ``existing_youtube_status`` is supplied, also attaches a read-modify-write
+        ``youtube_status_update_payload`` dict that preserves existing YouTube status fields
+        (``privacyStatus``, ``embeddable``, ``publicStatsViewable``, ``license``, etc.).
+        """
+        if existing_youtube_status is not None and not isinstance(
+            existing_youtube_status, Mapping
+        ):
+            raise TypeError(
+                "existing_youtube_status must be a Mapping or None, "
+                f"got {type(existing_youtube_status).__name__}"
+            )
         sql = """
             INSERT INTO disclosure_records(
                 project_id,
@@ -631,17 +686,30 @@ class Database:
                 external_video_id,
                 submitted_at,
                 updated_at
-            ) VALUES (?, 1, 0, 0, NULL, NULL, ?)
+            ) VALUES (?, 1, 0, 0, ?, ?, ?)
             ON CONFLICT(project_id) DO UPDATE SET
                 youtube_contains_synthetic_media = 1,
+                external_video_id = COALESCE(
+                    excluded.external_video_id, disclosure_records.external_video_id
+                ),
+                submitted_at = COALESCE(
+                    excluded.submitted_at, disclosure_records.submitted_at
+                ),
                 updated_at = excluded.updated_at
         """
-        return self._upsert_and_fetch(
+        record = self._upsert_and_fetch(
             sql,
-            (project_id, utc_now_iso()),
+            (project_id, external_video_id, submitted_at, utc_now_iso()),
             "SELECT * FROM disclosure_records WHERE project_id = ?",
             (project_id,),
         )
+        if existing_youtube_status is not None:
+            merged_status = dict(existing_youtube_status)
+            if not merged_status.get("privacyStatus"):
+                merged_status["privacyStatus"] = "private"
+            merged_status["containsSyntheticMedia"] = True
+            record = {**record, "youtube_status_update_payload": merged_status}
+        return record
 
     def finalize_live_export_with_disclosure(
         self,

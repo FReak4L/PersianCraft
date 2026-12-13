@@ -429,8 +429,22 @@ async def test_runner_parallel_tts_on_eleven_v3_and_cancellation_cleanup(tmp_pat
                 synthesizer=_failing_parallel_synth,
             )
 
-        # Uncommitted reservations from cancelled sibling tasks must be released (0 leaked).
-        assert container.ledger.daily_spent_or_reserved() == spent_before
+        # Hard Guardrail #3: zero RESERVED rows left hanging; failing block 2 releases, while
+        # in-flight post-dispatch cancelled siblings transition to UNKNOWN_OUTCOME (conservatively
+        # counted toward daily spend).
+        with container.db.read_connection() as conn:
+            fail_rows = conn.execute(
+                "SELECT status, est_credits FROM credit_ledger WHERE project_id = ?",
+                ("proj_v3_fail",),
+            ).fetchall()
+        assert len(fail_rows) >= 1
+        assert all(str(r["status"]) in ("RELEASED", "UNKNOWN_OUTCOME") for r in fail_rows)
+        assert any(str(r["status"]) == "RELEASED" for r in fail_rows)
+        unknown_credits = sum(
+            int(r["est_credits"]) for r in fail_rows if str(r["status"]) == "UNKNOWN_OUTCOME"
+        )
+        assert unknown_credits > 0
+        assert container.ledger.daily_spent_or_reserved() == spent_before + unknown_credits
     finally:
         await container.aclose()
 
@@ -965,15 +979,24 @@ async def test_runner_cancellation_during_cas_put_atomic_settles_and_commits_pai
                 synthesizer=_synth_put_fail,
             )
 
+        # Part B: put_atomic raises after paid synthesis & sibling cancellation ->
+        # Hard Guardrail #3: block 0 (already synthesized) MUST transition to UNKNOWN_OUTCOME
+        # (conservatively counted toward daily spend), while failed sibling releases cleanly.
         assert container.cas.has(block0_fail_key) is False
         with container.db.read_connection() as conn:
             rows_fail = conn.execute(
-                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                "SELECT block_hash, status, est_credits "
+                "FROM credit_ledger WHERE project_id = ?",
                 ("proj_cancel_put_fail",),
             ).fetchall()
-        assert len(rows_fail) >= 1
-        assert all(str(r["status"]) == "RELEASED" for r in rows_fail)
-        assert container.ledger.daily_spent_or_reserved() == spent_after_part_a
+        b0_rows_fail = [r for r in rows_fail if str(r["block_hash"]) == block0_fail_key]
+        other_rows_fail = [r for r in rows_fail if str(r["block_hash"]) != block0_fail_key]
+        assert len(b0_rows_fail) == 1
+        assert str(b0_rows_fail[0]["status"]) == "UNKNOWN_OUTCOME"
+        assert all(str(r["status"]) == "RELEASED" for r in other_rows_fail)
+        assert container.ledger.daily_spent_or_reserved() == (
+            spent_after_part_a + int(b0_rows_fail[0]["est_credits"])
+        )
     finally:
         for timer in timers:
             timer.cancel()

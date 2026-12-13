@@ -171,7 +171,7 @@ def test_audio_master_filtergraph_with_bgm_and_ad_ducking() -> None:
     assert any(f.startswith("acompressor=") for f in linear_filters)
     assert not any("sidechaincompress" in f for f in linear_filters)
     assert "between(t,4.000,9.000)" in linear_joined
-    assert "loudnorm=I=-14:TP=-1.0:LRA=7" in linear_filters
+    assert "loudnorm=I=-14:TP=-1.5:LRA=7" in linear_filters
     assert "aresample=48000" in linear_filters
 
     ff_no_bgm = master.build_master_ffmpeg_args(Path("v.wav"), Path("m.m4a"), spec)
@@ -179,17 +179,22 @@ def test_audio_master_filtergraph_with_bgm_and_ad_ducking() -> None:
     assert "-filter_complex" not in ff_no_bgm
     assert "sidechaincompress" not in " ".join(ff_no_bgm)
     assert "-ar" in ff_no_bgm and ff_no_bgm[ff_no_bgm.index("-ar") + 1] == "48000"
+    assert "-ac" in ff_no_bgm and ff_no_bgm[ff_no_bgm.index("-ac") + 1] == "2"
 
     # With BGM: -filter_complex with explicit pads and -map [out]
     bgm_segments = master.build_master_filtergraph(spec, has_bgm=True)
     bgm_joined = ";".join(bgm_segments)
     assert "[0:a]" in bgm_joined
     assert "asplit=2[v_sc][v_mix]" in bgm_joined
-    assert "[1:a][v_sc]sidechaincompress=" in bgm_joined
+    assert (
+        "[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[bgm_in];"
+        "[bgm_in][v_sc]sidechaincompress="
+    ) in bgm_joined
     assert "[v_mix][bgm]amix=inputs=2:duration=first" in bgm_joined
     assert "between(t,4.000,9.000)" in bgm_joined
-    assert "loudnorm=I=-14:TP=-1.0:LRA=7" in bgm_joined
-    assert "aresample=48000[out]" in bgm_joined
+    assert "loudnorm=I=-14:TP=-1.5:LRA=7" in bgm_joined
+    assert "aresample=48000" in bgm_joined
+    assert "aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo[out]" in bgm_joined
 
     ff_with_bgm = master.build_master_ffmpeg_args(
         Path("v.wav"), Path("m.m4a"), spec, bgm_path=Path("bgm.wav")
@@ -503,16 +508,19 @@ async def test_elevenlabs_synthesize_validation_and_rest_call(
             *,
             json: dict[str, Any],
             headers: dict[str, str],
+            follow_redirects: bool = True,
         ) -> _FakeResponse:
             captured["url"] = url
             captured["json"] = json
             captured["headers"] = headers
+            captured["follow_redirects"] = follow_redirects
             return _FakeResponse()
 
     monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
     result = await provider.synthesize(
         block, audio_config=cfg, lang="fa", api_key="sk_test_fake_key"
     )
+    assert captured["follow_redirects"] is False
     assert "voice%2Fwith%3Fchars/with-timestamps?output_format=pcm_24000" in captured["url"]
     assert captured["headers"]["xi-api-key"] == "sk_test_fake_key"
     assert captured["json"]["language_code"] == "fa"

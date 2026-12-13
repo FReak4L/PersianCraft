@@ -11,10 +11,13 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
 import math
+import os
 import re
 import shutil
+import stat as stat_mod
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -23,6 +26,7 @@ from typing import Any
 
 RECEIPT_SCHEMA = "persiancraft.qa_receipt.v1"
 _TIMEOUT_S = 180
+MAX_RECEIPT_BYTES = 256 * 1024
 
 # Thresholds (kept small and explicit so a reviewer can reason about them).
 FPS_TOLERANCE = 0.5
@@ -32,11 +36,20 @@ MAX_BLACK_SEGMENT_S = 1.0
 MAX_BLACK_RATIO = 0.2
 WARN_FREEZE_S = 3.0
 LUFS_TOLERANCE = 2.0
-MAX_TRUE_PEAK_DBTP = -0.5
+MAX_TRUE_PEAK_DBTP = -1.0
+SILENCE_NOISE_DB = -50.0
+MAX_SILENCE_SEGMENT_S = 1.20
+MAX_AV_DURATION_DELTA_S = 0.25
 
 _BLACK_RE = re.compile(r"black_start:\s*([0-9.]+)\s+black_end:\s*([0-9.]+)")
 _FREEZE_START_RE = re.compile(r"freeze_start:\s*([0-9.]+)")
 _FREEZE_DUR_RE = re.compile(r"freeze_duration:\s*([0-9.]+)")
+_SILENCE_START_RE = re.compile(
+    r"silence_start:\s*([-+]?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)"
+)
+_SILENCE_DUR_RE = re.compile(
+    r"silence_duration:\s*([-+]?[0-9]+(?:\.[0-9]+)?(?:[eE][-+]?[0-9]+)?)"
+)
 _I_RE = re.compile(r"^\s*I:\s*([-+]?[0-9.]+|-?inf|nan)\s*LUFS", re.MULTILINE | re.IGNORECASE)
 _LRA_RE = re.compile(r"^\s*LRA:\s*([-+]?[0-9.]+|-?inf|nan)\s*LU\b", re.MULTILINE | re.IGNORECASE)
 _PEAK_RE = re.compile(r"^\s*Peak:\s*([-+]?[0-9.]+|-?inf|nan)\s*dBFS", re.MULTILINE | re.IGNORECASE)
@@ -57,6 +70,16 @@ class MediaExpectations:
     freeze_threshold_s: float | None = None
     freeze_is_error: bool = False
     timeout_s: int = _TIMEOUT_S
+    expected_vcodec: str | None = "h264"
+    expected_pix_fmt: str | None = "yuv420p"
+    require_bt709: bool = True
+    expected_acodec: str | None = "aac"
+    expected_sample_rate: int | None = 48000
+    expected_channels: int | None = 2
+    max_silence_s: float | None = MAX_SILENCE_SEGMENT_S
+    max_av_delta_s: float | None = MAX_AV_DURATION_DELTA_S
+    min_bytes: int | None = 1
+    max_bytes: int | None = None
 
 
 def build_silent_plate_expectations(
@@ -189,6 +212,7 @@ def probe_media(
         else:
             r_fps = _ratio(video.get("r_frame_rate"))
             fps = r_fps if r_fps <= 240.0 else 0.0
+    audio_duration = _safe_float(audio.get("duration")) if audio else 0.0
     return {
         "width": _safe_int(video.get("width")),
         "height": _safe_int(video.get("height")),
@@ -198,10 +222,15 @@ def probe_media(
         "video_start_s": round(video_start_s, 3),
         "vcodec": video.get("codec_name"),
         "pix_fmt": video.get("pix_fmt"),
+        "color_space": video.get("color_space"),
+        "color_primaries": video.get("color_primaries"),
+        "color_transfer": video.get("color_transfer"),
         "has_audio": audio is not None,
         "acodec": audio.get("codec_name") if audio else None,
         "sample_rate": _safe_int(audio.get("sample_rate")) if audio else None,
         "channels": _safe_int(audio.get("channels")) if audio else None,
+        "audio_duration_s": round(audio_duration, 3) if audio and audio_duration > 0.0 else None,
+        "audio_start_s": round(_safe_float(audio.get("start_time")), 3) if audio else None,
     }
 
 
@@ -279,6 +308,40 @@ def measure_loudness(
     return {"lufs_i": _num(_I_RE), "lra": _num(_LRA_RE), "true_peak_dbtp": _num(_PEAK_RE)}
 
 
+def measure_audio_silence(
+    path: Path,
+    ffmpeg_bin: str,
+    *,
+    noise_db: float = SILENCE_NOISE_DB,
+    min_duration_s: float = MAX_SILENCE_SEGMENT_S,
+    duration_s: float | None = None,
+    start_s: float = 0.0,
+    timeout_s: int = _TIMEOUT_S,
+) -> dict[str, Any]:
+    """Detect dead-air silence segments >= min_duration_s below noise_db via silencedetect."""
+    filter_arg = f"silencedetect=n={noise_db:g}dB:d={min_duration_s:.2f}"
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
+        "-af", filter_arg, "-f", "null", "-",
+    ]  # fmt: skip
+    proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
+    if proc.returncode != 0:
+        return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
+    text = proc.stderr or ""
+    silences = [float(d) for d in _SILENCE_DUR_RE.findall(text)]
+    starts = [float(s) for s in _SILENCE_START_RE.findall(text)]
+    if len(starts) > len(silences):
+        if duration_s is not None and duration_s > 0.0:
+            end_s = start_s + duration_s
+            silences.append(max(min_duration_s, end_s - starts[-1]))
+        else:
+            silences.append(min_duration_s)
+    return {
+        "silence_longest_s": round(max(silences, default=0.0), 3),
+        "silence_count": len(silences),
+    }
+
+
 def _check(
     check_id: str, value: Any, threshold: Any, op: str, passed: bool, severity: str = "error"
 ) -> dict[str, Any]:
@@ -340,7 +403,16 @@ def run_media_qa(
             if "error" in probe:
                 checks.append(_check("readable", probe["error"], "decodable", "==", False))
             else:
-                checks.extend(_measure_checks(path, probe, expect, ffmpeg_bin))
+                file_bytes = artifact.get("bytes")
+                checks.extend(
+                    _measure_checks(
+                        path,
+                        probe,
+                        expect,
+                        ffmpeg_bin,
+                        file_bytes=file_bytes if isinstance(file_bytes, int) else None,
+                    )
+                )
 
     errors = [c["id"] for c in checks if c["severity"] == "error" and not c["pass"]]
     warnings = [c["id"] for c in checks if c["severity"] == "warn" and not c["pass"]]
@@ -392,7 +464,12 @@ def run_silent_plate_qa(
 
 
 def _measure_checks(
-    path: Path, probe: dict[str, Any], expect: MediaExpectations, ffmpeg_bin: str
+    path: Path,
+    probe: dict[str, Any],
+    expect: MediaExpectations,
+    ffmpeg_bin: str,
+    *,
+    file_bytes: int | None = None,
 ) -> list[dict[str, Any]]:
     checks = [
         _check(
@@ -410,6 +487,62 @@ def _measure_checks(
             abs(probe["fps"] - expect.fps) <= FPS_TOLERANCE,
         ),
     ]
+    if expect.expected_vcodec is not None:
+        checks.append(
+            _check(
+                "vcodec",
+                probe.get("vcodec"),
+                expect.expected_vcodec,
+                "==",
+                probe.get("vcodec") == expect.expected_vcodec,
+            )
+        )
+    if expect.expected_pix_fmt is not None:
+        checks.append(
+            _check(
+                "pix_fmt",
+                probe.get("pix_fmt"),
+                expect.expected_pix_fmt,
+                "==",
+                probe.get("pix_fmt") == expect.expected_pix_fmt,
+            )
+        )
+    if expect.require_bt709:
+        color_tags = {
+            "color_space": probe.get("color_space"),
+            "color_primaries": probe.get("color_primaries"),
+            "color_transfer": probe.get("color_transfer"),
+        }
+        checks.append(
+            _check(
+                "color_bt709",
+                color_tags,
+                "bt709",
+                "==",
+                all(val == "bt709" for val in color_tags.values()),
+            )
+        )
+    if file_bytes is not None:
+        if expect.min_bytes is not None:
+            checks.append(
+                _check(
+                    "file_size_min_bytes",
+                    file_bytes,
+                    expect.min_bytes,
+                    ">=",
+                    file_bytes >= expect.min_bytes,
+                )
+            )
+        if expect.max_bytes is not None:
+            checks.append(
+                _check(
+                    "file_size_max_bytes",
+                    file_bytes,
+                    expect.max_bytes,
+                    "<=",
+                    file_bytes <= expect.max_bytes,
+                )
+            )
     tolerance = (
         expect.duration_tolerance_s
         if expect.duration_tolerance_s is not None
@@ -484,6 +617,111 @@ def _measure_checks(
         )
     if expect.require_audio:
         checks.append(_check("audio_stream", has_audio, True, "==", has_audio))
+    if has_audio and not expect.forbid_audio:
+        if expect.expected_acodec is not None:
+            checks.append(
+                _check(
+                    "acodec",
+                    probe.get("acodec"),
+                    expect.expected_acodec,
+                    "==",
+                    probe.get("acodec") == expect.expected_acodec,
+                )
+            )
+        if expect.expected_sample_rate is not None:
+            checks.append(
+                _check(
+                    "sample_rate",
+                    probe.get("sample_rate"),
+                    expect.expected_sample_rate,
+                    "==",
+                    probe.get("sample_rate") == expect.expected_sample_rate,
+                )
+            )
+        if expect.expected_channels is not None:
+            checks.append(
+                _check(
+                    "channels",
+                    probe.get("channels"),
+                    expect.expected_channels,
+                    "==",
+                    probe.get("channels") == expect.expected_channels,
+                )
+            )
+        raw_audio_dur = probe.get("audio_duration_s")
+        valid_audio_dur = (
+            isinstance(raw_audio_dur, (int, float))
+            and not isinstance(raw_audio_dur, bool)
+            and math.isfinite(float(raw_audio_dur))
+            and float(raw_audio_dur) > 0.0
+        )
+        if expect.max_av_delta_s is not None:
+            if not valid_audio_dur or video_dur <= 0.0:
+                checks.append(
+                    _check("av_duration_delta_s", None, expect.max_av_delta_s, "<=", False)
+                )
+            else:
+                audio_dur = float(raw_audio_dur)  # type: ignore[arg-type]
+                raw_vstart = probe.get("video_start_s")
+                raw_astart = probe.get("audio_start_s")
+                video_start_s = (
+                    float(raw_vstart)
+                    if isinstance(raw_vstart, (int, float))
+                    and not isinstance(raw_vstart, bool)
+                    and math.isfinite(float(raw_vstart))
+                    else 0.0
+                )
+                audio_start_s = (
+                    float(raw_astart)
+                    if isinstance(raw_astart, (int, float))
+                    and not isinstance(raw_astart, bool)
+                    and math.isfinite(float(raw_astart))
+                    else 0.0
+                )
+                dur_delta = abs(video_dur - audio_dur)
+                end_delta = abs((video_start_s + video_dur) - (audio_start_s + audio_dur))
+                av_delta = round(max(dur_delta, end_delta), 3)
+                checks.append(
+                    _check(
+                        "av_duration_delta_s",
+                        av_delta,
+                        expect.max_av_delta_s,
+                        "<=",
+                        av_delta <= expect.max_av_delta_s,
+                    )
+                )
+        if expect.max_silence_s is not None:
+            sil_dur = (
+                float(raw_audio_dur)  # type: ignore[arg-type]
+                if valid_audio_dur
+                else video_dur
+            )
+            sil_kwargs: dict[str, Any] = {
+                "min_duration_s": expect.max_silence_s,
+                "duration_s": sil_dur,
+                "start_s": float(probe.get("audio_start_s") or 0.0),
+            }
+            if expect.timeout_s != _TIMEOUT_S:
+                sil_kwargs["timeout_s"] = expect.timeout_s
+            sil = measure_audio_silence(path, ffmpeg_bin, **sil_kwargs)
+            if "error" in sil:
+                checks.append(
+                    _check("audio_silence_decode", sil["error"], "decodable", "==", False)
+                )
+            else:
+                sil_ok = (
+                    sil["silence_count"] == 0
+                    and sil["silence_longest_s"] < expect.max_silence_s
+                )
+                checks.append(
+                    _check(
+                        "silence_longest_s",
+                        sil["silence_longest_s"],
+                        expect.max_silence_s,
+                        "<",
+                        sil_ok,
+                    )
+                )
     if has_audio and expect.target_lufs is not None:
         loud = (
             measure_loudness(path, ffmpeg_bin)
@@ -543,22 +781,45 @@ def write_receipt(receipt: dict[str, Any], receipt_path: Path) -> Path:
 def verify_receipt(
     receipt_path: Path, *, expected_artifact: Path | None = None
 ) -> tuple[bool, list[str]]:
-    """Re-check a receipt: its own hash, and that the artifact on disk still matches it."""
+    """Re-check a receipt: verdict==PASS, its canonical hash, and matching artifact on disk."""
     problems: list[str] = []
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    rfd = -1
     try:
-        receipt = json.loads(Path(receipt_path).read_text(encoding="utf-8"))
+        rfd = os.open(os.fspath(Path(receipt_path)), open_flags)
+        rstat = os.fstat(rfd)
+        if not stat_mod.S_ISREG(rstat.st_mode):
+            return False, ["unreadable receipt: path is not a regular file"]
+        if rstat.st_size > MAX_RECEIPT_BYTES:
+            return False, [f"receipt exceeds {MAX_RECEIPT_BYTES} byte limit"]
+        with os.fdopen(rfd, "rb") as fh:
+            rfd = -1
+            raw_bytes = fh.read(MAX_RECEIPT_BYTES + 1)
+        if len(raw_bytes) > MAX_RECEIPT_BYTES:
+            return False, [f"receipt exceeds {MAX_RECEIPT_BYTES} byte limit"]
+        receipt = json.loads(raw_bytes.decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return False, [f"unreadable receipt: {exc}"]
+    finally:
+        if rfd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(rfd)
     if not isinstance(receipt, dict):
         return False, ["receipt JSON must be an object"]
     if receipt.get("schema") != RECEIPT_SCHEMA:
         problems.append("unknown receipt schema")
+    verdict = receipt.get("verdict")
+    if verdict != "PASS":
+        problems.append(f"receipt verdict is not PASS (got {verdict!r})")
     try:
         expected_receipt_sha = _canonical_sha256(receipt)
     except (TypeError, ValueError) as exc:
         problems.append(f"invalid receipt payload: {exc}")
     else:
-        if receipt.get("receipt_sha256") != expected_receipt_sha:
+        recorded_receipt_sha = receipt.get("receipt_sha256")
+        if not isinstance(recorded_receipt_sha, str) or not hmac.compare_digest(
+            recorded_receipt_sha, expected_receipt_sha
+        ):
             problems.append("receipt_sha256 mismatch (receipt was edited)")
     artifact = receipt.get("artifact")
     if not isinstance(artifact, dict):
@@ -571,19 +832,38 @@ def verify_receipt(
     artifact_path = Path(raw_artifact_path)
     if not artifact_path.is_absolute():
         problems.append("artifact path must be absolute")
+    afd = -1
     try:
         if expected_artifact is not None and artifact_path.resolve() != expected_artifact.resolve():
             problems.append("artifact path does not match expected artifact")
-        if not artifact_path.is_file():
+        try:
+            afd = os.open(os.fspath(artifact_path), open_flags)
+        except FileNotFoundError:
             problems.append("artifact missing")
             return not problems, problems
-        stat = artifact_path.stat()
-        actual_sha = sha256_file(artifact_path)
+        stat = os.fstat(afd)
+        if not stat_mod.S_ISREG(stat.st_mode):
+            problems.append("artifact is not a regular file")
+            return not problems, problems
+        digest = hashlib.sha256()
+        with os.fdopen(afd, "rb") as afh:
+            afd = -1
+            for chunk in iter(lambda: afh.read(1 << 20), b""):
+                digest.update(chunk)
+        actual_sha = digest.hexdigest()
     except (OSError, RuntimeError) as exc:
         problems.append(f"unreadable artifact: {exc}")
         return not problems, problems
+    finally:
+        if afd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(afd)
     expected_bytes = artifact.get("bytes")
-    if isinstance(expected_bytes, bool) or stat.st_size != expected_bytes:
+    if (
+        isinstance(expected_bytes, bool)
+        or not isinstance(expected_bytes, int)
+        or stat.st_size != expected_bytes
+    ):
         problems.append("artifact size mismatch (file changed after QA)")
     created_raw = receipt.get("created_utc")
     if not isinstance(created_raw, str):
@@ -599,6 +879,9 @@ def verify_receipt(
             actual_mtime = datetime.fromtimestamp(stat.st_mtime, UTC)
             if actual_mtime - created_dt > timedelta(seconds=1):
                 problems.append("artifact modified after QA receipt (mtime_utc > created_utc)")
-    if artifact.get("sha256") != actual_sha:
+    recorded_artifact_sha = artifact.get("sha256")
+    if not isinstance(recorded_artifact_sha, str) or not hmac.compare_digest(
+        recorded_artifact_sha, actual_sha
+    ):
         problems.append("artifact sha256 mismatch (file changed after QA)")
     return not problems, problems

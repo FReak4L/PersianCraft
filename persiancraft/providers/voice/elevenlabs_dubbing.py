@@ -149,10 +149,14 @@ class ElevenLabsDubbingV2Client:
         files = {"file": (filename, media_bytes, _guess_media_mime(filename))}
 
         if client is not None:
-            resp = await client.post(url, data=form_data, files=files, headers=headers)
+            resp = await client.post(
+                url, data=form_data, files=files, headers=headers, follow_redirects=False
+            )
         else:
-            async with httpx.AsyncClient(timeout=120.0) as owned_client:
-                resp = await owned_client.post(url, data=form_data, files=files, headers=headers)
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.post(
+                    url, data=form_data, files=files, headers=headers, follow_redirects=False
+                )
         resp.raise_for_status()
         body = resp.json()
         result = dict(body) if isinstance(body, dict) else {"response": body}
@@ -188,10 +192,12 @@ class ElevenLabsDubbingV2Client:
         payload = {"target_language": tgt, "model_id": DUBBING_MODEL_ID}
 
         if client is not None:
-            resp = await client.post(url, json=payload, headers=headers)
+            resp = await client.post(url, json=payload, headers=headers, follow_redirects=False)
         else:
-            async with httpx.AsyncClient(timeout=60.0) as owned_client:
-                resp = await owned_client.post(url, json=payload, headers=headers)
+            async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.post(
+                    url, json=payload, headers=headers, follow_redirects=False
+                )
         resp.raise_for_status()
         body = resp.json()
         result = dict(body) if isinstance(body, dict) else {"response": body}
@@ -215,10 +221,10 @@ class ElevenLabsDubbingV2Client:
         headers = {"xi-api-key": resolved_key, "Accept": "application/json"}
 
         if client is not None:
-            resp = await client.get(url, headers=headers)
+            resp = await client.get(url, headers=headers, follow_redirects=False)
         else:
-            async with httpx.AsyncClient(timeout=30.0) as owned_client:
-                resp = await owned_client.get(url, headers=headers)
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.get(url, headers=headers, follow_redirects=False)
         resp.raise_for_status()
         body = resp.json()
         result = dict(body) if isinstance(body, dict) else {"response": body}
@@ -287,10 +293,10 @@ class ElevenLabsDubbingV2Client:
         headers = {"xi-api-key": resolved_key, "Accept": "*/*"}
 
         if client is not None:
-            resp = await client.get(url, headers=headers)
+            resp = await client.get(url, headers=headers, follow_redirects=False)
         else:
-            async with httpx.AsyncClient(timeout=120.0) as owned_client:
-                resp = await owned_client.get(url, headers=headers)
+            async with httpx.AsyncClient(timeout=120.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.get(url, headers=headers, follow_redirects=False)
         resp.raise_for_status()
 
         return {

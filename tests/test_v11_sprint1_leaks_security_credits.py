@@ -340,8 +340,18 @@ async def test_runner_cancelled_error_releases_credits_and_media_fails_before_tt
             PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_cancel"),
             synthesizer=_cancelling_synth,
         )
-    # Reservation MUST be released back to 0 on CancelledError
-    assert container.ledger.daily_spent_or_reserved() == 0
+    # Hard Guardrail #3: post-dispatch CancelledError MUST transition RESERVED -> UNKNOWN_OUTCOME
+    # (never RELEASED) so billed cloud TTS spend is conservatively counted toward daily caps.
+    with container.db.read_connection() as conn:
+        cancel_rows = conn.execute(
+            "SELECT status, est_credits FROM credit_ledger WHERE project_id = ?",
+            ("proj_cancel",),
+        ).fetchall()
+    assert len(cancel_rows) >= 1
+    assert all(str(r["status"]) == "UNKNOWN_OUTCOME" for r in cancel_rows)
+    spent_after_cancel = container.ledger.daily_spent_or_reserved()
+    assert spent_after_cancel == sum(int(r["est_credits"]) for r in cancel_rows)
+    assert spent_after_cancel > 0
 
     # Invalid media fails BEFORE any paid TTS call or credit spend
     _seed_project(container, project_id="proj_bad_media_live", asset_refs=["vault/evil.exe"])
@@ -360,7 +370,7 @@ async def test_runner_cancelled_error_releases_credits_and_media_fails_before_tt
         )
     assert exc_info.value.code == "media_validation_failed"
     assert synth_called is False
-    assert container.ledger.daily_spent_or_reserved() == 0
+    assert container.ledger.daily_spent_or_reserved() == spent_after_cancel
 
     # _job_events capped at maxlen=256 and get_job_events returns a list
     run_events: list[dict[str, Any]] = []
