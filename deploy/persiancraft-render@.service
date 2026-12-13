@@ -9,7 +9,8 @@
 #   - User=persiancraft-render, Group=persiancraft-ipc
 #   - /var/lib/persiancraft/data   (0700, persiancraft-api only -> inaccessible)
 #   - /var/lib/persiancraft/assets (0750, read-only to persiancraft-ipc)
-#   - /var/lib/persiancraft/queue  (2770, setgid shared IPC for %i bundles/mp4)
+#   - /var/lib/persiancraft/queue/%i (job-scoped mount: empty RO tmpfs hides sibling jobs,
+#                                     BindPaths + ReadWritePaths exposes ONLY /queue/%i)
 #
 # Start per job (template unit; NEVER enabled at boot):
 #   systemctl start persiancraft-render@<job_id>.service
@@ -20,6 +21,7 @@
 Description=PersianCraft Studio Offline Render Worker (Job %i, Zero-Trust)
 Documentation=file:///opt/persiancraft/README.md
 After=persiancraft-api.service
+ConditionPathIsDirectory=/var/lib/persiancraft/queue/%i
 
 [Service]
 Type=oneshot
@@ -32,7 +34,8 @@ WorkingDirectory=/opt/persiancraft
 Environment=PERSIANCRAFT_ENV=production
 Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
 Environment=PERSIANCRAFT_CHROME_NO_SANDBOX=0
-Environment=PERSIANCRAFT_QUEUE_DIR=/var/lib/persiancraft/queue
+Environment=PERSIANCRAFT_DISABLE_DOTENV=true
+Environment=PERSIANCRAFT_QUEUE_DIR=/var/lib/persiancraft/queue/%i
 Environment=PERSIANCRAFT_ASSETS_ROOT=/var/lib/persiancraft/assets
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
@@ -62,7 +65,11 @@ PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
 ReadOnlyPaths=/var/lib/persiancraft/assets
-ReadWritePaths=/var/lib/persiancraft/queue
+# Enforce job-scoped filesystem authority: overlay queue/ with an empty read-only tmpfs so
+# sibling jobs are completely hidden, then bind-mount ONLY this instance's /queue/%i writable.
+TemporaryFileSystem=/var/lib/persiancraft/queue:ro
+BindPaths=/var/lib/persiancraft/queue/%i
+ReadWritePaths=/var/lib/persiancraft/queue/%i
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import shutil
@@ -1000,6 +1001,16 @@ async def test_runpod_comfy_batch_empty_ssrf_and_deadline(
             return httpx.Response(200, json=next(poll_returns))
         return httpx.Response(404)
 
+    start_png = b"\x89PNG\r\n\x1a\nSTART_FRAME_BYTES"
+    end_png = b"\x89PNG\r\n\x1a\nEND_FRAME_BYTES"
+
+    def _img_fetch_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/start.png":
+            return httpx.Response(200, content=start_png)
+        if request.url.path == "/end.png":
+            return httpx.Response(200, content=end_png)
+        return httpx.Response(404)
+
     client = httpx.AsyncClient(transport=httpx.MockTransport(_rp_handler))
     try:
         rp = RunpodComfyVideoProvider(
@@ -1007,6 +1018,7 @@ async def test_runpod_comfy_batch_empty_ssrf_and_deadline(
             cfg,
             http_client=client,
             resolver=lambda h: ["10.0.0.5"] if "private" in h else ["93.184.216.34"],
+            image_transport=httpx.MockTransport(_img_fetch_handler),
         )
         # estimate_l2 allows omitted workflow for hash-only /quote
         est = await rp.estimate_l2(VideoGenRequest(prompt="quote only", mode="t2v", duration_sec=5))
@@ -1064,6 +1076,8 @@ async def test_runpod_comfy_batch_empty_ssrf_and_deadline(
         )
         sent_input = sent_bodies[0]["input"]
         assert isinstance(sent_input["images"], list) and len(sent_input["images"]) == 2
+        assert base64.b64decode(sent_input["images"][0]["image"], validate=True) == start_png
+        assert base64.b64decode(sent_input["images"][1]["image"], validate=True) == end_png
         assert sent_input["image_url"] == "https://cdn.example.com/start.png"
         assert sent_input["tail_image_url"] == "https://cdn.example.com/end.png"
         assert sent_input["mode"] == "i2v"
@@ -1816,4 +1830,519 @@ async def test_stage4_jenca_ssrf_token_higgsfield_mixed_jobs_and_allowlist_brack
     # 4. Explicit transient poll error allowlist rejects permanent HTTP 405 immediately
     assert pb._is_transient_poll_error(RuntimeError("HTTP 405 Method Not Allowed")) is False
     assert pb._is_transient_poll_error(RuntimeError("HTTP 503 Service Unavailable")) is True
+
+
+# ---------------------------------------------------------------------------
+# PR #38 CodeRabbit Remediation Regressions (Arch-2, Arch-3, #9, #14-#26)
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_pr38_guard_dual_stack_fallback_higgsfield_legacy_poll_and_missing_child_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #38 #9, #14, #19: guard IPv6 candidate fallback, Higgsfield legacy poll & child status."""
+    from persiancraft.providers.video_gen.guard import download_video_ssrf_safe
+    from persiancraft.providers.video_gen.providers.higgsfield import (
+        _extract_higgsfield_raw_status,
+    )
+
+    # #9: download_video_ssrf_safe falls back from unreachable IPv4 to reachable IPv6
+    attempted_hosts: list[str] = []
+
+    def _v4_fail_v6_ok(request: httpx.Request) -> httpx.Response:
+        attempted_hosts.append(str(request.url.host))
+        if request.url.host == "93.184.216.34":
+            raise httpx.ConnectError("ipv4 blackholed", request=request)
+        return httpx.Response(200, content=_valid_mp4())
+
+    dl = await download_video_ssrf_safe(
+        "https://dual-cdn.example.com/clip.mp4",
+        tmp_path / "dual_ok.mp4",
+        resolver=lambda _h: ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"],
+        transport=httpx.MockTransport(_v4_fail_v6_ok),
+    )
+    assert dl["container"] == "mp4"
+    assert attempted_hosts == ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+
+    # #19: Higgsfield job set with a child missing status MUST stay nonterminal
+    assert _extract_higgsfield_raw_status(
+        {"jobs": [{"status": "completed"}, {"id": "child-2"}]}
+    ) == "running"
+    assert _extract_higgsfield_raw_status(
+        {"jobs": [{"status": "completed"}, {"status": ""}]}
+    ) == "running"
+    assert _extract_higgsfield_raw_status(
+        {"jobs": [{"status": "completed"}, {"status": "completed"}]}
+    ) == "completed"
+
+    # #14: Scoped legacy polling for pre-cutover platform.higgsfield.ai/v1/jobs/{id}
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf_id:hf_sec")
+    cfg = _settings(tmp_path / "hf_leg")
+    cat = load_video_providers_catalog(cfg)
+    polled_urls: list[str] = []
+
+    def _legacy_hf_handler(request: httpx.Request) -> httpx.Response:
+        polled_urls.append(str(request.url))
+        return httpx.Response(
+            200, json={"status": "completed", "video": {"url": "https://cdn.higgsfield.ai/ok.mp4"}}
+        )
+
+    c_hf = httpx.AsyncClient(transport=httpx.MockTransport(_legacy_hf_handler))
+    try:
+        hf = HiggsfieldVideoProvider(cat.providers["higgsfield"], cfg, http_client=c_hf)
+        leg_job = SubmittedJob(
+            provider_id="higgsfield",
+            remote_job_id="legacy-42",
+            poll_cursor={"status_url": "https://platform.higgsfield.ai/v1/jobs/legacy-42"},
+        )
+        res = await hf.poll_job(leg_job)
+        assert res.status == "succeeded"
+        assert polled_urls == ["https://platform.higgsfield.ai/v1/jobs/legacy-42"]
+
+        # Mismatched job ID or non-/v1/jobs path on legacy host MUST still be blocked
+        for bad_cursor in (
+            "https://platform.higgsfield.ai/v1/jobs/other-id",
+            "https://platform.higgsfield.ai/v1/admin",
+            "https://platform.higgsfield.ai/v1/jobs/legacy-42?x=1",
+        ):
+            with pytest.raises(SecurityViolationError):
+                await hf.poll_job(
+                    SubmittedJob(
+                        provider_id="higgsfield",
+                        remote_job_id="legacy-42",
+                        poll_cursor={"status_url": bad_cursor},
+                    )
+                )
+    finally:
+        await c_hf.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr38_routing_eligibility_cas_idempotency_and_v1_cutover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #38 #15, #17, #18 (Arch-3): implicit eligibility, idempotency_key, v1 cutover."""
+    from fastapi.testclient import TestClient
+
+    from persiancraft.api.app import create_app
+    from persiancraft.providers.video_gen.cas import (
+        VideoContentAddressableStore,
+        build_video_cas_input_fingerprint,
+        compute_legacy_video_cas_key_v1,
+    )
+    from persiancraft.providers.video_gen.router_policy import (
+        BeatRoutingCandidate,
+        route_manifest_beats,
+    )
+
+    cfg = _settings(tmp_path / "rt_cas")
+    cat = load_video_providers_catalog(cfg)
+    cas = VideoContentAddressableStore(tmp_path / "rt_cas" / "assets" / "video_cas")
+
+    # #15: Implicit incompatible shots (2s t2v, v2v, imageless i2v) route to fallback without
+    # consuming AI quota; compatible 5s t2v uses Fal; explicit provider is NEVER rerouted.
+    decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="imp_2s",
+                request=VideoGenRequest(prompt="short", mode="t2v", duration_sec=2.0),
+                requested_provider=None,
+            ),
+            BeatRoutingCandidate(
+                beat_id="imp_v2v",
+                request=VideoGenRequest(prompt="v2v", mode="v2v", duration_sec=5.0),
+                requested_provider=None,
+            ),
+            BeatRoutingCandidate(
+                beat_id="imp_5s_ok",
+                request=VideoGenRequest(prompt="ok", mode="t2v", duration_sec=5.0),
+                requested_provider=None,
+            ),
+            BeatRoutingCandidate(
+                beat_id="exp_2s_fal",
+                request=VideoGenRequest(prompt="explicit", mode="t2v", duration_sec=2.0),
+                requested_provider="fal",
+            ),
+        ],
+        policy=cat.routing_policy,
+        providers=cat.providers,
+        cas=cas,
+    )
+    by_id = {d.beat_id: d for d in decs}
+    assert by_id["imp_2s"].assigned_provider == "blender_local"
+    assert by_id["imp_2s"].consumes_ai_quota is False
+    assert by_id["imp_v2v"].assigned_provider == "blender_local"
+    assert by_id["imp_5s_ok"].assigned_provider == "fal"
+    assert by_id["imp_5s_ok"].consumes_ai_quota is True
+    assert by_id["exp_2s_fal"].assigned_provider == "fal"  # explicit NOT silently rerouted
+
+    # #17: provider_params.idempotency_key excluded from render identity
+    req_idem_1 = VideoGenRequest(
+        prompt="turbine", mode="t2v", duration_sec=5.0, seed=7,
+        provider_params={"idempotency_key": "req-1", "cfg_scale": 5},
+    )
+    req_idem_2 = VideoGenRequest(
+        prompt="turbine", mode="t2v", duration_sec=5.0, seed=7,
+        provider_params={"idempotency_key": "req-2", "cfg_scale": 5},
+    )
+    k1, _ = compute_video_cas_key(provider="higgsfield", model_id="m1", req=req_idem_1)
+    k2, _ = compute_video_cas_key(provider="higgsfield", model_id="m1", req=req_idem_2)
+    assert k1 == k2
+
+    # #18 (Arch-3): Verifiable v1 entry migrates cleanly at 0 cr; unverified v1 requires opt-in
+    clip_file = tmp_path / "legacy_clip.mp4"
+    clip_file.write_bytes(_valid_mp4())
+
+    req_ver = VideoGenRequest(prompt="verifiable legacy", mode="t2v", duration_sec=5.0, seed=11)
+    v1_ver, _ = compute_legacy_video_cas_key_v1(
+        provider="fal", model_id="fal-ai/kling-video/v2.1/master/text-to-video", req=req_ver
+    )
+    v2_ver, _ = compute_video_cas_key(
+        provider="fal", model_id="fal-ai/kling-video/v2.1/master/text-to-video", req=req_ver
+    )
+    assert v1_ver != v2_ver
+    cas.put_file(
+        v1_ver,
+        clip_file,
+        metadata={"provider": "fal", **build_video_cas_input_fingerprint(req_ver)},
+    )
+    mig_path, mig_status = cas.lookup_or_migrate_v1(
+        v2_ver,
+        legacy_v1_key=v1_ver,
+        expected_v2_inputs=build_video_cas_input_fingerprint(req_ver),
+    )
+    assert mig_path is not None and mig_status == "migrated_v1"
+    assert cas.lookup(v2_ver) is not None
+
+    # Unverified v1 entry (missing v2 fields) is NOT silently reused and blocks accidental spend
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_sec")
+    cfg_api = _settings(tmp_path / "v1_unver")
+    app = create_app(cfg_api)
+    with TestClient(app) as client:
+        req_unv = VideoGenRequest(prompt="unverified legacy", mode="t2v", duration_sec=5.0, seed=12)
+        v1_unv, _ = compute_legacy_video_cas_key_v1(
+            provider="fal", model_id="fal-ai/kling-video/v2.1/master/text-to-video", req=req_unv
+        )
+        app.state.container.video_cas.put_file(v1_unv, clip_file, metadata={"provider": "fal"})
+        q_resp = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "fal",
+                "check_cas": True,
+                "request": req_unv.model_dump(mode="json"),
+            },
+        )
+        assert q_resp.status_code == 200
+        q_body = q_resp.json()
+        assert q_body["cas_hit"] is False
+        assert q_body["legacy_cas_invalidation_required"] is True
+        assert q_body["legacy_cas_key"] == v1_unv
+
+        # plate_bridge blocks silent regeneration without allow_legacy_cas_regeneration=True
+        with pytest.raises(RuntimeError, match="allow_legacy_cas_regeneration"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "v1_block",
+                    "fps": 30,
+                    "resolution": [1080, 1920],
+                    "shots": [
+                        {
+                            "id": "s1",
+                            "duration_s": 5.0,
+                            "provider_id": "fal",
+                            "prompt": "unverified legacy",
+                            "seed": 12,
+                        }
+                    ],
+                },
+                app.state.container,
+                PlateBridgeOptions(
+                    project_id="proj-v1-block",
+                    output_dir=tmp_path / "out_v1_block",
+                    run_qa=False,
+                ),
+            )
+        assert (
+            app.state.container.ledger.project_spent_or_reserved(
+                "proj-v1-block", spend_category="video_gen"
+            )
+            == 0
+        )
+
+
+@pytest.mark.asyncio
+async def test_pr38_fal_unconfigured_release_jenca_bool_optin_and_no_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #38 #16, #24, #25: unconfigured Fal releases, Jenca strict bool True, >64 prep safe."""
+    # #16: Unconfigured implicit Fal shot releases credits cleanly (NOT UNKNOWN_OUTCOME)
+    for var in ("FAL_KEY", "PERSIANCRAFT_FAL_API_KEY", "CREDENTIALS_DIRECTORY"):
+        monkeypatch.delenv(var, raising=False)
+    cfg = _settings(tmp_path / "fal_unconf")
+    container = build_container(cfg)
+    try:
+        with pytest.raises(RuntimeError, match="not configured"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "fal_no_key",
+                    "fps": 30,
+                    "resolution": [1080, 1920],
+                    "shots": [{"id": "s1", "duration_s": 5.0, "prompt": "implicit fal no key"}],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-fal-unconf",
+                    output_dir=tmp_path / "out_fal_unconf",
+                    run_qa=False,
+                ),
+            )
+        with container.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                ("proj-fal-unconf",),
+            ).fetchall()
+        assert len(rows) == 1 and rows[0]["status"] == "RELEASED"
+    finally:
+        await container.aclose()
+
+    # #24: Jenca requires Boolean True (string "false" MUST stay disabled!)
+    monkeypatch.setenv("JENCA_API_KEY", "jenca_test_bool_key")
+    cfg_j = _settings(tmp_path / "jenca_bool")
+    cat_j = load_video_providers_catalog(cfg_j)
+    j_str_false_cfg = cat_j.providers["jenca"].model_copy(
+        update={"extra": {**cat_j.providers["jenca"].extra, "allow_unverified_contract": "false"}}
+    )
+    j_false = JencaVideoProvider(j_str_false_cfg, cfg_j)
+    assert j_false._contract_verified_or_opted_in() is False
+    l0_bad = j_false.probe_l0()
+    assert l0_bad.details["allow_unverified_contract"] is False
+    assert any("non-boolean" in w for w in l0_bad.warnings)
+    with pytest.raises(RuntimeError, match="allow_unverified_contract"):
+        await j_false.prepare_submission(VideoGenRequest(prompt="x", mode="t2v", duration_sec=3.0))
+
+    # #25: Opted-in Jenca prepared upload survives >64 concurrent preparations without re-upload
+    upload_calls = [0]
+    submitted_refs: list[list[str]] = []
+
+    def _jenca_many_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/media/upload":
+            upload_calls[0] += 1
+            return httpx.Response(200, json={"url": f"https://cdn.jenca.ai/u{upload_calls[0]}.png"})
+        if request.url.path == "/v1/jobs":
+            body = json.loads(request.content.decode("utf-8"))
+            submitted_refs.append(list(body.get("image_refs") or []))
+            return httpx.Response(202, json={"job_id": "jc-many-1"})
+        return httpx.Response(404)
+
+    j_true_cfg = cat_j.providers["jenca"].model_copy(
+        update={"extra": {**cat_j.providers["jenca"].extra, "allow_unverified_contract": True}}
+    )
+    img_path = tmp_path / "frame.png"
+    img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+    c_j = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_many_handler))
+    try:
+        j_ok = JencaVideoProvider(j_true_cfg, cfg_j, http_client=c_j)
+        req_first = VideoGenRequest(
+            prompt="first",
+            mode="i2v",
+            duration_sec=3.0,
+            conditioning=[
+                ConditioningInput(role="first_frame", ref=str(img_path), mime_type="image/png")
+            ],
+        )
+        prepared_first = await j_ok.prepare_submission(req_first)
+        assert upload_calls[0] == 1
+        # Prepare 70 other requests (> old 64-entry store limit)
+        for i in range(70):
+            await j_ok.prepare_submission(
+                VideoGenRequest(prompt=f"other {i}", mode="t2v", duration_sec=3.0)
+            )
+        # First prepared request MUST submit with its original uploaded ref & ZERO re-upload!
+        await j_ok.submit_job(prepared_first)
+        assert upload_calls[0] == 1
+        assert submitted_refs == [["https://cdn.jenca.ai/u1.png"]]
+    finally:
+        await c_j.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr38_plate_bridge_cancel_unknown_claim_race_exec_deadline_and_commit_reserved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #38 Arch-2, #20, #21, #22, #23: cancelled->UNKNOWN, post-prep claim, poll dl, settle."""
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf_id:hf_sec")
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_sec")
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp_key_late")
+    cfg = _settings(tmp_path / "pb_pr38")
+    container = build_container(cfg)
+    try:
+        # #20: Higgsfield "canceled" without billing evidence marks UNKNOWN_OUTCOME (NOT RELEASED)
+        hf = container.registry.get("higgsfield")
+        assert isinstance(hf, HiggsfieldVideoProvider)
+        c_hf_can = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    201,
+                    json={
+                        "request_id": "hf-can-1",
+                        "status_url": "https://api.higgsfield.ai/requests/hf-can-1/status",
+                    },
+                )
+                if r.method == "POST"
+                else httpx.Response(200, json={"status": "canceled"})
+            )
+        )
+        hf.set_http_client(c_hf_can, allow_in_test=True)
+        try:
+            with pytest.raises(RuntimeError, match="UNKNOWN_OUTCOME"):
+                await materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "hf_can",
+                        "fps": 30,
+                        "resolution": [1080, 1920],
+                        "shots": [
+                            {
+                                "id": "s_can",
+                                "duration_s": 5.0,
+                                "provider_id": "higgsfield",
+                                "prompt": "canceled job",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-hf-can",
+                        output_dir=tmp_path / "out_hf_can",
+                        run_qa=False,
+                        poll_base_s=0.005,
+                    ),
+                )
+            with container.db.read_connection() as conn:
+                st_can = conn.execute(
+                    "SELECT status FROM credit_ledger WHERE project_id = ?", ("proj-hf-can",)
+                ).fetchone()["status"]
+            assert st_can == "UNKNOWN_OUTCOME"
+        finally:
+            await c_hf_can.aclose()
+
+        # #21 (Arch-2): If reservation is taken out of RESERVED during prepare_submission,
+        # plate_bridge aborts BEFORE dispatch_started & sends ZERO submit_job calls!
+        fal = container.registry.get("fal")
+        assert isinstance(fal, FalVideoProvider)
+        fal_posts = [0]
+        c_fal_race = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: (
+                    fal_posts.__setitem__(0, fal_posts[0] + 1)
+                    or httpx.Response(202, json={"request_id": "should-never-post"})
+                )
+            )
+        )
+        fal.set_http_client(c_fal_race, allow_in_test=True)
+        orig_prep = fal.prepare_submission
+
+        async def _prep_that_loses_reservation(req: VideoGenRequest) -> VideoGenRequest:
+            res = await orig_prep(req)
+            with container.db.read_connection() as conn:
+                rid = conn.execute(
+                    "SELECT reservation_id FROM credit_ledger WHERE project_id = ?",
+                    ("proj-claim-race",),
+                ).fetchone()["reservation_id"]
+            container.ledger.mark_unknown_outcome(rid, reason="reaped_during_prep")
+            return res
+
+        monkeypatch.setattr(fal, "prepare_submission", _prep_that_loses_reservation)
+        try:
+            with pytest.raises(RuntimeError, match="no longer RESERVED"):
+                await materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "claim_race",
+                        "fps": 30,
+                        "resolution": [1080, 1920],
+                        "shots": [
+                            {
+                                "id": "s_race",
+                                "duration_s": 5.0,
+                                "provider_id": "fal",
+                                "prompt": "race claim",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-claim-race",
+                        output_dir=tmp_path / "out_claim_race",
+                        run_qa=False,
+                    ),
+                )
+            assert fal_posts[0] == 0
+        finally:
+            monkeypatch.setattr(fal, "prepare_submission", orig_prep)
+            await c_fal_race.aclose()
+
+        # #22: _poll_until_terminal applies execution_deadline_s to an in-flight slow poll_job
+        cancelled_late: list[str] = []
+        poll_step = [0]
+
+        class _LatePollTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/cancel/late-1"):
+                    cancelled_late.append("late-1")
+                    return httpx.Response(200, json={"status": "CANCELLED"})
+                poll_step[0] += 1
+                if poll_step[0] == 1:
+                    return httpx.Response(200, json={"status": "IN_PROGRESS"})
+                await asyncio.sleep(0.25)  # exceeds execution_deadline_s=0.05 mid-poll!
+                return httpx.Response(
+                    200, json={"status": "COMPLETED", "output": {"video_url": "https://cdn/v.mp4"}}
+                )
+
+        cat = load_video_providers_catalog(cfg)
+        rp_cfg = cat.providers["runpod_comfy"].model_copy(
+            update={"base_url": "https://api.runpod.ai/v2/ep-late"}
+        )
+        c_late = httpx.AsyncClient(transport=_LatePollTransport())
+        try:
+            rp_late = RunpodComfyVideoProvider(rp_cfg, cfg, http_client=c_late)
+            res_late = container.ledger.reserve_with_intent(
+                "proj-late-dl", "c" * 64, "runpod_comfy", "comfyui-wan22-l40s", 100
+            )
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="execution_deadline_s"):
+                await _poll_until_terminal(
+                    rp_late,
+                    SubmittedJob(
+                        provider_id="runpod_comfy",
+                        remote_job_id="late-1",
+                        poll_cursor={
+                            "status_url": "https://api.runpod.ai/v2/ep-late/status/late-1",
+                            "cancel_url": "https://api.runpod.ai/v2/ep-late/cancel/late-1",
+                            "execution_deadline_s": 0.05,
+                        },
+                    ),
+                    container=container,
+                    reservation_id=res_late,
+                    poll_timeout_s=5.0,
+                    poll_base_s=0.005,
+                    heartbeat_interval_s=10.0,
+                )
+            assert (time.monotonic() - t0) < 0.22
+            assert cancelled_late == ["late-1"]
+        finally:
+            await c_late.aclose()
+
+        # #23 (Arch-2): commit_reserved requires live RESERVED lease in the settlement tx;
+        # UNKNOWN_OUTCOME cannot be committed by live-download settlement!
+        from persiancraft.core.ledger import CreditGovernorError
+
+        res_settle = container.ledger.reserve_with_intent(
+            "proj-settle-lease", "e" * 64, "fal", "kling", 150
+        )
+        container.ledger.mark_unknown_outcome(res_settle, reason="lease_lost_before_commit")
+        with pytest.raises(CreditGovernorError, match="RESERVED"):
+            container.ledger.commit_reserved(res_settle, 150)
+        # Reconciliation via commit() remains separate and still works
+        container.ledger.commit(res_settle, 150)
+        assert container.ledger.get_reservation(res_settle)["status"] == "COMMITTED"  # type: ignore[index]
+    finally:
+        await container.aclose()
 

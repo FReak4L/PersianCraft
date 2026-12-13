@@ -7,14 +7,16 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, Field, SecretStr, model_validator
+from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, model_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
+    DotEnvSettingsSource,
     PydanticBaseSettingsSource,
     SecretsSettingsSource,
     SettingsConfigDict,
 )
+from pydantic_settings.sources import ENV_FILE_SENTINEL
 
 _CREDENTIAL_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 
@@ -25,6 +27,28 @@ _PROVIDER_API_KEY_FIELDS: dict[str, str] = {
     "higgsfield": "higgsfield_api_key",
     "runpod_comfy": "runpod_comfy_api_key",
 }
+
+_PROVIDER_DEFAULT_ENV_ALIASES: dict[str, frozenset[str]] = {
+    "jenca": frozenset({"PERSIANCRAFT_JENCA_API_KEY", "jenca_api_key", "JENCA_API_KEY"}),
+    "fal": frozenset({"PERSIANCRAFT_FAL_API_KEY", "fal_api_key", "FAL_KEY"}),
+    "wavespeed": frozenset(
+        {"PERSIANCRAFT_WAVESPEED_API_KEY", "wavespeed_api_key", "WAVESPEED_API_KEY"}
+    ),
+    "higgsfield": frozenset(
+        {"PERSIANCRAFT_HIGGSFIELD_API_KEY", "higgsfield_api_key", "HIGGSFIELD_API_KEY"}
+    ),
+    "runpod_comfy": frozenset(
+        {"PERSIANCRAFT_RUNPOD_COMFY_API_KEY", "runpod_comfy_api_key", "RUNPOD_API_KEY"}
+    ),
+}
+
+
+def _dotenv_disabled_by_env() -> bool:
+    return os.environ.get("PERSIANCRAFT_DISABLE_DOTENV", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
 
 class _SystemdCredentialsSettingsSource(SecretsSettingsSource):
@@ -60,6 +84,27 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    _resolved_env_file: Any = PrivateAttr(default=None)
+
+    def __init__(self, *args: Any, _env_file: Any = ENV_FILE_SENTINEL, **values: Any) -> None:
+        effective_env_file = _env_file
+        if effective_env_file is ENV_FILE_SENTINEL and _dotenv_disabled_by_env():
+            effective_env_file = None
+        try:
+            super().__init__(*args, _env_file=effective_env_file, **values)
+            self._resolved_env_file = (
+                self.model_config.get("env_file")
+                if effective_env_file is ENV_FILE_SENTINEL
+                else effective_env_file
+            )
+        except PermissionError:
+            if effective_env_file is not ENV_FILE_SENTINEL:
+                raise
+            # Systemd units mask legacy /opt/persiancraft/.env via InaccessiblePaths;
+            # retry cleanly without opening .env so env & LoadCredentialEncrypted take effect.
+            super().__init__(*args, _env_file=None, **values)
+            self._resolved_env_file = None
 
     app_name: str = "PersianCraft Studio"
     env: Literal["development", "production", "test"] = "development"
@@ -190,14 +235,51 @@ class Settings(BaseSettings):
     def resolved_backups_dir(self) -> Path:
         return self.backups_dir or (self.base_dir / "backups")
 
+    def _read_custom_dotenv_var(self, var_name: str) -> str | None:
+        env_file = self._resolved_env_file
+        if not env_file:
+            return None
+        try:
+            source = DotEnvSettingsSource(
+                self.__class__,
+                env_file=env_file,
+                env_file_encoding="utf-8",
+            )
+        except (OSError, PermissionError):
+            return None
+        raw = source.env_vars.get(var_name)
+        if raw is None:
+            raw = source.env_vars.get(var_name.lower())
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+        return None
+
     def get_provider_api_key(
         self,
         provider_id: str,
         env_var: str | None = None,
     ) -> str | None:
-        """Resolve a video-provider key from typed Settings fields (cred > init > env > .env)."""
-        _ = env_var
+        """Resolve a video-provider key (systemd cred > custom env_var / typed Settings > .env)."""
         normalized_id = provider_id.strip().lower()
+        cred_val = _read_systemd_credential(f"{normalized_id}_api_key")
+        if cred_val:
+            return cred_val
+
+        clean_env = env_var.strip() if isinstance(env_var, str) and env_var.strip() else None
+        default_aliases = _PROVIDER_DEFAULT_ENV_ALIASES.get(normalized_id, frozenset())
+        is_custom_env = clean_env is not None and clean_env not in default_aliases
+
+        if is_custom_env and clean_env is not None:
+            custom_cred = _read_systemd_credential(clean_env.lower())
+            if custom_cred:
+                return custom_cred
+            env_val = os.environ.get(clean_env)
+            if isinstance(env_val, str) and env_val.strip():
+                return env_val.strip()
+            dotenv_val = self._read_custom_dotenv_var(clean_env)
+            if dotenv_val:
+                return dotenv_val
+
         field_name = _PROVIDER_API_KEY_FIELDS.get(normalized_id)
         if field_name is not None:
             secret_val = getattr(self, field_name, None)
@@ -205,7 +287,7 @@ class Settings(BaseSettings):
                 cleaned = secret_val.get_secret_value().strip()
                 return cleaned or None
             return None
-        return _read_systemd_credential(f"{normalized_id}_api_key")
+        return None
 
     def get_elevenlabs_api_key(self) -> str | None:
         """Resolve ElevenLabs API key prioritizing systemd LoadCredentialEncrypted."""

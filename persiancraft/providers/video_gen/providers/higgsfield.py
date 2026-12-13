@@ -6,6 +6,7 @@ import time
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+from urllib.parse import urlparse
 
 from persiancraft.core.security import redact_secrets, sanitize_exception_message
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
@@ -76,20 +77,22 @@ def _extract_higgsfield_raw_status(body: dict[str, Any]) -> str:
     if isinstance(top, str) and top.strip():
         return top.strip().lower()
     jobs = body.get("jobs")
-    if isinstance(jobs, list):
-        statuses = [
-            str(item.get("status", "")).strip().lower()
-            for item in jobs
-            if isinstance(item, dict) and str(item.get("status", "")).strip()
-        ]
-        if statuses:
-            if any(s in {"failed", "error"} for s in statuses):
-                return "failed"
-            if any(s in {"canceled", "cancelled"} for s in statuses):
-                return "canceled"
-            if all(s in {"completed", "succeeded"} for s in statuses):
-                return "completed"
-            return next((s for s in statuses if s not in {"completed", "succeeded"}), "running")
+    if isinstance(jobs, list) and jobs:
+        statuses: list[str] = []
+        for item in jobs:
+            if isinstance(item, dict):
+                raw_child = item.get("status")
+                child_status = str(raw_child).strip().lower() if raw_child is not None else ""
+                statuses.append(child_status or "running")
+            else:
+                statuses.append("running")
+        if any(s in {"failed", "error"} for s in statuses):
+            return "failed"
+        if any(s in {"canceled", "cancelled"} for s in statuses):
+            return "canceled"
+        if all(s in {"completed", "succeeded"} for s in statuses):
+            return "completed"
+        return next((s for s in statuses if s not in {"completed", "succeeded"}), "running")
     return "queued"
 
 
@@ -313,18 +316,55 @@ class HiggsfieldVideoProvider(BaseVideoGenAdapter):
             model_id=model_path,
         )
 
+    def _is_scoped_legacy_poll_url(self, status_url: str, remote_job_id: str) -> bool:
+        """Allow pre-cutover `https://platform.higgsfield.ai/v1/jobs/{id}` cursors on poll only."""
+        allowlist = {h.lower().rstrip(".") for h in self._config.base_url_allowlist if h.strip()}
+        if "api.higgsfield.ai" not in allowlist:
+            return False
+        rid = remote_job_id.strip()
+        if (
+            not rid
+            or "/" in rid
+            or "\\" in rid
+            or ".." in rid
+            or any(c in rid for c in ("?", "#", "%", "\x00"))
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F for ch in rid)
+        ):
+            return False
+        parsed = urlparse(status_url)
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        host = (parsed.hostname or "").lower().rstrip(".")
+        return (
+            parsed.scheme.lower() == "https"
+            and parsed.username is None
+            and parsed.password is None
+            and "%" not in (parsed.netloc or "")
+            and port in {None, 443}
+            and host == "platform.higgsfield.ai"
+            and parsed.path == f"/v1/jobs/{rid}"
+            and not parsed.query
+            and not parsed.fragment
+        )
+
     async def poll_job(self, job: SubmittedJob) -> PollResult:
         """Poll Higgsfield job and explicitly inspect HTTP 200 JSON for `status == 'nsfw'`."""
         if not self.get_api_key():
             raise RuntimeError("Higgsfield API key is not configured")
-        status_url = str(
-            job.poll_cursor.get("status_url")
-            or f"{self._base_url()}/requests/{job.remote_job_id}/status"
-        ).strip()
+        cursor_url = str(job.poll_cursor.get("status_url") or "").strip()
+        status_url = cursor_url or f"{self._base_url()}/requests/{job.remote_job_id}/status"
+        extra_hosts = (
+            ("platform.higgsfield.ai",)
+            if cursor_url and self._is_scoped_legacy_poll_url(cursor_url, job.remote_job_id)
+            else ()
+        )
         resp = await self._request_control_plane(
             "GET",
             status_url,
             headers=self._auth_headers(),
+            extra_allowed_hosts=extra_hosts,
         )
         if resp.status_code not in {200, 202}:
             raise RuntimeError(f"Higgsfield poll_job failed with HTTP {resp.status_code}")

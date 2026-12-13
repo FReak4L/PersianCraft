@@ -16,7 +16,11 @@ from persiancraft.core.ledger import CreditGovernorError
 from persiancraft.core.plugins import PluginNotFoundError
 from persiancraft.core.security import SecurityViolationError, redact_secrets, redact_value
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
-from persiancraft.providers.video_gen.cas import compute_video_cas_key
+from persiancraft.providers.video_gen.cas import (
+    build_video_cas_input_fingerprint,
+    compute_legacy_video_cas_key_v1,
+    compute_video_cas_key,
+)
 from persiancraft.providers.video_gen.config import load_video_providers_catalog
 from persiancraft.providers.video_gen.models import (
     CostEstimate,
@@ -294,6 +298,23 @@ async def quote_video_request(
             if body.check_cas
             else None
         )
+        legacy_cas_unverified = False
+        legacy_v1_key: str | None = None
+        if cas_path is None and body.check_cas:
+            legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+                provider=adapter.config.id,
+                model_id=model_id,
+                req=body.request,
+                conditioning_sha256s=body.conditioning_sha256s,
+                workflow_hash=eff_wf_hash,
+            )
+            cas_path, cas_status = await asyncio.to_thread(
+                container.video_cas.lookup_or_migrate_v1,
+                cache_key,
+                legacy_v1_key=legacy_v1_key,
+                expected_v2_inputs=build_video_cas_input_fingerprint(body.request),
+            )
+            legacy_cas_unverified = cas_status == "legacy_v1_unverified"
         if cas_path is not None:
             estimate = CostEstimate(
                 provider_id=adapter.config.id,
@@ -315,14 +336,26 @@ async def quote_video_request(
             )
 
         estimate = await adapter.estimate_l2(body.request, live_estimate=body.live_estimate)
-        return redact_value(
-            {
-                "cas_hit": False,
-                "cas_key": cache_key,
-                "effective_seed": effective_seed,
-                "estimate": estimate.model_dump(mode="json"),
-            }
-        )
+        if legacy_cas_unverified and legacy_v1_key is not None:
+            estimate = estimate.model_copy(
+                update={
+                    "warnings": [
+                        *estimate.warnings,
+                        f"Unverified pre-v2 Video CAS entry '{legacy_v1_key}' exists on disk; "
+                        "explicit invalidation/regeneration required before paid dispatch",
+                    ]
+                }
+            )
+        payload_out: dict[str, Any] = {
+            "cas_hit": False,
+            "cas_key": cache_key,
+            "effective_seed": effective_seed,
+            "estimate": estimate.model_dump(mode="json"),
+        }
+        if legacy_cas_unverified and legacy_v1_key is not None:
+            payload_out["legacy_cas_invalidation_required"] = True
+            payload_out["legacy_cas_key"] = legacy_v1_key
+        return redact_value(payload_out)
     except SecurityViolationError as exc:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -432,6 +465,23 @@ async def quote_manifest_preflight(
                 if body.check_cas
                 else None
             )
+            beat_legacy_unverified = False
+            beat_legacy_key: str | None = None
+            if cas_path is None and body.check_cas:
+                beat_legacy_key, _ = compute_legacy_video_cas_key_v1(
+                    provider=adapter.config.id,
+                    model_id=model_id,
+                    req=item.request,
+                    conditioning_sha256s=item.conditioning_sha256s,
+                    workflow_hash=beat_wf_hashes[idx],
+                )
+                cas_path, beat_cas_status = await asyncio.to_thread(
+                    container.video_cas.lookup_or_migrate_v1,
+                    cache_key,
+                    legacy_v1_key=beat_legacy_key,
+                    expected_v2_inputs=build_video_cas_input_fingerprint(item.request),
+                )
+                beat_legacy_unverified = beat_cas_status == "legacy_v1_unverified"
             if cas_path is not None:
                 cas_hits += 1
                 beat_quotes.append(
@@ -491,6 +541,14 @@ async def quote_manifest_preflight(
                 "estimated_usd": str(est.estimated_usd),
                 "estimated_credits": reserved_credits,
                 **({"routing_reason": routing_reason} if routing_reason else {}),
+                **(
+                    {
+                        "legacy_cas_invalidation_required": True,
+                        "legacy_cas_key": beat_legacy_key,
+                    }
+                    if beat_legacy_unverified and beat_legacy_key is not None
+                    else {}
+                ),
             }
         )
 

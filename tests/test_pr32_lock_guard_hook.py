@@ -157,9 +157,87 @@ def test_pr32_hook_blocks_relative_subdir_symlinks_and_allows_safe_paths(tmp_pat
         "uv lock --check",
         "git diff --name-only -- pyproject.toml uv.lock",
         "cat pyproject.toml",
+        "pytest -q tests/test_pr32_lock_guard_hook.py",
+        "uvx ruff==0.17.7 check .",
+        "uvx ty==1.4.0 check persiancraft",
+        "node --check renderer/engine/cdp_pipe.mjs",
+        "rm tests/fixtures/pyproject.toml",
     ):
         ok_res = _run_hook(
             json.dumps({"tool_name": "Bash", "tool_input": {"command": safe_cmd}}),
             project_dir=tmp_path,
         )
         assert ok_res.returncode == 0, f"{safe_cmd} unexpectedly blocked: {ok_res.stderr}"
+
+
+def test_pr32_hook_blocks_directory_mutations_git_output_unclassified_and_cwd_relative(
+    tmp_path: Path,
+) -> None:
+    """PR #38 CodeRabbit regressions (#1-#4): dir mutations, git --output, unclassified, cwd."""
+    pkg = tmp_path / "persiancraft"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text('__version__ = "2.0.0"\n', encoding="utf-8")
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='x'\n", encoding="utf-8")
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+
+    # 1. Directory mutations affecting protected descendants MUST block
+    for dir_cmd in (
+        "rm -rf persiancraft",
+        "mv persiancraft persiancraft_bak",
+        "git rm -r persiancraft",
+        "rm -rf .",
+    ):
+        res = _run_hook(
+            json.dumps({"tool_name": "Bash", "tool_input": {"command": dir_cmd}}),
+            project_dir=tmp_path,
+        )
+        assert res.returncode == 2, f"{dir_cmd} should be blocked, got rc={res.returncode}"
+
+    # 2. Git output-producing options MUST NOT bypass via read-only early return
+    for git_out_cmd in (
+        "git diff --no-index --output=pyproject.toml before after",
+        "git diff --output pyproject.toml",
+        "git log --output=CHANGELOG.md -n 1",
+    ):
+        res = _run_hook(
+            json.dumps({"tool_name": "Bash", "tool_input": {"command": git_out_cmd}}),
+            project_dir=tmp_path,
+        )
+        assert res.returncode == 2, f"{git_out_cmd} should be blocked, got rc={res.returncode}"
+
+    # 3. Unclassified Bash commands MUST fail closed
+    for uncl_cmd in (
+        "python3 -c 'from pathlib import Path; Path(\"pyproject.toml\").unlink()'",
+        "bash -c 'rm pyproject.toml'",
+        "perl -e 'unlink \"uv.lock\"'",
+        "sed -n 'w pyproject.toml' README.md",
+    ):
+        res = _run_hook(
+            json.dumps({"tool_name": "Bash", "tool_input": {"command": uncl_cmd}}),
+            project_dir=tmp_path,
+        )
+        assert res.returncode == 2, f"{uncl_cmd} should be blocked, got rc={res.returncode}"
+
+    # 4. Bash cwd-relative targets resolve against cwd and root
+    for rel_cmd in ("printf x >> __init__.py", "rm __init__.py", "touch __init__.py"):
+        blocked = _run_hook(
+            json.dumps(
+                {"tool_name": "Bash", "cwd": str(pkg), "tool_input": {"command": rel_cmd}}
+            ),
+            project_dir=tmp_path,
+        )
+        assert blocked.returncode == 2, f"cwd=persiancraft {rel_cmd} should be blocked"
+
+    # Same relative target inside non-protected tests/ subdir is allowed
+    ok_tests = _run_hook(
+        json.dumps(
+            {
+                "tool_name": "Bash",
+                "cwd": str(tests_dir),
+                "tool_input": {"command": "printf x >> __init__.py"},
+            }
+        ),
+        project_dir=tmp_path,
+    )
+    assert ok_tests.returncode == 0, ok_tests.stderr

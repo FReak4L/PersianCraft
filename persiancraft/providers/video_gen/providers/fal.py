@@ -346,6 +346,12 @@ class FalVideoProvider(BaseVideoGenAdapter):
             )
         return fallback
 
+    async def prepare_submission(self, req: VideoGenRequest) -> VideoGenRequest:
+        """Validate Fal credentials, queue allowlist, and request BEFORE dispatch_started."""
+        await super().prepare_submission(req)
+        self._queue_base()
+        return req
+
     async def submit_job(self, req: VideoGenRequest) -> SubmittedJob:
         """Submit non-idempotent Fal queue POST and persist status_url/response_url in cursor."""
         if not self.get_api_key():

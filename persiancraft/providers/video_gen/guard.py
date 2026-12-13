@@ -131,96 +131,128 @@ async def download_video_ssrf_safe(
                     "Accept-Encoding": "identity",
                 }
                 sni_hostname = str(pinned["sni_hostname"])
+                raw_candidates = pinned.get("pinned_candidates")
+                candidates: list[dict[str, str]] = (
+                    list(raw_candidates)
+                    if isinstance(raw_candidates, list) and raw_candidates
+                    else [{"pinned_url": str(pinned["pinned_url"])}]
+                )
 
-                # Never carry CDN cookies across redirect hops (CWE-201).
-                client.cookies.clear()
-                async with client.stream(
-                    method="GET",
-                    url=str(pinned["pinned_url"]),
-                    headers=req_headers,
-                    extensions={"sni_hostname": sni_hostname},
-                ) as resp:
-                    if 300 <= resp.status_code < 400:
-                        if hop >= max_redirects:
-                            raise SecurityViolationError(
-                                f"SSRF blocked: exceeded max redirect hops ({max_redirects})"
-                            )
-                        location = (resp.headers.get("location") or "").strip()
-                        if not location:
-                            raise SecurityViolationError(
-                                "SSRF blocked: redirect response missing Location header"
-                            )
-                        # Always resolve against original URL (NEVER against pinned IP URL)
-                        next_url = urljoin(current_original_url, location)
-                        if urlparse(next_url).scheme.lower() != "https":
-                            raise SecurityViolationError(
-                                "SSRF blocked: redirect downgraded scheme for "
-                                f"'{redact_secrets(next_url)}'"
-                            )
-                        current_original_url = next_url
-                        continue
-
-                    if resp.status_code != 200:
-                        raise VideoDownloadError(
-                            f"CDN download failed with HTTP {resp.status_code} for "
-                            f"'{redact_secrets(current_original_url)}'",
-                            status_code=resp.status_code,
-                        )
-
-                    raw_encoding = (resp.headers.get("content-encoding") or "").strip().lower()
-                    if raw_encoding and raw_encoding != "identity":
-                        raise SecurityViolationError(
-                            f"Compressed Content-Encoding '{raw_encoding}' rejected on CDN download"
-                        )
-
-                    cl_raw = resp.headers.get("content-length")
-                    if cl_raw is not None:
-                        try:
-                            declared = int(cl_raw.strip())
-                        except ValueError:
-                            declared = -1
-                        if declared > max_bytes:
-                            raise SecurityViolationError(
-                                f"CDN Content-Length ({declared}) exceeds max_bytes ({max_bytes})"
-                            )
-
-                    hasher = hashlib.sha256()
-                    written = 0
-                    with part_path.open("wb") as fh:
-                        if resp.is_stream_consumed:
-                            raw_bytes = resp.content
-                            if len(raw_bytes) > max_bytes:
-                                raise SecurityViolationError(
-                                    f"CDN response exceeded max_bytes ({max_bytes})"
-                                )
-                            fh.write(raw_bytes)
-                            hasher.update(raw_bytes)
-                            written = len(raw_bytes)
-                        else:
-                            async for chunk in resp.aiter_raw(65536):
-                                if shutdown_event is not None and shutdown_event.is_set():
-                                    raise VideoDownloadError("Download aborted during shutdown")
-                                written += len(chunk)
-                                if written > max_bytes:
+                redirected = False
+                for cand_idx, candidate in enumerate(candidates):
+                    cand_url = str(candidate["pinned_url"])
+                    has_next_cand = cand_idx + 1 < len(candidates)
+                    headers_received = False
+                    # Never carry CDN cookies across redirect hops or candidate retries (CWE-201).
+                    client.cookies.clear()
+                    try:
+                        async with client.stream(
+                            method="GET",
+                            url=cand_url,
+                            headers=req_headers,
+                            extensions={"sni_hostname": sni_hostname},
+                        ) as resp:
+                            headers_received = True
+                            if 300 <= resp.status_code < 400:
+                                if hop >= max_redirects:
                                     raise SecurityViolationError(
-                                        f"CDN stream exceeded max_bytes ({max_bytes})"
+                                        "SSRF blocked: exceeded max redirect hops "
+                                        f"({max_redirects})"
                                     )
-                                fh.write(chunk)
-                                hasher.update(chunk)
+                                location = (resp.headers.get("location") or "").strip()
+                                if not location:
+                                    raise SecurityViolationError(
+                                        "SSRF blocked: redirect response missing Location header"
+                                    )
+                                # Always resolve against original URL (NEVER against pinned IP URL)
+                                next_url = urljoin(current_original_url, location)
+                                if urlparse(next_url).scheme.lower() != "https":
+                                    raise SecurityViolationError(
+                                        "SSRF blocked: redirect downgraded scheme for "
+                                        f"'{redact_secrets(next_url)}'"
+                                    )
+                                current_original_url = next_url
+                                redirected = True
+                                break
 
-                    if written == 0:
-                        raise SecurityViolationError("CDN response body was empty")
+                            if resp.status_code != 200:
+                                raise VideoDownloadError(
+                                    f"CDN download failed with HTTP {resp.status_code} for "
+                                    f"'{redact_secrets(current_original_url)}'",
+                                    status_code=resp.status_code,
+                                )
 
-                    container_fmt = detect_media_container(part_path)
-                    os.replace(part_path, dest)
-                    return {
-                        "path": dest,
-                        "bytes": written,
-                        "sha256": hasher.hexdigest(),
-                        "container": container_fmt,
-                        "final_url": redact_secrets(current_original_url),
-                        "redirects": hop,
-                    }
+                            raw_encoding = (
+                                (resp.headers.get("content-encoding") or "").strip().lower()
+                            )
+                            if raw_encoding and raw_encoding != "identity":
+                                raise SecurityViolationError(
+                                    f"Compressed Content-Encoding '{raw_encoding}' rejected on "
+                                    "CDN download"
+                                )
+
+                            cl_raw = resp.headers.get("content-length")
+                            if cl_raw is not None:
+                                try:
+                                    declared = int(cl_raw.strip())
+                                except ValueError:
+                                    declared = -1
+                                if declared > max_bytes:
+                                    raise SecurityViolationError(
+                                        f"CDN Content-Length ({declared}) exceeds "
+                                        f"max_bytes ({max_bytes})"
+                                    )
+
+                            hasher = hashlib.sha256()
+                            written = 0
+                            with part_path.open("wb") as fh:
+                                if resp.is_stream_consumed:
+                                    raw_bytes = resp.content
+                                    if len(raw_bytes) > max_bytes:
+                                        raise SecurityViolationError(
+                                            f"CDN response exceeded max_bytes ({max_bytes})"
+                                        )
+                                    fh.write(raw_bytes)
+                                    hasher.update(raw_bytes)
+                                    written = len(raw_bytes)
+                                else:
+                                    async for chunk in resp.aiter_raw(65536):
+                                        if shutdown_event is not None and shutdown_event.is_set():
+                                            raise VideoDownloadError(
+                                                "Download aborted during shutdown"
+                                            )
+                                        written += len(chunk)
+                                        if written > max_bytes:
+                                            raise SecurityViolationError(
+                                                f"CDN stream exceeded max_bytes ({max_bytes})"
+                                            )
+                                        fh.write(chunk)
+                                        hasher.update(chunk)
+
+                            if written == 0:
+                                raise SecurityViolationError("CDN response body was empty")
+
+                            container_fmt = detect_media_container(part_path)
+                            os.replace(part_path, dest)
+                            return {
+                                "path": dest,
+                                "bytes": written,
+                                "sha256": hasher.hexdigest(),
+                                "container": container_fmt,
+                                "final_url": redact_secrets(current_original_url),
+                                "redirects": hop,
+                            }
+                    except (httpx.ConnectError, httpx.ConnectTimeout, OSError):
+                        if not headers_received and has_next_cand:
+                            continue
+                        raise
+
+                if redirected:
+                    continue
+                raise SecurityViolationError(
+                    "No reachable pinned IP candidates for "
+                    f"'{redact_secrets(current_original_url)}'"
+                )
 
             raise SecurityViolationError("Redirect loop exhausted without 200 response")
     except BaseException:

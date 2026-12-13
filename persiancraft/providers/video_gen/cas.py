@@ -19,6 +19,29 @@ from typing import Any
 from persiancraft.providers.video_gen.models import ConditioningInput, VideoGenRequest
 
 _ALLOWED_VIDEO_EXTS: tuple[str, ...] = ("mp4", "webm", "mkv")
+_CAS_EXCLUDED_PROVIDER_PARAMS: frozenset[str] = frozenset({"workflow", "idempotency_key"})
+
+
+def extract_render_provider_params(provider_params: Mapping[str, Any]) -> dict[str, Any]:
+    """Return render-affecting provider_params, excluding workflow and transport-only metadata."""
+    return {
+        k: v
+        for k, v in provider_params.items()
+        if k not in _CAS_EXCLUDED_PROVIDER_PARAMS and not k.startswith("_")
+    }
+
+
+def build_video_cas_input_fingerprint(req: VideoGenRequest) -> dict[str, Any]:
+    """Return the v2 render-identity fields bound beyond legacy v1 Video CAS keys."""
+    audio_prompt_nfc = (
+        unicodedata.normalize("NFC", req.audio_prompt.strip()) if req.audio_prompt else ""
+    )
+    return {
+        "aspect_ratio": req.aspect_ratio.strip(),
+        "generate_audio": bool(req.generate_audio),
+        "audio_prompt_nfc": audio_prompt_nfc,
+        "provider_params": extract_render_provider_params(req.provider_params),
+    }
 
 
 def _format_jcs_float(val: float) -> str:
@@ -208,9 +231,7 @@ def compute_video_cas_key(
             duration_s_3dp=duration_s_3dp,
         )
     )
-    non_workflow_params = {
-        k: v for k, v in req.provider_params.items() if k != "workflow"
-    }
+    non_workflow_params = extract_render_provider_params(req.provider_params)
     canonical_obj = {
         "provider": provider,
         "model_id": model_id,
@@ -230,6 +251,61 @@ def compute_video_cas_key(
         "provider_params": non_workflow_params,
     }
     raw = _jcs_canonicalize(canonical_obj).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest(), effective_seed
+
+
+def compute_legacy_video_cas_key_v1(
+    *,
+    provider: str,
+    model_id: str,
+    req: VideoGenRequest,
+    conditioning_sha256s: Sequence[str] = (),
+    workflow_hash: str = "",
+) -> tuple[str, int]:
+    """Compute pre-V6 v1 Video CAS key solely for verified cutover detection & migration."""
+    prompt_nfc = unicodedata.normalize("NFC", req.prompt.strip())
+    neg_prompt_nfc = unicodedata.normalize("NFC", req.negative_prompt.strip())
+    duration_s_3dp = f"{req.duration_sec:.3f}"
+    effective_conditioning = (
+        [str(x) for x in conditioning_sha256s]
+        if conditioning_sha256s
+        else list(compute_conditioning_digests(req.conditioning, allow_local_files=False))
+    )
+    effective_seed = (
+        req.seed
+        if req.seed is not None
+        else derive_deterministic_seed(
+            provider=provider,
+            model_id=model_id,
+            mode=req.mode,
+            prompt_nfc=prompt_nfc,
+            neg_prompt_nfc=neg_prompt_nfc,
+            width=req.width,
+            height=req.height,
+            fps=req.fps,
+            duration_s_3dp=duration_s_3dp,
+        )
+    )
+    canonical_obj = {
+        "provider": provider,
+        "model_id": model_id,
+        "mode": req.mode,
+        "prompt_nfc": prompt_nfc,
+        "neg_prompt_nfc": neg_prompt_nfc,
+        "seed": effective_seed,
+        "width": int(req.width),
+        "height": int(req.height),
+        "fps": int(req.fps),
+        "duration_s_3dp": duration_s_3dp,
+        "conditioning_sha256s": effective_conditioning,
+        "workflow_hash": str(workflow_hash),
+    }
+    raw = json.dumps(
+        canonical_obj,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest(), effective_seed
 
 
@@ -325,6 +401,75 @@ class VideoContentAddressableStore:
         except (OSError, ValueError):
             return None
         return loaded if isinstance(loaded, dict) else None
+
+    @staticmethod
+    def _legacy_meta_matches_v2_inputs(
+        meta: Mapping[str, Any],
+        expected_v2_inputs: Mapping[str, Any],
+    ) -> bool:
+        """Return True iff legacy `.meta.json` explicitly records matching v2 render inputs."""
+        required = ("aspect_ratio", "generate_audio", "audio_prompt_nfc", "provider_params")
+        if any(field not in meta for field in required):
+            return False
+        raw_params = meta.get("provider_params")
+        if not isinstance(raw_params, Mapping):
+            return False
+        recorded = {
+            "aspect_ratio": str(meta["aspect_ratio"]).strip(),
+            "generate_audio": bool(meta["generate_audio"]),
+            "audio_prompt_nfc": unicodedata.normalize(
+                "NFC", str(meta["audio_prompt_nfc"]).strip()
+            ),
+            "provider_params": extract_render_provider_params(raw_params),
+        }
+        try:
+            return _jcs_canonicalize(recorded) == _jcs_canonicalize(dict(expected_v2_inputs))
+        except (TypeError, ValueError):
+            return False
+
+    def lookup_or_migrate_v1(
+        self,
+        cache_key: str,
+        *,
+        legacy_v1_key: str | None = None,
+        expected_v2_inputs: Mapping[str, Any] | None = None,
+    ) -> tuple[Path | None, str]:
+        """Look up v2 CAS key; migrate legacy v1 entry ONLY if its render inputs are verified.
+
+        Returns `(path, status)` where `status` is one of:
+        - `"v2_hit"`: found under canonical v2 key.
+        - `"migrated_v1"`: legacy v1 clip verified against `expected_v2_inputs` and promoted to v2.
+        - `"legacy_v1_unverified"`: legacy v1 clip exists on disk without verifiable v2 inputs;
+          NEVER silently reused so callers can require explicit invalidation/regeneration.
+        - `"miss"`: no matching v2 or v1 clip exists.
+        """
+        v2_hit = self.lookup(cache_key)
+        if v2_hit is not None:
+            return v2_hit, "v2_hit"
+        if not legacy_v1_key or legacy_v1_key == cache_key:
+            return None, "miss"
+        legacy_path = self.lookup(legacy_v1_key)
+        if legacy_path is None:
+            return None, "miss"
+        legacy_meta = self.read_metadata(legacy_v1_key) or {}
+        if expected_v2_inputs is not None and self._legacy_meta_matches_v2_inputs(
+            legacy_meta, expected_v2_inputs
+        ):
+            raw_ext = str(legacy_meta.get("ext") or legacy_path.suffix.lstrip(".") or "mp4")
+            migrated_meta = {
+                **legacy_meta,
+                **dict(expected_v2_inputs),
+                "cas_key_version": 2,
+                "migrated_from_v1_key": legacy_v1_key,
+            }
+            migrated_path = self.put_file(
+                cache_key,
+                legacy_path,
+                ext=raw_ext,
+                metadata=migrated_meta,
+            )
+            return migrated_path, "migrated_v1"
+        return None, "legacy_v1_unverified"
 
     def put_file(
         self,

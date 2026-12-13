@@ -455,6 +455,35 @@ class ContentAddressableStore:
                 continue
         return swept
 
+    def _reconcile_unregistered_shard_files(self, registered_keys: set[str]) -> int:
+        """Reclaim promoted shard files without a media_blobs row while holding LOCK_EX."""
+        reclaimed = 0
+        for entry in self.cas_dir.iterdir():
+            if (
+                not entry.is_dir()
+                or entry.is_symlink()
+                or len(entry.name) != 2
+                or any(c not in "0123456789abcdef" for c in entry.name)
+            ):
+                continue
+            for file_path in entry.iterdir():
+                name = file_path.name
+                if name.startswith(".tmp_") or file_path.is_symlink() or not file_path.is_file():
+                    continue
+                key_prefix = name.split(".", 1)[0]
+                if (
+                    not _SAFE_KEY_RE.match(key_prefix)
+                    or key_prefix[:2] != entry.name
+                    or key_prefix in registered_keys
+                ):
+                    continue
+                try:
+                    file_path.unlink(missing_ok=True)
+                    reclaimed += 1
+                except OSError:
+                    continue
+        return reclaimed
+
     def gc_unreferenced(
         self,
         max_age_days: int = 7,
@@ -463,7 +492,8 @@ class ContentAddressableStore:
     ) -> int:
         """Garbage-collect unpinned, unreferenced blobs older than `max_age_days` or over cap.
 
-        Also sweeps stale `.tmp_*` files older than 1 hour. Never deletes pinned blobs.
+        Also sweeps stale `.tmp_*` files older than 1 hour and reconciles promoted shard
+        files that lack a `media_blobs` registration under LOCK_EX. Never deletes pinned blobs.
         """
         if max_age_days < 0:
             raise ValueError("max_age_days must be >= 0")
@@ -536,6 +566,11 @@ class ContentAddressableStore:
                                 total_bytes = max(0, total_bytes - size_b)
                                 to_unlink.append((key, audio_path))
 
+                registered_keys = {
+                    str(r["sha256"])
+                    for r in conn.execute("SELECT sha256 FROM media_blobs").fetchall()
+                }
+
             for key, audio_path in to_unlink:
                 align_path, meta_path = self._sidecar_paths(key)
                 for file_path in (audio_path, align_path, meta_path):
@@ -543,5 +578,7 @@ class ContentAddressableStore:
                         file_path.unlink(missing_ok=True)
                     except OSError:
                         continue
+
+            self._reconcile_unregistered_shard_files(registered_keys)
 
             return len(to_unlink)

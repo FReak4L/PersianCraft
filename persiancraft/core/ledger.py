@@ -576,6 +576,25 @@ class CreditLedger:
         reservation_id = f"res_{uuid.uuid4().hex}"
         now = utc_now_iso()
         idem_key = idempotency_key or f"{project_id}:{short_provider}:{block_hash}"
+        lookup_keys: list[str] = [idem_key]
+        if idempotency_key is None:
+            raw_legacy_norm = (
+                provider_id
+                if provider_id.startswith(VIDEO_GEN_PROVIDER_PREFIX)
+                else f"{VIDEO_GEN_PROVIDER_PREFIX}{provider_id}"
+            )
+            raw_legacy_short = raw_legacy_norm[len(VIDEO_GEN_PROVIDER_PREFIX) :]
+            stripped_pid = provider_id.strip()
+            stripped_legacy_short = (
+                stripped_pid[len(VIDEO_GEN_PROVIDER_PREFIX) :].strip()
+                if stripped_pid.lower().startswith(VIDEO_GEN_PROVIDER_PREFIX)
+                else stripped_pid
+            )
+            for legacy_short in (raw_legacy_short, stripped_legacy_short):
+                if legacy_short:
+                    legacy_key = f"{project_id}:{legacy_short}:{block_hash}"
+                    if legacy_key not in lookup_keys:
+                        lookup_keys.append(legacy_key)
 
         with self.db.transaction(immediate=True) as conn:
             if self.settings.synthesis_kill_switch or self._is_db_kill_switch_active(conn):
@@ -615,17 +634,20 @@ class CreditLedger:
                     f"video_daily_credit_cap ({self.settings.video_daily_credit_cap})"
                 )
 
-            existing_step = conn.execute(
-                """
-                SELECT job_id, step_key, payload_json
+            placeholders = ", ".join("?" for _ in lookup_keys)
+            existing_steps = conn.execute(
+                f"""
+                SELECT job_id, step_key, idempotency_key, payload_json
                 FROM job_steps
-                WHERE idempotency_key = ?
-                """,
-                (idem_key,),
-            ).fetchone()
-            if existing_step is not None:
+                WHERE idempotency_key IN ({placeholders})
+                """,  # noqa: S608
+                tuple(lookup_keys),
+            ).fetchall()
+            released_to_archive: list[tuple[str, str, str, str]] = []
+            for existing_step in existing_steps:
                 existing_job_id = str(existing_step["job_id"])
                 existing_step_key = str(existing_step["step_key"])
+                matched_idem_key = str(existing_step["idempotency_key"])
                 existing_res_id = (
                     existing_job_id[3:]
                     if existing_job_id.startswith("vg:")
@@ -647,23 +669,29 @@ class CreditLedger:
                     str(existing_ledger["status"]) if existing_ledger is not None else "UNKNOWN"
                 )
                 if existing_status == "RELEASED":
-                    # Preserve prior audit record under an archived idempotency key so
-                    # a verified retry after an unbilled failure/release can proceed.
-                    archived_key = f"{idem_key}:released:{existing_res_id}"
-                    conn.execute(
-                        """
-                        UPDATE job_steps
-                        SET idempotency_key = ?
-                        WHERE job_id = ? AND step_key = ?
-                        """,
-                        (archived_key, existing_job_id, existing_step_key),
+                    released_to_archive.append(
+                        (matched_idem_key, existing_res_id, existing_job_id, existing_step_key)
                     )
                 else:
                     raise CreditGovernorError(
-                        f"Existing intent for idempotency_key '{idem_key}' "
+                        f"Existing intent for idempotency_key '{matched_idem_key}' "
                         f"(reservation '{existing_res_id}', status='{existing_status}') "
                         "prevents duplicate dispatch; reconcile before retrying"
                     )
+            for matched_idem_key, existing_res_id, existing_job_id, existing_step_key in (
+                released_to_archive
+            ):
+                # Preserve prior audit record under an archived idempotency key so
+                # a verified retry after an unbilled failure/release can proceed.
+                archived_key = f"{matched_idem_key}:released:{existing_res_id}"
+                conn.execute(
+                    """
+                    UPDATE job_steps
+                    SET idempotency_key = ?
+                    WHERE job_id = ? AND step_key = ?
+                    """,
+                    (archived_key, existing_job_id, existing_step_key),
+                )
 
             conn.execute(
                 """
@@ -824,6 +852,101 @@ class CreditLedger:
                     ),
                 )
             return True
+
+    def claim_reserved_dispatch(
+        self,
+        reservation_id: str,
+        *,
+        step_key: str = "intent",
+    ) -> bool:
+        """Atomically verify RESERVED status & refresh heartbeat right before provider submit."""
+        now = utc_now_iso()
+        job_id = f"vg:{reservation_id}"
+        with self.db.transaction(immediate=True) as conn:
+            ledger_row = conn.execute(
+                "SELECT status FROM credit_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if ledger_row is None or str(ledger_row["status"]) != "RESERVED":
+                return False
+            step_rows = conn.execute(
+                "SELECT step_key, payload_json FROM job_steps WHERE job_id = ? AND step_key = ?",
+                (job_id, step_key),
+            ).fetchall()
+            if not step_rows:
+                step_rows = conn.execute(
+                    "SELECT step_key, payload_json FROM job_steps WHERE job_id = ? AND stage = ?",
+                    (job_id, VIDEO_GEN_INTENT_STAGE),
+                ).fetchall()
+            if not step_rows:
+                return False
+            for row in step_rows:
+                try:
+                    payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+                except ValueError:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                payload["heartbeat_at"] = now
+                payload["dispatch_claimed_at"] = now
+                payload["status"] = "DISPATCH_CLAIMED"
+                conn.execute(
+                    """
+                    UPDATE job_steps
+                    SET payload_json = ?, updated_at = ?
+                    WHERE job_id = ? AND step_key = ?
+                    """,
+                    (
+                        json.dumps(payload, sort_keys=True, ensure_ascii=False),
+                        now,
+                        job_id,
+                        str(row["step_key"]),
+                    ),
+                )
+            return True
+
+    def commit_reserved(self, reservation_id: str, actual_credits: int) -> None:
+        """Atomically settle a live-download reservation ONLY if it is still `RESERVED`.
+
+        Unlike `commit()` (which also settles `UNKNOWN_OUTCOME` rows during reconciliation),
+        live download settlement MUST fail closed if the reservation lost its `RESERVED` lease.
+        """
+        if actual_credits < 0:
+            raise ValueError("actual_credits must be non-negative")
+        now = utc_now_iso()
+        with self.db.transaction(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT status FROM credit_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if row is None:
+                raise CreditGovernorError(f"Reservation '{reservation_id}' not found")
+            current_status = str(row["status"])
+            if current_status != "RESERVED":
+                raise CreditGovernorError(
+                    f"Cannot settle live download for reservation '{reservation_id}' in state "
+                    f"'{current_status}' (requires live 'RESERVED' lease)"
+                )
+            cur = conn.execute(
+                """
+                UPDATE credit_ledger
+                SET status = 'COMMITTED', actual_credits = ?, updated_at = ?
+                WHERE reservation_id = ?
+                  AND status = 'RESERVED'
+                """,
+                (actual_credits, now, reservation_id),
+            )
+            if cur.rowcount != 1:
+                raise CreditGovernorError(
+                    f"Reservation '{reservation_id}' lost RESERVED lease during settlement"
+                )
+            self._update_intent_step_status(
+                conn,
+                reservation_id,
+                status="COMMITTED",
+                now_iso=now,
+                extra={"actual_credits": actual_credits},
+            )
 
     def mark_unknown_outcome(
         self,

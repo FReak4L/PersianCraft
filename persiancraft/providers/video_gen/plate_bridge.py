@@ -46,7 +46,9 @@ from persiancraft.providers.render.plate_mux import (
 )
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
 from persiancraft.providers.video_gen.cas import (
+    build_video_cas_input_fingerprint,
     compute_conditioning_digests,
+    compute_legacy_video_cas_key_v1,
     compute_video_cas_key,
 )
 from persiancraft.providers.video_gen.config import (
@@ -245,6 +247,7 @@ class PlateBridgeOptions:
     heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
     ffmpeg_bin: str | None = None
     ffprobe_bin: str | None = None
+    allow_legacy_cas_regeneration: bool = False
 
 
 def _build_shot_request(
@@ -379,27 +382,30 @@ async def _poll_until_terminal(
             )
 
     while True:
-        remaining = deadline - time.monotonic()
+        now_pre = time.monotonic()
+        remaining = deadline - now_pre
         if remaining <= 0:
             raise TimeoutError(
                 f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
                 f"exceeded poll timeout ({poll_timeout_s}s)"
             )
+        active_timeout = remaining
+        if running_started is not None and execution_deadline_s is not None:
+            exec_remaining = execution_deadline_s - (now_pre - running_started)
+            if exec_remaining <= 0:
+                await _cancel_best_effort()
+                raise TimeoutError(
+                    f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                    f"exceeded execution_deadline_s ({execution_deadline_s}s)"
+                )
+            active_timeout = min(active_timeout, exec_remaining)
 
         try:
-            result = await asyncio.wait_for(adapter.poll_job(job), timeout=remaining)
+            result = await asyncio.wait_for(adapter.poll_job(job), timeout=active_timeout)
         except Exception as exc:
             if not _is_transient_poll_error(exc):
                 raise
             now = time.monotonic()
-            remaining_after = deadline - now
-            if remaining_after <= 0:
-                raise TimeoutError(
-                    f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
-                    f"exceeded poll timeout ({poll_timeout_s}s); "
-                    f"last poll error: {sanitize_exception_message(exc)}"
-                ) from exc
-            await _maybe_refresh_heartbeat(now)
             if (
                 running_started is not None
                 and execution_deadline_s is not None
@@ -410,6 +416,14 @@ async def _poll_until_terminal(
                     f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
                     f"exceeded execution_deadline_s ({execution_deadline_s}s)"
                 ) from exc
+            remaining_after = deadline - now
+            if remaining_after <= 0:
+                raise TimeoutError(
+                    f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                    f"exceeded poll timeout ({poll_timeout_s}s); "
+                    f"last poll error: {sanitize_exception_message(exc)}"
+                ) from exc
+            await _maybe_refresh_heartbeat(now)
             if (
                 running_started is None
                 and queue_deadline_s is not None
@@ -434,6 +448,16 @@ async def _poll_until_terminal(
             continue
 
         now = time.monotonic()
+        if (
+            running_started is not None
+            and execution_deadline_s is not None
+            and (now - running_started) >= execution_deadline_s
+        ):
+            await _cancel_best_effort()
+            raise TimeoutError(
+                f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                f"exceeded execution_deadline_s ({execution_deadline_s}s)"
+            )
         if now > deadline:
             raise TimeoutError(
                 f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
@@ -604,16 +628,30 @@ async def _recover_staged_clip_to_cas(
     workflow_hash: str,
     container: StudioContainer,
     loop: asyncio.AbstractEventLoop,
+    legacy_v1_key: str | None = None,
+    expected_v2_inputs: Mapping[str, Any] | None = None,
 ) -> Path | None:
     """Promote a settled (COMMITTED) durable staged download into CAS if present."""
     recovered = await loop.run_in_executor(
         container.videogen_db_executor,
         functools.partial(_find_recoverable_staged_clip, staging_dir, cas_key, container),
     )
+    recovered_from_v1 = False
+    if recovered is None and legacy_v1_key and legacy_v1_key != cas_key and expected_v2_inputs:
+        v1_rec = await loop.run_in_executor(
+            container.videogen_db_executor,
+            functools.partial(_find_recoverable_staged_clip, staging_dir, legacy_v1_key, container),
+        )
+        if v1_rec is not None and container.video_cas._legacy_meta_matches_v2_inputs(
+            v1_rec[4], expected_v2_inputs
+        ):
+            recovered = v1_rec
+            recovered_from_v1 = True
     if recovered is None:
         return None
     staged_file, sidecar_path, staged_res_id, staged_ext, sidecar_meta = recovered
     merged_meta: dict[str, Any] = {
+        "cas_key_version": 2,
         "provider": provider_id,
         "model_id": model_id,
         "billing_mode": "paid_cloud",
@@ -621,12 +659,16 @@ async def _recover_staged_clip_to_cas(
         "effective_seed": effective_seed,
         "workflow_hash": workflow_hash,
     }
+    if expected_v2_inputs:
+        merged_meta.update(dict(expected_v2_inputs))
     merged_meta.update(sidecar_meta)
     merged_meta["provider"] = str(merged_meta.get("provider") or provider_id)
     merged_meta["model_id"] = str(merged_meta.get("model_id") or model_id)
     merged_meta["billing_mode"] = "paid_cloud"
     merged_meta["reservation_id"] = staged_res_id
     merged_meta["recovered_from_staging"] = True
+    if recovered_from_v1 and legacy_v1_key:
+        merged_meta["migrated_from_v1_key"] = legacy_v1_key
     cached = container.video_cas.put_file(
         cas_key,
         staged_file,
@@ -665,9 +707,22 @@ async def _pre_recover_settled_staged_clips(
             conditioning_sha256s=cand.conditioning_sha256s,
             workflow_hash=cand.workflow_hash,
         )
+        legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+            provider=target_id,
+            model_id=model_id,
+            req=cand.request,
+            conditioning_sha256s=cand.conditioning_sha256s,
+            workflow_hash=cand.workflow_hash,
+        )
+        v2_inputs = build_video_cas_input_fingerprint(cand.request)
         key_lock = container.video_cas.get_key_lock(paid_cas_key)
         async with key_lock:
-            if container.video_cas.lookup(paid_cas_key) is not None:
+            existing, _ = container.video_cas.lookup_or_migrate_v1(
+                paid_cas_key,
+                legacy_v1_key=legacy_v1_key,
+                expected_v2_inputs=v2_inputs,
+            )
+            if existing is not None:
                 continue
             await _recover_staged_clip_to_cas(
                 staging_dir=staging_dir,
@@ -678,6 +733,8 @@ async def _pre_recover_settled_staged_clips(
                 workflow_hash=cand.workflow_hash,
                 container=container,
                 loop=loop,
+                legacy_v1_key=legacy_v1_key,
+                expected_v2_inputs=v2_inputs,
             )
 
 
@@ -809,9 +866,21 @@ async def materialize_shot_manifest_plates(
         shot_error: str | None = None
 
         # 1. Zero-cost Video CAS lookup (bypasses CreditLedger & kill-switch completely)
+        legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+            provider=adapter.config.id,
+            model_id=resolved_model_id,
+            req=req,
+            conditioning_sha256s=cond_digests,
+            workflow_hash=wf_hash,
+        )
+        v2_inputs = build_video_cas_input_fingerprint(req)
         key_lock = container.video_cas.get_key_lock(effective_cas_key)
         async with key_lock:
-            cached = container.video_cas.lookup(effective_cas_key)
+            cached, cas_lookup_status = container.video_cas.lookup_or_migrate_v1(
+                effective_cas_key,
+                legacy_v1_key=legacy_v1_key,
+                expected_v2_inputs=v2_inputs,
+            )
             if cached is None and adapter.config.billing_mode == "paid_cloud":
                 # Recover durable settled download if an earlier CAS publish failed after commit
                 cached = await _recover_staged_clip_to_cas(
@@ -823,6 +892,19 @@ async def materialize_shot_manifest_plates(
                     workflow_hash=wf_hash,
                     container=container,
                     loop=loop,
+                    legacy_v1_key=legacy_v1_key,
+                    expected_v2_inputs=v2_inputs,
+                )
+            if (
+                cached is None
+                and cas_lookup_status == "legacy_v1_unverified"
+                and adapter.config.billing_mode == "paid_cloud"
+                and not options.allow_legacy_cas_regeneration
+            ):
+                raise RuntimeError(
+                    f"Unverified pre-v2 Video CAS entry '{legacy_v1_key}' exists for shot "
+                    f"'{dec.beat_id}'; migrate verified metadata or explicitly set "
+                    "allow_legacy_cas_regeneration=True before incurring paid generation"
                 )
             if cached is not None:
                 cas_hit = True
@@ -898,10 +980,25 @@ async def materialize_shot_manifest_plates(
                             f"(status={res_row.get('status') if res_row else 'missing'}); "
                             "aborting dispatch"
                         )
-                    # Run pre-dispatch preparation (e.g. local asset upload) BEFORE dispatch_started
-                    # so preparation failures release credits cleanly instead of UNKNOWN_OUTCOME.
+                    # Run pre-dispatch preparation (e.g. local asset upload / credential check)
+                    # BEFORE dispatch_started so failures release credits cleanly.
                     prepared_req = await adapter.prepare_submission(submit_req)
                     async with bulkheads.jobs:
+                        # Atomically re-verify & claim RESERVED lease AFTER preparation and
+                        # bulkhead wait, immediately before starting paid provider work.
+                        claimed = await loop.run_in_executor(
+                            container.videogen_db_executor,
+                            functools.partial(
+                                container.ledger.claim_reserved_dispatch,
+                                reservation_id,
+                            ),
+                        )
+                        if not claimed:
+                            ledger_finalized = True
+                            raise RuntimeError(
+                                f"Reservation '{reservation_id}' is no longer RESERVED after "
+                                "preparation/bulkhead wait; aborting dispatch"
+                            )
                         dispatch_started = True
                         submitted = await adapter.submit_job(prepared_req)
                     await loop.run_in_executor(
@@ -931,22 +1028,32 @@ async def materialize_shot_manifest_plates(
                     )
 
                     if poll_res.status != "succeeded":
-                        if reported_credits is not None:
+                        confirmed_zero_spend = (
+                            poll_res.actual_cost_usd is not None
+                            and poll_res.actual_cost_usd == Decimal("0")
+                        )
+                        if reported_credits is not None or (
+                            poll_res.status == "cancelled" and not confirmed_zero_spend
+                        ):
+                            reason_str = (
+                                f"terminal_{poll_res.status}_with_reported_cost:"
+                                f"{poll_res.actual_cost_usd}"
+                                if reported_credits is not None
+                                else "terminal_cancelled_without_zero_spend_evidence"
+                            )
                             await _record_unknown_outcome_shielded(
                                 container,
                                 reservation_id,
-                                reason=(
-                                    f"terminal_{poll_res.status}_with_reported_cost:"
-                                    f"{poll_res.actual_cost_usd}"
-                                ),
+                                reason=reason_str,
                                 remote_job_id=submitted.remote_job_id,
                                 reported_credits=reported_credits,
                             )
                             ledger_finalized = True
                             raise RuntimeError(
                                 f"Cloud video job '{submitted.remote_job_id}' ended with status "
-                                f"'{poll_res.status}' but reported actual_cost_usd="
-                                f"{poll_res.actual_cost_usd}; marked UNKNOWN_OUTCOME"
+                                f"'{poll_res.status}' without confirmed zero spend "
+                                f"(actual_cost_usd={poll_res.actual_cost_usd}); "
+                                "marked UNKNOWN_OUTCOME"
                             )
                         await loop.run_in_executor(
                             container.videogen_db_executor,
@@ -1055,6 +1162,7 @@ async def materialize_shot_manifest_plates(
                         else est_credits
                     )
                     cas_metadata: dict[str, Any] = {
+                        "cas_key_version": 2,
                         "provider": adapter.config.id,
                         "model_id": resolved_model_id,
                         "billing_mode": "paid_cloud",
@@ -1064,6 +1172,7 @@ async def materialize_shot_manifest_plates(
                         "effective_seed": eff_seed,
                         "workflow_hash": wf_hash,
                         "container": dl_container,
+                        **v2_inputs,
                     }
                     # Preserve verified download + full CAS metadata sidecar in UUID-safe staging
                     # BEFORE commit so CAS publish failures recover full provenance at 0 submits.
@@ -1076,11 +1185,15 @@ async def materialize_shot_manifest_plates(
                     os.replace(dl_tmp, durable_staged)
                     _write_staged_sidecar_atomic(durable_staged_meta, cas_metadata)
 
-                    # Commit settlement BEFORE publishing into CAS so no clip becomes reusable
-                    # without committed accounting and provenance metadata.
+                    # Atomically require live RESERVED lease & settle BEFORE publishing into CAS
+                    # (keeps UNKNOWN_OUTCOME reconciliation strictly separate from live settlement).
                     commit_fut = loop.run_in_executor(
                         container.videogen_db_executor,
-                        functools.partial(container.ledger.commit, reservation_id, actual_credits),
+                        functools.partial(
+                            container.ledger.commit_reserved,
+                            reservation_id,
+                            actual_credits,
+                        ),
                     )
                     await asyncio.shield(commit_fut)
                     ledger_finalized = True

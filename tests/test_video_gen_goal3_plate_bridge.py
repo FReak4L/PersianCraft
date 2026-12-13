@@ -1535,14 +1535,14 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         jenca.set_http_client(c_cc, allow_in_test=True)  # type: ignore[attr-defined]
         commit_started = threading.Event()
         commit_gate = threading.Event()
-        real_commit = container.ledger.commit
+        real_commit_reserved = container.ledger.commit_reserved
 
-        def _blocking_commit(res_id: str, credits: int) -> None:
+        def _blocking_commit_reserved(res_id: str, credits: int) -> None:
             commit_started.set()
             commit_gate.wait(timeout=5.0)
-            real_commit(res_id, credits)
+            real_commit_reserved(res_id, credits)
 
-        monkeypatch.setattr(container.ledger, "commit", _blocking_commit)
+        monkeypatch.setattr(container.ledger, "commit_reserved", _blocking_commit_reserved)
         cc_manifest = {
             "subject_id": "cc_sub",
             "fps": 30,
@@ -1578,7 +1578,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         commit_gate.set()
         if pb._RETAINED_CLEANUP_TASKS:
             await asyncio.gather(*list(pb._RETAINED_CLEANUP_TASKS))
-        monkeypatch.setattr(container.ledger, "commit", real_commit)
+        monkeypatch.setattr(container.ledger, "commit_reserved", real_commit_reserved)
         # Durable staged clip MUST still exist and retry MUST recover with 0 extra submits!
         assert list((tmp_path / "out_cc" / ".videogen_staging").glob("*.mp4"))
         res_cc_retry = await materialize_shot_manifest_plates(

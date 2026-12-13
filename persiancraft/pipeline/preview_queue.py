@@ -33,7 +33,11 @@ from persiancraft.core.container import (
     ProjectNotFoundError,
     StudioContainer,
 )
-from persiancraft.core.domain import AspectRatio, ProjectSpecV1
+from persiancraft.core.domain import (
+    AspectRatio,
+    ProjectSpecV1,
+    validate_stored_project_json,
+)
 from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.pipeline.runner import ModularPipelineRunner, PipelineExecutionError
 from persiancraft.providers.render.cdp_ffmpeg import compute_beat_midpoint_timestamps
@@ -1119,7 +1123,7 @@ class PreviewQueueWorker:
             if expected_spec_digest is not None:
                 raise ProjectNotFoundError(project_id)
         else:
-            current_spec = ProjectSpecV1.model_validate_json(project_row["spec_json"])
+            current_spec = validate_stored_project_json(project_row["spec_json"])
             current_spec_digest = compute_project_revision_digest(current_spec)
             if expected_spec_digest is not None and current_spec_digest != expected_spec_digest:
                 raise PreviewQueueError(

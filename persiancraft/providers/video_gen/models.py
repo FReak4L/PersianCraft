@@ -7,7 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, PrivateAttr, field_validator
 
 VideoGenMode = Literal["t2v", "i2v", "v2v", "flf2v", "extend"]
 BillingMode = Literal["free_local", "paid_cloud"]
@@ -51,6 +51,7 @@ class VideoGenRequest(BaseModel):
     audio_prompt: str | None = Field(default=None, max_length=1000)
     webhook_url: str | None = Field(default=None, max_length=2048)
     provider_params: dict[str, Any] = Field(default_factory=dict)
+    _prepared_context: Any = PrivateAttr(default=None)
 
 
 class ProbeResult(BaseModel):

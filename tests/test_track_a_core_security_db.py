@@ -1127,3 +1127,300 @@ async def test_stage4_dns_shutdown_drains_inflight_and_connect_timeout_ipv6_fall
     assert "setfacl -d -m g:persiancraft-ipc:rwx /var/lib/persiancraft/queue" in api_unit
     assert isinstance(concurrent.futures.Future(), concurrent.futures.Future)
 
+
+# ----------------------------------------------------------------------
+# PR #38 CodeRabbit Remediation Regressions (Arch-1, Arch-4, #5-#8, #10-#13)
+# ----------------------------------------------------------------------
+def test_pr38_systemd_job_scoped_queue_group_consistency_and_dotenv_masking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Arch-1, #6, #7: job-scoped render queue mount, valid group, masked .env startup."""
+    api_unit = DEPLOY_DIR / "persiancraft-api.service"
+    render_unit = DEPLOY_DIR / "persiancraft-render@.service"
+    api_text = api_unit.read_text(encoding="utf-8")
+    api_svc = _parse_unit_sections(api_unit)["Service"]
+    render_sections = _parse_unit_sections(render_unit)
+    render_unit_sec = render_sections["Unit"]
+    render_svc = render_sections["Service"]
+
+    # Arch-1: render unit enforces job-scoped mount authority, not broad /queue RW
+    assert render_unit_sec["ConditionPathIsDirectory"] == ["/var/lib/persiancraft/queue/%i"]
+    assert render_svc["TemporaryFileSystem"] == ["/var/lib/persiancraft/queue:ro"]
+    assert render_svc["BindPaths"] == ["/var/lib/persiancraft/queue/%i"]
+    assert render_svc["ReadWritePaths"] == ["/var/lib/persiancraft/queue/%i"]
+    assert "/var/lib/persiancraft/queue" not in render_svc["ReadWritePaths"]
+
+    # #6: API unit provisioning never references non-existent group `persiancraft-api`
+    assert "-g persiancraft-api" not in api_text
+    assert ":persiancraft-api" not in api_text
+    assert "-m 0700 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/data" in api_text
+    assert (
+        "-m 0700 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/backups" in api_text
+    )
+
+    # #7: API unit sets PERSIANCRAFT_DISABLE_DOTENV=true & cutover documents removing .env
+    assert "PERSIANCRAFT_DISABLE_DOTENV=true" in " ".join(api_svc.get("Environment", []))
+    assert "remove or relocate legacy .env" in api_text
+
+    # Settings() MUST start cleanly without opening .env when PERSIANCRAFT_DISABLE_DOTENV=true
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env").write_text("PERSIANCRAFT_PORT=9999\n", encoding="utf-8")
+    monkeypatch.setenv("PERSIANCRAFT_DISABLE_DOTENV", "true")
+    monkeypatch.setenv("PERSIANCRAFT_ENV", "test")
+    cfg_disabled = Settings()
+    assert cfg_disabled.port == 8765  # .env ignored completely
+
+    # Even without PERSIANCRAFT_DISABLE_DOTENV, a PermissionError on masked .env MUST NOT crash
+    monkeypatch.delenv("PERSIANCRAFT_DISABLE_DOTENV", raising=False)
+    from pydantic_settings import DotEnvSettingsSource
+
+    orig_read = DotEnvSettingsSource._read_env_files
+
+    def _masked_dotenv_read(self: Any) -> dict[str, Any]:
+        if self.env_file == ".env":
+            raise PermissionError(13, "Permission denied", ".env")
+        return orig_read(self)
+
+    monkeypatch.setattr(DotEnvSettingsSource, "_read_env_files", _masked_dotenv_read)
+    cfg_masked = Settings()
+    assert cfg_masked.env == "test"
+
+
+def test_pr38_settings_custom_api_key_env_and_cred_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #38 #5: honor non-default configured api_key_env while keeping systemd creds first."""
+    for var in ("CREDENTIALS_DIRECTORY", "FAL_KEY", "PERSIANCRAFT_FAL_API_KEY", "CUSTOM_FAL_KEY"):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv("CUSTOM_FAL_KEY", "custom_env_fal_secret")
+    cfg = _isolated_settings(tmp_path)
+    assert cfg.get_provider_api_key("fal") is None
+    assert cfg.get_provider_api_key("fal", env_var="CUSTOM_FAL_KEY") == "custom_env_fal_secret"
+
+    # Systemd credential still beats custom api_key_env
+    cred_dir = tmp_path / "creds_custom"
+    cred_dir.mkdir()
+    (cred_dir / "fal_api_key").write_text("systemd_fal_wins\n", encoding="utf-8")
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
+    assert cfg.get_provider_api_key("fal", env_var="CUSTOM_FAL_KEY") == "systemd_fal_wins"
+
+
+@pytest.mark.asyncio
+async def test_pr38_dns_cancels_queued_work_when_last_waiter_leaves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #38 #8: cancel unstarted queued DNS work on last-waiter timeout; keep shared active."""
+    shutdown_dns_executor(wait=True)
+    release_blockers = threading.Event()
+    started_hosts: list[str] = []
+    started_lock = threading.Lock()
+    all_blockers_in = threading.Event()
+    blocker_count = [0]
+
+    def _fake_getaddrinfo(
+        host: str, port: int, *args: Any, **kwargs: Any
+    ) -> list[tuple[Any, ...]]:
+        with started_lock:
+            started_hosts.append(host)
+            if host.startswith("busy"):
+                blocker_count[0] += 1
+                if blocker_count[0] == security_mod._DNS_EXECUTOR_MAX_WORKERS:
+                    all_blockers_in.set()
+        if host.startswith("busy"):
+            release_blockers.wait(timeout=3.0)
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+    try:
+        # Saturate all 8 DNS worker threads
+        busy_tasks = [
+            asyncio.create_task(security_mod._resolve_default_dns_async(f"busy{i}.example", 443))
+            for i in range(security_mod._DNS_EXECUTOR_MAX_WORKERS)
+        ]
+        await asyncio.to_thread(all_blockers_in.wait, 2.0)
+        assert all_blockers_in.is_set()
+
+        # Queue a single-waiter lookup and time it out BEFORE it starts -> MUST be cancelled
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                security_mod._resolve_default_dns_async("abandoned.example", 443),
+                timeout=0.03,
+            )
+
+        # Queue a two-waiter lookup; time out waiter 1 while waiter 2 stays active -> MUST survive
+        shared_w1 = asyncio.create_task(
+            security_mod._resolve_default_dns_async("shared.example", 443)
+        )
+        shared_w2 = asyncio.create_task(
+            security_mod._resolve_default_dns_async("shared.example", 443)
+        )
+        await asyncio.sleep(0.02)
+        shared_w1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await shared_w1
+
+        # Release busy workers -> shared.example resolves, abandoned.example NEVER ran!
+        release_blockers.set()
+        assert await asyncio.wait_for(shared_w2, timeout=2.0) == ["93.184.216.34"]
+        await asyncio.gather(*busy_tasks)
+        assert "shared.example" in started_hosts
+        assert "abandoned.example" not in started_hosts
+    finally:
+        release_blockers.set()
+        shutdown_dns_executor(wait=True)
+
+
+def test_pr38_ledger_migration3_legacy_provider_and_idempotency_compat(tmp_path: Path) -> None:
+    """PR #38 #10 & #11: migration 3 normalizes VIDEO_GEN:fal; legacy idem keys block repeats."""
+    cfg = _isolated_settings(tmp_path, video_budget_enabled=True)
+    db = Database(cfg.resolved_db_path())
+    ledger = CreditLedger(db, cfg)
+    try:
+        # Simulate pre-v3 DB with legacy uppercase VIDEO_GEN:fal row & legacy p:FAL:h intent
+        db.rollback_paired_migration(3, MIGRATIONS_DIR)
+        assert db.get_schema_version() == 2
+        now = datetime.now(UTC).isoformat()
+        with db.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO credit_ledger(
+                    reservation_id, project_id, block_hash, provider, model_id,
+                    est_credits, actual_credits, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'COMMITTED', ?, ?)
+                """,
+                ("res_leg_1", "p_up", "h_leg", "VIDEO_GEN:fal", "m1", 250, 250, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO credit_ledger(
+                    reservation_id, project_id, block_hash, provider, model_id,
+                    est_credits, actual_credits, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'RESERVED', ?, ?)
+                """,
+                ("res_idem_old", "p_idem", "h_same", "video_gen:FAL", "m1", 10, now, now),
+            )
+            conn.execute(
+                """
+                INSERT INTO job_steps(
+                    job_id, step_key, stage, idempotency_key, payload_json, updated_at
+                ) VALUES (?, 'intent', ?, ?, ?, ?)
+                """,
+                (
+                    "vg:res_idem_old",
+                    VIDEO_GEN_INTENT_STAGE,
+                    "p_idem:FAL:h_same",
+                    json.dumps({"reservation_id": "res_idem_old", "status": "DISPATCH_IN_FLIGHT"}),
+                    now,
+                ),
+            )
+
+        # Apply Migration 3 -> VIDEO_GEN:fal normalized to video_gen:fal and stays in video quota
+        db.apply_paired_migration(3, MIGRATIONS_DIR)
+        assert ledger.project_spent_or_reserved("p_up", spend_category="video_gen") == 250
+        assert ledger.project_spent_or_reserved("p_up", spend_category="audio_llm") == 0
+
+        # #11: repeat call with "FAL" sees legacy key "p_idem:FAL:h_same" & blocks duplicate!
+        from persiancraft.core.ledger import CreditGovernorError
+
+        with pytest.raises(CreditGovernorError, match="p_idem:FAL:h_same"):
+            ledger.reserve_with_intent("p_idem", "h_same", "FAL", "m1", 10)
+
+        # Once legacy reservation is RELEASED, retry archives legacy key & writes canonical key
+        ledger.release("res_idem_old")
+        new_res = ledger.reserve_with_intent("p_idem", "h_same", "FAL", "m1", 10)
+        assert new_res != "res_idem_old"
+        steps = db.get_job_steps(f"vg:{new_res}")
+        assert steps[0]["idempotency_key"] == "p_idem:fal:h_same"
+    finally:
+        db.close_all()
+
+
+def test_pr38_legacy_beat_id_readable_and_cas_gc_reclaims_unregistered_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #38 #12 (Arch-4) & #13: stored legacy beat IDs open; CAS GC reclaims failed promos."""
+    from fastapi.testclient import TestClient
+
+    from persiancraft.api.app import create_app
+
+    cfg = _isolated_settings(tmp_path)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        container = app.state.container
+        # 1. Insert a pre-upgrade stored project with legacy space-containing beat ID "beat 2"
+        legacy_spec = {
+            "schema_version": "1.0",
+            "project_meta": {"id": "proj_legacy_beats", "title": "Legacy Beats"},
+            "beats": [
+                {
+                    "id": "beat 2",
+                    "index": 0,
+                    "is_hook": True,
+                    "display_text": "سلام",
+                    "tts_text": "سلام",
+                    "target_duration_ms": 2000,
+                }
+            ],
+        }
+        container.db.upsert_project(
+            project_id="proj_legacy_beats",
+            title="Legacy Beats",
+            status="DRAFT",
+            spec_json=json.dumps(legacy_spec),
+        )
+        # List, GET, compose, and lint all succeed preserving "beat 2"
+        r_list = client.get("/api/v1/projects")
+        assert r_list.status_code == 200 and r_list.json()["count"] == 1
+        r_get = client.get("/api/v1/projects/proj_legacy_beats")
+        assert r_get.status_code == 200
+        assert r_get.json()["project"]["beats"][0]["id"] == "beat 2"
+        r_comp = client.post("/api/v1/projects/proj_legacy_beats/compose")
+        assert r_comp.status_code == 200
+
+        # New PUT input with "beat 2" MUST still be rejected with HTTP 422
+        r_put = client.put("/api/v1/projects/proj_new_bad", json={
+            **legacy_spec,
+            "project_meta": {"id": "proj_new_bad", "title": "Bad New"},
+        })
+        assert r_put.status_code == 422
+
+        # Stored path-traversal beat ID MUST still be rejected even on stored read
+        traversal_spec = {
+            **legacy_spec,
+            "project_meta": {"id": "proj_trav", "title": "Traversal"},
+            "beats": [{**legacy_spec["beats"][0], "id": "../etc/passwd"}],
+        }
+        container.db.upsert_project(
+            project_id="proj_trav",
+            title="Traversal",
+            status="DRAFT",
+            spec_json=json.dumps(traversal_spec),
+        )
+        assert client.get("/api/v1/projects/proj_trav").status_code == 422
+
+        # 2. #13: CAS GC under LOCK_EX reclaims unregistered promoted files from failed DB upsert
+        cas = container.cas
+        orphan_key = "d" * 64
+        monkeypatch.setattr(
+            container.db,
+            "upsert_media_blob",
+            lambda **_kw: (_ for _ in ()).throw(RuntimeError("db write fail")),
+        )
+        with pytest.raises(RuntimeError, match="db write fail"):
+            cas.put_atomic(orphan_key, b"fLaC_unregistered" * 20, {}, {}, ext="flac", pinned=False)
+        monkeypatch.undo()
+        shard = cas._shard_dir(orphan_key)
+        assert (shard / f"{orphan_key}.flac").is_file()
+        assert (shard / f"{orphan_key}.alignment.json").is_file()
+        assert (shard / f"{orphan_key}.meta.json").is_file()
+
+        # Registered key survives; unregistered orphan + both sidecars are reclaimed by GC!
+        valid_key = "c" * 64
+        cas.put_atomic(valid_key, b"fLaC_valid", {}, {}, ext="flac", pinned=True)
+        cas.gc_unreferenced(max_age_days=30, max_total_bytes=1024)
+        assert not (shard / f"{orphan_key}.flac").exists()
+        assert not (shard / f"{orphan_key}.alignment.json").exists()
+        assert not (shard / f"{orphan_key}.meta.json").exists()
+        assert cas.has(valid_key) is True
+

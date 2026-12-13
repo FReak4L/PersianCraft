@@ -2,17 +2,22 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import time
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
+
+import httpx
 
 from persiancraft.core.security import (
     SecurityViolationError,
     redact_secrets,
     sanitize_exception_message,
+    ssrf_safe_fetch,
     validate_external_url,
 )
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
@@ -31,7 +36,14 @@ RUNPOD_QUEUE_DEADLINE_S: int = 300
 RUNPOD_MIN_EXECUTION_DEADLINE_S: int = 600
 RUNPOD_MAX_EXECUTION_DEADLINE_S: int = 900
 RUNPOD_POLL_CAP_S: float = 20.0
+RUNPOD_MAX_CONDITIONING_IMAGE_BYTES: int = 5 * 1024 * 1024
+RUNPOD_MAX_TOTAL_CONDITIONING_BYTES: int = 6 * 1024 * 1024
 _HTTPS_ONLY_PORTS: frozenset[int] = frozenset({443})
+_EXT_BY_IMAGE_MIME: dict[str, str] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+}
 _GLOBAL_BATCH_KEYS: frozenset[str] = frozenset(
     {"batch_size", "num_samples", "num_videos", "batch_count"}
 )
@@ -98,6 +110,14 @@ def validate_comfyui_workflow_single_batch(workflow: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+@dataclass(frozen=True)
+class _PreparedRunpodSubmission:
+    """Call-owned base64 conditioning images fetched via ssrf_safe_fetch before dispatch."""
+
+    owner: RunpodComfyVideoProvider
+    worker_images: tuple[dict[str, str], ...]
+
+
 class RunpodComfyVideoProvider(BaseVideoGenAdapter):
     """RunPod serverless ComfyUI adapter with strict single-batch workflow guard & 15m TTL."""
 
@@ -105,10 +125,13 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         self,
         *args: Any,
         resolver: Callable[[str], Iterable[str]] | None = None,
+        image_transport: httpx.AsyncBaseTransport | None = None,
         **kwargs: Any,
     ) -> None:
+        self._allow_image_network_in_test = bool(kwargs.get("allow_network_in_test", False))
         super().__init__(*args, **kwargs)
         self._url_resolver = resolver
+        self._image_transport = image_transport
 
     def _auth_headers(self) -> dict[str, str]:
         api_key = self.get_api_key()
@@ -193,11 +216,72 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
                     allowed_ports=_HTTPS_ONLY_PORTS,
                 )
 
+    async def _fetch_conditioning_images_b64(self, req: VideoGenRequest) -> list[dict[str, str]]:
+        """Fetch HTTPS image conditioning via SSRF-pinned fetch and encode as base64 for worker."""
+        worker_images: list[dict[str, str]] = []
+        total_raw_bytes = 0
+        for idx, cond in enumerate(req.conditioning):
+            if cond.role not in {"first_frame", "reference_image", "last_frame"}:
+                continue
+            if (
+                self._settings.env == "test"
+                and self._image_transport is None
+                and not self._allow_image_network_in_test
+            ):
+                raise RuntimeError(
+                    "Outbound conditioning image fetch disabled in test mode for "
+                    f"provider '{self._config.id}' (pass image_transport in tests)"
+                )
+            remaining_budget = RUNPOD_MAX_TOTAL_CONDITIONING_BYTES - total_raw_bytes
+            if remaining_budget < 1:
+                raise SecurityViolationError(
+                    "RunPod conditioning images exceed total payload byte limit "
+                    f"({RUNPOD_MAX_TOTAL_CONDITIONING_BYTES} bytes)"
+                )
+            per_image_cap = min(RUNPOD_MAX_CONDITIONING_IMAGE_BYTES, remaining_budget)
+            resp = await ssrf_safe_fetch(
+                cond.ref,
+                method="GET",
+                timeout=self._timeout_profile.submit_read_s,
+                max_bytes=per_image_cap,
+                resolver=self._url_resolver,
+                transport=self._image_transport,
+                allowed_ports=_HTTPS_ONLY_PORTS,
+            )
+            if int(resp["status_code"]) != 200:
+                raise RuntimeError(
+                    f"RunPod conditioning image fetch failed with HTTP {resp['status_code']} "
+                    f"for '{redact_secrets(cond.ref)}'"
+                )
+            raw_bytes = resp["content"]
+            if not isinstance(raw_bytes, (bytes, bytearray)) or not raw_bytes:
+                raise RuntimeError(
+                    f"RunPod conditioning image response was empty for '{redact_secrets(cond.ref)}'"
+                )
+            total_raw_bytes += len(raw_bytes)
+            if total_raw_bytes > RUNPOD_MAX_TOTAL_CONDITIONING_BYTES:
+                raise SecurityViolationError(
+                    "RunPod conditioning images exceed total payload byte limit "
+                    f"({RUNPOD_MAX_TOTAL_CONDITIONING_BYTES} bytes)"
+                )
+            ext = _EXT_BY_IMAGE_MIME.get(cond.mime_type.lower(), "png")
+            b64_image = base64.b64encode(bytes(raw_bytes)).decode("ascii")
+            worker_images.append({"name": f"{cond.role}_{idx}.{ext}", "image": b64_image})
+        return worker_images
+
     async def prepare_submission(self, req: VideoGenRequest) -> VideoGenRequest:
-        """Enforce non-empty workflow & endpoint config BEFORE dispatch_started = True."""
+        """Validate credentials, workflow, endpoint & fetch base64 images BEFORE dispatch."""
+        if not self.get_api_key():
+            raise RuntimeError("RunPod API key is not configured")
         self._endpoint_base()
         self.validate_request(req, require_workflow=True)
-        return req
+        worker_images = await self._fetch_conditioning_images_b64(req)
+        prepared = req.model_copy(deep=True)
+        prepared._prepared_context = _PreparedRunpodSubmission(
+            owner=self,
+            worker_images=tuple(worker_images),
+        )
+        return prepared
 
     async def probe_l1(self) -> ProbeResult:
         """L1 GET /health ONLY (0 cr; auth_verified=True on HTTP 200)."""
@@ -350,31 +434,22 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             ]
             first_frame_ref: str | None = None
             ref_image_ref: str | None = None
-            worker_images: list[dict[str, str]] = []
-            ext_by_mime = {
-                "image/png": "png",
-                "image/jpeg": "jpg",
-                "image/webp": "webp",
-            }
-            for idx, cond in enumerate(req.conditioning):
+            for cond in req.conditioning:
                 if cond.role == "source_video":
                     input_payload.setdefault("source_video_url", cond.ref)
                 elif cond.role == "first_frame":
                     if first_frame_ref is None:
                         first_frame_ref = cond.ref
-                    ext = ext_by_mime.get(cond.mime_type.lower(), "png")
-                    worker_images.append({"name": f"first_frame_{idx}.{ext}", "image": cond.ref})
                 elif cond.role == "reference_image":
                     if ref_image_ref is None:
                         ref_image_ref = cond.ref
-                    ext = ext_by_mime.get(cond.mime_type.lower(), "png")
-                    worker_images.append(
-                        {"name": f"reference_image_{idx}.{ext}", "image": cond.ref}
-                    )
                 elif cond.role == "last_frame":
                     input_payload.setdefault("tail_image_url", cond.ref)
-                    ext = ext_by_mime.get(cond.mime_type.lower(), "png")
-                    worker_images.append({"name": f"last_frame_{idx}.{ext}", "image": cond.ref})
+            prep_ctx = req._prepared_context
+            if isinstance(prep_ctx, _PreparedRunpodSubmission) and prep_ctx.owner is self:
+                worker_images = [dict(img) for img in prep_ctx.worker_images]
+            else:
+                worker_images = await self._fetch_conditioning_images_b64(req)
             if first_frame_ref is not None:
                 input_payload["image_url"] = first_frame_ref
             elif ref_image_ref is not None:

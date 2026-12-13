@@ -23,6 +23,7 @@ from persiancraft.core.domain import (
     BrandKitSpec,
     PluginKind,
     ProjectSpecV1,
+    validate_stored_project_json,
 )
 from persiancraft.core.governor import ResourceGovernor
 from persiancraft.core.hooks import HookBus, HookEvent
@@ -156,7 +157,7 @@ class StudioContainer:
         row = self.db.get_project(project_id)
         if row is None:
             raise ProjectNotFoundError(f"Project '{project_id}' not found")
-        spec = normalize_project_references(ProjectSpecV1.model_validate_json(row["spec_json"]))
+        spec = normalize_project_references(validate_stored_project_json(row["spec_json"]))
 
         brand_kit: BrandKitSpec | None = None
         if spec.project_meta.brand_kit_id is not None:

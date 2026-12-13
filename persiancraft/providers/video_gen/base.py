@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
@@ -195,7 +195,12 @@ class BaseVideoGenAdapter(ABC):
             and not self._allow_network_in_test
         )
 
-    def _validate_base_url_allowlist(self, url: str) -> None:
+    def _validate_base_url_allowlist(
+        self,
+        url: str,
+        *,
+        extra_allowed_hosts: Iterable[str] = (),
+    ) -> None:
         """Ensure control-plane URL is HTTPS:443 with no userinfo/zone-ID and allowlisted host."""
         parsed = urlparse(url)
         if parsed.scheme.lower() != "https":
@@ -230,7 +235,11 @@ class BaseVideoGenAdapter(ABC):
             raise SecurityViolationError(
                 f"Provider '{self._config.id}' has empty base_url_allowlist (fail-closed)"
             )
-        if allowlist and host not in allowlist:
+        effective_allowlist = {
+            *allowlist,
+            *(h.lower().rstrip(".") for h in extra_allowed_hosts if h.strip()),
+        }
+        if effective_allowlist and host not in effective_allowlist:
             raise SecurityViolationError(
                 f"Host '{host}' is not in base_url_allowlist for provider '{self._config.id}'"
             )
@@ -420,13 +429,14 @@ class BaseVideoGenAdapter(ABC):
         params: dict[str, Any] | None = None,
         read_timeout_s: float | None = None,
         retry_idempotent: bool | None = None,
+        extra_allowed_hosts: Iterable[str] = (),
     ) -> httpx.Response:
         """Send a control-plane HTTP request with circuit breaker, token bucket & jitter retry."""
         if self._outbound_blocked_in_test():
             raise RuntimeError(
                 f"Outbound network disabled in test mode for provider '{self._config.id}'"
             )
-        self._validate_base_url_allowlist(url)
+        self._validate_base_url_allowlist(url, extra_allowed_hosts=extra_allowed_hosts)
 
         upper_method = method.strip().upper()
         allow_retry = (upper_method == "GET") if retry_idempotent is None else retry_idempotent
@@ -561,12 +571,20 @@ class BaseVideoGenAdapter(ABC):
         """Zero-credit cost estimate using live estimate endpoint or declarative rate card."""
 
     async def prepare_submission(self, req: VideoGenRequest) -> VideoGenRequest:
-        """Optional pre-dispatch preparation run BEFORE `dispatch_started = True`.
+        """Pre-dispatch validation & preparation run BEFORE `dispatch_started = True`.
 
-        Adapters that upload local conditioning assets or validate submission-only
-        invariants override this hook so pre-dispatch failures release reservations
-        cleanly instead of marking UNKNOWN_OUTCOME.
+        Validates credentials, base URL allowlist, and request constraints locally so
+        configuration/validation failures release reservations cleanly instead of marking
+        UNKNOWN_OUTCOME. Adapters that upload/fetch conditioning assets extend this hook.
         """
+        if self._config.billing_mode == "paid_cloud":
+            if not self.get_api_key():
+                raise RuntimeError(f"Provider '{self._config.id}' API key is not configured")
+            base_url = self.effective_base_url()
+            if not base_url:
+                raise RuntimeError(f"Provider '{self._config.id}' base_url is not configured")
+            self._validate_base_url_allowlist(base_url)
+        self.validate_request(req)
         return req
 
     @abstractmethod

@@ -23,6 +23,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, quote_plus, urlparse, urlunparse
@@ -51,11 +52,21 @@ _DNS_EXECUTOR_LOCK = threading.Lock()
 _DNS_EXECUTOR: ThreadPoolExecutor | None = None
 _DNS_EXECUTOR_MAX_WORKERS = 8
 
+@dataclass
+class _InflightDnsEntry:
+    future: Future[tuple[str, ...]]
+    exec_future: Future[Any] | None = None
+    sync_waiters: int = 0
+    async_waiters: set[tuple[asyncio.AbstractEventLoop, asyncio.Future[tuple[str, ...]]]] = field(
+        default_factory=set
+    )
+
+
 _DNS_CACHE_TTL_SECONDS = 30.0
 _DNS_CACHE_MAX_ENTRIES = 512
-_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE_LOCK = threading.RLock()
 _DNS_CACHE: dict[tuple[str, int], tuple[float, tuple[str, ...]]] = {}
-_DNS_INFLIGHT: dict[tuple[str, int], Future[tuple[str, ...]]] = {}
+_DNS_INFLIGHT: dict[tuple[str, int], _InflightDnsEntry] = {}
 
 _REVOKED_TOKENS_LOCK = threading.Lock()
 _REVOKED_TOKENS: dict[str, float] = {}
@@ -726,115 +737,149 @@ def clear_dns_cache() -> None:
         _DNS_CACHE.clear()
 
 
+def _complete_inflight_dns_entry(
+    cache_key: tuple[str, int],
+    entry: _InflightDnsEntry,
+    *,
+    ips: tuple[str, ...] | None = None,
+    exc: BaseException | None = None,
+    cache_result: bool = False,
+) -> None:
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        if cache_result and ips:
+            _prune_dns_cache_locked(now)
+            _DNS_CACHE[cache_key] = (now + _DNS_CACHE_TTL_SECONDS, ips)
+        if _DNS_INFLIGHT.get(cache_key) is entry:
+            del _DNS_INFLIGHT[cache_key]
+        waiters = list(entry.async_waiters)
+        entry.async_waiters.clear()
+
+    if not entry.future.done():
+        with contextlib.suppress(Exception):
+            if exc is not None:
+                entry.future.set_exception(exc)
+            elif ips is not None:
+                entry.future.set_result(ips)
+
+    for w_loop, w_fut in waiters:
+        def _deliver(
+            _fut: asyncio.Future[tuple[str, ...]] = w_fut,
+            _ips: tuple[str, ...] | None = ips,
+            _exc: BaseException | None = exc,
+        ) -> None:
+            if _fut.done():
+                return
+            if _exc is not None:
+                _fut.set_exception(_exc)
+            elif _ips is not None:
+                _fut.set_result(_ips)
+
+        with contextlib.suppress(RuntimeError):
+            w_loop.call_soon_threadsafe(_deliver)
+
+
 def _do_default_dns_lookup(
     hostname: str,
     port: int,
     cache_key: tuple[str, int],
-    fut: Future[tuple[str, ...]],
+    entry: _InflightDnsEntry,
 ) -> None:
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
         ips = tuple(str(info[4][0]) for info in infos)
     except Exception as exc:
-        with _DNS_CACHE_LOCK:
-            if _DNS_INFLIGHT.get(cache_key) is fut:
-                del _DNS_INFLIGHT[cache_key]
-        if not fut.done():
-            fut.set_exception(exc)
+        _complete_inflight_dns_entry(cache_key, entry, exc=exc)
         return
-
-    now = time.monotonic()
-    with _DNS_CACHE_LOCK:
-        if ips:
-            _prune_dns_cache_locked(now)
-            _DNS_CACHE[cache_key] = (now + _DNS_CACHE_TTL_SECONDS, ips)
-        if _DNS_INFLIGHT.get(cache_key) is fut:
-            del _DNS_INFLIGHT[cache_key]
-    if not fut.done():
-        fut.set_result(ips)
+    _complete_inflight_dns_entry(cache_key, entry, ips=ips, cache_result=True)
 
 
 def _resolve_default_dns_sync(hostname: str, port: int) -> list[str]:
     """Coalesce synchronous default-resolver DNS lookups via single-flight + short-TTL cache."""
     cache_key = (hostname.lower().rstrip("."), port)
     now = time.monotonic()
-    leader_fut: Future[tuple[str, ...]] | None = None
+    is_leader = False
     with _DNS_CACHE_LOCK:
         cached = _DNS_CACHE.get(cache_key)
         if cached is not None and now < cached[0]:
             return list(cached[1])
         existing = _DNS_INFLIGHT.get(cache_key)
         if existing is None:
-            leader_fut = Future()
-            _DNS_INFLIGHT[cache_key] = leader_fut
-            wait_fut = leader_fut
+            entry = _InflightDnsEntry(future=Future())
+            _DNS_INFLIGHT[cache_key] = entry
+            is_leader = True
         else:
-            wait_fut = existing
-    if leader_fut is not None:
-        _do_default_dns_lookup(hostname, port, cache_key, leader_fut)
-    return list(wait_fut.result())
+            entry = existing
+        entry.sync_waiters += 1
+    try:
+        if is_leader:
+            _do_default_dns_lookup(hostname, port, cache_key, entry)
+        return list(entry.future.result())
+    finally:
+        with _DNS_CACHE_LOCK:
+            entry.sync_waiters = max(0, entry.sync_waiters - 1)
 
 
 async def _resolve_default_dns_async(hostname: str, port: int) -> list[str]:
-    """Coalesce async default-resolver DNS lookups so duplicate hosts never starve _DNS_EXECUTOR."""
+    """Coalesce async default-resolver DNS lookups and cancel unstarted work if all waiters go."""
     cache_key = (hostname.lower().rstrip("."), port)
     now = time.monotonic()
-    leader_fut: Future[tuple[str, ...]] | None = None
+    loop = asyncio.get_running_loop()
+    waiter: asyncio.Future[tuple[str, ...]] = loop.create_future()
+    is_leader = False
     with _DNS_CACHE_LOCK:
         cached = _DNS_CACHE.get(cache_key)
         if cached is not None and now < cached[0]:
             return list(cached[1])
         existing = _DNS_INFLIGHT.get(cache_key)
         if existing is None:
-            leader_fut = Future()
-            _DNS_INFLIGHT[cache_key] = leader_fut
-            wait_fut = leader_fut
+            entry = _InflightDnsEntry(future=Future())
+            _DNS_INFLIGHT[cache_key] = entry
+            is_leader = True
         else:
-            wait_fut = existing
-    if leader_fut is not None:
+            entry = existing
+        entry.async_waiters.add((loop, waiter))
+
+    if is_leader:
+        executor = _get_dns_executor()
         try:
-            exec_fut = _get_dns_executor().submit(
-                _do_default_dns_lookup, hostname, port, cache_key, leader_fut
-            )
-        except Exception as exc:
             with _DNS_CACHE_LOCK:
-                if _DNS_INFLIGHT.get(cache_key) is leader_fut:
-                    del _DNS_INFLIGHT[cache_key]
-            if not leader_fut.done():
-                leader_fut.set_exception(exc)
+                exec_fut = executor.submit(
+                    _do_default_dns_lookup, hostname, port, cache_key, entry
+                )
+                entry.exec_future = exec_fut
+        except Exception as exc:
+            _complete_inflight_dns_entry(cache_key, entry, exc=exc)
             raise
 
         def _on_exec_done(submitted_fut: Future[Any]) -> None:
             if submitted_fut.cancelled():
-                with _DNS_CACHE_LOCK:
-                    if _DNS_INFLIGHT.get(cache_key) is leader_fut:
-                        del _DNS_INFLIGHT[cache_key]
-                if not leader_fut.done():
-                    leader_fut.set_exception(RuntimeError("DNS lookup cancelled during shutdown"))
+                _complete_inflight_dns_entry(
+                    cache_key,
+                    entry,
+                    exc=RuntimeError("DNS lookup cancelled"),
+                )
 
         exec_fut.add_done_callback(_on_exec_done)
 
-    loop = asyncio.get_running_loop()
-    waiter: asyncio.Future[tuple[str, ...]] = loop.create_future()
-
-    def _on_done(done_fut: Future[tuple[str, ...]]) -> None:
-        def _resolve() -> None:
-            if waiter.done():
-                return
-            if done_fut.cancelled():
-                waiter.cancel()
-                return
-            exc = done_fut.exception()
-            if exc is not None:
-                waiter.set_exception(exc)
-            else:
-                waiter.set_result(done_fut.result())
-
-        with contextlib.suppress(RuntimeError):
-            loop.call_soon_threadsafe(_resolve)
-
-    wait_fut.add_done_callback(_on_done)
-    return list(await waiter)
+    try:
+        return list(await waiter)
+    finally:
+        with _DNS_CACHE_LOCK:
+            entry.async_waiters.discard((loop, waiter))
+            if (
+                waiter.cancelled()
+                and not entry.async_waiters
+                and entry.sync_waiters == 0
+                and not entry.future.done()
+                and entry.exec_future is not None
+                and entry.exec_future.cancel()
+            ):
+                _complete_inflight_dns_entry(
+                    cache_key,
+                    entry,
+                    exc=RuntimeError("DNS lookup cancelled: no active waiters"),
+                )
 
 
 def _resolve_host_ips(
@@ -1091,12 +1136,17 @@ def shutdown_dns_executor(*, wait: bool = False) -> None:
         _DNS_EXECUTOR = None
     with _DNS_CACHE_LOCK:
         _DNS_CACHE.clear()
-        orphaned = list(_DNS_INFLIGHT.values())
+        orphaned = list(_DNS_INFLIGHT.items())
         _DNS_INFLIGHT.clear()
-    for fut in orphaned:
-        if not fut.done():
+    for cache_key, entry in orphaned:
+        if entry.exec_future is not None:
             with contextlib.suppress(Exception):
-                fut.set_exception(RuntimeError("DNS executor shut down"))
+                entry.exec_future.cancel()
+        _complete_inflight_dns_entry(
+            cache_key,
+            entry,
+            exc=RuntimeError("DNS executor shut down"),
+        )
     if executor is not None:
         executor.shutdown(wait=wait, cancel_futures=True)
 

@@ -12,27 +12,31 @@
 #   3. sudo useradd --system --no-create-home --gid persiancraft-ipc \
 #        --shell /usr/sbin/nologin persiancraft-render
 #   4. sudo install -d -m 0750 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft
-#      sudo install -d -m 0700 -o persiancraft-api -g persiancraft-api /var/lib/persiancraft/data
+#      sudo install -d -m 0700 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/data
 #      sudo install -d -m 0750 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/assets
-#      sudo install -d -m 0700 -o persiancraft-api -g persiancraft-api /var/lib/persiancraft/backups
+#      sudo install -d -m 0700 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/backups
 #      sudo install -d -m 2770 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/queue
 #      sudo setfacl -d -m g:persiancraft-ipc:rwx /var/lib/persiancraft/queue
-#      (data/ 0700 API-only; assets/ 0750 RO to render; queue/ 2770 + default group ACL so
-#       per-job subdirs stay writable by persiancraft-render even under UMask=0027)
+#      (data/ & backups/ 0700 API-only; assets/ 0750 RO to render; queue/ 2770 + default group ACL
+#       so per-job subdirs stay writable by persiancraft-render even under UMask=0027)
 #
 # Cutover from legacy single-unit deploy/persiancraft.service (/opt/persiancraft):
 #   1. systemctl stop persiancraft.service && systemctl disable persiancraft.service
-#   2. rsync -a /opt/persiancraft/data /opt/persiancraft/assets \
+#   2. Migrate any secrets from /opt/persiancraft/.env into LoadCredentialEncrypted credentials
+#      and non-secret values into Environment= drop-ins, then remove or relocate legacy .env
+#      (e.g. `sudo mv /opt/persiancraft/.env /root/persiancraft.env.bak && sudo chmod 0600 /root/persiancraft.env.bak`)
+#   3. rsync -a /opt/persiancraft/data /opt/persiancraft/assets \
 #        /opt/persiancraft/backups /var/lib/persiancraft/
-#   3. chown -R persiancraft-api:persiancraft-api /var/lib/persiancraft/data \
-#        /var/lib/persiancraft/backups && chmod 0700 /var/lib/persiancraft/data
+#   4. chown -R persiancraft-api:persiancraft-ipc /var/lib/persiancraft/data \
+#        /var/lib/persiancraft/backups && chmod 0700 /var/lib/persiancraft/data \
+#        /var/lib/persiancraft/backups
 #      chown -R persiancraft-api:persiancraft-ipc /var/lib/persiancraft/assets \
 #        /var/lib/persiancraft/queue && chmod 0750 /var/lib/persiancraft/assets && \
 #        chmod 2770 /var/lib/persiancraft/queue && \
 #        setfacl -d -m g:persiancraft-ipc:rwx /var/lib/persiancraft/queue
-#   4. cp deploy/persiancraft-api.service deploy/persiancraft-render@.service \
+#   5. cp deploy/persiancraft-api.service deploy/persiancraft-render@.service \
 #        /etc/systemd/system/ && systemctl daemon-reload
-#   5. systemctl enable --now persiancraft-api.service
+#   6. systemctl enable --now persiancraft-api.service
 #
 # Optional Cloud Video-Gen Provider Keys (configure via drop-in, never .env):
 #   sudo systemctl edit persiancraft-api.service
@@ -68,6 +72,7 @@ Environment=PERSIANCRAFT_SPLIT_RENDER_WORKER=true
 Environment=PERSIANCRAFT_DATA_DIR=/var/lib/persiancraft/data
 Environment=PERSIANCRAFT_ASSETS_DIR=/var/lib/persiancraft/assets
 Environment=PERSIANCRAFT_BACKUPS_DIR=/var/lib/persiancraft/backups
+Environment=PERSIANCRAFT_DISABLE_DOTENV=true
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 

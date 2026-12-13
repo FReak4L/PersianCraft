@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -93,11 +93,20 @@ def _read_bounded_local_image(path: Path) -> bytes:
     return data
 
 
+@dataclass(frozen=True)
+class _PreparedJencaSubmission:
+    """Call-owned prepared media handoff (immune to bounded-store eviction & JSON forgery)."""
+
+    owner: JencaVideoProvider
+    image_refs: tuple[str, ...]
+    video_urls: tuple[str, ...]
+
+
 class JencaVideoProvider(BaseVideoGenAdapter):
     """Jenca AI Video-Gen REST adapter (unverified private contract gated behind opt-in)."""
 
     def _contract_verified_or_opted_in(self) -> bool:
-        return bool(self._config.extra.get("allow_unverified_contract", False))
+        return self._config.extra.get("allow_unverified_contract") is True
 
     def _require_unverified_contract_opt_in(self, operation: str) -> None:
         if not self._contract_verified_or_opted_in():
@@ -111,6 +120,7 @@ class JencaVideoProvider(BaseVideoGenAdapter):
     def probe_l0(self) -> ProbeResult:
         res = super().probe_l0()
         status = str(self._config.extra.get("contract_status") or "unverified_private")
+        raw_opt = self._config.extra.get("allow_unverified_contract", False)
         opted_in = self._contract_verified_or_opted_in()
         details = {
             **res.details,
@@ -118,6 +128,11 @@ class JencaVideoProvider(BaseVideoGenAdapter):
             "allow_unverified_contract": opted_in,
         }
         warnings = list(res.warnings)
+        if not isinstance(raw_opt, bool):
+            warnings.append(
+                f"Ignoring non-boolean extra.allow_unverified_contract ({type(raw_opt).__name__}); "
+                "boolean true is required"
+            )
         if not opted_in:
             warnings.append(
                 f"Jenca API contract is '{status}'; live dispatch gated behind "
@@ -168,7 +183,10 @@ class JencaVideoProvider(BaseVideoGenAdapter):
         self._require_unverified_contract_opt_in("prepare_submission")
         if not self.get_api_key():
             raise RuntimeError("Jenca API key is not configured")
-        validate_jenca_conditioning(req.conditioning)
+        self._base_url()
+        cond_info = validate_jenca_conditioning(req.conditioning)
+        if req.webhook_url:
+            validate_external_url(req.webhook_url, allowed_ports=_HTTPS_PORTS)
         resolved_image_refs: list[str] = []
         for item in req.conditioning:
             if item.role == "source_video":
@@ -177,20 +195,13 @@ class JencaVideoProvider(BaseVideoGenAdapter):
                 resolved_image_refs.append(item.ref)
             else:
                 resolved_image_refs.append(await self._upload_local_image(item))
-        store: dict[str, list[str]] = getattr(self, "_prepared_image_refs", None) or {}
-        if len(store) >= 64:
-            store.pop(next(iter(store)))
-        token = f"jenca_prep_{uuid.uuid4().hex}"
-        store[token] = resolved_image_refs
-        self._prepared_image_refs = store
-        return req.model_copy(
-            update={
-                "provider_params": {
-                    **req.provider_params,
-                    "_jenca_prepared_token": token,
-                }
-            }
+        prepared = req.model_copy(deep=True)
+        prepared._prepared_context = _PreparedJencaSubmission(
+            owner=self,
+            image_refs=tuple(resolved_image_refs),
+            video_urls=tuple(cond_info["video_urls"]),
         )
+        return prepared
 
     def _auth_headers(self) -> dict[str, str]:
         api_key = self.get_api_key()
@@ -450,26 +461,13 @@ class JencaVideoProvider(BaseVideoGenAdapter):
         self._require_unverified_contract_opt_in("submit_job")
         if not self.get_api_key():
             raise RuntimeError("Jenca API key is not configured")
-        prep_token = req.provider_params.get("_jenca_prepared_token")
-        store: dict[str, list[str]] = getattr(self, "_prepared_image_refs", None) or {}
-        prepared_refs = (
-            store.pop(prep_token, None)
-            if isinstance(prep_token, str) and prep_token in store
-            else None
-        )
-        if prepared_refs is not None:
-            resolved_image_refs = list(prepared_refs)
-            video_urls: list[str] = []
-            for item in req.conditioning:
-                if item.role == "source_video":
-                    if not item.ref.lower().startswith("https://"):
-                        raise SecurityViolationError(
-                            "Jenca V2V requires external HTTPS video_urls "
-                            "(video files cannot use /v1/media/upload)"
-                        )
-                    validate_external_url(item.ref, allowed_ports=_HTTPS_PORTS)
-                    video_urls.append(item.ref)
-            cond_info = {"image_refs": resolved_image_refs, "video_urls": video_urls}
+        prep_ctx = req._prepared_context
+        if isinstance(prep_ctx, _PreparedJencaSubmission) and prep_ctx.owner is self:
+            resolved_image_refs = list(prep_ctx.image_refs)
+            cond_info = {
+                "image_refs": resolved_image_refs,
+                "video_urls": list(prep_ctx.video_urls),
+            }
         else:
             cond_info = validate_jenca_conditioning(req.conditioning)
             resolved_image_refs = []
