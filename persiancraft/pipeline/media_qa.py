@@ -18,6 +18,7 @@ import re
 import shutil
 import stat as stat_mod
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -544,7 +545,10 @@ def write_receipt(receipt: dict[str, Any], receipt_path: Path) -> Path:
 
 
 def verify_receipt(
-    receipt_path: Path, *, expected_artifact: Path | None = None
+    receipt_path: Path,
+    *,
+    expected_artifact: Path | None = None,
+    allowed_artifact_roots: Sequence[Path] | None = None,
 ) -> tuple[bool, list[str]]:
     """Re-check a receipt: its own hash, and that the artifact on disk still matches it."""
     problems: list[str] = []
@@ -593,9 +597,13 @@ def verify_receipt(
         expected_receipt_sha = _canonical_sha256(receipt)
     except (TypeError, ValueError) as exc:
         problems.append(f"invalid receipt payload: {exc}")
+        if allowed_artifact_roots is not None:
+            return False, problems
     else:
         if receipt.get("receipt_sha256") != expected_receipt_sha:
             problems.append("receipt_sha256 mismatch (receipt was edited)")
+            if allowed_artifact_roots is not None:
+                return False, problems
     artifact = receipt.get("artifact")
     if not isinstance(artifact, dict):
         problems.append("invalid artifact block")
@@ -607,14 +615,22 @@ def verify_receipt(
     artifact_path = Path(raw_artifact_path)
     if not artifact_path.is_absolute():
         problems.append("artifact path must be absolute")
+        if allowed_artifact_roots is not None:
+            return False, problems
     try:
-        if expected_artifact is not None and artifact_path.resolve() != expected_artifact.resolve():
+        resolved_artifact = artifact_path.resolve()
+        if allowed_artifact_roots is not None:
+            canonical_roots = tuple(Path(r).resolve() for r in allowed_artifact_roots)
+            if not any(resolved_artifact.is_relative_to(root) for root in canonical_roots):
+                problems.append("artifact path resides outside allowed studio roots")
+                return False, problems
+        if expected_artifact is not None and resolved_artifact != expected_artifact.resolve():
             problems.append("artifact path does not match expected artifact")
-        if not artifact_path.is_file():
+        if not resolved_artifact.is_file():
             problems.append("artifact missing")
             return not problems, problems
-        stat = artifact_path.stat()
-        actual_sha = sha256_file(artifact_path)
+        stat = resolved_artifact.stat()
+        actual_sha = sha256_file(resolved_artifact)
     except (OSError, RuntimeError) as exc:
         problems.append(f"unreadable artifact: {exc}")
         return not problems, problems

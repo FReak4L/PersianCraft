@@ -114,16 +114,26 @@ async def download_video_ssrf_safe(
                 if shutdown_event is not None and shutdown_event.is_set():
                     raise VideoDownloadError("Download aborted due to server shutdown")
 
-                pin_fn = functools.partial(
-                    resolve_and_pin_external_url,
-                    current_original_url,
-                    resolver=resolver,
-                    allowed_ports=_HTTPS_ONLY_PORTS,
-                )
-                pinned = await loop.run_in_executor(
-                    security_mod._get_dns_executor(),
-                    pin_fn,
-                )
+                if (
+                    resolver is None
+                    and resolve_and_pin_external_url is security_mod.resolve_and_pin_external_url
+                ):
+                    pinned = await security_mod._resolve_and_pin_external_url_async(
+                        current_original_url,
+                        resolver=None,
+                        allowed_ports=_HTTPS_ONLY_PORTS,
+                    )
+                else:
+                    pin_fn = functools.partial(
+                        resolve_and_pin_external_url,
+                        current_original_url,
+                        resolver=resolver,
+                        allowed_ports=_HTTPS_ONLY_PORTS,
+                    )
+                    pinned = await loop.run_in_executor(
+                        security_mod._get_dns_executor(),
+                        pin_fn,
+                    )
 
                 # Strip ALL auth/cookie/provider headers; send only pinned Host & identity encoding
                 req_headers = {
@@ -292,7 +302,7 @@ async def download_video_with_expiry_retry(
     loop = asyncio.get_running_loop()
     deadline = loop.time() + total_timeout_s
 
-    async def _download_loop() -> dict[str, Any]:
+    async def _download_loop(dest_path: Path) -> dict[str, Any]:
         last_exc: Exception | None = None
         for attempt in range(len(backoffs_s) + 1):
             remaining = deadline - loop.time()
@@ -307,7 +317,7 @@ async def download_video_with_expiry_retry(
             try:
                 return await download_video_ssrf_safe(
                     url,
-                    target_path,
+                    dest_path,
                     max_bytes=max_bytes,
                     total_timeout_s=remaining,
                     resolver=resolver,
@@ -365,9 +375,13 @@ async def download_video_with_expiry_retry(
         assert last_exc is not None
         raise last_exc
 
+    final_target = Path(target_path)
     async with asyncio.timeout(total_timeout_s):
         if heartbeat_lease is None:
-            return await _download_loop()
+            return await _download_loop(final_target)
+
+        final_target.parent.mkdir(parents=True, exist_ok=True)
+        staged_dest = final_target.parent / f".{final_target.name}.{uuid.uuid4().hex}.dl_staged"
 
         async def _heartbeat_loop() -> None:
             while True:
@@ -378,7 +392,7 @@ async def download_video_with_expiry_retry(
                         "Download aborted: reservation heartbeat lease lost"
                     )
 
-        dl_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_download_loop())
+        dl_task: asyncio.Task[dict[str, Any]] = asyncio.create_task(_download_loop(staged_dest))
         hb_task: asyncio.Task[None] = asyncio.create_task(_heartbeat_loop())
         try:
             done, _pending = await asyncio.wait(
@@ -391,7 +405,7 @@ async def download_video_with_expiry_retry(
                     dl_task.cancel()
                 with contextlib.suppress(BaseException):
                     await dl_task
-                Path(target_path).unlink(missing_ok=True)
+                staged_dest.unlink(missing_ok=True)
                 if hb_exc is not None:
                     if isinstance(hb_exc, VideoDownloadError):
                         raise hb_exc
@@ -399,7 +413,13 @@ async def download_video_with_expiry_retry(
                         "Download aborted: heartbeat lease error "
                         f"({sanitize_exception_message(hb_exc)})"
                     ) from hb_exc
-            return await dl_task
+            if not hb_task.done():
+                hb_task.cancel()
+            with contextlib.suppress(BaseException):
+                await hb_task
+            dl_result = await dl_task
+            os.replace(staged_dest, final_target)
+            return {**dl_result, "path": final_target}
         finally:
             for task in (hb_task, dl_task):
                 if not task.done():
@@ -407,3 +427,4 @@ async def download_video_with_expiry_retry(
             for task in (hb_task, dl_task):
                 with contextlib.suppress(BaseException):
                     await task
+            staged_dest.unlink(missing_ok=True)

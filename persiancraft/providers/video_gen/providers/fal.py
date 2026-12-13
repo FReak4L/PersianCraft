@@ -348,7 +348,10 @@ class FalVideoProvider(BaseVideoGenAdapter):
 
     async def prepare_submission(self, req: VideoGenRequest) -> VideoGenRequest:
         """Validate Fal credentials, queue allowlist, and request BEFORE dispatch_started."""
-        await super().prepare_submission(req)
+        if not self.get_api_key():
+            raise RuntimeError("Fal API key is not configured")
+        self.validate_request(req)
+        self._validate_url_path_model_id(self._resolve_model_id(req))
         self._queue_base()
         return req
 

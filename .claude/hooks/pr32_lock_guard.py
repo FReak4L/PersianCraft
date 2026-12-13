@@ -9,12 +9,20 @@ safe against) the 5 repo-root release-please files while PR #32 is open:
   - CHANGELOG.md
   - persiancraft/__init__.py
 
+Scope & enforcement model:
+  - This hook is a pre-invocation command/path defense-in-depth guard. It does NOT
+    OS-sandbox arbitrary Python code executed inside allowed QA runners (`pytest`,
+    `evals.harness`). Pair it with the mandatory post-run `git diff --name-only` lock
+    check and CI enforcement.
+  - `.claude/settings.json` configures `"onFailure": "block"`, which requires
+    Claude Code >= v2.1.295; older clients fall back to the post-run `git diff` gate
+    if hook startup fails.
+
 Any malformed input, unverified command, or unexpected error fails CLOSED (exit code 2).
 """
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import posixpath
@@ -34,16 +42,12 @@ LOCKED_ROOT_PATHS: frozenset[str] = frozenset(
     }
 )
 LOCKED_ROOT_PATHS_FOLDED: frozenset[str] = frozenset(p.casefold() for p in LOCKED_ROOT_PATHS)
-LOCKED_ANCESTOR_DIRS_FOLDED: frozenset[str] = frozenset(
-    {
-        ".",
-        *{
-            posixpath.dirname(p).casefold()
-            for p in LOCKED_ROOT_PATHS
-            if posixpath.dirname(p)
-        },
-    }
-)
+
+_TRUSTED_SYSTEM_BIN_DIRS: frozenset[str] = frozenset({"/usr/bin", "/bin", "/usr/local/bin"})
+_TRUSTED_VENV_TOOLS: frozenset[str] = frozenset({"pytest", "python", "python3"})
+_UVX_TOOL_SPEC_RE = re.compile(r"^((?:ruff|ty|zizmor))(?:==[0-9A-Za-z._+-]+)?$", re.IGNORECASE)
+_GIT_DIFF_DRIVER_CONFIG_RE = re.compile(r"^\s*(?:textconv|external|command)\s*=", re.IGNORECASE)
+_GIT_ATTR_DIFF_RE = re.compile(r"(?:^|\s)diff=", re.IGNORECASE)
 
 _STRICT_READONLY_PROGS: frozenset[str] = frozenset(
     {
@@ -126,35 +130,6 @@ def _is_locked_or_ancestor(rel: str, *, include_ancestors: bool) -> str | None:
     return None
 
 
-def _glob_matches_locked(
-    raw_pattern: str, *, cwd: Path, root: Path, include_ancestors: bool
-) -> str | None:
-    cleaned = raw_pattern.strip().replace("\\", "/")
-    if not cleaned:
-        return "empty glob pattern"
-    p = Path(cleaned)
-    if not p.is_absolute():
-        p = cwd / p
-    norm_abs = posixpath.normpath(p.as_posix())
-    root_posix = posixpath.normpath(root.as_posix())
-    if norm_abs == root_posix:
-        rel_pat = "."
-    elif norm_abs.startswith(f"{root_posix}/"):
-        rel_pat = norm_abs[len(root_posix) + 1 :]
-    else:
-        # Pattern with wildcards outside root could still traverse back in via symlinks
-        return f"wildcard operand '{raw_pattern}' cannot be safely resolved"
-    rel_pat_folded = rel_pat.casefold()
-    for locked in sorted(LOCKED_ROOT_PATHS):
-        if fnmatch.fnmatchcase(locked.casefold(), rel_pat_folded):
-            return f"{raw_pattern} (matches locked {locked})"
-    if include_ancestors:
-        for anc in sorted(LOCKED_ANCESTOR_DIRS_FOLDED):
-            if fnmatch.fnmatchcase(anc, rel_pat_folded):
-                return f"{raw_pattern} (matches protected ancestor '{anc}')"
-    return None
-
-
 def _operand_conflicts_with_locked(
     operand: str,
     *,
@@ -165,16 +140,180 @@ def _operand_conflicts_with_locked(
     cleaned = operand.strip()
     if not cleaned:
         return None
-    if "$" in cleaned or "`" in cleaned or cleaned.startswith("~"):
+    if (
+        "$" in cleaned
+        or "`" in cleaned
+        or "{" in cleaned
+        or "}" in cleaned
+        or cleaned.startswith("~")
+    ):
         return f"unresolved shell expansion operand '{operand}'"
     if any(ch in cleaned for ch in _GLOB_CHARS):
-        return _glob_matches_locked(
-            cleaned, cwd=cwd, root=root, include_ancestors=include_ancestors
-        )
+        return f"wildcard operand '{operand}' cannot be safely resolved against PR #32 lock"
     rel = _canonical_repo_rel(cleaned, cwd=cwd, root=root)
     if rel is None:
         return None
     return _is_locked_or_ancestor(rel, include_ancestors=include_ancestors)
+
+
+def _check_git_pathspec_operand(operand: str, *, cwd: Path, root: Path) -> str | None:
+    cleaned = operand.strip()
+    if cleaned.startswith(":"):
+        return f"git pathspec magic '{operand}' cannot be safely verified against PR #32 lock"
+    return _operand_conflicts_with_locked(operand, cwd=cwd, root=root, include_ancestors=True)
+
+
+def _resolve_trusted_program(prog: str) -> str | None:
+    """Resolve executable to canonical name ONLY if bare PATH cmd, system bin, or .venv QA bin."""
+    cleaned = prog.strip()
+    if not cleaned or "\\" in cleaned:
+        return None
+    if "/" not in cleaned:
+        return cleaned.lower()
+    raw_parts = [p for p in cleaned.split("/") if p]
+    if ".." in raw_parts:
+        return None
+    norm = posixpath.normpath(cleaned)
+    base = posixpath.basename(norm).lower()
+    parent = posixpath.dirname(norm)
+    if parent in _TRUSTED_SYSTEM_BIN_DIRS:
+        return base
+    norm_parts = [p for p in norm.split("/") if p]
+    if (
+        len(norm_parts) >= 3
+        and norm_parts[-3] == ".venv"
+        and norm_parts[-2] == "bin"
+        and base in _TRUSTED_VENV_TOOLS
+    ):
+        return base
+    return None
+
+
+def _config_has_diff_driver_exec(config_path: Path) -> bool:
+    if not config_path.is_file():
+        return False
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return True  # fail closed if repo git config is unreadable
+    in_diff_section = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            header = line[1:-1].strip().lower()
+            in_diff_section = header == "diff" or header.startswith("diff ")
+            continue
+        if in_diff_section and _GIT_DIFF_DRIVER_CONFIG_RE.match(line):
+            return True
+    return False
+
+
+def _attributes_has_diff_driver(attr_path: Path) -> bool:
+    if not attr_path.is_file():
+        return False
+    try:
+        text = attr_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return True  # fail closed if attributes unreadable
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if _GIT_ATTR_DIFF_RE.search(line):
+            return True
+    return False
+
+
+def _git_repo_has_external_diff_or_textconv(root: Path) -> bool:
+    """Return True if env, .gitattributes, or repo git config enables textconv/ext-diff helpers."""
+    if os.environ.get("GIT_EXTERNAL_DIFF"):
+        return True
+    if _attributes_has_diff_driver(root / ".gitattributes"):
+        return True
+    git_dirs: list[Path] = []
+    dot_git = root / ".git"
+    if dot_git.is_dir():
+        git_dirs.append(dot_git)
+    elif dot_git.is_file():
+        try:
+            content = dot_git.read_text(encoding="utf-8", errors="ignore").strip()
+        except OSError:
+            return True
+        if content.lower().startswith("gitdir:"):
+            raw_gd = content.split(":", 1)[1].strip()
+            gd = Path(raw_gd)
+            if not gd.is_absolute():
+                gd = (root / gd).resolve()
+            git_dirs.append(gd)
+            common_file = gd / "commondir"
+            if common_file.is_file():
+                try:
+                    raw_common = common_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw_common:
+                        common_path = Path(raw_common)
+                        if not common_path.is_absolute():
+                            common_path = (gd / common_path).resolve()
+                        if common_path not in git_dirs:
+                            git_dirs.append(common_path)
+                except OSError:
+                    return True
+    for gd in git_dirs:
+        if _config_has_diff_driver_exec(gd / "config"):
+            return True
+        if _attributes_has_diff_driver(gd / "info" / "attributes"):
+            return True
+    return False
+
+
+def _is_safe_pytest_args(args: list[str]) -> bool:
+    """Reject pytest options that write arbitrary output files, override ini, or load plugins."""
+    forbidden_exact = {
+        "-o",
+        "--override-ini",
+        "--junitxml",
+        "--junit-xml",
+        "--result-log",
+        "--log-file",
+        "--basetemp",
+        "-p",
+        "-c",
+        "--rootdir",
+        "--confcutdir",
+        "--cov-config",
+    }
+    forbidden_prefixes = (
+        "--override-ini=",
+        "--junitxml=",
+        "--junit-xml=",
+        "--result-log=",
+        "--log-file=",
+        "--basetemp=",
+        "--rootdir=",
+        "--confcutdir=",
+        "--cov-config=",
+    )
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--":
+            break
+        if tok in forbidden_exact or any(tok.startswith(pref) for pref in forbidden_prefixes):
+            return False
+        if tok.startswith(("-o", "-p", "-c")) and len(tok) > 2 and not tok.startswith("--"):
+            return False
+        if tok == "--cov-report":
+            if i + 1 >= len(args) or not args[i + 1].startswith("term"):
+                return False
+            i += 2
+            continue
+        if tok.startswith("--cov-report="):
+            report_val = tok.split("=", 1)[1]
+            if not report_val.startswith("term"):
+                return False
+        i += 1
+    return True
 
 
 def _extract_candidate_paths(tool_input: dict[str, Any]) -> list[str]:
@@ -377,6 +516,7 @@ def _check_copy_or_move_targets(
     root: Path,
     dest_dir_override: str | None,
     sources_mutated: bool,
+    dest_include_ancestors: bool | None = None,
 ) -> str | None:
     if dest_dir_override is not None:
         sources = operands
@@ -395,9 +535,10 @@ def _check_copy_or_move_targets(
             if hit is not None:
                 return hit
 
-    # Direct destination check (for mv/cp overwriting a locked file or moving over an ancestor dir)
+    # Direct destination check (for mv/cp overwriting a locked file or moving/linking ancestor dir)
+    dest_ancestors = sources_mutated if dest_include_ancestors is None else dest_include_ancestors
     dest_hit = _operand_conflicts_with_locked(
-        dest, cwd=cwd, root=root, include_ancestors=sources_mutated
+        dest, cwd=cwd, root=root, include_ancestors=dest_ancestors
     )
     if dest_hit is not None:
         return dest_hit
@@ -411,7 +552,13 @@ def _check_copy_or_move_targets(
         dest_is_dir = p_dest.is_dir()
     if dest_is_dir:
         for src in sources:
-            if any(ch in src for ch in _GLOB_CHARS) or "$" in src or "`" in src:
+            if (
+                any(ch in src for ch in _GLOB_CHARS)
+                or "$" in src
+                or "`" in src
+                or "{" in src
+                or "}" in src
+            ):
                 return f"cannot verify dynamic source '{src}' into directory '{dest}'"
             src_base = posixpath.basename(src.replace("\\", "/").rstrip("/"))
             if not src_base:
@@ -425,30 +572,65 @@ def _check_copy_or_move_targets(
     return None
 
 
+def _has_forbidden_copy_mode_flags(args: list[str]) -> bool:
+    """Return True if cp/install/ln args use recursive, archive, parents, or -T modes."""
+    forbidden_long = {"--recursive", "--archive", "--no-target-directory", "--parents"}
+    for tok in args:
+        if tok == "--":
+            break
+        if tok in forbidden_long:
+            return True
+        if (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and len(tok) > 1
+            and any(ch in tok[1:] for ch in ("r", "R", "a", "T"))
+        ):
+            return True
+    return False
+
+
 def _is_safe_uvx_check(args: list[str]) -> bool:
     idx = 0
     while idx < len(args) and args[idx].startswith("-"):
-        if args[idx] in {"--from", "--with", "--python", "-p"}:
+        tok = args[idx]
+        if tok in {"--python", "-p"}:
+            if idx + 1 >= len(args) or args[idx + 1].startswith("-"):
+                return False
             idx += 2
-        else:
+        elif tok.startswith("--python=") or tok in {"--offline", "--no-cache", "--quiet", "-q"}:
             idx += 1
+        else:
+            # Reject --from, --with, --index-url, --find-links, and any unknown uvx flags.
+            return False
     if idx >= len(args):
         return False
     tool_spec = args[idx]
     rest = args[idx + 1 :]
-    tool_name = re.split(r"[=<>!~@]", tool_spec, maxsplit=1)[0].strip().lower()
+    match = _UVX_TOOL_SPEC_RE.match(tool_spec)
+    if match is None:
+        return False
+    tool_name = match.group(1).lower()
     if tool_name == "ruff":
         if "check" not in rest:
             return False
         return not any(
-            a in {"--fix", "--unsafe-fixes", "--fix-only", "-o", "--output-file"}
-            or a.startswith("--output-file=")
+            a in {"--fix", "--unsafe-fixes", "--fix-only", "--add-noqa", "-o", "--output-file"}
+            or a.startswith(("--output-file=", "--cache-dir="))
+            or a == "--cache-dir"
             for a in rest
         )
     if tool_name == "ty":
-        return "check" in rest
+        if "check" not in rest:
+            return False
+        return not any(
+            a in {"-o", "--output-file"} or a.startswith("--output-file=") for a in rest
+        )
     if tool_name == "zizmor":
-        return "--fix" not in rest
+        return not any(
+            a in {"--fix", "-o", "--output-file"} or a.startswith(("--fix=", "--output-file="))
+            for a in rest
+        )
     return False
 
 
@@ -479,7 +661,9 @@ def _bash_targets_locked_file(command: str, *, cwd: Path, root: Path) -> str | N
 
     prog = tokens[0]
     args = tokens[1:]
-    prog_name = posixpath.basename(prog).lower()
+    prog_name = _resolve_trusted_program(prog)
+    if prog_name is None:
+        return f"untrusted executable path '{prog}' cannot be verified against PR #32 lock"
     has_redirection = bool(redirect_targets)
 
     # 1. Explicit uv dependency-lock rules
@@ -511,6 +695,19 @@ def _bash_targets_locked_file(command: str, *, cwd: Path, root: Path) -> str | N
         if subcmd in _GIT_READONLY_SUBCMDS:
             if _has_forbidden_git_readonly_option(subargs):
                 return f"git {subcmd} with output/external option is not read-only"
+            if (
+                subcmd in {"diff", "show", "log"}
+                and _git_repo_has_external_diff_or_textconv(root)
+                and not any(
+                    a in {"--name-only", "--name-status", "--stat", "--numstat", "--shortstat"}
+                    for a in subargs
+                )
+                and not ("--no-ext-diff" in subargs and "--no-textconv" in subargs)
+            ):
+                return (
+                    f"git {subcmd} blocked: repo configures diff driver/textconv; "
+                    "pass --no-ext-diff --no-textconv or --name-only"
+                )
             return None
         if has_redirection:
             return f"mutating git {subcmd} with redirection cannot be verified"
@@ -518,25 +715,92 @@ def _bash_targets_locked_file(command: str, *, cwd: Path, root: Path) -> str | N
             operands = _extract_positional_operands(subargs)
             if not operands:
                 return f"git {subcmd} missing target operands"
+            for op in operands:
+                if op.strip().startswith(":"):
+                    return (
+                        f"git pathspec magic '{op}' cannot be safely verified against PR #32 lock"
+                    )
             if subcmd == "mv":
                 return _check_copy_or_move_targets(
                     operands, cwd=cwd, root=root, dest_dir_override=None, sources_mutated=True
                 )
             for op in operands:
-                hit = _operand_conflicts_with_locked(op, cwd=cwd, root=root, include_ancestors=True)
+                hit = _check_git_pathspec_operand(op, cwd=cwd, root=root)
                 if hit is not None:
                     return hit
             return None
         if subcmd in _GIT_PATH_MUTATING_SUBCMDS:
-            if subcmd == "add" and any(a in {"-A", "--all", "-u", "--update"} for a in subargs):
-                return "git add --all/--update could stage locked files"
-            operands = _extract_positional_operands(
-                subargs, flags_with_value=frozenset({"-s", "--source"})
-            )
+            if subcmd == "checkout":
+                if "--" not in subargs:
+                    return (
+                        "git checkout without explicit '-- <paths>' separator (branch switch) "
+                        "is blocked while PR #32 lock is active"
+                    )
+                dd_idx = subargs.index("--")
+                pre_dd = subargs[:dd_idx]
+                forbidden_co = {
+                    "-b",
+                    "-B",
+                    "--orphan",
+                    "-t",
+                    "--track",
+                    "-p",
+                    "--patch",
+                    "-f",
+                    "--force",
+                    "-m",
+                    "--merge",
+                    "--detach",
+                    "--theirs",
+                    "--ours",
+                    "--guess",
+                    "--no-guess",
+                    "--recurse-submodules",
+                }
+                if any(
+                    a in forbidden_co or a.startswith(("--track=", "--conflict="))
+                    for a in pre_dd
+                ):
+                    return "git checkout branch/force/interactive option is blocked under PR #32"
+                path_ops = subargs[dd_idx + 1 :]
+                if not path_ops:
+                    return "git checkout missing explicit path operands after '--'"
+                for op in path_ops:
+                    hit = _check_git_pathspec_operand(op, cwd=cwd, root=root)
+                    if hit is not None:
+                        return hit
+                return None
+            if subcmd == "add" and any(
+                a
+                in {
+                    "-A",
+                    "--all",
+                    "-u",
+                    "--update",
+                    "-p",
+                    "--patch",
+                    "-i",
+                    "--interactive",
+                    "-e",
+                    "--edit",
+                }
+                for a in subargs
+            ):
+                return "git add --all/--update/interactive could stage locked files"
+            if subcmd == "restore" and any(
+                a in {"-p", "--patch", "-m", "--merge"} for a in subargs
+            ):
+                return "git restore interactive/merge option cannot be verified"
+            if "--" in subargs:
+                operands = subargs[subargs.index("--") + 1 :]
+            else:
+                operands = _extract_positional_operands(
+                    subargs, flags_with_value=frozenset({"-s", "--source"})
+                )
             if not operands:
                 return f"git {subcmd} without explicit safe path operands cannot be verified"
             for op in operands:
-                hit = _operand_conflicts_with_locked(op, cwd=cwd, root=root, include_ancestors=True)
+                hit = _check_git_pathspec_operand(op, cwd=cwd, root=root)
                 if hit is not None:
                     return hit
             return None
@@ -545,30 +809,41 @@ def _bash_targets_locked_file(command: str, *, cwd: Path, root: Path) -> str | N
     # 4. Known read-only verification / QA commands (no redirections)
     if not has_redirection:
         if prog_name == "pytest":
+            if not _is_safe_pytest_args(args):
+                return "pytest output-writing, ini-override, or plugin flag cannot be verified"
             return None
         if prog_name == "node" and "--check" in args and not any(
             a in {"-e", "--eval", "-p", "--print"} for a in args
         ):
             return None
         if prog_name == "ruff" and "check" in args and not any(
-            a in {"--fix", "--unsafe-fixes", "--fix-only", "-o", "--output-file"}
-            or a.startswith("--output-file=")
+            a in {"--fix", "--unsafe-fixes", "--fix-only", "--add-noqa", "-o", "--output-file"}
+            or a.startswith(("--output-file=", "--cache-dir="))
+            or a == "--cache-dir"
             for a in args
         ):
             return None
-        if prog_name == "ty" and "check" in args:
+        if prog_name == "ty" and "check" in args and not any(
+            a in {"-o", "--output-file"} or a.startswith("--output-file=") for a in args
+        ):
             return None
-        if prog_name == "zizmor" and "--fix" not in args:
+        if prog_name == "zizmor" and not any(
+            a in {"--fix", "-o", "--output-file"} or a.startswith(("--fix=", "--output-file="))
+            for a in args
+        ):
             return None
         if prog_name == "uvx" and _is_safe_uvx_check(args):
             return None
-        if (
-            prog_name in {"python", "python3"}
-            and len(args) >= 2
-            and args[0] == "-m"
-            and args[1] in {"evals.harness", "pytest"}
-        ):
-            return None
+        if prog_name in {"python", "python3"} and len(args) >= 2 and args[0] == "-m":
+            if args[1] == "evals.harness":
+                return None
+            if args[1] == "pytest":
+                if not _is_safe_pytest_args(args[2:]):
+                    return (
+                        "python -m pytest output-writing, ini-override, or plugin flag "
+                        "cannot be verified"
+                    )
+                return None
 
     # 5. Known file-mutating commands whose target operands can be statically resolved
     if prog_name in {"rm", "rmdir"}:
@@ -582,6 +857,11 @@ def _bash_targets_locked_file(command: str, *, cwd: Path, root: Path) -> str | N
         return None
 
     if prog_name in {"mv", "cp", "ln", "install"}:
+        if prog_name in {"cp", "install", "ln"} and _has_forbidden_copy_mode_flags(args):
+            return (
+                f"{prog_name} recursive/archive/no-target-directory mode cannot be statically "
+                "verified against PR #32 lock"
+            )
         dest_override: str | None = None
         for idx, tok in enumerate(args):
             if tok == "--":
@@ -602,6 +882,7 @@ def _bash_targets_locked_file(command: str, *, cwd: Path, root: Path) -> str | N
             root=root,
             dest_dir_override=dest_override,
             sources_mutated=(prog_name == "mv"),
+            dest_include_ancestors=(prog_name in {"mv", "ln"}),
         )
 
     if prog_name in {"touch", "truncate", "mkdir", "chmod", "chown"}:
@@ -629,21 +910,10 @@ def _bash_targets_locked_file(command: str, *, cwd: Path, root: Path) -> str | N
         return None
 
     if prog_name == "sed":
-        in_place = any(a == "-i" or a.startswith("-i") or a.startswith("--in-place") for a in args)
-        if not in_place:
-            return "non-in-place sed command cannot be statically verified against file writes"
-        has_script_flag = any(a in {"-e", "-f", "--expression", "--file"} for a in args)
-        operands = _extract_positional_operands(
-            args, flags_with_value=frozenset({"-e", "-f", "--expression", "--file"})
+        return (
+            "sed commands (including -i) can write arbitrary files or run shell commands "
+            "via scripts and are blocked under PR #32 lock"
         )
-        file_args = operands if has_script_flag else operands[1:]
-        if not file_args:
-            return "sed -i missing file operands"
-        for op in file_args:
-            hit = _operand_conflicts_with_locked(op, cwd=cwd, root=root, include_ancestors=True)
-            if hit is not None:
-                return hit
-        return None
 
     # 6. Constrained policy: fail closed on any unclassified command whose effects are unknown
     return f"unclassified Bash command '{prog_name}' cannot be verified against PR #32 lock"

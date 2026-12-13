@@ -235,6 +235,10 @@ def validate_shot_manifest(
         if not isinstance(plate_loop, bool):
             raise ValueError(f"shots[{idx}].plate_loop must be a boolean")
 
+        raw_generate_audio = raw_shot.get("generate_audio")
+        if raw_generate_audio is not None and not isinstance(raw_generate_audio, bool):
+            raise ValueError(f"shots[{idx}].generate_audio must be a boolean")
+
         shot_copy = dict(raw_shot)
         shot_copy["id"] = shot_id
         shot_copy["duration_s"] = duration_s

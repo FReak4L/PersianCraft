@@ -2282,6 +2282,8 @@ async def test_pr38_plate_bridge_cancel_unknown_claim_race_exec_deadline_and_com
         # #22: _poll_until_terminal applies execution_deadline_s to an in-flight slow poll_job
         cancelled_late: list[str] = []
         poll_step = [0]
+        second_poll_started = [False]
+        second_poll_cancelled = [False]
 
         class _LatePollTransport(httpx.AsyncBaseTransport):
             async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
@@ -2291,7 +2293,12 @@ async def test_pr38_plate_bridge_cancel_unknown_claim_race_exec_deadline_and_com
                 poll_step[0] += 1
                 if poll_step[0] == 1:
                     return httpx.Response(200, json={"status": "IN_PROGRESS"})
-                await asyncio.sleep(0.25)  # exceeds execution_deadline_s=0.05 mid-poll!
+                second_poll_started[0] = True
+                try:
+                    await asyncio.sleep(0.25)  # exceeds execution_deadline_s=0.05 mid-poll!
+                except asyncio.CancelledError:
+                    second_poll_cancelled[0] = True
+                    raise
                 return httpx.Response(
                     200, json={"status": "COMPLETED", "output": {"video_url": "https://cdn/v.mp4"}}
                 )
@@ -2326,6 +2333,8 @@ async def test_pr38_plate_bridge_cancel_unknown_claim_race_exec_deadline_and_com
                     heartbeat_interval_s=10.0,
                 )
             assert (time.monotonic() - t0) < 0.22
+            assert second_poll_started[0] is True
+            assert second_poll_cancelled[0] is True
             assert cancelled_late == ["late-1"]
         finally:
             await c_late.aclose()
@@ -2345,4 +2354,349 @@ async def test_pr38_plate_bridge_cancel_unknown_claim_race_exec_deadline_and_com
         assert container.ledger.get_reservation(res_settle)["status"] == "COMMITTED"  # type: ignore[index]
     finally:
         await container.aclose()
+
+
+async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #38 Round 2: guard staging, bool generate_audio, v1 staged block, router, fal/jenca."""
+    from persiancraft.providers.render.plate_mux import validate_shot_manifest
+    from persiancraft.providers.video_gen.cas import (
+        VideoContentAddressableStore,
+        build_video_cas_input_fingerprint,
+        compute_legacy_video_cas_key_v1,
+        compute_video_cas_key,
+    )
+    from persiancraft.providers.video_gen.guard import (
+        VideoDownloadError,
+        download_video_with_expiry_retry,
+    )
+    from persiancraft.providers.video_gen.plate_bridge import (
+        PlateBridgeOptions,
+        _acquire_download_slot_with_heartbeat,
+        _build_shot_request,
+        materialize_shot_manifest_plates,
+    )
+    from persiancraft.providers.video_gen.providers.fal import FalVideoProvider
+    from persiancraft.providers.video_gen.providers.jenca import JencaVideoProvider
+    from persiancraft.providers.video_gen.router_policy import (
+        BeatRoutingCandidate,
+        _is_implicit_provider_eligible,
+        route_manifest_beats,
+    )
+
+    monkeypatch.setenv("FAL_KEY", "fal-test")
+    monkeypatch.setenv("JENCA_API_KEY", "jenca-test")
+    cfg = _settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+    mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x00" * 64
+
+    # 1. Inline #11: heartbeat failure in download_video_with_expiry_retry preserves target_path
+    existing_target = tmp_path / "existing_plate.mp4"
+    existing_target.write_bytes(b"precious-existing-content")
+
+    class _SlowCdnTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.2)
+            return httpx.Response(200, content=mp4_bytes, headers={"Content-Type": "video/mp4"})
+
+    async def _lost_lease() -> bool:
+        return False
+
+    with pytest.raises(VideoDownloadError, match="lease lost"):
+        await download_video_with_expiry_retry(
+            "https://cdn.example/clip.mp4",
+            existing_target,
+            resolver=lambda _h: ["93.184.216.34"],
+            transport=_SlowCdnTransport(),
+            heartbeat_lease=_lost_lease,
+            heartbeat_interval_s=0.01,
+        )
+    assert existing_target.read_bytes() == b"precious-existing-content"
+
+    # 2. Inline #12: strict bool generate_audio in validate_shot_manifest & _build_shot_request
+    bad_manifest = {
+        "subject_id": "strict_bool",
+        "fps": 30,
+        "resolution": [1080, 1920],
+        "shots": [{"id": "s1", "duration_s": 5.0, "generate_audio": "false"}],
+    }
+    with pytest.raises(ValueError, match="generate_audio must be a boolean"):
+        validate_shot_manifest(bad_manifest)
+    with pytest.raises(ValueError, match="generate_audio must be a boolean"):
+        _build_shot_request(
+            {"id": "s1", "duration_s": 5.0, "generate_audio": "false"},
+            width=1080,
+            height=1920,
+            fps=30,
+        )
+
+    # 3. Additional #9: CAS v1 migration rejects non-bool generate_audio ("false")
+    cas = VideoContentAddressableStore(tmp_path / "r2_cas")
+    src_mp4 = tmp_path / "src_r2.mp4"
+    src_mp4.write_bytes(mp4_bytes)
+    req_audio_false = VideoGenRequest(
+        prompt="brass gear",
+        mode="t2v",
+        duration_sec=5.0,
+        aspect_ratio="9:16",
+        generate_audio=False,
+    )
+    v2_k, _ = compute_video_cas_key(
+        provider="fal", model_id="kling", req=req_audio_false
+    )
+    v1_k, _ = compute_legacy_video_cas_key_v1(
+        provider="fal", model_id="kling", req=req_audio_false
+    )
+    cas.put_file(
+        v1_k,
+        src_mp4,
+        ext="mp4",
+        metadata={
+            "aspect_ratio": "9:16",
+            "generate_audio": "false",
+            "audio_prompt_nfc": "",
+            "provider_params": {},
+        },
+    )
+    path_mig, status_mig = cas.lookup_or_migrate_v1(
+        v2_k,
+        legacy_v1_key=v1_k,
+        expected_v2_inputs=build_video_cas_input_fingerprint(req_audio_false),
+    )
+    assert path_mig is None and status_mig == "legacy_v1_unverified"
+
+    # 4. Inline #14 & Outside-diff #1 & Addl #7: router CAS-first, fallback v1, slash model_id
+    jenca_req = VideoGenRequest(prompt="cached jenca beat", mode="t2v", duration_sec=5.0)
+    jenca_model = cat.providers["jenca"].default_model or "jenca-video-v1"
+    jenca_key, _ = compute_video_cas_key(
+        provider="jenca", model_id=jenca_model, req=jenca_req
+    )
+    cas.put_file(jenca_key, src_mp4, ext="mp4", metadata={"provider": "jenca"})
+
+    # Also store verified legacy v1 clip for blender_local fallback on beat 2
+    overflow_req = VideoGenRequest(prompt="overflow beat", mode="t2v", duration_sec=5.0)
+    fb_model = cat.providers["blender_local"].default_model or "blender_4_5_cutaway"
+    fb_v1, _ = compute_legacy_video_cas_key_v1(
+        provider="blender_local", model_id=fb_model, req=overflow_req
+    )
+    cas.put_file(
+        fb_v1,
+        src_mp4,
+        ext="mp4",
+        metadata=build_video_cas_input_fingerprint(overflow_req),
+    )
+
+    policy_jenca_default = cat.routing_policy.model_copy(
+        update={"default_cloud_provider": "jenca", "max_ai_beats_per_project": 0}
+    )
+    routed = route_manifest_beats(
+        [
+            BeatRoutingCandidate(beat_id="b_cached_jenca", request=jenca_req),
+            BeatRoutingCandidate(
+                beat_id="b_overflow", request=overflow_req, requested_provider="fal"
+            ),
+        ],
+        policy=policy_jenca_default,
+        providers=cat.providers,
+        cas=cas,
+    )
+    # Cached Jenca clip is reused at 0 credits even with allow_unverified_contract=False!
+    assert routed[0].assigned_provider == "jenca"
+    assert routed[0].cas_hit is True
+    assert routed[0].consumes_ai_quota is False
+    # Quota-overflow fallback beat finds & migrates verified v1 blender_local CAS clip!
+    assert routed[1].assigned_provider == "blender_local"
+    assert routed[1].cas_hit is True
+
+    # Additional #7: leading slash model_id normalized against cfg.pricing
+    fal_cfg = cat.providers["fal"]
+    req_7s_t2v = VideoGenRequest(prompt="seven sec", mode="t2v", duration_sec=7.0)
+    assert (
+        _is_implicit_provider_eligible(
+            fal_cfg, "/fal-ai/kling-video/v2.1/standard/image-to-video", req_7s_t2v
+        )
+        is False
+    )
+    assert _is_implicit_provider_eligible(fal_cfg, "/../escape", req_audio_false) is False
+
+    # 5. Additional #5: Fal prepare_submission works with queue-only host allowlist (no api.fal.ai)
+    fal_queue_only_cfg = fal_cfg.model_copy(
+        update={
+            "allowed_hosts": ["queue.fal.run"],
+            "base_url": "https://api.fal.ai",
+        }
+    )
+    fal_q = FalVideoProvider(fal_queue_only_cfg, cfg)
+    prepped_fal = await fal_q.prepare_submission(
+        VideoGenRequest(prompt="queue only", mode="t2v", duration_sec=5.0)
+    )
+    assert prepped_fal.prompt == "queue only"
+
+    # 6. Additional #8: Jenca submit_job ignores stale _prepared_context after conditioning mutation
+    img_a = tmp_path / "img_a.png"
+    img_b = tmp_path / "img_b.png"
+    img_a.write_bytes(b"\x89PNG\r\n\x1a\nAAAA")
+    img_b.write_bytes(b"\x89PNG\r\n\x1a\nBBBB")
+    jenca_uploads: list[str] = []
+    submitted_payloads: list[dict[str, Any]] = []
+
+    def _jenca_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/v1/media/upload"):
+            body_text = request.content.decode("latin1")
+            tag = "img_b" if "BBBB" in body_text else "img_a"
+            jenca_uploads.append(tag)
+            return httpx.Response(200, json={"url": f"https://cdn.jenca.ai/{tag}.png"})
+        if request.url.path.endswith("/v1/jobs"):
+            submitted_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(201, json={"job_id": "jc-r2-1"})
+        return httpx.Response(404)
+
+    jenca_cfg = cat.providers["jenca"].model_copy(
+        update={"extra": {**cat.providers["jenca"].extra, "allow_unverified_contract": True}}
+    )
+    c_jenca = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_handler))
+    try:
+        jenca_p = JencaVideoProvider(jenca_cfg, cfg, http_client=c_jenca)
+        j_req = VideoGenRequest(
+            prompt="mutated cond",
+            mode="i2v",
+            duration_sec=5.0,
+            conditioning=[
+                ConditioningInput(role="first_frame", ref=str(img_a), mime_type="image/png")
+            ],
+        )
+        prepared_j = await jenca_p.prepare_submission(j_req)
+        assert jenca_uploads == ["img_a"]
+        # Mutate conditioning AFTER prepare_submission -> submit_job MUST re-upload img_b!
+        prepared_j.conditioning = [
+            ConditioningInput(role="first_frame", ref=str(img_b), mime_type="image/png")
+        ]
+        await jenca_p.submit_job(prepared_j)
+        assert jenca_uploads == ["img_a", "img_b"]
+        assert submitted_payloads[-1]["image_refs"] == ["https://cdn.jenca.ai/img_b.png"]
+    finally:
+        await c_jenca.aclose()
+
+    # 7. Arch-R2-#2: _acquire_download_slot_with_heartbeat refreshes lease while waiting for slot
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    hb_ticks = [0]
+
+    async def _tick_lease() -> bool:
+        hb_ticks[0] += 1
+        return True
+
+    async def _release_soon() -> None:
+        await asyncio.sleep(0.045)
+        sem.release()
+
+    rel_task = asyncio.create_task(_release_soon())
+    async with _acquire_download_slot_with_heartbeat(
+        sem, heartbeat_lease=_tick_lease, heartbeat_interval_s=0.01
+    ):
+        assert hb_ticks[0] >= 2
+    await rel_task
+    # Semaphore permit cleanly released back to 1
+    assert sem.locked() is False
+
+    # 8. Inline #13 & Arch-R2-#1 + Arch-R2-#3: sidecar-free v1 staged clip blocks regeneration;
+    #    lost reservation before prepare_submission blocks Jenca local upload inside bulkheads.jobs
+    container = build_container(cfg)
+    try:
+        out_staged = tmp_path / "out_v1_staged"
+        staging_dir = out_staged / ".videogen_staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        shot_req = VideoGenRequest(
+            prompt="pre-cutover staged",
+            mode="t2v",
+            duration_sec=5.0,
+            aspect_ratio="9:16",
+            width=1080,
+            height=1920,
+            fps=30,
+        )
+        fal_model = (
+            cat.providers["fal"].default_model
+            or "fal-ai/kling-video/v2.1/standard/text-to-video"
+        )
+        v1_staged_key, _ = compute_legacy_video_cas_key_v1(
+            provider="fal", model_id=fal_model, req=shot_req
+        )
+        res_old = container.ledger.reserve_with_intent(
+            "proj-v1-staged", v1_staged_key, "fal", fal_model, 100
+        )
+        container.ledger.commit(res_old, 100)
+        # Write sidecar-free committed v1 staged file: <v1_key>.<res_id>.mp4
+        (staging_dir / f"{v1_staged_key}.{res_old}.mp4").write_bytes(mp4_bytes)
+
+        with pytest.raises(RuntimeError, match="Unverified pre-v2 staged clip"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "v1_staged_guard",
+                    "fps": 30,
+                    "resolution": [1080, 1920],
+                    "shots": [
+                        {
+                            "id": "s_v1",
+                            "duration_s": 5.0,
+                            "provider_id": "fal",
+                            "model_id": fal_model,
+                            "prompt": "pre-cutover staged",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-v1-staged-run",
+                    output_dir=out_staged,
+                    run_qa=False,
+                    allow_legacy_cas_regeneration=False,
+                ),
+            )
+
+        # Arch-R2-#3: If pre-prep claim fails, prepare_submission is NEVER called (0 media uploads)
+        fal_inst = container.registry.get("fal")
+        assert isinstance(fal_inst, FalVideoProvider)
+        prep_called = [0]
+        orig_claim = container.ledger.claim_reserved_dispatch
+
+        def _deny_claim(_rid: str) -> bool:
+            return False
+
+        async def _spy_prep(r: VideoGenRequest) -> VideoGenRequest:
+            prep_called[0] += 1
+            return r
+
+        monkeypatch.setattr(container.ledger, "claim_reserved_dispatch", _deny_claim)
+        monkeypatch.setattr(fal_inst, "prepare_submission", _spy_prep)
+        try:
+            with pytest.raises(RuntimeError, match="no longer RESERVED before preparation"):
+                await materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "pre_prep_claim",
+                        "fps": 30,
+                        "resolution": [1080, 1920],
+                        "shots": [
+                            {
+                                "id": "s_pre",
+                                "duration_s": 5.0,
+                                "provider_id": "fal",
+                                "prompt": "abort before upload",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-pre-prep-claim",
+                        output_dir=tmp_path / "out_pre_prep",
+                        run_qa=False,
+                    ),
+                )
+            assert prep_called[0] == 0
+        finally:
+            monkeypatch.setattr(container.ledger, "claim_reserved_dispatch", orig_claim)
+    finally:
+        await container.aclose()
+
 

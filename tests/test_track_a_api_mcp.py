@@ -659,3 +659,80 @@ def test_verify_receipt_rejects_fifo_dir_and_oversized_accepts_256kib_boundary(
     )
     assert boundary_receipt.stat().st_size == 262_144
     assert verify_receipt(boundary_receipt) == (True, [])
+
+
+async def test_mcp_round2_receipt_artifact_root_containment_and_contact_sheet_image_guard(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #38 Round 2 Arch-4 & Arch-5: studio_health artifact root fence & contact-sheet image."""
+    from persiancraft.pipeline import media_qa as mq_mod
+
+    settings = _make_settings(tmp_path)
+    data_dir = settings.resolved_data_dir()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    external_renders = tmp_path / "ext_renders"
+    external_renders.mkdir(parents=True, exist_ok=True)
+    renders_link = data_dir / "renders"
+    renders_link.symlink_to(external_renders)
+
+    outside_secret = tmp_path / "outside_secret.mp4"
+    outside_secret.write_bytes(b"sensitive-outside-bytes")
+
+    # 1. Validly-hashed receipt inside symlinked renders/ pointing to an OUTSIDE artifact
+    out_artifact_receipt = _write_valid_receipt(
+        outside_secret, external_renders / "shot_01" / "qa_receipt_escape.json"
+    )
+    # 2. Tampered receipt inside renders/ pointing to an OUTSIDE artifact
+    tampered_data = json.loads(out_artifact_receipt.read_text(encoding="utf-8"))
+    tampered_data["receipt_sha256"] = "0" * 64
+    tampered_receipt = external_renders / "shot_01" / "qa_receipt_tampered.json"
+    tampered_receipt.write_text(json.dumps(tampered_data), encoding="utf-8")
+
+    hashed_paths: list[Path] = []
+    real_sha = mq_mod.sha256_file
+
+    def _spy_sha(p: Path) -> str:
+        hashed_paths.append(p)
+        return real_sha(p)
+
+    monkeypatch.setattr(mq_mod, "sha256_file", _spy_sha)
+
+    container = build_container(settings)
+    toolset = PersianCraftMcpToolset(container)
+    try:
+        res_escape = await toolset.studio_health(receipt_path=str(out_artifact_receipt))
+        assert res_escape["ok"] is True
+        assert res_escape["receipt_verification"]["ok"] is False
+        assert any(
+            "outside allowed studio roots" in p
+            for p in res_escape["receipt_verification"]["problems"]
+        )
+        assert hashed_paths == []  # NEVER hashed outside file!
+
+        res_tampered = await toolset.studio_health(receipt_path=str(tampered_receipt))
+        assert res_tampered["ok"] is True
+        assert res_tampered["receipt_verification"]["ok"] is False
+        assert any(
+            "receipt_sha256 mismatch" in p
+            for p in res_tampered["receipt_verification"]["problems"]
+        )
+        assert hashed_paths == []  # Failed fast BEFORE hashing artifact!
+
+        # Arch-5: _resolve_contact_sheet_path rejects non-image & empty files even inside renders/
+        non_image = external_renders / "shot_01" / "notes.json"
+        non_image.write_text('{"x": 1}', encoding="utf-8")
+        with pytest.raises(Exception, match="contact_sheet_path"):
+            toolset._resolve_contact_sheet_path(str(non_image))
+
+        empty_jpg = external_renders / "shot_01" / "empty.jpg"
+        empty_jpg.write_bytes(b"")
+        with pytest.raises(Exception, match="contact_sheet_path"):
+            toolset._resolve_contact_sheet_path(str(empty_jpg))
+
+        valid_png = external_renders / "shot_01" / "sheet.png"
+        valid_png.write_bytes(b"\x89PNG\r\n\x1a\ncontent")
+        assert Path(toolset._resolve_contact_sheet_path(str(valid_png))) == valid_png.resolve()
+    finally:
+        await container.aclose()
+

@@ -37,7 +37,11 @@ or QA metrics, and never modify PR #32 release-please files while PR #32 is open
 ## Locked Repo Invariants (Verify Before Any Edit)
 1. **PR #32 Release Purity**: Do NOT touch `pyproject.toml`, `uv.lock`,
    `.release-please-manifest.json`, `CHANGELOG.md`, or `persiancraft/__init__.py` while PR #32 is
-   open. Mechanically enforced by `.claude/settings.json` -> `.claude/hooks/pr32_lock_guard.py`.
+   open. Guarded pre-invocation by `.claude/settings.json` -> `.claude/hooks/pr32_lock_guard.py`
+   (defense-in-depth command/path guard; `"onFailure": "block"` requires Claude Code `>= v2.1.295`
+   and does not OS-sandbox code executed inside `pytest` or `evals.harness`), paired with the
+   mandatory post-run `git diff --name-only -- pyproject.toml uv.lock .release-please-manifest.json CHANGELOG.md persiancraft/__init__.py`
+   gate (must be empty) and CI enforcement.
 2. **Locked Registry Counts**: `PluginKind` = exact 9-member `StrEnum`; MCP `TOOL_NAMES` = exact 10
    tools; `config/linter_rules.json` `"rules"` = exact 17 entries (`canonical_rule_ids` = 23).
 3. **Doc Parity**: `TIERS.md` and `persiancraft/agent_docs/tiers.md` remain byte-identical.

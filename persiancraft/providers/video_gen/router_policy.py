@@ -107,7 +107,13 @@ def _is_implicit_provider_eligible(
         and cfg.extra.get("allow_unverified_contract") is not True
     ):
         return False
-    mp = cfg.pricing.get(model_id)
+    raw_mid = model_id.strip()
+    if raw_mid.startswith("//"):
+        return False
+    norm_mid = raw_mid[1:] if raw_mid.startswith("/") else raw_mid
+    if not norm_mid:
+        return False
+    mp = cfg.pricing.get(norm_mid) or cfg.pricing.get(raw_mid)
     if mp is not None:
         if mp.supported_modes and req.mode not in mp.supported_modes:
             return False
@@ -117,8 +123,10 @@ def _is_implicit_provider_eligible(
             return False
     elif req.generate_audio and not cfg.supports_native_audio:
         return False
-    low_mid = model_id.lower()
+    low_mid = norm_mid.lower()
     if cfg.id == "fal":
+        if "://" in norm_mid or ".." in norm_mid.split("/") or any(c.isspace() for c in norm_mid):
+            return False
         if "kling-video/v2.1" in low_mid:
             rounded = int(round(req.duration_sec))
             if abs(req.duration_sec - rounded) > 1e-6 or str(rounded) not in {"5", "10"}:
@@ -226,6 +234,33 @@ def route_manifest_beats(
             continue
 
         model_id = _resolve_config_model_id(cfg, beat.request)
+        cas_key, _ = compute_video_cas_key(
+            provider=target_id,
+            model_id=model_id,
+            req=beat.request,
+            conditioning_sha256s=beat.conditioning_sha256s,
+            workflow_hash=beat.workflow_hash,
+        )
+        if _lookup_cas_with_verified_migration(
+            cas,
+            provider=target_id,
+            model_id=model_id,
+            req=beat.request,
+            conditioning_sha256s=beat.conditioning_sha256s,
+            workflow_hash=beat.workflow_hash,
+            cas_key=cas_key,
+        ):
+            decisions[idx] = RoutedBeatDecision(
+                beat_id=beat.beat_id,
+                assigned_provider=target_id,
+                model_id=model_id,
+                cas_key=cas_key,
+                cas_hit=True,
+                consumes_ai_quota=False,
+                reason="video_cas_hit_zero_credits",
+            )
+            continue
+
         if is_implicit and not _is_implicit_provider_eligible(cfg, model_id, beat.request):
             fb_key, _ = compute_video_cas_key(
                 provider=fallback_id,
@@ -251,33 +286,6 @@ def route_manifest_beats(
                 cas_hit=fb_hit,
                 consumes_ai_quota=False,
                 reason="implicit_default_ineligible_routed_to_local",
-            )
-            continue
-
-        cas_key, _ = compute_video_cas_key(
-            provider=target_id,
-            model_id=model_id,
-            req=beat.request,
-            conditioning_sha256s=beat.conditioning_sha256s,
-            workflow_hash=beat.workflow_hash,
-        )
-        if _lookup_cas_with_verified_migration(
-            cas,
-            provider=target_id,
-            model_id=model_id,
-            req=beat.request,
-            conditioning_sha256s=beat.conditioning_sha256s,
-            workflow_hash=beat.workflow_hash,
-            cas_key=cas_key,
-        ):
-            decisions[idx] = RoutedBeatDecision(
-                beat_id=beat.beat_id,
-                assigned_provider=target_id,
-                model_id=model_id,
-                cas_key=cas_key,
-                cas_hit=True,
-                consumes_ai_quota=False,
-                reason="video_cas_hit_zero_credits",
             )
             continue
 
@@ -309,7 +317,15 @@ def route_manifest_beats(
                 conditioning_sha256s=beat.conditioning_sha256s,
                 workflow_hash=beat.workflow_hash,
             )
-            fb_hit = cas.lookup(fb_key) is not None if cas is not None else False
+            fb_hit = _lookup_cas_with_verified_migration(
+                cas,
+                provider=fallback_id,
+                model_id=fallback_model,
+                req=beat.request,
+                conditioning_sha256s=beat.conditioning_sha256s,
+                workflow_hash=beat.workflow_hash,
+                cas_key=fb_key,
+            )
             decisions[idx] = RoutedBeatDecision(
                 beat_id=beat.beat_id,
                 assigned_provider=fallback_id,

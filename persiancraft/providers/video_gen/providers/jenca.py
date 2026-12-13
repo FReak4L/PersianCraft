@@ -93,11 +93,19 @@ def _read_bounded_local_image(path: Path) -> bytes:
     return data
 
 
+def _conditioning_signature(
+    conditioning: list[ConditioningInput],
+) -> tuple[tuple[str, str, str, float | None], ...]:
+    """Stable signature binding prepared media handoff to exact request conditioning."""
+    return tuple((c.role, c.ref, c.mime_type, c.weight) for c in conditioning)
+
+
 @dataclass(frozen=True)
 class _PreparedJencaSubmission:
     """Call-owned prepared media handoff (immune to bounded-store eviction & JSON forgery)."""
 
     owner: JencaVideoProvider
+    conditioning_sig: tuple[tuple[str, str, str, float | None], ...]
     image_refs: tuple[str, ...]
     video_urls: tuple[str, ...]
 
@@ -198,6 +206,7 @@ class JencaVideoProvider(BaseVideoGenAdapter):
         prepared = req.model_copy(deep=True)
         prepared._prepared_context = _PreparedJencaSubmission(
             owner=self,
+            conditioning_sig=_conditioning_signature(req.conditioning),
             image_refs=tuple(resolved_image_refs),
             video_urls=tuple(cond_info["video_urls"]),
         )
@@ -462,7 +471,12 @@ class JencaVideoProvider(BaseVideoGenAdapter):
         if not self.get_api_key():
             raise RuntimeError("Jenca API key is not configured")
         prep_ctx = req._prepared_context
-        if isinstance(prep_ctx, _PreparedJencaSubmission) and prep_ctx.owner is self:
+        current_sig = _conditioning_signature(req.conditioning)
+        if (
+            isinstance(prep_ctx, _PreparedJencaSubmission)
+            and prep_ctx.owner is self
+            and prep_ctx.conditioning_sig == current_sig
+        ):
             resolved_image_refs = list(prep_ctx.image_refs)
             cond_info = {
                 "image_refs": resolved_image_refs,

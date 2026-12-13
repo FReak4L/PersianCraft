@@ -23,6 +23,7 @@ from persiancraft.core.security import (
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
 from persiancraft.providers.video_gen.cas import _jcs_canonicalize
 from persiancraft.providers.video_gen.models import (
+    ConditioningInput,
     CostEstimate,
     PollResult,
     PollStatus,
@@ -110,11 +111,19 @@ def validate_comfyui_workflow_single_batch(workflow: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _conditioning_signature(
+    conditioning: list[ConditioningInput],
+) -> tuple[tuple[str, str, str, float | None], ...]:
+    """Stable signature binding prepared base64 images to exact request conditioning."""
+    return tuple((c.role, c.ref, c.mime_type, c.weight) for c in conditioning)
+
+
 @dataclass(frozen=True)
 class _PreparedRunpodSubmission:
     """Call-owned base64 conditioning images fetched via ssrf_safe_fetch before dispatch."""
 
     owner: RunpodComfyVideoProvider
+    conditioning_sig: tuple[tuple[str, str, str, float | None], ...]
     worker_images: tuple[dict[str, str], ...]
 
 
@@ -279,6 +288,7 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         prepared = req.model_copy(deep=True)
         prepared._prepared_context = _PreparedRunpodSubmission(
             owner=self,
+            conditioning_sig=_conditioning_signature(req.conditioning),
             worker_images=tuple(worker_images),
         )
         return prepared
@@ -446,7 +456,12 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
                 elif cond.role == "last_frame":
                     input_payload.setdefault("tail_image_url", cond.ref)
             prep_ctx = req._prepared_context
-            if isinstance(prep_ctx, _PreparedRunpodSubmission) and prep_ctx.owner is self:
+            current_sig = _conditioning_signature(req.conditioning)
+            if (
+                isinstance(prep_ctx, _PreparedRunpodSubmission)
+                and prep_ctx.owner is self
+                and prep_ctx.conditioning_sig == current_sig
+            ):
                 worker_images = [dict(img) for img in prep_ctx.worker_images]
             else:
                 worker_images = await self._fetch_conditioning_images_b64(req)

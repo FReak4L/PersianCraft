@@ -1424,3 +1424,120 @@ def test_pr38_legacy_beat_id_readable_and_cas_gc_reclaims_unregistered_shards(
         assert not (shard / f"{orphan_key}.meta.json").exists()
         assert cas.has(valid_key) is True
 
+
+async def test_round2_dns_no_deadlock_trailing_dot_retired_cache_and_empty_idem_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #38 Round 2: guard/ssrf DNS pool deadlock, trailing dot, retired cache, empty idem key."""
+    import httpx
+
+    from persiancraft.providers.video_gen.guard import download_video_ssrf_safe
+
+    mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x00" * 64
+
+    # 1. Inline #10: 12 concurrent guard + ssrf_safe_fetch default-resolver calls MUST NOT deadlock
+    security_mod.shutdown_dns_executor(wait=False)
+    security_mod.clear_dns_cache()
+    slow_dns_calls: list[str] = []
+
+    def _slow_getaddrinfo(
+        host: str, port: int, *_args: Any, **_kwargs: Any
+    ) -> list[tuple[Any, ...]]:
+        slow_dns_calls.append(host)
+        time.sleep(0.06)
+        ip = "93.184.216.34" if not host.endswith(".") else "93.184.216.35"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, int(port)))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", _slow_getaddrinfo)
+    cdn_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, content=mp4_bytes, headers={"Content-Type": "video/mp4"})
+    )
+    try:
+        async with asyncio.timeout(2.5):
+            tasks = [
+                download_video_ssrf_safe(
+                    "https://cdn-pool.example/clip.mp4",
+                    tmp_path / f"dl_{i}.mp4",
+                    transport=cdn_transport,
+                )
+                for i in range(6)
+            ] + [
+                ssrf_safe_fetch(
+                    "https://cdn-pool.example/clip.mp4",
+                    transport=cdn_transport,
+                )
+                for _ in range(6)
+            ]
+            results = await asyncio.gather(*tasks)
+        assert len(results) == 12
+        # Single-flight coalesced all 12 concurrent calls into 1 getaddrinfo lookup!
+        assert slow_dns_calls == ["cdn-pool.example"]
+
+        # 2. Additional #2: trailing-dot hostname uses a distinct cache key from search-relative
+        pin_rel = await security_mod._resolve_and_pin_external_url_async(
+            "https://dot-sep.example/a"
+        )
+        pin_abs = await security_mod._resolve_and_pin_external_url_async(
+            "https://dot-sep.example./a"
+        )
+        assert pin_rel["pinned_ip"] == "93.184.216.34"
+        assert pin_abs["pinned_ip"] == "93.184.216.35"
+
+        # 3. Additional #3: retired in-flight DNS lookup after shutdown does NOT pollute _DNS_CACHE
+        security_mod.clear_dns_cache()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def _blocking_getaddrinfo(
+            host: str, port: int, *_args: Any, **_kwargs: Any
+        ) -> list[tuple[Any, ...]]:
+            entered.set()
+            release.wait(timeout=2.0)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.99", int(port)))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", _blocking_getaddrinfo)
+        inflight_task = asyncio.create_task(
+            security_mod._resolve_default_dns_async("retired.example", 443)
+        )
+        assert await asyncio.to_thread(entered.wait, 1.5)
+        security_mod.shutdown_dns_executor(wait=False)
+        with pytest.raises(RuntimeError, match="shut down"):
+            await inflight_task
+        release.set()
+        await asyncio.sleep(0.05)
+        with security_mod._DNS_CACHE_LOCK:
+            assert ("retired.example", 443) not in security_mod._DNS_CACHE
+    finally:
+        security_mod.shutdown_dns_executor(wait=False)
+        security_mod.clear_dns_cache()
+
+    # 4. Additional #4: reserve_with_intent with idempotency_key="" still finds legacy row
+    from persiancraft.core.ledger import CreditGovernorError
+
+    cfg = _isolated_settings(tmp_path, video_budget_enabled=True)
+    db = Database(cfg.resolved_db_path())
+    ledger = CreditLedger(db, cfg)
+    try:
+        res_legacy = ledger.reserve_with_intent(
+            "proj-empty-idem",
+            "h" * 64,
+            "FAL",
+            "kling",
+            100,
+            idempotency_key="proj-empty-idem:FAL:" + "h" * 64,
+        )
+        # Re-reserving with idempotency_key="" MUST find the legacy FAL row and block duplicate!
+        with pytest.raises(CreditGovernorError, match="proj-empty-idem:FAL:"):
+            ledger.reserve_with_intent(
+                "proj-empty-idem", "h" * 64, "FAL", "kling", 100, idempotency_key=""
+            )
+        # Once released, idempotency_key="" archives the legacy row and reserves cleanly.
+        ledger.release(res_legacy)
+        res_retry = ledger.reserve_with_intent(
+            "proj-empty-idem", "h" * 64, "FAL", "kling", 100, idempotency_key=""
+        )
+        assert res_retry != res_legacy
+    finally:
+        db.close_all()
+
+

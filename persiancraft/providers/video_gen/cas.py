@@ -411,15 +411,21 @@ class VideoContentAddressableStore:
         required = ("aspect_ratio", "generate_audio", "audio_prompt_nfc", "provider_params")
         if any(field not in meta for field in required):
             return False
+        raw_aspect = meta.get("aspect_ratio")
+        raw_gen_audio = meta.get("generate_audio")
+        raw_audio_prompt = meta.get("audio_prompt_nfc")
         raw_params = meta.get("provider_params")
-        if not isinstance(raw_params, Mapping):
+        if (
+            not isinstance(raw_aspect, str)
+            or not isinstance(raw_gen_audio, bool)
+            or not isinstance(raw_audio_prompt, str)
+            or not isinstance(raw_params, Mapping)
+        ):
             return False
         recorded = {
-            "aspect_ratio": str(meta["aspect_ratio"]).strip(),
-            "generate_audio": bool(meta["generate_audio"]),
-            "audio_prompt_nfc": unicodedata.normalize(
-                "NFC", str(meta["audio_prompt_nfc"]).strip()
-            ),
+            "aspect_ratio": raw_aspect.strip(),
+            "generate_audio": raw_gen_audio,
+            "audio_prompt_nfc": unicodedata.normalize("NFC", raw_audio_prompt.strip()),
             "provider_params": extract_render_provider_params(raw_params),
         }
         try:

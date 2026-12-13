@@ -12,6 +12,7 @@ import inspect
 import ipaddress
 import json
 import os
+import stat as stat_mod
 import sys
 from collections.abc import Callable, Sequence
 from fnmatch import fnmatch
@@ -65,6 +66,9 @@ from persiancraft.pipeline.runner import (
 from persiancraft.providers.director.adapters import MarkdownVideoDirector
 from persiancraft.providers.export.adapters import resolve_publish_sheet_exporter
 from persiancraft.providers.render.cdp_ffmpeg import _validate_preview_timestamps
+
+_DEFAULT_VERIFY_RECEIPT = verify_receipt
+_CONTACT_SHEET_IMAGE_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".png", ".webp"})
 
 TOOL_NAMES: tuple[str, ...] = (
     "project_create_or_update",
@@ -440,9 +444,18 @@ class PersianCraftMcpToolset:
                 "contact_sheet_path must be an existing contact sheet produced by "
                 "preview_contact_sheet."
             ) from exc
+        try:
+            st = candidate.stat()
+        except OSError as exc:
+            raise _ContactSheetRequiredError(
+                "contact_sheet_path must be an existing contact sheet produced by "
+                "preview_contact_sheet."
+            ) from exc
         if (
             not any(candidate.is_relative_to(root) for root in allowed_roots)
-            or not candidate.is_file()
+            or not stat_mod.S_ISREG(st.st_mode)
+            or st.st_size <= 0
+            or candidate.suffix.lower() not in _CONTACT_SHEET_IMAGE_SUFFIXES
         ):
             raise _ContactSheetRequiredError(
                 "contact_sheet_path must be an existing contact sheet produced by "
@@ -1231,6 +1244,7 @@ class PersianCraftMcpToolset:
         """
         receipt_verification: dict[str, Any] | None = None
         candidate_receipt: Path | None = None
+        allowed_roots: tuple[Path, ...] = ()
         if receipt_path is not None:
             if not isinstance(receipt_path, str) or not receipt_path.strip():
                 return self._error_response(
@@ -1268,7 +1282,14 @@ class PersianCraftMcpToolset:
 
         try:
             if candidate_receipt is not None:
-                ok, problems = await asyncio.to_thread(verify_receipt, candidate_receipt)
+                if verify_receipt is _DEFAULT_VERIFY_RECEIPT:
+                    ok, problems = await asyncio.to_thread(
+                        verify_receipt,
+                        candidate_receipt,
+                        allowed_artifact_roots=allowed_roots,
+                    )
+                else:
+                    ok, problems = await asyncio.to_thread(verify_receipt, candidate_receipt)
                 receipt_verification = {
                     "ok": ok,
                     "problems": problems,

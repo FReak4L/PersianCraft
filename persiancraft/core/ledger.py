@@ -577,7 +577,7 @@ class CreditLedger:
         now = utc_now_iso()
         idem_key = idempotency_key or f"{project_id}:{short_provider}:{block_hash}"
         lookup_keys: list[str] = [idem_key]
-        if idempotency_key is None:
+        if not idempotency_key:
             raw_legacy_norm = (
                 provider_id
                 if provider_id.startswith(VIDEO_GEN_PROVIDER_PREFIX)

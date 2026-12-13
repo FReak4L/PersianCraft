@@ -747,10 +747,11 @@ def _complete_inflight_dns_entry(
 ) -> None:
     now = time.monotonic()
     with _DNS_CACHE_LOCK:
-        if cache_result and ips:
-            _prune_dns_cache_locked(now)
-            _DNS_CACHE[cache_key] = (now + _DNS_CACHE_TTL_SECONDS, ips)
-        if _DNS_INFLIGHT.get(cache_key) is entry:
+        is_current = _DNS_INFLIGHT.get(cache_key) is entry
+        if is_current:
+            if cache_result and ips:
+                _prune_dns_cache_locked(now)
+                _DNS_CACHE[cache_key] = (now + _DNS_CACHE_TTL_SECONDS, ips)
             del _DNS_INFLIGHT[cache_key]
         waiters = list(entry.async_waiters)
         entry.async_waiters.clear()
@@ -796,7 +797,7 @@ def _do_default_dns_lookup(
 
 def _resolve_default_dns_sync(hostname: str, port: int) -> list[str]:
     """Coalesce synchronous default-resolver DNS lookups via single-flight + short-TTL cache."""
-    cache_key = (hostname.lower().rstrip("."), port)
+    cache_key = (hostname.lower(), port)
     now = time.monotonic()
     is_leader = False
     with _DNS_CACHE_LOCK:
@@ -822,7 +823,7 @@ def _resolve_default_dns_sync(hostname: str, port: int) -> list[str]:
 
 async def _resolve_default_dns_async(hostname: str, port: int) -> list[str]:
     """Coalesce async default-resolver DNS lookups and cancel unstarted work if all waiters go."""
-    cache_key = (hostname.lower().rstrip("."), port)
+    cache_key = (hostname.lower(), port)
     now = time.monotonic()
     loop = asyncio.get_running_loop()
     waiter: asyncio.Future[tuple[str, ...]] = loop.create_future()
