@@ -793,6 +793,7 @@ class VideoContentAddressableStore:
 
             entries: list[tuple[float, str, int, Path, Path, Path | None, bool]] = []
             orphan_blobs: list[Path] = []
+            protected_bytes = 0
             for shard in self.root_dir.iterdir():
                 if (
                     not shard.is_dir()
@@ -879,8 +880,11 @@ class VideoContentAddressableStore:
                         or key_prefix[:2] != shard.name
                         or any(c not in _HEX_CHARS for c in key_prefix)
                         or not self._blob_belongs_to_key(cand_blob.name, key_prefix)
-                        or key_prefix in active_keys
                     ):
+                        continue
+                    if key_prefix in active_keys:
+                        with suppress(OSError):
+                            protected_bytes += int(cand_blob.stat().st_size)
                         continue
                     orphan_blobs.append(cand_blob)
 
@@ -909,23 +913,40 @@ class VideoContentAddressableStore:
             for entry in entries:
                 last_used_ts, key, size_b, shard, meta_path, blob_path, is_active = entry
                 if not is_active and last_used_ts < cutoff_ts:
-                    evicted_ok, _freed_b = self._evict_entry(
+                    evicted_ok, freed_b = self._evict_entry(
                         shard,
                         key,
                         meta_path,
                         blob_path,
                         expected_blob_bytes=size_b,
                     )
+                    remaining_b = max(0, size_b - freed_b)
                     if evicted_ok:
                         evicted += 1
+                        if remaining_b > 0:
+                            protected_bytes += remaining_b
                     else:
-                        surviving.append(entry)
+                        surviving.append(
+                            (
+                                last_used_ts,
+                                key,
+                                remaining_b,
+                                shard,
+                                meta_path,
+                                None if remaining_b == 0 else blob_path,
+                                is_active,
+                            )
+                        )
                 else:
                     surviving.append(entry)
 
             if max_total_bytes is not None:
                 live_orphans = [item for item in retained_orphans if item[3].exists()]
-                total_bytes = sum(e[2] for e in surviving) + sum(o[2] for o in live_orphans)
+                total_bytes = (
+                    protected_bytes
+                    + sum(e[2] for e in surviving)
+                    + sum(o[2] for o in live_orphans)
+                )
                 if total_bytes > max_total_bytes:
                     lru_candidates: list[tuple[float, str, str, Any]] = [
                         (e[0], e[1], "entry", e) for e in surviving if not e[6]

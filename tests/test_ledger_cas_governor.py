@@ -1121,3 +1121,50 @@ async def test_governor_heavy_lock_evicts_warm_cache_serializes_and_resumes(
         assert completed["audio_block_0"]["payload"]["credits"] == 45
     finally:
         db_restarted.close_all()
+
+
+def test_wave2_coderabbit_r2_cas_skips_pcm32_and_extensible_pcm32(tmp_path: Path) -> None:
+    """PCM32 (fmt_tag=1 and 0xFFFE) must skip FLAC conversion to preserve full precision."""
+    import persiancraft.core.cas as cas_mod
+
+    # 1. Classic PCM32 WAV (fmt_tag=1, bits_per_sample=32) with nonzero low 8 bits
+    sr = 24000
+    pcm32_samples = struct.pack(
+        "<8i", 0x01020305, -0x01020307, 0x000000FF, -0x00000081, 1, -1, 7, -9
+    )
+    fmt32 = struct.pack("<HHIIHH", 1, 1, sr, sr * 4, 4, 32)
+    data_chunk = b"data" + struct.pack("<I", len(pcm32_samples)) + pcm32_samples
+    riff_body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt32)) + fmt32 + data_chunk
+    pcm32_wav = b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body
+
+    # 2. Extensible PCM32 WAV (fmt_tag=0xFFFE, bits_per_sample=32)
+    pcm_guid = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+    fmt_ext32 = (
+        struct.pack("<HHIIHHH", 0xFFFE, 1, sr, sr * 4, 4, 32, 22)
+        + struct.pack("<HI", 32, 0x4)
+        + pcm_guid
+    )
+    ext_body = b"WAVE" + b"fmt " + struct.pack("<I", len(fmt_ext32)) + fmt_ext32 + data_chunk
+    ext_pcm32_wav = b"RIFF" + struct.pack("<I", len(ext_body)) + ext_body
+
+    assert cas_mod._is_integer_pcm_wav(pcm32_wav) is False
+    assert cas_mod._is_integer_pcm_wav(ext_pcm32_wav) is False
+    assert cas_mod.encode_audio_to_flac_bytes(pcm32_wav) is None
+    assert cas_mod.encode_audio_to_flac_bytes(ext_pcm32_wav) is None
+
+    db = Database(tmp_path / "data" / "cr2_pcm32.db")
+    try:
+        cas = ContentAddressableStore(tmp_path / "assets" / "audio_cas", db)
+        entry = cas.put_atomic(
+            "3c" * 32,
+            pcm32_wav,
+            {"words": []},
+            {"provider": "local_pcm32"},
+            ext="wav",
+            pinned=False,
+        )
+        assert entry["audio_path"].suffix == ".wav"
+        assert entry["audio_path"].read_bytes() == pcm32_wav
+        assert "flac_compressed" not in entry["meta"]
+    finally:
+        db.close_all()

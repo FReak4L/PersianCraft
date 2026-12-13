@@ -918,3 +918,60 @@ def test_wave2_coderabbit_r1_video_cas_gc_hardening(
     assert not mix_orphan.exists()
     assert mix_entry.exists()
     assert cas_orp.lookup(k_entry_mix) == mix_entry
+
+
+@pytest.mark.asyncio
+async def test_wave2_coderabbit_r2_gc_retains_failed_ttl_and_active_orphan_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TTL failed-unlink blobs and active-key orphans both count toward max_total_bytes."""
+    import time
+
+    now = time.time()
+    age_30d = now - 30 * 86400
+    age_1d = now - 1 * 86400
+    payload = valid_mp4_bytes() + b"\x00" * 1000
+    src = tmp_path / "r2_src.mp4"
+    src.write_bytes(payload)
+
+    # 1. Expired entry: metadata unlinks, blob unlink fails -> retained bytes force fresh eviction
+    cas1 = VideoContentAddressableStore(tmp_path / "cas_r2_ttl_fail")
+    k_old = "dd" + "1" * 62
+    k_fresh = "dd" + "2" * 62
+    old_blob = cas1.put_file(k_old, src, metadata={"tag": "old"})
+    fresh_blob = cas1.put_file(k_fresh, src, metadata={"tag": "fresh"})
+    os.utime(old_blob, (age_30d, age_30d))
+    os.utime(cas1.meta_path(k_old), (age_30d, age_30d))
+    os.utime(fresh_blob, (age_1d, age_1d))
+    os.utime(cas1.meta_path(k_fresh), (age_1d, age_1d))
+
+    real_unlink = cas1._unlink_readonly_safe
+
+    def fail_old_blob_only(path: Path) -> bool:
+        if path == old_blob:
+            return False
+        return real_unlink(path)
+
+    monkeypatch.setattr(cas1, "_unlink_readonly_safe", fail_old_blob_only)
+    evicted1 = cas1.gc_lru_ttl(max_age_days=14, max_total_bytes=len(payload) + 10)
+    assert evicted1 == 2
+    assert old_blob.exists()  # blob unlink failed, counted in protected_bytes
+    assert not fresh_blob.exists()  # fresh entry evicted to respect max_total_bytes
+
+    # 2. Active orphan bytes count toward max_total_bytes without making active orphan evictable
+    cas2 = VideoContentAddressableStore(tmp_path / "cas_r2_active_orphan")
+    k_active = "ee" + "1" * 62
+    k_inactive = "ee" + "2" * 62
+    active_orphan = cas2.target_path(k_active, ext="mp4")
+    active_orphan.parent.mkdir(parents=True, exist_ok=True)
+    active_orphan.write_bytes(payload)
+    inactive_orphan = cas2.target_path(k_inactive, ext="mp4")
+    inactive_orphan.parent.mkdir(parents=True, exist_ok=True)
+    inactive_orphan.write_bytes(payload)
+
+    active_lock = cas2.get_key_lock(k_active)
+    async with active_lock:
+        evicted2 = cas2.gc_lru_ttl(max_age_days=14, max_total_bytes=len(payload) + 10)
+    assert evicted2 == 1
+    assert active_orphan.exists()  # protected because key is active
+    assert not inactive_orphan.exists()  # evicted because active_orphan counted toward budget

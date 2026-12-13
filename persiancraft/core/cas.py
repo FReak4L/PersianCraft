@@ -31,6 +31,7 @@ _V3_STABILITY_MAP_VERSION: int = 2
 
 
 _WAVE_SUBTYPE_PCM_GUID: bytes = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_FLAC_SUPPORTED_PCM_BITS: frozenset[int] = frozenset({8, 16, 24})
 
 
 def _is_riff_wave(data: bytes) -> bool:
@@ -38,7 +39,7 @@ def _is_riff_wave(data: bytes) -> bool:
 
 
 def _is_integer_pcm_wav(raw: bytes) -> bool:
-    """Return True iff `raw` is a RIFF/WAVE stream with an integer PCM `fmt ` chunk."""
+    """Return True iff `raw` is a RIFF/WAVE stream with 8/16/24-bit integer PCM."""
     if not _is_riff_wave(raw):
         return False
     offset = 12
@@ -55,10 +56,18 @@ def _is_integer_pcm_wav(raw: bytes) -> bool:
                 return False
             cbody = raw[body_start:body_end]
             fmt_tag = int.from_bytes(cbody[0:2], "little")
+            bits_per_sample = int.from_bytes(cbody[14:16], "little")
+            if bits_per_sample not in _FLAC_SUPPORTED_PCM_BITS:
+                return False
             if fmt_tag == 1:
                 return True
             if fmt_tag == 0xFFFE:
-                return len(cbody) >= 40 and cbody[24:40] == _WAVE_SUBTYPE_PCM_GUID
+                if len(cbody) < 40 or cbody[24:40] != _WAVE_SUBTYPE_PCM_GUID:
+                    return False
+                valid_bits = int.from_bytes(cbody[18:20], "little")
+                return valid_bits == 0 or (
+                    valid_bits <= bits_per_sample and valid_bits in _FLAC_SUPPORTED_PCM_BITS
+                )
             return False
         offset = body_end + (csize & 1)
     return False
