@@ -318,10 +318,26 @@ class BaseVideoGenAdapter(ABC):
         )
 
     def _resolve_model_id(self, req: VideoGenRequest) -> str:
-        model_id = (req.model_id or self._config.default_model).strip()
-        if not model_id and self._config.pricing:
-            model_id = next(iter(self._config.pricing))
-        return model_id or "default"
+        """Resolve canonical model ID consistently with router_policy."""
+        if req.model_id and req.model_id.strip():
+            return req.model_id.strip()
+        default_m = self._config.default_model.strip()
+        if default_m:
+            default_pricing = self._config.pricing.get(default_m)
+            if default_pricing is None or req.mode in default_pricing.supported_modes:
+                return default_m
+        if req.mode == "t2v":
+            t2v_default = self._config.extra.get("t2v_default_model")
+            if isinstance(t2v_default, str) and t2v_default.strip():
+                return t2v_default.strip()
+        for mid, mp in self._config.pricing.items():
+            if req.mode in mp.supported_modes:
+                return mid
+        if default_m:
+            return default_m
+        if self._config.pricing:
+            return next(iter(self._config.pricing))
+        return "default"
 
     def _estimate_from_rate_card(self, req: VideoGenRequest) -> CostEstimate:
         """Exact Decimal cost estimate from declarative catalog rate card (0 credits spent)."""
@@ -432,7 +448,8 @@ class BaseVideoGenAdapter(ABC):
                 if not acquired:
                     raise RuntimeError("Request cancelled due to server shutdown")
 
-                if not self.circuit_breaker.allow_request():
+                allowed_cb, probe_token = self.circuit_breaker.acquire_request_token()
+                if not allowed_cb:
                     if attempt > 0:
                         if last_resp is not None:
                             return last_resp
@@ -455,7 +472,7 @@ class BaseVideoGenAdapter(ABC):
                         timeout=timeout,
                     )
                 except (httpx.HTTPError, TimeoutError) as exc:
-                    self.circuit_breaker.record_failure()
+                    self.circuit_breaker.record_failure(probe_token=probe_token)
                     outcome_recorded = True
                     last_exc = RuntimeError(sanitize_exception_message(exc))
                     last_resp = None
@@ -470,12 +487,12 @@ class BaseVideoGenAdapter(ABC):
                         raise last_exc from exc
                     continue
                 finally:
-                    if not outcome_recorded and resp is None:
-                        # Release half-open probe slot if request was cancelled before outcome.
-                        self.circuit_breaker.release_half_open_probe()
+                    if not outcome_recorded and resp is None and probe_token is not None:
+                        # Release half-open probe slot only for its owning probe token.
+                        self.circuit_breaker.release_half_open_probe(probe_token)
 
                 if resp.status_code in _RETRYABLE_STATUS_CODES:
-                    self.circuit_breaker.record_failure()
+                    self.circuit_breaker.record_failure(probe_token=probe_token)
                     last_resp = resp
                     last_exc = None
                     if attempt + 1 < max_attempts:
@@ -492,9 +509,9 @@ class BaseVideoGenAdapter(ABC):
                     return resp
 
                 if resp.status_code >= 500:
-                    self.circuit_breaker.record_failure()
+                    self.circuit_breaker.record_failure(probe_token=probe_token)
                 else:
-                    self.circuit_breaker.record_success()
+                    self.circuit_breaker.record_success(probe_token=probe_token)
                 return resp
         finally:
             if owns_client:

@@ -764,8 +764,11 @@ class CreditLedger:
         *,
         reason: str = "dispatch_outcome_unknown",
         remote_job_id: str | None = None,
+        reported_credits: int | None = None,
     ) -> None:
         """Transition a RESERVED row fail-closed into UNKNOWN_OUTCOME (counts toward caps)."""
+        if reported_credits is not None and reported_credits < 0:
+            raise ValueError("reported_credits must be non-negative")
         now = utc_now_iso()
         with self.db.transaction(immediate=True) as conn:
             row = conn.execute(
@@ -781,17 +784,22 @@ class CreditLedger:
                     f"Cannot mark reservation '{reservation_id}' UNKNOWN_OUTCOME "
                     f"from state '{row['status']}'"
                 )
+            effective_est = int(row["est_credits"])
+            if reported_credits is not None and reported_credits > effective_est:
+                effective_est = int(reported_credits)
             conn.execute(
                 """
                 UPDATE credit_ledger
-                SET status = 'UNKNOWN_OUTCOME', updated_at = ?
+                SET status = 'UNKNOWN_OUTCOME', est_credits = ?, updated_at = ?
                 WHERE reservation_id = ?
                 """,
-                (now, reservation_id),
+                (effective_est, now, reservation_id),
             )
             extra: dict[str, Any] = {"reason": reason, "marked_unknown_at": now}
             if remote_job_id is not None:
                 extra["remote_job_id"] = remote_job_id
+            if reported_credits is not None:
+                extra["reported_credits"] = int(reported_credits)
             self._update_intent_step_status(
                 conn,
                 reservation_id,
@@ -811,7 +819,8 @@ class CreditLedger:
                     json.dumps(
                         {
                             "reason": reason,
-                            "est_credits": int(row["est_credits"]),
+                            "est_credits": effective_est,
+                            "reported_credits": reported_credits,
                             "remote_job_id": remote_job_id,
                         },
                         sort_keys=True,
@@ -830,7 +839,8 @@ class CreditLedger:
         already_committed_mismatch = False
         with self.db.transaction(immediate=True) as conn:
             row = conn.execute(
-                "SELECT status, actual_credits FROM credit_ledger WHERE reservation_id = ?",
+                "SELECT provider, status, actual_credits FROM credit_ledger "
+                "WHERE reservation_id = ?",
                 (reservation_id,),
             ).fetchone()
             if row is None:
@@ -842,6 +852,12 @@ class CreditLedger:
             else:
                 break_committed = False
             if not break_committed:
+                is_video_gen = str(row["provider"] or "").startswith(VIDEO_GEN_PROVIDER_PREFIX)
+                if row["status"] == "RELEASED" and is_video_gen:
+                    raise CreditGovernorError(
+                        f"Cannot commit released video_gen reservation '{reservation_id}' "
+                        "(already RELEASED; replacement dispatches rely on RELEASED being final)"
+                    )
                 if row["status"] == "RELEASED" and actual_credits > 0:
                     reaped_recovery = True
                 elif row["status"] not in {"RESERVED", "UNKNOWN_OUTCOME"}:
@@ -1155,11 +1171,13 @@ class CreditLedger:
             current_status = str(row["status"])
             provisional_fail_closed = False
             if current_status == "COMMITTED":
-                step_row = conn.execute(
-                    "SELECT payload_json FROM job_steps WHERE job_id = ? AND step_key = 'intent'",
-                    (f"vg:{reservation_id}",),
-                ).fetchone()
-                if step_row is not None and step_row["payload_json"]:
+                step_rows = conn.execute(
+                    "SELECT payload_json FROM job_steps WHERE job_id = ? AND stage = ?",
+                    (f"vg:{reservation_id}", VIDEO_GEN_INTENT_STAGE),
+                ).fetchall()
+                for step_row in step_rows:
+                    if not step_row["payload_json"]:
+                        continue
                     try:
                         step_payload = json.loads(step_row["payload_json"])
                         if (
@@ -1167,8 +1185,9 @@ class CreditLedger:
                             and step_payload.get("status") == "COMMITTED_FAIL_CLOSED"
                         ):
                             provisional_fail_closed = True
+                            break
                     except json.JSONDecodeError:
-                        provisional_fail_closed = False
+                        continue
             if current_status != "UNKNOWN_OUTCOME" and not provisional_fail_closed:
                 raise CreditGovernorError(
                     f"Reservation '{reservation_id}' is in state '{current_status}', "
@@ -1230,7 +1249,7 @@ class CreditLedger:
             )
             return {
                 "reservation_id": reservation_id,
-                "previous_status": "UNKNOWN_OUTCOME",
+                "previous_status": current_status,
                 "status": new_status,
                 "actual_credits": actual_credits,
                 "operator_id": cleaned_operator,

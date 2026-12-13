@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -24,6 +25,9 @@ from persiancraft.providers.video_gen.models import (
     VideoGenRequest,
     VideoProvidersCatalog,
     is_pricing_stale,
+)
+from persiancraft.providers.video_gen.providers.runpod_comfy import (
+    validate_comfyui_workflow_single_batch,
 )
 from persiancraft.providers.video_gen.router_policy import (
     BeatRoutingCandidate,
@@ -121,6 +125,37 @@ def _get_video_catalog(container: ContainerDep) -> VideoProvidersCatalog:
     if container.video_providers_catalog is not None:
         return container.video_providers_catalog
     return load_video_providers_catalog(container.settings)
+
+
+def _validate_http_quote_conditioning(
+    req: VideoGenRequest,
+    conditioning_sha256s: list[str],
+) -> None:
+    """Block server-local filesystem path probing via HTTP quote endpoints (CWE-400)."""
+    if conditioning_sha256s:
+        return
+    for item in req.conditioning:
+        ref = item.ref.strip()
+        if ref.lower().startswith("https://"):
+            continue
+        if ref.startswith("/") or ".." in ref or "\\" in ref:
+            raise SecurityViolationError(
+                "HTTP quote conditioning cannot reference server filesystem paths; "
+                "supply precomputed conditioning_sha256s or an HTTPS URL"
+            )
+
+
+def _derive_effective_workflow_hash(req: VideoGenRequest, explicit_hash: str) -> str:
+    """Derive canonical workflow hash from validated RunPod ComfyUI graph if omitted."""
+    cleaned = explicit_hash.strip()
+    if cleaned:
+        return cleaned
+    workflow = req.provider_params.get("workflow")
+    if workflow is not None:
+        if not isinstance(workflow, Mapping):
+            raise SecurityViolationError("provider_params.workflow must be a JSON object")
+        return validate_comfyui_workflow_single_batch(workflow)
+    return ""
 
 
 @router.get("/catalog")
@@ -242,12 +277,14 @@ async def quote_video_request(
     model_id = adapter._resolve_model_id(body.request)
 
     try:
+        _validate_http_quote_conditioning(body.request, body.conditioning_sha256s)
+        eff_wf_hash = _derive_effective_workflow_hash(body.request, body.workflow_hash)
         cache_key, effective_seed = compute_video_cas_key(
             provider=adapter.config.id,
             model_id=model_id,
             req=body.request,
             conditioning_sha256s=body.conditioning_sha256s,
-            workflow_hash=body.workflow_hash,
+            workflow_hash=eff_wf_hash,
         )
         cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
         if cas_path is not None:
@@ -307,6 +344,17 @@ async def quote_manifest_preflight(
     uncached_paid_beats = 0
 
     routed_decisions: dict[int, RoutedBeatDecision] = {}
+    beat_wf_hashes: dict[int, str] = {}
+    for idx, item in enumerate(body.beats):
+        try:
+            _validate_http_quote_conditioning(item.request, item.conditioning_sha256s)
+            beat_wf_hashes[idx] = _derive_effective_workflow_hash(item.request, item.workflow_hash)
+        except (SecurityViolationError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Beat '{item.beat_id}': {redact_secrets(str(exc))}",
+            ) from exc
+
     if body.apply_routing_policy and body.beats:
         catalog = _get_video_catalog(container)
         candidates = [
@@ -317,9 +365,9 @@ async def quote_manifest_preflight(
                 is_hook=item.is_hook,
                 scene_role=item.scene_role,
                 conditioning_sha256s=tuple(item.conditioning_sha256s),
-                workflow_hash=item.workflow_hash,
+                workflow_hash=beat_wf_hashes[idx],
             )
-            for item in body.beats
+            for idx, item in enumerate(body.beats)
         ]
         try:
             decisions = route_manifest_beats(
@@ -357,7 +405,7 @@ async def quote_manifest_preflight(
                     model_id=model_id,
                     req=item.request,
                     conditioning_sha256s=item.conditioning_sha256s,
-                    workflow_hash=item.workflow_hash,
+                    workflow_hash=beat_wf_hashes[idx],
                 )
             else:
                 cache_key, effective_seed = compute_video_cas_key(
@@ -365,7 +413,7 @@ async def quote_manifest_preflight(
                     model_id=model_id,
                     req=item.request,
                     conditioning_sha256s=item.conditioning_sha256s,
-                    workflow_hash=item.workflow_hash,
+                    workflow_hash=beat_wf_hashes[idx],
                 )
             cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
             if cas_path is not None:

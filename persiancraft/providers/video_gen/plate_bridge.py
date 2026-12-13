@@ -16,7 +16,9 @@ import asyncio
 import contextlib
 import functools
 import json
+import os
 import time
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -27,7 +29,12 @@ import httpx
 
 from persiancraft.core.container import StudioContainer
 from persiancraft.core.ledger import usd_to_canonical_credits
-from persiancraft.pipeline.media_qa import run_silent_plate_qa, write_receipt
+from persiancraft.core.security import SecurityViolationError
+from persiancraft.pipeline.media_qa import (
+    rebind_receipt_artifact,
+    run_silent_plate_qa,
+    write_receipt,
+)
 from persiancraft.providers.render.plate_mux import (
     normalize_video_plate,
     validate_shot_manifest,
@@ -46,6 +53,9 @@ from persiancraft.providers.video_gen.models import (
     SubmittedJob,
     VideoGenMode,
     VideoGenRequest,
+)
+from persiancraft.providers.video_gen.providers.runpod_comfy import (
+    validate_comfyui_workflow_single_batch,
 )
 from persiancraft.providers.video_gen.resilience import (
     VideoGenBulkheads,
@@ -211,6 +221,7 @@ async def _record_unknown_outcome_shielded(
     *,
     reason: str,
     remote_job_id: str | None,
+    reported_credits: int | None = None,
 ) -> None:
     """Persist UNKNOWN_OUTCOME even when the caller task is being cancelled."""
     loop = asyncio.get_running_loop()
@@ -219,6 +230,7 @@ async def _record_unknown_outcome_shielded(
         reservation_id,
         reason=reason,
         remote_job_id=remote_job_id,
+        reported_credits=reported_credits,
     )
     try:
         await asyncio.shield(loop.run_in_executor(container.videogen_db_executor, fn))
@@ -227,6 +239,40 @@ async def _record_unknown_outcome_shielded(
         with contextlib.suppress(Exception):
             fn()
         raise
+
+
+def _derive_shot_workflow_hash(shot: Mapping[str, Any], req: VideoGenRequest) -> str:
+    """Derive canonical workflow hash from validated ComfyUI graph before routing/CAS lookup."""
+    explicit = str(shot.get("workflow_hash") or "").strip()
+    if explicit:
+        return explicit
+    workflow = req.provider_params.get("workflow")
+    if workflow is not None:
+        if not isinstance(workflow, Mapping):
+            raise SecurityViolationError("provider_params.workflow must be a JSON object")
+        return validate_comfyui_workflow_single_batch(workflow)
+    return ""
+
+
+def _find_recoverable_staged_clip(
+    staging_dir: Path,
+    cas_key: str,
+    container: StudioContainer,
+) -> tuple[Path, str, str] | None:
+    """Locate a durable reservation-linked download whose ledger settlement already COMMITTED."""
+    if not staging_dir.is_dir():
+        return None
+    for candidate in sorted(staging_dir.glob(f"{cas_key}.*.*")):
+        if not candidate.is_file() or candidate.stat().st_size == 0:
+            continue
+        parts = candidate.name.split(".")
+        if len(parts) != 3 or parts[0] != cas_key:
+            continue
+        staged_res_id, staged_ext = parts[1], parts[2]
+        row = container.ledger.get_reservation(staged_res_id)
+        if row is not None and row.get("status") == "COMMITTED":
+            return candidate, staged_res_id, staged_ext
+    return None
 
 
 async def materialize_shot_manifest_plates(
@@ -260,14 +306,21 @@ async def materialize_shot_manifest_plates(
     candidates: list[BeatRoutingCandidate] = []
     shot_requests: dict[str, VideoGenRequest] = {}
     shot_cond_digests: dict[str, tuple[str, ...]] = {}
+    shot_wf_hashes: dict[str, str] = {}
     shot_by_id: dict[str, dict[str, Any]] = {}
 
     for shot in manifest["shots"]:
         sid = str(shot["id"])
         req = _build_shot_request(shot, width=width, height=height, fps=fps)
-        cond_digests = compute_conditioning_digests(req.conditioning, require_existing_files=True)
+        cond_digests = compute_conditioning_digests(
+            req.conditioning,
+            allow_local_files=True,
+            require_existing_files=True,
+        )
+        wf_hash = _derive_shot_workflow_hash(shot, req)
         shot_requests[sid] = req
         shot_cond_digests[sid] = cond_digests
+        shot_wf_hashes[sid] = wf_hash
         shot_by_id[sid] = shot
         candidates.append(
             BeatRoutingCandidate(
@@ -277,7 +330,7 @@ async def materialize_shot_manifest_plates(
                 is_hook=bool(shot.get("is_hook", False)),
                 scene_role=str(shot.get("scene_role") or "body"),
                 conditioning_sha256s=cond_digests,
-                workflow_hash=str(shot.get("workflow_hash") or ""),
+                workflow_hash=wf_hash,
             )
         )
 
@@ -290,12 +343,14 @@ async def materialize_shot_manifest_plates(
 
     bulkheads = VideoGenBulkheads()
     loop = asyncio.get_running_loop()
+    staging_dir = out_dir / ".videogen_staging"
     results: list[dict[str, Any]] = []
 
     for dec in decisions:
         shot = shot_by_id[dec.beat_id]
         req = shot_requests[dec.beat_id]
         cond_digests = shot_cond_digests[dec.beat_id]
+        wf_hash = shot_wf_hashes[dec.beat_id]
         duration_s = float(shot["duration_s"])
         n_frames = max(1, round(duration_s * fps))
         plate_mp4 = out_dir / f"{dec.beat_id}.mp4"
@@ -319,7 +374,7 @@ async def materialize_shot_manifest_plates(
             model_id=resolved_model_id,
             req=req,
             conditioning_sha256s=cond_digests,
-            workflow_hash=str(shot.get("workflow_hash") or ""),
+            workflow_hash=wf_hash,
         )
         submit_req = req.model_copy(
             update={
@@ -339,6 +394,34 @@ async def materialize_shot_manifest_plates(
         key_lock = container.video_cas.get_key_lock(effective_cas_key)
         async with key_lock:
             cached = container.video_cas.lookup(effective_cas_key)
+            if cached is None and adapter.config.billing_mode == "paid_cloud":
+                # Recover durable settled download if an earlier CAS publish failed after commit
+                recovered = await loop.run_in_executor(
+                    container.videogen_db_executor,
+                    functools.partial(
+                        _find_recoverable_staged_clip,
+                        staging_dir,
+                        effective_cas_key,
+                        container,
+                    ),
+                )
+                if recovered is not None:
+                    staged_file, staged_res_id, staged_ext = recovered
+                    cached = container.video_cas.put_file(
+                        effective_cas_key,
+                        staged_file,
+                        ext=staged_ext,
+                        metadata={
+                            "provider": adapter.config.id,
+                            "model_id": resolved_model_id,
+                            "billing_mode": "paid_cloud",
+                            "reservation_id": staged_res_id,
+                            "effective_seed": eff_seed,
+                            "workflow_hash": wf_hash,
+                            "recovered_from_staging": True,
+                        },
+                    )
+                    staged_file.unlink(missing_ok=True)
             if cached is not None:
                 cas_hit = True
                 raw_source_path = cached
@@ -365,7 +448,7 @@ async def materialize_shot_manifest_plates(
                 adapter.validate_request(submit_req)
                 est = await adapter.estimate_l2(submit_req, live_estimate=False)
                 est_credits = max(1, est.estimated_credits)
-                reservation_id = await loop.run_in_executor(
+                reserve_fut = loop.run_in_executor(
                     container.videogen_db_executor,
                     functools.partial(
                         container.ledger.reserve_with_intent,
@@ -376,9 +459,24 @@ async def materialize_shot_manifest_plates(
                         est_credits,
                     ),
                 )
+                try:
+                    reservation_id = await asyncio.shield(reserve_fut)
+                except asyncio.CancelledError:
+                    # Release any reservation that completed before dispatch ever began.
+                    done_res_id: str | None = None
+                    with contextlib.suppress(Exception):
+                        done_res_id = (
+                            reserve_fut.result() if reserve_fut.done() else await reserve_fut
+                        )
+                    if done_res_id:
+                        with contextlib.suppress(Exception):
+                            container.ledger.release(done_res_id)
+                    raise
                 submitted: SubmittedJob | None = None
+                poll_res: PollResult | None = None
                 ledger_finalized = False
-                dl_tmp = out_dir / f".{dec.beat_id}_raw.mp4"
+                dl_tmp = out_dir / f".{dec.beat_id}_{uuid.uuid4().hex}_raw.mp4"
+                durable_staged: Path | None = None
                 try:
                     async with bulkheads.jobs:
                         submitted = await adapter.submit_job(submit_req)
@@ -401,11 +499,15 @@ async def materialize_shot_manifest_plates(
                         heartbeat_interval_s=options.heartbeat_interval_s,
                     )
 
+                    reported_credits: int | None = (
+                        usd_to_canonical_credits(poll_res.actual_cost_usd)
+                        if poll_res.actual_cost_usd is not None
+                        and poll_res.actual_cost_usd > Decimal("0")
+                        else None
+                    )
+
                     if poll_res.status != "succeeded":
-                        if (
-                            poll_res.actual_cost_usd is not None
-                            and poll_res.actual_cost_usd > Decimal("0")
-                        ):
+                        if reported_credits is not None:
                             await _record_unknown_outcome_shielded(
                                 container,
                                 reservation_id,
@@ -414,6 +516,7 @@ async def materialize_shot_manifest_plates(
                                     f"{poll_res.actual_cost_usd}"
                                 ),
                                 remote_job_id=submitted.remote_job_id,
+                                reported_credits=reported_credits,
                             )
                             ledger_finalized = True
                             raise RuntimeError(
@@ -437,6 +540,7 @@ async def materialize_shot_manifest_plates(
                             reservation_id,
                             reason="succeeded_missing_download_url",
                             remote_job_id=submitted.remote_job_id,
+                            reported_credits=reported_credits,
                         )
                         ledger_finalized = True
                         raise RuntimeError(
@@ -469,6 +573,14 @@ async def materialize_shot_manifest_plates(
                             shutdown_event=container.shutdown_event,
                         )
 
+                    ext_map = {"mp4": "mp4", "webm": "webm", "matroska": "mkv"}
+                    cas_ext = ext_map.get(str(dl_info["container"]), "mp4")
+                    # Preserve verified download in durable reservation-linked staging BEFORE commit
+                    # so CAS publish failures remain recoverable without a second provider dispatch.
+                    staging_dir.mkdir(parents=True, exist_ok=True)
+                    durable_staged = staging_dir / f"{effective_cas_key}.{reservation_id}.{cas_ext}"
+                    os.replace(dl_tmp, durable_staged)
+
                     actual_usd: Decimal | None = poll_res.actual_cost_usd
                     actual_credits = (
                         usd_to_canonical_credits(actual_usd)
@@ -483,11 +595,9 @@ async def materialize_shot_manifest_plates(
                     )
                     ledger_finalized = True
 
-                    ext_map = {"mp4": "mp4", "webm": "webm", "matroska": "mkv"}
-                    cas_ext = ext_map.get(str(dl_info["container"]), "mp4")
                     raw_source_path = container.video_cas.put_file(
                         effective_cas_key,
-                        dl_tmp,
+                        durable_staged,
                         ext=cas_ext,
                         metadata={
                             "provider": adapter.config.id,
@@ -497,91 +607,144 @@ async def materialize_shot_manifest_plates(
                             "reservation_id": reservation_id,
                             "settled_credits": actual_credits,
                             "effective_seed": eff_seed,
+                            "workflow_hash": wf_hash,
                             "container": dl_info["container"],
                         },
                     )
+                    durable_staged.unlink(missing_ok=True)
                     credits_spent = actual_credits
                     paid_cloud_used = True
                 except BaseException as exc:
                     if not ledger_finalized:
                         err_reason = f"{type(exc).__name__}: {str(exc)[:160]}"
                         rem_id = submitted.remote_job_id if submitted else None
+                        rep_cr = (
+                            usd_to_canonical_credits(poll_res.actual_cost_usd)
+                            if poll_res is not None
+                            and poll_res.actual_cost_usd is not None
+                            and poll_res.actual_cost_usd > Decimal("0")
+                            else None
+                        )
                         await _record_unknown_outcome_shielded(
                             container,
                             reservation_id,
                             reason=err_reason,
                             remote_job_id=rem_id,
+                            reported_credits=rep_cr,
                         )
+                        if durable_staged is not None:
+                            durable_staged.unlink(missing_ok=True)
                     raise
                 finally:
                     dl_tmp.unlink(missing_ok=True)
 
-        # Persist YouTube synthetic-media disclosure for any paid_cloud AI clip
+        # Persist YouTube synthetic-media disclosure while preserving C2PA / EU AI Act flags
         if paid_cloud_used:
             await loop.run_in_executor(
                 container.videogen_db_executor,
                 functools.partial(
-                    container.db.upsert_disclosure_record,
+                    container.db.mark_youtube_synthetic_media,
                     options.project_id,
-                    youtube_contains_synthetic_media=True,
                 ),
             )
 
-        # 3. Rec. 709 silent-plate normalization (NO -framerate, explicit -an)
+        # 3. Rec. 709 silent-plate normalization (staged when run_qa=True so failed QA
+        # never clobbers a previously passing plate on disk).
         qa_receipt: dict[str, Any] | None = None
         plate_written = False
         anchors_written = False
         qa_written = False
         if raw_source_path is not None and raw_source_path.is_file():
-            await asyncio.to_thread(
-                normalize_video_plate,
-                raw_source_path,
-                plate_mp4,
-                fps=fps,
-                width=width,
-                height=height,
-                n_frames=n_frames,
-                profile=options.profile,
-                ffmpeg_bin=options.ffmpeg_bin,
-                ffprobe_bin=options.ffprobe_bin,
-            )
-            plate_written = True
-            write_anchors_envelope(
-                anchors_json,
-                subject_id=subject_id,
-                shot_id=dec.beat_id,
-                fps=fps,
-                width=width,
-                height=height,
-                n_frames=n_frames,
-                telemetry_defaults={
-                    "provider_id": dec.assigned_provider,
-                    "routing_reason": dec.reason,
-                    "cas_hit": cas_hit,
-                    "effective_seed": eff_seed,
-                },
-            )
-            anchors_written = True
             if options.run_qa:
-                async with bulkheads.ffprobe:
-                    qa_receipt = await asyncio.to_thread(
-                        run_silent_plate_qa,
-                        plate_mp4,
+                staged_mp4 = out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.qa_staged.mp4"
+                staged_anchors = (
+                    out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.qa_staged_anchors.json"
+                )
+                try:
+                    await asyncio.to_thread(
+                        normalize_video_plate,
+                        raw_source_path,
+                        staged_mp4,
+                        fps=fps,
                         width=width,
                         height=height,
-                        fps=float(fps),
-                        duration_s=duration_s,
+                        n_frames=n_frames,
+                        profile=options.profile,
                         ffmpeg_bin=options.ffmpeg_bin,
                         ffprobe_bin=options.ffprobe_bin,
                     )
-                write_receipt(qa_receipt, qa_json)
-                qa_written = True
-                if qa_receipt.get("verdict") != "PASS":
-                    raise RuntimeError(
-                        f"Silent-plate QA did not pass for '{dec.beat_id}': "
-                        f"verdict={qa_receipt.get('verdict')} "
-                        f"failed_ids={qa_receipt.get('failed_ids')}"
+                    write_anchors_envelope(
+                        staged_anchors,
+                        subject_id=subject_id,
+                        shot_id=dec.beat_id,
+                        fps=fps,
+                        width=width,
+                        height=height,
+                        n_frames=n_frames,
+                        telemetry_defaults={
+                            "provider_id": dec.assigned_provider,
+                            "routing_reason": dec.reason,
+                            "cas_hit": cas_hit,
+                            "effective_seed": eff_seed,
+                        },
                     )
+                    async with bulkheads.ffprobe:
+                        qa_receipt = await asyncio.to_thread(
+                            run_silent_plate_qa,
+                            staged_mp4,
+                            width=width,
+                            height=height,
+                            fps=float(fps),
+                            duration_s=duration_s,
+                            ffmpeg_bin=options.ffmpeg_bin,
+                            ffprobe_bin=options.ffprobe_bin,
+                        )
+                    if qa_receipt.get("verdict") != "PASS":
+                        raise RuntimeError(
+                            f"Silent-plate QA did not pass for '{dec.beat_id}': "
+                            f"verdict={qa_receipt.get('verdict')} "
+                            f"failed_ids={qa_receipt.get('failed_ids')}"
+                        )
+                    os.replace(staged_mp4, plate_mp4)
+                    plate_written = True
+                    os.replace(staged_anchors, anchors_json)
+                    anchors_written = True
+                    qa_receipt = rebind_receipt_artifact(qa_receipt, plate_mp4)
+                    write_receipt(qa_receipt, qa_json)
+                    qa_written = True
+                finally:
+                    staged_mp4.unlink(missing_ok=True)
+                    staged_anchors.unlink(missing_ok=True)
+            else:
+                await asyncio.to_thread(
+                    normalize_video_plate,
+                    raw_source_path,
+                    plate_mp4,
+                    fps=fps,
+                    width=width,
+                    height=height,
+                    n_frames=n_frames,
+                    profile=options.profile,
+                    ffmpeg_bin=options.ffmpeg_bin,
+                    ffprobe_bin=options.ffprobe_bin,
+                )
+                plate_written = True
+                write_anchors_envelope(
+                    anchors_json,
+                    subject_id=subject_id,
+                    shot_id=dec.beat_id,
+                    fps=fps,
+                    width=width,
+                    height=height,
+                    n_frames=n_frames,
+                    telemetry_defaults={
+                        "provider_id": dec.assigned_provider,
+                        "routing_reason": dec.reason,
+                        "cas_hit": cas_hit,
+                        "effective_seed": eff_seed,
+                    },
+                )
+                anchors_written = True
 
         results.append(
             {

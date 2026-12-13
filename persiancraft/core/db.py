@@ -620,6 +620,29 @@ class Database:
             (project_id,),
         )
 
+    def mark_youtube_synthetic_media(self, project_id: str) -> dict[str, Any]:
+        """Set youtube_contains_synthetic_media=1 while preserving existing C2PA/EU flags."""
+        sql = """
+            INSERT INTO disclosure_records(
+                project_id,
+                youtube_contains_synthetic_media,
+                c2pa_applied,
+                eu_ai_act_art50,
+                external_video_id,
+                submitted_at,
+                updated_at
+            ) VALUES (?, 1, 0, 0, NULL, NULL, ?)
+            ON CONFLICT(project_id) DO UPDATE SET
+                youtube_contains_synthetic_media = 1,
+                updated_at = excluded.updated_at
+        """
+        return self._upsert_and_fetch(
+            sql,
+            (project_id, utc_now_iso()),
+            "SELECT * FROM disclosure_records WHERE project_id = ?",
+            (project_id,),
+        )
+
     def finalize_live_export_with_disclosure(
         self,
         *,

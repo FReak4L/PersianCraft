@@ -516,6 +516,16 @@ def _measure_checks(
     return checks
 
 
+def rebind_receipt_artifact(receipt: dict[str, Any], final_artifact: Path) -> dict[str, Any]:
+    """Re-point a staged QA receipt to its published `final_artifact` path and refresh hash."""
+    updated = dict(receipt)
+    art = dict(updated.get("artifact") or {})
+    art["path"] = str(Path(final_artifact).resolve())
+    updated["artifact"] = art
+    updated["receipt_sha256"] = _canonical_sha256(updated)
+    return updated
+
+
 def write_receipt(receipt: dict[str, Any], receipt_path: Path) -> Path:
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = receipt_path.with_suffix(receipt_path.suffix + ".tmp")

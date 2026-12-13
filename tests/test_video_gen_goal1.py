@@ -430,6 +430,29 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
         operator_id="admin",
     )
     assert op_fix["status"] == "RELEASED"
+    assert op_fix["previous_status"] == "COMMITTED"
+    # Once a video_gen reservation is RELEASED, late positive commit MUST be rejected.
+    with pytest.raises(CreditGovernorError, match="already RELEASED"):
+        ledger.commit(res_id2, 2100)
+
+    # Custom step_key="dispatch" provisional COMMITTED_FAIL_CLOSED is still found by stage
+    res_disp = ledger.reserve_with_intent(
+        "proj-wai", "hash-disp", "jenca", "m1", 900, step_key="dispatch"
+    )
+    ledger.mark_unknown_outcome(res_disp, reason="net_drop", reported_credits=1200)
+    assert ledger.get_reservation(res_disp)["est_credits"] == 1200
+    with db.transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE credit_ledger SET updated_at = ? WHERE reservation_id = ?",
+            (old_2000, res_disp),
+        )
+    assert ledger.reconcile_unknown_outcomes(ttl_seconds=1800) == 1
+    assert (
+        ledger.reconcile_operator_unknown(res_disp, "release", "ev-disp", "admin")[
+            "previous_status"
+        ]
+        == "COMMITTED"
+    )
 
     # After confirmed RELEASED, retrying the SAME project/provider/block_hash succeeds cleanly
     # while preserving prior audit rows, and an active RESERVED intent blocks duplicate dispatch.
@@ -443,7 +466,7 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
 
     # list_job_steps_by_stage with older_than_iso
     future_iso = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
-    assert len(db.list_job_steps_by_stage("video_gen_intent", older_than_iso=future_iso)) == 3
+    assert len(db.list_job_steps_by_stage("video_gen_intent", older_than_iso=future_iso)) == 4
     db.close_all()
 
 
@@ -1274,7 +1297,9 @@ async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
 
 
 @pytest.mark.asyncio
-async def test_goal1_coderabbit_hardening_regressions(tmp_path: Path) -> None:
+async def test_goal1_coderabbit_hardening_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Regressions for non-ASCII headers, port 0, half-open CB, shutdown TB, CWE-201 & CAS."""
     raw_hdrs = httpx.Headers(
         [(b"x-opaque", b"\xff\xfe"), (b"authorization", b"Bearer secret_tok_99")]
@@ -1289,7 +1314,7 @@ async def test_goal1_coderabbit_hardening_regressions(tmp_path: Path) -> None:
             allowed_ports=frozenset({443}),
         )
 
-    # Half-open circuit breaker admits at most 1 recovery probe at a time
+    # Half-open circuit breaker admits at most 1 recovery probe at a time & checks token ownership
     t_cb = [0.0]
     cb2 = SlidingWindowCircuitBreaker(
         min_samples=2,
@@ -1302,12 +1327,18 @@ async def test_goal1_coderabbit_hardening_regressions(tmp_path: Path) -> None:
     cb2.record_failure()
     assert cb2.allow_request() is False
     t_cb[0] = 15.0
-    assert cb2.allow_request() is True
+    ok1, tok1 = cb2.acquire_request_token()
+    assert ok1 is True and tok1 is not None
     assert cb2.allow_request() is False
-    cb2.record_success()
+    # Stale completion / release with wrong token MUST NOT release active probe slot
+    cb2.release_half_open_probe(tok1 + 999)
+    cb2.record_success(probe_token=tok1 + 999)
+    assert cb2.allow_request() is False
+    cb2.record_success(probe_token=tok1)
     assert cb2.state == "half_open"
-    assert cb2.allow_request() is True
-    cb2.record_success()
+    ok2, tok2 = cb2.acquire_request_token()
+    assert ok2 is True and tok2 is not None
+    cb2.record_success(probe_token=tok2)
     assert cb2.state == "closed"
 
     # Token bucket checks shutdown_event before consuming an available token
@@ -1355,7 +1386,8 @@ async def test_goal1_coderabbit_hardening_regressions(tmp_path: Path) -> None:
         )
     assert calls_404[0] == 1
 
-    # CAS refuses partial video lacking .meta.json and repairs cleanly on retry
+    # CAS refuses partial orphan .mp4 lacking .meta.json, and repairing with a .webm returns
+    # ONLY the exact repaired .webm bytes (never the stale orphan .mp4).
     cas_rep = VideoContentAddressableStore(tmp_path / "cas_repair")
     k_rep, _ = compute_video_cas_key(
         provider="jenca",
@@ -1366,10 +1398,15 @@ async def test_goal1_coderabbit_hardening_regressions(tmp_path: Path) -> None:
     orphan_mp4.parent.mkdir(parents=True, exist_ok=True)
     orphan_mp4.write_bytes(_valid_mp4_bytes())
     assert cas_rep.lookup(k_rep) is None
-    src_rep = tmp_path / "src_rep.mp4"
-    src_rep.write_bytes(_valid_mp4_bytes())
-    cas_rep.put_file(k_rep, src_rep, metadata={"billing_mode": "paid_cloud"})
-    assert cas_rep.lookup(k_rep) == orphan_mp4
+    new_webm_bytes = b"\x1a\x45\xdf\xa3\x93\x42\x82\x84webm" + b"\xab" * 40
+    src_rep = tmp_path / "src_rep.webm"
+    src_rep.write_bytes(new_webm_bytes)
+    stored_webm = cas_rep.put_file(
+        k_rep, src_rep, ext="webm", metadata={"billing_mode": "paid_cloud"}
+    )
+    looked_up = cas_rep.lookup(k_rep)
+    assert looked_up == stored_webm and looked_up.suffix == ".webm"
+    assert looked_up.read_bytes() == new_webm_bytes
     assert (cas_rep.read_metadata(k_rep) or {}).get("billing_mode") == "paid_cloud"
 
     # Config rejects mismatched explicit id; registry blocks hijacking built-in hero_art plugin
@@ -1516,12 +1553,188 @@ async def test_goal1_coderabbit_hardening_regressions(tmp_path: Path) -> None:
     fake_bin = tmp_path / "local_blender_stub"
     fake_bin.write_text("#!/bin/sh\necho Blender 4.5.0\n", encoding="utf-8")
     fake_bin.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
     bl_cfg = cat_valid.providers["blender_local"].model_copy(
-        update={"extra": {"blender_bin": str(fake_bin)}}
+        update={"extra": {"blender_bin": "local_blender_stub"}}
     )
     bl_ad = BlenderLocalVideoProvider(bl_cfg, cfg_bad)
     resolved_bin = bl_ad._resolve_blender_bin()
-    assert resolved_bin is not None and Path(resolved_bin).is_absolute()
+    assert resolved_bin == str(fake_bin.resolve())
     bl_l1 = await bl_ad.probe_l1()
     assert bl_l1.ok is True and "4.5.0" in str(bl_l1.details.get("version", ""))
+
+    # Idle API maintenance tick advances BOTH stale video RESERVED -> UNKNOWN_OUTCOME
+    # and expired UNKNOWN_OUTCOME -> provisional COMMITTED_FAIL_CLOSED.
+    from persiancraft.api.app import _run_maintenance_tick
+
+    cfg_mt = _isolated_settings(tmp_path / "maint_tick")
+    cont_mt = build_container(cfg_mt)
+    try:
+        r_stale = cont_mt.ledger.reserve_with_intent("proj-mt", "h-stale", "jenca", "m1", 500)
+        r_unk = cont_mt.ledger.reserve_with_intent("proj-mt", "h-unk", "jenca", "m1", 700)
+        cont_mt.ledger.mark_unknown_outcome(r_unk, reason="timeout")
+        old_iso = (datetime.now(UTC) - timedelta(seconds=2400)).isoformat()
+        with cont_mt.db.transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE credit_ledger SET created_at = ?, updated_at = ? "
+                "WHERE reservation_id IN (?, ?)",
+                (old_iso, old_iso, r_stale, r_unk),
+            )
+            step_p = json.loads(cont_mt.db.get_job_steps(f"vg:{r_stale}")[0]["payload_json"])
+            step_p["heartbeat_at"] = old_iso
+            conn.execute(
+                "UPDATE job_steps SET payload_json = ?, updated_at = ? WHERE job_id = ?",
+                (json.dumps(step_p), old_iso, f"vg:{r_stale}"),
+            )
+        await _run_maintenance_tick(cont_mt)
+        assert cont_mt.ledger.get_reservation(r_stale)["status"] == "UNKNOWN_OUTCOME"
+        assert cont_mt.ledger.get_reservation(r_unk)["status"] == "COMMITTED"
+    finally:
+        await cont_mt.aclose()
+
+    # HTTP quote route MUST reject server filesystem path conditioning (CWE-400)
+    app_q = create_app(_isolated_settings(tmp_path / "quote_cwe400"))
+    with TestClient(app_q) as tc_q:
+        r_fs = tc_q.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "jenca",
+                "request": {
+                    "prompt": "probe fs",
+                    "mode": "i2v",
+                    "duration_sec": 3.0,
+                    "conditioning": [
+                        {"role": "first_frame", "ref": "/etc/passwd", "mime_type": "image/png"}
+                    ],
+                },
+            },
+        )
+        assert r_fs.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_goal1_cas_base_and_router_branch_coverage(tmp_path: Path) -> None:
+    """Cover newly added defensive branches in cas.py, base.py, and router_policy.py."""
+    from persiancraft.providers.video_gen.cas import compute_conditioning_digests
+    from persiancraft.providers.video_gen.models import VideoProviderModelPricing
+    from persiancraft.providers.video_gen.router_policy import _resolve_config_model_id
+
+    # 1. compute_conditioning_digests: https URL, HTTP string ref, size cap, missing, unverified
+    small_f = tmp_path / "small.png"
+    small_f.write_bytes(b"\x89PNG\r\n\x1a\n1234")
+    d_url = compute_conditioning_digests(
+        [
+            ConditioningInput(
+                role="first_frame",
+                ref="https://cdn.example.com/a.png",
+                mime_type="image/png",
+                weight=0.75,
+            )
+        ]
+    )
+    assert ":url:" in d_url[0] and ":w=0.7500" in d_url[0]
+    d_ref = compute_conditioning_digests(
+        [ConditioningInput(role="first_frame", ref=str(small_f), mime_type="image/png")],
+        allow_local_files=False,
+    )
+    assert ":ref:" in d_ref[0]
+    missing_cond = ConditioningInput(
+        role="first_frame", ref=str(tmp_path / "no.png"), mime_type="image/png"
+    )
+    d_unver = compute_conditioning_digests(
+        [missing_cond],
+        allow_local_files=True,
+        require_existing_files=False,
+    )
+    assert ":unverified:" in d_unver[0]
+    with pytest.raises(ValueError, match="local file not found"):
+        compute_conditioning_digests(
+            [
+                ConditioningInput(
+                    role="first_frame", ref=str(tmp_path / "no.png"), mime_type="image/png"
+                )
+            ],
+            allow_local_files=True,
+            require_existing_files=True,
+        )
+    with pytest.raises(ValueError, match="byte cap"):
+        compute_conditioning_digests(
+            [ConditioningInput(role="first_frame", ref=str(small_f), mime_type="image/png")],
+            allow_local_files=True,
+            max_file_bytes=4,
+        )
+
+    # 2. VideoCAS legacy .meta.json (ext only, no filename) & unsupported ext rejection
+    cas = VideoContentAddressableStore(tmp_path / "cas_legacy")
+    k_leg, _ = compute_video_cas_key(
+        provider="jenca",
+        model_id="m1",
+        req=VideoGenRequest(prompt="legacy meta", mode="t2v", duration_sec=2.0),
+    )
+    leg_mp4 = cas.target_path(k_leg, ext="mp4")
+    leg_mp4.parent.mkdir(parents=True, exist_ok=True)
+    leg_mp4.write_bytes(_valid_mp4_bytes())
+    cas.meta_path(k_leg).write_text(json.dumps({"ext": "mp4"}), encoding="utf-8")
+    assert cas.lookup(k_leg) == leg_mp4
+    # Traversal in filename metadata is rejected
+    cas.meta_path(k_leg).write_text(
+        json.dumps({"filename": "../escape.mp4", "ext": "mp4"}), encoding="utf-8"
+    )
+    assert cas.lookup(k_leg) is None
+    with pytest.raises(ValueError, match="Unsupported video CAS extension"):
+        cas.put_file(k_leg, small_f, ext="avi")
+
+    # 3. BaseVideoGenAdapter._resolve_model_id & _resolve_config_model_id mode fallbacks
+    cfg_s = _isolated_settings(tmp_path / "base_cov")
+    cat = load_video_providers_catalog(cfg_s)
+    j_cfg = cat.providers["jenca"]
+    no_def_cfg = j_cfg.model_copy(
+        update={
+            "default_model": "",
+            "pricing": {
+                "only-i2v": VideoProviderModelPricing(
+                    usd_per_second=Decimal("0.05"), supported_modes=["i2v"]
+                )
+            },
+        }
+    )
+    j_no_def = JencaVideoProvider(no_def_cfg, cfg_s)
+    assert j_no_def._resolve_model_id(
+        VideoGenRequest(prompt="p", mode="i2v", duration_sec=3.0)
+    ) == "only-i2v"
+    assert (
+        _resolve_config_model_id(
+            no_def_cfg, VideoGenRequest(prompt="p", mode="i2v", duration_sec=3.0)
+        )
+        == "only-i2v"
+    )
+    empty_cfg = j_cfg.model_copy(update={"default_model": "", "pricing": {}})
+    assert (
+        _resolve_config_model_id(
+            empty_cfg, VideoGenRequest(prompt="p", mode="t2v", duration_sec=3.0)
+        )
+        == "default"
+    )
+    assert (
+        JencaVideoProvider(empty_cfg, cfg_s)._resolve_model_id(
+            VideoGenRequest(prompt="p", mode="t2v", duration_sec=3.0)
+        )
+        == "default"
+    )
+
+    # 4. Control-plane retry transport error + half-open probe cancellation release
+    def _boom_transport(_r: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("mock connect failure")
+
+    c_boom = httpx.AsyncClient(transport=httpx.MockTransport(_boom_transport))
+    try:
+        j_boom = JencaVideoProvider(j_cfg, cfg_s, http_client=c_boom)
+        j_boom._allow_network_in_test = True
+        j_boom._timeout_profile = j_boom._timeout_profile.__class__(
+            retry_max_attempts=1, retry_base_s=0.001, retry_cap_s=0.002
+        )
+        with pytest.raises(RuntimeError):
+            await j_boom._request_control_plane("GET", "https://api.jenca.ai/v1/models")
+    finally:
+        await c_boom.aclose()
 

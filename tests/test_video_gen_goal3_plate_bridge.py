@@ -972,7 +972,11 @@ async def test_goal3_coderabbit_hardening_regressions(
                 )
             assert not (tmp_path / "short_out.mp4").exists()
 
-            # 6. run_qa=True MUST reject UNVERIFIED (FFmpeg present, FFprobe missing from PATH)
+            # 6. run_qa=True MUST reject UNVERIFIED AND preserve previously passing plate on disk
+            unver_dir = tmp_path / "out_unver"
+            unver_dir.mkdir(parents=True, exist_ok=True)
+            prev_plate = unver_dir / "s_unver.mp4"
+            prev_plate.write_bytes(b"previously-passing-plate-bytes")
             real_which = shutil.which
             monkeypatch.setattr(
                 shutil,
@@ -999,12 +1003,91 @@ async def test_goal3_coderabbit_hardening_regressions(
                         container,
                         PlateBridgeOptions(
                             project_id="proj-unver",
-                            output_dir=tmp_path / "out_unver",
+                            output_dir=unver_dir,
                             run_qa=True,
                         ),
                     )
+                assert prev_plate.read_bytes() == b"previously-passing-plate-bytes"
             finally:
                 monkeypatch.setattr(shutil, "which", real_which)
+
+            # 6d. Paid clip preserves existing C2PA/EU disclosure flags & recovers after CAS error
+            container.db.upsert_disclosure_record(
+                "proj-recov",
+                youtube_contains_synthetic_media=False,
+                c2pa_applied=True,
+                eu_ai_act_art50=True,
+            )
+            recov_submits = [0]
+
+            def _recov_handler(request: httpx.Request) -> httpx.Response:
+                if request.url.path == "/v1/jobs" and request.method == "POST":
+                    recov_submits[0] += 1
+                    return httpx.Response(202, json={"job_id": "jc-recov-1"})
+                return httpx.Response(
+                    200,
+                    json={"status": "succeeded", "video_url": "https://cdn.jenca.ai/recov.mp4"},
+                )
+
+            c_recov = httpx.AsyncClient(transport=httpx.MockTransport(_recov_handler))
+            jenca.set_http_client(c_recov, allow_in_test=True)  # type: ignore[attr-defined]
+            real_put = container.video_cas.put_file
+            fail_once = [True]
+
+            def _flaky_put(*args: Any, **kwargs: Any) -> Path:
+                if fail_once[0]:
+                    fail_once[0] = False
+                    raise OSError("simulated CAS storage outage")
+                return real_put(*args, **kwargs)
+
+            monkeypatch.setattr(container.video_cas, "put_file", _flaky_put)
+            recov_manifest = {
+                "subject_id": "recov_sub",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [
+                    {
+                        "id": "s_recov",
+                        "duration_s": 2.0,
+                        "provider_id": "jenca",
+                        "prompt": "recoverable cas outage test",
+                    }
+                ],
+            }
+            recov_opts = PlateBridgeOptions(
+                project_id="proj-recov",
+                output_dir=tmp_path / "out_recov",
+                run_qa=False,
+                poll_base_s=0.005,
+            )
+            with pytest.raises(OSError, match="simulated CAS storage outage"):
+                await materialize_shot_manifest_plates(
+                    recov_manifest,
+                    container,
+                    recov_opts,
+                    resolver=lambda _h: ["93.184.216.34"],
+                    cdn_transport=httpx.MockTransport(
+                        lambda _r: httpx.Response(200, content=moving_bytes)
+                    ),
+                )
+            # Second run recovers durable staged download at 0 extra provider submits!
+            res_recov = await materialize_shot_manifest_plates(
+                recov_manifest,
+                container,
+                recov_opts,
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(200, content=moving_bytes)
+                ),
+            )
+            assert recov_submits[0] == 1
+            assert res_recov["shots"][0]["cas_hit"] is True
+            disc_recov = container.db.get_disclosure_record("proj-recov")
+            assert disc_recov is not None
+            assert disc_recov["youtube_contains_synthetic_media"] == 1
+            assert disc_recov["c2pa_applied"] == 1
+            assert disc_recov["eu_ai_act_art50"] == 1
+            await c_recov.aclose()
 
             # 6b. Stale qa_receipt on disk is NOT returned when a subsequent run uses run_qa=False
             stale_qa_dir = tmp_path / "out_stale_qa"
@@ -1098,26 +1181,36 @@ async def test_goal3_coderabbit_hardening_regressions(
     assert proc.returncode == 0, proc.stderr
     assert "BLENDER_STDLIB_IMPORT_OK" in proc.stdout
 
-    # 8. media_qa catches unknown-codec audio stream (has_audio=True even when acodec=None)
+    # 8. Real probe_media() + run_silent_plate_qa() catch audio stream lacking codec_name
     from persiancraft.pipeline import media_qa as mqa
 
+    ffprobe_json_unknown_audio = json.dumps(
+        {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "pix_fmt": "yuv420p",
+                    "width": 360,
+                    "height": 640,
+                    "avg_frame_rate": "30/1",
+                    "duration": "2.0",
+                },
+                {
+                    "codec_type": "audio",
+                    "sample_rate": "48000",
+                    "channels": 2,
+                },
+            ],
+            "format": {"duration": "2.0"},
+        }
+    )
     monkeypatch.setattr(
         mqa,
-        "probe_media",
-        lambda _p, _b, **_kw: {
-            "width": 360,
-            "height": 640,
-            "fps": 30.0,
-            "duration_s": 2.0,
-            "video_duration_s": 2.0,
-            "video_start_s": 0.0,
-            "vcodec": "h264",
-            "pix_fmt": "yuv420p",
-            "has_audio": True,
-            "acodec": None,
-            "sample_rate": None,
-            "channels": None,
-        },
+        "_run",
+        lambda _cmd, **_kw: subprocess.CompletedProcess(
+            args=[], returncode=0, stdout=ffprobe_json_unknown_audio, stderr=""
+        ),
     )
     monkeypatch.setattr(
         mqa,
@@ -1130,6 +1223,8 @@ async def test_goal3_coderabbit_hardening_regressions(
     )
     fake_plate = tmp_path / "unknown_acodec.mp4"
     fake_plate.write_bytes(b"0" * 64)
+    probed = mqa.probe_media(fake_plate, "/bin/true")
+    assert probed["has_audio"] is True and probed["acodec"] is None
     qa_unknown_audio = run_silent_plate_qa(
         fake_plate,
         width=360,

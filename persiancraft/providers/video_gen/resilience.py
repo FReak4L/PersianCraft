@@ -79,6 +79,8 @@ class SlidingWindowCircuitBreaker:
         self._opened_at: float = 0.0
         self._half_open_ok_count: int = 0
         self._half_open_in_flight: int = 0
+        self._half_open_probe_token: int = 0
+        self._token_seq: int = 0
 
     def _prune(self, now: float) -> None:
         cutoff = now - self.window_s
@@ -93,9 +95,16 @@ class SlidingWindowCircuitBreaker:
                 self._state = "half_open"
                 self._half_open_ok_count = 0
                 self._half_open_in_flight = 0
+                self._half_open_probe_token = 0
             return self._state
 
-    def allow_request(self) -> bool:
+    def acquire_request_token(self) -> tuple[bool, int | None]:
+        """Admit a request and return `(allowed, half_open_probe_token)`.
+
+        When the breaker is HALF_OPEN, at most one recovery probe is admitted at a time
+        and receives a unique positive integer token so stale completions cannot release
+        or close another probe's slot.
+        """
         with self._lock:
             now = float(self._clock())
             if self._state == "open":
@@ -103,29 +112,44 @@ class SlidingWindowCircuitBreaker:
                     self._state = "half_open"
                     self._half_open_ok_count = 0
                     self._half_open_in_flight = 1
-                    return True
-                return False
+                    self._token_seq += 1
+                    self._half_open_probe_token = self._token_seq
+                    return True, self._half_open_probe_token
+                return False, None
             if self._state == "half_open":
                 if self._half_open_in_flight >= 1:
-                    return False
+                    return False, None
                 self._half_open_in_flight = 1
-                return True
-            return True
+                self._token_seq += 1
+                self._half_open_probe_token = self._token_seq
+                return True, self._half_open_probe_token
+            return True, None
 
-    def release_half_open_probe(self) -> None:
-        """Release an in-flight half-open probe slot if a request was cancelled before outcome."""
+    def allow_request(self) -> bool:
+        allowed, _ = self.acquire_request_token()
+        return allowed
+
+    def release_half_open_probe(self, probe_token: int | None = None) -> None:
+        """Release an in-flight half-open probe slot only if owned by `probe_token`."""
         with self._lock:
-            if self._state == "half_open" and self._half_open_in_flight > 0:
-                self._half_open_in_flight -= 1
+            if self._state != "half_open" or self._half_open_in_flight <= 0:
+                return
+            if probe_token is not None and probe_token != self._half_open_probe_token:
+                return
+            self._half_open_in_flight = 0
+            self._half_open_probe_token = 0
 
-    def record_success(self) -> None:
+    def record_success(self, *, probe_token: int | None = None) -> None:
         with self._lock:
             now = float(self._clock())
             self._prune(now)
             self._samples.append((now, True))
             if self._state == "half_open":
+                if probe_token is not None and probe_token != self._half_open_probe_token:
+                    return
                 if self._half_open_in_flight > 0:
                     self._half_open_in_flight -= 1
+                self._half_open_probe_token = 0
                 self._half_open_ok_count += 1
                 if (
                     self._half_open_ok_count >= self.half_open_successes
@@ -135,16 +159,19 @@ class SlidingWindowCircuitBreaker:
                     self._half_open_ok_count = 0
                     self._samples.clear()
 
-    def record_failure(self) -> None:
+    def record_failure(self, *, probe_token: int | None = None) -> None:
         with self._lock:
             now = float(self._clock())
             self._prune(now)
             self._samples.append((now, False))
             if self._state == "half_open":
+                if probe_token is not None and probe_token != self._half_open_probe_token:
+                    return
                 self._state = "open"
                 self._opened_at = now
                 self._half_open_ok_count = 0
                 self._half_open_in_flight = 0
+                self._half_open_probe_token = 0
                 return
             total = len(self._samples)
             if total >= self.min_samples:
@@ -154,6 +181,7 @@ class SlidingWindowCircuitBreaker:
                     self._opened_at = now
                     self._half_open_ok_count = 0
                     self._half_open_in_flight = 0
+                    self._half_open_probe_token = 0
 
 
 class AsyncTokenBucket:

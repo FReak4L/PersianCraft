@@ -191,11 +191,17 @@ async def test_fal_adapter_key_auth_poll_cursor_and_l1_l2(
         {"endpoint_id": t2v_mid, "unit_price": "0.10", "unit": "megapixel", "currency": "USD"},
         {"endpoint_id": t2v_mid, "unit_price": "NaN", "unit": "second", "currency": "USD"},
     ):
-        c_badp = httpx.AsyncClient(
-            transport=httpx.MockTransport(
-                lambda _r, row=bad_price_row: httpx.Response(200, json={"prices": [row]})
-            )
-        )
+        pricing_hits: list[str] = []
+
+        def _bp_handler(
+            r: httpx.Request,
+            row: dict[str, Any] = bad_price_row,
+            hits: list[str] = pricing_hits,
+        ) -> httpx.Response:
+            hits.append(f"{r.url.path}?{r.url.query.decode()}")
+            return httpx.Response(200, json={"prices": [row]})
+
+        c_badp = httpx.AsyncClient(transport=httpx.MockTransport(_bp_handler))
         try:
             f_bp = FalVideoProvider(cat.providers["fal"], cfg, http_client=c_badp)
             est_bp = await f_bp.estimate_l2(
@@ -203,6 +209,9 @@ async def test_fal_adapter_key_auth_poll_cursor_and_l1_l2(
                 live_estimate=True,
             )
             assert est_bp.source == "rate_card"
+            assert len(pricing_hits) == 1
+            assert "/v1/models/pricing" in pricing_hits[0]
+            assert "text-to-video" in pricing_hits[0]
         finally:
             await c_badp.aclose()
 
@@ -1080,4 +1089,82 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
         assert ok_poll.status == "succeeded" and ok_poll.actual_cost_usd is None
     finally:
         await c_ws.aclose()
+
+    # Router preserves provider default_model when it supports mode (not first pricing key)
+    from persiancraft.providers.video_gen.models import VideoProviderModelPricing
+
+    jenca_two = cat.providers["jenca"].model_copy(
+        update={
+            "default_model": "jenca-v2-new",
+            "pricing": {
+                "jenca-v1-old": VideoProviderModelPricing(
+                    usd_per_second=Decimal("0.04"), supported_modes=["t2v"]
+                ),
+                "jenca-v2-new": VideoProviderModelPricing(
+                    usd_per_second=Decimal("0.06"), supported_modes=["t2v"]
+                ),
+            },
+        }
+    )
+    decs_m = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="b_def",
+                request=VideoGenRequest(prompt="default model test", mode="t2v", duration_sec=5.0),
+                requested_provider="jenca",
+            )
+        ],
+        policy=cat.routing_policy,
+        providers={**cat.providers, "jenca": jenca_two},
+    )
+    assert decs_m[0].model_id == "jenca-v2-new"
+
+    # RunPod quote-manifest derives distinct CAS keys from distinct ComfyUI workflow graphs
+    app_wf = create_app(_settings(tmp_path / "wf_hash"))
+    with TestClient(app_wf) as c_wf:
+        r_wf = c_wf.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "p-wf",
+                "beats": [
+                    {
+                        "beat_id": "wf_512",
+                        "provider_id": "runpod_comfy",
+                        "request": {
+                            "prompt": "same prompt",
+                            "mode": "t2v",
+                            "duration_sec": 4.0,
+                            "provider_params": {
+                                "workflow": {
+                                    "1": {
+                                        "class_type": "EmptyLatentImage",
+                                        "inputs": {"width": 512, "batch_size": 1},
+                                    }
+                                }
+                            },
+                        },
+                    },
+                    {
+                        "beat_id": "wf_768",
+                        "provider_id": "runpod_comfy",
+                        "request": {
+                            "prompt": "same prompt",
+                            "mode": "t2v",
+                            "duration_sec": 4.0,
+                            "provider_params": {
+                                "workflow": {
+                                    "1": {
+                                        "class_type": "EmptyLatentImage",
+                                        "inputs": {"width": 768, "batch_size": 1},
+                                    }
+                                }
+                            },
+                        },
+                    },
+                ],
+            },
+        )
+        assert r_wf.status_code == 200
+        beats_wf = r_wf.json()["beats"]
+        assert beats_wf[0]["cas_key"] != beats_wf[1]["cas_key"]
 

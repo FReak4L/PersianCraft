@@ -51,12 +51,22 @@ def derive_deterministic_seed(
     return int.from_bytes(hashlib.sha256(payload).digest()[:4], "big") & 0x7FFF_FFFF
 
 
+MAX_CONDITIONING_HASH_BYTES: int = 25 * 1024 * 1024  # 25 MiB offline hash bound
+
+
 def compute_conditioning_digests(
     conditioning: Sequence[ConditioningInput],
     *,
+    allow_local_files: bool = False,
     require_existing_files: bool = False,
+    max_file_bytes: int = MAX_CONDITIONING_HASH_BYTES,
 ) -> tuple[str, ...]:
-    """Derive deterministic, role- and order-preserving digests for conditioning inputs."""
+    """Derive deterministic, role- and order-preserving digests for conditioning inputs.
+
+    By default (`allow_local_files=False`), NEVER opens local files on disk so HTTP quote
+    routes cannot be used to read or hash arbitrary server files (CWE-400). Offline render
+    workers opt in via `allow_local_files=True` with an explicit byte size cap.
+    """
     digests: list[str] = []
     for idx, item in enumerate(conditioning):
         raw_ref = item.ref.strip()
@@ -64,9 +74,15 @@ def compute_conditioning_digests(
         if raw_ref.lower().startswith(("https://", "http://")):
             url_hash = hashlib.sha256(raw_ref.encode("utf-8")).hexdigest()
             digests.append(f"{idx}:{item.role}:url:{url_hash}:{item.mime_type}{weight_part}")
-        else:
+        elif allow_local_files:
             candidate = Path(raw_ref)
             if candidate.is_file():
+                size = candidate.stat().st_size
+                if size > max_file_bytes:
+                    raise ValueError(
+                        f"Conditioning input '{item.role}' exceeds {max_file_bytes} byte cap "
+                        f"({size} bytes)"
+                    )
                 file_hash = _sha256_file(candidate)
                 digests.append(f"{idx}:{item.role}:file:{file_hash}:{item.mime_type}{weight_part}")
             elif require_existing_files:
@@ -78,6 +94,10 @@ def compute_conditioning_digests(
                 digests.append(
                     f"{idx}:{item.role}:unverified:{path_hash}:{item.mime_type}{weight_part}"
                 )
+        else:
+            # Never touch filesystem in HTTP quote context; bind canonical ref string only.
+            ref_hash = hashlib.sha256(raw_ref.encode("utf-8")).hexdigest()
+            digests.append(f"{idx}:{item.role}:ref:{ref_hash}:{item.mime_type}{weight_part}")
     return tuple(digests)
 
 
@@ -93,7 +113,7 @@ def compute_video_cas_key(
 
     Intentionally excludes narration, captions, and shot_id so script/subtitle
     re-renders achieve 0-credit CAS hits. Always binds effective conditioning
-    inputs (role, order, and content/URL digest) into the key.
+    inputs without touching the local filesystem.
     """
     prompt_nfc = unicodedata.normalize("NFC", req.prompt.strip())
     neg_prompt_nfc = unicodedata.normalize("NFC", req.negative_prompt.strip())
@@ -101,7 +121,7 @@ def compute_video_cas_key(
     effective_conditioning = (
         [str(x) for x in conditioning_sha256s]
         if conditioning_sha256s
-        else list(compute_conditioning_digests(req.conditioning, require_existing_files=False))
+        else list(compute_conditioning_digests(req.conditioning, allow_local_files=False))
     )
     effective_seed = (
         req.seed
@@ -186,13 +206,25 @@ class VideoContentAddressableStore:
         return self._shard_dir(key) / f"{key}.meta.json"
 
     def lookup(self, cache_key: str) -> Path | None:
-        """Return cached video path only when both media file and valid `.meta.json` exist."""
+        """Return ONLY the exact media file described by valid `.meta.json`, else None."""
         key = self._validate_key(cache_key)
-        if self.read_metadata(key) is None:
+        meta = self.read_metadata(key)
+        if meta is None:
             return None
         shard = self._shard_dir(key)
-        for ext in _ALLOWED_VIDEO_EXTS:
-            candidate = shard / f"{key}.{ext}"
+        raw_filename = meta.get("filename")
+        if isinstance(raw_filename, str) and raw_filename.strip():
+            fname = raw_filename.strip()
+            if "/" not in fname and "\\" not in fname and ".." not in fname:
+                candidate = shard / fname
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    expected_bytes = meta.get("bytes")
+                    if expected_bytes is None or candidate.stat().st_size == int(expected_bytes):
+                        return candidate
+            return None
+        raw_ext = str(meta.get("ext") or "").lstrip(".").lower()
+        if raw_ext in _ALLOWED_VIDEO_EXTS:
+            candidate = shard / f"{key}.{raw_ext}"
             if candidate.is_file() and candidate.stat().st_size > 0:
                 return candidate
         return None
@@ -217,41 +249,53 @@ class VideoContentAddressableStore:
     ) -> Path:
         """Atomically store `src_path` into CAS as read-only (0444) alongside `.meta.json`."""
         key = self._validate_key(cache_key)
-        target = self.target_path(key, ext=ext)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        clean_ext = ext.lstrip(".").lower()
+        if clean_ext not in _ALLOWED_VIDEO_EXTS:
+            raise ValueError(f"Unsupported video CAS extension: {ext!r}")
+        shard = self._shard_dir(key)
+        shard.mkdir(parents=True, exist_ok=True)
 
         existing = self.lookup(key)
         if existing is not None:
             return existing
 
-        tmp_video = target.parent / f".{key}.{uuid.uuid4().hex}.tmp"
+        tmp_video = shard / f".{key}.{uuid.uuid4().hex}.tmp"
         meta_file = self.meta_path(key)
-        tmp_meta = meta_file.parent / f".{key}.{uuid.uuid4().hex}.meta.tmp"
+        tmp_meta = shard / f".{key}.{uuid.uuid4().hex}.meta.tmp"
+        blob_target: Path | None = None
         try:
             shutil.copy2(src_path, tmp_video)
             os.chmod(tmp_video, 0o444)
+            file_bytes = tmp_video.stat().st_size
+            file_sha256 = _sha256_file(tmp_video)
+            blob_name = f"{key}.{file_sha256[:12]}.{clean_ext}"
+            blob_target = shard / blob_name
+
+            # 1. Stage content-addressed blob first (invisible to lookup() until .meta.json commits)
+            os.replace(tmp_video, blob_target)
 
             meta_payload: dict[str, Any] = dict(metadata or {})
-            meta_payload.setdefault("cache_key", key)
-            meta_payload.setdefault("ext", ext.lstrip(".").lower())
-            meta_payload.setdefault("bytes", tmp_video.stat().st_size)
-            meta_payload.setdefault("sha256", _sha256_file(tmp_video))
+            meta_payload["cache_key"] = key
+            meta_payload["ext"] = clean_ext
+            meta_payload["filename"] = blob_name
+            meta_payload["bytes"] = file_bytes
+            meta_payload["sha256"] = file_sha256
 
             tmp_meta.write_text(
                 json.dumps(meta_payload, sort_keys=True, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             os.chmod(tmp_meta, 0o444)
-            # Publish provenance sidecar BEFORE exposing the video file so lookup() can
-            # never observe a cached clip lacking synthetic-media provenance metadata.
+            # 2. Atomically publish `.meta.json` pointing to the exact completed blob.
             os.replace(tmp_meta, meta_file)
-            os.replace(tmp_video, target)
         except BaseException:
             tmp_meta.unlink(missing_ok=True)
             tmp_video.unlink(missing_ok=True)
+            if blob_target is not None:
+                blob_target.unlink(missing_ok=True)
             raise
 
-        return target
+        return blob_target
 
     def materialize_plate(self, cache_key: str, dest_path: Path) -> Path:
         """Hardlink (or copy on EXDEV) a cached video atomically into `dest_path`."""

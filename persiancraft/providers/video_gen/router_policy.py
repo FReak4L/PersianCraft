@@ -70,18 +70,23 @@ def _priority_rank(
 
 
 def _resolve_config_model_id(cfg: VideoProviderConfig, req: VideoGenRequest) -> str:
-    """Resolve canonical model ID matching adapter mode-aware defaults & trimming."""
+    """Resolve canonical model ID matching adapter default_model-first + mode-aware rules."""
     if req.model_id and req.model_id.strip():
         return req.model_id.strip()
+    default_m = cfg.default_model.strip()
+    if default_m:
+        default_pricing = cfg.pricing.get(default_m)
+        if default_pricing is None or req.mode in default_pricing.supported_modes:
+            return default_m
     if req.mode == "t2v":
         t2v_default = cfg.extra.get("t2v_default_model")
         if isinstance(t2v_default, str) and t2v_default.strip():
             return t2v_default.strip()
-        for mid, mp in cfg.pricing.items():
-            if "t2v" in mp.supported_modes:
-                return mid
-    if cfg.default_model and cfg.default_model.strip():
-        return cfg.default_model.strip()
+    for mid, mp in cfg.pricing.items():
+        if req.mode in mp.supported_modes:
+            return mid
+    if default_m:
+        return default_m
     if cfg.pricing:
         return next(iter(cfg.pricing))
     return "default"

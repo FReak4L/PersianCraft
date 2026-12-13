@@ -492,6 +492,14 @@ def _count_staged_video_frames(
     return None
 
 
+def _parse_ffmpeg_encoded_frames(stderr: str) -> int | None:
+    """Fallback frame-count parser from FFmpeg's own encoder summary line."""
+    matches = re.findall(r"frame=\s*(\d+)", stderr or "")
+    if not matches:
+        return None
+    return int(matches[-1])
+
+
 def _run_ffmpeg_atomic(
     cmd: list[str],
     output_mp4: Path,
@@ -527,7 +535,14 @@ def _run_ffmpeg_atomic(
                 ffprobe_bin=ffprobe_bin,
                 timeout_s=min(30, timeout_s),
             )
-            if actual_frames is not None and actual_frames < expected_n_frames:
+            if actual_frames is None:
+                actual_frames = _parse_ffmpeg_encoded_frames(proc.stderr or "")
+            if actual_frames is None:
+                raise RuntimeError(
+                    f"Unable to verify frame count for staged plate "
+                    f"(expected {expected_n_frames} frames)"
+                )
+            if actual_frames < expected_n_frames:
                 raise ValueError(
                     f"Normalized plate is shorter than requested "
                     f"({actual_frames} frames < {expected_n_frames} required)"
