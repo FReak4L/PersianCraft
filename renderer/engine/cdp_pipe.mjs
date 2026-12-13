@@ -15,7 +15,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -62,6 +62,7 @@ const MIN_CONTACT_SHEET_DIM = 1;
 const MAX_CONTACT_SHEET_DIM = 6;
 const MAX_CONTACT_SHEET_TILES = 24;
 const CONTACT_SHEET_TILE_WIDTH = 360;
+export const MAX_TRANSPARENT_FFMPEG_PIXELS = 16_000_000;
 
 /**
  * Parse and validate `--preview-frames <ms1,ms2,...>` (1..16 non-negative integers).
@@ -1547,6 +1548,7 @@ export function parseCliArgs(argv) {
   let rawPreset = null;
   let rawPreviewFrames = null;
   let rawContactSheet = null;
+  let rawTimeoutSeconds = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -1579,6 +1581,8 @@ export function parseCliArgs(argv) {
       rawPreviewFrames = argv[++i];
     } else if (arg === "--contact-sheet" && i + 1 < argv.length) {
       rawContactSheet = argv[++i];
+    } else if (arg === "--timeout-seconds" && i + 1 < argv.length) {
+      rawTimeoutSeconds = argv[++i];
     } else {
       throw new Error(`Unknown or incomplete CLI argument: ${arg}`);
     }
@@ -1618,6 +1622,14 @@ export function parseCliArgs(argv) {
   const preset = resolveX264Preset(profile, rawPreset);
   const previewFrames = rawPreviewFrames !== null ? parsePreviewFramesSpec(rawPreviewFrames) : null;
   const contactSheet = rawContactSheet !== null ? parseContactSheetSpec(rawContactSheet) : null;
+  let timeoutSeconds = null;
+  if (rawTimeoutSeconds !== null) {
+    const parsedTimeout = Number(rawTimeoutSeconds);
+    if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+      throw new Error(`Invalid --timeout-seconds value: ${rawTimeoutSeconds}`);
+    }
+    timeoutSeconds = parsedTimeout;
+  }
 
   return {
     bundlePath,
@@ -1634,6 +1646,7 @@ export function parseCliArgs(argv) {
     preset,
     previewFrames,
     contactSheet,
+    timeoutSeconds,
   };
 }
 
@@ -1758,6 +1771,18 @@ export async function runCli(argv = process.argv.slice(2)) {
   const validated = validateBundle(rawJson, { assetsRoot: absAssetsRoot || undefined });
 
   if (
+    cli.transparent &&
+    (mode === "video" || mode === "contact_sheet") &&
+    validated.width * validated.height > MAX_TRANSPARENT_FFMPEG_PIXELS
+  ) {
+    throw new Error(
+      `Transparent FFmpeg ${mode} canvas ${validated.width}x${validated.height} ` +
+        `(${validated.width * validated.height} px) exceeds 64 MiB RGBA decode limit ` +
+        `(${MAX_TRANSPARENT_FFMPEG_PIXELS} px max); reduce canvas size or use --output - for transparent stdout pipe`,
+    );
+  }
+
+  if (
     !cli.transparent &&
     !cli.dryRun &&
     (mode === "video" || mode === "contact_sheet") &&
@@ -1794,16 +1819,60 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (cli.preset) {
       pyArgs.push("--preset", cli.preset);
     }
-    const res = spawnSync(pyBin, pyArgs, {
-      shell: false,
-      cwd: path.resolve(RENDERER_ROOT, ".."),
-      stdio: "inherit",
-    });
-    if (res.error) {
-      throw res.error;
+    if (cli.timeoutSeconds !== null) {
+      pyArgs.push("--timeout-seconds", String(cli.timeoutSeconds));
     }
-    if (res.status !== 0) {
-      throw new Error(`python video_plate renderer exited with code ${res.status}`);
+    let pyProc = null;
+    let shuttingDown = false;
+    const handleDelegatedSignal = (signalName) => {
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
+      terminateChildProcess(pyProc, { processGroup: true, graceMs: 1500 })
+        .catch(() => {})
+        .finally(() => {
+          process.exit(signalName === "SIGINT" ? 130 : 143);
+        });
+    };
+    process.once("SIGTERM", handleDelegatedSignal);
+    process.once("SIGINT", handleDelegatedSignal);
+    try {
+      pyProc = spawn(pyBin, pyArgs, {
+        shell: false,
+        cwd: path.resolve(RENDERER_ROOT, ".."),
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (pyProc.stdout) {
+        pyProc.stdout.on("data", (chunk) => {
+          process.stdout.write(chunk);
+        });
+      }
+      if (pyProc.stderr) {
+        pyProc.stderr.on("data", (chunk) => {
+          process.stderr.write(chunk);
+        });
+      }
+      const { code, signal } = await new Promise((resolve, reject) => {
+        pyProc.once("error", reject);
+        pyProc.once("close", (exitCode, exitSignal) => {
+          resolve({ code: exitCode, signal: exitSignal });
+        });
+      });
+      if (shuttingDown) {
+        await new Promise(() => {});
+      }
+      if (signal) {
+        throw new Error(`python video_plate renderer terminated by signal ${signal}`);
+      }
+      if (code !== 0) {
+        throw new Error(`python video_plate renderer exited with code ${code}`);
+      }
+    } finally {
+      process.off("SIGTERM", handleDelegatedSignal);
+      process.off("SIGINT", handleDelegatedSignal);
+      await terminateChildProcess(pyProc, { processGroup: true, graceMs: 1500 });
     }
     return {
       dry_run: false,

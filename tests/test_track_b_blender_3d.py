@@ -213,14 +213,29 @@ def test_slotted_action_fcurve_interpolation_uses_channelbag_and_isolates_slots(
 
 def test_studio_rim_light_track_to_and_selective_eevee_shadows_defaults(tmp_path: Path) -> None:
     fake_bpy = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
+    fake_bpy.context.scene.eevee.use_shadows = False
+    fake_bpy.context.scene.eevee.use_raytracing = True
     scene = configure_studio_scene(fake_bpy)
     assert scene.eevee.use_shadows is True
     assert scene.eevee.use_raytracing is False
 
     fake_bpy2 = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
+    fake_bpy2.context.scene.eevee.use_shadows = False
+    fake_bpy2.context.scene.eevee.use_raytracing = True
     build_studio_master(fake_bpy2, tmp_path / "studio_defaults.blend")
     assert fake_bpy2.context.scene.eevee.use_shadows is True
     assert fake_bpy2.context.scene.eevee.use_raytracing is False
+
+    # Opt-out case: start with shadows enabled and verify build_studio_master disables them
+    fake_bpy_optout = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
+    fake_bpy_optout.context.scene.eevee.use_shadows = True
+    build_studio_master(
+        fake_bpy_optout,
+        tmp_path / "studio_no_shadows.blend",
+        use_shadows=False,
+    )
+    assert fake_bpy_optout.context.scene.eevee.use_shadows is False
+    assert fake_bpy_optout.context.scene.eevee.use_raytracing is False
 
     rim_obj = fake_bpy2.data.objects["Studio_Rim_Light"]
     target_obj = fake_bpy2.data.objects["Camera_Target"]
@@ -1001,7 +1016,7 @@ def test_blocker3_blender_52_nodes_modifier_rna_inputs_without_idprops(tmp_path:
                                 "socket_name": "Height",
                                 "keyframes": [
                                     {"t": 0.0, "value": 0.024},
-                                    {"t": 1.0, "value": 0.058},
+                                    {"t": 1.0, "value": 0.041},
                                 ],
                             }
                         ],
@@ -1014,12 +1029,15 @@ def test_blocker3_blender_52_nodes_modifier_rna_inputs_without_idprops(tmp_path:
     )
 
     b16_snap: dict[str, Any] = {}
+    b17_snap: dict[str, Any] = {}
     orig_render = fake_bpy.ops.render.render
 
     def _spy(write_still: bool = False) -> None:
         if "b16_frames" in fake_bpy.context.scene.render.filepath and not b16_snap:
             b16_snap["keyframes"] = list(spring_obj.keyframes)
             b16_snap["height_after_keys"] = mod_52.properties.inputs.Socket_2.value
+        if "b17_frames" in fake_bpy.context.scene.render.filepath and not b17_snap:
+            b17_snap["height_during_b17"] = mod_52.properties.inputs.Socket_2.value
         orig_render(write_still=write_still)
 
     fake_bpy.ops.render.render = _spy
@@ -1028,8 +1046,9 @@ def test_blocker3_blender_52_nodes_modifier_rna_inputs_without_idprops(tmp_path:
     expected_path = 'modifiers["CoilSpring"].properties.inputs.Socket_2.value'
     assert (expected_path, 1) in b16_snap["keyframes"]
     assert (expected_path, 3) in b16_snap["keyframes"]
-    assert math.isclose(b16_snap["height_after_keys"], 0.058)
-    # Restored baseline cleanly on shot b17 without touching subscript IDProps
+    assert math.isclose(b16_snap["height_after_keys"], 0.041)
+    # Restored 0.058 baseline cleanly during and after shot b17 without touching subscript IDProps
+    assert math.isclose(b17_snap["height_during_b17"], 0.058)
     assert math.isclose(mod_52.properties.inputs.Socket_2.value, 0.058)
 
 
@@ -1101,4 +1120,232 @@ def test_blocker4_visible_objects_exact_precedence_hides_body_001_and_eq_modifie
     body_bool_mods = [m for m in fake_bpy.data.objects["Body"].modifiers if m.type == "BOOLEAN"]
     assert len(body_bool_mods) == 1
     assert body_bool_mods[0].name == "PreCut"
+
+
+def test_cr39_10_watertight_rejects_pinch_vertex_keeps_disjoint_shells() -> None:
+    """#10: Two closed shells sharing one vertex fail 2-manifold check; disjoint shells pass."""
+    # Closed tetrahedron A on verts (0, 1, 2, 3), consistently wound CCW outward
+    tet_a = [(0, 2, 1), (0, 1, 3), (0, 3, 2), (1, 2, 3)]
+    # Closed tetrahedron B sharing ONLY vertex 0 with A (verts 0, 4, 5, 6)
+    tet_b_pinch = [(0, 5, 4), (0, 4, 6), (0, 6, 5), (4, 5, 6)]
+    # Closed tetrahedron C disjoint from A (verts 4, 5, 6, 7)
+    tet_c_disjoint = [(4, 6, 5), (4, 5, 7), (4, 7, 6), (5, 6, 7)]
+
+    pinch_poly_mesh = SimpleNamespace(
+        polygons=[SimpleNamespace(vertices=f) for f in (tet_a + tet_b_pinch)]
+    )
+    disjoint_poly_mesh = SimpleNamespace(
+        polygons=[SimpleNamespace(vertices=f) for f in (tet_a + tet_c_disjoint)]
+    )
+    assert is_mesh_watertight(pinch_poly_mesh) is False
+    assert is_mesh_watertight(disjoint_poly_mesh) is True
+
+    # Verify bmesh path with link_faces / link_edges on vertices (even when is_manifold omitted)
+    def _make_bmesh_from_tris(tris: list[tuple[int, int, int]]) -> Any:
+        vert_map: dict[int, Any] = {}
+        edge_map: dict[tuple[int, int], Any] = {}
+        faces_list: list[Any] = []
+        for tri in tris:
+            f_verts = []
+            for vid in tri:
+                if vid not in vert_map:
+                    vert_map[vid] = SimpleNamespace(index=vid, link_faces=[], link_edges=[])
+                f_verts.append(vert_map[vid])
+            face_obj = SimpleNamespace(verts=f_verts)
+            faces_list.append(face_obj)
+            for v in f_verts:
+                v.link_faces.append(face_obj)
+            for i in range(len(tri)):
+                u, w = tri[i], tri[(i + 1) % len(tri)]
+                ekey = (min(u, w), max(u, w))
+                if ekey not in edge_map:
+                    e_obj = SimpleNamespace(link_faces=[], is_contiguous=True)
+                    edge_map[ekey] = e_obj
+                    vert_map[u].link_edges.append(e_obj)
+                    vert_map[w].link_edges.append(e_obj)
+                edge_map[ekey].link_faces.append(face_obj)
+
+        class _FakeBM:
+            def __init__(self) -> None:
+                self.verts = list(vert_map.values())
+                self.edges = list(edge_map.values())
+                self.faces = faces_list
+                self.freed = False
+
+            def from_mesh(self, _m: Any) -> None:
+                pass
+
+            def free(self) -> None:
+                self.freed = True
+
+        return _FakeBM()
+
+    bm_pinch = _make_bmesh_from_tris(tet_a + tet_b_pinch)
+    bm_disjoint = _make_bmesh_from_tris(tet_a + tet_c_disjoint)
+    assert is_mesh_watertight(object(), bmesh_mod=SimpleNamespace(new=lambda: bm_pinch)) is False
+    assert bm_pinch.freed is True
+    assert is_mesh_watertight(object(), bmesh_mod=SimpleNamespace(new=lambda: bm_disjoint)) is True
+    assert bm_disjoint.freed is True
+
+
+def test_cr39_11_lineart_distinct_scales_preserve_existing_modifier_scale() -> None:
+    """#11: Creating a second Line Art object at a new scale never mutates the first's group."""
+    fake_bpy = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
+    cam_obj = _FakeObject("Rig_Camera")
+
+    gp1 = create_lineart_grease_pencil(
+        fake_bpy, None, cam_obj, name="LineArt_Fine", screen_space_scale=0.003
+    )
+    gp2 = create_lineart_grease_pencil(
+        fake_bpy, None, cam_obj, name="LineArt_Bold", screen_space_scale=0.006
+    )
+    gp3 = create_lineart_grease_pencil(
+        fake_bpy, None, cam_obj, name="LineArt_Fine_Copy", screen_space_scale=0.003
+    )
+    gp4 = create_lineart_grease_pencil(
+        fake_bpy, None, cam_obj, name="LineArt_Bold_Copy", screen_space_scale=0.006
+    )
+
+    tree1 = gp1.modifiers[1].node_group
+    tree2 = gp2.modifiers[1].node_group
+    assert tree1 is not tree2
+    assert gp3.modifiers[1].node_group is tree1
+    assert gp4.modifiers[1].node_group is tree2
+
+    def _mult_scale(tree: Any) -> float:
+        for n in tree.nodes:
+            if n.bl_idname == "ShaderNodeMath" and getattr(n, "operation", None) == "MULTIPLY":
+                return float(n.inputs[1].default_value)
+        raise AssertionError("Missing MULTIPLY node")
+
+    assert math.isclose(_mult_scale(tree1), 0.003, rel_tol=1e-6)
+    assert math.isclose(_mult_scale(tree2), 0.006, rel_tol=1e-6)
+
+
+def test_cr39_13_exact_global_name_beats_collection_suffix_fallback(tmp_path: Path) -> None:
+    """#13: Without an active asset, global exact 'Body' beats Subject_Assembly 'Body.001'."""
+    fake_bpy = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
+    subj_col = fake_bpy.data.collections.new("Subject_Assembly")
+    cam = fake_bpy.data.objects.new("Rig_Camera", fake_bpy.data.cameras.new("Rig_Camera"))
+    fake_bpy.context.scene.camera = cam
+    fake_bpy.data.objects.new("Cutaway_Cutter")
+
+    # Preloaded scene: Body lives outside Subject_Assembly, Body.001 lives inside Subject_Assembly
+    class _LocMat:
+        def __init__(self, obj: Any) -> None:
+            self._obj = obj
+
+        def __matmul__(self, offset: Any) -> tuple[float, float, float]:
+            loc = tuple(self._obj.location)
+            return (
+                float(loc[0]) + float(offset[0]),
+                float(loc[1]) + float(offset[1]),
+                float(loc[2]) + float(offset[2]),
+            )
+
+    body_global = fake_bpy.data.objects.new("Body")
+    body_global.location = (0.0, 0.0, 0.0)
+    body_global.matrix_world = _LocMat(body_global)
+    body_col_dup = fake_bpy.data.objects.new("Body.001")
+    body_col_dup.location = (0.5, 0.5, 0.5)
+    body_col_dup.matrix_world = _LocMat(body_col_dup)
+    subj_col.objects.link(body_col_dup)
+
+    manifest_path = tmp_path / "global_exact.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "subject_id": "global_exact",
+                "fps": 30,
+                "resolution": [1080, 1920],
+                "shots": [
+                    {
+                        "id": "s1",
+                        "duration_s": 0.1,
+                        "part_transforms": [
+                            {"object_name": "Body", "location_start": [0.1, 0.2, 0.3]}
+                        ],
+                        "anchors": [{"id": "a_body", "object_name": "Body"}],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    result = render_manifest(
+        fake_bpy,
+        manifest_path,
+        output_dir=tmp_path / "out",
+        world_to_camera_view_fn=lambda _sc, _cam, co: (co[0], co[1], 1.0),
+        run_ffmpeg=False,
+    )
+    assert tuple(body_global.location) == (0.1, 0.2, 0.3)
+    assert tuple(body_col_dup.location) == (0.5, 0.5, 0.5)
+    anchors_data = json.loads(Path(result["shots"][0]["anchors_json"]).read_text(encoding="utf-8"))
+    first_anchor = anchors_data["frames"][0]["anchors"][0]
+    assert math.isclose(first_anchor["nx"], 0.1, rel_tol=1e-5)
+    assert math.isclose(first_anchor["ny"], 0.2, rel_tol=1e-5)
+
+
+def test_cr39_14_failed_requested_geonodes_write_propagates_error(tmp_path: Path) -> None:
+    """#14: Failed requested Geometry Nodes assignment raises instead of silently skipping."""
+    fake_bpy = _make_fake_bpy((4, 5, 0), use_v3_attr=True)
+    subj_col = fake_bpy.data.collections.new("Subject_Assembly")
+    cam = fake_bpy.data.objects.new("Rig_Camera", fake_bpy.data.cameras.new("Rig_Camera"))
+    fake_bpy.context.scene.camera = cam
+    fake_bpy.data.objects.new("Cutaway_Cutter")
+
+    class _StrictIntIDPropModifier:
+        def __init__(self, name: str) -> None:
+            self.name = name
+            self.type = "NODES"
+            self.node_group = SimpleNamespace(
+                interface=SimpleNamespace(
+                    items_tree=[SimpleNamespace(name="Count", identifier="Socket_Int")]
+                )
+            )
+            self._vals: dict[str, int] = {"Socket_Int": 2}
+
+        def __getitem__(self, key: str) -> int:
+            return self._vals[key]
+
+        def __setitem__(self, key: str, value: Any) -> None:
+            if not isinstance(value, int) or isinstance(value, bool):
+                raise TypeError(f"Expected int for {key}, got {type(value).__name__}")
+            self._vals[key] = value
+
+    target_obj = fake_bpy.data.objects.new("Piston")
+    subj_col.objects.link(target_obj)
+    target_obj.modifiers.append(_StrictIntIDPropModifier("GeoInt"))  # type: ignore[arg-type]
+
+    bad_manifest = tmp_path / "bad_int_gn.json"
+    bad_manifest.write_text(
+        json.dumps(
+            {
+                "subject_id": "bad_int_gn",
+                "fps": 30,
+                "resolution": [1080, 1920],
+                "shots": [
+                    {
+                        "id": "s1",
+                        "duration_s": 0.1,
+                        "geonodes_params": [
+                            {
+                                "object_name": "Piston",
+                                "modifier_name": "GeoInt",
+                                "socket_name": "Count",
+                                "value_start": 1.5,
+                            }
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(TypeError, match="Expected int"):
+        render_manifest(fake_bpy, bad_manifest, output_dir=tmp_path / "out", run_ffmpeg=False)
+
 

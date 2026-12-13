@@ -93,19 +93,93 @@ def resolve_boolean_solver(version: tuple[int, ...], *, is_watertight: bool = Tr
 def _are_directed_half_edges_watertight(face_loops: list[list[int]]) -> bool:
     """Return True iff directed half-edges form a closed, consistently wound 2-manifold."""
     half_edges: set[tuple[int, int]] = set()
+    next_around: dict[int, dict[int, int]] = {}
     for verts in face_loops:
         n = len(verts)
         if n < 3:
             return False
+        v_ids = [int(v) for v in verts]
+        if len(set(v_ids)) != n:
+            return False
         for idx in range(n):
-            a, b = int(verts[idx]), int(verts[(idx + 1) % n])
-            if a == b:
-                return False
+            prev_v = v_ids[(idx - 1) % n]
+            a = v_ids[idx]
+            b = v_ids[(idx + 1) % n]
             he = (a, b)
             if he in half_edges:
                 return False
             half_edges.add(he)
-    return bool(half_edges) and all((b, a) in half_edges for (a, b) in half_edges)
+            vert_map = next_around.setdefault(a, {})
+            if prev_v in vert_map:
+                return False
+            vert_map[prev_v] = b
+    if not half_edges or not all((b, a) in half_edges for (a, b) in half_edges):
+        return False
+    for trans in next_around.values():
+        start = next(iter(trans))
+        cur = start
+        visited = 0
+        limit = len(trans)
+        while visited < limit:
+            nxt = trans.get(cur)
+            if nxt is None:
+                return False
+            cur = nxt
+            visited += 1
+            if cur == start:
+                break
+        if cur != start or visited != limit:
+            return False
+    return True
+
+
+def _bmesh_vertices_single_face_fan(bm: Any) -> bool:
+    """Return True iff every bmesh vertex with incident faces forms one connected face fan."""
+    bm_verts = getattr(bm, "verts", None)
+    if bm_verts is not None:
+        checked_any_link_info = False
+        for vert in bm_verts:
+            if getattr(vert, "is_manifold", True) is False:
+                return False
+            link_faces = getattr(vert, "link_faces", None)
+            link_edges = getattr(vert, "link_edges", None)
+            if link_faces is None or link_edges is None:
+                continue
+            checked_any_link_info = True
+            face_ids = {id(f) for f in link_faces}
+            if not face_ids:
+                continue
+            adj: dict[int, set[int]] = {fid: set() for fid in face_ids}
+            for edge in link_edges:
+                e_fids = [id(f) for f in getattr(edge, "link_faces", ()) if id(f) in face_ids]
+                if len(e_fids) == 2:
+                    f0, f1 = e_fids
+                    adj[f0].add(f1)
+                    adj[f1].add(f0)
+            start_fid = next(iter(face_ids))
+            seen: set[int] = {start_fid}
+            stack = [start_fid]
+            while stack:
+                cur = stack.pop()
+                for nbr in adj[cur]:
+                    if nbr not in seen:
+                        seen.add(nbr)
+                        stack.append(nbr)
+            if len(seen) != len(face_ids):
+                return False
+        if checked_any_link_info:
+            return True
+
+    bm_faces = getattr(bm, "faces", None)
+    if bm_faces:
+        first_face = bm_faces[0]
+        if hasattr(first_face, "verts"):
+            loops = [
+                [int(getattr(v, "index", id(v))) for v in getattr(face, "verts", ())]
+                for face in bm_faces
+            ]
+            return _are_directed_half_edges_watertight(loops)
+    return True
 
 
 def _inspect_mesh_watertight(mesh: Any, *, bmesh_mod: Any = None) -> bool | None:
@@ -119,10 +193,13 @@ def _inspect_mesh_watertight(mesh: Any, *, bmesh_mod: Any = None) -> bool | None
             bm.from_mesh(mesh)
             if len(bm.edges) == 0 or len(bm.faces) == 0:
                 return False
-            return all(
+            edges_ok = all(
                 len(edge.link_faces) == 2 and getattr(edge, "is_contiguous", True)
                 for edge in bm.edges
             )
+            if not edges_ok:
+                return False
+            return _bmesh_vertices_single_face_fan(bm)
         except (TypeError, AttributeError):
             pass
         finally:
@@ -397,6 +474,28 @@ def apply_cutaway_boolean(
     return mod
 
 
+def _screen_space_tree_matches_scale(tree: Any, expected_scale: float) -> bool:
+    """Return True iff ``tree`` is a ScreenSpace LineArt group matching ``expected_scale``."""
+    nodes = getattr(tree, "nodes", None)
+    if not nodes:
+        return False
+    has_set_radius = False
+    matched_scale = False
+    for node in nodes:
+        bl_id = getattr(node, "bl_idname", None)
+        if bl_id == "GeometryNodeSetCurveRadius":
+            has_set_radius = True
+        elif bl_id == "ShaderNodeMath" and getattr(node, "operation", None) == "MULTIPLY":
+            inputs = getattr(node, "inputs", None)
+            if inputs is not None and len(inputs) > 1:
+                raw_val = getattr(inputs[1], "default_value", None)
+                if isinstance(raw_val, (int, float)) and math.isclose(
+                    float(raw_val), expected_scale, rel_tol=1e-6, abs_tol=1e-9
+                ):
+                    matched_scale = True
+    return has_set_radius and matched_scale
+
+
 def build_screen_space_lineart_thickness_geonodes(
     bpy_mod: Any,
     name: str = "Geo_ScreenSpaceLineArtThickness",
@@ -404,10 +503,32 @@ def build_screen_space_lineart_thickness_geonodes(
     thickness_scale: float = 0.003111,
 ) -> Any:
     """Build zero-dependency screen-space GPv3 stroke thickness Geometry Nodes tree."""
+    clamped_scale = max(1e-5, float(thickness_scale))
     node_groups = bpy_mod.data.node_groups
     existing = node_groups.get(name) if hasattr(node_groups, "get") else None
     if existing is not None:
-        tree = existing
+        if _screen_space_tree_matches_scale(existing, clamped_scale):
+            return existing
+        existing_nodes = getattr(existing, "nodes", None)
+        if existing_nodes is not None and len(existing_nodes) > 0:
+            base_scaled_name = f"{name}_{clamped_scale:.6g}"
+            candidate_name = base_scaled_name
+            suffix_idx = 2
+            while True:
+                cand = node_groups.get(candidate_name) if hasattr(node_groups, "get") else None
+                if cand is None:
+                    tree = node_groups.new(candidate_name, "GeometryNodeTree")
+                    break
+                if _screen_space_tree_matches_scale(cand, clamped_scale):
+                    return cand
+                cand_nodes = getattr(cand, "nodes", None)
+                if cand_nodes is None or len(cand_nodes) == 0:
+                    tree = cand
+                    break
+                candidate_name = f"{base_scaled_name}_{suffix_idx}"
+                suffix_idx += 1
+        else:
+            tree = existing
         if hasattr(tree, "nodes") and hasattr(tree.nodes, "clear"):
             tree.nodes.clear()
         if hasattr(tree, "links") and hasattr(tree.links, "clear"):
@@ -440,7 +561,7 @@ def build_screen_space_lineart_thickness_geonodes(
     vec_dist.operation = "DISTANCE"
     mult_node = nodes.new("ShaderNodeMath")
     mult_node.operation = "MULTIPLY"
-    mult_node.inputs[1].default_value = max(1e-5, float(thickness_scale))
+    mult_node.inputs[1].default_value = clamped_scale
     set_radius = nodes.new("GeometryNodeSetCurveRadius")
     group_out = nodes.new("NodeGroupOutput")
 

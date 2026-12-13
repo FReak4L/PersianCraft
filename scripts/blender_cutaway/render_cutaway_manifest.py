@@ -156,6 +156,12 @@ def _resolve_scoped_objects(
         ]
         if exact_col:
             return exact_col
+
+    direct = bpy_mod.data.objects.get(target)
+    if direct is not None and id(direct) not in blocked:
+        return [direct]
+
+    if col_objs:
         stripped_col = [
             o
             for o in col_objs
@@ -165,9 +171,6 @@ def _resolve_scoped_objects(
         if stripped_col:
             return stripped_col
 
-    direct = bpy_mod.data.objects.get(target)
-    if direct is not None and id(direct) not in blocked:
-        return [direct]
     return []
 
 
@@ -428,16 +431,29 @@ def _get_geonodes_input(mod: Any, ident: str) -> Any:
         return None
 
 
-def _set_geonodes_input(mod: Any, ident: str, value: Any) -> bool:
+def _set_geonodes_input(
+    mod: Any,
+    ident: str,
+    value: Any,
+    *,
+    strict: bool = True,
+) -> bool:
     """Write Geometry Nodes modifier input across Blender 4.3-5.1 (IDProp) and 5.2+ (RNA)."""
     sock_rna = _get_geonodes_input_rna(mod, ident)
     if sock_rna is not None:
-        sock_rna.value = value
-        return True
+        try:
+            sock_rna.value = value
+            return True
+        except (AttributeError, KeyError, TypeError, ValueError):
+            if strict:
+                raise
+            return False
     try:
         mod[ident] = value
         return True
-    except (KeyError, TypeError):
+    except (KeyError, TypeError, ValueError):
+        if strict:
+            raise
         return False
 
 
@@ -587,7 +603,7 @@ def _reset_and_capture_baselines(
         obj = bpy_mod.data.objects.get(obj_name)
         mod = _get_modifier(obj, mod_name) if obj is not None else None
         if mod is not None:
-            _set_geonodes_input(mod, ident, base_val)
+            _set_geonodes_input(mod, ident, base_val, strict=False)
 
     if cam is not None and "lens" in cam_state:
         if hasattr(cam, "animation_data_clear"):

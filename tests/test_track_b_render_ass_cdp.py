@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import time
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -372,13 +375,29 @@ def test_ass_callout_title_and_badge_on_ass_only_path(
     monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda n: f"/usr/bin/{n}")
     monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: None)
 
-    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
-        dest = Path(cmd[-1])
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(b"FAKE_MP4")
-        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+    class _FakeFFmpegPopen:
+        def __init__(self, cmd: list[str], **_kw: Any) -> None:
+            self._cmd = cmd
+            self.returncode = 0
 
-    monkeypatch.setattr(cdp_ffmpeg.subprocess, "run", _fake_run)
+        def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+            _ = timeout
+            dest = Path(self._cmd[-1])
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"FAKE_MP4")
+            return "", ""
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return 0
+
+    monkeypatch.setattr(cdp_ffmpeg.subprocess, "Popen", _FakeFFmpegPopen)
     backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
         Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
     )
@@ -1291,6 +1310,11 @@ def test_cdp_pipe_validates_bundle_before_video_plate_and_supports_contact_sheet
         encoding="utf-8",
     )
     sheet_path = tmp_path / "vp_sheet.jpg"
+    tool_dirs = [str(Path(p).parent) for p in (FFMPEG_BIN, FFPROBE_BIN, NODE_BIN) if p]
+    parent_path = os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin")
+    child_path = os.pathsep.join(
+        dict.fromkeys([*tool_dirs, *(d for d in parent_path.split(os.pathsep) if d)])
+    )
     proc_sheet = subprocess.run(  # noqa: S603
         [
             NODE_BIN,
@@ -1308,7 +1332,7 @@ def test_cdp_pipe_validates_bundle_before_video_plate_and_supports_contact_sheet
         text=True,
         check=False,
         env={
-            "PATH": "/usr/local/bin:/usr/bin:/bin",
+            "PATH": child_path,
             "PERSIANCRAFT_PYTHON": sys.executable,
             "PYTHONPATH": str(REPO_ROOT),
         },
@@ -1502,3 +1526,505 @@ def test_spoofed_ffconcat_plates_and_mp4_audio_fail_closed(tmp_path: Path) -> No
             err_lower = str(exc_evil.value).lower()
             assert "[concat" not in err_lower
             assert "/etc/hostname" not in err_lower
+
+
+# ---------------------------------------------------------------------------
+# PR #39 CodeRabbit Remediation Regression Suite (#1-#9)
+# ---------------------------------------------------------------------------
+def test_cr39_1_and_2_ass_callout_target_duration_fallback_and_coincident_starts() -> None:
+    """#1: invalid duration_ms=0 falls back to target_duration_ms; #2: coincident starts dedupe."""
+    from persiancraft.providers.render.ass_captions import build_ass_subtitles
+
+    graph = _make_9x16_graph()
+    empty_timeline = {"words": []}
+
+    # #1: Both dict and object beats with duration_ms=0, target_duration_ms=1000 use 1000ms
+    beats_dict = [
+        {
+            "id": "b1",
+            "duration_ms": 0,
+            "target_duration_ms": 1000,
+            "scene_props": {"callout_title": "بیت اول", "badge": "100 PSI"},
+        },
+        {
+            "id": "b2",
+            "duration_ms": -50,
+            "target_duration_ms": 1200,
+        },
+    ]
+    ass_dict = build_ass_subtitles(empty_timeline, graph, beats=beats_dict)
+    callouts = [ln for ln in ass_dict.splitlines() if ",Callout," in ln]
+    badges = [ln for ln in ass_dict.splitlines() if ",Badge," in ln]
+    assert len(callouts) == 1 and len(badges) == 1
+    assert ",0:00:00.00,0:00:01.00,Callout," in callouts[0]
+    assert ",0:00:00.00,0:00:01.00,Badge," in badges[0]
+
+    beats_obj = [
+        SimpleNamespace(
+            id="b1",
+            start_ms=None,
+            end_ms=None,
+            duration_ms=0,
+            target_duration_ms=900,
+            scene_props={"callout_title": "بیت شیء", "badge": "900 ms"},
+        )
+    ]
+    ass_obj = build_ass_subtitles(empty_timeline, graph, beats=beats_obj)
+    obj_callouts = [ln for ln in ass_obj.splitlines() if ",Callout," in ln]
+    assert len(obj_callouts) == 1
+    assert ",0:00:00.00,0:00:00.90,Callout," in obj_callouts[0]
+
+    # #2: Coincident starts (exact equal and centisecond-equal) resolve to 1 event per type;
+    # distinct starts clip cleanly at ASS centisecond precision without overlap.
+    overlapping_beats = [
+        {
+            "id": "b1",
+            "start_ms": 0,
+            "end_ms": 1500,
+            "scene_props": {"callout_title": "اول", "badge": "B1"},
+        },
+        {
+            "id": "b2",
+            "start_ms": 0,
+            "end_ms": 1500,
+            "scene_props": {"callout_title": "دوم", "badge": "B2"},
+        },
+        {
+            "id": "b3",
+            "start_ms": 1004,
+            "end_ms": 2000,
+            "scene_props": {"callout_title": "سوم", "badge": "B3"},
+        },
+        {
+            "id": "b4",
+            "start_ms": 1002,
+            "end_ms": 2200,
+            "scene_props": {"callout_title": "چهارم", "badge": "B4"},
+        },
+    ]
+    ass_ov = build_ass_subtitles(empty_timeline, graph, beats=overlapping_beats)
+    for style_name in ("Callout", "Badge"):
+        ev_lines = [ln for ln in ass_ov.splitlines() if f",{style_name}," in ln]
+        # Only 2 distinct ASS centisecond starts: 0:00:00.00 and 0:00:01.00
+        assert len(ev_lines) == 2, f"Expected 2 non-overlapping {style_name} events: {ev_lines}"
+        p0 = ev_lines[0].split(",", 9)
+        p1 = ev_lines[1].split(",", 9)
+        s0, e0 = _parse_ass_ms(p0[1]), _parse_ass_ms(p0[2])
+        s1, e1 = _parse_ass_ms(p1[1]), _parse_ass_ms(p1[2])
+        assert s0 < e0 <= s1 < e1, f"Overlap in {style_name}: [{s0},{e0}) vs [{s1},{e1})"
+
+
+def test_cr39_3_4_5_video_plate_contact_sheet_timing_landscape_and_clamped_seeks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#3 segment target_duration_ms parity, #4 single landscape canvas, #5 effective seek times."""
+    if not FFMPEG_BIN or not FFPROBE_BIN:
+        pytest.skip("ffmpeg and ffprobe required")
+
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    clip_1s = assets / "plates" / "one_sec.mp4"
+    gen = subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e3a8a:s=640x360:r=30:d=1.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(clip_1s),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert gen.returncode == 0, gen.stderr
+
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+
+    # #3 + #4: Landscape composition_graph with NO canvas and beats setting ONLY target_duration_ms
+    landscape_bundle = {
+        "render_backend": "video_plate",
+        "composition_graph": {"width": 640, "height": 360, "fps": 30},
+        "beats": [
+            {
+                "id": "b1",
+                "target_duration_ms": 1000,
+                "visual_mode": "video_plate",
+                "scene_props": {"video_plate_url": "plates/one_sec.mp4", "hud_mode": "ass_only"},
+            },
+            {
+                "id": "b2",
+                "target_duration_ms": 3000,
+                "visual_mode": "video_plate",
+                "scene_props": {"video_plate_url": "plates/one_sec.mp4", "hud_mode": "ass_only"},
+            },
+        ],
+    }
+    sheet_land = tmp_path / "landscape_sheet.png"
+    res_land = backend.execute_video_plate_contact_sheet(
+        landscape_bundle,
+        sheet_land,
+        contact_sheet="2x1",
+        assets_root=assets,
+        frame_format="png",
+    )
+    # Rendered segments are [0, 1000) and [1000, 4000) -> midpoints [500, 2500]
+    assert res_land["timestamps_ms"] == [500, 2500]
+    # Caller payload was NOT mutated
+    assert "canvas" not in landscape_bundle
+    # Contact sheet tiles are 16:9 landscape (2x1 side-by-side => width >> height)
+    probe_land = subprocess.run(  # noqa: S603
+        [
+            FFPROBE_BIN,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=width,height",
+            "-of",
+            "json",
+            str(sheet_land),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert probe_land.returncode == 0
+    s_info = json.loads(probe_land.stdout)["streams"][0]
+    # Single tile is 360x202 -> 2x1 sheet is ~744x218 (if source had defaulted to 1080x1920, h>640!)
+    assert int(s_info["width"]) > int(s_info["height"]) * 2
+    assert int(s_info["height"]) < 300
+
+    # #5: One-second rendered MP4 for a 5000ms declared beat -> clamped seeks reported truthfully
+    clamped_bundle = {
+        "render_backend": "video_plate",
+        "canvas": {"width": 640, "height": 360, "fps": 30, "total_duration_ms": 5000},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 5000,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/one_sec.mp4",
+                    "plate_loop": False,
+                    "hud_mode": "ass_only",
+                },
+            }
+        ],
+    }
+
+    def _short_render(_payload: dict[str, Any], out_mp4: Path, **_kw: Any) -> dict[str, Any]:
+        shutil.copy2(clip_1s, out_mp4)
+        return {
+            "output_mp4": str(out_mp4),
+            "hud_mode": "ass_only",
+            "segment_durations_ms": [5000],
+        }
+
+    monkeypatch.setattr(backend, "execute_video_plate_render", _short_render)
+    sheet_clamped = tmp_path / "clamped_sheet.jpg"
+    res_clamped = backend.execute_video_plate_contact_sheet(
+        clamped_bundle,
+        sheet_clamped,
+        contact_sheet="4x1",
+        assets_root=assets,
+    )
+    assert len(res_clamped["timestamps_ms"]) == 4
+    # Probed 1000ms MP4 @ 30fps -> max_seek_s = 0.950s => seeks beyond 950ms clamp to 950ms
+    assert res_clamped["timestamps_ms"][0] == 0
+    assert all(0 <= ts <= 950 for ts in res_clamped["timestamps_ms"]), res_clamped["timestamps_ms"]
+    assert res_clamped["timestamps_ms"][-1] == 950
+
+
+def test_cr39_6_delegated_contact_sheet_deadline_and_descendant_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#6: Preview timeout forwards deadline, terminates delegated descendants, and bounds drain."""
+    if not NODE_BIN:
+        pytest.skip("node binary required")
+
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    bundle_payload = {
+        "render_backend": "video_plate",
+        "composition_graph": {
+            "width": 360,
+            "height": 640,
+            "fps": 30,
+            "total_duration_ms": 2000,
+            "layers": [],
+        },
+        "beats": [],
+    }
+    pid_file = tmp_path / "pids.json"
+    args_file = tmp_path / "py_args.json"
+    fake_py = tmp_path / "fake_slow_python.sh"
+    fake_py.write_text(
+        f"""#!{sys.executable}
+import json, os, subprocess, sys, time
+from pathlib import Path
+Path({str(args_file)!r}).write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
+grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+payload = {{"child": os.getpid(), "grandchild": grandchild.pid}}
+Path({str(pid_file)!r}).write_text(json.dumps(payload), encoding="utf-8")
+time.sleep(30)
+""",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+
+    fake_chrome = tmp_path / "fake_chrome"
+    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_chrome.chmod(0o755)
+    monkeypatch.setenv("PERSIANCRAFT_PYTHON", str(fake_py))
+    monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda explicit=None: fake_chrome)
+
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+    out_sheet = tmp_path / "timed_out_sheet.jpg"
+    t0 = time.monotonic()
+    with pytest.raises(RuntimeError, match="timed out"):
+        backend.execute_preview_frames(
+            bundle_payload,
+            out_sheet,
+            contact_sheet="2x1",
+            assets_root=assets,
+            timeout_seconds=1.2,
+        )
+    elapsed = time.monotonic() - t0
+    # Must release caller promptly (not wait 30s for grandchild holding inherited pipes!)
+    assert elapsed < 8.0, f"Timed-out preview took {elapsed:.2f}s (hung on descendant pipes)"
+
+    # Verify deadline was forwarded to Python CLI via --timeout-seconds
+    forwarded = json.loads(args_file.read_text(encoding="utf-8"))
+    assert "--timeout-seconds" in forwarded
+    fwd_val = float(forwarded[forwarded.index("--timeout-seconds") + 1])
+    assert 0.1 <= fwd_val <= 1.2
+
+    # Verify BOTH delegated child AND grandchild were terminated before returning
+    pids = json.loads(pid_file.read_text(encoding="utf-8"))
+    for label, pid in pids.items():
+        alive = True
+        for _ in range(20):
+            try:
+                os.kill(int(pid), 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        assert not alive, f"Orphaned {label} process {pid} survived preview timeout"
+
+
+def test_cr39_7_and_8_local_avi_normalization_ffconcat_fail_closed_and_empty_ffprobe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#7: Local AVI clips pin -f avi while ffconcat fails closed; #8: empty ffprobe fails."""
+    from persiancraft.providers.render import plate_mux
+
+    # #7 unit checks: AVI magic bytes & suffix pin `-f avi` without `-enable_drefs 0`
+    avi_magic = tmp_path / "local_clip.avi"
+    avi_magic.write_bytes(b"RIFF\x24\x00\x00\x00AVI " + b"\x00" * 32)
+    assert plate_mux.detect_video_container(avi_magic) == "avi"
+    avi_in = plate_mux.hardened_video_input_args(avi_magic, default_container="mp4")
+    assert "-f" in avi_in and avi_in[avi_in.index("-f") + 1] == "avi"
+    assert "-enable_drefs" not in avi_in
+
+    # Spoofed extension (.mp4 containing RIFF AVI magic) trusts magic bytes -> avi
+    spoofed_avi = tmp_path / "actually_avi.mp4"
+    spoofed_avi.write_bytes(b"RIFF\x24\x00\x00\x00AVI " + b"\x00" * 32)
+    assert plate_mux.detect_video_container(spoofed_avi, container_hint="mp4") == "avi"
+
+    # Unrecognized unknown upload / ffconcat STILL fails closed to MOV/MP4 demuxer
+    evil_unknown = tmp_path / "evil.dat"
+    evil_unknown.write_bytes(b"ffconcat version 1.0\nfile /etc/hostname\n")
+    evil_args = plate_mux.hardened_video_input_args(evil_unknown, default_container="mp4")
+    assert evil_args[evil_args.index("-f") + 1] == "mov,mp4,m4a,3gp,3g2,mj2"
+
+    # #8: probe_video_plate rejects empty ffprobe stdout (even with exit code 0)
+    monkeypatch.setattr(
+        plate_mux.subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(
+            args=a[0], returncode=0, stdout="", stderr=""
+        ),
+    )
+    with pytest.raises(RuntimeError, match="Invalid ffprobe JSON output"):
+        plate_mux.probe_video_plate(avi_magic, ffprobe_bin="/usr/bin/ffprobe")
+
+    # Restore subprocess.run and run real FFmpeg AVI normalization + spoofed ffconcat.avi rejection
+    monkeypatch.undo()
+    if FFMPEG_BIN and FFPROBE_BIN:
+        real_avi = tmp_path / "real_local.avi"
+        mk = subprocess.run(  # noqa: S603
+            [
+                FFMPEG_BIN,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x16a34a:s=320x240:r=25:d=0.6",
+                "-c:v",
+                "mpeg4",
+                str(real_avi),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        assert mk.returncode == 0, mk.stderr
+        assert plate_mux.detect_video_container(real_avi) == "avi"
+        probed = plate_mux.probe_video_plate(real_avi, ffprobe_bin=FFPROBE_BIN)
+        assert probed.get("streams")
+        out_mp4 = tmp_path / "normalized_from_avi.mp4"
+        plate_mux.normalize_video_plate(
+            real_avi,
+            out_mp4,
+            fps=30,
+            width=360,
+            height=640,
+            ffmpeg_bin=FFMPEG_BIN,
+            ffprobe_bin=FFPROBE_BIN,
+        )
+        assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
+
+        evil_avi = tmp_path / "spoofed_ffconcat.avi"
+        evil_avi.write_bytes(b"ffconcat version 1.0\nfile /etc/hostname\n")
+        with pytest.raises(RuntimeError, match="FFmpeg failed"):
+            plate_mux.normalize_video_plate(
+                evil_avi,
+                tmp_path / "norm_evil_avi.mp4",
+                fps=30,
+                width=360,
+                height=640,
+                ffmpeg_bin=FFMPEG_BIN,
+                ffprobe_bin=FFPROBE_BIN,
+            )
+
+
+def test_cr39_9_transparent_ffmpeg_pixel_cap_preserves_64mib_max_alloc_and_stdout_pipe(
+    tmp_path: Path,
+) -> None:
+    """#9: Keep -max_alloc 67108864; reject >64MiB transparent FFmpeg modes; allow stdout pipe."""
+    if not NODE_BIN:
+        pytest.skip("node binary required")
+
+    bundle_4096 = tmp_path / "square_4096.json"
+    bundle_4096.write_text(
+        json.dumps(
+            {
+                "composition_graph": {
+                    "width": 4096,
+                    "height": 4096,
+                    "fps": 30,
+                    "total_duration_ms": 1000,
+                    "layers": [],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    bundle_4k = tmp_path / "uhd_4k.json"
+    bundle_4k.write_text(
+        json.dumps(
+            {
+                "composition_graph": {
+                    "width": 3840,
+                    "height": 2160,
+                    "fps": 30,
+                    "total_duration_ms": 1000,
+                    "layers": [],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Transparent contact-sheet at 4096x4096 fails fast (exceeds 64 MiB RGBA cap)
+    bad_sheet = subprocess.run(  # noqa: S603
+        [
+            NODE_BIN,
+            str(CDP_PIPE_MJS),
+            "--bundle",
+            str(bundle_4096),
+            "--output",
+            str(tmp_path / "sheet.png"),
+            "--transparent",
+            "--contact-sheet",
+            "1x1",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert bad_sheet.returncode != 0
+    assert "64 MiB" in bad_sheet.stderr
+
+    # 2. Transparent stdout pipe (--output -) at 4096x4096 still succeeds (no FFmpeg)
+    ok_pipe = subprocess.run(  # noqa: S603
+        [
+            NODE_BIN,
+            str(CDP_PIPE_MJS),
+            "--bundle",
+            str(bundle_4096),
+            "--output",
+            "-",
+            "--transparent",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert ok_pipe.returncode == 0, ok_pipe.stderr
+    pipe_report = json.loads(ok_pipe.stdout)
+    assert pipe_report["mode"] == "transparent_pipe"
+    assert pipe_report["ffmpeg_args"] == []
+
+    # 3. Transparent UHD 4K (3840x2160) contact-sheet succeeds AND preserves -max_alloc 67108864
+    ok_4k = subprocess.run(  # noqa: S603
+        [
+            NODE_BIN,
+            str(CDP_PIPE_MJS),
+            "--bundle",
+            str(bundle_4k),
+            "--output",
+            str(tmp_path / "sheet_4k.png"),
+            "--transparent",
+            "--contact-sheet",
+            "1x1",
+            "--dry-run",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert ok_4k.returncode == 0, ok_4k.stderr
+    rep_4k = json.loads(ok_4k.stdout)
+    ff_args = rep_4k["ffmpeg_args"]
+    assert ff_args[ff_args.index("-max_alloc") + 1] == "67108864"
+

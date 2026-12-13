@@ -79,9 +79,14 @@ def escape_ffmpeg_ass_path(path: Path | str) -> str:
     )
 
 
+def _ms_to_ass_cs(ms: int) -> int:
+    """Convert milliseconds to non-negative ASS centiseconds."""
+    return max(0, int(round(ms / 10.0)))
+
+
 def format_ass_timestamp(ms: int) -> str:
     """Format milliseconds into ASS ``H:MM:SS.cc`` centisecond timestamp."""
-    total_cs = max(0, int(round(ms / 10.0)))
+    total_cs = _ms_to_ass_cs(ms)
     cs = total_cs % 100
     total_s = total_cs // 100
     sec = total_s % 60
@@ -89,6 +94,37 @@ def format_ass_timestamp(ms: int) -> str:
     minute = total_m % 60
     hour = total_m // 60
     return f"{hour}:{minute:02d}:{sec:02d}.{cs:02d}"
+
+
+def _resolve_non_overlapping_overlay_events(
+    raw_events: Sequence[tuple[int, int, str]],
+) -> list[tuple[int, int, str]]:
+    """Deduplicate coincident ASS starts and clip distinct intervals at centisecond precision."""
+    if not raw_events:
+        return []
+    ordered = sorted(
+        (
+            (
+                _ms_to_ass_cs(start_ms),
+                max(_ms_to_ass_cs(start_ms) + 1, _ms_to_ass_cs(end_ms)),
+                text,
+            )
+            for start_ms, end_ms, text in raw_events
+        ),
+        key=lambda item: item[0],
+    )
+    deduped: list[tuple[int, int, str]] = []
+    for start_cs, end_cs, text in ordered:
+        if deduped and deduped[-1][0] == start_cs:
+            deduped[-1] = (start_cs, end_cs, text)
+        else:
+            deduped.append((start_cs, end_cs, text))
+    resolved: list[tuple[int, int, str]] = []
+    for idx, (start_cs, end_cs, text) in enumerate(deduped):
+        next_start_cs = deduped[idx + 1][0] if idx + 1 < len(deduped) else end_cs
+        eff_end_cs = max(start_cs + 1, min(end_cs, next_start_cs))
+        resolved.append((start_cs * 10, eff_end_cs * 10, text))
+    return resolved
 
 
 def _css_hex_to_ass_color(value: Any, *, default: str, alpha: int = 0) -> str:
@@ -430,8 +466,7 @@ def _extract_beat_callouts(
             raw_start = beat.get("start_ms")
             raw_end = beat.get("end_ms")
             raw_dur = beat.get("duration_ms")
-            if raw_dur is None:
-                raw_dur = beat.get("target_duration_ms")
+            raw_target_dur = beat.get("target_duration_ms")
         else:
             beat_id = str(getattr(beat, "id", None) or f"beat_{idx}")
             raw_props = getattr(beat, "scene_props", None) or getattr(beat, "props", None)
@@ -441,12 +476,13 @@ def _extract_beat_callouts(
             raw_start = getattr(beat, "start_ms", None)
             raw_end = getattr(beat, "end_ms", None)
             raw_dur = getattr(beat, "duration_ms", None)
-            if raw_dur is None:
-                raw_dur = getattr(beat, "target_duration_ms", None)
+            raw_target_dur = getattr(beat, "target_duration_ms", None)
 
         start_val = _finite_float(raw_start)
         end_val = _finite_float(raw_end)
         dur_val = _finite_float(raw_dur)
+        if dur_val is None or dur_val <= 0:
+            dur_val = _finite_float(raw_target_dur)
         if start_val is not None and end_val is not None and end_val > start_val:
             start_ms = max(0, int(round(start_val)))
             end_ms = max(start_ms + 10, int(round(end_val)))
@@ -594,33 +630,33 @@ def build_ass_subtitles(
             lines.append(f"Dialogue: 0,{start_str},{end_str},BackPlate,,0,0,0,,{text}")
         lines.append(f"Dialogue: 1,{start_str},{end_str},Default,,0,0,0,,{text}")
 
-    callout_list = sorted(
-        ((s, e, c) for s, e, c, _ in callout_events if c is not None),
-        key=lambda item: item[0],
+    callout_list = _resolve_non_overlapping_overlay_events(
+        [
+            (s, e, formatted)
+            for s, e, c, _ in callout_events
+            if c is not None
+            and (formatted := _format_overlay_text(c, bold_outline=is_bold_outline))
+        ]
     )
-    for idx, (start_ms, end_ms, callout_str) in enumerate(callout_list):
-        next_start = callout_list[idx + 1][0] if idx + 1 < len(callout_list) else end_ms
-        eff_end = max(start_ms + 10, min(end_ms, next_start) if next_start > start_ms else end_ms)
-        c_text = _format_overlay_text(callout_str, bold_outline=is_bold_outline)
-        if c_text:
-            lines.append(
-                f"Dialogue: 2,{format_ass_timestamp(start_ms)},{format_ass_timestamp(eff_end)},"
-                f"Callout,,0,0,0,,{c_text}"
-            )
+    for start_ms, eff_end, c_text in callout_list:
+        lines.append(
+            f"Dialogue: 2,{format_ass_timestamp(start_ms)},{format_ass_timestamp(eff_end)},"
+            f"Callout,,0,0,0,,{c_text}"
+        )
 
-    badge_list = sorted(
-        ((s, e, b) for s, e, _, b in callout_events if b is not None),
-        key=lambda item: item[0],
+    badge_list = _resolve_non_overlapping_overlay_events(
+        [
+            (s, e, formatted)
+            for s, e, _, b in callout_events
+            if b is not None
+            and (formatted := _format_overlay_text(b, bold_outline=is_bold_outline))
+        ]
     )
-    for idx, (start_ms, end_ms, badge_str) in enumerate(badge_list):
-        next_start = badge_list[idx + 1][0] if idx + 1 < len(badge_list) else end_ms
-        eff_end = max(start_ms + 10, min(end_ms, next_start) if next_start > start_ms else end_ms)
-        b_text = _format_overlay_text(badge_str, bold_outline=is_bold_outline)
-        if b_text:
-            lines.append(
-                f"Dialogue: 2,{format_ass_timestamp(start_ms)},{format_ass_timestamp(eff_end)},"
-                f"Badge,,0,0,0,,{b_text}"
-            )
+    for start_ms, eff_end, b_text in badge_list:
+        lines.append(
+            f"Dialogue: 2,{format_ass_timestamp(start_ms)},{format_ass_timestamp(eff_end)},"
+            f"Badge,,0,0,0,,{b_text}"
+        )
 
     return "\n".join(lines) + "\n"
 

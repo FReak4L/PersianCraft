@@ -11,6 +11,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import tempfile
@@ -74,6 +75,9 @@ _DEFAULT_RENDER_TIMEOUT_SECONDS = 300.0
 _MAX_RENDER_TIMEOUT_SECONDS = 3600.0
 _DEFAULT_PREVIEW_TIMEOUT_SECONDS = 120.0
 _GRACEFUL_TERMINATE_WAIT_SECONDS = 3.0
+_POST_KILL_WAIT_SECONDS = 2.0
+_POST_KILL_DRAIN_TIMEOUT_SECONDS = 1.0
+_GROUP_SETTLE_WAIT_SECONDS = 1.0
 _MAX_PREVIEW_FRAMES = 16
 _MAX_CONTACT_SHEET_DIM = 6
 _MAX_CONTACT_SHEET_CELLS = 24
@@ -730,6 +734,94 @@ def _stream_skia_hud_frames(
     return frame_count
 
 
+def _finite_ms_value(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def _positive_int_value(val: Any) -> int | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    if not math.isfinite(val):
+        return None
+    ival = int(val)
+    return ival if ival > 0 else None
+
+
+def _resolve_bundle_canvas(bundle_payload: Mapping[str, Any]) -> tuple[int, int, int]:
+    """Resolve (width, height, fps) once with precedence composition_graph > graph > canvas."""
+    sources: list[Mapping[str, Any]] = []
+    for key in ("composition_graph", "graph", "canvas"):
+        raw = bundle_payload.get(key)
+        if isinstance(raw, Mapping):
+            sources.append(raw)
+
+    def _pick(field: str, default: int) -> int:
+        for src in sources:
+            val = _positive_int_value(src.get(field))
+            if val is not None:
+                return val
+        return default
+
+    return _pick("width", 1080), _pick("height", 1920), _pick("fps", 60)
+
+
+def _resolve_video_plate_beat_interval(
+    beat: Mapping[str, Any],
+    beat_cursor_ms: int,
+) -> tuple[int, int, int]:
+    """Resolve (start_ms, end_ms, next_cursor_ms) using video_plate renderer field precedence."""
+    raw_start = _finite_ms_value(beat.get("start_ms"))
+    start_ms = max(0, int(round(raw_start))) if raw_start is not None else beat_cursor_ms
+    raw_end = _finite_ms_value(beat.get("end_ms"))
+    raw_dur = _finite_ms_value(beat.get("duration_ms"))
+    if raw_dur is None or raw_dur <= 0:
+        raw_dur = _finite_ms_value(beat.get("target_duration_ms"))
+    if raw_end is not None and raw_end > start_ms:
+        end_ms = int(round(raw_end))
+    elif raw_dur is not None and raw_dur > 0:
+        end_ms = start_ms + int(round(raw_dur))
+    else:
+        end_ms = start_ms + 2500
+    return start_ms, end_ms, max(beat_cursor_ms, end_ms)
+
+
+def _compute_video_plate_segment_durations(beats: Sequence[Any] | None) -> list[int]:
+    """Compute concatenated video_plate segment durations (ms) matching renderer timing."""
+    durations: list[int] = []
+    beat_cursor_ms = 0
+    for beat in beats or ():
+        if not isinstance(beat, Mapping):
+            continue
+        start_ms, end_ms, beat_cursor_ms = _resolve_video_plate_beat_interval(beat, beat_cursor_ms)
+        durations.append(max(1, end_ms - start_ms))
+    return durations
+
+
+def _plan_video_plate_contact_sheet_timestamps(
+    segment_durations_ms: Sequence[int],
+    tile_count: int,
+    *,
+    fps: int,
+    fallback_total_ms: float | int | None = None,
+) -> list[int]:
+    """Plan contact-sheet seek timestamps from concatenated video_plate segments."""
+    concat_beats: list[dict[str, int]] = []
+    cum_ms = 0
+    for dur in segment_durations_ms:
+        seg_dur = max(1, int(dur))
+        concat_beats.append({"start_ms": cum_ms, "end_ms": cum_ms + seg_dur})
+        cum_ms += seg_dur
+    planned_total = cum_ms if cum_ms > 0 else fallback_total_ms
+    return compute_beat_midpoint_timestamps(
+        concat_beats or None,
+        tile_count,
+        total_duration_ms=planned_total,
+        fps=fps,
+    )
+
+
 def validate_video_plate_beats(
     beats: Sequence[dict[str, Any]],
     *,
@@ -748,11 +840,6 @@ def validate_video_plate_beats(
     ffprobe_bin = shutil.which("ffprobe")
     total_dur_ms = 0
     beat_cursor_ms = 0
-
-    def _finite_ms(val: Any) -> float | None:
-        if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
-            return float(val)
-        return None
 
     for beat in beats:
         visual_mode = str(beat.get("visual_mode") or "").strip()
@@ -805,19 +892,7 @@ def validate_video_plate_beats(
                     code="video_plate_invalid",
                 )
 
-        raw_start = _finite_ms(beat.get("start_ms"))
-        start_ms = max(0, int(round(raw_start))) if raw_start is not None else beat_cursor_ms
-        raw_end = _finite_ms(beat.get("end_ms"))
-        raw_dur = _finite_ms(beat.get("duration_ms"))
-        if raw_dur is None or raw_dur <= 0:
-            raw_dur = _finite_ms(beat.get("target_duration_ms"))
-        if raw_end is not None and raw_end > start_ms:
-            end_ms = int(round(raw_end))
-        elif raw_dur is not None and raw_dur > 0:
-            end_ms = start_ms + int(round(raw_dur))
-        else:
-            end_ms = start_ms + 2500
-        beat_cursor_ms = max(beat_cursor_ms, end_ms)
+        start_ms, end_ms, beat_cursor_ms = _resolve_video_plate_beat_interval(beat, beat_cursor_ms)
         seg_dur_ms = max(1, end_ms - start_ms)
         total_dur_ms += seg_dur_ms
         plate_segments.append(
@@ -1272,6 +1347,44 @@ def _build_chrome_subprocess_env(chrome_path: Path) -> dict[str, str]:
     return env
 
 
+def _signal_proc_tree(proc: subprocess.Popen[Any], sig: int) -> None:
+    """Signal a subprocess's isolated POSIX process group (when present) plus the process."""
+    if os.name == "posix":
+        pid = getattr(proc, "pid", None)
+        if isinstance(pid, int) and pid > 0:
+            with contextlib.suppress(OSError):
+                os.killpg(pid, sig)
+    with contextlib.suppress(OSError):
+        if sig == signal.SIGTERM:
+            proc.terminate()
+        else:
+            proc.kill()
+
+
+def _wait_for_proc_group_exit(pid: int | None, timeout_seconds: float) -> None:
+    """Bounded poll until POSIX process group ``pid`` has no surviving descendants."""
+    if os.name != "posix" or not isinstance(pid, int) or pid <= 0:
+        return
+    deadline = time.monotonic() + max(0.0, float(timeout_seconds))
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(pid, 0)
+        except OSError:
+            return
+        time.sleep(0.05)
+
+
+def _close_proc_pipes(proc: subprocess.Popen[Any]) -> None:
+    for pipe in (
+        getattr(proc, "stdin", None),
+        getattr(proc, "stdout", None),
+        getattr(proc, "stderr", None),
+    ):
+        if pipe is not None:
+            with contextlib.suppress(OSError, ValueError):
+                pipe.close()
+
+
 def _run_cdp_subprocess(
     cmd: list[str],
     *,
@@ -1279,48 +1392,122 @@ def _run_cdp_subprocess(
     timeout_seconds: float,
     timeout_label: str,
 ) -> subprocess.CompletedProcess[str]:
-    """Run cdp_pipe.mjs with graceful SIGTERM -> 3s wait -> SIGKILL cleanup on timeout."""
-    proc = subprocess.Popen(  # noqa: S603
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-    )
+    """Run cdp_pipe.mjs with process-group SIGTERM -> 3s wait -> SIGKILL & bounded drain."""
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "env": env,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
+    raw_pid = getattr(proc, "pid", None)
+    pid = raw_pid if isinstance(raw_pid, int) and raw_pid > 0 else None
     try:
         stdout, stderr = proc.communicate(timeout=timeout_seconds)
     except subprocess.TimeoutExpired as exc:
-        with contextlib.suppress(OSError):
-            proc.terminate()
+        _signal_proc_tree(proc, signal.SIGTERM)
         try:
             stdout_tail, stderr_tail = proc.communicate(timeout=_GRACEFUL_TERMINATE_WAIT_SECONDS)
         except subprocess.TimeoutExpired:
-            with contextlib.suppress(OSError):
-                proc.kill()
-            with contextlib.suppress(OSError):
-                proc.wait()
-            stdout_tail, stderr_tail = proc.communicate()
+            _signal_proc_tree(proc, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=_POST_KILL_WAIT_SECONDS)
+            _wait_for_proc_group_exit(pid, _GROUP_SETTLE_WAIT_SECONDS)
+            try:
+                stdout_tail, stderr_tail = proc.communicate(
+                    timeout=_POST_KILL_DRAIN_TIMEOUT_SECONDS
+                )
+            except subprocess.TimeoutExpired:
+                _close_proc_pipes(proc)
+                stdout_tail, stderr_tail = "", ""
+        _wait_for_proc_group_exit(pid, _GROUP_SETTLE_WAIT_SECONDS)
         detail = redact_secrets((stderr_tail or stdout_tail or "").strip()[-800:])
         msg = redact_secrets(f"{timeout_label} timed out after {timeout_seconds:.1f}s")
         if detail:
             msg = f"{msg}: {detail}"
         raise RuntimeError(msg) from exc
     except BaseException:
-        with contextlib.suppress(OSError):
-            proc.terminate()
+        _signal_proc_tree(proc, signal.SIGTERM)
         try:
             proc.wait(timeout=_GRACEFUL_TERMINATE_WAIT_SECONDS)
         except subprocess.TimeoutExpired:
-            with contextlib.suppress(OSError):
-                proc.kill()
-            with contextlib.suppress(OSError):
-                proc.wait()
+            _signal_proc_tree(proc, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=_POST_KILL_WAIT_SECONDS)
+        _wait_for_proc_group_exit(pid, _GROUP_SETTLE_WAIT_SECONDS)
+        _close_proc_pipes(proc)
         raise
     return subprocess.CompletedProcess(
         args=cmd,
         returncode=int(proc.returncode if proc.returncode is not None else 1),
         stdout=stdout or "",
         stderr=stderr or "",
+    )
+
+
+def _run_ffmpeg_subprocess(
+    cmd: list[str],
+    *,
+    timeout_seconds: float,
+    label: str,
+) -> tuple[int, str, str]:
+    """Run FFmpeg with process-group cleanup on timeout/cancellation and bounded pipe drain."""
+    if timeout_seconds <= 0:
+        raise VideoPlateRenderError(
+            f"{label} timed out before launch (remaining budget <= 0s)",
+            code="video_plate_render_failed",
+        )
+    popen_kwargs: dict[str, Any] = {
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603
+    raw_pid = getattr(proc, "pid", None)
+    pid = raw_pid if isinstance(raw_pid, int) and raw_pid > 0 else None
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout_seconds)
+    except subprocess.TimeoutExpired as exc:
+        _signal_proc_tree(proc, signal.SIGTERM)
+        try:
+            stdout_tail, stderr_tail = proc.communicate(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            _signal_proc_tree(proc, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=_POST_KILL_WAIT_SECONDS)
+            _wait_for_proc_group_exit(pid, _GROUP_SETTLE_WAIT_SECONDS)
+            try:
+                stdout_tail, stderr_tail = proc.communicate(
+                    timeout=_POST_KILL_DRAIN_TIMEOUT_SECONDS
+                )
+            except subprocess.TimeoutExpired:
+                _close_proc_pipes(proc)
+                stdout_tail, stderr_tail = "", ""
+        _wait_for_proc_group_exit(pid, _GROUP_SETTLE_WAIT_SECONDS)
+        detail = redact_secrets((stderr_tail or stdout_tail or "").strip()[-800:])
+        msg = redact_secrets(f"{label} timed out after {timeout_seconds:.1f}s")
+        if detail:
+            msg = f"{msg}: {detail}"
+        raise VideoPlateRenderError(msg, code="video_plate_render_failed") from exc
+    except BaseException:
+        _signal_proc_tree(proc, signal.SIGTERM)
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            _signal_proc_tree(proc, signal.SIGKILL)
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                proc.wait(timeout=_POST_KILL_WAIT_SECONDS)
+        _wait_for_proc_group_exit(pid, _GROUP_SETTLE_WAIT_SECONDS)
+        _close_proc_pipes(proc)
+        raise
+    return (
+        int(proc.returncode if proc.returncode is not None else 1),
+        stdout or "",
+        stderr or "",
     )
 
 
@@ -1891,16 +2078,23 @@ class Chrome158CdpFfmpegBackend:
 
         env = _build_chrome_subprocess_env(chrome_path)
         t0 = time.monotonic()
+        deadline = t0 + float(timeout_seconds)
         generated_images: list[Path] = []
         seen_images: set[Path] = set()
 
         stdout_timestamps: list[int] | None = None
-        for cli_args, inv_output in invocations:
-            cmd = [node_bin, str(cdp_pipe_path), *cli_args]
+        for inv_idx, (cli_args, inv_output) in enumerate(invocations):
+            inv_timeout = float(timeout_seconds) if inv_idx == 0 else (deadline - time.monotonic())
+            if inv_timeout <= 0:
+                raise RuntimeError(
+                    f"Preview render for {inv_output} timed out after {float(timeout_seconds):.1f}s"
+                )
+            inv_args = [*cli_args, "--timeout-seconds", f"{inv_timeout:.3f}"]
+            cmd = [node_bin, str(cdp_pipe_path), *inv_args]
             proc = _run_cdp_subprocess(
                 cmd,
                 env=env,
-                timeout_seconds=float(timeout_seconds),
+                timeout_seconds=inv_timeout,
                 timeout_label=f"Preview render for {inv_output}",
             )
 
@@ -2002,10 +2196,8 @@ class Chrome158CdpFfmpegBackend:
         )
         _write_json_atomic(resolved_bundle, bundle_payload)
 
+        width, height, fps = _resolve_bundle_canvas(bundle_payload)
         canvas = bundle_payload.get("canvas") or {}
-        width = int(canvas.get("width", 1080))
-        height = int(canvas.get("height", 1920))
-        fps = int(canvas.get("fps", 60))
         beats = bundle_payload.get("beats") or []
         if not isinstance(beats, list):
             raise VideoPlateRenderError(
@@ -2041,7 +2233,21 @@ class Chrome158CdpFfmpegBackend:
             _beat_has_callout_or_badge(b) for b in beats
         )
         if has_words or has_ass_callouts:
-            graph_dict = bundle_payload.get("composition_graph") or canvas
+            raw_graph = bundle_payload.get("composition_graph") or bundle_payload.get("graph")
+            if isinstance(raw_graph, Mapping):
+                graph_dict: dict[str, Any] = {
+                    **dict(raw_graph),
+                    "width": width,
+                    "height": height,
+                    "fps": fps,
+                }
+            else:
+                graph_dict = {
+                    **(dict(canvas) if isinstance(canvas, Mapping) else {}),
+                    "width": width,
+                    "height": height,
+                    "fps": fps,
+                }
             ass_text = build_ass_subtitles(
                 timeline if isinstance(timeline, dict) else {"words": []},
                 graph_dict,
@@ -2202,13 +2408,15 @@ class Chrome158CdpFfmpegBackend:
                 cdp_proc.wait(timeout=30)
                 ff_err_t.join(timeout=5.0)
                 cdp_err_t.join(timeout=5.0)
-            except Exception as exc:
+            except BaseException as exc:
                 _reap_proc(ff_proc)
                 _reap_proc(cdp_proc)
-                raise VideoPlateRenderError(
-                    f"cdp_transparent pipe render failed: {exc}",
-                    code="video_plate_render_failed",
-                ) from exc
+                if isinstance(exc, Exception):
+                    raise VideoPlateRenderError(
+                        f"cdp_transparent pipe render failed: {exc}",
+                        code="video_plate_render_failed",
+                    ) from exc
+                raise
             if cdp_proc.returncode != 0:
                 cdp_tail = redact_secrets(
                     b"".join(cdp_err_chunks).decode("utf-8", errors="replace").strip()[-1500:]
@@ -2316,12 +2524,14 @@ class Chrome158CdpFfmpegBackend:
                     raise TimeoutError("skia_pipe feeder thread timed out")
                 ff_proc_s.wait(timeout=effective_timeout)
                 ff_err_t_s.join(timeout=5.0)
-            except Exception as exc:
+            except BaseException as exc:
                 _reap_proc(ff_proc_s)
-                raise VideoPlateRenderError(
-                    f"skia_pipe HUD streaming failed: {exc}",
-                    code="video_plate_render_failed",
-                ) from exc
+                if isinstance(exc, Exception):
+                    raise VideoPlateRenderError(
+                        f"skia_pipe HUD streaming failed: {exc}",
+                        code="video_plate_render_failed",
+                    ) from exc
+                raise
             if feed_errors:
                 raise VideoPlateRenderError(
                     f"skia_pipe HUD streaming failed: {feed_errors[0]}",
@@ -2330,15 +2540,12 @@ class Chrome158CdpFfmpegBackend:
             returncode = int(ff_proc_s.returncode or 0)
             stderr_raw = b"".join(ff_err_chunks_s).decode("utf-8", errors="replace")
         else:
-            proc = subprocess.run(  # noqa: S603
+            returncode, ff_stdout, ff_stderr = _run_ffmpeg_subprocess(
                 cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=effective_timeout,
+                timeout_seconds=effective_timeout,
+                label="FFmpeg video_plate render",
             )
-            returncode = proc.returncode
-            stderr_raw = proc.stderr or proc.stdout or ""
+            stderr_raw = ff_stderr or ff_stdout
 
         elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
         if returncode != 0:
@@ -2360,6 +2567,7 @@ class Chrome158CdpFfmpegBackend:
             "hud_mode": hud_mode,
             "ass_path": str(ass_path) if ass_path is not None else None,
             "chrome_path": None,
+            "segment_durations_ms": [int(seg["duration_ms"]) for seg in plate_segments],
         }
 
     def execute_video_plate_contact_sheet(
@@ -2391,30 +2599,38 @@ class Chrome158CdpFfmpegBackend:
                 code="video_plate_render_failed",
             )
 
-        comp_graph = bundle_payload.get("composition_graph") or {}
-        canvas = bundle_payload.get("canvas") or {}
-        width = int(comp_graph.get("width") or canvas.get("width") or 1080)
-        fps = int(comp_graph.get("fps") or canvas.get("fps") or 60)
-        raw_tot = comp_graph.get("total_duration_ms") or canvas.get("total_duration_ms")
-        beats = bundle_payload.get("beats") or []
-        timestamps_ms = compute_beat_midpoint_timestamps(
-            beats if isinstance(beats, list) else None,
-            tile_count,
-            total_duration_ms=raw_tot,
-            fps=fps,
+        width, height, fps = _resolve_bundle_canvas(bundle_payload)
+        comp_graph = bundle_payload.get("composition_graph")
+        graph_obj = bundle_payload.get("graph")
+        canvas = bundle_payload.get("canvas")
+        raw_tot = (
+            (comp_graph.get("total_duration_ms") if isinstance(comp_graph, Mapping) else None)
+            or (graph_obj.get("total_duration_ms") if isinstance(graph_obj, Mapping) else None)
+            or (canvas.get("total_duration_ms") if isinstance(canvas, Mapping) else None)
         )
+        beats = bundle_payload.get("beats") or []
 
         resolved_output = Path(output_path).resolve()
         resolved_output.parent.mkdir(parents=True, exist_ok=True)
         caller_bundle_path = str(Path(bundle_path).resolve()) if bundle_path is not None else None
         t0 = time.monotonic()
         effective_timeout = _compute_render_timeout(bundle_payload, timeout_seconds)
+        deadline = t0 + effective_timeout
+
+        resolved_canvas = {
+            **(dict(canvas) if isinstance(canvas, Mapping) else {}),
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }
+        render_bundle = dict(bundle_payload)
+        render_bundle["canvas"] = resolved_canvas
 
         with tempfile.TemporaryDirectory(prefix="pc_vp_sheet_") as tmp_dir:
             tmp_mp4 = Path(tmp_dir) / "sheet_source.mp4"
             tmp_bundle = Path(tmp_dir) / "sheet_bundle.json"
             render_res = self.execute_video_plate_render(
-                bundle_payload,
+                render_bundle,
                 tmp_mp4,
                 bundle_path=tmp_bundle,
                 audio_path=None,
@@ -2424,9 +2640,32 @@ class Chrome158CdpFfmpegBackend:
                 preset=preset or "ultrafast",
                 timeout_seconds=effective_timeout,
             )
-            actual_dur_ms = _probe_media_duration_ms(tmp_mp4) or (
-                int(raw_tot) if isinstance(raw_tot, (int, float)) and raw_tot > 0 else 5000
+            raw_seg_durs = render_res.get("segment_durations_ms")
+            if (
+                isinstance(raw_seg_durs, list)
+                and raw_seg_durs
+                and all(
+                    isinstance(v, int) and not isinstance(v, bool) and v > 0
+                    for v in raw_seg_durs
+                )
+            ):
+                seg_durs: list[int] = list(raw_seg_durs)
+            else:
+                seg_durs = _compute_video_plate_segment_durations(
+                    beats if isinstance(beats, list) else None
+                )
+            planned_timestamps_ms = _plan_video_plate_contact_sheet_timestamps(
+                seg_durs,
+                tile_count,
+                fps=fps,
+                fallback_total_ms=raw_tot,
             )
+            fallback_dur_ms = (
+                sum(seg_durs)
+                if seg_durs
+                else (int(raw_tot) if isinstance(raw_tot, (int, float)) and raw_tot > 0 else 5000)
+            )
+            actual_dur_ms = _probe_media_duration_ms(tmp_mp4) or fallback_dur_ms
             max_seek_s = max(0.0, (actual_dur_ms / 1000.0) - (1.5 / max(1, fps)))
             raw_tile_w = min(360, max(64, width))
             tile_w = max(64, raw_tile_w - (raw_tile_w % 2))
@@ -2434,13 +2673,16 @@ class Chrome158CdpFfmpegBackend:
             cmd: list[str] = [ffmpeg_bin, "-y", "-xerror", *HARDENED_FFMPEG_GLOBAL_ARGS]
             filter_parts: list[str] = []
             tile_labels: list[str] = []
-            for idx, ts_ms in enumerate(timestamps_ms):
+            effective_timestamps_ms: list[int] = []
+            for idx, ts_ms in enumerate(planned_timestamps_ms):
                 seek_s = max(0.0, min(ts_ms / 1000.0, max_seek_s))
+                eff_ms = int(round(seek_s * 1000.0))
+                effective_timestamps_ms.append(eff_ms)
                 cmd.extend(
                     [
                         *hardened_video_input_args(tmp_mp4, container_hint="mp4"),
                         "-ss",
-                        f"{seek_s:.3f}",
+                        f"{eff_ms / 1000.0:.3f}",
                         "-i",
                         str(tmp_mp4),
                     ]
@@ -2468,25 +2710,33 @@ class Chrome158CdpFfmpegBackend:
             out_ext = resolved_output.suffix.lower()
             if out_ext in {".jpg", ".jpeg"} or (not out_ext and validated_format == "jpeg"):
                 cmd.extend(["-q:v", "3"])
-            cmd.append(str(resolved_output))
-
-            proc = subprocess.run(  # noqa: S603
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=max(30.0, effective_timeout),
+            stage_ext = out_ext or (".png" if validated_format == "png" else ".jpg")
+            staged_sheet = (
+                resolved_output.parent / f".{resolved_output.name}.{uuid.uuid4().hex}{stage_ext}"
             )
-            if (
-                proc.returncode != 0
-                or not resolved_output.is_file()
-                or resolved_output.stat().st_size <= 0
-            ):
-                detail = redact_secrets((proc.stderr or proc.stdout or "").strip()[-1200:])
-                raise VideoPlateRenderError(
-                    f"FFmpeg video_plate contact-sheet failed (rc={proc.returncode}): {detail}",
-                    code="video_plate_render_failed",
+            cmd.append(str(staged_sheet))
+
+            remaining_timeout = deadline - time.monotonic()
+            try:
+                sheet_rc, sheet_stdout, sheet_stderr = _run_ffmpeg_subprocess(
+                    cmd,
+                    timeout_seconds=remaining_timeout,
+                    label="FFmpeg video_plate contact-sheet",
                 )
+                if (
+                    sheet_rc != 0
+                    or not staged_sheet.is_file()
+                    or staged_sheet.stat().st_size <= 0
+                ):
+                    detail = redact_secrets((sheet_stderr or sheet_stdout or "").strip()[-1200:])
+                    raise VideoPlateRenderError(
+                        f"FFmpeg video_plate contact-sheet failed (rc={sheet_rc}): {detail}",
+                        code="video_plate_render_failed",
+                    )
+                os.replace(staged_sheet, resolved_output)
+            finally:
+                with contextlib.suppress(OSError):
+                    staged_sheet.unlink(missing_ok=True)
 
         elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
         return {
@@ -2498,7 +2748,7 @@ class Chrome158CdpFfmpegBackend:
             "cols": cols,
             "rows": rows,
             "tile_count": tile_count,
-            "timestamps_ms": timestamps_ms,
+            "timestamps_ms": effective_timestamps_ms,
             "frame_format": validated_format,
             "bytes": resolved_output.stat().st_size,
             "elapsed_ms": elapsed_ms,
@@ -2611,8 +2861,13 @@ def _main_cli(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset", type=str, default=None)
     parser.add_argument("--contact-sheet", type=str, default=None)
     parser.add_argument("--frame-format", type=str, default="jpeg")
+    parser.add_argument("--timeout-seconds", type=float, default=None)
     ns = parser.parse_args(argv)
     validated_format = _validate_frame_format(ns.frame_format)
+    if ns.timeout_seconds is not None and (
+        not math.isfinite(ns.timeout_seconds) or ns.timeout_seconds <= 0
+    ):
+        raise ValueError(f"timeout_seconds must be finite and > 0, got {ns.timeout_seconds!r}")
 
     bundle_payload = json.loads(ns.bundle.read_text(encoding="utf-8"))
     if not isinstance(bundle_payload, dict):
@@ -2627,30 +2882,45 @@ def _main_cli(argv: list[str] | None = None) -> int:
         runtime_profile=ns.profile or "6gb_studio",
     )
     backend = Chrome158CdpFfmpegBackend(settings=settings)
-    if ns.contact_sheet:
-        result = backend.execute_video_plate_contact_sheet(
-            bundle_payload,
-            ns.output,
-            contact_sheet=ns.contact_sheet,
-            bundle_path=ns.bundle,
-            assets_root=eff_assets,
-            profile=ns.profile,
-            frame_format=validated_format,
-            preset=ns.preset,
-        )
-    else:
-        raw_audio = ns.audio if ns.audio is not None else bundle_payload.get("audio_path")
-        validated_audio = _validate_cli_audio_path(raw_audio)
-        result = backend.execute_video_plate_render(
-            bundle_payload,
-            ns.output,
-            bundle_path=ns.bundle,
-            audio_path=validated_audio,
-            assets_root=eff_assets,
-            profile=ns.profile,
-            audio_stream_copy=ns.audio_copy_verified,
-            preset=ns.preset,
-        )
+    prev_sigterm: Any = None
+    installed_sigterm = False
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def _handle_sigterm(_signum: int, _frame: Any) -> None:
+            raise SystemExit(143)
+
+        prev_sigterm = signal.getsignal(signal.SIGTERM)
+        signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+    try:
+        if ns.contact_sheet:
+            result = backend.execute_video_plate_contact_sheet(
+                bundle_payload,
+                ns.output,
+                contact_sheet=ns.contact_sheet,
+                bundle_path=ns.bundle,
+                assets_root=eff_assets,
+                profile=ns.profile,
+                frame_format=validated_format,
+                preset=ns.preset,
+                timeout_seconds=ns.timeout_seconds,
+            )
+        else:
+            raw_audio = ns.audio if ns.audio is not None else bundle_payload.get("audio_path")
+            validated_audio = _validate_cli_audio_path(raw_audio)
+            result = backend.execute_video_plate_render(
+                bundle_payload,
+                ns.output,
+                bundle_path=ns.bundle,
+                audio_path=validated_audio,
+                assets_root=eff_assets,
+                profile=ns.profile,
+                audio_stream_copy=ns.audio_copy_verified,
+                preset=ns.preset,
+                timeout_seconds=ns.timeout_seconds,
+            )
+    finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, prev_sigterm)
     print(json.dumps(result, ensure_ascii=False))
     return 0
 

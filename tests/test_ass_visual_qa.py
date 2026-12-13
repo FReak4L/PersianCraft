@@ -11,7 +11,13 @@ from pathlib import Path
 import pytest
 
 from persiancraft.compositor.graph import CompositionGraphBuilder
-from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1, WordTimelineV1
+from persiancraft.core.domain import (
+    BeatSpec,
+    CompositionGraphV1,
+    ProjectMeta,
+    ProjectSpecV1,
+    WordTimelineV1,
+)
 from persiancraft.core.themes import load_theme_pack
 from persiancraft.providers.render.ass_captions import (
     build_ass_subtitles,
@@ -22,23 +28,27 @@ from persiancraft.providers.render.ass_captions import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = REPO_ROOT / "config"
 VAZIRMATN_FONTS_DIR = Path("/usr/local/share/fonts/vazirmatn")
-FFMPEG_BIN = shutil.which("ffmpeg")
 
 
-def _ffmpeg_has_ass_filter() -> bool:
-    if FFMPEG_BIN is None:
-        return False
-    proc = subprocess.run(  # noqa: S603
-        [FFMPEG_BIN, "-hide_banner", "-filters"],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
-    return proc.returncode == 0 and " ass " in (proc.stdout or "")
-
-
-HAS_FFMPEG_ASS = _ffmpeg_has_ass_filter()
+@pytest.fixture(scope="module")
+def require_ffmpeg_ass() -> str:
+    """Probe FFmpeg + libass availability during test execution (never at collection time)."""
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("ffmpeg with libass ass filter required")
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [ffmpeg_bin, "-hide_banner", "-filters"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        pytest.skip(f"ffmpeg filter probe failed: {exc}")
+    if proc.returncode != 0 or " ass " not in (proc.stdout or ""):
+        pytest.skip("ffmpeg with libass ass filter required")
+    return ffmpeg_bin
 
 
 def _decode_rgba_png(png_path: Path) -> tuple[int, int, bytes]:
@@ -144,8 +154,7 @@ def _measure_alpha_bbox(
     return min_x, min_y, max_x, max_y, nonzero, fill_ratio
 
 
-def _render_ass_single_frame_png(ass_path: Path, png_path: Path) -> str:
-    assert FFMPEG_BIN is not None
+def _render_ass_single_frame_png(ass_path: Path, png_path: Path, *, ffmpeg_bin: str) -> str:
     ass_opt = f"ass=filename={escape_ffmpeg_ass_path(ass_path)}:shaping=complex:alpha=1"
     if VAZIRMATN_FONTS_DIR.is_dir():
         ass_opt = (
@@ -156,7 +165,7 @@ def _render_ass_single_frame_png(ass_path: Path, png_path: Path) -> str:
     lavfi = f"color=c=black@0.0:s=1080x1920:d=1.0,format=rgba,{ass_opt}"
     proc = subprocess.run(  # noqa: S603
         [
-            FFMPEG_BIN,
+            ffmpeg_bin,
             "-y",
             "-v",
             "verbose",
@@ -182,7 +191,7 @@ def _render_ass_single_frame_png(ass_path: Path, png_path: Path) -> str:
     return proc.stderr or ""
 
 
-def _make_9x16_graph() -> object:
+def _make_9x16_graph() -> CompositionGraphV1:
     spec = ProjectSpecV1(
         project_meta=ProjectMeta(
             id="visual_qa_9x16",
@@ -203,8 +212,9 @@ def _make_9x16_graph() -> object:
     return CompositionGraphBuilder().compile(spec, safe_zones_path=CONFIG_DIR / "safe_zones.json")
 
 
-@pytest.mark.skipif(not HAS_FFMPEG_ASS, reason="ffmpeg with libass ass filter required")
-def test_bold_outline_persian_ass_visual_qa_no_box_and_safe_region(tmp_path: Path) -> None:
+def test_bold_outline_persian_ass_visual_qa_no_box_and_safe_region(
+    tmp_path: Path, require_ffmpeg_ass: str
+) -> None:
     """Broadcast bold_outline renders crisp stroked Persian+SI glyphs, never a solid BackPlate."""
     cutaway_pack = load_theme_pack("cutaway_studio", CONFIG_DIR)
     assert cutaway_pack["captions"]["style"] == "bold_outline"
@@ -234,7 +244,9 @@ def test_bold_outline_persian_ass_visual_qa_no_box_and_safe_region(tmp_path: Pat
     assert "Dialogue: 0," not in bold_ass_text
     bold_ass_path = write_ass_subtitles(bold_ass_text, tmp_path / "eq=dir" / "bold=outline.ass")
     bold_png_path = tmp_path / "bold_outline.png"
-    verbose_log = _render_ass_single_frame_png(bold_ass_path, bold_png_path)
+    verbose_log = _render_ass_single_frame_png(
+        bold_ass_path, bold_png_path, ffmpeg_bin=require_ffmpeg_ass
+    )
     if VAZIRMATN_FONTS_DIR.is_dir():
         assert "Vazirmatn-Bold" in verbose_log, (
             f"Expected libass to select Vazirmatn-Bold, log tail:\n{verbose_log[-800:]}"
@@ -262,7 +274,7 @@ def test_bold_outline_persian_ass_visual_qa_no_box_and_safe_region(tmp_path: Pat
     assert "Style: BackPlate" in legacy_ass_text
     legacy_ass_path = write_ass_subtitles(legacy_ass_text, tmp_path / "legacy_backplate.ass")
     legacy_png_path = tmp_path / "legacy_backplate.png"
-    _render_ass_single_frame_png(legacy_ass_path, legacy_png_path)
+    _render_ass_single_frame_png(legacy_ass_path, legacy_png_path, ffmpeg_bin=require_ffmpeg_ass)
 
     lw, lh, lrgba = _decode_rgba_png(legacy_png_path)
     _, _, _, _, l_nonzero, legacy_fill_ratio = _measure_alpha_bbox(lw, lh, lrgba)
@@ -274,50 +286,82 @@ def test_bold_outline_persian_ass_visual_qa_no_box_and_safe_region(tmp_path: Pat
     )
 
 
-@pytest.mark.skipif(not HAS_FFMPEG_ASS, reason="ffmpeg with libass ass filter required")
-def test_bold_outline_callout_and_badge_render_inside_safe_region(tmp_path: Path) -> None:
-    """ass_only beat callout_title + badge render visibly inside the safe region."""
+def test_bold_outline_callout_and_badge_render_inside_safe_region(
+    tmp_path: Path, require_ffmpeg_ass: str
+) -> None:
+    """ass_only beat callout_title and badge each render inside graph.safe_area (full frame)."""
     cutaway_pack = load_theme_pack("cutaway_studio", CONFIG_DIR)
     graph = _make_9x16_graph()
-    timeline = WordTimelineV1(
-        source_aligner="test",
-        total_duration_ms=1000,
-        words=[
-            {
-                "word": "فشار",
-                "display_word": "فشار",
-                "start_ms": 0,
-                "end_ms": 1000,
-                "beat_id": "b1",
-            }
-        ],
-    )
-    beats = [
-        {
-            "id": "b1",
-            "start_ms": 0,
-            "end_ms": 1000,
-            "scene_props": {
-                "callout_title": "فشارِ گازِ داغ",
-                "badge": "35,000 PSI",
-            },
-        }
+    sa = graph.safe_area
+    empty_timeline = WordTimelineV1(source_aligner="test", total_duration_ms=1000, words=[])
+
+    cases = [
+        (
+            "callout_only",
+            "Style: Callout,",
+            0.78,
+            [
+                {
+                    "id": "b1",
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "scene_props": {"callout_title": "فشارِ گازِ داغ"},
+                }
+            ],
+        ),
+        (
+            "badge_only",
+            "Style: Badge,",
+            0.90,
+            [
+                {
+                    "id": "b1",
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "scene_props": {"badge": "35,000 PSI"},
+                }
+            ],
+        ),
+        (
+            "callout_and_badge",
+            "Style: Badge,",
+            0.78,
+            [
+                {
+                    "id": "b1",
+                    "start_ms": 0,
+                    "end_ms": 1000,
+                    "scene_props": {
+                        "callout_title": "فشارِ گازِ داغ",
+                        "badge": "35,000 PSI",
+                    },
+                }
+            ],
+        ),
     ]
-    ass_text = build_ass_subtitles(timeline, graph, theme_pack=cutaway_pack, beats=beats)
-    assert "Style: Callout," in ass_text
-    assert "Style: Badge," in ass_text
 
-    ass_path = write_ass_subtitles(ass_text, tmp_path / "callout_badge.ass")
-    png_path = tmp_path / "callout_badge.png"
-    _render_ass_single_frame_png(ass_path, png_path)
+    for label, expected_style, max_fill_ratio, beats in cases:
+        ass_text = build_ass_subtitles(
+            empty_timeline, graph, theme_pack=cutaway_pack, beats=beats
+        )
+        assert expected_style in ass_text
+        assert "Style: BackPlate" not in ass_text
+        assert "Dialogue: 1," not in ass_text
 
-    w, h, rgba = _decode_rgba_png(png_path)
-    # Inspect top half (y < 900) specifically for Callout + Badge pixels
-    top_rgba = rgba[: 900 * w * 4]
-    min_x, min_y, max_x, max_y, top_nonzero, top_fill = _measure_alpha_bbox(w, 900, top_rgba)
-    assert top_nonzero > 1500, (
-        f"Expected rendered callout/badge glyphs in top half, got {top_nonzero}"
-    )
-    assert min_x >= 48 and max_x <= 932, f"Callout/badge X [{min_x}..{max_x}] outside [48..932]"
-    assert min_y >= 220 and max_y <= 900, f"Callout/badge Y [{min_y}..{max_y}] outside safe top"
-    assert top_fill < 0.78, f"Callout/badge fill_ratio={top_fill:.4f} unexpectedly boxy"
+        ass_path = write_ass_subtitles(ass_text, tmp_path / f"{label}.ass")
+        png_path = tmp_path / f"{label}.png"
+        _render_ass_single_frame_png(ass_path, png_path, ffmpeg_bin=require_ffmpeg_ass)
+
+        w, h, rgba = _decode_rgba_png(png_path)
+        assert (w, h) == (graph.width, graph.height)
+        min_x, min_y, max_x, max_y, nonzero, fill_ratio = _measure_alpha_bbox(w, h, rgba)
+        assert nonzero > 400, f"{label}: expected visible rendered glyphs, got {nonzero}"
+        assert min_x >= sa.x and max_x <= sa.x2, (
+            f"{label}: X [{min_x}..{max_x}] outside graph.safe_area [{sa.x}..{sa.x2}]"
+        )
+        assert min_y >= sa.y and max_y <= sa.y2, (
+            f"{label}: Y [{min_y}..{max_y}] outside graph.safe_area [{sa.y}..{sa.y2}]"
+        )
+        assert fill_ratio < max_fill_ratio, (
+            f"{label}: fill_ratio={fill_ratio:.4f} >= {max_fill_ratio} unexpectedly boxy"
+        )

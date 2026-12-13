@@ -24,22 +24,43 @@ _ISOBMFF_BRANDS: frozenset[bytes] = frozenset(
     {b"isom", b"iso2", b"iso5", b"iso6", b"mp41", b"mp42", b"avc1", b"M4V ", b"qt  "}
 )
 _EBML_MAGIC = b"\x1a\x45\xdf\xa3"
+_ASF_MAGIC = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
+VideoContainerKind = Literal[
+    "mp4", "webm", "matroska", "avi", "ogg", "flv", "mpegts", "mpeg", "asf"
+]
 HARDENED_FFMPEG_GLOBAL_ARGS: tuple[str, ...] = ("-max_alloc", "67108864")
 _CONTAINER_TO_DEMUXER: dict[str, str] = {
     "mp4": "mov,mp4,m4a,3gp,3g2,mj2",
     "webm": "matroska,webm",
     "matroska": "matroska,webm",
+    "avi": "avi",
+    "ogg": "ogg",
+    "flv": "flv",
+    "mpegts": "mpegts",
+    "mpeg": "mpeg",
+    "asf": "asf",
 }
-_SUFFIX_TO_CONTAINER: dict[str, Literal["mp4", "webm", "matroska"]] = {
+_SUFFIX_TO_CONTAINER: dict[str, VideoContainerKind] = {
     ".mp4": "mp4",
     ".mov": "mp4",
     ".m4v": "mp4",
     ".webm": "webm",
     ".mkv": "matroska",
+    ".avi": "avi",
+    ".ogv": "ogg",
+    ".ogg": "ogg",
+    ".flv": "flv",
+    ".ts": "mpegts",
+    ".m2ts": "mpegts",
+    ".mts": "mpegts",
+    ".mpg": "mpeg",
+    ".mpeg": "mpeg",
+    ".wmv": "asf",
+    ".asf": "asf",
 }
 
 
-def _sniff_container_kind(media_path: Path) -> Literal["mp4", "webm", "matroska"] | None:
+def _sniff_container_kind(media_path: Path) -> VideoContainerKind | None:
     """Pure-stdlib container sniff so Blender's bundled Python needs zero app dependencies."""
     try:
         with Path(media_path).open("rb") as fh:
@@ -59,14 +80,28 @@ def _sniff_container_kind(media_path: Path) -> Literal["mp4", "webm", "matroska"
             return "webm"
         if b"matroska" in head[:128]:
             return "matroska"
+    if len(head) >= 12 and head[0:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return "avi"
+    if head.startswith(b"OggS"):
+        return "ogg"
+    if len(head) >= 4 and head[0:4] == b"FLV\x01":
+        return "flv"
+    if head.startswith(_ASF_MAGIC):
+        return "asf"
+    if (len(head) >= 377 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47) or (
+        len(head) >= 389 and head[4] == 0x47 and head[196] == 0x47 and head[388] == 0x47
+    ):
+        return "mpegts"
+    if head.startswith(b"\x00\x00\x01\xba"):
+        return "mpeg"
     return None
 
 
 def detect_video_container(
     media_path: Path | str,
     *,
-    container_hint: Literal["mp4", "webm", "matroska"] | None = None,
-) -> Literal["mp4", "webm", "matroska"] | None:
+    container_hint: VideoContainerKind | None = None,
+) -> VideoContainerKind | None:
     """Detect container via magic bytes when the file exists, falling back to container_hint."""
     path = Path(media_path)
     if path.is_file():
@@ -79,8 +114,8 @@ def detect_video_container(
 def hardened_video_input_args(
     path: Path | str,
     *,
-    container_hint: Literal["mp4", "webm", "matroska"] | None = None,
-    default_container: Literal["mp4", "webm", "matroska"] | None = None,
+    container_hint: VideoContainerKind | None = None,
+    default_container: VideoContainerKind | None = None,
 ) -> list[str]:
     """Build hardened per-input FFmpeg/ffprobe args with magic-byte-pinned demuxer.
 
@@ -399,7 +434,7 @@ def build_video_plate_normalize_ffmpeg_args(
     height: int,
     n_frames: int | None = None,
     profile: Literal["4gb_safe", "6gb_studio"] = "6gb_studio",
-    container_hint: Literal["mp4", "webm", "matroska"] | None = None,
+    container_hint: VideoContainerKind | None = None,
 ) -> list[str]:
     """Build Rec. 709 FFmpeg command normalizing an existing video file into a silent plate MP4.
 
@@ -487,7 +522,7 @@ def safe_ffprobe_args(
     media_path: Path,
     *,
     ffprobe_bin: str = "ffprobe",
-    container_hint: Literal["mp4", "webm", "matroska"] | None = None,
+    container_hint: VideoContainerKind | None = None,
 ) -> list[str]:
     """Build hardened ffprobe argv: -max_alloc, -protocol_whitelist, probe caps & MP4-only drefs."""
     return [
@@ -512,7 +547,7 @@ def probe_video_plate(
     media_path: Path,
     *,
     ffprobe_bin: str | None = None,
-    container_hint: Literal["mp4", "webm", "matroska"] | None = None,
+    container_hint: VideoContainerKind | None = None,
     timeout_s: int = 30,
 ) -> dict[str, Any]:
     """Probe a video plate with hardened ffprobe flags and return parsed JSON."""
@@ -537,7 +572,7 @@ def probe_video_plate(
             f"ffprobe failed (rc={proc.returncode}): {(proc.stderr or '').strip()[:400]}"
         )
     try:
-        parsed = json.loads(proc.stdout or "{}")
+        parsed = json.loads(proc.stdout or "")
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Invalid ffprobe JSON output: {exc}") from exc
     if not isinstance(parsed, dict):
@@ -584,7 +619,7 @@ def _count_staged_video_frames(
     if proc.returncode != 0:
         return None
     try:
-        data = json.loads(proc.stdout or "{}")
+        data = json.loads(proc.stdout or "")
     except json.JSONDecodeError:
         return None
     streams = data.get("streams") if isinstance(data, dict) else None
@@ -701,7 +736,7 @@ def normalize_video_plate(
     height: int,
     n_frames: int | None = None,
     profile: Literal["4gb_safe", "6gb_studio"] = "6gb_studio",
-    container_hint: Literal["mp4", "webm", "matroska"] | None = None,
+    container_hint: VideoContainerKind | None = None,
     ffmpeg_bin: str | None = None,
     ffprobe_bin: str | None = None,
     timeout_s: int = 300,
