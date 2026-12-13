@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import importlib
 import json
 import math
 import os
@@ -14,6 +15,7 @@ import subprocess
 import time
 import types
 import wave
+import weakref
 from array import array
 from pathlib import Path
 from typing import Any
@@ -494,8 +496,14 @@ def test_sfx_bus_numpy_and_pure_python_parity_and_nan_inf_scrubbing(
     assert all(math.isfinite(l_v) and math.isfinite(r_v) for l_v, r_v in py_samples)
     assert any(abs(l_v) > 0.05 or abs(r_v) > 0.05 for l_v, r_v in py_samples)
 
-    # Vectorized NumPy path (via pure-Python _MiniNdArray)
+    # Vectorized NumPy path (via pure-Python _MiniNdArray offline smoke test)
     sfx_bus.clear_sfx_decode_cache()
+    real_np: Any = None
+    try:
+        real_np = importlib.import_module("numpy")
+    except ImportError:
+        real_np = None
+
     monkeypatch.setattr(sfx_bus, "_np", _make_mini_numpy())
     np_out = sfx_bus.mix_sfx_bus(
         cues,
@@ -510,6 +518,43 @@ def test_sfx_bus_numpy_and_pure_python_parity_and_nan_inf_scrubbing(
         assert math.isfinite(nl) and math.isfinite(nr)
         assert pl == pytest.approx(nl, abs=1e-6)
         assert pr == pytest.approx(nr, abs=1e-6)
+
+    # Real NumPy backend parity (float32 arithmetic + dtype casts) whenever NumPy is installed
+    if real_np is not None:
+        for ceiling in (0.95, 10.0):
+            sfx_bus.clear_sfx_decode_cache()
+            monkeypatch.setattr(sfx_bus, "_np", None)
+            py_real_out = sfx_bus.mix_sfx_bus(
+                cues,
+                total_duration_ms=0.25,
+                output_wav=tmp_path / f"py_c{ceiling}.wav",
+                sample_rate=48000,
+                fade_ms=0.05,
+                limiter_ceiling=ceiling,
+            )
+            _ft_p, _ch_p, _sr_p, py_c_samples = _read_f32_wav(py_real_out)
+
+            sfx_bus.clear_sfx_decode_cache()
+            monkeypatch.setattr(sfx_bus, "_np", real_np)
+            np_real_out = sfx_bus.mix_sfx_bus(
+                cues,
+                total_duration_ms=0.25,
+                output_wav=tmp_path / f"np_real_c{ceiling}.wav",
+                sample_rate=48000,
+                fade_ms=0.05,
+                limiter_ceiling=ceiling,
+            )
+            _ft_r, _ch_r, _sr_r, real_samples = _read_f32_wav(np_real_out)
+            assert len(py_c_samples) == len(real_samples)
+            for (pl, pr), (rl, rr) in zip(py_c_samples, real_samples, strict=True):
+                assert math.isfinite(rl) and math.isfinite(rr)
+                assert pl == pytest.approx(rl, abs=1e-5)
+                assert pr == pytest.approx(rr, abs=1e-5)
+
+        # Float64 wide-intermediate finalizer must never emit NaN/Inf even at huge ceilings
+        extreme_bus = real_np.asarray([[0.0, 1.0], [-1.0, 0.5]], dtype=real_np.float32)
+        extreme_out = sfx_bus._finalize_sfx_bus_numpy(real_np, extreme_bus, 1e40)
+        assert bool(real_np.all(real_np.isfinite(extreme_out)))
 
 
 def test_sfx_bus_rejects_odd_samples_and_misaligned_stereo_wav(tmp_path: Path) -> None:
@@ -612,37 +657,69 @@ def test_sfx_bus_64mib_lru_decode_cache_keying_eviction_and_oversized_skip(
         output_wav=tmp_path / "o2.wav",
     )
     assert len(calls) == 3  # wav_a hit, wav_c decoded
+    cached_paths = {k[0] for k in sfx_bus._SFX_DECODE_CACHE}
+    assert cached_paths == {wav_a.resolve(), wav_c.resolve()}
 
-    # wav_a still cached (0 decodes); wav_b was evicted (1 decode)
+    # Both wav_c and wav_a stay cached (0 decodes), and touching wav_a makes wav_c LRU.
     sfx_bus.mix_sfx_bus(
-        [{"path": wav_a}],
+        [{"path": wav_c}, {"path": wav_a}],
         total_duration_ms=20,
         output_wav=tmp_path / "o3.wav",
     )
     assert len(calls) == 3
 
-    # Oversized cue (> 8000 bytes) is NEVER cached and does NOT evict wav_a/wav_c!
+    # Requesting wav_b proves LRU eviction occurred: decoder MUST run again!
+    sfx_bus.mix_sfx_bus(
+        [{"path": wav_b}],
+        total_duration_ms=20,
+        output_wav=tmp_path / "o3b.wav",
+    )
+    assert len(calls) == 4
+    assert calls[-1] == wav_b.resolve()
+    assert {k[0] for k in sfx_bus._SFX_DECODE_CACHE} == {wav_a.resolve(), wav_b.resolve()}
+
+    # Oversized cue (> 8000 bytes) is NEVER cached and does NOT evict wav_a/wav_b!
     sfx_bus.mix_sfx_bus(
         [{"path": wav_big}],
         total_duration_ms=60,
         output_wav=tmp_path / "o4.wav",
     )
-    assert len(calls) == 4
+    assert len(calls) == 5
     sfx_bus.mix_sfx_bus(
         [{"path": wav_big}, {"path": wav_a}],
         total_duration_ms=60,
         output_wav=tmp_path / "o5.wav",
     )
-    assert len(calls) == 5  # wav_big decoded again, wav_a stayed cached!
+    assert len(calls) == 6  # wav_big decoded again, wav_a stayed cached!
 
     # Mutating wav_a on disk (size/mtime_ns changes) invalidates cache key cleanly!
-    _write_stereo_pcm16_wav(wav_a, duration_s=0.015)
-    sfx_bus.mix_sfx_bus(
+    _write_stereo_pcm16_wav(wav_a, duration_s=0.015, freq_hz=440.0)
+    out_orig_a = sfx_bus.mix_sfx_bus(
         [{"path": wav_a}],
         total_duration_ms=20,
         output_wav=tmp_path / "o6.wav",
     )
-    assert len(calls) == 6
+    assert len(calls) == 7
+    _ft_a1, _ch_a1, _sr_a1, samples_orig_a = _read_f32_wav(out_orig_a)
+
+    # Atomic replacement with IDENTICAL size and preserved mtime_ns MUST still miss cache!
+    st_before = wav_a.stat()
+    wav_a_repl = _write_stereo_pcm16_wav(
+        tmp_path / "a_repl.wav", duration_s=0.015, freq_hz=1320.0, amp=0.8
+    )
+    os.utime(wav_a_repl, ns=(st_before.st_atime_ns, st_before.st_mtime_ns))
+    os.replace(wav_a_repl, wav_a)
+    st_after = wav_a.stat()
+    assert st_after.st_size == st_before.st_size
+    assert st_after.st_mtime_ns == st_before.st_mtime_ns
+    out_repl_a = sfx_bus.mix_sfx_bus(
+        [{"path": wav_a}],
+        total_duration_ms=20,
+        output_wav=tmp_path / "o7.wav",
+    )
+    assert len(calls) == 8
+    _ft_a2, _ch_a2, _sr_a2, samples_repl_a = _read_f32_wav(out_repl_a)
+    assert samples_repl_a != samples_orig_a
     sfx_bus.clear_sfx_decode_cache()
 
 
@@ -1463,11 +1540,12 @@ def test_stage4_m2_m3_m4_sfx_bus_cache_preservation_finite_guards_and_numpy_erro
     cached_arr, _eof, cached_bytes = next(iter(sfx_bus._SFX_DECODE_CACHE.values()))
     assert len(cached_arr) // 2 == 480 and cached_bytes == 3840
 
-    # M3: Non-finite limiter_ceiling / timing args rejected with ValueError (never all-NaN WAV!)
+    # M3: Non-finite / out-of-range limiter_ceiling & timing args rejected with ValueError
     for bad_kwargs in (
         {"limiter_ceiling": float("inf")},
         {"limiter_ceiling": float("nan")},
         {"limiter_ceiling": 0.0},
+        {"limiter_ceiling": 1e40},
         {"post_atempo": float("inf")},
         {"post_atempo": float("nan")},
         {"total_duration_ms": float("inf")},
@@ -1515,3 +1593,367 @@ def test_stage4_m2_m3_m4_sfx_bus_cache_preservation_finite_guards_and_numpy_erro
             sfx_bus.write_float32_stereo_wav(tmp_path / "ragged_np.wav", [(0.1, 0.2), (0.3,)])  # type: ignore[list-item]
 
     sfx_bus.clear_sfx_decode_cache()
+
+
+# ---------------------------------------------------------------------------
+# 6. PR #40 Domain 8 CodeRabbit Remediation Regression Tests
+# ---------------------------------------------------------------------------
+
+
+class _TrackableF32Array(array):
+    """Weakref-capable float32 array subclass for verifying streaming buffer release."""
+
+
+def test_pr40_cr_sfx_bus_releases_decoded_buffers_and_shares_longest_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.providers.audio import sfx_bus
+
+    sfx_bus.clear_sfx_decode_cache()
+    orig_decode = sfx_bus._decode_audio_interleaved_f32
+    refs: list[weakref.ReferenceType[_TrackableF32Array]] = []
+    max_live = {"n": 0}
+
+    def _tracking_decode(
+        path: str | Path, *, sample_rate: int = 48000, max_frames: int | None = None
+    ) -> _TrackableF32Array:
+        raw = orig_decode(path, sample_rate=sample_rate, max_frames=max_frames)
+        tracked = _TrackableF32Array("f", raw)
+        refs.append(weakref.ref(tracked))
+        live_now = sum(1 for r in refs if r() is not None)
+        if live_now > max_live["n"]:
+            max_live["n"] = live_now
+        return tracked
+
+    monkeypatch.setattr(sfx_bus, "_decode_audio_interleaved_f32", _tracking_decode)
+
+    # 1. With cache disabled (budget=0), mixing 6 cues never retains previous buffers (max_live==1).
+    wavs = [
+        _write_stereo_pcm16_wav(tmp_path / f"cue_{i}.wav", duration_s=0.01, freq_hz=300.0 + i * 70)
+        for i in range(6)
+    ]
+    with monkeypatch.context() as mp:
+        mp.setattr(sfx_bus, "SFX_DECODE_CACHE_MAX_BYTES", 0)
+        sfx_bus.mix_sfx_bus(
+            [{"path": w, "beat_start_ms": float(i * 2)} for i, w in enumerate(wavs)],
+            total_duration_ms=30.0,
+            output_wav=tmp_path / "stream_nocache.wav",
+        )
+    assert len(refs) == 6
+    assert max_live["n"] == 1
+    assert sum(1 for r in refs if r() is not None) == 0
+
+    # 2. With tight 8000-byte LRU budget (fits <= 2 x 3840-byte cues), mixing 6 distinct cues
+    #    releases evicted buffers during the mix instead of pinning all 6 in prepared_cues.
+    refs.clear()
+    max_live["n"] = 0
+    sfx_bus.clear_sfx_decode_cache()
+    with monkeypatch.context() as mp:
+        mp.setattr(sfx_bus, "SFX_DECODE_CACHE_MAX_BYTES", 8000)
+        sfx_bus.mix_sfx_bus(
+            [{"path": w, "beat_start_ms": float(i * 2)} for i, w in enumerate(wavs)],
+            total_duration_ms=30.0,
+            output_wav=tmp_path / "stream_lru.wav",
+        )
+    assert len(refs) == 6
+    assert max_live["n"] <= 3
+    assert sum(1 for r in refs if r() is not None) <= 2
+
+    # 3. Reverse-offset repeated asset (20ms down to 2ms) shares a single decode when fitting cache
+    #    and preserves each cue's independent trim/fade bounds identically to ascending order.
+    refs.clear()
+    max_live["n"] = 0
+    sfx_bus.clear_sfx_decode_cache()
+    long_cue = _write_stereo_pcm16_wav(tmp_path / "long_rep.wav", duration_s=0.1, freq_hz=520.0)
+    desc_cues = [
+        {"path": long_cue, "beat_start_ms": 0.0, "offset_ms": float(ms), "gain_db": -6.0}
+        for ms in range(20, 0, -2)
+    ]
+    out_desc = sfx_bus.mix_sfx_bus(
+        desc_cues,
+        total_duration_ms=100.0,
+        output_wav=tmp_path / "desc.wav",
+        fade_ms=2.0,
+    )
+    assert len(refs) == 1
+    assert max_live["n"] == 1
+
+    out_asc = sfx_bus.mix_sfx_bus(
+        list(reversed(desc_cues)),
+        total_duration_ms=100.0,
+        output_wav=tmp_path / "asc.wav",
+        fade_ms=2.0,
+    )
+    _ft1, _c1, _s1, samp_desc = _read_f32_wav(out_desc)
+    _ft2, _c2, _s2, samp_asc = _read_f32_wav(out_asc)
+    assert len(samp_desc) == len(samp_asc)
+    for (dl, dr), (al, ar) in zip(samp_desc, samp_asc, strict=True):
+        assert dl == pytest.approx(al, abs=1e-5)
+        assert dr == pytest.approx(ar, abs=1e-5)
+    sfx_bus.clear_sfx_decode_cache()
+
+
+def test_pr40_cr_sfx_vault_pce_adts_truncated_adts_and_demuxer_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.providers.audio import sfx_vault as sfx_vault_mod
+    from persiancraft.providers.audio.sfx_vault import SfxVault
+
+    vault = SfxVault(tmp_path / "vault")
+
+    # 1. Verify demuxer alias mapping in both raw_bytes and file-path source branches via spy
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append(list(cmd))
+        out_path = Path(cmd[-1])
+        # Write a valid 1-frame 48kHz stereo f32le WAV so _validate_normalized_wav passes.
+        pcm = struct.pack("<ff", 0.1, -0.1)
+        hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF",
+            36 + len(pcm),
+            b"WAVE",
+            b"fmt ",
+            16,
+            3,
+            2,
+            48000,
+            48000 * 8,
+            8,
+            32,
+            b"data",
+            len(pcm),
+        )
+        out_path.write_bytes(hdr + pcm)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sfx_vault_mod.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+        mp.setattr(sfx_vault_mod.subprocess, "run", _fake_run)
+        dummy_src = tmp_path / "dummy.bin"
+        dummy_src.write_bytes(b"OggS" + b"\x00" * 32)
+        vault.ingest_to_48k_stereo_wav(
+            b"\xff\xf1\x4c\x80\x02\x1f\xfc" + b"\x00" * 16,
+            vault.root / "sfx" / "alias_adts_bytes.wav",
+            input_format="adts",
+        )
+        vault.ingest_to_48k_stereo_wav(
+            dummy_src,
+            vault.root / "sfx" / "alias_adts_file.wav",
+            input_format="adts",
+        )
+        vault.ingest_to_48k_stereo_wav(
+            b"OggS" + b"\x00" * 32,
+            vault.root / "sfx" / "alias_opus_bytes.wav",
+            input_format="opus",
+        )
+        vault.ingest_to_48k_stereo_wav(
+            dummy_src,
+            vault.root / "sfx" / "alias_opus_file.wav",
+            input_format="opus",
+        )
+    demuxers = [cmd[cmd.index("-f") + 1] for cmd in captured_cmds]
+    assert demuxers == ["aac", "aac", "ogg", "ogg"]
+
+    if FFMPEG_BIN is None:
+        return
+
+    # 2. Live FFmpeg test: ADTS with Program Config Element (chan_cfg == 0) is recognized & decoded
+    pce_proc = subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-t",
+            "0.20",
+            "-i",
+            "sine=frequency=440:sample_rate=48000",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "aac",
+            "-aac_pce",
+            "1",
+            "-f",
+            "adts",
+            "pipe:1",
+        ],
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert pce_proc.returncode == 0, pce_proc.stderr
+    pce_adts = pce_proc.stdout
+    assert len(pce_adts) > 200
+    chan_cfg = ((pce_adts[2] & 0x01) << 2) | ((pce_adts[3] >> 6) & 0x03)
+    assert chan_cfg == 0
+    assert SfxVault._is_self_describing_audio(pce_adts) is True
+
+    # Auto-detect PCE ADTS -> full ~9600..13000 frames (never ~1734 raw-PCM frames!)
+    out_pce = vault.ingest_to_48k_stereo_wav(pce_adts, vault.root / "sfx" / "pce_auto.wav")
+    fmt_pce, ch_pce, sr_pce, samp_pce = _read_f32_wav(out_pce)
+    assert fmt_pce in (3, 0xFFFE)
+    assert (ch_pce, sr_pce) == (2, 48000)
+    assert 8500 <= len(samp_pce) <= 13000
+
+    # Explicit input_format="adts" (bytes + file) decodes via -f aac cleanly
+    out_adts_exp = vault.ingest_to_48k_stereo_wav(
+        pce_adts, vault.root / "sfx" / "pce_explicit_bytes.wav", input_format="adts"
+    )
+    _ft_e, _ch_e, _sr_e, samp_e = _read_f32_wav(out_adts_exp)
+    assert 8500 <= len(samp_e) <= 13000
+
+    adts_file = tmp_path / "sample.adts"
+    adts_file.write_bytes(pce_adts)
+    out_adts_file = vault.ingest_to_48k_stereo_wav(
+        adts_file, vault.root / "sfx" / "pce_explicit_file.wav", input_format="adts"
+    )
+    _ft_f, _ch_f, _sr_f, samp_f = _read_f32_wav(out_adts_file)
+    assert 8500 <= len(samp_f) <= 13000
+
+    # 3. Truncated ADTS (80 bytes < declared first frame length) MUST be rejected before replacing
+    #    the destination, NEVER saved as forced s16le PCM!
+    sentinel_dest = vault.root / "sfx" / "existing_good.wav"
+    sentinel_dest.parent.mkdir(parents=True, exist_ok=True)
+    sentinel_dest.write_bytes(b"KEEP_EXISTING_ASSET")
+    with pytest.raises(ValueError, match="Truncated ADTS"):
+        vault.ingest_to_48k_stereo_wav(pce_adts[:80], sentinel_dest)
+    assert sentinel_dest.read_bytes() == b"KEEP_EXISTING_ASSET"
+
+    # Control: raw s16le PCM starting with [-1, 0, ...] STILL decodes as raw PCM (2400 frames).
+    raw_neg1_zero = struct.pack("<" + "h" * 2400, *([-1, 0, 1200, -1200] * 600))
+    assert SfxVault._is_self_describing_audio(raw_neg1_zero) is False
+    out_ctrl = vault.ingest_to_48k_stereo_wav(raw_neg1_zero, vault.root / "sfx" / "ctrl_pcm.wav")
+    _ft_c, _ch_c, _sr_c, samp_ctrl = _read_f32_wav(out_ctrl)
+    assert len(samp_ctrl) == 2400
+
+
+@pytest.mark.asyncio
+async def test_pr40_cr_elevenlabs_oauth_shorter_rotated_ttl_and_post_response_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.core.domain import AudioBlockSpec, AudioConfigSpec
+    from persiancraft.core.settings import Settings
+    from persiancraft.pipeline.runner import _is_ambiguous_tts_failure
+    from persiancraft.providers.voice.elevenlabs_rest import (
+        ElevenLabsPostResponseError,
+        ElevenLabsRestVoiceProvider,
+    )
+
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.setattr(Settings, "get_elevenlabs_api_key", lambda _self: None)
+
+    # 1. Shorter-lifetime rotated OAuth credentials (disk expires in 60s, rotated expires in 30s)
+    #    MUST still be reused on the next call while disk fingerprint is unchanged!
+    tok_path = tmp_path / "short_ttl_oauth.json"
+    tok_path.write_text(
+        json.dumps(
+            {
+                "access_token": "disk_tok_60s",
+                "refresh_token": "rt_gen_1",
+                "token_endpoint": "https://api.elevenlabs.io/v1/oauth/token",
+                "expires_at": int(time.time()) + 60,
+            }
+        ),
+        encoding="utf-8",
+    )
+    provider = ElevenLabsRestVoiceProvider(
+        Settings(
+            env="test",
+            data_dir=tmp_path / "data_s",
+            assets_dir=tmp_path / "assets_s",
+            backups_dir=tmp_path / "backups_s",
+            elevenlabs_oauth_token_path=tok_path,
+        )
+    )
+    seen_rt: list[str] = []
+
+    def _short_ttl_rotating_server(request: httpx.Request) -> httpx.Response:
+        body = request.content.decode("utf-8")
+        seen_rt.append(body)
+        if "refresh_token=rt_gen_1" in body:
+            if seen_rt.count(body) > 1:
+                return httpx.Response(400, json={"error": "invalid_grant_revoked_rt_gen_1"})
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "rotated_short_2",
+                    "refresh_token": "rt_gen_2",
+                    "expires_in": 30,  # Shorter than disk's 60s remaining lifetime!
+                },
+            )
+        if "refresh_token=rt_gen_2" in body:
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "rotated_long_3",
+                    "refresh_token": "rt_gen_3",
+                    "expires_in": 3600,
+                },
+            )
+        return httpx.Response(400, json={"error": f"unexpected_refresh:{body}"})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            provider,
+            "_write_json_atomic_0600",
+            lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("EROFS persist denied")),
+        )
+        transport = httpx.MockTransport(_short_ttl_rotating_server)
+        hdrs_1 = await provider._build_auth_headers(transport=transport)
+        hdrs_2 = await provider._build_auth_headers(transport=transport)
+        hdrs_3 = await provider._build_auth_headers(transport=transport)
+
+    assert hdrs_1 == {"Authorization": "Bearer rotated_short_2"}
+    assert hdrs_2 == {"Authorization": "Bearer rotated_long_3"}
+    assert hdrs_3 == {"Authorization": "Bearer rotated_long_3"}
+    assert len(seen_rt) == 2
+    assert "refresh_token=rt_gen_1" in seen_rt[0]
+    assert "refresh_token=rt_gen_2" in seen_rt[1]
+
+    # Updating disk file externally invalidates the cached rotated credentials cleanly.
+    tok_path.write_text(
+        json.dumps(
+            {
+                "access_token": "external_fresh_disk_tok",
+                "refresh_token": "rt_external_new",
+                "token_endpoint": "https://api.elevenlabs.io/v1/oauth/token",
+                "expires_at": int(time.time()) + 3600,
+            }
+        ),
+        encoding="utf-8",
+    )
+    hdrs_disk = await provider._build_auth_headers()
+    assert hdrs_disk == {"Authorization": "Bearer external_fresh_disk_tok"}
+
+    # 2. HTTP 200 missing audio_base64 raises distinct ElevenLabsPostResponseError (ambiguous ->
+    #    keeps ledger reservation), while HTTP 422 stays a definite rejection (releases).
+    block = AudioBlockSpec(
+        block_index=0,
+        is_hook_block=True,
+        beat_ids=["b1"],
+        combined_tts_text="سلام",
+        voice_id="voice_fa_01",
+        model_id="eleven_v4_turbo",
+    )
+    cfg = AudioConfigSpec(voice_id="voice_fa_01", model_id="eleven_v4_turbo")
+    missing_audio_transport = httpx.MockTransport(lambda _req: httpx.Response(200, json={}))
+    with pytest.raises(ElevenLabsPostResponseError, match="audio_base64") as exc_info:
+        await provider.synthesize(
+            block, audio_config=cfg, api_key="k", transport=missing_audio_transport
+        )
+    assert isinstance(exc_info.value, ValueError)
+    assert _is_ambiguous_tts_failure(exc_info.value) is True
+
+    rej_422_transport = httpx.MockTransport(
+        lambda _req: httpx.Response(422, json={"detail": "bad voice"})
+    )
+    with pytest.raises(httpx.HTTPStatusError) as rej_info:
+        await provider.synthesize(block, audio_config=cfg, api_key="k", transport=rej_422_transport)
+    assert _is_ambiguous_tts_failure(rej_info.value) is False

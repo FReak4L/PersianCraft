@@ -25,11 +25,13 @@ except ImportError:  # pragma: no cover - optional extra
     _np = None
 
 SFX_DECODE_CACHE_MAX_BYTES: int = 64 * 1024 * 1024  # 64 MiB LRU decode cache ceiling
+_MAX_LIMITER_CEILING: float = 10.0  # +20 dBFS upper bound; prevents float32 limiter overflow
 
-# Key: (resolved_path, mtime_ns, file_size, sample_rate) -> (interleaved_f32, reached_eof, nbytes)
-_SFX_DECODE_CACHE: OrderedDict[tuple[Path, int, int, int], tuple[array[float], bool, int]] = (
-    OrderedDict()
-)
+_SfxCacheKey = tuple[Path, int, int, int, int, int, int]
+
+# Key: (resolved_path, st_dev, st_ino, st_mtime_ns, st_ctime_ns, st_size, sample_rate)
+#   -> (interleaved_f32, reached_eof, nbytes)
+_SFX_DECODE_CACHE: OrderedDict[_SfxCacheKey, tuple[array[float], bool, int]] = OrderedDict()
 _SFX_DECODE_CACHE_BYTES: int = 0
 _SFX_DECODE_CACHE_LOCK = threading.Lock()
 
@@ -286,7 +288,15 @@ def _get_cached_cue_f32(
     global _SFX_DECODE_CACHE_BYTES
 
     st = cue_path.stat()
-    cache_key = (cue_path, st.st_mtime_ns, st.st_size, sample_rate)
+    cache_key: _SfxCacheKey = (
+        cue_path,
+        st.st_dev,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_ctime_ns,
+        st.st_size,
+        sample_rate,
+    )
 
     with _SFX_DECODE_CACHE_LOCK:
         cached = _SFX_DECODE_CACHE.get(cache_key)
@@ -457,68 +467,86 @@ def _extract_cue_field(cue: Mapping[str, Any] | Any, key: str, default: Any = No
     return getattr(cue, key, default)
 
 
-def _mix_sfx_bus_numpy(
+def _accumulate_sfx_cue_numpy(
     np_mod: Any,
-    total_frames: int,
-    prepared_cues: list[tuple[array[float], int, int, int, int, float, float]],
-    ceiling: float,
-) -> Any:
-    """Vectorized NumPy SFX bus mixing with NaN/Inf scrubbing and tanh soft-limiting."""
-    bus = np_mod.zeros((total_frames, 2), dtype=np_mod.float32)
-    for cached_arr, start_idx, lo, play_end, fade_len, gain_l, gain_r in prepared_cues:
-        seg_len = play_end - lo
-        seg = np_mod.asarray(cached_arr[lo * 2 : play_end * 2], dtype=np_mod.float32).reshape(-1, 2)
-        seg = np_mod.nan_to_num(seg, nan=0.0, posinf=0.0, neginf=0.0)
-        if fade_len > 0:
-            env = np_mod.ones(seg_len, dtype=np_mod.float32)
-            env[:fade_len] = np_mod.arange(1, fade_len + 1, dtype=np_mod.float32) / np_mod.float32(
-                fade_len
-            )
-            env[seg_len - fade_len :] = np_mod.arange(
-                fade_len, 0, -1, dtype=np_mod.float32
-            ) / np_mod.float32(fade_len)
-            seg = seg * env[:, None]
-        gains = np_mod.asarray([gain_l, gain_r], dtype=np_mod.float32)
-        dst_start = start_idx + lo
-        dst_end = start_idx + play_end
-        bus[dst_start:dst_end] += seg * gains
+    bus: Any,
+    cached_arr: array[float],
+    start_idx: int,
+    lo: int,
+    play_end: int,
+    fade_len: int,
+    gain_l: float,
+    gain_r: float,
+) -> None:
+    """Mix a single decoded cue slice into the NumPy float32 bus with NaN/Inf scrubbing."""
+    seg_len = play_end - lo
+    seg = np_mod.asarray(cached_arr[lo * 2 : play_end * 2], dtype=np_mod.float32).reshape(-1, 2)
+    seg = np_mod.nan_to_num(seg, nan=0.0, posinf=0.0, neginf=0.0)
+    if fade_len > 0:
+        env = np_mod.ones(seg_len, dtype=np_mod.float32)
+        env[:fade_len] = np_mod.arange(1, fade_len + 1, dtype=np_mod.float32) / np_mod.float32(
+            fade_len
+        )
+        env[seg_len - fade_len :] = np_mod.arange(
+            fade_len, 0, -1, dtype=np_mod.float32
+        ) / np_mod.float32(fade_len)
+        seg = seg * env[:, None]
+    gains = np_mod.asarray([gain_l, gain_r], dtype=np_mod.float32)
+    dst_start = start_idx + lo
+    dst_end = start_idx + play_end
+    bus[dst_start:dst_end] += seg * gains
 
+
+def _finalize_sfx_bus_numpy(np_mod: Any, bus: Any, ceiling: float) -> Any:
+    """Scrub non-finite samples and apply float64-intermediate tanh soft-limiting to float32."""
     bus = np_mod.nan_to_num(bus, nan=0.0, posinf=0.0, neginf=0.0)
+    wide_dtype = getattr(np_mod, "float64", np_mod.float32)
+    bus_wide = bus.astype(wide_dtype, copy=False)
     inv_ceiling = 1.0 / ceiling
-    return (ceiling * np_mod.tanh(bus * inv_ceiling)).astype(np_mod.float32, copy=False)
+    limited = (ceiling * np_mod.tanh(bus_wide * inv_ceiling)).astype(np_mod.float32, copy=False)
+    return np_mod.nan_to_num(limited, nan=0.0, posinf=0.0, neginf=0.0)
 
 
-def _mix_sfx_bus_python(
-    total_frames: int,
-    prepared_cues: list[tuple[array[float], int, int, int, int, float, float]],
-    ceiling: float,
-) -> array[float]:
-    """Pure-Python fallback SFX bus mixer matching NumPy math, NaN scrubbing, and soft-limiter."""
-    bus = array("f", [0.0]) * (total_frames * 2)
-    for cached_arr, start_idx, lo, play_end, fade_len, gain_l, gain_r in prepared_cues:
-        for i in range(lo, play_end):
-            env = 1.0
-            if fade_len > 0:
-                if i < lo + fade_len:
-                    env = (i - lo + 1) / float(fade_len)
-                elif i >= play_end - fade_len:
-                    env = (play_end - i) / float(fade_len)
-            s_l = cached_arr[i * 2]
-            s_r = cached_arr[i * 2 + 1]
-            if not math.isfinite(s_l):
-                s_l = 0.0
-            if not math.isfinite(s_r):
-                s_r = 0.0
-            base = (start_idx + i) * 2
-            bus[base] += s_l * env * gain_l
-            bus[base + 1] += s_r * env * gain_r
+def _accumulate_sfx_cue_python(
+    bus: array[float],
+    cached_arr: array[float],
+    start_idx: int,
+    lo: int,
+    play_end: int,
+    fade_len: int,
+    gain_l: float,
+    gain_r: float,
+) -> None:
+    """Mix a single decoded cue slice into the pure-Python float32 bus."""
+    for i in range(lo, play_end):
+        env = 1.0
+        if fade_len > 0:
+            if i < lo + fade_len:
+                env = (i - lo + 1) / float(fade_len)
+            elif i >= play_end - fade_len:
+                env = (play_end - i) / float(fade_len)
+        s_l = cached_arr[i * 2]
+        s_r = cached_arr[i * 2 + 1]
+        if not math.isfinite(s_l):
+            s_l = 0.0
+        if not math.isfinite(s_r):
+            s_r = 0.0
+        base = (start_idx + i) * 2
+        bus[base] += s_l * env * gain_l
+        bus[base + 1] += s_r * env * gain_r
 
+
+def _finalize_sfx_bus_python(bus: array[float], ceiling: float) -> array[float]:
+    """Scrub non-finite samples and apply tanh soft-limiting in float64 before float32 store."""
     inv_ceiling = 1.0 / ceiling
     for idx in range(len(bus)):
         val = bus[idx]
         if not math.isfinite(val):
             val = 0.0
-        bus[idx] = ceiling * math.tanh(val * inv_ceiling)
+        out_val = ceiling * math.tanh(val * inv_ceiling)
+        bus[idx] = out_val if math.isfinite(out_val) else 0.0
+        if not math.isfinite(bus[idx]):
+            bus[idx] = 0.0
     return bus
 
 
@@ -566,11 +594,15 @@ def mix_sfx_bus(
     fade_frames_target = max(0, int(round((raw_fade_ms / 1000.0) * sr)))
 
     raw_ceiling = _require_finite_float(limiter_ceiling, "limiter_ceiling")
-    if raw_ceiling <= 0.0:
-        raise ValueError(f"limiter_ceiling must be positive, got {limiter_ceiling!r}")
+    if raw_ceiling <= 0.0 or raw_ceiling > _MAX_LIMITER_CEILING:
+        raise ValueError(
+            f"limiter_ceiling must be in (0, {_MAX_LIMITER_CEILING}], got {limiter_ceiling!r}"
+        )
     ceiling = max(0.05, raw_ceiling)
 
-    prepared_cues: list[tuple[array[float], int, int, int, int, float, float]] = []
+    # First pass: validate lightweight cue timing/gain metadata only (zero audio buffers held).
+    cue_specs: list[tuple[Path, int, int, float, float]] = []
+    max_needed_by_path: dict[Path, int] = {}
 
     for cue in cues:
         raw_path = _extract_cue_field(cue, "path")
@@ -589,10 +621,9 @@ def mix_sfx_bus(
 
         cue_path = Path(raw_path).resolve()
         needed_frames = max(1, total_frames - start_idx)
-        cached_arr = _get_cached_cue_f32(cue_path, sample_rate=sr, needed_frames=needed_frames)
-        n_cue = len(cached_arr) // 2
-        if n_cue == 0 or start_idx + n_cue <= 0:
-            continue
+        prev_max = max_needed_by_path.get(cue_path, 0)
+        if needed_frames > prev_max:
+            max_needed_by_path[cue_path] = needed_frames
 
         raw_gain_db = _extract_cue_field(cue, "gain_db", 0.0)
         try:
@@ -610,16 +641,52 @@ def mix_sfx_bus(
         gain_lin = math.pow(10.0, gain_db / 20.0)
         gain_l = gain_lin * pan_l
         gain_r = gain_lin * pan_r
+        cue_specs.append((cue_path, start_idx, needed_frames, gain_l, gain_r))
 
-        lo = max(0, -start_idx)
-        play_end = min(n_cue, total_frames - start_idx)
-        if play_end <= lo:
-            continue
-        fade_len = min(fade_frames_target, (play_end - lo) // 2)
-        prepared_cues.append((cached_arr, start_idx, lo, play_end, fade_len, gain_l, gain_r))
+    np_mod = _np
+    bus: Any = (
+        np_mod.zeros((total_frames, 2), dtype=np_mod.float32)
+        if np_mod is not None
+        else array("f", [0.0]) * (total_frames * 2)
+    )
+    max_cache_bytes = max(0, int(SFX_DECODE_CACHE_MAX_BYTES))
 
-    if _np is not None:
-        bus_out = _mix_sfx_bus_numpy(_np, total_frames, prepared_cues, ceiling)
-    else:
-        bus_out = _mix_sfx_bus_python(total_frames, prepared_cues, ceiling)
+    # Second pass: decode and immediately mix each cue so superseded/evicted buffers are freed.
+    for cue_path, start_idx, needed_frames, gain_l, gain_r in cue_specs:
+        # When an asset is reused and its longest needed prefix fits in the LRU budget, decode
+        # that prefix once up-front instead of repeatedly decoding growing prefixes.
+        shared_max = max_needed_by_path.get(cue_path, needed_frames)
+        decode_frames = (
+            shared_max
+            if shared_max > needed_frames and (shared_max * 8) <= max_cache_bytes
+            else needed_frames
+        )
+        cached_arr: array[float] | None = _get_cached_cue_f32(
+            cue_path, sample_rate=sr, needed_frames=decode_frames
+        )
+        try:
+            n_cue = len(cached_arr) // 2
+            if n_cue == 0 or start_idx + n_cue <= 0:
+                continue
+            lo = max(0, -start_idx)
+            play_end = min(n_cue, total_frames - start_idx)
+            if play_end <= lo:
+                continue
+            fade_len = min(fade_frames_target, (play_end - lo) // 2)
+            if np_mod is not None:
+                _accumulate_sfx_cue_numpy(
+                    np_mod, bus, cached_arr, start_idx, lo, play_end, fade_len, gain_l, gain_r
+                )
+            else:
+                _accumulate_sfx_cue_python(
+                    bus, cached_arr, start_idx, lo, play_end, fade_len, gain_l, gain_r
+                )
+        finally:
+            cached_arr = None
+
+    bus_out = (
+        _finalize_sfx_bus_numpy(np_mod, bus, ceiling)
+        if np_mod is not None
+        else _finalize_sfx_bus_python(bus, ceiling)
+    )
     return write_float32_stereo_wav(output_wav, bus_out, sample_rate=sr)

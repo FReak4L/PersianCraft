@@ -63,6 +63,11 @@ _ALLOWED_CONTAINER_AUDIO_FORMATS: frozenset[str] = frozenset(
 _ALLOWED_AUDIO_INPUT_FORMATS: frozenset[str] = (
     _ALLOWED_RAW_PCM_FORMATS | _ALLOWED_CONTAINER_AUDIO_FORMATS
 )
+# Map allowlisted user-facing format aliases to actual FFmpeg input demuxer names.
+_INPUT_FORMAT_DEMUXER_ALIASES: dict[str, str] = {
+    "adts": "aac",
+    "opus": "ogg",
+}
 _IEEE_FLOAT_SUBFORMAT_GUID = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 _ALLOWED_KINDS = ("sfx", "bgm")
 _RESOLVE_EXTS = (".wav", ".flac", ".m4a", ".mp3", ".ogg", ".aac")
@@ -121,7 +126,26 @@ class SfxVault:
         return None
 
     @staticmethod
-    def _is_self_describing_audio(raw: bytes) -> bool:
+    def _inspect_adts_header(raw: bytes) -> tuple[Literal["none", "complete", "truncated"], int]:
+        """Classify a leading ADTS AAC frame header as complete, truncated, or absent."""
+        if len(raw) < 7 or raw[0] != 0xFF or (raw[1] & 0xF6) != 0xF0:
+            return ("none", 0)
+        adts_hdr_len = 7 if (raw[1] & 0x01) else 9
+        adts_profile = (raw[2] >> 6) & 0x03
+        adts_sr_idx = (raw[2] >> 2) & 0x0F
+        # ADTS channel configuration 0 is valid when layout is carried in a Program Config Element.
+        adts_chan_cfg = ((raw[2] & 0x01) << 2) | ((raw[3] >> 6) & 0x03)
+        adts_frame_len = ((raw[3] & 0x03) << 11) | (raw[4] << 3) | (raw[5] >> 5)
+        if adts_profile == 3 or adts_sr_idx > 12 or not (0 <= adts_chan_cfg <= 7):
+            return ("none", 0)
+        if adts_frame_len < adts_hdr_len:
+            return ("none", 0)
+        if adts_frame_len > len(raw):
+            return ("truncated", adts_frame_len)
+        return ("complete", adts_frame_len)
+
+    @classmethod
+    def _is_self_describing_audio(cls, raw: bytes) -> bool:
         if len(raw) < 4:
             return False
         if raw[:4] in (b"RIFF", b"OggS", b"fLaC", b"FORM") or raw[:3] == b"ID3":
@@ -129,18 +153,11 @@ class SfxVault:
         if len(raw) >= 8 and raw[4:8] == b"ftyp":
             return True
         # ADTS AAC frame header (12-bit sync 0xFFF, Layer 00, valid profile/sr_idx/channels/len)
-        if len(raw) >= 7 and raw[0] == 0xFF and (raw[1] & 0xF6) == 0xF0:
-            adts_profile = (raw[2] >> 6) & 0x03
-            adts_sr_idx = (raw[2] >> 2) & 0x0F
-            adts_chan_cfg = ((raw[2] & 0x01) << 2) | ((raw[3] >> 6) & 0x03)
-            adts_frame_len = ((raw[3] & 0x03) << 11) | (raw[4] << 3) | (raw[5] >> 5)
-            if (
-                adts_profile != 3
-                and adts_sr_idx <= 12
-                and 1 <= adts_chan_cfg <= 7
-                and 7 <= adts_frame_len <= len(raw)
-            ):
-                return True
+        adts_state, _adts_len = cls._inspect_adts_header(raw)
+        if adts_state == "complete":
+            return True
+        if adts_state == "truncated":
+            return False
         # Bare MPEG Audio Layer II/III (MP2/MP3) frame header; excludes Layer 0 (reserved) and
         # Layer I (0xFF 0xFF false positives on raw s16le PCM starting with -1).
         if raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0:
@@ -207,8 +224,12 @@ class SfxVault:
                     f"Unsupported or unsafe input_format {input_format!r}; "
                     "expected an allowed audio/PCM demuxer"
                 )
+            ffmpeg_input_format: str | None = _INPUT_FORMAT_DEMUXER_ALIASES.get(
+                cleaned_input_format, cleaned_input_format
+            )
         else:
             cleaned_input_format = None
+            ffmpeg_input_format = None
 
         if (
             isinstance(raw_sample_rate, bool)
@@ -227,6 +248,13 @@ class SfxVault:
             raw_bytes: bytes | None = bytes(source)
             if not raw_bytes:
                 raise ValueError("Audio source bytes must be non-empty")
+            if cleaned_input_format is None:
+                adts_state, adts_frame_len = self._inspect_adts_header(raw_bytes)
+                if adts_state == "truncated":
+                    raise ValueError(
+                        "Truncated ADTS AAC audio stream: declared first frame length "
+                        f"({adts_frame_len} bytes) exceeds input buffer ({len(raw_bytes)} bytes)"
+                    )
             source_path: Path | None = None
         else:
             raw_bytes = None
@@ -253,8 +281,8 @@ class SfxVault:
         try:
             in_fmt_args: list[str] = []
             if raw_bytes is not None:
-                if cleaned_input_format is not None:
-                    in_fmt_args = ["-f", cleaned_input_format]
+                if ffmpeg_input_format is not None:
+                    in_fmt_args = ["-f", ffmpeg_input_format]
                     if cleaned_input_format in _ALLOWED_RAW_PCM_FORMATS:
                         in_fmt_args.extend(
                             ["-ar", str(raw_sample_rate), "-ac", str(raw_channels)]
@@ -283,8 +311,8 @@ class SfxVault:
             else:
                 assert source_path is not None
                 input_path = source_path
-                if cleaned_input_format is not None:
-                    in_fmt_args = ["-f", cleaned_input_format]
+                if ffmpeg_input_format is not None:
+                    in_fmt_args = ["-f", ffmpeg_input_format]
                     if cleaned_input_format in _ALLOWED_RAW_PCM_FORMATS:
                         in_fmt_args.extend(
                             ["-ar", str(raw_sample_rate), "-ac", str(raw_channels)]

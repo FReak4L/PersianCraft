@@ -107,6 +107,7 @@ __all__ = [
     "LEGACY_VOICE_SUNSET_ISO",
     "PRODUCT_CONCURRENCY_LIMITS",
     "STEREO_AUDIO_EFFECT_IDS",
+    "ElevenLabsPostResponseError",
     "ElevenLabsRestVoiceProvider",
     "build_effects_spec",
     "build_pronunciation_rules_payload",
@@ -120,6 +121,13 @@ __all__ = [
     "validate_elevenlabs_base_url",
     "validate_voice_id",
 ]
+
+
+class ElevenLabsPostResponseError(httpx.DecodingError, ValueError):
+    """Raised when an HTTP 2xx ElevenLabs response payload is malformed or missing audio."""
+
+    def __init__(self, message: str, *, request: httpx.Request | None = None) -> None:
+        httpx.DecodingError.__init__(self, message, request=request)
 
 
 def supports_request_stitching(model_id: str) -> bool:
@@ -580,8 +588,10 @@ class ElevenLabsRestVoiceProvider:
         asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]
     ] = weakref.WeakKeyDictionary()
     # Per-resolved-path in-memory fallback cache when disk persistence fails on RO filesystems.
-    # Maps resolved token_path -> (disk_fingerprint, updated_token_data).
-    _OAUTH_MEM_TOKEN_CACHE: dict[Path, tuple[tuple[str, str, float, float], dict[str, Any]]] = {}
+    # Maps resolved token_path -> (originating_disk_fingerprint, rotation_gen, updated_token_data).
+    _OAUTH_MEM_TOKEN_CACHE: dict[
+        Path, tuple[tuple[str, str, float, float], int, dict[str, Any]]
+    ] = {}
 
     @classmethod
     def _get_oauth_refresh_lock(cls, oauth_path: Path) -> asyncio.Lock:
@@ -682,15 +692,13 @@ class ElevenLabsRestVoiceProvider:
 
                 disk_fp = self._oauth_disk_fingerprint(disk_data)
                 token_data: dict[str, Any] = disk_data
+                cred_generation = 0
                 cached_entry = self._OAUTH_MEM_TOKEN_CACHE.get(token_path)
                 if cached_entry is not None:
-                    cached_disk_fp, mem_data = cached_entry
-                    if cached_disk_fp == disk_fp:
-                        mem_exp = self._parse_oauth_expiry(mem_data)
-                        disk_exp = disk_fp[2]
-                        mem_obt = self._oauth_disk_fingerprint(mem_data)[3]
-                        if (mem_exp, mem_obt) >= (disk_exp, disk_fp[3]):
-                            token_data = dict(mem_data)
+                    cached_disk_fp, cached_gen, mem_data = cached_entry
+                    if cached_disk_fp == disk_fp and cached_gen > cred_generation:
+                        token_data = dict(mem_data)
+                        cred_generation = cached_gen
                     else:
                         self._OAUTH_MEM_TOKEN_CACHE.pop(token_path, None)
 
@@ -776,9 +784,14 @@ class ElevenLabsRestVoiceProvider:
                         self._write_json_atomic_0600(token_path, updated_data)
                         self._OAUTH_MEM_TOKEN_CACHE.pop(token_path, None)
                     except (PermissionError, OSError):
-                        # Preserve rotated access/refresh tokens in memory so subsequent calls
-                        # never re-send a revoked refresh_token against an unwritable filesystem.
-                        self._OAUTH_MEM_TOKEN_CACHE[token_path] = (disk_fp, dict(updated_data))
+                        # Preserve rotated access/refresh tokens in memory keyed by originating
+                        # disk fingerprint + monotonic generation so subsequent calls never
+                        # re-send a revoked refresh_token even when expires_in is shorter.
+                        self._OAUTH_MEM_TOKEN_CACHE[token_path] = (
+                            disk_fp,
+                            cred_generation + 1,
+                            dict(updated_data),
+                        )
                         if not still_unexpired:
                             raise
 
@@ -1381,11 +1394,22 @@ class ElevenLabsRestVoiceProvider:
                     )
         resp.raise_for_status()
         body = resp.json()
+        if not isinstance(body, dict):
+            raise ElevenLabsPostResponseError(
+                "ElevenLabs /with-timestamps response must be a JSON object"
+            )
 
         audio_b64 = body.get("audio_base64")
         if not isinstance(audio_b64, str) or not audio_b64:
-            raise ValueError("ElevenLabs /with-timestamps response missing 'audio_base64'")
-        audio_bytes = base64.b64decode(audio_b64)
+            raise ElevenLabsPostResponseError(
+                "ElevenLabs /with-timestamps response missing 'audio_base64'"
+            )
+        try:
+            audio_bytes = base64.b64decode(audio_b64)
+        except ValueError as exc:
+            raise ElevenLabsPostResponseError(
+                f"ElevenLabs /with-timestamps response contained invalid base64 audio: {exc}"
+            ) from exc
 
         alignment = body.get("normalized_alignment") or body.get("alignment") or {}
         if not isinstance(alignment, dict):
