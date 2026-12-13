@@ -72,6 +72,9 @@ jobs:
             tests/test_cutaway_plate_and_ass.py
 
       - name: Run full Pytest suite with branch coverage gate
+        env:
+          # Ubuntu 26.04 GitHub runners enforce AppArmor unprivileged userns restrictions on Chrome
+          PERSIANCRAFT_CHROME_NO_SANDBOX: "1"
         run: .venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80
 
       - name: Run golden Persian evals harness

@@ -42,8 +42,12 @@ def _make_video(
     if audio is not None:
         cmd += ["-f", "lavfi", "-i", f"{audio}:d={seconds}", "-af", audio_filter]
     cmd += [
+        "-vf",
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+        "-color_range", "tv",
         "-shortest",
     ]  # fmt: skip
     if audio is not None:
