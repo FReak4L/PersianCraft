@@ -871,7 +871,10 @@ def test_renderer_bt709_zero_double_aac_and_teardown_parity() -> None:
 
     # Python: arbitrary .m4a defaults to full 48kHz stereo AAC normalization (ADR-004)
     py_m4a_default = backend.build_ffmpeg_args(graph, Path("master_audio.m4a"), Path("out.mp4"))
-    expected_vf = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+    expected_vf = (
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+    )
     assert py_m4a_default[py_m4a_default.index("-vf") + 1] == expected_vf
     assert py_m4a_default[py_m4a_default.index("-color_range") + 1] == "tv"
     assert py_m4a_default[py_m4a_default.index("-c:a") + 1] == "aac"

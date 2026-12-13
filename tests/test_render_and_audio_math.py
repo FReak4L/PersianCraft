@@ -68,7 +68,8 @@ def test_ffmpeg_render_args_60fps_and_30fps_and_no_editlist_zero() -> None:
     assert "-f" in args_60 and args_60[args_60.index("-f") + 1] == "image2pipe"
     assert "-vcodec" in args_60 and args_60[args_60.index("-vcodec") + 1] == "mjpeg"
     assert "-vf" in args_60 and args_60[args_60.index("-vf") + 1] == (
-        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
     assert "-preset" in args_60 and args_60[args_60.index("-preset") + 1] == "faster"
     assert "-crf" in args_60 and args_60[args_60.index("-crf") + 1] == "20"
@@ -105,7 +106,8 @@ def test_ffmpeg_render_args_60fps_and_30fps_and_no_editlist_zero() -> None:
     )
     assert "-vcodec" in args_png and args_png[args_png.index("-vcodec") + 1] == "png"
     assert "-vf" in args_png and args_png[args_png.index("-vf") + 1] == (
-        "scale=1080:1920:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+        "scale=1080:1920:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
 
     # 30fps on 4gb_safe
