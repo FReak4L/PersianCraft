@@ -548,3 +548,34 @@ def test_prototype_cartridge_9mm_parabellum_data_files_valid() -> None:
         "ms",
     }
     assert expected_terms <= graphemes
+
+
+def test_prototype_video_md_compiles_with_zero_repairs_and_passes_linter_live_run() -> None:
+    from persiancraft.compositor.linter import ProjectLinter
+    from persiancraft.providers.director.adapters import MarkdownVideoDirector
+
+    video_md = (PROTO_DIR / "VIDEO.md").read_text(encoding="utf-8")
+    pls_raw = (PROTO_DIR / "pronunciation.pls").read_text(encoding="utf-8")
+
+    for label, text in (("VIDEO.md", video_md), ("pronunciation.pls", pls_raw)):
+        assert "\u064a" not in text, f"Arabic ي found in {label}"
+        assert "\u0643" not in text, f"Arabic ك found in {label}"
+
+    pls_root = DefusedET.fromstring(
+        pls_raw, forbid_dtd=True, forbid_entities=True, forbid_external=True
+    )
+    assert pls_root.tag.rsplit("}", 1)[-1] == "lexicon"
+    lexemes = [el for el in pls_root if el.tag.rsplit("}", 1)[-1] == "lexeme"]
+    assert len(lexemes) > 0
+
+    spec, notes = MarkdownVideoDirector().parse_video_md_with_report(
+        video_md, config_dir=REPO_ROOT / "config"
+    )
+    assert notes == [], f"Unexpected parse_video_md repairs: {notes}"
+    assert len(spec.beats) == 16
+    assert spec.project_meta.style_pack_id == "cutaway_studio"
+
+    report = ProjectLinter().lint(spec, live_run=True)
+    errors = [issue for issue in report.issues if issue.severity == "error"]
+    assert report.passed is True, f"Linter failed: {errors}"
+    assert errors == []
