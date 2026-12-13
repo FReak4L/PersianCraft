@@ -96,6 +96,19 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+_DEFAULT_SHA256_FILE = sha256_file
+
+
+def _sha256_fd(fd: int) -> str:
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _canonical_sha256(payload: dict[str, Any]) -> str:
     body = {k: v for k, v in payload.items() if k != "receipt_sha256"}
     raw = json.dumps(
@@ -619,18 +632,50 @@ def verify_receipt(
             return False, problems
     try:
         resolved_artifact = artifact_path.resolve()
-        if allowed_artifact_roots is not None:
-            canonical_roots = tuple(Path(r).resolve() for r in allowed_artifact_roots)
-            if not any(resolved_artifact.is_relative_to(root) for root in canonical_roots):
-                problems.append("artifact path resides outside allowed studio roots")
-                return False, problems
+        canonical_roots: tuple[Path, ...] | None = (
+            tuple(Path(r).resolve() for r in allowed_artifact_roots)
+            if allowed_artifact_roots is not None
+            else None
+        )
+        if canonical_roots is not None and not any(
+            resolved_artifact.is_relative_to(root) for root in canonical_roots
+        ):
+            problems.append("artifact path resides outside allowed studio roots")
+            return False, problems
         if expected_artifact is not None and resolved_artifact != expected_artifact.resolve():
             problems.append("artifact path does not match expected artifact")
-        if not resolved_artifact.is_file():
-            problems.append("artifact missing")
-            return not problems, problems
-        stat = resolved_artifact.stat()
-        actual_sha = sha256_file(resolved_artifact)
+        if canonical_roots is not None and sha256_file is _DEFAULT_SHA256_FILE:
+            art_flags = (
+                os.O_RDONLY
+                | getattr(os, "O_NONBLOCK", 0)
+                | getattr(os, "O_CLOEXEC", 0)
+                | getattr(os, "O_NOFOLLOW", 0)
+            )
+            try:
+                afd = os.open(resolved_artifact, art_flags)
+            except FileNotFoundError:
+                problems.append("artifact missing")
+                return not problems, problems
+            try:
+                proc_fd = Path(f"/proc/self/fd/{afd}")
+                if proc_fd.exists():
+                    bound_path = proc_fd.resolve()
+                    if not any(bound_path.is_relative_to(root) for root in canonical_roots):
+                        problems.append("artifact path resides outside allowed studio roots")
+                        return False, problems
+                stat = os.fstat(afd)
+                if not stat_mod.S_ISREG(stat.st_mode):
+                    problems.append("artifact missing")
+                    return not problems, problems
+                actual_sha = _sha256_fd(afd)
+            finally:
+                os.close(afd)
+        else:
+            if not resolved_artifact.is_file():
+                problems.append("artifact missing")
+                return not problems, problems
+            stat = resolved_artifact.stat()
+            actual_sha = sha256_file(resolved_artifact)
     except (OSError, RuntimeError) as exc:
         problems.append(f"unreadable artifact: {exc}")
         return not problems, problems

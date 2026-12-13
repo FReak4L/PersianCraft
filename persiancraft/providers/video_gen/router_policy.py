@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from persiancraft.core.security import SecurityViolationError
+from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
 from persiancraft.providers.video_gen.cas import (
     VideoContentAddressableStore,
     build_video_cas_input_fingerprint,
@@ -107,13 +109,19 @@ def _is_implicit_provider_eligible(
         and cfg.extra.get("allow_unverified_contract") is not True
     ):
         return False
-    raw_mid = model_id.strip()
-    if raw_mid.startswith("//"):
-        return False
-    norm_mid = raw_mid[1:] if raw_mid.startswith("/") else raw_mid
-    if not norm_mid:
-        return False
-    mp = cfg.pricing.get(norm_mid) or cfg.pricing.get(raw_mid)
+    if cfg.id == "fal":
+        try:
+            norm_mid = BaseVideoGenAdapter._validate_url_path_model_id(model_id)
+        except SecurityViolationError:
+            return False
+    else:
+        raw_mid = model_id.strip()
+        if raw_mid.startswith("//"):
+            return False
+        norm_mid = raw_mid[1:] if raw_mid.startswith("/") else raw_mid
+        if not norm_mid:
+            return False
+    mp = cfg.pricing.get(norm_mid)
     if mp is not None:
         if mp.supported_modes and req.mode not in mp.supported_modes:
             return False
@@ -125,8 +133,6 @@ def _is_implicit_provider_eligible(
         return False
     low_mid = norm_mid.lower()
     if cfg.id == "fal":
-        if "://" in norm_mid or ".." in norm_mid.split("/") or any(c.isspace() for c in norm_mid):
-            return False
         if "kling-video/v2.1" in low_mid:
             rounded = int(round(req.duration_sec))
             if abs(req.duration_sec - rounded) > 1e-6 or str(rounded) not in {"5", "10"}:

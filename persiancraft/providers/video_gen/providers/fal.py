@@ -182,8 +182,11 @@ class FalVideoProvider(BaseVideoGenAdapter):
         live_estimate: bool = False,
     ) -> CostEstimate:
         self.validate_request(req)
-        fallback = self._estimate_from_rate_card(req)
-        model_id = self._resolve_model_id(req)
+        model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
+        norm_req = (
+            req if req.model_id == model_id else req.model_copy(update={"model_id": model_id})
+        )
+        fallback = self._estimate_from_rate_card(norm_req)
         if req.generate_audio:
             fallback.details["generate_audio"] = True
             audio_rates = self._config.extra.get("audio_usd_per_second")

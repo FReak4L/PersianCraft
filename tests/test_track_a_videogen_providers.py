@@ -2509,25 +2509,65 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
     assert routed[1].assigned_provider == "blender_local"
     assert routed[1].cas_hit is True
 
-    # Additional #7: leading slash model_id normalized against cfg.pricing
+    # Additional #7 & Round 3: leading-slash pricing mode check, Fal validator & pricing parity
     fal_cfg = cat.providers["fal"]
-    req_7s_t2v = VideoGenRequest(prompt="seven sec", mode="t2v", duration_sec=7.0)
+    req_5s_t2v_with_img = VideoGenRequest(
+        prompt="five sec t2v with first frame",
+        mode="t2v",
+        duration_sec=5.0,
+        conditioning=[
+            ConditioningInput(
+                role="first_frame",
+                ref="https://cdn.example/frame.png",
+                mime_type="image/png",
+            )
+        ],
+    )
+    # 5s + first_frame passes Kling duration & image checks -> ONLY pricing row's mode fails!
     assert (
         _is_implicit_provider_eligible(
-            fal_cfg, "/fal-ai/kling-video/v2.1/standard/image-to-video", req_7s_t2v
+            fal_cfg, "/fal-ai/kling-video/v2.1/standard/image-to-video", req_5s_t2v_with_img
         )
         is False
     )
     assert _is_implicit_provider_eligible(fal_cfg, "/../escape", req_audio_false) is False
+    assert (
+        _is_implicit_provider_eligible(fal_cfg, "org/model?variant=x", req_audio_false) is False
+    )
 
-    # 5. Additional #5: Fal prepare_submission works with queue-only host allowlist (no api.fal.ai)
+    # Round 3 Inline #10: Fal estimate_l2 prices leading-slash master model identically ($1.40)
+    fal_est_provider = FalVideoProvider(fal_cfg, cfg)
+    est_plain = await fal_est_provider.estimate_l2(
+        VideoGenRequest(
+            prompt="master rate check",
+            mode="t2v",
+            model_id="fal-ai/kling-video/v2.1/master/text-to-video",
+            duration_sec=5.0,
+        ),
+        live_estimate=False,
+    )
+    est_slash = await fal_est_provider.estimate_l2(
+        VideoGenRequest(
+            prompt="master rate check",
+            mode="t2v",
+            model_id="/fal-ai/kling-video/v2.1/master/text-to-video",
+            duration_sec=5.0,
+        ),
+        live_estimate=False,
+    )
+    assert est_slash.estimated_usd == est_plain.estimated_usd == Decimal("1.400000")
+    assert est_slash.estimated_credits == est_plain.estimated_credits
+
+    # 5. Additional #5 & Round 3: Fal prepare_submission works with queue-only base_url_allowlist
     fal_queue_only_cfg = fal_cfg.model_copy(
         update={
-            "allowed_hosts": ["queue.fal.run"],
+            "base_url_allowlist": ["queue.fal.run"],
             "base_url": "https://api.fal.ai",
         }
     )
     fal_q = FalVideoProvider(fal_queue_only_cfg, cfg)
+    with pytest.raises(SecurityViolationError, match="base_url_allowlist"):
+        fal_q._api_base()
     prepped_fal = await fal_q.prepare_submission(
         VideoGenRequest(prompt="queue only", mode="t2v", duration_sec=5.0)
     )
@@ -2578,27 +2618,129 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
     finally:
         await c_jenca.aclose()
 
-    # 7. Arch-R2-#2: _acquire_download_slot_with_heartbeat refreshes lease while waiting for slot
+    # 7. Arch-R2-#2 & Round 3: event-driven download-slot heartbeat + Arch-R3-#4 no double release
     sem = asyncio.Semaphore(1)
     await sem.acquire()
     hb_ticks = [0]
+    second_tick_seen = asyncio.Event()
 
     async def _tick_lease() -> bool:
         hb_ticks[0] += 1
+        if hb_ticks[0] >= 2:
+            second_tick_seen.set()
         return True
 
-    async def _release_soon() -> None:
-        await asyncio.sleep(0.045)
+    async def _release_after_two_ticks() -> None:
+        await second_tick_seen.wait()
         sem.release()
 
-    rel_task = asyncio.create_task(_release_soon())
-    async with _acquire_download_slot_with_heartbeat(
-        sem, heartbeat_lease=_tick_lease, heartbeat_interval_s=0.01
-    ):
-        assert hb_ticks[0] >= 2
-    await rel_task
-    # Semaphore permit cleanly released back to 1
+    async with asyncio.timeout(2.0):
+        rel_task = asyncio.create_task(_release_after_two_ticks())
+        async with _acquire_download_slot_with_heartbeat(
+            sem, heartbeat_lease=_tick_lease, heartbeat_interval_s=0.005
+        ):
+            assert hb_ticks[0] >= 2
+        await rel_task
     assert sem.locked() is False
+
+    # Arch-R3-#4: simultaneous slot acquire + heartbeat failure releases permit ONCE (never 2x!)
+    sem_race = asyncio.Semaphore(1)
+    await sem_race.acquire()
+    release_calls = [0]
+    orig_release = sem_race.release
+
+    def _counting_release() -> None:
+        release_calls[0] += 1
+        orig_release()
+
+    monkeypatch.setattr(sem_race, "release", _counting_release)
+
+    async def _release_then_fail_hb() -> bool:
+        # Release the semaphore right before reporting lease loss so both tasks finish together
+        orig_release()
+        await asyncio.sleep(0)
+        return False
+
+    with pytest.raises(VideoDownloadError, match="lease lost"):
+        async with _acquire_download_slot_with_heartbeat(
+            sem_race, heartbeat_lease=_release_then_fail_hb, heartbeat_interval_s=0.001
+        ):
+            pass
+    assert release_calls[0] <= 1
+    assert sem_race._value == 1
+
+    # Round 3 Inline #7 & #8: parent cancellation during hb_task teardown propagates without publish
+    slot_hb_in_cleanup = asyncio.Event()
+    slot_hb_allow_exit = asyncio.Event()
+    slot_hb_ready = asyncio.Event()
+    sem_cancel = asyncio.Semaphore(1)
+    await sem_cancel.acquire()
+
+    async def _slow_cleanup_hb() -> bool:
+        slot_hb_ready.set()
+        try:
+            await asyncio.sleep(10.0)
+        finally:
+            slot_hb_in_cleanup.set()
+            await slot_hb_allow_exit.wait()
+        return True
+
+    yielded_cancelled = [False]
+
+    async def _run_slot_cancel() -> None:
+        async with _acquire_download_slot_with_heartbeat(
+            sem_cancel, heartbeat_lease=_slow_cleanup_hb, heartbeat_interval_s=0.0
+        ):
+            yielded_cancelled[0] = True
+
+    slot_cancel_task = asyncio.create_task(_run_slot_cancel())
+    await asyncio.wait_for(slot_hb_ready.wait(), timeout=2.0)
+    sem_cancel.release()
+    await asyncio.wait_for(slot_hb_in_cleanup.wait(), timeout=2.0)
+    slot_cancel_task.cancel()
+    slot_hb_allow_exit.set()
+    with pytest.raises(asyncio.CancelledError):
+        await slot_cancel_task
+    assert yielded_cancelled[0] is False
+    assert sem_cancel._value == 1
+
+    guard_target = tmp_path / "guard_cancel_target.mp4"
+    guard_target.write_bytes(b"original-untouched")
+    ghb_ready = asyncio.Event()
+    ghb_in_cleanup = asyncio.Event()
+    ghb_allow_exit = asyncio.Event()
+
+    async def _guard_slow_hb() -> bool:
+        ghb_ready.set()
+        try:
+            await asyncio.sleep(10.0)
+        finally:
+            ghb_in_cleanup.set()
+            await ghb_allow_exit.wait()
+        return True
+
+    class _SyncCdnTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await ghb_ready.wait()
+            return httpx.Response(200, content=mp4_bytes, headers={"Content-Type": "video/mp4"})
+
+    async def _run_guard_cancel() -> dict[str, Any]:
+        return await download_video_with_expiry_retry(
+            "https://cdn.example/clip.mp4",
+            guard_target,
+            resolver=lambda _h: ["93.184.216.34"],
+            transport=_SyncCdnTransport(),
+            heartbeat_lease=_guard_slow_hb,
+            heartbeat_interval_s=0.001,
+        )
+
+    guard_cancel_task = asyncio.create_task(_run_guard_cancel())
+    await asyncio.wait_for(ghb_in_cleanup.wait(), timeout=2.0)
+    guard_cancel_task.cancel()
+    ghb_allow_exit.set()
+    with pytest.raises(asyncio.CancelledError):
+        await guard_cancel_task
+    assert guard_target.read_bytes() == b"original-untouched"
 
     # 8. Inline #13 & Arch-R2-#1 + Arch-R2-#3: sidecar-free v1 staged clip blocks regeneration;
     #    lost reservation before prepare_submission blocks Jenca local upload inside bulkheads.jobs
@@ -2696,6 +2838,64 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
             assert prep_called[0] == 0
         finally:
             monkeypatch.setattr(container.ledger, "claim_reserved_dispatch", orig_claim)
+
+        # Round 3 Inline #9: pre-v2 RunPod workflow hash (`cfg: 7.0`) finds pre-v2 clip & blocks
+        from persiancraft.providers.video_gen.providers.runpod_comfy import (
+            compute_legacy_comfyui_workflow_hash_v1,
+            validate_comfyui_workflow_single_batch,
+        )
+
+        wf_float = {"1": {"class_type": "KSampler", "inputs": {"cfg": 7.0, "batch_size": 1}}}
+        v2_wf_hash = validate_comfyui_workflow_single_batch(wf_float)
+        v1_wf_hash = compute_legacy_comfyui_workflow_hash_v1(wf_float)
+        assert v2_wf_hash != v1_wf_hash  # JCS writes `7`, pre-v2 json.dumps writes `7.0`
+        rp_model = cat.providers["runpod_comfy"].default_model or "comfyui-wan22-l40s"
+        rp_req_float = VideoGenRequest(
+            prompt="runpod pre-v2 float cfg",
+            mode="t2v",
+            model_id=rp_model,
+            duration_sec=5.0,
+            aspect_ratio="9:16",
+            width=1080,
+            height=1920,
+            fps=30,
+            provider_params={"workflow": wf_float},
+        )
+        v1_rp_key, _ = compute_legacy_video_cas_key_v1(
+            provider="runpod_comfy",
+            model_id=rp_model,
+            req=rp_req_float,
+            workflow_hash=v1_wf_hash,
+        )
+        # Put an unverified pre-v2 CAS entry under the pre-JCS workflow hash key
+        container.video_cas.put_file(
+            v1_rp_key, src_mp4, ext="mp4", metadata={"provider": "runpod_comfy"}
+        )
+        with pytest.raises(RuntimeError, match="Unverified pre-v2 Video CAS entry"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "rp_pre_v2_float",
+                    "fps": 30,
+                    "resolution": [1080, 1920],
+                    "shots": [
+                        {
+                            "id": "s_rp_float",
+                            "duration_s": 5.0,
+                            "provider_id": "runpod_comfy",
+                            "model_id": rp_model,
+                            "prompt": "runpod pre-v2 float cfg",
+                            "provider_params": {"workflow": wf_float},
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-rp-pre-v2-float",
+                    output_dir=tmp_path / "out_rp_float",
+                    run_qa=False,
+                    allow_legacy_cas_regeneration=False,
+                ),
+            )
     finally:
         await container.aclose()
 

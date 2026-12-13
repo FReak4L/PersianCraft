@@ -75,6 +75,7 @@ from persiancraft.providers.video_gen.models import (
     VideoGenRequest,
 )
 from persiancraft.providers.video_gen.providers.runpod_comfy import (
+    compute_legacy_comfyui_workflow_hash_v1,
     validate_comfyui_workflow_single_batch,
 )
 from persiancraft.providers.video_gen.resilience import (
@@ -578,6 +579,18 @@ def _derive_shot_workflow_hash(shot: Mapping[str, Any], req: VideoGenRequest) ->
     return explicit
 
 
+def _derive_legacy_shot_workflow_hash_v1(
+    req: VideoGenRequest,
+    *,
+    v2_workflow_hash: str,
+) -> str:
+    """Derive pre-v2 (stdlib json.dumps) workflow hash for legacy v1 CAS & staging lookups."""
+    workflow = req.provider_params.get("workflow")
+    if isinstance(workflow, Mapping):
+        return compute_legacy_comfyui_workflow_hash_v1(workflow)
+    return v2_workflow_hash
+
+
 def _write_staged_sidecar_atomic(meta_path: Path, payload: Mapping[str, Any]) -> None:
     """Atomically write a staging `.meta.json` sidecar holding full CAS provenance metadata."""
     meta_path.parent.mkdir(parents=True, exist_ok=True)
@@ -657,51 +670,85 @@ async def _acquire_download_slot_with_heartbeat(
 
     acq_task: asyncio.Task[bool] = asyncio.create_task(semaphore.acquire())
     hb_task: asyncio.Task[None] = asyncio.create_task(_wait_heartbeat())
-    acquired = False
+    permit_held = False
+    acq_accounted = False
+
+    def _account_acq_once() -> None:
+        nonlocal permit_held, acq_accounted
+        if acq_accounted or not acq_task.done():
+            return
+        acq_accounted = True
+        if not acq_task.cancelled() and acq_task.exception() is None and bool(acq_task.result()):
+            permit_held = True
+
+    def _release_permit_once() -> None:
+        nonlocal permit_held
+        if permit_held:
+            permit_held = False
+            semaphore.release()
+
     try:
-        done, _ = await asyncio.wait(
-            {acq_task, hb_task},
-            return_when=asyncio.FIRST_COMPLETED,
-        )
-        if hb_task in done and not hb_task.cancelled():
-            hb_exc = hb_task.exception()
+        try:
+            done, _ = await asyncio.wait(
+                {acq_task, hb_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if hb_task in done and not hb_task.cancelled():
+                hb_exc = hb_task.exception()
+                if not acq_task.done():
+                    acq_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await acq_task
+                _account_acq_once()
+                _release_permit_once()
+                if hb_exc is not None:
+                    if isinstance(hb_exc, VideoDownloadError):
+                        raise hb_exc
+                    raise VideoDownloadError(
+                        "Download aborted: heartbeat lease error while waiting for download slot "
+                        f"({sanitize_exception_message(hb_exc)})"
+                    ) from hb_exc
+            else:
+                await acq_task
+                _account_acq_once()
+        except BaseException:
             if not acq_task.done():
                 acq_task.cancel()
-            with contextlib.suppress(BaseException):
-                acquired = bool(await acq_task)
-            if acquired:
-                semaphore.release()
-                acquired = False
-            if hb_exc is not None:
-                if isinstance(hb_exc, VideoDownloadError):
-                    raise hb_exc
-                raise VideoDownloadError(
-                    "Download aborted: heartbeat lease error while waiting for download slot "
-                    f"({sanitize_exception_message(hb_exc)})"
-                ) from hb_exc
-        else:
-            acquired = bool(await acq_task)
-    except BaseException:
-        if not acq_task.done():
-            acq_task.cancel()
-        with contextlib.suppress(BaseException):
-            if not acquired:
-                acquired = bool(await acq_task)
-        if acquired:
-            semaphore.release()
-            acquired = False
-        raise
+                with contextlib.suppress(BaseException):
+                    await acq_task
+            _account_acq_once()
+            _release_permit_once()
+            raise
+
+        # Stop heartbeat BEFORE yielding; propagate parent cancellation without swallowing it.
+        if not hb_task.done():
+            hb_task.cancel()
+        try:
+            await hb_task
+        except asyncio.CancelledError:
+            cur_task = asyncio.current_task()
+            if (not hb_task.cancelled()) or (cur_task is not None and cur_task.cancelling() > 0):
+                raise
+        except VideoDownloadError:
+            raise
+        except Exception as hb_exc:
+            raise VideoDownloadError(
+                "Download aborted: heartbeat lease error while waiting for download slot "
+                f"({sanitize_exception_message(hb_exc)})"
+            ) from hb_exc
+
+        yield
     finally:
         if not hb_task.done():
             hb_task.cancel()
-        with contextlib.suppress(BaseException):
-            await hb_task
-
-    try:
-        yield
-    finally:
-        if acquired:
-            semaphore.release()
+            with contextlib.suppress(BaseException):
+                await hb_task
+        if not acq_task.done():
+            acq_task.cancel()
+            with contextlib.suppress(BaseException):
+                await acq_task
+        _account_acq_once()
+        _release_permit_once()
 
 
 async def _recover_staged_clip_to_cas(
@@ -804,12 +851,16 @@ async def _pre_recover_settled_staged_clips(
             conditioning_sha256s=cand.conditioning_sha256s,
             workflow_hash=cand.workflow_hash,
         )
+        legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
+            cand.request,
+            v2_workflow_hash=cand.workflow_hash,
+        )
         legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
             provider=target_id,
             model_id=model_id,
             req=cand.request,
             conditioning_sha256s=cand.conditioning_sha256s,
-            workflow_hash=cand.workflow_hash,
+            workflow_hash=legacy_wf_hash,
         )
         v2_inputs = build_video_cas_input_fingerprint(cand.request)
         key_lock = container.video_cas.get_key_lock(paid_cas_key)
@@ -963,12 +1014,16 @@ async def materialize_shot_manifest_plates(
         shot_error: str | None = None
 
         # 1. Zero-cost Video CAS lookup (bypasses CreditLedger & kill-switch completely)
+        legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
+            req,
+            v2_workflow_hash=wf_hash,
+        )
         legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
             provider=adapter.config.id,
             model_id=resolved_model_id,
             req=req,
             conditioning_sha256s=cond_digests,
-            workflow_hash=wf_hash,
+            workflow_hash=legacy_wf_hash,
         )
         v2_inputs = build_video_cas_input_fingerprint(req)
         key_lock = container.video_cas.get_key_lock(effective_cas_key)

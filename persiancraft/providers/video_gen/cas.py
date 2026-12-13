@@ -286,6 +286,23 @@ def compute_legacy_video_cas_key_v1(
             duration_s_3dp=duration_s_3dp,
         )
     )
+    effective_wf_hash = str(workflow_hash)
+    raw_wf = req.provider_params.get("workflow")
+    if effective_wf_hash and isinstance(raw_wf, Mapping):
+        try:
+            jcs_wf_bytes = _jcs_canonicalize(dict(raw_wf)).encode("utf-8")
+            jcs_wf_hash = hashlib.sha256(jcs_wf_bytes).hexdigest()
+            if effective_wf_hash == jcs_wf_hash:
+                effective_wf_hash = hashlib.sha256(
+                    json.dumps(
+                        dict(raw_wf),
+                        sort_keys=True,
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                ).hexdigest()
+        except (TypeError, ValueError):
+            pass
     canonical_obj = {
         "provider": provider,
         "model_id": model_id,
@@ -298,7 +315,7 @@ def compute_legacy_video_cas_key_v1(
         "fps": int(req.fps),
         "duration_s_3dp": duration_s_3dp,
         "conditioning_sha256s": effective_conditioning,
-        "workflow_hash": str(workflow_hash),
+        "workflow_hash": effective_wf_hash,
     }
     raw = json.dumps(
         canonical_obj,

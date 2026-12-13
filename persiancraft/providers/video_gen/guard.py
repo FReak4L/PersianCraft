@@ -415,8 +415,21 @@ async def download_video_with_expiry_retry(
                     ) from hb_exc
             if not hb_task.done():
                 hb_task.cancel()
-            with contextlib.suppress(BaseException):
+            try:
                 await hb_task
+            except asyncio.CancelledError:
+                cur_task = asyncio.current_task()
+                if (not hb_task.cancelled()) or (
+                    cur_task is not None and cur_task.cancelling() > 0
+                ):
+                    raise
+            except VideoDownloadError:
+                raise
+            except Exception as hb_exc:
+                raise VideoDownloadError(
+                    "Download aborted: heartbeat lease error "
+                    f"({sanitize_exception_message(hb_exc)})"
+                ) from hb_exc
             dl_result = await dl_task
             os.replace(staged_dest, final_target)
             return {**dl_result, "path": final_target}

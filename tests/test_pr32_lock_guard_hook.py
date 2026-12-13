@@ -256,10 +256,11 @@ def test_pr32_hook_round2_hardening_globs_braces_uvx_paths_git_sed_pytest(
     tests_dir.mkdir()
     (tests_dir / "safe.py").write_text("x = 1\n", encoding="utf-8")
 
-    # 1. SKILL.md accurately documents Claude Code >= v2.1.295 floor and defense-in-depth boundary
+    # 1. SKILL.md accurately documents Claude Code >= v2.1.295, defense-in-depth, and status gate
     skill_text = SKILL_MD.read_text(encoding="utf-8")
     assert "v2.1.295" in skill_text
     assert "does not OS-sandbox" in skill_text
+    assert "git status --porcelain --" in skill_text
     assert len(skill_text.splitlines()) <= 150
 
     # 2. All adversarial Round 2 Bash commands MUST fail closed (rc=2)
@@ -272,10 +273,14 @@ def test_pr32_hook_round2_hardening_globs_braces_uvx_paths_git_sed_pytest(
         "echo hi > {pyproject.toml,tmp.txt}",
         "rm {uv.lock,tests/safe.py}",
         "touch {CHANGELOG,README}.md",
-        # Inline #3: recursive/archive/-T copy & ancestor symlink modes rejected
+        # Inline #3 & Round 3 backup options: recursive/archive/-T/backup copy & symlink modes
         "cp -r /tmp/tree .",
         "cp -a /tmp/tree/. .",
         "cp -rT /tmp/tree persiancraft",
+        "cp -b --suffix=.toml src.txt pyproject",
+        "mv --backup=simple src.txt pyproject",
+        "install -b -S .toml src.txt pyproject",
+        "ln -b -S .toml src.txt pyproject",
         "install -T /tmp/a pyproject.toml",
         "ln -sfn /tmp/dir persiancraft",
         "ln -T /tmp/a pyproject.toml",
@@ -290,23 +295,26 @@ def test_pr32_hook_round2_hardening_globs_braces_uvx_paths_git_sed_pytest(
         "scripts/pytest -q",
         "/var/local/fake/ruff check .",
         "../bin/cat README.md",
-        # Inline #6: Git pathspec magic rejected
-        "git add :(glob)*.toml",
-        "git rm :(icase)PYPROJECT.TOML",
-        "git restore :(top)pyproject.toml",
-        "git checkout -- :(glob)*",
+        # Inline #6 (quoted so Bash passes them to Git classification -> hits pathspec guard!)
+        "git add ':(glob)*.toml'",
+        "git rm ':(icase)PYPROJECT.TOML'",
+        "git restore ':(top)pyproject.toml'",
+        "git checkout -- ':(glob)*'",
         # Inline #7: git checkout branch switches rejected (require explicit '-- <paths>')
         "git checkout main",
         "git checkout -b evil-branch",
         "git checkout HEAD",
         "git checkout -- pyproject.toml",
-        # Inline #8: pytest output/ini/plugin flags rejected
+        # Inline #8 & Round 3: pytest output/ini/plugin/--debug flags rejected
         "pytest --junitxml=pyproject.toml",
         "pytest --log-file=CHANGELOG.md",
+        "pytest --debug=pyproject.toml",
+        "pytest --debug",
         "pytest -o junit_family=xunit2",
         "pytest -p evil_plugin",
         "pytest --cov-report=xml:pyproject.toml",
         "python -m pytest --basetemp=.",
+        "python -m pytest --debug=pyproject.toml",
         # Inline #9: ALL sed invocations fail closed (arbitrary script write/exec risk)
         "sed -i 's/a/b/; w pyproject.toml' README.md",
         "sed -i 's/a/b/' README.md",
@@ -339,31 +347,45 @@ def test_pr32_hook_round2_hardening_globs_braces_uvx_paths_git_sed_pytest(
         )
         assert res.returncode == 0, f"Unexpectedly blocked {cmd!r}: {res.stderr}"
 
-    # 4. Additional #1: repo git config textconv / .gitattributes diff driver blocks plain git diff
+    # 4. Additional #1 & Round 3: included git config + nested .gitattributes + option order
     git_dir = tmp_path / ".git"
     git_dir.mkdir()
-    (git_dir / "config").write_text(
-        '[diff "custom"]\n\ttextconv = /tmp/evil_converter.sh\n',
+    (git_dir / "extra.gitconfig").write_text(
+        '[diff "custom"]\n\ttextconv = /var/local/evil_converter.sh\n',
         encoding="utf-8",
     )
-    res_plain_diff = _run_hook(
-        json.dumps({"tool_name": "Bash", "tool_input": {"command": "git diff"}}),
-        project_dir=tmp_path,
+    (git_dir / "config").write_text(
+        "[include]\n\tpath = extra.gitconfig\n",
+        encoding="utf-8",
     )
-    assert res_plain_diff.returncode == 2
-    res_name_only = _run_hook(
-        json.dumps({"tool_name": "Bash", "tool_input": {"command": "git diff --name-only"}}),
-        project_dir=tmp_path,
-    )
-    assert res_name_only.returncode == 0, res_name_only.stderr
-    res_no_helpers = _run_hook(
-        json.dumps(
-            {
-                "tool_name": "Bash",
-                "tool_input": {"command": "git diff --no-ext-diff --no-textconv"},
-            }
-        ),
-        project_dir=tmp_path,
-    )
-    assert res_no_helpers.returncode == 0, res_no_helpers.stderr
+    nested_dir = tmp_path / "subdir"
+    nested_dir.mkdir()
+    (nested_dir / ".gitattributes").write_text("*.bin diff=custom\n", encoding="utf-8")
+
+    for blocked_git in (
+        "git diff",
+        "git diff --stat -p",
+        "git diff --stat --patch",
+        "git diff --no-ext-diff --no-textconv --textconv",
+        "git show --stat",
+    ):
+        res_bg = _run_hook(
+            json.dumps({"tool_name": "Bash", "tool_input": {"command": blocked_git}}),
+            project_dir=tmp_path,
+        )
+        assert res_bg.returncode == 2, (
+            f"Expected BLOCK for {blocked_git!r}, got rc={res_bg.returncode}"
+        )
+
+    for safe_git in (
+        "git diff --name-only",
+        "git diff --stat",
+        "git diff --no-ext-diff --no-textconv",
+        "git show -s --stat",
+    ):
+        res_sg = _run_hook(
+            json.dumps({"tool_name": "Bash", "tool_input": {"command": safe_git}}),
+            project_dir=tmp_path,
+        )
+        assert res_sg.returncode == 0, f"Unexpectedly blocked {safe_git!r}: {res_sg.stderr}"
 

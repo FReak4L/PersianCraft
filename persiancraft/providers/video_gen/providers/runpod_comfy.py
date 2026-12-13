@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -109,6 +110,17 @@ def validate_comfyui_workflow_single_batch(workflow: Mapping[str, Any]) -> str:
     except (TypeError, ValueError) as exc:
         raise SecurityViolationError(f"ComfyUI workflow is not canonical JSON: {exc}") from exc
     return hashlib.sha256(canonical).hexdigest()
+
+
+def compute_legacy_comfyui_workflow_hash_v1(workflow: Mapping[str, Any]) -> str:
+    """Compute pre-JCS workflow SHA-256 (stdlib json.dumps, e.g. `7.0`) for v1 CAS lookup."""
+    raw = json.dumps(
+        dict(workflow),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _conditioning_signature(

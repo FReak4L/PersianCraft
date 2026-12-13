@@ -47,7 +47,11 @@ _TRUSTED_SYSTEM_BIN_DIRS: frozenset[str] = frozenset({"/usr/bin", "/bin", "/usr/
 _TRUSTED_VENV_TOOLS: frozenset[str] = frozenset({"pytest", "python", "python3"})
 _UVX_TOOL_SPEC_RE = re.compile(r"^((?:ruff|ty|zizmor))(?:==[0-9A-Za-z._+-]+)?$", re.IGNORECASE)
 _GIT_DIFF_DRIVER_CONFIG_RE = re.compile(r"^\s*(?:textconv|external|command)\s*=", re.IGNORECASE)
+_GIT_INCLUDE_PATH_RE = re.compile(r"^\s*path\s*=\s*(.+)$", re.IGNORECASE)
 _GIT_ATTR_DIFF_RE = re.compile(r"(?:^|\s)diff=", re.IGNORECASE)
+_ATTR_WALK_SKIP_DIRS: frozenset[str] = frozenset(
+    {".git", ".venv", "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache"}
+)
 
 _STRICT_READONLY_PROGS: frozenset[str] = frozenset(
     {
@@ -189,14 +193,30 @@ def _resolve_trusted_program(prog: str) -> str | None:
     return None
 
 
-def _config_has_diff_driver_exec(config_path: Path) -> bool:
+def _config_has_diff_driver_exec(
+    config_path: Path,
+    *,
+    _visited: set[Path] | None = None,
+    _depth: int = 0,
+) -> bool:
+    if _depth > 8:
+        return True  # fail closed on deeply nested git config includes
     if not config_path.is_file():
         return False
     try:
-        text = config_path.read_text(encoding="utf-8", errors="ignore")
+        canonical = config_path.resolve()
+    except OSError:
+        return True
+    visited = _visited if _visited is not None else set()
+    if canonical in visited:
+        return False
+    visited.add(canonical)
+    try:
+        text = canonical.read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return True  # fail closed if repo git config is unreadable
     in_diff_section = False
+    in_include_section = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith(("#", ";")):
@@ -204,9 +224,26 @@ def _config_has_diff_driver_exec(config_path: Path) -> bool:
         if line.startswith("[") and line.endswith("]"):
             header = line[1:-1].strip().lower()
             in_diff_section = header == "diff" or header.startswith("diff ")
+            in_include_section = (
+                header == "include"
+                or header.startswith("include ")
+                or header.startswith("includeif ")
+            )
             continue
         if in_diff_section and _GIT_DIFF_DRIVER_CONFIG_RE.match(line):
             return True
+        if in_include_section:
+            inc_match = _GIT_INCLUDE_PATH_RE.match(line)
+            if inc_match is not None:
+                raw_inc = inc_match.group(1).strip().strip('"').strip("'")
+                if raw_inc:
+                    inc_path = Path(raw_inc).expanduser()
+                    if not inc_path.is_absolute():
+                        inc_path = canonical.parent / inc_path
+                    if _config_has_diff_driver_exec(
+                        inc_path, _visited=visited, _depth=_depth + 1
+                    ):
+                        return True
     return False
 
 
@@ -226,11 +263,25 @@ def _attributes_has_diff_driver(attr_path: Path) -> bool:
     return False
 
 
+def _repo_tree_has_gitattributes_diff_driver(root: Path) -> bool:
+    """Scan root and nested subdirectories for any `.gitattributes` selecting a diff driver."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in _ATTR_WALK_SKIP_DIRS]
+        if ".gitattributes" in filenames and _attributes_has_diff_driver(
+            Path(dirpath) / ".gitattributes"
+        ):
+            return True
+    return False
+
+
 def _git_repo_has_external_diff_or_textconv(root: Path) -> bool:
-    """Return True if env, .gitattributes, or repo git config enables textconv/ext-diff helpers."""
+    """Return True if env, any .gitattributes, or effective git config enables diff helpers."""
     if os.environ.get("GIT_EXTERNAL_DIFF"):
         return True
-    if _attributes_has_diff_driver(root / ".gitattributes"):
+    env_cfg = os.environ.get("GIT_CONFIG_PARAMETERS", "")
+    if any(k in env_cfg.lower() for k in ("textconv", "diff.", "external")):
+        return True
+    if _repo_tree_has_gitattributes_diff_driver(root):
         return True
     git_dirs: list[Path] = []
     dot_git = root / ".git"
@@ -264,6 +315,59 @@ def _git_repo_has_external_diff_or_textconv(root: Path) -> bool:
             return True
         if _attributes_has_diff_driver(gd / "info" / "attributes"):
             return True
+    # Also inspect user/global git config if explicitly overridden via GIT_CONFIG_GLOBAL
+    global_cfg = os.environ.get("GIT_CONFIG_GLOBAL", "").strip()
+    return bool(global_cfg and _config_has_diff_driver_exec(Path(global_cfg).expanduser()))
+
+
+def _git_diff_helpers_safe(subcmd: str, subargs: list[str]) -> bool:
+    """Return True iff git diff/show/log options provably disable ext-diff & textconv."""
+    opts = subargs[: subargs.index("--")] if "--" in subargs else subargs
+    ext_diff_disabled = False
+    textconv_disabled = False
+    has_summary_only = False
+    has_patch_output = False
+    summary_flags = {"--name-only", "--name-status", "--stat", "--numstat", "--shortstat"}
+    patch_flags = {
+        "-p",
+        "-u",
+        "--patch",
+        "--patch-with-raw",
+        "--patch-with-stat",
+        "--raw",
+        "-c",
+        "--cc",
+        "-m",
+        "--word-diff",
+        "--color-words",
+    }
+    for tok in opts:
+        low = tok.lower()
+        if low == "--no-ext-diff":
+            ext_diff_disabled = True
+        elif low == "--ext-diff":
+            ext_diff_disabled = False
+        elif low == "--no-textconv":
+            textconv_disabled = True
+        elif low == "--textconv":
+            textconv_disabled = False
+        elif low in summary_flags or low.startswith("--stat="):
+            has_summary_only = True
+        elif (
+            low in patch_flags
+            or low.startswith(("--patch-", "--word-diff=", "--color-words=", "-u", "--unified"))
+            or (
+                tok.startswith("-")
+                and not tok.startswith("--")
+                and len(tok) > 1
+                and any(ch in tok[1:] for ch in ("p", "u", "U"))
+            )
+        ):
+            has_patch_output = True
+    if ext_diff_disabled and textconv_disabled:
+        return True
+    if has_summary_only and not has_patch_output:
+        return subcmd != "show" or any(t in {"-s", "--no-patch"} for t in opts)
     return False
 
 
@@ -277,6 +381,7 @@ def _is_safe_pytest_args(args: list[str]) -> bool:
         "--result-log",
         "--log-file",
         "--basetemp",
+        "--debug",
         "-p",
         "-c",
         "--rootdir",
@@ -290,6 +395,7 @@ def _is_safe_pytest_args(args: list[str]) -> bool:
         "--result-log=",
         "--log-file=",
         "--basetemp=",
+        "--debug=",
         "--rootdir=",
         "--confcutdir=",
         "--cov-config=",
@@ -590,6 +696,25 @@ def _has_forbidden_copy_mode_flags(args: list[str]) -> bool:
     return False
 
 
+def _has_forbidden_backup_flags(args: list[str]) -> bool:
+    """Return True if mv/cp/ln/install args request backup files (-b/--backup/-S/--suffix)."""
+    for tok in args:
+        if tok == "--":
+            break
+        if (
+            tok in {"-b", "-S", "--backup", "--suffix"}
+            or tok.startswith(("--backup=", "--suffix="))
+            or (
+                tok.startswith("-")
+                and not tok.startswith("--")
+                and len(tok) > 1
+                and any(ch in tok[1:] for ch in ("b", "S"))
+            )
+        ):
+            return True
+    return False
+
+
 def _is_safe_uvx_check(args: list[str]) -> bool:
     idx = 0
     while idx < len(args) and args[idx].startswith("-"):
@@ -698,15 +823,11 @@ def _bash_targets_locked_file(command: str, *, cwd: Path, root: Path) -> str | N
             if (
                 subcmd in {"diff", "show", "log"}
                 and _git_repo_has_external_diff_or_textconv(root)
-                and not any(
-                    a in {"--name-only", "--name-status", "--stat", "--numstat", "--shortstat"}
-                    for a in subargs
-                )
-                and not ("--no-ext-diff" in subargs and "--no-textconv" in subargs)
+                and not _git_diff_helpers_safe(subcmd, subargs)
             ):
                 return (
                     f"git {subcmd} blocked: repo configures diff driver/textconv; "
-                    "pass --no-ext-diff --no-textconv or --name-only"
+                    "pass --no-ext-diff --no-textconv (without re-enabling) or summary-only flags"
                 )
             return None
         if has_redirection:
@@ -857,6 +978,11 @@ def _bash_targets_locked_file(command: str, *, cwd: Path, root: Path) -> str | N
         return None
 
     if prog_name in {"mv", "cp", "ln", "install"}:
+        if _has_forbidden_backup_flags(args):
+            return (
+                f"{prog_name} backup options (-b/--backup/-S/--suffix) cannot be statically "
+                "verified against PR #32 lock"
+            )
         if prog_name in {"cp", "install", "ln"} and _has_forbidden_copy_mode_flags(args):
             return (
                 f"{prog_name} recursive/archive/no-target-directory mode cannot be statically "

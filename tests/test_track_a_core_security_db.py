@@ -1500,11 +1500,15 @@ async def test_round2_dns_no_deadlock_trailing_dot_retired_cache_and_empty_idem_
             security_mod._resolve_default_dns_async("retired.example", 443)
         )
         assert await asyncio.to_thread(entered.wait, 1.5)
+        with security_mod._DNS_CACHE_LOCK:
+            retired_entry = security_mod._DNS_INFLIGHT.get(("retired.example", 443))
+        assert retired_entry is not None and retired_entry.exec_future is not None
+        retired_exec_fut = retired_entry.exec_future
         security_mod.shutdown_dns_executor(wait=False)
         with pytest.raises(RuntimeError, match="shut down"):
             await inflight_task
         release.set()
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(asyncio.wrap_future(retired_exec_fut), timeout=2.0)
         with security_mod._DNS_CACHE_LOCK:
             assert ("retired.example", 443) not in security_mod._DNS_CACHE
     finally:
