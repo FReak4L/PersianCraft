@@ -202,13 +202,24 @@ class FfmpegTwoPassAudioMaster:
             start_s = float(win.get("start_ms", 0)) / 1000.0
             end_ms = win.get("end_ms")
             duck_db = float(win.get("duck_db", -6.0))
+            gain_lin = math.pow(10.0, duck_db / 20.0)
             if end_ms is not None:
                 end_s = float(end_ms) / 1000.0
-                filters.append(
-                    f"volume=enable='between(t,{start_s:.3f},{end_s:.3f})':volume={duck_db:g}dB"
+                ramp_s = min(0.050, max(0.001, (end_s - start_s) * 0.5))
+                expr = (
+                    f"if(between(t,{start_s:.3f},{end_s:.3f}),"
+                    f"1-(1-{gain_lin:.6f})*min(clip((t-{start_s:.3f})/{ramp_s:.3f},0,1),"
+                    f"clip(({end_s:.3f}-t)/{ramp_s:.3f},0,1)),"
+                    "1)"
                 )
+                filters.append(f"volume='{expr}':eval=frame")
             else:
-                filters.append(f"volume=enable='gte(t,{start_s:.3f})':volume={duck_db:g}dB")
+                expr = (
+                    f"if(gte(t,{start_s:.3f}),"
+                    f"1-(1-{gain_lin:.6f})*clip((t-{start_s:.3f})/0.050,0,1),"
+                    "1)"
+                )
+                filters.append(f"volume='{expr}':eval=frame")
         return filters
 
     def _build_loudnorm_filter(
@@ -223,6 +234,8 @@ class FfmpegTwoPassAudioMaster:
         target_i = _format_lufs(spec.audio_config.target_lufs)
         lra_str = _format_lufs(lra)
         raw_tp = spec.extensions.get("true_peak_dbtp")
+        if raw_tp is None:
+            raw_tp = getattr(spec.audio_config, "target_true_peak", None)
         if raw_tp is None:
             raw_tp = self.manifest.config.get("true_peak_dbtp")
         if raw_tp is None:
@@ -263,11 +276,13 @@ class FfmpegTwoPassAudioMaster:
         *,
         ad_duck_windows: list[dict[str, Any]] | None = None,
         has_bgm: bool = False,
+        has_sfx: bool = False,
         measured_loudnorm: dict[str, float] | None = None,
         use_librubberband: bool = False,
         lra: float | None = None,
         dual_mono: bool | None = None,
         print_format_json: bool = False,
+        min_duration_s: float | None = None,
         smart_pacing: bool = False,
         smart_pacing_max_silence_ms: int = 450,
         smart_pacing_threshold_db: float = -42.0,
@@ -318,32 +333,78 @@ class FfmpegTwoPassAudioMaster:
             print_format_json=print_format_json,
         )
 
+        pad_tail = (
+            [f"apad=whole_dur={float(min_duration_s):.3f}"]
+            if (
+                not print_format_json
+                and min_duration_s is not None
+                and float(min_duration_s) > 0.0
+            )
+            else []
+        )
         output_tail = [] if print_format_json else ["aformat=sample_fmts=s32", "aresample=48000"]
-        if not has_bgm:
+        limiter_filter = "alimiter=limit=0.891:attack=5:release=50:level=disabled"
+
+        if not has_bgm and not has_sfx:
             return [
                 *voice_chain,
                 *ad_duck_filters,
                 loudnorm_filter,
+                limiter_filter,
+                *pad_tail,
                 *output_tail,
             ]
 
+        stem_norm = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+        if not has_bgm and has_sfx:
+            voice_seg = f"[0:a]{','.join(voice_chain)},{stem_norm}[v_mix]"
+            sfx_seg = f"[1:a]{stem_norm}[sfx]"
+            post_mix = [
+                "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
+                *ad_duck_filters,
+                loudnorm_filter,
+                limiter_filter,
+                *pad_tail,
+                *output_tail,
+            ]
+            mix_seg = f"[v_mix][sfx]{','.join(post_mix)}[out]"
+            return [voice_seg, sfx_seg, mix_seg]
+
         # Multi-input -filter_complex graph with explicit pads:
         # split processed voice into sidechain trigger [v_sc] and mix bus [v_mix],
-        # duck BGM [1:a] against [v_sc] with -14 dB bed attenuation, then mix + loudnorm -> [out].
+        # duck BGM [1:a] against [v_sc] with 3 kHz vocal pocket & -14 dB bed, then mix -> [out].
         ratio = max(2.0, min(12.0, abs(ac.duck_db) / 3.0))
-        voice_seg = f"[0:a]{','.join(voice_chain)},asplit=2[v_sc][v_mix]"
+        voice_seg = f"[0:a]{','.join(voice_chain)},{stem_norm},asplit=2[v_sc][v_mix]"
         bgm_seg = (
             f"[1:a][v_sc]sidechaincompress=detection=rms:threshold=0.04:ratio={ratio:.1f}"
-            ":knee=4:attack=20:release=300:makeup=1,volume=-14dB[bgm]"
+            ":knee=4:attack=20:release=300:makeup=1,"
+            "equalizer=f=3000:t=q:w=1.0:g=-3.0,"
+            f"{stem_norm},"
+            "volume=-14dB[bgm]"
         )
+        if not has_sfx:
+            post_mix = [
+                "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
+                *ad_duck_filters,
+                loudnorm_filter,
+                limiter_filter,
+                *pad_tail,
+                *output_tail,
+            ]
+            mix_seg = f"[v_mix][bgm]{','.join(post_mix)}[out]"
+            return [voice_seg, bgm_seg, mix_seg]
+
+        sfx_seg = f"[2:a]{stem_norm}[sfx]"
         post_mix = [
-            "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
+            "amix=inputs=3:duration=first:normalize=0:dropout_transition=0",
             *ad_duck_filters,
             loudnorm_filter,
+            limiter_filter,
+            *pad_tail,
             *output_tail,
         ]
-        mix_seg = f"[v_mix][bgm]{','.join(post_mix)}[out]"
-        return [voice_seg, bgm_seg, mix_seg]
+        mix_seg = f"[v_mix][bgm][sfx]{','.join(post_mix)}[out]"
+        return [voice_seg, bgm_seg, sfx_seg, mix_seg]
 
     def build_master_filtergraph(
         self,
@@ -351,18 +412,22 @@ class FfmpegTwoPassAudioMaster:
         *,
         ad_duck_windows: list[dict[str, Any]] | None = None,
         has_bgm: bool = False,
+        has_sfx: bool = False,
         use_librubberband: bool = False,
+        min_duration_s: float | None = None,
         smart_pacing: bool = False,
         smart_pacing_max_silence_ms: int = 450,
         smart_pacing_threshold_db: float = -42.0,
         smart_pacing_leave_silence_ms: int = 120,
     ) -> list[str]:
-        """Build FFmpeg audio filter stages (linear -af if has_bgm=False, else -filter_complex)."""
+        """Build FFmpeg audio filter stages (linear -af if solo voice, else -filter_complex)."""
         return self._build_filter_stages(
             spec,
             ad_duck_windows=ad_duck_windows,
             has_bgm=has_bgm,
+            has_sfx=has_sfx,
             use_librubberband=use_librubberband,
+            min_duration_s=min_duration_s,
             smart_pacing=smart_pacing,
             smart_pacing_max_silence_ms=smart_pacing_max_silence_ms,
             smart_pacing_threshold_db=smart_pacing_threshold_db,
@@ -375,6 +440,7 @@ class FfmpegTwoPassAudioMaster:
         spec: ProjectSpecV1,
         *,
         bgm_path: Path | None = None,
+        sfx_path: Path | None = None,
         ad_duck_windows: list[dict[str, Any]] | None = None,
         use_librubberband: bool = False,
         smart_pacing: bool = False,
@@ -384,10 +450,12 @@ class FfmpegTwoPassAudioMaster:
     ) -> list[str]:
         """Build shell=False FFmpeg Pass 1 analysis args outputting loudnorm JSON to stderr."""
         has_bgm = bgm_path is not None
+        has_sfx = sfx_path is not None
         stages = self._build_filter_stages(
             spec,
             ad_duck_windows=ad_duck_windows,
             has_bgm=has_bgm,
+            has_sfx=has_sfx,
             measured_loudnorm=None,
             use_librubberband=use_librubberband,
             lra=None,
@@ -409,12 +477,13 @@ class FfmpegTwoPassAudioMaster:
                     "-1",
                     "-i",
                     str(bgm_path),
-                    "-filter_complex",
-                    ";".join(stages),
-                    "-map",
-                    "[out]",
                 ]
             )
+        if sfx_path is not None:
+            args.extend(["-protocol_whitelist", "file,pipe", "-i", str(sfx_path)])
+
+        if has_bgm or has_sfx:
+            args.extend(["-filter_complex", ";".join(stages), "-map", "[out]"])
         else:
             args.extend(["-af", ",".join(stages)])
 
@@ -428,9 +497,11 @@ class FfmpegTwoPassAudioMaster:
         spec: ProjectSpecV1,
         *,
         bgm_path: Path | None = None,
+        sfx_path: Path | None = None,
         measured_loudnorm: dict[str, float] | None = None,
         ad_duck_windows: list[dict[str, Any]] | None = None,
         use_librubberband: bool = False,
+        min_duration_s: float | None = None,
         smart_pacing: bool = False,
         smart_pacing_max_silence_ms: int = 450,
         smart_pacing_threshold_db: float = -42.0,
@@ -438,12 +509,15 @@ class FfmpegTwoPassAudioMaster:
     ) -> list[str]:
         """Build shell=False FFmpeg args for pass-1 analysis or pass-2 linear mastering."""
         has_bgm = bgm_path is not None
+        has_sfx = sfx_path is not None
         stages = self._build_filter_stages(
             spec,
             ad_duck_windows=ad_duck_windows,
             has_bgm=has_bgm,
+            has_sfx=has_sfx,
             measured_loudnorm=measured_loudnorm,
             use_librubberband=use_librubberband,
+            min_duration_s=min_duration_s,
             smart_pacing=smart_pacing,
             smart_pacing_max_silence_ms=smart_pacing_max_silence_ms,
             smart_pacing_threshold_db=smart_pacing_threshold_db,
@@ -460,12 +534,13 @@ class FfmpegTwoPassAudioMaster:
                     "-1",
                     "-i",
                     str(bgm_path),
-                    "-filter_complex",
-                    ";".join(stages),
-                    "-map",
-                    "[out]",
                 ]
             )
+        if sfx_path is not None:
+            args.extend(["-protocol_whitelist", "file,pipe", "-i", str(sfx_path)])
+
+        if has_bgm or has_sfx:
+            args.extend(["-filter_complex", ";".join(stages), "-map", "[out]"])
         else:
             args.extend(["-af", ",".join(stages)])
 

@@ -7,9 +7,13 @@ import importlib
 import re
 import secrets
 import string
+import xml.etree.ElementTree as ET
 from collections import Counter
 from pathlib import Path
 from typing import Any
+
+from defusedxml import DefusedXmlException
+from defusedxml import ElementTree as DefusedET
 
 from persiancraft.core.persian import (
     _COMBINED_TAG_RE,
@@ -39,6 +43,12 @@ try:  # Optional ONNX runtime for persian-g2p-tiny
     _ort_mod = importlib.import_module("onnxruntime")
 except Exception:  # pragma: no cover - optional dependency
     _ort_mod = None
+
+_np_mod: Any = None
+try:  # Optional NumPy for ONNX runtime tensors
+    _np_mod = importlib.import_module("numpy")
+except Exception:  # pragma: no cover - optional dependency
+    _np_mod = None
 
 KASRA = "\u0650"
 FATHA = "\u064e"
@@ -974,28 +984,131 @@ class PersianG2pTinyAdapter:
         self,
         model_path: Path | str | None = None,
         *,
+        encoder_path: Path | str | None = None,
+        decoder_path: Path | str | None = None,
         use_onnx: bool = True,
         ort_module: Any = None,
     ) -> None:
         self.model_path = Path(model_path) if model_path is not None else None
+        self.encoder_path = Path(encoder_path) if encoder_path is not None else None
+        self.decoder_path = Path(decoder_path) if decoder_path is not None else None
+        if (
+            self.encoder_path is None
+            and self.decoder_path is None
+            and self.model_path is not None
+            and self.model_path.is_dir()
+        ):
+            self.encoder_path = self.model_path / "g2p_encoder.onnx"
+            self.decoder_path = self.model_path / "g2p_decoder.onnx"
+
         self._ort = ort_module if ort_module is not None else _ort_mod
         self.session: Any = None
+        self.encoder_session: Any = None
+        self.decoder_session: Any = None
         self.session_options: Any = None
         self.backend: str = "pure_python"
 
+        if use_onnx and self._ort is not None:
+            if (
+                self.encoder_path is not None
+                and self.decoder_path is not None
+                and self.encoder_path.is_file()
+                and self.decoder_path.is_file()
+            ):
+                self.session_options = create_onnx_session_options(self._ort)
+                self.encoder_session = self._ort.InferenceSession(
+                    str(self.encoder_path),
+                    sess_options=self.session_options,
+                    providers=["CPUExecutionProvider"],
+                )
+                self.decoder_session = self._ort.InferenceSession(
+                    str(self.decoder_path),
+                    sess_options=self.session_options,
+                    providers=["CPUExecutionProvider"],
+                )
+                self.backend = "onnx_2graph"
+            elif self.model_path is not None and self.model_path.is_file():
+                self.session_options = create_onnx_session_options(self._ort)
+                self.session = self._ort.InferenceSession(
+                    str(self.model_path),
+                    sess_options=self.session_options,
+                    providers=["CPUExecutionProvider"],
+                )
+                self.backend = "onnx"
+
+    def _as_int64_batch(self, rows: list[list[int]]) -> Any:
+        if _np_mod is not None:
+            return _np_mod.asarray(rows, dtype=_np_mod.int64)
+        return rows
+
+    def predict_phonemes_onnx(
+        self,
+        text: str,
+        *,
+        max_length: int = 128,
+    ) -> str | None:
+        """Run greedy ByT5 2-graph encoder+decoder ONNX phoneme inference, or None."""
         if (
-            use_onnx
-            and self.model_path is not None
-            and self.model_path.is_file()
-            and self._ort is not None
+            self.backend != "onnx_2graph"
+            or self.encoder_session is None
+            or self.decoder_session is None
         ):
-            self.session_options = create_onnx_session_options(self._ort)
-            self.session = self._ort.InferenceSession(
-                str(self.model_path),
-                sess_options=self.session_options,
-                providers=["CPUExecutionProvider"],
-            )
-            self.backend = "onnx"
+            return None
+        if not text or not text.strip():
+            return ""
+
+        enc_tokens = [b + 3 for b in text.encode("utf-8")] + [2]
+        enc_input_names = {
+            getattr(inp, "name", "") for inp in self.encoder_session.get_inputs()
+        }
+        enc_feeds: dict[str, Any] = {}
+        enc_id_key = "input_ids" if "input_ids" in enc_input_names else next(
+            (n for n in enc_input_names if n), "input_ids"
+        )
+        enc_feeds[enc_id_key] = self._as_int64_batch([enc_tokens])
+        if "attention_mask" in enc_input_names:
+            enc_feeds["attention_mask"] = self._as_int64_batch([[1] * len(enc_tokens)])
+
+        enc_outputs = self.encoder_session.run(None, enc_feeds)
+        enc_hidden = enc_outputs[0]
+
+        dec_input_names = {
+            getattr(inp, "name", "") for inp in self.decoder_session.get_inputs()
+        }
+        dec_id_key = (
+            "decoder_input_ids" if "decoder_input_ids" in dec_input_names else "input_ids"
+        )
+        hidden_key = (
+            "encoder_hidden_states"
+            if "encoder_hidden_states" in dec_input_names
+            else "encoder_outputs"
+        )
+
+        dec_ids = [0]
+        for _ in range(max(1, int(max_length))):
+            dec_feeds: dict[str, Any] = {
+                dec_id_key: self._as_int64_batch([dec_ids]),
+                hidden_key: enc_hidden,
+            }
+            if "encoder_attention_mask" in dec_input_names:
+                dec_feeds["encoder_attention_mask"] = self._as_int64_batch(
+                    [[1] * len(enc_tokens)]
+                )
+            dec_outputs = self.decoder_session.run(None, dec_feeds)
+            logits_root = dec_outputs[0]
+            step_logits = logits_root[0]
+            if getattr(step_logits, "ndim", 1) == 2 or (
+                len(step_logits) > 0 and hasattr(step_logits[0], "__len__")
+            ):
+                step_logits = step_logits[-1]
+
+            best_id = max(range(len(step_logits)), key=lambda idx: float(step_logits[idx]))
+            if best_id == 2:
+                break
+            dec_ids.append(best_id)
+
+        out_bytes = bytes(tid - 3 for tid in dec_ids[1:] if 3 <= tid <= 258)
+        return out_bytes.decode("utf-8", errors="replace")
 
     def detect_ambiguous_homographs(
         self,
@@ -1813,3 +1926,71 @@ class PersianTextPipeline:
             "display_mutated_by_verbalizer": False,
         }
         return prepared_display, prepared_tts, report
+
+
+def _xml_local_tag(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def parse_pls_lexicon(source: str | Path | bytes) -> list[dict[str, str]]:
+    """Parse W3C PLS XML (XXE/DTD blocked via defusedxml) into ElevenLabs pronunciation rules."""
+    if isinstance(source, Path):
+        raw_xml: str | bytes = source.read_text(encoding="utf-8")
+    elif isinstance(source, bytes | str):
+        raw_xml = source
+    else:
+        raise ValueError(f"Unsupported PLS lexicon source type: {type(source).__name__}")
+
+    try:
+        root = DefusedET.fromstring(
+            raw_xml, forbid_dtd=True, forbid_entities=True, forbid_external=True
+        )
+    except (DefusedXmlException, ET.ParseError, ValueError) as exc:
+        raise ValueError(f"Unsafe or malformed PLS XML lexicon: {exc}") from exc
+
+    if _xml_local_tag(root.tag) != "lexicon":
+        raise ValueError(f"Expected root <lexicon> element, got <{_xml_local_tag(root.tag)}>")
+
+    default_alphabet = str(root.attrib.get("alphabet") or "ipa").strip() or "ipa"
+    entries: list[dict[str, str]] = []
+
+    for child in root:
+        if _xml_local_tag(child.tag) != "lexeme":
+            continue
+        graphemes: list[str] = []
+        aliases: list[str] = []
+        phonemes: list[tuple[str, str]] = []
+
+        for sub in child:
+            tag_name = _xml_local_tag(sub.tag)
+            text_val = (sub.text or "").strip()
+            if not text_val:
+                continue
+            if tag_name == "grapheme":
+                graphemes.append(text_val)
+            elif tag_name == "alias":
+                aliases.append(text_val)
+            elif tag_name == "phoneme":
+                alphabet = str(sub.attrib.get("alphabet") or default_alphabet).strip() or "ipa"
+                phonemes.append((text_val, alphabet))
+
+        for term in graphemes:
+            for alias_val in aliases:
+                entries.append(
+                    {
+                        "term": term,
+                        "rule_type": "alias",
+                        "replacement": alias_val,
+                    }
+                )
+            for phoneme_val, alphabet in phonemes:
+                entries.append(
+                    {
+                        "term": term,
+                        "rule_type": "phoneme",
+                        "replacement": phoneme_val,
+                        "alphabet": alphabet,
+                    }
+                )
+
+    return entries

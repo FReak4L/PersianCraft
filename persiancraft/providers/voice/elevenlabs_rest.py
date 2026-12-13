@@ -6,12 +6,16 @@ import asyncio
 import base64
 import contextvars
 import ipaddress
+import json
+import os
 import re
+import tempfile
 import time
 import urllib.parse
 import weakref
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -20,6 +24,7 @@ from persiancraft.core.cas import clamp_v3_stability
 from persiancraft.core.domain import AudioBlockSpec, AudioConfigSpec, PluginKind, PluginManifest
 from persiancraft.core.ledger import ELEVENLABS_MODEL_RATES, estimate_tts_credits
 from persiancraft.core.persian import strip_audio_tags
+from persiancraft.core.security import register_runtime_secret
 from persiancraft.core.settings import Settings
 
 _STITCHING_SUPPORTED_MODELS = frozenset(
@@ -502,7 +507,98 @@ class ElevenLabsRestVoiceProvider:
         resolved = api_key if api_key is not None else self._settings.get_elevenlabs_api_key()
         if not resolved or not resolved.strip():
             raise ValueError("ElevenLabs API key is required for cloud TTS synthesis")
-        return resolved.strip()
+        cleaned = resolved.strip()
+        register_runtime_secret(cleaned)
+        return cleaned
+
+    @staticmethod
+    def _write_json_atomic_0600(path: Path, payload: Mapping[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}_", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_str)
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(dict(payload), fh, ensure_ascii=False, indent=2)
+            os.chmod(tmp_path, 0o600)
+            os.replace(tmp_path, path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    async def _build_auth_headers(
+        self,
+        api_key: str | None = None,
+        *,
+        client: httpx.AsyncClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> dict[str, str]:
+        raw_key = api_key if api_key is not None else self._settings.get_elevenlabs_api_key()
+        if raw_key and raw_key.strip():
+            cleaned = raw_key.strip()
+            register_runtime_secret(cleaned)
+            return {"xi-api-key": cleaned}
+
+        oauth_path = self._settings.elevenlabs_oauth_token_path
+        if oauth_path is not None and oauth_path.is_file():
+            token_data = json.loads(oauth_path.read_text(encoding="utf-8"))
+            if not isinstance(token_data, dict):
+                raise ValueError("Invalid OAuth token file format: expected JSON object")
+
+            access_token = str(token_data.get("access_token") or "").strip()
+            refresh_token = str(token_data.get("refresh_token") or "").strip()
+            if access_token:
+                register_runtime_secret(access_token)
+            if refresh_token:
+                register_runtime_secret(refresh_token)
+
+            expires_at_raw = token_data.get("expires_at")
+            expires_at = float(expires_at_raw) if expires_at_raw is not None else 0.0
+            needs_refresh = not access_token or (
+                expires_at > 0 and expires_at <= time.time() + 60.0
+            )
+            if needs_refresh and refresh_token:
+                token_url = str(token_data.get("token_url") or "").strip()
+                if not token_url.lower().startswith("https://"):
+                    raise ValueError("ElevenLabs OAuth token_url must use https://")
+                form_data: dict[str, str] = {
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                }
+                client_id = str(token_data.get("client_id") or "").strip()
+                if client_id:
+                    form_data["client_id"] = client_id
+
+                active_client = None if transport is not None else self._get_reusable_client(client)
+                if active_client is not None:
+                    resp = await active_client.post(token_url, data=form_data)
+                else:
+                    async with httpx.AsyncClient(
+                        timeout=30.0, transport=transport
+                    ) as owned_client:
+                        resp = await owned_client.post(token_url, data=form_data)
+                resp.raise_for_status()
+                refreshed = resp.json()
+                new_access = str(refreshed.get("access_token") or "").strip()
+                if not new_access:
+                    raise ValueError("ElevenLabs OAuth refresh response missing 'access_token'")
+                register_runtime_secret(new_access)
+                access_token = new_access
+                updated_data = dict(token_data)
+                updated_data["access_token"] = new_access
+                new_refresh = str(refreshed.get("refresh_token") or "").strip()
+                if new_refresh:
+                    register_runtime_secret(new_refresh)
+                    updated_data["refresh_token"] = new_refresh
+                expires_in = int(refreshed.get("expires_in") or 3600)
+                updated_data["expires_at"] = int(time.time()) + expires_in
+                self._write_json_atomic_0600(oauth_path, updated_data)
+
+            if access_token:
+                return {"Authorization": f"Bearer {access_token}"}
+
+        raise ValueError("ElevenLabs API key or OAuth token is required for cloud synthesis")
 
     def build_tts_url(
         self,
@@ -650,7 +746,7 @@ class ElevenLabsRestVoiceProvider:
             if previous_request_ids:
                 cleaned_prev = [rid for rid in previous_request_ids if rid]
                 if cleaned_prev:
-                    payload["previous_request_ids"] = cleaned_prev[:3]
+                    payload["previous_request_ids"] = cleaned_prev[-3:]
             if next_request_ids:
                 cleaned_next = [rid for rid in next_request_ids if rid]
                 if cleaned_next:
@@ -698,6 +794,48 @@ class ElevenLabsRestVoiceProvider:
         if duration_seconds is not None:
             payload["duration_seconds"] = float(duration_seconds)
         return payload
+
+    async def generate_sfx(
+        self,
+        prompt: str,
+        *,
+        duration_seconds: float | None = 1.5,
+        loop: bool = False,
+        prompt_influence: float = 0.4,
+        output_format: str = "pcm_48000",
+        api_key: str | None = None,
+        client: httpx.AsyncClient | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> bytes:
+        """Synthesize a custom SFX clip via POST /v1/sound-generation."""
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        quoted_fmt = urllib.parse.quote(output_format.strip(), safe="")
+        url = f"{base_url}/v1/sound-generation?output_format={quoted_fmt}"
+        payload = self.build_sfx_payload(
+            prompt,
+            duration_seconds=duration_seconds,
+            loop=loop,
+            prompt_influence=prompt_influence,
+        )
+        auth_headers = await self._build_auth_headers(
+            api_key, client=client, transport=transport
+        )
+        headers = {
+            **auth_headers,
+            "Content-Type": "application/json",
+            "Accept": "audio/*",
+        }
+        active_client = None if transport is not None else self._get_reusable_client(client)
+        async with hold_product_semaphore("sfx"):
+            if active_client is not None:
+                resp = await active_client.post(url, json=payload, headers=headers)
+            else:
+                async with httpx.AsyncClient(
+                    timeout=60.0, transport=transport
+                ) as owned_client:
+                    resp = await owned_client.post(url, json=payload, headers=headers)
+        resp.raise_for_status()
+        return bytes(resp.content)
 
     async def fetch_audio_effects_catalog(
         self,
@@ -816,11 +954,11 @@ class ElevenLabsRestVoiceProvider:
     ) -> dict[str, Any]:
         """Push DB pronunciation rules via POST /v1/pronunciation-dictionaries/add-from-rules."""
         payload = self.build_pronunciation_rules_payload(name, entries, description=description)
-        resolved_key = self._resolve_api_key(api_key)
+        auth_headers = await self._build_auth_headers(api_key, client=client)
         base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         url = f"{base_url}/v1/pronunciation-dictionaries/add-from-rules"
         headers = {
-            "xi-api-key": resolved_key,
+            **auth_headers,
             "Content-Type": "application/json",
             "Accept": "application/json",
         }
@@ -980,7 +1118,9 @@ class ElevenLabsRestVoiceProvider:
         **_extra: Any,
     ) -> dict[str, Any]:
         """Synthesize an AudioBlockSpec via ElevenLabs /with-timestamps REST API."""
-        resolved_key = self._resolve_api_key(api_key)
+        auth_headers = await self._build_auth_headers(
+            api_key, client=client, transport=transport
+        )
 
         voice_id = (block.voice_id or audio_config.voice_id).strip()
         if not voice_id:
@@ -1020,7 +1160,7 @@ class ElevenLabsRestVoiceProvider:
             payload["language_code"] = lang
 
         headers = {
-            "xi-api-key": resolved_key,
+            **auth_headers,
             "Content-Type": "application/json",
             "Accept": "application/json",
         }

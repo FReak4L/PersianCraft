@@ -63,6 +63,8 @@ from persiancraft.providers.audio.master import (
     parse_loudnorm_pass1_json,
     resolve_effective_post_atempo,
 )
+from persiancraft.providers.audio.sfx_bus import mix_sfx_bus
+from persiancraft.providers.audio.sfx_vault import SfxVault
 from persiancraft.providers.export.adapters import resolve_publish_sheet_exporter
 from persiancraft.providers.voice.elevenlabs_rest import (
     hold_product_semaphore,
@@ -563,6 +565,7 @@ def _master_live_audio_for_render(
     master_audio_path: Path,
     *,
     min_duration_s: float | None = None,
+    assets_root: Path | None = None,
 ) -> tuple[Path | None, bool]:
     """Master existing on-disk audio blocks for live rendering, or return (None, False) cleanly."""
     raw_audio_entries: list[tuple[Path, dict[str, Any]]] = []
@@ -643,6 +646,52 @@ def _master_live_audio_for_render(
             return None, False
         voice_input = concat_wav
 
+    bgm_path: Path | None = None
+    sfx_path: Path | None = None
+    if assets_root is not None:
+        vault = SfxVault(Path(assets_root) / "audio")
+        raw_bgm_id = getattr(spec.audio_config, "bgm_id", None)
+        if (
+            isinstance(raw_bgm_id, str)
+            and raw_bgm_id.strip()
+            and raw_bgm_id.strip().lower() != "none"
+        ):
+            bgm_path = vault.resolve(raw_bgm_id.strip(), kind="bgm")
+
+        sfx_entries: list[dict[str, Any]] = []
+        cursor_ms = 0
+        for beat in spec.beats:
+            beat_dur_ms = int(beat.target_duration_ms or 0)
+            for cue in getattr(beat, "sfx_cues", None) or []:
+                raw_sfx_id = getattr(cue, "sfx_id", None)
+                if not isinstance(raw_sfx_id, str) or not raw_sfx_id.strip():
+                    continue
+                resolved_cue = vault.resolve(raw_sfx_id.strip(), kind="sfx")
+                if resolved_cue is not None:
+                    sfx_entries.append(
+                        {
+                            "path": resolved_cue,
+                            "beat_start_ms": cursor_ms,
+                            "offset_ms": int(getattr(cue, "offset_ms", 0) or 0),
+                            "gain_db": float(getattr(cue, "gain_db", 0.0) or 0.0),
+                            "pan": float(getattr(cue, "pan", 0.0) or 0.0),
+                        }
+                    )
+            cursor_ms += max(0, beat_dur_ms)
+
+        if sfx_entries:
+            total_ms = max(
+                cursor_ms,
+                int(round(float(min_duration_s or 0.0) * 1000.0)),
+                1,
+            )
+            sfx_path = mix_sfx_bus(
+                sfx_entries,
+                total_duration_ms=total_ms,
+                output_wav=render_dir / "sfx_bus.wav",
+                post_atempo=float(getattr(spec.audio_config, "post_atempo", 1.0) or 1.0),
+            )
+
     build_pass1 = getattr(audio_master_plugin, "build_pass1_analysis_args", None)
     build_master = getattr(audio_master_plugin, "build_master_ffmpeg_args", None)
     if callable(build_master):
@@ -653,6 +702,8 @@ def _master_live_audio_for_render(
                     build_pass1,
                     voice_input,
                     spec,
+                    bgm_path=bgm_path,
+                    sfx_path=sfx_path,
                     ad_duck_windows=ad_duck_windows,
                 )
             )
@@ -680,8 +731,11 @@ def _master_live_audio_for_render(
                 voice_input,
                 master_audio_path,
                 spec,
+                bgm_path=bgm_path,
+                sfx_path=sfx_path,
                 measured_loudnorm=measured,
                 ad_duck_windows=ad_duck_windows,
+                min_duration_s=min_duration_s,
             )
         )
         if master_args and master_args[0] == "ffmpeg":
@@ -993,6 +1047,9 @@ def _normalize_synthesis_output(
         raw_req_id = raw.get("request_id")
         if isinstance(raw_req_id, str) and raw_req_id.strip():
             meta_dict.setdefault("request_id", raw_req_id.strip())
+        for passthrough_key in ("sample_rate_hz", "channels"):
+            if passthrough_key in raw and raw[passthrough_key] is not None:
+                meta_dict.setdefault(passthrough_key, raw[passthrough_key])
         return bytes(audio_b), alignment_dict, int(credits_val), ext_val, meta_dict
 
     raise PipelineExecutionError(
@@ -2831,6 +2888,7 @@ class ModularPipelineRunner:
                     ctx.render_dir,
                     master_audio_path,
                     min_duration_s=total_frames / float(composition_graph.fps),
+                    assets_root=self.container.settings.resolved_assets_dir(),
                 )
                 render_bundle["audio_path"] = (
                     str(effective_audio_path) if effective_audio_path is not None else None

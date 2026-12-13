@@ -57,6 +57,7 @@ class Settings(BaseSettings):
 
     # ElevenLabs credentials (loaded via systemd LoadCredentialEncrypted first, then env)
     elevenlabs_api_key: SecretStr | None = None
+    elevenlabs_oauth_token_path: Path | None = None
     elevenlabs_base_url: str = "https://api.elevenlabs.io"
     elevenlabs_mcp_url: str = "https://api.elevenlabs.io/v1/mcp"
     elevenlabs_mcp_promo_active: bool = False

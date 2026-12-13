@@ -257,7 +257,7 @@ def test_bidirectional_stitching_and_ws_v4_endpoint_guard() -> None:
         next_request_ids=["n1", "n2", "n3", "n4"],
         effects_spec=build_effects_spec("cafe", intensity=0.5),
     )
-    assert payload_v4["previous_request_ids"] == ["p1", "p2", "p3"]
+    assert payload_v4["previous_request_ids"] == ["p2", "p3", "p4"]
     assert payload_v4["next_request_ids"] == ["n1", "n2", "n3"]
     assert payload_v4["audio_effects"] == {"environment_id": "cafe", "send_level": 0.5}
     assert "effects_spec" not in payload_v4
