@@ -591,9 +591,14 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
                 )
             assert err_i.value.code == "video_plate_invalid", bad_props
 
+        # Even with hud_png_ref, non-image ad_disclosure cannot fall back to pictex_png
+        b_auto_ov = json.loads(json.dumps(bundle["beats"]))
+        b_auto_ov[0]["scene_props"] = {"video_plate_url": "/assets/plates/shot_01.mp4"}
+        b_disc_with_png = json.loads(json.dumps(b_auto_ov))
+        b_disc_with_png[0]["scene_props"]["hud_png_ref"] = "hud/callout.png"
         with pytest.raises(VideoPlateRenderError) as err_disc:
             validate_video_plate_beats(
-                bundle["beats"],
+                b_disc_with_png,
                 assets_root=assets_root,
                 composition_layers=[
                     {"id": "ad_disclosure", "layer_type": "ad_disclosure", "enabled": True}
@@ -602,18 +607,17 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
         assert err_disc.value.code == "video_plate_invalid"
 
     # With Chrome available + non-image overlay, hud_mode="auto" upgrades to cdp_transparent
-    b_auto_ov = json.loads(json.dumps(bundle["beats"]))
-    b_auto_ov[0]["scene_props"] = {"video_plate_url": "/assets/plates/shot_01.mp4"}
     with monkeypatch.context() as mp:
         mp.setattr(cdp_mod, "resolve_chrome_binary", lambda: Path("/usr/bin/true"))
-        _segs, _ov, upgraded_mode = validate_video_plate_beats(
-            b_auto_ov,
+        _segs, ov_both, upgraded_mode = validate_video_plate_beats(
+            b_disc_with_png,
             assets_root=assets_root,
             composition_layers=[
                 {"id": "brand_watermark", "layer_type": "brand_watermark", "enabled": True}
             ],
         )
         assert upgraded_mode == "cdp_transparent"
+        assert len(ov_both) == 1
 
     # Mock skia_pipe RGBA streaming writes exact width*height*4*frames bytes
     class _FakeCanvas:
@@ -669,6 +673,36 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
     )
     assert frames_written == 3
     assert len(written_data["bytes"]) == 3 * 8 * 8 * 4
+
+    # Real-FFmpeg execute_video_plate_render under hud_mode="skia_pipe" (stdin stays open)
+    import sys
+
+    b_skia = json.loads(json.dumps(bundle))
+    b_skia["canvas"]["width"] = 160
+    b_skia["canvas"]["height"] = 240
+    b_skia["canvas"]["fps"] = 10
+    b_skia["canvas"]["total_duration_ms"] = 400
+    b_skia["beats"][0]["end_ms"] = 400
+    b_skia["beats"][0]["target_duration_ms"] = 400
+    b_skia["beats"][0]["scene_props"] = {
+        "video_plate_url": "plates/shot_01.mp4",
+        "hud_mode": "skia_pipe",
+        "highlight_part": "valve",
+    }
+    b_skia.pop("word_timeline", None)
+    skia_mp4 = tmp_path / "render" / "skia_pipe_out.mp4"
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "skia", fake_skia)
+        mp.setattr(
+            cdp_mod,
+            "_installed_package_version",
+            lambda pkg: "144.1" if pkg == "skia-python" else None,
+        )
+        res_skia = backend.execute_video_plate_render(
+            b_skia, skia_mp4, audio_path=audio_path, assets_root=assets_root
+        )
+    assert res_skia["hud_mode"] == "skia_pipe"
+    assert skia_mp4.is_file() and skia_mp4.stat().st_size > 0
 
     b_mixed = json.loads(json.dumps(bundle))
     b_mixed["beats"].append({"id": "b2", "index": 1, "visual_mode": "vector_motion"})

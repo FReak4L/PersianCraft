@@ -679,18 +679,21 @@ def validate_video_plate_beats(
     req_norm = str(requested_hud_mode or "auto").strip().lower()
     skia_ver = _installed_package_version("skia-python")
     chrome_ok = resolve_chrome_binary() is not None
-    hud_mode = resolve_hud_mode(
-        req_norm,
-        skia_available=skia_ver is not None,
-        skia_version=skia_ver,
-        pictex_available=bool(hud_overlays),
-        chrome_available=chrome_ok,
-        has_hud_overlays=bool(hud_overlays) or has_non_image_overlay,
-    )
-    if has_required_disclosure and hud_mode == "ass_only":
+    if has_non_image_overlay and req_norm == "auto" and chrome_ok:
+        hud_mode: HudMode = "cdp_transparent"
+    else:
+        hud_mode = resolve_hud_mode(
+            req_norm,
+            skia_available=skia_ver is not None,
+            skia_version=skia_ver,
+            pictex_available=bool(hud_overlays),
+            chrome_available=chrome_ok,
+            has_hud_overlays=bool(hud_overlays) or has_non_image_overlay,
+        )
+    if has_required_disclosure and hud_mode != "cdp_transparent":
         raise VideoPlateRenderError(
-            "Required ad_disclosure overlay layer cannot be rendered in ass_only mode "
-            "without Chromium or an image asset",
+            "Required non-image ad_disclosure overlay layer requires cdp_transparent "
+            "(Chromium/Chrome) or an image asset",
             code="video_plate_invalid",
         )
     return plate_segments, hud_overlays, hud_mode
@@ -1659,7 +1662,7 @@ class Chrome158CdpFfmpegBackend:
             audio_stream_copy=audio_stream_copy,
             ass_path=ass_path,
             fonts_dir=eff_fonts_dir,
-            hud_overlays=hud_overlays if (hud_overlays and not use_pipe) else None,
+            hud_overlays=hud_overlays or None,
             hud_pipe_input=use_pipe,
             hud_pipe_pix_fmt=pipe_pix_fmt,
             profile=profile or self._settings.runtime_profile,
@@ -1668,6 +1671,27 @@ class Chrome158CdpFfmpegBackend:
         cmd[0] = ffmpeg_bin
         effective_timeout = _compute_render_timeout(bundle_payload, timeout_seconds)
         t0 = time.monotonic()
+
+        def _drain_stream(pipe: Any, sink: list[bytes]) -> None:
+            if pipe is None:
+                return
+            try:
+                while True:
+                    chunk = pipe.read(65536)
+                    if not chunk:
+                        break
+                    sink.append(chunk)
+            finally:
+                with contextlib.suppress(Exception):
+                    pipe.close()
+
+        def _reap_proc(proc_obj: subprocess.Popen[Any] | None) -> None:
+            if proc_obj is None:
+                return
+            with contextlib.suppress(Exception):
+                if proc_obj.poll() is None:
+                    proc_obj.kill()
+                proc_obj.wait(timeout=5)
 
         if hud_mode == "cdp_transparent":
             node_bin = shutil.which("node")
@@ -1688,76 +1712,106 @@ class Chrome158CdpFfmpegBackend:
                 "--assets-root",
                 str(resolved_assets),
             ]
-            cdp_proc = subprocess.Popen(  # noqa: S603
-                cdp_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            cdp_proc: subprocess.Popen[bytes] | None = None
+            ff_proc: subprocess.Popen[bytes] | None = None
+            cdp_err_chunks: list[bytes] = []
+            ff_err_chunks: list[bytes] = []
             try:
+                cdp_proc = subprocess.Popen(  # noqa: S603
+                    cdp_cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
                 ff_proc = subprocess.Popen(  # noqa: S603
                     cmd,
                     stdin=cdp_proc.stdout,
-                    stdout=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
                     stderr=subprocess.PIPE,
                 )
                 if cdp_proc.stdout is not None:
                     cdp_proc.stdout.close()
-                _out_b, ff_err_b = ff_proc.communicate(timeout=effective_timeout)
-                _cdp_out, cdp_err_b = cdp_proc.communicate(timeout=30)
+                cdp_err_t = threading.Thread(
+                    target=_drain_stream, args=(cdp_proc.stderr, cdp_err_chunks), daemon=True
+                )
+                ff_err_t = threading.Thread(
+                    target=_drain_stream, args=(ff_proc.stderr, ff_err_chunks), daemon=True
+                )
+                cdp_err_t.start()
+                ff_err_t.start()
+                ff_proc.wait(timeout=effective_timeout)
+                cdp_proc.wait(timeout=30)
+                ff_err_t.join(timeout=5.0)
+                cdp_err_t.join(timeout=5.0)
             except Exception as exc:
-                with contextlib.suppress(Exception):
-                    cdp_proc.kill()
+                _reap_proc(ff_proc)
+                _reap_proc(cdp_proc)
                 raise VideoPlateRenderError(
                     f"cdp_transparent pipe render failed: {exc}",
                     code="video_plate_render_failed",
                 ) from exc
             if cdp_proc.returncode != 0:
                 cdp_tail = redact_secrets(
-                    cdp_err_b.decode("utf-8", errors="replace").strip()[-1500:]
+                    b"".join(cdp_err_chunks).decode("utf-8", errors="replace").strip()[-1500:]
                 )
                 raise VideoPlateRenderError(
                     f"cdp_pipe.mjs --transparent failed ({cdp_proc.returncode}): {cdp_tail}",
                     code="video_plate_render_failed",
                 )
-            returncode = ff_proc.returncode
-            stderr_raw = ff_err_b.decode("utf-8", errors="replace")
+            returncode = int(ff_proc.returncode or 0)
+            stderr_raw = b"".join(ff_err_chunks).decode("utf-8", errors="replace")
         elif hud_mode == "skia_pipe":
             total_ms = sum(int(seg["duration_ms"]) for seg in plate_segments)
-            ff_proc = subprocess.Popen(  # noqa: S603
-                cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
+            ff_proc_s: subprocess.Popen[bytes] | None = None
+            ff_err_chunks_s: list[bytes] = []
             feed_errors: list[Exception] = []
+            try:
+                ff_proc_s = subprocess.Popen(  # noqa: S603
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                ff_err_t_s = threading.Thread(
+                    target=_drain_stream, args=(ff_proc_s.stderr, ff_err_chunks_s), daemon=True
+                )
+                ff_err_t_s.start()
 
-            def _feed_skia() -> None:
-                try:
-                    _stream_skia_hud_frames(
-                        ff_proc.stdin,
-                        width=width,
-                        height=height,
-                        fps=fps,
-                        total_duration_ms=total_ms,
-                        beats=beats,
-                    )
-                except Exception as exc:  # pragma: no cover - defensive cleanup
-                    feed_errors.append(exc)
-                    with contextlib.suppress(Exception):
-                        if ff_proc.stdin is not None:
-                            ff_proc.stdin.close()
+                def _feed_skia() -> None:
+                    try:
+                        _stream_skia_hud_frames(
+                            ff_proc_s.stdin,
+                            width=width,
+                            height=height,
+                            fps=fps,
+                            total_duration_ms=total_ms,
+                            beats=beats,
+                        )
+                    except Exception as exc:  # pragma: no cover - defensive cleanup
+                        feed_errors.append(exc)
+                        with contextlib.suppress(Exception):
+                            if ff_proc_s.stdin is not None:
+                                ff_proc_s.stdin.close()
 
-            feeder = threading.Thread(target=_feed_skia, daemon=True)
-            feeder.start()
-            _out_b, ff_err_b = ff_proc.communicate(timeout=effective_timeout)
-            feeder.join(timeout=10.0)
+                feeder = threading.Thread(target=_feed_skia, daemon=True)
+                feeder.start()
+                feeder.join(timeout=effective_timeout)
+                if feeder.is_alive():
+                    raise TimeoutError("skia_pipe feeder thread timed out")
+                ff_proc_s.wait(timeout=effective_timeout)
+                ff_err_t_s.join(timeout=5.0)
+            except Exception as exc:
+                _reap_proc(ff_proc_s)
+                raise VideoPlateRenderError(
+                    f"skia_pipe HUD streaming failed: {exc}",
+                    code="video_plate_render_failed",
+                ) from exc
             if feed_errors:
                 raise VideoPlateRenderError(
                     f"skia_pipe HUD streaming failed: {feed_errors[0]}",
                     code="video_plate_render_failed",
                 ) from feed_errors[0]
-            returncode = ff_proc.returncode
-            stderr_raw = ff_err_b.decode("utf-8", errors="replace")
+            returncode = int(ff_proc_s.returncode or 0)
+            stderr_raw = b"".join(ff_err_chunks_s).decode("utf-8", errors="replace")
         else:
             proc = subprocess.run(  # noqa: S603
                 cmd,

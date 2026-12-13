@@ -1638,7 +1638,8 @@ export async function runCli(argv = process.argv.slice(2)) {
     !cli.contactSheet &&
     rawJson?.render_backend === "video_plate"
   ) {
-    const pyBin = process.env.PERSIANCRAFT_PYTHON || "python3";
+    const venvPy = path.resolve(RENDERER_ROOT, "..", ".venv", "bin", "python");
+    const pyBin = process.env.PERSIANCRAFT_PYTHON || (fs.existsSync(venvPy) ? venvPy : "python3");
     const pyArgs = [
       "-m",
       "persiancraft.providers.render.cdp_ffmpeg",
