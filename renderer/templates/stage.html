@@ -189,6 +189,10 @@
             ? stageState.bundle.assets
             : {};
 
+        const isTransparentHud = Boolean(
+          window.__SC_TRANSPARENT_HUD__ === true ||
+            new URLSearchParams(window.location.search).get("transparent") === "1",
+        );
         const baseState = {
           width,
           height,
@@ -199,6 +203,7 @@
           bundle: stageState.bundle,
           bundleAssets,
           seed: stageState.seed,
+          transparentHud: isTransparentHud,
         };
 
         if (resolved.inTransition && resolved.previousBeat) {
@@ -328,6 +333,13 @@
           outCanvas.height = h;
         }
         applyStageCssVars(w, h, normalizedTheme.css_vars);
+        if (
+          window.__SC_TRANSPARENT_HUD__ === true ||
+          new URLSearchParams(window.location.search).get("transparent") === "1"
+        ) {
+          document.documentElement.style.background = "transparent";
+          document.body.style.background = "transparent";
+        }
 
         const initial = window.__PERSIANCRAFT_SEEK__(0);
         return {

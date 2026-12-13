@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
+import importlib
 import importlib.metadata
 import json
 import os
@@ -10,6 +12,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from collections.abc import Sequence
 from pathlib import Path
@@ -209,7 +212,7 @@ def build_video_plate_ffmpeg_args(
         elif out_ms is not None:
             window_ms = min(seg_dur_ms, out_ms - in_ms)
             args.extend(["-t", f"{window_ms / 1000.0:.3f}"])
-            needs_pad = window_ms < seg_dur_ms or not loop_flag
+            needs_pad = True
         elif loop_flag:
             args.extend(["-stream_loop", "-1", "-t", f"{seg_dur_ms / 1000.0:.3f}"])
             needs_pad = False
@@ -316,7 +319,16 @@ def build_video_plate_ffmpeg_args(
             args.extend(["-f", audio_demuxer])
         args.extend(["-i", str(audio_path)])
     else:
-        args.extend(["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"])
+        args.extend(
+            [
+                "-f",
+                "lavfi",
+                "-t",
+                f"{total_dur_s:.3f}",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+            ]
+        )
 
     copy_audio = bool(
         audio_path is not None
@@ -328,6 +340,8 @@ def build_video_plate_ffmpeg_args(
     )
     args.extend(
         [
+            "-r",
+            str(fps),
             "-c:v",
             "libx264",
             "-preset",
@@ -375,6 +389,8 @@ def build_video_plate_ffmpeg_args(
                 "aresample=async=1:first_pts=0,apad",
             ]
         )
+    if audio_path is None:
+        args.extend(["-t", f"{total_dur_s:.3f}"])
     args.extend(["-movflags", "+faststart", "-shortest", str(output_mp4)])
     return args
 
@@ -444,12 +460,97 @@ def _coerce_non_neg_ms(value: Any, label: str) -> int:
     return val
 
 
+def _probe_media_duration_ms(media_path: Path, ffprobe_bin: str | None = None) -> int | None:
+    ffprobe = ffprobe_bin or shutil.which("ffprobe")
+    if not ffprobe:
+        return None
+    proc = subprocess.run(  # noqa: S603
+        [
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(media_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    if proc.returncode != 0:
+        return None
+    raw_val = (proc.stdout or "").strip()
+    try:
+        dur_s = float(raw_val)
+    except ValueError:
+        return None
+    if dur_s <= 0.0:
+        return None
+    return int(round(dur_s * 1000.0))
+
+
+def _stream_skia_hud_frames(
+    stdin_pipe: Any,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    total_duration_ms: int,
+    beats: Sequence[dict[str, Any]],
+    hud_anchors: list[dict[str, Any]] | None = None,
+    skia_mod: Any | None = None,
+) -> int:
+    """Render deterministic RGBA HUD frames with skia-python and stream to FFmpeg stdin."""
+    skia = skia_mod if skia_mod is not None else importlib.import_module("skia")
+    frame_count = max(1, int(round((max(1, total_duration_ms) / 1000.0) * max(1, fps))))
+    surface = skia.Surface(width, height)
+    canvas = surface.getCanvas()
+    paint = skia.Paint(AntiAlias=True)
+    paint.setColor(0xE6D93829)
+    paint.setStrokeWidth(3.0)
+    expected_bytes = width * height * 4
+
+    for frame_idx in range(frame_count):
+        time_ms = (frame_idx / float(max(1, fps))) * 1000.0
+        canvas.clear(0x00000000)
+        for anchor in hud_anchors or ():
+            a_start = float(anchor.get("start_ms", 0))
+            a_end = float(anchor.get("end_ms", total_duration_ms))
+            if a_start <= time_ms <= a_end:
+                x = float(anchor.get("x_px", width * 0.5))
+                y = float(anchor.get("y_px", height * 0.4))
+                canvas.drawRect(skia.Rect.MakeXYWH(x - 40.0, y - 16.0, 80.0, 32.0), paint)
+        for beat in beats:
+            b_start = float(beat.get("start_ms", 0))
+            b_end = float(beat.get("end_ms", total_duration_ms))
+            if b_start <= time_ms <= b_end:
+                props = beat.get("scene_props") or {}
+                if isinstance(props, dict) and props.get("highlight_part"):
+                    canvas.drawRect(skia.Rect.MakeXYWH(48.0, 140.0, 12.0, 48.0), paint)
+                break
+        img = surface.makeImageSnapshot()
+        raw = bytes(img.tobytes())
+        if len(raw) > expected_bytes:
+            raw = raw[:expected_bytes]
+        elif len(raw) < expected_bytes:
+            raw = raw + b"\x00" * (expected_bytes - len(raw))
+        stdin_pipe.write(raw)
+
+    stdin_pipe.flush()
+    stdin_pipe.close()
+    return frame_count
+
+
 def validate_video_plate_beats(
     beats: Sequence[dict[str, Any]],
     *,
     assets_root: Path,
+    composition_layers: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], HudMode]:
-    """Validate all beats, plate files, trim windows, and HUD overlays before TTS or FFmpeg."""
+    """Validate beats, plate files, trim windows, and HUD/overlay layers pre-TTS/FFmpeg."""
     if not beats:
         raise VideoPlateRenderError("Render bundle contains no beats", code="video_plate_invalid")
     resolved_assets = Path(assets_root).resolve()
@@ -457,8 +558,17 @@ def validate_video_plate_beats(
     plate_segments: list[dict[str, Any]] = []
     hud_overlays: list[dict[str, Any]] = []
     requested_hud_mode = "auto"
+    ffprobe_bin = shutil.which("ffprobe")
+    total_dur_ms = 0
 
     for beat in beats:
+        visual_mode = str(beat.get("visual_mode") or "").strip()
+        if visual_mode != "video_plate":
+            raise VideoPlateRenderError(
+                f"beat '{beat.get('id', '?')}' has visual_mode={visual_mode!r}; "
+                "all beats must use 'video_plate' for video_plate rendering",
+                code="video_plate_invalid",
+            )
         raw_props = beat.get("scene_props")
         props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
         if props.get("hud_mode"):
@@ -487,16 +597,32 @@ def validate_video_plate_beats(
                     f"beat '{beat_id}' plate_out_ms ({out_ms}) must be > plate_in_ms ({in_ms})",
                     code="video_plate_invalid",
                 )
+        loop_flag = bool(props.get("plate_loop", True))
+        if (
+            in_ms > 0
+            and not loop_flag
+            and ffprobe_bin is not None
+            and plate_path.suffix.lower() not in _PREVIEW_IMAGE_EXTS
+        ):
+            src_dur_ms = _probe_media_duration_ms(plate_path, ffprobe_bin)
+            if src_dur_ms is not None and in_ms >= src_dur_ms:
+                raise VideoPlateRenderError(
+                    f"beat '{beat.get('id', '?')}' plate_in_ms ({in_ms}) >= "
+                    f"source duration ({src_dur_ms}ms)",
+                    code="video_plate_invalid",
+                )
+
         start_ms = int(beat.get("start_ms", 0))
         end_ms = int(beat.get("end_ms", start_ms + int(beat.get("target_duration_ms", 2500))))
         seg_dur_ms = max(1, end_ms - start_ms)
+        total_dur_ms += seg_dur_ms
         plate_segments.append(
             {
                 "path": plate_path,
                 "duration_ms": seg_dur_ms,
                 "in_ms": in_ms,
                 "out_ms": out_ms,
-                "loop": bool(props.get("plate_loop", True)),
+                "loop": loop_flag,
             }
         )
         if props.get("hud_png_ref") is not None:
@@ -509,27 +635,64 @@ def validate_video_plate_beats(
             )
             hud_overlays.append({"path": hud_path, "start_ms": start_ms, "end_ms": end_ms})
 
+    has_non_image_overlay = False
+    has_required_disclosure = False
+    for layer in composition_layers or ():
+        if not isinstance(layer, dict) or not bool(layer.get("enabled", True)):
+            continue
+        layer_id = str(layer.get("id") or "")
+        layer_type = str(layer.get("layer_type") or layer.get("type") or "")
+        if layer_id == "system_rtl_captions" or layer_type == "system_rtl_captions":
+            continue
+        raw_img = (
+            layer.get("image_path")
+            or layer.get("asset_path")
+            or layer.get("png_path")
+            or layer.get("src")
+        )
+        if isinstance(raw_img, str) and raw_img.strip():
+            ov_path = _resolve_and_validate_plate_asset(
+                raw_img,
+                assets_root=resolved_assets,
+                validator=validator,
+                allowed_exts=_HUD_PNG_ALLOWED_EXTS,
+                label=f"overlay layer '{layer_id or layer_type}' image",
+            )
+            tw = layer.get("time_window") or {}
+            l_start = int(tw.get("start_ms", 0)) if isinstance(tw, dict) else 0
+            l_end = (
+                int(tw.get("end_ms", max(total_dur_ms, l_start + 1)))
+                if isinstance(tw, dict)
+                else max(total_dur_ms, 1)
+            )
+            hud_overlays.append({"path": ov_path, "start_ms": l_start, "end_ms": l_end})
+        else:
+            has_non_image_overlay = True
+            if (
+                "disclosure" in layer_id.lower()
+                or "disclosure" in layer_type.lower()
+                or bool(layer.get("required"))
+                or bool(layer.get("is_paid_promotion"))
+            ):
+                has_required_disclosure = True
+
     req_norm = str(requested_hud_mode or "auto").strip().lower()
-    if req_norm in ("skia_pipe", "cdp_transparent"):
-        skia_ver = _installed_package_version("skia-python")
-        resolve_hud_mode(
-            req_norm,
-            skia_available=skia_ver is not None,
-            skia_version=skia_ver,
-            chrome_available=resolve_chrome_binary() is not None,
-        )
-        raise VideoPlateRenderError(
-            f"hud_mode={req_norm!r} requires a live HUD pipe producer "
-            "(use 'pictex_png', 'ass_only', or 'auto')",
-            code="video_plate_invalid",
-        )
+    skia_ver = _installed_package_version("skia-python")
+    chrome_ok = resolve_chrome_binary() is not None
     hud_mode = resolve_hud_mode(
         req_norm,
-        skia_available=False,
+        skia_available=skia_ver is not None,
+        skia_version=skia_ver,
         pictex_available=bool(hud_overlays),
-        chrome_available=False,
-        has_hud_overlays=bool(hud_overlays),
+        chrome_available=chrome_ok,
+        has_hud_overlays=bool(hud_overlays) or has_non_image_overlay,
     )
+    if has_required_disclosure and hud_mode == "ass_only":
+        raise VideoPlateRenderError(
+            "Required ad_disclosure overlay layer cannot be rendered in ass_only mode "
+            "without Chromium or an image asset",
+            code="video_plate_invalid",
+        )
     return plate_segments, hud_overlays, hud_mode
 
 
@@ -1454,8 +1617,16 @@ class Chrome158CdpFfmpegBackend:
             raise VideoPlateRenderError(
                 "Render bundle 'beats' must be a list", code="video_plate_invalid"
             )
+        comp_graph = bundle_payload.get("composition_graph") or {}
+        comp_layers = (
+            comp_graph.get("layers")
+            if isinstance(comp_graph, dict) and comp_graph.get("layers") is not None
+            else bundle_payload.get("layers")
+        )
         plate_segments, hud_overlays, hud_mode = validate_video_plate_beats(
-            beats, assets_root=resolved_assets
+            beats,
+            assets_root=resolved_assets,
+            composition_layers=comp_layers if isinstance(comp_layers, list) else None,
         )
 
         ass_path: Path | None = None
@@ -1476,6 +1647,8 @@ class Chrome158CdpFfmpegBackend:
             if candidate_fonts.is_dir():
                 eff_fonts_dir = candidate_fonts
 
+        use_pipe = hud_mode in ("skia_pipe", "cdp_transparent")
+        pipe_pix_fmt: Literal["rgba", "png"] = "rgba" if hud_mode == "skia_pipe" else "png"
         cmd = build_video_plate_ffmpeg_args(
             plate_segments,
             resolved_output,
@@ -1486,25 +1659,121 @@ class Chrome158CdpFfmpegBackend:
             audio_stream_copy=audio_stream_copy,
             ass_path=ass_path,
             fonts_dir=eff_fonts_dir,
-            hud_overlays=hud_overlays if hud_mode == "pictex_png" else None,
+            hud_overlays=hud_overlays if (hud_overlays and not use_pipe) else None,
+            hud_pipe_input=use_pipe,
+            hud_pipe_pix_fmt=pipe_pix_fmt,
             profile=profile or self._settings.runtime_profile,
             preset=preset,
         )
         cmd[0] = ffmpeg_bin
         effective_timeout = _compute_render_timeout(bundle_payload, timeout_seconds)
         t0 = time.monotonic()
-        proc = subprocess.run(  # noqa: S603
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=effective_timeout,
-        )
+
+        if hud_mode == "cdp_transparent":
+            node_bin = shutil.which("node")
+            cdp_script = self._resolve_cdp_pipe_script()
+            if not node_bin or not cdp_script.is_file():
+                raise VideoPlateRenderError(
+                    "Node.js and renderer/engine/cdp_pipe.mjs are required for cdp_transparent HUD",
+                    code="video_plate_render_failed",
+                )
+            cdp_cmd = [
+                node_bin,
+                str(cdp_script),
+                "--bundle",
+                str(resolved_bundle),
+                "--output",
+                "-",
+                "--transparent",
+                "--assets-root",
+                str(resolved_assets),
+            ]
+            cdp_proc = subprocess.Popen(  # noqa: S603
+                cdp_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            try:
+                ff_proc = subprocess.Popen(  # noqa: S603
+                    cmd,
+                    stdin=cdp_proc.stdout,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                if cdp_proc.stdout is not None:
+                    cdp_proc.stdout.close()
+                _out_b, ff_err_b = ff_proc.communicate(timeout=effective_timeout)
+                _cdp_out, cdp_err_b = cdp_proc.communicate(timeout=30)
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    cdp_proc.kill()
+                raise VideoPlateRenderError(
+                    f"cdp_transparent pipe render failed: {exc}",
+                    code="video_plate_render_failed",
+                ) from exc
+            if cdp_proc.returncode != 0:
+                cdp_tail = redact_secrets(
+                    cdp_err_b.decode("utf-8", errors="replace").strip()[-1500:]
+                )
+                raise VideoPlateRenderError(
+                    f"cdp_pipe.mjs --transparent failed ({cdp_proc.returncode}): {cdp_tail}",
+                    code="video_plate_render_failed",
+                )
+            returncode = ff_proc.returncode
+            stderr_raw = ff_err_b.decode("utf-8", errors="replace")
+        elif hud_mode == "skia_pipe":
+            total_ms = sum(int(seg["duration_ms"]) for seg in plate_segments)
+            ff_proc = subprocess.Popen(  # noqa: S603
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            feed_errors: list[Exception] = []
+
+            def _feed_skia() -> None:
+                try:
+                    _stream_skia_hud_frames(
+                        ff_proc.stdin,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        total_duration_ms=total_ms,
+                        beats=beats,
+                    )
+                except Exception as exc:  # pragma: no cover - defensive cleanup
+                    feed_errors.append(exc)
+                    with contextlib.suppress(Exception):
+                        if ff_proc.stdin is not None:
+                            ff_proc.stdin.close()
+
+            feeder = threading.Thread(target=_feed_skia, daemon=True)
+            feeder.start()
+            _out_b, ff_err_b = ff_proc.communicate(timeout=effective_timeout)
+            feeder.join(timeout=10.0)
+            if feed_errors:
+                raise VideoPlateRenderError(
+                    f"skia_pipe HUD streaming failed: {feed_errors[0]}",
+                    code="video_plate_render_failed",
+                ) from feed_errors[0]
+            returncode = ff_proc.returncode
+            stderr_raw = ff_err_b.decode("utf-8", errors="replace")
+        else:
+            proc = subprocess.run(  # noqa: S603
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=effective_timeout,
+            )
+            returncode = proc.returncode
+            stderr_raw = proc.stderr or proc.stdout or ""
+
         elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
-        if proc.returncode != 0:
-            stderr_tail = redact_secrets((proc.stderr or proc.stdout or "").strip()[-1500:])
+        if returncode != 0:
+            stderr_tail = redact_secrets(stderr_raw.strip()[-1500:])
             raise VideoPlateRenderError(
-                f"FFmpeg video_plate render failed with exit code {proc.returncode}: {stderr_tail}",
+                f"FFmpeg video_plate render failed with exit code {returncode}: {stderr_tail}",
                 code="video_plate_render_failed",
             )
         if not resolved_output.is_file() or resolved_output.stat().st_size <= 0:
@@ -1573,3 +1842,38 @@ class Chrome158CdpFfmpegBackend:
             "+faststart",
             str(output_path),
         ]
+
+
+def _main_cli(argv: list[str] | None = None) -> int:
+    """CLI entrypoint delegating video_plate render bundles directly from worker/render service."""
+    parser = argparse.ArgumentParser(description="Execute PersianCraft video_plate FFmpeg render.")
+    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--audio", type=Path, default=None)
+    parser.add_argument("--assets-root", type=Path, default=None)
+    parser.add_argument("--audio-copy-verified", action="store_true")
+    parser.add_argument("--profile", type=str, default=None)
+    parser.add_argument("--preset", type=str, default=None)
+    ns = parser.parse_args(argv)
+
+    bundle_payload = json.loads(ns.bundle.read_text(encoding="utf-8"))
+    settings = Settings()
+    backend = Chrome158CdpFfmpegBackend(settings=settings)
+    result = backend.execute_video_plate_render(
+        bundle_payload,
+        ns.output,
+        bundle_path=ns.bundle,
+        audio_path=ns.audio or (
+            Path(bundle_payload["audio_path"]) if bundle_payload.get("audio_path") else None
+        ),
+        assets_root=ns.assets_root,
+        profile=ns.profile,
+        audio_stream_copy=ns.audio_copy_verified,
+        preset=ns.preset,
+    )
+    print(json.dumps(result, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover - worker CLI entry
+    raise SystemExit(_main_cli())

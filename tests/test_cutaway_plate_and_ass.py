@@ -281,11 +281,19 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
 @pytest.mark.skipif(
     FFMPEG_BIN is None or FFPROBE_BIN is None, reason="ffmpeg/ffprobe required for plate QA test"
 )
-def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(tmp_path: Path) -> None:
+def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
     from persiancraft.pipeline.media_qa import MediaExpectations, run_media_qa
+    from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
     from persiancraft.providers.render.cdp_ffmpeg import (
         Chrome158CdpFfmpegBackend,
         VideoPlateRenderError,
+        _stream_skia_hud_frames,
+        build_video_plate_ffmpeg_args,
+        validate_video_plate_beats,
     )
 
     assert FFMPEG_BIN is not None and FFPROBE_BIN is not None
@@ -541,20 +549,126 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(tmp_path: Path) 
         )
         assert dur_nl >= 1.40, (label, dur_nl)
 
-    # P1.1 / P1.2 / P1.4 rejections: pipe modes, mixed missing beat, bad ext, bad out_ms
-    for bad_props in (
-        {"video_plate_url": "plates/shot_01.mp4", "hud_mode": "skia_pipe"},
-        {"video_plate_url": "plates/shot_01.mp4", "hud_mode": "cdp_transparent"},
-        {"video_plate_url": "plates/shot_01.mp4", "hud_png_ref": "plates/shot_01.mp4"},
-        {"video_plate_url": "plates/shot_01.mp4", "plate_in_ms": 500, "plate_out_ms": 400},
-    ):
-        b_err = json.loads(json.dumps(bundle))
-        b_err["beats"][0]["scene_props"] = bad_props
-        with pytest.raises(VideoPlateRenderError) as err_i:
-            backend.execute_video_plate_render(
-                b_err, tmp_path / "render" / "err.mp4", assets_root=assets_root
+    # P1.1 / P1.2 / P1.4 + CodeRabbit #2..#8 checks:
+    args_r_pad = build_video_plate_ffmpeg_args(
+        [{"path": plate_path, "duration_ms": 1500, "in_ms": 0, "out_ms": 900, "loop": False}],
+        tmp_path / "render" / "pad_out.mp4",
+        width=540,
+        height=960,
+        fps=60,
+        audio_path=None,
+    )
+    joined_args = " ".join(args_r_pad)
+    assert "-r 60" in joined_args
+    assert "tpad=stop_mode=clone:stop_duration=1.500,trim=duration=1.500" in joined_args
+    assert "-t 1.500 -i anullsrc=" in joined_args
+
+    # Past-EOF plate_in_ms on non-looping clip rejected via ffprobe
+    b_past_eof = json.loads(json.dumps(bundle))
+    b_past_eof["beats"][0]["scene_props"] = {
+        "video_plate_url": "plates/short_08.mp4",
+        "plate_in_ms": 1200,
+        "plate_loop": False,
+    }
+    with pytest.raises(VideoPlateRenderError) as err_eof:
+        validate_video_plate_beats(b_past_eof["beats"], assets_root=assets_root)
+    assert err_eof.value.code == "video_plate_invalid"
+
+    # Non-image ad_disclosure cannot be silently dropped in ass_only without Chrome
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_mod, "resolve_chrome_binary", lambda: None)
+        for bad_props in (
+            {"video_plate_url": "plates/shot_01.mp4", "hud_mode": "skia_pipe"},
+            {"video_plate_url": "plates/shot_01.mp4", "hud_mode": "cdp_transparent"},
+            {"video_plate_url": "plates/shot_01.mp4", "hud_png_ref": "plates/shot_01.mp4"},
+            {"video_plate_url": "plates/shot_01.mp4", "plate_in_ms": 500, "plate_out_ms": 400},
+        ):
+            b_err = json.loads(json.dumps(bundle))
+            b_err["beats"][0]["scene_props"] = bad_props
+            with pytest.raises(VideoPlateRenderError) as err_i:
+                backend.execute_video_plate_render(
+                    b_err, tmp_path / "render" / "err.mp4", assets_root=assets_root
+                )
+            assert err_i.value.code == "video_plate_invalid", bad_props
+
+        with pytest.raises(VideoPlateRenderError) as err_disc:
+            validate_video_plate_beats(
+                bundle["beats"],
+                assets_root=assets_root,
+                composition_layers=[
+                    {"id": "ad_disclosure", "layer_type": "ad_disclosure", "enabled": True}
+                ],
             )
-        assert err_i.value.code == "video_plate_invalid", bad_props
+        assert err_disc.value.code == "video_plate_invalid"
+
+    # With Chrome available + non-image overlay, hud_mode="auto" upgrades to cdp_transparent
+    b_auto_ov = json.loads(json.dumps(bundle["beats"]))
+    b_auto_ov[0]["scene_props"] = {"video_plate_url": "/assets/plates/shot_01.mp4"}
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_mod, "resolve_chrome_binary", lambda: Path("/usr/bin/true"))
+        _segs, _ov, upgraded_mode = validate_video_plate_beats(
+            b_auto_ov,
+            assets_root=assets_root,
+            composition_layers=[
+                {"id": "brand_watermark", "layer_type": "brand_watermark", "enabled": True}
+            ],
+        )
+        assert upgraded_mode == "cdp_transparent"
+
+    # Mock skia_pipe RGBA streaming writes exact width*height*4*frames bytes
+    class _FakeCanvas:
+        def clear(self, _c: int) -> None:
+            pass
+
+        def drawRect(self, _r: Any, _p: Any) -> None:
+            pass
+
+    class _FakeSurface:
+        def __init__(self, w: int, h: int) -> None:
+            self._len = w * h * 4
+
+        def getCanvas(self) -> _FakeCanvas:
+            return _FakeCanvas()
+
+        def makeImageSnapshot(self) -> Any:
+            return type("_Img", (), {"tobytes": lambda s: b"\x01" * self._len})()
+
+    fake_skia = type(
+        "_Skia",
+        (),
+        {
+            "Surface": _FakeSurface,
+            "Paint": staticmethod(
+                lambda **_kw: type(
+                    "_P",
+                    (),
+                    {"setColor": lambda *_a: None, "setStrokeWidth": lambda *_a: None},
+                )()
+            ),
+            "Rect": type("_R", (), {"MakeXYWH": staticmethod(lambda *a: a)}),
+        },
+    )()
+    sink = io.BytesIO()
+    orig_close = sink.close
+    written_data = {"bytes": b""}
+
+    def _capture_close() -> None:
+        written_data["bytes"] = sink.getvalue()
+        orig_close()
+
+    sink.close = _capture_close  # type: ignore[method-assign]
+    frames_written = _stream_skia_hud_frames(
+        sink,
+        width=8,
+        height=8,
+        fps=30,
+        total_duration_ms=100,
+        beats=bundle["beats"],
+        hud_anchors=[{"x_px": 4, "y_px": 4, "start_ms": 0, "end_ms": 100}],
+        skia_mod=fake_skia,
+    )
+    assert frames_written == 3
+    assert len(written_data["bytes"]) == 3 * 8 * 8 * 4
 
     b_mixed = json.loads(json.dumps(bundle))
     b_mixed["beats"].append({"id": "b2", "index": 1, "visual_mode": "vector_motion"})
@@ -613,7 +727,17 @@ assert.throws(
     assert proc.returncode == 0, proc.stderr
     src = CDP_PIPE_MJS.read_text(encoding="utf-8")
     assert "Emulation.setDefaultBackgroundColorOverride" in src
+    assert "Page.addScriptToEvaluateOnNewDocument" in src
+    assert "__SC_TRANSPARENT_HUD__" in src
+    assert "render_backend" in src and "persiancraft.providers.render.cdp_ffmpeg" in src
     assert "a: 0" in src
+
+    stage_html = (REPO_ROOT / "renderer" / "templates" / "stage.html").read_text(encoding="utf-8")
+    kinetic_mjs = (REPO_ROOT / "renderer" / "scenes" / "kinetic_typo.mjs").read_text(
+        encoding="utf-8"
+    )
+    assert "__SC_TRANSPARENT_HUD__" in stage_html and "transparentHud" in stage_html
+    assert "isTransparentHud" in kinetic_mjs
 
 
 def test_cutaway_studio_theme_v2_and_cutaway_explainer_capsule_and_gate1_clean() -> None:
@@ -790,7 +914,8 @@ async def test_runner_dispatches_video_plate_and_rejects_unsafe_plate_before_tts
         assert exc_anchor.value.code == "media_validation_failed"
         assert tts_calls["count"] == 0
 
-        # Live execute_render=True with missing plate on disk -> fails in preflight (0 TTS calls!)
+        # Live execute_render=False AND execute_render=True with missing plate on disk ->
+        # fails pre-TTS with video_plate_invalid (even if FFmpeg/Chrome healthcheck would fail)
         spec_missing = ProjectSpecV1(
             project_meta=ProjectMeta(id="plate_missing_file", title="آزمون پلیت غایب"),
             beats=[
@@ -813,18 +938,19 @@ async def test_runner_dispatches_video_plate_and_rejects_unsafe_plate_before_tts
             status=spec_missing.project_meta.status.value,
             spec_json=json.dumps(spec_missing.model_dump(mode="json"), ensure_ascii=False),
         )
-        with pytest.raises(PipelineExecutionError) as exc_live:
-            await runner.run(
-                "plate_missing_file",
-                PipelineRunOptions(
-                    dry_run=False,
-                    execute_render=True,
-                    expected_max_credits=100,
-                    require_hero_approval=False,
-                ),
-                synthesizer=_synth,
-            )
-        assert exc_live.value.code == "video_plate_invalid"
-        assert tts_calls["count"] == 0
+        for exec_flag in (False, True):
+            with pytest.raises(PipelineExecutionError) as exc_live:
+                await runner.run(
+                    "plate_missing_file",
+                    PipelineRunOptions(
+                        dry_run=False,
+                        execute_render=exec_flag,
+                        expected_max_credits=100,
+                        require_hero_approval=False,
+                    ),
+                    synthesizer=_synth,
+                )
+            assert exc_live.value.code == "video_plate_invalid"
+            assert tts_calls["count"] == 0
     finally:
         await container.aclose()

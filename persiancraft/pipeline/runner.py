@@ -2145,6 +2145,35 @@ class ModularPipelineRunner:
             expected_max_credits=ctx.opts.expected_max_credits,
         )
 
+        # Validate video_plate beats pre-TTS on ALL live runs (execute_render=False or True)
+        # before split-worker or local FFmpeg/Chrome healthchecks.
+        has_video_plate_spec = any(b.visual_mode == "video_plate" for b in spec.beats)
+        if not ctx.opts.dry_run and has_video_plate_spec:
+            from persiancraft.providers.render.cdp_ffmpeg import (
+                VideoPlateRenderError,
+                validate_video_plate_beats,
+            )
+
+            try:
+                await asyncio.to_thread(
+                    validate_video_plate_beats,
+                    [b.model_dump() for b in spec.beats],
+                    assets_root=self.container.settings.resolved_assets_dir(),
+                )
+            except VideoPlateRenderError as exc:
+                await self._checkpoint_stage(
+                    ctx,
+                    "render_preflight",
+                    JobStage.FAILED,
+                    "render_preflight_rejected",
+                    {"reason": exc.code, "error": str(exc)},
+                )
+                raise PipelineExecutionError(
+                    str(exc),
+                    status_code=422,
+                    code=exc.code,
+                ) from exc
+
         # Fail fast BEFORE paid TTS synthesis when live rendering is requested on a split API node
         # or when render prerequisites (Chromium/Node/FFmpeg/cdp_pipe.mjs) are missing.
         if not ctx.opts.dry_run and ctx.opts.execute_render:
@@ -2168,9 +2197,8 @@ class ModularPipelineRunner:
                     details={"split_render_worker": True},
                 )
 
-            has_video_plate = any(b.visual_mode == "video_plate" for b in spec.beats)
             req_render_fn = (
-                "execute_video_plate_render" if has_video_plate else "execute_render_bundle"
+                "execute_video_plate_render" if has_video_plate_spec else "execute_render_bundle"
             )
             render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
             if not callable(getattr(render_plugin, req_render_fn, None)):
@@ -2194,7 +2222,7 @@ class ModularPipelineRunner:
             health_fn = getattr(render_plugin, "healthcheck", None)
             if callable(health_fn):
                 health = await asyncio.to_thread(health_fn)
-                ready_key = "ffmpeg_available" if has_video_plate else "live_render_ready"
+                ready_key = "ffmpeg_available" if has_video_plate_spec else "live_render_ready"
                 if isinstance(health, dict) and not bool(
                     health.get(ready_key, health.get("ok", False))
                 ):
@@ -2219,31 +2247,6 @@ class ModularPipelineRunner:
                             "health": health,
                         },
                     )
-            if has_video_plate:
-                from persiancraft.providers.render.cdp_ffmpeg import (
-                    VideoPlateRenderError,
-                    validate_video_plate_beats,
-                )
-
-                try:
-                    await asyncio.to_thread(
-                        validate_video_plate_beats,
-                        [b.model_dump() for b in spec.beats],
-                        assets_root=self.container.settings.resolved_assets_dir(),
-                    )
-                except VideoPlateRenderError as exc:
-                    await self._checkpoint_stage(
-                        ctx,
-                        "render_preflight",
-                        JobStage.FAILED,
-                        "render_preflight_rejected",
-                        {"reason": exc.code, "error": str(exc)},
-                    )
-                    raise PipelineExecutionError(
-                        str(exc),
-                        status_code=422,
-                        code=exc.code,
-                    ) from exc
         await self._emit_hook(
             HookEvent.BEFORE_SCRIPT_LOCK,
             {
@@ -2749,8 +2752,10 @@ class ModularPipelineRunner:
                 "output_bytes": 0,
             }
 
+            has_video_plate_eff = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
             render_bundle: dict[str, Any] = {
                 **bundle_base,
+                "render_backend": "video_plate" if has_video_plate_eff else "cdp_pipe",
                 "audio_blocks": tts_state.block_artifacts,
                 "audio_master_filtergraph": audio_filtergraph,
                 "audio_duck_windows": composition_graph.audio_duck_windows,

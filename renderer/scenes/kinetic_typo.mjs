@@ -139,27 +139,33 @@ export function renderScene(ctx, sceneHostEl, state) {
       : [],
   );
   const words = segmentPersianWords(headline);
+  const isTransparentHud = Boolean(
+    state?.transparentHud ||
+      (typeof globalThis !== "undefined" && globalThis.__SC_TRANSPARENT_HUD__ === true),
+  );
 
   // 1. Canvas2D editorial gradient backdrop + geometric accent lines + progress bar
   if (ctx) {
-    const grad = ctx.createLinearGradient(0, 0, width, height);
-    grad.addColorStop(0, palette.bg);
-    grad.addColorStop(1, palette.bg_end);
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, width, height);
+    if (!isTransparentHud) {
+      const grad = ctx.createLinearGradient(0, 0, width, height);
+      grad.addColorStop(0, palette.bg);
+      grad.addColorStop(1, palette.bg_end);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, width, height);
 
-    // Subtle radial ambient glow anchored to primary color
-    ctx.save();
-    const glowR = Math.max(width, height) * 0.58;
-    const glowX = width * (0.28 + 0.14 * Math.sin(progress * Math.PI));
-    const glowY = height * 0.34;
-    const radial = ctx.createRadialGradient(glowX, glowY, 10, glowX, glowY, glowR);
-    radial.addColorStop(0, palette.primary);
-    radial.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.globalAlpha = 0.16;
-    ctx.fillStyle = radial;
-    ctx.fillRect(0, 0, width, height);
-    ctx.restore();
+      // Subtle radial ambient glow anchored to primary color
+      ctx.save();
+      const glowR = Math.max(width, height) * 0.58;
+      const glowX = width * (0.28 + 0.14 * Math.sin(progress * Math.PI));
+      const glowY = height * 0.34;
+      const radial = ctx.createRadialGradient(glowX, glowY, 10, glowX, glowY, glowR);
+      radial.addColorStop(0, palette.primary);
+      radial.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.globalAlpha = 0.16;
+      ctx.fillStyle = radial;
+      ctx.fillRect(0, 0, width, height);
+      ctx.restore();
+    }
 
     // Subtle diagonal editorial rule lines
     ctx.save();
