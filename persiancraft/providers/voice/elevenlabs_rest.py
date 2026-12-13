@@ -826,7 +826,8 @@ class ElevenLabsRestVoiceProvider:
             "voice_settings": voice_settings,
         }
 
-        if config.seed is not None:
+        # Live ElevenLabs eleven_v4/eleven_v4_turbo reject 'seed' with HTTP 400 {"param":"seed"}.
+        if config.seed is not None and not is_v4:
             payload["seed"] = int(config.seed)
 
         # Bidirectional request stitching ONLY on models that support it

@@ -9,9 +9,10 @@ from typing import Any
 from persiancraft.core.domain import CompositionGraphV1, WordTimelineV1
 
 _LTR_SI_TOKEN_RE = re.compile(
-    r"(?:[<>~±+\-]?\d[\d.,]*\s+[A-Za-z][A-Za-z0-9./%°\-]*"
+    r"(?:[<>~±+\-]?\d[\d.,]*(?:\s+[A-Za-z][A-Za-z0-9./%°\-]*)+(?:[\s./,:+\-]+[A-Za-z0-9%°]+)*"
     r"|[<>~±]?[A-Za-z][A-Za-z0-9]*(?:[\s./,:+\-]+[A-Za-z0-9%°]+)*)"
 )
+_RTL_SCRIPT_RE = re.compile(r"[\u0590-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 _HEX_6_RE = re.compile(r"^#([0-9A-Fa-f]{6})$")
 _HEX_8_RE = re.compile(r"^#([0-9A-Fa-f]{8})$")
 _ASS_STRIP_CHARS_RE = re.compile(r"[\x00\r\n\\{}\u202b\u202c\u2066\u2069]")
@@ -166,11 +167,13 @@ def _normalize_word_list(timeline: WordTimelineV1 | dict[str, Any]) -> list[dict
             start_ms = int(getattr(item, "start_ms", 0))
             end_ms = max(start_ms + 1, int(getattr(item, "end_ms", start_ms + 1)))
             beat_id = getattr(item, "beat_id", None)
+        raw_clean = _ASS_STRIP_CHARS_RE.sub("", word_txt).strip()
         tok = _format_ass_token(word_txt)
         if not tok:
             continue
         normalized.append(
             {
+                "raw_token": raw_clean,
                 "token": tok,
                 "start_ms": max(0, start_ms),
                 "end_ms": max(1, end_ms),
@@ -205,13 +208,14 @@ def build_ass_subtitles(
     *,
     fonts_dir: Path | None = None,
     max_words_per_chunk: int = 3,
+    highlight_active_word: bool = False,
 ) -> str:
-    """Build ASS v4+ subtitles with safe margins, RLE/PDF, LRI/PDI, and word-boundary highlights."""
+    """Build ASS v4+ subtitles with safe margins, RLE/PDF, LRI/PDI, and RTL-safe chunking."""
     _ = fonts_dir
     width, height, margin_l, margin_r, margin_v = _graph_geometry(graph)
     style = _extract_caption_style(theme_pack)
-    font_size = max(32, min(88, round(min(width, height) * 0.056)))
-    outline_px = max(2, round(font_size * 0.09))
+    font_size = max(36, min(92, round(min(width, height) * 0.078)))
+    outline_px = max(3, round(font_size * 0.085))
 
     lines = [
         "[Script Info]",
@@ -245,6 +249,15 @@ def build_ass_subtitles(
 
     flat_events: list[tuple[int, int, str]] = []
     for chunk in chunks:
+        raw_chunk_text = " ".join(item["raw_token"] for item in chunk)
+        has_rtl = bool(_RTL_SCRIPT_RE.search(raw_chunk_text))
+        if has_rtl and not highlight_active_word:
+            # Never emit mid-line {...} override tags in RTL Persian lines: libass 0.17.1
+            # splits FriBidi runs at each tag and reverses RTL word order left-to-right.
+            flat_events.append(
+                (chunk[0]["start_ms"], chunk[-1]["end_ms"], wrap_rtl_bidi_line(raw_chunk_text))
+            )
+            continue
         for active_idx, word in enumerate(chunk):
             styled_tokens: list[str] = []
             for idx, item in enumerate(chunk):
@@ -253,7 +266,8 @@ def build_ass_subtitles(
                     styled_tokens.append(f"{{\\c{active_c}}}{tok}{{\\c{primary_c}}}")
                 else:
                     styled_tokens.append(tok)
-            dialogue_text = f"\u202b{' '.join(styled_tokens)}\u202c"
+            joined_tokens = " ".join(styled_tokens)
+            dialogue_text = f"\u202b{joined_tokens}\u202c" if has_rtl else joined_tokens
             flat_events.append((word["start_ms"], word["end_ms"], dialogue_text))
 
     for idx, (start_ms, end_ms, text) in enumerate(flat_events):
