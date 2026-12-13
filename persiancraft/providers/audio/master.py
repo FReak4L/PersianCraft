@@ -349,8 +349,8 @@ class FfmpegTwoPassAudioMaster:
             return [
                 *voice_chain,
                 *ad_duck_filters,
-                loudnorm_filter,
                 limiter_filter,
+                loudnorm_filter,
                 *pad_tail,
                 *output_tail,
             ]
@@ -362,8 +362,8 @@ class FfmpegTwoPassAudioMaster:
             post_mix = [
                 "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
                 *ad_duck_filters,
-                loudnorm_filter,
                 limiter_filter,
+                loudnorm_filter,
                 *pad_tail,
                 *output_tail,
             ]
@@ -386,8 +386,8 @@ class FfmpegTwoPassAudioMaster:
             post_mix = [
                 "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
                 *ad_duck_filters,
-                loudnorm_filter,
                 limiter_filter,
+                loudnorm_filter,
                 *pad_tail,
                 *output_tail,
             ]
@@ -398,8 +398,8 @@ class FfmpegTwoPassAudioMaster:
         post_mix = [
             "amix=inputs=3:duration=first:normalize=0:dropout_transition=0",
             *ad_duck_filters,
-            loudnorm_filter,
             limiter_filter,
+            loudnorm_filter,
             *pad_tail,
             *output_tail,
         ]

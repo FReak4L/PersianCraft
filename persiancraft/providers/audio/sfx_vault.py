@@ -73,10 +73,24 @@ class SfxVault:
                 return candidate
         return None
 
+    @staticmethod
+    def _is_self_describing_audio(raw: bytes) -> bool:
+        if len(raw) < 4:
+            return False
+        if raw[:4] in (b"RIFF", b"OggS", b"fLaC", b"FORM") or raw[:3] == b"ID3":
+            return True
+        if raw[0] == 0xFF and (raw[1] & 0xE0) == 0xE0:
+            return True
+        return len(raw) >= 8 and raw[4:8] == b"ftyp"
+
     def ingest_to_48k_stereo_wav(
         self,
         source: bytes | bytearray | str | Path,
         dest_wav: str | Path,
+        *,
+        input_format: str | None = None,
+        raw_sample_rate: int = 48000,
+        raw_channels: int = 1,
     ) -> Path:
         """Transcode raw audio bytes or a local file to 48 kHz stereo float32 WAV atomically."""
         ffmpeg = shutil.which("ffmpeg")
@@ -96,18 +110,38 @@ class SfxVault:
         tmp_out_path = Path(tmp_out_str)
 
         try:
+            in_fmt_args: list[str] = []
             if isinstance(source, (bytes, bytearray)):
+                raw_bytes = bytes(source)
+                if input_format is not None or not self._is_self_describing_audio(raw_bytes):
+                    in_fmt_args = [
+                        "-f",
+                        input_format or "s16le",
+                        "-ar",
+                        str(int(raw_sample_rate)),
+                        "-ac",
+                        str(int(raw_channels)),
+                    ]
                 fd, src_str = tempfile.mkstemp(
                     prefix=".raw_sfx_", suffix=".bin", dir=str(dest.parent)
                 )
                 try:
-                    os.write(fd, bytes(source))
+                    os.write(fd, raw_bytes)
                 finally:
                     os.close(fd)
                 tmp_src_path = Path(src_str)
                 input_path = tmp_src_path
             else:
                 input_path = Path(source).resolve()
+                if input_format is not None or input_path.suffix.lower() == ".pcm":
+                    in_fmt_args = [
+                        "-f",
+                        input_format or "s16le",
+                        "-ar",
+                        str(int(raw_sample_rate)),
+                        "-ac",
+                        str(int(raw_channels)),
+                    ]
 
             proc = subprocess.run(  # noqa: S603
                 [
@@ -115,6 +149,9 @@ class SfxVault:
                     "-y",
                     "-v",
                     "error",
+                    "-protocol_whitelist",
+                    "file,pipe",
+                    *in_fmt_args,
                     "-i",
                     str(input_path),
                     "-ar",

@@ -527,6 +527,27 @@ class ElevenLabsRestVoiceProvider:
                 tmp_path.unlink(missing_ok=True)
             raise
 
+    def _validate_oauth_token_url(self, raw_url: str) -> str:
+        parsed = urllib.parse.urlparse(raw_url.strip())
+        if parsed.scheme != "https" or not parsed.netloc or not parsed.hostname:
+            raise ValueError("ElevenLabs OAuth token endpoint must use https://")
+        host = parsed.hostname.lower().rstrip(".")
+        if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+            raise ValueError(f"Forbidden OAuth token host: {host}")
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            raise ValueError(f"IP literals are not allowed for OAuth token host: {host}")
+        base_host = urllib.parse.urlparse(
+            validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        ).hostname
+        allowed_base = (base_host or "").lower().rstrip(".")
+        if host != "elevenlabs.io" and not host.endswith(".elevenlabs.io") and host != allowed_base:
+            raise ValueError(f"Untrusted OAuth token host: {host}")
+        return raw_url.strip()
+
     async def _build_auth_headers(
         self,
         api_key: str | None = None,
@@ -554,14 +575,23 @@ class ElevenLabsRestVoiceProvider:
                 register_runtime_secret(refresh_token)
 
             expires_at_raw = token_data.get("expires_at")
-            expires_at = float(expires_at_raw) if expires_at_raw is not None else 0.0
+            if expires_at_raw is not None:
+                expires_at = float(expires_at_raw)
+            elif token_data.get("obtained_at") is not None:
+                obtained = float(token_data["obtained_at"])
+                exp_in = float(token_data.get("expires_in") or 3600)
+                expires_at = obtained + exp_in
+            else:
+                expires_at = 0.0
+
             needs_refresh = not access_token or (
-                expires_at > 0 and expires_at <= time.time() + 60.0
+                expires_at > 0.0 and time.time() >= expires_at - 120.0
             )
             if needs_refresh and refresh_token:
-                token_url = str(token_data.get("token_url") or "").strip()
-                if not token_url.lower().startswith("https://"):
-                    raise ValueError("ElevenLabs OAuth token_url must use https://")
+                raw_token_url = str(
+                    token_data.get("token_endpoint") or token_data.get("token_url") or ""
+                ).strip()
+                token_url = self._validate_oauth_token_url(raw_token_url)
                 form_data: dict[str, str] = {
                     "grant_type": "refresh_token",
                     "refresh_token": refresh_token,
@@ -569,6 +599,9 @@ class ElevenLabsRestVoiceProvider:
                 client_id = str(token_data.get("client_id") or "").strip()
                 if client_id:
                     form_data["client_id"] = client_id
+                resource = str(token_data.get("resource") or "").strip()
+                if resource:
+                    form_data["resource"] = resource
 
                 active_client = None if transport is not None else self._get_reusable_client(client)
                 if active_client is not None:
@@ -591,8 +624,11 @@ class ElevenLabsRestVoiceProvider:
                 if new_refresh:
                     register_runtime_secret(new_refresh)
                     updated_data["refresh_token"] = new_refresh
+                now_ts = int(time.time())
                 expires_in = int(refreshed.get("expires_in") or 3600)
-                updated_data["expires_at"] = int(time.time()) + expires_in
+                updated_data["obtained_at"] = now_ts
+                updated_data["expires_in"] = expires_in
+                updated_data["expires_at"] = now_ts + expires_in
                 self._write_json_atomic_0600(oauth_path, updated_data)
 
             if access_token:
@@ -802,7 +838,7 @@ class ElevenLabsRestVoiceProvider:
         duration_seconds: float | None = 1.5,
         loop: bool = False,
         prompt_influence: float = 0.4,
-        output_format: str = "pcm_48000",
+        output_format: str = "mp3_44100_192",
         api_key: str | None = None,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
@@ -857,9 +893,9 @@ class ElevenLabsRestVoiceProvider:
             if cached is not None and cached[0] > now:
                 return [dict(item) for item in cached[1]]
 
-        resolved_key = self._resolve_api_key(api_key)
+        auth_headers = await self._build_auth_headers(api_key, client=client)
         url = f"{base_url}/v1/audio-effects/catalog"
-        headers = {"xi-api-key": resolved_key, "Accept": "application/json"}
+        headers = {**auth_headers, "Accept": "application/json"}
 
         active_client = self._get_reusable_client(client)
         if active_client is not None:
@@ -919,11 +955,11 @@ class ElevenLabsRestVoiceProvider:
                 )
             payload["output_format"] = fmt
 
-        resolved_key = self._resolve_api_key(api_key)
+        auth_headers = await self._build_auth_headers(api_key, client=client)
         base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         url = f"{base_url}/v1/history/download"
         headers = {
-            "xi-api-key": resolved_key,
+            **auth_headers,
             "Content-Type": "application/json",
             "Accept": "*/*",
         }

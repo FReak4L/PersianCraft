@@ -656,7 +656,14 @@ def _master_live_audio_for_render(
             and raw_bgm_id.strip()
             and raw_bgm_id.strip().lower() != "none"
         ):
-            bgm_path = vault.resolve(raw_bgm_id.strip(), kind="bgm")
+            try:
+                bgm_path = vault.resolve(raw_bgm_id.strip(), kind="bgm")
+            except ValueError as exc:
+                raise PipelineExecutionError(
+                    str(exc),
+                    status_code=422,
+                    code="invalid_audio_asset_id",
+                ) from exc
 
         sfx_entries: list[dict[str, Any]] = []
         cursor_ms = 0
@@ -666,7 +673,14 @@ def _master_live_audio_for_render(
                 raw_sfx_id = getattr(cue, "sfx_id", None)
                 if not isinstance(raw_sfx_id, str) or not raw_sfx_id.strip():
                     continue
-                resolved_cue = vault.resolve(raw_sfx_id.strip(), kind="sfx")
+                try:
+                    resolved_cue = vault.resolve(raw_sfx_id.strip(), kind="sfx")
+                except ValueError as exc:
+                    raise PipelineExecutionError(
+                        str(exc),
+                        status_code=422,
+                        code="invalid_audio_asset_id",
+                    ) from exc
                 if resolved_cue is not None:
                     sfx_entries.append(
                         {
@@ -680,16 +694,17 @@ def _master_live_audio_for_render(
             cursor_ms += max(0, beat_dur_ms)
 
         if sfx_entries:
-            total_ms = max(
-                cursor_ms,
-                int(round(float(min_duration_s or 0.0) * 1000.0)),
-                1,
+            atempo_eff = (
+                resolve_effective_post_atempo(getattr(spec.audio_config, "post_atempo", 1.0)) or 1.0
             )
+            # min_duration_s is already post-atempo; scale back pre-atempo before mix_sfx_bus
+            min_pre_atempo_ms = int(round(float(min_duration_s or 0.0) * 1000.0 * atempo_eff))
+            total_ms = max(cursor_ms, min_pre_atempo_ms, 1)
             sfx_path = mix_sfx_bus(
                 sfx_entries,
                 total_duration_ms=total_ms,
                 output_wav=render_dir / "sfx_bus.wav",
-                post_atempo=float(getattr(spec.audio_config, "post_atempo", 1.0) or 1.0),
+                post_atempo=atempo_eff,
             )
 
     build_pass1 = getattr(audio_master_plugin, "build_pass1_analysis_args", None)

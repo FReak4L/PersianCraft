@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import importlib
 import math
+import os
 import shutil
 import struct
 import subprocess
+import sys
+import tempfile
 import wave
+from array import array
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -122,6 +126,8 @@ def decode_audio_to_stereo_f32(
             ffmpeg,
             "-v",
             "error",
+            "-protocol_whitelist",
+            "file,pipe",
             "-i",
             str(src),
             "-ar",
@@ -146,19 +152,26 @@ def decode_audio_to_stereo_f32(
 
 def write_float32_stereo_wav(
     output_wav: str | Path,
-    samples: list[tuple[float, float]],
+    samples: list[tuple[float, float]] | array[float] | Any,
     *,
     sample_rate: int = 48000,
 ) -> Path:
-    """Write a 2-channel IEEE float32 WAV (``format_tag=3``) at ``sample_rate``."""
-    out_path = Path(output_wav)
+    """Atomically write a 2-channel IEEE float32 WAV (``format_tag=3``) at ``sample_rate``."""
+    out_path = Path(output_wav).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     channels = 2
     bits_per_sample = 32
     block_align = channels * (bits_per_sample // 8)
     byte_rate = sample_rate * block_align
 
-    if _np is not None:
+    if isinstance(samples, array):
+        if sys.byteorder != "little":
+            tmp_arr = array("f", samples)
+            tmp_arr.byteswap()
+            pcm_bytes = tmp_arr.tobytes()
+        else:
+            pcm_bytes = samples.tobytes()
+    elif _np is not None:
         arr = _np.asarray(samples, dtype="<f4")
         pcm_bytes = b"" if arr.size == 0 else arr.reshape(-1, 2).tobytes()
     else:
@@ -185,7 +198,19 @@ def write_float32_stereo_wav(
         b"data",
         data_size,
     )
-    out_path.write_bytes(header + pcm_bytes)
+    fd, tmp_str = tempfile.mkstemp(
+        prefix=f".{out_path.stem}_", suffix=".wav", dir=str(out_path.parent)
+    )
+    tmp_path = Path(tmp_str)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(header)
+            fh.write(pcm_bytes)
+        os.replace(tmp_path, out_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 
@@ -210,8 +235,7 @@ def mix_sfx_bus(
     effective_total_ms = max(1.0, float(total_duration_ms) / atempo)
     total_frames = max(1, int(round((effective_total_ms / 1000.0) * sample_rate)))
 
-    bus_l = [0.0] * total_frames
-    bus_r = [0.0] * total_frames
+    bus = array("f", [0.0]) * (total_frames * 2)
     fade_frames_target = max(0, int(round((max(0.0, float(fade_ms)) / 1000.0) * sample_rate)))
     cache: dict[Path, list[tuple[float, float]]] = {}
 
@@ -256,17 +280,12 @@ def mix_sfx_bus(
                 elif i >= n_cue - fade_len:
                     env = (n_cue - i) / float(fade_len)
             s_l, s_r = cue_samples[i]
-            out_idx = start_idx + i
-            bus_l[out_idx] += s_l * env * gain_l
-            bus_r[out_idx] += s_r * env * gain_r
+            base = (start_idx + i) * 2
+            bus[base] += s_l * env * gain_l
+            bus[base + 1] += s_r * env * gain_r
 
     ceiling = max(0.05, float(limiter_ceiling))
     inv_ceiling = 1.0 / ceiling
-    mixed: list[tuple[float, float]] = [
-        (
-            ceiling * math.tanh(bus_l[idx] * inv_ceiling),
-            ceiling * math.tanh(bus_r[idx] * inv_ceiling),
-        )
-        for idx in range(total_frames)
-    ]
-    return write_float32_stereo_wav(output_wav, mixed, sample_rate=sample_rate)
+    for idx in range(len(bus)):
+        bus[idx] = ceiling * math.tanh(bus[idx] * inv_ceiling)
+    return write_float32_stereo_wav(output_wav, bus, sample_rate=sample_rate)

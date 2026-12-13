@@ -1057,7 +1057,8 @@ class PersianG2pTinyAdapter:
         if not text or not text.strip():
             return ""
 
-        enc_tokens = [b + 3 for b in text.encode("utf-8")] + [2]
+        # ByT5 tokenizer reserves: PAD=0, EOS=1 (</s>), UNK=2 (<unk>), UTF-8 bytes = byte + 3
+        enc_tokens = [b + 3 for b in text.encode("utf-8")] + [1]
         enc_input_names = {
             getattr(inp, "name", "") for inp in self.encoder_session.get_inputs()
         }
@@ -1103,7 +1104,7 @@ class PersianG2pTinyAdapter:
                 step_logits = step_logits[-1]
 
             best_id = max(range(len(step_logits)), key=lambda idx: float(step_logits[idx]))
-            if best_id == 2:
+            if best_id == 1:
                 break
             dec_ids.append(best_id)
 

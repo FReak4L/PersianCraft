@@ -147,6 +147,11 @@ async def test_sfx_vault_resolves_local_first_blocks_traversal_and_normalizes_48
     assert resolved_spring_2 == resolved_spring
     assert len(fake_el.calls) == 1
 
+    # Raw headerless s16le 48kHz mono PCM bytes ingest cleanly without FFmpeg error
+    raw_s16le_pcm = struct.pack("<" + "h" * 2400, *([1200, -1200] * 1200))
+    pcm_wav = vault.ingest_to_48k_stereo_wav(raw_s16le_pcm, vault_root / "sfx" / "raw_pcm_sfx.wav")
+    assert pcm_wav.is_file() and pcm_wav.stat().st_size > 44
+
 
 async def test_elevenlabs_previous_request_ids_last_three_generate_sfx_and_oauth(
     tmp_path: Path,
@@ -161,9 +166,11 @@ async def test_elevenlabs_previous_request_ids_last_three_generate_sfx_and_oauth
             {
                 "access_token": "expired_tok",
                 "refresh_token": "refresh_secret_123",
-                "expires_at": int(time.time()) - 100,
-                "token_url": "https://api.elevenlabs.io/v1/oauth/token",
+                "obtained_at": int(time.time()) - 4000,
+                "expires_in": 3600,
+                "token_endpoint": "https://api.elevenlabs.io/v1/oauth/token",
                 "client_id": "client_123",
+                "resource": "https://api.elevenlabs.io",
             }
         ),
         encoding="utf-8",
@@ -187,9 +194,11 @@ async def test_elevenlabs_previous_request_ids_last_three_generate_sfx_and_oauth
     assert payload["previous_request_ids"] == ["r3", "r4", "r5"]
 
     captured: list[dict[str, Any]] = []
+    oauth_forms: list[str] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/oauth/token"):
+            oauth_forms.append(request.content.decode("utf-8"))
             return httpx.Response(
                 200,
                 json={
@@ -201,25 +210,44 @@ async def test_elevenlabs_previous_request_ids_last_three_generate_sfx_and_oauth
         captured.append(
             {
                 "path": request.url.path,
+                "query": str(request.url.query),
                 "auth": request.headers.get("authorization"),
                 "body": json.loads(request.content.decode("utf-8")),
             }
         )
-        return httpx.Response(200, content=b"RIFF_SFX_BYTES")
+        return httpx.Response(200, content=b"ID3_SFX_BYTES")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
         sfx_bytes = await provider.generate_sfx(
             "metallic spring snap", duration_seconds=0.8, client=client
         )
 
-    assert sfx_bytes == b"RIFF_SFX_BYTES"
+    assert sfx_bytes == b"ID3_SFX_BYTES"
+    assert len(oauth_forms) == 1 and "resource=" in oauth_forms[0]
     assert len(captured) == 1
     assert captured[0]["path"] == "/v1/sound-generation"
+    assert "mp3_44100_192" in captured[0]["query"]
     assert captured[0]["auth"] == "Bearer fresh_oauth_bearer_tok"
     assert captured[0]["body"]["model_id"] == "eleven_text_to_sound_v3"
     saved_tokens = json.loads(token_file.read_text(encoding="utf-8"))
     assert saved_tokens["access_token"] == "fresh_oauth_bearer_tok"
+    assert "obtained_at" in saved_tokens and "expires_at" in saved_tokens
     assert (os.stat(token_file).st_mode & 0o777) == 0o600
+
+    # SSRF block on untrusted or loopback/IP token_endpoint
+    for bad_endpoint in ("https://127.0.0.1/oauth/token", "https://evil.example/oauth/token"):
+        token_file.write_text(
+            json.dumps(
+                {
+                    "access_token": "",
+                    "refresh_token": "refresh_secret_123",
+                    "token_endpoint": bad_endpoint,
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="Forbidden|IP literals|Untrusted"):
+            await provider.generate_sfx("snap")
 
 
 @pytest.mark.skipif(
@@ -276,6 +304,7 @@ def test_master_3stem_50ms_ramps_vocal_pocket_and_alimiter_real_ffmpeg(tmp_path:
     assert "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo" in fg
     assert "amix=inputs=3:duration=first:normalize=0:dropout_transition=0" in fg
     assert "alimiter=limit=0.891:attack=5:release=50:level=disabled" in fg
+    assert fg.index("alimiter=limit=0.891") < fg.index("loudnorm=")
 
     p1_cmd = master.build_pass1_analysis_args(voice_wav, spec, bgm_path=bgm_wav, sfx_path=sfx_wav)
     p1_cmd[0] = FFMPEG_BIN
@@ -324,6 +353,7 @@ def test_runner_preserves_sample_rate_and_channels_and_wires_bgm_sfx(tmp_path: P
         SfxCue,
     )
     from persiancraft.pipeline.runner import (
+        PipelineExecutionError,
         _master_live_audio_for_render,
         _normalize_synthesis_output,
     )
@@ -353,7 +383,7 @@ def test_runner_preserves_sample_rate_and_channels_and_wires_bgm_sfx(tmp_path: P
 
     spec = ProjectSpecV1(
         project_meta=ProjectMeta(id="wire_3stem", title="آزمون سه‌لایه"),
-        audio_config=AudioConfigSpec(bgm_id="studio_bed", target_lufs=-14.0),
+        audio_config=AudioConfigSpec(bgm_id="studio_bed", target_lufs=-14.0, post_atempo=1.2),
         beats=[
             BeatSpec(
                 id="b1",
@@ -374,11 +404,31 @@ def test_runner_preserves_sample_rate_and_channels_and_wires_bgm_sfx(tmp_path: P
         [],
         render_dir,
         render_dir / "master_audio.m4a",
+        min_duration_s=1.0,
         assets_root=assets_root,
     )
     assert out_m4a is not None and out_m4a.is_file()
     assert copy_ok is True
-    assert (render_dir / "sfx_bus.wav").is_file()
+    sfx_bus_path = render_dir / "sfx_bus.wav"
+    assert sfx_bus_path.is_file()
+    # min_duration_s=1.0 (post-atempo) must NOT be divided by atempo=1.2 again!
+    _ft, _ch, sfx_sr, sfx_samples = _read_float32_wav_samples(sfx_bus_path)
+    assert len(sfx_samples) == sfx_sr  # 1.0s @ 48kHz = 48000 frames
+
+    bad_bgm_spec = spec.model_copy(
+        update={"audio_config": AudioConfigSpec(bgm_id="../escape", target_lufs=-14.0)}
+    )
+    with pytest.raises(PipelineExecutionError) as err_bgm:
+        _master_live_audio_for_render(
+            bad_bgm_spec,
+            [{"audio_path": str(voice_wav)}],
+            FfmpegTwoPassAudioMaster(),
+            [],
+            render_dir,
+            render_dir / "bad.m4a",
+            assets_root=assets_root,
+        )
+    assert err_bgm.value.code == "invalid_audio_asset_id"
 
 
 def test_g2p_onnx_2graph_runs_mock_encoder_decoder_and_falls_back_cleanly(tmp_path: Path) -> None:
@@ -398,7 +448,7 @@ def test_g2p_onnx_2graph_runs_mock_encoder_decoder_and_falls_back_cleanly(tmp_pa
     dec_path.write_bytes(b"mock-dec")
 
     target_bytes = list(b"salam")
-    target_ids = [b + 3 for b in target_bytes] + [2]  # EOS=2
+    target_ids = [b + 3 for b in target_bytes] + [1]  # ByT5 EOS=1 (</s>)
 
     class _FakeTensor:
         def __init__(self, name: str) -> None:
