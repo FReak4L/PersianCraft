@@ -530,6 +530,26 @@ class ProjectLinter:
                     )
                 )
 
+            # R24: Display/TTS spoken word parity on video_plate beats (non-blocking WARN)
+            if beat.visual_mode == "video_plate" and stripped_display and stripped_tts:
+                d_words = [t for t in stripped_display.split() if re.sub(r"[\W_]+", "", t)]
+                t_words = [t for t in stripped_tts.split() if re.sub(r"[\W_]+", "", t)]
+                parity_diff = abs(len(d_words) - len(t_words)) / max(1, len(t_words))
+                if parity_diff > 0.35:
+                    issues.append(
+                        LinterIssue(
+                            rule_id="R24_DISPLAY_TTS_PARITY",
+                            severity="WARN",
+                            beat_id=beat_label,
+                            message=(
+                                f"Beat '{beat_label}' display_text ({len(d_words)} words) "
+                                f"diverges from spoken tts_text ({len(t_words)} words, "
+                                f"{parity_diff:.0%}); keep display_text synchronized with "
+                                "narration and put short titles in scene_props.callout_title."
+                            ),
+                        )
+                    )
+
             # R22: Unknown scene type (renderer would silently fall back) / unknown tone tag
             if beat.scene_type not in REGISTERED_SCENE_TYPES:
                 close = difflib.get_close_matches(
