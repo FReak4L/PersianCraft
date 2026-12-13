@@ -566,6 +566,7 @@ def _master_live_audio_for_render(
     *,
     min_duration_s: float | None = None,
     assets_root: Path | None = None,
+    timed_beats: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[Path | None, bool]:
     """Master existing on-disk audio blocks for live rendering, or return (None, False) cleanly."""
     raw_audio_entries: list[tuple[Path, dict[str, Any]]] = []
@@ -665,10 +666,26 @@ def _master_live_audio_for_render(
                     code="invalid_audio_asset_id",
                 ) from exc
 
+        timed_by_id: dict[str, tuple[int, int]] = {}
+        timed_max_end_ms = 0
+        if timed_beats is not None:
+            for tb in timed_beats:
+                if not isinstance(tb, dict):
+                    continue
+                tb_id = str(tb.get("id") or "")
+                t_start = int(tb.get("start_ms", 0) or 0)
+                t_end = int(tb.get("end_ms", t_start) or t_start)
+                if tb_id:
+                    timed_by_id[tb_id] = (t_start, t_end)
+                timed_max_end_ms = max(timed_max_end_ms, t_end)
+
         sfx_entries: list[dict[str, Any]] = []
         cursor_ms = 0
         for beat in spec.beats:
             beat_dur_ms = int(beat.target_duration_ms or 0)
+            beat_start_ms = (
+                timed_by_id[beat.id][0] if beat.id in timed_by_id else cursor_ms
+            )
             for cue in getattr(beat, "sfx_cues", None) or []:
                 raw_sfx_id = getattr(cue, "sfx_id", None)
                 if not isinstance(raw_sfx_id, str) or not raw_sfx_id.strip():
@@ -685,7 +702,7 @@ def _master_live_audio_for_render(
                     sfx_entries.append(
                         {
                             "path": resolved_cue,
-                            "beat_start_ms": cursor_ms,
+                            "beat_start_ms": beat_start_ms,
                             "offset_ms": int(getattr(cue, "offset_ms", 0) or 0),
                             "gain_db": float(getattr(cue, "gain_db", 0.0) or 0.0),
                             "pan": float(getattr(cue, "pan", 0.0) or 0.0),
@@ -694,18 +711,34 @@ def _master_live_audio_for_render(
             cursor_ms += max(0, beat_dur_ms)
 
         if sfx_entries:
-            atempo_eff = (
-                resolve_effective_post_atempo(getattr(spec.audio_config, "post_atempo", 1.0)) or 1.0
-            )
-            # min_duration_s is already post-atempo; scale back pre-atempo before mix_sfx_bus
-            min_pre_atempo_ms = int(round(float(min_duration_s or 0.0) * 1000.0 * atempo_eff))
-            total_ms = max(cursor_ms, min_pre_atempo_ms, 1)
-            sfx_path = mix_sfx_bus(
-                sfx_entries,
-                total_duration_ms=total_ms,
-                output_wav=render_dir / "sfx_bus.wav",
-                post_atempo=atempo_eff,
-            )
+            if timed_beats is not None:
+                # timed_beats are already post-alignment/post-atempo on final render timeline
+                bus_atempo = 1.0
+                total_ms = max(
+                    timed_max_end_ms,
+                    int(round(float(min_duration_s or 0.0) * 1000.0)),
+                    1,
+                )
+            else:
+                bus_atempo = (
+                    resolve_effective_post_atempo(getattr(spec.audio_config, "post_atempo", 1.0))
+                    or 1.0
+                )
+                min_pre_atempo_ms = int(round(float(min_duration_s or 0.0) * 1000.0 * bus_atempo))
+                total_ms = max(cursor_ms, min_pre_atempo_ms, 1)
+            try:
+                sfx_path = mix_sfx_bus(
+                    sfx_entries,
+                    total_duration_ms=total_ms,
+                    output_wav=render_dir / "sfx_bus.wav",
+                    post_atempo=bus_atempo,
+                )
+            except (ValueError, RuntimeError, OSError) as exc:
+                raise PipelineExecutionError(
+                    f"SFX bus mastering failed: {exc}",
+                    status_code=422,
+                    code="audio_master_failed",
+                ) from exc
 
     build_pass1 = getattr(audio_master_plugin, "build_pass1_analysis_args", None)
     build_master = getattr(audio_master_plugin, "build_master_ffmpeg_args", None)
@@ -2894,17 +2927,38 @@ class ModularPipelineRunner:
             render_checkpointed = False
             if not ctx.opts.dry_run and ctx.opts.execute_render and qa_passed:
                 await asyncio.to_thread(ctx.render_dir.mkdir, parents=True, exist_ok=True)
-                effective_audio_path, audio_copy_verified = await asyncio.to_thread(
-                    _master_live_audio_for_render,
-                    effective_spec,
-                    tts_state.block_artifacts,
-                    audio_master_plugin,
-                    composition_graph.audio_duck_windows,
-                    ctx.render_dir,
-                    master_audio_path,
-                    min_duration_s=total_frames / float(composition_graph.fps),
-                    assets_root=self.container.settings.resolved_assets_dir(),
-                )
+                try:
+                    effective_audio_path, audio_copy_verified = await asyncio.to_thread(
+                        _master_live_audio_for_render,
+                        effective_spec,
+                        tts_state.block_artifacts,
+                        audio_master_plugin,
+                        composition_graph.audio_duck_windows,
+                        ctx.render_dir,
+                        master_audio_path,
+                        min_duration_s=total_frames / float(composition_graph.fps),
+                        assets_root=self.container.settings.resolved_assets_dir(),
+                        timed_beats=render_bundle.get("beats"),
+                    )
+                except Exception as exc:
+                    await self._checkpoint_stage(
+                        ctx,
+                        "render",
+                        JobStage.FAILED,
+                        "render_failed",
+                        {
+                            "stage": "audio_master",
+                            "error_type": type(exc).__name__,
+                            "error": str(exc),
+                        },
+                    )
+                    if isinstance(exc, PipelineExecutionError):
+                        raise
+                    raise PipelineExecutionError(
+                        f"Audio mastering failed: {exc}",
+                        status_code=422,
+                        code="audio_master_failed",
+                    ) from exc
                 render_bundle["audio_path"] = (
                     str(effective_audio_path) if effective_audio_path is not None else None
                 )

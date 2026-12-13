@@ -125,11 +125,9 @@ class SfxVault:
                 fd, src_str = tempfile.mkstemp(
                     prefix=".raw_sfx_", suffix=".bin", dir=str(dest.parent)
                 )
-                try:
-                    os.write(fd, raw_bytes)
-                finally:
-                    os.close(fd)
                 tmp_src_path = Path(src_str)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(raw_bytes)
                 input_path = tmp_src_path
             else:
                 input_path = Path(source).resolve()
@@ -217,6 +215,10 @@ class SfxVault:
         if not callable(gen_fn):
             raise RuntimeError("Provided elevenlabs client does not expose async generate_sfx()")
 
-        audio_bytes = await gen_fn(resolved_prompt, duration_seconds=duration_s)
+        raw_audio = bytes(await gen_fn(resolved_prompt, duration_seconds=duration_s))
+        if not raw_audio:
+            raise ValueError(
+                f"ElevenLabs generate_sfx returned empty audio bytes for '{clean_id}'"
+            )
         dest_wav = self._kind_dir("sfx") / f"{clean_id}.wav"
-        return self.ingest_to_48k_stereo_wav(bytes(audio_bytes), dest_wav)
+        return self.ingest_to_48k_stereo_wav(raw_audio, dest_wav)

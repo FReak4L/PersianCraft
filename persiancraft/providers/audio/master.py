@@ -333,7 +333,7 @@ class FfmpegTwoPassAudioMaster:
             print_format_json=print_format_json,
         )
 
-        pad_tail = (
+        voice_pad = (
             [f"apad=whole_dur={float(min_duration_s):.3f}"]
             if (
                 not print_format_json
@@ -343,28 +343,28 @@ class FfmpegTwoPassAudioMaster:
             else []
         )
         output_tail = [] if print_format_json else ["aformat=sample_fmts=s32", "aresample=48000"]
-        limiter_filter = "alimiter=limit=0.891:attack=5:release=50:level=disabled"
+        limiter_filter = "alimiter=limit=0.891:attack=5:release=50:level=disabled:latency=1"
 
         if not has_bgm and not has_sfx:
             return [
                 *voice_chain,
+                *voice_pad,
                 *ad_duck_filters,
                 limiter_filter,
                 loudnorm_filter,
-                *pad_tail,
                 *output_tail,
             ]
 
         stem_norm = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
+        voice_pre_mix = f"{','.join([*voice_chain, *voice_pad])},{stem_norm}"
         if not has_bgm and has_sfx:
-            voice_seg = f"[0:a]{','.join(voice_chain)},{stem_norm}[v_mix]"
+            voice_seg = f"[0:a]{voice_pre_mix}[v_mix]"
             sfx_seg = f"[1:a]{stem_norm}[sfx]"
             post_mix = [
                 "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
                 *ad_duck_filters,
                 limiter_filter,
                 loudnorm_filter,
-                *pad_tail,
                 *output_tail,
             ]
             mix_seg = f"[v_mix][sfx]{','.join(post_mix)}[out]"
@@ -374,7 +374,7 @@ class FfmpegTwoPassAudioMaster:
         # split processed voice into sidechain trigger [v_sc] and mix bus [v_mix],
         # duck BGM [1:a] against [v_sc] with 3 kHz vocal pocket & -14 dB bed, then mix -> [out].
         ratio = max(2.0, min(12.0, abs(ac.duck_db) / 3.0))
-        voice_seg = f"[0:a]{','.join(voice_chain)},{stem_norm},asplit=2[v_sc][v_mix]"
+        voice_seg = f"[0:a]{voice_pre_mix},asplit=2[v_sc][v_mix]"
         bgm_seg = (
             f"[1:a][v_sc]sidechaincompress=detection=rms:threshold=0.04:ratio={ratio:.1f}"
             ":knee=4:attack=20:release=300:makeup=1,"
@@ -388,7 +388,6 @@ class FfmpegTwoPassAudioMaster:
                 *ad_duck_filters,
                 limiter_filter,
                 loudnorm_filter,
-                *pad_tail,
                 *output_tail,
             ]
             mix_seg = f"[v_mix][bgm]{','.join(post_mix)}[out]"
@@ -400,7 +399,6 @@ class FfmpegTwoPassAudioMaster:
             *ad_duck_filters,
             limiter_filter,
             loudnorm_filter,
-            *pad_tail,
             *output_tail,
         ]
         mix_seg = f"[v_mix][bgm][sfx]{','.join(post_mix)}[out]"

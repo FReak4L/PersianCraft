@@ -548,6 +548,35 @@ class ElevenLabsRestVoiceProvider:
             raise ValueError(f"Untrusted OAuth token host: {host}")
         return raw_url.strip()
 
+    _OAUTH_REFRESH_LOCKS: weakref.WeakKeyDictionary[
+        asyncio.AbstractEventLoop, dict[Path, asyncio.Lock]
+    ] = weakref.WeakKeyDictionary()
+
+    @classmethod
+    def _get_oauth_refresh_lock(cls, oauth_path: Path) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        bucket = cls._OAUTH_REFRESH_LOCKS.get(loop)
+        if bucket is None:
+            bucket = {}
+            cls._OAUTH_REFRESH_LOCKS[loop] = bucket
+        resolved = oauth_path.resolve()
+        lock = bucket.get(resolved)
+        if lock is None:
+            lock = asyncio.Lock()
+            bucket[resolved] = lock
+        return lock
+
+    @staticmethod
+    def _parse_oauth_expiry(token_data: Mapping[str, Any]) -> float:
+        expires_at_raw = token_data.get("expires_at")
+        if expires_at_raw is not None:
+            return float(expires_at_raw)
+        if token_data.get("obtained_at") is not None:
+            obtained = float(token_data["obtained_at"])
+            exp_in = float(token_data.get("expires_in") or 3600)
+            return obtained + exp_in
+        return 0.0
+
     async def _build_auth_headers(
         self,
         api_key: str | None = None,
@@ -563,76 +592,75 @@ class ElevenLabsRestVoiceProvider:
 
         oauth_path = self._settings.elevenlabs_oauth_token_path
         if oauth_path is not None and oauth_path.is_file():
-            token_data = json.loads(oauth_path.read_text(encoding="utf-8"))
-            if not isinstance(token_data, dict):
-                raise ValueError("Invalid OAuth token file format: expected JSON object")
+            async with self._get_oauth_refresh_lock(oauth_path):
+                token_data = json.loads(oauth_path.read_text(encoding="utf-8"))
+                if not isinstance(token_data, dict):
+                    raise ValueError("Invalid OAuth token file format: expected JSON object")
 
-            access_token = str(token_data.get("access_token") or "").strip()
-            refresh_token = str(token_data.get("refresh_token") or "").strip()
-            if access_token:
-                register_runtime_secret(access_token)
-            if refresh_token:
-                register_runtime_secret(refresh_token)
+                access_token = str(token_data.get("access_token") or "").strip()
+                refresh_token = str(token_data.get("refresh_token") or "").strip()
+                if access_token:
+                    register_runtime_secret(access_token)
+                if refresh_token:
+                    register_runtime_secret(refresh_token)
 
-            expires_at_raw = token_data.get("expires_at")
-            if expires_at_raw is not None:
-                expires_at = float(expires_at_raw)
-            elif token_data.get("obtained_at") is not None:
-                obtained = float(token_data["obtained_at"])
-                exp_in = float(token_data.get("expires_in") or 3600)
-                expires_at = obtained + exp_in
-            else:
-                expires_at = 0.0
+                expires_at = self._parse_oauth_expiry(token_data)
+                needs_refresh = not access_token or (
+                    expires_at > 0.0 and time.time() >= expires_at - 120.0
+                )
+                if needs_refresh and refresh_token:
+                    raw_token_url = str(
+                        token_data.get("token_endpoint") or token_data.get("token_url") or ""
+                    ).strip()
+                    token_url = self._validate_oauth_token_url(raw_token_url)
+                    if not os.access(oauth_path.parent, os.W_OK):
+                        raise PermissionError(
+                            f"OAuth token directory is not writable for refresh persist: "
+                            f"{oauth_path.parent}"
+                        )
+                    form_data: dict[str, str] = {
+                        "grant_type": "refresh_token",
+                        "refresh_token": refresh_token,
+                    }
+                    client_id = str(token_data.get("client_id") or "").strip()
+                    if client_id:
+                        form_data["client_id"] = client_id
+                    resource = str(token_data.get("resource") or "").strip()
+                    if resource:
+                        form_data["resource"] = resource
 
-            needs_refresh = not access_token or (
-                expires_at > 0.0 and time.time() >= expires_at - 120.0
-            )
-            if needs_refresh and refresh_token:
-                raw_token_url = str(
-                    token_data.get("token_endpoint") or token_data.get("token_url") or ""
-                ).strip()
-                token_url = self._validate_oauth_token_url(raw_token_url)
-                form_data: dict[str, str] = {
-                    "grant_type": "refresh_token",
-                    "refresh_token": refresh_token,
-                }
-                client_id = str(token_data.get("client_id") or "").strip()
-                if client_id:
-                    form_data["client_id"] = client_id
-                resource = str(token_data.get("resource") or "").strip()
-                if resource:
-                    form_data["resource"] = resource
+                    active_client = (
+                        None if transport is not None else self._get_reusable_client(client)
+                    )
+                    if active_client is not None:
+                        resp = await active_client.post(token_url, data=form_data)
+                    else:
+                        async with httpx.AsyncClient(
+                            timeout=30.0, transport=transport
+                        ) as owned_client:
+                            resp = await owned_client.post(token_url, data=form_data)
+                    resp.raise_for_status()
+                    refreshed = resp.json()
+                    new_access = str(refreshed.get("access_token") or "").strip()
+                    if not new_access:
+                        raise ValueError("ElevenLabs OAuth refresh response missing 'access_token'")
+                    register_runtime_secret(new_access)
+                    access_token = new_access
+                    updated_data = dict(token_data)
+                    updated_data["access_token"] = new_access
+                    new_refresh = str(refreshed.get("refresh_token") or "").strip()
+                    if new_refresh:
+                        register_runtime_secret(new_refresh)
+                        updated_data["refresh_token"] = new_refresh
+                    now_ts = int(time.time())
+                    expires_in = int(refreshed.get("expires_in") or 3600)
+                    updated_data["obtained_at"] = now_ts
+                    updated_data["expires_in"] = expires_in
+                    updated_data["expires_at"] = now_ts + expires_in
+                    self._write_json_atomic_0600(oauth_path, updated_data)
 
-                active_client = None if transport is not None else self._get_reusable_client(client)
-                if active_client is not None:
-                    resp = await active_client.post(token_url, data=form_data)
-                else:
-                    async with httpx.AsyncClient(
-                        timeout=30.0, transport=transport
-                    ) as owned_client:
-                        resp = await owned_client.post(token_url, data=form_data)
-                resp.raise_for_status()
-                refreshed = resp.json()
-                new_access = str(refreshed.get("access_token") or "").strip()
-                if not new_access:
-                    raise ValueError("ElevenLabs OAuth refresh response missing 'access_token'")
-                register_runtime_secret(new_access)
-                access_token = new_access
-                updated_data = dict(token_data)
-                updated_data["access_token"] = new_access
-                new_refresh = str(refreshed.get("refresh_token") or "").strip()
-                if new_refresh:
-                    register_runtime_secret(new_refresh)
-                    updated_data["refresh_token"] = new_refresh
-                now_ts = int(time.time())
-                expires_in = int(refreshed.get("expires_in") or 3600)
-                updated_data["obtained_at"] = now_ts
-                updated_data["expires_in"] = expires_in
-                updated_data["expires_at"] = now_ts + expires_in
-                self._write_json_atomic_0600(oauth_path, updated_data)
-
-            if access_token:
-                return {"Authorization": f"Bearer {access_token}"}
+                if access_token:
+                    return {"Authorization": f"Bearer {access_token}"}
 
         raise ValueError("ElevenLabs API key or OAuth token is required for cloud synthesis")
 

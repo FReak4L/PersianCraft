@@ -1302,7 +1302,7 @@ class PersianG2pTinyAdapter:
                         "explicit": True,
                         "suggested_form": cur,
                         "confidence": 1.0,
-                        "backend": self.backend,
+                        "backend": "pure_python",
                     }
                 )
             elif (
@@ -1325,7 +1325,7 @@ class PersianG2pTinyAdapter:
                         "explicit": False,
                         "suggested_form": suggested,
                         "confidence": confidence,
-                        "backend": self.backend,
+                        "backend": "pure_python",
                     }
                 )
 
@@ -1929,16 +1929,24 @@ class PersianTextPipeline:
         return prepared_display, prepared_tts, report
 
 
-def _xml_local_tag(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1].lower()
+_PLS_NS = "http://www.w3.org/2005/01/pronunciation-lexicon"
+
+
+def _split_pls_tag(tag: str) -> tuple[str, str]:
+    if tag.startswith("{") and "}" in tag:
+        ns, local = tag[1:].split("}", 1)
+        return ns, local
+    return "", tag
 
 
 def parse_pls_lexicon(source: str | Path | bytes) -> list[dict[str, str]]:
     """Parse W3C PLS XML (XXE/DTD blocked via defusedxml) into ElevenLabs pronunciation rules."""
     if isinstance(source, Path):
-        raw_xml: str | bytes = source.read_text(encoding="utf-8")
-    elif isinstance(source, bytes | str):
+        raw_xml: bytes = source.read_bytes()
+    elif isinstance(source, bytes):
         raw_xml = source
+    elif isinstance(source, str):
+        raw_xml = source.encode("utf-8")
     else:
         raise ValueError(f"Unsupported PLS lexicon source type: {type(source).__name__}")
 
@@ -1946,37 +1954,45 @@ def parse_pls_lexicon(source: str | Path | bytes) -> list[dict[str, str]]:
         root = DefusedET.fromstring(
             raw_xml, forbid_dtd=True, forbid_entities=True, forbid_external=True
         )
-    except (DefusedXmlException, ET.ParseError, ValueError) as exc:
+    except (DefusedXmlException, ET.ParseError, LookupError, ValueError, UnicodeDecodeError) as exc:
         raise ValueError(f"Unsafe or malformed PLS XML lexicon: {exc}") from exc
 
-    if _xml_local_tag(root.tag) != "lexicon":
-        raise ValueError(f"Expected root <lexicon> element, got <{_xml_local_tag(root.tag)}>")
+    root_ns, root_local = _split_pls_tag(root.tag)
+    if root_local != "lexicon" or root_ns not in ("", _PLS_NS):
+        raise ValueError(f"Expected <lexicon> root in W3C PLS namespace, got {root.tag!r}")
 
     default_alphabet = str(root.attrib.get("alphabet") or "ipa").strip() or "ipa"
     entries: list[dict[str, str]] = []
 
     for child in root:
-        if _xml_local_tag(child.tag) != "lexeme":
+        child_ns, child_local = _split_pls_tag(child.tag)
+        if child_local != "lexeme" or child_ns not in ("", _PLS_NS):
             continue
         graphemes: list[str] = []
-        aliases: list[str] = []
-        phonemes: list[tuple[str, str]] = []
+        aliases: list[tuple[bool, str]] = []
+        phonemes: list[tuple[bool, str, str]] = []
 
         for sub in child:
-            tag_name = _xml_local_tag(sub.tag)
+            sub_ns, tag_name = _split_pls_tag(sub.tag)
+            if sub_ns not in ("", _PLS_NS):
+                continue
             text_val = (sub.text or "").strip()
             if not text_val:
                 continue
+            is_pref = str(sub.attrib.get("prefer") or "").strip().lower() == "true"
             if tag_name == "grapheme":
                 graphemes.append(text_val)
             elif tag_name == "alias":
-                aliases.append(text_val)
+                aliases.append((is_pref, text_val))
             elif tag_name == "phoneme":
                 alphabet = str(sub.attrib.get("alphabet") or default_alphabet).strip() or "ipa"
-                phonemes.append((text_val, alphabet))
+                phonemes.append((is_pref, text_val, alphabet))
+
+        aliases.sort(key=lambda item: not item[0])
+        phonemes.sort(key=lambda item: not item[0])
 
         for term in graphemes:
-            for alias_val in aliases:
+            for _pref, alias_val in aliases:
                 entries.append(
                     {
                         "term": term,
@@ -1984,7 +2000,7 @@ def parse_pls_lexicon(source: str | Path | bytes) -> list[dict[str, str]]:
                         "replacement": alias_val,
                     }
                 )
-            for phoneme_val, alphabet in phonemes:
+            for _pref, phoneme_val, alphabet in phonemes:
                 entries.append(
                     {
                         "term": term,

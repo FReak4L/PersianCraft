@@ -25,8 +25,13 @@ except ImportError:  # pragma: no cover - optional extra
 __all__ = ["decode_audio_to_stereo_f32", "mix_sfx_bus", "write_float32_stereo_wav"]
 
 
-def _read_wav_stereo_f32_native(path: Path, target_sr: int) -> list[tuple[float, float]] | None:
-    """Decode standard PCM16 or IEEE float32 WAV at target_sr without spawning FFmpeg."""
+def _read_wav_interleaved_f32_native(
+    path: Path,
+    target_sr: int,
+    *,
+    max_frames: int | None = None,
+) -> array[float] | None:
+    """Decode standard PCM or IEEE float32 WAV into interleaved float32 array without FFmpeg."""
     data = path.read_bytes()
     if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
         return None
@@ -47,44 +52,59 @@ def _read_wav_stereo_f32_native(path: Path, target_sr: int) -> list[tuple[float,
     if sr != target_sr or channels not in (1, 2) or not raw_audio:
         return None
 
-    out: list[tuple[float, float]] = []
+    out = array("f")
+    frame_limit = max(0, int(max_frames)) if max_frames is not None else None
     if fmt_tag == 1 and bits == 16:
         step = 2 * channels
         usable = (len(raw_audio) // step) * step
+        if frame_limit is not None:
+            usable = min(usable, frame_limit * step)
         scale = 1.0 / 32768.0
         if channels == 1:
             for (mono,) in struct.iter_unpack("<h", raw_audio[:usable]):
                 v = mono * scale
-                out.append((v, v))
+                out.append(v)
+                out.append(v)
         else:
             for left_s, right_s in struct.iter_unpack("<hh", raw_audio[:usable]):
-                out.append((left_s * scale, right_s * scale))
+                out.append(left_s * scale)
+                out.append(right_s * scale)
         return out
 
     if fmt_tag == 3 and bits == 32:
         step = 4 * channels
         usable = (len(raw_audio) // step) * step
+        if frame_limit is not None:
+            usable = min(usable, frame_limit * step)
         if channels == 1:
             for (mono,) in struct.iter_unpack("<f", raw_audio[:usable]):
-                out.append((float(mono), float(mono)))
+                v = float(mono)
+                out.append(v)
+                out.append(v)
+        elif sys.byteorder == "little":
+            out.frombytes(raw_audio[:usable])
         else:
             for left_f, right_f in struct.iter_unpack("<ff", raw_audio[:usable]):
-                out.append((float(left_f), float(right_f)))
+                out.append(float(left_f))
+                out.append(float(right_f))
         return out
 
-    # Also try wave stdlib for uncompressed PCM 24/32 if needed
     if fmt_tag == 1 and bits in (8, 32):
         with wave.open(str(path), "rb") as wf:
             n_frames = wf.getnframes()
+            if frame_limit is not None:
+                n_frames = min(n_frames, frame_limit)
             frames = wf.readframes(n_frames)
         if bits == 8:
             if channels == 1:
                 for b in frames:
                     v = (b - 128) / 128.0
-                    out.append((v, v))
+                    out.append(v)
+                    out.append(v)
             else:
                 for idx in range(0, len(frames) - 1, 2):
-                    out.append(((frames[idx] - 128) / 128.0, (frames[idx + 1] - 128) / 128.0))
+                    out.append((frames[idx] - 128) / 128.0)
+                    out.append((frames[idx + 1] - 128) / 128.0)
             return out
         if bits == 32:
             scale32 = 1.0 / 2147483648.0
@@ -93,26 +113,29 @@ def _read_wav_stereo_f32_native(path: Path, target_sr: int) -> list[tuple[float,
             if channels == 1:
                 for (mono,) in struct.iter_unpack("<i", frames[:usable]):
                     v = mono * scale32
-                    out.append((v, v))
+                    out.append(v)
+                    out.append(v)
             else:
                 for left_i, right_i in struct.iter_unpack("<ii", frames[:usable]):
-                    out.append((left_i * scale32, right_i * scale32))
+                    out.append(left_i * scale32)
+                    out.append(right_i * scale32)
             return out
 
     return None
 
 
-def decode_audio_to_stereo_f32(
+def _decode_audio_interleaved_f32(
     path: str | Path,
     *,
     sample_rate: int = 48000,
-) -> list[tuple[float, float]]:
-    """Decode any audio file to normalized stereo float32 samples at ``sample_rate``."""
+    max_frames: int | None = None,
+) -> array[float]:
+    """Decode audio to bounded interleaved float32 array at ``sample_rate``."""
     src = Path(path)
     if not src.is_file():
         raise FileNotFoundError(f"SFX cue audio file not found: {src}")
 
-    native = _read_wav_stereo_f32_native(src, sample_rate)
+    native = _read_wav_interleaved_f32_native(src, sample_rate, max_frames=max_frames)
     if native is not None:
         return native
 
@@ -121,6 +144,9 @@ def decode_audio_to_stereo_f32(
         raise RuntimeError(
             f"FFmpeg is required to resample/decode '{src.name}' to {sample_rate}Hz stereo float32"
         )
+    limit_args: list[str] = []
+    if max_frames is not None and max_frames > 0:
+        limit_args = ["-t", f"{max_frames / float(sample_rate):.6f}"]
     proc = subprocess.run(  # noqa: S603
         [
             ffmpeg,
@@ -130,6 +156,7 @@ def decode_audio_to_stereo_f32(
             "file,pipe",
             "-i",
             str(src),
+            *limit_args,
             "-ar",
             str(sample_rate),
             "-ac",
@@ -147,7 +174,27 @@ def decode_audio_to_stereo_f32(
         raise RuntimeError(f"FFmpeg failed decoding SFX cue '{src}': {err}")
     raw = proc.stdout
     usable = (len(raw) // 8) * 8
-    return [(float(l_v), float(r_v)) for l_v, r_v in struct.iter_unpack("<ff", raw[:usable])]
+    if max_frames is not None:
+        usable = min(usable, max(0, int(max_frames)) * 8)
+    arr = array("f")
+    if sys.byteorder == "little":
+        arr.frombytes(raw[:usable])
+    else:
+        for left_v, right_v in struct.iter_unpack("<ff", raw[:usable]):
+            arr.append(float(left_v))
+            arr.append(float(right_v))
+    return arr
+
+
+def decode_audio_to_stereo_f32(
+    path: str | Path,
+    *,
+    sample_rate: int = 48000,
+    max_frames: int | None = None,
+) -> list[tuple[float, float]]:
+    """Decode any audio file to normalized stereo float32 samples at ``sample_rate``."""
+    arr = _decode_audio_interleaved_f32(path, sample_rate=sample_rate, max_frames=max_frames)
+    return [(float(arr[i]), float(arr[i + 1])) for i in range(0, len(arr), 2)]
 
 
 def write_float32_stereo_wav(
@@ -165,12 +212,13 @@ def write_float32_stereo_wav(
     byte_rate = sample_rate * block_align
 
     if isinstance(samples, array):
+        f32_arr = samples if samples.typecode == "f" else array("f", samples)
         if sys.byteorder != "little":
-            tmp_arr = array("f", samples)
+            tmp_arr = array("f", f32_arr)
             tmp_arr.byteswap()
             pcm_bytes = tmp_arr.tobytes()
         else:
-            pcm_bytes = samples.tobytes()
+            pcm_bytes = f32_arr.tobytes()
     elif _np is not None:
         arr = _np.asarray(samples, dtype="<f4")
         pcm_bytes = b"" if arr.size == 0 else arr.reshape(-1, 2).tobytes()
@@ -237,30 +285,34 @@ def mix_sfx_bus(
 
     bus = array("f", [0.0]) * (total_frames * 2)
     fade_frames_target = max(0, int(round((max(0.0, float(fade_ms)) / 1000.0) * sample_rate)))
-    cache: dict[Path, list[tuple[float, float]]] = {}
+    cache: dict[Path, array[float]] = {}
 
     for cue in cues:
         raw_path = _extract_cue_field(cue, "path")
         if raw_path is None:
             continue
-        cue_path = Path(raw_path)
-        if cue_path not in cache:
-            cache[cue_path] = decode_audio_to_stereo_f32(cue_path, sample_rate=sample_rate)
-        cue_samples = cache[cue_path]
-        n_cue = len(cue_samples)
-        if n_cue == 0:
-            continue
-
         beat_start_ms = float(_extract_cue_field(cue, "beat_start_ms", 0.0) or 0.0)
         offset_ms = float(_extract_cue_field(cue, "offset_ms", 0.0) or 0.0)
+        effective_start_ms = (beat_start_ms + offset_ms) / atempo
+        start_idx = int(round((effective_start_ms / 1000.0) * sample_rate))
+        if start_idx >= total_frames:
+            continue
+
+        cue_path = Path(raw_path)
+        needed_frames = max(1, total_frames - max(0, start_idx))
+        cached_arr = cache.get(cue_path)
+        if cached_arr is None or (len(cached_arr) // 2) < needed_frames:
+            cached_arr = _decode_audio_interleaved_f32(
+                cue_path, sample_rate=sample_rate, max_frames=needed_frames
+            )
+            cache[cue_path] = cached_arr
+        n_cue = len(cached_arr) // 2
+        if n_cue == 0 or start_idx + n_cue <= 0:
+            continue
+
         gain_db = float(_extract_cue_field(cue, "gain_db", 0.0) or 0.0)
         pan = float(_extract_cue_field(cue, "pan", 0.0) or 0.0)
         pan = max(-1.0, min(1.0, pan))
-
-        effective_start_ms = (beat_start_ms + offset_ms) / atempo
-        start_idx = int(round((effective_start_ms / 1000.0) * sample_rate))
-        if start_idx >= total_frames or start_idx + n_cue <= 0:
-            continue
 
         gain_lin = math.pow(10.0, gain_db / 20.0)
         # Constant-power pan law: -1 -> (1, 0), 0 -> (sqrt(2)/2, sqrt(2)/2), +1 -> (0, 1)
@@ -279,7 +331,8 @@ def mix_sfx_bus(
                     env = (i + 1) / float(fade_len)
                 elif i >= n_cue - fade_len:
                     env = (n_cue - i) / float(fade_len)
-            s_l, s_r = cue_samples[i]
+            s_l = cached_arr[i * 2]
+            s_r = cached_arr[i * 2 + 1]
             base = (start_idx + i) * 2
             bus[base] += s_l * env * gain_l
             bus[base + 1] += s_r * env * gain_r

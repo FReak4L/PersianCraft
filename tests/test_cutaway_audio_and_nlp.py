@@ -100,6 +100,25 @@ def test_sfx_bus_mixes_float32_wav_post_atempo_with_declick_and_pan(tmp_path: Pa
         )
         assert probe_res.returncode == 0, probe_res.stderr
 
+    # Out-of-bounds cue skips decoding cleanly (never opens missing file)
+    from array import array
+
+    from persiancraft.providers.audio.sfx_bus import write_float32_stereo_wav
+
+    bounded_wav = tmp_path / "bounded_bus.wav"
+    mix_sfx_bus(
+        [
+            {"path": cue_wav, "beat_start_ms": 50, "offset_ms": 0, "gain_db": 0.0, "pan": 0.0},
+            {"path": tmp_path / "never_opened.wav", "beat_start_ms": 5000, "offset_ms": 0},
+        ],
+        total_duration_ms=100,
+        output_wav=bounded_wav,
+    )
+    assert bounded_wav.is_file()
+    dbl_wav = write_float32_stereo_wav(tmp_path / "dbl.wav", array("d", [0.25, -0.25, 0.5, -0.5]))
+    ft_d, ch_d, sr_d, smp_d = _read_float32_wav_samples(dbl_wav)
+    assert (ft_d, ch_d, sr_d, len(smp_d)) == (3, 2, 48000, 2)
+
 
 async def test_sfx_vault_resolves_local_first_blocks_traversal_and_normalizes_48k(
     tmp_path: Path,
@@ -154,11 +173,16 @@ async def test_sfx_vault_resolves_local_first_blocks_traversal_and_normalizes_48
 
 
 async def test_elevenlabs_previous_request_ids_last_three_generate_sfx_and_oauth(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import asyncio
+
     from persiancraft.core.domain import AudioConfigSpec
     from persiancraft.core.settings import Settings
     from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
+
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_ELEVENLABS_API_KEY", raising=False)
 
     token_file = tmp_path / "oauth_tokens.json"
     token_file.write_text(
@@ -218,21 +242,47 @@ async def test_elevenlabs_previous_request_ids_last_three_generate_sfx_and_oauth
         return httpx.Response(200, content=b"ID3_SFX_BYTES")
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
-        sfx_bytes = await provider.generate_sfx(
-            "metallic spring snap", duration_seconds=0.8, client=client
+        sfx_a, sfx_b = await asyncio.gather(
+            provider.generate_sfx("metallic spring snap", duration_seconds=0.8, client=client),
+            provider.generate_sfx("metallic click", duration_seconds=0.4, client=client),
         )
 
-    assert sfx_bytes == b"ID3_SFX_BYTES"
+    assert sfx_a == b"ID3_SFX_BYTES" and sfx_b == b"ID3_SFX_BYTES"
     assert len(oauth_forms) == 1 and "resource=" in oauth_forms[0]
-    assert len(captured) == 1
+    assert len(captured) == 2
     assert captured[0]["path"] == "/v1/sound-generation"
     assert "mp3_44100_192" in captured[0]["query"]
     assert captured[0]["auth"] == "Bearer fresh_oauth_bearer_tok"
+    assert captured[1]["auth"] == "Bearer fresh_oauth_bearer_tok"
     assert captured[0]["body"]["model_id"] == "eleven_text_to_sound_v3"
     saved_tokens = json.loads(token_file.read_text(encoding="utf-8"))
     assert saved_tokens["access_token"] == "fresh_oauth_bearer_tok"
     assert "obtained_at" in saved_tokens and "expires_at" in saved_tokens
     assert (os.stat(token_file).st_mode & 0o777) == 0o600
+
+    # Read-only parent directory must abort BEFORE calling refresh endpoint
+    ro_calls = {"refresh": 0}
+    token_file.write_text(
+        json.dumps(
+            {
+                "access_token": "",
+                "refresh_token": "refresh_secret_123",
+                "token_endpoint": "https://api.elevenlabs.io/v1/oauth/token",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _ro_handler(request: httpx.Request) -> httpx.Response:
+        ro_calls["refresh"] += 1
+        return httpx.Response(200, json={"access_token": "x"})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "access", lambda *_a: False)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_ro_handler)) as ro_client:
+            with pytest.raises(PermissionError, match="not writable"):
+                await provider.generate_sfx("snap", client=ro_client)
+    assert ro_calls["refresh"] == 0
 
     # SSRF block on untrusted or loopback/IP token_endpoint
     for bad_endpoint in ("https://127.0.0.1/oauth/token", "https://evil.example/oauth/token"):
@@ -298,12 +348,15 @@ def test_master_3stem_50ms_ramps_vocal_pocket_and_alimiter_real_ffmpeg(tmp_path:
         ],
     )
     master = FfmpegTwoPassAudioMaster()
-    fg = ";".join(master.build_master_filtergraph(spec, has_bgm=True, has_sfx=True))
+    fg = ";".join(
+        master.build_master_filtergraph(spec, has_bgm=True, has_sfx=True, min_duration_s=1.5)
+    )
     assert "between(t,0.200,0.800)" in fg and ":eval=frame" in fg
     assert "equalizer=f=3000:t=q:w=1.0:g=-3.0" in fg
     assert "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo" in fg
     assert "amix=inputs=3:duration=first:normalize=0:dropout_transition=0" in fg
-    assert "alimiter=limit=0.891:attack=5:release=50:level=disabled" in fg
+    assert "alimiter=limit=0.891:attack=5:release=50:level=disabled:latency=1" in fg
+    assert fg.index("apad=whole_dur=1.500") < fg.index("amix=")
     assert fg.index("alimiter=limit=0.891") < fg.index("loudnorm=")
 
     p1_cmd = master.build_pass1_analysis_args(voice_wav, spec, bgm_path=bgm_wav, sfx_path=sfx_wav)
@@ -415,6 +468,23 @@ def test_runner_preserves_sample_rate_and_channels_and_wires_bgm_sfx(tmp_path: P
     _ft, _ch, sfx_sr, sfx_samples = _read_float32_wav_samples(sfx_bus_path)
     assert len(sfx_samples) == sfx_sr  # 1.0s @ 48kHz = 48000 frames
 
+    # Final timed_beats already on post-alignment timeline must NOT be double-divided by atempo
+    out_tb, _ = _master_live_audio_for_render(
+        spec,
+        [{"audio_path": str(voice_wav)}],
+        FfmpegTwoPassAudioMaster(),
+        [],
+        render_dir,
+        render_dir / "master_tb.m4a",
+        min_duration_s=1.0,
+        assets_root=assets_root,
+        timed_beats=[{"id": "b1", "start_ms": 500, "end_ms": 1000}],
+    )
+    assert out_tb is not None and out_tb.is_file()
+    _ft2, _ch2, _sr2, tb_samples = _read_float32_wav_samples(sfx_bus_path)
+    # 500ms + 100ms offset = 600ms -> frames before 590ms (~28320) are silent!
+    assert max(max(abs(l_v), abs(r_v)) for l_v, r_v in tb_samples[:28300]) == 0.0
+
     bad_bgm_spec = spec.model_copy(
         update={"audio_config": AudioConfigSpec(bgm_id="../escape", target_lufs=-14.0)}
     )
@@ -470,7 +540,9 @@ def test_g2p_onnx_2graph_runs_mock_encoder_decoder_and_falls_back_cleanly(tmp_pa
                 return [[[0.1, 0.2]]]
             dec_ids = feeds["decoder_input_ids"][0]
             step = len(dec_ids) - 1
-            next_id = target_ids[min(step, len(target_ids) - 1)]
+            if step >= len(target_ids):
+                raise AssertionError(f"Decoder invoked past EOS=1 at step {step}")
+            next_id = target_ids[step]
             logits = [0.0] * 300
             logits[next_id] = 10.0
             return [[logits]]
@@ -492,6 +564,8 @@ def test_g2p_onnx_2graph_runs_mock_encoder_decoder_and_falls_back_cleanly(tmp_pa
     )
     assert adapter.backend == "onnx_2graph"
     assert adapter.predict_phonemes_onnx("سلام") == "salam"
+    ezafe = adapter.predict_ezafe_candidates("کتابِ من")
+    assert ezafe and ezafe[0]["backend"] == "pure_python"
 
 
 def test_parse_pls_lexicon_extracts_alias_and_phoneme_and_blocks_xxe(tmp_path: Path) -> None:
@@ -526,6 +600,19 @@ def test_parse_pls_lexicon_extracts_alias_and_phoneme_and_blocks_xxe(tmp_path: P
     }
     payload = build_pronunciation_rules_payload("cutaway_terms", entries)
     assert len(payload["rules"]) == 2
+
+    # UTF-16 BOM + prefer="true" sorting
+    utf16_pls = """<?xml version="1.0" encoding="UTF-16"?>
+<lexicon version="1.0" xmlns="http://www.w3.org/2005/01/pronunciation-lexicon" alphabet="ipa">
+  <lexeme>
+    <grapheme>RPM</grapheme>
+    <alias>آرپی‌ام</alias>
+    <alias prefer="true">دور در دقیقه</alias>
+  </lexeme>
+</lexicon>
+""".encode("utf-16")
+    utf16_entries = parse_pls_lexicon(utf16_pls)
+    assert [e["replacement"] for e in utf16_entries] == ["دور در دقیقه", "آرپی‌ام"]
 
     xxe_file = tmp_path / "xxe.pls"
     xxe_file.write_text(
