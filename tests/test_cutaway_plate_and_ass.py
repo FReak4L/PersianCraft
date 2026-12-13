@@ -560,7 +560,7 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
     )
     joined_args = " ".join(args_r_pad)
     assert "-r 60" in joined_args
-    assert "tpad=stop_mode=clone:stop_duration=1.500,trim=duration=1.500" in joined_args
+    assert "tpad=stop_mode=clone:stop_duration=1.500,trim=end_frame=90" in joined_args
     assert "-t 1.500 -i anullsrc=" in joined_args
 
     # Bounded clip (plate_out_ms set) NEVER loops even with default plate_loop=True -> reject EOF
@@ -1047,3 +1047,219 @@ async def test_runner_dispatches_video_plate_and_rejects_unsafe_plate_before_tts
         assert split_hud == "cdp_transparent"
     finally:
         await container.aclose()
+
+
+def test_video_plate_cumulative_frame_accounting_zero_drift(tmp_path: Path) -> None:
+    """Cumulative frame accounting eliminates rounding drift across fractional beat durations."""
+    from persiancraft.providers.render.cdp_ffmpeg import build_video_plate_ffmpeg_args
+
+    plate = tmp_path / "p.mp4"
+    plate.write_bytes(b"MP4")
+    # At 30fps: naive round(1010*0.03)=30, round(1010*0.03)=30, round(980*0.03)=29 -> 89 frames!
+    # Cumulative: cum=[1010,2020,3000] -> target=[30,61,90] -> seg_frames=[30,31,29] -> 90 exact!
+    args = build_video_plate_ffmpeg_args(
+        [
+            {"path": plate, "duration_ms": 1010, "in_ms": 0, "out_ms": None, "loop": True},
+            {"path": plate, "duration_ms": 1010, "in_ms": 0, "out_ms": None, "loop": True},
+            {"path": plate, "duration_ms": 980, "in_ms": 0, "out_ms": None, "loop": True},
+        ],
+        tmp_path / "out.mp4",
+        width=540,
+        height=960,
+        fps=30,
+    )
+    joined = " ".join(args)
+    assert "fps=30,trim=end_frame=30,setpts=PTS-STARTPTS[vseg0]" in joined
+    assert "fps=30,trim=end_frame=31,setpts=PTS-STARTPTS[vseg1]" in joined
+    assert "fps=30,trim=end_frame=29,setpts=PTS-STARTPTS[vseg2]" in joined
+
+
+def test_cdp_transparent_filters_system_rtl_captions_when_ass_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ASS burns captions, cdp_transparent bundle strips system_rtl_captions."""
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    plate_file = assets / "plates" / "b1.mp4"
+    plate_file.write_bytes(b"MP4")
+    out_mp4 = tmp_path / "render" / "final.mp4"
+
+    monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        cdp_ffmpeg,
+        "_installed_package_version",
+        lambda name: "144.1" if name == "skia-python" else None,
+    )
+    monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: Path("/usr/bin/chrome"))
+    monkeypatch.setattr(
+        cdp_ffmpeg.Chrome158CdpFfmpegBackend,
+        "_resolve_cdp_pipe_script",
+        staticmethod(lambda: CDP_PIPE_MJS),
+    )
+
+    seen_cdp_bundles: list[dict[str, Any]] = []
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str]) -> None:
+            self.returncode = 0
+            self.stdout = None
+            self.stderr = None
+            self.stdin = None
+            if "--transparent" in cmd:
+                b_idx = cmd.index("--bundle") + 1
+                seen_cdp_bundles.append(json.loads(Path(cmd[b_idx]).read_text(encoding="utf-8")))
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeProc:
+        if "-o" not in cmd and str(out_mp4) in cmd:
+            out_mp4.parent.mkdir(parents=True, exist_ok=True)
+            out_mp4.write_bytes(b"FAKE_MP4")
+        return _FakeProc(cmd)
+
+    monkeypatch.setattr(cdp_ffmpeg.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(
+        cdp_ffmpeg.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="1.500\n", stderr=""),
+    )
+
+    client = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+    bundle = {
+        "canvas": {"width": 540, "height": 960, "fps": 30},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 1500,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/b1.mp4",
+                    "hud_mode": "cdp_transparent",
+                },
+            }
+        ],
+        "composition_graph": {
+            "layers": [
+                {"id": "system_rtl_captions", "enabled": True},
+                {"id": "hud_overlay", "enabled": True},
+            ]
+        },
+        "word_timeline": {"words": [{"word": "سلام", "start_ms": 0, "end_ms": 500}]},
+    }
+    client.execute_video_plate_render(bundle, out_mp4, assets_root=assets)
+    assert len(seen_cdp_bundles) == 1
+    layer_ids = [ly["id"] for ly in seen_cdp_bundles[0]["composition_graph"]["layers"]]
+    assert layer_ids == ["hud_overlay"]
+    orig_bundle = json.loads((out_mp4.parent / "render_bundle.json").read_text(encoding="utf-8"))
+    assert [ly["id"] for ly in orig_bundle["composition_graph"]["layers"]] == [
+        "system_rtl_captions",
+        "hud_overlay",
+    ]
+
+
+def test_skia_pipe_inline_hud_anchors_default_to_beat_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inline beat scene_props.hud_anchors inherit beat start_ms/end_ms when missing."""
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    (assets / "plates" / "b1.mp4").write_bytes(b"MP4")
+    out_mp4 = tmp_path / "render" / "skia.mp4"
+
+    monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        cdp_ffmpeg,
+        "_installed_package_version",
+        lambda name: "144.1" if name == "skia-python" else None,
+    )
+
+    captured_anchors: list[dict[str, Any]] = []
+
+    def _fake_stream(
+        _stdin: Any,
+        *,
+        hud_anchors: list[dict[str, Any]] | None = None,
+        **_kwargs: Any,
+    ) -> int:
+        if hud_anchors:
+            captured_anchors.extend(hud_anchors)
+        return 1
+
+    monkeypatch.setattr(cdp_ffmpeg, "_stream_skia_hud_frames", _fake_stream)
+
+    class _FakeProc:
+        returncode = 0
+        stdin = None
+        stderr = None
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeProc:
+        if str(out_mp4) in cmd:
+            out_mp4.parent.mkdir(parents=True, exist_ok=True)
+            out_mp4.write_bytes(b"FAKE_MP4")
+        return _FakeProc()
+
+    monkeypatch.setattr(cdp_ffmpeg.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(
+        cdp_ffmpeg.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="2.500\n", stderr=""),
+    )
+
+    client = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+    bundle = {
+        "canvas": {"width": 540, "height": 960, "fps": 30},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/b1.mp4",
+                    "hud_mode": "skia_pipe",
+                    "hud_anchors": [{"x_px": 100, "y_px": 200}],
+                },
+            },
+            {
+                "id": "b2",
+                "start_ms": 1000,
+                "end_ms": 2500,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/b1.mp4",
+                    "hud_mode": "skia_pipe",
+                    "hud_anchors": [
+                        {"x_px": 300, "y_px": 400},
+                        {"x_px": 350, "y_px": 450, "start_ms": 1200, "end_ms": 1800},
+                    ],
+                },
+            },
+        ],
+    }
+    client.execute_video_plate_render(bundle, out_mp4, assets_root=assets)
+    assert captured_anchors == [
+        {"x_px": 100, "y_px": 200, "start_ms": 0, "end_ms": 1000},
+        {"x_px": 300, "y_px": 400, "start_ms": 1000, "end_ms": 2500},
+        {"x_px": 350, "y_px": 450, "start_ms": 1200, "end_ms": 1800},
+    ]

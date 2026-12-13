@@ -186,12 +186,20 @@ def build_video_plate_ffmpeg_args(
     filter_parts: list[str] = []
     input_idx = 0
     total_dur_ms = 0
+    cum_ms = 0
+    emitted_frames = 0
 
     seg_labels: list[str] = []
     for idx, seg in enumerate(plate_segments):
         seg_path = Path(seg["path"])
         seg_dur_ms = max(1, int(seg["duration_ms"]))
         total_dur_ms += seg_dur_ms
+        cum_ms += seg_dur_ms
+        target_end = round(cum_ms * fps / 1000.0)
+        seg_frames = max(1, target_end - emitted_frames)
+        emitted_frames += seg_frames
+        seg_dur_s = seg_dur_ms / 1000.0
+        min_feed_s = max(seg_dur_s, (seg_frames + 1) / fps)
         in_ms = max(0, int(seg.get("in_ms", 0) or 0))
         raw_out_ms = seg.get("out_ms")
         out_ms = int(raw_out_ms) if raw_out_ms is not None else None
@@ -208,30 +216,27 @@ def build_video_plate_ffmpeg_args(
             args.extend(["-ss", f"{in_ms / 1000.0:.3f}"])
         if is_image:
             # Always loop still images so loop=False never produces a single 1-frame clip.
-            args.extend(["-loop", "1", "-t", f"{seg_dur_ms / 1000.0:.3f}"])
+            args.extend(["-loop", "1", "-t", f"{min_feed_s:.3f}"])
             needs_pad = False
         elif out_ms is not None:
             window_ms = min(seg_dur_ms, out_ms - in_ms)
             args.extend(["-t", f"{window_ms / 1000.0:.3f}"])
             needs_pad = True
         elif loop_flag:
-            args.extend(["-stream_loop", "-1", "-t", f"{seg_dur_ms / 1000.0:.3f}"])
+            args.extend(["-stream_loop", "-1", "-t", f"{min_feed_s:.3f}"])
             needs_pad = False
         else:
-            args.extend(["-t", f"{seg_dur_ms / 1000.0:.3f}"])
+            args.extend(["-t", f"{seg_dur_s:.3f}"])
             needs_pad = True
         args.extend(["-i", str(seg_path)])
 
-        seg_dur_s = seg_dur_ms / 1000.0
-        pad_suffix = (
-            f",tpad=stop_mode=clone:stop_duration={seg_dur_s:.3f},trim=duration={seg_dur_s:.3f}"
-            if needs_pad
-            else ""
-        )
+        pad_dur_s = max(seg_dur_s, seg_frames / fps)
+        pad_filter = f",tpad=stop_mode=clone:stop_duration={pad_dur_s:.3f}" if needs_pad else ""
         label = f"[vseg{idx}]"
         filter_parts.append(
             f"[{input_idx}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},fps={fps},setsar=1{pad_suffix},setpts=PTS-STARTPTS{label}"
+            f"crop={width}:{height},setsar=1,fps={fps}{pad_filter},"
+            f"trim=end_frame={seg_frames},setpts=PTS-STARTPTS{label}"
         )
         seg_labels.append(label)
         input_idx += 1
@@ -1752,11 +1757,35 @@ class Chrome158CdpFfmpegBackend:
                     "Node.js and renderer/engine/cdp_pipe.mjs are required for cdp_transparent HUD",
                     code="video_plate_render_failed",
                 )
+            cdp_bundle_path = resolved_bundle
+            if ass_path is not None:
+                # Captions burn via libass; strip system_rtl_captions from browser bundle.
+                def _is_sys_captions(layer: Any) -> bool:
+                    return isinstance(layer, dict) and (
+                        layer.get("id") == "system_rtl_captions"
+                        or layer.get("layer_type") == "system_rtl_captions"
+                        or layer.get("type") == "system_rtl_captions"
+                    )
+
+                cdp_bundle = dict(bundle_payload)
+                raw_graph = cdp_bundle.get("composition_graph")
+                if isinstance(raw_graph, dict) and isinstance(raw_graph.get("layers"), list):
+                    cdp_graph = dict(raw_graph)
+                    cdp_graph["layers"] = [
+                        ly for ly in raw_graph["layers"] if not _is_sys_captions(ly)
+                    ]
+                    cdp_bundle["composition_graph"] = cdp_graph
+                if isinstance(cdp_bundle.get("layers"), list):
+                    cdp_bundle["layers"] = [
+                        ly for ly in cdp_bundle["layers"] if not _is_sys_captions(ly)
+                    ]
+                cdp_bundle_path = resolved_output.parent / f"{resolved_bundle.stem}_cdp_hud.json"
+                _write_json_atomic(cdp_bundle_path, cdp_bundle)
             cdp_cmd = [
                 node_bin,
                 str(cdp_script),
                 "--bundle",
-                str(resolved_bundle),
+                str(cdp_bundle_path),
                 "--output",
                 "-",
                 "--transparent",
@@ -1822,14 +1851,34 @@ class Chrome158CdpFfmpegBackend:
             raw_top_anchors = bundle_payload.get("hud_anchors")
             if isinstance(raw_top_anchors, list):
                 collected_anchors.extend(a for a in raw_top_anchors if isinstance(a, dict))
-            for beat in beats:
+            cur_beat_ms = 0
+            for idx, beat in enumerate(beats):
+                seg_dur = (
+                    int(plate_segments[idx]["duration_ms"])
+                    if idx < len(plate_segments)
+                    else int(beat.get("target_duration_ms", 2500))
+                )
+                b_start_ms = (
+                    int(beat["start_ms"]) if beat.get("start_ms") is not None else cur_beat_ms
+                )
+                b_end_ms = (
+                    int(beat["end_ms"])
+                    if beat.get("end_ms") is not None
+                    else (b_start_ms + seg_dur)
+                )
+                cur_beat_ms = max(cur_beat_ms + seg_dur, b_end_ms)
                 props = beat.get("scene_props") or {}
                 if not isinstance(props, dict):
                     continue
                 if isinstance(props.get("hud_anchors"), list):
-                    collected_anchors.extend(
-                        a for a in props["hud_anchors"] if isinstance(a, dict)
-                    )
+                    for a in props["hud_anchors"]:
+                        if isinstance(a, dict):
+                            item = dict(a)
+                            if item.get("start_ms") is None:
+                                item["start_ms"] = b_start_ms
+                            if item.get("end_ms") is None:
+                                item["end_ms"] = b_end_ms
+                            collected_anchors.append(item)
                 raw_anchor_ref = props.get("hud_anchors_json")
                 if isinstance(raw_anchor_ref, str) and raw_anchor_ref.strip():
                     cleaned_a = raw_anchor_ref.strip().removeprefix("/assets/")
@@ -1844,7 +1893,7 @@ class Chrome158CdpFfmpegBackend:
                             elif isinstance(parsed_a, dict) and isinstance(
                                 parsed_a.get("frames"), list
                             ):
-                                b_start = float(beat.get("start_ms", 0))
+                                b_start = float(b_start_ms)
                                 for fr in parsed_a["frames"]:
                                     if isinstance(fr, dict) and isinstance(fr.get("anchors"), list):
                                         t_off = b_start + float(fr.get("time_s", 0.0)) * 1000.0
