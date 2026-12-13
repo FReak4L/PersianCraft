@@ -110,7 +110,7 @@ def test_ass_captions_rle_pdf_lri_pdi_and_word_boundary_tags() -> None:
     assert "Vazirmatn,73," in ass_9x16
     assert f",{graph_9x16.safe_area.x},{graph_9x16.width - graph_9x16.safe_area.x2}," in ass_9x16
 
-    dialogues = [line for line in ass_9x16.splitlines() if line.startswith("Dialogue:")]
+    dialogues = [line for line in ass_9x16.splitlines() if line.startswith("Dialogue: 1,")]
     # RTL chunks emit one unsplit chunk-level Dialogue (no mid-line {...} override tags)
     assert len(dialogues) == 3
     joined = "\n".join(dialogues)
@@ -165,7 +165,7 @@ def test_ass_captions_rle_pdf_lri_pdi_and_word_boundary_tags() -> None:
         ],
     )
     ass_ltr = build_ass_subtitles(ltr_tl, graph_9x16)
-    ltr_dialogues = [line for line in ass_ltr.splitlines() if line.startswith("Dialogue:")]
+    ltr_dialogues = [line for line in ass_ltr.splitlines() if line.startswith("Dialogue: 1,")]
     assert len(ltr_dialogues) == 2
     assert "{\\c" in ltr_dialogues[0] and "\u202b" not in ltr_dialogues[0]
 

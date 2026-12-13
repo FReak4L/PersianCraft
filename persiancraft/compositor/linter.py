@@ -532,8 +532,8 @@ class ProjectLinter:
 
             # R24: Display/TTS spoken word parity on video_plate beats (non-blocking WARN)
             if beat.visual_mode == "video_plate" and stripped_display and stripped_tts:
-                d_words = stripped_display.split()
-                t_words = stripped_tts.split()
+                d_words = [t for t in stripped_display.split() if re.sub(r"[\W_]+", "", t)]
+                t_words = [t for t in stripped_tts.split() if re.sub(r"[\W_]+", "", t)]
                 parity_diff = abs(len(d_words) - len(t_words)) / max(1, len(t_words))
                 if parity_diff > 0.35:
                     issues.append(

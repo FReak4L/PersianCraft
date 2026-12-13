@@ -1816,19 +1816,21 @@ class ModularPipelineRunner:
             token_beat_ids: list[str] = [
                 b.id for b in block_beats for _ in b.display_text.split()
             ]
-            crosswalk_entries = list(block_timeline.token_crosswalk or [])
+            emitted_crosswalk = [
+                entry
+                for entry in (block_timeline.token_crosswalk or [])
+                if isinstance(entry, dict)
+                and isinstance(entry.get("display_index"), int)
+                and not isinstance(entry.get("display_index"), bool)
+            ]
             default_speaker = block_beats[0].speaker_id if block_beats else "narrator"
 
             max_word_end = 0
             prev_end_ms = offset_ms
             for word_idx, word in enumerate(block_timeline.words):
                 cw_disp_idx: int | None = None
-                if word_idx < len(crosswalk_entries) and isinstance(
-                    crosswalk_entries[word_idx], dict
-                ):
-                    raw_cw = crosswalk_entries[word_idx].get("display_index")
-                    if isinstance(raw_cw, int) and not isinstance(raw_cw, bool):
-                        cw_disp_idx = raw_cw
+                if word_idx < len(emitted_crosswalk):
+                    cw_disp_idx = emitted_crosswalk[word_idx]["display_index"]
                 mapped_idx = (
                     cw_disp_idx
                     if cw_disp_idx is not None and 0 <= cw_disp_idx < len(token_beat_ids)

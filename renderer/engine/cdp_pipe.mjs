@@ -143,36 +143,50 @@ export function computeContactSheetTimestamps(totalDurationMs, tileCount, fps = 
   const safeCount = Math.max(1, Math.trunc(tileCount));
   const safeFps = Math.max(1, Number(fps || 60));
   const frameStepMs = 1000 / safeFps;
+  const beatList = Array.isArray(beats) ? beats.filter((b) => b && typeof b === "object") : [];
 
-  const rawMidpoints = [];
-  let cursorMs = 0;
-  if (Array.isArray(beats)) {
-    for (const beat of beats) {
-      if (!beat || typeof beat !== "object") {
-        continue;
-      }
-      const hasStart = typeof beat.start_ms === "number" && Number.isFinite(beat.start_ms);
-      const hasEnd = typeof beat.end_ms === "number" && Number.isFinite(beat.end_ms);
-      if (hasStart && hasEnd && beat.end_ms > beat.start_ms && beat.start_ms >= 0) {
-        const durMs = beat.end_ms - beat.start_ms;
-        rawMidpoints.push(Math.floor(beat.start_ms + 0.5 * durMs + 0.5));
-        cursorMs = Math.max(cursorMs + durMs, beat.end_ms);
-      } else {
-        const rawDur = beat.target_duration_ms ?? beat.duration_ms;
-        if (typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur > 0) {
-          rawMidpoints.push(Math.floor(cursorMs + 0.5 * rawDur + 0.5));
-          cursorMs += rawDur;
-        }
+  let safeTotal;
+  if (typeof totalDurationMs === "number" && Number.isFinite(totalDurationMs) && totalDurationMs > 0) {
+    safeTotal = totalDurationMs;
+  } else {
+    let est = 0;
+    for (const beat of beatList) {
+      const hasS = typeof beat.start_ms === "number" && Number.isFinite(beat.start_ms) && beat.start_ms >= 0;
+      const hasE = typeof beat.end_ms === "number" && Number.isFinite(beat.end_ms);
+      const rawD = beat.target_duration_ms ?? beat.duration_ms;
+      if (hasS && hasE && beat.end_ms > beat.start_ms) {
+        est = Math.max(est + (beat.end_ms - beat.start_ms), beat.end_ms);
+      } else if (typeof rawD === "number" && Number.isFinite(rawD) && rawD > 0) {
+        est += rawD;
       }
     }
+    safeTotal = est > 0 ? est : 5000;
   }
 
-  const safeTotal =
-    typeof totalDurationMs === "number" && Number.isFinite(totalDurationMs) && totalDurationMs > 0
-      ? totalDurationMs
-      : cursorMs > 0
-        ? cursorMs
-        : 1000;
+  // Mirror renderer/scenes/registry.mjs:normalizeBeats for interval inference.
+  const rawMidpoints = [];
+  let cursorMs = 0;
+  for (let idx = 0; idx < beatList.length; idx += 1) {
+    const beat = beatList[idx];
+    const startMs =
+      typeof beat.start_ms === "number" && Number.isFinite(beat.start_ms)
+        ? Math.max(0, beat.start_ms)
+        : cursorMs;
+    const rawDur = beat.target_duration_ms ?? beat.duration_ms;
+    let endMs;
+    if (typeof beat.end_ms === "number" && Number.isFinite(beat.end_ms) && beat.end_ms > startMs) {
+      endMs = beat.end_ms;
+    } else if (typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur > 0) {
+      endMs = startMs + rawDur;
+    } else {
+      const remaining = Math.max(500, safeTotal - startMs);
+      const remainingCount = Math.max(1, beatList.length - idx);
+      endMs = startMs + Math.round(remaining / remainingCount);
+    }
+    cursorMs = endMs;
+    rawMidpoints.push(Math.floor(startMs + 0.5 * (endMs - startMs) + 0.5));
+  }
+
   const maxCaptureMs = Math.max(0, safeTotal - frameStepMs);
   const maxCapInt = Math.max(0, Math.trunc(maxCaptureMs));
 
@@ -228,14 +242,12 @@ export function computeContactSheetTimestamps(totalDurationMs, tileCount, fps = 
       }
     }
   }
-  let offset = 0;
-  while (chosen.size < safeCount && offset <= maxCapInt + safeCount + 2) {
-    chosen.add(offset % (maxCapInt + 1));
-    offset += 1;
+  const out = Array.from(chosen).sort((a, b) => a - b);
+  while (out.length < safeCount) {
+    out.push(out.length > 0 ? out[out.length - 1] : 0);
+    out.sort((a, b) => a - b);
   }
-  return Array.from(chosen)
-    .sort((a, b) => a - b)
-    .slice(0, safeCount);
+  return out.slice(0, safeCount);
 }
 
 /**

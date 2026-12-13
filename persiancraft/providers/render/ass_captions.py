@@ -9,10 +9,12 @@ from typing import Any
 from persiancraft.core.domain import CompositionGraphV1, WordTimelineV1
 
 _LTR_SI_TOKEN_RE = re.compile(
-    r"(?:\([A-Za-z0-9<>≤≥≈~±+\-.,/%°\s]*[A-Za-z0-9][A-Za-z0-9<>≤≥≈~±+\-.,/%°\s]*\)"
-    r"|(?:[<>≤≥≈~±+\-]\s*)?\d[\d.,]*(?:\s*[A-Za-z%°][A-Za-z0-9./%°\-]*)+"
-    r"(?:[\s./,:+\-]+[A-Za-z0-9%°]+)*"
-    r"|(?:[<>≤≥≈~±+\-]\s*)?[A-Za-z][A-Za-z0-9]*(?:[\s./,:+\-]+[A-Za-z0-9%°]+)*)"
+    r"(?:"
+    r"(?=\([^()\r\n]*[A-Za-z0-9])\([A-Za-z0-9<>≤≥≈~±+\-.,/%° \t]+\)"
+    r"|(?:[<>≤≥≈~±+\-][ \t]?)?\d[\d.,]*[ \t]?"
+    r"[A-Za-z%°][A-Za-z0-9./%°\-]*(?:[ \t]+[A-Za-z0-9%°./,:+\-]+)*"
+    r"|(?:[<>≤≥≈~±+\-][ \t]?)?[A-Za-z][A-Za-z0-9]*(?:(?:[.,:/+\-][ \t]?|[ \t]+)[A-Za-z0-9%°]+)*"
+    r")"
 )
 _RTL_SCRIPT_RE = re.compile(r"[\u0590-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 _HEX_6_RE = re.compile(r"^#([0-9A-Fa-f]{6})$")
@@ -125,26 +127,41 @@ def wrap_rtl_bidi_line(text: str) -> str:
     return f"\u202b{isolated}\u202c"
 
 
-def _graph_geometry(graph: CompositionGraphV1 | dict[str, Any]) -> tuple[int, int, int, int, int]:
+def _graph_geometry(
+    graph: CompositionGraphV1 | dict[str, Any],
+    *,
+    margin_v_override: int | None = None,
+) -> tuple[int, int, int, int, int]:
+    has_explicit_safe_area = False
     if isinstance(graph, CompositionGraphV1):
         w, h = graph.width, graph.height
         sx, sx2, sy2 = graph.safe_area.x, graph.safe_area.x2, graph.safe_area.y2
+        has_explicit_safe_area = True
     else:
         w = max(64, int(graph.get("width", 1080)))
         h = max(64, int(graph.get("height", 1920)))
-        area = graph.get("safe_area") or {}
+        raw_area = graph.get("safe_area")
+        area = raw_area if isinstance(raw_area, dict) else {}
+        has_explicit_safe_area = isinstance(raw_area, dict) and (
+            "y2" in area or ("y" in area and "height" in area)
+        )
         sx = int(area.get("x", 60))
         sw = int(area.get("width", max(1, w - 2 * sx)))
         sy = int(area.get("y", 240))
         sh = int(area.get("height", max(1, h - sy - 240)))
-        sx2 = sx + sw
-        sy2 = sy + sh
+        sx2 = int(area.get("x2", sx + sw))
+        sy2 = int(area.get("y2", sy + sh))
 
     margin_l = max(16, min(w // 3, sx))
     margin_r = max(16, min(w // 3, w - sx2))
-    margin_v = max(20, min(h // 2, h - sy2))
-    if h > w and h >= 1600:
-        margin_v = min(margin_v, 320)
+    if margin_v_override is not None:
+        margin_v = max(20, min(h // 2, int(margin_v_override)))
+    elif has_explicit_safe_area:
+        margin_v = max(20, min(h // 2, h - sy2))
+    elif h > w and h >= 1600:
+        margin_v = 320
+    else:
+        margin_v = max(20, min(h // 2, h - sy2))
     return w, h, margin_l, margin_r, margin_v
 
 
@@ -237,6 +254,31 @@ def _must_keep_chunk_together(
     return bool(_NUM_WITH_OPT_OP_RE.fullmatch(prev_core) and nxt_unit in _SI_UNITS)
 
 
+def _group_atomic_spans(words: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    """Group balanced parenthesized phrases and operator+number+SI-unit runs atomically."""
+    if not words:
+        return []
+    groups: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    paren_depth = 0
+    for w in words:
+        raw_t = w["raw_token"]
+        if cur:
+            beat_changed = w["beat_id"] != cur[-1]["beat_id"]
+            if not beat_changed and _must_keep_chunk_together(cur, w, paren_depth):
+                cur.append(w)
+                paren_depth = max(0, paren_depth + raw_t.count("(") - raw_t.count(")"))
+                continue
+            groups.append(cur)
+            cur = []
+            paren_depth = 0
+        cur.append(w)
+        paren_depth = max(0, paren_depth + raw_t.count("(") - raw_t.count(")"))
+    if cur:
+        groups.append(cur)
+    return groups
+
+
 def _chunk_words(
     words: list[dict[str, Any]],
     max_words: int,
@@ -247,24 +289,23 @@ def _chunk_words(
         return []
     limit = max(1, int(max_words))
     dur_cap = max(200, int(max_chunk_duration_ms))
+    atomic_spans = _group_atomic_spans(words)
     chunks: list[list[dict[str, Any]]] = []
     cur: list[dict[str, Any]] = []
-    cur_beat: str | None = words[0]["beat_id"]
-    paren_depth = 0
-    for w in words:
+    cur_beat: str | None = None
+    for span in atomic_spans:
+        span_beat = span[0]["beat_id"]
         if cur:
-            beat_changed = w["beat_id"] != cur_beat
-            protected = _must_keep_chunk_together(cur, w, paren_depth)
-            exceeds_count = len(cur) >= limit
-            exceeds_dur = (w["end_ms"] - cur[0]["start_ms"]) > dur_cap
-            if beat_changed or (not protected and (exceeds_count or exceeds_dur)):
+            beat_changed = span_beat != cur_beat
+            exceeds_count = (len(cur) + len(span)) > limit
+            exceeds_dur = (span[-1]["end_ms"] - cur[0]["start_ms"]) > dur_cap
+            if beat_changed or exceeds_count or exceeds_dur:
                 chunks.append(cur)
                 cur = []
-                cur_beat = w["beat_id"]
-                paren_depth = 0
-        cur.append(w)
-        raw_t = w["raw_token"]
-        paren_depth = max(0, paren_depth + raw_t.count("(") - raw_t.count(")"))
+                cur_beat = span_beat
+        else:
+            cur_beat = span_beat
+        cur.extend(span)
     if cur:
         chunks.append(cur)
     return chunks
@@ -279,10 +320,13 @@ def build_ass_subtitles(
     max_words_per_chunk: int = 3,
     max_chunk_duration_ms: int = 2600,
     highlight_active_word: bool = False,
+    margin_v_override: int | None = None,
 ) -> str:
     """Build ASS v4+ subtitles with safe margins, RLE/PDF, LRE+LRM, and RTL-safe chunking."""
     _ = fonts_dir
-    width, height, margin_l, margin_r, margin_v = _graph_geometry(graph)
+    width, height, margin_l, margin_r, margin_v = _graph_geometry(
+        graph, margin_v_override=margin_v_override
+    )
     style = _extract_caption_style(theme_pack)
     font_size = max(36, min(80, round(min(width, height) * 0.068)))
     outline_px = max(5, round(font_size * 0.085))
@@ -301,6 +345,11 @@ def build_ass_subtitles(
             "OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, "
             "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
             "Alignment, MarginL, MarginR, MarginV, Encoding"
+        ),
+        (
+            f"Style: BackPlate,{style['font_name']},{font_size},&HFF000000,"
+            f"&HFF000000,&H78000000,&H78000000,"
+            f"-1,0,0,0,100,100,0,0,3,12,0,2,{margin_l},{margin_r},{margin_v},1"
         ),
         (
             f"Style: Default,{style['font_name']},{font_size},{style['primary_ass']},"
@@ -349,7 +398,8 @@ def build_ass_subtitles(
         eff_end = max(start_ms + 10, min(end_ms, next_start) if next_start > start_ms else end_ms)
         start_str = format_ass_timestamp(start_ms)
         end_str = format_ass_timestamp(eff_end)
-        lines.append(f"Dialogue: 0,{start_str},{end_str},Default,,0,0,0,,{text}")
+        lines.append(f"Dialogue: 0,{start_str},{end_str},BackPlate,,0,0,0,,{text}")
+        lines.append(f"Dialogue: 1,{start_str},{end_str},Default,,0,0,0,,{text}")
 
     return "\n".join(lines) + "\n"
 

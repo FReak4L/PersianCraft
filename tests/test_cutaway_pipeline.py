@@ -78,6 +78,24 @@ def test_video_md_spoken_display_parity() -> None:
         for iss in div_report.issues
     )
 
+    # Punctuation-only tokens (like em-dash) must not inflate R24 word counts
+    punct_only = ProjectSpecV1(
+        project_meta=ProjectMeta(id="r24_punct", title="آزمون"),
+        beats=[
+            BeatSpec(
+                id="b1",
+                index=0,
+                is_hook=True,
+                visual_mode="video_plate",
+                display_text="فشار — دقیق",
+                tts_text="فشار دقیق",
+                scene_props={"video_plate_url": "plates/b1.mp4"},
+            )
+        ],
+    )
+    punct_report = ProjectLinter().lint(punct_only, live_run=False)
+    assert not any(iss.rule_id == "R24_DISPLAY_TTS_PARITY" for iss in punct_report.issues)
+
 
 @pytest.mark.asyncio
 async def test_align_all_blocks_crosswalk_and_monotonic_timestamps(tmp_path: Path) -> None:
@@ -149,10 +167,11 @@ async def test_align_all_blocks_crosswalk_and_monotonic_timestamps(tmp_path: Pat
                         WordTiming(word="است", display_word="است", start_ms=600, end_ms=800),
                     ],
                     token_crosswalk=[
-                        {"display_index": 0, "tts_indices": [0]},
-                        {"display_index": 1, "tts_indices": [1]},
-                        {"display_index": 2, "tts_indices": [2]},
-                        {"display_index": 3, "tts_indices": [3]},
+                        {"display_index": None, "tts_indices": [0]},
+                        {"display_index": 0, "tts_indices": [1]},
+                        {"display_index": 1, "tts_indices": [2]},
+                        {"display_index": 2, "tts_indices": [3]},
+                        {"display_index": 3, "tts_indices": [4]},
                     ],
                 )
 
@@ -214,6 +233,17 @@ def test_contact_sheet_samples_unique_beat_midpoints() -> None:
     stamps_empty = compute_beat_midpoint_timestamps([], 4, total_duration_ms=4000, fps=30)
     assert len(stamps_empty) == 4 and stamps_empty[0] == 0
 
+    # Tiny duration still pads to exact tile_count
+    stamps_tiny = compute_beat_midpoint_timestamps([], 4, total_duration_ms=1, fps=30)
+    assert stamps_tiny == [0, 0, 0, 0]
+
+    # Typeless beats (omitting start_ms/end_ms) infer intervals matching normalizeBeats
+    beats_inferred = [{"id": "a"}, {"id": "b", "duration_ms": 2000}]
+    stamps_inferred = compute_beat_midpoint_timestamps(
+        beats_inferred, 2, total_duration_ms=4000, fps=30
+    )
+    assert stamps_inferred == [1000, 3000]
+
     # preview_queue helper consistency
     pq_stamps = plan_contact_sheet_timestamps(
         {"canvas": {"total_duration_ms": 48000, "fps": 30}, "beats": beats_16},
@@ -235,6 +265,11 @@ const s20 = computeContactSheetTimestamps(20000, 16, 30, beats20);
 assert.deepEqual(s20, {json.dumps(stamps_20)});
 const legacy = computeContactSheetTimestamps(4000, 4, 30);
 assert.equal(legacy.length, 4);
+assert.deepEqual(computeContactSheetTimestamps(1, 4, 30, []), [0, 0, 0, 0]);
+assert.deepEqual(
+    computeContactSheetTimestamps(4000, 2, 30, {json.dumps(beats_inferred)}),
+    {json.dumps(stamps_inferred)},
+);
 """
         proc = subprocess.run(  # noqa: S603
             [node_bin, "--input-type=module", "-e", js],
@@ -243,3 +278,42 @@ assert.equal(legacy.length, 4);
             check=False,
         )
         assert proc.returncode == 0, proc.stderr
+
+
+def test_execute_preview_frames_prefers_stdout_timestamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    bundle_payload = {
+        "canvas": {"width": 1080, "height": 1920, "fps": 30, "total_duration_ms": 4000},
+        "beats": [{"id": "b1", "start_ms": 0, "end_ms": 4000}],
+    }
+    out_img = tmp_path / "sheet.jpg"
+
+    monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda _name: "/usr/bin/node")
+    monkeypatch.setattr(
+        cdp_ffmpeg, "resolve_chrome_binary", lambda _bin=None: Path("/usr/bin/chromium")
+    )
+    fake_script = tmp_path / "cdp_pipe.mjs"
+    fake_script.write_text("// stub", encoding="utf-8")
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend()
+    monkeypatch.setattr(backend, "_resolve_cdp_pipe_script", lambda: fake_script)
+    monkeypatch.setattr(cdp_ffmpeg, "_build_chrome_subprocess_env", lambda _c: {})
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        out_img.write_bytes(b"fakejpeg")
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps({"ok": True, "timestamps_ms": [111, 222, 333, 444]}) + "\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(cdp_ffmpeg, "_run_cdp_subprocess", _fake_run)
+    res = backend.execute_preview_frames(
+        bundle_payload,
+        out_img,
+        contact_sheet="2x2",
+    )
+    assert res["contact_sheet_timestamps_ms"] == [111, 222, 333, 444]

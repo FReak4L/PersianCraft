@@ -873,42 +873,11 @@ def compute_beat_midpoint_timestamps(
     total_duration_ms: float | int | None = None,
     fps: int = 60,
 ) -> list[int]:
-    """Compute unique contact-sheet capture timestamps (ms), preferring beat midpoints."""
+    """Compute exact tile_count contact-sheet capture timestamps matching cdp_pipe.mjs."""
     safe_count = max(1, int(tile_count))
     safe_fps = max(1, int(fps or 60))
     frame_step_ms = 1000.0 / float(safe_fps)
-
-    raw_midpoints: list[int] = []
-    cursor_ms = 0.0
-    for beat in beats or ():
-        if not isinstance(beat, Mapping):
-            continue
-        raw_start = beat.get("start_ms")
-        raw_end = beat.get("end_ms")
-        if (
-            isinstance(raw_start, (int, float))
-            and not isinstance(raw_start, bool)
-            and isinstance(raw_end, (int, float))
-            and not isinstance(raw_end, bool)
-            and math.isfinite(raw_start)
-            and math.isfinite(raw_end)
-            and raw_end > raw_start
-            and raw_start >= 0
-        ):
-            dur_ms = float(raw_end) - float(raw_start)
-            raw_midpoints.append(math.floor(float(raw_start) + 0.5 * dur_ms + 0.5))
-            cursor_ms = max(cursor_ms + dur_ms, float(raw_end))
-        else:
-            raw_dur = beat.get("target_duration_ms", beat.get("duration_ms"))
-            if (
-                isinstance(raw_dur, (int, float))
-                and not isinstance(raw_dur, bool)
-                and math.isfinite(raw_dur)
-                and raw_dur > 0
-            ):
-                dur_ms = float(raw_dur)
-                raw_midpoints.append(math.floor(cursor_ms + 0.5 * dur_ms + 0.5))
-                cursor_ms += dur_ms
+    beat_list = [b for b in (beats or ()) if isinstance(b, Mapping)]
 
     if (
         isinstance(total_duration_ms, (int, float))
@@ -917,10 +886,68 @@ def compute_beat_midpoint_timestamps(
         and total_duration_ms > 0
     ):
         safe_total = float(total_duration_ms)
-    elif cursor_ms > 0:
-        safe_total = cursor_ms
     else:
-        safe_total = 1000.0
+        est_cursor = 0.0
+        for b in beat_list:
+            rs = b.get("start_ms")
+            re_ms = b.get("end_ms")
+            rd = b.get("target_duration_ms", b.get("duration_ms"))
+            if (
+                isinstance(rs, (int, float))
+                and not isinstance(rs, bool)
+                and isinstance(re_ms, (int, float))
+                and not isinstance(re_ms, bool)
+                and math.isfinite(rs)
+                and math.isfinite(re_ms)
+                and re_ms > rs
+                and rs >= 0
+            ):
+                est_cursor = max(est_cursor + (float(re_ms) - float(rs)), float(re_ms))
+            elif (
+                isinstance(rd, (int, float))
+                and not isinstance(rd, bool)
+                and math.isfinite(rd)
+                and rd > 0
+            ):
+                est_cursor += float(rd)
+        safe_total = est_cursor if est_cursor > 0 else 5000.0
+
+    # Mirror renderer/scenes/registry.mjs:normalizeBeats for interval inference.
+    raw_midpoints: list[int] = []
+    cursor_ms = 0.0
+    for idx, beat in enumerate(beat_list):
+        raw_start = beat.get("start_ms")
+        raw_end = beat.get("end_ms")
+        start_ms = (
+            max(0.0, float(raw_start))
+            if (
+                isinstance(raw_start, (int, float))
+                and not isinstance(raw_start, bool)
+                and math.isfinite(raw_start)
+            )
+            else cursor_ms
+        )
+        raw_dur = beat.get("target_duration_ms", beat.get("duration_ms"))
+        if (
+            isinstance(raw_end, (int, float))
+            and not isinstance(raw_end, bool)
+            and math.isfinite(raw_end)
+            and float(raw_end) > start_ms
+        ):
+            end_ms = float(raw_end)
+        elif (
+            isinstance(raw_dur, (int, float))
+            and not isinstance(raw_dur, bool)
+            and math.isfinite(raw_dur)
+            and float(raw_dur) > 0
+        ):
+            end_ms = start_ms + float(raw_dur)
+        else:
+            remaining = max(500.0, safe_total - start_ms)
+            remaining_count = max(1, len(beat_list) - idx)
+            end_ms = start_ms + float(math.floor(remaining / remaining_count + 0.5))
+        cursor_ms = end_ms
+        raw_midpoints.append(math.floor(start_ms + 0.5 * (end_ms - start_ms) + 0.5))
 
     max_capture_ms = max(0.0, safe_total - frame_step_ms)
     max_cap_int = max(0, int(max_capture_ms))
@@ -954,7 +981,6 @@ def compute_beat_midpoint_timestamps(
         ]
 
     chosen: set[int] = set(unique_mids)
-    # Fill remaining tile slots from uniform sweep across [0, max_capture_ms]
     for grid_n in (safe_count, safe_count * 2, safe_count * 4):
         if len(chosen) >= safe_count:
             break
@@ -964,14 +990,11 @@ def compute_beat_midpoint_timestamps(
                 chosen.add(cand)
                 if len(chosen) >= safe_count:
                     break
-    offset = 0
-    while len(chosen) < safe_count:
-        cand = offset % (max_cap_int + 1)
-        chosen.add(cand)
-        offset += 1
-        if offset > max_cap_int + safe_count + 2:
-            break
-    return sorted(chosen)[:safe_count]
+    out = sorted(chosen)
+    while len(out) < safe_count:
+        out.append(out[-1] if out else 0)
+        out.sort()
+    return out[:safe_count]
 
 
 def _validate_contact_sheet(contact_sheet: str | tuple[int, int] | None) -> str | None:
@@ -1697,6 +1720,7 @@ class Chrome158CdpFfmpegBackend:
         generated_images: list[Path] = []
         seen_images: set[Path] = set()
 
+        stdout_timestamps: list[int] | None = None
         for cli_args, inv_output in invocations:
             cmd = [node_bin, str(cdp_pipe_path), *cli_args]
             proc = _run_cdp_subprocess(
@@ -1712,10 +1736,23 @@ class Chrome158CdpFfmpegBackend:
                     f"Preview render failed with exit code {proc.returncode}: {stderr_tail}"
                 )
 
-            for img in _collect_preview_images(inv_output, proc.stdout or ""):
+            out_text = proc.stdout or ""
+            for img in _collect_preview_images(inv_output, out_text):
                 if img not in seen_images:
                     seen_images.add(img)
                     generated_images.append(img)
+            if validated_sheet is not None and stdout_timestamps is None and out_text.strip():
+                with contextlib.suppress(ValueError):
+                    parsed_out = json.loads(out_text.strip().splitlines()[-1])
+                    raw_ts = (
+                        parsed_out.get("timestamps_ms") if isinstance(parsed_out, dict) else None
+                    )
+                    if (
+                        isinstance(raw_ts, list)
+                        and raw_ts
+                        and all(isinstance(v, int) and not isinstance(v, bool) for v in raw_ts)
+                    ):
+                        stdout_timestamps = list(raw_ts)
 
         elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
 
@@ -1725,8 +1762,8 @@ class Chrome158CdpFfmpegBackend:
             )
 
         total_bytes = sum(img.stat().st_size for img in generated_images)
-        sheet_timestamps: list[int] | None = None
-        if validated_sheet is not None:
+        sheet_timestamps: list[int] | None = stdout_timestamps
+        if validated_sheet is not None and sheet_timestamps is None:
             cols_s, rows_s = (int(p) for p in validated_sheet.split("x", 1))
             canvas = bundle_payload.get("canvas") or {}
             comp_g = bundle_payload.get("composition_graph") or {}
