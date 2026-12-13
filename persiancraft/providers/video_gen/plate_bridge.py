@@ -20,7 +20,15 @@ import os
 import shutil
 import time
 import uuid
-from collections.abc import Callable, Coroutine, Iterable, Mapping
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -30,7 +38,10 @@ import httpx
 
 from persiancraft.core.container import StudioContainer
 from persiancraft.core.ledger import usd_to_canonical_credits
-from persiancraft.core.security import SecurityViolationError
+from persiancraft.core.security import (
+    SecurityViolationError,
+    sanitize_exception_message,
+)
 from persiancraft.pipeline.media_qa import (
     rebind_receipt_artifact,
     run_silent_plate_qa,
@@ -43,14 +54,19 @@ from persiancraft.providers.render.plate_mux import (
 )
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
 from persiancraft.providers.video_gen.cas import (
+    build_video_cas_input_fingerprint,
     compute_conditioning_digests,
+    compute_legacy_video_cas_key_v1,
     compute_video_cas_key,
 )
 from persiancraft.providers.video_gen.config import (
     VideoProvidersCatalog,
     load_video_providers_catalog,
 )
-from persiancraft.providers.video_gen.guard import download_video_with_expiry_retry
+from persiancraft.providers.video_gen.guard import (
+    VideoDownloadError,
+    download_video_with_expiry_retry,
+)
 from persiancraft.providers.video_gen.models import (
     ConditioningInput,
     PollResult,
@@ -59,9 +75,11 @@ from persiancraft.providers.video_gen.models import (
     VideoGenRequest,
 )
 from persiancraft.providers.video_gen.providers.runpod_comfy import (
+    compute_legacy_comfyui_workflow_hash_v1,
     validate_comfyui_workflow_single_batch,
 )
 from persiancraft.providers.video_gen.resilience import (
+    CircuitBreakerOpenError,
     VideoGenBulkheads,
     decorrelated_jitter_sleep,
     interruptible_sleep,
@@ -163,14 +181,16 @@ def _publish_artifact_bundle(
     pairs: list[tuple[Path, Path]],
     *,
     lock_path: Path,
+    remove_paths: Sequence[Path] = (),
 ) -> None:
-    """Atomically swap staged artifacts with backup/rollback and cross-process flock."""
+    """Atomically swap staged artifacts & remove stale files with rollback under flock."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with lock_path.open("a+", encoding="utf-8") as lock_fh:
         if _fcntl is not None:
             _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
         try:
             backups: list[tuple[Path, Path | None]] = []
+            remove_backups: list[tuple[Path, Path | None]] = []
             replaced: list[tuple[Path, Path | None]] = []
             keep_backups: set[Path] = set()
             token = uuid.uuid4().hex
@@ -185,9 +205,23 @@ def _publish_artifact_bundle(
                         backups.append((dest, bak))
                     else:
                         backups.append((dest, None))
+                for rem in remove_paths:
+                    if rem.exists():
+                        bak = rem.parent / f".{rem.name}.{token}.rem.bak"
+                        try:
+                            os.link(rem, bak)
+                        except OSError:
+                            shutil.copy2(rem, bak)
+                        remove_backups.append((rem, bak))
+                    else:
+                        remove_backups.append((rem, None))
                 for (src, dest), (_b_dest, bak) in zip(pairs, backups, strict=True):
                     os.replace(src, dest)
                     replaced.append((dest, bak))
+                for rem, bak in remove_backups:
+                    if rem.exists():
+                        rem.unlink()
+                        replaced.append((rem, bak))
             except BaseException:
                 for dest, bak in reversed(replaced):
                     try:
@@ -200,7 +234,7 @@ def _publish_artifact_bundle(
                             keep_backups.add(bak)
                 raise
             finally:
-                for _dest, bak in backups:
+                for _dest, bak in [*backups, *remove_backups]:
                     if bak is not None and bak not in keep_backups:
                         with contextlib.suppress(OSError):
                             bak.unlink(missing_ok=True)
@@ -222,6 +256,7 @@ class PlateBridgeOptions:
     heartbeat_interval_s: float = HEARTBEAT_INTERVAL_S
     ffmpeg_bin: str | None = None
     ffprobe_bin: str | None = None
+    allow_legacy_cas_regeneration: bool = False
 
 
 def _build_shot_request(
@@ -251,6 +286,16 @@ def _build_shot_request(
         aspect = "16:9"
     elif width == height:
         aspect = "1:1"
+    raw_generate_audio = shot.get("generate_audio", False)
+    if raw_generate_audio is None:
+        generate_audio = False
+    elif isinstance(raw_generate_audio, bool):
+        generate_audio = raw_generate_audio
+    else:
+        raise ValueError(
+            f"Shot '{shot.get('id', '?')}' generate_audio must be a boolean "
+            f"(got {type(raw_generate_audio).__name__})"
+        )
     return VideoGenRequest(
         prompt=prompt,
         mode=mode,
@@ -263,8 +308,39 @@ def _build_shot_request(
         seed=int(shot["seed"]) if shot.get("seed") is not None else None,
         negative_prompt=str(shot.get("negative_prompt") or ""),
         conditioning=conditioning,
+        generate_audio=generate_audio,
+        audio_prompt=(
+            str(shot["audio_prompt"]) if shot.get("audio_prompt") is not None else None
+        ),
         provider_params=dict(shot.get("provider_params") or {}),
     )
+
+
+def _is_transient_poll_error(exc: Exception) -> bool:
+    """Return True if a poll_job exception is explicitly transient and safe to retry."""
+    if isinstance(exc, (SecurityViolationError, ValueError)):
+        return False
+    if isinstance(exc, (httpx.HTTPError, OSError, CircuitBreakerOpenError, TimeoutError)):
+        return True
+    if isinstance(exc, RuntimeError):
+        msg = str(exc).lower()
+        transient_markers = (
+            "http 408",
+            "http 429",
+            "http 500",
+            "http 502",
+            "http 503",
+            "http 504",
+            "timed out",
+            "timeout",
+            "temporarily unavailable",
+            "connection reset",
+            "transient",
+            "try again",
+            "rate limit",
+        )
+        return any(marker in msg for marker in transient_markers)
+    return False
 
 
 async def _poll_until_terminal(
@@ -277,35 +353,32 @@ async def _poll_until_terminal(
     poll_base_s: float,
     heartbeat_interval_s: float,
 ) -> PollResult:
-    """Poll provider job under a single monotonic deadline with WAI heartbeats & queue cap."""
+    """Poll provider job under monotonic deadlines with WAI heartbeats & transient retry."""
     loop = asyncio.get_running_loop()
     started = time.monotonic()
     deadline = started + poll_timeout_s
     last_hb = started
+    running_started: float | None = None
     sleep_s = poll_base_s
     poll_cap = float(adapter.config.poll_cap_s or 15.0)
     raw_q_dl = job.poll_cursor.get("queue_deadline_s")
     queue_deadline_s: float | None = (
-        float(raw_q_dl) if isinstance(raw_q_dl, int | float) and raw_q_dl > 0 else None
+        float(raw_q_dl)
+        if isinstance(raw_q_dl, int | float) and not isinstance(raw_q_dl, bool) and raw_q_dl > 0
+        else None
+    )
+    raw_exec_dl = job.poll_cursor.get("execution_deadline_s")
+    execution_deadline_s: float | None = (
+        float(raw_exec_dl)
+        if isinstance(raw_exec_dl, int | float)
+        and not isinstance(raw_exec_dl, bool)
+        and raw_exec_dl > 0
+        else None
     )
 
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(
-                f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
-                f"exceeded poll timeout ({poll_timeout_s}s)"
-            )
-
-        result = await asyncio.wait_for(adapter.poll_job(job), timeout=remaining)
-        now = time.monotonic()
-        if now > deadline:
-            raise TimeoutError(
-                f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
-                f"exceeded poll timeout ({poll_timeout_s}s)"
-            )
-
-        if (now - last_hb) >= heartbeat_interval_s:
+    async def _maybe_refresh_heartbeat(now_mono: float) -> None:
+        nonlocal last_hb
+        if (now_mono - last_hb) >= heartbeat_interval_s:
             hb_remaining = max(0.05, deadline - time.monotonic())
             await asyncio.wait_for(
                 loop.run_in_executor(
@@ -320,19 +393,120 @@ async def _poll_until_terminal(
             )
             last_hb = time.monotonic()
 
+    async def _cancel_best_effort() -> None:
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                adapter.cancel_job(job),
+                timeout=min(10.0, max(1.0, deadline - time.monotonic())),
+            )
+
+    while True:
+        now_pre = time.monotonic()
+        remaining = deadline - now_pre
+        if remaining <= 0:
+            raise TimeoutError(
+                f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                f"exceeded poll timeout ({poll_timeout_s}s)"
+            )
+        active_timeout = remaining
+        if running_started is not None and execution_deadline_s is not None:
+            exec_remaining = execution_deadline_s - (now_pre - running_started)
+            if exec_remaining <= 0:
+                await _cancel_best_effort()
+                raise TimeoutError(
+                    f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                    f"exceeded execution_deadline_s ({execution_deadline_s}s)"
+                )
+            active_timeout = min(active_timeout, exec_remaining)
+
+        try:
+            result = await asyncio.wait_for(adapter.poll_job(job), timeout=active_timeout)
+        except Exception as exc:
+            if not _is_transient_poll_error(exc):
+                raise
+            now = time.monotonic()
+            if (
+                running_started is not None
+                and execution_deadline_s is not None
+                and (now - running_started) >= execution_deadline_s
+            ):
+                await _cancel_best_effort()
+                raise TimeoutError(
+                    f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                    f"exceeded execution_deadline_s ({execution_deadline_s}s)"
+                ) from exc
+            remaining_after = deadline - now
+            if remaining_after <= 0:
+                raise TimeoutError(
+                    f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                    f"exceeded poll timeout ({poll_timeout_s}s); "
+                    f"last poll error: {sanitize_exception_message(exc)}"
+                ) from exc
+            await _maybe_refresh_heartbeat(now)
+            if (
+                running_started is None
+                and queue_deadline_s is not None
+                and (now - started) >= queue_deadline_s
+            ):
+                await _cancel_best_effort()
+                raise TimeoutError(
+                    f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                    f"remained queued past queue_deadline_s ({queue_deadline_s}s)"
+                ) from exc
+            sleep_s = decorrelated_jitter_sleep(sleep_s, base_s=poll_base_s, cap_s=poll_cap)
+            cap_sleep = min(sleep_s, deadline - time.monotonic())
+            if running_started is not None and execution_deadline_s is not None:
+                exec_left = execution_deadline_s - (time.monotonic() - running_started)
+                cap_sleep = min(cap_sleep, max(0.0, exec_left))
+            interrupted = await interruptible_sleep(
+                cap_sleep,
+                shutdown_event=container.shutdown_event,
+            )
+            if interrupted:
+                raise RuntimeError("Plate bridge aborted due to server shutdown") from exc
+            continue
+
+        now = time.monotonic()
+        if (
+            running_started is not None
+            and execution_deadline_s is not None
+            and (now - running_started) >= execution_deadline_s
+        ):
+            await _cancel_best_effort()
+            raise TimeoutError(
+                f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                f"exceeded execution_deadline_s ({execution_deadline_s}s)"
+            )
+        if now > deadline:
+            raise TimeoutError(
+                f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                f"exceeded poll timeout ({poll_timeout_s}s)"
+            )
+
+        await _maybe_refresh_heartbeat(now)
+
         if result.status in {"succeeded", "failed", "nsfw_blocked", "cancelled"}:
             return result
+
+        if result.status == "running":
+            if running_started is None:
+                running_started = now
+            if (
+                execution_deadline_s is not None
+                and (now - running_started) >= execution_deadline_s
+            ):
+                await _cancel_best_effort()
+                raise TimeoutError(
+                    f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                    f"exceeded execution_deadline_s ({execution_deadline_s}s)"
+                )
 
         if (
             result.status == "queued"
             and queue_deadline_s is not None
             and (now - started) >= queue_deadline_s
         ):
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(
-                    adapter.cancel_job(job),
-                    timeout=min(10.0, max(1.0, deadline - time.monotonic())),
-                )
+            await _cancel_best_effort()
             raise TimeoutError(
                 f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
                 f"remained queued past queue_deadline_s ({queue_deadline_s}s)"
@@ -345,8 +519,18 @@ async def _poll_until_terminal(
                 f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
                 f"exceeded poll timeout ({poll_timeout_s}s)"
             )
+        next_sleep = min(sleep_s, remaining_after)
+        if running_started is not None and execution_deadline_s is not None:
+            exec_left = execution_deadline_s - (time.monotonic() - running_started)
+            if exec_left <= 0:
+                await _cancel_best_effort()
+                raise TimeoutError(
+                    f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
+                    f"exceeded execution_deadline_s ({execution_deadline_s}s)"
+                )
+            next_sleep = min(next_sleep, exec_left)
         interrupted = await interruptible_sleep(
-            min(sleep_s, remaining_after),
+            next_sleep,
             shutdown_event=container.shutdown_event,
         )
         if interrupted:
@@ -395,24 +579,176 @@ def _derive_shot_workflow_hash(shot: Mapping[str, Any], req: VideoGenRequest) ->
     return explicit
 
 
+def _derive_legacy_shot_workflow_hash_v1(
+    req: VideoGenRequest,
+    *,
+    v2_workflow_hash: str,
+) -> str:
+    """Derive pre-v2 (stdlib json.dumps) workflow hash for legacy v1 CAS & staging lookups."""
+    workflow = req.provider_params.get("workflow")
+    if isinstance(workflow, Mapping):
+        return compute_legacy_comfyui_workflow_hash_v1(workflow)
+    return v2_workflow_hash
+
+
+def _write_staged_sidecar_atomic(meta_path: Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write a staging `.meta.json` sidecar holding full CAS provenance metadata."""
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_meta = meta_path.parent / f".{meta_path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        tmp_meta.write_text(
+            json.dumps(dict(payload), sort_keys=True, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        os.replace(tmp_meta, meta_path)
+    finally:
+        tmp_meta.unlink(missing_ok=True)
+
+
 def _find_recoverable_staged_clip(
     staging_dir: Path,
     cas_key: str,
     container: StudioContainer,
-) -> tuple[Path, str, str] | None:
-    """Locate a durable reservation-linked download whose ledger settlement already COMMITTED."""
+) -> tuple[Path, Path | None, str, str, dict[str, Any]] | None:
+    """Locate a durable staged download whose ledger settlement already COMMITTED.
+
+    Supports UUID-safe `<cas_key>.<uuid>.<ext>` + `<cas_key>.<uuid>.meta.json` sidecars
+    (preserving full CAS metadata) with backward-compatible fallback for legacy 3-part
+    `<cas_key>.<reservation_id>.<ext>` files.
+    """
     if not staging_dir.is_dir():
         return None
     for candidate in sorted(staging_dir.glob(f"{cas_key}.*.*")):
-        if not candidate.is_file() or candidate.stat().st_size == 0:
+        if (
+            candidate.name.endswith(".meta.json")
+            or candidate.name.endswith(".tmp")
+            or not candidate.is_file()
+            or candidate.stat().st_size == 0
+        ):
             continue
         parts = candidate.name.split(".")
-        if len(parts) != 3 or parts[0] != cas_key:
+        if len(parts) != 3 or parts[0] != cas_key or parts[2] not in {"mp4", "webm", "mkv"}:
             continue
-        staged_res_id, staged_ext = parts[1], parts[2]
+        stage_token, staged_ext = parts[1], parts[2]
+        sidecar_path = staging_dir / f"{cas_key}.{stage_token}.meta.json"
+        if sidecar_path.is_file():
+            try:
+                loaded = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(loaded, dict):
+                continue
+            staged_res_id = str(loaded.get("reservation_id") or "").strip()
+            if staged_res_id and container.ledger.is_confirmed_committed(staged_res_id):
+                return candidate, sidecar_path, staged_res_id, staged_ext, loaded
+            continue
+        # Legacy 3-part fallback without sidecar: `<cas_key>.<reservation_id>.<ext>`
+        staged_res_id = stage_token
         if container.ledger.is_confirmed_committed(staged_res_id):
-            return candidate, staged_res_id, staged_ext
+            return candidate, None, staged_res_id, staged_ext, {}
     return None
+
+
+@contextlib.asynccontextmanager
+async def _acquire_download_slot_with_heartbeat(
+    semaphore: asyncio.Semaphore,
+    *,
+    heartbeat_lease: Callable[[], Awaitable[bool]],
+    heartbeat_interval_s: float,
+) -> AsyncGenerator[None]:
+    """Acquire `bulkheads.downloads` while refreshing reservation heartbeat during queue wait."""
+
+    async def _wait_heartbeat() -> None:
+        while True:
+            await asyncio.sleep(heartbeat_interval_s)
+            alive = await heartbeat_lease()
+            if not alive:
+                raise VideoDownloadError(
+                    "Download aborted: reservation heartbeat lease lost while waiting "
+                    "for download slot"
+                )
+
+    acq_task: asyncio.Task[bool] = asyncio.create_task(semaphore.acquire())
+    hb_task: asyncio.Task[None] = asyncio.create_task(_wait_heartbeat())
+    permit_held = False
+    acq_accounted = False
+
+    def _account_acq_once() -> None:
+        nonlocal permit_held, acq_accounted
+        if acq_accounted or not acq_task.done():
+            return
+        acq_accounted = True
+        if not acq_task.cancelled() and acq_task.exception() is None and bool(acq_task.result()):
+            permit_held = True
+
+    def _release_permit_once() -> None:
+        nonlocal permit_held
+        if permit_held:
+            permit_held = False
+            semaphore.release()
+
+    try:
+        try:
+            done, _ = await asyncio.wait(
+                {acq_task, hb_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if hb_task in done and not hb_task.cancelled():
+                hb_exc = hb_task.exception()
+                if not acq_task.done():
+                    acq_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await acq_task
+                _account_acq_once()
+                _release_permit_once()
+                if hb_exc is not None:
+                    if isinstance(hb_exc, VideoDownloadError):
+                        raise hb_exc
+                    raise VideoDownloadError(
+                        "Download aborted: heartbeat lease error while waiting for download slot "
+                        f"({sanitize_exception_message(hb_exc)})"
+                    ) from hb_exc
+            else:
+                await acq_task
+                _account_acq_once()
+        except BaseException:
+            if not acq_task.done():
+                acq_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await acq_task
+            _account_acq_once()
+            _release_permit_once()
+            raise
+
+        # Stop heartbeat BEFORE yielding; propagate parent cancellation without swallowing it.
+        if not hb_task.done():
+            hb_task.cancel()
+        try:
+            await hb_task
+        except asyncio.CancelledError:
+            cur_task = asyncio.current_task()
+            if (not hb_task.cancelled()) or (cur_task is not None and cur_task.cancelling() > 0):
+                raise
+        except VideoDownloadError:
+            raise
+        except Exception as hb_exc:
+            raise VideoDownloadError(
+                "Download aborted: heartbeat lease error while waiting for download slot "
+                f"({sanitize_exception_message(hb_exc)})"
+            ) from hb_exc
+
+        yield
+    finally:
+        if not hb_task.done():
+            hb_task.cancel()
+            with contextlib.suppress(BaseException):
+                await hb_task
+        if not acq_task.done():
+            acq_task.cancel()
+            with contextlib.suppress(BaseException):
+                await acq_task
+        _account_acq_once()
+        _release_permit_once()
 
 
 async def _recover_staged_clip_to_cas(
@@ -425,31 +761,68 @@ async def _recover_staged_clip_to_cas(
     workflow_hash: str,
     container: StudioContainer,
     loop: asyncio.AbstractEventLoop,
-) -> Path | None:
-    """Promote a settled (COMMITTED) durable staged download into CAS if present."""
+    legacy_v1_key: str | None = None,
+    expected_v2_inputs: Mapping[str, Any] | None = None,
+) -> tuple[Path | None, str]:
+    """Promote a settled (COMMITTED) durable staged download into CAS if present.
+
+    Returns `(cached_path, status)` where `status` is one of:
+    - `"recovered_v2"`: v2 staged clip recovered into CAS.
+    - `"recovered_v1"`: legacy v1 staged clip verified against `expected_v2_inputs` and promoted.
+    - `"legacy_v1_staged_unverified"`: legacy v1 committed staged clip exists without verifiable
+      v2 inputs; callers must require explicit `allow_legacy_cas_regeneration` before paid spend.
+    - `"miss"`: no matching committed staged clip found.
+    """
     recovered = await loop.run_in_executor(
         container.videogen_db_executor,
         functools.partial(_find_recoverable_staged_clip, staging_dir, cas_key, container),
     )
+    recovered_from_v1 = False
+    if recovered is None and legacy_v1_key and legacy_v1_key != cas_key:
+        v1_rec = await loop.run_in_executor(
+            container.videogen_db_executor,
+            functools.partial(_find_recoverable_staged_clip, staging_dir, legacy_v1_key, container),
+        )
+        if v1_rec is not None:
+            if expected_v2_inputs and container.video_cas._legacy_meta_matches_v2_inputs(
+                v1_rec[4], expected_v2_inputs
+            ):
+                recovered = v1_rec
+                recovered_from_v1 = True
+            else:
+                return None, "legacy_v1_staged_unverified"
     if recovered is None:
-        return None
-    staged_file, staged_res_id, staged_ext = recovered
+        return None, "miss"
+    staged_file, sidecar_path, staged_res_id, staged_ext, sidecar_meta = recovered
+    merged_meta: dict[str, Any] = {
+        "cas_key_version": 2,
+        "provider": provider_id,
+        "model_id": model_id,
+        "billing_mode": "paid_cloud",
+        "reservation_id": staged_res_id,
+        "effective_seed": effective_seed,
+        "workflow_hash": workflow_hash,
+    }
+    if expected_v2_inputs:
+        merged_meta.update(dict(expected_v2_inputs))
+    merged_meta.update(sidecar_meta)
+    merged_meta["provider"] = str(merged_meta.get("provider") or provider_id)
+    merged_meta["model_id"] = str(merged_meta.get("model_id") or model_id)
+    merged_meta["billing_mode"] = "paid_cloud"
+    merged_meta["reservation_id"] = staged_res_id
+    merged_meta["recovered_from_staging"] = True
+    if recovered_from_v1 and legacy_v1_key:
+        merged_meta["migrated_from_v1_key"] = legacy_v1_key
     cached = container.video_cas.put_file(
         cas_key,
         staged_file,
         ext=staged_ext,
-        metadata={
-            "provider": provider_id,
-            "model_id": model_id,
-            "billing_mode": "paid_cloud",
-            "reservation_id": staged_res_id,
-            "effective_seed": effective_seed,
-            "workflow_hash": workflow_hash,
-            "recovered_from_staging": True,
-        },
+        metadata=merged_meta,
     )
     staged_file.unlink(missing_ok=True)
-    return cached
+    if sidecar_path is not None:
+        sidecar_path.unlink(missing_ok=True)
+    return cached, ("recovered_v1" if recovered_from_v1 else "recovered_v2")
 
 
 async def _pre_recover_settled_staged_clips(
@@ -478,9 +851,26 @@ async def _pre_recover_settled_staged_clips(
             conditioning_sha256s=cand.conditioning_sha256s,
             workflow_hash=cand.workflow_hash,
         )
+        legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
+            cand.request,
+            v2_workflow_hash=cand.workflow_hash,
+        )
+        legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+            provider=target_id,
+            model_id=model_id,
+            req=cand.request,
+            conditioning_sha256s=cand.conditioning_sha256s,
+            workflow_hash=legacy_wf_hash,
+        )
+        v2_inputs = build_video_cas_input_fingerprint(cand.request)
         key_lock = container.video_cas.get_key_lock(paid_cas_key)
         async with key_lock:
-            if container.video_cas.lookup(paid_cas_key) is not None:
+            existing, _ = container.video_cas.lookup_or_migrate_v1(
+                paid_cas_key,
+                legacy_v1_key=legacy_v1_key,
+                expected_v2_inputs=v2_inputs,
+            )
+            if existing is not None:
                 continue
             await _recover_staged_clip_to_cas(
                 staging_dir=staging_dir,
@@ -491,6 +881,8 @@ async def _pre_recover_settled_staged_clips(
                 workflow_hash=cand.workflow_hash,
                 container=container,
                 loop=loop,
+                legacy_v1_key=legacy_v1_key,
+                expected_v2_inputs=v2_inputs,
             )
 
 
@@ -570,7 +962,10 @@ async def materialize_shot_manifest_plates(
         cas=container.video_cas,
     )
 
-    bulkheads = VideoGenBulkheads()
+    container_bulkheads: VideoGenBulkheads | None = getattr(container, "video_bulkheads", None)
+    bulkheads: VideoGenBulkheads = (
+        container_bulkheads if container_bulkheads is not None else VideoGenBulkheads()
+    )
     results: list[dict[str, Any]] = []
 
     for dec in decisions:
@@ -611,6 +1006,7 @@ async def materialize_shot_manifest_plates(
         )
 
         raw_source_path: Path | None = None
+        raw_container_hint: Literal["mp4", "webm", "matroska"] | None = None
         cas_hit = False
         credits_spent = 0
         paid_cloud_used = False
@@ -618,12 +1014,29 @@ async def materialize_shot_manifest_plates(
         shot_error: str | None = None
 
         # 1. Zero-cost Video CAS lookup (bypasses CreditLedger & kill-switch completely)
+        legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
+            req,
+            v2_workflow_hash=wf_hash,
+        )
+        legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+            provider=adapter.config.id,
+            model_id=resolved_model_id,
+            req=req,
+            conditioning_sha256s=cond_digests,
+            workflow_hash=legacy_wf_hash,
+        )
+        v2_inputs = build_video_cas_input_fingerprint(req)
         key_lock = container.video_cas.get_key_lock(effective_cas_key)
         async with key_lock:
-            cached = container.video_cas.lookup(effective_cas_key)
+            cached, cas_lookup_status = container.video_cas.lookup_or_migrate_v1(
+                effective_cas_key,
+                legacy_v1_key=legacy_v1_key,
+                expected_v2_inputs=v2_inputs,
+            )
+            staged_status = "miss"
             if cached is None and adapter.config.billing_mode == "paid_cloud":
                 # Recover durable settled download if an earlier CAS publish failed after commit
-                cached = await _recover_staged_clip_to_cas(
+                cached, staged_status = await _recover_staged_clip_to_cas(
                     staging_dir=staging_dir,
                     cas_key=effective_cas_key,
                     provider_id=adapter.config.id,
@@ -632,11 +1045,39 @@ async def materialize_shot_manifest_plates(
                     workflow_hash=wf_hash,
                     container=container,
                     loop=loop,
+                    legacy_v1_key=legacy_v1_key,
+                    expected_v2_inputs=v2_inputs,
+                )
+            if (
+                cached is None
+                and (
+                    cas_lookup_status == "legacy_v1_unverified"
+                    or staged_status == "legacy_v1_staged_unverified"
+                )
+                and adapter.config.billing_mode == "paid_cloud"
+                and not options.allow_legacy_cas_regeneration
+            ):
+                source_label = (
+                    "staged clip"
+                    if staged_status == "legacy_v1_staged_unverified"
+                    else "Video CAS entry"
+                )
+                raise RuntimeError(
+                    f"Unverified pre-v2 {source_label} '{legacy_v1_key}' exists for shot "
+                    f"'{dec.beat_id}'; migrate verified metadata or explicitly set "
+                    "allow_legacy_cas_regeneration=True before incurring paid generation"
                 )
             if cached is not None:
                 cas_hit = True
                 raw_source_path = cached
                 cached_meta = container.video_cas.read_metadata(effective_cas_key) or {}
+                raw_c = cached_meta.get("container")
+                if raw_c == "mp4":
+                    raw_container_hint = "mp4"
+                elif raw_c == "webm":
+                    raw_container_hint = "webm"
+                elif raw_c == "matroska":
+                    raw_container_hint = "matroska"
                 if cached_meta.get("billing_mode") == "paid_cloud":
                     paid_cloud_used = True
             elif adapter.config.billing_mode == "free_local":
@@ -686,93 +1127,46 @@ async def materialize_shot_manifest_plates(
                 ledger_finalized = False
                 dl_tmp = out_dir / f".{dec.beat_id}_{uuid.uuid4().hex}_raw.mp4"
                 durable_staged: Path | None = None
-                try:
-                    # Re-check reservation status immediately before provider dispatch to narrow
-                    # the pause-after-reserve / operator-release race window.
-                    res_row = await loop.run_in_executor(
-                        container.videogen_db_executor,
-                        functools.partial(container.ledger.get_reservation, reservation_id),
-                    )
-                    if res_row is None or res_row.get("status") != "RESERVED":
-                        ledger_finalized = True
-                        raise RuntimeError(
-                            f"Reservation '{reservation_id}' is no longer RESERVED "
-                            f"(status={res_row.get('status') if res_row else 'missing'}); "
-                            "aborting dispatch"
-                        )
-                    async with bulkheads.jobs:
-                        dispatch_started = True
-                        submitted = await adapter.submit_job(submit_req)
-                    await loop.run_in_executor(
-                        container.videogen_db_executor,
-                        functools.partial(
-                            container.ledger.refresh_intent_heartbeat,
-                            reservation_id,
-                            remote_job_id=submitted.remote_job_id,
-                            poll_cursor=submitted.poll_cursor,
-                        ),
-                    )
-                    poll_res = await _poll_until_terminal(
-                        adapter,
-                        submitted,
-                        container=container,
-                        reservation_id=reservation_id,
-                        poll_timeout_s=options.poll_timeout_s,
-                        poll_base_s=options.poll_base_s,
-                        heartbeat_interval_s=options.heartbeat_interval_s,
-                    )
-
-                    reported_credits: int | None = (
-                        usd_to_canonical_credits(poll_res.actual_cost_usd)
-                        if poll_res.actual_cost_usd is not None
-                        and poll_res.actual_cost_usd > Decimal("0")
-                        else None
-                    )
-
-                    if poll_res.status != "succeeded":
-                        if reported_credits is not None:
-                            await _record_unknown_outcome_shielded(
-                                container,
-                                reservation_id,
-                                reason=(
-                                    f"terminal_{poll_res.status}_with_reported_cost:"
-                                    f"{poll_res.actual_cost_usd}"
+                durable_staged_meta: Path | None = None
+                with container.ledger.track_active_job(reservation_id):
+                    try:
+                        async with bulkheads.jobs:
+                            # Atomically claim RESERVED lease BEFORE pre-dispatch preparation
+                            # (e.g. local asset upload) so no media leaves the studio without
+                            # bulkhead admission and a live lease.
+                            pre_claimed = await loop.run_in_executor(
+                                container.videogen_db_executor,
+                                functools.partial(
+                                    container.ledger.claim_reserved_dispatch,
+                                    reservation_id,
                                 ),
-                                remote_job_id=submitted.remote_job_id,
-                                reported_credits=reported_credits,
                             )
-                            ledger_finalized = True
-                            raise RuntimeError(
-                                f"Cloud video job '{submitted.remote_job_id}' ended with status "
-                                f"'{poll_res.status}' but reported actual_cost_usd="
-                                f"{poll_res.actual_cost_usd}; marked UNKNOWN_OUTCOME"
+                            if not pre_claimed:
+                                ledger_finalized = True
+                                raise RuntimeError(
+                                    f"Reservation '{reservation_id}' is no longer RESERVED before "
+                                    "preparation; aborting dispatch"
+                                )
+                            # Run pre-dispatch preparation (e.g. local asset upload / credentials)
+                            # BEFORE dispatch_started so failures release credits cleanly.
+                            prepared_req = await adapter.prepare_submission(submit_req)
+                            # Atomically re-verify & claim RESERVED lease AFTER preparation,
+                            # immediately before starting paid provider work.
+                            claimed = await loop.run_in_executor(
+                                container.videogen_db_executor,
+                                functools.partial(
+                                    container.ledger.claim_reserved_dispatch,
+                                    reservation_id,
+                                ),
                             )
-                        await loop.run_in_executor(
-                            container.videogen_db_executor,
-                            functools.partial(container.ledger.release, reservation_id),
-                        )
-                        ledger_finalized = True
-                        raise RuntimeError(
-                            f"Cloud video job '{submitted.remote_job_id}' ended with status "
-                            f"'{poll_res.status}': {poll_res.error or 'provider reported failure'}"
-                        )
-
-                    if not poll_res.download_url:
-                        await _record_unknown_outcome_shielded(
-                            container,
-                            reservation_id,
-                            reason="succeeded_missing_download_url",
-                            remote_job_id=submitted.remote_job_id,
-                            reported_credits=reported_credits,
-                        )
-                        ledger_finalized = True
-                        raise RuntimeError(
-                            f"Cloud video job '{submitted.remote_job_id}' succeeded without "
-                            "download_url; marked UNKNOWN_OUTCOME for operator reconciliation"
-                        )
-
-                    # Persist download_url_expires_at in WAI job_steps before downloading
-                    if poll_res.download_url_expires_at:
+                            if not claimed:
+                                ledger_finalized = True
+                                raise RuntimeError(
+                                    f"Reservation '{reservation_id}' is no longer RESERVED after "
+                                    "preparation/bulkhead wait; aborting dispatch"
+                                )
+                            dispatch_started = True
+                            submitted = await adapter.submit_job(prepared_req)
                         await loop.run_in_executor(
                             container.videogen_db_executor,
                             functools.partial(
@@ -780,50 +1174,169 @@ async def materialize_shot_manifest_plates(
                                 reservation_id,
                                 remote_job_id=submitted.remote_job_id,
                                 poll_cursor=submitted.poll_cursor,
-                                extra_updates={
-                                    "download_url_expires_at": poll_res.download_url_expires_at
-                                },
+                            ),
+                        )
+                        poll_res = await _poll_until_terminal(
+                            adapter,
+                            submitted,
+                            container=container,
+                            reservation_id=reservation_id,
+                            poll_timeout_s=options.poll_timeout_s,
+                            poll_base_s=options.poll_base_s,
+                            heartbeat_interval_s=options.heartbeat_interval_s,
+                        )
+
+                        reported_credits: int | None = (
+                            usd_to_canonical_credits(poll_res.actual_cost_usd)
+                            if poll_res.actual_cost_usd is not None
+                            and poll_res.actual_cost_usd > Decimal("0")
+                            else None
+                        )
+
+                        if poll_res.status != "succeeded":
+                            confirmed_zero_spend = (
+                                poll_res.actual_cost_usd is not None
+                                and poll_res.actual_cost_usd == Decimal("0")
+                            )
+                            if reported_credits is not None or (
+                                poll_res.status == "cancelled" and not confirmed_zero_spend
+                            ):
+                                reason_str = (
+                                    f"terminal_{poll_res.status}_with_reported_cost:"
+                                    f"{poll_res.actual_cost_usd}"
+                                    if reported_credits is not None
+                                    else "terminal_cancelled_without_zero_spend_evidence"
+                                )
+                                await _record_unknown_outcome_shielded(
+                                    container,
+                                    reservation_id,
+                                    reason=reason_str,
+                                    remote_job_id=submitted.remote_job_id,
+                                    reported_credits=reported_credits,
+                                )
+                                ledger_finalized = True
+                                raise RuntimeError(
+                                    f"Cloud video job '{submitted.remote_job_id}' ended with "
+                                    f"status '{poll_res.status}' without confirmed zero spend "
+                                    f"(actual_cost_usd={poll_res.actual_cost_usd}); "
+                                    "marked UNKNOWN_OUTCOME"
+                                )
+                            await loop.run_in_executor(
+                                container.videogen_db_executor,
+                                functools.partial(container.ledger.release, reservation_id),
+                            )
+                            ledger_finalized = True
+                            raise RuntimeError(
+                                f"Cloud video job '{submitted.remote_job_id}' ended with status "
+                                f"'{poll_res.status}': "
+                                f"{poll_res.error or 'provider reported failure'}"
+                            )
+
+                        if not poll_res.download_url:
+                            await _record_unknown_outcome_shielded(
+                                container,
+                                reservation_id,
+                                reason="succeeded_missing_download_url",
+                                remote_job_id=submitted.remote_job_id,
+                                reported_credits=reported_credits,
+                            )
+                            ledger_finalized = True
+                            raise RuntimeError(
+                                f"Cloud video job '{submitted.remote_job_id}' succeeded without "
+                                "download_url; marked UNKNOWN_OUTCOME for operator reconciliation"
+                            )
+
+                        # Unconditionally refresh WAI intent heartbeat before download
+                        dl_extra_updates = (
+                            {"download_url_expires_at": poll_res.download_url_expires_at}
+                            if poll_res.download_url_expires_at
+                            else None
+                        )
+                        await loop.run_in_executor(
+                            container.videogen_db_executor,
+                            functools.partial(
+                                container.ledger.refresh_intent_heartbeat,
+                                reservation_id,
+                                remote_job_id=submitted.remote_job_id,
+                                poll_cursor=submitted.poll_cursor,
+                                extra_updates=dl_extra_updates,
                             ),
                         )
 
-                    async with bulkheads.downloads:
-                        dl_info = await download_video_with_expiry_retry(
-                            poll_res.download_url,
-                            dl_tmp,
-                            download_url_expires_at=poll_res.download_url_expires_at,
-                            resolver=resolver,
-                            transport=cdn_transport,
-                            shutdown_event=container.shutdown_event,
+                        def _refresh_download_lease_sync(
+                            _res_id: str = reservation_id,
+                            _rem_id: str = submitted.remote_job_id,
+                            _cursor: dict[str, Any] = submitted.poll_cursor,
+                        ) -> bool:
+                            refresh_reserved = getattr(
+                                container.ledger, "refresh_reserved_heartbeat", None
+                            )
+                            if callable(refresh_reserved):
+                                return bool(
+                                    refresh_reserved(
+                                        _res_id,
+                                        remote_job_id=_rem_id,
+                                        poll_cursor=_cursor,
+                                    )
+                                )
+                            row = container.ledger.get_reservation(_res_id)
+                            if row is None or row.get("status") != "RESERVED":
+                                return False
+                            container.ledger.refresh_intent_heartbeat(
+                                _res_id,
+                                remote_job_id=_rem_id,
+                                poll_cursor=_cursor,
+                            )
+                            return True
+
+                        async def _download_heartbeat_lease() -> bool:
+                            return await loop.run_in_executor(
+                                container.videogen_db_executor,
+                                _refresh_download_lease_sync,
+                            )
+
+                        dl_hb_interval_s = min(
+                            30.0, max(0.005, float(options.heartbeat_interval_s))
                         )
+                        async with _acquire_download_slot_with_heartbeat(
+                            bulkheads.downloads,
+                            heartbeat_lease=_download_heartbeat_lease,
+                            heartbeat_interval_s=dl_hb_interval_s,
+                        ):
+                            if not await _download_heartbeat_lease():
+                                raise VideoDownloadError(
+                                    "Download aborted: reservation heartbeat lease lost "
+                                    "before transfer"
+                                )
+                            dl_info = await download_video_with_expiry_retry(
+                                poll_res.download_url,
+                                dl_tmp,
+                                download_url_expires_at=poll_res.download_url_expires_at,
+                                resolver=resolver,
+                                transport=cdn_transport,
+                                shutdown_event=container.shutdown_event,
+                                heartbeat_lease=_download_heartbeat_lease,
+                                heartbeat_interval_s=dl_hb_interval_s,
+                            )
 
-                    ext_map = {"mp4": "mp4", "webm": "webm", "matroska": "mkv"}
-                    cas_ext = ext_map.get(str(dl_info["container"]), "mp4")
-                    # Preserve verified download in durable reservation-linked staging BEFORE commit
-                    # so CAS publish failures remain recoverable without a second provider dispatch.
-                    staging_dir.mkdir(parents=True, exist_ok=True)
-                    durable_staged = staging_dir / f"{effective_cas_key}.{reservation_id}.{cas_ext}"
-                    os.replace(dl_tmp, durable_staged)
+                        dl_container = str(dl_info["container"])
+                        if dl_container == "mp4":
+                            raw_container_hint = "mp4"
+                        elif dl_container == "webm":
+                            raw_container_hint = "webm"
+                        elif dl_container == "matroska":
+                            raw_container_hint = "matroska"
+                        ext_map = {"mp4": "mp4", "webm": "webm", "matroska": "mkv"}
+                        cas_ext = ext_map.get(dl_container, "mp4")
 
-                    actual_usd: Decimal | None = poll_res.actual_cost_usd
-                    actual_credits = (
-                        usd_to_canonical_credits(actual_usd)
-                        if actual_usd is not None
-                        else est_credits
-                    )
-                    # Commit settlement BEFORE publishing into CAS so no clip becomes reusable
-                    # without committed accounting and provenance metadata.
-                    commit_fut = loop.run_in_executor(
-                        container.videogen_db_executor,
-                        functools.partial(container.ledger.commit, reservation_id, actual_credits),
-                    )
-                    await asyncio.shield(commit_fut)
-                    ledger_finalized = True
-
-                    raw_source_path = container.video_cas.put_file(
-                        effective_cas_key,
-                        durable_staged,
-                        ext=cas_ext,
-                        metadata={
+                        actual_usd: Decimal | None = poll_res.actual_cost_usd
+                        actual_credits = (
+                            usd_to_canonical_credits(actual_usd)
+                            if actual_usd is not None
+                            else est_credits
+                        )
+                        cas_metadata: dict[str, Any] = {
+                            "cas_key_version": 2,
                             "provider": adapter.config.id,
                             "model_id": resolved_model_id,
                             "billing_mode": "paid_cloud",
@@ -832,61 +1345,96 @@ async def materialize_shot_manifest_plates(
                             "settled_credits": actual_credits,
                             "effective_seed": eff_seed,
                             "workflow_hash": wf_hash,
-                            "container": dl_info["container"],
-                        },
-                    )
-                    durable_staged.unlink(missing_ok=True)
-                    credits_spent = actual_credits
-                    paid_cloud_used = True
-                except BaseException as exc:
-                    if not ledger_finalized:
-                        if not dispatch_started:
-                            # Provider submission never began: release instead of UNKNOWN_OUTCOME.
-                            done_fut: asyncio.Future[str] = loop.create_future()
-                            done_fut.set_result(reservation_id)
-                            rel_task = _spawn_retained_cleanup(
-                                _cleanup_cancelled_reservation(done_fut, container, loop)
-                            )
-                            if not isinstance(exc, asyncio.CancelledError):
-                                await asyncio.shield(rel_task)
-                            raise
-                        err_reason = f"{type(exc).__name__}: {str(exc)[:160]}"
-                        rem_id = submitted.remote_job_id if submitted else None
-                        rep_cr = (
-                            usd_to_canonical_credits(poll_res.actual_cost_usd)
-                            if poll_res is not None
-                            and poll_res.actual_cost_usd is not None
-                            and poll_res.actual_cost_usd > Decimal("0")
-                            else None
+                            "container": dl_container,
+                            **v2_inputs,
+                        }
+                        # Preserve verified download + CAS metadata sidecar in UUID-safe staging
+                        # BEFORE commit so CAS publish failures recover provenance at 0 submits.
+                        staging_dir.mkdir(parents=True, exist_ok=True)
+                        stage_token = uuid.uuid4().hex
+                        durable_staged = (
+                            staging_dir / f"{effective_cas_key}.{stage_token}.{cas_ext}"
                         )
-                        if commit_fut is not None:
-                            # Keep durable_staged on disk (gated on COMMITTED in recovery) and
-                            # let a retained task await commit_fut before marking UNKNOWN_OUTCOME.
-                            reconcile_task = _spawn_retained_cleanup(
-                                _reconcile_pending_commit(
-                                    commit_fut,
-                                    container=container,
-                                    loop=loop,
-                                    reservation_id=reservation_id,
-                                    err_reason=err_reason,
-                                    remote_job_id=rem_id,
-                                    reported_credits=rep_cr,
+                        durable_staged_meta = (
+                            staging_dir / f"{effective_cas_key}.{stage_token}.meta.json"
+                        )
+                        os.replace(dl_tmp, durable_staged)
+                        _write_staged_sidecar_atomic(durable_staged_meta, cas_metadata)
+
+                        # Atomically require live RESERVED lease & settle BEFORE CAS publish
+                        # (keeps UNKNOWN_OUTCOME reconciliation separate from live settlement).
+                        commit_fut = loop.run_in_executor(
+                            container.videogen_db_executor,
+                            functools.partial(
+                                container.ledger.commit_reserved,
+                                reservation_id,
+                                actual_credits,
+                            ),
+                        )
+                        await asyncio.shield(commit_fut)
+                        ledger_finalized = True
+
+                        raw_source_path = container.video_cas.put_file(
+                            effective_cas_key,
+                            durable_staged,
+                            ext=cas_ext,
+                            metadata=cas_metadata,
+                        )
+                        durable_staged.unlink(missing_ok=True)
+                        durable_staged_meta.unlink(missing_ok=True)
+                        credits_spent = actual_credits
+                        paid_cloud_used = True
+                    except BaseException as exc:
+                        if not ledger_finalized:
+                            if not dispatch_started:
+                                # Provider submission never began: release cleanly.
+                                done_fut: asyncio.Future[str] = loop.create_future()
+                                done_fut.set_result(reservation_id)
+                                rel_task = _spawn_retained_cleanup(
+                                    _cleanup_cancelled_reservation(done_fut, container, loop)
                                 )
+                                if not isinstance(exc, asyncio.CancelledError):
+                                    await asyncio.shield(rel_task)
+                                raise
+                            err_reason = (
+                                f"{type(exc).__name__}: {sanitize_exception_message(exc)[:160]}"
                             )
-                            if not isinstance(exc, asyncio.CancelledError):
-                                await asyncio.shield(reconcile_task)
-                        else:
-                            with contextlib.suppress(Exception):
-                                await _record_unknown_outcome_shielded(
-                                    container,
-                                    reservation_id,
-                                    reason=err_reason,
-                                    remote_job_id=rem_id,
-                                    reported_credits=rep_cr,
+                            rem_id = submitted.remote_job_id if submitted else None
+                            rep_cr = (
+                                usd_to_canonical_credits(poll_res.actual_cost_usd)
+                                if poll_res is not None
+                                and poll_res.actual_cost_usd is not None
+                                and poll_res.actual_cost_usd > Decimal("0")
+                                else None
+                            )
+                            if commit_fut is not None:
+                                # Keep durable_staged on disk (gated on COMMITTED in recovery)
+                                # and let a retained task await commit_fut before UNKNOWN_OUTCOME.
+                                reconcile_task = _spawn_retained_cleanup(
+                                    _reconcile_pending_commit(
+                                        commit_fut,
+                                        container=container,
+                                        loop=loop,
+                                        reservation_id=reservation_id,
+                                        err_reason=err_reason,
+                                        remote_job_id=rem_id,
+                                        reported_credits=rep_cr,
+                                    )
                                 )
-                    raise
-                finally:
-                    dl_tmp.unlink(missing_ok=True)
+                                if not isinstance(exc, asyncio.CancelledError):
+                                    await asyncio.shield(reconcile_task)
+                            else:
+                                with contextlib.suppress(Exception):
+                                    await _record_unknown_outcome_shielded(
+                                        container,
+                                        reservation_id,
+                                        reason=err_reason,
+                                        remote_job_id=rem_id,
+                                        reported_credits=rep_cr,
+                                    )
+                        raise
+                    finally:
+                        dl_tmp.unlink(missing_ok=True)
 
         # Persist YouTube synthetic-media disclosure while preserving C2PA / EU AI Act flags
         if paid_cloud_used:
@@ -925,6 +1473,7 @@ async def materialize_shot_manifest_plates(
                             height=height,
                             n_frames=n_frames,
                             profile=options.profile,
+                            container_hint=raw_container_hint,
                             ffmpeg_bin=options.ffmpeg_bin,
                             ffprobe_bin=options.ffprobe_bin,
                         ),
@@ -995,35 +1544,65 @@ async def materialize_shot_manifest_plates(
                         staged_anchors.unlink(missing_ok=True)
                         staged_qa.unlink(missing_ok=True)
             else:
-                await asyncio.to_thread(
-                    normalize_video_plate,
-                    raw_source_path,
-                    plate_mp4,
-                    fps=fps,
-                    width=width,
-                    height=height,
-                    n_frames=n_frames,
-                    profile=options.profile,
-                    ffmpeg_bin=options.ffmpeg_bin,
-                    ffprobe_bin=options.ffprobe_bin,
+                staged_mp4 = out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.noqa_staged.mp4"
+                staged_anchors = (
+                    out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.noqa_staged_anchors.json"
                 )
-                plate_written = True
-                write_anchors_envelope(
-                    anchors_json,
-                    subject_id=subject_id,
-                    shot_id=dec.beat_id,
-                    fps=fps,
-                    width=width,
-                    height=height,
-                    n_frames=n_frames,
-                    telemetry_defaults={
-                        "provider_id": dec.assigned_provider,
-                        "routing_reason": dec.reason,
-                        "cas_hit": cas_hit,
-                        "effective_seed": eff_seed,
-                    },
-                )
-                anchors_written = True
+                noqa_norm_fut: asyncio.Future[Any] | None = None
+                try:
+                    noqa_norm_fut = loop.run_in_executor(
+                        None,
+                        functools.partial(
+                            normalize_video_plate,
+                            raw_source_path,
+                            staged_mp4,
+                            fps=fps,
+                            width=width,
+                            height=height,
+                            n_frames=n_frames,
+                            profile=options.profile,
+                            container_hint=raw_container_hint,
+                            ffmpeg_bin=options.ffmpeg_bin,
+                            ffprobe_bin=options.ffprobe_bin,
+                        ),
+                    )
+                    await asyncio.shield(noqa_norm_fut)
+                    write_anchors_envelope(
+                        staged_anchors,
+                        subject_id=subject_id,
+                        shot_id=dec.beat_id,
+                        fps=fps,
+                        width=width,
+                        height=height,
+                        n_frames=n_frames,
+                        telemetry_defaults={
+                            "provider_id": dec.assigned_provider,
+                            "routing_reason": dec.reason,
+                            "cas_hit": cas_hit,
+                            "effective_seed": eff_seed,
+                        },
+                    )
+                    _publish_artifact_bundle(
+                        [
+                            (staged_mp4, plate_mp4),
+                            (staged_anchors, anchors_json),
+                        ],
+                        lock_path=staging_dir / f"{dec.beat_id}.publish.lock",
+                        remove_paths=(qa_json,),
+                    )
+                    plate_written = True
+                    anchors_written = True
+                finally:
+                    if noqa_norm_fut is not None and not noqa_norm_fut.done():
+                        _spawn_retained_cleanup(
+                            _cleanup_staged_after_futures(
+                                [noqa_norm_fut],
+                                (staged_mp4, staged_anchors),
+                            )
+                        )
+                    else:
+                        staged_mp4.unlink(missing_ok=True)
+                        staged_anchors.unlink(missing_ok=True)
 
         results.append(
             {

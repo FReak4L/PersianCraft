@@ -73,15 +73,18 @@ def _parse_systemd_service_section(unit_path: Path) -> dict[str, list[str]]:
 def test_dual_unit_systemd_hardening_invariants() -> None:
     legacy_unit = REPO_ROOT / "docs" / "legacy" / "persiancraft.service"
     api_unit = DEPLOY_DIR / "persiancraft-api.service"
-    render_unit = DEPLOY_DIR / "persiancraft-render.service"
+    render_unit = DEPLOY_DIR / "persiancraft-render@.service"
 
     assert legacy_unit.is_file()
     assert not (DEPLOY_DIR / "persiancraft.service").exists()
+    assert not (DEPLOY_DIR / "persiancraft-render.service").exists()
     assert api_unit.is_file()
     assert render_unit.is_file()
 
     api = _parse_systemd_service_section(api_unit)
-    assert api["DynamicUser"] == ["yes"]
+    assert "DynamicUser" not in api
+    assert api["User"] == ["persiancraft-api"]
+    assert api["Group"] == ["persiancraft-ipc"]
     assert api["StateDirectory"] == ["persiancraft"]
     assert api["LogsDirectory"] == ["persiancraft"]
     assert api["RestrictNamespaces"] == ["yes"]
@@ -99,13 +102,14 @@ def test_dual_unit_systemd_hardening_invariants() -> None:
     assert {"elevenlabs_api_key", "session_secret", "admin_password_hash"}.issubset(cred_names)
 
     inaccessible = " ".join(api.get("InaccessiblePaths", []))
-    for forbidden_bin in (
+    for forbidden_path in (
+        "-/opt/persiancraft/.env",
         "/usr/bin/chromium",
         "/usr/bin/chromium-browser",
         "/usr/bin/google-chrome",
         "/usr/bin/ffmpeg",
     ):
-        assert forbidden_bin in inaccessible
+        assert forbidden_path in inaccessible
 
     render_text = render_unit.read_text(encoding="utf-8")
     render = _parse_systemd_service_section(render_unit)
@@ -123,6 +127,11 @@ def test_dual_unit_systemd_hardening_invariants() -> None:
     ):
         assert secret_token not in render_text
 
+    assert "DynamicUser" not in render
+    assert render["User"] == ["persiancraft-render"]
+    assert render["Group"] == ["persiancraft-ipc"]
+    assert render["Type"] == ["oneshot"]
+    assert "WantedBy=multi-user.target" not in render_text
     assert render["PrivateNetwork"] == ["yes"]
     assert render["RestrictNamespaces"] == ["user pid ipc net mnt"]
     assert "PERSIANCRAFT_CHROME_NO_SANDBOX=0" in render.get("Environment", [])
@@ -133,7 +142,10 @@ def test_dual_unit_systemd_hardening_invariants() -> None:
     assert render["AmbientCapabilities"] == [""]
     assert render["MemoryHigh"] == ["2.6G"]
     assert render["MemoryMax"] == ["3.2G"]
-    assert render["TasksMax"] == ["96"]
+    assert render["TimeoutStartSec"] == ["900s"]
+    assert render["TasksMax"] == ["256"]
+    assert render["RestrictAddressFamilies"] == ["AF_UNIX AF_INET AF_INET6 AF_NETLINK"]
+    assert "chroot pivot_root unshare setns mount umount2" in render["SystemCallFilter"]
     assert render["OOMPolicy"] == ["stop"]
 
 
@@ -180,11 +192,20 @@ async def test_ssrf_safe_fetch_dns_pinning_ipv4_ipv6_rebinding_redirects_and_siz
         captured_requests.append(request)
         return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"hello-world")
 
+    # Default allowed_ports={443} blocks port 8443
+    with pytest.raises(SecurityViolationError, match="Port 8443"):
+        await ssrf_safe_fetch(
+            "https://api.example.com:8443/v1/data?x=1#ignored-frag",
+            resolver=lambda _h: ["93.184.216.34"],
+            transport=httpx.MockTransport(_ok_handler),
+        )
+
     res = await ssrf_safe_fetch(
         "https://api.example.com:8443/v1/data?x=1#ignored-frag",
         headers={"X-Custom": "1", "Host": "spoofed.internal"},
         resolver=_ipv4_rebind_attempt,
         transport=httpx.MockTransport(_ok_handler),
+        allowed_ports=frozenset({443, 8443}),
     )
     assert resolve_calls == 1
     assert res["status_code"] == 200
@@ -466,6 +487,7 @@ def test_2026_compliance_disclosure_profile_and_export_manifest() -> None:
 def test_paired_migrations_rollback_reapply_and_disclosure_records(tmp_path: Path) -> None:
     discovered = discover_paired_migrations(MIGRATIONS_DIR)
     assert any(m["version"] == 2 and m["name"] == "disclosure_records" for m in discovered)
+    assert any(m["version"] == 3 and m["name"] == "ledger_and_job_indexes" for m in discovered)
 
     # Missing .undo.sql MUST fail validation
     bad_dir = tmp_path / "bad_migrations"
@@ -474,13 +496,13 @@ def test_paired_migrations_rollback_reapply_and_disclosure_records(tmp_path: Pat
     with pytest.raises(ValueError, match="undo.sql"):
         discover_paired_migrations(bad_dir)
 
-    # Initialize DB at schema version 2
+    # Initialize DB at schema version 3
     db = Database(tmp_path / "data" / "persiancraft.db")
-    assert db.get_schema_version() == 2
+    assert db.get_schema_version() == 3
 
     conn = db.connect()
     try:
-        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 2
+        assert int(conn.execute("PRAGMA user_version;").fetchone()[0]) == 3
     finally:
         conn.close()
 
@@ -513,6 +535,12 @@ def test_paired_migrations_rollback_reapply_and_disclosure_records(tmp_path: Pat
     )
     assert updated["c2pa_applied"] == 1
 
+    # Rollback migration 0003 -> drops 0003 indexes and sets PRAGMA user_version = 2
+    rb3 = db.rollback_paired_migration(3, MIGRATIONS_DIR)
+    assert rb3["rolled_back"] is True
+    assert rb3["user_version"] == 2
+    assert db.get_schema_version() == 2
+
     # Rollback migration 0002 -> drops disclosure_records and sets PRAGMA user_version = 1
     rb = db.rollback_paired_migration(2, MIGRATIONS_DIR)
     assert rb["rolled_back"] is True
@@ -543,6 +571,12 @@ def test_paired_migrations_rollback_reapply_and_disclosure_records(tmp_path: Pat
     finally:
         conn.close()
 
+    # Re-apply migration 0003 -> restores all 5 indexes and sets PRAGMA user_version = 3
+    ap3 = db.apply_paired_migration(3, MIGRATIONS_DIR)
+    assert ap3["applied"] is True
+    assert ap3["user_version"] == 3
+    assert db.get_schema_version() == 3
+
 
 # ----------------------------------------------------------------------
 # 6. Deep Readiness Probe (/api/v1/health/ready)
@@ -571,7 +605,7 @@ def test_deep_readiness_probe_healthy_and_all_failure_modes(
         live = client.get("/api/v1/health")
         assert live.status_code == 200
         assert live.json()["status"] == "ok"
-        assert live.json()["schema_version"] == 2
+        assert live.json()["schema_version"] == 3
 
         # 1. Healthy readiness -> 200
         ready = client.get("/api/v1/health/ready")
@@ -654,8 +688,8 @@ async def test_pr6_coderabbit_review_regressions(tmp_path: Path) -> None:
     assert "rsync -a /opt/persiancraft/data" in api_text
     assert "PERSIANCRAFT_SPLIT_RENDER_WORKER=true" in api_text
 
-    render_text = (DEPLOY_DIR / "persiancraft-render.service").read_text(encoding="utf-8")
-    assert "PERSIANCRAFT_ASSETS_ROOT=/var/lib/persiancraft-render/assets" in render_text
+    render_text = (DEPLOY_DIR / "persiancraft-render@.service").read_text(encoding="utf-8")
+    assert "PERSIANCRAFT_ASSETS_ROOT=/var/lib/persiancraft/assets" in render_text
     assert "PERSIANCRAFT_ASSETS_DIR=" not in render_text
 
     # 2. /health/ready succeeds (200) when split_render_worker=True even if ffmpeg/node absent

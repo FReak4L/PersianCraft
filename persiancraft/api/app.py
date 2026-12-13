@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import math
 import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -14,6 +16,8 @@ from typing import Any
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+from starlette.requests import ClientDisconnect
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from persiancraft import __version__
@@ -42,7 +46,9 @@ from persiancraft.core.observability import (
     is_loopback_request_allowed,
     validate_or_generate_request_id,
 )
+from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.core.settings import Settings
+from persiancraft.providers.video_gen.resilience import CircuitBreakerOpenError
 from persiancraft.web import INDEX_HTML, STATIC_DIR
 
 logger = logging.getLogger(__name__)
@@ -83,6 +89,46 @@ _DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
 )
 
 
+def _compute_retry_after_seconds(exc: Exception) -> int:
+    """Compute RFC 9110 §15.6.4 positive integer Retry-After delay-seconds."""
+    raw_retry = getattr(exc, "retry_after_s", None)
+    if raw_retry is None or isinstance(raw_retry, bool):
+        return 1
+    try:
+        parsed = float(raw_retry)
+    except (TypeError, ValueError):
+        return 1
+    if not math.isfinite(parsed) or parsed <= 0:
+        return 1
+    return max(1, math.ceil(parsed))
+
+
+def _redacted_validation_errors(exc: ValidationError) -> list[dict[str, Any]]:
+    """Serialize Pydantic ValidationError without raw input values and scrub secrets."""
+    raw_errors = json.loads(exc.json(include_url=False, include_input=False))
+    redacted = redact_value(raw_errors)
+    return redacted if isinstance(redacted, list) else []
+
+
+def _error_response_headers(
+    request: Request,
+    *,
+    extra: dict[str, str] | None = None,
+) -> tuple[str, dict[str, str]]:
+    req_id: Any = getattr(request.state, "request_id", None)
+    if not isinstance(req_id, str) or not req_id:
+        req_id = validate_or_generate_request_id(request.headers.get("x-request-id"))
+    headers: dict[str, str] = {
+        "X-Request-Id": req_id,
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+        "Referrer-Policy": "no-referrer",
+    }
+    if extra:
+        headers.update(extra)
+    return req_id, headers
+
+
 class _ObservabilityASGIMiddleware:
     """Pure ASGI middleware for request-ID correlation, security headers, and end-of-body metrics.
 
@@ -118,6 +164,14 @@ class _ObservabilityASGIMiddleware:
         status_code = 500
         response_started = False
         response_completed = False
+        client_disconnected = False
+
+        async def receive_wrapper() -> Message:
+            nonlocal client_disconnected
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                client_disconnected = True
+            return message
 
         async def send_wrapper(message: Message) -> None:
             nonlocal status_code, response_started, response_completed
@@ -140,14 +194,22 @@ class _ObservabilityASGIMiddleware:
             await send(message)
 
         try:
-            await self.app(scope, receive, send_wrapper)
-        except BaseException:
+            await self.app(scope, receive_wrapper, send_wrapper)
+        except BaseException as exc:
+            if isinstance(exc, ClientDisconnect):
+                client_disconnected = True
             if not response_started or not response_completed:
-                status_code = 500
+                if client_disconnected and (not response_started or status_code < 500):
+                    status_code = 499
+                else:
+                    status_code = 500
             raise
         finally:
-            if response_started and not response_completed and status_code < 500:
-                status_code = 500
+            if not response_completed:
+                if client_disconnected and (not response_started or status_code < 500):
+                    status_code = 499
+                elif response_started and status_code < 500:
+                    status_code = 500
             duration = time.perf_counter() - started
             route = scope.get("route")
             route_path = getattr(route, "path", None)
@@ -216,20 +278,46 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app.add_exception_handler(CodedHTTPException, coded_http_exception_handler)
 
+    @app.exception_handler(CircuitBreakerOpenError)
+    async def circuit_breaker_open_handler(
+        request: Request,
+        exc: CircuitBreakerOpenError,
+    ) -> Response:
+        retry_after_s = _compute_retry_after_seconds(exc)
+        req_id, headers = _error_response_headers(
+            request,
+            extra={"Retry-After": str(retry_after_s)},
+        )
+        detail = redact_secrets(str(exc)) or "Upstream provider circuit breaker is open"
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": detail,
+                "retry_after_s": retry_after_s,
+                "request_id": req_id,
+            },
+            headers=headers,
+        )
+
+    @app.exception_handler(ValidationError)
+    async def validation_error_handler(request: Request, exc: ValidationError) -> Response:
+        req_id, headers = _error_response_headers(request)
+        return JSONResponse(
+            status_code=422,
+            content={
+                "detail": _redacted_validation_errors(exc),
+                "request_id": req_id,
+            },
+            headers=headers,
+        )
+
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, _exc: Exception) -> Response:
-        req_id: Any = getattr(request.state, "request_id", None)
-        if not isinstance(req_id, str) or not req_id:
-            req_id = validate_or_generate_request_id(request.headers.get("x-request-id"))
+        req_id, headers = _error_response_headers(request)
         return JSONResponse(
             status_code=500,
             content={"detail": "Internal Server Error", "request_id": req_id},
-            headers={
-                "X-Request-Id": req_id,
-                "X-Content-Type-Options": "nosniff",
-                "X-Frame-Options": "DENY",
-                "Referrer-Policy": "no-referrer",
-            },
+            headers=headers,
         )
 
     app.add_middleware(_ObservabilityASGIMiddleware, metrics=app.state.metrics)

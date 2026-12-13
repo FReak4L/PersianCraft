@@ -3,17 +3,49 @@
 # ==============================================================================
 # Holds encrypted credentials via systemd-creds and serves the FastAPI control
 # plane. Has ZERO execution surface for Chromium or FFmpeg (InaccessiblePaths).
-# Pair with: deploy/persiancraft-render.service
+# Pair with template unit: deploy/persiancraft-render@.service
+#
+# Static User / Group & Directory Permissions (replaces broken dual DynamicUser):
+#   1. sudo groupadd --system persiancraft-ipc
+#   2. sudo useradd --system --no-create-home --gid persiancraft-ipc \
+#        --shell /usr/sbin/nologin persiancraft-api
+#   3. sudo useradd --system --no-create-home --gid persiancraft-ipc \
+#        --shell /usr/sbin/nologin persiancraft-render
+#   4. sudo install -d -m 0750 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft
+#      sudo install -d -m 0700 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/data
+#      sudo install -d -m 0750 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/assets
+#      sudo install -d -m 0700 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/backups
+#      sudo install -d -m 2770 -o persiancraft-api -g persiancraft-ipc /var/lib/persiancraft/queue
+#      sudo setfacl -d -m g:persiancraft-ipc:rwx /var/lib/persiancraft/queue
+#      (data/ & backups/ 0700 API-only; assets/ 0750 RO to render; queue/ 2770 + default group ACL
+#       so per-job subdirs stay writable by persiancraft-render even under UMask=0027)
 #
 # Cutover from legacy single-unit deploy/persiancraft.service (/opt/persiancraft):
 #   1. systemctl stop persiancraft.service && systemctl disable persiancraft.service
-#   2. install -d -m 0750 /var/lib/persiancraft
+#   2. Migrate any secrets from /opt/persiancraft/.env into LoadCredentialEncrypted credentials
+#      and non-secret values into Environment= drop-ins, then remove or relocate legacy .env
+#      (e.g. `sudo mv /opt/persiancraft/.env /root/persiancraft.env.bak && sudo chmod 0600 /root/persiancraft.env.bak`)
 #   3. rsync -a /opt/persiancraft/data /opt/persiancraft/assets \
 #        /opt/persiancraft/backups /var/lib/persiancraft/
-#   4. cp deploy/persiancraft-api.service deploy/persiancraft-render.service \
+#   4. chown -R persiancraft-api:persiancraft-ipc /var/lib/persiancraft/data \
+#        /var/lib/persiancraft/backups && chmod 0700 /var/lib/persiancraft/data \
+#        /var/lib/persiancraft/backups
+#      chown -R persiancraft-api:persiancraft-ipc /var/lib/persiancraft/assets \
+#        /var/lib/persiancraft/queue && chmod 0750 /var/lib/persiancraft/assets && \
+#        chmod 2770 /var/lib/persiancraft/queue && \
+#        setfacl -d -m g:persiancraft-ipc:rwx /var/lib/persiancraft/queue
+#   5. cp deploy/persiancraft-api.service deploy/persiancraft-render@.service \
 #        /etc/systemd/system/ && systemctl daemon-reload
-#   5. systemctl enable --now persiancraft-api.service
-#      (systemd StateDirectory=persiancraft reconciles DynamicUser ownership on start)
+#   6. systemctl enable --now persiancraft-api.service
+#
+# Optional Cloud Video-Gen Provider Keys (configure via drop-in, never .env):
+#   sudo systemctl edit persiancraft-api.service
+#     [Service]
+#     LoadCredentialEncrypted=fal_api_key:/etc/credstore.encrypted/persiancraft-fal.cred
+#     LoadCredentialEncrypted=wavespeed_api_key:/etc/credstore.encrypted/persiancraft-wavespeed.cred
+#     LoadCredentialEncrypted=higgsfield_api_key:/etc/credstore.encrypted/persiancraft-higgsfield.cred
+#     LoadCredentialEncrypted=runpod_comfy_api_key:/etc/credstore.encrypted/persiancraft-runpod.cred
+#     LoadCredentialEncrypted=jenca_api_key:/etc/credstore.encrypted/persiancraft-jenca.cred
 # ==============================================================================
 
 [Unit]
@@ -24,8 +56,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-DynamicUser=yes
+User=persiancraft-api
+Group=persiancraft-ipc
 StateDirectory=persiancraft
+StateDirectoryMode=0750
 LogsDirectory=persiancraft
 WorkingDirectory=/opt/persiancraft
 
@@ -38,6 +72,7 @@ Environment=PERSIANCRAFT_SPLIT_RENDER_WORKER=true
 Environment=PERSIANCRAFT_DATA_DIR=/var/lib/persiancraft/data
 Environment=PERSIANCRAFT_ASSETS_DIR=/var/lib/persiancraft/assets
 Environment=PERSIANCRAFT_BACKUPS_DIR=/var/lib/persiancraft/backups
+Environment=PERSIANCRAFT_DISABLE_DOTENV=true
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 
@@ -71,6 +106,7 @@ OOMPolicy=stop
 # --- Zero-Trust Filesystem & Kernel Hardening ---------------------------------
 PrivateTmp=yes
 ProtectSystem=strict
+ReadWritePaths=/var/lib/persiancraft/data /var/lib/persiancraft/assets /var/lib/persiancraft/backups /var/lib/persiancraft/queue
 NoNewPrivileges=yes
 PrivateDevices=yes
 ProtectHome=yes
@@ -90,9 +126,9 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @resources @mount @raw-io @reboot @swap @obsolete
-# Zero Chrome/FFmpeg execution surface inside the credential-holding API unit
-# Leading '-' ensures startup never fails with 226/NAMESPACE if a binary is absent on host
-InaccessiblePaths=-/usr/bin/chromium -/usr/bin/chromium-browser -/usr/bin/google-chrome -/usr/bin/ffmpeg
+# Block plaintext .env and all Chrome/FFmpeg binaries inside the credential-holding API unit
+# Leading '-' ensures startup never fails with 226/NAMESPACE if a path is absent on host
+InaccessiblePaths=-/opt/persiancraft/.env -/usr/bin/chromium -/usr/bin/chromium-browser -/usr/bin/google-chrome -/usr/bin/ffmpeg
 UMask=0027
 
 # --- Structured Journal Logging -----------------------------------------------

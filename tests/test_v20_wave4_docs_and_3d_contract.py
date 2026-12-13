@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 README_PATH = REPO_ROOT / "README.md"
 GUIDE_3D_PATH = REPO_ROOT / "docs" / "OFFLINE_3D_BLENDER_WORKFLOW.md"
 PYPROJECT_PATH = REPO_ROOT / "pyproject.toml"
-RENDER_SERVICE_PATH = REPO_ROOT / "deploy" / "persiancraft-render.service"
+RENDER_SERVICE_PATH = REPO_ROOT / "deploy" / "persiancraft-render@.service"
 
 EXPECTED_V20_WAVE4_SCENE_TYPES: frozenset[str] = frozenset(
     {
@@ -198,7 +198,7 @@ def test_readme_documents_all_scene_types_and_valid_doc_links() -> None:
 
     # PR #22 CR #4 & #5: README states when hero approval applies & 4 GiB systemd overrides
     assert "require_hero_approval=True" in readme_text
-    assert "systemctl edit persiancraft-render.service" in readme_text
+    assert "systemctl edit persiancraft-render@.service" in readme_text
     assert "MemoryMax=2.2G" in readme_text
 
 

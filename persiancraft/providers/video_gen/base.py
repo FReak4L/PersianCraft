@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
@@ -195,7 +195,12 @@ class BaseVideoGenAdapter(ABC):
             and not self._allow_network_in_test
         )
 
-    def _validate_base_url_allowlist(self, url: str) -> None:
+    def _validate_base_url_allowlist(
+        self,
+        url: str,
+        *,
+        extra_allowed_hosts: Iterable[str] = (),
+    ) -> None:
         """Ensure control-plane URL is HTTPS:443 with no userinfo/zone-ID and allowlisted host."""
         parsed = urlparse(url)
         if parsed.scheme.lower() != "https":
@@ -226,20 +231,30 @@ class BaseVideoGenAdapter(ABC):
                 f"Missing hostname in URL for provider '{self._config.id}'"
             )
         allowlist = [h.lower().rstrip(".") for h in self._config.base_url_allowlist if h.strip()]
-        if allowlist and host not in allowlist:
+        if self._config.billing_mode == "paid_cloud" and not allowlist:
+            raise SecurityViolationError(
+                f"Provider '{self._config.id}' has empty base_url_allowlist (fail-closed)"
+            )
+        effective_allowlist = {
+            *allowlist,
+            *(h.lower().rstrip(".") for h in extra_allowed_hosts if h.strip()),
+        }
+        if effective_allowlist and host not in effective_allowlist:
             raise SecurityViolationError(
                 f"Host '{host}' is not in base_url_allowlist for provider '{self._config.id}'"
             )
 
     @staticmethod
     def _validate_url_path_model_id(model_id: str) -> str:
-        """Reject traversal, query/fragment injection, whitespace, or control chars in model_id."""
-        cleaned = model_id.strip().lstrip("/")
+        """Reject traversal, percent-encoding, empty/dot segments, query/fragment, or ctrl chars."""
+        raw = model_id.strip()
+        cleaned = raw[1:] if raw.startswith("/") and not raw.startswith("//") else raw
+        segments = cleaned.split("/")
         if (
             not cleaned
-            or ".." in cleaned.split("/")
-            or any(c in cleaned for c in ("?", "#", "\\", "\x00"))
-            or any(ch.isspace() or ord(ch) < 32 for ch in cleaned)
+            or any(seg in {"", ".", ".."} for seg in segments)
+            or any(c in cleaned for c in ("?", "#", "\\", "%", "\x00"))
+            or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 0x7F for ch in cleaned)
         ):
             raise SecurityViolationError(
                 f"Unsafe model_id '{redact_secrets(model_id)}' rejected for URL interpolation"
@@ -414,13 +429,14 @@ class BaseVideoGenAdapter(ABC):
         params: dict[str, Any] | None = None,
         read_timeout_s: float | None = None,
         retry_idempotent: bool | None = None,
+        extra_allowed_hosts: Iterable[str] = (),
     ) -> httpx.Response:
         """Send a control-plane HTTP request with circuit breaker, token bucket & jitter retry."""
         if self._outbound_blocked_in_test():
             raise RuntimeError(
                 f"Outbound network disabled in test mode for provider '{self._config.id}'"
             )
-        self._validate_base_url_allowlist(url)
+        self._validate_base_url_allowlist(url, extra_allowed_hosts=extra_allowed_hosts)
 
         upper_method = method.strip().upper()
         allow_retry = (upper_method == "GET") if retry_idempotent is None else retry_idempotent
@@ -433,7 +449,7 @@ class BaseVideoGenAdapter(ABC):
         client = (
             self._http_client
             if self._http_client is not None
-            else httpx.AsyncClient(timeout=timeout)
+            else httpx.AsyncClient(timeout=timeout, follow_redirects=False)
         )
         sleep_prev = self._timeout_profile.retry_base_s
         last_exc: Exception | None = None
@@ -448,7 +464,9 @@ class BaseVideoGenAdapter(ABC):
                 if not acquired:
                     raise RuntimeError("Request cancelled due to server shutdown")
 
-                allowed_cb, probe_token = self.circuit_breaker.acquire_request_token()
+                allowed_cb, probe_token, cb_generation = (
+                    self.circuit_breaker.acquire_request_context()
+                )
                 if not allowed_cb:
                     if attempt > 0:
                         if last_resp is not None:
@@ -456,7 +474,8 @@ class BaseVideoGenAdapter(ABC):
                         if last_exc is not None:
                             raise last_exc
                     raise CircuitBreakerOpenError(
-                        f"Circuit breaker open for video provider '{self._config.id}'"
+                        f"Circuit breaker open for video provider '{self._config.id}'",
+                        retry_after_s=self.circuit_breaker.remaining_cooldown_s(),
                     )
 
                 outcome_recorded = False
@@ -470,9 +489,13 @@ class BaseVideoGenAdapter(ABC):
                         files=files,
                         params=params,
                         timeout=timeout,
+                        follow_redirects=False,
                     )
                 except (httpx.HTTPError, TimeoutError) as exc:
-                    self.circuit_breaker.record_failure(probe_token=probe_token)
+                    self.circuit_breaker.record_failure(
+                        probe_token=probe_token,
+                        generation=cb_generation,
+                    )
                     outcome_recorded = True
                     last_exc = RuntimeError(sanitize_exception_message(exc))
                     last_resp = None
@@ -488,11 +511,17 @@ class BaseVideoGenAdapter(ABC):
                     continue
                 finally:
                     if not outcome_recorded and resp is None and probe_token is not None:
-                        # Release half-open probe slot only for its owning probe token.
-                        self.circuit_breaker.release_half_open_probe(probe_token)
+                        # Release half-open probe slot only for its owning probe token & epoch.
+                        self.circuit_breaker.release_half_open_probe(
+                            probe_token,
+                            generation=cb_generation,
+                        )
 
                 if resp.status_code in _RETRYABLE_STATUS_CODES:
-                    self.circuit_breaker.record_failure(probe_token=probe_token)
+                    self.circuit_breaker.record_failure(
+                        probe_token=probe_token,
+                        generation=cb_generation,
+                    )
                     last_resp = resp
                     last_exc = None
                     if attempt + 1 < max_attempts:
@@ -509,9 +538,15 @@ class BaseVideoGenAdapter(ABC):
                     return resp
 
                 if resp.status_code >= 500:
-                    self.circuit_breaker.record_failure(probe_token=probe_token)
+                    self.circuit_breaker.record_failure(
+                        probe_token=probe_token,
+                        generation=cb_generation,
+                    )
                 else:
-                    self.circuit_breaker.record_success(probe_token=probe_token)
+                    self.circuit_breaker.record_success(
+                        probe_token=probe_token,
+                        generation=cb_generation,
+                    )
                 return resp
         finally:
             if owns_client:
@@ -534,6 +569,23 @@ class BaseVideoGenAdapter(ABC):
         live_estimate: bool = False,
     ) -> CostEstimate:
         """Zero-credit cost estimate using live estimate endpoint or declarative rate card."""
+
+    async def prepare_submission(self, req: VideoGenRequest) -> VideoGenRequest:
+        """Pre-dispatch validation & preparation run BEFORE `dispatch_started = True`.
+
+        Validates credentials, base URL allowlist, and request constraints locally so
+        configuration/validation failures release reservations cleanly instead of marking
+        UNKNOWN_OUTCOME. Adapters that upload/fetch conditioning assets extend this hook.
+        """
+        if self._config.billing_mode == "paid_cloud":
+            if not self.get_api_key():
+                raise RuntimeError(f"Provider '{self._config.id}' API key is not configured")
+            base_url = self.effective_base_url()
+            if not base_url:
+                raise RuntimeError(f"Provider '{self._config.id}' base_url is not configured")
+            self._validate_base_url_allowlist(base_url)
+        self.validate_request(req)
+        return req
 
     @abstractmethod
     async def submit_job(self, req: VideoGenRequest) -> SubmittedJob:

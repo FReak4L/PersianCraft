@@ -53,6 +53,8 @@ from persiancraft.core.domain import (
     TimeWindowMs,
     WordTimelineV1,
     WordTiming,
+    validate_stored_project_dict,
+    validate_stored_project_json,
 )
 from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernorError
 from persiancraft.core.hooks import HookEvent
@@ -3512,7 +3514,7 @@ class ModularPipelineRunner:
         ) -> tuple[str, str, str, str | None, str | None]:
             nonlocal approved_at, approval_digest
             try:
-                live_spec = ProjectSpecV1.model_validate_json(live_row["spec_json"])
+                live_spec = validate_stored_project_json(live_row["spec_json"])
             except ValidationError as exc:
                 raise PipelineExecutionError(
                     f"Invalid project specification for '{project_id}': {exc}",
@@ -3539,7 +3541,7 @@ class ModularPipelineRunner:
                 raw_payload = live_spec.model_dump(mode="json")
             if isinstance(raw_payload, dict):
                 raw_payload["extensions"] = updated_extensions
-                updated_spec = ProjectSpecV1.model_validate(raw_payload)
+                updated_spec = validate_stored_project_dict(raw_payload)
                 serialized_spec_json = json.dumps(raw_payload, ensure_ascii=False)
             else:
                 updated_spec = live_spec.model_copy(update={"extensions": updated_extensions})

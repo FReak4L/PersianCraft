@@ -205,8 +205,9 @@ def test_legacy_systemd_unit_moved_out_of_deploy_dir() -> None:
 
     assert legacy_path.is_file()
     assert not old_path.exists()
+    assert not (REPO_ROOT / "deploy" / "persiancraft-render.service").exists()
     assert (REPO_ROOT / "deploy" / "persiancraft-api.service").is_file()
-    assert (REPO_ROOT / "deploy" / "persiancraft-render.service").is_file()
+    assert (REPO_ROOT / "deploy" / "persiancraft-render@.service").is_file()
 
 
 def test_build_fallback_timeline_shared_parity_across_aligners(tmp_path: Path) -> None:
@@ -248,6 +249,16 @@ def test_build_fallback_timeline_shared_parity_across_aligners(tmp_path: Path) -
 
 def test_paired_migration_apply_and_rollback_parity(tmp_path: Path) -> None:
     db = Database(tmp_path / "data" / "mig.db")
+    assert db.get_schema_version() == 3
+
+    rb3 = db.rollback_paired_migration(3, MIGRATIONS_DIR)
+    assert rb3 == {
+        "action": "rollback",
+        "version": 3,
+        "name": "ledger_and_job_indexes",
+        "user_version": 2,
+        "rolled_back": True,
+    }
     assert db.get_schema_version() == 2
 
     rb = db.rollback_paired_migration(2, MIGRATIONS_DIR)
@@ -269,6 +280,16 @@ def test_paired_migration_apply_and_rollback_parity(tmp_path: Path) -> None:
         "applied": True,
     }
     assert db.get_schema_version() == 2
+
+    ap3 = db.apply_paired_migration(3, MIGRATIONS_DIR)
+    assert ap3 == {
+        "action": "apply",
+        "version": 3,
+        "name": "ledger_and_job_indexes",
+        "user_version": 3,
+        "applied": True,
+    }
+    assert db.get_schema_version() == 3
 
     with pytest.raises(ValueError, match="positive integer"):
         db.apply_paired_migration(0, MIGRATIONS_DIR)

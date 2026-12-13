@@ -4,7 +4,7 @@
     "max_ai_beats_per_project": 3,
     "fallback_provider": "blender_local",
     "priority_order": ["is_hook", "hero_or_climax", "explicit"],
-    "default_cloud_provider": "jenca"
+    "default_cloud_provider": "fal"
   },
   "providers": {
     "blender_local": {
@@ -77,7 +77,9 @@
       "license": "Commercial-Cloud-API",
       "extra": {
         "account_probe_path": "/v1/account",
-        "vnd_per_usd": "25500"
+        "vnd_per_usd": "25500",
+        "contract_status": "unverified_private",
+        "allow_unverified_contract": false
       }
     },
     "fal": {
@@ -92,7 +94,7 @@
       "base_url": "https://api.fal.ai",
       "base_url_allowlist": ["api.fal.ai", "queue.fal.run"],
       "default_model": "fal-ai/kling-video/v2.1/standard/image-to-video",
-      "supported_modes": ["t2v", "i2v", "v2v", "flf2v"],
+      "supported_modes": ["t2v", "i2v", "flf2v"],
       "supports_native_audio": true,
       "pricing": {
         "fal-ai/kling-video/v2.1/standard/image-to-video": {
@@ -138,7 +140,7 @@
       "base_url": "https://api.wavespeed.ai",
       "base_url_allowlist": ["api.wavespeed.ai"],
       "default_model": "wavespeed-ai/wan-2.2/i2v-720p",
-      "supported_modes": ["t2v", "i2v", "v2v"],
+      "supported_modes": ["t2v", "i2v"],
       "supports_native_audio": false,
       "pricing": {
         "wavespeed-ai/wan-2.2/i2v-720p": {
@@ -180,8 +182,8 @@
       "api_key_env": "HIGGSFIELD_API_KEY",
       "default_enabled": false,
       "default_priority": 85,
-      "base_url": "https://platform.higgsfield.ai",
-      "base_url_allowlist": ["platform.higgsfield.ai"],
+      "base_url": "https://api.higgsfield.ai",
+      "base_url_allowlist": ["api.higgsfield.ai"],
       "default_model": "higgsfield-dop-standard",
       "supported_modes": ["t2v", "i2v", "v2v"],
       "supports_native_audio": false,
@@ -214,7 +216,7 @@
       "api_key_env": "RUNPOD_API_KEY",
       "default_enabled": false,
       "default_priority": 90,
-      "base_url": "https://api.runpod.ai/v2/comfyui",
+      "base_url": null,
       "base_url_allowlist": ["api.runpod.ai"],
       "default_model": "comfyui-wan22-l40s",
       "supported_modes": ["t2v", "i2v", "v2v", "flf2v", "extend"],
