@@ -61,9 +61,40 @@ def _set_material(obj: Any, mat: Any) -> None:
         obj.data.materials.append(mat)
 
 
-def _set_smooth(mesh: Any, smooth: bool = True) -> None:
-    for poly in mesh.polygons:
-        poly.use_smooth = smooth
+def _apply_dihedral_sharp_edges(bm: Any, *, sharp_angle_deg: float = 35.0) -> None:
+    """Smooth faces while marking edges sharp when dihedral angle >= ``sharp_angle_deg``."""
+    if hasattr(bm, "normal_update"):
+        bm.normal_update()
+    threshold = math.radians(float(sharp_angle_deg))
+    for face in bm.faces:
+        face.smooth = True
+    for edge in bm.edges:
+        link_faces = getattr(edge, "link_faces", None)
+        if link_faces is not None and len(link_faces) != 2:
+            edge.smooth = False
+            continue
+        # Mark edges sharp when dihedral angle >= 35 degrees
+        # (avoids removed use_auto_smooth & 5.0+ Essentials .blend issues)
+        edge.smooth = edge.calc_face_angle(0.0) < threshold
+
+
+def _set_smooth(mesh: Any, smooth: bool = True, *, sharp_angle_deg: float = 35.0) -> None:
+    """Apply flat shading or bmesh dihedral sharp-edge smooth shading (Blender 4.3-5.3 safe)."""
+    if not smooth:
+        for poly in getattr(mesh, "polygons", ()):
+            poly.use_smooth = False
+        return
+    if bmesh is not None:
+        bm = bmesh.new()
+        try:
+            bm.from_mesh(mesh)
+            _apply_dihedral_sharp_edges(bm, sharp_angle_deg=sharp_angle_deg)
+            bm.to_mesh(mesh)
+        finally:
+            bm.free()
+        return
+    for poly in getattr(mesh, "polygons", ()):
+        poly.use_smooth = True
 
 
 def _make_lathe_mesh(
@@ -76,61 +107,63 @@ def _make_lathe_mesh(
 ) -> Any:
     """Create a watertight revolved 3D mesh from a 2D (radius, axial_coord) profile."""
     bm = bmesh.new()
-    rings: list[list[Any]] = []
-    for r, ax in profile_rz:
-        if r <= 1e-6:
-            v = bm.verts.new((ax, 0.0, 0.0) if axis == "X" else (0.0, 0.0, ax))
-            rings.append([v])
-        else:
-            ring: list[Any] = []
-            for i in range(segments):
-                ang = (2.0 * math.pi * i) / segments
-                c, s = math.cos(ang), math.sin(ang)
-                pt = (ax, r * c, r * s) if axis == "X" else (r * c, r * s, ax)
-                ring.append(bm.verts.new(pt))
-            rings.append(ring)
+    try:
+        rings: list[list[Any]] = []
+        for r, ax in profile_rz:
+            if r <= 1e-6:
+                v = bm.verts.new((ax, 0.0, 0.0) if axis == "X" else (0.0, 0.0, ax))
+                rings.append([v])
+            else:
+                ring: list[Any] = []
+                for i in range(segments):
+                    ang = (2.0 * math.pi * i) / segments
+                    c, s = math.cos(ang), math.sin(ang)
+                    pt = (ax, r * c, r * s) if axis == "X" else (r * c, r * s, ax)
+                    ring.append(bm.verts.new(pt))
+                rings.append(ring)
 
-    for idx in range(len(rings) - 1):
-        r0 = rings[idx]
-        r1 = rings[idx + 1]
-        if len(r0) == 1 and len(r1) == 1:
-            continue
-        if len(r0) == 1:
-            apex = r0[0]
-            for i in range(segments):
-                v_a = r1[i]
-                v_b = r1[(i + 1) % segments]
-                with contextlib.suppress(ValueError):
-                    bm.faces.new((apex, v_b, v_a))
-        elif len(r1) == 1:
-            apex = r1[0]
-            for i in range(segments):
-                v_a = r0[i]
-                v_b = r0[(i + 1) % segments]
-                with contextlib.suppress(ValueError):
-                    bm.faces.new((v_a, v_b, apex))
-        else:
-            for i in range(segments):
-                nxt = (i + 1) % segments
-                with contextlib.suppress(ValueError):
-                    bm.faces.new((r0[i], r0[nxt], r1[nxt], r1[i]))
+        for idx in range(len(rings) - 1):
+            r0 = rings[idx]
+            r1 = rings[idx + 1]
+            if len(r0) == 1 and len(r1) == 1:
+                continue
+            if len(r0) == 1:
+                apex = r0[0]
+                for i in range(segments):
+                    v_a = r1[i]
+                    v_b = r1[(i + 1) % segments]
+                    with contextlib.suppress(ValueError):
+                        bm.faces.new((apex, v_b, v_a))
+            elif len(r1) == 1:
+                apex = r1[0]
+                for i in range(segments):
+                    v_a = r0[i]
+                    v_b = r0[(i + 1) % segments]
+                    with contextlib.suppress(ValueError):
+                        bm.faces.new((v_a, v_b, apex))
+            else:
+                for i in range(segments):
+                    nxt = (i + 1) % segments
+                    with contextlib.suppress(ValueError):
+                        bm.faces.new((r0[i], r0[nxt], r1[nxt], r1[i]))
 
-    if closed_ends:
-        if len(rings[0]) > 1:
-            with contextlib.suppress(ValueError):
-                bm.faces.new(list(reversed(rings[0])))
-        if len(rings[-1]) > 1:
-            with contextlib.suppress(ValueError):
-                bm.faces.new(rings[-1])
+        if closed_ends:
+            if len(rings[0]) > 1:
+                with contextlib.suppress(ValueError):
+                    bm.faces.new(list(reversed(rings[0])))
+            if len(rings[-1]) > 1:
+                with contextlib.suppress(ValueError):
+                    bm.faces.new(rings[-1])
 
-    # Weld closed profile seams so hollow tubes/cases are 100% watertight for MANIFOLD Boolean!
-    bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6)
-    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
-    mesh = bpy.data.meshes.new(name)
-    bm.to_mesh(mesh)
-    bm.free()
-    _set_smooth(mesh, True)
-    return mesh
+        # Weld closed profile seams so hollow tubes/cases are 100% watertight for MANIFOLD Boolean!
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-6)
+        bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+        _apply_dihedral_sharp_edges(bm, sharp_angle_deg=35.0)
+        mesh = bpy.data.meshes.new(name)
+        bm.to_mesh(mesh)
+        return mesh
+    finally:
+        bm.free()
 
 
 def _make_box_obj(
@@ -1462,11 +1495,20 @@ def build_cartridge_9mm_assembly(output_blend: str | Path) -> Path:
         "WireRadius": 0.0014,
         "Material": mat_spring_steel,
     }
+    def _set_geonodes_input(mod: Any, ident: str, val: Any) -> None:
+        props = getattr(mod, "properties", None)
+        inputs_rna = getattr(props, "inputs", None) if props is not None else None
+        sock_rna = getattr(inputs_rna, ident, None) if inputs_rna is not None else None
+        if sock_rna is not None and hasattr(sock_rna, "value"):
+            sock_rna.value = val
+            return
+        with contextlib.suppress(KeyError, TypeError):
+            mod[ident] = val
+
     if hasattr(spring_tree, "interface") and hasattr(spring_tree.interface, "items_tree"):
         for item in spring_tree.interface.items_tree:
             if getattr(item, "in_out", "") == "INPUT" and item.name in socket_defaults:
-                with contextlib.suppress(KeyError, TypeError):
-                    spring_mod[item.identifier] = socket_defaults[item.name]
+                _set_geonodes_input(spring_mod, item.identifier, socket_defaults[item.name])
 
     # b16 Cutaway Magazine Well (strictly behind spring channel: x in [-0.062, -0.018])
     mag_well = _make_box_obj(

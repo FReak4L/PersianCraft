@@ -5,7 +5,7 @@
   "resolution": [1080, 1920],
   "reference_track": {
     "source_analysis": "stage3/analysis/data/v1_shots.json",
-    "total_duration_s": 84.8,
+    "total_duration_s": 85.9,
     "style_pack_id": "cutaway_studio",
     "view_transform": "Standard"
   },
@@ -51,7 +51,7 @@
     {
       "id": "b2",
       "beat_id": "b2",
-      "duration_s": 2.6,
+      "duration_s": 2.8,
       "cutaway_plane_pct": 50.0,
       "slowmo_factor": 1.0,
       "highlight_part": "V_Brass_Case_Cut",
@@ -78,7 +78,7 @@
     {
       "id": "b3",
       "beat_id": "b3",
-      "duration_s": 4.2,
+      "duration_s": 4.4,
       "cutaway_plane_pct": 55.0,
       "slowmo_factor": 1.0,
       "highlight_part": "V_Powder_Charge",
@@ -293,7 +293,7 @@
     {
       "id": "b8",
       "beat_id": "b8",
-      "duration_s": 4.0,
+      "duration_s": 4.2,
       "plate_loop": false,
       "cutaway_plane_pct": 55.0,
       "slowmo_factor": 0.2,
@@ -470,7 +470,7 @@
     {
       "id": "b12",
       "beat_id": "b12",
-      "duration_s": 4.3,
+      "duration_s": 4.8,
       "cutaway_plane_pct": 60.0,
       "slowmo_factor": 0.4,
       "highlight_part": "Pressure_Arrows_B12",

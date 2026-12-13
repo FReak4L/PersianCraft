@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,13 @@ try:
     import bpy as _default_bpy  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - outside Blender runtime
     _default_bpy = None
+
+try:
+    from bpy_extras.anim_utils import (  # type: ignore[import-not-found]
+        action_get_channelbag_for_slot as _default_action_get_channelbag_for_slot,
+    )
+except ImportError:  # pragma: no cover - outside Blender 4.4+ runtime
+    _default_action_get_channelbag_for_slot = None
 
 try:
     from bpy_extras.object_utils import (  # type: ignore[import-not-found]
@@ -61,7 +69,10 @@ except ImportError:  # pragma: no cover - standalone Blender Python without app 
     resolve_safe_asset_path = _plate_mux_mod.resolve_safe_asset_path
     validate_shot_manifest = _plate_mux_mod.validate_shot_manifest
     write_anchors_envelope = _plate_mux_mod.write_anchors_envelope
-from scripts.blender_cutaway.build_cutaway_studio_master import configure_studio_scene  # noqa: E402
+from scripts.blender_cutaway.build_cutaway_studio_master import (  # noqa: E402
+    apply_cutaway_boolean,
+    configure_studio_scene,
+)
 
 __all__ = [
     "build_plate_mux_ffmpeg_args",
@@ -94,20 +105,131 @@ def _to_vector3(coords: list[float] | tuple[float, float, float]) -> Any:
     return (float(coords[0]), float(coords[1]), float(coords[2]))
 
 
-def _compute_world_anchor_coord(bpy_mod: Any, anchor: Mapping[str, Any]) -> Any:
+def _strip_blender_dup_suffix(name: str) -> str:
+    return re.sub(r"\.\d{3}$", "", name)
+
+
+def _is_mesh_object(obj: Any) -> bool:
+    obj_type = getattr(obj, "type", None)
+    if obj_type is not None:
+        return str(obj_type).upper() == "MESH"
+    data = getattr(obj, "data", None)
+    if data is None:
+        return False
+    return any(hasattr(data, attr) for attr in ("polygons", "faces", "verts", "vertices"))
+
+
+def _resolve_scoped_objects(
+    bpy_mod: Any,
+    obj_name: str,
+    *,
+    active_asset_objects: list[Any] | None = None,
+    inactive_object_ids: set[int] | None = None,
+) -> list[Any]:
+    """Resolve ``obj_name`` scoped to active asset objects (with Blender ``.NNN`` fallback)."""
+    target = str(obj_name or "").strip()
+    if not target:
+        return []
+    blocked = inactive_object_ids or set()
+    active = active_asset_objects or []
+
+    exact_active = [
+        o for o in active if id(o) not in blocked and str(getattr(o, "name", "")) == target
+    ]
+    if exact_active:
+        return exact_active
+
+    stripped_active = [
+        o
+        for o in active
+        if id(o) not in blocked
+        and _strip_blender_dup_suffix(str(getattr(o, "name", ""))) == target
+    ]
+    if stripped_active:
+        return stripped_active
+
+    subject_col = bpy_mod.data.collections.get("Subject_Assembly")
+    col_objs = _iter_collection_objects(subject_col)
+    if col_objs:
+        exact_col = [
+            o for o in col_objs if id(o) not in blocked and str(getattr(o, "name", "")) == target
+        ]
+        if exact_col:
+            return exact_col
+        stripped_col = [
+            o
+            for o in col_objs
+            if id(o) not in blocked
+            and _strip_blender_dup_suffix(str(getattr(o, "name", ""))) == target
+        ]
+        if stripped_col:
+            return stripped_col
+
+    direct = bpy_mod.data.objects.get(target)
+    if direct is not None and id(direct) not in blocked:
+        return [direct]
+    return []
+
+
+def _resolve_scoped_object(
+    bpy_mod: Any,
+    obj_name: str,
+    *,
+    active_asset_objects: list[Any] | None = None,
+    inactive_object_ids: set[int] | None = None,
+) -> Any | None:
+    matches = _resolve_scoped_objects(
+        bpy_mod,
+        obj_name,
+        active_asset_objects=active_asset_objects,
+        inactive_object_ids=inactive_object_ids,
+    )
+    return matches[0] if matches else None
+
+
+def _compute_world_anchor_coord(
+    bpy_mod: Any,
+    anchor: Mapping[str, Any],
+    *,
+    active_asset_objects: list[Any] | None = None,
+    inactive_object_ids: set[int] | None = None,
+) -> Any:
     obj_name = str(anchor.get("object_name") or "").strip()
     local_offset = anchor.get("local_offset") or [0.0, 0.0, 0.0]
     offset_vec = _to_vector3(local_offset)
-    obj = bpy_mod.data.objects.get(obj_name) if obj_name else None
-    if obj is not None and hasattr(obj, "matrix_world"):
-        mat = obj.matrix_world
-        try:
-            return mat @ offset_vec
-        except TypeError:
-            loc = getattr(obj, "location", (0.0, 0.0, 0.0))
-            return _to_vector3(
-                (loc[0] + offset_vec[0], loc[1] + offset_vec[1], loc[2] + offset_vec[2])
-            )
+    obj = (
+        _resolve_scoped_object(
+            bpy_mod,
+            obj_name,
+            active_asset_objects=active_asset_objects,
+            inactive_object_ids=inactive_object_ids,
+        )
+        if obj_name
+        else None
+    )
+    if obj is not None:
+        ctx = getattr(bpy_mod, "context", None)
+        get_depsgraph = getattr(ctx, "evaluated_depsgraph_get", None)
+        eval_get = getattr(obj, "evaluated_get", None)
+        eval_obj = (
+            eval_get(get_depsgraph())
+            if callable(get_depsgraph) and callable(eval_get)
+            else obj
+        )
+        if hasattr(eval_obj, "matrix_world"):
+            mat = eval_obj.matrix_world
+            try:
+                return mat @ offset_vec
+            except TypeError:
+                loc = getattr(eval_obj, "location", (0.0, 0.0, 0.0))
+                loc_xyz = _read_vec3(loc)
+                return _to_vector3(
+                    (
+                        loc_xyz[0] + offset_vec[0],
+                        loc_xyz[1] + offset_vec[1],
+                        loc_xyz[2] + offset_vec[2],
+                    )
+                )
     if "world_pos" in anchor and isinstance(anchor["world_pos"], list | tuple):
         return _to_vector3(anchor["world_pos"])
     return offset_vec
@@ -122,11 +244,18 @@ def project_anchors_to_2d(
     *,
     width: int,
     height: int,
+    active_asset_objects: list[Any] | None = None,
+    inactive_object_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Project 3D scene anchors into normalized & pixel 2D camera space (top-left origin)."""
     projected: list[dict[str, Any]] = []
     for anchor in anchors:
-        world_pt = _compute_world_anchor_coord(bpy_mod, anchor)
+        world_pt = _compute_world_anchor_coord(
+            bpy_mod,
+            anchor,
+            active_asset_objects=active_asset_objects,
+            inactive_object_ids=inactive_object_ids,
+        )
         ndc = world_to_camera_view_fn(scene, camera_obj, world_pt)
         nx, ny, depth = float(ndc[0]), float(ndc[1]), float(ndc[2])
         in_frame = (0.0 <= nx <= 1.0) and (0.0 <= ny <= 1.0) and (depth > 0.0)
@@ -198,26 +327,63 @@ def _write_vec3(obj: Any, attr: str, coords: tuple[float, float, float]) -> None
         setattr(obj, attr, (float(coords[0]), float(coords[1]), float(coords[2])))
 
 
-def _iter_fcurves(action: Any) -> list[Any]:
+def _resolve_channelbag_getter() -> Callable[[Any, Any], Any] | None:
+    if _default_action_get_channelbag_for_slot is not None:
+        return _default_action_get_channelbag_for_slot
+    anim_utils = sys.modules.get("bpy_extras.anim_utils")
+    if anim_utils is None:
+        bpy_extras = sys.modules.get("bpy_extras")
+        anim_utils = getattr(bpy_extras, "anim_utils", None) if bpy_extras is not None else None
+    getter = getattr(anim_utils, "action_get_channelbag_for_slot", None)
+    return getter if callable(getter) else None
+
+
+def _iter_fcurves(action: Any, action_slot: Any = None) -> list[Any]:
+    """Read F-curves for ``action_slot`` (>=4.4 slotted actions) or legacy ``action.fcurves``."""
     if action is None:
         return []
+    if action_slot is not None:
+        cb_getter = _resolve_channelbag_getter()
+        if cb_getter is not None:
+            bag = cb_getter(action, action_slot)
+            if bag is None:
+                return []
+            return list(getattr(bag, "fcurves", []) or [])
+        # Without bpy_extras.anim_utils, match ONLY bags explicitly bound to action_slot.
+        slot_handle = getattr(action_slot, "handle", None)
+        layers = getattr(action, "layers", None)
+        if layers:
+            matched_curves: list[Any] = []
+            for layer in layers:
+                for strip in getattr(layer, "strips", []) or []:
+                    for bag in getattr(strip, "channelbags", []) or []:
+                        bag_slot = getattr(bag, "slot", None)
+                        bag_handle = getattr(bag, "slot_handle", None)
+                        if (bag_slot is not None and bag_slot == action_slot) or (
+                            slot_handle is not None and bag_handle == slot_handle
+                        ):
+                            matched_curves.extend(getattr(bag, "fcurves", []) or [])
+            return matched_curves
+    # In Blender 4.4/4.5+, slotted Actions expose BOTH layers/slots and a legacy .fcurves proxy
+    # for slot 0. Never fall through to legacy .fcurves on slotted/layered actions!
+    if hasattr(action, "layers") or hasattr(action, "slots"):
+        return []
+    # Legacy Blender <4.4 fallback.
     direct = getattr(action, "fcurves", None)
     if direct is not None:
         return list(direct)
-    curves: list[Any] = []
-    for layer in getattr(action, "layers", []) or []:
-        for strip in getattr(layer, "strips", []) or []:
-            for bag in getattr(strip, "channelbags", []) or []:
-                curves.extend(getattr(bag, "fcurves", []) or [])
-    return curves
+    return []
 
 
 def _set_keyframe_interpolation(
     obj: Any, *, data_path: str, frame: int, interpolation: str
 ) -> None:
     anim_data = getattr(obj, "animation_data", None)
-    action = getattr(anim_data, "action", None) if anim_data is not None else None
-    for fcurve in _iter_fcurves(action):
+    if anim_data is None:
+        return
+    action = getattr(anim_data, "action", None)
+    action_slot = getattr(anim_data, "action_slot", None)
+    for fcurve in _iter_fcurves(action, action_slot):
         if getattr(fcurve, "data_path", None) != data_path:
             continue
         for kp in getattr(fcurve, "keyframe_points", []) or []:
@@ -239,6 +405,56 @@ def _resolve_geonodes_socket_id(mod: Any, socket_name: str) -> str:
     return socket_name
 
 
+def _get_geonodes_input_rna(mod: Any, ident: str) -> Any | None:
+    """Resolve Blender 5.2+ ``mod.properties.inputs.<ident>`` RNA socket when available."""
+    props = getattr(mod, "properties", None)
+    inputs_rna = getattr(props, "inputs", None) if props is not None else None
+    if inputs_rna is None:
+        return None
+    sock_rna = getattr(inputs_rna, ident, None)
+    if sock_rna is not None and hasattr(sock_rna, "value"):
+        return sock_rna
+    return None
+
+
+def _get_geonodes_input(mod: Any, ident: str) -> Any:
+    """Read Geometry Nodes modifier input across Blender 4.3-5.1 (IDProp) and 5.2+ (RNA)."""
+    sock_rna = _get_geonodes_input_rna(mod, ident)
+    if sock_rna is not None:
+        return sock_rna.value
+    try:
+        return mod[ident]
+    except (KeyError, TypeError):
+        return None
+
+
+def _set_geonodes_input(mod: Any, ident: str, value: Any) -> bool:
+    """Write Geometry Nodes modifier input across Blender 4.3-5.1 (IDProp) and 5.2+ (RNA)."""
+    sock_rna = _get_geonodes_input_rna(mod, ident)
+    if sock_rna is not None:
+        sock_rna.value = value
+        return True
+    try:
+        mod[ident] = value
+        return True
+    except (KeyError, TypeError):
+        return False
+
+
+def _geonodes_input_data_path(mod: Any, ident: str) -> str:
+    """Return animation keyframe data_path for a Geometry Nodes input (4.3-5.1 & 5.2+)."""
+    sock_rna = _get_geonodes_input_rna(mod, ident)
+    if sock_rna is not None:
+        path_from_id = getattr(sock_rna, "path_from_id", None)
+        if callable(path_from_id):
+            with contextlib.suppress(TypeError, ValueError, RuntimeError):
+                resolved = path_from_id("value")
+                if resolved:
+                    return str(resolved)
+        return f'modifiers["{mod.name}"].properties.inputs.{ident}.value'
+    return f'modifiers["{mod.name}"]["{ident}"]'
+
+
 def _get_modifier(obj: Any, modifier_name: str) -> Any | None:
     mods = getattr(obj, "modifiers", None)
     if mods is None:
@@ -258,6 +474,9 @@ def _reset_and_capture_baselines(
     shot: Mapping[str, Any],
     baselines: dict[str, tuple[Any, ...]],
     cam_state: dict[str, Any],
+    *,
+    active_asset_objects: list[Any] | None = None,
+    inactive_object_ids: set[int] | None = None,
 ) -> None:
     scene = bpy_mod.context.scene
     cam = getattr(scene, "camera", None)
@@ -280,14 +499,28 @@ def _reset_and_capture_baselines(
     touch_objs.extend(_iter_collection_objects(subject_col))
 
     for obj_name in list(shot.get("visible_objects", [])) + list(shot.get("hidden_objects", [])):
-        obj = bpy_mod.data.objects.get(str(obj_name))
-        if obj is not None:
-            touch_objs.append(obj)
+        touch_objs.extend(
+            _resolve_scoped_objects(
+                bpy_mod,
+                str(obj_name),
+                active_asset_objects=active_asset_objects,
+                inactive_object_ids=inactive_object_ids,
+            )
+        )
 
     for pt in shot.get("part_transforms", []):
         if isinstance(pt, Mapping):
             obj_name = str(pt.get("object_name") or "").strip()
-            obj = bpy_mod.data.objects.get(obj_name) if obj_name else None
+            obj = (
+                _resolve_scoped_object(
+                    bpy_mod,
+                    obj_name,
+                    active_asset_objects=active_asset_objects,
+                    inactive_object_ids=inactive_object_ids,
+                )
+                if obj_name
+                else None
+            )
             if obj is not None:
                 touch_objs.append(obj)
 
@@ -300,19 +533,25 @@ def _reset_and_capture_baselines(
         obj_name = str(gp.get("object_name") or "").strip()
         mod_name = str(gp.get("modifier_name") or "").strip()
         sock_name = str(gp.get("socket_name") or "").strip()
-        obj = bpy_mod.data.objects.get(obj_name) if obj_name else None
+        obj = (
+            _resolve_scoped_object(
+                bpy_mod,
+                obj_name,
+                active_asset_objects=active_asset_objects,
+                inactive_object_ids=inactive_object_ids,
+            )
+            if obj_name
+            else None
+        )
         if obj is not None:
             touch_objs.append(obj)
+            resolved_name = str(getattr(obj, "name", obj_name))
             mod = _get_modifier(obj, mod_name) if mod_name else None
             if mod is not None and sock_name:
                 ident = _resolve_geonodes_socket_id(mod, sock_name)
-                key = (obj_name, mod_name, ident)
+                key = (resolved_name, mod_name, ident)
                 if key not in geonodes_baselines:
-                    with_val = None
-                    try:
-                        with_val = mod[ident]
-                    except (KeyError, TypeError):
-                        with_val = None
+                    with_val = _get_geonodes_input(mod, ident)
                     if with_val is not None:
                         geonodes_baselines[key] = with_val
 
@@ -348,8 +587,7 @@ def _reset_and_capture_baselines(
         obj = bpy_mod.data.objects.get(obj_name)
         mod = _get_modifier(obj, mod_name) if obj is not None else None
         if mod is not None:
-            with contextlib.suppress(TypeError):
-                mod[ident] = base_val
+            _set_geonodes_input(mod, ident, base_val)
 
     if cam is not None and "lens" in cam_state:
         if hasattr(cam, "animation_data_clear"):
@@ -360,6 +598,10 @@ def _reset_and_capture_baselines(
                 cam_data.animation_data_clear()
             if hasattr(cam_data, "lens"):
                 cam_data.lens = float(cam_state["lens"])
+
+
+def _cutter_y_to_cutaway_pct(y_coord: float) -> float:
+    return round(((float(y_coord) + 0.25) / 0.25) * 100.0, 4)
 
 
 def _interpolated_cutaway_pct(
@@ -376,8 +618,38 @@ def _interpolated_cutaway_pct(
     return round(start_pct + (float(raw_end) - start_pct) * t, 4)
 
 
-def _strip_blender_dup_suffix(name: str) -> str:
-    return re.sub(r"\.\d{3}$", "", name)
+def _evaluated_cutaway_pct(
+    bpy_mod: Any,
+    shot: Mapping[str, Any],
+    frame_idx: int,
+    start_frame: int,
+    end_frame: int,
+) -> float:
+    """Export depsgraph-evaluated cutaway slider percentage from Cutaway_Cutter world Y."""
+    cutter = bpy_mod.data.objects.get("Cutaway_Cutter")
+    if cutter is not None:
+        ctx = getattr(bpy_mod, "context", None)
+        get_depsgraph = getattr(ctx, "evaluated_depsgraph_get", None)
+        eval_get = getattr(cutter, "evaluated_get", None)
+        if callable(get_depsgraph) and callable(eval_get):
+            depsgraph = get_depsgraph()
+            cutter_eval = eval_get(depsgraph)
+            mw = getattr(cutter_eval, "matrix_world", None)
+            trans = getattr(mw, "translation", None)
+            if trans is not None:
+                return _cutter_y_to_cutaway_pct(_read_vec3(trans)[1])
+            eval_loc = getattr(cutter_eval, "location", None)
+            if eval_loc is not None:
+                return _cutter_y_to_cutaway_pct(_read_vec3(eval_loc)[1])
+        mw = getattr(cutter, "matrix_world", None)
+        trans = getattr(mw, "translation", None)
+        if trans is not None:
+            return _cutter_y_to_cutaway_pct(_read_vec3(trans)[1])
+        if shot.get("cutaway_plane_pct_end") is None:
+            loc = getattr(cutter, "location", None)
+            if loc is not None:
+                return _cutter_y_to_cutaway_pct(_read_vec3(loc)[1])
+    return _interpolated_cutaway_pct(shot, frame_idx, start_frame, end_frame)
 
 
 def _apply_keyframes_for_shot(
@@ -392,7 +664,14 @@ def _apply_keyframes_for_shot(
     active_asset_objects: list[Any] | None = None,
 ) -> None:
     if baselines is not None and cam_state is not None:
-        _reset_and_capture_baselines(bpy_mod, shot, baselines, cam_state)
+        _reset_and_capture_baselines(
+            bpy_mod,
+            shot,
+            baselines,
+            cam_state,
+            active_asset_objects=active_asset_objects,
+            inactive_object_ids=inactive_object_ids,
+        )
 
     blocked_ids = inactive_object_ids or set()
     active_objs = active_asset_objects or []
@@ -405,30 +684,15 @@ def _apply_keyframes_for_shot(
             getattr(o, "name", id(o)) for o in _iter_collection_objects(subject_col)
         }
         for obj in _iter_collection_objects(subject_col):
-            if id(obj) in blocked_ids:
-                obj.hide_render = True
-                obj.hide_viewport = True
-                continue
-            obj_name_str = str(getattr(obj, "name", ""))
-            is_vis = obj_name_str in vis_set or (
-                obj in active_objs and _strip_blender_dup_suffix(obj_name_str) in vis_set
-            )
-            obj.hide_render = not is_vis
-            obj.hide_viewport = not is_vis
+            obj.hide_render = True
+            obj.hide_viewport = True
         for obj_name in vis_set:
-            matched: list[Any] = [
-                o
-                for o in active_objs
-                if id(o) not in blocked_ids
-                and (
-                    str(getattr(o, "name", "")) == obj_name
-                    or _strip_blender_dup_suffix(str(getattr(o, "name", ""))) == obj_name
-                )
-            ]
-            if not matched:
-                direct = bpy_mod.data.objects.get(obj_name)
-                if direct is not None and id(direct) not in blocked_ids:
-                    matched = [direct]
+            matched = _resolve_scoped_objects(
+                bpy_mod,
+                obj_name,
+                active_asset_objects=active_objs,
+                inactive_object_ids=blocked_ids,
+            )
             for obj in matched:
                 obj.hide_render = False
                 obj.hide_viewport = False
@@ -442,8 +706,12 @@ def _apply_keyframes_for_shot(
                     subject_col.objects.link(obj)
                     existing_col.add(obj_key)
     for obj_name in hidden_objects:
-        obj = bpy_mod.data.objects.get(obj_name)
-        if obj is not None:
+        for obj in _resolve_scoped_objects(
+            bpy_mod,
+            obj_name,
+            active_asset_objects=active_objs,
+            inactive_object_ids=blocked_ids,
+        ):
             obj.hide_render = True
             obj.hide_viewport = True
 
@@ -522,7 +790,16 @@ def _apply_keyframes_for_shot(
         if not isinstance(pt, Mapping):
             continue
         obj_name = str(pt.get("object_name") or "").strip()
-        obj = bpy_mod.data.objects.get(obj_name)
+        obj = (
+            _resolve_scoped_object(
+                bpy_mod,
+                obj_name,
+                active_asset_objects=active_objs,
+                inactive_object_ids=blocked_ids,
+            )
+            if obj_name
+            else None
+        )
         if obj is None:
             continue
         if "location_start" in pt:
@@ -579,27 +856,39 @@ def _apply_keyframes_for_shot(
         obj_name = str(gp.get("object_name") or "").strip()
         mod_name = str(gp.get("modifier_name") or "").strip()
         sock_name = str(gp.get("socket_name") or "").strip()
-        obj = bpy_mod.data.objects.get(obj_name) if obj_name else None
+        obj = (
+            _resolve_scoped_object(
+                bpy_mod,
+                obj_name,
+                active_asset_objects=active_objs,
+                inactive_object_ids=blocked_ids,
+            )
+            if obj_name
+            else None
+        )
         mod = _get_modifier(obj, mod_name) if obj is not None and mod_name else None
         if obj is None or mod is None or not sock_name:
             continue
         ident = _resolve_geonodes_socket_id(mod, sock_name)
-        data_path = f'modifiers["{mod.name}"]["{ident}"]'
-        if "value_start" in gp:
-            mod[ident] = gp["value_start"]
-            if hasattr(obj, "keyframe_insert"):
-                obj.keyframe_insert(data_path=data_path, frame=start_frame)
-        if "value_end" in gp:
-            mod[ident] = gp["value_end"]
-            if hasattr(obj, "keyframe_insert"):
-                obj.keyframe_insert(data_path=data_path, frame=end_frame)
+        data_path = _geonodes_input_data_path(mod, ident)
+        if (
+            "value_start" in gp
+            and _set_geonodes_input(mod, ident, gp["value_start"])
+            and hasattr(obj, "keyframe_insert")
+        ):
+            obj.keyframe_insert(data_path=data_path, frame=start_frame)
+        if (
+            "value_end" in gp
+            and _set_geonodes_input(mod, ident, gp["value_end"])
+            and hasattr(obj, "keyframe_insert")
+        ):
+            obj.keyframe_insert(data_path=data_path, frame=end_frame)
         for kf in gp.get("keyframes", []):
             if not isinstance(kf, Mapping) or "value" not in kf:
                 continue
             t_val = max(0.0, min(1.0, float(kf.get("t", 0.0))))
             kf_frame = start_frame + round(t_val * (end_frame - start_frame))
-            mod[ident] = kf["value"]
-            if hasattr(obj, "keyframe_insert"):
+            if _set_geonodes_input(mod, ident, kf["value"]) and hasattr(obj, "keyframe_insert"):
                 obj.keyframe_insert(data_path=data_path, frame=kf_frame)
 
 
@@ -706,6 +995,35 @@ def render_manifest(
                             continue
                         if getattr(obj, "name", id(obj)) not in existing_col:
                             subject_col.objects.link(obj)
+                if resolved_asset.suffix.lower() in {".glb", ".gltf", ".obj"}:
+                    cutter_obj = bpy_mod.data.objects.get("Cutaway_Cutter")
+                    mats_store = getattr(bpy_mod.data, "materials", None)
+                    hatch_mat = (
+                        mats_store.get("Mat_Cutaway_Hatch")
+                        if mats_store is not None and hasattr(mats_store, "get")
+                        else None
+                    )
+                    if cutter_obj is not None:
+                        for obj in new_objs:
+                            obj_name_str = str(getattr(obj, "name", ""))
+                            if (
+                                obj_name_str in _RIG_OBJECT_NAMES
+                                or getattr(obj, "hide_render", False)
+                                or not _is_mesh_object(obj)
+                            ):
+                                continue
+                            has_cutaway = any(
+                                getattr(m, "type", None) == "BOOLEAN"
+                                and getattr(m, "object", None) == cutter_obj
+                                for m in getattr(obj, "modifiers", ())
+                            )
+                            if not has_cutaway:
+                                apply_cutaway_boolean(
+                                    bpy_mod,
+                                    obj,
+                                    cutter_obj,
+                                    hatch_material=hatch_mat,
+                                )
                 imported_asset_objects[active_asset_key] = [
                     (
                         obj,
@@ -715,23 +1033,34 @@ def render_manifest(
                     for obj in new_objs
                 ]
 
-        _reset_and_capture_baselines(bpy_mod, shot, baselines, cam_state)
+        inactive_obj_ids: set[int] = set()
+        active_asset_objs: list[Any] = []
+        for asset_key, obj_records in imported_asset_objects.items():
+            if asset_key == active_asset_key:
+                active_asset_objs.extend(obj for obj, _hr, _hv in obj_records)
+            else:
+                inactive_obj_ids.update(id(obj) for obj, _hr, _hv in obj_records)
+
+        _reset_and_capture_baselines(
+            bpy_mod,
+            shot,
+            baselines,
+            cam_state,
+            active_asset_objects=active_asset_objs,
+            inactive_object_ids=inactive_obj_ids,
+        )
 
         # Toggle per-shot visibility so cached multi-asset imports never render simultaneously,
         # while preserving initial hidden helpers (e.g. cutaway cutters).
-        inactive_obj_ids: set[int] = set()
-        active_asset_objs: list[Any] = []
         for asset_key, obj_records in imported_asset_objects.items():
             visible = asset_key == active_asset_key
             for obj, init_hide_render, init_hide_viewport in obj_records:
                 if visible:
                     obj.hide_render = init_hide_render
                     obj.hide_viewport = init_hide_viewport
-                    active_asset_objs.append(obj)
                 else:
                     obj.hide_render = True
                     obj.hide_viewport = True
-                    inactive_obj_ids.add(id(obj))
 
         scene.frame_start = start_frame
         scene.frame_end = end_frame
@@ -766,14 +1095,16 @@ def render_manifest(
                     shot["anchors"],
                     width=mid_w,
                     height=mid_h,
+                    active_asset_objects=active_asset_objs,
+                    inactive_object_ids=inactive_obj_ids,
                 )
             anchor_frames.append(
                 {
                     "frame": mid_frame,
                     "time_s": round((mid_frame - 1) / float(fps), 4),
                     "telemetry": {
-                        "cutaway_plane_pct": _interpolated_cutaway_pct(
-                            shot, mid_frame, start_frame, end_frame
+                        "cutaway_plane_pct": _evaluated_cutaway_pct(
+                            bpy_mod, shot, mid_frame, start_frame, end_frame
                         ),
                         "slowmo_factor": float(shot.get("slowmo_factor", 1.0)),
                         "highlight_part": shot.get("highlight_part"),
@@ -828,14 +1159,16 @@ def render_manifest(
                     shot["anchors"],
                     width=width,
                     height=height,
+                    active_asset_objects=active_asset_objs,
+                    inactive_object_ids=inactive_obj_ids,
                 )
             anchor_frames.append(
                 {
                     "frame": f_idx,
                     "time_s": round((f_idx - 1) / float(fps), 4),
                     "telemetry": {
-                        "cutaway_plane_pct": _interpolated_cutaway_pct(
-                            shot, f_idx, start_frame, end_frame
+                        "cutaway_plane_pct": _evaluated_cutaway_pct(
+                            bpy_mod, shot, f_idx, start_frame, end_frame
                         ),
                         "slowmo_factor": float(shot.get("slowmo_factor", 1.0)),
                         "highlight_part": shot.get("highlight_part"),
@@ -872,10 +1205,12 @@ def render_manifest(
             ffmpeg_bin = shutil.which("ffmpeg")
             if ffmpeg_bin is None:
                 raise RuntimeError("FFmpeg is required to mux rendered PNG sequence into plate MP4")
-            staged_mp4 = out_root / f".{shot_id}.tmp.mp4"
-            staged_anchors = out_root / f".{shot_id}_anchors.tmp.json"
+            staging_dir = out_root / f".{shot_id}.staging.{uuid.uuid4().hex}"
+            staged_mp4 = staging_dir / f"{shot_id}.mp4"
+            staged_anchors = staging_dir / f"{shot_id}_anchors.json"
             staged_mux_cmd = [*mux_cmd[:-1], str(staged_mp4)]
             try:
+                staging_dir.mkdir(parents=True, exist_ok=True)
                 exec_cmd = [ffmpeg_bin, *staged_mux_cmd[1:]]
                 proc = subprocess.run(  # noqa: S603
                     exec_cmd,
@@ -918,10 +1253,7 @@ def render_manifest(
                 staged_mp4.replace(plate_mp4)
                 staged_anchors.replace(anchors_json)
             finally:
-                if staged_mp4.exists():
-                    staged_mp4.unlink(missing_ok=True)
-                if staged_anchors.exists():
-                    staged_anchors.unlink(missing_ok=True)
+                shutil.rmtree(staging_dir, ignore_errors=True)
             if cleanup_frames:
                 shutil.rmtree(shot_frames_dir, ignore_errors=True)
         else:
@@ -932,9 +1264,10 @@ def render_manifest(
             "frame_count": n_frames,
             "rendered_frames": rendered_count,
             "anchors_json": str(anchors_json),
-            "plate_mp4": str(plate_mp4),
             "mux_cmd": mux_cmd,
         }
+        if run_ffmpeg:
+            shot_entry["plate_mp4"] = str(plate_mp4)
         if qa_passed is not None:
             shot_entry["qa_passed"] = qa_passed
         shot_results.append(shot_entry)

@@ -153,7 +153,7 @@ export function computeContactSheetTimestamps(totalDurationMs, tileCount, fps = 
     for (const beat of beatList) {
       const hasS = typeof beat.start_ms === "number" && Number.isFinite(beat.start_ms) && beat.start_ms >= 0;
       const hasE = typeof beat.end_ms === "number" && Number.isFinite(beat.end_ms);
-      const rawD = beat.target_duration_ms ?? beat.duration_ms;
+      const rawD = beat.duration_ms;
       if (hasS && hasE && beat.end_ms > beat.start_ms) {
         est = Math.max(est + (beat.end_ms - beat.start_ms), beat.end_ms);
       } else if (typeof rawD === "number" && Number.isFinite(rawD) && rawD > 0) {
@@ -172,7 +172,7 @@ export function computeContactSheetTimestamps(totalDurationMs, tileCount, fps = 
       typeof beat.start_ms === "number" && Number.isFinite(beat.start_ms)
         ? Math.max(0, beat.start_ms)
         : cursorMs;
-    const rawDur = beat.target_duration_ms ?? beat.duration_ms;
+    const rawDur = beat.duration_ms;
     let endMs;
     if (typeof beat.end_ms === "number" && Number.isFinite(beat.end_ms) && beat.end_ms > startMs) {
       endMs = beat.end_ms;
@@ -278,6 +278,8 @@ export function buildContactSheetFfmpegArgs({
 
   const args = [
     "-y",
+    "-max_alloc",
+    "67108864",
     "-protocol_whitelist",
     "file,pipe",
     "-f",
@@ -940,6 +942,8 @@ export function buildFfmpegArgs({
 
   const args = [
     "-y",
+    "-max_alloc",
+    "67108864",
     "-protocol_whitelist",
     "file,pipe",
     "-f",
@@ -1748,10 +1752,15 @@ export async function runCli(argv = process.argv.slice(2)) {
         ? "transparent_pipe"
         : "video";
 
+  if (cli.audioOverride && isUnsafePathString(cli.audioOverride)) {
+    throw new Error(`Blocked unsafe --audio override: ${cli.audioOverride}`);
+  }
+  const validated = validateBundle(rawJson, { assetsRoot: absAssetsRoot || undefined });
+
   if (
     !cli.transparent &&
     !cli.dryRun &&
-    mode === "video" &&
+    (mode === "video" || mode === "contact_sheet") &&
     rawJson?.render_backend === "video_plate"
   ) {
     const venvPy = path.resolve(RENDERER_ROOT, "..", ".venv", "bin", "python");
@@ -1766,13 +1775,20 @@ export async function runCli(argv = process.argv.slice(2)) {
       "--profile",
       cli.profile,
     ];
-    if (absAudioOverride) {
+    if (mode === "contact_sheet" && cli.contactSheet) {
+      pyArgs.push(
+        "--contact-sheet",
+        `${cli.contactSheet.cols}x${cli.contactSheet.rows}`,
+        "--frame-format",
+        cli.frameFormat,
+      );
+    } else if (absAudioOverride) {
       pyArgs.push("--audio", absAudioOverride);
     }
     if (absAssetsRoot) {
       pyArgs.push("--assets-root", absAssetsRoot);
     }
-    if (cli.audioCopyVerified) {
+    if (cli.audioCopyVerified && mode === "video") {
       pyArgs.push("--audio-copy-verified");
     }
     if (cli.preset) {
@@ -1792,12 +1808,18 @@ export async function runCli(argv = process.argv.slice(2)) {
     return {
       dry_run: false,
       diskless: true,
-      mode: "video_plate",
+      mode: mode === "contact_sheet" ? "contact_sheet" : "video_plate",
       output_path: absOutputPath,
+      ...(mode === "contact_sheet" && cli.contactSheet
+        ? {
+            cols: cli.contactSheet.cols,
+            rows: cli.contactSheet.rows,
+            tile_count: cli.contactSheet.tileCount,
+          }
+        : {}),
     };
   }
 
-  const validated = validateBundle(rawJson, { assetsRoot: absAssetsRoot || undefined });
   const effectiveAudio =
     absAudioOverride !== null && absAudioOverride !== undefined
       ? absAudioOverride
