@@ -1,0 +1,240 @@
+{
+  "schema_version": "1.0",
+  "subject_id": "cartridge_9mm_parabellum",
+  "fps": 60,
+  "resolution": [1080, 1920],
+  "reference_track": {
+    "source_analysis": "stage3/analysis/data/v1_shots.json",
+    "total_duration_s": 77.4,
+    "style_pack_id": "cutaway_studio",
+    "view_transform": "Standard"
+  },
+  "shots": [
+    {
+      "id": "b1",
+      "beat_id": "b1",
+      "duration_s": 4.2,
+      "cutaway_plane_pct": 0.0,
+      "slowmo_factor": 1.0,
+      "highlight_part": "Copper_Jacket_Tip",
+      "camera_track": {"mode": "whip_pan_push", "fov_mm": 50.0, "dx_pct": 1.17, "dy_pct": -3.87},
+      "anchors": [
+        {"id": "tip", "label": "Bullet Tip", "object_name": "Copper_Jacket_Tip", "local_offset": [0.0, 0.0, 0.015]}
+      ],
+      "part_transforms": [
+        {"object_name": "Cartridge_Assembly", "rotation_start": [0.0, 0.0, 0.0], "rotation_end": [0.0, 0.0, 0.35]}
+      ]
+    },
+    {
+      "id": "b2",
+      "beat_id": "b2",
+      "duration_s": 2.8,
+      "cutaway_plane_pct": 50.0,
+      "slowmo_factor": 1.0,
+      "highlight_part": "Cartridge_Assembly",
+      "camera_track": {"mode": "orbit_reveal", "fov_mm": 50.0, "dx_pct": 0.8, "dy_pct": -1.5},
+      "anchors": [
+        {"id": "asm", "label": "9mm Parabellum", "object_name": "Cartridge_Assembly", "local_offset": [0.0, 0.0, 0.0]}
+      ],
+      "part_transforms": []
+    },
+    {
+      "id": "b3",
+      "beat_id": "b3",
+      "duration_s": 4.4,
+      "cutaway_plane_pct": 55.0,
+      "slowmo_factor": 1.0,
+      "highlight_part": "Powder_Charge",
+      "camera_track": {"mode": "dolly_in", "fov_mm": 55.0, "dx_pct": 0.4, "dy_pct": 0.5},
+      "anchors": [
+        {"id": "powder", "label": "Propellant", "object_name": "Powder_Charge", "local_offset": [0.0, 0.0, -0.004]}
+      ],
+      "part_transforms": []
+    },
+    {
+      "id": "b4",
+      "beat_id": "b4",
+      "duration_s": 3.6,
+      "cutaway_plane_pct": 60.0,
+      "slowmo_factor": 0.25,
+      "highlight_part": "Powder_Charge",
+      "camera_track": {"mode": "macro_hold", "fov_mm": 65.0, "dx_pct": 0.0, "dy_pct": 0.0},
+      "anchors": [
+        {"id": "flame", "label": "Deflagration", "object_name": "Powder_Charge", "local_offset": [0.0, 0.0, 0.0]}
+      ],
+      "part_transforms": []
+    },
+    {
+      "id": "b5",
+      "beat_id": "b5",
+      "duration_s": 4.8,
+      "cutaway_plane_pct": 55.0,
+      "slowmo_factor": 1.0,
+      "highlight_part": "Primer_Cup",
+      "camera_track": {"mode": "tilt_base", "fov_mm": 60.0, "dx_pct": -0.5, "dy_pct": -2.2},
+      "anchors": [
+        {"id": "primer", "label": "Primer", "object_name": "Primer_Cup", "local_offset": [0.0, 0.0, -0.014]}
+      ],
+      "part_transforms": [
+        {"object_name": "Primer_Cup", "location_start": [0.0, 0.0, -0.025], "location_end": [0.0, 0.0, -0.014]}
+      ]
+    },
+    {
+      "id": "b6",
+      "beat_id": "b6",
+      "duration_s": 4.0,
+      "cutaway_plane_pct": 60.0,
+      "slowmo_factor": 0.2,
+      "highlight_part": "Firing_Pin",
+      "camera_track": {"mode": "fast_push", "fov_mm": 70.0, "dx_pct": 2.0, "dy_pct": 0.0},
+      "anchors": [
+        {"id": "pin", "label": "Firing Pin", "object_name": "Firing_Pin", "local_offset": [0.0, 0.0, -0.016]}
+      ],
+      "part_transforms": [
+        {"object_name": "Firing_Pin", "location_start": [0.0, 0.0, -0.030], "location_end": [0.0, 0.0, -0.015]}
+      ]
+    },
+    {
+      "id": "b7",
+      "beat_id": "b7",
+      "duration_s": 5.6,
+      "cutaway_plane_pct": 65.0,
+      "slowmo_factor": 0.15,
+      "highlight_part": "Gas_Expansion",
+      "camera_track": {"mode": "pressure_shake", "fov_mm": 65.0, "dx_pct": 0.3, "dy_pct": 0.3},
+      "anchors": [
+        {"id": "psi", "label": "35,000 PSI", "object_name": "Gas_Expansion", "local_offset": [0.0, 0.0, -0.002]}
+      ],
+      "part_transforms": []
+    },
+    {
+      "id": "b8",
+      "beat_id": "b8",
+      "duration_s": 4.2,
+      "cutaway_plane_pct": 55.0,
+      "slowmo_factor": 0.2,
+      "highlight_part": "Barrel_Bore",
+      "camera_track": {"mode": "track_projectile", "fov_mm": 50.0, "dx_pct": 4.5, "dy_pct": 0.0},
+      "anchors": [
+        {"id": "bore", "label": "Barrel Bore", "object_name": "Copper_Jacket_Tip", "local_offset": [0.0, 0.0, 0.025]}
+      ],
+      "part_transforms": [
+        {"object_name": "Copper_Jacket_Tip", "location_start": [0.0, 0.0, 0.015], "location_end": [0.0, 0.0, 0.085]}
+      ]
+    },
+    {
+      "id": "b9",
+      "beat_id": "b9",
+      "duration_s": 4.2,
+      "cutaway_plane_pct": 45.0,
+      "slowmo_factor": 0.5,
+      "highlight_part": "Projectile_Core",
+      "camera_track": {"mode": "flight_follow", "fov_mm": 50.0, "dx_pct": 2.5, "dy_pct": 0.5},
+      "anchors": [
+        {"id": "wobble", "label": "Unstabilized", "object_name": "Projectile_Core", "local_offset": [0.0, 0.0, 0.095]}
+      ],
+      "part_transforms": [
+        {"object_name": "Projectile_Core", "rotation_start": [0.0, 0.0, 0.0], "rotation_end": [1.8, 0.4, 0.0]}
+      ]
+    },
+    {
+      "id": "b10",
+      "beat_id": "b10",
+      "duration_s": 6.2,
+      "cutaway_plane_pct": 50.0,
+      "slowmo_factor": 0.15,
+      "highlight_part": "Barrel_Rifling",
+      "camera_track": {"mode": "barrel_axial_roll", "fov_mm": 58.0, "dx_pct": 3.0, "dy_pct": 0.0},
+      "anchors": [
+        {"id": "rpm", "label": "90,000 RPM", "object_name": "Barrel_Rifling", "local_offset": [0.0, 0.0, 0.06]}
+      ],
+      "part_transforms": [
+        {"object_name": "Copper_Jacket_Tip", "rotation_start": [0.0, 0.0, 0.0], "rotation_end": [0.0, 0.0, 24.0]}
+      ]
+    },
+    {
+      "id": "b11",
+      "beat_id": "b11",
+      "duration_s": 4.6,
+      "cutaway_plane_pct": 50.0,
+      "slowmo_factor": 0.1,
+      "highlight_part": "Muzzle_Exit",
+      "camera_track": {"mode": "whip_pan_muzzle", "fov_mm": 45.0, "dx_pct": 6.0, "dy_pct": 0.0},
+      "anchors": [
+        {"id": "time", "label": "<1 ms", "object_name": "Muzzle_Exit", "local_offset": [0.0, 0.0, 0.11]}
+      ],
+      "part_transforms": []
+    },
+    {
+      "id": "b12",
+      "beat_id": "b12",
+      "duration_s": 4.8,
+      "cutaway_plane_pct": 60.0,
+      "slowmo_factor": 0.4,
+      "highlight_part": "Brass_Case_Wall",
+      "camera_track": {"mode": "whip_back_breech", "fov_mm": 60.0, "dx_pct": -5.5, "dy_pct": 0.0},
+      "anchors": [
+        {"id": "seal_q", "label": "Breech Seal", "object_name": "Brass_Case_Wall", "local_offset": [0.0, 0.0, -0.006]}
+      ],
+      "part_transforms": []
+    },
+    {
+      "id": "b13",
+      "beat_id": "b13",
+      "duration_s": 6.8,
+      "cutaway_plane_pct": 70.0,
+      "slowmo_factor": 0.25,
+      "highlight_part": "Brass_Case_Wall",
+      "camera_track": {"mode": "chamber_zoom", "fov_mm": 68.0, "dx_pct": -0.4, "dy_pct": 0.2},
+      "anchors": [
+        {"id": "obturate", "label": "Obturation", "object_name": "Brass_Case_Wall", "local_offset": [0.0, 0.0, -0.004]}
+      ],
+      "part_transforms": []
+    },
+    {
+      "id": "b14",
+      "beat_id": "b14",
+      "duration_s": 5.8,
+      "cutaway_plane_pct": 55.0,
+      "slowmo_factor": 0.35,
+      "highlight_part": "Slide_Assembly",
+      "camera_track": {"mode": "recoil_follow", "fov_mm": 45.0, "dx_pct": -3.2, "dy_pct": 0.4},
+      "anchors": [
+        {"id": "slide", "label": "Slide Unlock", "object_name": "Slide_Assembly", "local_offset": [0.0, 0.0, 0.02]}
+      ],
+      "part_transforms": [
+        {"object_name": "Slide_Assembly", "location_start": [0.0, 0.0, 0.0], "location_end": [-0.045, 0.0, 0.0]}
+      ]
+    },
+    {
+      "id": "b15",
+      "beat_id": "b15",
+      "duration_s": 5.2,
+      "cutaway_plane_pct": 45.0,
+      "slowmo_factor": 0.4,
+      "highlight_part": "Extractor_Claw",
+      "camera_track": {"mode": "ejection_port_pan", "fov_mm": 50.0, "dx_pct": -2.0, "dy_pct": 1.2},
+      "anchors": [
+        {"id": "eject", "label": "Extractor", "object_name": "Extractor_Claw", "local_offset": [0.0, 0.0, 0.012]}
+      ],
+      "part_transforms": [
+        {"object_name": "Brass_Case_Wall", "location_start": [0.0, 0.0, 0.0], "location_end": [-0.03, 0.04, 0.05]}
+      ]
+    },
+    {
+      "id": "b16",
+      "beat_id": "b16",
+      "duration_s": 6.2,
+      "cutaway_plane_pct": 35.0,
+      "slowmo_factor": 0.5,
+      "highlight_part": "Recoil_Spring",
+      "camera_track": {"mode": "reset_pullback", "fov_mm": 48.0, "dx_pct": 2.4, "dy_pct": -0.8},
+      "anchors": [
+        {"id": "spring", "label": "Recoil Spring", "object_name": "Recoil_Spring", "local_offset": [0.0, 0.0, -0.018]}
+      ],
+      "part_transforms": [
+        {"object_name": "Slide_Assembly", "location_start": [-0.045, 0.0, 0.0], "location_end": [0.0, 0.0, 0.0]}
+      ]
+    }
+  ]
+}
