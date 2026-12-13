@@ -152,10 +152,28 @@ class _FakeObject:
         self.keyframes.clear()
 
 
+class _FakeBpyPropCollection(list[Any]):
+    """Mimics Blender bpy_prop_collection: __contains__ accepts str names only."""
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            raise TypeError(
+                f"bpy_prop_collection.__contains__ expects str, got {type(key).__name__}"
+            )
+        return any(getattr(item, "name", None) == key for item in self)
+
+
 class _FakeStore(dict[str, Any]):
     def __init__(self, factory: Any) -> None:
         super().__init__()
         self._factory = factory
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            raise TypeError(
+                f"bpy_prop_collection.__contains__ expects str, got {type(key).__name__}"
+            )
+        return super().__contains__(key)
 
     def new(self, name: str, *args: Any, **kwargs: Any) -> Any:
         item = self._factory(name, *args, **kwargs)
@@ -195,7 +213,7 @@ def _make_fake_bpy(version: tuple[int, int, int], *, use_v3_attr: bool = False) 
             (),
             {
                 "name": name,
-                "materials": [],
+                "materials": _FakeBpyPropCollection(),
                 "verts": [],
                 "faces": [],
                 "from_pydata": lambda self, v, _e, f: (
@@ -225,7 +243,11 @@ def _make_fake_bpy(version: tuple[int, int, int], *, use_v3_attr: bool = False) 
                 )
             },
         )()
-        return type("_GpData", (), {"name": name, "layers": layers, "materials": []})()
+        return type(
+            "_GpData",
+            (),
+            {"name": name, "layers": layers, "materials": _FakeBpyPropCollection()},
+        )()
 
     gp_store = _FakeStore(_new_gp)
 
@@ -366,7 +388,8 @@ def test_build_cutaway_studio_version_guards_and_shaders(
     assert lineart_mod.source_camera is cam_obj
     assert lineart_mod.target_layer == "Lines"
     assert lineart_mod.target_material is fake_bpy.data.materials["Mat_LineArt_Ink"]
-    assert lineart_mod.target_material in gp_obj.data.materials
+    assert lineart_mod.target_material.name in gp_obj.data.materials
+    assert list(gp_obj.data.materials) == [lineart_mod.target_material]
     assert lineart_mod.target_material.grease_pencil.show_stroke is True
     if uses_radius:
         assert math.isclose(lineart_mod.radius, 0.005)

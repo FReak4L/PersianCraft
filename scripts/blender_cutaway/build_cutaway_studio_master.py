@@ -212,7 +212,7 @@ def create_lineart_grease_pencil(
         gp_mat.show_stroke = True
         gp_mat.color = (0.012, 0.010, 0.008, 1.0)
     gp_mats = getattr(gp_data, "materials", None)
-    if gp_mats is not None and hasattr(gp_mats, "append") and ink_mat not in gp_mats:
+    if gp_mats is not None and hasattr(gp_mats, "append") and ink_mat.name not in gp_mats:
         gp_mats.append(ink_mat)
 
     layers = getattr(gp_data, "layers", None)
