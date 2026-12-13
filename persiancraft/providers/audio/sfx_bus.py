@@ -146,7 +146,8 @@ def _decode_audio_interleaved_f32(
         )
     limit_args: list[str] = []
     if max_frames is not None and max_frames > 0:
-        limit_args = ["-t", f"{max_frames / float(sample_rate):.6f}"]
+        # Pad -t slightly so FFmpeg never stops 1 frame short on non-integer frame durations.
+        limit_args = ["-t", f"{(max_frames + 2) / float(sample_rate):.6f}"]
     proc = subprocess.run(  # noqa: S603
         [
             ffmpeg,
@@ -285,7 +286,7 @@ def mix_sfx_bus(
 
     bus = array("f", [0.0]) * (total_frames * 2)
     fade_frames_target = max(0, int(round((max(0.0, float(fade_ms)) / 1000.0) * sample_rate)))
-    cache: dict[Path, array[float]] = {}
+    cache: dict[tuple[Path, int], tuple[array[float], bool]] = {}
 
     for cue in cues:
         raw_path = _extract_cue_field(cue, "path")
@@ -298,14 +299,18 @@ def mix_sfx_bus(
         if start_idx >= total_frames:
             continue
 
-        cue_path = Path(raw_path)
-        needed_frames = max(1, total_frames - max(0, start_idx))
-        cached_arr = cache.get(cue_path)
-        if cached_arr is None or (len(cached_arr) // 2) < needed_frames:
-            cached_arr = _decode_audio_interleaved_f32(
+        cue_path = Path(raw_path).resolve()
+        needed_frames = max(1, total_frames - start_idx)
+        cache_key = (cue_path, sample_rate)
+        entry = cache.get(cache_key)
+        if entry is None or (not entry[1] and (len(entry[0]) // 2) < needed_frames):
+            decoded = _decode_audio_interleaved_f32(
                 cue_path, sample_rate=sample_rate, max_frames=needed_frames
             )
-            cache[cue_path] = cached_arr
+            reached_eof = (len(decoded) // 2) < needed_frames
+            entry = (decoded, reached_eof)
+            cache[cache_key] = entry
+        cached_arr = entry[0]
         n_cue = len(cached_arr) // 2
         if n_cue == 0 or start_idx + n_cue <= 0:
             continue
@@ -320,17 +325,19 @@ def mix_sfx_bus(
         gain_l = gain_lin * math.cos(theta)
         gain_r = gain_lin * math.sin(theta)
 
-        fade_len = min(fade_frames_target, n_cue // 2)
-
         lo = max(0, -start_idx)
-        hi = min(n_cue, total_frames - start_idx)
-        for i in range(lo, hi):
+        play_end = min(n_cue, total_frames - start_idx)
+        if play_end <= lo:
+            continue
+        fade_len = min(fade_frames_target, (play_end - lo) // 2)
+
+        for i in range(lo, play_end):
             env = 1.0
             if fade_len > 0:
-                if i < fade_len:
-                    env = (i + 1) / float(fade_len)
-                elif i >= n_cue - fade_len:
-                    env = (n_cue - i) / float(fade_len)
+                if i < lo + fade_len:
+                    env = (i - lo + 1) / float(fade_len)
+                elif i >= play_end - fade_len:
+                    env = (play_end - i) / float(fade_len)
             s_l = cached_arr[i * 2]
             s_r = cached_arr[i * 2 + 1]
             base = (start_idx + i) * 2

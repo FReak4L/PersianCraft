@@ -641,19 +641,34 @@ class ElevenLabsRestVoiceProvider:
                             resp = await owned_client.post(token_url, data=form_data)
                     resp.raise_for_status()
                     refreshed = resp.json()
-                    new_access = str(refreshed.get("access_token") or "").strip()
-                    if not new_access:
-                        raise ValueError("ElevenLabs OAuth refresh response missing 'access_token'")
+                    if not isinstance(refreshed, dict):
+                        raise ValueError(
+                            "ElevenLabs OAuth refresh response must be a JSON object"
+                        )
+                    raw_access = refreshed.get("access_token")
+                    if not isinstance(raw_access, str) or not raw_access.strip():
+                        raise ValueError(
+                            "ElevenLabs OAuth refresh response missing valid 'access_token'"
+                        )
+                    new_access = raw_access.strip()
                     register_runtime_secret(new_access)
                     access_token = new_access
                     updated_data = dict(token_data)
                     updated_data["access_token"] = new_access
-                    new_refresh = str(refreshed.get("refresh_token") or "").strip()
+                    raw_refresh = refreshed.get("refresh_token")
+                    new_refresh = raw_refresh.strip() if isinstance(raw_refresh, str) else ""
                     if new_refresh:
                         register_runtime_secret(new_refresh)
                         updated_data["refresh_token"] = new_refresh
                     now_ts = int(time.time())
-                    expires_in = int(refreshed.get("expires_in") or 3600)
+                    raw_exp_in = refreshed.get("expires_in")
+                    expires_in = (
+                        int(raw_exp_in)
+                        if isinstance(raw_exp_in, (int, float))
+                        and not isinstance(raw_exp_in, bool)
+                        and raw_exp_in > 0
+                        else 3600
+                    )
                     updated_data["obtained_at"] = now_ts
                     updated_data["expires_in"] = expires_in
                     updated_data["expires_at"] = now_ts + expires_in

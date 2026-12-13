@@ -626,3 +626,332 @@ def test_parse_pls_lexicon_extracts_alias_and_phoneme_and_blocks_xxe(tmp_path: P
     )
     with pytest.raises(ValueError):
         parse_pls_lexicon(xxe_file)
+
+
+@pytest.mark.asyncio
+async def test_pcm_sample_rate_and_channels_propagate_synthesis_cas_hit_and_mastering(
+    tmp_path: Path,
+) -> None:
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import AudioBlockSpec, BeatSpec, ProjectMeta, ProjectSpecV1
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.pipeline.runner import (
+        ModularPipelineRunner,
+        PipelineRunOptions,
+        _master_live_audio_for_render,
+    )
+    from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    runner = ModularPipelineRunner(container)
+    # 0.25s stereo 48kHz PCM16 raw bytes (12000 stereo frames = 48000 bytes)
+    stereo_pcm = struct.pack("<hh", 1200, -1200) * 12000
+    synth_calls = {"count": 0}
+
+    def _synth(_block: AudioBlockSpec) -> dict[str, Any]:
+        synth_calls["count"] += 1
+        return {
+            "audio_bytes": stereo_pcm,
+            "ext": "pcm",
+            "sample_rate_hz": 48000,
+            "channels": 2,
+            "alignment": {
+                "characters": list("سلام"),
+                "character_start_times_seconds": [0.0, 0.05, 0.1, 0.15],
+                "character_end_times_seconds": [0.05, 0.1, 0.15, 0.2],
+            },
+        }
+
+    try:
+        spec = ProjectSpecV1(
+            project_meta=ProjectMeta(id="pcm_stereo_cas", title="آزمون استریو"),
+            beats=[
+                BeatSpec(
+                    id="b1",
+                    index=0,
+                    is_hook=True,
+                    display_text="سلام",
+                    tts_text="سلام",
+                    target_duration_ms=1000,
+                )
+            ],
+        )
+        container.db.upsert_project(
+            project_id=spec.project_meta.id,
+            title=spec.project_meta.title,
+            status=spec.project_meta.status.value,
+            spec_json=json.dumps(spec.model_dump(mode="json"), ensure_ascii=False),
+        )
+        res1 = await runner.run(
+            "pcm_stereo_cas",
+            PipelineRunOptions(
+                dry_run=False,
+                execute_render=False,
+                expected_max_credits=500,
+                require_hero_approval=False,
+            ),
+            synthesizer=_synth,
+        )
+        assert synth_calls["count"] == 1
+        assert res1.render_bundle["audio_blocks"][0]["sample_rate_hz"] == 48000
+        assert res1.render_bundle["audio_blocks"][0]["channels"] == 2
+
+        # Second run hits CAS -> must still propagate sample_rate_hz & channels!
+        res2 = await runner.run(
+            "pcm_stereo_cas",
+            PipelineRunOptions(
+                dry_run=False,
+                execute_render=False,
+                expected_max_credits=500,
+                require_hero_approval=False,
+            ),
+            synthesizer=_synth,
+        )
+        assert synth_calls["count"] == 1
+        assert res2.blocks_cached == 1
+        assert res2.render_bundle["audio_blocks"][0]["sample_rate_hz"] == 48000
+        assert res2.render_bundle["audio_blocks"][0]["channels"] == 2
+
+        if FFMPEG_BIN is not None:
+            render_dir = tmp_path / "pcm_render"
+            out_m4a, _ = _master_live_audio_for_render(
+                spec,
+                res2.render_bundle["audio_blocks"],
+                FfmpegTwoPassAudioMaster(),
+                [],
+                render_dir,
+                render_dir / "master.m4a",
+            )
+            assert out_m4a is not None and out_m4a.is_file()
+            wrapped_wav = render_dir / "voice_block_0_pcm.wav"
+            assert wrapped_wav.is_file()
+            with wave.open(str(wrapped_wav), "rb") as wf:
+                assert wf.getnchannels() == 2
+                assert wf.getframerate() == 48000
+                assert wf.getnframes() == 12000
+    finally:
+        await container.aclose()
+
+
+def test_sfx_bus_eof_cache_negative_start_and_order_independent_fadeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.providers.audio import sfx_bus
+
+    short_wav = tmp_path / "short_100ms.wav"
+    _write_pcm16_sine_wav(short_wav, duration_s=0.1, freq_hz=440.0, amp=0.5)
+    long_wav = tmp_path / "long_1200ms.wav"
+    _write_pcm16_sine_wav(long_wav, duration_s=1.2, freq_hz=660.0, amp=0.5)
+
+    decode_calls: list[int | None] = []
+    orig_decode = sfx_bus._decode_audio_interleaved_f32
+
+    def _counting_decode(
+        path: str | Path, *, sample_rate: int = 48000, max_frames: int | None = None
+    ) -> Any:
+        decode_calls.append(max_frames)
+        return orig_decode(path, sample_rate=sample_rate, max_frames=max_frames)
+
+    monkeypatch.setattr(sfx_bus, "_decode_audio_interleaved_f32", _counting_decode)
+
+    # First cue at 0ms hits EOF (4800 < 48000); later negative cue at -50ms (needed=50400)
+    # must reuse cached array without calling decode again!
+    sfx_bus.mix_sfx_bus(
+        [
+            {"path": short_wav, "beat_start_ms": 0.0, "offset_ms": 0.0},
+            {"path": short_wav, "beat_start_ms": -50.0, "offset_ms": 0.0},
+        ],
+        total_duration_ms=1000,
+        output_wav=tmp_path / "eof_cache.wav",
+    )
+    assert len(decode_calls) == 1
+
+    # Negative start_idx on long 1.2s clip fills full 1.0s bus without clipping tail short.
+    neg_out = sfx_bus.mix_sfx_bus(
+        [{"path": long_wav, "beat_start_ms": -100.0, "offset_ms": 0.0}],
+        total_duration_ms=1000,
+        output_wav=tmp_path / "neg_start.wav",
+    )
+    _ft, _ch, _sr, neg_samples = _read_float32_wav_samples(neg_out)
+    assert len(neg_samples) == 48000
+    assert max(abs(l_v) for l_v, _r_v in neg_samples[-480:]) > 0.05
+
+    # Order-independent fade-out: [late, early] vs [early, late] agree within float32 ULP!
+    out_late_first = sfx_bus.mix_sfx_bus(
+        [
+            {"path": long_wav, "beat_start_ms": 800.0, "offset_ms": 0.0},
+            {"path": long_wav, "beat_start_ms": 0.0, "offset_ms": 0.0},
+        ],
+        total_duration_ms=1000,
+        output_wav=tmp_path / "order_a.wav",
+    )
+    out_early_first = sfx_bus.mix_sfx_bus(
+        [
+            {"path": long_wav, "beat_start_ms": 0.0, "offset_ms": 0.0},
+            {"path": long_wav, "beat_start_ms": 800.0, "offset_ms": 0.0},
+        ],
+        total_duration_ms=1000,
+        output_wav=tmp_path / "order_b.wav",
+    )
+    _ft_a, _ch_a, _sr_a, samp_a = _read_float32_wav_samples(out_late_first)
+    _ft_b, _ch_b, _sr_b, samp_b = _read_float32_wav_samples(out_early_first)
+    assert len(samp_a) == len(samp_b) == 48000
+    max_diff = max(
+        max(abs(a[0] - b[0]), abs(a[1] - b[1])) for a, b in zip(samp_a, samp_b, strict=True)
+    )
+    assert max_diff < 1e-6
+
+
+@pytest.mark.asyncio
+async def test_oauth_refresh_rejects_non_dict_and_non_string_access_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
+
+    monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_ELEVENLABS_API_KEY", raising=False)
+
+    oauth_path = tmp_path / "oauth.json"
+    for bad_payload in (["not-an-object"], {"access_token": True}, {"access_token": "   "}):
+        oauth_path.write_text(
+            json.dumps(
+                {
+                    "access_token": "expired",
+                    "refresh_token": "rt_123",
+                    "client_id": "cid_123",
+                    "token_endpoint": "https://api.elevenlabs.io/v1/oauth/token",
+                    "expires_at": int(time.time()) - 120,
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.chmod(oauth_path, 0o600)
+        provider = ElevenLabsRestVoiceProvider(
+            Settings(
+                env="test",
+                data_dir=tmp_path / "data",
+                assets_dir=tmp_path / "assets",
+                backups_dir=tmp_path / "backups",
+                elevenlabs_oauth_token_path=oauth_path,
+            )
+        )
+        transport = httpx.MockTransport(
+            lambda _req, p=bad_payload: httpx.Response(200, json=p)
+        )
+        with pytest.raises(ValueError, match="OAuth refresh"):
+            await provider._build_auth_headers(transport=transport)
+
+
+@pytest.mark.asyncio
+async def test_master_live_audio_raises_runtime_error_on_ffmpeg_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import (
+        AudioBlockSpec,
+        BeatSpec,
+        JobStage,
+        ProjectMeta,
+        ProjectSpecV1,
+    )
+    from persiancraft.core.plugins import PluginKind
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
+
+    voice_wav = tmp_path / "voice.wav"
+    _write_pcm16_sine_wav(voice_wav, duration_s=0.3)
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="fail_master", title="آزمون خطا"),
+        beats=[BeatSpec(id="b1", index=0, is_hook=True, display_text="تست", tts_text="تست")],
+    )
+    monkeypatch.setattr(runner_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        runner_mod.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 1, stdout="", stderr="boom"),
+    )
+    with pytest.raises(RuntimeError, match="FFmpeg audio mastering failed"):
+        runner_mod._master_live_audio_for_render(
+            spec,
+            [{"audio_path": str(voice_wav)}],
+            FfmpegTwoPassAudioMaster(),
+            [],
+            tmp_path / "render",
+            tmp_path / "render" / "master.m4a",
+        )
+
+    # Verify ModularPipelineRunner maps mastering failure -> audio_master_failed + FAILED step.
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+    monkeypatch.setattr(
+        render_plugin, "healthcheck", lambda: {"ok": True, "live_render_ready": True}
+    )
+    runner = runner_mod.ModularPipelineRunner(container)
+    wav_bytes = voice_wav.read_bytes()
+
+    def _synth_wav(_block: AudioBlockSpec) -> dict[str, Any]:
+        return {
+            "audio_bytes": wav_bytes,
+            "ext": "wav",
+            "alignment": {
+                "characters": list("تست"),
+                "character_start_times_seconds": [0.0, 0.1, 0.2],
+                "character_end_times_seconds": [0.1, 0.2, 0.3],
+            },
+        }
+
+    try:
+        container.db.upsert_project(
+            project_id=spec.project_meta.id,
+            title=spec.project_meta.title,
+            status=spec.project_meta.status.value,
+            spec_json=json.dumps(spec.model_dump(mode="json"), ensure_ascii=False),
+        )
+        with pytest.raises(runner_mod.PipelineExecutionError) as err_master:
+            await runner.run(
+                "fail_master",
+                runner_mod.PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=True,
+                    expected_max_credits=500,
+                    require_hero_approval=False,
+                    job_id="job_master_fail_01",
+                ),
+                synthesizer=_synth_wav,
+            )
+        assert err_master.value.status_code == 422
+        assert err_master.value.code == "audio_master_failed"
+        steps = {s["step_key"]: s for s in container.db.get_job_steps("job_master_fail_01")}
+        assert steps["render"]["stage"] == JobStage.FAILED.value
+    finally:
+        await container.aclose()

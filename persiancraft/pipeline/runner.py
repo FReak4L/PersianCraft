@@ -441,6 +441,11 @@ def _build_timed_render_beats(
 
 
 def _infer_pcm_sample_rate(artifact: dict[str, Any], spec: ProjectSpecV1) -> int:
+    raw_sr = artifact.get("sample_rate_hz")
+    if isinstance(raw_sr, (int, float)) and not isinstance(raw_sr, bool):
+        sr = int(raw_sr)
+        if 8000 <= sr <= 96000:
+            return sr
     for raw_fmt in (
         artifact.get("output_format"),
         spec.extensions.get("output_format"),
@@ -452,6 +457,50 @@ def _infer_pcm_sample_rate(artifact: dict[str, Any], spec: ProjectSpecV1) -> int
                 if 8000 <= rate <= 96000:
                     return rate
     return 24000
+
+
+def _infer_pcm_channels(artifact: dict[str, Any]) -> int:
+    raw_ch = artifact.get("channels")
+    if isinstance(raw_ch, (int, float)) and not isinstance(raw_ch, bool):
+        ch = int(raw_ch)
+        if ch in (1, 2):
+            return ch
+    return 1
+
+
+def _any_decodable_audio(audio_files: Sequence[Path], ffmpeg_bin: str) -> bool:
+    """Return True if at least one file contains decodable audio samples (vs mock test bytes)."""
+    for path in audio_files:
+        if path.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(path), "rb") as wf:
+                    if wf.getnframes() > 0 and wf.getnchannels() > 0:
+                        return True
+            except (wave.Error, EOFError, OSError):
+                continue
+        try:
+            probe = subprocess.run(  # noqa: S603
+                [
+                    ffmpeg_bin,
+                    "-v",
+                    "error",
+                    "-i",
+                    str(path),
+                    "-t",
+                    "0.05",
+                    "-f",
+                    "s16le",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                check=False,
+                timeout=15,
+            )
+            if probe.returncode == 0 and len(probe.stdout) > 0:
+                return True
+        except (subprocess.TimeoutExpired, OSError):
+            return True
+    return False
 
 
 def _wrap_raw_pcm_to_wav(
@@ -592,6 +641,7 @@ def _master_live_audio_for_render(
                 candidate,
                 render_dir / f"voice_block_{idx}_pcm.wav",
                 sample_rate=_infer_pcm_sample_rate(artifact, spec),
+                channels=_infer_pcm_channels(artifact),
             )
             if wrapped is not None:
                 audio_files.append(wrapped)
@@ -644,7 +694,12 @@ def _master_live_audio_for_render(
             timeout=120,
         )
         if concat_res.returncode != 0 or not concat_wav.is_file() or concat_wav.stat().st_size <= 0:
-            return None, False
+            if not _any_decodable_audio(audio_files, ffmpeg_bin):
+                return None, False
+            err_tail = redact_secrets((concat_res.stderr or "").strip()[-300:])
+            raise RuntimeError(
+                f"FFmpeg voice concatenation failed (rc={concat_res.returncode}): {err_tail}"
+            )
         voice_input = concat_wav
 
     bgm_path: Path | None = None
@@ -801,6 +856,16 @@ def _master_live_audio_for_render(
             and master_audio_path.stat().st_size > 0
         ):
             return _pad_mastered_audio_if_short(master_audio_path, ffmpeg_bin, min_duration_s)
+        if (
+            bgm_path is None
+            and sfx_path is None
+            and not _any_decodable_audio(audio_files, ffmpeg_bin)
+        ):
+            return None, False
+        err_tail = redact_secrets((master_res.stderr or "").strip()[-300:])
+        raise RuntimeError(
+            f"FFmpeg audio mastering failed (rc={master_res.returncode}): {err_tail}"
+        )
 
     return None, False
 
@@ -1898,13 +1963,13 @@ class ModularPipelineRunner:
                 }
                 if cached_req_id:
                     hit_artifact["request_id"] = cached_req_id
-                cached_out_fmt = (
-                    str(cached_meta.get("output_format") or "").strip()
-                    if isinstance(cached_meta, dict)
-                    else ""
-                )
-                if cached_out_fmt:
-                    hit_artifact["output_format"] = cached_out_fmt
+                if isinstance(cached_meta, dict):
+                    cached_out_fmt = str(cached_meta.get("output_format") or "").strip()
+                    if cached_out_fmt:
+                        hit_artifact["output_format"] = cached_out_fmt
+                    for passthrough_key in ("sample_rate_hz", "channels"):
+                        if cached_meta.get(passthrough_key) is not None:
+                            hit_artifact[passthrough_key] = cached_meta[passthrough_key]
                 return hit_artifact, True, 0
 
             if ctx.opts.dry_run:
@@ -2230,6 +2295,9 @@ class ModularPipelineRunner:
                 committed_artifact["request_id"] = req_id
             if resolved_out_fmt:
                 committed_artifact["output_format"] = resolved_out_fmt
+            for passthrough_key in ("sample_rate_hz", "channels"):
+                if extra_meta.get(passthrough_key) is not None:
+                    committed_artifact[passthrough_key] = extra_meta[passthrough_key]
             return committed_artifact, False, actual_credits
 
     async def _run_lint_and_preflight_phase(self, ctx: _RunContext) -> _PreflightState:
@@ -2947,7 +3015,7 @@ class ModularPipelineRunner:
                         JobStage.FAILED,
                         "render_failed",
                         {
-                            "stage": "audio_master",
+                            "failed_phase": "audio_master",
                             "error_type": type(exc).__name__,
                             "error": str(exc),
                         },
