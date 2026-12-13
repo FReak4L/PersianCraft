@@ -203,6 +203,30 @@ async def test_approval_requires_studio_contact_sheet_and_never_spends(
             expected_max_credits=500,
         )
         assert foreign["error"]["code"] == "contact_sheet_required"
+
+        # Contact-sheet guard rejects empty image files and non-image suffixes inside studio roots
+        studio_renders = container.settings.resolved_data_dir() / "renders" / "agent_gate"
+        studio_renders.mkdir(parents=True, exist_ok=True)
+        empty_sheet = studio_renders / "empty.jpg"
+        empty_sheet.write_bytes(b"")
+        res_empty = await toolset.approve_and_render(
+            "agent_gate",
+            approve_hero=True,
+            contact_sheet_path=str(empty_sheet),
+            expected_max_credits=500,
+        )
+        assert res_empty["error"]["code"] == "contact_sheet_required"
+
+        bad_suffix = studio_renders / "not_an_image.json"
+        bad_suffix.write_text('{"x": 1}', encoding="utf-8")
+        res_suffix = await toolset.approve_and_render(
+            "agent_gate",
+            approve_hero=True,
+            contact_sheet_path=str(bad_suffix),
+            expected_max_credits=500,
+        )
+        assert res_suffix["error"]["code"] == "contact_sheet_required"
+
         assert synth_calls == []
         assert container.ledger.daily_spent_or_reserved() == 0
 

@@ -447,13 +447,13 @@ def test_cli_releases_reservation_on_base_exception(
     assert container.ledger.daily_spent_or_reserved() == 0
 
 
-def test_cas_put_atomic_unlinks_on_db_error_and_gc_tmp_sweep_and_lru_cap(
+def test_cas_put_atomic_preserves_promoted_blob_on_db_error_and_gc_tmp_sweep_and_lru_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db = Database(tmp_path / "data" / "cas.db")
     cas = ContentAddressableStore(tmp_path / "assets" / "cas", db)
 
-    # 1. DB upsert failure cleans up newly written shard files
+    # 1. DB upsert failure NEVER unlinks already-promoted content-addressed shard files
     key_fail = "e" * 64
 
     def _boom(**_kwargs: Any) -> dict[str, Any]:
@@ -463,7 +463,9 @@ def test_cas_put_atomic_unlinks_on_db_error_and_gc_tmp_sweep_and_lru_cap(
     with pytest.raises(RuntimeError, match="disk full db error"):
         cas.put_atomic(key_fail, b"fLaC_orphan", {}, {}, ext="flac", pinned=False)
     shard = cas._shard_dir(key_fail)
-    assert list(shard.glob(f"{key_fail}.*")) == []
+    assert (shard / f"{key_fail}.flac").is_file()
+    assert list(shard.glob(".tmp_*")) == []
+    assert db.get_media_blob(key_fail) is None
     monkeypatch.undo()
 
     # 2. Stale .tmp_* (> 1h) swept while fresh .tmp_* survives
@@ -832,14 +834,16 @@ def test_plugin_commercial_safe_guard_rules_file_traversal_and_prod_docs_disable
 
 
 def test_deploy_systemd_render_and_caddyfile_hardening() -> None:
-    render_unit = (REPO_ROOT / "deploy" / "persiancraft-render.service").read_text(encoding="utf-8")
+    render_unit = (REPO_ROOT / "deploy" / "persiancraft-render@.service").read_text(
+        encoding="utf-8"
+    )
     assert "SystemCallErrorNumber=EPERM" in render_unit
     assert "SystemCallFilter=@system-service" in render_unit
     deny_line = "SystemCallFilter=~@privileged @mount @raw-io @reboot @swap"
-    allow_chroot = "SystemCallFilter=chroot"
+    allow_userns = "SystemCallFilter=chroot pivot_root unshare setns mount umount2"
     assert deny_line in render_unit
-    assert allow_chroot in render_unit
-    assert render_unit.index(allow_chroot) > render_unit.index(deny_line)
+    assert allow_userns in render_unit
+    assert render_unit.index(allow_userns) > render_unit.index(deny_line)
     assert "ProtectProc=invisible" in render_unit
     assert "InaccessiblePaths=-/opt/persiancraft/.env" in render_unit
 

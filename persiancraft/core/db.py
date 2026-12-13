@@ -16,7 +16,7 @@ from typing import Any
 
 from persiancraft.core.security import redact_value
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class ProjectRevisionConflictError(Exception):
@@ -169,9 +169,34 @@ CREATE INDEX IF NOT EXISTS idx_disclosure_records_updated
     ON disclosure_records(updated_at);
 """
 
+_V3_MIGRATION_SQL = """
+UPDATE credit_ledger
+SET provider = 'video_gen:' || lower(trim(substr(trim(provider), 11)))
+WHERE lower(trim(provider)) GLOB 'video_gen:*'
+  AND provider != ('video_gen:' || lower(trim(substr(trim(provider), 11))));
+
+CREATE INDEX IF NOT EXISTS idx_job_steps_stage_updated
+    ON job_steps(stage, updated_at, job_id, step_key);
+
+CREATE INDEX IF NOT EXISTS idx_job_steps_job_stage
+    ON job_steps(job_id, stage);
+
+CREATE INDEX IF NOT EXISTS idx_credit_ledger_unknown_updated
+    ON credit_ledger(status, updated_at)
+    WHERE status = 'UNKNOWN_OUTCOME';
+
+CREATE INDEX IF NOT EXISTS idx_credit_ledger_reserved_created
+    ON credit_ledger(status, created_at)
+    WHERE status = 'RESERVED';
+
+CREATE INDEX IF NOT EXISTS idx_credit_ledger_proj_status_provider_cov
+    ON credit_ledger(project_id, status, provider, created_at, est_credits, actual_credits);
+"""
+
 _MIGRATIONS: tuple[tuple[int, str, str], ...] = (
     (1, "v1_initial_schema", _V1_MIGRATION_SQL),
     (2, "v2_disclosure_records", _V2_MIGRATION_SQL),
+    (3, "v3_ledger_and_job_indexes", _V3_MIGRATION_SQL),
 )
 
 _COMPOSITE_INDEX_SQL = """
@@ -292,18 +317,38 @@ def _safe_close_conn(conn: sqlite3.Connection) -> None:
 
 
 class _ThreadConnHolder:
-    """Thread-local owner of a SQLite connection with automatic close on thread retirement."""
+    """Thread-local owner of a SQLite connection with per-holder RLock and GC finalizer."""
 
-    __slots__ = ("__weakref__", "_finalizer", "conn", "lock")
+    __slots__ = (
+        "__weakref__",
+        "_finalizer",
+        "active_depth",
+        "closed",
+        "conn",
+        "gen",
+        "lock",
+        "sp_depth",
+        "tx_immediate",
+    )
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, gen: int = 0) -> None:
         self.conn = conn
+        self.gen = gen
         self.lock = threading.RLock()
+        self.closed = False
+        self.active_depth = 0
+        self.tx_immediate: bool | None = None
+        self.sp_depth = 0
         self._finalizer = weakref.finalize(self, _safe_close_conn, conn)
 
     def close(self) -> None:
-        """Close the owned connection eagerly and detach its GC finalizer (idempotent)."""
+        """Close the owned connection eagerly under lock and detach GC finalizer (idempotent)."""
         with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.tx_immediate = None
+            self.sp_depth = 0
             if self._finalizer.detach() is not None:
                 _safe_close_conn(self.conn)
 
@@ -323,15 +368,15 @@ class Database:
 
     def _init_wal_mode(self) -> None:
         """Enable WAL journal mode once during initialization (persisted in DB header)."""
-        conn = self._get_thread_conn()
-        conn.execute("PRAGMA journal_mode=WAL;")
+        with self.read_connection() as conn:
+            conn.execute("PRAGMA journal_mode=WAL;")
 
     def connect(self) -> sqlite3.Connection:
-        """Open a fresh configured SQLite connection in explicit-transaction mode."""
+        """Open a fresh configured SQLite connection in Python 3.12+ autocommit=True mode."""
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=5.0,
-            isolation_level=None,
+            autocommit=True,
             check_same_thread=False,
         )
         conn.row_factory = sqlite3.Row
@@ -345,29 +390,30 @@ class Database:
         return conn
 
     def _get_thread_holder(self) -> _ThreadConnHolder:
-        """Return this thread's persistent SQLite holder, reopening transparently if closed."""
+        """Return this thread's persistent connection holder, reopening transparently if closed."""
         holder: _ThreadConnHolder | None = getattr(self._local, "holder", None)
-        if holder is not None and getattr(self._local, "gen", -1) == self._conn_gen:
-            with holder.lock:
+        if holder is not None:
+            if holder.active_depth > 0:
+                return holder
+            if not holder.closed and holder.gen == self._conn_gen:
                 try:
-                    _ = holder.conn.in_transaction
-                    return holder
+                    with holder.lock:
+                        if not holder.closed and holder.gen == self._conn_gen:
+                            _ = holder.conn.in_transaction
+                            return holder
                 except sqlite3.ProgrammingError:
                     pass
-
-        if holder is not None:
             with self._conns_lock:
                 self._live_holders.discard(holder)
             holder.close()
             self._local.holder = None
 
         new_conn = self.connect()
-        new_holder = _ThreadConnHolder(new_conn)
         with self._conns_lock:
-            self._live_holders.add(new_holder)
             gen = self._conn_gen
+            new_holder = _ThreadConnHolder(new_conn, gen=gen)
+            self._live_holders.add(new_holder)
         self._local.holder = new_holder
-        self._local.gen = gen
         return new_holder
 
     def _get_thread_conn(self) -> sqlite3.Connection:
@@ -375,56 +421,47 @@ class Database:
         return self._get_thread_holder().conn
 
     @contextmanager
-    def _locked_thread_conn(self) -> Generator[sqlite3.Connection]:
-        """Acquire this thread's live SQLite connection while holding its per-holder RLock."""
-        depth = int(getattr(self._local, "lock_depth", 0))
-        if depth > 0:
-            active_holder: _ThreadConnHolder | None = getattr(self._local, "holder", None)
-            if active_holder is not None:
-                with active_holder.lock:
-                    self._local.lock_depth = depth + 1
-                    try:
-                        yield active_holder.conn
-                    finally:
-                        self._local.lock_depth = depth
-                return
-
+    def _locked_thread_holder(self) -> Generator[_ThreadConnHolder]:
         while True:
             holder = self._get_thread_holder()
             with holder.lock:
+                if holder.active_depth == 0:
+                    if holder.closed or holder.gen != self._conn_gen:
+                        continue
+                    try:
+                        _ = holder.conn.in_transaction
+                    except sqlite3.ProgrammingError:
+                        continue
+                holder.active_depth += 1
                 try:
-                    _ = holder.conn.in_transaction
-                except sqlite3.ProgrammingError:
-                    continue
-                self._local.lock_depth = depth + 1
-                try:
-                    yield holder.conn
+                    yield holder
                 finally:
-                    self._local.lock_depth = depth
+                    holder.active_depth -= 1
                 return
 
     @contextmanager
     def read_connection(self) -> Generator[sqlite3.Connection]:
-        """Yield the thread-local SQLite connection without closing it."""
-        with self._locked_thread_conn() as conn:
+        """Yield the thread-local SQLite connection held under its per-holder RLock."""
+        with self._locked_thread_holder() as holder:
+            conn = holder.conn
             was_in_tx = conn.in_transaction
             try:
                 yield conn
-            except Exception:
+            except BaseException:
                 if not was_in_tx and conn.in_transaction:
                     with suppress(sqlite3.Error):
                         conn.execute("ROLLBACK")
                 raise
 
     def close_all(self) -> None:
-        """Close all tracked thread-local SQLite connections cleanly (idempotent)."""
+        """Close all tracked thread-local SQLite connections cleanly under per-holder RLock."""
         with self._conns_lock:
             self._conn_gen += 1
             holders = list(self._live_holders)
             self._live_holders.clear()
         local_holder: _ThreadConnHolder | None = getattr(self._local, "holder", None)
-        self._local.holder = None
-        self._local.gen = -1
+        if local_holder is not None and local_holder.active_depth == 0:
+            self._local.holder = None
         for holder in holders:
             holder.close()
         if local_holder is not None:
@@ -433,33 +470,41 @@ class Database:
     @contextmanager
     def transaction(self, *, immediate: bool = False) -> Generator[sqlite3.Connection]:
         """Context manager executing SQL inside a DEFERRED/IMMEDIATE transaction (or SAVEPOINT)."""
-        with self._locked_thread_conn() as conn:
+        with self._locked_thread_holder() as holder:
+            conn = holder.conn
             if conn.in_transaction:
-                sp_depth = int(getattr(self._local, "sp_depth", 0)) + 1
-                self._local.sp_depth = sp_depth
+                if immediate and holder.tx_immediate is not True:
+                    raise sqlite3.OperationalError(
+                        "Cannot nest BEGIN IMMEDIATE inside an active DEFERRED transaction"
+                    )
+                sp_depth = holder.sp_depth + 1
+                holder.sp_depth = sp_depth
                 sp_name = f"pc_sp_{sp_depth}"
                 conn.execute(f"SAVEPOINT {sp_name}")
                 try:
                     yield conn
                     conn.execute(f"RELEASE SAVEPOINT {sp_name}")
-                except Exception:
+                except BaseException:
                     with suppress(sqlite3.Error):
                         conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
                         conn.execute(f"RELEASE SAVEPOINT {sp_name}")
                     raise
                 finally:
-                    self._local.sp_depth = sp_depth - 1
+                    holder.sp_depth = sp_depth - 1
                 return
 
             conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+            holder.tx_immediate = immediate
             try:
                 yield conn
                 conn.execute("COMMIT")
-            except Exception:
+            except BaseException:
                 if conn.in_transaction:
                     with suppress(sqlite3.Error):
                         conn.execute("ROLLBACK")
                 raise
+            finally:
+                holder.tx_immediate = None
 
     @staticmethod
     def _ensure_schema_migrations_table(conn: sqlite3.Connection) -> None:
@@ -613,9 +658,13 @@ class Database:
                 external_video_id = COALESCE(
                     excluded.external_video_id, disclosure_records.external_video_id
                 ),
-                submitted_at = COALESCE(
-                    excluded.submitted_at, disclosure_records.submitted_at
-                ),
+                submitted_at = CASE
+                    WHEN excluded.submitted_at IS NOT NULL THEN excluded.submitted_at
+                    WHEN excluded.external_video_id IS NOT NULL
+                        AND excluded.external_video_id IS NOT disclosure_records.external_video_id
+                    THEN NULL
+                    ELSE disclosure_records.submitted_at
+                END,
                 updated_at = excluded.updated_at
             """
 
@@ -692,9 +741,13 @@ class Database:
                 external_video_id = COALESCE(
                     excluded.external_video_id, disclosure_records.external_video_id
                 ),
-                submitted_at = COALESCE(
-                    excluded.submitted_at, disclosure_records.submitted_at
-                ),
+                submitted_at = CASE
+                    WHEN excluded.submitted_at IS NOT NULL THEN excluded.submitted_at
+                    WHEN excluded.external_video_id IS NOT NULL
+                        AND excluded.external_video_id IS NOT disclosure_records.external_video_id
+                    THEN NULL
+                    ELSE disclosure_records.submitted_at
+                END,
                 updated_at = excluded.updated_at
         """
         record = self._upsert_and_fetch(
@@ -849,8 +902,15 @@ class Database:
                 )
             now_dt = datetime.now(UTC)
             now = now_dt.isoformat()
-            if live_updated_at == now:
-                now = (now_dt + timedelta(microseconds=1)).isoformat()
+            if live_updated_at is not None and now <= live_updated_at:
+                try:
+                    live_dt = datetime.fromisoformat(live_updated_at)
+                    if live_dt.tzinfo is None:
+                        live_dt = live_dt.replace(tzinfo=UTC)
+                    base_dt = max(now_dt, live_dt)
+                except ValueError:
+                    base_dt = now_dt
+                now = (base_dt + timedelta(microseconds=1)).isoformat()
             title, status, spec_json, brand_kit_id, ad_campaign_id = updater(live_row, now)
             conn.execute(
                 """
@@ -1277,17 +1337,21 @@ class Database:
                 (nonce, float(expires_at)),
             )
 
-    def is_token_revoked(self, nonce: str, now: float | None = None) -> bool:
-        """Return True iff `nonce` is revoked and has not expired at `now`."""
+    def get_revoked_token_expiry(self, nonce: str, now_ts: float | None = None) -> float | None:
+        """Return persisted `expires_at` iff `nonce` is revoked and unexpired at `now_ts`."""
         if not nonce:
-            return False
-        ts = time.time() if now is None else float(now)
+            return None
+        ts = time.time() if now_ts is None else float(now_ts)
         with self.read_connection() as conn:
             row = conn.execute(
-                "SELECT 1 FROM revoked_tokens WHERE nonce = ? AND expires_at > ?",
+                "SELECT expires_at FROM revoked_tokens WHERE nonce = ? AND expires_at > ?",
                 (nonce, ts),
             ).fetchone()
-            return row is not None
+            return float(row["expires_at"]) if row is not None else None
+
+    def is_token_revoked(self, nonce: str, now: float | None = None) -> bool:
+        """Return True iff `nonce` is revoked and has not expired at `now`."""
+        return self.get_revoked_token_expiry(nonce, now) is not None
 
     def prune_revoked_tokens(self, now: float | None = None) -> int:
         """Delete expired rows from revoked_tokens and return the number deleted."""

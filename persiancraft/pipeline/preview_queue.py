@@ -33,7 +33,11 @@ from persiancraft.core.container import (
     ProjectNotFoundError,
     StudioContainer,
 )
-from persiancraft.core.domain import AspectRatio, ProjectSpecV1
+from persiancraft.core.domain import (
+    AspectRatio,
+    ProjectSpecV1,
+    validate_stored_project_json,
+)
 from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.pipeline.runner import ModularPipelineRunner, PipelineExecutionError
 from persiancraft.providers.render.cdp_ffmpeg import compute_beat_midpoint_timestamps
@@ -608,16 +612,23 @@ def plan_contact_sheet_timestamps(
     raw_comp_graph = bundle_payload.get("composition_graph")
     raw_graph = bundle_payload.get("graph")
     raw_canvas = bundle_payload.get("canvas")
-    graph_sources = [
-        g
-        for g in (raw_comp_graph, raw_graph, raw_canvas, bundle_payload)
-        if isinstance(g, dict)
-    ]
-    total_ms = next(
-        (g.get("total_duration_ms") for g in graph_sources if g.get("total_duration_ms")),
-        None,
-    )
-    raw_fps = next((val for g in graph_sources if (val := g.get("fps"))), None)
+    if isinstance(raw_comp_graph, dict) and raw_comp_graph:
+        effective_graph: dict[str, Any] = raw_comp_graph
+        total_ms = effective_graph.get("total_duration_ms") or None
+    elif isinstance(raw_graph, dict) and raw_graph:
+        effective_graph = raw_graph
+        total_ms = effective_graph.get("total_duration_ms") or None
+    elif isinstance(raw_canvas, dict) and raw_canvas:
+        effective_graph = raw_canvas
+        total_ms = (
+            effective_graph.get("total_duration_ms")
+            or bundle_payload.get("total_duration_ms")
+            or None
+        )
+    else:
+        effective_graph = bundle_payload
+        total_ms = effective_graph.get("total_duration_ms") or None
+    raw_fps = effective_graph.get("fps")
     fps = int(raw_fps) if raw_fps else 60
     return compute_beat_midpoint_timestamps(
         bundle_payload.get("beats"),
@@ -1129,7 +1140,7 @@ class PreviewQueueWorker:
             if expected_spec_digest is not None:
                 raise ProjectNotFoundError(project_id)
         else:
-            current_spec = ProjectSpecV1.model_validate_json(project_row["spec_json"])
+            current_spec = validate_stored_project_json(project_row["spec_json"])
             current_spec_digest = compute_project_revision_digest(current_spec)
             if expected_spec_digest is not None and current_spec_digest != expected_spec_digest:
                 raise PreviewQueueError(

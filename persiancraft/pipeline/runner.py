@@ -43,6 +43,7 @@ from persiancraft.core.domain import (
     AdCampaignSpec,
     AnchorPosition,
     AudioBlockSpec,
+    BeatSpec,
     BrandKitSpec,
     CompositionGraphV1,
     JobStage,
@@ -56,6 +57,8 @@ from persiancraft.core.domain import (
     TimeWindowMs,
     WordTimelineV1,
     WordTiming,
+    validate_stored_project_dict,
+    validate_stored_project_json,
 )
 from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernorError
 from persiancraft.core.hooks import HookEvent
@@ -547,17 +550,10 @@ def _wrap_raw_pcm_to_wav(
     return dest_wav
 
 
-def _pad_mastered_audio_if_short(
-    master_audio_path: Path,
-    ffmpeg_bin: str,
-    min_duration_s: float | None,
-) -> tuple[Path, bool]:
-    """Pad mastered audio to `min_duration_s` if shorter; fall back to non-stream-copy if unsure."""
-    if min_duration_s is None or min_duration_s <= 0:
-        return master_audio_path, True
-    ffprobe_bin = shutil.which("ffprobe")
-    if ffprobe_bin is None:
-        return master_audio_path, False
+def _probe_audio_duration_s(audio_path: Path, ffprobe_bin: str | None) -> float | None:
+    """Return finite positive audio duration in seconds via ffprobe, or None on error."""
+    if not ffprobe_bin:
+        return None
     try:
         probe_res = subprocess.run(  # noqa: S603
             [
@@ -568,7 +564,7 @@ def _pad_mastered_audio_if_short(
                 "format=duration",
                 "-of",
                 "default=noprint_wrappers=1:nokey=1",
-                str(master_audio_path),
+                str(audio_path),
             ],
             capture_output=True,
             text=True,
@@ -577,11 +573,35 @@ def _pad_mastered_audio_if_short(
         )
         probed_dur = float((probe_res.stdout or "").strip())
     except (subprocess.TimeoutExpired, OSError, ValueError):
-        return master_audio_path, False
+        return None
     if probe_res.returncode != 0 or not math.isfinite(probed_dur) or probed_dur <= 0:
+        return None
+    return probed_dur
+
+
+def _pad_mastered_audio_if_short(
+    master_audio_path: Path,
+    ffmpeg_bin: str,
+    min_duration_s: float | None,
+    *,
+    master_meta: dict[str, Any] | None = None,
+    record_tail_pad: bool = False,
+) -> tuple[Path, bool]:
+    """Pad mastered audio to `min_duration_s` if shorter; fall back to non-stream-copy if unsure."""
+    if min_duration_s is None or min_duration_s <= 0:
+        return master_audio_path, True
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin is None:
+        return master_audio_path, False
+    probed_dur = _probe_audio_duration_s(master_audio_path, ffprobe_bin)
+    if probed_dur is None:
         return master_audio_path, False
     if probed_dur >= min_duration_s - 0.05:
         return master_audio_path, True
+    if record_tail_pad and master_meta is not None:
+        prev_tail = master_meta.get("allowed_tail_silence_from_s")
+        if prev_tail is None or probed_dur < float(prev_tail):
+            master_meta["allowed_tail_silence_from_s"] = round(probed_dur, 3)
 
     padded_path = master_audio_path.with_suffix(".padded.m4a")
     try:
@@ -637,6 +657,7 @@ def _master_live_audio_for_render(
     min_duration_s: float | None = None,
     assets_root: Path | None = None,
     timed_beats: Sequence[dict[str, Any]] | None = None,
+    master_meta: dict[str, Any] | None = None,
 ) -> tuple[Path | None, bool]:
     """Master existing on-disk audio blocks for live rendering, or return (None, False) cleanly."""
     raw_audio_entries: list[tuple[Path, dict[str, Any]]] = []
@@ -725,6 +746,8 @@ def _master_live_audio_for_render(
 
     bgm_path: Path | None = None
     sfx_path: Path | None = None
+    sfx_entries: list[dict[str, Any]] = []
+    bus_atempo = 1.0
     if assets_root is not None:
         vault = SfxVault(Path(assets_root) / "audio")
         raw_bgm_id = getattr(spec.audio_config, "bgm_id", None)
@@ -755,7 +778,6 @@ def _master_live_audio_for_render(
                     timed_by_id[tb_id] = (t_start, t_end)
                 timed_max_end_ms = max(timed_max_end_ms, t_end)
 
-        sfx_entries: list[dict[str, Any]] = []
         cursor_ms = 0
         for beat in spec.beats:
             beat_dur_ms = int(beat.target_duration_ms or 0)
@@ -877,7 +899,51 @@ def _master_live_audio_for_render(
             and master_audio_path.is_file()
             and master_audio_path.stat().st_size > 0
         ):
-            return _pad_mastered_audio_if_short(master_audio_path, ffmpeg_bin, min_duration_s)
+            if (
+                master_meta is not None
+                and bgm_path is None
+                and min_duration_s is not None
+                and float(min_duration_s) > 0.0
+            ):
+                ffprobe_bin = shutil.which("ffprobe")
+                voice_dur_s = _probe_audio_duration_s(voice_input, ffprobe_bin)
+                if voice_dur_s is not None:
+                    voice_atempo = (
+                        resolve_effective_post_atempo(
+                            getattr(spec.audio_config, "post_atempo", 1.0)
+                        )
+                        or 1.0
+                    )
+                    active_end_s = voice_dur_s / voice_atempo
+                    if sfx_entries:
+                        sfx_dur_cache: dict[Path, float | None] = {}
+                        cue_scale = 1.0 if timed_beats is not None else bus_atempo
+                        for cue_entry in sfx_entries:
+                            cue_file = Path(cue_entry["path"])
+                            if cue_file not in sfx_dur_cache:
+                                sfx_dur_cache[cue_file] = _probe_audio_duration_s(
+                                    cue_file, ffprobe_bin
+                                )
+                            cue_dur = sfx_dur_cache[cue_file] or 0.0
+                            cue_start = max(
+                                0.0,
+                                (
+                                    int(cue_entry["beat_start_ms"])
+                                    + int(cue_entry["offset_ms"])
+                                )
+                                / 1000.0
+                                / cue_scale,
+                            )
+                            active_end_s = max(active_end_s, cue_start + (cue_dur / cue_scale))
+                    if 0.0 < active_end_s < float(min_duration_s) - 0.05:
+                        master_meta["allowed_tail_silence_from_s"] = round(active_end_s, 3)
+            return _pad_mastered_audio_if_short(
+                master_audio_path,
+                ffmpeg_bin,
+                min_duration_s,
+                master_meta=master_meta,
+                record_tail_pad=bgm_path is None,
+            )
         if (
             bgm_path is None
             and sfx_path is None
@@ -1070,6 +1136,7 @@ _AMBIGUOUS_TTS_ERROR_CLASSES: frozenset[str] = frozenset(
         "TransportError",
         "StreamError",
         "DecodingError",
+        "ElevenLabsPostResponseError",
     }
 )
 
@@ -1563,6 +1630,38 @@ class ModularPipelineRunner:
         assets_root = self.container.settings.resolved_assets_dir()
         vault = SfxVault(assets_root / "audio")
 
+        async def _reject_audio_preflight(
+            code: str,
+            msg: str,
+            details: dict[str, Any],
+        ) -> None:
+            await self._checkpoint_stage(
+                ctx,
+                "audio_preflight",
+                JobStage.FAILED,
+                "audio_preflight_rejected",
+                {"reason": code, **details},
+            )
+            await self._checkpoint_stage(
+                ctx,
+                "finalize",
+                JobStage.FAILED,
+                "pipeline_failed",
+                {
+                    "dry_run": ctx.opts.dry_run,
+                    "qa_passed": False,
+                    "disclosure_persisted": False,
+                    "code": code,
+                    **details,
+                },
+            )
+            raise PipelineExecutionError(
+                msg,
+                status_code=422,
+                code=code,
+                details=details,
+            )
+
         raw_bgm_id = getattr(spec.audio_config, "bgm_id", None)
         if (
             isinstance(raw_bgm_id, str)
@@ -1573,42 +1672,29 @@ class ModularPipelineRunner:
             try:
                 resolved_bgm = await asyncio.to_thread(vault.resolve, clean_bgm, kind="bgm")
             except ValueError as exc:
-                await self._checkpoint_stage(
-                    ctx,
-                    "audio_preflight",
-                    JobStage.FAILED,
-                    "audio_preflight_rejected",
-                    {"reason": "invalid_audio_asset_id", "kind": "bgm", "asset_id": clean_bgm},
-                )
-                raise PipelineExecutionError(
+                await _reject_audio_preflight(
+                    "invalid_audio_asset_id",
                     str(exc),
-                    status_code=422,
-                    code="invalid_audio_asset_id",
-                    details={"kind": "bgm", "asset_id": clean_bgm},
-                ) from exc
+                    {"kind": "bgm", "asset_id": clean_bgm},
+                )
+                return
             if require_files and resolved_bgm is None:
                 msg = (
                     f"Requested bgm_id '{clean_bgm}' could not be resolved in local audio vault "
                     f"({assets_root / 'audio' / 'bgm'})"
                 )
-                await self._checkpoint_stage(
-                    ctx,
-                    "audio_preflight",
-                    JobStage.FAILED,
-                    "audio_preflight_rejected",
-                    {"reason": "missing_audio_asset", "kind": "bgm", "asset_id": clean_bgm},
-                )
-                raise PipelineExecutionError(
+                await _reject_audio_preflight(
+                    "missing_audio_asset",
                     msg,
-                    status_code=422,
-                    code="missing_audio_asset",
-                    details={"kind": "bgm", "asset_id": clean_bgm},
+                    {"kind": "bgm", "asset_id": clean_bgm},
                 )
 
-        all_beats = list(spec.beats)
+        # Validate SFX ID syntax across all declared beats (including hook variants),
+        # but require local files only for primary spec.beats that the render mixer consumes.
+        beat_checks: list[tuple[BeatSpec, bool]] = [(beat, True) for beat in spec.beats]
         for variant in spec.hook_variants:
-            all_beats.extend(variant)
-        for beat in all_beats:
+            beat_checks.extend((beat, False) for beat in variant)
+        for beat, will_mix in beat_checks:
             for cue in getattr(beat, "sfx_cues", None) or []:
                 raw_sfx_id = getattr(cue, "sfx_id", None)
                 if not isinstance(raw_sfx_id, str) or not raw_sfx_id.strip():
@@ -1617,46 +1703,21 @@ class ModularPipelineRunner:
                 try:
                     resolved_sfx = await asyncio.to_thread(vault.resolve, clean_sfx, kind="sfx")
                 except ValueError as exc:
-                    await self._checkpoint_stage(
-                        ctx,
-                        "audio_preflight",
-                        JobStage.FAILED,
-                        "audio_preflight_rejected",
-                        {
-                            "reason": "invalid_audio_asset_id",
-                            "kind": "sfx",
-                            "asset_id": clean_sfx,
-                            "beat_id": beat.id,
-                        },
-                    )
-                    raise PipelineExecutionError(
+                    await _reject_audio_preflight(
+                        "invalid_audio_asset_id",
                         str(exc),
-                        status_code=422,
-                        code="invalid_audio_asset_id",
-                        details={"kind": "sfx", "asset_id": clean_sfx, "beat_id": beat.id},
-                    ) from exc
-                if require_files and resolved_sfx is None:
+                        {"kind": "sfx", "asset_id": clean_sfx, "beat_id": beat.id},
+                    )
+                    return
+                if require_files and will_mix and resolved_sfx is None:
                     msg = (
                         f"Requested sfx_id '{clean_sfx}' on beat '{beat.id}' could not be "
                         f"resolved in local audio vault ({assets_root / 'audio' / 'sfx'})"
                     )
-                    await self._checkpoint_stage(
-                        ctx,
-                        "audio_preflight",
-                        JobStage.FAILED,
-                        "audio_preflight_rejected",
-                        {
-                            "reason": "missing_audio_asset",
-                            "kind": "sfx",
-                            "asset_id": clean_sfx,
-                            "beat_id": beat.id,
-                        },
-                    )
-                    raise PipelineExecutionError(
+                    await _reject_audio_preflight(
+                        "missing_audio_asset",
                         msg,
-                        status_code=422,
-                        code="missing_audio_asset",
-                        details={"kind": "sfx", "asset_id": clean_sfx, "beat_id": beat.id},
+                        {"kind": "sfx", "asset_id": clean_sfx, "beat_id": beat.id},
                     )
 
     def _validate_media_assets(self, spec: ProjectSpecV1) -> tuple[list[str], list[dict[str, Any]]]:
@@ -1988,9 +2049,13 @@ class ModularPipelineRunner:
                 raw_alignment=block_raw_alignment,
             )
 
+            raw_ws_token_beat_ids: list[str] = []
             ascii_token_beat_ids: list[str] = []
             ws_token_beat_ids: list[str] = []
             for b in block_beats:
+                for _tok in b.display_text.split():
+                    if _tok:
+                        raw_ws_token_beat_ids.append(b.id)
                 stripped_b, _ = strip_audio_tags(b.display_text)
                 norm_b = normalize_persian(stripped_b)
                 for _tok in _ASCII_WS_RE.split(norm_b):
@@ -2031,6 +2096,8 @@ class ModularPipelineRunner:
                     token_beat_ids = (
                         ascii_token_beat_ids if has_nbsp_in_tokens else ws_token_beat_ids
                     )
+            elif len(raw_ws_token_beat_ids) == len(block_timeline.words):
+                token_beat_ids = raw_ws_token_beat_ids
             elif len(ws_token_beat_ids) == len(block_timeline.words):
                 token_beat_ids = ws_token_beat_ids
             elif len(ascii_token_beat_ids) == len(block_timeline.words):
@@ -2040,7 +2107,7 @@ class ModularPipelineRunner:
                     _NBSP_SPACE_RE.search(w.display_word) for w in block_timeline.words
                 )
                 token_beat_ids = (
-                    ascii_token_beat_ids if has_nbsp_in_words else ws_token_beat_ids
+                    ascii_token_beat_ids if has_nbsp_in_words else raw_ws_token_beat_ids
                 )
             default_speaker = block_beats[0].speaker_id if block_beats else "narrator"
 
@@ -2404,6 +2471,7 @@ class ModularPipelineRunner:
             committed = False
             marked_unknown = False
             actual_credits = block_est
+            reported_credits: int | None = None
 
             try:
                 if cancel_event is not None and cancel_event.is_set():
@@ -2506,6 +2574,7 @@ class ModularPipelineRunner:
                                 raw_output, default_credits=block_est, default_ext=default_ext
                             )
                         )
+                        reported_credits = actual_credits
                         raw_out_fmt = (
                             raw_output.get("output_format")
                             if isinstance(raw_output, dict)
@@ -2612,6 +2681,7 @@ class ModularPipelineRunner:
                                         self.container.ledger.mark_unknown_outcome,
                                         reservation_id,
                                         reason=reason,
+                                        reported_credits=reported_credits,
                                     )
                                     marked_unknown = True
                             else:
@@ -2650,7 +2720,10 @@ class ModularPipelineRunner:
                         0,
                         ctx.reserved_or_committed_credits + (actual_credits - budget_claimed),
                     )
-                elif not marked_unknown:
+                elif marked_unknown:
+                    if reported_credits is not None and reported_credits > budget_claimed:
+                        ctx.reserved_or_committed_credits += reported_credits - budget_claimed
+                else:
                     ctx.reserved_or_committed_credits = max(
                         0,
                         ctx.reserved_or_committed_credits - budget_claimed,
@@ -2971,9 +3044,32 @@ class ModularPipelineRunner:
         )
 
         # Contract 4 (pre-TTS): Validate media assets BEFORE paid cloud TTS.
-        media_plugins_used, media_validations = await asyncio.to_thread(
-            self._validate_media_assets, spec
-        )
+        try:
+            media_plugins_used, media_validations = await asyncio.to_thread(
+                self._validate_media_assets, spec
+            )
+        except PolicyViolationError as exc:
+            await self._checkpoint_stage(
+                ctx,
+                "media_ready",
+                JobStage.FAILED,
+                "policy_violation_rejected",
+                {"reason": exc.code, **exc.details},
+            )
+            await self._checkpoint_stage(
+                ctx,
+                "finalize",
+                JobStage.FAILED,
+                "pipeline_failed",
+                {
+                    "dry_run": ctx.opts.dry_run,
+                    "qa_passed": False,
+                    "disclosure_persisted": False,
+                    "code": exc.code,
+                    **exc.details,
+                },
+            )
+            raise
         invalid_media = [item for item in media_validations if item.get("valid") is False]
         if invalid_media:
             await self._checkpoint_stage(
@@ -3366,6 +3462,7 @@ class ModularPipelineRunner:
                 "output_bytes": 0,
             }
             media_qa_unverified = False
+            media_qa_verified = False
 
             has_video_plate_eff = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
             render_bundle: dict[str, Any] = {
@@ -3418,6 +3515,7 @@ class ModularPipelineRunner:
             )
 
             render_checkpointed = False
+            master_audio_meta: dict[str, Any] = {}
             if not ctx.opts.dry_run and ctx.opts.execute_render and qa_passed:
                 await asyncio.to_thread(ctx.render_dir.mkdir, parents=True, exist_ok=True)
                 try:
@@ -3432,6 +3530,7 @@ class ModularPipelineRunner:
                         min_duration_s=total_frames / float(composition_graph.fps),
                         assets_root=self.container.settings.resolved_assets_dir(),
                         timed_beats=render_bundle.get("beats"),
+                        master_meta=master_audio_meta,
                     )
                 except Exception as exc:
                     await self._checkpoint_stage(
@@ -3595,6 +3694,9 @@ class ModularPipelineRunner:
                             require_audio=bool(
                                 effective_audio_path is not None or tts_state.block_artifacts
                             ),
+                            allowed_tail_silence_from_s=master_audio_meta.get(
+                                "allowed_tail_silence_from_s"
+                            ),
                         ),
                         spec_sha256=hashlib.sha256(
                             effective_spec.model_dump_json().encode("utf-8")
@@ -3685,6 +3787,7 @@ class ModularPipelineRunner:
                             code="media_qa_failed",
                             details=fail_details,
                         )
+                    media_qa_verified = True
                     await self._checkpoint_stage(
                         ctx,
                         "media_qa",
@@ -3764,7 +3867,10 @@ class ModularPipelineRunner:
             stage=JobStage.MASTERED,
         )
 
-        if media_qa_unverified:
+        live_render_qa_ok = (not ctx.opts.execute_render) or media_qa_verified
+        if media_qa_unverified or (
+            not ctx.opts.dry_run and ctx.opts.execute_render and qa_passed and not media_qa_verified
+        ):
             final_stage = JobStage.RENDERED
         elif not qa_passed:
             final_stage = JobStage.FAILED
@@ -3776,7 +3882,10 @@ class ModularPipelineRunner:
         # Persist write-only YouTube/C2PA/EU Art. 50 disclosure state atomically with finalize
         # step on live export only, recording c2pa_applied only when actual embedding succeeded.
         c2pa_applied = bool(export_manifest.get("c2pa_applied", False))
-        disclosure_persisted = not ctx.opts.dry_run and qa_passed and not media_qa_unverified
+        disclosure_persisted = (
+            not ctx.opts.dry_run and qa_passed and not media_qa_unverified and live_render_qa_ok
+        )
+        export_manifest["media_qa_verified"] = media_qa_verified
         export_manifest["disclosure_persisted"] = disclosure_persisted
         finalize_payload: dict[str, Any] = {
             "dry_run": ctx.opts.dry_run,
@@ -3927,7 +4036,7 @@ class ModularPipelineRunner:
         ) -> tuple[str, str, str, str | None, str | None]:
             nonlocal approved_at, approval_digest
             try:
-                live_spec = ProjectSpecV1.model_validate_json(live_row["spec_json"])
+                live_spec = validate_stored_project_json(live_row["spec_json"])
             except ValidationError as exc:
                 raise PipelineExecutionError(
                     f"Invalid project specification for '{project_id}': {exc}",
@@ -3954,7 +4063,7 @@ class ModularPipelineRunner:
                 raw_payload = live_spec.model_dump(mode="json")
             if isinstance(raw_payload, dict):
                 raw_payload["extensions"] = updated_extensions
-                updated_spec = ProjectSpecV1.model_validate(raw_payload)
+                updated_spec = validate_stored_project_dict(raw_payload)
                 serialized_spec_json = json.dumps(raw_payload, ensure_ascii=False)
             else:
                 updated_spec = live_spec.model_copy(update={"extensions": updated_extensions})

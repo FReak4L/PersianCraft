@@ -38,18 +38,6 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
         self._validate_base_url_allowlist(raw)
         return raw
 
-    def _resolve_model_id(self, req: VideoGenRequest) -> str:
-        if req.model_id and req.model_id.strip():
-            return req.model_id.strip()
-        if req.mode == "t2v":
-            t2v_default = self._config.extra.get("t2v_default_model")
-            if isinstance(t2v_default, str) and t2v_default.strip():
-                return t2v_default.strip()
-            for mid, mp in self._config.pricing.items():
-                if "t2v" in mp.supported_modes:
-                    return mid
-        return super()._resolve_model_id(req)
-
     def validate_request(self, req: VideoGenRequest) -> None:
         super().validate_request(req)
         model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
@@ -208,20 +196,37 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
             raise RuntimeError("Wavespeed API key is not configured")
         self.validate_request(req)
         model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
+        low_mid = model_id.lower()
         payload: dict[str, Any] = {
             "prompt": req.prompt,
             "duration": int(round(req.duration_sec)),
-            "size": f"{req.width}*{req.height}",
         }
+        if "wan-2.2" in low_mid and "i2v" in low_mid:
+            # WaveSpeed wan-2.2/i2v-720p infers output size from input image; omit "size"
+            pass
+        elif "wan-2.2" in low_mid and "t2v" in low_mid:
+            payload["size"] = "1280*720" if req.width > req.height else "720*1280"
+        else:
+            payload["size"] = f"{req.width}*{req.height}"
         if req.negative_prompt:
             payload["negative_prompt"] = req.negative_prompt
         if req.seed is not None:
             payload["seed"] = req.seed
+        first_frame_ref: str | None = None
+        ref_image_ref: str | None = None
         for cond in req.conditioning:
-            if cond.role in {"first_frame", "reference_image"}:
-                payload.setdefault("image", cond.ref)
-            elif cond.role == "source_video":
+            if cond.role == "first_frame" and first_frame_ref is None:
+                first_frame_ref = cond.ref
+            elif cond.role == "reference_image" and ref_image_ref is None:
+                ref_image_ref = cond.ref
+            elif cond.role == "last_frame" and "last_image" not in payload:
+                payload["last_image"] = cond.ref
+            elif cond.role == "source_video" and "video" not in payload:
                 payload["video"] = cond.ref
+        if first_frame_ref is not None:
+            payload["image"] = first_frame_ref
+        elif ref_image_ref is not None:
+            payload["image"] = ref_image_ref
 
         resp = await self._request_control_plane(
             "POST",
@@ -299,9 +304,9 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
         outputs = data.get("outputs")
         dl_url: str | None = None
         if isinstance(outputs, list) and outputs:
-            dl_url = str(outputs[0])
-        elif data.get("output"):
-            dl_url = str(data["output"])
+            dl_url = self._extract_output_url(outputs[0])
+        elif data.get("output") is not None:
+            dl_url = self._extract_output_url(data["output"])
 
         actual_usd: Decimal | None = None
         if data.get("cost_usd") is not None:
@@ -322,3 +327,14 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
             error=redact_secrets(str(data["error"])) if data.get("error") else None,
             raw_metadata={"provider_status": raw_status},
         )
+
+    @staticmethod
+    def _extract_output_url(item: Any) -> str | None:
+        if isinstance(item, str) and item.strip():
+            return item.strip()
+        if isinstance(item, dict):
+            for key in ("url", "video_url", "output_url"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+        return None

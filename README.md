@@ -146,7 +146,7 @@ render results report `video_ready` (true only when a playable MP4 exists and QA
 - **Deployment & Config Templates**:
   - [.env.example](.env.example)
   - [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (Zero-Trust API unit)
-  - [deploy/persiancraft-render.service](deploy/persiancraft-render.service) (Isolated offline render unit)
+  - [deploy/persiancraft-render@.service](deploy/persiancraft-render@.service) (Isolated offline render template unit)
   - [docs/legacy/persiancraft.service](docs/legacy/persiancraft.service) (Deprecated single-unit legacy reference)
   - [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet)
   - [.agents/mcp_config.json.example](.agents/mcp_config.json.example)
@@ -275,12 +275,12 @@ Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or your systemd unit (`config/runti
    openssl rand -hex 32 | tr -d '\n' | sudo systemd-creds encrypt \
      --name=session_secret - /etc/credstore.encrypted/persiancraft-session.cred
    ```
-2. **Install Dual-Unit Zero-Trust `systemd` Services:** Copy [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (`InaccessiblePaths` blocks Chrome/FFmpeg) and [deploy/persiancraft-render.service](deploy/persiancraft-render.service) (`PrivateNetwork=yes`, shipped default `PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio` and `MemoryMax=3.2G`) to `/etc/systemd/system/`, verify directory ownership on `data/`, `assets/`, and `backups/`, then run:
+2. **Install Dual-Unit Zero-Trust `systemd` Services:** Copy [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (`InaccessiblePaths` blocks `.env` and Chrome/FFmpeg) and [deploy/persiancraft-render@.service](deploy/persiancraft-render@.service) (`PrivateNetwork=yes`, static `persiancraft-render` user + shared `persiancraft-ipc` group, shipped default `PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio` and `MemoryMax=3.2G`) to `/etc/systemd/system/`, verify directory ownership/permissions (`data/` `0700`, `assets/` `0750`, `queue/` `2770`, `backups/` `0700`), then run:
    ```bash
    sudo systemctl daemon-reload
-   sudo systemctl enable --now persiancraft-api.service persiancraft-render.service
+   sudo systemctl enable --now persiancraft-api.service
    ```
-   > **4 GiB VPS Override Required:** Setting `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe` alone does **not** override the shipped `6gb_studio` / `MemoryMax=3.2G` settings in `deploy/persiancraft-render.service`. On a 4 GiB host, install a systemd drop-in (`sudo systemctl edit persiancraft-render.service`) setting both `Environment=PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe` and `MemoryMax=2.2G`, then reload and restart.
+   > **4 GiB VPS Override Required:** Setting `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe` alone does **not** override the shipped `6gb_studio` / `MemoryMax=3.2G` settings in `deploy/persiancraft-render@.service`. On a 4 GiB host, install a systemd drop-in (`sudo systemctl edit persiancraft-render@.service`) setting both `Environment=PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe` and `MemoryMax=2.2G`, then reload and restart.
 3. **Configure Caddy HTTPS:** Import [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet) with your domain (TLS 1.3, `50MB` max upload, strict CSP/HSTS/`nosniff`, forwarding `X-Real-IP` to `127.0.0.1:8765`; `/metrics` stays blocked to non-loopback callers).
 4. **Verify Readiness & Smoke Test (0 Credits):**
    ```bash

@@ -847,7 +847,7 @@ def test_c2pa_21_eu_art50_and_youtube_read_modify_write(tmp_path: Path) -> None:
     assert disc.c2pa_spec_version == "2.1"
     assertion = disc.build_c2pa_actions_assertion()
     assert assertion["spec_version"] == "2.1"
-    assert assertion["label"] == "c2pa.actions"
+    assert assertion["label"] == "c2pa.actions.v2"
     actions = assertion["data"]["actions"]
     assert actions[0]["action"] == "c2pa.created"
     assert (
@@ -865,7 +865,7 @@ def test_c2pa_21_eu_art50_and_youtube_read_modify_write(tmp_path: Path) -> None:
     graph = CompositionGraphBuilder().compile(spec)
     manifest = MultiPlatformExportProvider().build_export_manifest(spec, graph)
     assert manifest["c2pa_policy"]["spec_version"] == "2.1"
-    assert manifest["c2pa_policy"]["actions_assertion"]["label"] == "c2pa.actions"
+    assert manifest["c2pa_policy"]["actions_assertion"]["label"] == "c2pa.actions.v2"
     assert (
         manifest["c2pa_policy"]["actions_assertion"]["data"]["actions"][0]["digitalSourceType"]
         == "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
@@ -1041,8 +1041,8 @@ def test_preview_queue_plan_contact_sheet_prioritizes_composition_graph_over_can
         "2x2",
     )
     assert stamps_cg == stamps_expected
-    # Max timestamp must reflect 12000ms (near 11967ms), NOT 4000ms (near 3983ms)!
-    assert stamps_cg[-1] > 10000
+    # Max timestamp must reflect 12000ms at 30fps (12000 - round(1000/30) == 11967ms)!
+    assert stamps_cg[-1] == 11967
 
     # Empty composition_graph: {} must fall through to graph BEFORE canvas
     bundle_empty_cg = {
@@ -1057,7 +1057,17 @@ def test_preview_queue_plan_contact_sheet_prioritizes_composition_graph_over_can
         "2x2",
     )
     assert stamps_empty_cg == stamps_graph_only
-    assert stamps_empty_cg[-1] > 8000
+    # Max timestamp must reflect 10000ms at 25fps (10000 - round(1000/25) == 9960ms)!
+    assert stamps_empty_cg[-1] == 9960
+
+    # Selected composition_graph missing fps must default to 60fps (NOT borrow graph.fps=30)!
+    bundle_no_fps_cg = {
+        "composition_graph": {"total_duration_ms": 12000},
+        "graph": {"fps": 30},
+        "beats": [],
+    }
+    stamps_no_fps_cg = plan_contact_sheet_timestamps(bundle_no_fps_cg, "2x2")
+    assert stamps_no_fps_cg[-1] == 11983
 
 
 # ---------------------------------------------------------------------------
@@ -1477,16 +1487,31 @@ def test_b7_silence_scientific_notation_unclosed_eof_and_av_sync_guards(
     assert rec_primed["verdict"] == "PASS", rec_primed["checks"]
 
 
-def test_b8_db_nested_transaction_survives_concurrent_close_all(tmp_path: Path) -> None:
+def test_b8_db_nested_transaction_survives_concurrent_close_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from persiancraft.core.db import _ThreadConnHolder
+
     db = Database(tmp_path / "nested_close.sqlite3")
     outer_entered = threading.Event()
-    close_started = threading.Event()
+    close_after_gen_bump = threading.Event()
     close_finished = threading.Event()
     worker_errors: list[BaseException] = []
+    target_holder_box: list[_ThreadConnHolder] = []
+    gen_seen_bumped = False
+    orig_close = _ThreadConnHolder.close
+
+    def _instrumented_close(holder_self: _ThreadConnHolder) -> None:
+        nonlocal gen_seen_bumped
+        if target_holder_box and holder_self is target_holder_box[0]:
+            gen_seen_bumped = db._conn_gen > holder_self.gen
+            close_after_gen_bump.set()
+        orig_close(holder_self)
+
+    monkeypatch.setattr(_ThreadConnHolder, "close", _instrumented_close)
 
     def _closer() -> None:
         outer_entered.wait(timeout=2.0)
-        close_started.set()
         db.close_all()
         close_finished.set()
 
@@ -1494,14 +1519,16 @@ def test_b8_db_nested_transaction_survives_concurrent_close_all(tmp_path: Path) 
     closer_thread.start()
     try:
         with db.transaction() as outer_conn:
+            outer_holder: _ThreadConnHolder = db._local.holder
+            target_holder_box.append(outer_holder)
             outer_conn.execute(
                 "CREATE TABLE IF NOT EXISTS _b8_probe (id INTEGER PRIMARY KEY, val TEXT)"
             )
             outer_conn.execute("INSERT INTO _b8_probe (id, val) VALUES (1, 'outer')")
             outer_entered.set()
-            assert close_started.wait(timeout=2.0)
-            # Yield briefly so closer_thread increments _conn_gen and blocks on holder.lock
-            threading.Event().wait(0.05)
+            # Deterministic barrier: fires inside holder.close() AFTER close_all() bumps _conn_gen
+            assert close_after_gen_bump.wait(timeout=2.0)
+            assert gen_seen_bumped is True
             # Nested transaction + read_connection MUST reuse outer holder without self-closing!
             with db.transaction() as inner_conn:
                 inner_conn.execute("INSERT INTO _b8_probe (id, val) VALUES (2, 'inner')")
@@ -1626,3 +1653,610 @@ async def test_minors_crosswalk_deleted_entries_ascii_c2pa_rmw_and_builtin_matti
         assert [w.speaker_id for w in tl.words] == ["host", "host", "guest"]
     finally:
         await container.aclose()
+
+
+# ---------------------------------------------------------------------------
+# 7. PR #40 CodeRabbit Domain 9 & Cross-Cutting Regression Guards
+# ---------------------------------------------------------------------------
+
+
+@requires_ffmpeg
+def test_pr40_cr_tail_pad_passes_gate4_while_mid_clip_and_all_silent_fail(
+    tmp_path: Path,
+) -> None:
+    """Inline #1: Intentional narration tail-pad passes Gate 4; real dead air still fails."""
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
+
+    assert FFMPEG is not None
+    # 1. Create a real 2.0s audible narration WAV, master with min_duration_s=4.0 (no BGM)
+    narration_wav = tmp_path / "narr_2s.wav"
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG, "-v", "error", "-y",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.0",
+            "-af", "volume=-12dB",
+            "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "1",
+            str(narration_wav),
+        ],
+        check=True,
+        timeout=30,
+    )
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_tail_pad", title="آزمون سکوت انتهایی"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="سلام دنیا",
+                tts_text="سلام دنیا",
+                target_duration_ms=4000,
+            )
+        ],
+    )
+    master_meta: dict[str, Any] = {}
+    master_m4a = tmp_path / "render" / "master.m4a"
+    out_audio, copy_ok = runner_mod._master_live_audio_for_render(
+        spec,
+        [{"audio_path": str(narration_wav)}],
+        FfmpegTwoPassAudioMaster(),
+        [],
+        tmp_path / "render",
+        master_m4a,
+        min_duration_s=4.0,
+        master_meta=master_meta,
+    )
+    assert out_audio == master_m4a
+    assert copy_ok is True
+    assert "allowed_tail_silence_from_s" in master_meta
+    assert master_meta["allowed_tail_silence_from_s"] == pytest.approx(2.0, abs=0.1)
+
+    # Mux padded 4.0s master into a 4.0s broadcast H.264/bt709 MP4
+    padded_mp4 = tmp_path / "padded_4s.mp4"
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG, "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=320x568:r=30:d=4.0",
+            "-i", str(master_m4a),
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-c:a", "copy", "-shortest",
+            str(padded_mp4),
+        ],
+        check=True,
+        timeout=60,
+    )
+    # With shared tail-padding contract -> Gate 4 PASSES!
+    rec_pass = run_media_qa(
+        padded_mp4,
+        MediaExpectations(
+            width=320,
+            height=568,
+            fps=30.0,
+            duration_s=4.0,
+            target_lufs=-14.0,
+            allowed_tail_silence_from_s=master_meta["allowed_tail_silence_from_s"],
+        ),
+    )
+    assert rec_pass["verdict"] == "PASS", rec_pass["checks"]
+
+    # 2. Mid-clip dead air (0.5s tone + 1.5s silence + 0.5s tone, padded to 4.0s) STILL FAILS!
+    mid_gap_mp4 = tmp_path / "mid_gap_4s.mp4"
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG, "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=320x568:r=30:d=4.0",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=0.5",
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.5",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=0.5",
+            "-filter_complex",
+            "[1:a][2:a][3:a]concat=n=3:v=0:a=1,apad=whole_dur=4.0,volume=-12dB[a]",
+            "-map", "0:v", "-map", "[a]",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "96k", "-shortest",
+            str(mid_gap_mp4),
+        ],
+        check=True,
+        timeout=60,
+    )
+    rec_mid = run_media_qa(
+        mid_gap_mp4,
+        MediaExpectations(
+            width=320,
+            height=568,
+            fps=30.0,
+            duration_s=4.0,
+            target_lufs=None,
+            allowed_tail_silence_from_s=2.5,
+        ),
+    )
+    assert rec_mid["verdict"] == "FAIL"
+    assert "silence_longest_s" in rec_mid["failed_ids"]
+
+    # 3. 100%-silent clip padded to 4.0s STILL FAILS even with allowed_tail_silence_from_s=0.5!
+    all_silent_mp4 = _make_broadcast_video(
+        tmp_path / "all_silent_4s.mp4",
+        seconds=4.0,
+        audio_expr="anullsrc=r=48000:cl=stereo",
+        audio_filter="anull",
+    )
+    rec_silent = run_media_qa(
+        all_silent_mp4,
+        MediaExpectations(
+            width=320,
+            height=568,
+            fps=30.0,
+            duration_s=4.0,
+            target_lufs=None,
+            allowed_tail_silence_from_s=0.5,
+        ),
+    )
+    assert rec_silent["verdict"] == "FAIL"
+    assert "silence_longest_s" in rec_silent["failed_ids"]
+
+
+def test_pr40_cr_media_qa_silence_precision_av_start_skew_nonascii_and_nul(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Additional media_qa findings: silence precision, A/V start skew, non-ASCII digest, NUL."""
+    dummy = tmp_path / "clip.mp4"
+    dummy.write_bytes(b"mp4-content")
+
+    # 1. silencedetect preserves sub-centisecond min_duration_s (0.504, NOT 0.50)
+    seen_cmds: list[list[str]] = []
+
+    def _capture_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(media_qa, "_run", _capture_run)
+    media_qa.measure_audio_silence(dummy, "ffmpeg", min_duration_s=0.504)
+    assert seen_cmds and "silencedetect=n=-50dB:d=0.504" in seen_cmds[0]
+
+    # 2. A/V start-time skew caught: video 0..2.25 vs audio 0.50..2.50 -> av_delta=0.50 -> FAIL
+    monkeypatch.setattr(media_qa.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        media_qa,
+        "measure_video",
+        lambda *_a, **_kw: {"black_longest_s": 0.0, "black_ratio": 0.0, "freeze_longest_s": 0.0},
+    )
+    monkeypatch.setattr(
+        media_qa,
+        "measure_audio_silence",
+        lambda *_a, **_kw: {"silence_longest_s": 0.0, "silence_count": 0},
+    )
+    skewed_probe: dict[str, Any] = {
+        "width": 1080,
+        "height": 1920,
+        "fps": 30.0,
+        "duration_s": 2.25,
+        "video_duration_s": 2.25,
+        "video_start_s": 0.0,
+        "vcodec": "h264",
+        "pix_fmt": "yuv420p",
+        "color_space": "bt709",
+        "color_primaries": "bt709",
+        "color_transfer": "bt709",
+        "has_audio": True,
+        "acodec": "aac",
+        "sample_rate": 48000,
+        "channels": 2,
+        "audio_duration_s": 2.0,
+        "audio_start_s": 0.50,
+    }
+    monkeypatch.setattr(media_qa, "probe_media", lambda *_a, **_kw: dict(skewed_probe))
+    rec_skew = run_media_qa(dummy, MediaExpectations(1080, 1920, 30.0, 2.25, target_lufs=None))
+    assert "av_duration_delta_s" in rec_skew["failed_ids"]
+    av_check = next(c for c in rec_skew["checks"] if c["id"] == "av_duration_delta_s")
+    assert av_check["value"] == 0.5
+
+    # 3. Non-ASCII receipt_sha256 & artifact.sha256 return structured mismatch (no TypeError)
+    base_payload: dict[str, Any] = {
+        "schema": RECEIPT_SCHEMA,
+        "created_utc": datetime.now(UTC).isoformat(),
+        "verdict": "PASS",
+        "artifact": {
+            "path": str(dummy.resolve()),
+            "bytes": dummy.stat().st_size,
+            "sha256": media_qa.sha256_file(dummy),
+        },
+        "checks": [],
+    }
+    bad_rsha = {**base_payload, "receipt_sha256": "سلام" * 16}
+    bad_rsha_path = write_receipt(bad_rsha, tmp_path / "nonascii_rsha.json")
+    ok_rs, probs_rs = verify_receipt(bad_rsha_path)
+    assert ok_rs is False
+    assert any("receipt_sha256 mismatch" in p for p in probs_rs)
+
+    bad_asha = {
+        **base_payload,
+        "artifact": {**base_payload["artifact"], "sha256": "سلام" * 16},
+    }
+    bad_asha["receipt_sha256"] = _canonical_sha256(bad_asha)
+    bad_asha_path = write_receipt(bad_asha, tmp_path / "nonascii_asha.json")
+    ok_as, probs_as = verify_receipt(bad_asha_path)
+    assert ok_as is False
+    assert any("artifact sha256 mismatch" in p for p in probs_as)
+
+    # 4. Embedded NUL in artifact.path returns structured rejection (no ValueError)
+    nul_payload = {
+        **base_payload,
+        "artifact": {**base_payload["artifact"], "path": f"{tmp_path}/bad\x00clip.mp4"},
+    }
+    nul_payload["receipt_sha256"] = _canonical_sha256(nul_payload)
+    nul_path = write_receipt(nul_payload, tmp_path / "nul_art.json")
+    ok_nul, probs_nul = verify_receipt(nul_path)
+    assert ok_nul is False
+    assert any("NUL" in p for p in probs_nul)
+
+    # Ordinary missing path still returns "artifact missing"
+    miss_payload = {
+        **base_payload,
+        "artifact": {**base_payload["artifact"], "path": str(tmp_path / "missing.mp4")},
+    }
+    miss_payload["receipt_sha256"] = _canonical_sha256(miss_payload)
+    miss_path = write_receipt(miss_payload, tmp_path / "miss_art.json")
+    ok_miss, probs_miss = verify_receipt(miss_path)
+    assert ok_miss is False
+    assert "artifact missing" in probs_miss
+
+
+@pytest.mark.asyncio
+async def test_pr40_cr_runner_post_response_unknown_hook_sfx_fallback_and_rerun_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inline #2 + unused hook SFX + fallback ZWNJ beat ownership + rerun finalize=FAILED."""
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.pipeline.runner import PolicyViolationError
+    from persiancraft.providers.aligner.adapters import ElevenLabsNativeAligner
+    from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsPostResponseError
+
+    assert "ElevenLabsPostResponseError" in runner_mod._AMBIGUOUS_TTS_ERROR_CLASSES
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        runner = ModularPipelineRunner(container)
+
+        # 1. Inline #2: ElevenLabsPostResponseError -> UNKNOWN_OUTCOME; HTTP 422 -> RELEASED
+        spec_200 = ProjectSpecV1(
+            project_meta=ProjectMeta(id="proj_el_post_resp", title="تست پاسخ ناقص"),
+            beats=[
+                BeatSpec(id="b0", index=0, is_hook=True, display_text="تست اول", tts_text="تست اول")
+            ],
+        )
+        _seed_project(container, spec_200)
+        spent_before = container.ledger.daily_spent_or_reserved()
+
+        def _synth_missing_b64(_block: AudioBlockSpec) -> dict[str, Any]:
+            raise ElevenLabsPostResponseError("missing 'audio_base64' on HTTP 200")
+
+        with pytest.raises(PipelineExecutionError):
+            await runner.run(
+                "proj_el_post_resp",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500),
+                synthesizer=_synth_missing_b64,
+            )
+        with container.db.read_connection() as conn:
+            rows_200 = conn.execute(
+                "SELECT status, est_credits FROM credit_ledger WHERE project_id = ?",
+                ("proj_el_post_resp",),
+            ).fetchall()
+        assert len(rows_200) == 1
+        assert str(rows_200[0]["status"]) == "UNKNOWN_OUTCOME"
+        assert container.ledger.daily_spent_or_reserved() == (
+            spent_before + int(rows_200[0]["est_credits"])
+        )
+
+        # HTTP 422 definite rejection still releases cleanly
+        spec_422 = ProjectSpecV1(
+            project_meta=ProjectMeta(id="proj_el_422", title="تست رد قطعی"),
+            beats=[
+                BeatSpec(id="b0", index=0, is_hook=True, display_text="تست دوم", tts_text="تست دوم")
+            ],
+        )
+        _seed_project(container, spec_422)
+        spent_before_422 = container.ledger.daily_spent_or_reserved()
+
+        def _synth_422(_block: AudioBlockSpec) -> dict[str, Any]:
+            req = httpx.Request("POST", "https://api.elevenlabs.io/v1/text-to-speech/v1")
+            resp = httpx.Response(422, request=req)
+            raise httpx.HTTPStatusError("HTTP 422", request=req, response=resp)
+
+        with pytest.raises(PipelineExecutionError):
+            await runner.run(
+                "proj_el_422",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500),
+                synthesizer=_synth_422,
+            )
+        with container.db.read_connection() as conn:
+            rows_422 = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?", ("proj_el_422",)
+            ).fetchall()
+        assert len(rows_422) == 1
+        assert str(rows_422[0]["status"]) == "RELEASED"
+        assert container.ledger.daily_spent_or_reserved() == spent_before_422
+
+        # 2. Unused hook-variant missing SFX file does NOT block primary render (valid syntax)
+        render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+        monkeypatch.setattr(
+            render_plugin, "healthcheck", lambda: {"ok": True, "live_render_ready": True}
+        )
+        spec_hv_sfx = ProjectSpecV1(
+            project_meta=ProjectMeta(id="proj_hv_sfx", title="تست افکت هوک"),
+            beats=[
+                BeatSpec(id="b0", index=0, is_hook=True, display_text="اصلی", tts_text="اصلی")
+            ],
+            hook_variants=[
+                [
+                    BeatSpec(
+                        id="hv0",
+                        index=0,
+                        is_hook=True,
+                        display_text="جایگزین",
+                        tts_text="جایگزین",
+                        sfx_cues=[SfxCue(sfx_id="unused_hook_sfx", offset_ms=0)],
+                    )
+                ]
+            ],
+        )
+        _seed_project(container, spec_hv_sfx)
+        # Preflight passes for unused hook variant missing file when include_hook_ab=False
+        ctx_hv = runner_mod._RunContext(
+            job_id="job_hv_sfx",
+            project_id="proj_hv_sfx",
+            opts=PipelineRunOptions(
+                dry_run=False, execute_render=True, include_hook_ab=False, expected_max_credits=500
+            ),
+            render_dir=tmp_path / "render_hv",
+        )
+        await runner._validate_audio_assets_preflight(ctx_hv, spec_hv_sfx, require_files=True)
+
+        # Invalid syntax on hook variant is STILL rejected
+        spec_hv_bad = spec_hv_sfx.model_copy(
+            update={
+                "hook_variants": [
+                    [
+                        BeatSpec(
+                            id="hv0",
+                            index=0,
+                            is_hook=True,
+                            display_text="جایگزین",
+                            tts_text="جایگزین",
+                            sfx_cues=[SfxCue(sfx_id="../bad_sfx", offset_ms=0)],
+                        )
+                    ]
+                ]
+            }
+        )
+        with pytest.raises(PipelineExecutionError) as exc_hv_bad:
+            await runner._validate_audio_assets_preflight(ctx_hv, spec_hv_bad, require_files=True)
+        assert exc_hv_bad.value.code == "invalid_audio_asset_id"
+
+        # 3. Fallback aligner ZWNJ+space beat ownership: "می‌ خواند" (bA) + "کتاب" -> [bA, bA, bB]
+        spec_zwnj = ProjectSpecV1(
+            project_meta=ProjectMeta(id="proj_zwnj_fb", title="تست نیم‌فاصله"),
+            beats=[
+                BeatSpec(
+                    id="bA",
+                    index=0,
+                    is_hook=True,
+                    speaker_id="host",
+                    display_text="می\u200c خواند",
+                    tts_text="می\u200cخواند",
+                ),
+                BeatSpec(
+                    id="bB",
+                    index=1,
+                    speaker_id="guest",
+                    display_text="کتاب",
+                    tts_text="کتاب",
+                ),
+            ],
+        )
+        tl_fb = runner._align_all_blocks(
+            "proj_zwnj_fb",
+            spec_zwnj,
+            [{"block_index": 0, "beat_ids": ["bA", "bB"], "audio_path": None, "alignment": None}],
+            ElevenLabsNativeAligner(),
+        )
+        assert [w.display_word for w in tl_fb.words] == ["می\u200c", "خواند", "کتاب"]
+        assert [w.beat_id for w in tl_fb.words] == ["bA", "bA", "bB"]
+        assert [w.speaker_id for w in tl_fb.words] == ["host", "host", "guest"]
+
+        # 4. Rerun under same job_id replaces prior finalize=EXPORTED on preflight/policy fail
+        bgm_dir = container.settings.resolved_assets_dir() / "audio" / "bgm"
+        bgm_dir.mkdir(parents=True, exist_ok=True)
+        bgm_file = bgm_dir / "bed_loop.wav"
+        bgm_file.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+        spec_rerun = ProjectSpecV1(
+            project_meta=ProjectMeta(id="proj_rerun_cp", title="تست بازاجرا"),
+            audio_config=AudioConfigSpec(bgm_id="bed_loop", voice_id="v1"),
+            beats=[
+                BeatSpec(
+                    id="b0",
+                    index=0,
+                    is_hook=True,
+                    visual_mode="real_photo",
+                    display_text="عکس واقعی",
+                    tts_text="عکس واقعی",
+                    asset_refs=["photos/p.jpg"],
+                    tasl_attributions=[
+                        {
+                            "title": "Street",
+                            "author": "Bob",
+                            "source_url": "https://example.com/p",
+                            "license_id": "CC0-1.0",
+                        }
+                    ],
+                )
+            ],
+        )
+        _seed_project(container, spec_rerun)
+        # Seed a prior finalize=EXPORTED step under job_id="job_rerun_same"
+        container.db.upsert_job_step(
+            job_id="job_rerun_same",
+            step_key="finalize",
+            stage=JobStage.EXPORTED.value,
+            idempotency_key="job_rerun_same:finalize",
+            payload={"disclosure_persisted": True},
+        )
+        # Remove BGM and rerun with execute_render=True -> finalize MUST become FAILED!
+        bgm_file.unlink()
+        with pytest.raises(PipelineExecutionError) as exc_re_bgm:
+            await runner.run(
+                "proj_rerun_cp",
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=True,
+                    expected_max_credits=500,
+                    job_id="job_rerun_same",
+                ),
+                synthesizer=_dummy_synth,
+            )
+        assert exc_re_bgm.value.code == "missing_audio_asset"
+        steps_after_bgm = {
+            s["step_key"]: s["stage"] for s in container.db.get_job_steps("job_rerun_same")
+        }
+        assert steps_after_bgm["audio_preflight"] == JobStage.FAILED.value
+        assert steps_after_bgm["finalize"] == JobStage.FAILED.value
+
+        # Restore finalize=EXPORTED, restore BGM, disable real_photo_tasl -> finalize=FAILED!
+        bgm_file.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+        container.db.upsert_job_step(
+            job_id="job_rerun_same",
+            step_key="finalize",
+            stage=JobStage.EXPORTED.value,
+            idempotency_key="job_rerun_same:finalize",
+            payload={"disclosure_persisted": True},
+        )
+        container.registry.configure("real_photo_tasl", enabled=False)
+        with pytest.raises(PolicyViolationError) as exc_re_pol:
+            await runner.run(
+                "proj_rerun_cp",
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=False,
+                    expected_max_credits=500,
+                    job_id="job_rerun_same",
+                ),
+                synthesizer=_dummy_synth,
+            )
+        assert exc_re_pol.value.code == "real_photo_tasl_disabled"
+        steps_after_pol = {
+            s["step_key"]: s["stage"] for s in container.db.get_job_steps("job_rerun_same")
+        }
+        assert steps_after_pol["media_ready"] == JobStage.FAILED.value
+        assert steps_after_pol["finalize"] == JobStage.FAILED.value
+    finally:
+        await container.aclose()
+
+
+def test_pr40_cr_arch2_matting_explicit_denial_and_arch3_db_video_reassignment(
+    tmp_path: Path,
+) -> None:
+    """Arch #2: explicit caller False overrides grant; Arch #3: video reassign clears ts."""
+    from persiancraft.workers.onnx_matting import MattingValidationError, StillOnnxMattingWorker
+
+    # Arch #2: Opted-in provider still honors explicit allow_unrestricted_licenses=False!
+    mat_opt_in = CommercialMattingProvider(allow_unrestricted_licenses=True)
+    # Omitted -> inherits True
+    assert (
+        mat_opt_in.select_model(
+            runtime_profile="6gb_studio",
+            requested_model="bria-rmbg-2.0",
+            available_ram_gib=8.0,
+        )["model_id"]
+        == "bria-rmbg-2.0"
+    )
+    # Explicit False -> DENIED!
+    with pytest.raises(ValueError, match="blocked"):
+        mat_opt_in.select_model(
+            runtime_profile="6gb_studio",
+            requested_model="bria-rmbg-2.0",
+            allow_unrestricted_licenses=False,
+            available_ram_gib=8.0,
+        )
+    # validate_asset with explicit False -> invalid
+    val_denied = mat_opt_in.validate_asset(
+        "photos/subject.png",
+        {"model": "bria-rmbg-2.0", "runtime_profile": "6gb_studio", "available_ram_gib": 8.0},
+        allow_unrestricted_licenses=False,
+    )
+    assert val_denied["valid"] is False
+    # StillOnnxMattingWorker(allow_unrestricted_licenses=False) + opted-in provider -> DENIED!
+    worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "mat_cache",
+        provider=mat_opt_in,
+        runtime_profile="6gb_studio",
+        allow_unrestricted_licenses=False,
+        available_ram_gib=8.0,
+    )
+    with pytest.raises(MattingValidationError, match="blocked"):
+        worker._select_model_checked(requested_model="bria-rmbg-2.0")
+
+    # Arch #3: Reassigning external_video_id without submitted_at clears stale timestamp!
+    db = Database(tmp_path / "arch3_disc.sqlite3")
+    try:
+        db.upsert_disclosure_record(
+            "proj_arch3",
+            youtube_contains_synthetic_media=True,
+            c2pa_applied=True,
+            eu_ai_act_art50=True,
+            external_video_id="vid_old",
+            submitted_at="2026-08-10T10:00:00+00:00",
+        )
+        # Same external_video_id without submitted_at -> preserves submitted_at
+        same_vid = db.mark_youtube_synthetic_media("proj_arch3", external_video_id="vid_old")
+        assert same_vid["external_video_id"] == "vid_old"
+        assert same_vid["submitted_at"] == "2026-08-10T10:00:00+00:00"
+
+        # New external_video_id without submitted_at -> MUST clear stale submitted_at to None!
+        reassigned = db.mark_youtube_synthetic_media("proj_arch3", external_video_id="vid_new")
+        assert reassigned["external_video_id"] == "vid_new"
+        assert reassigned["submitted_at"] is None
+
+        # Setting new timestamp then omitting both -> preserves new video + new timestamp
+        with_ts = db.mark_youtube_synthetic_media(
+            "proj_arch3",
+            external_video_id="vid_new",
+            submitted_at="2026-09-01T12:00:00+00:00",
+        )
+        assert with_ts["submitted_at"] == "2026-09-01T12:00:00+00:00"
+        omitted = db.mark_youtube_synthetic_media("proj_arch3")
+        assert omitted["external_video_id"] == "vid_new"
+        assert omitted["submitted_at"] == "2026-09-01T12:00:00+00:00"
+
+        # Same invariant holds for upsert_disclosure_record!
+        reassigned_up = db.upsert_disclosure_record(
+            "proj_arch3",
+            youtube_contains_synthetic_media=True,
+            external_video_id="vid_third",
+        )
+        assert reassigned_up["external_video_id"] == "vid_third"
+        assert reassigned_up["submitted_at"] is None
+    finally:
+        db.close_all()
+
+
+def test_pr40_cr_eval_case17_trailing_spaces_credit_estimate() -> None:
+    """Additional (evals/harness.py:916): Case 17 estimates credits on actually dispatched text."""
+    from evals.harness import _eval_cancelled_error_credit_release
+
+    ok, detail = _eval_cancelled_error_credit_release(
+        {
+            "project_id": "eval_case17_spaces",
+            "display_text": "سلام این یک متن آزمایشی است",
+            "tts_text": "سلام این یک متن آزمایشی است          ",
+            "expected_max_credits": 5000,
+        },
+        {
+            "min_reserved_before_cancel": 1,
+            "cancelled_propagated": True,
+            "reserved_after_cancel": 0,
+            "min_unknown_outcome_after_cancel": 1,
+            "released_after_cancel": 0,
+        },
+    )
+    assert ok is True, detail

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +57,8 @@ _DEFAULT_PRIMARY_COLOR = "&H00F8FAFC"
 _DEFAULT_ACTIVE_COLOR = "&H003CA9E5"
 _DEFAULT_OUTLINE_COLOR = "&H00101214"
 _DEFAULT_BACK_COLOR = "&H78000000"
+_BOLD_OUTLINE_BACK_COLOR = "&H80000000"
+_BOLD_OUTLINE_BLUR_TAG = "{\\blur0.8}"
 
 
 def escape_ffmpeg_ass_path(path: Path | str) -> str:
@@ -75,9 +79,14 @@ def escape_ffmpeg_ass_path(path: Path | str) -> str:
     )
 
 
+def _ms_to_ass_cs(ms: int) -> int:
+    """Convert milliseconds to non-negative ASS centiseconds."""
+    return max(0, int(round(ms / 10.0)))
+
+
 def format_ass_timestamp(ms: int) -> str:
     """Format milliseconds into ASS ``H:MM:SS.cc`` centisecond timestamp."""
-    total_cs = max(0, int(round(ms / 10.0)))
+    total_cs = _ms_to_ass_cs(ms)
     cs = total_cs % 100
     total_s = total_cs // 100
     sec = total_s % 60
@@ -85,6 +94,37 @@ def format_ass_timestamp(ms: int) -> str:
     minute = total_m % 60
     hour = total_m // 60
     return f"{hour}:{minute:02d}:{sec:02d}.{cs:02d}"
+
+
+def _resolve_non_overlapping_overlay_events(
+    raw_events: Sequence[tuple[int, int, str]],
+) -> list[tuple[int, int, str]]:
+    """Deduplicate coincident ASS starts and clip distinct intervals at centisecond precision."""
+    if not raw_events:
+        return []
+    ordered = sorted(
+        (
+            (
+                _ms_to_ass_cs(start_ms),
+                max(_ms_to_ass_cs(start_ms) + 1, _ms_to_ass_cs(end_ms)),
+                text,
+            )
+            for start_ms, end_ms, text in raw_events
+        ),
+        key=lambda item: item[0],
+    )
+    deduped: list[tuple[int, int, str]] = []
+    for start_cs, end_cs, text in ordered:
+        if deduped and deduped[-1][0] == start_cs:
+            deduped[-1] = (start_cs, end_cs, text)
+        else:
+            deduped.append((start_cs, end_cs, text))
+    resolved: list[tuple[int, int, str]] = []
+    for idx, (start_cs, end_cs, text) in enumerate(deduped):
+        next_start_cs = deduped[idx + 1][0] if idx + 1 < len(deduped) else end_cs
+        eff_end_cs = max(start_cs + 1, min(end_cs, next_start_cs))
+        resolved.append((start_cs * 10, eff_end_cs * 10, text))
+    return resolved
 
 
 def _css_hex_to_ass_color(value: Any, *, default: str, alpha: int = 0) -> str:
@@ -165,6 +205,18 @@ def _graph_geometry(
     return w, h, margin_l, margin_r, margin_v
 
 
+def _graph_top_margin(graph: CompositionGraphV1 | dict[str, Any]) -> int:
+    if isinstance(graph, CompositionGraphV1):
+        h = graph.height
+        sy = graph.safe_area.y
+    else:
+        h = max(64, int(graph.get("height", 1920)))
+        raw_area = graph.get("safe_area")
+        area = raw_area if isinstance(raw_area, dict) else {}
+        sy = int(area.get("y", 240))
+    return max(24, min(h // 3, sy))
+
+
 def _extract_caption_style(theme_pack: dict[str, Any] | None) -> dict[str, Any]:
     pack: dict[str, Any] = theme_pack if isinstance(theme_pack, dict) else {}
     raw_captions = pack.get("captions")
@@ -176,6 +228,11 @@ def _extract_caption_style(theme_pack: dict[str, Any] | None) -> dict[str, Any]:
 
     raw_font = str(captions.get("font_caption") or "Vazirmatn").split(",")[0].strip().strip("'\"")
     font_name = _ASS_STRIP_CHARS_RE.sub("", raw_font) or "Vazirmatn"
+    raw_headline = (
+        str(captions.get("font_headline") or font_name).split(",")[0].strip().strip("'\"")
+    )
+    headline_font = _ASS_STRIP_CHARS_RE.sub("", raw_headline) or font_name
+    caption_style = str(captions.get("style") or "").strip().lower()
 
     primary_hex = (
         palette.get("active_ink")
@@ -199,6 +256,8 @@ def _extract_caption_style(theme_pack: dict[str, Any] | None) -> dict[str, Any]:
         outline_ass = _DEFAULT_OUTLINE_COLOR
     return {
         "font_name": font_name,
+        "headline_font": headline_font,
+        "caption_style": caption_style,
         "primary_ass": primary_ass,
         "active_ass": active_ass,
         "outline_ass": outline_ass,
@@ -279,6 +338,42 @@ def _group_atomic_spans(words: list[dict[str, Any]]) -> list[list[dict[str, Any]
     return groups
 
 
+def _split_oversized_span(
+    span: list[dict[str, Any]],
+    *,
+    limit: int,
+    dur_cap: int,
+) -> list[list[dict[str, Any]]]:
+    """Split a single atomic span only when its own duration exceeds ``dur_cap``."""
+    if len(span) <= 1 or (span[-1]["end_ms"] - span[0]["start_ms"]) <= dur_cap:
+        return [span]
+    sub_chunks: list[list[dict[str, Any]]] = []
+    sub: list[dict[str, Any]] = []
+    for word in span:
+        if sub and (len(sub) >= limit or (word["end_ms"] - sub[0]["start_ms"]) > dur_cap):
+            carry: list[dict[str, Any]] = []
+            if (
+                len(sub) > 1
+                and limit > 1
+                and _must_keep_chunk_together(sub, word, 0)
+                and (word["end_ms"] - sub[-1]["start_ms"]) <= dur_cap
+            ):
+                carry.append(sub.pop())
+                while (
+                    len(sub) > 1
+                    and (len(carry) + 1) < limit
+                    and _must_keep_chunk_together(sub, carry[0], 0)
+                    and (word["end_ms"] - sub[-1]["start_ms"]) <= dur_cap
+                ):
+                    carry.insert(0, sub.pop())
+            sub_chunks.append(sub)
+            sub = carry
+        sub.append(word)
+    if sub:
+        sub_chunks.append(sub)
+    return sub_chunks
+
+
 def _chunk_words(
     words: list[dict[str, Any]],
     max_words: int,
@@ -290,10 +385,13 @@ def _chunk_words(
     limit = max(1, int(max_words))
     dur_cap = max(200, int(max_chunk_duration_ms))
     atomic_spans = _group_atomic_spans(words)
+    expanded_spans: list[list[dict[str, Any]]] = []
+    for span in atomic_spans:
+        expanded_spans.extend(_split_oversized_span(span, limit=limit, dur_cap=dur_cap))
     chunks: list[list[dict[str, Any]]] = []
     cur: list[dict[str, Any]] = []
     cur_beat: str | None = None
-    for span in atomic_spans:
+    for span in expanded_spans:
         span_beat = span[0]["beat_id"]
         if cur:
             beat_changed = span_beat != cur_beat
@@ -311,6 +409,100 @@ def _chunk_words(
     return chunks
 
 
+def sanitize_ass_overlay_text(raw: Any) -> str | None:
+    """Strip forbidden ASS control/tag characters and return non-empty overlay text or None."""
+    if not isinstance(raw, str):
+        return None
+    cleaned = _ASS_STRIP_CHARS_RE.sub("", raw).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return cleaned or None
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def _format_overlay_text(raw_text: str, *, bold_outline: bool) -> str:
+    cleaned = sanitize_ass_overlay_text(raw_text)
+    if not cleaned:
+        return ""
+    if _RTL_SCRIPT_RE.search(cleaned):
+        body = wrap_rtl_bidi_line(cleaned)
+    else:
+        body = _isolate_ltr_runs(cleaned)
+    return f"{_BOLD_OUTLINE_BLUR_TAG}{body}" if bold_outline else body
+
+
+def _extract_beat_callouts(
+    beats: Sequence[Any] | None,
+    words: list[dict[str, Any]],
+) -> list[tuple[int, int, str | None, str | None]]:
+    """Extract (start_ms, end_ms, callout_title, badge) tuples from beats metadata."""
+    if not beats:
+        return []
+    word_bounds_by_beat: dict[str, tuple[int, int]] = {}
+    for w in words:
+        bid = w.get("beat_id")
+        if not bid:
+            continue
+        s_ms, e_ms = int(w["start_ms"]), int(w["end_ms"])
+        if bid in word_bounds_by_beat:
+            prev_s, prev_e = word_bounds_by_beat[bid]
+            word_bounds_by_beat[bid] = (min(prev_s, s_ms), max(prev_e, e_ms))
+        else:
+            word_bounds_by_beat[bid] = (s_ms, e_ms)
+
+    events: list[tuple[int, int, str | None, str | None]] = []
+    cursor_ms = 0
+    for idx, beat in enumerate(beats):
+        if isinstance(beat, Mapping):
+            beat_id = str(beat.get("id") or f"beat_{idx}")
+            raw_props = beat.get("scene_props") or beat.get("props")
+            props: Mapping[str, Any] = raw_props if isinstance(raw_props, Mapping) else {}
+            raw_callout = props.get("callout_title") or beat.get("callout_title")
+            raw_badge = props.get("badge") or beat.get("badge")
+            raw_start = beat.get("start_ms")
+            raw_end = beat.get("end_ms")
+            raw_dur = beat.get("duration_ms")
+            raw_target_dur = beat.get("target_duration_ms")
+        else:
+            beat_id = str(getattr(beat, "id", None) or f"beat_{idx}")
+            raw_props = getattr(beat, "scene_props", None) or getattr(beat, "props", None)
+            props = raw_props if isinstance(raw_props, Mapping) else {}
+            raw_callout = props.get("callout_title") or getattr(beat, "callout_title", None)
+            raw_badge = props.get("badge") or getattr(beat, "badge", None)
+            raw_start = getattr(beat, "start_ms", None)
+            raw_end = getattr(beat, "end_ms", None)
+            raw_dur = getattr(beat, "duration_ms", None)
+            raw_target_dur = getattr(beat, "target_duration_ms", None)
+
+        start_val = _finite_float(raw_start)
+        end_val = _finite_float(raw_end)
+        dur_val = _finite_float(raw_dur)
+        if dur_val is None or dur_val <= 0:
+            dur_val = _finite_float(raw_target_dur)
+        if start_val is not None and end_val is not None and end_val > start_val:
+            start_ms = max(0, int(round(start_val)))
+            end_ms = max(start_ms + 10, int(round(end_val)))
+        elif dur_val is not None and dur_val > 0:
+            start_ms = max(0, int(round(start_val))) if start_val is not None else cursor_ms
+            end_ms = start_ms + max(10, int(round(dur_val)))
+        elif beat_id in word_bounds_by_beat:
+            start_ms, end_ms = word_bounds_by_beat[beat_id]
+        else:
+            start_ms = max(0, int(round(start_val))) if start_val is not None else cursor_ms
+            end_ms = start_ms + 2500
+        cursor_ms = max(cursor_ms, end_ms)
+
+        callout_str = sanitize_ass_overlay_text(raw_callout)
+        badge_str = sanitize_ass_overlay_text(raw_badge)
+        if callout_str or badge_str:
+            events.append((start_ms, end_ms, callout_str, badge_str))
+    return events
+
+
 def build_ass_subtitles(
     timeline: WordTimelineV1 | dict[str, Any],
     graph: CompositionGraphV1 | dict[str, Any],
@@ -321,15 +513,23 @@ def build_ass_subtitles(
     max_chunk_duration_ms: int = 2600,
     highlight_active_word: bool = False,
     margin_v_override: int | None = None,
+    beats: Sequence[Any] | None = None,
 ) -> str:
     """Build ASS v4+ subtitles with safe margins, RLE/PDF, LRE+LRM, and RTL-safe chunking."""
     _ = fonts_dir
     width, height, margin_l, margin_r, margin_v = _graph_geometry(
         graph, margin_v_override=margin_v_override
     )
+    margin_top = _graph_top_margin(graph)
     style = _extract_caption_style(theme_pack)
+    is_bold_outline = style["caption_style"] == "bold_outline"
     font_size = max(36, min(80, round(min(width, height) * 0.068)))
-    outline_px = max(5, round(font_size * 0.085))
+    outline_px = 6 if is_bold_outline else max(5, round(font_size * 0.085))
+
+    words = _normalize_word_list(timeline)
+    callout_events = _extract_beat_callouts(beats, words)
+    has_callouts = any(c is not None for _, _, c, _ in callout_events)
+    has_badges = any(b is not None for _, _, _, b in callout_events)
 
     lines = [
         "[Script Info]",
@@ -346,22 +546,49 @@ def build_ass_subtitles(
             "ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
             "Alignment, MarginL, MarginR, MarginV, Encoding"
         ),
-        (
+    ]
+    if is_bold_outline:
+        lines.append(
+            f"Style: Default,{style['font_name']},{font_size},{style['primary_ass']},"
+            f"{style['active_ass']},{style['outline_ass']},{_BOLD_OUTLINE_BACK_COLOR},"
+            f"-1,0,0,0,100,100,0,0,1,{outline_px},3,2,{margin_l},{margin_r},{margin_v},1"
+        )
+    else:
+        lines.append(
             f"Style: BackPlate,{style['font_name']},{font_size},&HFF000000,"
             f"&HFF000000,&H78000000,&H78000000,"
             f"-1,0,0,0,100,100,0,0,3,12,0,2,{margin_l},{margin_r},{margin_v},1"
-        ),
-        (
+        )
+        lines.append(
             f"Style: Default,{style['font_name']},{font_size},{style['primary_ass']},"
             f"{style['active_ass']},{style['outline_ass']},{_DEFAULT_BACK_COLOR},"
             f"-1,0,0,0,100,100,0,0,1,{outline_px},2,2,{margin_l},{margin_r},{margin_v},1"
-        ),
-        "",
-        "[Events]",
-        "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
-    ]
+        )
 
-    words = _normalize_word_list(timeline)
+    callout_size = max(32, min(64, round(font_size * 0.78)))
+    if has_callouts:
+        lines.append(
+            f"Style: Callout,{style['headline_font']},{callout_size},{style['primary_ass']},"
+            f"{style['active_ass']},{style['outline_ass']},{_BOLD_OUTLINE_BACK_COLOR},"
+            f"-1,0,0,0,100,100,0,0,1,5,2,8,{margin_l},{margin_r},{margin_top},1"
+        )
+    if has_badges:
+        badge_size = max(26, min(52, round(font_size * 0.62)))
+        badge_margin_v = margin_top + (callout_size + 18 if has_callouts else 0)
+        lines.append(
+            f"Style: Badge,{style['font_name']},{badge_size},{style['active_ass']},"
+            f"{style['primary_ass']},{style['outline_ass']},{_BOLD_OUTLINE_BACK_COLOR},"
+            f"-1,0,0,0,100,100,0,0,1,4,2,8,{margin_l},{margin_r},{badge_margin_v},1"
+        )
+
+    lines.extend(
+        [
+            "",
+            "[Events]",
+            "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+        ]
+    )
+
     chunks = _chunk_words(
         words,
         max_words_per_chunk,
@@ -377,9 +604,10 @@ def build_ass_subtitles(
         if has_rtl and not highlight_active_word:
             # Never emit mid-line {...} override tags in RTL Persian lines: libass 0.17.1
             # splits FriBidi runs at each tag and reverses RTL word order left-to-right.
-            flat_events.append(
-                (chunk[0]["start_ms"], chunk[-1]["end_ms"], wrap_rtl_bidi_line(raw_chunk_text))
-            )
+            rtl_payload = wrap_rtl_bidi_line(raw_chunk_text)
+            if is_bold_outline:
+                rtl_payload = f"{_BOLD_OUTLINE_BLUR_TAG}{rtl_payload}"
+            flat_events.append((chunk[0]["start_ms"], chunk[-1]["end_ms"], rtl_payload))
             continue
         for active_idx, word in enumerate(chunk):
             styled_tokens: list[str] = []
@@ -391,6 +619,8 @@ def build_ass_subtitles(
                     styled_tokens.append(tok)
             joined_tokens = " ".join(styled_tokens)
             dialogue_text = f"\u202b{joined_tokens}\u202c" if has_rtl else joined_tokens
+            if is_bold_outline:
+                dialogue_text = f"{_BOLD_OUTLINE_BLUR_TAG}{dialogue_text}"
             flat_events.append((word["start_ms"], word["end_ms"], dialogue_text))
 
     for idx, (start_ms, end_ms, text) in enumerate(flat_events):
@@ -398,8 +628,37 @@ def build_ass_subtitles(
         eff_end = max(start_ms + 10, min(end_ms, next_start) if next_start > start_ms else end_ms)
         start_str = format_ass_timestamp(start_ms)
         end_str = format_ass_timestamp(eff_end)
-        lines.append(f"Dialogue: 0,{start_str},{end_str},BackPlate,,0,0,0,,{text}")
+        if not is_bold_outline:
+            lines.append(f"Dialogue: 0,{start_str},{end_str},BackPlate,,0,0,0,,{text}")
         lines.append(f"Dialogue: 1,{start_str},{end_str},Default,,0,0,0,,{text}")
+
+    callout_list = _resolve_non_overlapping_overlay_events(
+        [
+            (s, e, formatted)
+            for s, e, c, _ in callout_events
+            if c is not None
+            and (formatted := _format_overlay_text(c, bold_outline=is_bold_outline))
+        ]
+    )
+    for start_ms, eff_end, c_text in callout_list:
+        lines.append(
+            f"Dialogue: 2,{format_ass_timestamp(start_ms)},{format_ass_timestamp(eff_end)},"
+            f"Callout,,0,0,0,,{c_text}"
+        )
+
+    badge_list = _resolve_non_overlapping_overlay_events(
+        [
+            (s, e, formatted)
+            for s, e, _, b in callout_events
+            if b is not None
+            and (formatted := _format_overlay_text(b, bold_outline=is_bold_outline))
+        ]
+    )
+    for start_ms, eff_end, b_text in badge_list:
+        lines.append(
+            f"Dialogue: 2,{format_ass_timestamp(start_ms)},{format_ass_timestamp(eff_end)},"
+            f"Badge,,0,0,0,,{b_text}"
+        )
 
     return "\n".join(lines) + "\n"
 

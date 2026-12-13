@@ -7,11 +7,12 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
 
 from persiancraft.core.security import SecurityViolationError, reject_line_break_spoofing
 
 _SAFE_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+_SAFE_ID_RE = re.compile(_SAFE_ID_PATTERN)
 _SCENE_TYPE_PATTERN = r"^[a-z][a-z0-9_]{1,47}$"
 
 ASPECT_RATIO_DIMENSIONS: dict[str, tuple[int, int]] = {
@@ -253,7 +254,11 @@ class SfxCue(BaseModel):
 class BeatSpec(BaseModel):
     """Single narrative beat (target 1.5-3.5s) with dual Persian tracks."""
 
-    id: str = Field(min_length=1, max_length=64)
+    id: str = Field(
+        min_length=1,
+        max_length=64,
+        json_schema_extra={"pattern": _SAFE_ID_PATTERN},
+    )
     index: int = Field(ge=0)
     is_hook: bool = False
     display_text: str = Field(min_length=1, max_length=600)
@@ -275,6 +280,25 @@ class BeatSpec(BaseModel):
     scene_props: dict[str, Any] = Field(default_factory=dict)
     transition_in: TransitionInKind = "cut"
     transition_ms: int = Field(default=0, ge=0, le=1200)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_beat_id(cls, value: str, info: ValidationInfo) -> str:
+        if _SAFE_ID_RE.fullmatch(value):
+            return value
+        allow_legacy = bool(
+            isinstance(info.context, dict) and info.context.get("allow_legacy_beat_ids")
+        )
+        if allow_legacy:
+            if (
+                "/" in value
+                or "\\" in value
+                or ".." in value
+                or any(ord(ch) < 32 or ord(ch) == 0x7F for ch in value)
+            ):
+                raise ValueError(f"Unsafe legacy beat id rejected: {value!r}")
+            return value
+        raise ValueError(f"String should match pattern '{_SAFE_ID_PATTERN}'")
 
     @field_validator("display_text", "tts_text")
     @classmethod
@@ -305,6 +329,15 @@ class WordTiming(BaseModel):
     end_ms: int = Field(ge=0)
     beat_id: str | None = None
     speaker_id: str = "narrator"
+
+    @model_validator(mode="after")
+    def _validate_timing_order(self) -> WordTiming:
+        if self.end_ms < self.start_ms:
+            raise ValueError(
+                f"end_ms ({self.end_ms}) must be greater than or equal to "
+                f"start_ms ({self.start_ms})"
+            )
+        return self
 
 
 class WordTimelineV1(BaseModel):
@@ -392,7 +425,7 @@ class DisclosureProfile(BaseModel):
         )
 
     def build_c2pa_actions_assertion(self) -> dict[str, Any]:
-        """Build a C2PA >= 2.1 ``c2pa.actions`` assertion with IPTC trainedAlgorithmicMedia."""
+        """Build a C2PA >= 2.1 ``c2pa.actions.v2`` assertion with IPTC trainedAlgorithmicMedia."""
         is_synthetic = (
             self.requires_youtube_synthetic_label()
             or self.voice_provenance == VoiceProvenance.OWN_CLONE
@@ -402,7 +435,7 @@ class DisclosureProfile(BaseModel):
             action_entry["digitalSourceType"] = IPTC_TRAINED_ALGORITHMIC_MEDIA_URI
         return {
             "spec_version": self.c2pa_spec_version,
-            "label": "c2pa.actions",
+            "label": "c2pa.actions.v2",
             "data": {"actions": [action_entry]},
             "eu_ai_act_art50": {
                 "enabled": bool(self.eu_ai_act_art50_enabled),
@@ -464,6 +497,22 @@ class ProjectSpecV1(BaseModel):
 
     def total_target_duration_ms(self) -> int:
         return sum(b.target_duration_ms for b in self.beats)
+
+
+def validate_stored_project_json(spec_json: str) -> ProjectSpecV1:
+    """Validate stored project JSON with backward-compatible non-traversal legacy beat IDs."""
+    return ProjectSpecV1.model_validate_json(
+        spec_json,
+        context={"allow_legacy_beat_ids": True},
+    )
+
+
+def validate_stored_project_dict(payload: dict[str, Any]) -> ProjectSpecV1:
+    """Validate stored project dict with backward-compatible non-traversal legacy beat IDs."""
+    return ProjectSpecV1.model_validate(
+        payload,
+        context={"allow_legacy_beat_ids": True},
+    )
 
 
 class ResolvedOverlayLayer(BaseModel):

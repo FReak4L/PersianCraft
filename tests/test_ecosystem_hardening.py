@@ -414,6 +414,10 @@ def test_e2_beat_overlay_safe_id_and_authoritative_ownership() -> None:
     long_beat_id = "long_beat_" + ("x" * 54)
     assert len(long_beat_id) == 64
 
+    # Space-containing beat ID is now rejected directly at BeatSpec schema validation
+    with pytest.raises(ValidationError):
+        BeatSpec(id="beat 2", index=1, display_text="دو", tts_text="دو")
+
     spec = ProjectSpecV1(
         project_meta=ProjectMeta(id="e2_own", title="آزمون مالکیت"),
         beats=[
@@ -427,7 +431,7 @@ def test_e2_beat_overlay_safe_id_and_authoritative_ownership() -> None:
                 beat_overlays=[base_ov],
             ),
             BeatSpec(
-                id="beat 2",
+                id="beat-2",
                 index=1,
                 display_text="دو",
                 tts_text="دو",
@@ -472,7 +476,7 @@ def test_e2_beat_overlay_safe_id_and_authoritative_ownership() -> None:
 
     by_id = {layer.id: layer for layer in graph.layers}
     assert by_id["callout"].props["beat_id"] == "b1"
-    assert any(lyr.props.get("beat_id") == "beat 2" for lyr in graph.layers)
+    assert any(lyr.props.get("beat_id") == "beat-2" for lyr in graph.layers)
     assert any(lyr.props.get("beat_id") == long_beat_id for lyr in graph.layers)
     assert not any(lyr.props.get("text") == "B4" for lyr in graph.layers)
     assert any(lyr.props.get("text") == "LIT" for lyr in graph.layers)

@@ -1385,7 +1385,7 @@ def test_cr19_9_cdp_timeout_sigterm_then_sigkill_fallback_and_redaction(
         assert sentinel not in str(exc_render.value)
         assert "[REDACTED]" in str(exc_render.value)
         assert events == ["terminate", "kill", "wait"]
-        assert comm_timeouts == [4.0, 3.0, None]
+        assert comm_timeouts == [4.0, 3.0, 1.0]
 
         # Same graceful SIGTERM -> 3s wait -> SIGKILL behavior for execute_preview_frames
         events.clear()
@@ -1395,7 +1395,7 @@ def test_cr19_9_cdp_timeout_sigterm_then_sigkill_fallback_and_redaction(
                 bundle, tmp_path / "stuck_prev.jpg", preview_frames="0", timeout_seconds=2.5
             )
         assert events == ["terminate", "kill", "wait"]
-        assert comm_timeouts == [2.5, 3.0, None]
+        assert comm_timeouts == [2.5, 3.0, 1.0]
     finally:
         clear_runtime_secrets()
 

@@ -831,8 +831,15 @@ def _eval_cancelled_error_credit_release(
                 runner = ModularPipelineRunner(container)
                 synth_started = asyncio.Event()
                 hold_until_cancelled = asyncio.Event()
+                dispatched_text = tts_text
 
-                async def _blocking_synth(_block: Any) -> bytes:
+                async def _blocking_synth(block: Any) -> bytes:
+                    nonlocal dispatched_text
+                    block_text = getattr(block, "combined_tts_text", None)
+                    if not isinstance(block_text, str):
+                        block_text = getattr(block, "tts_text", None)
+                    if isinstance(block_text, str):
+                        dispatched_text = block_text
                     synth_started.set()
                     await hold_until_cancelled.wait()
                     return b""
@@ -913,7 +920,9 @@ def _eval_cancelled_error_credit_release(
                     unknown_after = int(row_unk["cnt"]) if row_unk else 0
                     released_after = int(row_rel["cnt"]) if row_rel else 0
 
-                est_credits = container.ledger.estimate_tts_credits(tts_text, "eleven_v4_turbo")
+                est_credits = container.ledger.estimate_tts_credits(
+                    dispatched_text, "eleven_v4_turbo"
+                )
                 daily_after = container.ledger.daily_spent_or_reserved()
                 if reserved_after != int(exp.get("reserved_after_cancel", 0)):
                     return (

@@ -993,7 +993,9 @@ async def test_runner_cancellation_during_cas_put_atomic_settles_and_commits_pai
         other_rows_fail = [r for r in rows_fail if str(r["block_hash"]) != block0_fail_key]
         assert len(b0_rows_fail) == 1
         assert str(b0_rows_fail[0]["status"]) == "UNKNOWN_OUTCOME"
+        assert int(b0_rows_fail[0]["est_credits"]) == 88
         assert all(str(r["status"]) == "RELEASED" for r in other_rows_fail)
+        assert container.ledger.daily_spent_or_reserved() >= spent_after_part_a + 88
         assert container.ledger.daily_spent_or_reserved() == (
             spent_after_part_a + int(b0_rows_fail[0]["est_credits"])
         )

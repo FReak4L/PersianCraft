@@ -496,28 +496,28 @@ def test_video_md_accepts_and_roundtrips_all_valid_beatspec_ids() -> None:
     spec = ProjectSpecV1(
         project_meta=ProjectMeta(
             id="beat_ids_regression_01",
-            title="BeatSpec ID Widening Regression",
+            title="BeatSpec Safe ID Regression",
             lang="en",
         ),
         beats=[
             BeatSpec(
-                id="a.b",
+                id="a_b",
                 index=0,
                 is_hook=True,
-                display_text="Hook with dotted beat ID.",
-                tts_text="Hook with dotted beat ID.",
+                display_text="Hook with underscored beat ID.",
+                tts_text="Hook with underscored beat ID.",
             ),
             BeatSpec(
-                id="scene.1_intro",
+                id="scene_1-intro",
                 index=1,
-                display_text="Second beat with dots and underscores.",
-                tts_text="Second beat with dots and underscores.",
+                display_text="Second beat with hyphens and underscores.",
+                tts_text="Second beat with hyphens and underscores.",
             ),
             BeatSpec(
-                id="beat:1",
+                id="beat_1",
                 index=2,
-                display_text="Third beat with colon in ID.",
-                tts_text="Third beat with colon in ID.",
+                display_text="Third beat with numeric suffix.",
+                tts_text="Third beat with numeric suffix.",
             ),
             BeatSpec(
                 id="beat",
@@ -530,24 +530,43 @@ def test_video_md_accepts_and_roundtrips_all_valid_beatspec_ids() -> None:
 
     dumped = director.dump_video_md(spec)
     reparsed = director.parse_video_md(dumped, config_dir=CONFIG_DIR)
-    assert [b.id for b in reparsed.beats] == ["a.b", "scene.1_intro", "beat:1", "beat"]
+    assert [b.id for b in reparsed.beats] == ["a_b", "scene_1-intro", "beat_1", "beat"]
     assert reparsed.model_dump() == spec.model_dump()
 
-    # Unsafe control characters / newlines / brackets in beat IDs must still be rejected
-    for unsafe_id in ("bad\nid", "bad\rid", "bad\x00id", "bad\x1bid", "bad[hook]", " padded "):
-        bad_spec = ProjectSpecV1(
-            project_meta=ProjectMeta(id="bad_beat_id_test", title="Bad ID"),
-            beats=[
-                BeatSpec(
-                    id=unsafe_id,
-                    index=0,
-                    display_text="Text",
-                    tts_text="Text",
-                )
-            ],
-        )
-        with pytest.raises(ValueError):
-            director.dump_video_md(bad_spec)
+    # Unsafe control characters / newlines / brackets / traversal / punctuation rejected by BeatSpec
+    for unsafe_id in (
+        "bad\nid",
+        "bad\rid",
+        "bad\x00id",
+        "bad\x1bid",
+        "bad[hook]",
+        " padded ",
+        "../escape",
+        "a.b",
+        "beat:1",
+    ):
+        with pytest.raises(ValidationError):
+            BeatSpec(
+                id=unsafe_id,
+                index=0,
+                display_text="Text",
+                tts_text="Text",
+            )
+        # Even if BeatSpec validation is bypassed via model_construct, dump_video_md rejects unsafe
+        if unsafe_id in ("bad\nid", "bad\rid", "bad\x00id", "bad\x1bid", "bad[hook]", " padded "):
+            bad_spec = ProjectSpecV1.model_construct(
+                project_meta=ProjectMeta(id="bad_beat_id_test", title="Bad ID"),
+                beats=[
+                    BeatSpec.model_construct(
+                        id=unsafe_id,
+                        index=0,
+                        display_text="Text",
+                        tts_text="Text",
+                    )
+                ],
+            )
+            with pytest.raises(ValueError):
+                director.dump_video_md(bad_spec)
 
     with pytest.raises(ValueError, match="Bracket"):
         director.parse_video_md("## Beat bad[1]\n- display: hello\n")
@@ -613,7 +632,7 @@ def test_video_md_lossless_full_canonical_project_spec_roundtrip() -> None:
         ),
         beats=[
             BeatSpec(
-                id="scene.1_intro",
+                id="scene_1_intro",
                 index=0,
                 is_hook=True,
                 display_text="چرا این تغییر همه‌چیز را عوض می‌کند؟",
@@ -635,7 +654,7 @@ def test_video_md_lossless_full_canonical_project_spec_roundtrip() -> None:
                 transition_ms=250,
             ),
             BeatSpec(
-                id="a.b",
+                id="a_b",
                 index=1,
                 is_hook=False,
                 display_text="اینجا جزئیات دقیق را ببینید.",
@@ -654,7 +673,7 @@ def test_video_md_lossless_full_canonical_project_spec_roundtrip() -> None:
         hook_variants=[
             [
                 BeatSpec(
-                    id="alt_hook.1",
+                    id="alt_hook_1",
                     index=0,
                     is_hook=True,
                     display_text="نسخه دوم قلاب: فقط ۳ ثانیه وقت بده!",
@@ -665,7 +684,7 @@ def test_video_md_lossless_full_canonical_project_spec_roundtrip() -> None:
             ],
             [
                 BeatSpec(
-                    id="alt_hook.2",
+                    id="alt_hook_2",
                     index=0,
                     is_hook=True,
                     display_text="نسخه سوم قلاب با داده واقعی!",

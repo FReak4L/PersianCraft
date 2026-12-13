@@ -19,6 +19,7 @@ import re
 import shutil
 import stat as stat_mod
 import subprocess
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -27,6 +28,8 @@ from typing import Any
 RECEIPT_SCHEMA = "persiancraft.qa_receipt.v1"
 _TIMEOUT_S = 180
 MAX_RECEIPT_BYTES = 256 * 1024
+_MAX_RECEIPT_BYTES = MAX_RECEIPT_BYTES  # 256 KiB cap for receipt JSON reads
+_SHA256_HEX_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 
 # Thresholds (kept small and explicit so a reviewer can reason about them).
 FPS_TOLERANCE = 0.5
@@ -77,6 +80,7 @@ class MediaExpectations:
     expected_sample_rate: int | None = 48000
     expected_channels: int | None = 2
     max_silence_s: float | None = MAX_SILENCE_SEGMENT_S
+    allowed_tail_silence_from_s: float | None = None
     max_av_delta_s: float | None = MAX_AV_DURATION_DELTA_S
     min_bytes: int | None = 1
     max_bytes: int | None = None
@@ -112,6 +116,19 @@ def sha256_file(path: Path) -> str:
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1 << 20), b""):
             digest.update(chunk)
+    return digest.hexdigest()
+
+
+_DEFAULT_SHA256_FILE = sha256_file
+
+
+def _sha256_fd(fd: int) -> str:
+    digest = hashlib.sha256()
+    while True:
+        chunk = os.read(fd, 1 << 20)
+        if not chunk:
+            break
+        digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -316,10 +333,11 @@ def measure_audio_silence(
     min_duration_s: float = MAX_SILENCE_SEGMENT_S,
     duration_s: float | None = None,
     start_s: float = 0.0,
+    ignore_tail_after_s: float | None = None,
     timeout_s: int = _TIMEOUT_S,
 ) -> dict[str, Any]:
     """Detect dead-air silence segments >= min_duration_s below noise_db via silencedetect."""
-    filter_arg = f"silencedetect=n={noise_db:g}dB:d={min_duration_s:.2f}"
+    filter_arg = f"silencedetect=n={noise_db:g}dB:d={min_duration_s:.12g}"
     cmd = [
         ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
         "-af", filter_arg, "-f", "null", "-",
@@ -328,14 +346,44 @@ def measure_audio_silence(
     if proc.returncode != 0:
         return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
     text = proc.stderr or ""
-    silences = [float(d) for d in _SILENCE_DUR_RE.findall(text)]
+    raw_durs = [float(d) for d in _SILENCE_DUR_RE.findall(text)]
     starts = [float(s) for s in _SILENCE_START_RE.findall(text)]
-    if len(starts) > len(silences):
+    segments: list[tuple[float | None, float, bool]] = []
+    for idx, dur in enumerate(raw_durs):
+        s_start = starts[idx] if idx < len(starts) else None
+        segments.append((s_start, dur, False))
+    if len(starts) > len(raw_durs):
+        eof_start = starts[-1]
         if duration_s is not None and duration_s > 0.0:
             end_s = start_s + duration_s
-            silences.append(max(min_duration_s, end_s - starts[-1]))
+            eof_dur = max(min_duration_s, end_s - eof_start)
         else:
-            silences.append(min_duration_s)
+            eof_dur = min_duration_s
+        segments.append((eof_start, eof_dur, True))
+
+    tail_start: float | None = (
+        start_s + float(ignore_tail_after_s)
+        if ignore_tail_after_s is not None
+        and math.isfinite(float(ignore_tail_after_s))
+        and float(ignore_tail_after_s) > 0.0
+        else None
+    )
+    silences: list[float] = []
+    for s_start, dur, is_eof_tail in segments:
+        if tail_start is not None and s_start is not None:
+            reaches_eof = is_eof_tail or (
+                duration_s is not None
+                and duration_s > 0.0
+                and (s_start + dur) >= (start_s + duration_s) - 0.05
+            )
+            # Exclude only intentional post-content tail padding; an all-silent file
+            # (silent from start_s to EOF) and any mid-clip silence still fail normally.
+            if reaches_eof and s_start > start_s + 0.05:
+                active_dur = max(0.0, tail_start - s_start)
+                if active_dur >= min_duration_s:
+                    silences.append(active_dur)
+                continue
+        silences.append(dur)
     return {
         "silence_longest_s": round(max(silences, default=0.0), 3),
         "silence_count": len(silences),
@@ -678,9 +726,10 @@ def _measure_checks(
                     and math.isfinite(float(raw_astart))
                     else 0.0
                 )
+                start_delta = abs(video_start_s - audio_start_s)
                 dur_delta = abs(video_dur - audio_dur)
                 end_delta = abs((video_start_s + video_dur) - (audio_start_s + audio_dur))
-                av_delta = round(max(dur_delta, end_delta), 3)
+                av_delta = round(max(start_delta, dur_delta, end_delta), 3)
                 checks.append(
                     _check(
                         "av_duration_delta_s",
@@ -701,6 +750,8 @@ def _measure_checks(
                 "duration_s": sil_dur,
                 "start_s": float(probe.get("audio_start_s") or 0.0),
             }
+            if expect.allowed_tail_silence_from_s is not None:
+                sil_kwargs["ignore_tail_after_s"] = expect.allowed_tail_silence_from_s
             if expect.timeout_s != _TIMEOUT_S:
                 sil_kwargs["timeout_s"] = expect.timeout_s
             sil = measure_audio_silence(path, ffmpeg_bin, **sil_kwargs)
@@ -779,26 +830,47 @@ def write_receipt(receipt: dict[str, Any], receipt_path: Path) -> Path:
 
 
 def verify_receipt(
-    receipt_path: Path, *, expected_artifact: Path | None = None
+    receipt_path: Path,
+    *,
+    expected_artifact: Path | None = None,
+    allowed_artifact_roots: Sequence[Path] | None = None,
 ) -> tuple[bool, list[str]]:
     """Re-check a receipt: verdict==PASS, its canonical hash, and matching artifact on disk."""
     problems: list[str] = []
-    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    open_flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+    )
     rfd = -1
     try:
-        rfd = os.open(os.fspath(Path(receipt_path)), open_flags)
+        raw_receipt_path = os.fspath(Path(receipt_path))
+        if "\x00" in raw_receipt_path:
+            return False, ["unreadable receipt: path contains embedded NUL byte"]
+        rfd = os.open(raw_receipt_path, open_flags)
         rstat = os.fstat(rfd)
         if not stat_mod.S_ISREG(rstat.st_mode):
             return False, ["unreadable receipt: path is not a regular file"]
         if rstat.st_size > MAX_RECEIPT_BYTES:
-            return False, [f"receipt exceeds {MAX_RECEIPT_BYTES} byte limit"]
-        with os.fdopen(rfd, "rb") as fh:
-            rfd = -1
-            raw_bytes = fh.read(MAX_RECEIPT_BYTES + 1)
-        if len(raw_bytes) > MAX_RECEIPT_BYTES:
-            return False, [f"receipt exceeds {MAX_RECEIPT_BYTES} byte limit"]
+            return False, [
+                f"unreadable receipt: exceeds {MAX_RECEIPT_BYTES} byte limit "
+                f"({rstat.st_size} bytes)"
+            ]
+        chunks: list[bytes] = []
+        total_read = 0
+        max_read = MAX_RECEIPT_BYTES + 1
+        while total_read < max_read:
+            chunk = os.read(rfd, min(65_536, max_read - total_read))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total_read += len(chunk)
+        if total_read > MAX_RECEIPT_BYTES:
+            return False, [f"unreadable receipt: exceeds {MAX_RECEIPT_BYTES} byte limit"]
+        raw_bytes = b"".join(chunks)
         receipt = json.loads(raw_bytes.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return False, [f"unreadable receipt: {exc}"]
     finally:
         if rfd >= 0:
@@ -815,12 +887,18 @@ def verify_receipt(
         expected_receipt_sha = _canonical_sha256(receipt)
     except (TypeError, ValueError) as exc:
         problems.append(f"invalid receipt payload: {exc}")
+        if allowed_artifact_roots is not None:
+            return False, problems
     else:
         recorded_receipt_sha = receipt.get("receipt_sha256")
-        if not isinstance(recorded_receipt_sha, str) or not hmac.compare_digest(
-            recorded_receipt_sha, expected_receipt_sha
+        if (
+            not isinstance(recorded_receipt_sha, str)
+            or _SHA256_HEX_RE.fullmatch(recorded_receipt_sha) is None
+            or not hmac.compare_digest(recorded_receipt_sha, expected_receipt_sha)
         ):
             problems.append("receipt_sha256 mismatch (receipt was edited)")
+            if allowed_artifact_roots is not None:
+                return False, problems
     artifact = receipt.get("artifact")
     if not isinstance(artifact, dict):
         problems.append("invalid artifact block")
@@ -829,29 +907,51 @@ def verify_receipt(
     if not isinstance(raw_artifact_path, str) or not raw_artifact_path.strip():
         problems.append("missing artifact path")
         return False, problems
+    if "\x00" in raw_artifact_path:
+        problems.append("invalid artifact path: contains embedded NUL byte")
+        return False, problems
     artifact_path = Path(raw_artifact_path)
     if not artifact_path.is_absolute():
         problems.append("artifact path must be absolute")
+        if allowed_artifact_roots is not None:
+            return False, problems
     afd = -1
     try:
-        if expected_artifact is not None and artifact_path.resolve() != expected_artifact.resolve():
-            problems.append("artifact path does not match expected artifact")
+        resolved_artifact = artifact_path.resolve()
+        canonical_roots: tuple[Path, ...] | None = (
+            tuple(Path(r).resolve() for r in allowed_artifact_roots)
+            if allowed_artifact_roots is not None
+            else None
+        )
+        if canonical_roots is not None and not any(
+            resolved_artifact.is_relative_to(root) for root in canonical_roots
+        ):
+            problems.append("artifact path resides outside allowed studio roots")
+            return False, problems
+        if expected_artifact is not None:
+            if "\x00" in os.fspath(Path(expected_artifact)):
+                problems.append("invalid expected artifact path: contains embedded NUL byte")
+                return False, problems
+            if resolved_artifact != expected_artifact.resolve():
+                problems.append("artifact path does not match expected artifact")
         try:
             afd = os.open(os.fspath(artifact_path), open_flags)
         except FileNotFoundError:
             problems.append("artifact missing")
             return not problems, problems
+        if canonical_roots is not None:
+            proc_fd = Path(f"/proc/self/fd/{afd}")
+            if proc_fd.exists():
+                bound_path = proc_fd.resolve()
+                if not any(bound_path.is_relative_to(root) for root in canonical_roots):
+                    problems.append("artifact path resides outside allowed studio roots")
+                    return False, problems
         stat = os.fstat(afd)
         if not stat_mod.S_ISREG(stat.st_mode):
             problems.append("artifact is not a regular file")
             return not problems, problems
-        digest = hashlib.sha256()
-        with os.fdopen(afd, "rb") as afh:
-            afd = -1
-            for chunk in iter(lambda: afh.read(1 << 20), b""):
-                digest.update(chunk)
-        actual_sha = digest.hexdigest()
-    except (OSError, RuntimeError) as exc:
+        actual_sha = _sha256_fd(afd)
+    except (OSError, RuntimeError, ValueError) as exc:
         problems.append(f"unreadable artifact: {exc}")
         return not problems, problems
     finally:
@@ -880,8 +980,10 @@ def verify_receipt(
             if actual_mtime - created_dt > timedelta(seconds=1):
                 problems.append("artifact modified after QA receipt (mtime_utc > created_utc)")
     recorded_artifact_sha = artifact.get("sha256")
-    if not isinstance(recorded_artifact_sha, str) or not hmac.compare_digest(
-        recorded_artifact_sha, actual_sha
+    if (
+        not isinstance(recorded_artifact_sha, str)
+        or _SHA256_HEX_RE.fullmatch(recorded_artifact_sha) is None
+        or not hmac.compare_digest(recorded_artifact_sha, actual_sha)
     ):
         problems.append("artifact sha256 mismatch (file changed after QA)")
     return not problems, problems

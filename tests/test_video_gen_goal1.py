@@ -306,7 +306,7 @@ def test_canonical_decimal_credits_and_spend_partitioning(tmp_path: Path) -> Non
         video_daily_credit_cap=100000,
     )
     db = Database(cfg.resolved_db_path())
-    assert db.get_schema_version() == SCHEMA_VERSION == 2
+    assert db.get_schema_version() == SCHEMA_VERSION
     ledger = CreditLedger(db, cfg)
 
     # Reserve 12000 video_gen credits (exceeds audio 5000 cap, succeeds in video_gen 25000 cap!)
@@ -416,6 +416,12 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
             "UPDATE credit_ledger SET updated_at = ? WHERE reservation_id = ?",
             (old_2000, res_id2),
         )
+        step_payload2 = json.loads(db.get_job_steps(f"vg:{res_id2}")[0]["payload_json"])
+        step_payload2["heartbeat_at"] = old_2000
+        conn.execute(
+            "UPDATE job_steps SET payload_json = ?, updated_at = ? WHERE job_id = ?",
+            (json.dumps(step_payload2), old_2000, f"vg:{res_id2}"),
+        )
     assert ledger.reconcile_unknown_outcomes(ttl_seconds=1800) == 1
     row2 = ledger.get_reservation(res_id2)
     assert row2["status"] == "COMMITTED"
@@ -445,6 +451,12 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
         conn.execute(
             "UPDATE credit_ledger SET updated_at = ? WHERE reservation_id = ?",
             (old_2000, res_disp),
+        )
+        step_disp = json.loads(db.get_job_steps(f"vg:{res_disp}")[0]["payload_json"])
+        step_disp["heartbeat_at"] = old_2000
+        conn.execute(
+            "UPDATE job_steps SET payload_json = ?, updated_at = ? WHERE job_id = ?",
+            (json.dumps(step_disp), old_2000, f"vg:{res_disp}"),
         )
     assert ledger.reconcile_unknown_outcomes(ttl_seconds=1800) == 1
     assert (
@@ -492,19 +504,23 @@ async def test_resilience_circuit_breaker_token_bucket_jitter_and_shutdown() -> 
     assert cb.allow_request() is False
 
     now[0] += 31.0
-    assert cb.allow_request() is True
+    allowed1, tok1 = cb.acquire_request_token()
+    assert allowed1 is True and tok1 is not None
     assert cb.state == "half_open"
-    cb.record_success()
+    cb.record_success(probe_token=tok1)
     assert cb.state == "half_open"
-    cb.record_success()
+    allowed2, tok2 = cb.acquire_request_token()
+    assert allowed2 is True and tok2 is not None
+    cb.record_success(probe_token=tok2)
     assert cb.state == "closed"
 
     # Re-open from half_open on failure
     for _ in range(5):
         cb.record_failure()
     now[0] += 31.0
-    assert cb.allow_request() is True
-    cb.record_failure()
+    allowed3, tok3 = cb.acquire_request_token()
+    assert allowed3 is True and tok3 is not None
+    cb.record_failure(probe_token=tok3)
     assert cb.state == "open"
 
     # Token bucket & shutdown-interruptible sleep
@@ -761,6 +777,10 @@ async def test_blender_local_and_jenca_adapters(
 
     # Jenca adapter L0 / L1 / L2 / conditioning / submit / poll
     monkeypatch.setenv("JENCA_API_KEY", "test-jenca-" + "00000000")
+    cfg_jenca = _isolated_settings(tmp_path)
+    jenca_opted_in = cat.providers["jenca"].model_copy(
+        update={"extra": {**cat.providers["jenca"].extra, "allow_unverified_contract": True}}
+    )
 
     def _jenca_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/models":
@@ -784,7 +804,7 @@ async def test_blender_local_and_jenca_adapters(
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_handler))
     try:
-        jenca = JencaVideoProvider(cat.providers["jenca"], cfg, http_client=mock_client)
+        jenca = JencaVideoProvider(jenca_opted_in, cfg_jenca, http_client=mock_client)
         assert isinstance(jenca, MediaProvider)
         assert isinstance(jenca, VideoGenProvider)
         fixed_now = datetime(2026, 12, 20, tzinfo=UTC)
@@ -1081,8 +1101,12 @@ async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
 
     # --- Jenca L1 error paths, account 404 vs 401, L2 VND + fallback, base.py retries & CB ---
     monkeypatch.setenv("JENCA_API_KEY", "test-jenca-" + "11111111")
+    cfg_j = _isolated_settings(tmp_path)
     jenca_cfg = cat.providers["jenca"].model_copy(
-        update={"pricing_updated_at": "2020-01-01"}
+        update={
+            "pricing_updated_at": "2020-01-01",
+            "extra": {**cat.providers["jenca"].extra, "allow_unverified_contract": True},
+        }
     )
     req = VideoGenRequest(
         prompt="cutaway piston",
@@ -1111,7 +1135,7 @@ async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
 
     c1 = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_retry_handler))
     try:
-        j1 = JencaVideoProvider(jenca_cfg, cfg, http_client=c1)
+        j1 = JencaVideoProvider(jenca_cfg, cfg_j, http_client=c1)
         j1._timeout_profile = j1._timeout_profile.__class__(
             retry_max_attempts=2, retry_base_s=0.005, retry_cap_s=0.01
         )
@@ -1138,7 +1162,7 @@ async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
 
     c2 = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_401_handler))
     try:
-        j2 = JencaVideoProvider(jenca_cfg, cfg, http_client=c2)
+        j2 = JencaVideoProvider(jenca_cfg, cfg_j, http_client=c2)
         l1_401 = await j2.probe_l1()
         assert l1_401.ok is False and "401" in (l1_401.error or "")
 
@@ -1156,7 +1180,7 @@ async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
 
     # 3) Allowlist violation on base_url rejected in L0
     bad_host_cfg = jenca_cfg.model_copy(update={"base_url": "https://evil.other.example"})
-    j_bad = JencaVideoProvider(bad_host_cfg, cfg)
+    j_bad = JencaVideoProvider(bad_host_cfg, cfg_j)
     assert j_bad.probe_l0().ok is False
 
     # --- guard.py streaming chunks, Content-Length cap, empty body, missing Location, shutdown ---
@@ -1580,12 +1604,13 @@ async def test_goal1_coderabbit_hardening_regressions(
                 "WHERE reservation_id IN (?, ?)",
                 (old_iso, old_iso, r_stale, r_unk),
             )
-            step_p = json.loads(cont_mt.db.get_job_steps(f"vg:{r_stale}")[0]["payload_json"])
-            step_p["heartbeat_at"] = old_iso
-            conn.execute(
-                "UPDATE job_steps SET payload_json = ?, updated_at = ? WHERE job_id = ?",
-                (json.dumps(step_p), old_iso, f"vg:{r_stale}"),
-            )
+            for rid_old in (r_stale, r_unk):
+                step_p = json.loads(cont_mt.db.get_job_steps(f"vg:{rid_old}")[0]["payload_json"])
+                step_p["heartbeat_at"] = old_iso
+                conn.execute(
+                    "UPDATE job_steps SET payload_json = ?, updated_at = ? WHERE job_id = ?",
+                    (json.dumps(step_p), old_iso, f"vg:{rid_old}"),
+                )
         await _run_maintenance_tick(cont_mt)
         assert cont_mt.ledger.get_reservation(r_stale)["status"] == "UNKNOWN_OUTCOME"
         assert cont_mt.ledger.get_reservation(r_unk)["status"] == "COMMITTED"
