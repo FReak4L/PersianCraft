@@ -563,6 +563,17 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
     assert "tpad=stop_mode=clone:stop_duration=1.500,trim=duration=1.500" in joined_args
     assert "-t 1.500 -i anullsrc=" in joined_args
 
+    # Bounded clip (plate_out_ms set) NEVER loops even with default plate_loop=True -> reject EOF
+    b_past_eof_bounded = json.loads(json.dumps(bundle))
+    b_past_eof_bounded["beats"][0]["scene_props"] = {
+        "video_plate_url": "plates/short_08.mp4",
+        "plate_in_ms": 1200,
+        "plate_out_ms": 2000,
+    }
+    with pytest.raises(VideoPlateRenderError) as err_eof2:
+        validate_video_plate_beats(b_past_eof_bounded["beats"], assets_root=assets_root)
+    assert err_eof2.value.code == "video_plate_invalid"
+
     # Past-EOF plate_in_ms on non-looping clip rejected via ffprobe
     b_past_eof = json.loads(json.dumps(bundle))
     b_past_eof["beats"][0]["scene_props"] = {
@@ -704,6 +715,17 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
     assert res_skia["hud_mode"] == "skia_pipe"
     assert skia_mp4.is_file() and skia_mp4.stat().st_size > 0
 
+    # Offline worker CLI entrypoint (_main_cli) succeeds without Settings() secrets
+    cli_bundle = tmp_path / "cli_bundle.json"
+    cli_out = tmp_path / "render" / "cli_out.mp4"
+    cli_bundle.write_text(json.dumps(bundle), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setenv("PERSIANCRAFT_ASSETS_ROOT", str(assets_root))
+        rc = cdp_mod._main_cli(
+            ["--bundle", str(cli_bundle), "--output", str(cli_out), "--audio", str(audio_path)]
+        )
+    assert rc == 0 and cli_out.is_file() and cli_out.stat().st_size > 0
+
     b_mixed = json.loads(json.dumps(bundle))
     b_mixed["beats"].append({"id": "b2", "index": 1, "visual_mode": "vector_motion"})
     with pytest.raises(VideoPlateRenderError) as err_mix:
@@ -750,6 +772,19 @@ assert.throws(
     ]),
   /jpeg/i,
 );
+assert.throws(
+  () =>
+    parseCliArgs([
+      "--bundle",
+      "b.json",
+      "--output",
+      "preview.jpg",
+      "--transparent",
+      "--preview-frames",
+      "0",
+    ]),
+  /jpeg/i,
+);
 """
     proc = subprocess.run(  # noqa: S603
         [NODE_BIN, "--input-type=module", "-e", script],
@@ -771,6 +806,7 @@ assert.throws(
         encoding="utf-8"
     )
     assert "__SC_TRANSPARENT_HUD__" in stage_html and "transparentHud" in stage_html
+    assert "TRANSPARENT_SAFE_SCENES" in stage_html
     assert "isTransparentHud" in kinetic_mjs
 
 
@@ -986,5 +1022,28 @@ async def test_runner_dispatches_video_plate_and_rejects_unsafe_plate_before_tts
                 )
             assert exc_live.value.code == "video_plate_invalid"
             assert tts_calls["count"] == 0
+
+        # Split-worker execute_render=False with hud_mode="cdp_transparent" does NOT fail locally
+        # without Chrome (passes pre-TTS runtime check when asset exists).
+        from persiancraft.providers.render.cdp_ffmpeg import validate_video_plate_beats
+
+        (settings.resolved_assets_dir() / "plates").mkdir(parents=True, exist_ok=True)
+        (settings.resolved_assets_dir() / "plates" / "valid_split.mp4").write_bytes(b"MP4DATA")
+        _s, _o, split_hud = validate_video_plate_beats(
+            [
+                {
+                    "id": "b1",
+                    "visual_mode": "video_plate",
+                    "target_duration_ms": 1500,
+                    "scene_props": {
+                        "video_plate_url": "plates/valid_split.mp4",
+                        "hud_mode": "cdp_transparent",
+                    },
+                }
+            ],
+            assets_root=settings.resolved_assets_dir(),
+            require_local_hud_runtime=False,
+        )
+        assert split_hud == "cdp_transparent"
     finally:
         await container.aclose()

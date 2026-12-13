@@ -424,6 +424,9 @@ export function resolveChromeExecutable() {
   if (process.env.PERSIANCRAFT_CHROME_BIN && process.env.PERSIANCRAFT_CHROME_BIN.trim()) {
     return process.env.PERSIANCRAFT_CHROME_BIN.trim();
   }
+  if (process.env.CHROME_PATH && process.env.CHROME_PATH.trim()) {
+    return process.env.CHROME_PATH.trim();
+  }
   if (process.env.CHROME_BIN && process.env.CHROME_BIN.trim()) {
     return process.env.CHROME_BIN.trim();
   }
@@ -1502,6 +1505,14 @@ export function parseCliArgs(argv) {
   if (transparent && !explicitFrameFormat) {
     rawFrameFormat = "png";
   }
+  if (transparent && rawPreviewFrames !== null) {
+    const outExt = path.extname(outputPath).toLowerCase();
+    if (outExt === ".jpg" || outExt === ".jpeg") {
+      throw new Error(
+        "Cannot combine --transparent with JPEG preview output (JPEG does not support alpha)",
+      );
+    }
+  }
   const frameFormat = resolveFrameFormat(rawFrameFormat);
   const jpegQuality = resolveJpegQuality(rawJpegQuality);
   const preset = resolveX264Preset(profile, rawPreset);
@@ -1628,14 +1639,23 @@ export async function terminateChildProcess(proc, { processGroup = false, graceM
 export async function runCli(argv = process.argv.slice(2)) {
   const cli = parseCliArgs(argv);
   const absBundlePath = path.resolve(cli.bundlePath);
+  const absOutputPath = cli.outputPath === "-" ? "-" : path.resolve(cli.outputPath);
+  const absAudioOverride = cli.audioOverride ? path.resolve(cli.audioOverride) : null;
+  const rawAssetsRoot = cli.assetsRoot || process.env.PERSIANCRAFT_ASSETS_ROOT || "";
+  const absAssetsRoot = rawAssetsRoot ? path.resolve(rawAssetsRoot) : null;
   const rawJson = JSON.parse(fs.readFileSync(absBundlePath, "utf8"));
-  const transparentStdoutPipe = cli.transparent && cli.outputPath === "-";
+  const mode = cli.previewFrames
+    ? "preview_frames"
+    : cli.contactSheet
+      ? "contact_sheet"
+      : cli.transparent && absOutputPath === "-"
+        ? "transparent_pipe"
+        : "video";
 
   if (
     !cli.transparent &&
     !cli.dryRun &&
-    !cli.previewFrames &&
-    !cli.contactSheet &&
+    mode === "video" &&
     rawJson?.render_backend === "video_plate"
   ) {
     const venvPy = path.resolve(RENDERER_ROOT, "..", ".venv", "bin", "python");
@@ -1646,15 +1666,15 @@ export async function runCli(argv = process.argv.slice(2)) {
       "--bundle",
       absBundlePath,
       "--output",
-      cli.outputPath,
+      absOutputPath,
       "--profile",
       cli.profile,
     ];
-    if (cli.audioOverride) {
-      pyArgs.push("--audio", cli.audioOverride);
+    if (absAudioOverride) {
+      pyArgs.push("--audio", absAudioOverride);
     }
-    if (cli.assetsRoot) {
-      pyArgs.push("--assets-root", cli.assetsRoot);
+    if (absAssetsRoot) {
+      pyArgs.push("--assets-root", absAssetsRoot);
     }
     if (cli.audioCopyVerified) {
       pyArgs.push("--audio-copy-verified");
@@ -1677,25 +1697,18 @@ export async function runCli(argv = process.argv.slice(2)) {
       dry_run: false,
       diskless: true,
       mode: "video_plate",
-      output_path: cli.outputPath,
+      output_path: absOutputPath,
     };
   }
 
-  const validated = validateBundle(rawJson, { assetsRoot: cli.assetsRoot || undefined });
+  const validated = validateBundle(rawJson, { assetsRoot: absAssetsRoot || undefined });
   const effectiveAudio =
-    cli.audioOverride !== null && cli.audioOverride !== undefined
-      ? cli.audioOverride
+    absAudioOverride !== null && absAudioOverride !== undefined
+      ? absAudioOverride
       : validated.audioPath;
 
   const chromeBin = resolveChromeExecutable();
   const effectivePort = cli.port > 0 ? cli.port : 18765;
-  const mode = cli.previewFrames
-    ? "preview_frames"
-    : cli.contactSheet
-      ? "contact_sheet"
-      : transparentStdoutPipe
-        ? "transparent_pipe"
-        : "video";
   const chromeFlags = buildChromeFlags(effectivePort, {
     width: validated.width,
     height: validated.height,
@@ -1965,7 +1978,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       return result;
     }
 
-    if (transparentStdoutPipe) {
+    if (mode === "transparent_pipe") {
       const screenshotSpec = buildBeginFrameScreenshotSpec("png", cli.jpegQuality);
       const stdoutState = attachFfmpegStdinGuard(process.stdout);
       for (let frameIdx = 0; frameIdx < validated.frameCount; frameIdx += 1) {

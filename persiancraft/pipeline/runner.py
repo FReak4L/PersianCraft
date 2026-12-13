@@ -2148,17 +2148,31 @@ class ModularPipelineRunner:
         # Validate video_plate beats pre-TTS on ALL live runs (execute_render=False or True)
         # before split-worker or local FFmpeg/Chrome healthchecks.
         has_video_plate_spec = any(b.visual_mode == "video_plate" for b in spec.beats)
+        resolved_plate_hud_mode: str | None = None
         if not ctx.opts.dry_run and has_video_plate_spec:
             from persiancraft.providers.render.cdp_ffmpeg import (
                 VideoPlateRenderError,
                 validate_video_plate_beats,
             )
 
+            preflight_layers: list[dict[str, Any]] = []
+            with contextlib.suppress(Exception):
+                preflight_graph = await asyncio.to_thread(
+                    self.container.compositor.compile,
+                    spec,
+                    brand_kit=brand_kit,
+                    ad_campaign=ad_campaign,
+                    safe_zones_path=self.container.safe_zones_path(),
+                )
+                preflight_layers = [layer.model_dump() for layer in preflight_graph.layers]
+
             try:
-                await asyncio.to_thread(
+                _segs, _ov, resolved_plate_hud_mode = await asyncio.to_thread(
                     validate_video_plate_beats,
                     [b.model_dump() for b in spec.beats],
                     assets_root=self.container.settings.resolved_assets_dir(),
+                    composition_layers=preflight_layers,
+                    require_local_hud_runtime=ctx.opts.execute_render,
                 )
             except VideoPlateRenderError as exc:
                 await self._checkpoint_stage(
@@ -2222,7 +2236,10 @@ class ModularPipelineRunner:
             health_fn = getattr(render_plugin, "healthcheck", None)
             if callable(health_fn):
                 health = await asyncio.to_thread(health_fn)
-                ready_key = "ffmpeg_available" if has_video_plate_spec else "live_render_ready"
+                needs_full_cdp = (not has_video_plate_spec) or (
+                    resolved_plate_hud_mode == "cdp_transparent"
+                )
+                ready_key = "live_render_ready" if needs_full_cdp else "ffmpeg_available"
                 if isinstance(health, dict) and not bool(
                     health.get(ready_key, health.get("ok", False))
                 ):

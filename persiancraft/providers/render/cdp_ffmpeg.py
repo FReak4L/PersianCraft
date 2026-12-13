@@ -7,6 +7,7 @@ import contextlib
 import importlib
 import importlib.metadata
 import json
+import math
 import os
 import re
 import shutil
@@ -464,22 +465,28 @@ def _probe_media_duration_ms(media_path: Path, ffprobe_bin: str | None = None) -
     ffprobe = ffprobe_bin or shutil.which("ffprobe")
     if not ffprobe:
         return None
-    proc = subprocess.run(  # noqa: S603
-        [
-            ffprobe,
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(media_path),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=15,
-    )
+    try:
+        proc = subprocess.run(  # noqa: S603
+            [
+                ffprobe,
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise VideoPlateRenderError(
+            f"Failed probing duration for '{media_path.name}': {exc}",
+            code="video_plate_invalid",
+        ) from exc
     if proc.returncode != 0:
         return None
     raw_val = (proc.stdout or "").strip()
@@ -490,6 +497,30 @@ def _probe_media_duration_ms(media_path: Path, ffprobe_bin: str | None = None) -
     if dur_s <= 0.0:
         return None
     return int(round(dur_s * 1000.0))
+
+
+def _skia_snapshot_to_unpremul_rgba(skia: Any, img: Any, width: int, height: int) -> bytes:
+    """Convert a Skia image snapshot to unpremultiplied RGBA_8888 bytes when supported."""
+    image_info_cls = getattr(skia, "ImageInfo", None)
+    color_type = getattr(getattr(skia, "ColorType", None), "kRGBA_8888_ColorType", None)
+    alpha_type = getattr(getattr(skia, "AlphaType", None), "kUnpremul_AlphaType", None)
+    if (
+        image_info_cls is not None
+        and color_type is not None
+        and alpha_type is not None
+        and hasattr(img, "readPixels")
+    ):
+        make_info = getattr(image_info_cls, "Make", None)
+        info = make_info(width, height, color_type, alpha_type) if callable(make_info) else None
+        if info is not None:
+            buf = bytearray(width * height * 4)
+            if img.readPixels(info, buf, width * 4, 0, 0):
+                return bytes(buf)
+    if hasattr(img, "makeRasterImage"):
+        raster = img.makeRasterImage()
+        if raster is not None and hasattr(raster, "tobytes"):
+            return bytes(raster.tobytes())
+    return bytes(img.tobytes())
 
 
 def _stream_skia_hud_frames(
@@ -503,9 +534,9 @@ def _stream_skia_hud_frames(
     hud_anchors: list[dict[str, Any]] | None = None,
     skia_mod: Any | None = None,
 ) -> int:
-    """Render deterministic RGBA HUD frames with skia-python and stream to FFmpeg stdin."""
+    """Render deterministic unpremultiplied RGBA HUD frames with skia-python to FFmpeg stdin."""
     skia = skia_mod if skia_mod is not None else importlib.import_module("skia")
-    frame_count = max(1, int(round((max(1, total_duration_ms) / 1000.0) * max(1, fps))))
+    frame_count = max(1, math.ceil((max(1, total_duration_ms) / 1000.0) * max(1, fps)))
     surface = skia.Surface(width, height)
     canvas = surface.getCanvas()
     paint = skia.Paint(AntiAlias=True)
@@ -532,7 +563,7 @@ def _stream_skia_hud_frames(
                     canvas.drawRect(skia.Rect.MakeXYWH(48.0, 140.0, 12.0, 48.0), paint)
                 break
         img = surface.makeImageSnapshot()
-        raw = bytes(img.tobytes())
+        raw = _skia_snapshot_to_unpremul_rgba(skia, img, width, height)
         if len(raw) > expected_bytes:
             raw = raw[:expected_bytes]
         elif len(raw) < expected_bytes:
@@ -549,6 +580,7 @@ def validate_video_plate_beats(
     *,
     assets_root: Path,
     composition_layers: Sequence[dict[str, Any]] | None = None,
+    require_local_hud_runtime: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], HudMode]:
     """Validate beats, plate files, trim windows, and HUD/overlay layers pre-TTS/FFmpeg."""
     if not beats:
@@ -600,7 +632,7 @@ def validate_video_plate_beats(
         loop_flag = bool(props.get("plate_loop", True))
         if (
             in_ms > 0
-            and not loop_flag
+            and (not loop_flag or out_ms is not None)
             and ffprobe_bin is not None
             and plate_path.suffix.lower() not in _PREVIEW_IMAGE_EXTS
         ):
@@ -679,23 +711,38 @@ def validate_video_plate_beats(
     req_norm = str(requested_hud_mode or "auto").strip().lower()
     skia_ver = _installed_package_version("skia-python")
     chrome_ok = resolve_chrome_binary() is not None
-    if has_non_image_overlay and req_norm == "auto" and chrome_ok:
-        hud_mode: HudMode = "cdp_transparent"
+    if require_local_hud_runtime:
+        if has_non_image_overlay and req_norm == "auto" and chrome_ok:
+            hud_mode: HudMode = "cdp_transparent"
+        else:
+            hud_mode = resolve_hud_mode(
+                req_norm,
+                skia_available=skia_ver is not None,
+                skia_version=skia_ver,
+                pictex_available=bool(hud_overlays),
+                chrome_available=chrome_ok,
+                has_hud_overlays=bool(hud_overlays) or has_non_image_overlay,
+            )
+        if has_required_disclosure and hud_mode != "cdp_transparent":
+            raise VideoPlateRenderError(
+                "Required non-image ad_disclosure overlay layer requires cdp_transparent "
+                "(Chromium/Chrome) or an image asset",
+                code="video_plate_invalid",
+            )
     else:
         hud_mode = resolve_hud_mode(
             req_norm,
-            skia_available=skia_ver is not None,
-            skia_version=skia_ver,
+            skia_available=req_norm == "skia_pipe",
+            skia_version=None,
             pictex_available=bool(hud_overlays),
-            chrome_available=chrome_ok,
+            chrome_available=(req_norm == "cdp_transparent") or has_non_image_overlay,
             has_hud_overlays=bool(hud_overlays) or has_non_image_overlay,
         )
-    if has_required_disclosure and hud_mode != "cdp_transparent":
-        raise VideoPlateRenderError(
-            "Required non-image ad_disclosure overlay layer requires cdp_transparent "
-            "(Chromium/Chrome) or an image asset",
-            code="video_plate_invalid",
-        )
+        if has_required_disclosure and hud_mode == "ass_only":
+            raise VideoPlateRenderError(
+                "Required non-image ad_disclosure overlay layer cannot use ass_only",
+                code="video_plate_invalid",
+            )
     return plate_segments, hud_overlays, hud_mode
 
 
@@ -1690,8 +1737,12 @@ class Chrome158CdpFfmpegBackend:
                 return
             with contextlib.suppress(Exception):
                 if proc_obj.poll() is None:
+                    proc_obj.terminate()
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        proc_obj.wait(timeout=2)
+                if proc_obj.poll() is None:
                     proc_obj.kill()
-                proc_obj.wait(timeout=5)
+                proc_obj.wait(timeout=3)
 
         if hud_mode == "cdp_transparent":
             node_bin = shutil.which("node")
@@ -1712,6 +1763,11 @@ class Chrome158CdpFfmpegBackend:
                 "--assets-root",
                 str(resolved_assets),
             ]
+            cdp_env = dict(os.environ)
+            resolved_chrome = resolve_chrome_binary()
+            if resolved_chrome is not None:
+                cdp_env["CHROME_PATH"] = str(resolved_chrome)
+                cdp_env["PERSIANCRAFT_CHROME_BIN"] = str(resolved_chrome)
             cdp_proc: subprocess.Popen[bytes] | None = None
             ff_proc: subprocess.Popen[bytes] | None = None
             cdp_err_chunks: list[bytes] = []
@@ -1721,6 +1777,7 @@ class Chrome158CdpFfmpegBackend:
                     cdp_cmd,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
+                    env=cdp_env,
                 )
                 ff_proc = subprocess.Popen(  # noqa: S603
                     cmd,
@@ -1761,6 +1818,42 @@ class Chrome158CdpFfmpegBackend:
             stderr_raw = b"".join(ff_err_chunks).decode("utf-8", errors="replace")
         elif hud_mode == "skia_pipe":
             total_ms = sum(int(seg["duration_ms"]) for seg in plate_segments)
+            collected_anchors: list[dict[str, Any]] = []
+            raw_top_anchors = bundle_payload.get("hud_anchors")
+            if isinstance(raw_top_anchors, list):
+                collected_anchors.extend(a for a in raw_top_anchors if isinstance(a, dict))
+            for beat in beats:
+                props = beat.get("scene_props") or {}
+                if not isinstance(props, dict):
+                    continue
+                if isinstance(props.get("hud_anchors"), list):
+                    collected_anchors.extend(
+                        a for a in props["hud_anchors"] if isinstance(a, dict)
+                    )
+                raw_anchor_ref = props.get("hud_anchors_json")
+                if isinstance(raw_anchor_ref, str) and raw_anchor_ref.strip():
+                    cleaned_a = raw_anchor_ref.strip().removeprefix("/assets/")
+                    a_path = (resolved_assets / cleaned_a).resolve()
+                    if a_path.is_relative_to(resolved_assets) and a_path.is_file():
+                        with contextlib.suppress(Exception):
+                            parsed_a = json.loads(a_path.read_text(encoding="utf-8"))
+                            if isinstance(parsed_a, list):
+                                collected_anchors.extend(
+                                    a for a in parsed_a if isinstance(a, dict)
+                                )
+                            elif isinstance(parsed_a, dict) and isinstance(
+                                parsed_a.get("frames"), list
+                            ):
+                                b_start = float(beat.get("start_ms", 0))
+                                for fr in parsed_a["frames"]:
+                                    if isinstance(fr, dict) and isinstance(fr.get("anchors"), list):
+                                        t_off = b_start + float(fr.get("time_s", 0.0)) * 1000.0
+                                        for a in fr["anchors"]:
+                                            if isinstance(a, dict):
+                                                collected_anchors.append(
+                                                    {**a, "start_ms": t_off, "end_ms": t_off + 35.0}
+                                                )
+
             ff_proc_s: subprocess.Popen[bytes] | None = None
             ff_err_chunks_s: list[bytes] = []
             feed_errors: list[Exception] = []
@@ -1785,6 +1878,7 @@ class Chrome158CdpFfmpegBackend:
                             fps=fps,
                             total_duration_ms=total_ms,
                             beats=beats,
+                            hud_anchors=collected_anchors or None,
                         )
                     except Exception as exc:  # pragma: no cover - defensive cleanup
                         feed_errors.append(exc)
@@ -1911,7 +2005,13 @@ def _main_cli(argv: list[str] | None = None) -> int:
     ns = parser.parse_args(argv)
 
     bundle_payload = json.loads(ns.bundle.read_text(encoding="utf-8"))
-    settings = Settings()
+    env_assets = os.environ.get("PERSIANCRAFT_ASSETS_ROOT", "").strip()
+    eff_assets = ns.assets_root or (Path(env_assets) if env_assets else (Path.cwd() / "assets"))
+    settings = Settings.model_construct(
+        base_dir=Path.cwd(),
+        assets_dir=eff_assets,
+        runtime_profile=ns.profile or "6gb_studio",
+    )
     backend = Chrome158CdpFfmpegBackend(settings=settings)
     result = backend.execute_video_plate_render(
         bundle_payload,
@@ -1920,7 +2020,7 @@ def _main_cli(argv: list[str] | None = None) -> int:
         audio_path=ns.audio or (
             Path(bundle_payload["audio_path"]) if bundle_payload.get("audio_path") else None
         ),
-        assets_root=ns.assets_root,
+        assets_root=eff_assets,
         profile=ns.profile,
         audio_stream_copy=ns.audio_copy_verified,
         preset=ns.preset,
