@@ -791,11 +791,11 @@ async def test_runner_billing_safe_tts_cancellation_unknown_outcome_and_pre_disp
             ).fetchall()
         statuses = [str(r["status"]) for r in rows]
         assert "RESERVED" not in statuses, f"Leaked RESERVED rows: {statuses}"
-        # Block 1 was dispatched in flight -> MUST be UNKNOWN_OUTCOME (NEVER RELEASED!)
-        assert statuses.count("UNKNOWN_OUTCOME") == 1, statuses
-        # Block 0 (definite rejection) & Block 2 (pre-dispatch cancel) -> RELEASED
-        assert statuses.count("RELEASED") == 2, statuses
-        # Conservative daily spend MUST include Block 1's UNKNOWN_OUTCOME est_credits!
+        # Block 0 (dispatched & raised) and Block 1 (dispatched in flight) -> UNKNOWN_OUTCOME
+        assert statuses.count("UNKNOWN_OUTCOME") == 2, statuses
+        # Block 2 (cancelled pre-dispatch behind semaphore) -> RELEASED
+        assert statuses.count("RELEASED") == 1, statuses
+        # Conservative daily spend MUST include UNKNOWN_OUTCOME est_credits!
         assert container.ledger.daily_spent_or_reserved() > 0
     finally:
         await container.aclose()
@@ -1139,32 +1139,37 @@ async def test_b2_post_dispatch_http_5xx_408_stream_and_post_200_normalize_mark_
             assert len(rows) == 1, pid
             assert str(rows[0]["status"]) == "UNKNOWN_OUTCOME", (pid, rows[0]["status"])
 
-        # Definite HTTP 422 rejection MUST release credits cleanly
-        spec_422 = ProjectSpecV1(
-            project_meta=ProjectMeta(id="proj_b2_422", title="تست ۴۲۲"),
-            beats=[
-                BeatSpec(
-                    id="b0",
-                    index=0,
-                    is_hook=True,
-                    display_text="متن خطای قطعی",
-                    tts_text="متن خطای قطعی",
-                )
-            ],
-        )
-        _seed_project(container, spec_422)
-        with pytest.raises(PipelineExecutionError):
-            await runner.run(
-                "proj_b2_422",
-                PipelineRunOptions(dry_run=False, expected_max_credits=5000),
-                synthesizer=lambda _b: (_ for _ in ()).throw(_http_err(422)),
+        # Hard Guardrail #3: ANY post-dispatch failure (including plain RuntimeError or HTTP 422)
+        # MUST mark UNKNOWN_OUTCOME (never ledger.release() after dispatch starts!).
+        for pid_post, err_fn in (
+            ("proj_b2_runtime", lambda _b: (_ for _ in ()).throw(RuntimeError("generic boom"))),
+            ("proj_b2_422", lambda _b: (_ for _ in ()).throw(_http_err(422))),
+        ):
+            spec_post = ProjectSpecV1(
+                project_meta=ProjectMeta(id=pid_post, title=f"تست {pid_post}"),
+                beats=[
+                    BeatSpec(
+                        id="b0",
+                        index=0,
+                        is_hook=True,
+                        display_text=f"متن خطا {pid_post}",
+                        tts_text=f"متن خطا {pid_post}",
+                    )
+                ],
             )
-        with container.db.read_connection() as conn:
-            rows_422 = conn.execute(
-                "SELECT status FROM credit_ledger WHERE project_id = ?", ("proj_b2_422",)
-            ).fetchall()
-        assert len(rows_422) == 1
-        assert str(rows_422[0]["status"]) == "RELEASED"
+            _seed_project(container, spec_post)
+            with pytest.raises(PipelineExecutionError):
+                await runner.run(
+                    pid_post,
+                    PipelineRunOptions(dry_run=False, expected_max_credits=5000),
+                    synthesizer=err_fn,
+                )
+            with container.db.read_connection() as conn:
+                rows_post = conn.execute(
+                    "SELECT status FROM credit_ledger WHERE project_id = ?", (pid_post,)
+                ).fetchall()
+            assert len(rows_post) == 1, pid_post
+            assert str(rows_post[0]["status"]) == "UNKNOWN_OUTCOME", pid_post
     finally:
         await container.aclose()
 
@@ -1949,34 +1954,35 @@ async def test_pr40_cr_runner_post_response_unknown_hook_sfx_fallback_and_rerun_
             spent_before + int(rows_200[0]["est_credits"])
         )
 
-        # HTTP 422 definite rejection still releases cleanly
+        # Post-dispatch RuntimeError ALSO marks UNKNOWN_OUTCOME (Hard Guardrail #3)
         spec_422 = ProjectSpecV1(
-            project_meta=ProjectMeta(id="proj_el_422", title="تست رد قطعی"),
+            project_meta=ProjectMeta(id="proj_el_post_err", title="تست خطای پس از ارسال"),
             beats=[
                 BeatSpec(id="b0", index=0, is_hook=True, display_text="تست دوم", tts_text="تست دوم")
             ],
         )
         _seed_project(container, spec_422)
-        spent_before_422 = container.ledger.daily_spent_or_reserved()
+        spent_before_post = container.ledger.daily_spent_or_reserved()
 
-        def _synth_422(_block: AudioBlockSpec) -> dict[str, Any]:
-            req = httpx.Request("POST", "https://api.elevenlabs.io/v1/text-to-speech/v1")
-            resp = httpx.Response(422, request=req)
-            raise httpx.HTTPStatusError("HTTP 422", request=req, response=resp)
+        def _synth_plain_err(_block: AudioBlockSpec) -> dict[str, Any]:
+            raise RuntimeError("plain post-dispatch failure")
 
         with pytest.raises(PipelineExecutionError):
             await runner.run(
-                "proj_el_422",
+                "proj_el_post_err",
                 PipelineRunOptions(dry_run=False, expected_max_credits=500),
-                synthesizer=_synth_422,
+                synthesizer=_synth_plain_err,
             )
         with container.db.read_connection() as conn:
-            rows_422 = conn.execute(
-                "SELECT status FROM credit_ledger WHERE project_id = ?", ("proj_el_422",)
+            rows_post_err = conn.execute(
+                "SELECT status, est_credits FROM credit_ledger WHERE project_id = ?",
+                ("proj_el_post_err",),
             ).fetchall()
-        assert len(rows_422) == 1
-        assert str(rows_422[0]["status"]) == "RELEASED"
-        assert container.ledger.daily_spent_or_reserved() == spent_before_422
+        assert len(rows_post_err) == 1
+        assert str(rows_post_err[0]["status"]) == "UNKNOWN_OUTCOME"
+        assert container.ledger.daily_spent_or_reserved() == (
+            spent_before_post + int(rows_post_err[0]["est_credits"])
+        )
 
         # 2. Unused hook-variant missing SFX file does NOT block primary render (valid syntax)
         render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
@@ -2260,3 +2266,441 @@ def test_pr40_cr_eval_case17_trailing_spaces_credit_estimate() -> None:
         },
     )
     assert ok is True, detail
+
+
+# ---------------------------------------------------------------------------
+# 8. PR #40 CodeRabbit Round 2 Regression Guards
+# ---------------------------------------------------------------------------
+
+
+def test_pr40_cr_r2_linter_hook_variant_monotony_media_qa_precision_and_stream_map(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 Minors: linter:1174 hook-variant variety, media_qa:250 precision, media_qa:343 map."""
+    # 1. linter:1174 — mixed main sequence (kinetic_typo + 3x photo_kenburns, all < 12s) has NO R20
+    #    warning; hook variant using photo_kenburns (< 12s) creates 4 identical scenes -> R20 WARN!
+    spec_hv_mono = ProjectSpecV1(
+        project_meta=ProjectMeta(
+            id="hv_r20_mono",
+            title="تست تنوع واریانت",
+            aspect_ratio="9:16",
+            format_profile="shorts",
+        ),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="هوک",
+                tts_text="هوک",
+                target_duration_ms=2500,
+                scene_type="kinetic_typo",
+            ),
+            BeatSpec(
+                id="b1",
+                index=1,
+                display_text="بدنه یک",
+                tts_text="بدنه یک",
+                target_duration_ms=2500,
+                scene_type="photo_kenburns",
+            ),
+            BeatSpec(
+                id="b2",
+                index=2,
+                display_text="بدنه دو",
+                tts_text="بدنه دو",
+                target_duration_ms=2500,
+                scene_type="photo_kenburns",
+            ),
+            BeatSpec(
+                id="b3",
+                index=3,
+                display_text="بدنه سه",
+                tts_text="بدنه سه",
+                target_duration_ms=2500,
+                scene_type="photo_kenburns",
+            ),
+        ],
+        hook_variants=[
+            [
+                BeatSpec(
+                    id="hv0",
+                    index=0,
+                    is_hook=True,
+                    display_text="هوک دوم",
+                    tts_text="هوک دوم",
+                    target_duration_ms=2500,
+                    scene_type="photo_kenburns",
+                )
+            ]
+        ],
+    )
+    rep = ProjectLinter().lint(spec_hv_mono)
+    r20 = [i for i in rep.issues if i.rule_id == "R20_SCENE_VARIETY_PACING"]
+    assert len(r20) == 1, [i.message for i in r20]
+    assert r20[0].beat_id == "hook_variant[0].hv0"
+    assert "exact same scene_type 'photo_kenburns'" in r20[0].message
+
+    # 2. media_qa:343 — measure_audio_silence and measure_loudness map first audio stream 0:a:0
+    dummy = tmp_path / "multi_track.mp4"
+    dummy.write_bytes(b"mp4-bytes")
+    seen_cmds: list[list[str]] = []
+
+    def _rec_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(media_qa, "_run", _rec_run)
+    media_qa.measure_audio_silence(dummy, "ffmpeg")
+    media_qa.measure_loudness(dummy, "ffmpeg")
+    for cmd in seen_cmds:
+        map_idx = cmd.index("-map")
+        assert cmd[map_idx + 1] == "0:a:0"
+
+    # 3. media_qa:250 — unrounded A/V skew rejects 0.2504s against 0.25s limit, accepts 0.25s!
+    def _probe_json(audio_start: str) -> str:
+        return json.dumps(
+            {
+                "streams": [
+                    {
+                        "codec_type": "video",
+                        "codec_name": "h264",
+                        "pix_fmt": "yuv420p",
+                        "color_space": "bt709",
+                        "color_primaries": "bt709",
+                        "color_transfer": "bt709",
+                        "width": 1080,
+                        "height": 1920,
+                        "avg_frame_rate": "30/1",
+                        "duration": "2.000000",
+                        "start_time": "0.000000",
+                    },
+                    {
+                        "codec_type": "audio",
+                        "codec_name": "aac",
+                        "sample_rate": "48000",
+                        "channels": 2,
+                        "duration": "2.000000",
+                        "start_time": audio_start,
+                    },
+                ],
+                "format": {"duration": "2.000000"},
+            }
+        )
+
+    monkeypatch.setattr(media_qa.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        media_qa,
+        "measure_video",
+        lambda *_a, **_kw: {"black_longest_s": 0.0, "black_ratio": 0.0, "freeze_longest_s": 0.0},
+    )
+    monkeypatch.setattr(
+        media_qa,
+        "measure_audio_silence",
+        lambda *_a, **_kw: {"silence_longest_s": 0.0, "silence_count": 0},
+    )
+    monkeypatch.setattr(
+        media_qa,
+        "_run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, _probe_json("0.250400"), ""),
+    )
+    rec_over = run_media_qa(dummy, MediaExpectations(1080, 1920, 30.0, 2.0, target_lufs=None))
+    assert "av_duration_delta_s" in rec_over["failed_ids"]
+
+    monkeypatch.setattr(
+        media_qa,
+        "_run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, _probe_json("0.250000"), ""),
+    )
+    rec_exact = run_media_qa(dummy, MediaExpectations(1080, 1920, 30.0, 2.0, target_lufs=None))
+    assert rec_exact["verdict"] == "PASS", rec_exact["checks"]
+
+
+@requires_ffmpeg
+def test_pr40_cr_r2_skipped_sfx_cue_excluded_from_tail_and_mixed_cue_included(
+    tmp_path: Path,
+) -> None:
+    """R2 Major (runner:937): skipped cue at 4.5s excluded from tail; mixed cue at 2.5s included."""
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
+
+    assert FFMPEG is not None
+    narr_wav = tmp_path / "narr_2s.wav"
+    sfx_dir = tmp_path / "assets" / "audio" / "sfx"
+    sfx_dir.mkdir(parents=True, exist_ok=True)
+    sfx_wav = sfx_dir / "pop.wav"
+    for out_p, dur in ((narr_wav, "2.0"), (sfx_wav, "0.5")):
+        subprocess.run(  # noqa: S603
+            [
+                FFMPEG, "-v", "error", "-y",
+                "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=48000:duration={dur}",
+                "-af", "volume=-12dB",
+                "-c:a", "pcm_s16le", "-ar", "48000", "-ac", "2",
+                str(out_p),
+            ],
+            check=True,
+            timeout=30,
+        )
+
+    # 1. Cue scheduled at 4500ms on a 4.0s render is skipped by mix_sfx_bus -> tail starts at ~2.0s
+    spec_skip = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_skip_sfx_tail", title="تست افکت خارج از بازه"),
+        audio_config=AudioConfigSpec(post_atempo=1.0),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="سلام",
+                tts_text="سلام",
+                target_duration_ms=4000,
+                sfx_cues=[SfxCue(sfx_id="pop", offset_ms=4500)],
+            )
+        ],
+    )
+    meta_skip: dict[str, Any] = {}
+    runner_mod._master_live_audio_for_render(
+        spec_skip,
+        [{"audio_path": str(narr_wav)}],
+        FfmpegTwoPassAudioMaster(),
+        [],
+        tmp_path / "render_skip",
+        tmp_path / "render_skip" / "master.m4a",
+        min_duration_s=4.0,
+        assets_root=tmp_path / "assets",
+        timed_beats=[{"id": "b0", "start_ms": 0, "end_ms": 4000}],
+        master_meta=meta_skip,
+    )
+    assert meta_skip["allowed_tail_silence_from_s"] == pytest.approx(2.0, abs=0.1)
+
+    # 2. Cue mixed at 2500ms (dur 0.5s -> ends 3.0s) extends active_end_s to ~3.0s
+    spec_mix = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_mix_sfx_tail", title="تست افکت میکس‌شده"),
+        audio_config=AudioConfigSpec(post_atempo=1.0),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="سلام",
+                tts_text="سلام",
+                target_duration_ms=4000,
+                sfx_cues=[SfxCue(sfx_id="pop", offset_ms=2500)],
+            )
+        ],
+    )
+    meta_mix: dict[str, Any] = {}
+    runner_mod._master_live_audio_for_render(
+        spec_mix,
+        [{"audio_path": str(narr_wav)}],
+        FfmpegTwoPassAudioMaster(),
+        [],
+        tmp_path / "render_mix",
+        tmp_path / "render_mix" / "master.m4a",
+        min_duration_s=4.0,
+        assets_root=tmp_path / "assets",
+        timed_beats=[{"id": "b0", "start_ms": 0, "end_ms": 4000}],
+        master_meta=meta_mix,
+    )
+    assert meta_mix["allowed_tail_silence_from_s"] == pytest.approx(3.0, abs=0.1)
+
+
+@pytest.mark.asyncio
+async def test_pr40_cr_r2_runner_retry_clears_preflight_blank_sfx_qa_nonlist_oauth_cancel_and_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 Minors (runner:1644, 1701, 3820) + Arch #1 (OAuth lock cancel) + Arch #3 (db ts)."""
+    import time
+
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        runner = ModularPipelineRunner(container)
+        render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
+        monkeypatch.setattr(
+            render_plugin, "healthcheck", lambda: {"ok": True, "live_render_ready": True}
+        )
+
+        # 1. runner:1701 — blank sfx_id on declared SfxCue rejected as invalid_audio_asset_id
+        spec_blank_sfx = ProjectSpecV1(
+            project_meta=ProjectMeta(id="proj_blank_sfx", title="تست افکت خالی"),
+            beats=[
+                BeatSpec(
+                    id="b0",
+                    index=0,
+                    is_hook=True,
+                    display_text="سلام",
+                    tts_text="سلام",
+                    sfx_cues=[SfxCue(sfx_id="   ", offset_ms=0)],
+                )
+            ],
+        )
+        _seed_project(container, spec_blank_sfx)
+        with pytest.raises(PipelineExecutionError) as exc_blank:
+            await runner.run(
+                "proj_blank_sfx",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500),
+                synthesizer=_dummy_synth,
+            )
+        assert exc_blank.value.code == "invalid_audio_asset_id"
+        assert container.ledger.daily_spent_or_reserved() == 0
+
+        # 2. runner:1644 — successful retry with same job_id clears audio_preflight=FAILED
+        bgm_dir = container.settings.resolved_assets_dir() / "audio" / "bgm"
+        bgm_dir.mkdir(parents=True, exist_ok=True)
+        bgm_file = bgm_dir / "retry_bed.wav"
+        spec_retry = ProjectSpecV1(
+            project_meta=ProjectMeta(id="proj_bgm_retry", title="تست تکرار موفق"),
+            audio_config=AudioConfigSpec(bgm_id="retry_bed", voice_id="v1"),
+            beats=[
+                BeatSpec(id="b0", index=0, is_hook=True, display_text="سلام", tts_text="سلام")
+            ],
+        )
+        _seed_project(container, spec_retry)
+        with pytest.raises(PipelineExecutionError) as exc_miss:
+            await runner.run(
+                "proj_bgm_retry",
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=True,
+                    expected_max_credits=500,
+                    job_id="job_bgm_retry",
+                ),
+                synthesizer=_dummy_synth,
+            )
+        assert exc_miss.value.code == "missing_audio_asset"
+        steps_fail = {
+            s["step_key"]: s["stage"] for s in container.db.get_job_steps("job_bgm_retry")
+        }
+        assert steps_fail["audio_preflight"] == JobStage.FAILED.value
+
+        bgm_file.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
+        res_ok = await runner.run(
+            "proj_bgm_retry",
+            PipelineRunOptions(
+                dry_run=False,
+                execute_render=False,
+                expected_max_credits=500,
+                job_id="job_bgm_retry",
+            ),
+            synthesizer=_dummy_synth,
+        )
+        assert res_ok.final_stage == JobStage.EXPORTED
+        steps_ok = {
+            s["step_key"]: s["stage"] for s in container.db.get_job_steps("job_bgm_retry")
+        }
+        assert steps_ok["audio_preflight"] == JobStage.MEDIA_READY.value
+
+        # 3. runner:3820 — malformed receipt {"verdict": "FAIL", "failed_ids": 42} -> no TypeError
+        def _fake_render(_bundle: dict[str, Any], out_mp4: Path, **_kw: Any) -> dict[str, Any]:
+            out_mp4.parent.mkdir(parents=True, exist_ok=True)
+            out_mp4.write_bytes(b"mp4")
+            return {"output_mp4": str(out_mp4), "bytes": 3}
+
+        monkeypatch.setattr(render_plugin, "execute_render_bundle", _fake_render)
+        monkeypatch.setattr(
+            runner_mod, "_master_live_audio_for_render", lambda *_a, **_kw: (None, False)
+        )
+        monkeypatch.setattr(
+            runner_mod,
+            "run_media_qa",
+            lambda _p, _e, **_kw: {"verdict": "FAIL", "failed_ids": 42},
+        )
+        spec_bad_qa = ProjectSpecV1(
+            project_meta=ProjectMeta(id="proj_qa_int_failed", title="تست رسید خراب"),
+            beats=[
+                BeatSpec(id="b0", index=0, is_hook=True, display_text="سلام", tts_text="سلام")
+            ],
+        )
+        _seed_project(container, spec_bad_qa)
+        with pytest.raises(PipelineExecutionError) as exc_bad_qa:
+            await runner.run(
+                "proj_qa_int_failed",
+                PipelineRunOptions(dry_run=False, execute_render=True, expected_max_credits=500),
+                synthesizer=_dummy_synth,
+            )
+        assert exc_bad_qa.value.code == "media_qa_failed"
+        assert "FAIL" in str(exc_bad_qa.value)
+
+        # 4. Arch #1: Cancel while waiting on ElevenLabs OAuth refresh lock -> RELEASED (0 spend)
+        oauth_tok = tmp_path / "locked_oauth.json"
+        oauth_tok.write_text(
+            json.dumps(
+                {
+                    "access_token": "tok_ok",
+                    "refresh_token": "rt_ok",
+                    "token_endpoint": "https://api.elevenlabs.io/v1/oauth/token",
+                    "expires_at": int(time.time()) + 3600,
+                }
+            ),
+            encoding="utf-8",
+        )
+        voice_prov: Any = container.registry.resolve(PluginKind.VOICE)
+        assert isinstance(voice_prov, ElevenLabsRestVoiceProvider)
+        monkeypatch.setattr(voice_prov._settings, "elevenlabs_api_key", None)
+        monkeypatch.setattr(voice_prov._settings, "elevenlabs_oauth_token_path", oauth_tok)
+        lock_entered = asyncio.Event()
+        real_get_lock = ElevenLabsRestVoiceProvider._get_oauth_refresh_lock
+        lock = real_get_lock(oauth_tok)
+        await lock.acquire()
+
+        orig_build_auth = voice_prov._build_auth_headers
+
+        async def _spy_build_auth(*args: Any, **kwargs: Any) -> dict[str, str]:
+            lock_entered.set()
+            return await orig_build_auth(*args, **kwargs)
+
+        monkeypatch.setattr(voice_prov, "_build_auth_headers", _spy_build_auth)
+        spec_oauth_cancel = ProjectSpecV1(
+            project_meta=ProjectMeta(id="proj_oauth_cancel", title="تست لغو قفل احراز"),
+            audio_config=AudioConfigSpec(voice_id="voice_fa_01", model_id="eleven_v4_turbo"),
+            beats=[
+                BeatSpec(
+                    id="b0",
+                    index=0,
+                    is_hook=True,
+                    display_text="تست قفل احراز هویت",
+                    tts_text="تست قفل احراز هویت",
+                )
+            ],
+        )
+        _seed_project(container, spec_oauth_cancel)
+        spent_pre_oauth = container.ledger.daily_spent_or_reserved()
+        task = asyncio.create_task(
+            runner.run(
+                "proj_oauth_cancel",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500),
+            )
+        )
+        try:
+            await asyncio.wait_for(lock_entered.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            lock.release()
+        with container.db.read_connection() as conn:
+            oauth_rows = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                ("proj_oauth_cancel",),
+            ).fetchall()
+        assert len(oauth_rows) == 1
+        assert str(oauth_rows[0]["status"]) == "RELEASED"
+        assert container.ledger.daily_spent_or_reserved() == spent_pre_oauth
+
+        # 5. Arch #3: submitted_at without external_video_id raises ValueError
+        with pytest.raises(ValueError, match="external_video_id"):
+            container.db.mark_youtube_synthetic_media(
+                "proj_arch3_r2", submitted_at="2026-08-10T10:00:00+00:00"
+            )
+        with pytest.raises(ValueError, match="external_video_id"):
+            container.db.upsert_disclosure_record(
+                "proj_arch3_r2",
+                youtube_contains_synthetic_media=True,
+                submitted_at="2026-08-10T10:00:00+00:00",
+            )
+    finally:
+        await container.aclose()

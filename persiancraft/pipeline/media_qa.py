@@ -230,13 +230,14 @@ def probe_media(
             r_fps = _ratio(video.get("r_frame_rate"))
             fps = r_fps if r_fps <= 240.0 else 0.0
     audio_duration = _safe_float(audio.get("duration")) if audio else 0.0
+    audio_start_s = _safe_float(audio.get("start_time")) if audio else None
     return {
         "width": _safe_int(video.get("width")),
         "height": _safe_int(video.get("height")),
         "fps": round(fps, 3),
         "duration_s": round(duration, 3),
-        "video_duration_s": round(video_duration, 3),
-        "video_start_s": round(video_start_s, 3),
+        "video_duration_s": video_duration,
+        "video_start_s": video_start_s,
         "vcodec": video.get("codec_name"),
         "pix_fmt": video.get("pix_fmt"),
         "color_space": video.get("color_space"),
@@ -246,8 +247,8 @@ def probe_media(
         "acodec": audio.get("codec_name") if audio else None,
         "sample_rate": _safe_int(audio.get("sample_rate")) if audio else None,
         "channels": _safe_int(audio.get("channels")) if audio else None,
-        "audio_duration_s": round(audio_duration, 3) if audio and audio_duration > 0.0 else None,
-        "audio_start_s": round(_safe_float(audio.get("start_time")), 3) if audio else None,
+        "audio_duration_s": audio_duration if audio and audio_duration > 0.0 else None,
+        "audio_start_s": audio_start_s,
     }
 
 
@@ -304,7 +305,7 @@ def measure_loudness(
 ) -> dict[str, Any]:
     cmd = [
         ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
-        "-af", "ebur128=peak=true", "-f", "null", "-",
+        "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-",
     ]  # fmt: skip
     proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
     if proc.returncode != 0:
@@ -340,7 +341,7 @@ def measure_audio_silence(
     filter_arg = f"silencedetect=n={noise_db:g}dB:d={min_duration_s:.12g}"
     cmd = [
         ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
-        "-af", filter_arg, "-f", "null", "-",
+        "-map", "0:a:0", "-af", filter_arg, "-f", "null", "-",
     ]  # fmt: skip
     proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
     if proc.returncode != 0:
@@ -729,14 +730,18 @@ def _measure_checks(
                 start_delta = abs(video_start_s - audio_start_s)
                 dur_delta = abs(video_dur - audio_dur)
                 end_delta = abs((video_start_s + video_dur) - (audio_start_s + audio_dur))
-                av_delta = round(max(start_delta, dur_delta, end_delta), 3)
+                raw_av_delta = max(start_delta, dur_delta, end_delta)
+                av_ok = raw_av_delta <= expect.max_av_delta_s + 1e-9
+                av_delta = round(raw_av_delta, 3)
+                if not av_ok and av_delta <= expect.max_av_delta_s:
+                    av_delta = round(raw_av_delta, 6)
                 checks.append(
                     _check(
                         "av_duration_delta_s",
                         av_delta,
                         expect.max_av_delta_s,
                         "<=",
-                        av_delta <= expect.max_av_delta_s,
+                        av_ok,
                     )
                 )
         if expect.max_silence_s is not None:

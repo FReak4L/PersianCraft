@@ -429,9 +429,9 @@ async def test_runner_parallel_tts_on_eleven_v3_and_cancellation_cleanup(tmp_pat
                 synthesizer=_failing_parallel_synth,
             )
 
-        # Hard Guardrail #3: zero RESERVED rows left hanging; failing block 2 releases, while
-        # in-flight post-dispatch cancelled siblings transition to UNKNOWN_OUTCOME (conservatively
-        # counted toward daily spend).
+        # Hard Guardrail #3: zero RESERVED rows left hanging; all dispatched blocks (including
+        # failing block 2 and in-flight cancelled siblings) transition to UNKNOWN_OUTCOME
+        # (never RELEASED after dispatch), while any pre-dispatch cancelled block releases.
         with container.db.read_connection() as conn:
             fail_rows = conn.execute(
                 "SELECT status, est_credits FROM credit_ledger WHERE project_id = ?",
@@ -439,7 +439,7 @@ async def test_runner_parallel_tts_on_eleven_v3_and_cancellation_cleanup(tmp_pat
             ).fetchall()
         assert len(fail_rows) >= 1
         assert all(str(r["status"]) in ("RELEASED", "UNKNOWN_OUTCOME") for r in fail_rows)
-        assert any(str(r["status"]) == "RELEASED" for r in fail_rows)
+        assert any(str(r["status"]) == "UNKNOWN_OUTCOME" for r in fail_rows)
         unknown_credits = sum(
             int(r["est_credits"]) for r in fail_rows if str(r["status"]) == "UNKNOWN_OUTCOME"
         )
@@ -796,13 +796,24 @@ async def test_runner_cancellation_during_reserve_and_budget_reserved_releases_l
         assert len(b0_reservation_ids) == 1
         with container.db.read_connection() as conn:
             rows_a = conn.execute(
-                "SELECT reservation_id, status FROM credit_ledger WHERE project_id = ?",
+                "SELECT reservation_id, status, est_credits "
+                "FROM credit_ledger WHERE project_id = ?",
                 ("proj_cancel_reserve",),
             ).fetchall()
         statuses_a = {str(r["reservation_id"]): str(r["status"]) for r in rows_a}
+        # Block 0 cancelled during reserve (before dispatch) -> MUST be RELEASED.
         assert statuses_a[b0_reservation_ids[0]] == "RELEASED"
-        assert all(status == "RELEASED" for status in statuses_a.values())
-        assert container.ledger.daily_spent_or_reserved() == spent_before
+        # Dispatched failing block 1 -> UNKNOWN_OUTCOME (Hard Guardrail #3).
+        unknown_a = sum(
+            int(r["est_credits"]) for r in rows_a if str(r["status"]) == "UNKNOWN_OUTCOME"
+        )
+        assert all(
+            status == "UNKNOWN_OUTCOME"
+            for rid, status in statuses_a.items()
+            if rid != b0_reservation_ids[0]
+        )
+        assert container.ledger.daily_spent_or_reserved() == spent_before + unknown_a
+        spent_after_a = container.ledger.daily_spent_or_reserved()
 
         # Restore reserve before Part B.
         monkeypatch.setattr(container.ledger, "reserve", orig_reserve)
@@ -847,12 +858,20 @@ async def test_runner_cancellation_during_reserve_and_budget_reserved_releases_l
 
         with container.db.read_connection() as conn:
             rows_b = conn.execute(
-                "SELECT reservation_id, status FROM credit_ledger WHERE project_id = ?",
+                "SELECT reservation_id, status, est_credits "
+                "FROM credit_ledger WHERE project_id = ?",
                 ("proj_cancel_budget_step",),
             ).fetchall()
         assert len(rows_b) >= 2
-        assert all(str(r["status"]) == "RELEASED" for r in rows_b)
-        assert container.ledger.daily_spent_or_reserved() == spent_before
+        statuses_b = [str(r["status"]) for r in rows_b]
+        # Block 0 cancelled during BUDGET_RESERVED (pre-dispatch) -> RELEASED;
+        # Dispatched failing block 1 -> UNKNOWN_OUTCOME (Hard Guardrail #3).
+        assert "RELEASED" in statuses_b
+        assert "RESERVED" not in statuses_b
+        unknown_b = sum(
+            int(r["est_credits"]) for r in rows_b if str(r["status"]) == "UNKNOWN_OUTCOME"
+        )
+        assert container.ledger.daily_spent_or_reserved() == spent_after_a + unknown_b
     finally:
         for timer in timers:
             timer.cancel()
@@ -919,7 +938,7 @@ async def test_runner_cancellation_during_cas_put_atomic_settles_and_commits_pai
         assert container.cas.has(block0_key) is True
         with container.db.read_connection() as conn:
             rows_ok = conn.execute(
-                "SELECT block_hash, status, actual_credits "
+                "SELECT block_hash, status, est_credits, actual_credits "
                 "FROM credit_ledger WHERE project_id = ?",
                 ("proj_cancel_put_ok",),
             ).fetchall()
@@ -928,8 +947,10 @@ async def test_runner_cancellation_during_cas_put_atomic_settles_and_commits_pai
         assert len(b0_rows) == 1
         assert str(b0_rows[0]["status"]) == "COMMITTED"
         assert int(b0_rows[0]["actual_credits"]) == 77
-        assert all(str(r["status"]) == "RELEASED" for r in other_rows)
-        assert container.ledger.daily_spent_or_reserved() == spent_before + 77
+        # Sibling block 1 dispatched & raised RuntimeError -> UNKNOWN_OUTCOME (Hard Guardrail #3)
+        assert all(str(r["status"]) == "UNKNOWN_OUTCOME" for r in other_rows)
+        other_ok_unknown = sum(int(r["est_credits"]) for r in other_rows)
+        assert container.ledger.daily_spent_or_reserved() == spent_before + 77 + other_ok_unknown
 
         # Part B: put_atomic raises after sibling cancellation -> MUST release reservation.
         spec_fail = _seed_multiblock_project(
@@ -994,10 +1015,12 @@ async def test_runner_cancellation_during_cas_put_atomic_settles_and_commits_pai
         assert len(b0_rows_fail) == 1
         assert str(b0_rows_fail[0]["status"]) == "UNKNOWN_OUTCOME"
         assert int(b0_rows_fail[0]["est_credits"]) == 88
-        assert all(str(r["status"]) == "RELEASED" for r in other_rows_fail)
+        # Sibling block 1 also dispatched before raising -> UNKNOWN_OUTCOME (Hard Guardrail #3)
+        assert all(str(r["status"]) == "UNKNOWN_OUTCOME" for r in other_rows_fail)
+        other_fail_unknown = sum(int(r["est_credits"]) for r in other_rows_fail)
         assert container.ledger.daily_spent_or_reserved() >= spent_after_part_a + 88
         assert container.ledger.daily_spent_or_reserved() == (
-            spent_after_part_a + int(b0_rows_fail[0]["est_credits"])
+            spent_after_part_a + int(b0_rows_fail[0]["est_credits"]) + other_fail_unknown
         )
     finally:
         for timer in timers:

@@ -14,7 +14,7 @@ import tempfile
 import time
 import urllib.parse
 import weakref
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -619,7 +619,7 @@ class ElevenLabsRestVoiceProvider:
                     return False
             except OSError:
                 return False
-        return not (token_path.exists() and not os.access(token_path, os.W_OK))
+        return True
 
     @staticmethod
     def _parse_oauth_expiry(token_data: Mapping[str, Any]) -> float:
@@ -697,7 +697,19 @@ class ElevenLabsRestVoiceProvider:
                 if cached_entry is not None:
                     cached_disk_fp, cached_gen, mem_data = cached_entry
                     if cached_disk_fp == disk_fp and cached_gen > cred_generation:
-                        token_data = dict(mem_data)
+                        # Overlay only rotated credential fields onto fresh disk_data so
+                        # operator edits to token_endpoint/client_id/resource take effect.
+                        token_data = dict(disk_data)
+                        for cred_key in (
+                            "access_token",
+                            "refresh_token",
+                            "token_type",
+                            "expires_in",
+                            "expires_at",
+                            "obtained_at",
+                        ):
+                            if cred_key in mem_data:
+                                token_data[cred_key] = mem_data[cred_key]
                         cred_generation = cached_gen
                     else:
                         self._OAUTH_MEM_TOKEN_CACHE.pop(token_path, None)
@@ -1330,6 +1342,7 @@ class ElevenLabsRestVoiceProvider:
         allow_legacy_voice: bool = False,
         client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
+        try_begin_dispatch: Callable[[], bool] | None = None,
         **_extra: Any,
     ) -> dict[str, Any]:
         """Synthesize an AudioBlockSpec via ElevenLabs /with-timestamps REST API."""
@@ -1381,6 +1394,8 @@ class ElevenLabsRestVoiceProvider:
         }
         active_client = None if transport is not None else self._get_reusable_client(client)
         async with hold_product_semaphore("tts"):
+            if try_begin_dispatch is not None and not try_begin_dispatch():
+                raise asyncio.CancelledError("TTS block cancelled before HTTP dispatch")
             if active_client is not None:
                 resp = await active_client.post(
                     url, json=payload, headers=headers, follow_redirects=False

@@ -235,10 +235,6 @@ class FfmpegTwoPassAudioMaster:
         lra_str = _format_lufs(lra)
         raw_tp = spec.extensions.get("true_peak_dbtp")
         if raw_tp is None:
-            raw_tp = getattr(spec.audio_config, "target_true_peak", None)
-        if raw_tp is None:
-            raw_tp = getattr(spec.audio_config, "true_peak_db", None)
-        if raw_tp is None:
             raw_tp = self.manifest.config.get("true_peak_dbtp")
         if raw_tp is None:
             raw_tp = -1.5

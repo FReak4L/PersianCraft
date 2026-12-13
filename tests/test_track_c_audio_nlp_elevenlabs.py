@@ -1213,7 +1213,9 @@ def test_stage4_b1_registry_and_container_preserve_tp_minus_1_5(tmp_path: Path) 
     from persiancraft.core.settings import Settings
     from persiancraft.providers.builtin import register_builtin_plugins
 
-    registry = register_builtin_plugins(PluginRegistry(), Settings())
+    repo_config_dir = Path(__file__).resolve().parents[1] / "config"
+    isolated_settings = Settings(config_dir=repo_config_dir, _env_file=None)  # type: ignore[call-arg]
+    registry = register_builtin_plugins(PluginRegistry(), isolated_settings)
     master: Any = registry.resolve(PluginKind.AUDIO_MASTER)
     assert master.manifest.config["true_peak_dbtp"] == -1.5
 
@@ -1957,3 +1959,109 @@ async def test_pr40_cr_elevenlabs_oauth_shorter_rotated_ttl_and_post_response_er
     with pytest.raises(httpx.HTTPStatusError) as rej_info:
         await provider.synthesize(block, audio_config=cfg, api_key="k", transport=rej_422_transport)
     assert _is_ambiguous_tts_failure(rej_info.value) is False
+
+
+@pytest.mark.asyncio
+async def test_pr40_cr_r2_oauth_readonly_file_replace_and_config_edit_overlay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Round 2 Minor (elevenlabs_rest:622) & Arch #2: 0400 file refresh + config overlay."""
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
+
+    # 1. Mode 0400 token file in writable parent dir MUST be considered replaceable (os.replace)
+    ro_tok = tmp_path / "oauth_0400.json"
+    ro_tok.write_text(
+        json.dumps(
+            {
+                "access_token": "expired_0400",
+                "refresh_token": "rt_0400_1",
+                "token_endpoint": "https://api.elevenlabs.io/v1/oauth/token",
+                "expires_at": int(time.time()) - 60,
+            }
+        ),
+        encoding="utf-8",
+    )
+    ro_tok.chmod(0o400)
+    # Simulate non-root os.access where parent is W_OK but target file is NOT W_OK
+    orig_access = os.access
+    monkeypatch.setattr(
+        os,
+        "access",
+        lambda p, mode: (
+            False
+            if Path(p) == ro_tok and (mode & os.W_OK)
+            else orig_access(p, mode)
+        ),
+    )
+    assert ElevenLabsRestVoiceProvider._is_oauth_path_writable(ro_tok) is True
+    monkeypatch.setattr(os, "access", orig_access)
+
+    # 2. Arch #2: Operator edits token_endpoint/client_id on disk after failed write ->
+    #    cached rotated credentials overlay onto fresh disk config so edits take effect!
+    ov_tok = tmp_path / "oauth_overlay.json"
+    ov_tok.write_text(
+        json.dumps(
+            {
+                "access_token": "disk_tok_1",
+                "refresh_token": "rt_disk_1",
+                "token_endpoint": "https://api.elevenlabs.io/v1/oauth/token",
+                "client_id": "old_client_id",
+                "expires_at": int(time.time()) + 60,
+            }
+        ),
+        encoding="utf-8",
+    )
+    provider = ElevenLabsRestVoiceProvider(
+        Settings(elevenlabs_oauth_token_path=ov_tok, _env_file=None)  # type: ignore[call-arg]
+    )
+    ElevenLabsRestVoiceProvider._OAUTH_MEM_TOKEN_CACHE.clear()
+    seen_clients: list[str] = []
+    call_idx = 0
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        call_idx += 1
+        seen_clients.append(req.content.decode("utf-8", errors="ignore"))
+        if call_idx == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "rotated_at_2",
+                    "refresh_token": "rt_rotated_2",
+                    "expires_in": 30,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "access_token": "rotated_at_3",
+                "refresh_token": "rt_rotated_3",
+                "expires_in": 3600,
+            },
+        )
+
+    transport = httpx.MockTransport(_handler)
+    # First refresh rotates tokens in memory but disk write fails
+    monkeypatch.setattr(
+        ElevenLabsRestVoiceProvider,
+        "_write_json_atomic_0600",
+        staticmethod(lambda _p, _d: (_ for _ in ()).throw(PermissionError("ro fs"))),
+    )
+    hdr1 = await provider._build_auth_headers(transport=transport)
+    assert hdr1 == {"Authorization": "Bearer rotated_at_2"}
+
+    # Operator edits client_id on disk (keeping disk tokens unchanged) and restores writability
+    disk_obj = json.loads(ov_tok.read_text(encoding="utf-8"))
+    disk_obj["client_id"] = "corrected_client_id"
+    ov_tok.write_text(json.dumps(disk_obj), encoding="utf-8")
+    monkeypatch.undo()
+
+    # Next refresh MUST use BOTH rotated refresh_token (rt_rotated_2) AND corrected_client_id!
+    hdr2 = await provider._build_auth_headers(transport=transport)
+    assert hdr2 == {"Authorization": "Bearer rotated_at_3"}
+    assert "refresh_token=rt_rotated_2" in seen_clients[1]
+    assert "client_id=corrected_client_id" in seen_clients[1]
+    persisted = json.loads(ov_tok.read_text(encoding="utf-8"))
+    assert persisted["client_id"] == "corrected_client_id"
+    assert persisted["refresh_token"] == "rt_rotated_3"

@@ -690,6 +690,11 @@ class Database:
         submitted_at: str | None = None,
     ) -> dict[str, Any]:
         """Persist or update write-only YouTube/C2PA/EU Art. 50 disclosure metadata."""
+        if submitted_at is not None and not (external_video_id and external_video_id.strip()):
+            raise ValueError(
+                "submitted_at requires external_video_id so submission evidence "
+                "remains bound to a specific video"
+            )
         return self._upsert_and_fetch(
             self._DISCLOSURE_UPSERT_SQL,
             (
@@ -725,6 +730,11 @@ class Database:
             raise TypeError(
                 "existing_youtube_status must be a Mapping or None, "
                 f"got {type(existing_youtube_status).__name__}"
+            )
+        if submitted_at is not None and not (external_video_id and external_video_id.strip()):
+            raise ValueError(
+                "submitted_at requires external_video_id so submission evidence "
+                "remains bound to a specific video"
             )
         sql = """
             INSERT INTO disclosure_records(
@@ -780,6 +790,11 @@ class Database:
         submitted_at: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         """Atomically persist disclosure metadata and export finalize job step in one txn."""
+        if submitted_at is not None and not (external_video_id and external_video_id.strip()):
+            raise ValueError(
+                "submitted_at requires external_video_id so submission evidence "
+                "remains bound to a specific video"
+            )
         now = utc_now_iso()
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False) if payload else None
         with self.transaction(immediate=True) as conn:

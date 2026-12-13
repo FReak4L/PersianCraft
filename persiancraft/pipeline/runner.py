@@ -748,6 +748,8 @@ def _master_live_audio_for_render(
     sfx_path: Path | None = None
     sfx_entries: list[dict[str, Any]] = []
     bus_atempo = 1.0
+    sfx_bus_total_frames = 0
+    sfx_bus_atempo = 1.0
     if assets_root is not None:
         vault = SfxVault(Path(assets_root) / "audio")
         raw_bgm_id = getattr(spec.audio_config, "bgm_id", None)
@@ -787,7 +789,16 @@ def _master_live_audio_for_render(
             for cue in getattr(beat, "sfx_cues", None) or []:
                 raw_sfx_id = getattr(cue, "sfx_id", None)
                 if not isinstance(raw_sfx_id, str) or not raw_sfx_id.strip():
-                    continue
+                    raise PipelineExecutionError(
+                        f"Declared SFX cue on beat '{beat.id}' has a blank or invalid sfx_id",
+                        status_code=422,
+                        code="invalid_audio_asset_id",
+                        details={
+                            "kind": "sfx",
+                            "asset_id": str(raw_sfx_id or ""),
+                            "beat_id": beat.id,
+                        },
+                    )
                 try:
                     resolved_cue = vault.resolve(raw_sfx_id.strip(), kind="sfx")
                 except ValueError as exc:
@@ -830,6 +841,11 @@ def _master_live_audio_for_render(
                     total_duration_ms=total_ms,
                     output_wav=render_dir / "sfx_bus.wav",
                     post_atempo=bus_atempo,
+                )
+                sfx_bus_atempo = max(0.25, float(bus_atempo))
+                sfx_effective_total_ms = max(1.0, float(total_ms) / sfx_bus_atempo)
+                sfx_bus_total_frames = max(
+                    1, int(round((sfx_effective_total_ms / 1000.0) * 48000))
                 )
             except (ValueError, RuntimeError, OSError) as exc:
                 raise PipelineExecutionError(
@@ -915,26 +931,37 @@ def _master_live_audio_for_render(
                         or 1.0
                     )
                     active_end_s = voice_dur_s / voice_atempo
-                    if sfx_entries:
+                    if sfx_path is not None and sfx_entries and sfx_bus_total_frames > 0:
+                        sfx_sr = 48000
                         sfx_dur_cache: dict[Path, float | None] = {}
-                        cue_scale = 1.0 if timed_beats is not None else bus_atempo
+                        render_limit_s = float(min_duration_s)
                         for cue_entry in sfx_entries:
+                            effective_start_ms = (
+                                float(int(cue_entry["beat_start_ms"]) + int(cue_entry["offset_ms"]))
+                                / sfx_bus_atempo
+                            )
+                            start_idx = int(round((effective_start_ms / 1000.0) * sfx_sr))
+                            # Exclude cues skipped by mix_sfx_bus or scheduled past render duration.
+                            if (
+                                start_idx >= sfx_bus_total_frames
+                                or (effective_start_ms / 1000.0) >= render_limit_s
+                            ):
+                                continue
                             cue_file = Path(cue_entry["path"])
                             if cue_file not in sfx_dur_cache:
                                 sfx_dur_cache[cue_file] = _probe_audio_duration_s(
                                     cue_file, ffprobe_bin
                                 )
                             cue_dur = sfx_dur_cache[cue_file] or 0.0
-                            cue_start = max(
-                                0.0,
-                                (
-                                    int(cue_entry["beat_start_ms"])
-                                    + int(cue_entry["offset_ms"])
-                                )
-                                / 1000.0
-                                / cue_scale,
-                            )
-                            active_end_s = max(active_end_s, cue_start + (cue_dur / cue_scale))
+                            n_cue = int(round(cue_dur * sfx_sr))
+                            if n_cue <= 0 or start_idx + n_cue <= 0:
+                                continue
+                            lo = max(0, -start_idx)
+                            play_end = min(n_cue, sfx_bus_total_frames - start_idx)
+                            if play_end <= lo:
+                                continue
+                            cue_end_s = min(render_limit_s, (start_idx + play_end) / float(sfx_sr))
+                            active_end_s = max(active_end_s, cue_end_s)
                     if 0.0 < active_end_s < float(min_duration_s) - 0.05:
                         master_meta["allowed_tail_silence_from_s"] = round(active_end_s, 3)
             return _pad_mastered_audio_if_short(
@@ -1698,7 +1725,12 @@ class ModularPipelineRunner:
             for cue in getattr(beat, "sfx_cues", None) or []:
                 raw_sfx_id = getattr(cue, "sfx_id", None)
                 if not isinstance(raw_sfx_id, str) or not raw_sfx_id.strip():
-                    continue
+                    await _reject_audio_preflight(
+                        "invalid_audio_asset_id",
+                        f"Declared SFX cue on beat '{beat.id}' has a blank or invalid sfx_id",
+                        {"kind": "sfx", "asset_id": str(raw_sfx_id or ""), "beat_id": beat.id},
+                    )
+                    return
                 clean_sfx = raw_sfx_id.strip()
                 try:
                     resolved_sfx = await asyncio.to_thread(vault.resolve, clean_sfx, kind="sfx")
@@ -1719,6 +1751,14 @@ class ModularPipelineRunner:
                         msg,
                         {"kind": "sfx", "asset_id": clean_sfx, "beat_id": beat.id},
                     )
+
+        await self._checkpoint_stage(
+            ctx,
+            "audio_preflight",
+            JobStage.MEDIA_READY,
+            "audio_preflight_passed",
+            {"require_files": require_files},
+        )
 
     def _validate_media_assets(self, spec: ProjectSpecV1) -> tuple[list[str], list[dict[str, Any]]]:
         media_chain = self.container.registry.resolve_chain(PluginKind.MEDIA)
@@ -2240,6 +2280,20 @@ class ModularPipelineRunner:
                 and inspect.iscoroutinefunction(target_fn.__call__)
             )
             if is_async_fn:
+                accepts_dispatch_cb = False
+                if try_begin_dispatch is not None:
+                    with contextlib.suppress(TypeError, ValueError):
+                        accepts_dispatch_cb = (
+                            "try_begin_dispatch" in inspect.signature(fn).parameters
+                        )
+                if accepts_dispatch_cb and try_begin_dispatch is not None:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise _PreDispatchCancelError(
+                            "TTS block cancelled before async dispatch"
+                        )
+                    return await _call_with_supported_kwargs(
+                        fn, *args, try_begin_dispatch=try_begin_dispatch, **kwargs
+                    )
                 if try_begin_dispatch is not None:
                     if not try_begin_dispatch():
                         raise _PreDispatchCancelError(
@@ -2663,19 +2717,15 @@ class ModularPipelineRunner:
                                             actual_credits,
                                         )
                                     committed = True
-                            elif (was_dispatched or synth_returned) and (
-                                synth_returned
-                                or isinstance(exc, asyncio.CancelledError)
-                                or not isinstance(exc, Exception)
-                                or put_task is not None
-                                or _is_ambiguous_tts_failure(exc)
-                            ):
+                            elif was_dispatched or synth_returned:
                                 if isinstance(exc, asyncio.CancelledError):
                                     reason = "tts_cancelled_after_dispatch"
                                 elif synth_returned:
                                     reason = f"tts_post_response_failure:{type(exc).__name__}"
-                                else:
+                                elif _is_ambiguous_tts_failure(exc):
                                     reason = f"tts_ambiguous_after_dispatch:{type(exc).__name__}"
+                                else:
+                                    reason = f"tts_failed_after_dispatch:{type(exc).__name__}"
                                 with contextlib.suppress(CreditGovernorError):
                                     await _run_in_thread_uninterruptibly(
                                         self.container.ledger.mark_unknown_outcome,
@@ -3817,7 +3867,7 @@ class ModularPipelineRunner:
                         fail_details,
                     )
                     await _checkpoint_finalize_media_qa_failed()
-                    failed_list = media_receipt.get("failed_ids") or [str(verdict)]
+                    failed_list = media_summary["media_qa_failed_ids"] or [str(verdict)]
                     raise PipelineExecutionError(
                         "Rendered video failed media QA: " + ", ".join(str(x) for x in failed_list),
                         status_code=422,
