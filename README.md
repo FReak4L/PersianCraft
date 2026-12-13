@@ -1,20 +1,20 @@
-# PersianCraft Studio (`v2.0`)
+# PersianCraft Studio (`v2.1.0`)
 
 **PersianCraft Studio** is a standalone, modular, Persian-first multi-aspect video studio engine (`9:16`, `16:9`, `1:1`, `4:5`) built to run reliably on a hardened **4–6 GiB CPU-only VPS** (`<70 MiB` idle control plane, **7 core runtime Python dependencies**, **0 npm runtime dependencies**).
 
-`v2.0` expands the `v1.0` Zero-Trust core with a single unified Chrome CDP stage, **10 pure-ESM scene plugins**, **8 `ThemePackV2` niches** (W3C DTCG), **5 declarative Genre Capsules**, lossless **`VIDEO.md`** authoring, a **`BEFORE_TTS_SPEND` 1-Hero-Shot Approval Gate**, an optional **10-tool `persiancraft-mcp`** server (`fastmcp>=4.2.9,<5.0.0`), zero-dep **`.otio` / `.fcpxml`** + **Aparat / Telegram** export, isolated still-only CPU ONNX matting, Zero-Trust portable **Brand Pack `.zip`** bundles, a Mobbin-informed Web Studio, and an offline GPU 3D asset lane.
+`v2.1.0` builds on the `v1.0` Zero-Trust core and `v2.0` studio engine with a single unified Chrome CDP stage, **10 pure-ESM scene plugins**, **9 `ThemePackV2` niches** (W3C DTCG), **6 declarative Genre Capsules**, lossless **`VIDEO.md`** authoring, a **`BEFORE_TTS_SPEND` 1-Hero-Shot Approval Gate**, an optional **10-tool `persiancraft-mcp`** server (`fastmcp>=4.2.9,<5.0.0`), zero-dep **`.otio` / `.fcpxml`** + **Aparat / Telegram** export, isolated still-only CPU ONNX matting, Zero-Trust portable **Brand Pack `.zip`** bundles, a Mobbin-informed Web Studio, and an offline GPU 3D asset lane.
 
 ---
 
-## Architecture Overview (`v2.0`)
+## Architecture Overview (`v2.1.0`)
 
 ```mermaid
 flowchart TD
-  IN["VIDEO.md / 5 Genre Capsules / Web Studio / persiancraft-mcp (10 tools)"] --> DIR["PluginKind.DIRECTOR: MarkdownVideoDirector -> ProjectSpecV1"]
-  DIR --> LINT["18-Rule ProjectLinter: Format-Aware Caps + RTL Hygiene + TASL"]
+  IN["VIDEO.md / 6 Genre Capsules / Web Studio / persiancraft-mcp (10 tools)"] --> DIR["PluginKind.DIRECTOR: MarkdownVideoDirector -> ProjectSpecV1"]
+  DIR --> LINT["17-Rule ProjectLinter: Format-Aware Caps + RTL Hygiene + TASL"]
   LINT --> HERO["BEFORE_TTS_SPEND 1-Hero-Shot Gate: cdp_pipe.mjs --contact-sheet 3x2 (0 Credits)"]
   HERO -->|"HTTP 412 until SQLite BEGIN IMMEDIATE digest approval"| TTS["ElevenLabs v4 / v4_turbo + Local Fallbacks + Audio CAS (1 Synthesis = 4 Aspects)"]
-  TTS --> STAGE["Unified Chrome CDP Stage (0 npm deps): 10 Pure-ESM Scenes + 8 ThemePackV2 + @container"]
+  TTS --> STAGE["Unified Chrome CDP Stage (0 npm deps): 10 Pure-ESM Scenes + 9 ThemePackV2 + @container"]
   STAGE --> FFM["Diskless image2pipe -> FFmpeg x264 (0.5s Closed GOP) + 2-Pass -14 LUFS MP4"]
   FFM --> EXP["PluginKind.EXPORT: Shorts/16:9 + Reels + TikTok + Aparat + Telegram + .otio / .fcpxml"]
   BLENDER["Offline GPU Workstation: EL4CTEO/rust-blender-mcp (Apache-2.0)"] -.->|"Pre-rendered PNG/WebP/MP4 -> CAS (Zero Render-Time RPC)"| STAGE
@@ -22,7 +22,7 @@ flowchart TD
 
 ---
 
-## Core `v2.0` Capabilities
+## Core `v2.1.0` Capabilities
 
 ### 1. Multi-Aspect Rendering from 1 Voice Synthesis
 
@@ -72,9 +72,9 @@ All scenes run inside the single seekable Chrome CDP stage (`__PERSIANCRAFT_SEEK
 
 ### 4. Zero-Waste Approval Gate, Export, Matting, Brand Packs & Web Studio
 
-| Subsystem | Verified `v2.0` Implementation |
+| Subsystem | Verified `v2.1.0` Implementation |
 | :--- | :--- |
-| **1-Hero-Shot Approval Gate** | When enabled via `PipelineRunOptions(require_hero_approval=True)`, `spec.extensions["require_hero_approval"] = True` (default on all 5 Genre Capsules), or a `HookEvent.BEFORE_TTS_SPEND` subscriber, the gate blocks live cloud synthesis with HTTP `412` (`hero_approval_required`, `0` credits spent) until a `3x2` contact sheet is approved and bound to the project revision digest via atomic SQLite `BEGIN IMMEDIATE`. Projects that leave `require_hero_approval` disabled proceed directly to synthesis without HTTP `412`. |
+| **1-Hero-Shot Approval Gate** | When enabled via `PipelineRunOptions(require_hero_approval=True)`, `spec.extensions["require_hero_approval"] = True` (default on all 6 Genre Capsules), or a `HookEvent.BEFORE_TTS_SPEND` subscriber, the gate blocks live cloud synthesis with HTTP `412` (`hero_approval_required`, `0` credits spent) until a `3x2` contact sheet is approved and bound to the project revision digest via atomic SQLite `BEGIN IMMEDIATE`. Projects that leave `require_hero_approval` disabled proceed directly to synthesis without HTTP `412`. |
 | **Zero-Dep Agency & Iranian Export** | `OpenTimelineExportProvider` emits pure-stdlib **`.otio` v0.16** (`Timeline.1` / `Clip.2` JSON) + **FCPXML 1.10** DTD (zero C++ wheels) for DaVinci Resolve, Premiere Pro, and Kdenlive. `MultiPlatformExportProvider` covers YouTube Shorts/16:9, Instagram Reels/Feed, TikTok, **Aparat** (`16:9`), and **Telegram Channel** (1024-char ZWNJ-safe caption). |
 | **Isolated Still-Only ONNX Matting** | `persiancraft/workers/onnx_matting.py` + `CommercialMattingProvider` run commercial-safe **`modnet`** (Apache-2.0, `4gb_safe`) and **`birefnet-general-lite`** (MIT, `6gb_studio`) strictly on still/keyframe images (`<= 4096x4096`, `<= 25 MiB`) with `enable_cpu_mem_arena=False`, CWE-367 `dir_fd` path hardening, CAS caching by `(image_sha256, model_id)`, and explicit block on non-commercial `bria-rmbg-2.0`. |
 | **Zero-Trust Brand Pack `.zip`** | `persiancraft/core/brand_pack.py` imports/exports portable theme + brand + asset `.zip` bundles under **7 archive guards** (CWE-22 path traversal, CWE-59 symlink/special-file rejection, encrypted-entry block, file-count cap `64`, per-member `10 MiB` & total `32 MiB` caps, `50x` decompression-ratio zip-bomb guard, and `defusedxml` SVG sanitization) verified by Hypothesis fuzzing. |
@@ -91,7 +91,7 @@ The core installation stays lean at **7 runtime dependencies** (`fastapi`, `uvic
 ```bash
 pip install 'persiancraft-studio[mcp]'
 # or with uv:
-uv sync --frozen --extra mcp
+uv sync --locked --extra mcp
 ```
 
 Run over `stdio` (default) or loopback-only `streamable-http` guarded by `LoopbackAuthOriginASGIMiddleware` (constant-time Bearer token via `PERSIANCRAFT_MCP_TOKEN`, loopback-only `Host` DNS-rebinding guard, and loopback-only `Origin` CSRF guard):
@@ -110,7 +110,7 @@ export PERSIANCRAFT_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token
 | # | Tool Name | Purpose |
 | :--- | :--- | :--- |
 | 1 | `project_create_or_update` | Create or update a `ProjectSpecV1` from `VIDEO.md` or canonical JSON |
-| 2 | `project_lint` | Run the 18-rule deterministic `ProjectLinter` (RTL, TASL, safe zones) |
+| 2 | `project_lint` | Run the 17-rule deterministic `ProjectLinter` (RTL, TASL, safe zones) |
 | 3 | `estimate_credits` | Zero-spend dry-run credit estimate + live Credit Governor ledger summary |
 | 4 | `preview_frame` | Render/queue zero-credit preview frames at millisecond timestamps |
 | 5 | `preview_contact_sheet` | Render/queue a zero-credit `cols x rows` hero contact sheet (`3x2`) |
@@ -147,7 +147,6 @@ render results report `video_ready` (true only when a playable MP4 exists and QA
   - [.env.example](.env.example)
   - [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (Zero-Trust API unit)
   - [deploy/persiancraft-render@.service](deploy/persiancraft-render@.service) (Isolated offline render template unit)
-  - [docs/legacy/persiancraft.service](docs/legacy/persiancraft.service) (Deprecated single-unit legacy reference)
   - [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet)
   - [.agents/mcp_config.json.example](.agents/mcp_config.json.example)
 
@@ -162,7 +161,7 @@ git clone https://github.com/FReak4L/PersianCraft.git
 cd PersianCraft
 
 # 1. Sync locked runtime + dev dependencies (add --extra mcp for persiancraft-mcp)
-uv sync --frozen --extra dev
+uv sync --locked --extra dev
 
 # 2. Create local untracked .env from template (never commit .env!)
 cp .env.example .env
@@ -257,9 +256,10 @@ Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or your systemd unit (`config/runti
 
 | Setting | `4gb_safe` | `6gb_studio` (Default) | Notes |
 | :--- | :--- | :--- | :--- |
-| `PERSIANCRAFT_RUNTIME_PROFILE` | `4gb_safe` | `6gb_studio` | Switches x264 threads & still matting default |
-| Dual-unit `systemd` (`api` / `render`) | `1.6G` / `2.2G` | `1.6G` / `3.2G` | Enforced via cgroup v2 (`OOMPolicy=stop`) |
-| `matting_default` | `modnet` (Apache-2.0) | `birefnet-general-lite` (MIT) | Still-only ONNX (`enable_cpu_mem_arena=False`) |
+| `PERSIANCRAFT_RUNTIME_PROFILE` | `4gb_safe` | `6gb_studio` | Switches x264 threads/lookahead & still matting profile |
+| Dual-unit `systemd` (`api` / `render@`) | `1.6G` / `2.2G` | `1.6G` / `3.2G` | Enforced via cgroup v2 (`OOMPolicy=stop`) |
+| `x264_threads` / `x264_rc_lookahead` | `2` / `20` | `3` / `30` | Active keys in `config/runtime_profiles.json` |
+| Still Matting Default (`commercial_matting`) | `modnet` (Apache-2.0) | `birefnet-general-lite` (MIT) | Configured in `config/plugins.json` (`enable_cpu_mem_arena=False`) |
 | `PERSIANCRAFT_MIN_FREE_RAM_MIB` | `400` | `400` | Resource Governor minimum free RAM floor |
 | `PERSIANCRAFT_BIREFNET_MIN_FREE_RAM_GIB` | `3.2` | `2.6` | `birefnet-general-lite` admitted only above floor |
 
@@ -307,5 +307,5 @@ uvx zizmor==1.33.1 .github/workflows/
 
 # 4. Dependency CVE scan & CycloneDX 1.5 SBOM export
 osv-scanner scan --lockfile=uv.lock
-uv export --frozen --all-extras --format cyclonedx1.5 --preview-features sbom-export -o sbom.cdx.json
+uv export --locked --all-extras --format cyclonedx1.5 --preview-features sbom-export -o sbom.cdx.json
 ```

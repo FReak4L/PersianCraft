@@ -110,16 +110,11 @@ jobs:
       - name: Syntax-check all renderer ESM modules
         shell: bash
         run: |
-          shopt -s nullglob
-          engine_files=(renderer/engine/*.mjs)
-          scene_files=(renderer/scenes/*.mjs)
-          template_files=(renderer/templates/*.js)
-          test "${#engine_files[@]}" -gt 0
-          test "${#scene_files[@]}" -gt 0
-          test "${#template_files[@]}" -gt 0
-          for f in "${engine_files[@]}" "${scene_files[@]}" "${template_files[@]}"; do
-            node --check "$f"
-          done
+          set -euo pipefail
+          test "$(find renderer/engine -maxdepth 1 -type f -name '*.mjs' | wc -l)" -gt 0
+          test "$(find renderer/scenes -maxdepth 1 -type f -name '*.mjs' | wc -l)" -gt 0
+          test "$(find renderer/templates -maxdepth 1 -type f -name '*.js' | wc -l)" -gt 0
+          find renderer \( -path '*/node_modules' -o -name '.*' \) -prune -o -type f \( -name '*.mjs' -o -name '*.js' \) -print0 | xargs -0 -n1 node --check
 
       - name: Run renderer dry-run smoke check
         run: |

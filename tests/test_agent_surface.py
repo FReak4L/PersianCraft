@@ -346,6 +346,22 @@ def test_agents_md_documents_the_golden_workflow() -> None:
     assert "video_ready" in agents_md and "video_ready" in workflow
 
 
+def test_claude_skill_package_layout_is_valid() -> None:
+    """Verify Architect Skill directory layout, compact SKILL.md, and reference files."""
+    skill_md = REPO_ROOT / ".claude" / "skills" / "persiancraft-architect" / "SKILL.md"
+    assert skill_md.is_file()
+    skill_lines = skill_md.read_text(encoding="utf-8").splitlines()
+    assert len(skill_lines) <= 150
+    refs_dir = skill_md.parent / "references"
+    for ref in (
+        "invariants.md",
+        "provider-contracts.md",
+        "blender-and-captions.md",
+        "coderabbit-regression-matrix.md",
+    ):
+        assert (refs_dir / ref).is_file(), f"Missing reference {ref}"
+
+
 @pytest.mark.parametrize(
     ("code", "status", "expected_exit"),
     [

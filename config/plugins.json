@@ -13,6 +13,14 @@
       "priority": 20,
       "config": {}
     },
+    "markdown_video_director": {
+      "enabled": true,
+      "priority": 30,
+      "config": {
+        "max_bytes": 256000,
+        "max_beats": 120
+      }
+    },
     "elevenlabs_rest": {
       "enabled": true,
       "priority": 10,

@@ -203,7 +203,7 @@ def test_legacy_systemd_unit_moved_out_of_deploy_dir() -> None:
     legacy_path = REPO_ROOT / "docs" / "legacy" / "persiancraft.service"
     old_path = REPO_ROOT / "deploy" / "persiancraft.service"
 
-    assert legacy_path.is_file()
+    assert not legacy_path.exists()
     assert not old_path.exists()
     assert not (REPO_ROOT / "deploy" / "persiancraft-render.service").exists()
     assert (REPO_ROOT / "deploy" / "persiancraft-api.service").is_file()

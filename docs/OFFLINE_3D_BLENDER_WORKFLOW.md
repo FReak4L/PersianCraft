@@ -8,7 +8,7 @@ PersianCraft Studio supports photorealistic 3D product renders, turntables, and 
 
 PersianCraft targets a hardened **CPU-only 4–6 GiB VPS** with a strict dual-unit `systemd` boundary:
 
-- **Isolated Offline Render Unit (`deploy/persiancraft-render.service`):** Enforces `PrivateNetwork=yes`, `MemoryMax=3.2G` (`MemoryHigh=2.6G`, `OOMPolicy=stop`), `PrivateDevices=yes`, and zero credentials (`InaccessiblePaths=-/opt/persiancraft/.env`). The render unit has no outbound LAN, WAN, or Tailscale socket.
+- **Isolated Offline Render Unit (`deploy/persiancraft-render@.service`):** Enforces `PrivateNetwork=yes`, `MemoryMax=3.2G` (`MemoryHigh=2.6G`, `OOMPolicy=stop`), `PrivateDevices=yes`, and zero credentials (`InaccessiblePaths=-/opt/persiancraft/.env`). The render unit has no outbound LAN, WAN, or Tailscale socket.
 - **Credential-Holding API Unit (`deploy/persiancraft-api.service`):** Enforces `MemoryMax=1.6G` and `InaccessiblePaths=-/usr/bin/chromium -/usr/bin/chromium-browser -/usr/bin/google-chrome -/usr/bin/ffmpeg` so rendering processes never share memory with encrypted ElevenLabs/session secrets.
 - **SSRF Guard (`persiancraft/core/security.py`):** `ssrf_safe_fetch` blocks loopback, link-local, RFC 1918 private LAN, and CGNAT/Tailscale addresses during runtime.
 
@@ -33,7 +33,7 @@ flowchart LR
     UMP --> CAS["assets/uploads/ & CAS (or Brand Pack .zip)"]
   end
 
-  subgraph VPS["Hardened CPU VPS (persiancraft-render.service)"]
+  subgraph VPS["Hardened CPU VPS (persiancraft-render@.service)"]
     ALLOW["cdp_pipe.mjs assetAllowlist (/assets/<key> inside ASSETS_ROOT)"] --> SCENES["10 Pure-ESM Scenes (product_showcase / depth_cutout / comic_drama / photo_kenburns)"]
     SCENES --> FFM["PrivateNetwork=yes | MemoryMax=3.2G | Chrome CDP -> FFmpeg x264 MP4"]
   end

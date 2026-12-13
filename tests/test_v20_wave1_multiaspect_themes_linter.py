@@ -538,7 +538,7 @@ def test_format_aware_linter_shorts_strict_vs_longform_caps() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. runtime_profiles.json Matting Default Alignment Fix
+# 5. runtime_profiles.json & commercial_matting Default Alignment
 # ---------------------------------------------------------------------------
 
 
@@ -547,19 +547,33 @@ def test_runtime_profiles_matting_defaults_pass_commercial_matting_validation() 
         (CONFIG_DIR / "runtime_profiles.json").read_text(encoding="utf-8")
     )
     profiles = profiles_data["profiles"]
-    assert profiles["4gb_safe"]["matting_default"] == "modnet"
-    assert profiles["6gb_studio"]["matting_default"] == "birefnet-general-lite"
+    assert set(profiles) == {"4gb_safe", "6gb_studio"}
+    for prof_cfg in profiles.values():
+        assert set(prof_cfg) == {
+            "description",
+            "birefnet_min_free_ram_gib",
+            "x264_threads",
+            "x264_rc_lookahead",
+        }
+
+    plugins_cfg = json.loads((CONFIG_DIR / "plugins.json").read_text(encoding="utf-8"))["plugins"]
+    matting_cfg = plugins_cfg["commercial_matting"]["config"]
+    expected_models = {
+        "4gb_safe": matting_cfg["default_4gb_model"],
+        "6gb_studio": matting_cfg["default_6gb_model"],
+    }
+    assert expected_models == {
+        "4gb_safe": "modnet",
+        "6gb_studio": "birefnet-general-lite",
+    }
 
     matting = CommercialMattingProvider()
-    for profile_name, prof_cfg in profiles.items():
-        selected = matting.select_model(
-            runtime_profile=profile_name,
-            requested_model=str(prof_cfg["matting_default"]),
-        )
-        assert selected["model_id"] == prof_cfg["matting_default"]
+    for profile_name, expected_model in expected_models.items():
+        selected = matting.select_model(runtime_profile=profile_name)
+        assert selected["model_id"] == expected_model
         assert selected["commercial_safe"] is True
         asset_check = matting.validate_asset(
             "assets/subject.png",
-            {"runtime_profile": profile_name, "model": prof_cfg["matting_default"]},
+            {"runtime_profile": profile_name, "model": expected_model},
         )
         assert asset_check["valid"] is True

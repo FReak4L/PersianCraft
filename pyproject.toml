@@ -26,8 +26,6 @@ mcp = [
 ]
 cutaway = [
     "skia-python>=144.1",
-    "skia-harfbuzz>=0.1.0",
-    "pictex>=0.1.0",
 ]
 nlp-onnx = [
     "onnxruntime>=1.19.0,<2.0.0",
@@ -47,6 +45,12 @@ include = ["persiancraft*"]
 
 [tool.setuptools.package-data]
 persiancraft = ["agent_docs/*.md"]
+
+[tool.uv]
+exclude-newer = "7 days"
+# fastmcp==4.2.9 (0 OSV advisories, published 2026-12-12T00:19Z) is inside the 7-day window;
+# pin an explicit RFC 3339 cutoff so future upgrades still obey the 7-day cooldown.
+exclude-newer-package = { fastmcp = "2026-12-12T01:00:00Z", fastmcp-slim = "2026-12-12T01:00:00Z" }
 
 [tool.ruff]
 target-version = "py312"

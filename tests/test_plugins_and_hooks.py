@@ -213,16 +213,12 @@ def test_config_plane_files_exist_and_validate() -> None:
     expected_files = [
         "runtime_profiles.json",
         "plugins.json",
-        "voice_router.json",
         "overlay_presets.json",
         "safe_zones.json",
         "linter_rules.json",
         "style_packs/cutaway.json",
         "style_packs/retro_desk.json",
         "style_packs/blueprint_puppet.json",
-        "typography_packs/fa_bold_lalezar.json",
-        "typography_packs/fa_pixel_handjet.json",
-        "typography_packs/en_montserrat.json",
     ]
     for rel in expected_files:
         path = cfg_dir / rel
@@ -230,30 +226,44 @@ def test_config_plane_files_exist_and_validate() -> None:
         parsed = json.loads(path.read_text(encoding="utf-8"))
         assert isinstance(parsed, dict)
 
-    # Check specific required keys in hot-swappable configs
+    # Dead config files stay pruned
+    assert not (cfg_dir / "voice_router.json").exists()
+    assert not (cfg_dir / "typography_packs").exists()
+
+    # Check active keys and absence of unread legacy keys in runtime_profiles.json
     profiles = json.loads((cfg_dir / "runtime_profiles.json").read_text(encoding="utf-8"))
     for pname in ("4gb_safe", "6gb_studio"):
         prof = profiles["profiles"][pname]
         for key in (
-            "memory_max_gb",
-            "matting_default",
+            "description",
             "birefnet_min_free_ram_gib",
             "x264_threads",
             "x264_rc_lookahead",
-            "warm_preview_idle_sec",
         ):
             assert key in prof
+        for dead_key in ("memory_max_gb", "matting_default", "warm_preview_idle_sec"):
+            assert dead_key not in prof
 
-    router = json.loads((cfg_dir / "voice_router.json").read_text(encoding="utf-8"))
-    assert router["default_model_fa"] == "eleven_v4_turbo"
-    assert router["premium_model_fa"] == "eleven_v4"
-    assert router["fallback_chain"] == [
-        "elevenlabs_rest",
-        "elevenlabs_mcp",
-        "human_deepfilter",
-        "ava_82m",
-        "tiny_ava_v2",
-    ]
+    # Verify plugins.json carries live voice defaults and synced markdown_video_director entry
+    plugins_cfg = json.loads((cfg_dir / "plugins.json").read_text(encoding="utf-8"))["plugins"]
+    assert plugins_cfg["elevenlabs_rest"]["config"]["default_model_fa"] == "eleven_v4_turbo"
+    assert plugins_cfg["elevenlabs_rest"]["config"]["premium_model_fa"] == "eleven_v4"
+
+    md_cfg = plugins_cfg["markdown_video_director"]
+    assert md_cfg["enabled"] is True
+    assert md_cfg["priority"] == 30
+    from persiancraft.providers.director.adapters import MarkdownVideoDirector
+
+    raw_md_manifest = MarkdownVideoDirector().manifest
+    assert md_cfg["config"] == raw_md_manifest.config
+    assert md_cfg["priority"] == raw_md_manifest.priority
+    registry = register_builtin_plugins(PluginRegistry(), Settings())
+    assert len(PluginKind) == 9
+    md_manifest = registry.get("markdown_video_director").manifest
+    assert md_manifest.kind == PluginKind.DIRECTOR
+    assert md_manifest.enabled is True
+    assert md_manifest.priority == 30
+    assert md_cfg["config"] == md_manifest.config
 
     presets = json.loads((cfg_dir / "overlay_presets.json").read_text(encoding="utf-8"))["presets"]
     for preset_id in (
