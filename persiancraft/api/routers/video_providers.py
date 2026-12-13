@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 
 from persiancraft.api.deps import ContainerDep, OperatorDep, require_operator
 from persiancraft.core.domain import PluginKind
+from persiancraft.core.ledger import CreditGovernorError
 from persiancraft.core.plugins import PluginNotFoundError
 from persiancraft.core.security import SecurityViolationError, redact_secrets, redact_value
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
@@ -22,6 +23,10 @@ from persiancraft.providers.video_gen.models import (
     ProbeResult,
     VideoGenRequest,
     is_pricing_stale,
+)
+from persiancraft.providers.video_gen.router_policy import (
+    BeatRoutingCandidate,
+    route_manifest_beats,
 )
 
 router = APIRouter(
@@ -62,6 +67,19 @@ class QuoteManifestRequest(BaseModel):
     audio_credits: int = Field(default=0, ge=0, le=10_000_000)
     expected_max_credits: int | None = Field(default=None, ge=0, le=10_000_000)
     check_cas: bool = True
+    apply_routing_policy: bool = False
+
+
+class ReconcileUnknownRequest(BaseModel):
+    step_id: str = Field(min_length=1, max_length=128)
+    resolution: Literal["release", "commit"]
+    evidence_ref: str = Field(min_length=1, max_length=512)
+    actual_usd: Decimal | None = Field(
+        default=None,
+        ge=Decimal("0"),
+        le=Decimal("10000"),
+        allow_inf_nan=False,
+    )
 
 
 def _enforce_rate_limit(container: ContainerDep, operator: str, endpoint: str) -> None:
@@ -279,9 +297,36 @@ async def quote_manifest_preflight(
     cas_hits = 0
     uncached_paid_beats = 0
 
+    routed_providers: dict[str, str] = {}
+    routed_reasons: dict[str, str] = {}
+    if body.apply_routing_policy and body.beats:
+        catalog = load_video_providers_catalog(container.settings)
+        candidates = [
+            BeatRoutingCandidate(
+                beat_id=item.beat_id,
+                request=item.request,
+                requested_provider=item.provider_id,
+                is_hook=item.is_hook,
+                scene_role=item.scene_role,
+                conditioning_sha256s=tuple(item.conditioning_sha256s),
+                workflow_hash=item.workflow_hash,
+            )
+            for item in body.beats
+        ]
+        decisions = route_manifest_beats(
+            candidates,
+            policy=catalog.routing_policy,
+            providers=catalog.providers,
+            cas=container.video_cas if body.check_cas else None,
+        )
+        for dec in decisions:
+            routed_providers[dec.beat_id] = dec.assigned_provider
+            routed_reasons[dec.beat_id] = dec.reason
+
     for item in body.beats:
+        effective_provider_id = routed_providers.get(item.beat_id, item.provider_id)
         try:
-            adapter = _get_video_adapter(container, item.provider_id)
+            adapter = _get_video_adapter(container, effective_provider_id)
         except HTTPException as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -296,6 +341,7 @@ async def quote_manifest_preflight(
             conditioning_sha256s=item.conditioning_sha256s,
             workflow_hash=item.workflow_hash,
         )
+        routing_reason = routed_reasons.get(item.beat_id)
         cas_path = container.video_cas.lookup(cache_key) if body.check_cas else None
         if cas_path is not None:
             cas_hits += 1
@@ -310,6 +356,7 @@ async def quote_manifest_preflight(
                     "effective_seed": effective_seed,
                     "estimated_usd": "0",
                     "estimated_credits": 0,
+                    **({"routing_reason": routing_reason} if routing_reason else {}),
                 }
             )
             continue
@@ -326,6 +373,7 @@ async def quote_manifest_preflight(
                     "effective_seed": effective_seed,
                     "estimated_usd": "0",
                     "estimated_credits": 0,
+                    **({"routing_reason": routing_reason} if routing_reason else {}),
                 }
             )
             continue
@@ -346,6 +394,7 @@ async def quote_manifest_preflight(
                 "effective_seed": effective_seed,
                 "estimated_usd": str(est.estimated_usd),
                 "estimated_credits": est.estimated_credits,
+                **({"routing_reason": routing_reason} if routing_reason else {}),
             }
         )
 
@@ -418,3 +467,41 @@ async def quote_manifest_preflight(
         )
 
     return redact_value({"ok": True, **summary})
+
+
+@router.post("/reconcile-unknown")
+async def reconcile_unknown_outcome_route(
+    body: ReconcileUnknownRequest,
+    container: ContainerDep,
+    operator: OperatorDep,
+) -> dict[str, Any]:
+    """Operator-audited resolution (release/commit) of an UNKNOWN_OUTCOME video_gen ledger row."""
+    _enforce_rate_limit(container, operator, "reconcile_unknown")
+    loop = asyncio.get_running_loop()
+
+    def _run_reconcile() -> dict[str, Any]:
+        return container.ledger.reconcile_operator_unknown(
+            step_id=body.step_id,
+            resolution=body.resolution,
+            evidence_ref=body.evidence_ref,
+            operator_id=operator,
+            actual_usd=body.actual_usd,
+        )
+
+    try:
+        result = await loop.run_in_executor(container.videogen_db_executor, _run_reconcile)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+            detail=redact_secrets(str(exc)),
+        ) from exc
+    except CreditGovernorError as exc:
+        msg = redact_secrets(str(exc))
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if "not found" in msg.lower()
+            else status.HTTP_409_CONFLICT
+        )
+        raise HTTPException(status_code=code, detail=msg) from exc
+
+    return redact_value({"ok": True, **result})

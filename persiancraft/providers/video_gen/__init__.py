@@ -25,9 +25,15 @@ from persiancraft.providers.video_gen.models import (
     is_pricing_stale,
 )
 from persiancraft.providers.video_gen.registry import load_video_gen_plugins
+from persiancraft.providers.video_gen.router_policy import (
+    BeatRoutingCandidate,
+    RoutedBeatDecision,
+    route_manifest_beats,
+)
 
 __all__ = [
     "BaseVideoGenAdapter",
+    "BeatRoutingCandidate",
     "BillingMode",
     "ConditioningInput",
     "ConditioningRole",
@@ -36,6 +42,7 @@ __all__ = [
     "PollStatus",
     "ProbeLevel",
     "ProbeResult",
+    "RoutedBeatDecision",
     "RoutingPolicyConfig",
     "SubmittedJob",
     "VideoContentAddressableStore",
@@ -49,4 +56,5 @@ __all__ = [
     "is_pricing_stale",
     "load_video_gen_plugins",
     "load_video_providers_catalog",
+    "route_manifest_beats",
 ]
