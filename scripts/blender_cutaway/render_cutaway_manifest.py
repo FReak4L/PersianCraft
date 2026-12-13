@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -16,6 +17,10 @@ import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 try:
     import bpy as _default_bpy  # type: ignore[import-not-found]
@@ -34,7 +39,7 @@ try:
 except ImportError:  # pragma: no cover - outside Blender runtime
     _MathutilsVector = None
 
-from scripts.blender_cutaway.build_cutaway_studio_master import configure_studio_scene
+from scripts.blender_cutaway.build_cutaway_studio_master import configure_studio_scene  # noqa: E402
 
 __all__ = [
     "build_plate_mux_ffmpeg_args",
@@ -111,14 +116,22 @@ def validate_shot_manifest(
             raise ValueError(f"Duplicate shot id in manifest: {shot_id!r}")
         seen_ids.add(shot_id)
 
-        duration_s = float(raw_shot.get("duration_s", 0.0))
-        if duration_s <= 0.0 or duration_s > 300.0:
-            raise ValueError(f"shots[{idx}].duration_s must be in (0, 300], got {duration_s}")
-
-        cutaway_pct = float(raw_shot.get("cutaway_plane_pct", 50.0))
-        if not (0.0 <= cutaway_pct <= 100.0):
+        raw_dur = raw_shot.get("duration_s", 0.0)
+        if isinstance(raw_dur, bool) or not isinstance(raw_dur, int | float):
+            raise ValueError(f"shots[{idx}].duration_s must be numeric, got {raw_dur!r}")
+        duration_s = float(raw_dur)
+        if not math.isfinite(duration_s) or duration_s <= 0.0 or duration_s > 300.0:
             raise ValueError(
-                f"shots[{idx}].cutaway_plane_pct must be in [0, 100], got {cutaway_pct}"
+                f"shots[{idx}].duration_s must be finite in (0, 300], got {duration_s}"
+            )
+
+        raw_cut = raw_shot.get("cutaway_plane_pct", 50.0)
+        if isinstance(raw_cut, bool) or not isinstance(raw_cut, int | float):
+            raise ValueError(f"shots[{idx}].cutaway_plane_pct must be numeric, got {raw_cut!r}")
+        cutaway_pct = float(raw_cut)
+        if not math.isfinite(cutaway_pct) or not (0.0 <= cutaway_pct <= 100.0):
+            raise ValueError(
+                f"shots[{idx}].cutaway_plane_pct must be finite in [0, 100], got {cutaway_pct}"
             )
 
         raw_asset = raw_shot.get("asset_path")
@@ -241,7 +254,10 @@ def build_plate_mux_ffmpeg_args(
         "-i",
         str(frames_pattern),
         "-vf",
-        f"scale={int(width)}:{int(height)}:flags=lanczos,format=yuv420p",
+        f"scale={int(width)}:{int(height)}:flags=lanczos:"
+        "out_color_matrix=bt709:out_range=tv,format=yuv420p",
+        "-r",
+        str(int(fps)),
         "-c:v",
         "libx264",
         "-preset",
@@ -254,6 +270,8 @@ def build_plate_mux_ffmpeg_args(
         str(gop_frames),
         "-sc_threshold",
         "0",
+        "-x264-params",
+        "open-gop=0",
         "-pix_fmt",
         "yuv420p",
         "-colorspace",
@@ -262,6 +280,8 @@ def build_plate_mux_ffmpeg_args(
         "bt709",
         "-color_trc",
         "bt709",
+        "-color_range",
+        "tv",
         "-movflags",
         "+faststart",
         str(output_mp4),
@@ -352,7 +372,11 @@ def render_manifest(
 
         if shot.get("asset_path"):
             resolved_asset = resolve_safe_asset_path(str(shot["asset_path"]), base_dir=base_dir)
-            if resolved_asset.is_file() and str(resolved_asset) not in imported_assets:
+            if not resolved_asset.is_file():
+                raise FileNotFoundError(
+                    f"Manifest shot '{shot_id}' asset_path not found: {resolved_asset}"
+                )
+            if str(resolved_asset) not in imported_assets:
                 _import_shot_asset(bpy_mod, resolved_asset)
                 imported_assets.add(str(resolved_asset))
 

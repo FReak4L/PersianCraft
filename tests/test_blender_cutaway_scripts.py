@@ -172,7 +172,22 @@ def _make_fake_bpy(version: tuple[int, int, int], *, use_v3_attr: bool = False) 
             "_Mat", (), {"name": name, "use_nodes": False, "node_tree": _FakeNodeTree()}
         )()
     )
-    meshes = _FakeStore(lambda name: type("_Mesh", (), {"name": name, "materials": []})())
+    meshes = _FakeStore(
+        lambda name: type(
+            "_Mesh",
+            (),
+            {
+                "name": name,
+                "materials": [],
+                "verts": [],
+                "faces": [],
+                "from_pydata": lambda self, v, _e, f: (
+                    setattr(self, "verts", list(v)),
+                    setattr(self, "faces", list(f)),
+                ),
+            },
+        )()
+    )
     cameras = _FakeStore(lambda name: type("_Cam", (), {"name": name, "lens": 50.0})())
     lights = _FakeStore(
         lambda name, type="AREA": SimpleNamespace(name=name, type=type, energy=0.0)  # noqa: A002
@@ -331,6 +346,7 @@ def test_build_cutaway_studio_version_guards_and_shaders(
     assert lineart_mod.use_material is True
     assert lineart_mod.use_intersection is True
     assert lineart_mod.camera is cam_obj
+    assert lineart_mod.target_layer == "Lines"
     if uses_radius:
         assert math.isclose(lineart_mod.radius, 0.005)
         assert not hasattr(lineart_mod, "thickness")
@@ -350,6 +366,8 @@ def test_build_cutaway_studio_version_guards_and_shaders(
     saved = build_studio_master(fake_bpy, blend_out)
     assert saved == blend_out.resolve()
     assert fake_bpy._saved_paths == [str(blend_out.resolve())]
+    cutter_created = fake_bpy.data.meshes["Cutaway_Cutter"]
+    assert len(cutter_created.verts) == 8 and len(cutter_created.faces) == 6
 
 
 def test_render_cutaway_manifest_validation_projection_and_rec709_ffmpeg(tmp_path: Path) -> None:
@@ -369,6 +387,17 @@ def test_render_cutaway_manifest_validation_projection_and_rec709_ffmpeg(tmp_pat
     with pytest.raises(ValueError, match="escapes|Unsafe"):
         validate_shot_manifest(bad_manifest, base_dir=tmp_path)
 
+    for bad_dur in (True, float("nan"), -1.0):
+        with pytest.raises(ValueError, match="duration_s"):
+            validate_shot_manifest(
+                {
+                    "subject_id": "demo",
+                    "fps": 60,
+                    "resolution": [1080, 1920],
+                    "shots": [{"id": "s1", "duration_s": bad_dur}],
+                }
+            )
+
     mux_cmd = build_plate_mux_ffmpeg_args(
         tmp_path / "frame_%05d.png",
         tmp_path / "out.mp4",
@@ -377,6 +406,10 @@ def test_render_cutaway_manifest_validation_projection_and_rec709_ffmpeg(tmp_pat
         height=1920,
     )
     joined = " ".join(mux_cmd)
+    assert "out_color_matrix=bt709:out_range=tv,format=yuv420p" in joined
+    assert "-r 60" in joined
+    assert "-x264-params open-gop=0" in joined
+    assert "-color_range tv" in joined
     assert "-colorspace bt709" in joined
     assert "-color_primaries bt709" in joined
     assert "-color_trc bt709" in joined
@@ -447,6 +480,34 @@ def test_render_cutaway_manifest_validation_projection_and_rec709_ffmpeg(tmp_pat
     assert anchors_data["frames"][0]["anchors"][0]["x_px"] == 540.0
     assert anchors_data["frames"][0]["anchors"][0]["y_px"] == 960.0
 
+    # Explicit missing asset_path must raise FileNotFoundError (never silent skip)
+    missing_asset_manifest = tmp_path / "missing_asset_manifest.json"
+    missing_asset_manifest.write_text(
+        json.dumps(
+            {
+                "subject_id": "demo_widget",
+                "fps": 30,
+                "resolution": [1080, 1920],
+                "shots": [
+                    {
+                        "id": "s1",
+                        "duration_s": 0.1,
+                        "asset_path": "models/missing.glb",
+                        "cutaway_plane_pct": 50.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(FileNotFoundError, match="missing.glb"):
+        render_manifest(
+            fake_bpy,
+            missing_asset_manifest,
+            output_dir=tmp_path / "m_out",
+            run_ffmpeg=False,
+        )
+
 
 def test_prototype_cartridge_9mm_parabellum_data_files_valid() -> None:
     video_md = (PROTO_DIR / "VIDEO.md").read_text(encoding="utf-8")
@@ -461,6 +522,8 @@ def test_prototype_cartridge_9mm_parabellum_data_files_valid() -> None:
     assert manifest["fps"] == 60
     assert manifest["resolution"] == [1080, 1920]
     assert len(manifest["shots"]) == 16
+    for shot in manifest["shots"]:
+        assert f"plates/{shot['id']}.mp4" in video_md
 
     pls_raw = (PROTO_DIR / "pronunciation.pls").read_text(encoding="utf-8")
     root = DefusedET.fromstring(

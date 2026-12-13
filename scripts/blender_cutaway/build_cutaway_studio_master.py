@@ -227,6 +227,7 @@ def create_lineart_grease_pencil(
     mod.use_intersection = True
     mod.use_custom_camera = True
     mod.camera = camera_obj
+    mod.target_layer = "Lines"
 
     if version >= (4, 5, 0):
         mod.radius = float(stroke_radius)
@@ -348,6 +349,27 @@ def build_studio_master(
     # Cutaway hatch shader + cutter volume
     hatch_mat = build_cutaway_hatch_material(bpy_mod)
     cutter_mesh = bpy_mod.data.meshes.new("Cutaway_Cutter")
+    if hasattr(cutter_mesh, "from_pydata"):
+        hs = 0.25
+        verts = [
+            (-hs, -hs, -hs),
+            (hs, -hs, -hs),
+            (hs, hs, -hs),
+            (-hs, hs, -hs),
+            (-hs, -hs, hs),
+            (hs, -hs, hs),
+            (hs, hs, hs),
+            (-hs, hs, hs),
+        ]
+        faces = [
+            (0, 1, 2, 3),
+            (4, 5, 6, 7),
+            (0, 1, 5, 4),
+            (1, 2, 6, 5),
+            (2, 3, 7, 6),
+            (3, 0, 4, 7),
+        ]
+        cutter_mesh.from_pydata(verts, [], faces)
     cutter_obj = bpy_mod.data.objects.new("Cutaway_Cutter", cutter_mesh)
     cutter_obj.location = (0.0, -0.15, 0.0)
     cutter_obj.display_type = "WIRE"
