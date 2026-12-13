@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -866,6 +866,114 @@ def _validate_preview_timestamps(
     return validated
 
 
+def compute_beat_midpoint_timestamps(
+    beats: Sequence[Mapping[str, Any]] | None,
+    tile_count: int,
+    *,
+    total_duration_ms: float | int | None = None,
+    fps: int = 60,
+) -> list[int]:
+    """Compute unique contact-sheet capture timestamps (ms), preferring beat midpoints."""
+    safe_count = max(1, int(tile_count))
+    safe_fps = max(1, int(fps or 60))
+    frame_step_ms = 1000.0 / float(safe_fps)
+
+    raw_midpoints: list[int] = []
+    cursor_ms = 0.0
+    for beat in beats or ():
+        if not isinstance(beat, Mapping):
+            continue
+        raw_start = beat.get("start_ms")
+        raw_end = beat.get("end_ms")
+        if (
+            isinstance(raw_start, (int, float))
+            and not isinstance(raw_start, bool)
+            and isinstance(raw_end, (int, float))
+            and not isinstance(raw_end, bool)
+            and math.isfinite(raw_start)
+            and math.isfinite(raw_end)
+            and raw_end > raw_start
+            and raw_start >= 0
+        ):
+            dur_ms = float(raw_end) - float(raw_start)
+            raw_midpoints.append(math.floor(float(raw_start) + 0.5 * dur_ms + 0.5))
+            cursor_ms = max(cursor_ms + dur_ms, float(raw_end))
+        else:
+            raw_dur = beat.get("target_duration_ms", beat.get("duration_ms"))
+            if (
+                isinstance(raw_dur, (int, float))
+                and not isinstance(raw_dur, bool)
+                and math.isfinite(raw_dur)
+                and raw_dur > 0
+            ):
+                dur_ms = float(raw_dur)
+                raw_midpoints.append(math.floor(cursor_ms + 0.5 * dur_ms + 0.5))
+                cursor_ms += dur_ms
+
+    if (
+        isinstance(total_duration_ms, (int, float))
+        and not isinstance(total_duration_ms, bool)
+        and math.isfinite(total_duration_ms)
+        and total_duration_ms > 0
+    ):
+        safe_total = float(total_duration_ms)
+    elif cursor_ms > 0:
+        safe_total = cursor_ms
+    else:
+        safe_total = 1000.0
+
+    max_capture_ms = max(0.0, safe_total - frame_step_ms)
+    max_cap_int = max(0, int(max_capture_ms))
+
+    unique_mids: list[int] = []
+    seen_mids: set[int] = set()
+    for mid in raw_midpoints:
+        clamped = min(max_cap_int, max(0, int(mid)))
+        if clamped not in seen_mids:
+            seen_mids.add(clamped)
+            unique_mids.append(clamped)
+
+    if not unique_mids:
+        if safe_count == 1:
+            return [math.floor(max_capture_ms * 0.5 + 0.5)]
+        return [
+            math.floor((idx / float(safe_count - 1)) * max_capture_ms + 0.5)
+            for idx in range(safe_count)
+        ]
+
+    if len(unique_mids) == safe_count:
+        return unique_mids
+
+    if len(unique_mids) > safe_count:
+        if safe_count == 1:
+            return [unique_mids[len(unique_mids) // 2]]
+        last_idx = len(unique_mids) - 1
+        return [
+            unique_mids[math.floor(idx * last_idx / float(safe_count - 1) + 0.5)]
+            for idx in range(safe_count)
+        ]
+
+    chosen: set[int] = set(unique_mids)
+    # Fill remaining tile slots from uniform sweep across [0, max_capture_ms]
+    for grid_n in (safe_count, safe_count * 2, safe_count * 4):
+        if len(chosen) >= safe_count:
+            break
+        for idx in range(grid_n):
+            cand = math.floor((idx / float(max(1, grid_n - 1))) * max_capture_ms + 0.5)
+            if cand not in chosen:
+                chosen.add(cand)
+                if len(chosen) >= safe_count:
+                    break
+    offset = 0
+    while len(chosen) < safe_count:
+        cand = offset % (max_cap_int + 1)
+        chosen.add(cand)
+        offset += 1
+        if offset > max_cap_int + safe_count + 2:
+            break
+    return sorted(chosen)[:safe_count]
+
+
 def _validate_contact_sheet(contact_sheet: str | tuple[int, int] | None) -> str | None:
     """Validate contact-sheet grid specification (`<cols>x<rows>`)."""
     if contact_sheet is None:
@@ -1617,6 +1725,19 @@ class Chrome158CdpFfmpegBackend:
             )
 
         total_bytes = sum(img.stat().st_size for img in generated_images)
+        sheet_timestamps: list[int] | None = None
+        if validated_sheet is not None:
+            cols_s, rows_s = (int(p) for p in validated_sheet.split("x", 1))
+            canvas = bundle_payload.get("canvas") or {}
+            comp_g = bundle_payload.get("composition_graph") or {}
+            raw_tot = canvas.get("total_duration_ms") or comp_g.get("total_duration_ms")
+            raw_fps = canvas.get("fps") or comp_g.get("fps") or 60
+            sheet_timestamps = compute_beat_midpoint_timestamps(
+                bundle_payload.get("beats"),
+                cols_s * rows_s,
+                total_duration_ms=raw_tot,
+                fps=int(raw_fps),
+            )
         return {
             "output_path": str(target_file),
             "bundle_path": str(resolved_bundle),
@@ -1624,6 +1745,7 @@ class Chrome158CdpFfmpegBackend:
             "bytes": total_bytes,
             "preview_frames": validated_timestamps,
             "contact_sheet": validated_sheet,
+            "contact_sheet_timestamps_ms": sheet_timestamps,
             "elapsed_ms": elapsed_ms,
             "chrome_path": str(chrome_path),
         }

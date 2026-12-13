@@ -1816,28 +1816,56 @@ class ModularPipelineRunner:
             token_beat_ids: list[str] = [
                 b.id for b in block_beats for _ in b.display_text.split()
             ]
+            crosswalk_entries = list(block_timeline.token_crosswalk or [])
             default_speaker = block_beats[0].speaker_id if block_beats else "narrator"
 
             max_word_end = 0
+            prev_end_ms = offset_ms
             for word_idx, word in enumerate(block_timeline.words):
-                max_word_end = max(max_word_end, word.end_ms)
+                cw_disp_idx: int | None = None
+                if word_idx < len(crosswalk_entries) and isinstance(
+                    crosswalk_entries[word_idx], dict
+                ):
+                    raw_cw = crosswalk_entries[word_idx].get("display_index")
+                    if isinstance(raw_cw, int) and not isinstance(raw_cw, bool):
+                        cw_disp_idx = raw_cw
+                mapped_idx = (
+                    cw_disp_idx
+                    if cw_disp_idx is not None and 0 <= cw_disp_idx < len(token_beat_ids)
+                    else word_idx
+                )
                 fallback_beat_id = (
-                    token_beat_ids[word_idx]
-                    if word_idx < len(token_beat_ids)
+                    token_beat_ids[mapped_idx]
+                    if 0 <= mapped_idx < len(token_beat_ids)
                     else (block_beats[-1].id if block_beats else None)
                 )
                 eff_beat_id = word.beat_id or fallback_beat_id
                 owning_beat = beats_by_id.get(eff_beat_id) if eff_beat_id else None
-                eff_speaker = (
-                    word.speaker_id
-                    or (owning_beat.speaker_id if owning_beat is not None else None)
-                    or default_speaker
-                )
+                raw_speaker = word.speaker_id
+                if (
+                    not raw_speaker
+                    or (
+                        raw_speaker == "narrator"
+                        and owning_beat is not None
+                        and owning_beat.speaker_id
+                        and owning_beat.speaker_id != "narrator"
+                    )
+                ):
+                    eff_speaker = (
+                        owning_beat.speaker_id if owning_beat is not None else default_speaker
+                    )
+                else:
+                    eff_speaker = raw_speaker
+
+                w_start = max(prev_end_ms, word.start_ms + offset_ms)
+                w_end = max(w_start + 1, word.end_ms + offset_ms)
+                prev_end_ms = w_end
+                max_word_end = max(max_word_end, w_end - offset_ms)
                 all_words.append(
                     word.model_copy(
                         update={
-                            "start_ms": word.start_ms + offset_ms,
-                            "end_ms": word.end_ms + offset_ms,
+                            "start_ms": w_start,
+                            "end_ms": w_end,
                             "beat_id": eff_beat_id,
                             "speaker_id": eff_speaker,
                         }

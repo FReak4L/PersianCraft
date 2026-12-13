@@ -132,26 +132,110 @@ export function parseContactSheetSpec(rawSpec) {
 }
 
 /**
- * Compute evenly spaced capture timestamps (in ms) across `[0, totalDurationMs]` for a contact sheet.
+ * Compute contact-sheet capture timestamps (in ms), preferring unique beat midpoints when beats exist.
  * @param {number} totalDurationMs
  * @param {number} tileCount
  * @param {number} [fps=60]
+ * @param {Array<object>|null} [beats=null]
  * @returns {number[]}
  */
-export function computeContactSheetTimestamps(totalDurationMs, tileCount, fps = 60) {
-  const safeTotal = Math.max(1, Number(totalDurationMs || 1000));
+export function computeContactSheetTimestamps(totalDurationMs, tileCount, fps = 60, beats = null) {
   const safeCount = Math.max(1, Math.trunc(tileCount));
-  const frameStepMs = 1000 / Math.max(1, Number(fps || 60));
-  const maxCaptureMs = Math.max(0, safeTotal - frameStepMs);
+  const safeFps = Math.max(1, Number(fps || 60));
+  const frameStepMs = 1000 / safeFps;
 
-  if (safeCount === 1) {
-    return [Math.round(maxCaptureMs * 0.5)];
+  const rawMidpoints = [];
+  let cursorMs = 0;
+  if (Array.isArray(beats)) {
+    for (const beat of beats) {
+      if (!beat || typeof beat !== "object") {
+        continue;
+      }
+      const hasStart = typeof beat.start_ms === "number" && Number.isFinite(beat.start_ms);
+      const hasEnd = typeof beat.end_ms === "number" && Number.isFinite(beat.end_ms);
+      if (hasStart && hasEnd && beat.end_ms > beat.start_ms && beat.start_ms >= 0) {
+        const durMs = beat.end_ms - beat.start_ms;
+        rawMidpoints.push(Math.floor(beat.start_ms + 0.5 * durMs + 0.5));
+        cursorMs = Math.max(cursorMs + durMs, beat.end_ms);
+      } else {
+        const rawDur = beat.target_duration_ms ?? beat.duration_ms;
+        if (typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur > 0) {
+          rawMidpoints.push(Math.floor(cursorMs + 0.5 * rawDur + 0.5));
+          cursorMs += rawDur;
+        }
+      }
+    }
   }
-  const stamps = [];
-  for (let i = 0; i < safeCount; i += 1) {
-    stamps.push(Math.round((i / (safeCount - 1)) * maxCaptureMs));
+
+  const safeTotal =
+    typeof totalDurationMs === "number" && Number.isFinite(totalDurationMs) && totalDurationMs > 0
+      ? totalDurationMs
+      : cursorMs > 0
+        ? cursorMs
+        : 1000;
+  const maxCaptureMs = Math.max(0, safeTotal - frameStepMs);
+  const maxCapInt = Math.max(0, Math.trunc(maxCaptureMs));
+
+  const uniqueMids = [];
+  const seen = new Set();
+  for (const mid of rawMidpoints) {
+    const clamped = Math.min(maxCapInt, Math.max(0, Math.trunc(mid)));
+    if (!seen.has(clamped)) {
+      seen.add(clamped);
+      uniqueMids.push(clamped);
+    }
   }
-  return stamps;
+
+  if (uniqueMids.length === 0) {
+    if (safeCount === 1) {
+      return [Math.floor(maxCaptureMs * 0.5 + 0.5)];
+    }
+    const stamps = [];
+    for (let i = 0; i < safeCount; i += 1) {
+      stamps.push(Math.floor((i / (safeCount - 1)) * maxCaptureMs + 0.5));
+    }
+    return stamps;
+  }
+
+  if (uniqueMids.length === safeCount) {
+    return uniqueMids;
+  }
+
+  if (uniqueMids.length > safeCount) {
+    if (safeCount === 1) {
+      return [uniqueMids[Math.floor(uniqueMids.length / 2)]];
+    }
+    const lastIdx = uniqueMids.length - 1;
+    const picked = [];
+    for (let i = 0; i < safeCount; i += 1) {
+      picked.push(uniqueMids[Math.floor((i * lastIdx) / (safeCount - 1) + 0.5)]);
+    }
+    return picked;
+  }
+
+  const chosen = new Set(uniqueMids);
+  for (const gridN of [safeCount, safeCount * 2, safeCount * 4]) {
+    if (chosen.size >= safeCount) {
+      break;
+    }
+    for (let i = 0; i < gridN; i += 1) {
+      const cand = Math.floor((i / Math.max(1, gridN - 1)) * maxCaptureMs + 0.5);
+      if (!chosen.has(cand)) {
+        chosen.add(cand);
+        if (chosen.size >= safeCount) {
+          break;
+        }
+      }
+    }
+  }
+  let offset = 0;
+  while (chosen.size < safeCount && offset <= maxCapInt + safeCount + 2) {
+    chosen.add(offset % (maxCapInt + 1));
+    offset += 1;
+  }
+  return Array.from(chosen)
+    .sort((a, b) => a - b)
+    .slice(0, safeCount);
 }
 
 /**
@@ -1769,6 +1853,7 @@ export async function runCli(argv = process.argv.slice(2)) {
                 validated.totalDurationMs,
                 cli.contactSheet.tileCount,
                 validated.fps,
+                validated.bundle.beats,
               ),
             },
           }
@@ -2020,6 +2105,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         validated.totalDurationMs,
         cli.contactSheet.tileCount,
         validated.fps,
+        validated.bundle.beats,
       );
       const screenshotSpec = buildBeginFrameScreenshotSpec(cli.frameFormat, cli.jpegQuality);
 

@@ -36,6 +36,7 @@ from persiancraft.core.container import (
 from persiancraft.core.domain import AspectRatio, ProjectSpecV1
 from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.pipeline.runner import ModularPipelineRunner, PipelineExecutionError
+from persiancraft.providers.render.cdp_ffmpeg import compute_beat_midpoint_timestamps
 
 logger = logging.getLogger(__name__)
 
@@ -590,6 +591,32 @@ def _parse_preview_frames(value: Any) -> list[int] | None:
     return out
 
 
+def plan_contact_sheet_timestamps(
+    bundle_payload: dict[str, Any],
+    contact_sheet: str | tuple[int, int] | list[int],
+) -> list[int]:
+    """Compute beat-midpoint contact-sheet timestamps matching cdp_pipe.mjs."""
+    if isinstance(contact_sheet, str):
+        parts = contact_sheet.lower().split("x", 1)
+        if len(parts) != 2:
+            raise ValueError(f"Unsupported contact_sheet specification: {contact_sheet!r}")
+        cols, rows = int(parts[0].strip()), int(parts[1].strip())
+    elif isinstance(contact_sheet, (tuple, list)) and len(contact_sheet) == 2:
+        cols, rows = int(contact_sheet[0]), int(contact_sheet[1])
+    else:
+        raise ValueError(f"Unsupported contact_sheet specification: {contact_sheet!r}")
+    canvas = bundle_payload.get("canvas") or {}
+    comp_graph = bundle_payload.get("composition_graph") or {}
+    total_ms = canvas.get("total_duration_ms") or comp_graph.get("total_duration_ms")
+    fps = int(canvas.get("fps") or comp_graph.get("fps") or 60)
+    return compute_beat_midpoint_timestamps(
+        bundle_payload.get("beats"),
+        max(1, cols * rows),
+        total_duration_ms=total_ms,
+        fps=fps,
+    )
+
+
 def _parse_contact_sheet(value: Any) -> str | tuple[int, int] | None:
     if value is None:
         return None
@@ -774,6 +801,11 @@ class FileQueuePreviewDispatcher:
             "params": {
                 "preview_frames": list(preview_frames) if preview_frames is not None else None,
                 "contact_sheet": serialized_sheet,
+                "planned_timestamps_ms": (
+                    plan_contact_sheet_timestamps(bundle_payload, serialized_sheet)
+                    if serialized_sheet is not None
+                    else None
+                ),
                 "frame_format": frame_format,
                 "jpeg_quality": int(jpeg_quality),
                 "aspect_ratio": aspect_ratio,

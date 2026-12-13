@@ -107,7 +107,7 @@ def test_ass_captions_rle_pdf_lri_pdi_and_word_boundary_tags() -> None:
     assert "ScriptType: v4.00+" in ass_9x16
     assert "PlayResX: 1080" in ass_9x16
     assert "PlayResY: 1920" in ass_9x16
-    assert "Vazirmatn,84," in ass_9x16
+    assert "Vazirmatn,73," in ass_9x16
     assert f",{graph_9x16.safe_area.x},{graph_9x16.width - graph_9x16.safe_area.x2}," in ass_9x16
 
     dialogues = [line for line in ass_9x16.splitlines() if line.startswith("Dialogue:")]
@@ -115,15 +115,15 @@ def test_ass_captions_rle_pdf_lri_pdi_and_word_boundary_tags() -> None:
     assert len(dialogues) == 3
     joined = "\n".join(dialogues)
     assert "\u202b" in joined and "\u202c" in joined
-    assert "\u206635,000 PSI\u2069" in joined
-    assert "\u2066<1 ms\u2069" in joined
+    assert "\u202a\u200e35,000 PSI\u200e\u202c" in joined
+    assert "\u202a\u200e<1 ms\u200e\u202c" in joined
 
     for dline in dialogues:
         payload = dline.rsplit(",,", 1)[1]
         assert payload.startswith("\u202b") and payload.endswith("\u202c")
         assert "{" not in payload and "}" not in payload
 
-    # Multi-word English/SI expression like 9 mm Parabellum stays in ONE atomic LRI/PDI span
+    # Multi-word English/SI expression like 9 mm Parabellum stays in ONE atomic LRE+LRM span
     si_tl = WordTimelineV1(
         source_aligner="test",
         total_duration_ms=900,
@@ -141,7 +141,7 @@ def test_ass_captions_rle_pdf_lri_pdi_and_word_boundary_tags() -> None:
         ],
     )
     ass_si = build_ass_subtitles(si_tl, graph_9x16, max_words_per_chunk=4)
-    assert "\u20669 mm Parabellum\u2069" in ass_si
+    assert "\u202a\u200e9 mm Parabellum\u200e\u202c" in ass_si
 
     # Pure-LTR chunks keep word-boundary {\\c...} highlights cleanly
     ltr_tl = WordTimelineV1(

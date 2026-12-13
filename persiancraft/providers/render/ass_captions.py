@@ -9,18 +9,50 @@ from typing import Any
 from persiancraft.core.domain import CompositionGraphV1, WordTimelineV1
 
 _LTR_SI_TOKEN_RE = re.compile(
-    r"(?:[<>~±+\-]?\d[\d.,]*(?:\s+[A-Za-z][A-Za-z0-9./%°\-]*)+(?:[\s./,:+\-]+[A-Za-z0-9%°]+)*"
-    r"|[<>~±]?[A-Za-z][A-Za-z0-9]*(?:[\s./,:+\-]+[A-Za-z0-9%°]+)*)"
+    r"(?:\([A-Za-z0-9<>≤≥≈~±+\-.,/%°\s]*[A-Za-z0-9][A-Za-z0-9<>≤≥≈~±+\-.,/%°\s]*\)"
+    r"|(?:[<>≤≥≈~±+\-]\s*)?\d[\d.,]*(?:\s*[A-Za-z%°][A-Za-z0-9./%°\-]*)+"
+    r"(?:[\s./,:+\-]+[A-Za-z0-9%°]+)*"
+    r"|(?:[<>≤≥≈~±+\-]\s*)?[A-Za-z][A-Za-z0-9]*(?:[\s./,:+\-]+[A-Za-z0-9%°]+)*)"
 )
 _RTL_SCRIPT_RE = re.compile(r"[\u0590-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 _HEX_6_RE = re.compile(r"^#([0-9A-Fa-f]{6})$")
 _HEX_8_RE = re.compile(r"^#([0-9A-Fa-f]{8})$")
-_ASS_STRIP_CHARS_RE = re.compile(r"[\x00\r\n\\{}\u202b\u202c\u2066\u2069]")
+_ASS_STRIP_CHARS_RE = re.compile(r"[\x00\r\n\\{}\u202a\u202b\u202c\u2066\u2069\u200e\u200f]")
+
+_LEADING_OPERATORS: frozenset[str] = frozenset(
+    {"<", ">", "≤", "≥", "≈", "~", "±", "=", "←"}
+)
+_SI_UNITS: frozenset[str] = frozenset(
+    {
+        "mm",
+        "ms",
+        "PSI",
+        "RPM",
+        "km/h",
+        "°C",
+        "%",
+        "Hz",
+        "kHz",
+        "dB",
+        "m/s",
+        "cm",
+        "kg",
+        "g",
+        "bar",
+        "MPa",
+        "kPa",
+        "W",
+        "V",
+        "A",
+        "J",
+    }
+)
+_NUM_WITH_OPT_OP_RE = re.compile(r"^[<>≤≥≈~±+\-]?\d[\d.,]*$")
 
 _DEFAULT_PRIMARY_COLOR = "&H00F8FAFC"
 _DEFAULT_ACTIVE_COLOR = "&H003CA9E5"
 _DEFAULT_OUTLINE_COLOR = "&H00101214"
-_DEFAULT_BACK_COLOR = "&H64000000"
+_DEFAULT_BACK_COLOR = "&H78000000"
 
 
 def escape_ffmpeg_ass_path(path: Path | str) -> str:
@@ -70,8 +102,8 @@ def _css_hex_to_ass_color(value: Any, *, default: str, alpha: int = 0) -> str:
 
 
 def _isolate_ltr_runs(text: str) -> str:
-    """Wrap Latin/SI numeric substrings in Unicode LRI (U+2066) / PDI (U+2069)."""
-    return _LTR_SI_TOKEN_RE.sub(lambda m: f"\u2066{m.group(0)}\u2069", text)
+    """Wrap Latin/SI numeric substrings in Unicode LRE+LRM (U+202A U+200E ... U+200E U+202C)."""
+    return _LTR_SI_TOKEN_RE.sub(lambda m: f"\u202a\u200e{m.group(0)}\u200e\u202c", text)
 
 
 def _format_ass_token(raw_word: str) -> str:
@@ -79,13 +111,16 @@ def _format_ass_token(raw_word: str) -> str:
     if not cleaned:
         return ""
     if _LTR_SI_TOKEN_RE.fullmatch(cleaned):
-        return f"\u2066{cleaned}\u2069"
+        return f"\u202a\u200e{cleaned}\u200e\u202c"
     return _isolate_ltr_runs(cleaned)
 
 
 def wrap_rtl_bidi_line(text: str) -> str:
-    """Isolate Latin/SI spans (LRI/PDI) and wrap a Persian line in RLE/PDF."""
+    """Normalize spacing, isolate Latin/SI spans (LRE+LRM/PDF), and wrap in RLE/PDF."""
     cleaned = _ASS_STRIP_CHARS_RE.sub("", text).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    cleaned = re.sub(r"\s*—\s*", " — ", cleaned)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
     isolated = _isolate_ltr_runs(cleaned)
     return f"\u202b{isolated}\u202c"
 
@@ -108,6 +143,8 @@ def _graph_geometry(graph: CompositionGraphV1 | dict[str, Any]) -> tuple[int, in
     margin_l = max(16, min(w // 3, sx))
     margin_r = max(16, min(w // 3, w - sx2))
     margin_v = max(20, min(h // 2, h - sy2))
+    if h > w and h >= 1600:
+        margin_v = min(margin_v, 320)
     return w, h, margin_l, margin_r, margin_v
 
 
@@ -183,19 +220,51 @@ def _normalize_word_list(timeline: WordTimelineV1 | dict[str, Any]) -> list[dict
     return normalized
 
 
-def _chunk_words(words: list[dict[str, Any]], max_words: int) -> list[list[dict[str, Any]]]:
+def _must_keep_chunk_together(
+    cur: list[dict[str, Any]], nxt: dict[str, Any], paren_depth: int
+) -> bool:
+    """Protect balanced parentheses, leading operators, and number+SI-unit pairs from split."""
+    if paren_depth > 0:
+        return True
+    if not cur:
+        return False
+    prev_raw = cur[-1]["raw_token"].strip()
+    nxt_raw = nxt["raw_token"].strip()
+    if prev_raw in _LEADING_OPERATORS:
+        return True
+    prev_core = prev_raw.rstrip(".,;:!?؛،")
+    nxt_unit = nxt_raw.rstrip(".,;:!?؛،)")
+    return bool(_NUM_WITH_OPT_OP_RE.fullmatch(prev_core) and nxt_unit in _SI_UNITS)
+
+
+def _chunk_words(
+    words: list[dict[str, Any]],
+    max_words: int,
+    *,
+    max_chunk_duration_ms: int = 2600,
+) -> list[list[dict[str, Any]]]:
     if not words:
         return []
     limit = max(1, int(max_words))
+    dur_cap = max(200, int(max_chunk_duration_ms))
     chunks: list[list[dict[str, Any]]] = []
     cur: list[dict[str, Any]] = []
     cur_beat: str | None = words[0]["beat_id"]
+    paren_depth = 0
     for w in words:
-        if cur and (len(cur) >= limit or w["beat_id"] != cur_beat):
-            chunks.append(cur)
-            cur = []
-            cur_beat = w["beat_id"]
+        if cur:
+            beat_changed = w["beat_id"] != cur_beat
+            protected = _must_keep_chunk_together(cur, w, paren_depth)
+            exceeds_count = len(cur) >= limit
+            exceeds_dur = (w["end_ms"] - cur[0]["start_ms"]) > dur_cap
+            if beat_changed or (not protected and (exceeds_count or exceeds_dur)):
+                chunks.append(cur)
+                cur = []
+                cur_beat = w["beat_id"]
+                paren_depth = 0
         cur.append(w)
+        raw_t = w["raw_token"]
+        paren_depth = max(0, paren_depth + raw_t.count("(") - raw_t.count(")"))
     if cur:
         chunks.append(cur)
     return chunks
@@ -208,14 +277,15 @@ def build_ass_subtitles(
     *,
     fonts_dir: Path | None = None,
     max_words_per_chunk: int = 3,
+    max_chunk_duration_ms: int = 2600,
     highlight_active_word: bool = False,
 ) -> str:
-    """Build ASS v4+ subtitles with safe margins, RLE/PDF, LRI/PDI, and RTL-safe chunking."""
+    """Build ASS v4+ subtitles with safe margins, RLE/PDF, LRE+LRM, and RTL-safe chunking."""
     _ = fonts_dir
     width, height, margin_l, margin_r, margin_v = _graph_geometry(graph)
     style = _extract_caption_style(theme_pack)
-    font_size = max(36, min(92, round(min(width, height) * 0.078)))
-    outline_px = max(3, round(font_size * 0.085))
+    font_size = max(36, min(80, round(min(width, height) * 0.068)))
+    outline_px = max(5, round(font_size * 0.085))
 
     lines = [
         "[Script Info]",
@@ -235,7 +305,7 @@ def build_ass_subtitles(
         (
             f"Style: Default,{style['font_name']},{font_size},{style['primary_ass']},"
             f"{style['active_ass']},{style['outline_ass']},{_DEFAULT_BACK_COLOR},"
-            f"-1,0,0,0,100,100,0,0,1,{outline_px},1,2,{margin_l},{margin_r},{margin_v},1"
+            f"-1,0,0,0,100,100,0,0,1,{outline_px},2,2,{margin_l},{margin_r},{margin_v},1"
         ),
         "",
         "[Events]",
@@ -243,7 +313,11 @@ def build_ass_subtitles(
     ]
 
     words = _normalize_word_list(timeline)
-    chunks = _chunk_words(words, max_words_per_chunk)
+    chunks = _chunk_words(
+        words,
+        max_words_per_chunk,
+        max_chunk_duration_ms=max_chunk_duration_ms,
+    )
     primary_c = style["primary_ass"]
     active_c = style["active_ass"]
 
