@@ -1,0 +1,84 @@
+{
+  "schema_version": "1.0",
+  "routing_policy": {
+    "max_ai_beats_per_project": 3,
+    "fallback_provider": "blender_local",
+    "priority_order": ["is_hook", "hero_or_climax", "explicit"],
+    "default_cloud_provider": "jenca"
+  },
+  "providers": {
+    "blender_local": {
+      "id": "blender_local",
+      "name": "Blender 4.5 Local 3D Cutaway",
+      "adapter_module": "persiancraft.providers.video_gen.providers.blender_local",
+      "adapter_class": "BlenderLocalVideoProvider",
+      "billing_mode": "free_local",
+      "api_key_env": null,
+      "default_enabled": false,
+      "default_priority": 60,
+      "base_url": null,
+      "base_url_allowlist": [],
+      "default_model": "blender_4_5_cutaway",
+      "supported_modes": ["t2v", "i2v", "v2v"],
+      "supports_native_audio": false,
+      "pricing": {
+        "blender_4_5_cutaway": {
+          "usd_per_second": "0",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 0.5,
+          "max_duration_sec": 60.0,
+          "supported_modes": ["t2v", "i2v", "v2v"],
+          "supports_native_audio": false
+        }
+      },
+      "pricing_updated_at": "2026-12-13",
+      "retention_ttl_s": null,
+      "rate_limit_requests": 120,
+      "rate_limit_window_s": 60.0,
+      "poll_cap_s": 5.0,
+      "commercial_safe": true,
+      "license": "GPL-3.0-Output-Commercial-Safe",
+      "extra": {
+        "blender_bin": "blender"
+      }
+    },
+    "jenca": {
+      "id": "jenca",
+      "name": "Jenca Cloud Video-Gen",
+      "adapter_module": "persiancraft.providers.video_gen.providers.jenca",
+      "adapter_class": "JencaVideoProvider",
+      "billing_mode": "paid_cloud",
+      "api_key_env": "JENCA_API_KEY",
+      "default_enabled": false,
+      "default_priority": 70,
+      "base_url": "https://api.jenca.ai",
+      "base_url_allowlist": ["api.jenca.ai"],
+      "default_model": "jenca-kling-v2-std",
+      "supported_modes": ["t2v", "i2v", "v2v"],
+      "supports_native_audio": false,
+      "pricing": {
+        "jenca-kling-v2-std": {
+          "usd_per_second": "0.06",
+          "usd_flat": "0",
+          "fx_buffer": "1.05",
+          "min_duration_sec": 2.0,
+          "max_duration_sec": 10.0,
+          "supported_modes": ["t2v", "i2v", "v2v"],
+          "supports_native_audio": false
+        }
+      },
+      "pricing_updated_at": "2026-12-13",
+      "retention_ttl_s": 3600,
+      "rate_limit_requests": 20,
+      "rate_limit_window_s": 60.0,
+      "poll_cap_s": 15.0,
+      "commercial_safe": true,
+      "license": "Commercial-Cloud-API",
+      "extra": {
+        "account_probe_path": "/v1/account",
+        "vnd_per_usd": "25500"
+      }
+    }
+  }
+}

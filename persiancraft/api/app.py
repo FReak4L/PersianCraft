@@ -27,6 +27,7 @@ from persiancraft.api.routers import (
     hooks,
     jobs,
     projects,
+    video_providers,
 )
 from persiancraft.api.routers import (
     plugins as plugins_router,
@@ -53,10 +54,14 @@ def _resolve_static_dir() -> Path:
 
 
 async def _run_maintenance_tick(container: StudioContainer) -> None:
-    """Execute one non-blocking periodic maintenance cycle (SQLite PASSIVE WAL checkpoint)."""
+    """Run one non-blocking maintenance cycle (WAL checkpoint + unknown outcome reconciliation)."""
     wal_checkpoint = getattr(container.db, "wal_checkpoint", None)
     if callable(wal_checkpoint):
         await asyncio.to_thread(wal_checkpoint, "PASSIVE")
+    reconcile_unknown = getattr(container.ledger, "reconcile_unknown_outcomes", None)
+    if callable(reconcile_unknown):
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(container.videogen_db_executor, reconcile_unknown)
 
 
 _DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
@@ -258,6 +263,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(audio.router)
     app.include_router(hooks.router)
     app.include_router(jobs.router)
+    app.include_router(video_providers.router)
     return app
 
 

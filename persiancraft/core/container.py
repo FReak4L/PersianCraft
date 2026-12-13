@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,8 @@ from persiancraft.core.security import (
 )
 from persiancraft.core.settings import Settings
 from persiancraft.providers.builtin import register_builtin_plugins
+from persiancraft.providers.video_gen.cas import VideoContentAddressableStore
+from persiancraft.providers.video_gen.resilience import SlidingWindowRateLimiter
 
 
 class ProjectNotFoundError(LookupError):
@@ -86,6 +89,16 @@ def _build_default_http_client() -> httpx.AsyncClient:
     )
 
 
+def _build_videogen_db_executor() -> ThreadPoolExecutor:
+    """Dedicated bounded 2-thread executor for SQLite video_gen ledger/WAI operations."""
+    return ThreadPoolExecutor(max_workers=2, thread_name_prefix="videogen-db")
+
+
+def _build_default_video_cas(settings: Settings | None = None) -> VideoContentAddressableStore:
+    cfg = settings or Settings()
+    return VideoContentAddressableStore(cfg.resolved_video_cas_dir())
+
+
 @dataclass
 class StudioContainer:
     """Single clean composition root for API, CLI, and test suites."""
@@ -100,6 +113,12 @@ class StudioContainer:
     compositor: CompositionGraphBuilder
     linter: ProjectLinter
     http_client: httpx.AsyncClient = field(default_factory=_build_default_http_client)
+    video_cas: VideoContentAddressableStore = field(default_factory=_build_default_video_cas)
+    shutdown_event: asyncio.Event = field(default_factory=asyncio.Event)
+    videogen_db_executor: ThreadPoolExecutor = field(default_factory=_build_videogen_db_executor)
+    video_rate_limiter: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(max_requests=30, window_s=60.0)
+    )
 
     def safe_zones_path(self) -> Path:
         return self.settings.resolved_config_dir() / "safe_zones.json"
@@ -151,9 +170,11 @@ class StudioContainer:
         return spec, brand_kit, ad_campaign
 
     async def aclose(self) -> None:
-        """Idempotently close shared HTTP pool, DB connections, and DNS executor."""
+        """Idempotently signal shutdown, close HTTP pool, drain videogen DB pool, close DB & DNS."""
+        self.shutdown_event.set()
         if not self.http_client.is_closed:
             await self.http_client.aclose()
+        self.videogen_db_executor.shutdown(wait=True, cancel_futures=False)
         close_all = getattr(self.db, "close_all", None)
         if callable(close_all):
             result = close_all()
@@ -190,6 +211,7 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         "uvicorn.access",
         "uvicorn.error",
         "httpx",
+        "httpcore",
     ):
         target_logger = logging.getLogger(logger_name) if logger_name else logging.getLogger()
         if not any(isinstance(f, SecretRedactingFilter) for f in target_logger.filters):
@@ -200,12 +222,15 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
 
     cfg.resolved_data_dir().mkdir(parents=True, exist_ok=True)
     cfg.resolved_cas_dir().mkdir(parents=True, exist_ok=True)
+    cfg.resolved_video_cas_dir().mkdir(parents=True, exist_ok=True)
     cfg.resolved_uploads_dir().mkdir(parents=True, exist_ok=True)
     cfg.resolved_backups_dir().mkdir(parents=True, exist_ok=True)
 
     db = Database(cfg.resolved_db_path())
     set_revocation_store(db)
     http_client = _build_default_http_client()
+    shutdown_event = asyncio.Event()
+    videogen_db_executor = _build_videogen_db_executor()
     registry = PluginRegistry()
     register_builtin_plugins(
         registry,
@@ -213,16 +238,26 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         allow_unrestricted_licenses=cfg.unrestricted_licenses,
     )
 
-    # Wire shared lifespan-managed httpx.AsyncClient into supporting voice providers.
-    for manifest in registry.list_manifests(kind=PluginKind.VOICE, enabled_only=False):
-        plugin = registry.get(manifest.id)
-        set_http_client = getattr(plugin, "set_http_client", None)
-        if callable(set_http_client):
-            set_http_client(http_client)
+    # Wire shared lifespan-managed httpx.AsyncClient (control-plane API calls ONLY) & shutdown_event
+    for kind in (PluginKind.VOICE, PluginKind.MEDIA):
+        for manifest in registry.list_manifests(kind=kind, enabled_only=False):
+            plugin = registry.get(manifest.id)
+            set_http_client = getattr(plugin, "set_http_client", None)
+            if callable(set_http_client):
+                set_http_client(http_client)
+            set_shutdown_event = getattr(plugin, "set_shutdown_event", None)
+            if callable(set_shutdown_event):
+                set_shutdown_event(shutdown_event)
+            get_key = getattr(plugin, "get_api_key", None)
+            if callable(get_key):
+                provider_secret = get_key()
+                if isinstance(provider_secret, str) and provider_secret:
+                    register_runtime_secret(provider_secret)
 
     hooks = HookBus()
     ledger = CreditLedger(db, cfg)
     cas = ContentAddressableStore(cfg.resolved_cas_dir(), db)
+    video_cas = VideoContentAddressableStore(cfg.resolved_video_cas_dir())
     governor = ResourceGovernor(cfg, db)
 
     # Wire warm tiny-ava-v2 auto-eviction into ResourceGovernor before any heavy lock.
@@ -274,4 +309,7 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         compositor=CompositionGraphBuilder(),
         linter=ProjectLinter(rules=linter_rules),
         http_client=http_client,
+        video_cas=video_cas,
+        shutdown_event=shutdown_event,
+        videogen_db_executor=videogen_db_executor,
     )

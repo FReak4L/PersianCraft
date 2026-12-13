@@ -12,7 +12,8 @@ import uuid
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from decimal import ROUND_CEILING, Decimal
+from typing import Any, Literal
 
 from persiancraft.core.db import Database, utc_now_iso
 from persiancraft.core.domain import AudioBlockSpec
@@ -44,6 +45,34 @@ ELEVENLABS_DEPRECATED_MODELS: dict[str, str] = {
 MUSIC_CREDITS_PER_MINUTE: float = 1000.0
 MUSIC_USD_PER_MINUTE: float = 0.15
 SCRIBE_USD_PER_HOUR: float = 0.20
+
+# Canonical Decimal video-gen pricing & WAI intent constants
+CANONICAL_USD_PER_CREDIT = Decimal("0.00015")  # $0.15 / 1,000 cr
+JENCA_VND_FX_BUFFER = Decimal("1.05")
+VIDEO_GEN_PROVIDER_PREFIX = "video_gen:"
+VIDEO_GEN_INTENT_STAGE = "video_gen_intent"
+VIDEO_GEN_HEARTBEAT_FRESH_SECONDS = 120
+VIDEO_GEN_STALE_TTL_SECONDS = 1200
+
+
+def usd_to_canonical_credits(usd: Decimal) -> int:
+    """Convert an exact Decimal USD amount to canonical integer credits (0 if <= 0, else >= 1)."""
+    if usd <= 0:
+        return 0
+    raw = (usd / CANONICAL_USD_PER_CREDIT).to_integral_value(rounding=ROUND_CEILING)
+    return max(1, int(raw))
+
+
+def _parse_iso_dt(value: Any) -> datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt
 
 
 class CreditGovernorError(Exception):
@@ -161,7 +190,7 @@ class CreditLedger:
             if (now_mono - self._last_reconcile_mono) < self._reconcile_interval_seconds:
                 return 0
             self._last_reconcile_mono = now_mono
-        return self.reconcile_stale_reservations()
+        return self.reconcile_stale_reservations() + self.reconcile_unknown_outcomes()
 
     def estimate_tts_credits(
         self,
@@ -224,13 +253,20 @@ class CreditLedger:
         *,
         since_iso: str | None = None,
         project_id: str | None = None,
-        statuses: tuple[str, ...] = ("RESERVED", "COMMITTED"),
+        statuses: tuple[str, ...] = ("RESERVED", "COMMITTED", "UNKNOWN_OUTCOME"),
+        spend_category: Literal["audio_llm", "video_gen", "all"] = "audio_llm",
     ) -> int:
-        """Sum credit_ledger spend/reservations filtered by statuses, optional cutoff & project."""
+        """Sum ledger spend/reservations filtered by statuses, spend_category, cutoff & project."""
         if not statuses:
             return 0
         clauses = [f"status IN ({', '.join('?' for _ in statuses)})"]
         params: list[Any] = list(statuses)
+        if spend_category == "video_gen":
+            clauses.append("provider LIKE 'video_gen:%'")
+        elif spend_category == "audio_llm":
+            clauses.append("provider NOT LIKE 'video_gen:%'")
+        elif spend_category != "all":
+            raise ValueError(f"Unsupported spend_category: {spend_category!r}")
         if since_iso is not None:
             clauses.append("created_at >= ?")
             params.append(since_iso)
@@ -240,28 +276,61 @@ class CreditLedger:
         sql = (
             "SELECT COALESCE(SUM(CASE "  # noqa: S608
             "WHEN status = 'COMMITTED' THEN COALESCE(actual_credits, est_credits) "
-            "WHEN status = 'RESERVED' THEN est_credits ELSE 0 END), 0) AS total "
+            "WHEN status IN ('RESERVED', 'UNKNOWN_OUTCOME') THEN est_credits "
+            "ELSE 0 END), 0) AS total "
             f"FROM credit_ledger WHERE {' AND '.join(clauses)}"
         )
         row = conn.execute(sql, tuple(params)).fetchone()
         return int(row["total"]) if row and row["total"] is not None else 0
 
-    def _daily_spent_or_reserved_on_conn(self, conn: sqlite3.Connection) -> int:
+    def _daily_spent_or_reserved_on_conn(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        spend_category: Literal["audio_llm", "video_gen", "all"] = "audio_llm",
+    ) -> int:
         cutoff = (datetime.now(UTC) - timedelta(hours=24)).isoformat()
-        return self._sum_credits_since(conn, since_iso=cutoff)
+        return self._sum_credits_since(conn, since_iso=cutoff, spend_category=spend_category)
 
-    def daily_spent_or_reserved(self) -> int:
-        """Return total credits COMMITTED or RESERVED within the rolling 24-hour window."""
+    def daily_spent_or_reserved(
+        self,
+        *,
+        spend_category: Literal["audio_llm", "video_gen", "all"] = "audio_llm",
+    ) -> int:
+        """Return total credits COMMITTED/RESERVED/UNKNOWN_OUTCOME within the rolling 24h window."""
         self._maybe_reconcile_stale()
         with self.db.read_connection() as conn:
-            return self._daily_spent_or_reserved_on_conn(conn)
+            return self._daily_spent_or_reserved_on_conn(conn, spend_category=spend_category)
 
     def _project_spent_or_reserved_on_conn(
-        self, conn: sqlite3.Connection, project_id: str
+        self,
+        conn: sqlite3.Connection,
+        project_id: str,
+        *,
+        spend_category: Literal["audio_llm", "video_gen", "all"] = "audio_llm",
     ) -> int:
         if not project_id:
             return 0
-        return self._sum_credits_since(conn, project_id=project_id)
+        return self._sum_credits_since(
+            conn,
+            project_id=project_id,
+            spend_category=spend_category,
+        )
+
+    def project_spent_or_reserved(
+        self,
+        project_id: str,
+        *,
+        spend_category: Literal["audio_llm", "video_gen", "all"] = "audio_llm",
+    ) -> int:
+        """Return total project credits for a spend category."""
+        self._maybe_reconcile_stale()
+        with self.db.read_connection() as conn:
+            return self._project_spent_or_reserved_on_conn(
+                conn,
+                project_id,
+                spend_category=spend_category,
+            )
 
     def estimate_project_preflight(
         self,
@@ -430,50 +499,343 @@ class CreditLedger:
 
         return reservation_id
 
-    def commit(self, reservation_id: str, actual_credits: int) -> None:
-        """Finalize a RESERVED ledger entry with actual credits billed."""
-        if actual_credits < 0:
-            raise ValueError("actual_credits must be non-negative")
+    def _update_intent_step_status(
+        self,
+        conn: sqlite3.Connection,
+        reservation_id: str,
+        *,
+        status: str,
+        now_iso: str,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        job_id = f"vg:{reservation_id}"
+        step_row = conn.execute(
+            "SELECT step_key, payload_json FROM job_steps WHERE job_id = ? AND stage = ?",
+            (job_id, VIDEO_GEN_INTENT_STAGE),
+        ).fetchone()
+        if step_row is None:
+            return
+        try:
+            payload = json.loads(step_row["payload_json"]) if step_row["payload_json"] else {}
+        except ValueError:
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        payload["status"] = status
+        payload["updated_at"] = now_iso
+        if extra:
+            payload.update(extra)
+        conn.execute(
+            """
+            UPDATE job_steps
+            SET payload_json = ?, updated_at = ?
+            WHERE job_id = ? AND step_key = ?
+            """,
+            (
+                json.dumps(payload, sort_keys=True, ensure_ascii=False),
+                now_iso,
+                job_id,
+                str(step_row["step_key"]),
+            ),
+        )
+
+    def reserve_with_intent(
+        self,
+        project_id: str,
+        block_hash: str,
+        provider_id: str,
+        model_id: str,
+        est_credits: int,
+        *,
+        idempotency_key: str | None = None,
+        step_key: str = "intent",
+        manifest_max_credits: int | None = None,
+        extra_payload: dict[str, Any] | None = None,
+    ) -> str:
+        """Atomically reserve video_gen credits + WAI job_steps intent in one BEGIN IMMEDIATE."""
+        if est_credits < 0:
+            raise ValueError("est_credits must be non-negative")
+        normalized_provider = (
+            provider_id
+            if provider_id.startswith(VIDEO_GEN_PROVIDER_PREFIX)
+            else f"{VIDEO_GEN_PROVIDER_PREFIX}{provider_id}"
+        )
+        short_provider = normalized_provider[len(VIDEO_GEN_PROVIDER_PREFIX) :]
+        if not short_provider:
+            raise ValueError("provider_id must be non-empty")
+
+        self._maybe_reconcile_stale()
+        reservation_id = f"res_{uuid.uuid4().hex}"
         now = utc_now_iso()
-        reaped_recovery = False
+        idem_key = idempotency_key or f"{project_id}:{short_provider}:{block_hash}"
+
+        with self.db.transaction(immediate=True) as conn:
+            if self.settings.synthesis_kill_switch or self._is_db_kill_switch_active(conn):
+                raise KillSwitchActiveError(
+                    "Synthesis kill-switch is active; refusing to reserve video_gen credits"
+                )
+
+            if not self.settings.video_budget_enabled:
+                raise QuotaCapExceededError(
+                    "Paid cloud video generation is disabled (video_budget_enabled=False)"
+                )
+
+            effective_job_cap = self.settings.video_max_credits_per_job
+            if manifest_max_credits is not None:
+                if manifest_max_credits < 0:
+                    raise ValueError("manifest_max_credits must be non-negative")
+                if self.settings.allow_manifest_cap_override:
+                    effective_job_cap = manifest_max_credits
+                else:
+                    effective_job_cap = min(effective_job_cap, manifest_max_credits)
+
+            project_used = self._project_spent_or_reserved_on_conn(
+                conn,
+                project_id,
+                spend_category="video_gen",
+            )
+            if est_credits > effective_job_cap or (project_used + est_credits > effective_job_cap):
+                raise QuotaCapExceededError(
+                    f"Video job credits ({project_used} + {est_credits}) exceed "
+                    f"video_max_credits_per_job ({effective_job_cap})"
+                )
+
+            daily_used = self._daily_spent_or_reserved_on_conn(conn, spend_category="video_gen")
+            if daily_used + est_credits > self.settings.video_daily_credit_cap:
+                raise QuotaCapExceededError(
+                    f"Rolling 24h video credits ({daily_used} + {est_credits}) exceed "
+                    f"video_daily_credit_cap ({self.settings.video_daily_credit_cap})"
+                )
+
+            conn.execute(
+                """
+                INSERT INTO credit_ledger(
+                    reservation_id, project_id, block_hash, provider, model_id,
+                    est_credits, actual_credits, status, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, NULL, 'RESERVED', ?, ?)
+                """,
+                (
+                    reservation_id,
+                    project_id,
+                    block_hash,
+                    normalized_provider,
+                    model_id,
+                    est_credits,
+                    now,
+                    now,
+                ),
+            )
+
+            intent_payload: dict[str, Any] = {
+                "status": "DISPATCH_IN_FLIGHT",
+                "reservation_id": reservation_id,
+                "project_id": project_id,
+                "provider": short_provider,
+                "model_id": model_id,
+                "heartbeat_at": now,
+                "remote_job_id": None,
+                "poll_cursor": {},
+            }
+            if extra_payload:
+                intent_payload.update(extra_payload)
+
+            conn.execute(
+                """
+                INSERT INTO job_steps(
+                    job_id, step_key, stage, idempotency_key, payload_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(job_id, step_key) DO UPDATE SET
+                    stage=excluded.stage,
+                    idempotency_key=excluded.idempotency_key,
+                    payload_json=excluded.payload_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    f"vg:{reservation_id}",
+                    step_key,
+                    VIDEO_GEN_INTENT_STAGE,
+                    idem_key,
+                    json.dumps(intent_payload, sort_keys=True, ensure_ascii=False),
+                    now,
+                ),
+            )
+
+        return reservation_id
+
+    def refresh_intent_heartbeat(
+        self,
+        reservation_id: str,
+        *,
+        remote_job_id: str | None = None,
+        poll_cursor: dict[str, Any] | None = None,
+        extra_updates: dict[str, Any] | None = None,
+        step_key: str = "intent",
+    ) -> dict[str, Any]:
+        """Refresh a video_gen WAI heartbeat and optional remote_job_id/poll_cursor atomically."""
+        now = utc_now_iso()
+        job_id = f"vg:{reservation_id}"
         with self.db.transaction(immediate=True) as conn:
             row = conn.execute(
-                "SELECT status FROM credit_ledger WHERE reservation_id = ?",
+                "SELECT payload_json FROM job_steps WHERE job_id = ? AND step_key = ?",
+                (job_id, step_key),
+            ).fetchone()
+            if row is None:
+                raise CreditGovernorError(
+                    f"Intent step for reservation '{reservation_id}' not found"
+                )
+            payload = json.loads(row["payload_json"]) if row["payload_json"] else {}
+            if not isinstance(payload, dict):
+                payload = {}
+            payload["heartbeat_at"] = now
+            if remote_job_id is not None:
+                payload["remote_job_id"] = remote_job_id
+            if poll_cursor is not None:
+                payload["poll_cursor"] = dict(poll_cursor)
+            if extra_updates:
+                payload.update(extra_updates)
+            conn.execute(
+                """
+                UPDATE job_steps
+                SET payload_json = ?, updated_at = ?
+                WHERE job_id = ? AND step_key = ?
+                """,
+                (
+                    json.dumps(payload, sort_keys=True, ensure_ascii=False),
+                    now,
+                    job_id,
+                    step_key,
+                ),
+            )
+            return payload
+
+    def mark_unknown_outcome(
+        self,
+        reservation_id: str,
+        *,
+        reason: str = "dispatch_outcome_unknown",
+        remote_job_id: str | None = None,
+    ) -> None:
+        """Transition a RESERVED row fail-closed into UNKNOWN_OUTCOME (counts toward caps)."""
+        now = utc_now_iso()
+        with self.db.transaction(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT status, est_credits FROM credit_ledger WHERE reservation_id = ?",
                 (reservation_id,),
             ).fetchone()
             if row is None:
                 raise CreditGovernorError(f"Reservation '{reservation_id}' not found")
-            if row["status"] == "RELEASED" and actual_credits > 0:
-                reaped_recovery = True
-            elif row["status"] != "RESERVED":
+            if row["status"] == "UNKNOWN_OUTCOME":
+                return
+            if row["status"] != "RESERVED":
                 raise CreditGovernorError(
-                    f"Cannot commit reservation '{reservation_id}' in state '{row['status']}'"
+                    f"Cannot mark reservation '{reservation_id}' UNKNOWN_OUTCOME "
+                    f"from state '{row['status']}'"
                 )
             conn.execute(
                 """
                 UPDATE credit_ledger
-                SET status = 'COMMITTED', actual_credits = ?, updated_at = ?
+                SET status = 'UNKNOWN_OUTCOME', updated_at = ?
                 WHERE reservation_id = ?
                 """,
-                (actual_credits, now, reservation_id),
+                (now, reservation_id),
             )
-            if reaped_recovery:
-                detail_json = json.dumps(
-                    {
-                        "previous_status": "RELEASED",
-                        "actual_credits": actual_credits,
-                        "warning": "reservation_reaped_before_commit",
-                    },
-                    sort_keys=True,
-                    ensure_ascii=False,
-                )
+            extra: dict[str, Any] = {"reason": reason, "marked_unknown_at": now}
+            if remote_job_id is not None:
+                extra["remote_job_id"] = remote_job_id
+            self._update_intent_step_status(
+                conn,
+                reservation_id,
+                status="UNKNOWN_OUTCOME",
+                now_iso=now,
+                extra=extra,
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_log(actor, action, target, detail_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    "system",
+                    "credit_mark_unknown_outcome",
+                    reservation_id,
+                    json.dumps(
+                        {
+                            "reason": reason,
+                            "est_credits": int(row["est_credits"]),
+                            "remote_job_id": remote_job_id,
+                        },
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    ),
+                    now,
+                ),
+            )
+
+    def commit(self, reservation_id: str, actual_credits: int) -> None:
+        """Finalize a RESERVED or UNKNOWN_OUTCOME ledger entry (idempotent if already COMMITTED)."""
+        if actual_credits < 0:
+            raise ValueError("actual_credits must be non-negative")
+        now = utc_now_iso()
+        reaped_recovery = False
+        already_committed_mismatch = False
+        with self.db.transaction(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT status, actual_credits FROM credit_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if row is None:
+                raise CreditGovernorError(f"Reservation '{reservation_id}' not found")
+            if row["status"] == "COMMITTED":
+                if row["actual_credits"] != actual_credits:
+                    already_committed_mismatch = True
+                break_committed = True
+            else:
+                break_committed = False
+            if not break_committed:
+                if row["status"] == "RELEASED" and actual_credits > 0:
+                    reaped_recovery = True
+                elif row["status"] not in {"RESERVED", "UNKNOWN_OUTCOME"}:
+                    raise CreditGovernorError(
+                        f"Cannot commit reservation '{reservation_id}' in state '{row['status']}'"
+                    )
                 conn.execute(
                     """
-                    INSERT INTO audit_log(actor, action, target, detail_json, created_at)
-                    VALUES (?, ?, ?, ?, ?)
+                    UPDATE credit_ledger
+                    SET status = 'COMMITTED', actual_credits = ?, updated_at = ?
+                    WHERE reservation_id = ?
                     """,
-                    ("system", "credit_commit_after_reap", reservation_id, detail_json, now),
+                    (actual_credits, now, reservation_id),
                 )
+                self._update_intent_step_status(
+                    conn,
+                    reservation_id,
+                    status="COMMITTED",
+                    now_iso=now,
+                    extra={"actual_credits": actual_credits},
+                )
+                if reaped_recovery:
+                    detail_json = json.dumps(
+                        {
+                            "previous_status": "RELEASED",
+                            "actual_credits": actual_credits,
+                            "warning": "reservation_reaped_before_commit",
+                        },
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO audit_log(actor, action, target, detail_json, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        ("system", "credit_commit_after_reap", reservation_id, detail_json, now),
+                    )
+        if already_committed_mismatch:
+            logger.warning(
+                "Idempotent commit ignored differing actual_credits (%d) for '%s'",
+                actual_credits,
+                reservation_id,
+            )
         if reaped_recovery:
             logger.warning(
                 "Committed real spend (%d credits) on reaped reservation '%s'",
@@ -482,7 +844,7 @@ class CreditLedger:
             )
 
     def release(self, reservation_id: str) -> None:
-        """Release an unused/failed reservation so credits are returned to the rolling cap."""
+        """Release an unused/failed reservation from RESERVED or UNKNOWN_OUTCOME."""
         now = utc_now_iso()
         with self.db.transaction(immediate=True) as conn:
             row = conn.execute(
@@ -493,7 +855,7 @@ class CreditLedger:
                 raise CreditGovernorError(f"Reservation '{reservation_id}' not found")
             if row["status"] == "RELEASED":
                 return
-            if row["status"] != "RESERVED":
+            if row["status"] not in {"RESERVED", "UNKNOWN_OUTCOME"}:
                 raise CreditGovernorError(
                     f"Cannot release reservation '{reservation_id}' in state '{row['status']}'"
                 )
@@ -505,16 +867,25 @@ class CreditLedger:
                 """,
                 (now, reservation_id),
             )
+            self._update_intent_step_status(
+                conn,
+                reservation_id,
+                status="RELEASED",
+                now_iso=now,
+            )
 
     def reconcile_stale_reservations(
         self,
         ttl_seconds: int = 300,
         *,
         exclude_job_ids: set[str] | None = None,
+        video_gen_stale_ttl_s: int = VIDEO_GEN_STALE_TTL_SECONDS,
     ) -> int:
-        """Release RESERVED rows older than `ttl_seconds` atomically inside BEGIN IMMEDIATE."""
+        """Reconcile stale RESERVED rows; video_gen WAI intents respect heartbeats & fail closed."""
         if ttl_seconds < 0:
             raise ValueError("ttl_seconds must be >= 0")
+        if video_gen_stale_ttl_s < 0:
+            raise ValueError("video_gen_stale_ttl_s must be >= 0")
         with self._reconcile_lock:
             self._last_reconcile_mono = time.monotonic()
             excluded = set(self._active_job_ids)
@@ -524,45 +895,281 @@ class CreditLedger:
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
         cutoff_iso = (now_dt - timedelta(seconds=ttl_seconds)).isoformat()
+        transitioned = 0
         with self.db.transaction(immediate=True) as conn:
-            if excluded:
-                rows = conn.execute(
-                    """
-                    SELECT reservation_id, project_id FROM credit_ledger
-                    WHERE status = 'RESERVED'
-                      AND created_at < ?
-                    """,
-                    (cutoff_iso,),
-                ).fetchall()
-                to_release = [
-                    str(row["reservation_id"])
-                    for row in rows
-                    if str(row["reservation_id"]) not in excluded
-                    and str(row["project_id"] or "") not in excluded
-                ]
-                released = 0
-                for res_id in to_release:
+            rows = conn.execute(
+                """
+                SELECT reservation_id, project_id, provider, est_credits, created_at
+                FROM credit_ledger
+                WHERE status = 'RESERVED'
+                  AND created_at < ?
+                """,
+                (cutoff_iso,),
+            ).fetchall()
+            for row in rows:
+                res_id = str(row["reservation_id"])
+                proj_id = str(row["project_id"] or "")
+                if res_id in excluded or proj_id in excluded:
+                    continue
+
+                provider = str(row["provider"] or "")
+                step_row = conn.execute(
+                    "SELECT step_key, payload_json, updated_at FROM job_steps "
+                    "WHERE job_id = ? AND stage = ?",
+                    (f"vg:{res_id}", VIDEO_GEN_INTENT_STAGE),
+                ).fetchone()
+
+                if step_row is not None or provider.startswith(VIDEO_GEN_PROVIDER_PREFIX):
+                    payload: dict[str, Any] = {}
+                    if step_row is not None and step_row["payload_json"]:
+                        try:
+                            parsed = json.loads(step_row["payload_json"])
+                            if isinstance(parsed, dict):
+                                payload = parsed
+                        except ValueError:
+                            payload = {}
+
+                    # Skip if cross-process heartbeat is fresh (<120s)
+                    hb_dt = _parse_iso_dt(payload.get("heartbeat_at")) or (
+                        _parse_iso_dt(step_row["updated_at"]) if step_row is not None else None
+                    )
+                    if (
+                        hb_dt is not None
+                        and (now_dt - hb_dt).total_seconds() < VIDEO_GEN_HEARTBEAT_FRESH_SECONDS
+                    ):
+                        continue
+
+                    # Skip if still within long video_gen TTL (<= 1200s)
+                    created_dt = _parse_iso_dt(row["created_at"])
+                    if (
+                        created_dt is not None
+                        and (now_dt - created_dt).total_seconds() <= video_gen_stale_ttl_s
+                    ):
+                        continue
+
+                    # Fail closed to UNKNOWN_OUTCOME (NEVER RELEASED)
                     cur = conn.execute(
                         """
                         UPDATE credit_ledger
-                        SET status = 'RELEASED', actual_credits = 0, updated_at = ?
+                        SET status = 'UNKNOWN_OUTCOME', updated_at = ?
                         WHERE reservation_id = ?
                           AND status = 'RESERVED'
                         """,
                         (now_iso, res_id),
                     )
-                    released += int(cur.rowcount)
-                return released
-            cur = conn.execute(
+                    if cur.rowcount:
+                        transitioned += int(cur.rowcount)
+                        self._update_intent_step_status(
+                            conn,
+                            res_id,
+                            status="UNKNOWN_OUTCOME",
+                            now_iso=now_iso,
+                            extra={
+                                "previous_intent_status": payload.get("status"),
+                                "reason": "stale_dispatch_in_flight",
+                            },
+                        )
+                        conn.execute(
+                            """
+                            INSERT INTO audit_log(actor, action, target, detail_json, created_at)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (
+                                "system",
+                                "reconcile_stale_video_gen_unknown",
+                                res_id,
+                                json.dumps(
+                                    {
+                                        "provider": provider,
+                                        "est_credits": int(row["est_credits"]),
+                                        "previous_intent_status": payload.get("status"),
+                                    },
+                                    sort_keys=True,
+                                    ensure_ascii=False,
+                                ),
+                                now_iso,
+                            ),
+                        )
+                    continue
+
+                # Legacy non-video_gen reservation -> RELEASED
+                cur = conn.execute(
+                    """
+                    UPDATE credit_ledger
+                    SET status = 'RELEASED', actual_credits = 0, updated_at = ?
+                    WHERE reservation_id = ?
+                      AND status = 'RESERVED'
+                    """,
+                    (now_iso, res_id),
+                )
+                transitioned += int(cur.rowcount)
+        return transitioned
+
+    def reconcile_unknown_outcomes(self, ttl_seconds: int = 1800) -> int:
+        """Fail-closed commit UNKNOWN_OUTCOME rows older than ttl_seconds with audit_log."""
+        if ttl_seconds < 0:
+            raise ValueError("ttl_seconds must be >= 0")
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        cutoff_iso = (now_dt - timedelta(seconds=ttl_seconds)).isoformat()
+        committed = 0
+        with self.db.transaction(immediate=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT reservation_id, project_id, provider, est_credits
+                FROM credit_ledger
+                WHERE status = 'UNKNOWN_OUTCOME'
+                  AND updated_at < ?
+                """,
+                (cutoff_iso,),
+            ).fetchall()
+            for row in rows:
+                res_id = str(row["reservation_id"])
+                est = int(row["est_credits"])
+                cur = conn.execute(
+                    """
+                    UPDATE credit_ledger
+                    SET status = 'COMMITTED', actual_credits = ?, updated_at = ?
+                    WHERE reservation_id = ?
+                      AND status = 'UNKNOWN_OUTCOME'
+                    """,
+                    (est, now_iso, res_id),
+                )
+                if cur.rowcount:
+                    committed += int(cur.rowcount)
+                    self._update_intent_step_status(
+                        conn,
+                        res_id,
+                        status="COMMITTED_FAIL_CLOSED",
+                        now_iso=now_iso,
+                        extra={"actual_credits": est, "reconciled_at": now_iso},
+                    )
+                    conn.execute(
+                        """
+                        INSERT INTO audit_log(actor, action, target, detail_json, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            "system",
+                            "reconcile_unknown_outcome_fail_closed",
+                            res_id,
+                            json.dumps(
+                                {
+                                    "project_id": str(row["project_id"]),
+                                    "provider": str(row["provider"]),
+                                    "actual_credits": est,
+                                    "ttl_seconds": ttl_seconds,
+                                },
+                                sort_keys=True,
+                                ensure_ascii=False,
+                            ),
+                            now_iso,
+                        ),
+                    )
+        return committed
+
+    def reconcile_operator_unknown(
+        self,
+        step_id: str,
+        resolution: Literal["release", "commit"],
+        evidence_ref: str,
+        operator_id: str,
+        actual_usd: Decimal | None = None,
+    ) -> dict[str, Any]:
+        """Explicit operator reconciliation of an UNKNOWN_OUTCOME row with audit trail."""
+        cleaned_step = step_id.strip()
+        if not cleaned_step:
+            raise ValueError("step_id must be non-empty")
+        reservation_id = (
+            cleaned_step[3:] if cleaned_step.startswith("vg:") else cleaned_step
+        )
+        cleaned_evidence = evidence_ref.strip()
+        if not cleaned_evidence:
+            raise ValueError("evidence_ref must be non-empty")
+        cleaned_operator = operator_id.strip()
+        if not cleaned_operator:
+            raise ValueError("operator_id must be non-empty")
+        if resolution not in {"release", "commit"}:
+            raise ValueError(f"Unsupported resolution: {resolution!r}")
+        if actual_usd is not None and actual_usd < 0:
+            raise ValueError("actual_usd must be non-negative")
+
+        now_iso = utc_now_iso()
+        with self.db.transaction(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT * FROM credit_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if row is None:
+                raise CreditGovernorError(f"Reservation '{reservation_id}' not found")
+            if row["status"] != "UNKNOWN_OUTCOME":
+                raise CreditGovernorError(
+                    f"Reservation '{reservation_id}' is in state '{row['status']}', "
+                    "expected 'UNKNOWN_OUTCOME'"
+                )
+            if resolution == "release":
+                new_status = "RELEASED"
+                actual_credits = 0
+            else:
+                new_status = "COMMITTED"
+                actual_credits = (
+                    usd_to_canonical_credits(actual_usd)
+                    if actual_usd is not None
+                    else int(row["est_credits"])
+                )
+            conn.execute(
                 """
                 UPDATE credit_ledger
-                SET status = 'RELEASED', actual_credits = 0, updated_at = ?
-                WHERE status = 'RESERVED'
-                  AND created_at < ?
+                SET status = ?, actual_credits = ?, updated_at = ?
+                WHERE reservation_id = ?
                 """,
-                (now_iso, cutoff_iso),
+                (new_status, actual_credits, now_iso, reservation_id),
             )
-            return int(cur.rowcount)
+            self._update_intent_step_status(
+                conn,
+                reservation_id,
+                status=f"OPERATOR_{new_status}",
+                now_iso=now_iso,
+                extra={
+                    "operator_id": cleaned_operator,
+                    "evidence_ref": cleaned_evidence,
+                    "actual_credits": actual_credits,
+                    "actual_usd": str(actual_usd) if actual_usd is not None else None,
+                },
+            )
+            conn.execute(
+                """
+                INSERT INTO audit_log(actor, action, target, detail_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    cleaned_operator,
+                    f"operator_reconcile_unknown_{resolution}",
+                    reservation_id,
+                    json.dumps(
+                        {
+                            "step_id": cleaned_step,
+                            "resolution": resolution,
+                            "new_status": new_status,
+                            "actual_credits": actual_credits,
+                            "actual_usd": str(actual_usd) if actual_usd is not None else None,
+                            "evidence_ref": cleaned_evidence,
+                        },
+                        sort_keys=True,
+                        ensure_ascii=False,
+                    ),
+                    now_iso,
+                ),
+            )
+            return {
+                "reservation_id": reservation_id,
+                "previous_status": "UNKNOWN_OUTCOME",
+                "status": new_status,
+                "actual_credits": actual_credits,
+                "operator_id": cleaned_operator,
+                "evidence_ref": cleaned_evidence,
+                "updated_at": now_iso,
+            }
 
     def get_reservation(self, reservation_id: str) -> dict[str, Any] | None:
         """Fetch a single credit ledger record by reservation_id."""

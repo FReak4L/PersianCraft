@@ -1,0 +1,267 @@
+"""Isolated SSRF-pinned streaming CDN downloader (zero httpcore, zero container pool reuse)."""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+import hashlib
+import os
+import uuid
+from collections.abc import Callable, Iterable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from urllib.parse import urljoin, urlparse
+
+import httpx
+
+from persiancraft.core.security import (
+    SecurityViolationError,
+    detect_media_container,
+    redact_secrets,
+    resolve_and_pin_external_url,
+)
+from persiancraft.providers.video_gen.resilience import interruptible_sleep
+
+_HTTPS_ONLY_PORTS: frozenset[int] = frozenset({443})
+DEFAULT_MAX_DOWNLOAD_BYTES: int = 50 * 1024 * 1024  # 50 MiB
+DEFAULT_MAX_REDIRECTS: int = 3
+DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S: float = 180.0
+DEFAULT_DOWNLOAD_READ_TIMEOUT_S: float = 30.0
+DEFAULT_DOWNLOAD_CONNECT_TIMEOUT_S: float = 5.0
+_CDN_RETRY_BACKOFFS_S: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
+
+
+class VideoDownloadError(RuntimeError):
+    """Raised when an external video CDN download fails after validation."""
+
+
+def _build_isolated_cdn_client(
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+    connect_timeout_s: float = DEFAULT_DOWNLOAD_CONNECT_TIMEOUT_S,
+    read_timeout_s: float = DEFAULT_DOWNLOAD_READ_TIMEOUT_S,
+) -> httpx.AsyncClient:
+    """Create a dedicated, trust_env=False, zero-keepalive httpx.AsyncClient for CDN fetches.
+
+    NEVER reuses StudioContainer.http_client (which enables trust_env & keepalive pools).
+    """
+    return httpx.AsyncClient(
+        trust_env=False,
+        follow_redirects=False,
+        limits=httpx.Limits(max_keepalive_connections=0, max_connections=2),
+        timeout=httpx.Timeout(
+            connect=connect_timeout_s,
+            read=read_timeout_s,
+            write=15.0,
+            pool=connect_timeout_s,
+        ),
+        transport=transport,
+    )
+
+
+async def download_video_ssrf_safe(
+    url: str,
+    target_path: Path,
+    *,
+    max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+    max_redirects: int = DEFAULT_MAX_REDIRECTS,
+    total_timeout_s: float = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S,
+    read_timeout_s: float = DEFAULT_DOWNLOAD_READ_TIMEOUT_S,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    shutdown_event: asyncio.Event | None = None,
+) -> dict[str, Any]:
+    """Stream-download an external video with DNS pinning, redirect re-pinning, and container sniff.
+
+    - Strictly enforces HTTPS port 443, <= 3 redirects resolved against original URLs,
+      no auth/cookie headers, non-compressed identity transfer, <= 50 MiB cap, 180s deadline.
+    - Runs pure-Python `detect_media_container()` (NEVER spawns ffprobe/ffmpeg).
+    """
+    if max_bytes < 1:
+        raise ValueError("max_bytes must be >= 1")
+    if max_redirects < 0:
+        raise ValueError("max_redirects must be >= 0")
+    if total_timeout_s <= 0:
+        raise ValueError("total_timeout_s must be > 0")
+
+    dest = Path(target_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.part"
+
+    current_original_url = url.strip()
+    if not current_original_url:
+        raise SecurityViolationError("Download URL must be non-empty")
+
+    try:
+        async with (
+            asyncio.timeout(total_timeout_s),
+            _build_isolated_cdn_client(
+                transport=transport,
+                read_timeout_s=read_timeout_s,
+            ) as client,
+        ):
+            loop = asyncio.get_running_loop()
+            for hop in range(max_redirects + 1):
+                if shutdown_event is not None and shutdown_event.is_set():
+                    raise VideoDownloadError("Download aborted due to server shutdown")
+
+                pin_fn = functools.partial(
+                    resolve_and_pin_external_url,
+                    current_original_url,
+                    resolver=resolver,
+                    allowed_ports=_HTTPS_ONLY_PORTS,
+                )
+                pinned = await loop.run_in_executor(None, pin_fn)
+
+                # Strip ALL auth/cookie/provider headers; send only pinned Host & identity encoding
+                req_headers = {
+                    "Host": str(pinned["host_header"]),
+                    "Accept-Encoding": "identity",
+                }
+                sni_hostname = str(pinned["sni_hostname"])
+
+                async with client.stream(
+                    method="GET",
+                    url=str(pinned["pinned_url"]),
+                    headers=req_headers,
+                    extensions={"sni_hostname": sni_hostname},
+                ) as resp:
+                    if 300 <= resp.status_code < 400:
+                        if hop >= max_redirects:
+                            raise SecurityViolationError(
+                                f"SSRF blocked: exceeded max redirect hops ({max_redirects})"
+                            )
+                        location = (resp.headers.get("location") or "").strip()
+                        if not location:
+                            raise SecurityViolationError(
+                                "SSRF blocked: redirect response missing Location header"
+                            )
+                        # Always resolve against original URL (NEVER against pinned IP URL)
+                        next_url = urljoin(current_original_url, location)
+                        if urlparse(next_url).scheme.lower() != "https":
+                            raise SecurityViolationError(
+                                "SSRF blocked: redirect downgraded scheme for "
+                                f"'{redact_secrets(next_url)}'"
+                            )
+                        current_original_url = next_url
+                        continue
+
+                    if resp.status_code != 200:
+                        raise VideoDownloadError(
+                            f"CDN download failed with HTTP {resp.status_code} for "
+                            f"'{redact_secrets(current_original_url)}'"
+                        )
+
+                    raw_encoding = (resp.headers.get("content-encoding") or "").strip().lower()
+                    if raw_encoding and raw_encoding != "identity":
+                        raise SecurityViolationError(
+                            f"Compressed Content-Encoding '{raw_encoding}' rejected on CDN download"
+                        )
+
+                    cl_raw = resp.headers.get("content-length")
+                    if cl_raw is not None:
+                        try:
+                            declared = int(cl_raw.strip())
+                        except ValueError:
+                            declared = -1
+                        if declared > max_bytes:
+                            raise SecurityViolationError(
+                                f"CDN Content-Length ({declared}) exceeds max_bytes ({max_bytes})"
+                            )
+
+                    hasher = hashlib.sha256()
+                    written = 0
+                    with part_path.open("wb") as fh:
+                        if resp.is_stream_consumed:
+                            raw_bytes = resp.content
+                            if len(raw_bytes) > max_bytes:
+                                raise SecurityViolationError(
+                                    f"CDN response exceeded max_bytes ({max_bytes})"
+                                )
+                            fh.write(raw_bytes)
+                            hasher.update(raw_bytes)
+                            written = len(raw_bytes)
+                        else:
+                            async for chunk in resp.aiter_raw(65536):
+                                if shutdown_event is not None and shutdown_event.is_set():
+                                    raise VideoDownloadError("Download aborted during shutdown")
+                                written += len(chunk)
+                                if written > max_bytes:
+                                    raise SecurityViolationError(
+                                        f"CDN stream exceeded max_bytes ({max_bytes})"
+                                    )
+                                fh.write(chunk)
+                                hasher.update(chunk)
+
+                    if written == 0:
+                        raise SecurityViolationError("CDN response body was empty")
+
+                    container_fmt = detect_media_container(part_path)
+                    os.replace(part_path, dest)
+                    return {
+                        "path": dest,
+                        "bytes": written,
+                        "sha256": hasher.hexdigest(),
+                        "container": container_fmt,
+                        "final_url": redact_secrets(current_original_url),
+                        "redirects": hop,
+                    }
+
+            raise SecurityViolationError("Redirect loop exhausted without 200 response")
+    except BaseException:
+        part_path.unlink(missing_ok=True)
+        raise
+
+
+async def download_video_with_expiry_retry(
+    url: str,
+    target_path: Path,
+    *,
+    download_url_expires_at: str | None = None,
+    max_bytes: int = DEFAULT_MAX_DOWNLOAD_BYTES,
+    total_timeout_s: float = DEFAULT_DOWNLOAD_TOTAL_TIMEOUT_S,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+    shutdown_event: asyncio.Event | None = None,
+    backoffs_s: tuple[float, ...] = _CDN_RETRY_BACKOFFS_S,
+) -> dict[str, Any]:
+    """Retry transient CDN GET failures at 0 credits while now < expires_at - 30s."""
+    expires_dt: datetime | None = None
+    if download_url_expires_at:
+        try:
+            expires_dt = datetime.fromisoformat(download_url_expires_at)
+            if expires_dt.tzinfo is None:
+                expires_dt = expires_dt.replace(tzinfo=UTC)
+        except ValueError:
+            expires_dt = None
+
+    last_exc: Exception | None = None
+    for attempt in range(len(backoffs_s) + 1):
+        try:
+            return await download_video_ssrf_safe(
+                url,
+                target_path,
+                max_bytes=max_bytes,
+                total_timeout_s=total_timeout_s,
+                resolver=resolver,
+                transport=transport,
+                shutdown_event=shutdown_event,
+            )
+        except SecurityViolationError:
+            raise
+        except (VideoDownloadError, httpx.HTTPError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt >= len(backoffs_s):
+                break
+            sleep_s = backoffs_s[attempt]
+            if expires_dt is not None:
+                safe_deadline = expires_dt - timedelta(seconds=30)
+                if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
+                    break
+            interrupted = await interruptible_sleep(sleep_s, shutdown_event=shutdown_event)
+            if interrupted:
+                break
+
+    assert last_exc is not None
+    raise last_exc

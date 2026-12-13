@@ -1030,6 +1030,25 @@ class Database:
             (job_id,),
         )
 
+    def list_job_steps_by_stage(
+        self,
+        stage: str,
+        *,
+        older_than_iso: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List persisted job_steps for a given stage, optionally filtered by updated_at cutoff."""
+        if older_than_iso is not None:
+            return self._fetch_all(
+                "SELECT * FROM job_steps WHERE stage = ? AND updated_at < ? "
+                "ORDER BY updated_at ASC, job_id ASC, step_key ASC",
+                (stage, older_than_iso),
+            )
+        return self._fetch_all(
+            "SELECT * FROM job_steps WHERE stage = ? "
+            "ORDER BY updated_at ASC, job_id ASC, step_key ASC",
+            (stage,),
+        )
+
     # ------------------------------------------------------------------
     # Analytics Snapshots CRUD
     # ------------------------------------------------------------------
