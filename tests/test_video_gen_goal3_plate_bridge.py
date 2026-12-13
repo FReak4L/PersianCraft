@@ -1,0 +1,673 @@
+"""Goal 3 TDD verification: shared Rec. 709 plate_mux, plate_bridge, silent-plate QA & docs."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from persiancraft.core.container import build_container
+from persiancraft.core.settings import Settings
+from persiancraft.pipeline.media_qa import (
+    build_silent_plate_expectations,
+    measure_video,
+    run_silent_plate_qa,
+    verify_receipt,
+)
+from persiancraft.providers.render.plate_mux import (
+    build_plate_mux_ffmpeg_args,
+    build_video_plate_normalize_ffmpeg_args,
+    mux_frames_to_mp4,
+    normalize_video_plate,
+    resolve_safe_asset_path,
+    safe_ffprobe_args,
+    validate_shot_manifest,
+    write_anchors_envelope,
+)
+from persiancraft.providers.video_gen.plate_bridge import (
+    PlateBridgeOptions,
+    materialize_shot_manifest_plates,
+)
+from scripts.blender_cutaway import render_cutaway_manifest
+
+FFMPEG = shutil.which("ffmpeg")
+FFPROBE = shutil.which("ffprobe")
+
+
+def _settings(tmp_path: Path, **kw: Any) -> Settings:
+    base: dict[str, Any] = {
+        "env": "test",
+        "auth_disabled_in_tests": True,
+        "data_dir": tmp_path / "data",
+        "assets_dir": tmp_path / "assets",
+        "backups_dir": tmp_path / "backups",
+        "video_budget_enabled": True,
+        "video_max_credits_per_job": 25000,
+        "video_daily_credit_cap": 100000,
+    }
+    base.update(kw)
+    return Settings(**base)
+
+
+def _gen_moving_mp4(out_path: Path, *, duration_s: float = 2.0, with_audio: bool = False) -> Path:
+    """Generate a real moving testsrc2 MP4 clip using FFmpeg (non-frozen, decodable)."""
+    assert FFMPEG is not None
+    cmd = [
+        FFMPEG,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"testsrc2=size=360x640:rate=30:duration={duration_s}",
+    ]
+    if with_audio:
+        cmd.extend(["-f", "lavfi", "-i", f"sine=frequency=440:duration={duration_s}"])
+        cmd.extend(["-c:a", "aac", "-b:a", "64k"])
+    else:
+        cmd.append("-an")
+    cmd.extend(["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(out_path)])
+    proc = subprocess.run(  # noqa: S603
+        cmd, capture_output=True, text=True, check=False, timeout=30
+    )
+    assert proc.returncode == 0, proc.stderr
+    return out_path
+
+
+def _gen_frozen_mp4(out_path: Path, *, duration_s: float = 2.0) -> Path:
+    """Generate a solid non-black static color MP4 clip (100% frozen)."""
+    assert FFMPEG is not None
+    cmd = [
+        FFMPEG,
+        "-y",
+        "-f",
+        "lavfi",
+        "-i",
+        f"color=c=0x336699:size=360x640:rate=30:duration={duration_s}",
+        "-an",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        str(out_path),
+    ]
+    proc = subprocess.run(  # noqa: S603
+        cmd, capture_output=True, text=True, check=False, timeout=30
+    )
+    assert proc.returncode == 0, proc.stderr
+    return out_path
+
+
+# ---------------------------------------------------------------------------
+# 1. Shared plate_mux.py invariants & thin wrapper re-exports
+# ---------------------------------------------------------------------------
+def test_plate_mux_ffmpeg_args_safe_ffprobe_anchors_and_wrapper_exports(tmp_path: Path) -> None:
+    # Thin re-exports in scripts/blender_cutaway/render_cutaway_manifest.py
+    assert render_cutaway_manifest.build_plate_mux_ffmpeg_args is build_plate_mux_ffmpeg_args
+    assert render_cutaway_manifest.mux_frames_to_mp4 is mux_frames_to_mp4
+    assert render_cutaway_manifest.validate_shot_manifest is validate_shot_manifest
+    assert render_cutaway_manifest.resolve_safe_asset_path is resolve_safe_asset_path
+    assert render_cutaway_manifest.write_anchors_envelope is write_anchors_envelope
+
+    # Video normalize args: NO -framerate, explicit -an, profile-aware threads/rc-lookahead, bt709
+    args_6gb = build_video_plate_normalize_ffmpeg_args(
+        tmp_path / "in.mp4",
+        tmp_path / "out.mp4",
+        fps=30,
+        width=1080,
+        height=1920,
+        n_frames=90,
+        profile="6gb_studio",
+        container_hint="mp4",
+    )
+    assert "-framerate" not in args_6gb
+    assert "-use_editlist" not in args_6gb
+    assert "-allowed_extensions" not in args_6gb
+    assert "-an" in args_6gb
+    assert "-enable_drefs" in args_6gb
+    assert args_6gb[args_6gb.index("-threads") + 1] == "3"
+    assert "open-gop=0:rc-lookahead=30" in args_6gb
+    vf_val = args_6gb[args_6gb.index("-vf") + 1]
+    assert "force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1" in vf_val
+    assert "out_color_matrix=bt709:out_range=tv,format=yuv420p" in vf_val
+    assert "+faststart" in args_6gb
+
+    # 4gb_safe profile + webm container (NO -enable_drefs 0 on webm!)
+    args_4gb = build_video_plate_normalize_ffmpeg_args(
+        tmp_path / "in.webm",
+        tmp_path / "out.mp4",
+        fps=30,
+        width=1080,
+        height=1920,
+        profile="4gb_safe",
+        container_hint="webm",
+    )
+    assert "-enable_drefs" not in args_4gb
+    assert args_4gb[args_4gb.index("-threads") + 1] == "2"
+    assert "open-gop=0:rc-lookahead=20" in args_4gb
+
+    # Invalid profile / odd dimensions rejected
+    with pytest.raises(ValueError, match="profile"):
+        build_video_plate_normalize_ffmpeg_args(
+            tmp_path / "a.mp4",
+            tmp_path / "b.mp4",
+            fps=30,
+            width=1080,
+            height=1920,
+            profile="bad",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="even"):
+        build_video_plate_normalize_ffmpeg_args(
+            tmp_path / "a.mp4",
+            tmp_path / "b.mp4",
+            fps=30,
+            width=1081,
+            height=1920,
+        )
+
+    # PNG sequence mux keeps -framerate strictly BEFORE -i
+    png_args = build_plate_mux_ffmpeg_args(
+        tmp_path / "frame_%05d.png",
+        tmp_path / "seq.mp4",
+        fps=30,
+        width=1080,
+        height=1920,
+        n_frames=60,
+        input_fps=15.0,
+    )
+    assert png_args.index("-framerate") < png_args.index("-i")
+    assert png_args[png_args.index("-framerate") + 1] == "15"
+    assert "-an" in png_args
+
+    # Safe ffprobe args: -enable_drefs 0 ONLY for mp4, NEVER -allowed_extensions NONE
+    probe_mp4 = safe_ffprobe_args(tmp_path / "x.mp4", container_hint="mp4")
+    probe_webm = safe_ffprobe_args(tmp_path / "x.webm", container_hint="webm")
+    assert "-protocol_whitelist" in probe_mp4 and "file,pipe" in probe_mp4
+    assert "-enable_drefs" in probe_mp4 and "-allowed_extensions" not in probe_mp4
+    assert "-enable_drefs" not in probe_webm and "-allowed_extensions" not in probe_webm
+
+    # Anchors envelope schema: "anchors" per-frame inside "frames", NEVER top-level
+    anc_path = write_anchors_envelope(
+        tmp_path / "s01_anchors.json",
+        subject_id="jet_engine",
+        shot_id="s01",
+        fps=30,
+        width=1080,
+        height=1920,
+        n_frames=3,
+        telemetry_defaults={"provider_id": "jenca"},
+    )
+    anc = json.loads(anc_path.read_text(encoding="utf-8"))
+    assert "anchors" not in anc
+    assert anc["subject_id"] == "jet_engine"
+    assert anc["shot_id"] == "s01"
+    assert anc["resolution"] == [1080, 1920]
+    assert len(anc["frames"]) == 3
+    assert anc["frames"][0]["frame"] == 1
+    assert anc["frames"][0]["anchors"] == []
+    assert anc["frames"][0]["telemetry"]["provider_id"] == "jenca"
+
+    # validate_shot_manifest preserves PR #36 fields and blocks traversal
+    manifest = validate_shot_manifest(
+        {
+            "subject_id": "engine_01",
+            "fps": 30,
+            "resolution": [1080, 1920],
+            "asset_path": "models/engine.blend",
+            "shots": [
+                {
+                    "id": "s01",
+                    "duration_s": 2.0,
+                    "cutaway_plane_pct": 20.0,
+                    "cutaway_plane_pct_end": 80.0,
+                    "visible_objects": ["Rotor"],
+                    "hidden_objects": ["Casing"],
+                    "geonodes_params": [{"node": "Slice", "value": 0.5}],
+                    "plate_loop": True,
+                }
+            ],
+        },
+        base_dir=tmp_path,
+    )
+    assert manifest["shots"][0]["cutaway_plane_pct_end"] == 80.0
+    assert manifest["shots"][0]["plate_loop"] is True
+    with pytest.raises(ValueError, match="escapes"):
+        resolve_safe_asset_path("../outside.blend", base_dir=tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# 2. Real FFmpeg plate normalization + calibrated silent-plate media_qa.py
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required")
+def test_real_ffmpeg_normalize_mux_and_calibrated_silent_plate_qa(tmp_path: Path) -> None:
+    expect = build_silent_plate_expectations(width=360, height=640, fps=30.0, duration_s=2.0)
+    assert expect.require_audio is False
+    assert expect.forbid_audio is True
+    assert expect.target_lufs is None
+    assert abs((expect.duration_tolerance_s or 0.0) - (2.0 / 30.0)) < 1e-6
+    assert expect.freeze_threshold_s == 1.0
+    assert expect.freeze_is_error is True
+    assert expect.timeout_s == 30
+
+    # 1) Moving video WITH audio -> normalize_video_plate strips audio (-an) & passes silent QA
+    src_with_audio = _gen_moving_mp4(tmp_path / "src_audio.mp4", duration_s=2.0, with_audio=True)
+    # Raw clip with audio MUST fail silent-plate QA on audio_stream_forbidden
+    raw_qa = run_silent_plate_qa(src_with_audio, width=360, height=640, fps=30.0, duration_s=2.0)
+    assert raw_qa["verdict"] == "FAIL"
+    assert "audio_stream_forbidden" in raw_qa["failed_ids"]
+
+    norm_plate = normalize_video_plate(
+        src_with_audio,
+        tmp_path / "norm_silent.mp4",
+        fps=30,
+        width=360,
+        height=640,
+        n_frames=60,
+        profile="4gb_safe",
+    )
+    ok_qa = run_silent_plate_qa(norm_plate, width=360, height=640, fps=30.0, duration_s=2.0)
+    assert ok_qa["verdict"] == "PASS", ok_qa
+    assert ok_qa["probe"]["acodec"] is None
+
+    # 2) Frozen static plate -> HARD ERROR on freeze_longest_s (not merely a warn!)
+    frozen = _gen_frozen_mp4(tmp_path / "frozen.mp4", duration_s=2.0)
+    frozen_qa = run_silent_plate_qa(frozen, width=360, height=640, fps=30.0, duration_s=2.0)
+    assert frozen_qa["verdict"] == "FAIL"
+    assert "freeze_longest_s" in frozen_qa["failed_ids"]
+
+    # 3) measure_video accepts custom freeze_threshold_s and timeout_s cleanly
+    meas = measure_video(norm_plate, FFMPEG or "ffmpeg", 2.0, freeze_threshold_s=1.0, timeout_s=30)
+    assert "error" not in meas and meas["freeze_longest_s"] < 1.0
+
+    # 4) PNG sequence mux_frames_to_mp4 works end-to-end
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    extract = subprocess.run(  # noqa: S603
+        [
+            FFMPEG or "ffmpeg",
+            "-y",
+            "-i",
+            str(norm_plate),
+            "-frames:v",
+            "6",
+            str(frames_dir / "frame_%05d.png"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert extract.returncode == 0, extract.stderr
+    muxed = mux_frames_to_mp4(
+        frames_dir / "frame_%05d.png",
+        tmp_path / "muxed.mp4",
+        fps=30,
+        width=360,
+        height=640,
+        n_frames=6,
+    )
+    assert muxed.is_file() and muxed.stat().st_size > 0
+
+
+# ---------------------------------------------------------------------------
+# 3. End-to-End plate_bridge.py: WAI Ledger + Disclosure + CAS Hit + Free Local
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required")
+@pytest.mark.asyncio
+async def test_plate_bridge_end_to_end_cloud_cas_disclosure_and_local_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    moving_src = _gen_moving_mp4(tmp_path / "moving_raw.mp4", duration_s=2.0, with_audio=True)
+    moving_bytes = moving_src.read_bytes()
+
+    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-bridge-" + "00000000")
+    cfg = _settings(tmp_path)
+    container = build_container(cfg)
+    try:
+        jenca_submit_calls = [0]
+
+        def _api_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/jobs" and request.method == "POST":
+                jenca_submit_calls[0] += 1
+                return httpx.Response(202, json={"job_id": "jc-bridge-1"})
+            if request.url.path == "/v1/jobs/jc-bridge-1":
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "succeeded",
+                        "video_url": "https://cdn.jenca.ai/render/bridge.mp4",
+                        "actual_cost_usd": "0.12",
+                    },
+                )
+            return httpx.Response(404)
+
+        mock_api_client = httpx.AsyncClient(transport=httpx.MockTransport(_api_handler))
+        jenca_adapter = container.registry.get("jenca")
+        jenca_adapter.set_http_client(mock_api_client, allow_in_test=True)  # type: ignore[attr-defined]
+
+        cdn_transport = httpx.MockTransport(
+            lambda _req: httpx.Response(200, content=moving_bytes)
+        )
+        resolver = lambda _h: ["93.184.216.34"]  # noqa: E731
+
+        manifest = {
+            "subject_id": "turbofan_v3",
+            "fps": 30,
+            "resolution": [360, 640],
+            "shots": [
+                {
+                    "id": "s01_hook",
+                    "duration_s": 2.0,
+                    "is_hook": True,
+                    "provider_id": "jenca",
+                    "prompt": "3D turbofan intake cutaway",
+                },
+                {
+                    "id": "s02_local",
+                    "duration_s": 2.0,
+                    "provider_id": "blender_local",
+                    "source_video": str(moving_src),
+                    "prompt": "local blender rotor",
+                },
+            ],
+        }
+        out_dir = tmp_path / "plates_out"
+        opts = PlateBridgeOptions(
+            project_id="proj-bridge-1",
+            output_dir=out_dir,
+            profile="4gb_safe",
+            run_qa=True,
+            poll_base_s=0.01,
+        )
+
+        # First run: jenca paid_cloud (1 submit) + blender_local ($0)
+        res1 = await materialize_shot_manifest_plates(
+            manifest,
+            container,
+            opts,
+            resolver=resolver,
+            cdn_transport=cdn_transport,
+        )
+        assert jenca_submit_calls[0] == 1
+        s01, s02 = res1["shots"][0], res1["shots"][1]
+        assert s01["cas_hit"] is False and s01["credits_spent"] == 800
+        assert s01["qa_verdict"] == "PASS"
+        assert s02["provider_id"] == "blender_local" and s02["credits_spent"] == 0
+        assert s02["qa_verdict"] == "PASS"
+
+        # Tamper-evident QA receipt verifies on disk
+        ok_rec, probs = verify_receipt(
+            Path(s01["qa_receipt"]),
+            expected_artifact=Path(s01["plate_mp4"]),
+        )
+        assert ok_rec is True and probs == []
+
+        # Anchors JSON obeys per-frame schema (never top-level anchors)
+        anc1 = json.loads(Path(s01["anchors_json"]).read_text(encoding="utf-8"))
+        assert "anchors" not in anc1 and len(anc1["frames"]) == 60
+
+        # Disclosure record persisted for paid_cloud AI clip
+        disc = container.db.get_disclosure_record("proj-bridge-1")
+        assert disc is not None and disc["youtube_contains_synthetic_media"] == 1
+
+        # Second run with kill-switch ON -> CAS hit + blender_local BOTH succeed at 0 credits!
+        container.ledger.set_kill_switch(True)
+        res2 = await materialize_shot_manifest_plates(
+            manifest,
+            container,
+            opts,
+            resolver=resolver,
+            cdn_transport=cdn_transport,
+        )
+        assert jenca_submit_calls[0] == 1  # zero extra cloud calls!
+        assert res2["shots"][0]["cas_hit"] is True
+        assert res2["shots"][0]["credits_spent"] == 0
+        assert res2["shots"][1]["credits_spent"] == 0
+
+        await mock_api_client.aclose()
+    finally:
+        await container.aclose()
+
+
+def test_systemd_split_unit_boundary_api_never_imports_ffmpeg_plate_modules() -> None:
+    """Verify persiancraft/api/ never imports plate_mux, plate_bridge, or media_qa."""
+    api_dir = Path(__file__).resolve().parents[1] / "persiancraft" / "api"
+    forbidden = ("plate_mux", "plate_bridge", "media_qa")
+    for py_file in sorted(api_dir.rglob("*.py")):
+        content = py_file.read_text(encoding="utf-8")
+        for token in forbidden:
+            assert token not in content, f"API file {py_file} must not reference '{token}'"
+
+
+@pytest.mark.asyncio
+async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. validate_shot_manifest error branches
+    for bad_manifest in [
+        "not-a-dict",
+        {"subject_id": "../bad", "shots": [{"id": "s1", "duration_s": 2.0}]},
+        {"subject_id": "ok", "fps": 12, "shots": [{"id": "s1", "duration_s": 2.0}]},
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "resolution": "bad",
+            "shots": [{"id": "s1", "duration_s": 2.0}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "resolution": [1081, 1920],
+            "shots": [{"id": "s1", "duration_s": 2.0}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "resolution": [8, 8],
+            "shots": [{"id": "s1", "duration_s": 2.0}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "asset_path": "/abs/a.blend",
+            "shots": [{"id": "s1", "duration_s": 2.0}],
+        },
+        {"subject_id": "ok", "fps": 30, "shots": []},
+        {"subject_id": "ok", "fps": 30, "shots": ["not-obj"]},
+        {"subject_id": "ok", "fps": 30, "shots": [{"id": "bad id!", "duration_s": 2.0}]},
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0}, {"id": "s1", "duration_s": 2.0}],
+        },
+        {"subject_id": "ok", "fps": 30, "shots": [{"id": "s1", "duration_s": -1.0}]},
+        {"subject_id": "ok", "fps": 30, "shots": [{"id": "s1", "duration_s": True}]},
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "cutaway_plane_pct": 120}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "cutaway_plane_pct_end": -5}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "asset_path": "../x.blend"}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "anchors": "bad"}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "part_transforms": "bad"}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "camera_track": "bad"}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "visible_objects": [123]}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "hidden_objects": [123]}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "geonodes_params": ["x"]}],
+        },
+        {
+            "subject_id": "ok",
+            "fps": 30,
+            "shots": [{"id": "s1", "duration_s": 2.0, "plate_loop": "yes"}],
+        },
+    ]:
+        with pytest.raises(ValueError):
+            validate_shot_manifest(bad_manifest)  # type: ignore[arg-type]
+
+    # Mapping resolution & explicit frames in write_anchors_envelope
+    m_map = validate_shot_manifest(
+        {
+            "subject_id": "s_map",
+            "fps": 30,
+            "resolution": {"width": 1920, "height": 1080},
+            "shots": [{"id": "s1", "duration_s": 1.0}],
+        }
+    )
+    assert m_map["resolution"] == [1920, 1080]
+    anc_custom = write_anchors_envelope(
+        tmp_path / "custom_anchors.json",
+        subject_id="s_map",
+        shot_id="s1",
+        fps=30,
+        width=1920,
+        height=1080,
+        frames=[{"frame": 1, "time_s": 0.0, "telemetry": {}, "anchors": [{"id": "a1"}]}],
+    )
+    custom_data = json.loads(anc_custom.read_text(encoding="utf-8"))
+    assert custom_data["frames"][0]["anchors"][0]["id"] == "a1"
+
+    # 2. plate_bridge: Path manifest, queued->failed release, and poll exception -> UNKNOWN_OUTCOME
+    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-err-" + "00000000")
+    cfg = _settings(tmp_path / "pb_err")
+    container = build_container(cfg)
+    try:
+        poll_count = [0]
+
+        def _fail_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/jobs" and request.method == "POST":
+                return httpx.Response(202, json={"job_id": "jc-fail-1"})
+            if request.url.path == "/v1/jobs/jc-fail-1":
+                poll_count[0] += 1
+                if poll_count[0] == 1:
+                    return httpx.Response(200, json={"status": "running"})
+                return httpx.Response(200, json={"status": "failed", "error": "oom"})
+            return httpx.Response(500)
+
+        c_fail = httpx.AsyncClient(transport=httpx.MockTransport(_fail_handler))
+        jenca = container.registry.get("jenca")
+        jenca.set_http_client(c_fail, allow_in_test=True)  # type: ignore[attr-defined]
+
+        ref_img = tmp_path / "ref.png"
+        ref_img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
+        manifest_file = tmp_path / "shot_manifest.json"
+        manifest_file.write_text(
+            json.dumps(
+                {
+                    "subject_id": "err_test",
+                    "fps": 30,
+                    "resolution": [1920, 1080],
+                    "shots": [
+                        {
+                            "id": "s_fail",
+                            "duration_s": 2.0,
+                            "provider_id": "jenca",
+                            "prompt": "test fail",
+                            "conditioning": [
+                                {
+                                    "role": "first_frame",
+                                    "ref": str(ref_img),
+                                    "mime_type": "image/png",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        opts = PlateBridgeOptions(
+            project_id="proj-fail",
+            output_dir=tmp_path / "out_fail",
+            run_qa=False,
+            poll_base_s=0.005,
+            heartbeat_interval_s=0.001,
+        )
+        with pytest.raises(RuntimeError, match="ended with status 'failed'"):
+            await materialize_shot_manifest_plates(manifest_file, container, opts)
+        # Failed job released credits cleanly -> 0 used
+        used_fail = container.ledger.project_spent_or_reserved(
+            "proj-fail", spend_category="video_gen"
+        )
+        assert used_fail == 0
+        await c_fail.aclose()
+
+        # Poll timeout -> fails closed to UNKNOWN_OUTCOME (counts toward video_gen cap!)
+        c_hang = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(202, json={"job_id": "jc-hang"})
+                if r.method == "POST"
+                else httpx.Response(200, json={"status": "queued"})
+            )
+        )
+        jenca.set_http_client(c_hang, allow_in_test=True)  # type: ignore[attr-defined]
+        opts_to = PlateBridgeOptions(
+            project_id="proj-hang",
+            output_dir=tmp_path / "out_hang",
+            run_qa=False,
+            poll_timeout_s=0.01,
+            poll_base_s=0.005,
+            heartbeat_interval_s=0.001,
+        )
+        with pytest.raises(TimeoutError):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "hang_sub",
+                    "fps": 30,
+                    "resolution": [1080, 1080],
+                    "shots": [
+                        {
+                            "id": "s_hang",
+                            "duration_s": 2.0,
+                            "provider_id": "jenca",
+                            "prompt": "test hang",
+                        }
+                    ],
+                },
+                container,
+                opts_to,
+            )
+        used_hang = container.ledger.project_spent_or_reserved(
+            "proj-hang", spend_category="video_gen"
+        )
+        assert used_hang > 0
+        await c_hang.aclose()
+    finally:
+        await container.aclose()
