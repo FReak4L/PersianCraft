@@ -584,6 +584,20 @@ def _reset_and_capture_baselines(
                 cam_data.lens = float(cam_state["lens"])
 
 
+def _interpolated_cutaway_pct(
+    shot: Mapping[str, Any],
+    frame_idx: int,
+    start_frame: int,
+    end_frame: int,
+) -> float:
+    start_pct = float(shot.get("cutaway_plane_pct", 50.0))
+    raw_end = shot.get("cutaway_plane_pct_end")
+    if raw_end is None or end_frame <= start_frame:
+        return start_pct
+    t = max(0.0, min(1.0, (frame_idx - start_frame) / float(end_frame - start_frame)))
+    return round(start_pct + (float(raw_end) - start_pct) * t, 4)
+
+
 def _apply_keyframes_for_shot(
     bpy_mod: Any,
     shot: Mapping[str, Any],
@@ -592,15 +606,20 @@ def _apply_keyframes_for_shot(
     end_frame: int,
     baselines: dict[str, tuple[Any, ...]] | None = None,
     cam_state: dict[str, Any] | None = None,
+    inactive_object_names: set[str] | None = None,
 ) -> None:
     if baselines is not None and cam_state is not None:
         _reset_and_capture_baselines(bpy_mod, shot, baselines, cam_state)
 
+    blocked = inactive_object_names or set()
     visible_objects = [str(x) for x in shot.get("visible_objects", [])]
     hidden_objects = [str(x) for x in shot.get("hidden_objects", [])]
     if visible_objects:
-        vis_set = set(visible_objects)
+        vis_set = {name for name in visible_objects if name not in blocked}
         subject_col = bpy_mod.data.collections.get("Subject_Assembly")
+        existing_col = {
+            getattr(o, "name", id(o)) for o in _iter_collection_objects(subject_col)
+        }
         for obj in _iter_collection_objects(subject_col):
             is_vis = getattr(obj, "name", "") in vis_set
             obj.hide_render = not is_vis
@@ -610,6 +629,13 @@ def _apply_keyframes_for_shot(
             if obj is not None:
                 obj.hide_render = False
                 obj.hide_viewport = False
+                if (
+                    subject_col is not None
+                    and hasattr(subject_col, "objects")
+                    and getattr(obj, "name", id(obj)) not in existing_col
+                ):
+                    subject_col.objects.link(obj)
+                    existing_col.add(getattr(obj, "name", id(obj)))
     for obj_name in hidden_objects:
         obj = bpy_mod.data.objects.get(obj_name)
         if obj is not None:
@@ -795,18 +821,39 @@ def render_manifest(
     if not math.isfinite(scale_f) or scale_f <= 0.0:
         raise ValueError(f"render_scale must be > 0, got {render_scale!r}")
 
+    if run_plate_qa and (not run_ffmpeg or midpoint_only):
+        raise ValueError(
+            "run_plate_qa=True requires FFmpeg MP4 muxing (cannot combine with "
+            "run_ffmpeg=False or midpoint_only=True)"
+        )
+
     m_path = Path(manifest_path).resolve()
     base_dir = m_path.parent
     raw_manifest = json.loads(m_path.read_text(encoding="utf-8"))
     manifest = validate_shot_manifest(raw_manifest, base_dir=base_dir)
 
+    if only_shots is not None:
+        valid_ids = {str(s["id"]) for s in manifest["shots"]}
+        unknown_ids = sorted(only_shots - valid_ids)
+        if unknown_ids:
+            raise ValueError(
+                f"Unknown shot id(s) in only_shots: {unknown_ids}; "
+                f"valid ids: {sorted(valid_ids)}"
+            )
+
     fps = int(manifest["fps"])
     width, height = int(manifest["resolution"][0]), int(manifest["resolution"][1])
-    scene_kwargs: dict[str, Any] = {"width": width, "height": height, "fps": fps}
-    if eevee_samples is not None:
-        scene_kwargs["eevee_samples"] = int(eevee_samples)
-    scene = configure_studio_scene(bpy_mod, **scene_kwargs)
-    scene.render.resolution_percentage = max(1, int(round(100.0 * scale_f)))
+    scene = configure_studio_scene(
+        bpy_mod,
+        width=width,
+        height=height,
+        fps=fps,
+        eevee_samples=int(eevee_samples) if eevee_samples is not None else None,
+        use_shadows=None,
+        use_raytracing=None,
+    )
+    res_pct = max(1, int(round(100.0 * scale_f)))
+    scene.render.resolution_percentage = res_pct
 
     out_root = Path(output_dir).resolve() if output_dir else (base_dir / "renders").resolve()
     out_root.mkdir(parents=True, exist_ok=True)
@@ -867,6 +914,7 @@ def render_manifest(
 
         # Toggle per-shot visibility so cached multi-asset imports never render simultaneously,
         # while preserving initial hidden helpers (e.g. cutaway cutters).
+        inactive_obj_names: set[str] = set()
         for asset_key, obj_records in imported_asset_objects.items():
             visible = asset_key == active_asset_key
             for obj, init_hide_render, init_hide_viewport in obj_records:
@@ -876,6 +924,7 @@ def render_manifest(
                 else:
                     obj.hide_render = True
                     obj.hide_viewport = True
+                    inactive_obj_names.add(str(getattr(obj, "name", "")))
 
         scene.frame_start = start_frame
         scene.frame_end = end_frame
@@ -884,6 +933,7 @@ def render_manifest(
             shot,
             start_frame=start_frame,
             end_frame=end_frame,
+            inactive_object_names=inactive_obj_names,
         )
 
         shot_frames_dir = out_root / f"{shot_id}_frames"
@@ -896,6 +946,8 @@ def render_manifest(
             scene.render.filepath = str(mid_png)
             bpy_mod.ops.render.render(write_still=True)
 
+            mid_w = max(1, (width * res_pct) // 100)
+            mid_h = max(1, (height * res_pct) // 100)
             anchors_2d: list[dict[str, Any]] = []
             if proj_fn is not None and scene.camera is not None and shot["anchors"]:
                 anchors_2d = project_anchors_to_2d(
@@ -904,15 +956,17 @@ def render_manifest(
                     scene,
                     scene.camera,
                     shot["anchors"],
-                    width=width,
-                    height=height,
+                    width=mid_w,
+                    height=mid_h,
                 )
             anchor_frames.append(
                 {
                     "frame": mid_frame,
                     "time_s": round((mid_frame - 1) / float(fps), 4),
                     "telemetry": {
-                        "cutaway_plane_pct": shot["cutaway_plane_pct"],
+                        "cutaway_plane_pct": _interpolated_cutaway_pct(
+                            shot, mid_frame, start_frame, end_frame
+                        ),
                         "slowmo_factor": float(shot.get("slowmo_factor", 1.0)),
                         "highlight_part": shot.get("highlight_part"),
                     },
@@ -926,7 +980,7 @@ def render_manifest(
                         "subject_id": manifest["subject_id"],
                         "shot_id": shot_id,
                         "fps": fps,
-                        "resolution": [width, height],
+                        "resolution": [mid_w, mid_h],
                         "frames": anchor_frames,
                     },
                     ensure_ascii=False,
@@ -972,7 +1026,9 @@ def render_manifest(
                     "frame": f_idx,
                     "time_s": round((f_idx - 1) / float(fps), 4),
                     "telemetry": {
-                        "cutaway_plane_pct": shot["cutaway_plane_pct"],
+                        "cutaway_plane_pct": _interpolated_cutaway_pct(
+                            shot, f_idx, start_frame, end_frame
+                        ),
                         "slowmo_factor": float(shot.get("slowmo_factor", 1.0)),
                         "highlight_part": shot.get("highlight_part"),
                     },
@@ -1038,11 +1094,16 @@ def render_manifest(
                     ),
                 )
                 qa_passed = qa_receipt.get("verdict") == "PASS"
-                if not qa_passed:
+                probe_info = qa_receipt.get("probe")
+                has_unexpected_audio = (
+                    isinstance(probe_info, Mapping) and probe_info.get("acodec") is not None
+                )
+                if not qa_passed or has_unexpected_audio:
                     raise RuntimeError(
                         f"Plate QA failed for '{shot_id}': "
                         f"verdict={qa_receipt.get('verdict')} "
-                        f"failed={qa_receipt.get('failed_ids')}"
+                        f"failed={qa_receipt.get('failed_ids')} "
+                        f"unexpected_audio={has_unexpected_audio}"
                     )
             if cleanup_frames:
                 shutil.rmtree(shot_frames_dir, ignore_errors=True)

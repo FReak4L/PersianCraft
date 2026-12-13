@@ -261,7 +261,18 @@ def _make_fake_bpy(version: tuple[int, int, int], *, use_v3_attr: bool = False) 
             },
         )()
     )
-    cameras = _FakeStore(lambda name: type("_Cam", (), {"name": name, "lens": 50.0})())
+    def _new_cam(name: str) -> Any:
+        cam_d = SimpleNamespace(name=name, lens=50.0, keyframes=[], lens_keyframes=[])
+
+        def _cam_kf(data_path: str, frame: int = 1) -> None:
+            cam_d.keyframes.append((data_path, frame))
+            if data_path == "lens":
+                cam_d.lens_keyframes.append((frame, float(cam_d.lens)))
+
+        cam_d.keyframe_insert = _cam_kf
+        return cam_d
+
+    cameras = _FakeStore(_new_cam)
     lights = _FakeStore(
         lambda name, type="AREA": SimpleNamespace(name=name, type=type, energy=0.0)  # noqa: A002
     )
@@ -808,6 +819,8 @@ def test_task4_srgb_cel_material_backdrop_and_master_rig(tmp_path: Path) -> None
     assert math.isclose(cream[0], srgb_to_linear(0xEF / 255.0, 0.0, 0.0)[0], rel_tol=1e-9)
     with pytest.raises(ValueError, match="hex"):
         hex_to_linear_rgba("bad")
+    with pytest.raises(ValueError, match="hex"):
+        hex_to_linear_rgba("#-10000")
 
     fake_bpy = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
     cel_direct = build_cel_toon_material(
@@ -918,6 +931,8 @@ def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
     )
 
     # Mock .blend library loading skipping rig objects
+    requested_lib_objects: list[str] = []
+
     class _LibCtx:
         def __init__(self, _filepath: str, link: bool = False) -> None:
             self.link = link
@@ -936,6 +951,7 @@ def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
             return (self.data_from, self.data_to)
 
         def __exit__(self, *_args: Any) -> None:
+            requested_lib_objects.extend(self.data_to.objects)
             for name in self.data_to.objects:
                 obj = fake_bpy.data.objects.new(name)
                 if name == "Hidden_Helper_Cutter":
@@ -1062,32 +1078,88 @@ def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
     assert qa_calls[0][1].require_audio is False and qa_calls[0][1].target_lufs is None
 
     # Verify .blend import skipped rig objects & hidden helpers stayed out of Subject_Assembly
+    assert "Rig_Camera" not in requested_lib_objects
+    assert "Studio_Floor" not in requested_lib_objects
     assert "Subject_Body" in subj_col.objects
     assert "Subject_Pin" in subj_col.objects
     assert "Hidden_Helper_Cutter" not in subj_col.objects
     assert fake_bpy.data.objects["Hidden_Helper_Cutter"].hide_render is True
     assert "Subject_Body" in fake_bpy.data.objects
-    # Verify visibility isolation + keyframes + geonodes + cutaway sweep + interpolation
+    # Verify visibility isolation + keyframes + geonodes + cutaway sweep + interpolation + lens keys
     assert fake_bpy.data.objects["Subject_Pin"].hide_render is True
     assert math.isclose(cutter.location.y, -0.25 + 0.9 * 0.25)
     assert ("location", 6) in cutter.keyframes
     assert fcurve_kp.interpolation == "LINEAR"
     assert math.isclose(geo_mod["Socket_2"], 0.04)
     assert ('modifiers["CoilMod"]["Socket_2"]', 6) in coil_obj.keyframes
-    assert ("lens", 6) in getattr(cam_data, "keyframes", []) or math.isclose(cam_data.lens, 42.0)
+    assert (1, 35.0) in cam_data.lens_keyframes and (6, 42.0) in cam_data.lens_keyframes
 
-    # Running b2 restores geonodes baseline & Subject_Pin visibility cleanly
-    summary_b2 = render_manifest(
+    # Check frame-accurate interpolated cutaway telemetry in b1_anchors.json
+    b1_anchors = json.loads(
+        Path(summary_b1["shots"][0]["anchors_json"]).read_text(encoding="utf-8")
+    )
+    cut_vals = [f["telemetry"]["cutaway_plane_pct"] for f in b1_anchors["frames"]]
+    assert math.isclose(cut_vals[0], 10.0) and cut_vals[-1] > cut_vals[0]
+
+    # Reset starting state, then render b1 and b2 in ONE call to verify inter-shot restoration
+    geo_mod["Socket_2"] = 0.08
+    fake_bpy.data.objects["Subject_Pin"].hide_render = False
+    fake_bpy.data.objects["Subject_Pin"].hide_viewport = False
+    b2_snapshot: dict[str, Any] = {}
+    orig_render = fake_bpy.ops.render.render
+
+    def _capture_b2_render(write_still: bool = False) -> None:
+        if "b2_" in fake_bpy.context.scene.render.filepath and not b2_snapshot:
+            b2_snapshot["coil_height"] = geo_mod["Socket_2"]
+            b2_snapshot["pin_hidden"] = fake_bpy.data.objects["Subject_Pin"].hide_render
+        orig_render(write_still=write_still)
+
+    fake_bpy.ops.render.render = _capture_b2_render
+    fake_bpy.context.scene.eevee.taa_render_samples = 7
+    fake_bpy.context.scene.eevee.use_raytracing = True
+    summary_both = render_manifest(
         fake_bpy,
         manifest_path,
         output_dir=out_dir,
-        only_shots={"b2"},
+        render_scale=0.5,
         midpoint_only=True,
+        world_to_camera_view_fn=lambda _s, _c, _p: (0.5, 0.5, 1.0),
     )
-    assert summary_b2["shots"][0]["frame_count"] == 1
-    assert Path(summary_b2["shots"][0]["midpoint_png"]).is_file()
+    fake_bpy.ops.render.render = orig_render
+    assert [s["shot_id"] for s in summary_both["shots"]] == ["b1", "b2"]
+    assert math.isclose(b2_snapshot["coil_height"], 0.08)
+    assert b2_snapshot["pin_hidden"] is False
+    # Scene sample/raytracing settings preserved when eevee_samples=None
+    assert fake_bpy.context.scene.eevee.taa_render_samples == 7
+    assert fake_bpy.context.scene.eevee.use_raytracing is True
+    # Midpoint resolution & anchor coords reflect render_scale=0.5 (540x960)
+    mid_b1_data = json.loads(
+        Path(summary_both["shots"][0]["anchors_json"]).read_text(encoding="utf-8")
+    )
+    assert mid_b1_data["resolution"] == [540, 960]
 
-    # Verify QA failure raises RuntimeError
+    # Reject unknown only_shots and invalid run_plate_qa option combinations
+    with pytest.raises(ValueError, match="Unknown shot id"):
+        render_manifest(fake_bpy, manifest_path, output_dir=out_dir, only_shots={"b999"})
+    with pytest.raises(ValueError, match="run_plate_qa"):
+        render_manifest(
+            fake_bpy, manifest_path, output_dir=out_dir, run_ffmpeg=False, run_plate_qa=True
+        )
+    with pytest.raises(ValueError, match="run_plate_qa"):
+        render_manifest(
+            fake_bpy, manifest_path, output_dir=out_dir, midpoint_only=True, run_plate_qa=True
+        )
+
+    # Verify QA failure AND unexpected audio stream on silent plate raise RuntimeError
+    monkeypatch.setattr(
+        "persiancraft.pipeline.media_qa.run_media_qa",
+        lambda _p, _e: {"verdict": "PASS", "failed_ids": [], "probe": {"acodec": "aac"}},
+    )
+    with pytest.raises(RuntimeError, match="unexpected_audio=True"):
+        render_manifest(
+            fake_bpy, manifest_path, output_dir=out_dir, only_shots={"b1"}, run_plate_qa=True
+        )
+
     monkeypatch.setattr(
         "persiancraft.pipeline.media_qa.run_media_qa",
         lambda _p, _e: {"verdict": "FAIL", "failed_ids": ["fps"]},
@@ -1100,6 +1172,86 @@ def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
             only_shots={"b1"},
             run_plate_qa=True,
         )
+
+    # Verify inactive asset stays hidden even if shot B visible_objects names shot A's object,
+    # and active hidden helper explicitly listed in visible_objects gets linked to Subject_Assembly.
+    iso_bpy = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
+    iso_subj = iso_bpy.data.collections.new("Subject_Assembly")
+    iso_bpy.context.scene.camera = iso_bpy.data.objects.new(
+        "Rig_Camera", iso_bpy.data.cameras.new("Rig_Camera")
+    )
+    (tmp_path / "m2").mkdir()
+    (tmp_path / "m2" / "a.glb").write_bytes(b"a")
+    (tmp_path / "m2" / "b.glb").write_bytes(b"b")
+
+    def _imp_ab(*, filepath: str) -> None:
+        stem = Path(filepath).stem
+        obj = iso_bpy.data.objects.new(f"Asset_{stem}")
+        if stem == "b":
+            hid = iso_bpy.data.objects.new("Hidden_Active_B")
+            hid.hide_render = True
+            hid.hide_viewport = True
+            _ = obj
+
+    iso_bpy.ops.import_scene = SimpleNamespace(gltf=_imp_ab)
+    m2_path = tmp_path / "m2_manifest.json"
+    m2_path.write_text(
+        json.dumps(
+            {
+                "subject_id": "iso_multi",
+                "fps": 30,
+                "resolution": [1080, 1920],
+                "shots": [
+                    {"id": "s1", "duration_s": 0.1, "asset_path": "m2/a.glb"},
+                    {
+                        "id": "s2",
+                        "duration_s": 0.1,
+                        "asset_path": "m2/b.glb",
+                        "visible_objects": ["Asset_a", "Asset_b", "Hidden_Active_B"],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    render_manifest(iso_bpy, m2_path, output_dir=tmp_path / "m2_out", run_ffmpeg=False)
+    assert iso_bpy.data.objects["Asset_a"].hide_render is True
+    assert iso_bpy.data.objects["Hidden_Active_B"].hide_render is False
+    assert "Hidden_Active_B" in iso_subj.objects
+
+    # Verify VIDEO.md non-looping beats compile into tpad-padded non-looping compositor segments
+    from persiancraft.providers.director.adapters import MarkdownVideoDirector
+    from persiancraft.providers.render.cdp_ffmpeg import build_video_plate_ffmpeg_args
+
+    spec, _ = MarkdownVideoDirector().parse_video_md_with_report(
+        (PROTO_DIR / "VIDEO.md").read_text(encoding="utf-8"),
+        config_dir=REPO_ROOT / "config",
+    )
+    beats_by_id = {b.id: b for b in spec.beats}
+    non_loop_ids = ("b6", "b7", "b8", "b13", "b14", "b15", "b16")
+    for bid in non_loop_ids:
+        assert beats_by_id[bid].scene_props.get("plate_loop") is False
+    dummy_plate = tmp_path / "b8_short.mp4"
+    dummy_plate.write_bytes(b"MP4")
+    dummy_audio = tmp_path / "a.m4a"
+    dummy_audio.write_bytes(b"M4A")
+    ff_args = build_video_plate_ffmpeg_args(
+        plate_segments=[
+            {
+                "path": dummy_plate,
+                "duration_ms": 4200,
+                "loop": bool(beats_by_id["b8"].scene_props.get("plate_loop", True)),
+            }
+        ],
+        audio_path=dummy_audio,
+        output_mp4=tmp_path / "comp.mp4",
+        width=1080,
+        height=1920,
+        fps=30,
+    )
+    ff_joined = " ".join(ff_args)
+    assert "-stream_loop" not in ff_joined
+    assert "tpad=stop_mode=clone" in ff_joined
 
     parsed_render = parse_render_cli_args(
         [

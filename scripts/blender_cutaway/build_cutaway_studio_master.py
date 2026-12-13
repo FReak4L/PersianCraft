@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -53,7 +54,7 @@ def srgb_to_linear(r: float, g: float, b: float) -> tuple[float, float, float]:
 def hex_to_linear_rgba(hex_color: str, alpha: float = 1.0) -> tuple[float, float, float, float]:
     """Parse ``#RRGGBB`` hex color into scene-linear RGBA tuple."""
     cleaned = str(hex_color).strip().lstrip("#")
-    if len(cleaned) != 6:
+    if not re.fullmatch(r"[0-9A-Fa-f]{6}", cleaned):
         raise ValueError(f"Expected 6-digit hex color, got {hex_color!r}")
     r = int(cleaned[0:2], 16) / 255.0
     g = int(cleaned[2:4], 16) / 255.0
@@ -105,9 +106,9 @@ def configure_studio_scene(
     width: int = 1080,
     height: int = 1920,
     fps: int = 60,
-    eevee_samples: int = 16,
-    use_shadows: bool = False,
-    use_raytracing: bool = False,
+    eevee_samples: int | None = 16,
+    use_shadows: bool | None = False,
+    use_raytracing: bool | None = False,
 ) -> Any:
     """Configure EEVEE engine, Standard view transform (avoiding AgX washout), and render size."""
     scene = bpy_mod.context.scene
@@ -131,11 +132,11 @@ def configure_studio_scene(
 
     eevee = getattr(scene, "eevee", None)
     if eevee is not None:
-        if hasattr(eevee, "taa_render_samples"):
+        if eevee_samples is not None and hasattr(eevee, "taa_render_samples"):
             eevee.taa_render_samples = int(eevee_samples)
-        if hasattr(eevee, "use_raytracing"):
+        if use_raytracing is not None and hasattr(eevee, "use_raytracing"):
             eevee.use_raytracing = bool(use_raytracing)
-        if hasattr(eevee, "use_shadows"):
+        if use_shadows is not None and hasattr(eevee, "use_shadows"):
             eevee.use_shadows = bool(use_shadows)
         if hasattr(eevee, "use_taa_reprojection"):
             eevee.use_taa_reprojection = False
