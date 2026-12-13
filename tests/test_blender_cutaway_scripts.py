@@ -95,9 +95,7 @@ class _FakeNode:
         self.wave_type = ""
         self.bands_direction = ""
         self.color_ramp = _FakeColorRamp()
-        self.inputs = _FakeSocketCollection(
-            {f"in_{idx}": _FakeSocket(f"in_{idx}", (0.0, 0.0, 0.0)) for idx in range(4)}
-        )
+        self.inputs = _FakeSocketCollection()
         self.outputs = _FakeSocketCollection()
 
 
@@ -348,7 +346,7 @@ def _make_fake_bpy(version: tuple[int, int, int], *, use_v3_attr: bool = False) 
         },
     )()
     bg_node = _FakeNode("ShaderNodeBackground")
-    bg_node.inputs[0].default_value = (0.0, 0.0, 0.0, 1.0)
+    bg_node.inputs["Color"].default_value = (0.0, 0.0, 0.0, 1.0)
     world_tree = _FakeNodeTree()
     world_tree.nodes.get = lambda k: bg_node if k == "Background" else None  # type: ignore[method-assign]
     scene.world = type("_World", (), {"use_nodes": True, "node_tree": world_tree})()
@@ -425,7 +423,9 @@ def test_build_cutaway_studio_version_guards_and_shaders(
     mapping_node = next(
         n for n in hatch_mat.node_tree.nodes if n.bl_idname == "ShaderNodeMapping"
     )
-    assert math.isclose(mapping_node.inputs[2].default_value[2], math.radians(45.0), rel_tol=1e-6)
+    assert math.isclose(
+        mapping_node.inputs["Rotation"].default_value[2], math.radians(45.0), rel_tol=1e-6
+    )
 
     target_obj = _FakeObject("PartA", fake_bpy.data.meshes.new("PartA_Mesh"))
     cutter_obj = _FakeObject("Cutter", fake_bpy.data.meshes.new("Cutter_Mesh"))
@@ -835,8 +835,13 @@ def test_task4_srgb_cel_material_backdrop_and_master_rig(tmp_path: Path) -> None
         "ShaderNodeBsdfDiffuse",
         "ShaderNodeShaderToRGB",
         "ShaderNodeValToRGB",
+        "ShaderNodeEmission",
         "ShaderNodeOutputMaterial",
     ]
+    direct_emit = next(
+        n for n in cel_direct.node_tree.nodes if n.bl_idname == "ShaderNodeEmission"
+    )
+    assert math.isclose(direct_emit.inputs["Strength"].default_value, 1.0)
     ramp_node = next(
         n for n in cel_direct.node_tree.nodes if n.bl_idname == "ShaderNodeValToRGB"
     )
@@ -869,7 +874,7 @@ def test_task4_srgb_cel_material_backdrop_and_master_rig(tmp_path: Path) -> None
     assert "Studio_BackWall" in env_col.objects
     assert "Studio_Floor" not in subj_col.objects
     assert "Studio_BackWall" not in subj_col.objects
-    assert math.isclose(fake_bpy.data.objects["Studio_Floor"].location[2], -0.058)
+    assert math.isclose(fake_bpy.data.objects["Studio_Floor"].location[2], -0.105)
     assert math.isclose(fake_bpy.data.objects["Studio_BackWall"].location[1], 0.30)
 
     cam_obj = fake_bpy.data.objects["Rig_Camera"]

@@ -8,6 +8,7 @@ CLI usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import math
 import re
 import sys
@@ -19,12 +20,18 @@ try:
 except ImportError:  # pragma: no cover - outside Blender runtime
     _default_bpy = None
 
+try:
+    import bmesh as _default_bmesh  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - outside Blender runtime
+    _default_bmesh = None
+
 __all__ = [
     "apply_cutaway_boolean",
     "build_cel_particle_fx_geonodes",
     "build_cel_toon_material",
     "build_cutaway_hatch_material",
     "build_parametric_coil_spring_geonodes",
+    "build_screen_space_lineart_thickness_geonodes",
     "build_studio_backdrop",
     "build_studio_master",
     "configure_studio_scene",
@@ -32,6 +39,7 @@ __all__ = [
     "get_blender_version",
     "get_grease_pencil_collection",
     "hex_to_linear_rgba",
+    "is_mesh_watertight",
     "main",
     "resolve_boolean_solver",
     "resolve_eevee_engine",
@@ -76,10 +84,175 @@ def resolve_eevee_engine(version: tuple[int, ...]) -> str:
     return "BLENDER_EEVEE" if ver >= (5, 0, 0) else "BLENDER_EEVEE_NEXT"
 
 
-def resolve_boolean_solver(version: tuple[int, ...]) -> str:
-    """Return Boolean modifier solver: MANIFOLD on >= 4.5 else EXACT."""
+def resolve_boolean_solver(version: tuple[int, ...], *, is_watertight: bool = True) -> str:
+    """Return Boolean modifier solver: MANIFOLD on >= 4.5 for watertight meshes else EXACT."""
     ver = tuple(int(v) for v in (list(version[:3]) + [0, 0, 0])[:3])
-    return "MANIFOLD" if ver >= (4, 5, 0) else "EXACT"
+    return "MANIFOLD" if (ver >= (4, 5, 0) and is_watertight) else "EXACT"
+
+
+def _are_directed_half_edges_watertight(face_loops: list[list[int]]) -> bool:
+    """Return True iff directed half-edges form a closed, consistently wound 2-manifold."""
+    half_edges: set[tuple[int, int]] = set()
+    next_around: dict[int, dict[int, int]] = {}
+    for verts in face_loops:
+        n = len(verts)
+        if n < 3:
+            return False
+        v_ids = [int(v) for v in verts]
+        if len(set(v_ids)) != n:
+            return False
+        for idx in range(n):
+            prev_v = v_ids[(idx - 1) % n]
+            a = v_ids[idx]
+            b = v_ids[(idx + 1) % n]
+            he = (a, b)
+            if he in half_edges:
+                return False
+            half_edges.add(he)
+            vert_map = next_around.setdefault(a, {})
+            if prev_v in vert_map:
+                return False
+            vert_map[prev_v] = b
+    if not half_edges or not all((b, a) in half_edges for (a, b) in half_edges):
+        return False
+    for trans in next_around.values():
+        start = next(iter(trans))
+        cur = start
+        visited = 0
+        limit = len(trans)
+        while visited < limit:
+            nxt = trans.get(cur)
+            if nxt is None:
+                return False
+            cur = nxt
+            visited += 1
+            if cur == start:
+                break
+        if cur != start or visited != limit:
+            return False
+    return True
+
+
+def _bmesh_vertices_single_face_fan(bm: Any) -> bool:
+    """Return True iff every bmesh vertex with incident faces forms one connected face fan."""
+    bm_faces = getattr(bm, "faces", None)
+    if bm_faces is not None and hasattr(bm_faces, "index_update"):
+        with contextlib.suppress(TypeError, AttributeError):
+            bm_faces.index_update()
+
+    bm_verts = getattr(bm, "verts", None)
+    if bm_verts is not None:
+        checked_any_link_info = False
+        for vert in bm_verts:
+            if getattr(vert, "is_manifold", True) is False:
+                return False
+            link_faces = getattr(vert, "link_faces", None)
+            link_edges = getattr(vert, "link_edges", None)
+            if link_faces is None or link_edges is None:
+                continue
+            checked_any_link_info = True
+            retained_faces = list(link_faces)
+            if not retained_faces:
+                continue
+            raw_indices = [getattr(f, "index", None) for f in retained_faces]
+            use_indices = all(
+                isinstance(idx, int) and not isinstance(idx, bool) and idx >= 0
+                for idx in raw_indices
+            ) and len({int(idx) for idx in raw_indices}) == len(retained_faces)
+            if use_indices:
+                key_fn: Any = lambda f: int(f.index)  # noqa: E731
+            else:
+                all_hashable = True
+                for f in retained_faces:
+                    try:
+                        hash(f)
+                    except TypeError:
+                        all_hashable = False
+                        break
+                key_fn = (lambda f: f) if all_hashable else id
+
+            face_keys = {key_fn(f) for f in retained_faces}
+            if not face_keys:
+                continue
+            adj: dict[Any, set[Any]] = {fkey: set() for fkey in face_keys}
+            for edge in link_edges:
+                edge_faces = list(getattr(edge, "link_faces", ()))
+                e_fkeys = [key_fn(f) for f in edge_faces if key_fn(f) in face_keys]
+                if len(e_fkeys) == 2:
+                    f0, f1 = e_fkeys
+                    adj[f0].add(f1)
+                    adj[f1].add(f0)
+            start_fkey = next(iter(face_keys))
+            seen: set[Any] = {start_fkey}
+            stack = [start_fkey]
+            while stack:
+                cur = stack.pop()
+                for nbr in adj[cur]:
+                    if nbr not in seen:
+                        seen.add(nbr)
+                        stack.append(nbr)
+            if len(seen) != len(face_keys):
+                return False
+        if checked_any_link_info:
+            return True
+
+    if bm_faces:
+        first_face = bm_faces[0]
+        if hasattr(first_face, "verts"):
+            loops = [
+                [int(getattr(v, "index", id(v))) for v in getattr(face, "verts", ())]
+                for face in bm_faces
+            ]
+            return _are_directed_half_edges_watertight(loops)
+    return True
+
+
+def _inspect_mesh_watertight(mesh: Any, *, bmesh_mod: Any = None) -> bool | None:
+    """Return True if mesh is a consistently wound closed 2-manifold, False if not, None unknown."""
+    if mesh is None:
+        return None
+    bm_mod = bmesh_mod if bmesh_mod is not None else _default_bmesh
+    if bm_mod is not None:
+        bm = bm_mod.new()
+        try:
+            bm.from_mesh(mesh)
+            if len(bm.edges) == 0 or len(bm.faces) == 0:
+                return False
+            edges_ok = all(
+                len(edge.link_faces) == 2 and getattr(edge, "is_contiguous", True)
+                for edge in bm.edges
+            )
+            if not edges_ok:
+                return False
+            return _bmesh_vertices_single_face_fan(bm)
+        except (TypeError, AttributeError):
+            pass
+        finally:
+            bm.free()
+
+    polygons = getattr(mesh, "polygons", None)
+    if polygons:
+        return _are_directed_half_edges_watertight(
+            [list(getattr(poly, "vertices", ())) for poly in polygons]
+        )
+
+    faces = getattr(mesh, "faces", None)
+    if faces:
+        return _are_directed_half_edges_watertight([list(face) for face in faces])
+
+    edges = getattr(mesh, "edges", None)
+    if edges and hasattr(edges[0], "link_faces"):
+        return all(
+            len(edge.link_faces) == 2 and getattr(edge, "is_contiguous", True)
+            for edge in edges
+        )
+
+    return None
+
+
+def is_mesh_watertight(mesh: Any, *, bmesh_mod: Any = None) -> bool:
+    """Return True iff ``mesh`` exposes closed manifold topology (all edges shared by 2 faces)."""
+    return _inspect_mesh_watertight(mesh, bmesh_mod=bmesh_mod) is True
 
 
 def get_grease_pencil_collection(data: Any) -> Any:
@@ -107,7 +280,7 @@ def configure_studio_scene(
     height: int = 1920,
     fps: int = 60,
     eevee_samples: int | None = 16,
-    use_shadows: bool | None = False,
+    use_shadows: bool | None = True,
     use_raytracing: bool | None = False,
 ) -> Any:
     """Configure EEVEE engine, Standard view transform (avoiding AgX washout), and render size."""
@@ -142,15 +315,14 @@ def configure_studio_scene(
             eevee.use_taa_reprojection = False
 
     world = getattr(scene, "world", None)
-    if world is not None and getattr(world, "use_nodes", False):
-        node_tree = getattr(world, "node_tree", None)
+    node_tree = getattr(world, "node_tree", None) if world is not None else None
+    if node_tree is not None:
         nodes = getattr(node_tree, "nodes", None)
-        bg = nodes.get("Background") if nodes and hasattr(nodes, "get") else None
-        if bg is not None and hasattr(bg, "inputs") and len(bg.inputs) > 0:
-            bg.inputs[0].default_value = hex_to_linear_rgba("#EFE7D8")
-            if len(bg.inputs) > 1:
-                # Low ambient preserves dynamic 3-band cel shading (backdrop uses Emission).
-                bg.inputs[1].default_value = 0.22
+        bg = nodes.get("Background") if nodes is not None and hasattr(nodes, "get") else None
+        if bg is not None and hasattr(bg, "inputs"):
+            _set_socket_default(bg, "Color", hex_to_linear_rgba("#EFE7D8"))
+            # Low ambient preserves dynamic 3-band cel shading (backdrop uses Emission).
+            _set_socket_default(bg, "Strength", 0.22)
 
     return scene
 
@@ -191,6 +363,14 @@ def _set_socket_default(node: Any, socket_name: str, value: Any) -> None:
         sock.default_value = value
 
 
+def _enable_material_nodes(bpy_mod: Any, mat: Any) -> Any:
+    if (get_blender_version(bpy_mod) < (5, 0, 0) or getattr(mat, "node_tree", None) is None) and (
+        hasattr(mat, "use_nodes")
+    ):
+        mat.use_nodes = True
+    return mat.node_tree
+
+
 def build_cel_toon_material(
     bpy_mod: Any,
     name: str,
@@ -199,12 +379,11 @@ def build_cel_toon_material(
     mid_rgb: tuple[float, float, float],
     highlight_rgb: tuple[float, float, float],
     stops: tuple[float, float, float] = (0.0, 0.34, 0.76),
-    emission_strength: float = 0.0,
+    emission_strength: float = 1.0,
 ) -> Any:
-    """Create 3-stop stepped cel/toon material (Diffuse -> ShaderToRGB -> CONSTANT ColorRamp)."""
+    """Create 3-stop stepped cel/toon material (Diffuse -> ShaderToRGB -> ColorRamp -> Emission)."""
     mat = _new_or_get(bpy_mod.data.materials, name)
-    mat.use_nodes = True
-    node_tree = mat.node_tree
+    node_tree = _enable_material_nodes(bpy_mod, mat)
     nodes = node_tree.nodes
     links = node_tree.links
     if hasattr(nodes, "clear"):
@@ -234,24 +413,22 @@ def build_cel_toon_material(
             elements[0].position = float(stops[0])
             elements[0].color = (*shadow_rgb, 1.0)
 
+    emission = nodes.new("ShaderNodeEmission")
+    effective_strength = float(emission_strength) if float(emission_strength) > 0.0 else 1.0
+    _set_socket_default(emission, "Strength", effective_strength)
     output = nodes.new("ShaderNodeOutputMaterial")
+
     links.new(diffuse.outputs["BSDF"], shader_to_rgb.inputs["Shader"])
     links.new(shader_to_rgb.outputs["Color"], ramp.inputs["Fac"])
-    if float(emission_strength) > 0.0:
-        emission = nodes.new("ShaderNodeEmission")
-        _set_socket_default(emission, "Strength", float(emission_strength))
-        links.new(ramp.outputs["Color"], emission.inputs["Color"])
-        links.new(emission.outputs["Emission"], output.inputs["Surface"])
-    else:
-        links.new(ramp.outputs["Color"], output.inputs["Surface"])
+    links.new(ramp.outputs["Color"], emission.inputs["Color"])
+    links.new(emission.outputs["Emission"], output.inputs["Surface"])
     return mat
 
 
 def build_cutaway_hatch_material(bpy_mod: Any, name: str = "Mat_Cutaway_Hatch") -> Any:
     """Create object-locked 45-degree procedural cross-section hatch shader."""
     mat = _new_or_get(bpy_mod.data.materials, name)
-    mat.use_nodes = True
-    node_tree = mat.node_tree
+    node_tree = _enable_material_nodes(bpy_mod, mat)
     nodes = node_tree.nodes
     links = node_tree.links
     if hasattr(nodes, "clear"):
@@ -259,16 +436,13 @@ def build_cutaway_hatch_material(bpy_mod: Any, name: str = "Mat_Cutaway_Hatch") 
 
     tex_coord = nodes.new("ShaderNodeTexCoord")
     mapping = nodes.new("ShaderNodeMapping")
-    if hasattr(mapping, "inputs") and len(mapping.inputs) > 2:
-        mapping.inputs[2].default_value = (0.0, 0.0, math.radians(45.0))
-    if hasattr(mapping, "inputs") and len(mapping.inputs) > 3:
-        mapping.inputs[3].default_value = (24.0, 24.0, 24.0)
+    _set_socket_default(mapping, "Rotation", (0.0, 0.0, math.radians(45.0)))
+    _set_socket_default(mapping, "Scale", (24.0, 24.0, 24.0))
 
     wave = nodes.new("ShaderNodeTexWave")
     wave.wave_type = "BANDS"
     wave.bands_direction = "DIAGONAL"
-    if hasattr(wave, "inputs") and len(wave.inputs) > 1:
-        wave.inputs[1].default_value = 8.0
+    _set_socket_default(wave, "Scale", 8.0)
 
     ramp = nodes.new("ShaderNodeValToRGB")
     color_ramp = getattr(ramp, "color_ramp", None)
@@ -300,6 +474,7 @@ def apply_cutaway_boolean(
     *,
     hatch_material: Any | None = None,
     name: str = "CutawayBoolean",
+    is_watertight: bool | None = None,
 ) -> Any:
     """Attach DIFFERENCE Boolean cutaway modifier with TRANSFER material and solver guard."""
     version = get_blender_version(bpy_mod)
@@ -308,14 +483,121 @@ def apply_cutaway_boolean(
         if mats is not None and hasattr(mats, "append") and len(mats) == 0:
             mats.append(hatch_material)
 
+    if is_watertight is None:
+        detected = _inspect_mesh_watertight(getattr(target_obj, "data", None))
+        watertight = True if detected is None else detected
+    else:
+        watertight = bool(is_watertight)
+
     mod = target_obj.modifiers.new(name=name, type="BOOLEAN")
     mod.operation = "DIFFERENCE"
     mod.object = cutter_obj
     mod.material_mode = "TRANSFER"
-    mod.solver = resolve_boolean_solver(version)
+    mod.solver = resolve_boolean_solver(version, is_watertight=watertight)
     if hasattr(mod, "use_self"):
         mod.use_self = True
     return mod
+
+
+def _screen_space_tree_matches_scale(tree: Any, expected_scale: float) -> bool:
+    """Return True iff ``tree`` is a ScreenSpace LineArt group matching ``expected_scale``."""
+    nodes = getattr(tree, "nodes", None)
+    if not nodes:
+        return False
+    has_set_radius = False
+    matched_scale = False
+    for node in nodes:
+        bl_id = getattr(node, "bl_idname", None)
+        if bl_id == "GeometryNodeSetCurveRadius":
+            has_set_radius = True
+        elif bl_id == "ShaderNodeMath" and getattr(node, "operation", None) == "MULTIPLY":
+            inputs = getattr(node, "inputs", None)
+            if inputs is not None and len(inputs) > 1:
+                raw_val = getattr(inputs[1], "default_value", None)
+                if isinstance(raw_val, (int, float)) and math.isclose(
+                    float(raw_val), expected_scale, rel_tol=1e-6, abs_tol=1e-9
+                ):
+                    matched_scale = True
+    return has_set_radius and matched_scale
+
+
+def build_screen_space_lineart_thickness_geonodes(
+    bpy_mod: Any,
+    name: str = "Geo_ScreenSpaceLineArtThickness",
+    *,
+    thickness_scale: float = 0.003111,
+) -> Any:
+    """Build zero-dependency screen-space GPv3 stroke thickness Geometry Nodes tree."""
+    clamped_scale = max(1e-5, float(thickness_scale))
+    node_groups = bpy_mod.data.node_groups
+    existing = node_groups.get(name) if hasattr(node_groups, "get") else None
+    if existing is not None:
+        if _screen_space_tree_matches_scale(existing, clamped_scale):
+            return existing
+        existing_nodes = getattr(existing, "nodes", None)
+        if existing_nodes is not None and len(existing_nodes) > 0:
+            base_scaled_name = f"{name}_{clamped_scale:.6g}"
+            candidate_name = base_scaled_name
+            suffix_idx = 2
+            while True:
+                cand = node_groups.get(candidate_name) if hasattr(node_groups, "get") else None
+                if cand is None:
+                    tree = node_groups.new(candidate_name, "GeometryNodeTree")
+                    break
+                if _screen_space_tree_matches_scale(cand, clamped_scale):
+                    return cand
+                cand_nodes = getattr(cand, "nodes", None)
+                if cand_nodes is None or len(cand_nodes) == 0:
+                    tree = cand
+                    break
+                candidate_name = f"{base_scaled_name}_{suffix_idx}"
+                suffix_idx += 1
+        else:
+            tree = existing
+        if hasattr(tree, "nodes") and hasattr(tree.nodes, "clear"):
+            tree.nodes.clear()
+        if hasattr(tree, "links") and hasattr(tree.links, "clear"):
+            tree.links.clear()
+        interface = getattr(tree, "interface", None)
+        if interface is not None and hasattr(interface, "clear"):
+            interface.clear()
+    else:
+        tree = node_groups.new(name, "GeometryNodeTree")
+        interface = getattr(tree, "interface", None)
+    if interface is not None and hasattr(interface, "new_socket"):
+        interface.new_socket(name="Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+        interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+
+    nodes = tree.nodes
+    links = tree.links
+    if hasattr(nodes, "clear"):
+        nodes.clear()
+
+    group_in = nodes.new("NodeGroupInput")
+    active_cam = nodes.new("GeometryNodeInputActiveCamera")
+    obj_info = nodes.new("GeometryNodeObjectInfo")
+    if hasattr(obj_info, "transform_space"):
+        obj_info.transform_space = "RELATIVE"
+    else:
+        with contextlib.suppress(AttributeError):
+            obj_info.transform_space = "RELATIVE"
+    pos_node = nodes.new("GeometryNodeInputPosition")
+    vec_dist = nodes.new("ShaderNodeVectorMath")
+    vec_dist.operation = "DISTANCE"
+    mult_node = nodes.new("ShaderNodeMath")
+    mult_node.operation = "MULTIPLY"
+    mult_node.inputs[1].default_value = clamped_scale
+    set_radius = nodes.new("GeometryNodeSetCurveRadius")
+    group_out = nodes.new("NodeGroupOutput")
+
+    links.new(active_cam.outputs["Active Camera"], obj_info.inputs["Object"])
+    links.new(obj_info.outputs["Location"], vec_dist.inputs[0])
+    links.new(pos_node.outputs["Position"], vec_dist.inputs[1])
+    links.new(vec_dist.outputs["Value"], mult_node.inputs[0])
+    links.new(group_in.outputs["Geometry"], set_radius.inputs["Curve"])
+    links.new(mult_node.outputs["Value"], set_radius.inputs["Radius"])
+    links.new(set_radius.outputs["Curve"], group_out.inputs["Geometry"])
+    return tree
 
 
 def create_lineart_grease_pencil(
@@ -326,8 +608,9 @@ def create_lineart_grease_pencil(
     name: str = "Studio_LineArt",
     stroke_radius: float = 0.0028,
     stroke_thickness: int = 4,
+    screen_space_scale: float | None = None,
 ) -> Any:
-    """Create GPv3 Line Art object linked to camera with Blender 4.3-4.5+ radius/thickness guard."""
+    """Create GPv3 Line Art object with screen-space thickness modifier (Blender 4.3-5.3)."""
     version = get_blender_version(bpy_mod)
     gp_store = get_grease_pencil_collection(bpy_mod.data)
     gp_data = gp_store.new(name)
@@ -375,6 +658,22 @@ def create_lineart_grease_pencil(
         mod.thickness = int(stroke_thickness)
     if hasattr(mod, "crease_threshold"):
         mod.crease_threshold = math.radians(38.0)
+
+    node_groups = getattr(bpy_mod.data, "node_groups", None)
+    if node_groups is not None:
+        # LineArt halves `radius` internally to `point.radius`, while SetCurveRadius sets it 1:1.
+        calibrated_scale = (
+            float(screen_space_scale)
+            if screen_space_scale is not None
+            else round(max(1e-5, (float(stroke_radius) * 0.5) / 0.45), 6)
+        )
+        ss_tree = build_screen_space_lineart_thickness_geonodes(
+            bpy_mod,
+            name="Geo_ScreenSpaceLineArtThickness",
+            thickness_scale=calibrated_scale,
+        )
+        ss_mod = gp_obj.modifiers.new(name="ScreenSpace_Thickness", type="NODES")
+        ss_mod.node_group = ss_tree
 
     return gp_obj
 
@@ -478,11 +777,11 @@ def build_studio_backdrop(bpy_mod: Any, scene: Any) -> dict[str, Any]:
     """Create studio floor & pegboard back wall in separate ``Studio_Environment`` collection."""
     env_col = _ensure_collection(bpy_mod, scene, "Studio_Environment")
 
-    # Floor plane: 2.4x2.4 m at z = -0.058 with warm cream drafting tile grid
+    # Floor plane: 2.4x2.4 m at z = -0.105 with warm cream drafting tile grid
     floor_mat = _new_or_get(bpy_mod.data.materials, "Mat_Studio_Floor")
-    floor_mat.use_nodes = True
-    f_nodes = floor_mat.node_tree.nodes
-    f_links = floor_mat.node_tree.links
+    floor_tree = _enable_material_nodes(bpy_mod, floor_mat)
+    f_nodes = floor_tree.nodes
+    f_links = floor_tree.links
     if hasattr(f_nodes, "clear"):
         f_nodes.clear()
     f_tc = f_nodes.new("ShaderNodeTexCoord")
@@ -517,14 +816,14 @@ def build_studio_backdrop(bpy_mod: Any, scene: Any) -> dict[str, Any]:
     if hasattr(floor_mesh, "materials"):
         floor_mesh.materials.append(floor_mat)
     floor_obj = bpy_mod.data.objects.new("Studio_Floor", floor_mesh)
-    floor_obj.location = (0.0, 0.0, -0.058)
+    floor_obj.location = (0.0, 0.0, -0.105)
     env_col.objects.link(floor_obj)
 
     # Vertical back wall at y = 0.30 with subtle dot pegboard pattern
     wall_mat = _new_or_get(bpy_mod.data.materials, "Mat_Studio_BackWall")
-    wall_mat.use_nodes = True
-    w_nodes = wall_mat.node_tree.nodes
-    w_links = wall_mat.node_tree.links
+    wall_tree = _enable_material_nodes(bpy_mod, wall_mat)
+    w_nodes = wall_tree.nodes
+    w_links = wall_tree.links
     if hasattr(w_nodes, "clear"):
         w_nodes.clear()
     w_tc = w_nodes.new("ShaderNodeTexCoord")
@@ -574,7 +873,7 @@ def build_studio_master(
     height: int = 1920,
     fps: int = 60,
     eevee_samples: int = 16,
-    use_shadows: bool = False,
+    use_shadows: bool = True,
 ) -> Path:
     """Assemble full Cutaway Studio master rig and write ``output_blend``."""
     scene = configure_studio_scene(
@@ -620,6 +919,12 @@ def build_studio_master(
     rim_data.energy = 5.0
     rim_obj = bpy_mod.data.objects.new("Studio_Rim_Light", rim_data)
     rim_obj.location = (-0.4, 0.35, 0.45)
+    rim_constraints = getattr(rim_obj, "constraints", None)
+    if rim_constraints is not None and hasattr(rim_constraints, "new"):
+        rim_track = rim_constraints.new(type="TRACK_TO")
+        rim_track.target = target_obj
+        rim_track.track_axis = "TRACK_NEGATIVE_Z"
+        rim_track.up_axis = "UP_Y"
     scene.collection.objects.link(rim_obj)
 
     # Cutaway hatch shader + cutter volume
@@ -679,7 +984,23 @@ def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--height", type=int, default=1920)
     parser.add_argument("--fps", type=int, default=60)
     parser.add_argument("--eevee-samples", type=int, default=16)
-    parser.add_argument("--use-shadows", action="store_true")
+    shadow_group = parser.add_mutually_exclusive_group()
+    shadow_group.add_argument(
+        "--use-shadows",
+        dest="use_shadows",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Enable selective EEVEE shadows (default)",
+    )
+    shadow_group.add_argument(
+        "--no-shadows",
+        "--no-use-shadows",
+        dest="use_shadows",
+        action="store_false",
+        default=argparse.SUPPRESS,
+        help="Disable EEVEE shadows",
+    )
+    parser.set_defaults(use_shadows=True)
     return parser.parse_args(args_list)
 
 

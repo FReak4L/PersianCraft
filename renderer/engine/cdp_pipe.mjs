@@ -15,7 +15,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -62,6 +62,7 @@ const MIN_CONTACT_SHEET_DIM = 1;
 const MAX_CONTACT_SHEET_DIM = 6;
 const MAX_CONTACT_SHEET_TILES = 24;
 const CONTACT_SHEET_TILE_WIDTH = 360;
+export const MAX_TRANSPARENT_FFMPEG_PIXELS = 16_000_000;
 
 /**
  * Parse and validate `--preview-frames <ms1,ms2,...>` (1..16 non-negative integers).
@@ -153,7 +154,7 @@ export function computeContactSheetTimestamps(totalDurationMs, tileCount, fps = 
     for (const beat of beatList) {
       const hasS = typeof beat.start_ms === "number" && Number.isFinite(beat.start_ms) && beat.start_ms >= 0;
       const hasE = typeof beat.end_ms === "number" && Number.isFinite(beat.end_ms);
-      const rawD = beat.target_duration_ms ?? beat.duration_ms;
+      const rawD = beat.duration_ms;
       if (hasS && hasE && beat.end_ms > beat.start_ms) {
         est = Math.max(est + (beat.end_ms - beat.start_ms), beat.end_ms);
       } else if (typeof rawD === "number" && Number.isFinite(rawD) && rawD > 0) {
@@ -172,7 +173,7 @@ export function computeContactSheetTimestamps(totalDurationMs, tileCount, fps = 
       typeof beat.start_ms === "number" && Number.isFinite(beat.start_ms)
         ? Math.max(0, beat.start_ms)
         : cursorMs;
-    const rawDur = beat.target_duration_ms ?? beat.duration_ms;
+    const rawDur = beat.duration_ms;
     let endMs;
     if (typeof beat.end_ms === "number" && Number.isFinite(beat.end_ms) && beat.end_ms > startMs) {
       endMs = beat.end_ms;
@@ -278,6 +279,8 @@ export function buildContactSheetFfmpegArgs({
 
   const args = [
     "-y",
+    "-max_alloc",
+    "67108864",
     "-protocol_whitelist",
     "file,pipe",
     "-f",
@@ -940,6 +943,8 @@ export function buildFfmpegArgs({
 
   const args = [
     "-y",
+    "-max_alloc",
+    "67108864",
     "-protocol_whitelist",
     "file,pipe",
     "-f",
@@ -1543,6 +1548,7 @@ export function parseCliArgs(argv) {
   let rawPreset = null;
   let rawPreviewFrames = null;
   let rawContactSheet = null;
+  let rawTimeoutSeconds = null;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -1575,6 +1581,8 @@ export function parseCliArgs(argv) {
       rawPreviewFrames = argv[++i];
     } else if (arg === "--contact-sheet" && i + 1 < argv.length) {
       rawContactSheet = argv[++i];
+    } else if (arg === "--timeout-seconds" && i + 1 < argv.length) {
+      rawTimeoutSeconds = argv[++i];
     } else {
       throw new Error(`Unknown or incomplete CLI argument: ${arg}`);
     }
@@ -1614,6 +1622,14 @@ export function parseCliArgs(argv) {
   const preset = resolveX264Preset(profile, rawPreset);
   const previewFrames = rawPreviewFrames !== null ? parsePreviewFramesSpec(rawPreviewFrames) : null;
   const contactSheet = rawContactSheet !== null ? parseContactSheetSpec(rawContactSheet) : null;
+  let timeoutSeconds = null;
+  if (rawTimeoutSeconds !== null) {
+    const parsedTimeout = Number(rawTimeoutSeconds);
+    if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
+      throw new Error(`Invalid --timeout-seconds value: ${rawTimeoutSeconds}`);
+    }
+    timeoutSeconds = parsedTimeout;
+  }
 
   return {
     bundlePath,
@@ -1630,6 +1646,7 @@ export function parseCliArgs(argv) {
     preset,
     previewFrames,
     contactSheet,
+    timeoutSeconds,
   };
 }
 
@@ -1748,12 +1765,35 @@ export async function runCli(argv = process.argv.slice(2)) {
         ? "transparent_pipe"
         : "video";
 
+  if (cli.audioOverride && isUnsafePathString(cli.audioOverride)) {
+    throw new Error(`Blocked unsafe --audio override: ${cli.audioOverride}`);
+  }
+  const validated = validateBundle(rawJson, { assetsRoot: absAssetsRoot || undefined });
+
   if (
-    !cli.transparent &&
-    !cli.dryRun &&
-    mode === "video" &&
-    rawJson?.render_backend === "video_plate"
+    cli.transparent &&
+    (mode === "video" || mode === "contact_sheet") &&
+    validated.width * validated.height > MAX_TRANSPARENT_FFMPEG_PIXELS
   ) {
+    throw new Error(
+      `Transparent FFmpeg ${mode} canvas ${validated.width}x${validated.height} ` +
+        `(${validated.width * validated.height} px) exceeds 64 MiB RGBA decode limit ` +
+        `(${MAX_TRANSPARENT_FFMPEG_PIXELS} px max); reduce canvas size or use --output - for transparent stdout pipe`,
+    );
+  }
+
+  const isDelegatedVideoPlate =
+    !cli.transparent &&
+    (mode === "video" || mode === "contact_sheet") &&
+    rawJson?.render_backend === "video_plate";
+
+  if (cli.timeoutSeconds !== null && !isDelegatedVideoPlate) {
+    throw new Error(
+      "--timeout-seconds is only supported for delegated video_plate video/contact-sheet renders",
+    );
+  }
+
+  if (isDelegatedVideoPlate && !cli.dryRun) {
     const venvPy = path.resolve(RENDERER_ROOT, "..", ".venv", "bin", "python");
     const pyBin = process.env.PERSIANCRAFT_PYTHON || (fs.existsSync(venvPy) ? venvPy : "python3");
     const pyArgs = [
@@ -1766,38 +1806,95 @@ export async function runCli(argv = process.argv.slice(2)) {
       "--profile",
       cli.profile,
     ];
-    if (absAudioOverride) {
+    if (mode === "contact_sheet" && cli.contactSheet) {
+      pyArgs.push(
+        "--contact-sheet",
+        `${cli.contactSheet.cols}x${cli.contactSheet.rows}`,
+        "--frame-format",
+        cli.frameFormat,
+      );
+    } else if (absAudioOverride) {
       pyArgs.push("--audio", absAudioOverride);
     }
     if (absAssetsRoot) {
       pyArgs.push("--assets-root", absAssetsRoot);
     }
-    if (cli.audioCopyVerified) {
+    if (cli.audioCopyVerified && mode === "video") {
       pyArgs.push("--audio-copy-verified");
     }
     if (cli.preset) {
       pyArgs.push("--preset", cli.preset);
     }
-    const res = spawnSync(pyBin, pyArgs, {
-      shell: false,
-      cwd: path.resolve(RENDERER_ROOT, ".."),
-      stdio: "inherit",
-    });
-    if (res.error) {
-      throw res.error;
+    if (cli.timeoutSeconds !== null) {
+      pyArgs.push("--timeout-seconds", String(cli.timeoutSeconds));
     }
-    if (res.status !== 0) {
-      throw new Error(`python video_plate renderer exited with code ${res.status}`);
+    let pyProc = null;
+    let shuttingDown = false;
+    const handleDelegatedSignal = (signalName) => {
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
+      terminateChildProcess(pyProc, { processGroup: true, graceMs: 2000 })
+        .catch(() => {})
+        .finally(() => {
+          process.exit(signalName === "SIGINT" ? 130 : 143);
+        });
+    };
+    process.on("SIGTERM", handleDelegatedSignal);
+    process.on("SIGINT", handleDelegatedSignal);
+    try {
+      pyProc = spawn(pyBin, pyArgs, {
+        shell: false,
+        cwd: path.resolve(RENDERER_ROOT, ".."),
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (pyProc.stdout) {
+        pyProc.stdout.on("data", (chunk) => {
+          process.stdout.write(chunk);
+        });
+      }
+      if (pyProc.stderr) {
+        pyProc.stderr.on("data", (chunk) => {
+          process.stderr.write(chunk);
+        });
+      }
+      const { code, signal } = await new Promise((resolve, reject) => {
+        pyProc.once("error", reject);
+        pyProc.once("close", (exitCode, exitSignal) => {
+          resolve({ code: exitCode, signal: exitSignal });
+        });
+      });
+      if (shuttingDown) {
+        await new Promise(() => {});
+      }
+      if (signal) {
+        throw new Error(`python video_plate renderer terminated by signal ${signal}`);
+      }
+      if (code !== 0) {
+        throw new Error(`python video_plate renderer exited with code ${code}`);
+      }
+    } finally {
+      process.off("SIGTERM", handleDelegatedSignal);
+      process.off("SIGINT", handleDelegatedSignal);
+      await terminateChildProcess(pyProc, { processGroup: true, graceMs: 2000 });
     }
     return {
       dry_run: false,
       diskless: true,
-      mode: "video_plate",
+      mode: mode === "contact_sheet" ? "contact_sheet" : "video_plate",
       output_path: absOutputPath,
+      ...(mode === "contact_sheet" && cli.contactSheet
+        ? {
+            cols: cli.contactSheet.cols,
+            rows: cli.contactSheet.rows,
+            tile_count: cli.contactSheet.tileCount,
+          }
+        : {}),
     };
   }
 
-  const validated = validateBundle(rawJson, { assetsRoot: absAssetsRoot || undefined });
   const effectiveAudio =
     absAudioOverride !== null && absAudioOverride !== undefined
       ? absAudioOverride
