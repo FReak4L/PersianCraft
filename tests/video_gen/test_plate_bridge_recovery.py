@@ -424,7 +424,8 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
             await _wait_event_or_fail(norm_started, task_norm)
             task_norm.cancel()
             with pytest.raises(asyncio.CancelledError):
-                await task_norm
+                await asyncio.wait_for(task_norm, timeout=1.0)
+            assert not norm_written.is_set()
             pending_norm_cleanup = list(pb._RETAINED_CLEANUP_TASKS)
             norm_gate.set()
             assert await asyncio.to_thread(norm_written.wait, 5.0)

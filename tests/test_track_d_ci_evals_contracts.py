@@ -221,6 +221,19 @@ def test_golden_eval_cases_19_through_22_direct_evaluators_and_falsification() -
     )
     assert ok_22_bad is False
 
+    for existing_flag in (True, False):
+        existing_status = {
+            **dict(case_22["input"]["existing_youtube_status"]),
+            "containsSyntheticMedia": existing_flag,
+        }
+        existing_snapshot = dict(existing_status)
+        ok_22_existing, msg_22_existing = EVALUATORS[case_22["evaluator"]](
+            {**dict(case_22["input"]), "existing_youtube_status": existing_status},
+            dict(case_22["expected"]),
+        )
+        assert ok_22_existing is True, msg_22_existing
+        assert existing_status == existing_snapshot
+
 
 @pytest.mark.parametrize("trials", [1])
 def test_golden_eval_suite_runs_22_cases_pass(trials: int) -> None:

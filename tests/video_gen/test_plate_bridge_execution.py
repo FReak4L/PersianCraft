@@ -347,7 +347,7 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
         assert used_fail == fail_rows[0]["est_credits"]
         await c_fail.aclose()
 
-        # Confirmed zero-spend terminal failure releases credits cleanly -> 0 used
+        # Even zero-cost terminal failure after dispatch stays UNKNOWN_OUTCOME until reconciliation
         c_fail_zero = httpx.AsyncClient(
             transport=httpx.MockTransport(
                 lambda r: httpx.Response(202, json={"job_id": "jc-fail-zero-1"})
@@ -366,7 +366,7 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
             poll_base_s=0.005,
             heartbeat_interval_s=0.001,
         )
-        with pytest.raises(RuntimeError, match="ended with status 'failed': oom"):
+        with pytest.raises(RuntimeError, match="ended with status 'failed'.*UNKNOWN_OUTCOME"):
             await materialize_shot_manifest_plates(
                 {
                     "subject_id": "err_zero_test",
@@ -384,18 +384,26 @@ async def test_goal3_plate_mux_validation_and_plate_bridge_error_branches(
                 container,
                 opts_fail_zero,
             )
-        assert (
-            container.ledger.project_spent_or_reserved(
-                "proj-fail-zero", spend_category="video_gen"
-            )
-            == 0
+        used_zero = container.ledger.project_spent_or_reserved(
+            "proj-fail-zero", spend_category="video_gen"
         )
+        assert used_zero > 0
         with container.db.read_connection() as conn:
             zero_rows = conn.execute(
-                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                "SELECT reservation_id, status, est_credits FROM credit_ledger "
+                "WHERE project_id = ?",
                 ("proj-fail-zero",),
             ).fetchall()
-        assert len(zero_rows) == 1 and zero_rows[0]["status"] == "RELEASED"
+            audit_rows = conn.execute(
+                "SELECT detail_json FROM audit_log "
+                "WHERE action = 'credit_mark_unknown_outcome' AND target = ?",
+                (zero_rows[0]["reservation_id"],),
+            ).fetchall()
+        assert len(zero_rows) == 1
+        assert zero_rows[0]["status"] == "UNKNOWN_OUTCOME"
+        assert used_zero == zero_rows[0]["est_credits"]
+        assert len(audit_rows) == 1
+        assert "terminal_failed_with_reported_cost:0" in str(audit_rows[0]["detail_json"] or "")
         await c_fail_zero.aclose()
 
         # Poll timeout -> fails closed to UNKNOWN_OUTCOME (counts toward video_gen cap!)

@@ -1194,40 +1194,25 @@ async def materialize_shot_manifest_plates(
                         )
 
                         if poll_res.status != "succeeded":
-                            confirmed_zero_spend = (
-                                poll_res.actual_cost_usd is not None
-                                and poll_res.actual_cost_usd == Decimal("0")
+                            reason_str = (
+                                f"terminal_{poll_res.status}_with_reported_cost:"
+                                f"{poll_res.actual_cost_usd}"
+                                if poll_res.actual_cost_usd is not None
+                                else f"terminal_{poll_res.status}_without_cost_evidence"
                             )
-                            if not confirmed_zero_spend:
-                                reason_str = (
-                                    f"terminal_{poll_res.status}_with_reported_cost:"
-                                    f"{poll_res.actual_cost_usd}"
-                                    if reported_credits is not None
-                                    else f"terminal_{poll_res.status}_without_zero_spend_evidence"
-                                )
-                                await _record_unknown_outcome_shielded(
-                                    container,
-                                    reservation_id,
-                                    reason=reason_str,
-                                    remote_job_id=submitted.remote_job_id,
-                                    reported_credits=reported_credits,
-                                )
-                                ledger_finalized = True
-                                raise RuntimeError(
-                                    f"Cloud video job '{submitted.remote_job_id}' ended with "
-                                    f"status '{poll_res.status}' without confirmed zero spend "
-                                    f"(actual_cost_usd={poll_res.actual_cost_usd}); "
-                                    "marked UNKNOWN_OUTCOME"
-                                )
-                            await loop.run_in_executor(
-                                container.videogen_db_executor,
-                                functools.partial(container.ledger.release, reservation_id),
+                            await _record_unknown_outcome_shielded(
+                                container,
+                                reservation_id,
+                                reason=reason_str,
+                                remote_job_id=submitted.remote_job_id,
+                                reported_credits=reported_credits,
                             )
                             ledger_finalized = True
                             raise RuntimeError(
-                                f"Cloud video job '{submitted.remote_job_id}' ended with status "
-                                f"'{poll_res.status}': "
-                                f"{poll_res.error or 'provider reported failure'}"
+                                f"Cloud video job '{submitted.remote_job_id}' ended with "
+                                f"status '{poll_res.status}' "
+                                f"(actual_cost_usd={poll_res.actual_cost_usd}); "
+                                "marked UNKNOWN_OUTCOME for operator reconciliation"
                             )
 
                         if not poll_res.download_url:
