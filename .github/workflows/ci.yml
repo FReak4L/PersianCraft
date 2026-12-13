@@ -33,10 +33,22 @@ jobs:
         with:
           enable-cache: true
 
-      - name: Set up Python 3.12 & sync locked dependencies
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Verify uv.lock matches pyproject.toml
+        run: uv lock --check --python 3.12
+
+      - name: Sync locked dependencies
+        run: uv sync --locked --python 3.12 --extra dev
+
+      - name: Ensure FFmpeg & Vazirmatn font are installed for media QA & scoped coverage
         run: |
-          uv python install 3.12
-          uv sync --frozen --python 3.12 --extra dev
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq ffmpeg fonts-vazirmatn
+          fi
+          ffmpeg -version | head -n 1
 
       - name: Run Ruff lint
         run: uvx ruff==0.17.7 check .
@@ -46,6 +58,18 @@ jobs:
 
       - name: Run Zizmor workflow security audit
         run: uvx zizmor==1.33.1 .github/workflows/
+
+      - name: Run scoped VideoGen & plate-mux branch coverage gate (>= 85%)
+        run: |
+          .venv/bin/pytest -v \
+            --cov=persiancraft.providers.video_gen \
+            --cov=persiancraft.api.routers.video_providers \
+            --cov=persiancraft.providers.render.plate_mux \
+            --cov-branch --cov-fail-under=85 --cov-report=term-missing \
+            tests/video_gen \
+            tests/test_track_a_videogen_providers.py \
+            tests/test_track_b_render_ass_cdp.py \
+            tests/test_cutaway_plate_and_ass.py
 
       - name: Run full Pytest suite with branch coverage gate
         run: .venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80
@@ -73,12 +97,18 @@ jobs:
           node-version: "22"
 
       - name: Syntax-check all renderer ESM modules
+        shell: bash
         run: |
-          node --check renderer/engine/spring.mjs
-          node --check renderer/engine/ik2bone.mjs
-          node --check renderer/engine/eye_fsm.mjs
-          node --check renderer/engine/cdp_pipe.mjs
-          node --check renderer/templates/overlays.js
+          shopt -s nullglob
+          engine_files=(renderer/engine/*.mjs)
+          scene_files=(renderer/scenes/*.mjs)
+          template_files=(renderer/templates/*.js)
+          test "${#engine_files[@]}" -gt 0
+          test "${#scene_files[@]}" -gt 0
+          test "${#template_files[@]}" -gt 0
+          for f in "${engine_files[@]}" "${scene_files[@]}" "${template_files[@]}"; do
+            node --check "$f"
+          done
 
       - name: Run renderer dry-run smoke check
         run: |

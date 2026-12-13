@@ -361,6 +361,133 @@
         "expected_number_token": "۵۰",
         "expected_spoken_number": "پنجاه"
       }
+    },
+    {
+      "id": "case_19_bold_outline_rtl_ass_no_backplate",
+      "name": "cutaway_studio bold_outline RTL ASS emits BorderStyle=1/Outline=6/Shadow=3, leading {\\blur0.8}, zero BackPlate, unmirrored SI spans",
+      "evaluator": "bold_outline_rtl_ass_no_backplate",
+      "input": {
+        "style_pack_id": "cutaway_studio",
+        "tokens": [
+          {
+            "word": "فشار",
+            "beat_id": "b1"
+          },
+          {
+            "word": "35,000",
+            "beat_id": "b1"
+          },
+          {
+            "word": "PSI",
+            "beat_id": "b1"
+          },
+          {
+            "word": "در",
+            "beat_id": "b2"
+          },
+          {
+            "word": "<1",
+            "beat_id": "b2"
+          },
+          {
+            "word": "ms",
+            "beat_id": "b2"
+          }
+        ]
+      },
+      "expected": {
+        "caption_style": "bold_outline",
+        "border_style": "1",
+        "outline": "6",
+        "shadow": "3",
+        "back_colour": "&H80000000",
+        "leading_tag": "{\\blur0.8}",
+        "forbid_backplate": true,
+        "required_si_spans": [
+          "\u202a\u200e35,000 PSI\u200e\u202c",
+          "\u202a\u200e<1 ms\u200e\u202c"
+        ]
+      }
+    },
+    {
+      "id": "case_20_broadcast_stereo_audio_master_chain",
+      "name": "FfmpegTwoPassAudioMaster loaded via config/plugins.json enforces TP=-1.5, -ac 2, loudnorm->aresample->alimiter->stereo, pre-sidechain BGM stereo",
+      "evaluator": "broadcast_stereo_audio_master_chain",
+      "input": {
+        "plugin_id": "ffmpeg_two_pass_master",
+        "measured_loudnorm": {
+          "input_i": -18.4,
+          "input_tp": -3.2,
+          "input_lra": 6.1,
+          "input_thresh": -28.9,
+          "target_offset": 0.4
+        }
+      },
+      "expected": {
+        "true_peak_dbtp": -1.5,
+        "tp_token": "TP=-1.5",
+        "channels": "2",
+        "ordered_chain_tokens": [
+          "loudnorm=",
+          "aresample=48000",
+          "alimiter=limit=0.841395",
+          "aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo"
+        ],
+        "bgm_pre_sidechain_norm": "[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[bgm_in]",
+        "sidechain_token": "[bgm_in][v_sc]sidechaincompress="
+      }
+    },
+    {
+      "id": "case_21_gate4_tamper_and_unverified_export_block",
+      "name": "Gate 4 verify_receipt rejects UNVERIFIED, FAIL, tampered SHA-256 & non-ASCII digests while accepting valid PASS receipts",
+      "evaluator": "gate4_tamper_and_unverified_export_block",
+      "input": {
+        "artifact_name": "gate4_eval_short.mp4",
+        "artifact_payload": "persiancraft-gate4-eval-artifact-v6",
+        "rejected_verdicts": [
+          "UNVERIFIED",
+          "FAIL"
+        ],
+        "non_ascii_digit": "۰"
+      },
+      "expected": {
+        "valid_pass_accepted": true,
+        "rejected_verdicts_blocked": true,
+        "tampered_receipt_blocked": true,
+        "tampered_artifact_sha_blocked": true,
+        "non_ascii_digest_blocked": true
+      }
+    },
+    {
+      "id": "case_22_c2pa_v21_eu_art50_and_youtube_rmw",
+      "name": "DisclosureProfile C2PA >= 2.1 + EU AI Act Art. 50 (2026-08-02) & non-mutating YouTube status RMW",
+      "evaluator": "c2pa_v21_eu_art50_and_youtube_rmw",
+      "input": {
+        "rejected_c2pa_versions": [
+          "2.0",
+          "1.4",
+          "۲.۱"
+        ],
+        "valid_c2pa_version": "2.1",
+        "existing_youtube_status": {
+          "privacyStatus": "unlisted",
+          "embeddable": true,
+          "publicStatsViewable": false,
+          "license": "creativeCommon"
+        }
+      },
+      "expected": {
+        "c2pa_label": "c2pa.actions.v2",
+        "c2pa_action": "c2pa.created",
+        "iptc_uri": "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia",
+        "eu_art50_date": "2026-08-02",
+        "preserved_youtube_fields": [
+          "privacyStatus",
+          "embeddable",
+          "publicStatsViewable",
+          "license"
+        ]
+      }
     }
   ]
 }

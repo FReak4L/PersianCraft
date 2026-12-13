@@ -30,7 +30,7 @@ jobs:
       - name: Set up Python 3.12 & sync locked dev dependencies
         run: |
           uv python install 3.12
-          uv sync --frozen --python 3.12 --extra dev
+          uv sync --locked --python 3.12 --extra dev
 
       - name: Run Deep Schemathesis v4 OpenAPI Fuzzing
         env:
@@ -72,7 +72,7 @@ jobs:
         run: |
           mkdir -p artifacts_sbom
           uv export \
-            --frozen \
+            --locked \
             --all-extras \
             --format cyclonedx1.5 \
             --preview-features sbom-export \
