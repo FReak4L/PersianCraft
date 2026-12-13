@@ -21,17 +21,45 @@ except ImportError:  # pragma: no cover - outside Blender runtime
 __all__ = [
     "apply_cutaway_boolean",
     "build_cel_particle_fx_geonodes",
+    "build_cel_toon_material",
     "build_cutaway_hatch_material",
     "build_parametric_coil_spring_geonodes",
+    "build_studio_backdrop",
     "build_studio_master",
     "configure_studio_scene",
     "create_lineart_grease_pencil",
     "get_blender_version",
     "get_grease_pencil_collection",
+    "hex_to_linear_rgba",
     "main",
     "resolve_boolean_solver",
     "resolve_eevee_engine",
+    "srgb_to_linear",
 ]
+
+
+def srgb_to_linear(r: float, g: float, b: float) -> tuple[float, float, float]:
+    """Convert sRGB channels in [0, 1] to scene-linear RGB (IEC 61966-2-1)."""
+
+    def _conv(c: float) -> float:
+        clamped = max(0.0, min(1.0, float(c)))
+        if clamped <= 0.04045:
+            return clamped / 12.92
+        return ((clamped + 0.055) / 1.055) ** 2.4
+
+    return (_conv(r), _conv(g), _conv(b))
+
+
+def hex_to_linear_rgba(hex_color: str, alpha: float = 1.0) -> tuple[float, float, float, float]:
+    """Parse ``#RRGGBB`` hex color into scene-linear RGBA tuple."""
+    cleaned = str(hex_color).strip().lstrip("#")
+    if len(cleaned) != 6:
+        raise ValueError(f"Expected 6-digit hex color, got {hex_color!r}")
+    r = int(cleaned[0:2], 16) / 255.0
+    g = int(cleaned[2:4], 16) / 255.0
+    b = int(cleaned[4:6], 16) / 255.0
+    lr, lg, lb = srgb_to_linear(r, g, b)
+    return (lr, lg, lb, float(alpha))
 
 
 def get_blender_version(bpy_mod: Any) -> tuple[int, int, int]:
@@ -78,6 +106,8 @@ def configure_studio_scene(
     height: int = 1920,
     fps: int = 60,
     eevee_samples: int = 16,
+    use_shadows: bool = False,
+    use_raytracing: bool = False,
 ) -> Any:
     """Configure EEVEE engine, Standard view transform (avoiding AgX washout), and render size."""
     scene = bpy_mod.context.scene
@@ -100,8 +130,15 @@ def configure_studio_scene(
     view_settings.exposure = 0.0
 
     eevee = getattr(scene, "eevee", None)
-    if eevee is not None and hasattr(eevee, "taa_render_samples"):
-        eevee.taa_render_samples = int(eevee_samples)
+    if eevee is not None:
+        if hasattr(eevee, "taa_render_samples"):
+            eevee.taa_render_samples = int(eevee_samples)
+        if hasattr(eevee, "use_raytracing"):
+            eevee.use_raytracing = bool(use_raytracing)
+        if hasattr(eevee, "use_shadows"):
+            eevee.use_shadows = bool(use_shadows)
+        if hasattr(eevee, "use_taa_reprojection"):
+            eevee.use_taa_reprojection = False
 
     world = getattr(scene, "world", None)
     if world is not None and getattr(world, "use_nodes", False):
@@ -109,11 +146,104 @@ def configure_studio_scene(
         nodes = getattr(node_tree, "nodes", None)
         bg = nodes.get("Background") if nodes and hasattr(nodes, "get") else None
         if bg is not None and hasattr(bg, "inputs") and len(bg.inputs) > 0:
-            bg.inputs[0].default_value = (0.915, 0.867, 0.784, 1.0)
+            bg.inputs[0].default_value = hex_to_linear_rgba("#EFE7D8")
             if len(bg.inputs) > 1:
-                bg.inputs[1].default_value = 1.0
+                # Low ambient preserves dynamic 3-band cel shading (backdrop uses Emission).
+                bg.inputs[1].default_value = 0.22
 
     return scene
+
+
+def _set_constant_ramp_stops(
+    color_ramp: Any,
+    stops: list[tuple[float, tuple[float, float, float, float]]],
+) -> None:
+    if color_ramp is None:
+        return
+    color_ramp.interpolation = "CONSTANT"
+    elements = getattr(color_ramp, "elements", [])
+    if hasattr(elements, "new"):
+        while len(elements) < len(stops):
+            elements.new(0.5)
+    if len(elements) >= len(stops):
+        # Update handles in reverse order when positions increase to avoid Blender sort collisions.
+        for idx in range(len(stops) - 1, -1, -1):
+            pos, rgba = stops[idx]
+            elements[idx].position = float(pos)
+            elements[idx].color = rgba
+    elif len(elements) >= 2:
+        elements[0].position = float(stops[0][0])
+        elements[0].color = stops[0][1]
+        elements[1].position = float(stops[-1][0])
+        elements[1].color = stops[-1][1]
+
+
+def _set_socket_default(node: Any, socket_name: str, value: Any) -> None:
+    inputs = getattr(node, "inputs", None)
+    if inputs is None:
+        return
+    try:
+        sock = inputs[socket_name]
+    except (KeyError, TypeError, IndexError):
+        return
+    if hasattr(sock, "default_value"):
+        sock.default_value = value
+
+
+def build_cel_toon_material(
+    bpy_mod: Any,
+    name: str,
+    *,
+    shadow_rgb: tuple[float, float, float],
+    mid_rgb: tuple[float, float, float],
+    highlight_rgb: tuple[float, float, float],
+    stops: tuple[float, float, float] = (0.0, 0.34, 0.76),
+    emission_strength: float = 0.0,
+) -> Any:
+    """Create 3-stop stepped cel/toon material (Diffuse -> ShaderToRGB -> CONSTANT ColorRamp)."""
+    mat = _new_or_get(bpy_mod.data.materials, name)
+    mat.use_nodes = True
+    node_tree = mat.node_tree
+    nodes = node_tree.nodes
+    links = node_tree.links
+    if hasattr(nodes, "clear"):
+        nodes.clear()
+
+    diffuse = nodes.new("ShaderNodeBsdfDiffuse")
+    shader_to_rgb = nodes.new("ShaderNodeShaderToRGB")
+    ramp = nodes.new("ShaderNodeValToRGB")
+    color_ramp = getattr(ramp, "color_ramp", None)
+    if color_ramp is not None:
+        color_ramp.interpolation = "CONSTANT"
+        elements = getattr(color_ramp, "elements", [])
+        if hasattr(elements, "new"):
+            while len(elements) < 3:
+                elements.new(float(stops[1]))
+        # Re-index AFTER elements.new() because Blender RNA shifts indices on insertion!
+        if len(elements) >= 3:
+            elements[2].position = float(stops[2])
+            elements[2].color = (*highlight_rgb, 1.0)
+            elements[1].position = float(stops[1])
+            elements[1].color = (*mid_rgb, 1.0)
+            elements[0].position = float(stops[0])
+            elements[0].color = (*shadow_rgb, 1.0)
+        elif len(elements) >= 2:
+            elements[1].position = float(stops[2])
+            elements[1].color = (*highlight_rgb, 1.0)
+            elements[0].position = float(stops[0])
+            elements[0].color = (*shadow_rgb, 1.0)
+
+    output = nodes.new("ShaderNodeOutputMaterial")
+    links.new(diffuse.outputs["BSDF"], shader_to_rgb.inputs["Shader"])
+    links.new(shader_to_rgb.outputs["Color"], ramp.inputs["Fac"])
+    if float(emission_strength) > 0.0:
+        emission = nodes.new("ShaderNodeEmission")
+        _set_socket_default(emission, "Strength", float(emission_strength))
+        links.new(ramp.outputs["Color"], emission.inputs["Color"])
+        links.new(emission.outputs["Emission"], output.inputs["Surface"])
+    else:
+        links.new(ramp.outputs["Color"], output.inputs["Surface"])
+    return mat
 
 
 def build_cutaway_hatch_material(bpy_mod: Any, name: str = "Mat_Cutaway_Hatch") -> Any:
@@ -141,27 +271,24 @@ def build_cutaway_hatch_material(bpy_mod: Any, name: str = "Mat_Cutaway_Hatch") 
 
     ramp = nodes.new("ShaderNodeValToRGB")
     color_ramp = getattr(ramp, "color_ramp", None)
-    if color_ramp is not None:
-        color_ramp.interpolation = "CONSTANT"
-        elements = getattr(color_ramp, "elements", [])
-        if len(elements) >= 2:
-            elements[0].position = 0.0
-            elements[0].color = (0.012, 0.010, 0.008, 1.0)  # Ink #141210 linear
-            elements[1].position = 0.35
-            elements[1].color = (0.830, 0.760, 0.650, 1.0)  # Warm cream hatch
+    _set_constant_ramp_stops(
+        color_ramp,
+        [
+            (0.0, hex_to_linear_rgba("#141210")),
+            (0.34, hex_to_linear_rgba("#E6DAC6")),
+        ],
+    )
 
-    shader = nodes.new("ShaderNodeBsdfPrincipled")
-    if hasattr(shader, "inputs") and len(shader.inputs) > 2:
-        # Low metallic, matte studio response for clear cross-section readability
-        shader.inputs[2].default_value = 0.65
+    emission = nodes.new("ShaderNodeEmission")
+    _set_socket_default(emission, "Strength", 1.0)
     output = nodes.new("ShaderNodeOutputMaterial")
 
     # Object coordinates keep hatching locked to the geometry during camera pans
     links.new(tex_coord.outputs["Object"], mapping.inputs["Vector"])
     links.new(mapping.outputs["Vector"], wave.inputs["Vector"])
     links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
-    links.new(ramp.outputs["Color"], shader.inputs["Base Color"])
-    links.new(shader.outputs["BSDF"], output.inputs["Surface"])
+    links.new(ramp.outputs["Color"], emission.inputs["Color"])
+    links.new(emission.outputs["Emission"], output.inputs["Surface"])
     return mat
 
 
@@ -196,7 +323,7 @@ def create_lineart_grease_pencil(
     camera_obj: Any,
     *,
     name: str = "Studio_LineArt",
-    stroke_radius: float = 0.004,
+    stroke_radius: float = 0.0028,
     stroke_thickness: int = 4,
 ) -> Any:
     """Create GPv3 Line Art object linked to camera with Blender 4.3-4.5+ radius/thickness guard."""
@@ -245,6 +372,8 @@ def create_lineart_grease_pencil(
         mod.radius = float(stroke_radius)
     else:
         mod.thickness = int(stroke_thickness)
+    if hasattr(mod, "crease_threshold"):
+        mod.crease_threshold = math.radians(38.0)
 
     return gp_obj
 
@@ -256,6 +385,7 @@ def build_parametric_coil_spring_geonodes(
     """Build non-distorting procedural coil spring Geometry Nodes tree."""
     tree = bpy_mod.data.node_groups.new(name, "GeometryNodeTree")
     interface = getattr(tree, "interface", None)
+    has_material_socket = False
     if interface is not None and hasattr(interface, "new_socket"):
         interface.new_socket(name="Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
         for sock_name, default_val in (
@@ -269,6 +399,13 @@ def build_parametric_coil_spring_geonodes(
             )
             if hasattr(sock, "default_value"):
                 sock.default_value = default_val
+        try:
+            interface.new_socket(
+                name="Material", in_out="INPUT", socket_type="NodeSocketMaterial"
+            )
+            has_material_socket = True
+        except Exception:
+            has_material_socket = False
 
     nodes = tree.nodes
     links = tree.links
@@ -276,12 +413,11 @@ def build_parametric_coil_spring_geonodes(
     spiral = nodes.new("GeometryNodeCurveSpiral")
     profile = nodes.new("GeometryNodeCurvePrimitiveCircle")
     curve_to_mesh = nodes.new("GeometryNodeCurveToMesh")
+    shade_smooth = nodes.new("GeometryNodeSetShadeSmooth")
     group_out = nodes.new("NodeGroupOutput")
 
-    if hasattr(profile, "inputs") and "Resolution" in profile.inputs:
-        profile.inputs["Resolution"].default_value = 12
-    if hasattr(spiral, "inputs") and "Resolution" in spiral.inputs:
-        spiral.inputs["Resolution"].default_value = 24
+    _set_socket_default(profile, "Resolution", 12)
+    _set_socket_default(spiral, "Resolution", 24)
 
     links.new(group_in.outputs["Turns"], spiral.inputs["Rotations"])
     links.new(group_in.outputs["StartRadius"], spiral.inputs["Start Radius"])
@@ -290,7 +426,14 @@ def build_parametric_coil_spring_geonodes(
     links.new(group_in.outputs["WireRadius"], profile.inputs["Radius"])
     links.new(spiral.outputs["Curve"], curve_to_mesh.inputs["Curve"])
     links.new(profile.outputs["Curve"], curve_to_mesh.inputs["Profile Curve"])
-    links.new(curve_to_mesh.outputs["Mesh"], group_out.inputs["Geometry"])
+    links.new(curve_to_mesh.outputs["Mesh"], shade_smooth.inputs["Geometry"])
+    if has_material_socket:
+        set_mat = nodes.new("GeometryNodeSetMaterial")
+        links.new(shade_smooth.outputs["Geometry"], set_mat.inputs["Geometry"])
+        links.new(group_in.outputs["Material"], set_mat.inputs["Material"])
+        links.new(set_mat.outputs["Geometry"], group_out.inputs["Geometry"])
+    else:
+        links.new(shade_smooth.outputs["Geometry"], group_out.inputs["Geometry"])
     return tree
 
 
@@ -330,6 +473,98 @@ def _ensure_collection(bpy_mod: Any, scene: Any, name: str) -> Any:
     return col
 
 
+def build_studio_backdrop(bpy_mod: Any, scene: Any) -> dict[str, Any]:
+    """Create studio floor & pegboard back wall in separate ``Studio_Environment`` collection."""
+    env_col = _ensure_collection(bpy_mod, scene, "Studio_Environment")
+
+    # Floor plane: 2.4x2.4 m at z = -0.058 with warm cream drafting tile grid
+    floor_mat = _new_or_get(bpy_mod.data.materials, "Mat_Studio_Floor")
+    floor_mat.use_nodes = True
+    f_nodes = floor_mat.node_tree.nodes
+    f_links = floor_mat.node_tree.links
+    if hasattr(f_nodes, "clear"):
+        f_nodes.clear()
+    f_tc = f_nodes.new("ShaderNodeTexCoord")
+    f_brick = f_nodes.new("ShaderNodeTexBrick")
+    if hasattr(f_brick, "inputs"):
+        for sock_name, val in (
+            ("Color1", hex_to_linear_rgba("#E3D8C5")),
+            ("Color2", hex_to_linear_rgba("#DFD3BE")),
+            ("Mortar", hex_to_linear_rgba("#CFC1A8")),
+            ("Scale", 12.0),
+            ("Mortar Size", 0.015),
+            ("Mortar Smooth", 0.0),
+            ("Bias", 0.0),
+            ("Brick Width", 1.0),
+            ("Row Height", 1.0),
+        ):
+            f_brick.inputs[sock_name].default_value = val
+    f_emit = f_nodes.new("ShaderNodeEmission")
+    _set_socket_default(f_emit, "Strength", 1.0)
+    f_out = f_nodes.new("ShaderNodeOutputMaterial")
+    f_links.new(f_tc.outputs["Object"], f_brick.inputs["Vector"])
+    f_links.new(f_brick.outputs["Color"], f_emit.inputs["Color"])
+    f_links.new(f_emit.outputs["Emission"], f_out.inputs["Surface"])
+
+    floor_mesh = bpy_mod.data.meshes.new("Studio_Floor")
+    if hasattr(floor_mesh, "from_pydata"):
+        floor_mesh.from_pydata(
+            [(-1.2, -1.2, 0.0), (1.2, -1.2, 0.0), (1.2, 1.2, 0.0), (-1.2, 1.2, 0.0)],
+            [],
+            [(0, 1, 2, 3)],
+        )
+    if hasattr(floor_mesh, "materials"):
+        floor_mesh.materials.append(floor_mat)
+    floor_obj = bpy_mod.data.objects.new("Studio_Floor", floor_mesh)
+    floor_obj.location = (0.0, 0.0, -0.058)
+    env_col.objects.link(floor_obj)
+
+    # Vertical back wall at y = 0.30 with subtle dot pegboard pattern
+    wall_mat = _new_or_get(bpy_mod.data.materials, "Mat_Studio_BackWall")
+    wall_mat.use_nodes = True
+    w_nodes = wall_mat.node_tree.nodes
+    w_links = wall_mat.node_tree.links
+    if hasattr(w_nodes, "clear"):
+        w_nodes.clear()
+    w_tc = w_nodes.new("ShaderNodeTexCoord")
+    w_vor = w_nodes.new("ShaderNodeTexVoronoi")
+    w_vor.feature = "F1"
+    w_vor.distance = "EUCLIDEAN"
+    if hasattr(w_vor, "inputs"):
+        w_vor.inputs["Scale"].default_value = 28.0
+        w_vor.inputs["Randomness"].default_value = 0.0
+    w_ramp = w_nodes.new("ShaderNodeValToRGB")
+    _set_constant_ramp_stops(
+        getattr(w_ramp, "color_ramp", None),
+        [
+            (0.0, hex_to_linear_rgba("#DFD3BE")),
+            (0.14, hex_to_linear_rgba("#EFE7D8")),
+        ],
+    )
+    w_emit = w_nodes.new("ShaderNodeEmission")
+    _set_socket_default(w_emit, "Strength", 1.0)
+    w_out = w_nodes.new("ShaderNodeOutputMaterial")
+    w_links.new(w_tc.outputs["Object"], w_vor.inputs["Vector"])
+    w_links.new(w_vor.outputs["Distance"], w_ramp.inputs["Fac"])
+    w_links.new(w_ramp.outputs["Color"], w_emit.inputs["Color"])
+    w_links.new(w_emit.outputs["Emission"], w_out.inputs["Surface"])
+
+    wall_mesh = bpy_mod.data.meshes.new("Studio_BackWall")
+    if hasattr(wall_mesh, "from_pydata"):
+        wall_mesh.from_pydata(
+            [(-1.2, 0.0, -1.2), (1.2, 0.0, -1.2), (1.2, 0.0, 1.2), (-1.2, 0.0, 1.2)],
+            [],
+            [(0, 1, 2, 3)],
+        )
+    if hasattr(wall_mesh, "materials"):
+        wall_mesh.materials.append(wall_mat)
+    wall_obj = bpy_mod.data.objects.new("Studio_BackWall", wall_mesh)
+    wall_obj.location = (0.0, 0.30, 0.0)
+    env_col.objects.link(wall_obj)
+
+    return {"collection": env_col, "floor": floor_obj, "back_wall": wall_obj}
+
+
 def build_studio_master(
     bpy_mod: Any,
     output_blend: str | Path,
@@ -337,26 +572,54 @@ def build_studio_master(
     width: int = 1080,
     height: int = 1920,
     fps: int = 60,
+    eevee_samples: int = 16,
+    use_shadows: bool = False,
 ) -> Path:
     """Assemble full Cutaway Studio master rig and write ``output_blend``."""
-    scene = configure_studio_scene(bpy_mod, width=width, height=height, fps=fps)
+    scene = configure_studio_scene(
+        bpy_mod,
+        width=width,
+        height=height,
+        fps=fps,
+        eevee_samples=eevee_samples,
+        use_shadows=use_shadows,
+    )
     subject_col = _ensure_collection(bpy_mod, scene, "Subject_Assembly")
+    build_studio_backdrop(bpy_mod, scene)
 
-    # Studio camera
+    # Camera target empty + Track-To studio camera
+    target_obj = bpy_mod.data.objects.new("Camera_Target", None)
+    target_obj.location = (0.0, 0.0, 0.0)
+    if hasattr(target_obj, "empty_display_size"):
+        target_obj.empty_display_size = 0.05
+    scene.collection.objects.link(target_obj)
+
     cam_data = bpy_mod.data.cameras.new("Rig_Camera")
     cam_data.lens = 50.0
     cam_obj = bpy_mod.data.objects.new("Rig_Camera", cam_data)
-    cam_obj.location = (0.0, -0.45, 0.04)
+    cam_obj.location = (0.06, -0.44, 0.05)
     cam_obj.rotation_euler = (math.radians(86.0), 0.0, 0.0)
+    constraints = getattr(cam_obj, "constraints", None)
+    if constraints is not None and hasattr(constraints, "new"):
+        track = constraints.new(type="TRACK_TO")
+        track.target = target_obj
+        track.track_axis = "TRACK_NEGATIVE_Z"
+        track.up_axis = "UP_Y"
     scene.collection.objects.link(cam_obj)
     scene.camera = cam_obj
 
-    # Key light for warm studio look
-    light_data = bpy_mod.data.lights.new("Studio_Key_Light", type="AREA")
-    light_data.energy = 120.0
-    light_obj = bpy_mod.data.objects.new("Studio_Key_Light", light_data)
-    light_obj.location = (0.4, -0.5, 0.6)
-    scene.collection.objects.link(light_obj)
+    # Directional SUN key light + subtle AREA fill/rim light tuned for 3-band cel shading
+    key_data = bpy_mod.data.lights.new("Studio_Key_Light", type="SUN")
+    key_data.energy = 1.65
+    key_obj = bpy_mod.data.objects.new("Studio_Key_Light", key_data)
+    key_obj.rotation_euler = (math.radians(52.0), math.radians(-14.0), math.radians(-34.0))
+    scene.collection.objects.link(key_obj)
+
+    rim_data = bpy_mod.data.lights.new("Studio_Rim_Light", type="AREA")
+    rim_data.energy = 5.0
+    rim_obj = bpy_mod.data.objects.new("Studio_Rim_Light", rim_data)
+    rim_obj.location = (-0.4, 0.35, 0.45)
+    scene.collection.objects.link(rim_obj)
 
     # Cutaway hatch shader + cutter volume
     hatch_mat = build_cutaway_hatch_material(bpy_mod)
@@ -414,6 +677,8 @@ def _parse_cli_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--width", type=int, default=1080)
     parser.add_argument("--height", type=int, default=1920)
     parser.add_argument("--fps", type=int, default=60)
+    parser.add_argument("--eevee-samples", type=int, default=16)
+    parser.add_argument("--use-shadows", action="store_true")
     return parser.parse_args(args_list)
 
 
@@ -424,7 +689,15 @@ def main(argv: list[str] | None = None) -> int:
             "Blender Python runtime ('bpy') is required to run build_cutaway_studio_master.py"
         )
     ns = _parse_cli_args(argv)
-    build_studio_master(_default_bpy, ns.output, width=ns.width, height=ns.height, fps=ns.fps)
+    build_studio_master(
+        _default_bpy,
+        ns.output,
+        width=ns.width,
+        height=ns.height,
+        fps=ns.fps,
+        eevee_samples=ns.eevee_samples,
+        use_shadows=ns.use_shadows,
+    )
     return 0
 
 

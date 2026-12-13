@@ -14,15 +14,25 @@ import pytest
 from defusedxml import ElementTree as DefusedET
 
 from scripts.blender_cutaway.build_cutaway_studio_master import (
+    _parse_cli_args as parse_master_cli_args,
+)
+from scripts.blender_cutaway.build_cutaway_studio_master import (
     apply_cutaway_boolean,
     build_cel_particle_fx_geonodes,
+    build_cel_toon_material,
     build_cutaway_hatch_material,
     build_parametric_coil_spring_geonodes,
+    build_studio_backdrop,
     build_studio_master,
     configure_studio_scene,
     create_lineart_grease_pencil,
+    hex_to_linear_rgba,
     resolve_boolean_solver,
     resolve_eevee_engine,
+    srgb_to_linear,
+)
+from scripts.blender_cutaway.render_cutaway_manifest import (
+    _parse_cli_args as parse_render_cli_args,
 )
 from scripts.blender_cutaway.render_cutaway_manifest import (
     build_plate_mux_ffmpeg_args,
@@ -63,10 +73,20 @@ class _FakeColorRampElement:
         self.color = (0.0, 0.0, 0.0, 1.0)
 
 
+class _FakeColorRampElements(list[_FakeColorRampElement]):
+    def new(self, pos: float) -> _FakeColorRampElement:
+        elem = _FakeColorRampElement(pos)
+        self.append(elem)
+        self.sort(key=lambda item: item.position)
+        return elem
+
+
 class _FakeColorRamp:
     def __init__(self) -> None:
         self.interpolation = "LINEAR"
-        self.elements = [_FakeColorRampElement(0.0), _FakeColorRampElement(1.0)]
+        self.elements = _FakeColorRampElements(
+            [_FakeColorRampElement(0.0), _FakeColorRampElement(1.0)]
+        )
 
 
 class _FakeNode:
@@ -115,6 +135,14 @@ class _FakeModifier:
     def __init__(self, name: str, mod_type: str) -> None:
         self.name = name
         self.type = mod_type
+        self.node_group: Any = None
+        self._props: dict[str, Any] = {}
+
+    def __getitem__(self, key: str) -> Any:
+        return self._props[key]
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        self._props[key] = value
 
 
 class _FakeModifiers(list[_FakeModifier]):
@@ -122,6 +150,13 @@ class _FakeModifiers(list[_FakeModifier]):
         mod = _FakeModifier(name, type)
         self.append(mod)
         return mod
+
+
+class _FakeConstraints(list[Any]):
+    def new(self, type: str) -> Any:  # noqa: A002
+        c = SimpleNamespace(type=type, target=None, track_axis="", up_axis="")
+        self.append(c)
+        return c
 
 
 class _FakeLoc:
@@ -137,12 +172,15 @@ class _FakeObject:
         self.data = data
         self.location = _FakeLoc()
         self.rotation_euler = (0.0, 0.0, 0.0)
+        self.scale = (1.0, 1.0, 1.0)
         self.display_type = "TEXTURED"
         self.hide_render = False
         self.hide_viewport = False
         self.modifiers = _FakeModifiers()
+        self.constraints = _FakeConstraints()
         self.keyframes: list[tuple[str, int]] = []
         self.animation_data_clears = 0
+        self.animation_data: Any = None
 
     def keyframe_insert(self, data_path: str, frame: int) -> None:
         self.keyframes.append((data_path, frame))
@@ -288,7 +326,16 @@ def _make_fake_bpy(version: tuple[int, int, int], *, use_v3_attr: bool = False) 
     scene.view_settings = type(
         "_ViewSettings", (), {"view_transform": "AgX", "look": "", "exposure": 0.0}
     )()
-    scene.eevee = type("_Eevee", (), {"taa_render_samples": 0})()
+    scene.eevee = type(
+        "_Eevee",
+        (),
+        {
+            "taa_render_samples": 0,
+            "use_raytracing": True,
+            "use_shadows": True,
+            "use_taa_reprojection": True,
+        },
+    )()
     bg_node = _FakeNode("ShaderNodeBackground")
     bg_node.inputs[0].default_value = (0.0, 0.0, 0.0, 1.0)
     world_tree = _FakeNodeTree()
@@ -565,9 +612,19 @@ def test_prototype_cartridge_9mm_parabellum_data_files_valid() -> None:
     manifest_raw = json.loads((PROTO_DIR / "shot_manifest.json").read_text(encoding="utf-8"))
     manifest = validate_shot_manifest(manifest_raw, base_dir=PROTO_DIR)
     assert manifest["subject_id"] == "cartridge_9mm_parabellum"
-    assert manifest["fps"] == 60
+    assert manifest["fps"] == 30
     assert manifest["resolution"] == [1080, 1920]
     assert len(manifest["shots"]) == 16
+    shots_by_id = {s["id"]: s for s in manifest["shots"]}
+    assert shots_by_id["b6"].get("plate_loop") is False
+    assert any(
+        pt.get("object_name") == "Tilting_Barrel"
+        for pt in shots_by_id["b14"].get("part_transforms", [])
+    )
+    assert any(
+        gp.get("object_name") == "Recoil_Spring" and gp.get("socket_name") == "Height"
+        for gp in shots_by_id["b16"].get("geonodes_params", [])
+    )
     for shot in manifest["shots"]:
         assert f"plates/{shot['id']}.mp4" in video_md
 
@@ -738,3 +795,332 @@ def test_render_manifest_isolation_camera_track_subject_linking_and_frame_cleanu
     assert cam.animation_data_clears >= 1
     assert math.isclose(cam.data.lens, 50.0)
     assert math.isclose(cam.location.x, 0.0, abs_tol=1e-6)
+
+
+def test_task4_srgb_cel_material_backdrop_and_master_rig(tmp_path: Path) -> None:
+    lin = srgb_to_linear(0.0, 0.04045, 1.0)
+    assert lin[0] == 0.0
+    assert math.isclose(lin[1], 0.04045 / 12.92, rel_tol=1e-9)
+    assert math.isclose(lin[2], 1.0, rel_tol=1e-9)
+
+    cream = hex_to_linear_rgba("#EFE7D8", alpha=0.8)
+    assert len(cream) == 4 and math.isclose(cream[3], 0.8)
+    assert math.isclose(cream[0], srgb_to_linear(0xEF / 255.0, 0.0, 0.0)[0], rel_tol=1e-9)
+    with pytest.raises(ValueError, match="hex"):
+        hex_to_linear_rgba("bad")
+
+    fake_bpy = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
+    cel_direct = build_cel_toon_material(
+        fake_bpy,
+        "Mat_Cel_Direct",
+        shadow_rgb=(0.1, 0.1, 0.1),
+        mid_rgb=(0.4, 0.4, 0.4),
+        highlight_rgb=(0.9, 0.9, 0.9),
+    )
+    direct_types = [n.bl_idname for n in cel_direct.node_tree.nodes]
+    assert direct_types == [
+        "ShaderNodeBsdfDiffuse",
+        "ShaderNodeShaderToRGB",
+        "ShaderNodeValToRGB",
+        "ShaderNodeOutputMaterial",
+    ]
+    ramp_node = next(
+        n for n in cel_direct.node_tree.nodes if n.bl_idname == "ShaderNodeValToRGB"
+    )
+    assert ramp_node.color_ramp.interpolation == "CONSTANT"
+    assert [e.position for e in ramp_node.color_ramp.elements] == [0.0, 0.34, 0.76]
+
+    cel_emit = build_cel_toon_material(
+        fake_bpy,
+        "Mat_Cel_Emit",
+        shadow_rgb=(0.1, 0.2, 0.3),
+        mid_rgb=(0.4, 0.5, 0.6),
+        highlight_rgb=(0.7, 0.8, 0.9),
+        emission_strength=1.25,
+    )
+    emit_types = [n.bl_idname for n in cel_emit.node_tree.nodes]
+    assert "ShaderNodeEmission" in emit_types
+    emit_node = next(n for n in cel_emit.node_tree.nodes if n.bl_idname == "ShaderNodeEmission")
+    assert math.isclose(emit_node.inputs["Strength"].default_value, 1.25)
+
+    out_blend = tmp_path / "studio_v2.blend"
+    build_studio_master(fake_bpy, out_blend, eevee_samples=4, use_shadows=True)
+    assert fake_bpy.context.scene.eevee.taa_render_samples == 4
+    assert fake_bpy.context.scene.eevee.use_shadows is True
+    assert fake_bpy.context.scene.eevee.use_raytracing is False
+    assert fake_bpy.context.scene.eevee.use_taa_reprojection is False
+
+    env_col = fake_bpy.data.collections["Studio_Environment"]
+    subj_col = fake_bpy.data.collections["Subject_Assembly"]
+    assert "Studio_Floor" in env_col.objects
+    assert "Studio_BackWall" in env_col.objects
+    assert "Studio_Floor" not in subj_col.objects
+    assert "Studio_BackWall" not in subj_col.objects
+    assert math.isclose(fake_bpy.data.objects["Studio_Floor"].location[2], -0.058)
+    assert math.isclose(fake_bpy.data.objects["Studio_BackWall"].location[1], 0.30)
+
+    cam_obj = fake_bpy.data.objects["Rig_Camera"]
+    assert "Camera_Target" in fake_bpy.data.objects
+    assert any(c.type == "TRACK_TO" for c in cam_obj.constraints)
+    assert math.isclose(cam_obj.location[0], 0.06)
+    assert math.isclose(fake_bpy.data.lights["Studio_Key_Light"].energy, 1.65)
+    assert fake_bpy.data.lights["Studio_Key_Light"].type == "SUN"
+    assert "Studio_Rim_Light" in fake_bpy.data.lights
+
+    spring_tree = fake_bpy.data.node_groups["Geo_CoilSpring"]
+    spring_nodes = {n.bl_idname for n in spring_tree.nodes}
+    assert {
+        "GeometryNodeCurveSpiral",
+        "GeometryNodeCurveToMesh",
+        "GeometryNodeSetShadeSmooth",
+        "GeometryNodeSetMaterial",
+    } <= spring_nodes
+
+    parsed_master = parse_master_cli_args(
+        ["--output", "out.blend", "--eevee-samples", "2", "--use-shadows"]
+    )
+    assert parsed_master.eevee_samples == 2 and parsed_master.use_shadows is True
+
+    # Also test build_studio_backdrop standalone
+    isolated_bpy = _make_fake_bpy((4, 5, 0), use_v3_attr=True)
+    bd = build_studio_backdrop(isolated_bpy, isolated_bpy.context.scene)
+    assert bd["collection"].name == "Studio_Environment"
+
+
+def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_bpy = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
+    subj_col = fake_bpy.data.collections.new("Subject_Assembly")
+    cam_data = fake_bpy.data.cameras.new("Rig_Camera")
+    cam_data.lens = 50.0
+    cam = fake_bpy.data.objects.new("Rig_Camera", cam_data)
+    fake_bpy.context.scene.camera = cam
+    fake_bpy.data.objects.new("Camera_Target")
+    cutter = fake_bpy.data.objects.new("Cutaway_Cutter")
+
+    # Geometry Nodes object with Blender 4.3+ socket identifier mapping
+    coil_obj = fake_bpy.data.objects.new("Spring_Coil")
+    subj_col.objects.link(coil_obj)
+    geo_mod = coil_obj.modifiers.new("CoilMod", "NODES")
+    geo_mod["Socket_2"] = 0.08
+    geo_mod.node_group = SimpleNamespace(
+        interface=SimpleNamespace(
+            items_tree=[SimpleNamespace(name="Height", identifier="Socket_2")]
+        )
+    )
+
+    # Track interpolation changes on keyframes
+    fcurve_kp = SimpleNamespace(co=(3.0, 1.0), interpolation="BEZIER")
+    fcurve_obj = SimpleNamespace(data_path="location", keyframe_points=[fcurve_kp])
+    coil_obj.animation_data = SimpleNamespace(
+        action=SimpleNamespace(fcurves=[fcurve_obj])
+    )
+
+    # Mock .blend library loading skipping rig objects
+    class _LibCtx:
+        def __init__(self, _filepath: str, link: bool = False) -> None:
+            self.link = link
+            self.data_from = SimpleNamespace(
+                objects=[
+                    "Rig_Camera",
+                    "Studio_Floor",
+                    "Subject_Body",
+                    "Subject_Pin",
+                    "Hidden_Helper_Cutter",
+                ]
+            )
+            self.data_to = SimpleNamespace(objects=[])
+
+        def __enter__(self) -> tuple[Any, Any]:
+            return (self.data_from, self.data_to)
+
+        def __exit__(self, *_args: Any) -> None:
+            for name in self.data_to.objects:
+                obj = fake_bpy.data.objects.new(name)
+                if name == "Hidden_Helper_Cutter":
+                    obj.hide_render = True
+                    obj.hide_viewport = True
+
+    fake_bpy.data.libraries = SimpleNamespace(load=_LibCtx)
+    blend_asset = tmp_path / "assets" / "subject.blend"
+    blend_asset.parent.mkdir(parents=True)
+    blend_asset.write_bytes(b"BLENDER_STUB")
+
+    manifest_path = tmp_path / "shot_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "subject_id": "task4_demo",
+                "fps": 30,
+                "resolution": [1080, 1920],
+                "asset_path": "assets/subject.blend",
+                "shots": [
+                    {
+                        "id": "b1",
+                        "duration_s": 0.2,
+                        "cutaway_plane_pct": 10.0,
+                        "cutaway_plane_pct_end": 90.0,
+                        "plate_loop": True,
+                        "visible_objects": ["Subject_Body", "Spring_Coil"],
+                        "hidden_objects": ["Subject_Pin"],
+                        "camera_track": {
+                            "location_start": [0.1, -0.4, 0.05],
+                            "location_end": [0.2, -0.3, 0.06],
+                            "target_start": [0.0, 0.0, 0.0],
+                            "target_end": [0.02, 0.0, 0.01],
+                            "fov_mm": 35.0,
+                            "fov_mm_end": 42.0,
+                        },
+                        "part_transforms": [
+                            {
+                                "object_name": "Spring_Coil",
+                                "scale_start": [1.0, 1.0, 1.0],
+                                "scale_end": [1.0, 1.0, 0.7],
+                                "keyframes": [
+                                    {
+                                        "t": 0.4,
+                                        "location": [0.0, 0.0, 0.02],
+                                        "interpolation": "LINEAR",
+                                    }
+                                ],
+                            }
+                        ],
+                        "geonodes_params": [
+                            {
+                                "object_name": "Spring_Coil",
+                                "modifier_name": "CoilMod",
+                                "socket_name": "Height",
+                                "value_start": 0.08,
+                                "value_end": 0.04,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "b2",
+                        "duration_s": 0.2,
+                        "cutaway_plane_pct": 50.0,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Validate manifest parsing
+    validated = validate_shot_manifest(
+        json.loads(manifest_path.read_text(encoding="utf-8")), base_dir=tmp_path
+    )
+    assert validated["asset_path"] == "assets/subject.blend"
+    assert validated["shots"][0]["plate_loop"] is True
+
+    # Mock FFmpeg + MediaQA for frame_step=2, cleanup_frames=True, run_plate_qa=True on b1 only
+    mux_cmds: list[list[str]] = []
+    qa_calls: list[tuple[Path, Any]] = []
+
+    monkeypatch.setattr(
+        "scripts.blender_cutaway.render_cutaway_manifest.shutil.which",
+        lambda _: "/usr/bin/ffmpeg",
+    )
+
+    def _fake_subproc(cmd: list[str], **_kw: Any) -> Any:
+        mux_cmds.append(cmd)
+        Path(cmd[-1]).write_bytes(b"MP4_STUB")
+        return SimpleNamespace(returncode=0, stderr="")
+
+    monkeypatch.setattr(
+        "scripts.blender_cutaway.render_cutaway_manifest.subprocess.run", _fake_subproc
+    )
+
+    def _fake_media_qa(path: Path, expect: Any) -> dict[str, Any]:
+        qa_calls.append((path, expect))
+        return {"verdict": "PASS", "failed_ids": []}
+
+    monkeypatch.setattr("persiancraft.pipeline.media_qa.run_media_qa", _fake_media_qa)
+
+    out_dir = tmp_path / "renders_qa"
+    summary_b1 = render_manifest(
+        fake_bpy,
+        manifest_path,
+        output_dir=out_dir,
+        only_shots={"b1"},
+        frame_step=2,
+        render_scale=0.67,
+        eevee_samples=1,
+        cleanup_frames=True,
+        run_plate_qa=True,
+    )
+    assert len(summary_b1["shots"]) == 1
+    assert summary_b1["shots"][0]["rendered_frames"] == 3
+    assert summary_b1["shots"][0]["frame_count"] == 6
+    assert summary_b1["shots"][0]["qa_passed"] is True
+    assert fake_bpy.context.scene.render.resolution_percentage == 67
+    assert fake_bpy.context.scene.eevee.taa_render_samples == 1
+    assert not (out_dir / "b1_frames").exists()  # cleanup_frames deleted dir
+    assert mux_cmds[0][mux_cmds[0].index("-framerate") + 1] == "15"
+    assert mux_cmds[0][mux_cmds[0].index("-r") + 1] == "30"
+    assert qa_calls[0][1].require_audio is False and qa_calls[0][1].target_lufs is None
+
+    # Verify .blend import skipped rig objects & hidden helpers stayed out of Subject_Assembly
+    assert "Subject_Body" in subj_col.objects
+    assert "Subject_Pin" in subj_col.objects
+    assert "Hidden_Helper_Cutter" not in subj_col.objects
+    assert fake_bpy.data.objects["Hidden_Helper_Cutter"].hide_render is True
+    assert "Subject_Body" in fake_bpy.data.objects
+    # Verify visibility isolation + keyframes + geonodes + cutaway sweep + interpolation
+    assert fake_bpy.data.objects["Subject_Pin"].hide_render is True
+    assert math.isclose(cutter.location.y, -0.25 + 0.9 * 0.25)
+    assert ("location", 6) in cutter.keyframes
+    assert fcurve_kp.interpolation == "LINEAR"
+    assert math.isclose(geo_mod["Socket_2"], 0.04)
+    assert ('modifiers["CoilMod"]["Socket_2"]', 6) in coil_obj.keyframes
+    assert ("lens", 6) in getattr(cam_data, "keyframes", []) or math.isclose(cam_data.lens, 42.0)
+
+    # Running b2 restores geonodes baseline & Subject_Pin visibility cleanly
+    summary_b2 = render_manifest(
+        fake_bpy,
+        manifest_path,
+        output_dir=out_dir,
+        only_shots={"b2"},
+        midpoint_only=True,
+    )
+    assert summary_b2["shots"][0]["frame_count"] == 1
+    assert Path(summary_b2["shots"][0]["midpoint_png"]).is_file()
+
+    # Verify QA failure raises RuntimeError
+    monkeypatch.setattr(
+        "persiancraft.pipeline.media_qa.run_media_qa",
+        lambda _p, _e: {"verdict": "FAIL", "failed_ids": ["fps"]},
+    )
+    with pytest.raises(RuntimeError, match="Plate QA failed"):
+        render_manifest(
+            fake_bpy,
+            manifest_path,
+            output_dir=out_dir,
+            only_shots={"b1"},
+            run_plate_qa=True,
+        )
+
+    parsed_render = parse_render_cli_args(
+        [
+            "manifest.json",
+            "--only",
+            "b1,b2",
+            "--frame-step",
+            "2",
+            "--render-scale",
+            "0.67",
+            "--eevee-samples",
+            "1",
+            "--midpoint-only",
+            "--cleanup-frames",
+            "--qa",
+        ]
+    )
+    assert parsed_render.only == "b1,b2"
+    assert parsed_render.frame_step == 2
+    assert math.isclose(parsed_render.render_scale, 0.67)
+    assert parsed_render.eevee_samples == 1
+    assert parsed_render.midpoint_only is True
+    assert parsed_render.cleanup_frames is True
+    assert parsed_render.qa is True
