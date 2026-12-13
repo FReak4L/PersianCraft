@@ -1160,6 +1160,9 @@ def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
             fake_bpy, manifest_path, output_dir=out_dir, only_shots={"b1"}, run_plate_qa=True
         )
 
+    # Verify QA failure leaves existing good plate/anchors untouched (atomic commit on PASS)
+    (out_dir / "b1.mp4").write_bytes(b"GOOD_PREVIOUS_MP4")
+    (out_dir / "b1_anchors.json").write_text('{"good": true}', encoding="utf-8")
     monkeypatch.setattr(
         "persiancraft.pipeline.media_qa.run_media_qa",
         lambda _p, _e: {"verdict": "FAIL", "failed_ids": ["fps"]},
@@ -1172,26 +1175,32 @@ def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
             only_shots={"b1"},
             run_plate_qa=True,
         )
+    assert (out_dir / "b1.mp4").read_bytes() == b"GOOD_PREVIOUS_MP4"
+    assert (out_dir / "b1_anchors.json").read_text(encoding="utf-8") == '{"good": true}'
+    assert not (out_dir / ".b1.tmp.mp4").exists()
 
-    # Verify inactive asset stays hidden even if shot B visible_objects names shot A's object,
-    # and active hidden helper explicitly listed in visible_objects gets linked to Subject_Assembly.
+    # Verify duplicate object names across assets (Body vs Body.001) isolate cleanly by identity,
+    # active hidden helpers get linked when explicitly visible, and rig objects are never linked.
     iso_bpy = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
     iso_subj = iso_bpy.data.collections.new("Subject_Assembly")
     iso_bpy.context.scene.camera = iso_bpy.data.objects.new(
         "Rig_Camera", iso_bpy.data.cameras.new("Rig_Camera")
     )
+    iso_bpy.data.objects.new("Studio_Floor")
     (tmp_path / "m2").mkdir()
     (tmp_path / "m2" / "a.glb").write_bytes(b"a")
     (tmp_path / "m2" / "b.glb").write_bytes(b"b")
 
     def _imp_ab(*, filepath: str) -> None:
         stem = Path(filepath).stem
-        obj = iso_bpy.data.objects.new(f"Asset_{stem}")
-        if stem == "b":
+        if stem == "a":
+            iso_bpy.data.objects.new("Body")
+        else:
+            # Blender appends duplicate name as Body.001 when Body already exists
+            iso_bpy.data.objects.new("Body.001")
             hid = iso_bpy.data.objects.new("Hidden_Active_B")
             hid.hide_render = True
             hid.hide_viewport = True
-            _ = obj
 
     iso_bpy.ops.import_scene = SimpleNamespace(gltf=_imp_ab)
     m2_path = tmp_path / "m2_manifest.json"
@@ -1207,7 +1216,7 @@ def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
                         "id": "s2",
                         "duration_s": 0.1,
                         "asset_path": "m2/b.glb",
-                        "visible_objects": ["Asset_a", "Asset_b", "Hidden_Active_B"],
+                        "visible_objects": ["Body", "Hidden_Active_B", "Studio_Floor"],
                     },
                 ],
             }
@@ -1215,9 +1224,11 @@ def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
         encoding="utf-8",
     )
     render_manifest(iso_bpy, m2_path, output_dir=tmp_path / "m2_out", run_ffmpeg=False)
-    assert iso_bpy.data.objects["Asset_a"].hide_render is True
+    assert iso_bpy.data.objects["Body"].hide_render is True
+    assert iso_bpy.data.objects["Body.001"].hide_render is False
     assert iso_bpy.data.objects["Hidden_Active_B"].hide_render is False
     assert "Hidden_Active_B" in iso_subj.objects
+    assert "Studio_Floor" not in iso_subj.objects
 
     # Verify VIDEO.md non-looping beats compile into tpad-padded non-looping compositor segments
     from persiancraft.providers.director.adapters import MarkdownVideoDirector

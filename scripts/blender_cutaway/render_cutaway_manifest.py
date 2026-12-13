@@ -598,6 +598,10 @@ def _interpolated_cutaway_pct(
     return round(start_pct + (float(raw_end) - start_pct) * t, 4)
 
 
+def _strip_blender_dup_suffix(name: str) -> str:
+    return re.sub(r"\.\d{3}$", "", name)
+
+
 def _apply_keyframes_for_shot(
     bpy_mod: Any,
     shot: Mapping[str, Any],
@@ -606,36 +610,59 @@ def _apply_keyframes_for_shot(
     end_frame: int,
     baselines: dict[str, tuple[Any, ...]] | None = None,
     cam_state: dict[str, Any] | None = None,
-    inactive_object_names: set[str] | None = None,
+    inactive_object_ids: set[int] | None = None,
+    active_asset_objects: list[Any] | None = None,
 ) -> None:
     if baselines is not None and cam_state is not None:
         _reset_and_capture_baselines(bpy_mod, shot, baselines, cam_state)
 
-    blocked = inactive_object_names or set()
+    blocked_ids = inactive_object_ids or set()
+    active_objs = active_asset_objects or []
     visible_objects = [str(x) for x in shot.get("visible_objects", [])]
     hidden_objects = [str(x) for x in shot.get("hidden_objects", [])]
     if visible_objects:
-        vis_set = {name for name in visible_objects if name not in blocked}
+        vis_set = set(visible_objects)
         subject_col = bpy_mod.data.collections.get("Subject_Assembly")
         existing_col = {
             getattr(o, "name", id(o)) for o in _iter_collection_objects(subject_col)
         }
         for obj in _iter_collection_objects(subject_col):
-            is_vis = getattr(obj, "name", "") in vis_set
+            if id(obj) in blocked_ids:
+                obj.hide_render = True
+                obj.hide_viewport = True
+                continue
+            obj_name_str = str(getattr(obj, "name", ""))
+            is_vis = obj_name_str in vis_set or (
+                obj in active_objs and _strip_blender_dup_suffix(obj_name_str) in vis_set
+            )
             obj.hide_render = not is_vis
             obj.hide_viewport = not is_vis
         for obj_name in vis_set:
-            obj = bpy_mod.data.objects.get(obj_name)
-            if obj is not None:
+            matched: list[Any] = [
+                o
+                for o in active_objs
+                if id(o) not in blocked_ids
+                and (
+                    str(getattr(o, "name", "")) == obj_name
+                    or _strip_blender_dup_suffix(str(getattr(o, "name", ""))) == obj_name
+                )
+            ]
+            if not matched:
+                direct = bpy_mod.data.objects.get(obj_name)
+                if direct is not None and id(direct) not in blocked_ids:
+                    matched = [direct]
+            for obj in matched:
                 obj.hide_render = False
                 obj.hide_viewport = False
+                obj_key = str(getattr(obj, "name", ""))
                 if (
                     subject_col is not None
                     and hasattr(subject_col, "objects")
-                    and getattr(obj, "name", id(obj)) not in existing_col
+                    and obj_key not in _RIG_OBJECT_NAMES
+                    and obj_key not in existing_col
                 ):
                     subject_col.objects.link(obj)
-                    existing_col.add(getattr(obj, "name", id(obj)))
+                    existing_col.add(obj_key)
     for obj_name in hidden_objects:
         obj = bpy_mod.data.objects.get(obj_name)
         if obj is not None:
@@ -914,17 +941,19 @@ def render_manifest(
 
         # Toggle per-shot visibility so cached multi-asset imports never render simultaneously,
         # while preserving initial hidden helpers (e.g. cutaway cutters).
-        inactive_obj_names: set[str] = set()
+        inactive_obj_ids: set[int] = set()
+        active_asset_objs: list[Any] = []
         for asset_key, obj_records in imported_asset_objects.items():
             visible = asset_key == active_asset_key
             for obj, init_hide_render, init_hide_viewport in obj_records:
                 if visible:
                     obj.hide_render = init_hide_render
                     obj.hide_viewport = init_hide_viewport
+                    active_asset_objs.append(obj)
                 else:
                     obj.hide_render = True
                     obj.hide_viewport = True
-                    inactive_obj_names.add(str(getattr(obj, "name", "")))
+                    inactive_obj_ids.add(id(obj))
 
         scene.frame_start = start_frame
         scene.frame_end = end_frame
@@ -933,7 +962,8 @@ def render_manifest(
             shot,
             start_frame=start_frame,
             end_frame=end_frame,
-            inactive_object_names=inactive_obj_names,
+            inactive_object_ids=inactive_obj_ids,
+            active_asset_objects=active_asset_objs,
         )
 
         shot_frames_dir = out_root / f"{shot_id}_frames"
@@ -1037,19 +1067,16 @@ def render_manifest(
             )
 
         anchors_json = out_root / f"{shot_id}_anchors.json"
-        anchors_json.write_text(
-            json.dumps(
-                {
-                    "subject_id": manifest["subject_id"],
-                    "shot_id": shot_id,
-                    "fps": fps,
-                    "resolution": [width, height],
-                    "frames": anchor_frames,
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
+        anchors_payload = json.dumps(
+            {
+                "subject_id": manifest["subject_id"],
+                "shot_id": shot_id,
+                "fps": fps,
+                "resolution": [width, height],
+                "frames": anchor_frames,
+            },
+            ensure_ascii=False,
+            indent=2,
         )
 
         plate_mp4 = out_root / f"{shot_id}.mp4"
@@ -1067,46 +1094,60 @@ def render_manifest(
             ffmpeg_bin = shutil.which("ffmpeg")
             if ffmpeg_bin is None:
                 raise RuntimeError("FFmpeg is required to mux rendered PNG sequence into plate MP4")
-            exec_cmd = [ffmpeg_bin, *mux_cmd[1:]]
-            proc = subprocess.run(  # noqa: S603
-                exec_cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=300,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"FFmpeg plate mux failed for '{shot_id}': {proc.stderr.strip()}"
+            staged_mp4 = out_root / f".{shot_id}.tmp.mp4"
+            staged_anchors = out_root / f".{shot_id}_anchors.tmp.json"
+            staged_mux_cmd = [*mux_cmd[:-1], str(staged_mp4)]
+            try:
+                exec_cmd = [ffmpeg_bin, *staged_mux_cmd[1:]]
+                proc = subprocess.run(  # noqa: S603
+                    exec_cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=300,
                 )
-            if run_plate_qa:
-                from persiancraft.pipeline.media_qa import MediaExpectations, run_media_qa
-
-                qa_receipt = run_media_qa(
-                    plate_mp4,
-                    MediaExpectations(
-                        width=width,
-                        height=height,
-                        fps=float(fps),
-                        duration_s=duration_s,
-                        require_audio=False,
-                        target_lufs=None,
-                    ),
-                )
-                qa_passed = qa_receipt.get("verdict") == "PASS"
-                probe_info = qa_receipt.get("probe")
-                has_unexpected_audio = (
-                    isinstance(probe_info, Mapping) and probe_info.get("acodec") is not None
-                )
-                if not qa_passed or has_unexpected_audio:
+                if proc.returncode != 0:
                     raise RuntimeError(
-                        f"Plate QA failed for '{shot_id}': "
-                        f"verdict={qa_receipt.get('verdict')} "
-                        f"failed={qa_receipt.get('failed_ids')} "
-                        f"unexpected_audio={has_unexpected_audio}"
+                        f"FFmpeg plate mux failed for '{shot_id}': {proc.stderr.strip()}"
                     )
+                if run_plate_qa:
+                    from persiancraft.pipeline.media_qa import MediaExpectations, run_media_qa
+
+                    qa_receipt = run_media_qa(
+                        staged_mp4,
+                        MediaExpectations(
+                            width=width,
+                            height=height,
+                            fps=float(fps),
+                            duration_s=duration_s,
+                            require_audio=False,
+                            target_lufs=None,
+                        ),
+                    )
+                    qa_passed = qa_receipt.get("verdict") == "PASS"
+                    probe_info = qa_receipt.get("probe")
+                    has_unexpected_audio = (
+                        isinstance(probe_info, Mapping) and probe_info.get("acodec") is not None
+                    )
+                    if not qa_passed or has_unexpected_audio:
+                        raise RuntimeError(
+                            f"Plate QA failed for '{shot_id}': "
+                            f"verdict={qa_receipt.get('verdict')} "
+                            f"failed={qa_receipt.get('failed_ids')} "
+                            f"unexpected_audio={has_unexpected_audio}"
+                        )
+                staged_anchors.write_text(anchors_payload, encoding="utf-8")
+                staged_mp4.replace(plate_mp4)
+                staged_anchors.replace(anchors_json)
+            finally:
+                if staged_mp4.exists():
+                    staged_mp4.unlink(missing_ok=True)
+                if staged_anchors.exists():
+                    staged_anchors.unlink(missing_ok=True)
             if cleanup_frames:
                 shutil.rmtree(shot_frames_dir, ignore_errors=True)
+        else:
+            anchors_json.write_text(anchors_payload, encoding="utf-8")
 
         shot_entry: dict[str, Any] = {
             "shot_id": shot_id,
