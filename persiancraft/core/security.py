@@ -206,6 +206,11 @@ _SVG_FORBIDDEN_SCHEMES: tuple[str, ...] = (
     "file:",
 )
 
+_SVG_FORBIDDEN_STYLE_RE = re.compile(
+    r"url\s*\(|expression\s*\(|@import|javascript\s*:|\\|/\*",
+    re.IGNORECASE,
+)
+
 
 _PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
 
@@ -1331,13 +1336,6 @@ async def ssrf_safe_fetch(
         raise
 
 
-def has_spoofed_line_breaks(text: str) -> bool:
-    """Return True if text contains Unicode UTS #55 line-break spoofing characters."""
-    if not isinstance(text, str):
-        raise SecurityViolationError("Text must be a string")
-    return any(ord(ch) in LINE_BREAK_SPOOF_CODEPOINTS for ch in text)
-
-
 def reject_line_break_spoofing(
     text: str,
     *,
@@ -1510,9 +1508,17 @@ def _detect_magic_format(data: bytes) -> tuple[str, str] | None:
         return ("wav", "audio/wav")
     if data.startswith(b"fLaC"):
         return ("flac", "audio/flac")
-    if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+    if data.startswith(b"ID3") or (
+        len(data) >= 3
+        and data[0] == 0xFF
+        and (data[1] & 0xE0) == 0xE0
+        and (data[1] & 0x18) != 0x08
+        and (data[1] & 0x06) == 0x02
+        and (data[2] & 0xF0) != 0xF0
+        and (data[2] & 0x0C) != 0x0C
+    ):
         return ("mp3", "audio/mpeg")
-    if len(data) >= 12 and data[4:8] == b"ftyp":
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in _ISOBMFF_ALLOWED_BRANDS:
         return ("mp4", "video/mp4")
 
     # SVG detection: UTF-8 text containing an <svg root element
@@ -1575,6 +1581,10 @@ def _validate_svg_payload(data: bytes) -> None:
                         f"Unsafe SVG rejected: attribute '{attr_local}' contains "
                         f"forbidden URI scheme '{scheme}'"
                     )
+            if attr_local == "style" and _SVG_FORBIDDEN_STYLE_RE.search(unescaped):
+                raise SecurityViolationError(
+                    "Unsafe SVG rejected: inline style contains forbidden CSS construct"
+                )
 
 
 def validate_upload_bytes(
@@ -1592,7 +1602,7 @@ def validate_upload_bytes(
         or "/" in filename
         or "\\" in filename
         or "\x00" in filename
-        or filename.startswith(".")
+        or filename.strip().startswith(".")
     ):
         raise SecurityViolationError(f"Unsafe filename rejected: '{filename}'")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import functools
 import os
 import re
@@ -47,6 +48,7 @@ _PROJECT_MUTATION_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
         ("PUT", "/api/v1/projects/{project_id}"),
         ("DELETE", "/api/v1/projects/{project_id}"),
         ("POST", "/api/v1/projects/persian-preview"),
+        ("POST", "/api/v1/projects/{project_id}/assets/upload"),
         ("POST", "/api/v1/projects/{project_id}/compose"),
         ("POST", "/api/v1/projects/{project_id}/export-plan"),
         ("POST", "/api/v1/projects/{project_id}/lint"),
@@ -130,7 +132,7 @@ def test_openapi_schema_loads_via_schemathesis_asgi(tmp_path: Path) -> None:
     app = create_app(_build_isolated_settings(tmp_path))
     schema = schemathesis.openapi.from_asgi("/openapi.json", app)
     ops = _collect_operations(schema)
-    assert len(ops) >= 45
+    assert len(ops) >= 40
     paths = {op.path for op in ops}
     op_pairs = {(op.method.upper(), op.path) for op in ops}
     assert "/api/v1/health" in paths
@@ -185,7 +187,7 @@ def test_openapi_contract_fuzz_zero_500_and_valid_json(tmp_path: Path) -> None:
 
             _make_property_test(operation, strategy)()
 
-        assert fuzzed_ops >= 45
+        assert fuzzed_ops >= 40
         assert _VIDEO_PROVIDER_OPERATIONS.issubset(fuzzed_pairs), (
             f"Video-providers routes not fuzzed: {_VIDEO_PROVIDER_OPERATIONS - fuzzed_pairs}"
         )
@@ -445,6 +447,15 @@ def test_openapi_csrf_returns_403_without_valid_token_and_allows_valid_token(
                 headers=valid_headers,
             )
             assert preview_resp.status_code == 200, preview_resp.text
+
+            png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16).decode("ascii")
+            upload_resp = client.post(
+                "/api/v1/projects/csrf_proj/assets/upload",
+                json={"filename": "thumb.png", "content_b64": png_b64},
+                headers=valid_headers,
+            )
+            assert upload_resp.status_code == 200, upload_resp.text
+            assert upload_resp.json()["mime_type"] == "image/png"
 
             del_resp = client.delete("/api/v1/projects/csrf_proj", headers=valid_headers)
             assert del_resp.status_code == 200, del_resp.text

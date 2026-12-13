@@ -175,7 +175,7 @@ python3 -c "import secrets; print(secrets.token_hex(32))"
 Run the API server locally (loopback only, structured JSON logs enabled on startup):
 
 ```bash
-.venv/bin/uvicorn persiancraft.api.app:app --host 127.0.0.1 --port 8765 --workers 1
+.venv/bin/uvicorn persiancraft.api.app:create_app --factory --host 127.0.0.1 --port 8765 --workers 1
 ```
 
 Inspect CLI commands, generate a zero-credit `3x2` contact sheet, or scrape loopback metrics:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import logging
 import math
@@ -28,7 +29,6 @@ from persiancraft.api.routers import (
     brand_kits,
     campaigns,
     health,
-    hooks,
     jobs,
     projects,
     video_providers,
@@ -36,7 +36,13 @@ from persiancraft.api.routers import (
 from persiancraft.api.routers import (
     plugins as plugins_router,
 )
-from persiancraft.core.container import StudioContainer, build_container
+from persiancraft.core.container import (
+    MissingProjectReferenceError,
+    ProjectNotFoundError,
+    StudioContainer,
+    build_container,
+)
+from persiancraft.core.ledger import CreditGovernorError, QuotaCapExceededError
 from persiancraft.core.observability import (
     MetricsRegistry,
     bind_log_context,
@@ -46,7 +52,7 @@ from persiancraft.core.observability import (
     is_loopback_request_allowed,
     validate_or_generate_request_id,
 )
-from persiancraft.core.security import redact_secrets, redact_value
+from persiancraft.core.security import SecurityViolationError, redact_secrets, redact_value
 from persiancraft.core.settings import Settings
 from persiancraft.providers.video_gen.resilience import CircuitBreakerOpenError
 from persiancraft.web import INDEX_HTML, STATIC_DIR
@@ -59,27 +65,70 @@ def _resolve_static_dir() -> Path:
     return STATIC_DIR
 
 
+async def _run_cas_gc(container: StudioContainer) -> None:
+    """Invoke audio CAS GC off-loop, passing unpin_hook_after_days=30 when supported."""
+    gc_unreferenced = getattr(container.cas, "gc_unreferenced", None)
+    if not callable(gc_unreferenced):
+        return
+    try:
+        sig = inspect.signature(gc_unreferenced)
+        supports_unpin = "unpin_hook_after_days" in sig.parameters or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        supports_unpin = False
+    if supports_unpin:
+        await asyncio.to_thread(gc_unreferenced, unpin_hook_after_days=30)
+    else:
+        await asyncio.to_thread(gc_unreferenced)
+
+
 async def _run_maintenance_tick(container: StudioContainer) -> None:
-    """Run one non-blocking maintenance cycle (WAL checkpoint + ledger reconciliation)."""
+    """Run one non-blocking maintenance cycle (CAS/video CAS GC, log prune, reconcile, WAL)."""
+    shutdown_evt = getattr(container, "shutdown_event", None)
+    shutting_down = shutdown_evt is not None and shutdown_evt.is_set()
+
+    if not shutting_down:
+        await _run_cas_gc(container)
+
+        should_gc_video_cas = bool(getattr(container, "has_video_cas", False))
+        if not should_gc_video_cas:
+            resolved_vcas_dir = getattr(container.settings, "resolved_video_cas_dir", None)
+            if callable(resolved_vcas_dir):
+                video_cas_dir: Any = resolved_vcas_dir()
+                is_dir_fn = getattr(video_cas_dir, "is_dir", None)
+                if callable(is_dir_fn):
+                    should_gc_video_cas = bool(await asyncio.to_thread(is_dir_fn))
+        if should_gc_video_cas:
+            gc_video_cas = getattr(container.video_cas, "gc_lru_ttl", None)
+            if callable(gc_video_cas):
+                await asyncio.to_thread(gc_video_cas)
+
+        prune_old_logs = getattr(container.db, "prune_old_logs", None)
+        if callable(prune_old_logs):
+            await asyncio.to_thread(prune_old_logs)
+
+        reconcile_stale = getattr(container.ledger, "reconcile_stale_reservations", None)
+        reconcile_unknown = getattr(container.ledger, "reconcile_unknown_outcomes", None)
+        if callable(reconcile_stale) or callable(reconcile_unknown):
+
+            def _reconcile_all() -> None:
+                if callable(reconcile_stale):
+                    reconcile_stale()
+                if callable(reconcile_unknown):
+                    reconcile_unknown()
+
+            executor = getattr(container, "_videogen_db_executor", None)
+            with contextlib.suppress(RuntimeError):
+                if executor is not None:
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(executor, _reconcile_all)
+                else:
+                    await asyncio.to_thread(_reconcile_all)
+
     wal_checkpoint = getattr(container.db, "wal_checkpoint", None)
     if callable(wal_checkpoint):
         await asyncio.to_thread(wal_checkpoint, "PASSIVE")
-    reconcile_stale = getattr(container.ledger, "reconcile_stale_reservations", None)
-    reconcile_unknown = getattr(container.ledger, "reconcile_unknown_outcomes", None)
-    shutdown_evt = getattr(container, "shutdown_event", None)
-    if (callable(reconcile_stale) or callable(reconcile_unknown)) and not (
-        shutdown_evt is not None and shutdown_evt.is_set()
-    ):
-
-        def _reconcile_all() -> None:
-            if callable(reconcile_stale):
-                reconcile_stale()
-            if callable(reconcile_unknown):
-                reconcile_unknown()
-
-        loop = asyncio.get_running_loop()
-        with contextlib.suppress(RuntimeError):
-            await loop.run_in_executor(container.videogen_db_executor, _reconcile_all)
 
 
 _DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
@@ -235,7 +284,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ensure_structured_logging()
         container = build_container(cfg)
         app.state.container = container
-        await asyncio.to_thread(container.cas.gc_unreferenced)
+        await _run_cas_gc(container)
 
         async def _periodic_maintenance() -> None:
             interval_s = max(5.0, float(getattr(cfg, "maintenance_interval_seconds", 300.0)))
@@ -244,7 +293,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 try:
                     await _run_maintenance_tick(container)
                 except Exception:  # pragma: no cover - defensive background isolation
-                    logger.warning("Periodic WAL maintenance tick failed", exc_info=True)
+                    logger.warning("Periodic maintenance tick failed", exc_info=True)
 
         maintenance_task = asyncio.create_task(
             _periodic_maintenance(),
@@ -260,7 +309,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             wal_checkpoint = getattr(container.db, "wal_checkpoint", None)
             if callable(wal_checkpoint):
                 with contextlib.suppress(Exception):
-                    await asyncio.to_thread(wal_checkpoint)
+                    await asyncio.to_thread(wal_checkpoint, "TRUNCATE")
             await container.aclose()
 
     is_prod = cfg.env == "production"
@@ -277,6 +326,59 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.metrics = MetricsRegistry()
 
     app.add_exception_handler(CodedHTTPException, coded_http_exception_handler)
+
+    @app.exception_handler(SecurityViolationError)
+    async def security_violation_handler(
+        request: Request,
+        exc: SecurityViolationError,
+    ) -> Response:
+        req_id, headers = _error_response_headers(request)
+        detail = redact_secrets(str(exc)) or "Security validation failed"
+        return JSONResponse(
+            status_code=400,
+            content={"detail": detail, "request_id": req_id},
+            headers=headers,
+        )
+
+    @app.exception_handler(ProjectNotFoundError)
+    async def project_not_found_handler(
+        request: Request,
+        exc: ProjectNotFoundError,
+    ) -> Response:
+        req_id, headers = _error_response_headers(request)
+        detail = redact_secrets(str(exc)) or "Project not found"
+        return JSONResponse(
+            status_code=404,
+            content={"detail": detail, "request_id": req_id},
+            headers=headers,
+        )
+
+    @app.exception_handler(MissingProjectReferenceError)
+    async def missing_project_reference_handler(
+        request: Request,
+        exc: MissingProjectReferenceError,
+    ) -> Response:
+        req_id, headers = _error_response_headers(request)
+        detail = redact_secrets(str(exc)) or "Referenced project resource not found"
+        return JSONResponse(
+            status_code=422,
+            content={"detail": detail, "request_id": req_id},
+            headers=headers,
+        )
+
+    @app.exception_handler(CreditGovernorError)
+    async def credit_governor_error_handler(
+        request: Request,
+        exc: CreditGovernorError,
+    ) -> Response:
+        status_code = 429 if isinstance(exc, QuotaCapExceededError) else 402
+        req_id, headers = _error_response_headers(request)
+        detail = redact_secrets(str(exc)) or "Credit governor rejected request"
+        return JSONResponse(
+            status_code=status_code,
+            content={"detail": detail, "request_id": req_id},
+            headers=headers,
+        )
 
     @app.exception_handler(CircuitBreakerOpenError)
     async def circuit_breaker_open_handler(
@@ -361,10 +463,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(campaigns.router)
     app.include_router(projects.router)
     app.include_router(audio.router)
-    app.include_router(hooks.router)
     app.include_router(jobs.router)
     app.include_router(video_providers.router)
     return app
-
-
-app = create_app()

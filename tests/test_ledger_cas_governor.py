@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import io
+import json
+import math
 import os
+import shutil
 import sqlite3
+import struct
 import time
+import wave
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -170,10 +176,6 @@ def test_database_wal_migrations_crud_and_online_backup(tmp_path: Path) -> None:
 
     db.upsert_pron_entry("Claude", "alias", "کلود", lang="fa")
     assert db.get_pron_entry("Claude")["replacement"] == "کلود"
-
-    snap = db.add_analytics_snapshot("p1", "youtube_shorts", viewed_vs_swiped_pct=78.5)
-    assert snap["platform"] == "youtube_shorts"
-    assert len(db.list_analytics_snapshots("p1")) == 1
 
     db.set_flag("maintenance", {"enabled": False})
     assert db.get_flag("maintenance") == {"enabled": False}
@@ -596,6 +598,219 @@ def test_cas_gc_unreferenced_atomic_delete_before_unlink(tmp_path: Path) -> None
     assert not meta_path.exists()
 
 
+def _make_sine_wav_bytes(
+    *, sample_rate: int = 24000, duration_s: float = 0.5
+) -> tuple[bytes, bytes]:
+    n_samples = int(sample_rate * duration_s)
+    samples = [
+        int(14000 * math.sin(2.0 * math.pi * 440.0 * i / sample_rate))
+        for i in range(n_samples)
+    ]
+    pcm_bytes = struct.pack(f"<{n_samples}h", *samples)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue(), pcm_bytes
+
+
+def test_wave2_cas_flac_compression_for_wav_and_pcm_preserves_other_blobs(tmp_path: Path) -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+
+    from persiancraft.core.cas import encode_audio_to_flac_bytes
+
+    wav_bytes, pcm_bytes = _make_sine_wav_bytes(sample_rate=24000, duration_s=0.5)
+    assert wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE"
+
+    # Direct encoder compresses WAV and raw pcm_24000 to genuine lossless RFC 9639 FLAC
+    wav_enc = encode_audio_to_flac_bytes(wav_bytes)
+    assert wav_enc is not None
+    flac_from_wav, ext_w = wav_enc
+    assert ext_w == "flac"
+    assert flac_from_wav.startswith(b"fLaC")
+    assert len(flac_from_wav) < len(wav_bytes)
+
+    pcm_enc = encode_audio_to_flac_bytes(pcm_bytes, output_format="pcm_24000")
+    assert pcm_enc is not None
+    flac_from_pcm, ext_p = pcm_enc
+    assert ext_p == "flac"
+    assert flac_from_pcm.startswith(b"fLaC")
+    assert len(flac_from_pcm) < len(pcm_bytes)
+
+    # Already-FLAC, MP3, Opus, and synthetic test bytes return None (unmodified)
+    assert encode_audio_to_flac_bytes(flac_from_wav) is None
+    assert encode_audio_to_flac_bytes(b"fLaC_synthetic_stub") is None
+    assert encode_audio_to_flac_bytes(b"ID3\x04\x00" + b"\x00" * 64) is None
+    assert encode_audio_to_flac_bytes(b"OggS" + b"\x00" * 64) is None
+    assert encode_audio_to_flac_bytes(b"A" * 100) is None
+
+    db = Database(tmp_path / "data" / "flac_cas.db")
+    try:
+        cas = ContentAddressableStore(tmp_path / "assets" / "audio_cas", db)
+
+        # 1. put_atomic auto-compresses genuine RIFF/WAVE -> .flac
+        from persiancraft.providers.aligner.adapters import _flac_duration_ms
+
+        k_wav = "1" * 64
+        e_wav = cas.put_atomic(
+            k_wav,
+            wav_bytes,
+            {"words": []},
+            {"provider": "tiny_ava_v2"},
+            ext="wav",
+            pinned=True,
+        )
+        assert e_wav["audio_path"].suffix == ".flac"
+        assert e_wav["audio_path"].read_bytes().startswith(b"fLaC")
+        assert _flac_duration_ms(e_wav["audio_path"].read_bytes()[:42]) == 500
+        assert e_wav["size_bytes"] < len(wav_bytes)
+        assert e_wav["meta"]["ext"] == "flac"
+        assert e_wav["meta"]["original_ext"] == "wav"
+        assert e_wav["meta"]["flac_compressed"] is True
+
+        # 2. put_atomic auto-compresses raw pcm_24000 -> .flac
+        k_pcm = "2" * 64
+        e_pcm = cas.put_atomic(
+            k_pcm,
+            pcm_bytes,
+            {"words": []},
+            {"provider": "elevenlabs_rest", "output_format": "pcm_24000"},
+            ext="pcm",
+            pinned=False,
+        )
+        assert e_pcm["audio_path"].suffix == ".flac"
+        assert e_pcm["audio_path"].read_bytes().startswith(b"fLaC")
+        assert _flac_duration_ms(e_pcm["audio_path"].read_bytes()[:42]) == 500
+        assert e_pcm["meta"]["original_ext"] == "pcm"
+        assert e_pcm["meta"]["flac_compressed"] is True
+
+        # 3. auto_flac=False stores raw WAV untouched
+        k_raw = "3" * 64
+        e_raw = cas.put_atomic(
+            k_raw,
+            wav_bytes,
+            {"words": []},
+            {"provider": "tiny_ava_v2"},
+            ext="wav",
+            pinned=False,
+            auto_flac=False,
+        )
+        assert e_raw["audio_path"].suffix == ".wav"
+        assert e_raw["audio_path"].read_bytes() == wav_bytes
+        assert "flac_compressed" not in e_raw["meta"]
+
+        # 4. Synthetic and MP3 payloads pass through unchanged
+        k_syn = "4" * 64
+        e_syn = cas.put_atomic(k_syn, b"A" * 100, {}, {}, ext="wav", pinned=False)
+        assert e_syn["audio_path"].suffix == ".wav"
+        assert e_syn["audio_path"].read_bytes() == b"A" * 100
+
+        k_mp3 = "5" * 64
+        mp3_stub = b"ID3\x04\x00" + b"\x01" * 64
+        e_mp3 = cas.put_atomic(k_mp3, mp3_stub, {}, {}, ext="mp3", pinned=False)
+        assert e_mp3["audio_path"].suffix == ".mp3"
+        assert e_mp3["audio_path"].read_bytes() == mp3_stub
+    finally:
+        db.close_all()
+
+
+def test_wave2_cas_gc_unpin_hook_after_days(tmp_path: Path) -> None:
+    db = Database(tmp_path / "data" / "hook_ttl.db")
+    try:
+        cas = ContentAddressableStore(tmp_path / "assets" / "audio_cas", db)
+        k_hook_old = "a1" * 32
+        k_hook_recent = "b2" * 32
+        k_body_old = "c3" * 32
+
+        cas.put_atomic(k_hook_old, b"fLaC_hook_old", {}, {}, ext="flac", pinned=True)
+        cas.put_atomic(k_hook_recent, b"fLaC_hook_recent", {}, {}, ext="flac", pinned=True)
+        cas.put_atomic(k_body_old, b"fLaC_body_old", {}, {}, ext="flac", pinned=False, ref_count=0)
+
+        old_40d = (datetime.now(UTC) - timedelta(days=40)).isoformat()
+        old_10d = (datetime.now(UTC) - timedelta(days=10)).isoformat()
+        with db.transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE media_blobs SET last_used_at = ? WHERE sha256 IN (?, ?)",
+                (old_40d, k_hook_old, k_body_old),
+            )
+            conn.execute(
+                "UPDATE media_blobs SET last_used_at = ? WHERE sha256 = ?",
+                (old_10d, k_hook_recent),
+            )
+
+        # Default unpin_hook_after_days=None NEVER deletes pinned hooks
+        assert cas.gc_unreferenced(max_age_days=7) == 1
+        assert cas.has(k_body_old) is False
+        assert cas.has(k_hook_old) is True
+        assert cas.has(k_hook_recent) is True
+
+        # With unpin_hook_after_days=30, 40d-old hook is unpinned & evicted; 10d-old stays pinned
+        assert cas.gc_unreferenced(max_age_days=7, unpin_hook_after_days=30) == 1
+        assert cas.has(k_hook_old) is False
+        assert cas.has(k_hook_recent) is True
+        recent_blob = db.get_media_blob(k_hook_recent)
+        assert recent_blob is not None and int(recent_blob["pinned"]) == 1
+
+        with pytest.raises(ValueError, match="unpin_hook_after_days"):
+            cas.gc_unreferenced(max_age_days=7, unpin_hook_after_days=-1)
+    finally:
+        db.close_all()
+
+
+def test_wave2_r2a_cas_pcm_ff_samples_flac_fallback_and_gc_bool_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("ffmpeg not installed")
+
+    import persiancraft.core.cas as cas_mod
+    from persiancraft.providers.aligner.adapters import _flac_duration_ms
+
+    # Raw s16le PCM starting with -1 (0xFFFF) MUST NOT be misclassified as MP3 sync
+    pcm_neg_ones = struct.pack("<12000h", *([-1] * 12000))
+    assert pcm_neg_ones[:2] == b"\xff\xff"
+    encoded = cas_mod.encode_audio_to_flac_bytes(pcm_neg_ones, output_format="pcm_24000")
+    assert encoded is not None
+    flac_bytes, flac_ext = encoded
+    assert flac_ext == "flac"
+    assert flac_bytes.startswith(b"fLaC")
+    assert _flac_duration_ms(flac_bytes[:42]) == 500
+
+    db = Database(tmp_path / "data" / "r2a_cas.db")
+    try:
+        cas = ContentAddressableStore(tmp_path / "assets" / "audio_cas", db)
+
+        # put_atomic with ext="flac" receiving raw pcm_* when encoder returns None -> .pcm fallback
+        monkeypatch.setattr(cas_mod, "encode_audio_to_flac_bytes", lambda *_a, **_kw: None)
+        k_fallback = "f" * 64
+        entry = cas.put_atomic(
+            k_fallback,
+            pcm_neg_ones,
+            {"words": []},
+            {"provider": "elevenlabs_rest", "output_format": "pcm_24000"},
+            ext="flac",
+            pinned=False,
+        )
+        assert entry["audio_path"].suffix == ".pcm"
+        assert entry["meta"]["ext"] == "pcm"
+        assert entry["audio_path"].read_bytes() == pcm_neg_ones
+
+        # gc_unreferenced rejects bool for max_age_days and max_total_bytes
+        for bad_bool in (True, False):
+            with pytest.raises(ValueError, match="max_age_days"):
+                cas.gc_unreferenced(max_age_days=bad_bool)
+            with pytest.raises(ValueError, match="max_total_bytes"):
+                cas.gc_unreferenced(max_age_days=7, max_total_bytes=bad_bool)
+            with pytest.raises(ValueError, match="unpin_hook_after_days"):
+                cas.gc_unreferenced(max_age_days=7, unpin_hook_after_days=bad_bool)
+    finally:
+        db.close_all()
+
+
 # ----------------------------------------------------------------------
 # ResourceGovernor tests
 # ----------------------------------------------------------------------
@@ -712,14 +927,14 @@ async def test_governor_heavy_lock_evicts_warm_cache_serializes_and_resumes(
         assert snap.free_disk_gib == 15.0
 
     # Write-ahead job step persistence survives restart
-    gov.record_job_step(
+    db.upsert_job_step(
         job_id="job_42",
         step_key="audio_block_0",
         stage="CAS_COMMITTED",
         idempotency_key="job_42:audio_block_0:v1",
         payload={"cache_key": "abc123", "credits": 45},
     )
-    gov.record_job_step(
+    db.upsert_job_step(
         job_id="job_42",
         step_key="render_final",
         stage="RENDERED",
@@ -727,9 +942,18 @@ async def test_governor_heavy_lock_evicts_warm_cache_serializes_and_resumes(
         payload={"output": "out.mp4"},
     )
 
-    # Simulate process restart with new Database + ResourceGovernor instances
-    gov_restarted = ResourceGovernor(settings, Database(settings.resolved_db_path()))
-    completed = gov_restarted.get_completed_steps("job_42")
-    assert set(completed.keys()) == {"audio_block_0", "render_final"}
-    assert completed["audio_block_0"]["stage"] == "CAS_COMMITTED"
-    assert completed["audio_block_0"]["payload"]["credits"] == 45
+    # Simulate process restart with a new Database instance
+    db_restarted = Database(settings.resolved_db_path())
+    try:
+        completed = {
+            str(row["step_key"]): {
+                **row,
+                "payload": json.loads(row["payload_json"]) if row["payload_json"] else None,
+            }
+            for row in db_restarted.get_job_steps("job_42")
+        }
+        assert set(completed.keys()) == {"audio_block_0", "render_final"}
+        assert completed["audio_block_0"]["stage"] == "CAS_COMMITTED"
+        assert completed["audio_block_0"]["payload"]["credits"] == 45
+    finally:
+        db_restarted.close_all()

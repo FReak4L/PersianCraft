@@ -129,7 +129,8 @@ def test_sqlite_thread_local_reuse_pragmas_indexes_and_close_all(tmp_path: Path)
             assert int(conn1.execute("PRAGMA foreign_keys;").fetchone()[0]) == 1
             assert int(conn1.execute("PRAGMA busy_timeout;").fetchone()[0]) == 5000
             assert int(conn1.execute("PRAGMA journal_size_limit;").fetchone()[0]) == 67108864
-            assert int(conn1.execute("PRAGMA cache_size;").fetchone()[0]) == -16000
+            assert int(conn1.execute("PRAGMA cache_size;").fetchone()[0]) == -8000
+            assert int(conn1.execute("PRAGMA mmap_size;").fetchone()[0]) == 33_554_432
             assert int(conn1.execute("PRAGMA temp_store;").fetchone()[0]) == 2  # MEMORY
             assert str(conn1.execute("PRAGMA journal_mode;").fetchone()[0]).lower() == "wal"
 
@@ -281,15 +282,15 @@ def test_sqlite_chunked_backup_partial_cleanup_wal_checkpoint_and_prune(
 
         # Partial backup file MUST be unlinked if src_conn.backup() raises.
         broken_target = tmp_path / "backups" / "partial_should_be_removed.db"
-        real_connect = db.connect
+        real_open_backup = db._open_backup_source_conn
 
         class _FailingBackupConn:
             def __init__(self, inner: sqlite3.Connection) -> None:
                 self._inner = inner
 
             def backup(self, dst: sqlite3.Connection, **kwargs: Any) -> None:
-                assert kwargs.get("pages") == 100
-                assert kwargs.get("sleep") == 0.05
+                assert kwargs.get("pages") == 250
+                assert kwargs.get("sleep") == 0.01
                 dst.execute("CREATE TABLE partial_marker(x INT)")
                 dst.commit()
                 raise sqlite3.OperationalError("simulated disk full during backup")
@@ -297,11 +298,15 @@ def test_sqlite_chunked_backup_partial_cleanup_wal_checkpoint_and_prune(
             def close(self) -> None:
                 self._inner.close()
 
-        monkeypatch.setattr(db, "connect", lambda: _FailingBackupConn(real_connect()))
+        monkeypatch.setattr(
+            db,
+            "_open_backup_source_conn",
+            lambda: _FailingBackupConn(real_open_backup()),
+        )
         with pytest.raises(sqlite3.OperationalError, match="simulated disk full"):
             db.backup_to(broken_target)
         assert not broken_target.exists()
-        monkeypatch.setattr(db, "connect", real_connect)
+        monkeypatch.setattr(db, "_open_backup_source_conn", real_open_backup)
 
         # wal_checkpoint default PASSIVE + allowlist validation
         busy, _log, _ckpt = db.wal_checkpoint()
@@ -824,3 +829,225 @@ def test_safe_zone_lru_cache_linter_g2p_reuse_and_persian_orphan_parity(
     assert f"خانهٔ{NBSP}بزرگ" in bound
     assert f"در{NBSP}تهران" in bound
     assert f"کرد.{NBSP}" not in bound
+
+
+# ----------------------------------------------------------------------
+# 7. Wave 2: Profile-Aware SQLite Pragmas, Chunked Prune & Ephemeral Backup
+# ----------------------------------------------------------------------
+def test_wave2_sqlite_profile_cache_and_mmap_sizes(tmp_path: Path) -> None:
+    db_4g = Database(tmp_path / "p4g.db", runtime_profile="4gb_safe")
+    db_6g = Database(tmp_path / "p6g.db", runtime_profile="6gb_studio")
+    db_default = Database(tmp_path / "pdef.db")
+    try:
+        with db_4g.read_connection() as conn4:
+            assert int(conn4.execute("PRAGMA cache_size;").fetchone()[0]) == -4000
+            assert int(conn4.execute("PRAGMA mmap_size;").fetchone()[0]) == 16_777_216
+        with db_6g.read_connection() as conn6:
+            assert int(conn6.execute("PRAGMA cache_size;").fetchone()[0]) == -8000
+            assert int(conn6.execute("PRAGMA mmap_size;").fetchone()[0]) == 33_554_432
+        with db_default.read_connection() as connd:
+            assert int(connd.execute("PRAGMA cache_size;").fetchone()[0]) == -8000
+            assert int(connd.execute("PRAGMA mmap_size;").fetchone()[0]) == 33_554_432
+    finally:
+        db_4g.close_all()
+        db_6g.close_all()
+        db_default.close_all()
+
+
+def test_wave2_prune_old_logs_chunked_batches_and_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "chunked_prune.db")
+    try:
+        old_ts = (datetime.now(UTC) - timedelta(days=45)).isoformat()
+        recent_ts = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+        with db.transaction(immediate=True) as conn:
+            for i in range(12):
+                conn.execute(
+                    "INSERT INTO audit_log(actor, action, target, detail_json, created_at) "
+                    "VALUES (?, ?, ?, NULL, ?)",
+                    ("sys", f"old_{i}", f"t_{i}", old_ts),
+                )
+            for i in range(3):
+                conn.execute(
+                    "INSERT INTO audit_log(actor, action, target, detail_json, created_at) "
+                    "VALUES (?, ?, ?, NULL, ?)",
+                    ("sys", f"recent_{i}", f"r_{i}", recent_ts),
+                )
+
+        # Track number of separate immediate transactions invoked during chunked pruning
+        tx_count = 0
+        orig_tx = db.transaction
+
+        def _counting_tx(*, immediate: bool = False) -> Any:
+            nonlocal tx_count
+            if immediate:
+                tx_count += 1
+            return orig_tx(immediate=immediate)
+
+        monkeypatch.setattr(db, "transaction", _counting_tx)
+
+        # 12 old rows with batch_size=5 -> 3 chunks (5, 5, 2)
+        deleted = db.prune_old_logs(retention_days=30, batch_size=5)
+        assert deleted == 12
+        assert tx_count == 3
+
+        remaining = db.list_audit_logs(limit=20)
+        assert len(remaining) == 3
+        assert all(str(r["action"]).startswith("recent_") for r in remaining)
+
+        # Exact multiple boundary: 4 rows with batch_size=2 -> 3 chunks (2, 2, 0)
+        with orig_tx(immediate=True) as conn:
+            for i in range(4):
+                conn.execute(
+                    "INSERT INTO audit_log(actor, action, target, detail_json, created_at) "
+                    "VALUES (?, ?, ?, NULL, ?)",
+                    ("sys", f"old_exact_{i}", f"e_{i}", old_ts),
+                )
+        tx_count = 0
+        assert db.prune_old_logs(retention_days=30, batch_size=2) == 4
+        assert tx_count == 3
+
+        for bad_batch in (0, -5, True, False):
+            with pytest.raises(ValueError, match="batch_size"):
+                db.prune_old_logs(retention_days=30, batch_size=bad_batch)  # type: ignore[arg-type]
+    finally:
+        db.close_all()
+
+
+def test_wave2_ephemeral_backup_to_avoids_connect_and_uses_minimal_pragmas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "ephemeral_bak.db", runtime_profile="6gb_studio")
+    try:
+        db.upsert_project("p_eph", "Ephemeral Backup", "DRAFT", '{"id":"p_eph"}')
+
+        # backup_to must NOT call self.connect()
+        def _forbid_connect() -> sqlite3.Connection:
+            raise AssertionError("backup_to must use an ephemeral source connection, not connect()")
+
+        monkeypatch.setattr(db, "connect", _forbid_connect)
+
+        # Spy on ephemeral source connection pragmas & default backup kwargs
+        observed: dict[str, Any] = {}
+        orig_sqlite_connect = sqlite3.connect
+
+        def _spy_connect(database: Any, *args: Any, **kwargs: Any) -> sqlite3.Connection:
+            conn = orig_sqlite_connect(database, *args, **kwargs)
+            if str(database) == str(db.db_path):
+                observed["src_conn"] = conn
+            return conn
+
+        monkeypatch.setattr(sqlite3, "connect", _spy_connect)
+        target = tmp_path / "backups" / "ephemeral_out.db"
+        out = db.backup_to(target)
+        assert out == target
+        assert target.is_file()
+        assert "src_conn" in observed
+
+        # Verify ephemeral source connection was closed after backup
+        with pytest.raises(sqlite3.ProgrammingError):
+            _ = observed["src_conn"].in_transaction
+
+        # Inspect pragmas via _open_backup_source_conn directly
+        eph_conn = db._open_backup_source_conn()
+        try:
+            assert int(eph_conn.execute("PRAGMA busy_timeout;").fetchone()[0]) == 5000
+            assert int(eph_conn.execute("PRAGMA cache_size;").fetchone()[0]) == -1000
+            assert int(eph_conn.execute("PRAGMA mmap_size;").fetchone()[0]) == 0
+        finally:
+            eph_conn.close()
+
+        # Verify copied DB contents
+        verify_conn = orig_sqlite_connect(str(target))
+        try:
+            row = verify_conn.execute("SELECT title FROM projects WHERE id = 'p_eph'").fetchone()
+            assert row is not None and row[0] == "Ephemeral Backup"
+        finally:
+            verify_conn.close()
+
+        # Dead methods removed in Wave 2
+        for dead in (
+            "_get_thread_conn",
+            "delete_media_blob",
+            "add_analytics_snapshot",
+            "list_analytics_snapshots",
+        ):
+            assert not hasattr(db, dead)
+    finally:
+        db.close_all()
+
+
+def test_wave2_r2a_db_connect_read_only_and_backup_base_exception_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. connect(read_only=True) on a missing DB raises OperationalError and NEVER creates the file
+    missing_path = tmp_path / "missing_dir" / "does_not_exist.db"
+    missing_db = Database.__new__(Database)
+    missing_db.db_path = missing_path
+    with pytest.raises(sqlite3.OperationalError):
+        missing_db.connect(read_only=True)
+    assert not missing_path.exists()
+
+    # 2. connect(read_only=True) on an existing DB enforces query_only, minimal pragmas,
+    #    allows reads, rejects writes, and NEVER registers in _live_holders
+    db = Database(tmp_path / "ro_test.db")
+    try:
+        db.set_flag("ro_probe", {"ok": True})
+        db.close_all()
+        assert len(db._live_holders) == 0
+
+        ro_conn = db.connect(read_only=True)
+        try:
+            assert len(db._live_holders) == 0
+            assert int(ro_conn.execute("PRAGMA query_only;").fetchone()[0]) == 1
+            assert int(ro_conn.execute("PRAGMA busy_timeout;").fetchone()[0]) == 5000
+            assert int(ro_conn.execute("PRAGMA cache_size;").fetchone()[0]) == -1000
+            assert int(ro_conn.execute("PRAGMA mmap_size;").fetchone()[0]) == 0
+            row = ro_conn.execute(
+                "SELECT value_json FROM system_flags WHERE key = ?", ("ro_probe",)
+            ).fetchone()
+            assert row is not None and json.loads(row["value_json"]) == {"ok": True}
+
+            with pytest.raises(sqlite3.OperationalError):
+                ro_conn.execute(
+                    "INSERT INTO system_flags(key, value_json, updated_at) "
+                    "VALUES ('ro_write', '1', '2026-01-01T00:00:00+00:00')"
+                )
+        finally:
+            ro_conn.close()
+
+        # 3. backup_to() closes dst_conn and unlinks partial target even on BaseException
+        partial_target = tmp_path / "backups" / "cancelled_partial.db"
+        real_open_backup = db._open_backup_source_conn
+        observed_dst: list[sqlite3.Connection] = []
+
+        class _BaseExcBackupConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            def backup(self, dst: sqlite3.Connection, **_kwargs: Any) -> None:
+                observed_dst.append(dst)
+                dst.execute("CREATE TABLE partial_base_exc(x INT)")
+                dst.commit()
+                raise KeyboardInterrupt("simulated interrupt during backup")
+
+            def close(self) -> None:
+                self._inner.close()
+
+        monkeypatch.setattr(
+            db,
+            "_open_backup_source_conn",
+            lambda: _BaseExcBackupConn(real_open_backup()),
+        )
+        with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+            db.backup_to(partial_target)
+        assert not partial_target.exists()
+        assert len(observed_dst) == 1
+        with pytest.raises(sqlite3.ProgrammingError):
+            _ = observed_dst[0].in_transaction
+    finally:
+        db.close_all()

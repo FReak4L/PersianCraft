@@ -1027,7 +1027,9 @@ async def test_cr19_3_pcm_24000_blocks_wrapped_and_mastered_into_m4a(
     assert res.final_stage == JobStage.EXPORTED
     assert len(exec_calls) == 1
     assert all(
-        str(art["audio_path"]).endswith(".pcm") for art in res.render_bundle["audio_blocks"]
+        str(art["audio_path"]).endswith(".flac")
+        and Path(str(art["audio_path"])).read_bytes()[:4] == b"fLaC"
+        for art in res.render_bundle["audio_blocks"]
     )
     mastered_path = exec_calls[0]["kwargs"]["audio_path"]
     assert mastered_path is not None

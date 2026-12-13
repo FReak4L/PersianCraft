@@ -62,7 +62,11 @@ from persiancraft.core.domain import (
 )
 from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernorError
 from persiancraft.core.hooks import HookEvent
-from persiancraft.core.ledger import CreditGovernorError, KillSwitchActiveError
+from persiancraft.core.ledger import (
+    CreditGovernorError,
+    KillSwitchActiveError,
+    estimate_tts_credits,
+)
 from persiancraft.core.persian import normalize_persian, strip_audio_tags
 from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.pipeline.media_qa import (
@@ -2332,6 +2336,11 @@ class ModularPipelineRunner:
             )
         synth_fn = getattr(voice_provider, "synthesize", None)
         if callable(synth_fn):
+            set_http_client = getattr(voice_provider, "set_http_client", None)
+            if callable(set_http_client) and getattr(voice_provider, "_http_client", None) is None:
+                shared_client = self.container.http_client
+                if getattr(voice_provider, "_http_client", None) is None:
+                    set_http_client(shared_client)
             return await _call_guarded(
                 synth_fn,
                 block,
@@ -2469,7 +2478,7 @@ class ModularPipelineRunner:
                 )
 
             # Live synthesis with 2-phase reserve -> synthesize -> CAS put_atomic -> commit/release.
-            block_est = self.container.ledger.estimate_tts_credits(
+            block_est = estimate_tts_credits(
                 block.combined_tts_text,
                 block.model_id,
                 promo_mult=ctx.opts.promo_mult,

@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import httpx
+if TYPE_CHECKING:
+    import httpx
 
 from persiancraft.compositor.graph import CompositionGraphBuilder
 from persiancraft.compositor.linter import ProjectLinter
@@ -93,6 +96,8 @@ def normalize_project_references(spec: ProjectSpecV1) -> ProjectSpecV1:
 
 def _build_default_http_client() -> httpx.AsyncClient:
     """Create the shared lifespan-managed httpx.AsyncClient connection pool."""
+    import httpx
+
     return httpx.AsyncClient(
         limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
         timeout=httpx.Timeout(30.0),
@@ -109,7 +114,7 @@ def _build_default_video_cas(settings: Settings | None = None) -> VideoContentAd
     return VideoContentAddressableStore(cfg.resolved_video_cas_dir())
 
 
-@dataclass
+@dataclass(init=False)
 class StudioContainer:
     """Single clean composition root for API, CLI, and test suites."""
 
@@ -122,24 +127,154 @@ class StudioContainer:
     governor: ResourceGovernor
     compositor: CompositionGraphBuilder
     linter: ProjectLinter
-    http_client: httpx.AsyncClient = field(default_factory=_build_default_http_client)
-    video_cas: VideoContentAddressableStore = field(default_factory=_build_default_video_cas)
-    shutdown_event: asyncio.Event = field(default_factory=asyncio.Event)
-    videogen_db_executor: ThreadPoolExecutor = field(default_factory=_build_videogen_db_executor)
-    video_rate_limiter: SlidingWindowRateLimiter = field(
-        default_factory=lambda: SlidingWindowRateLimiter(max_requests=30, window_s=60.0)
-    )
-    video_bulkheads: VideoGenBulkheads = field(default_factory=VideoGenBulkheads)
-    video_providers_catalog: VideoProvidersCatalog | None = None
+    shutdown_event: asyncio.Event
+    video_rate_limiter: SlidingWindowRateLimiter
+    video_bulkheads: VideoGenBulkheads
+    video_providers_catalog: VideoProvidersCatalog | None
+    _http_client: httpx.AsyncClient | None = field(default=None, init=False, repr=False)
+    _video_cas: VideoContentAddressableStore | None = field(default=None, init=False, repr=False)
+    _videogen_db_executor: ThreadPoolExecutor | None = field(default=None, init=False, repr=False)
+    _lazy_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: Database,
+        registry: PluginRegistry,
+        hooks: HookBus,
+        ledger: CreditLedger,
+        cas: ContentAddressableStore,
+        governor: ResourceGovernor,
+        compositor: CompositionGraphBuilder,
+        linter: ProjectLinter,
+        http_client: httpx.AsyncClient | None = None,
+        video_cas: VideoContentAddressableStore | None = None,
+        shutdown_event: asyncio.Event | None = None,
+        videogen_db_executor: ThreadPoolExecutor | None = None,
+        video_rate_limiter: SlidingWindowRateLimiter | None = None,
+        video_bulkheads: VideoGenBulkheads | None = None,
+        video_providers_catalog: VideoProvidersCatalog | None = None,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.registry = registry
+        self.hooks = hooks
+        self.ledger = ledger
+        self.cas = cas
+        self.governor = governor
+        self.compositor = compositor
+        self.linter = linter
+        self.shutdown_event = shutdown_event if shutdown_event is not None else asyncio.Event()
+        self.video_rate_limiter = (
+            video_rate_limiter
+            if video_rate_limiter is not None
+            else SlidingWindowRateLimiter(max_requests=30, window_s=60.0)
+        )
+        self.video_bulkheads = (
+            video_bulkheads if video_bulkheads is not None else VideoGenBulkheads()
+        )
+        self.video_providers_catalog = video_providers_catalog
+        self._http_client = http_client
+        self._video_cas = video_cas
+        self._videogen_db_executor = videogen_db_executor
+        self._lazy_lock = threading.Lock()
+        if http_client is not None:
+            self._wire_http_client_to_plugins(http_client)
+
+    def with_settings(self, settings: Settings) -> StudioContainer:
+        """Return a shallow copy with updated `settings`, preserving lazy backing fields."""
+        with self._lazy_lock:
+            http_client = self._http_client
+            video_cas = self._video_cas
+            videogen_db_executor = self._videogen_db_executor
+        cloned = StudioContainer(
+            settings=settings,
+            db=self.db,
+            registry=self.registry,
+            hooks=self.hooks,
+            ledger=self.ledger,
+            cas=self.cas,
+            governor=self.governor,
+            compositor=self.compositor,
+            linter=self.linter,
+            shutdown_event=self.shutdown_event,
+            video_rate_limiter=self.video_rate_limiter,
+            video_bulkheads=self.video_bulkheads,
+            video_providers_catalog=self.video_providers_catalog,
+        )
+        cloned._http_client = http_client
+        cloned._video_cas = video_cas
+        cloned._videogen_db_executor = videogen_db_executor
+        return cloned
+
+    def _wire_http_client_to_plugins(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        previous_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        """Attach shared AsyncClient to VOICE/MEDIA plugins without a custom dedicated client."""
+        for kind in (PluginKind.VOICE, PluginKind.MEDIA):
+            for manifest in self.registry.list_manifests(kind=kind, enabled_only=False):
+                plugin = self.registry.get(manifest.id)
+                set_http_client = getattr(plugin, "set_http_client", None)
+                if not callable(set_http_client):
+                    continue
+                current = getattr(plugin, "_http_client", None)
+                if current is None or (previous_client is not None and current is previous_client):
+                    set_http_client(client)
+
+    @property
+    def has_video_cas(self) -> bool:
+        """Return True iff the lazy VideoContentAddressableStore has been initialized."""
+        return self._video_cas is not None
+
+    @property
+    def http_client(self) -> httpx.AsyncClient:
+        """Lazily create and wire the shared httpx.AsyncClient connection pool."""
+        with self._lazy_lock:
+            if self._http_client is None:
+                client = _build_default_http_client()
+                self._http_client = client
+                self._wire_http_client_to_plugins(client)
+            return self._http_client
+
+    @http_client.setter
+    def http_client(self, value: httpx.AsyncClient | None) -> None:
+        with self._lazy_lock:
+            prev = self._http_client
+            self._http_client = value
+            if value is not None:
+                self._wire_http_client_to_plugins(value, previous_client=prev)
+
+    @property
+    def video_cas(self) -> VideoContentAddressableStore:
+        """Lazily create the filesystem-backed VideoContentAddressableStore."""
+        with self._lazy_lock:
+            if self._video_cas is None:
+                self._video_cas = _build_default_video_cas(self.settings)
+            return self._video_cas
+
+    @video_cas.setter
+    def video_cas(self, value: VideoContentAddressableStore | None) -> None:
+        with self._lazy_lock:
+            self._video_cas = value
+
+    @property
+    def videogen_db_executor(self) -> ThreadPoolExecutor:
+        """Lazily create the dedicated 2-thread executor for video_gen DB operations."""
+        with self._lazy_lock:
+            if self._videogen_db_executor is None:
+                self._videogen_db_executor = _build_videogen_db_executor()
+            return self._videogen_db_executor
+
+    @videogen_db_executor.setter
+    def videogen_db_executor(self, value: ThreadPoolExecutor | None) -> None:
+        with self._lazy_lock:
+            self._videogen_db_executor = value
 
     def safe_zones_path(self) -> Path:
         return self.settings.resolved_config_dir() / "safe_zones.json"
-
-    def overlay_presets_path(self) -> Path:
-        return self.settings.resolved_config_dir() / "overlay_presets.json"
-
-    def runtime_profiles_path(self) -> Path:
-        return self.settings.resolved_config_dir() / "runtime_profiles.json"
 
     def load_json_config(self, filename: str) -> dict[str, Any]:
         path = self.settings.resolved_config_dir() / filename
@@ -217,8 +352,8 @@ class StudioContainer:
                     )
         finally:
             try:
-                if not self.http_client.is_closed:
-                    await self.http_client.aclose()
+                if self._http_client is not None and not self._http_client.is_closed:
+                    await self._http_client.aclose()
             except Exception as exc:
                 logger.warning(
                     "container.aclose(): http_client.aclose() failed: %s",
@@ -226,11 +361,12 @@ class StudioContainer:
                 )
 
             try:
-                await asyncio.to_thread(
-                    self.videogen_db_executor.shutdown,
-                    wait=True,
-                    cancel_futures=False,
-                )
+                if self._videogen_db_executor is not None:
+                    await asyncio.to_thread(
+                        self._videogen_db_executor.shutdown,
+                        wait=True,
+                        cancel_futures=False,
+                    )
             except Exception as exc:
                 logger.warning(
                     "container.aclose(): videogen_db_executor.shutdown() failed: %s",
@@ -268,6 +404,30 @@ class StudioContainer:
                     "container.aclose(): shutdown_dns_executor() failed: %s",
                     sanitize_exception_message(exc),
                 )
+
+    def close_sync(self) -> None:
+        """Close StudioContainer resources cleanly from synchronous CLI/MCP exit paths."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            with contextlib.suppress(Exception):
+                asyncio.run(self.aclose())
+            return
+        with contextlib.suppress(Exception):
+            self.shutdown_event.set()
+        if self._videogen_db_executor is not None:
+            with contextlib.suppress(Exception):
+                self._videogen_db_executor.shutdown(wait=False, cancel_futures=False)
+        with contextlib.suppress(Exception):
+            clear_revocation_store_if_matches(self.db)
+        close_all = getattr(self.db, "close_all", None)
+        if callable(close_all):
+            with contextlib.suppress(Exception):
+                close_all()
+        shutdown_dns = getattr(security_mod, "shutdown_dns_executor", None)
+        if callable(shutdown_dns):
+            with contextlib.suppress(Exception):
+                shutdown_dns()
 
 
 def build_container(settings: Settings | None = None) -> StudioContainer:
@@ -309,15 +469,12 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
 
     cfg.resolved_data_dir().mkdir(parents=True, exist_ok=True)
     cfg.resolved_cas_dir().mkdir(parents=True, exist_ok=True)
-    cfg.resolved_video_cas_dir().mkdir(parents=True, exist_ok=True)
     cfg.resolved_uploads_dir().mkdir(parents=True, exist_ok=True)
     cfg.resolved_backups_dir().mkdir(parents=True, exist_ok=True)
 
-    db = Database(cfg.resolved_db_path())
+    db = Database(cfg.resolved_db_path(), runtime_profile=cfg.runtime_profile)
     set_revocation_store(db)
-    http_client = _build_default_http_client()
     shutdown_event = asyncio.Event()
-    videogen_db_executor = _build_videogen_db_executor()
     registry = PluginRegistry()
     register_builtin_plugins(
         registry,
@@ -325,13 +482,10 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         allow_unrestricted_licenses=cfg.unrestricted_licenses,
     )
 
-    # Wire shared lifespan-managed httpx.AsyncClient (control-plane API calls ONLY) & shutdown_event
+    # Wire shutdown_event and register provider runtime secrets (http_client is lazy).
     for kind in (PluginKind.VOICE, PluginKind.MEDIA):
         for manifest in registry.list_manifests(kind=kind, enabled_only=False):
             plugin = registry.get(manifest.id)
-            set_http_client = getattr(plugin, "set_http_client", None)
-            if callable(set_http_client):
-                set_http_client(http_client)
             set_shutdown_event = getattr(plugin, "set_shutdown_event", None)
             if callable(set_shutdown_event):
                 set_shutdown_event(shutdown_event)
@@ -344,7 +498,6 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     hooks = HookBus()
     ledger = CreditLedger(db, cfg)
     cas = ContentAddressableStore(cfg.resolved_cas_dir(), db)
-    video_cas = VideoContentAddressableStore(cfg.resolved_video_cas_dir())
     governor = ResourceGovernor(cfg, db)
 
     # Wire warm tiny-ava-v2 auto-eviction into ResourceGovernor before any heavy lock.
@@ -395,9 +548,6 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         governor=governor,
         compositor=CompositionGraphBuilder(),
         linter=ProjectLinter(rules=linter_rules),
-        http_client=http_client,
-        video_cas=video_cas,
         shutdown_event=shutdown_event,
-        videogen_db_executor=videogen_db_executor,
         video_providers_catalog=get_registered_video_catalog(registry),
     )

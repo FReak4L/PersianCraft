@@ -377,6 +377,7 @@ def test_cli_render_exit_codes_match_help(
     monkeypatch: pytest.MonkeyPatch, code: str, status: int, expected_exit: int
 ) -> None:
     import argparse
+    import asyncio
 
     from persiancraft import cli as cli_mod
     from persiancraft.pipeline.runner import PipelineExecutionError
@@ -385,7 +386,7 @@ def test_cli_render_exit_codes_match_help(
         coro.close()
         raise PipelineExecutionError("blocked", status_code=status, code=code)
 
-    monkeypatch.setattr(cli_mod.asyncio, "run", _raise)
+    monkeypatch.setattr(asyncio, "run", _raise)
     args = argparse.Namespace(
         project="p", dry_run=False, execute=True, expected_max_credits=0, preview_frames=None,
         contact_sheet=False, aspect=None, job_id=None,

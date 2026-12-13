@@ -1545,3 +1545,355 @@ async def test_round2_dns_no_deadlock_trailing_dot_retired_cache_and_empty_idem_
         db.close_all()
 
 
+# ----------------------------------------------------------------------
+# Wave 2: Strict Loopback Host, Lazy StudioContainer & Core Pruning
+# ----------------------------------------------------------------------
+def test_wave2_observability_is_loopback_host_strict() -> None:
+    from persiancraft.core.observability import is_loopback_host
+
+    for ok_host in (
+        "127.0.0.1",
+        "127.0.0.42",
+        "::1",
+        "[::1]",
+        "localhost",
+        "LOCALHOST",
+        "::ffff:127.0.0.1",
+    ):
+        assert is_loopback_host(ok_host) is True, f"Expected loopback for {ok_host!r}"
+
+    for bad_host in (
+        None,
+        "",
+        "   ",
+        "testclient",
+        "TESTCLIENT",
+        "0.0.0.0",
+        "::",
+        "10.0.0.1",
+        "192.168.1.1",
+        "example.com",
+        "127.0.0.1, 8.8.8.8",
+    ):
+        assert is_loopback_host(bad_host) is False, f"Expected non-loopback for {bad_host!r}"
+
+
+@pytest.mark.asyncio
+async def test_wave2_lazy_container_resources_setters_aclose_and_close_sync(
+    tmp_path: Path,
+) -> None:
+    import dataclasses
+    from concurrent.futures import ThreadPoolExecutor
+
+    import httpx
+
+    from persiancraft.core.container import StudioContainer, build_container
+    from persiancraft.core.domain import PluginKind
+    from persiancraft.core.governor import ResourceGovernor
+    from persiancraft.core.ledger import CreditLedger
+    from persiancraft.providers.video_gen.cas import VideoContentAddressableStore
+
+    # 1. Lazy initialization + runtime_profile propagation + dataclasses.replace + lazy aclose
+
+    cfg_4g = _isolated_settings(tmp_path / "lazy1", runtime_profile="4gb_safe")
+    c1 = build_container(cfg_4g)
+    assert c1._http_client is None
+    assert c1._videogen_db_executor is None
+    assert c1._video_cas is None
+    assert c1.has_video_cas is False
+    c1_copy = dataclasses.replace(
+        c1,
+        settings=cfg_4g.model_copy(update={"split_render_worker": False}),
+    )
+    assert c1_copy._http_client is None
+    assert c1_copy._video_cas is None
+    assert c1_copy._videogen_db_executor is None
+    with c1.db.read_connection() as conn:
+        assert int(conn.execute("PRAGMA cache_size;").fetchone()[0]) == -4000
+        assert int(conn.execute("PRAGMA mmap_size;").fetchone()[0]) == 16_777_216
+
+    await c1.aclose()
+    # aclose() must NOT instantiate any lazy resources that were never accessed
+    assert c1._http_client is None
+    assert c1._videogen_db_executor is None
+    assert c1._video_cas is None
+    assert c1.has_video_cas is False
+
+    # 2. Accessing properties initializes lazily, wires http_client, and setters work
+    cfg_6g = _isolated_settings(tmp_path / "lazy2", runtime_profile="6gb_studio")
+    c2 = build_container(cfg_6g)
+    try:
+        client = c2.http_client
+        assert isinstance(client, httpx.AsyncClient)
+        assert c2._http_client is client
+        voice_plugin = c2.registry.resolve(PluginKind.VOICE, "elevenlabs_rest", strict=True)
+        assert getattr(voice_plugin, "_http_client", None) is client
+
+        vcas = c2.video_cas
+        assert isinstance(vcas, VideoContentAddressableStore)
+        assert c2.has_video_cas is True
+
+        exec_pool = c2.videogen_db_executor
+        assert isinstance(exec_pool, ThreadPoolExecutor)
+        assert c2._videogen_db_executor is exec_pool
+
+        # Setters allow test injection
+        fake_vcas = VideoContentAddressableStore(tmp_path / "custom_vcas")
+        c2.video_cas = fake_vcas
+        assert c2.video_cas is fake_vcas
+
+        # Running-loop close_sync() fallback closes DB cleanly without raising
+        c2.close_sync()
+    finally:
+        await c2.aclose()
+        assert client.is_closed is True
+
+    # 3. Dead wrappers removed across container, governor, ledger, and security
+    assert not hasattr(StudioContainer, "overlay_presets_path")
+    assert not hasattr(StudioContainer, "runtime_profiles_path")
+    assert not hasattr(ResourceGovernor, "unregister_evictable_cache")
+    assert not hasattr(ResourceGovernor, "record_job_step")
+    assert not hasattr(ResourceGovernor, "get_completed_steps")
+    for dead_est in (
+        "estimate_tts_credits",
+        "estimate_sfx_credits",
+        "estimate_music_credits",
+        "estimate_scribe_cost_usd",
+    ):
+        assert not hasattr(CreditLedger, dead_est)
+    assert not hasattr(security_mod, "has_spoofed_line_breaks")
+
+
+def test_wave2_container_close_sync_without_running_loop(tmp_path: Path) -> None:
+    from persiancraft.core.container import build_container
+
+    cfg = _isolated_settings(tmp_path / "sync_close")
+    c = build_container(cfg)
+    client = c.http_client
+    assert client.is_closed is False
+    c.close_sync()
+    assert client.is_closed is True
+
+
+@pytest.mark.asyncio
+async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
+    tmp_path: Path,
+) -> None:
+    from persiancraft.core.domain import AudioBlockSpec, ProjectMeta, ProjectSpecV1
+    from persiancraft.pipeline.preview_queue import _make_worker_local_container
+    from persiancraft.pipeline.runner import ModularPipelineRunner
+    from persiancraft.providers.video_gen.models import (
+        PollResult,
+        SubmittedJob,
+        VideoGenRequest,
+    )
+    from persiancraft.providers.video_gen.plate_bridge import (
+        PlateBridgeOptions,
+        materialize_shot_manifest_plates,
+    )
+    from persiancraft.providers.video_gen.providers.jenca import JencaVideoProvider
+
+    # 1. with_settings() preserves uninitialized lazy fields WITHOUT eager init
+    cfg_split = _isolated_settings(tmp_path / "ws_lazy", split_render_worker=True)
+    c_lazy = build_container(cfg_split)
+    try:
+        c_lazy_copy = _make_worker_local_container(c_lazy)
+        assert c_lazy_copy.settings.split_render_worker is False
+        assert c_lazy.settings.split_render_worker is True
+        assert c_lazy_copy._http_client is None
+        assert c_lazy_copy._video_cas is None
+        assert c_lazy_copy._videogen_db_executor is None
+        assert c_lazy._http_client is None
+        assert c_lazy._video_cas is None
+        assert c_lazy._videogen_db_executor is None
+
+        # Once initialized, with_settings() preserves exact lazy backing references
+        client = c_lazy.http_client
+        vcas = c_lazy.video_cas
+        db_exec = c_lazy.videogen_db_executor
+        c_warm_copy = _make_worker_local_container(c_lazy)
+        assert c_warm_copy._http_client is client
+        assert c_warm_copy._video_cas is vcas
+        assert c_warm_copy._videogen_db_executor is db_exec
+    finally:
+        await c_lazy.aclose()
+
+    # 2. http_client wiring on __init__ AND @http_client.setter
+    cfg_wire = _isolated_settings(tmp_path / "ws_wire")
+    c_base = build_container(cfg_wire)
+    injected_init = httpx.AsyncClient()
+    injected_setter = httpx.AsyncClient()
+    dedicated_client = httpx.AsyncClient()
+    try:
+        # __init__ with explicit http_client wires VOICE/MEDIA plugins immediately
+        voice_plugin = c_base.registry.resolve(PluginKind.VOICE, "elevenlabs_rest", strict=True)
+        assert getattr(voice_plugin, "_http_client", None) is None
+        c_init = StudioContainer(
+            settings=c_base.settings,
+            db=c_base.db,
+            registry=c_base.registry,
+            hooks=c_base.hooks,
+            ledger=c_base.ledger,
+            cas=c_base.cas,
+            governor=c_base.governor,
+            compositor=c_base.compositor,
+            linter=c_base.linter,
+            http_client=injected_init,
+            shutdown_event=c_base.shutdown_event,
+            video_rate_limiter=c_base.video_rate_limiter,
+            video_bulkheads=c_base.video_bulkheads,
+            video_providers_catalog=c_base.video_providers_catalog,
+        )
+        assert getattr(voice_plugin, "_http_client", None) is injected_init
+
+        # Setter updates plugins wired to previous shared client, but preserves dedicated ones
+        jenca_plugin = c_base.registry.get("jenca")
+        jenca_plugin.set_http_client(dedicated_client)
+        c_init.http_client = injected_setter
+        assert getattr(voice_plugin, "_http_client", None) is injected_setter
+        assert getattr(jenca_plugin, "_http_client", None) is dedicated_client
+    finally:
+        await injected_init.aclose()
+        await injected_setter.aclose()
+        await dedicated_client.aclose()
+        await c_base.aclose()
+
+    # 3. close_sync() inside running event loop sets shutdown_event and shuts down DNS executor
+    cfg_sync = _isolated_settings(tmp_path / "ws_close_sync")
+    c_sync = build_container(cfg_sync)
+    try:
+        _ = security_mod._get_dns_executor()
+        assert security_mod._DNS_EXECUTOR is not None
+        assert c_sync.shutdown_event.is_set() is False
+        c_sync.close_sync()
+        assert c_sync.shutdown_event.is_set() is True
+        assert security_mod._DNS_EXECUTOR is None
+    finally:
+        await c_sync.aclose()
+
+    # 4. runner._invoke_synthesizer lazily wires container.http_client before live voice_provider
+    cfg_run = _isolated_settings(tmp_path / "ws_runner")
+    c_run = build_container(cfg_run)
+    try:
+        assert c_run._http_client is None
+        seen_voice_client: list[Any] = []
+
+        class _StubVoicePlugin:
+            manifest = PluginManifest(
+                id="stub_cloud_voice",
+                kind=PluginKind.VOICE,
+                name="Stub Cloud Voice",
+            )
+
+            def __init__(self) -> None:
+                self._http_client: httpx.AsyncClient | None = None
+
+            def set_http_client(self, client: httpx.AsyncClient | None) -> None:
+                self._http_client = client
+
+            async def synthesize(self, _block: Any, **_kwargs: Any) -> dict[str, Any]:
+                seen_voice_client.append(self._http_client)
+                return {
+                    "audio_bytes": b"fLaC_stub",
+                    "alignment": {"words": []},
+                    "actual_credits": 1,
+                    "ext": "flac",
+                }
+
+        stub_voice = _StubVoicePlugin()
+        c_run.registry.register(stub_voice, replace=True)
+        runner = ModularPipelineRunner(c_run)
+        spec = ProjectSpecV1(
+            project_meta=ProjectMeta(id="p_wire", title="Wire", lang="fa"),
+            beats=[
+                BeatSpec(
+                    id="b0",
+                    index=0,
+                    is_hook=True,
+                    display_text="سلام",
+                    tts_text="سلام",
+                )
+            ],
+        )
+        block = AudioBlockSpec(
+            block_index=0,
+            is_hook_block=True,
+            beat_ids=["b0"],
+            combined_tts_text="سلام",
+            speaker_id="narrator",
+            voice_id="v1",
+            model_id="eleven_v4_turbo",
+            cache_key="a" * 64,
+        )
+        await runner._invoke_synthesizer(block, spec, stub_voice, synthesizer=None)
+        assert c_run._http_client is not None
+        assert len(seen_voice_client) == 1
+        assert seen_voice_client[0] is c_run._http_client
+    finally:
+        await c_run.aclose()
+
+    # 5. plate_bridge lazily wires container.http_client before live paid_cloud adapter dispatch
+    cfg_pb = _isolated_settings(
+        tmp_path / "ws_pb",
+        video_budget_enabled=True,
+        video_max_credits_per_job=100_000,
+        video_daily_credit_cap=100_000,
+    )
+    c_pb = build_container(cfg_pb)
+    try:
+        assert c_pb._http_client is None
+        seen_video_client: list[Any] = []
+        jenca_cfg = c_pb.video_providers_catalog.providers["jenca"]  # type: ignore[union-attr]
+
+        class _StubCloudAdapter(JencaVideoProvider):
+            async def prepare_submission(self, req: VideoGenRequest) -> VideoGenRequest:
+                seen_video_client.append(self._http_client)
+                return req
+
+            async def submit_job(self, req: VideoGenRequest) -> SubmittedJob:
+                return SubmittedJob(
+                    provider_id=self._config.id,
+                    remote_job_id="stub-remote-1",
+                )
+
+            async def poll_job(self, job: SubmittedJob) -> PollResult:
+                return PollResult(
+                    status="failed",
+                    remote_job_id=job.remote_job_id,
+                    error="intentional_stop_after_wiring_check",
+                )
+
+        stub_adapter = _StubCloudAdapter(jenca_cfg, cfg_pb)
+        c_pb.registry.register(stub_adapter, replace=True)
+        manifest = {
+            "schema_version": "1.0",
+            "subject_id": "subj_wire",
+            "fps": 30,
+            "resolution": [1080, 1920],
+            "shots": [
+                {
+                    "id": "s01",
+                    "duration_s": 3.0,
+                    "prompt": "studio cutaway wiring check",
+                    "provider_id": "jenca",
+                    "is_hook": True,
+                }
+            ],
+        }
+        with pytest.raises(RuntimeError, match="intentional_stop_after_wiring_check"):
+            await materialize_shot_manifest_plates(
+                manifest,
+                c_pb,
+                PlateBridgeOptions(
+                    project_id="proj_pb_wire",
+                    output_dir=tmp_path / "pb_out",
+                    run_qa=False,
+                ),
+            )
+        assert c_pb._http_client is not None
+        assert len(seen_video_client) == 1
+        assert seen_video_client[0] is c_pb._http_client
+    finally:
+        await c_pb.aclose()
+
+

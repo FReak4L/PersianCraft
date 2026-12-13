@@ -3,62 +3,22 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
-import contextlib
 import json
-import shutil
 import sys
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from persiancraft.core.container import StudioContainer, build_container
-from persiancraft.core.domain import PluginKind
-from persiancraft.core.governor import probe_resources
-from persiancraft.core.ledger import (
-    CreditGovernorError,
-    estimate_music_credits,
-    estimate_scribe_cost_usd,
-    estimate_sfx_credits,
-    estimate_tts_credits,
-)
-from persiancraft.core.persian_tones import list_tone_presets
-from persiancraft.core.security import redact_secrets, redact_value
-from persiancraft.core.settings import Settings
-from persiancraft.pipeline.media_qa import verify_receipt
-from persiancraft.pipeline.preview_queue import (
-    DEFAULT_STALE_MAX_AGE_SECONDS,
-    PreviewQueueWorker,
-    purge_stale_files,
-)
-from persiancraft.pipeline.runner import (
-    ModularPipelineRunner,
-    PipelineExecutionError,
-    PipelineRunOptions,
-)
-from persiancraft.providers.render.cdp_ffmpeg import (
-    _validate_contact_sheet,
-    _validate_preview_timestamps,
-)
-from persiancraft.providers.voice.elevenlabs_rest import validate_voice_id
+if TYPE_CHECKING:
+    from persiancraft.core.container import StudioContainer
+
+_DEFAULT_STALE_MAX_AGE_SECONDS = 3600.0
 
 
 def _print_json(data: Any) -> None:
+    from persiancraft.core.security import redact_value
+
     print(json.dumps(redact_value(data), ensure_ascii=False, indent=2))
-
-
-def _close_container_sync(container: StudioContainer) -> None:
-    """Close StudioContainer resources cleanly from synchronous CLI exit path."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        with contextlib.suppress(Exception):
-            asyncio.run(container.aclose())
-        return
-    close_all = getattr(container.db, "close_all", None)
-    if callable(close_all):
-        with contextlib.suppress(Exception):
-            close_all()
 
 
 # Pipeline errors that mean "spending is blocked" map to exit code 3, like CreditGovernorError.
@@ -90,8 +50,6 @@ def _build_parser() -> argparse.ArgumentParser:
     sub.add_parser("init-db", help="Initialize SQLite WAL database and print schema version")
     sub.add_parser("health", help="Print system resources, plugins health, and credit caps")
     sub.add_parser("plugins", help="List all registered plugins across all 9 contracts")
-    sub.add_parser("backup-db", help="Run online SQLite WAL backup")
-    sub.add_parser("tones", help="List all 5 calibrated Persian tone presets")
 
     est = sub.add_parser("estimate", help="Estimate ElevenLabs TTS, SFX, Music & Scribe costs")
     est.add_argument("--text", default="", help="Text to estimate TTS credits for")
@@ -188,7 +146,7 @@ def _build_parser() -> argparse.ArgumentParser:
     pw.add_argument(
         "--purge-stale-seconds",
         type=float,
-        default=DEFAULT_STALE_MAX_AGE_SECONDS,
+        default=_DEFAULT_STALE_MAX_AGE_SECONDS,
         help="Purge stale queue files older than this many seconds (default: 3600)",
     )
 
@@ -216,6 +174,8 @@ def _cmd_init_db(container: StudioContainer, _args: argparse.Namespace) -> int:
 
 
 def _cmd_health(container: StudioContainer, _args: argparse.Namespace) -> int:
+    from persiancraft.core.governor import probe_resources
+
     snap = probe_resources(container.settings.resolved_data_dir())
     _print_json(
         {
@@ -236,18 +196,14 @@ def _cmd_plugins(container: StudioContainer, _args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_backup_db(container: StudioContainer, _args: argparse.Namespace) -> int:
-    path = container.db.online_backup(container.settings.resolved_backups_dir())
-    _print_json({"backup_path": str(path), "size_bytes": path.stat().st_size})
-    return 0
+def _cmd_estimate(args: argparse.Namespace) -> int:
+    from persiancraft.core.ledger import (
+        estimate_music_credits,
+        estimate_scribe_cost_usd,
+        estimate_sfx_credits,
+        estimate_tts_credits,
+    )
 
-
-def _cmd_tones(_container: StudioContainer, _args: argparse.Namespace) -> int:
-    _print_json([preset.model_dump() for preset in list_tone_presets()])
-    return 0
-
-
-def _cmd_estimate(_container: StudioContainer, args: argparse.Namespace) -> int:
     out: dict[str, Any] = {"promo_mult": args.promo}
     if args.text:
         out["tts_credits"] = estimate_tts_credits(args.text, args.model, promo_mult=args.promo)
@@ -264,6 +220,13 @@ def _cmd_estimate(_container: StudioContainer, args: argparse.Namespace) -> int:
 
 
 def _cmd_smoke_test_elevenlabs(container: StudioContainer, args: argparse.Namespace) -> int:
+    import asyncio
+    import contextlib
+
+    from persiancraft.core.domain import PluginKind
+    from persiancraft.core.ledger import CreditGovernorError, estimate_tts_credits
+    from persiancraft.core.security import redact_secrets
+    from persiancraft.providers.voice.elevenlabs_rest import validate_voice_id
     max_chars = min(200, container.settings.max_chars_per_request)
     if len(args.text) > max_chars:
         print(
@@ -311,6 +274,10 @@ def _cmd_smoke_test_elevenlabs(container: StudioContainer, args: argparse.Namesp
         voice_plugin: Any = container.registry.resolve(
             PluginKind.VOICE, "elevenlabs_rest", strict=True
         )
+        shared_http = container.http_client
+        set_http_client = getattr(voice_plugin, "set_http_client", None)
+        if callable(set_http_client) and getattr(voice_plugin, "_http_client", None) is None:
+            set_http_client(shared_http)
         res = asyncio.run(
             voice_plugin.smoke_test_live(api_key=api_key, voice_id=args.voice_id, text=args.text)
         )
@@ -338,6 +305,21 @@ def _cmd_smoke_test_elevenlabs(container: StudioContainer, args: argparse.Namesp
 
 
 def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
+    import asyncio
+    import shutil
+
+    from persiancraft.core.domain import PluginKind
+    from persiancraft.core.ledger import CreditGovernorError
+    from persiancraft.core.security import redact_secrets
+    from persiancraft.pipeline.runner import (
+        ModularPipelineRunner,
+        PipelineExecutionError,
+        PipelineRunOptions,
+    )
+    from persiancraft.providers.render.cdp_ffmpeg import (
+        _validate_contact_sheet,
+        _validate_preview_timestamps,
+    )
     if args.dry_run and args.execute:
         print("ERROR: Cannot combine --dry-run and --execute.", file=sys.stderr)
         return 2
@@ -499,6 +481,10 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
 
 
 def _cmd_preview_worker(container: StudioContainer, args: argparse.Namespace) -> int:
+    import asyncio
+
+    from persiancraft.core.security import redact_secrets
+    from persiancraft.pipeline.preview_queue import PreviewQueueWorker, purge_stale_files
     if args.poll_ms < 10:
         print("ERROR: --poll-ms must be >= 10.", file=sys.stderr)
         return 2
@@ -563,7 +549,9 @@ def _cmd_preview_worker(container: StudioContainer, args: argparse.Namespace) ->
         return 4
 
 
-def _cmd_verify_receipt(_container: StudioContainer, args: argparse.Namespace) -> int:
+def _cmd_verify_receipt(args: argparse.Namespace) -> int:
+    from persiancraft.pipeline.media_qa import verify_receipt
+
     receipt_path = Path(args.receipt_path)
     expected_artifact = Path(args.expected_artifact) if args.expected_artifact else None
     ok, problems = verify_receipt(receipt_path, expected_artifact=expected_artifact)
@@ -577,31 +565,45 @@ def _cmd_verify_receipt(_container: StudioContainer, args: argparse.Namespace) -
     return 0 if ok else 4
 
 
+_CONTAINERLESS_HANDLERS: dict[str, Callable[[argparse.Namespace], int]] = {
+    "estimate": _cmd_estimate,
+    "verify-receipt": _cmd_verify_receipt,
+}
+
 _COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int]] = {
     "init-db": _cmd_init_db,
     "health": _cmd_health,
     "plugins": _cmd_plugins,
-    "backup-db": _cmd_backup_db,
-    "tones": _cmd_tones,
-    "estimate": _cmd_estimate,
     "smoke-test-elevenlabs": _cmd_smoke_test_elevenlabs,
     "render": _cmd_render,
     "preview-worker": _cmd_preview_worker,
-    "verify-receipt": _cmd_verify_receipt,
 }
+
+
+def build_container(settings: Any = None) -> StudioContainer:
+    """Lazy wrapper around ``core.container.build_container`` for fast CLI cold start."""
+    from persiancraft.core.container import build_container as _build_container
+
+    return _build_container(settings)
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
+    containerless = _CONTAINERLESS_HANDLERS.get(args.cmd)
+    if containerless is not None:
+        return containerless(args)
     handler = _COMMAND_HANDLERS.get(args.cmd)
     if handler is None:
         return 1
+
+    from persiancraft.core.settings import Settings
+
     container = build_container(Settings())
     try:
         return handler(container, args)
     finally:
-        _close_container_sync(container)
+        container.close_sync()
 
 
 if __name__ == "__main__":

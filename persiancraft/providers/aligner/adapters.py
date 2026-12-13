@@ -25,11 +25,33 @@ _CROSSWALK_EDGE_PUNCT = ".,،؛!؟:…«»\"'()[]{}"
 _ASCII_WS_RE = re.compile(r"[ \t\r\n]+")
 
 
+def _flac_duration_ms(header: bytes | bytearray) -> int | None:
+    """Parse sample_rate and total_samples from a FLAC STREAMINFO block without subprocesses."""
+    if len(header) < 26 or bytes(header[:4]) != b"fLaC":
+        return None
+    block_type = header[4] & 0x7F
+    block_len = (header[5] << 16) | (header[6] << 8) | header[7]
+    if block_type != 0 or block_len < 18:
+        return None
+    b = header[18:26]
+    sample_rate = (b[0] << 12) | (b[1] << 4) | (b[2] >> 4)
+    total_samples = (
+        ((b[3] & 0x0F) << 32)
+        | (b[4] << 24)
+        | (b[5] << 16)
+        | (b[6] << 8)
+        | b[7]
+    )
+    if sample_rate > 0 and total_samples > 0:
+        return int(round((total_samples / sample_rate) * 1000.0))
+    return None
+
+
 def _probe_audio_duration_ms(
     audio_path: Path | None,
     raw_alignment: dict[str, Any] | None = None,
 ) -> int | None:
-    """Return known audio duration in ms from alignment metadata or WAV/PCM bytes/file."""
+    """Return known audio duration in ms from alignment metadata or WAV/FLAC/PCM bytes/file."""
     if isinstance(raw_alignment, dict):
         for key in ("audio_duration_ms", "total_duration_ms"):
             val = raw_alignment.get(key)
@@ -40,6 +62,10 @@ def _probe_audio_duration_ms(
             return int(round(sec * 1000.0))
         raw_bytes = raw_alignment.get("audio_bytes")
         if isinstance(raw_bytes, (bytes, bytearray)) and raw_bytes:
+            if raw_bytes[:4] == b"fLaC":
+                flac_ms = _flac_duration_ms(raw_bytes[:42])
+                if flac_ms is not None:
+                    return flac_ms
             if raw_bytes[:4] == b"RIFF" and b"WAVE" in raw_bytes[:16]:
                 with contextlib.suppress(Exception), wave.open(io.BytesIO(raw_bytes), "rb") as wf:
                     sr = wf.getframerate()
@@ -73,6 +99,10 @@ def _probe_audio_duration_ms(
                     return int(round((len(raw_bytes) / (2 * ch_val * sr_val)) * 1000.0))
 
     if isinstance(audio_path, Path) and audio_path.is_file():
+        with contextlib.suppress(OSError), audio_path.open("rb") as fh:
+            flac_ms = _flac_duration_ms(fh.read(42))
+            if flac_ms is not None:
+                return flac_ms
         with contextlib.suppress(Exception), wave.open(str(audio_path), "rb") as wf:
             sr = wf.getframerate()
             if sr > 0 and wf.getnframes() > 0:

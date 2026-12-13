@@ -15,7 +15,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from persiancraft.api.app import _run_maintenance_tick, create_app
-from persiancraft.api.routers import audio as audio_router
 from persiancraft.core import security as security_mod
 from persiancraft.core.cas import build_semantic_audio_blocks
 from persiancraft.core.container import StudioContainer, build_container
@@ -26,6 +25,7 @@ from persiancraft.core.domain import (
     PluginKind,
     ProjectSpecV1,
 )
+from persiancraft.core.ledger import estimate_tts_credits
 from persiancraft.core.security import hash_password
 from persiancraft.core.settings import Settings
 from persiancraft.pipeline import ModularPipelineRunner, PipelineExecutionError, PipelineRunOptions
@@ -693,45 +693,6 @@ async def test_event_loop_responsiveness_during_runner_and_api_routes(
 
 
 # ----------------------------------------------------------------------
-# 5. /persian/prepare caches & reuses singleton PersianTextPipeline
-# ----------------------------------------------------------------------
-
-
-def test_persian_prepare_reuses_cached_pipeline_singleton(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    audio_router._get_persian_text_pipeline.cache_clear()
-    init_count = 0
-    orig_cls = audio_router.PersianTextPipeline
-
-    class _CountingPipeline(orig_cls):
-        def __init__(self, *args: Any, **kwargs: Any) -> None:
-            nonlocal init_count
-            init_count += 1
-            super().__init__(*args, **kwargs)
-
-    monkeypatch.setattr(audio_router, "PersianTextPipeline", _CountingPipeline)
-    try:
-        p1 = audio_router._get_persian_text_pipeline()
-        p2 = audio_router._get_persian_text_pipeline()
-        assert p1 is p2
-        assert init_count == 1
-
-        app = create_app(_make_settings(tmp_path))
-        with TestClient(app) as client:
-            for _ in range(3):
-                resp = client.post(
-                    "/api/v1/persian/prepare",
-                    json={"display_text": "سلام دنیا ۱۲۳", "tone_id": "conversational_tehrani"},
-                )
-                assert resp.status_code == 200
-                assert "tts_text" in resp.json()
-        assert init_count == 1
-    finally:
-        audio_router._get_persian_text_pipeline.cache_clear()
-
-
-# ----------------------------------------------------------------------
 # 6. Cancellation settlement (reserve, BUDGET_RESERVED, CAS put_atomic)
 #    & Body stitching CAS cache identity (PR #17 CR fixes #4, #5, #6)
 # ----------------------------------------------------------------------
@@ -1113,7 +1074,7 @@ async def test_stitched_body_context_hash_invalidates_downstream_body_while_isol
         )
         assert r2.blocks_synthesized == 1
         assert r2.blocks_cached == 2
-        expected_hook_est = container.ledger.estimate_tts_credits(
+        expected_hook_est = estimate_tts_credits(
             blocks_hook_edit[0].combined_tts_text, "eleven_v4_turbo"
         )
         assert r2.credits_estimated == expected_hook_est
@@ -1145,9 +1106,9 @@ async def test_stitched_body_context_hash_invalidates_downstream_body_while_isol
         )
         assert r3.blocks_cached == 1  # Hook 0 only
         assert r3.blocks_synthesized == 2  # Body 1 + downstream Body 2
-        expected_body_est = container.ledger.estimate_tts_credits(
+        expected_body_est = estimate_tts_credits(
             blocks_body1_edit[1].combined_tts_text, "eleven_v4_turbo"
-        ) + container.ledger.estimate_tts_credits(
+        ) + estimate_tts_credits(
             blocks_body1_edit[2].combined_tts_text, "eleven_v4_turbo"
         )
         assert r3.credits_estimated == expected_body_est

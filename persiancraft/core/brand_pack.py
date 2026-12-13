@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import hmac
-import html
 import json
 import os
 import re
@@ -17,13 +16,15 @@ import zlib
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
-from defusedxml import DefusedXmlException
-from defusedxml import ElementTree as DefusedET
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from persiancraft.core.capsules import GenreCapsuleV1, load_genre_capsule
 from persiancraft.core.domain import BrandKitSpec
-from persiancraft.core.security import SecurityViolationError, reject_line_break_spoofing
+from persiancraft.core.security import (
+    SecurityViolationError,
+    reject_line_break_spoofing,
+    validate_upload_bytes,
+)
 from persiancraft.core.themes import (
     _resolve_style_packs_dir,
     load_theme_pack,
@@ -51,44 +52,6 @@ _SAFE_ASSET_KEY_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 _SEMVER_PATTERN = r"^[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.]+)?$"
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
-
-_SVG_DTD_ENTITY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("XML DOCTYPE declaration", re.compile(r"(?i)<!\s*doctype\b")),
-    ("XML entity declaration", re.compile(r"(?i)<!\s*entity\b")),
-    ("XML stylesheet processing instruction", re.compile(r"(?i)<\?\s*xml-stylesheet\b")),
-)
-
-_SVG_FORBIDDEN_TAGS: frozenset[str] = frozenset(
-    {
-        "script",
-        "foreignobject",
-        "iframe",
-        "object",
-        "embed",
-        "style",
-        "animate",
-        "animatetransform",
-        "animatemotion",
-        "animatecolor",
-        "set",
-        "use",
-    }
-)
-
-_SVG_FORBIDDEN_SCHEMES: tuple[str, ...] = (
-    "javascript:",
-    "vbscript:",
-    "data:",
-    "http:",
-    "https:",
-    "//",
-    "file:",
-)
-
-_SVG_FORBIDDEN_STYLE_RE = re.compile(
-    r"url\s*\(|expression\s*\(|@import|javascript\s*:",
-    re.IGNORECASE,
-)
 
 
 class BrandPackSecurityError(SecurityViolationError):
@@ -172,61 +135,41 @@ def _validate_archive_member_path(raw_name: str, *, allow_dir: bool = True) -> t
     return normalized, is_dir
 
 
-def validate_svg_bytes(data: bytes) -> None:
-    """Parse SVG with defusedxml and reject XXE, active tags, event handlers, and external URIs."""
+def _validate_media_member_bytes(
+    normalized: str,
+    raw_bytes: bytes,
+    *,
+    max_bytes: int = MAX_MEMBER_UNCOMPRESSED_BYTES,
+) -> None:
+    """Validate non-JSON archive media bytes via core.security.validate_upload_bytes."""
+    posix = PurePosixPath(normalized)
+    declared_ext = posix.suffix.lower().lstrip(".")
+    if declared_ext == "json":
+        return
+
+    expected_ext = "jpg" if declared_ext == "jpeg" else declared_ext
     try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise BrandPackSecurityError("SVG entry must be valid UTF-8") from exc
-
-    for label, pattern in _SVG_DTD_ENTITY_PATTERNS:
-        if pattern.search(text):
-            raise BrandPackSecurityError(f"Unsafe SVG rejected: contains forbidden {label}")
-
-    try:
-        root = DefusedET.fromstring(text)
-    except (DefusedET.ParseError, DefusedXmlException, ValueError) as exc:
-        raise BrandPackSecurityError(f"Malformed or unsafe SVG XML rejected: {exc}") from exc
-
-    root_local = root.tag.rsplit("}", 1)[-1].lower() if isinstance(root.tag, str) else ""
-    if root_local != "svg":
+        uuid_name, _mime = validate_upload_bytes(
+            posix.name,
+            raw_bytes,
+            max_bytes=max_bytes,
+        )
+    except SecurityViolationError as exc:
         raise BrandPackSecurityError(
-            f"Unsafe SVG rejected: root element must be <svg>, got <{root_local}>"
+            f"Archive member '{normalized}' failed upload validation: {exc}"
+        ) from exc
+
+    detected_ext = PurePosixPath(uuid_name).suffix.lower().lstrip(".")
+    if detected_ext != expected_ext:
+        raise BrandPackSecurityError(
+            f"Archive member '{normalized}' magic bytes detected as '.{detected_ext}', "
+            f"expected '.{expected_ext}'"
         )
 
-    for elem in root.iter():
-        tag_local = elem.tag.rsplit("}", 1)[-1].lower() if isinstance(elem.tag, str) else ""
-        if tag_local in _SVG_FORBIDDEN_TAGS:
-            raise BrandPackSecurityError(
-                f"Unsafe SVG rejected: contains forbidden <{tag_local}> element"
-            )
 
-        for attr_name, attr_val in elem.attrib.items():
-            attr_local = attr_name.rsplit("}", 1)[-1].rsplit(":", 1)[-1].lower()
-            if attr_local.startswith("on"):
-                raise BrandPackSecurityError(
-                    f"Unsafe SVG rejected: contains forbidden event handler '{attr_local}'"
-                )
-
-            unescaped = str(attr_val)
-            for _ in range(3):
-                next_val = html.unescape(unescaped)
-                if next_val == unescaped:
-                    break
-                unescaped = next_val
-
-            normalized = re.sub(r"[\x00-\x20]+", "", unescaped).lower()
-            for scheme in _SVG_FORBIDDEN_SCHEMES:
-                if scheme in normalized:
-                    raise BrandPackSecurityError(
-                        f"Unsafe SVG rejected: attribute '{attr_local}' contains "
-                        f"forbidden URI scheme '{scheme}'"
-                    )
-
-            if attr_local == "style" and _SVG_FORBIDDEN_STYLE_RE.search(unescaped):
-                raise BrandPackSecurityError(
-                    "Unsafe SVG rejected: inline style contains forbidden CSS construct"
-                )
+def validate_svg_bytes(data: bytes) -> None:
+    """Validate SVG bytes via centralized core.security.validate_upload_bytes."""
+    _validate_media_member_bytes("asset.svg", data, max_bytes=MAX_MEMBER_UNCOMPRESSED_BYTES)
 
 
 def _check_zip_info_unix_mode(info: zipfile.ZipInfo, *, is_dir: bool) -> None:
@@ -363,8 +306,8 @@ def validate_and_read_zip_member_bytes(
             )
 
     raw_bytes = bytes(buf)
-    if PurePosixPath(normalized).suffix.lower() == ".svg":
-        validate_svg_bytes(raw_bytes)
+    if PurePosixPath(normalized).suffix.lower() != ".json":
+        _validate_media_member_bytes(normalized, raw_bytes, max_bytes=max_member_bytes)
     return raw_bytes
 
 
@@ -922,12 +865,15 @@ def export_brand_pack_zip(
                 )
 
             raw_asset = src_path.read_bytes()
-            if ext == ".svg":
-                validate_svg_bytes(raw_asset)
-
             filename = asset_key if asset_key.lower().endswith(ext) else f"{asset_key}{ext}"
             rel_path = f"assets/{filename}"
             normalized_rel, _ = _validate_archive_member_path(rel_path, allow_dir=False)
+            if ext != ".json":
+                _validate_media_member_bytes(
+                    normalized_rel,
+                    raw_asset,
+                    max_bytes=MAX_MEMBER_UNCOMPRESSED_BYTES,
+                )
             if normalized_rel in archive_files:
                 raise BrandPackSecurityError(f"Duplicate archive asset path: {normalized_rel!r}")
 

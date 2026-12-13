@@ -33,7 +33,6 @@ from persiancraft.core.persian import ZWNJ
 from persiancraft.core.security import (
     LINE_BREAK_SPOOF_CODEPOINTS,
     SecurityViolationError,
-    has_spoofed_line_breaks,
     reject_line_break_spoofing,
     resolve_and_pin_external_url,
     ssrf_safe_fetch,
@@ -158,19 +157,16 @@ def test_uts55_line_break_and_bidi_spoofing_guard() -> None:
     legit_persian = (
         f"سلام می{ZWNJ}خواهم درباره\u200dی متن\u00a0فارسی\nخط دوم\r\nخط سوم صحبت کنم."
     )
-    assert has_spoofed_line_breaks(legit_persian) is False
     assert reject_line_break_spoofing(legit_persian) == legit_persian
 
     for spoof_ch in ("\u0085", "\u2028", "\u2029"):
         bad = f"سلام {spoof_ch} دنیا"
-        assert has_spoofed_line_breaks(bad) is True
         with pytest.raises(SecurityViolationError):
             reject_line_break_spoofing(bad)
         with pytest.raises(SecurityViolationError):
             reject_line_break_spoofing(bad, block_bidi_overrides=False)
 
     bidi_payload = "سلام \u202eتست\u202c دنیا"
-    assert has_spoofed_line_breaks(bidi_payload) is False
     with pytest.raises(SecurityViolationError):
         reject_line_break_spoofing(bidi_payload)
     assert reject_line_break_spoofing(bidi_payload, block_bidi_overrides=False) == bidi_payload
@@ -647,7 +643,8 @@ def test_deep_readiness_probe_healthy_and_all_failure_modes(
         assert ld_body["status"] == "not_ready"
         assert ld_body["checks"]["disk_space"]["ok"] is False
 
-        # Restore healthy disk, simulate read-only SQLite DB -> 503
+        # Restore healthy disk, verify read-only SQLite probe succeeds without write lock
+        # and fails cleanly (503) when SQLite is unreachable
         ok_disk_snap = ResourceSnapshot(
             total_ram_mib=4096.0,
             free_ram_mib=2048.0,
@@ -659,23 +656,17 @@ def test_deep_readiness_probe_healthy_and_all_failure_modes(
         )
         monkeypatch.setattr(health_router, "probe_resources", lambda _p: ok_disk_snap)
 
-        def _readonly_connect() -> sqlite3.Connection:
-            ro_conn = sqlite3.connect(
-                f"file:{container.db.db_path}?mode=ro",
-                uri=True,
-                isolation_level=None,
-                check_same_thread=False,
-            )
-            ro_conn.row_factory = sqlite3.Row
-            return ro_conn
+        def _broken_connect() -> sqlite3.Connection:
+            raise sqlite3.OperationalError("database unavailable")
 
-        monkeypatch.setattr(container.db, "connect", _readonly_connect)
+        monkeypatch.setattr(container.db, "connect", _broken_connect)
         ro_resp = client.get("/api/v1/health/ready")
         assert ro_resp.status_code == 503
         ro_body = ro_resp.json()
         assert ro_body["status"] == "not_ready"
         assert ro_body["checks"]["sqlite_wal_write"]["ok"] is False
-        assert ro_body["checks"]["sqlite_wal_write"]["writable"] is False
+        assert ro_body["checks"]["sqlite_wal_write"]["readable"] is False
+        assert ro_body["checks"]["sqlite_wal_write"]["read_only_probe"] is True
 
 
 @pytest.mark.asyncio
@@ -781,3 +772,79 @@ async def test_pr6_coderabbit_review_regressions(tmp_path: Path) -> None:
         args_silent: list[str] = parsed["b"]
         assert "lavfi" in args_silent
         assert any("anullsrc=" in tok for tok in args_silent)
+
+
+def test_health_ready_uses_read_only_connect_and_does_not_create_missing_db(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import inspect
+    from urllib.parse import quote
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        auth_disabled_in_tests=True,
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    app = create_app(settings)
+    with TestClient(app) as client:
+        container = app.state.container
+        container.binary_locator = lambda name: f"/usr/bin/{name}"
+
+        connect_calls: list[bool] = []
+        opened_conns: list[sqlite3.Connection] = []
+        orig_connect = container.db.connect
+        db_supports_ro = "read_only" in inspect.signature(Database.connect).parameters
+
+        def _spy_connect(*, read_only: bool = False) -> sqlite3.Connection:
+            connect_calls.append(read_only)
+            if read_only:
+                if db_supports_ro:
+                    conn = orig_connect(read_only=True)  # type: ignore[call-arg]
+                else:
+                    uri = f"file:{quote(str(container.db.db_path))}?mode=ro"
+                    conn = sqlite3.connect(uri, uri=True, timeout=5.0, check_same_thread=False)
+                opened_conns.append(conn)
+                return conn
+            return orig_connect()
+
+        monkeypatch.setattr(container.db, "connect", _spy_connect)
+
+        # 1. Healthy DB probe calls connect(read_only=True) and closes connection in finally
+        r_ok = client.get("/api/v1/health/ready")
+        assert r_ok.status_code == 200
+        assert connect_calls == [True]
+        assert len(opened_conns) == 1
+        with pytest.raises(sqlite3.ProgrammingError):
+            opened_conns[0].execute("SELECT 1;")
+
+        # 2. Missing DB path returns 503 AND MUST NOT create a stray empty SQLite file on disk
+        missing_dir = tmp_path / "missing_ro_probe"
+        missing_dir.mkdir(parents=True, exist_ok=True)
+        missing_db = missing_dir / "absent.db"
+        assert not missing_db.exists()
+
+        orig_db_path = container.db.db_path
+        try:
+            container.db.db_path = missing_db
+            r_missing = client.get("/api/v1/health/ready")
+            assert r_missing.status_code == 503
+            assert r_missing.json()["status"] == "not_ready"
+            assert r_missing.json()["checks"]["sqlite_wal_write"]["ok"] is False
+            assert connect_calls == [True, True]
+            assert not missing_db.exists()
+
+            # When Database.connect natively supports read_only=True, also test unpatched path
+            if db_supports_ro:
+                monkeypatch.undo()
+                missing_db_real = missing_dir / "absent_real.db"
+                container.db.db_path = missing_db_real
+                r_real_missing = client.get("/api/v1/health/ready")
+                assert r_real_missing.status_code == 503
+                assert not missing_db_real.exists()
+        finally:
+            container.db.db_path = orig_db_path

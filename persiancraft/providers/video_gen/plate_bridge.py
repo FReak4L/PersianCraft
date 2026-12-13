@@ -1147,6 +1147,11 @@ async def materialize_shot_manifest_plates(
                                     f"Reservation '{reservation_id}' is no longer RESERVED before "
                                     "preparation; aborting dispatch"
                                 )
+                            # Wire shared pooled httpx.AsyncClient before live cloud calls.
+                            if getattr(adapter, "_http_client", None) is None:
+                                shared_client = container.http_client
+                                if getattr(adapter, "_http_client", None) is None:
+                                    adapter.set_http_client(shared_client)
                             # Run pre-dispatch preparation (e.g. local asset upload / credentials)
                             # BEFORE dispatch_started so failures release credits cleanly.
                             prepared_req = await adapter.prepare_submission(submit_req)

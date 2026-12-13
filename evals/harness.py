@@ -43,13 +43,12 @@ from persiancraft.core.domain import (
     WordTimelineV1,
     WordTiming,
 )
-from persiancraft.core.ledger import CreditGovernorError, CreditLedger
+from persiancraft.core.ledger import CreditGovernorError, CreditLedger, estimate_tts_credits
 from persiancraft.core.persian import ZWNJ
 from persiancraft.core.persian_tones import check_tone_register_consistency
 from persiancraft.core.plugins import PluginRegistry
 from persiancraft.core.security import (
     SecurityViolationError,
-    has_spoofed_line_breaks,
     hash_password,
     reject_line_break_spoofing,
     set_revocation_store,
@@ -74,7 +73,7 @@ from persiancraft.providers.aligner.adapters import (
 )
 from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
 from persiancraft.providers.builtin import register_builtin_plugins
-from persiancraft.providers.export.adapters import build_youtube_status_update_payload
+from persiancraft.providers.export.adapters import MultiPlatformExportProvider
 from persiancraft.providers.media.matting import CommercialMattingProvider
 from persiancraft.providers.persian_nlp.adapters import (
     PersianG2pTinyAdapter,
@@ -286,8 +285,6 @@ def _eval_r17_reading_speed(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[b
 def _eval_uts55_line_break(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
     for sample in inp.get("spoofed_samples", []):
         sample_str = str(sample)
-        if not has_spoofed_line_breaks(sample_str):
-            return False, f"has_spoofed_line_breaks missed {sample_str!r}"
         blocked = False
         try:
             reject_line_break_spoofing(sample_str)
@@ -297,9 +294,10 @@ def _eval_uts55_line_break(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bo
             return False, f"UTS #55 block failed for {sample_str!r}"
 
     clean = str(inp["clean_zwnj_sample"])
-    if has_spoofed_line_breaks(clean):
+    try:
+        passed = reject_line_break_spoofing(clean)
+    except SecurityViolationError:
         return False, "Clean ZWNJ sample falsely flagged as spoofed"
-    passed = reject_line_break_spoofing(clean)
     if passed != clean:
         return False, "Clean ZWNJ sample was mutated"
     if bool(exp.get("preserve_zwnj", True)) and ZWNJ not in passed:
@@ -940,7 +938,7 @@ def _eval_cancelled_error_credit_release(
                     unknown_after = int(row_unk["cnt"]) if row_unk else 0
                     released_after = int(row_rel["cnt"]) if row_rel else 0
 
-                est_credits = container.ledger.estimate_tts_credits(
+                est_credits = estimate_tts_credits(
                     dispatched_text, "eleven_v4_turbo"
                 )
                 daily_after = container.ledger.daily_spent_or_reserved()
@@ -1517,12 +1515,55 @@ def _eval_c2pa_v21_eu_art50_and_youtube_rmw(
     ):
         return False, f"Invalid EU AI Act Art. 50 block: {eu_art50}"
 
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="eval_case_22_proj", title="آزمون C2PA و یوتیوب"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="سلام",
+                tts_text="سلام",
+            )
+        ],
+        disclosure=profile,
+    )
+    graph = CompositionGraphBuilder().compile(spec)
+    manifest = MultiPlatformExportProvider().build_export_manifest(spec, graph)
+    yt = manifest.get("youtube_shorts") or {}
+    if (yt.get("api_v3_status_patch") or {}).get("containsSyntheticMedia") is not True:
+        return False, f"Export manifest missing containsSyntheticMedia=True: {yt}"
+    if yt.get("api_v3_status_update_strategy") != "read_modify_write":
+        return False, f"Unexpected api_v3_status_update_strategy: {yt}"
+    preserved_declared = set(yt.get("api_v3_preserved_status_fields") or [])
+    for field in exp.get("preserved_youtube_fields", []):
+        key = str(field)
+        if key not in preserved_declared:
+            return False, f"Export manifest missing preserved status field {key!r}: {yt}"
+    if yt.get("persist_disclosure_in_sqlite_required") is not True:
+        return False, f"Export manifest missing persist_disclosure_in_sqlite_required=True: {yt}"
+    if yt.get("youtube_synthetic_media_submitted") is not False:
+        return False, f"Unexpected initial youtube_synthetic_media_submitted: {yt}"
+
     existing = dict(inp.get("existing_youtube_status", {}))
     snapshot = dict(existing)
-    merged = build_youtube_status_update_payload(existing, contains_synthetic_media=True)
-    if existing != snapshot:
-        return False, "build_youtube_status_update_payload mutated input existing_status dict"
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db = Database(Path(tmpdir) / "eval_case_22.db")
+        try:
+            updated = db.mark_youtube_synthetic_media(
+                spec.project_meta.id,
+                existing_youtube_status=existing,
+            )
+            persisted = db.get_disclosure_record(spec.project_meta.id)
+        finally:
+            db.close_all()
 
+    if existing != snapshot:
+        return False, "mark_youtube_synthetic_media mutated input existing_status dict"
+    if not persisted or persisted.get("youtube_contains_synthetic_media") != 1:
+        return False, f"SQLite disclosure_records did not persist synthetic flag: {persisted}"
+
+    merged = updated.get("youtube_status_update_payload") or {}
     for field in exp.get("preserved_youtube_fields", []):
         key = str(field)
         if merged.get(key) != snapshot.get(key):
@@ -1533,6 +1574,23 @@ def _eval_c2pa_v21_eu_art50_and_youtube_rmw(
             )
     if merged.get("containsSyntheticMedia") is not True:
         return False, f"YouTube RMW did not set containsSyntheticMedia=True: {merged}"
+
+    submitted_spec = spec.model_copy(
+        update={
+            "disclosure": profile.model_copy(update={"youtube_synthetic_media_submitted": True})
+        }
+    )
+    submitted_manifest = MultiPlatformExportProvider().build_export_manifest(
+        submitted_spec, graph
+    )
+    if (
+        (submitted_manifest.get("youtube_shorts") or {}).get("youtube_synthetic_media_submitted")
+        is not True
+    ):
+        return (
+            False,
+            "Export manifest did not reflect persisted youtube_synthetic_media_submitted=True",
+        )
 
     return True, ""
 

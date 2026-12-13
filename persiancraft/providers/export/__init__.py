@@ -1,8 +1,5 @@
-"""Export providers: Shorts, Reels, TikTok, Aparat, Telegram, and OTIO/FCPXML timelines."""
+"""Export providers: Shorts, Reels, TikTok, Aparat, and Telegram publish sheets."""
 
-from persiancraft.providers.export.adapters import (
-    MultiPlatformExportProvider,
-    OpenTimelineExportProvider,
-)
+from persiancraft.providers.export.adapters import MultiPlatformExportProvider
 
-__all__ = ["MultiPlatformExportProvider", "OpenTimelineExportProvider"]
+__all__ = ["MultiPlatformExportProvider"]
