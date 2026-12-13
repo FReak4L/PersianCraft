@@ -1813,19 +1813,33 @@ class ModularPipelineRunner:
                 raw_alignment=block_raw_alignment,
             )
 
-            default_beat_id = block_beats[0].id if len(block_beats) == 1 else None
+            token_beat_ids: list[str] = [
+                b.id for b in block_beats for _ in b.display_text.split()
+            ]
             default_speaker = block_beats[0].speaker_id if block_beats else "narrator"
 
             max_word_end = 0
-            for word in block_timeline.words:
+            for word_idx, word in enumerate(block_timeline.words):
                 max_word_end = max(max_word_end, word.end_ms)
+                fallback_beat_id = (
+                    token_beat_ids[word_idx]
+                    if word_idx < len(token_beat_ids)
+                    else (block_beats[-1].id if block_beats else None)
+                )
+                eff_beat_id = word.beat_id or fallback_beat_id
+                owning_beat = beats_by_id.get(eff_beat_id) if eff_beat_id else None
+                eff_speaker = (
+                    word.speaker_id
+                    or (owning_beat.speaker_id if owning_beat is not None else None)
+                    or default_speaker
+                )
                 all_words.append(
                     word.model_copy(
                         update={
                             "start_ms": word.start_ms + offset_ms,
                             "end_ms": word.end_ms + offset_ms,
-                            "beat_id": word.beat_id or default_beat_id,
-                            "speaker_id": word.speaker_id or default_speaker,
+                            "beat_id": eff_beat_id,
+                            "speaker_id": eff_speaker,
                         }
                     )
                 )

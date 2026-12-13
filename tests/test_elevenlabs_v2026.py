@@ -296,6 +296,18 @@ def test_bidirectional_stitching_and_ws_v4_endpoint_guard() -> None:
         "?model_id=eleven_multilingual_v2&output_format=mp3_44100_128"
     )
 
+    # eleven_v4 & eleven_v4_turbo omit 'seed' even when configured; non-v4 models include it.
+    for v4_model in ("eleven_v4", "eleven_v4_turbo"):
+        p_v4_seed = provider.build_tts_payload(
+            "تست", AudioConfigSpec(model_id=v4_model, voice_id="voice_fa_01", seed=42)
+        )
+        assert "seed" not in p_v4_seed
+    p_v2_seed = provider.build_tts_payload(
+        "تست",
+        AudioConfigSpec(model_id="eleven_multilingual_v2", voice_id="voice_fa_01", seed=42),
+    )
+    assert p_v2_seed["seed"] == 42
+
 
 @pytest.mark.asyncio
 async def test_pronunciation_dictionary_sync() -> None:

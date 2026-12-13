@@ -64,7 +64,7 @@ def test_ass_captions_rle_pdf_lri_pdi_and_word_boundary_tags() -> None:
     from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1, WordTimelineV1
     from persiancraft.providers.render.ass_captions import build_ass_subtitles
 
-    tokens = ["فشار", "33,100 PSI", "یا", "<1 ms", "خیلی", "زیاد"]
+    tokens = ["فشار", "35,000", "PSI", "یا", "<1", "ms", "خیلی", "زیاد"]
     words = []
     t_ms = 0
     for idx, tok in enumerate(tokens):
@@ -107,22 +107,67 @@ def test_ass_captions_rle_pdf_lri_pdi_and_word_boundary_tags() -> None:
     assert "ScriptType: v4.00+" in ass_9x16
     assert "PlayResX: 1080" in ass_9x16
     assert "PlayResY: 1920" in ass_9x16
-    assert "Vazirmatn" in ass_9x16
+    assert "Vazirmatn,84," in ass_9x16
     assert f",{graph_9x16.safe_area.x},{graph_9x16.width - graph_9x16.safe_area.x2}," in ass_9x16
 
     dialogues = [line for line in ass_9x16.splitlines() if line.startswith("Dialogue:")]
-    assert len(dialogues) == len(tokens)
+    # RTL chunks emit one unsplit chunk-level Dialogue (no mid-line {...} override tags)
+    assert len(dialogues) == 3
     joined = "\n".join(dialogues)
     assert "\u202b" in joined and "\u202c" in joined
-    assert "\u206633,100 PSI\u2069" in joined
+    assert "\u206635,000 PSI\u2069" in joined
     assert "\u2066<1 ms\u2069" in joined
 
-    # Highlight tags {\\c...} MUST sit at word boundaries, never breaking a Persian word.
     for dline in dialogues:
         payload = dline.rsplit(",,", 1)[1]
         assert payload.startswith("\u202b") and payload.endswith("\u202c")
-        stripped = payload[1:-1]
-        assert not re.search(r"[\u0600-\u06FF]\{[^}]*\}[\u0600-\u06FF]", stripped), stripped
+        assert "{" not in payload and "}" not in payload
+
+    # Multi-word English/SI expression like 9 mm Parabellum stays in ONE atomic LRI/PDI span
+    si_tl = WordTimelineV1(
+        source_aligner="test",
+        total_duration_ms=900,
+        words=[
+            {"word": "کل", "display_word": "کل", "start_ms": 0, "end_ms": 200, "beat_id": "b1"},
+            {"word": "9", "display_word": "9", "start_ms": 200, "end_ms": 400, "beat_id": "b1"},
+            {"word": "mm", "display_word": "mm", "start_ms": 400, "end_ms": 600, "beat_id": "b1"},
+            {
+                "word": "Parabellum",
+                "display_word": "Parabellum",
+                "start_ms": 600,
+                "end_ms": 900,
+                "beat_id": "b1",
+            },
+        ],
+    )
+    ass_si = build_ass_subtitles(si_tl, graph_9x16, max_words_per_chunk=4)
+    assert "\u20669 mm Parabellum\u2069" in ass_si
+
+    # Pure-LTR chunks keep word-boundary {\\c...} highlights cleanly
+    ltr_tl = WordTimelineV1(
+        source_aligner="test",
+        total_duration_ms=600,
+        words=[
+            {
+                "word": "Hello",
+                "display_word": "Hello",
+                "start_ms": 0,
+                "end_ms": 300,
+                "beat_id": "b1",
+            },
+            {
+                "word": "world",
+                "display_word": "world",
+                "start_ms": 300,
+                "end_ms": 600,
+                "beat_id": "b1",
+            },
+        ],
+    )
+    ass_ltr = build_ass_subtitles(ltr_tl, graph_9x16)
+    ltr_dialogues = [line for line in ass_ltr.splitlines() if line.startswith("Dialogue:")]
+    assert len(ltr_dialogues) == 2
+    assert "{\\c" in ltr_dialogues[0] and "\u202b" not in ltr_dialogues[0]
 
     spec_16x9 = ProjectSpecV1(
         project_meta=ProjectMeta(
@@ -158,7 +203,7 @@ def test_ass_filter_path_escaping_blocks_injection(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         escape_ffmpeg_ass_path(tmp_path / "bad\nline.ass")
 
-    # P1.5: trailing backslash in Persian text must be stripped cleanly before {\c...}
+    # P1.5: trailing backslash in Persian text must be stripped cleanly from Dialogue text
     from persiancraft.compositor.graph import CompositionGraphBuilder
     from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1, WordTimelineV1
     from persiancraft.providers.render.ass_captions import build_ass_subtitles
@@ -174,7 +219,10 @@ def test_ass_filter_path_escaping_blocks_injection(tmp_path: Path) -> None:
         words=[{"word": "سلام\\", "display_word": "سلام\\", "start_ms": 0, "end_ms": 400}],
     )
     ass_out = build_ass_subtitles(tl, graph)
-    assert "\\{" not in ass_out and "سلام{\\c" in ass_out
+    d_payload = next(
+        line for line in ass_out.splitlines() if line.startswith("Dialogue:")
+    ).rsplit(",,", 1)[1]
+    assert "\\" not in d_payload and d_payload == "\u202bسلام\u202c"
 
 
 def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
@@ -1263,3 +1311,100 @@ def test_skia_pipe_inline_hud_anchors_default_to_beat_window(
         {"x_px": 300, "y_px": 400, "start_ms": 1000, "end_ms": 2500},
         {"x_px": 350, "y_px": 450, "start_ms": 1200, "end_ms": 1800},
     ]
+
+
+@pytest.mark.asyncio
+async def test_align_all_blocks_assigns_per_word_beat_id_across_multibeat_block(
+    tmp_path: Path,
+) -> None:
+    """Multi-beat audio blocks propagate exact owning beat_id & speaker_id per word."""
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import (
+        BeatSpec,
+        ProjectMeta,
+        ProjectSpecV1,
+        WordTimelineV1,
+        WordTiming,
+    )
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.pipeline.runner import ModularPipelineRunner
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    try:
+        runner = ModularPipelineRunner(container)
+        spec = ProjectSpecV1(
+            project_meta=ProjectMeta(id="multibeat_align", title="آزمون بلاک"),
+            beats=[
+                BeatSpec(
+                    id="b1",
+                    index=0,
+                    is_hook=True,
+                    speaker_id="host",
+                    display_text="سلام دنیا",
+                    tts_text="سلام دنیا",
+                ),
+                BeatSpec(
+                    id="b2",
+                    index=1,
+                    speaker_id="expert",
+                    display_text="نکته دقیق علمی",
+                    tts_text="نکته دقیق علمی",
+                ),
+            ],
+        )
+
+        class _StubAligner:
+            manifest = type("_M", (), {"id": "stub_aligner"})()
+
+            def align(
+                self,
+                _audio_path: Path,
+                display_text: str,
+                **_kwargs: Any,
+            ) -> WordTimelineV1:
+                toks = display_text.split()
+                return WordTimelineV1(
+                    source_aligner="stub_aligner",
+                    total_duration_ms=len(toks) * 200,
+                    words=[
+                        WordTiming(
+                            word=tok,
+                            display_word=tok,
+                            start_ms=idx * 200,
+                            end_ms=(idx + 1) * 200,
+                            beat_id=None,
+                            speaker_id="",
+                        )
+                        for idx, tok in enumerate(toks)
+                    ],
+                )
+
+        tl = runner._align_all_blocks(
+            "multibeat_align",
+            spec,
+            [{"block_index": 0, "beat_ids": ["b1", "b2"], "audio_path": None}],
+            _StubAligner(),
+        )
+        assert [(w.word, w.beat_id, w.speaker_id) for w in tl.words] == [
+            ("سلام", "b1", "host"),
+            ("دنیا", "b1", "host"),
+            ("نکته", "b2", "expert"),
+            ("دقیق", "b2", "expert"),
+            ("علمی", "b2", "expert"),
+        ]
+    finally:
+        await container.aclose()
