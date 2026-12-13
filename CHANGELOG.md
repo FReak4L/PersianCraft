@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.1.0](https://github.com/FReak4L/PersianCraft/compare/persiancraft-studio-v2.0.0...persiancraft-studio-v2.1.0) (2026-12-13)
+
+
+### Features
+
+* **audio-qa:** v6 Track C broadcast audio mastering, ONNX NLP, Gate 4 QA & C2PA/EU AI Act guards ([#40](https://github.com/FReak4L/PersianCraft/issues/40)) ([d631842](https://github.com/FReak4L/PersianCraft/commit/d63184222d0fc3a23b14b73e761be8f44d7994f2))
+* **audio,nlp:** 3-stem master with 50ms ramps & alimiter, float32 SFX bus/vault, ElevenLabs OAuth/SFX fix, 2-graph ONNX G2P & .pls lexicon ([#31](https://github.com/FReak4L/PersianCraft/issues/31)) ([d919b71](https://github.com/FReak4L/PersianCraft/commit/d919b719d9b2ff507fb7ca28f3c8591cb0592763))
+* **cutaway:** add Blender 4.3-5.3 cutaway rig scripts and cartridge_9mm_parabellum prototype data ([#33](https://github.com/FReak4L/PersianCraft/issues/33)) ([4c1e1c4](https://github.com/FReak4L/PersianCraft/commit/4c1e1c48b360f6f35602373b5802b6584934a0cb))
+* **cutaway:** add video_plate mode, multi-mode HUD compositor, ASS RTL captions, cutaway_studio theme & cutaway_explainer capsule ([#30](https://github.com/FReak4L/PersianCraft/issues/30)) ([05344d5](https://github.com/FReak4L/PersianCraft/commit/05344d5436daa971c413799edb14b0f2921926d9))
+* **cutaway:** headless Blender 3D cel-shaded cutaway rig, manifest renderer & 9mm 3D assembly ([#36](https://github.com/FReak4L/PersianCraft/issues/36)) ([0629fbe](https://github.com/FReak4L/PersianCraft/commit/0629fbeedb5561e97cd2cb65041d891bc5de2396))
+* **hardening:** V6 Architect Skill, fail-closed PR [#32](https://github.com/FReak4L/PersianCraft/issues/32) hook & Track A P0 (Domains 1-5) ([#38](https://github.com/FReak4L/PersianCraft/issues/38)) ([9e2114e](https://github.com/FReak4L/PersianCraft/commit/9e2114e8f58d8d07ad478adc975a5339dea6d28d))
+* **video-gen:** modular AI video-gen providers, zero-credit API checker, WAI ledger & Rec. 709 plate bridge ([#37](https://github.com/FReak4L/PersianCraft/issues/37)) ([c7160ed](https://github.com/FReak4L/PersianCraft/commit/c7160ed83197779a12d8f92c2a040e47e25c6d92))
+* **visual-3d:** v6 Track B broadcast Persian ASS, hardened FFmpeg & Blender 4.3-5.3 cutaway polish ([#39](https://github.com/FReak4L/PersianCraft/issues/39)) ([deebbd1](https://github.com/FReak4L/PersianCraft/commit/deebbd1b0ebfc5acec1f5af402c4c867399ce435))
+
+
+### Bug Fixes
+
+* **cutaway,voice:** fix libass RTL word order, multi-beat beat_id propagation, and omit seed on eleven_v4 ([#34](https://github.com/FReak4L/PersianCraft/issues/34)) ([4f2f7b9](https://github.com/FReak4L/PersianCraft/commit/4f2f7b9a8e3265bfd4f77930eb17caf55a13acf4))
+* **cutaway:** harden ASS BiDi LRE/LRM isolation, spoken-caption sync, safe framing, and beat-midpoint contact sheet ([#35](https://github.com/FReak4L/PersianCraft/issues/35)) ([6f48ab6](https://github.com/FReak4L/PersianCraft/commit/6f48ab63952aa13fb3a84671b320848143f1f5f9))
+
 ## [2.0.0](https://github.com/FReak4L/PersianCraft/compare/persiancraft-studio-v1.0.0...persiancraft-studio-v2.0.0) (2026-12-13)
 
 
