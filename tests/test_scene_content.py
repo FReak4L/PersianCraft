@@ -320,3 +320,29 @@ def test_scene_text_normalization_to_headline_except_kinetic_typo() -> None:
     kt_filled = fill_scene_text_defaults("kinetic_typo", {"text": " متن تایپو "}, "کپشن")
     assert "headline" not in kt_filled
 
+
+def test_kpi_counter_persian_string_and_target_precedence() -> None:
+    from persiancraft.compositor.scene_content import normalize_scene_props
+
+    persian_val = normalize_scene_props("data_kpi_chart", {"value": "۴۲"})
+    assert persian_val["chart_type"] == "kpi_counter"
+    assert persian_val["value"] == 42.0
+    assert missing_scene_content("data_kpi_chart", {"value": "۴۲"}) is None
+
+    str_target = normalize_scene_props("data_kpi_chart", {"target": "۴۲٫۵"})
+    assert str_target["chart_type"] == "kpi_counter"
+    assert str_target["target"] == 42.5
+
+    assert missing_scene_content("data_kpi_chart", {"value": 42, "target": "invalid"}) in {
+        "value",
+        "bars",
+    }
+    assert (
+        missing_scene_content(
+            "data_kpi_chart", {"chart_type": "kpi_counter", "value": 42, "target": "invalid"}
+        )
+        == "value"
+    )
+    assert missing_scene_content("data_kpi_chart", {"value": 42, "target": None}) is None
+
+
