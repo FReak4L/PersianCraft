@@ -1262,6 +1262,19 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
     moving_src = _gen_moving_mp4(tmp_path / "r3_moving.mp4", duration_s=2.0)
     moving_bytes = moving_src.read_bytes()
 
+    async def _wait_event_or_fail(
+        ev: threading.Event, task: asyncio.Task[Any], *, timeout_s: float = 10.0
+    ) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while not ev.is_set():
+            if task.done():
+                exc = task.exception()
+                raise AssertionError(f"Task exited before setting event: {exc!r}") from exc
+            if asyncio.get_running_loop().time() > deadline:
+                task.cancel()
+                raise TimeoutError("Timed out waiting for worker gate event")
+            await asyncio.sleep(0.01)
+
     settings = _settings(tmp_path / "r3_pb_ws")
     container = build_container(settings)
     try:
@@ -1357,12 +1370,31 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
                 resolver=lambda _h: ["93.184.216.34"],
                 cdn_transport=cdn_ok,
             )
-        # Also drop an UNSETTLED staged file in staging_dir to prove it is NOT promoted!
+        # Drop an UNSETTLED (UNKNOWN_OUTCOME) staged clip under shot_b's REAL computed CAS key
+        # to prove unsettled clips are NEVER promoted into CAS during pre-routing recovery!
+        from persiancraft.providers.video_gen.cas import compute_video_cas_key as _cvck
+        from persiancraft.providers.video_gen.models import VideoGenRequest as _VGR
+
+        shot_b_model = jenca._resolve_model_id(  # type: ignore[attr-defined]
+            _VGR(prompt=shot_b["prompt"], mode="t2v", duration_sec=2.0)
+        )
+        shot_b_key, _ = _cvck(
+            provider="jenca",
+            model_id=shot_b_model,
+            req=_VGR(
+                prompt=shot_b["prompt"],
+                mode="t2v",
+                duration_sec=2.0,
+                aspect_ratio="9:16",
+                resolution="360x640",
+                fps=30,
+            ),
+        )
         unsettled_res = container.ledger.reserve_with_intent(
-            "proj-slot", "c" * 64, "jenca", "jenca-v1-fast", 100
+            "proj-slot", "c" * 64, "jenca", shot_b_model, 100
         )
         container.ledger.mark_unknown_outcome(unsettled_res, reason="unsettled_test")
-        unsettled_file = out_slots / ".videogen_staging" / f"{'c' * 64}.{unsettled_res}.mp4"
+        unsettled_file = out_slots / ".videogen_staging" / f"{shot_b_key}.{unsettled_res}.mp4"
         unsettled_file.write_bytes(moving_bytes)
 
         # Retry with higher-priority shot B + previously settled shot A under 1-slot cap!
@@ -1386,7 +1418,8 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         assert by_id["shot_b"]["cas_hit"] is False
         assert by_id["shot_b"]["provider_id"] == "jenca"
         assert len(submits) == 2  # 1 for A (first run) + 1 for B (retry); zero duplicate for A!
-        assert container.video_cas.lookup("c" * 64) is None  # unsettled clip excluded
+        assert unsettled_file.is_file()  # unsettled clip stayed staged & was NOT promoted
+        assert container.ledger.is_confirmed_committed(unsettled_res) is False
         await c_slots.aclose()
 
         # 3. Cancelled reserve_with_intent hands release to retained task (survives double-cancel)
@@ -1426,8 +1459,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
                 ),
             )
         )
-        while not res_started.is_set():
-            await asyncio.sleep(0.01)
+        await _wait_event_or_fail(res_started, task_res)
         task_res.cancel()
         task_res.cancel()  # double cancel
         with pytest.raises(asyncio.CancelledError):
@@ -1534,8 +1566,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
                 cdn_transport=cdn_ok,
             )
         )
-        while not commit_started.is_set():
-            await asyncio.sleep(0.01)
+        await _wait_event_or_fail(commit_started, task_cc)
         task_cc.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task_cc
@@ -1591,8 +1622,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
                 ),
             )
         )
-        while not norm_started.is_set():
-            await asyncio.sleep(0.01)
+        await _wait_event_or_fail(norm_started, task_norm)
         task_norm.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task_norm

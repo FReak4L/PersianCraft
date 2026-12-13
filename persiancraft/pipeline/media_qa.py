@@ -529,10 +529,14 @@ def rebind_receipt_artifact(receipt: dict[str, Any], final_artifact: Path) -> di
 def write_receipt(receipt: dict[str, Any], receipt_path: Path) -> Path:
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = receipt_path.with_suffix(receipt_path.suffix + ".tmp")
-    tmp.write_text(
-        json.dumps(receipt, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
-    )
-    tmp.replace(receipt_path)
+    try:
+        tmp.write_text(
+            json.dumps(receipt, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
+        )
+        tmp.replace(receipt_path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return receipt_path
 
 

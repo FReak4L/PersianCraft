@@ -205,6 +205,23 @@ class VideoContentAddressableStore:
         key = self._validate_key(cache_key)
         return self._shard_dir(key) / f"{key}.meta.json"
 
+    @staticmethod
+    def _candidate_matches_meta(candidate: Path, meta: dict[str, Any]) -> bool:
+        if not candidate.is_file():
+            return False
+        actual_size = candidate.stat().st_size
+        if actual_size <= 0:
+            return False
+        expected_bytes = meta.get("bytes")
+        if expected_bytes is None:
+            return True
+        return (
+            isinstance(expected_bytes, int)
+            and not isinstance(expected_bytes, bool)
+            and expected_bytes >= 0
+            and actual_size == expected_bytes
+        )
+
     def lookup(self, cache_key: str) -> Path | None:
         """Return ONLY the exact media file described by valid `.meta.json`, else None."""
         key = self._validate_key(cache_key)
@@ -217,24 +234,13 @@ class VideoContentAddressableStore:
             fname = raw_filename.strip()
             if "/" not in fname and "\\" not in fname and ".." not in fname:
                 candidate = shard / fname
-                if candidate.is_file():
-                    actual_size = candidate.stat().st_size
-                    if actual_size > 0:
-                        expected_bytes = meta.get("bytes")
-                        if expected_bytes is None:
-                            return candidate
-                        if (
-                            isinstance(expected_bytes, int)
-                            and not isinstance(expected_bytes, bool)
-                            and expected_bytes >= 0
-                            and actual_size == expected_bytes
-                        ):
-                            return candidate
+                if self._candidate_matches_meta(candidate, meta):
+                    return candidate
             return None
         raw_ext = str(meta.get("ext") or "").lstrip(".").lower()
         if raw_ext in _ALLOWED_VIDEO_EXTS:
             candidate = shard / f"{key}.{raw_ext}"
-            if candidate.is_file() and candidate.stat().st_size > 0:
+            if self._candidate_matches_meta(candidate, meta):
                 return candidate
         return None
 

@@ -101,10 +101,14 @@ async def _cleanup_cancelled_reservation(
         done_res_id = reserve_fut.result() if reserve_fut.done() else await reserve_fut
     if done_res_id:
         with contextlib.suppress(Exception):
-            await loop.run_in_executor(
-                container.videogen_db_executor,
-                functools.partial(container.ledger.release, done_res_id),
-            )
+            try:
+                await loop.run_in_executor(
+                    container.videogen_db_executor,
+                    functools.partial(container.ledger.release, done_res_id),
+                )
+            except RuntimeError:
+                # Fallback if container.aclose() already shut down the DB executor.
+                container.ledger.release(done_res_id)
 
 
 async def _reconcile_pending_commit(
@@ -167,6 +171,8 @@ def _publish_artifact_bundle(
             _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
         try:
             backups: list[tuple[Path, Path | None]] = []
+            replaced: list[tuple[Path, Path | None]] = []
+            keep_backups: set[Path] = set()
             token = uuid.uuid4().hex
             try:
                 for _src, dest in pairs:
@@ -179,19 +185,23 @@ def _publish_artifact_bundle(
                         backups.append((dest, bak))
                     else:
                         backups.append((dest, None))
-                for src, dest in pairs:
+                for (src, dest), (_b_dest, bak) in zip(pairs, backups, strict=True):
                     os.replace(src, dest)
+                    replaced.append((dest, bak))
             except BaseException:
-                for dest, bak in reversed(backups):
-                    with contextlib.suppress(OSError):
+                for dest, bak in reversed(replaced):
+                    try:
                         if bak is not None and bak.exists():
                             os.replace(bak, dest)
                         elif bak is None:
                             dest.unlink(missing_ok=True)
+                    except OSError:
+                        if bak is not None:
+                            keep_backups.add(bak)
                 raise
             finally:
                 for _dest, bak in backups:
-                    if bak is not None:
+                    if bak is not None and bak not in keep_backups:
                         with contextlib.suppress(OSError):
                             bak.unlink(missing_ok=True)
         finally:
@@ -400,8 +410,7 @@ def _find_recoverable_staged_clip(
         if len(parts) != 3 or parts[0] != cas_key:
             continue
         staged_res_id, staged_ext = parts[1], parts[2]
-        row = container.ledger.get_reservation(staged_res_id)
-        if row is not None and row.get("status") == "COMMITTED":
+        if container.ledger.is_confirmed_committed(staged_res_id):
             return candidate, staged_res_id, staged_ext
     return None
 
@@ -673,6 +682,7 @@ async def materialize_shot_manifest_plates(
                 submitted: SubmittedJob | None = None
                 poll_res: PollResult | None = None
                 commit_fut: asyncio.Future[None] | None = None
+                dispatch_started = False
                 ledger_finalized = False
                 dl_tmp = out_dir / f".{dec.beat_id}_{uuid.uuid4().hex}_raw.mp4"
                 durable_staged: Path | None = None
@@ -691,6 +701,7 @@ async def materialize_shot_manifest_plates(
                             "aborting dispatch"
                         )
                     async with bulkheads.jobs:
+                        dispatch_started = True
                         submitted = await adapter.submit_job(submit_req)
                     await loop.run_in_executor(
                         container.videogen_db_executor,
@@ -829,6 +840,16 @@ async def materialize_shot_manifest_plates(
                     paid_cloud_used = True
                 except BaseException as exc:
                     if not ledger_finalized:
+                        if not dispatch_started:
+                            # Provider submission never began: release instead of UNKNOWN_OUTCOME.
+                            done_fut: asyncio.Future[str] = loop.create_future()
+                            done_fut.set_result(reservation_id)
+                            rel_task = _spawn_retained_cleanup(
+                                _cleanup_cancelled_reservation(done_fut, container, loop)
+                            )
+                            if not isinstance(exc, asyncio.CancelledError):
+                                await asyncio.shield(rel_task)
+                            raise
                         err_reason = f"{type(exc).__name__}: {str(exc)[:160]}"
                         rem_id = submitted.remote_job_id if submitted else None
                         rep_cr = (

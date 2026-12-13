@@ -1267,3 +1267,27 @@ class CreditLedger:
                 (reservation_id,),
             ).fetchone()
             return dict(row) if row else None
+
+    def is_confirmed_committed(self, reservation_id: str) -> bool:
+        """Return True iff reservation is COMMITTED and NOT provisional COMMITTED_FAIL_CLOSED."""
+        with self.db.read_connection() as conn:
+            row = conn.execute(
+                "SELECT status FROM credit_ledger WHERE reservation_id = ?",
+                (reservation_id,),
+            ).fetchone()
+            if row is None or str(row["status"]) != "COMMITTED":
+                return False
+            step_rows = conn.execute(
+                "SELECT payload_json FROM job_steps WHERE job_id = ? AND stage = ?",
+                (f"vg:{reservation_id}", VIDEO_GEN_INTENT_STAGE),
+            ).fetchall()
+            for step_row in step_rows:
+                if not step_row["payload_json"]:
+                    continue
+                try:
+                    payload = json.loads(step_row["payload_json"])
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(payload, dict) and payload.get("status") == "COMMITTED_FAIL_CLOSED":
+                    return False
+            return True

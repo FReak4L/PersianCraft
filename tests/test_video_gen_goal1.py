@@ -1889,6 +1889,30 @@ def test_goal1_coderabbit_round3_regressions(
             },
         )
         assert bad_qm.status_code == 422, bad_qm.text
+        assert "workflow_hash" in bad_qm.text
+
+        # Matching explicit hash_a with graph A on /quote-manifest returns HTTP 200 + CAS hit
+        ok_qm = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-r3-wf",
+                "beats": [
+                    {
+                        "beat_id": "b1",
+                        "provider_id": "runpod_comfy",
+                        "workflow_hash": hash_a,
+                        "request": {
+                            "prompt": "runpod graph test",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                            "provider_params": {"workflow": wf_a},
+                        },
+                    }
+                ],
+            },
+        )
+        assert ok_qm.status_code == 200, ok_qm.text
+        assert ok_qm.json()["beats"][0]["cas_hit"] is True
 
         # Matching explicit hash_a with graph A succeeds and hits CAS
         ok_match = client.post(
