@@ -1,0 +1,586 @@
+"""Circuit breaker, token bucket, bulkheads, Video CAS, download guard, and hardening."""
+
+from __future__ import annotations
+
+import asyncio
+import errno
+import gzip
+import json
+import os
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from persiancraft.api.app import create_app
+from persiancraft.core.container import build_container
+from persiancraft.core.plugins import PluginRegistry
+from persiancraft.core.security import (
+    SecurityViolationError,
+    redact_value,
+    validate_external_url,
+)
+from persiancraft.providers.video_gen.cas import (
+    VideoContentAddressableStore,
+    compute_video_cas_key,
+)
+from persiancraft.providers.video_gen.config import load_video_providers_catalog
+from persiancraft.providers.video_gen.guard import (
+    VideoDownloadError,
+    download_video_ssrf_safe,
+    download_video_with_expiry_retry,
+)
+from persiancraft.providers.video_gen.models import VideoGenRequest
+from persiancraft.providers.video_gen.providers.blender_local import BlenderLocalVideoProvider
+from persiancraft.providers.video_gen.providers.jenca import JencaVideoProvider
+from persiancraft.providers.video_gen.registry import load_video_gen_plugins
+from persiancraft.providers.video_gen.resilience import (
+    AsyncTokenBucket,
+    SlidingWindowCircuitBreaker,
+    SlidingWindowRateLimiter,
+    VideoGenBulkheads,
+    decorrelated_jitter_sleep,
+    interruptible_sleep,
+)
+
+from ._helpers import isolated_settings, valid_mp4_bytes
+
+
+@pytest.mark.asyncio
+async def test_resilience_circuit_breaker_token_bucket_jitter_and_shutdown() -> None:
+    now = [100.0]
+    cb = SlidingWindowCircuitBreaker(
+        window_s=180.0,
+        min_samples=5,
+        failure_threshold=0.5,
+        open_cooldown_s=30.0,
+        half_open_successes=2,
+        clock=lambda: now[0],
+    )
+    for _ in range(4):
+        cb.record_failure()
+    assert cb.state == "closed"
+    cb.record_failure()  # 5th sample -> 100% >= 50% -> open
+    assert cb.state == "open"
+    assert cb.allow_request() is False
+
+    now[0] += 31.0
+    allowed1, tok1 = cb.acquire_request_token()
+    assert allowed1 is True and tok1 is not None
+    assert cb.state == "half_open"
+    cb.record_success(probe_token=tok1)
+    assert cb.state == "half_open"
+    allowed2, tok2 = cb.acquire_request_token()
+    assert allowed2 is True and tok2 is not None
+    cb.record_success(probe_token=tok2)
+    assert cb.state == "closed"
+
+    # Re-open from half_open on failure
+    for _ in range(5):
+        cb.record_failure()
+    now[0] += 31.0
+    allowed3, tok3 = cb.acquire_request_token()
+    assert allowed3 is True and tok3 is not None
+    cb.record_failure(probe_token=tok3)
+    assert cb.state == "open"
+
+    # Token bucket & shutdown-interruptible sleep
+    tb = AsyncTokenBucket(limit=10, window_s=10.0, clock=lambda: now[0])
+    assert tb.capacity == 5.0
+    assert abs(tb.rate - 0.85) < 1e-6
+    for _ in range(5):
+        assert tb.try_acquire()[0] is True
+    allowed, retry_s = tb.try_acquire()
+    assert allowed is False and retry_s > 0
+
+    evt = asyncio.Event()
+    evt.set()
+    assert await interruptible_sleep(10.0, shutdown_event=evt) is True
+    assert await tb.acquire(1.0, shutdown_event=evt) is False
+    assert 0.5 <= decorrelated_jitter_sleep(1.0, base_s=0.5, cap_s=8.0) <= 8.0
+
+    limiter = SlidingWindowRateLimiter(max_requests=2, window_s=60.0, clock=lambda: now[0])
+    assert limiter.check("op:probe") == (True, 0)
+    assert limiter.check("op:probe") == (True, 0)
+    ok, retry_after = limiter.check("op:probe")
+    assert ok is False and retry_after >= 1
+
+    bh = VideoGenBulkheads()
+    assert bh.max_concurrent_jobs == 3
+    assert bh.max_concurrent_downloads == 2
+    assert bh.max_concurrent_ffprobe == 2
+
+
+def test_video_cas_nfc_key_atomic_0444_and_exdev_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cas = VideoContentAddressableStore(tmp_path / "video_cas")
+    req_nfc = VideoGenRequest(
+        prompt="caf\u00e9 \u06a9\u0627\u0641\u0647\u200c\u06cc مدرن",
+        mode="t2v",
+        duration_sec=5.0,
+    )
+    req_nfd = VideoGenRequest(
+        prompt="cafe\u0301 \u06a9\u0627\u0641\u0647\u200c\u06cc مدرن",
+        mode="t2v",
+        duration_sec=5.0000,
+    )
+    assert req_nfc.prompt != req_nfd.prompt
+    key1, seed1 = compute_video_cas_key(provider="jenca", model_id="m1", req=req_nfc)
+    key2, seed2 = compute_video_cas_key(provider="jenca", model_id="m1", req=req_nfd)
+    assert key1 == key2 and seed1 == seed2
+    assert cas.get_key_lock(key1) is cas.get_key_lock(key1)
+
+    src = tmp_path / "raw.mp4"
+    src.write_bytes(valid_mp4_bytes())
+    stored = cas.put_file(key1, src, metadata={"provider": "jenca"})
+    assert stored.is_file()
+    assert (os.stat(stored).st_mode & 0o777) == 0o444
+    assert cas.lookup(key1) == stored
+    assert cas.read_metadata(key1)["provider"] == "jenca"
+
+    # Hardlink materialization
+    plate1 = tmp_path / "plates" / "s01.mp4"
+    cas.materialize_plate(key1, plate1)
+    assert plate1.read_bytes() == src.read_bytes()
+
+    # EXDEV fallback materialization
+    def _raise_exdev(_src: Any, _dst: Any) -> None:
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(os, "link", _raise_exdev)
+    plate2 = tmp_path / "plates" / "s02.mp4"
+    cas.materialize_plate(key1, plate2)
+    assert plate2.read_bytes() == src.read_bytes()
+
+
+@pytest.mark.asyncio
+async def test_guard_ssrf_download_redirects_gzip_size_and_expiry_retry(tmp_path: Path) -> None:
+    mp4_data = valid_mp4_bytes()
+    seen_requests: list[httpx.Request] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        seen_requests.append(request)
+        host_hdr = request.headers.get("host", "")
+        if request.url.path == "/hop1":
+            return httpx.Response(302, headers={"Location": "/hop2"})
+        if request.url.path == "/hop2":
+            return httpx.Response(
+                302, headers={"Location": "https://cdn2.example.com/final.mp4"}
+            )
+        if request.url.path == "/downgrade":
+            return httpx.Response(302, headers={"Location": "http://cdn2.example.com/final.mp4"})
+        if request.url.path == "/loop":
+            return httpx.Response(302, headers={"Location": "/loop"})
+        if request.url.path == "/gzip":
+            return httpx.Response(
+                200,
+                headers={"Content-Encoding": "gzip"},
+                content=gzip.compress(mp4_data),
+            )
+        if request.url.path == "/toobig":
+            return httpx.Response(200, content=mp4_data + b"\x00" * 2048)
+        if request.url.path == "/notvideo":
+            return httpx.Response(200, content=b"<html>not a video</html>")
+        assert host_hdr in {"cdn1.example.com", "cdn2.example.com"}
+        assert "authorization" not in {k.lower() for k in request.headers}
+        assert request.headers.get("accept-encoding") == "identity"
+        assert request.extensions.get("sni_hostname") in {"cdn1.example.com", "cdn2.example.com"}
+        return httpx.Response(200, content=mp4_data)
+
+    transport = httpx.MockTransport(_handler)
+    resolver = lambda _h: ["93.184.216.34"]  # noqa: E731
+
+    out = tmp_path / "dl.mp4"
+    info = await download_video_ssrf_safe(
+        "https://cdn1.example.com/hop1",
+        out,
+        resolver=resolver,
+        transport=transport,
+    )
+    assert info["container"] == "mp4"
+    assert info["redirects"] == 2
+    assert out.read_bytes() == mp4_data
+
+    # Reject HTTP downgrade, >3 redirects, gzip encoding, >max_bytes, invalid container
+    for bad_path, kw in [
+        ("/downgrade", {}),
+        ("/loop", {"max_redirects": 3}),
+        ("/gzip", {}),
+        ("/toobig", {"max_bytes": 512}),
+        ("/notvideo", {}),
+    ]:
+        bad_out = tmp_path / f"bad_{bad_path.strip('/')}.mp4"
+        with pytest.raises(SecurityViolationError):
+            await download_video_ssrf_safe(
+                f"https://cdn1.example.com{bad_path}",
+                bad_out,
+                resolver=resolver,
+                transport=transport,
+                **kw,
+            )
+        assert not bad_out.exists()
+        assert not list(tmp_path.glob(f".{bad_out.name}.*.part"))
+
+    # Transient 502 retry before expiry succeeds at 0 credits
+    attempts = [0]
+
+    def _flaky_handler(_req: httpx.Request) -> httpx.Response:
+        attempts[0] += 1
+        if attempts[0] == 1:
+            return httpx.Response(502, content=b"bad gateway")
+        return httpx.Response(200, content=mp4_data)
+
+    flaky_out = tmp_path / "flaky.mp4"
+    res = await download_video_with_expiry_retry(
+        "https://cdn1.example.com/final.mp4",
+        flaky_out,
+        download_url_expires_at=(datetime.now(UTC) + timedelta(seconds=300)).isoformat(),
+        resolver=resolver,
+        transport=httpx.MockTransport(_flaky_handler),
+        backoffs_s=(0.01, 0.01),
+    )
+    assert attempts[0] == 2
+    assert res["container"] == "mp4"
+
+    # Non-200 permanent error raises VideoDownloadError
+    with pytest.raises(VideoDownloadError):
+        await download_video_with_expiry_retry(
+            "https://cdn1.example.com/final.mp4",
+            tmp_path / "err404.mp4",
+            resolver=resolver,
+            transport=httpx.MockTransport(lambda _r: httpx.Response(404)),
+            backoffs_s=(0.01,),
+        )
+
+
+@pytest.mark.asyncio
+async def test_goal1_coderabbit_hardening_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for non-ASCII headers, port 0, half-open CB, shutdown TB, CWE-201 & CAS."""
+    raw_hdrs = httpx.Headers(
+        [(b"x-opaque", b"\xff\xfe"), (b"authorization", b"Bearer secret_tok_99")]
+    )
+    redacted_hdrs = redact_value(raw_hdrs)
+    assert isinstance(redacted_hdrs, str) and "secret_tok_99" not in redacted_hdrs
+
+    with pytest.raises(SecurityViolationError, match="Port 0"):
+        validate_external_url(
+            "https://cdn.example.com:0/v.mp4",
+            resolver=lambda _h: ["93.184.216.34"],
+            allowed_ports=frozenset({443}),
+        )
+
+    # Half-open circuit breaker admits at most 1 recovery probe at a time & checks token ownership
+    t_cb = [0.0]
+    cb2 = SlidingWindowCircuitBreaker(
+        min_samples=2,
+        failure_threshold=0.5,
+        open_cooldown_s=10.0,
+        half_open_successes=2,
+        clock=lambda: t_cb[0],
+    )
+    cb2.record_failure()
+    cb2.record_failure()
+    assert cb2.allow_request() is False
+    t_cb[0] = 15.0
+    ok1, tok1 = cb2.acquire_request_token()
+    assert ok1 is True and tok1 is not None
+    assert cb2.allow_request() is False
+    # Stale completion / release with wrong token MUST NOT release active probe slot
+    cb2.release_half_open_probe(tok1 + 999)
+    cb2.record_success(probe_token=tok1 + 999)
+    assert cb2.allow_request() is False
+    cb2.record_success(probe_token=tok1)
+    assert cb2.state == "half_open"
+    ok2, tok2 = cb2.acquire_request_token()
+    assert ok2 is True and tok2 is not None
+    cb2.record_success(probe_token=tok2)
+    assert cb2.state == "closed"
+
+    # Token bucket checks shutdown_event before consuming an available token
+    tb_sd = AsyncTokenBucket(limit=10, window_s=60.0)
+    sd_evt = asyncio.Event()
+    sd_evt.set()
+    assert await tb_sd.acquire(1.0, shutdown_event=sd_evt) is False
+
+    # CDN redirect MUST clear cookies between hops (CWE-201) & permanent 404 MUST NOT retry
+    hop_cookies: list[str] = []
+
+    def _cookie_redirect_handler(request: httpx.Request) -> httpx.Response:
+        hop_cookies.append(request.headers.get("cookie", ""))
+        if request.url.path == "/hop1.mp4":
+            return httpx.Response(
+                302,
+                headers={
+                    "Location": "https://cdn-b.example.com/hop2.mp4",
+                    "Set-Cookie": "cdn_session=leaked_val; Path=/",
+                },
+            )
+        return httpx.Response(200, content=valid_mp4_bytes())
+
+    await download_video_ssrf_safe(
+        "https://cdn-a.example.com/hop1.mp4",
+        tmp_path / "cookie_hop.mp4",
+        resolver=lambda _h: ["93.184.216.34"],
+        transport=httpx.MockTransport(_cookie_redirect_handler),
+    )
+    assert hop_cookies == ["", ""]
+
+    calls_404 = [0]
+
+    def _404_handler(_r: httpx.Request) -> httpx.Response:
+        calls_404[0] += 1
+        return httpx.Response(404)
+
+    with pytest.raises(VideoDownloadError, match="HTTP 404"):
+        await download_video_with_expiry_retry(
+            "https://cdn.example.com/missing.mp4",
+            tmp_path / "missing.mp4",
+            resolver=lambda _h: ["93.184.216.34"],
+            transport=httpx.MockTransport(_404_handler),
+            backoffs_s=(0.001, 0.001),
+        )
+    assert calls_404[0] == 1
+
+    # CAS refuses partial orphan .mp4 lacking .meta.json, and repairing with a .webm returns
+    # ONLY the exact repaired .webm bytes (never the stale orphan .mp4).
+    cas_rep = VideoContentAddressableStore(tmp_path / "cas_repair")
+    k_rep, _ = compute_video_cas_key(
+        provider="jenca",
+        model_id="m1",
+        req=VideoGenRequest(prompt="repair test", mode="t2v", duration_sec=2.0),
+    )
+    orphan_mp4 = cas_rep.target_path(k_rep, ext="mp4")
+    orphan_mp4.parent.mkdir(parents=True, exist_ok=True)
+    orphan_mp4.write_bytes(valid_mp4_bytes())
+    assert cas_rep.lookup(k_rep) is None
+    new_webm_bytes = b"\x1a\x45\xdf\xa3\x93\x42\x82\x84webm" + b"\xab" * 40
+    src_rep = tmp_path / "src_rep.webm"
+    src_rep.write_bytes(new_webm_bytes)
+    stored_webm = cas_rep.put_file(
+        k_rep, src_rep, ext="webm", metadata={"billing_mode": "paid_cloud"}
+    )
+    looked_up = cas_rep.lookup(k_rep)
+    assert looked_up == stored_webm and looked_up.suffix == ".webm"
+    assert looked_up.read_bytes() == new_webm_bytes
+    assert (cas_rep.read_metadata(k_rep) or {}).get("billing_mode") == "paid_cloud"
+
+    # Config rejects mismatched explicit id; registry blocks hijacking built-in hero_art plugin
+    cfg_bad = isolated_settings(tmp_path / "bad_cat")
+    with pytest.raises(ValueError, match="does not match"):
+        load_video_providers_catalog(
+            cfg_bad,
+            override_raw=json.dumps({"providers": {"jenca": {"id": "jenca_alt"}}}),
+        )
+    with pytest.raises(SecurityViolationError, match="collides with existing non-video plugin"):
+        from persiancraft.providers.builtin import register_builtin_plugins
+
+        reg_hijack = PluginRegistry()
+        register_builtin_plugins(reg_hijack, cfg_bad)
+        cat_file = tmp_path / "hijack_cat.json"
+        cat_file.write_text(
+            json.dumps(
+                {
+                    "providers": {
+                        "hero_art": {
+                            "id": "hero_art",
+                            "name": "Hijack",
+                            "adapter_module": (
+                                "persiancraft.providers.video_gen.providers.blender_local"
+                            ),
+                            "adapter_class": "BlenderLocalVideoProvider",
+                            "billing_mode": "free_local",
+                        }
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        load_video_gen_plugins(reg_hijack, cfg_bad, catalog_path=cat_file)
+
+    # Unpriced paid provider raises explicit ValueError (never silently quotes $0),
+    # and control-plane retries recheck circuit breaker before sending a second GET.
+    cat_valid = load_video_providers_catalog(cfg_bad)
+    unpriced_cfg = cat_valid.providers["jenca"].model_copy(update={"pricing": {}})
+    unpriced_jenca = JencaVideoProvider(unpriced_cfg, cfg_bad)
+    with pytest.raises(ValueError, match="No rate card pricing"):
+        await unpriced_jenca.estimate_l2(
+            VideoGenRequest(prompt="unpriced", mode="t2v", duration_sec=3.0)
+        )
+
+    get_calls = [0]
+
+    def _503_handler(_r: httpx.Request) -> httpx.Response:
+        get_calls[0] += 1
+        return httpx.Response(503)
+
+    c_503 = httpx.AsyncClient(transport=httpx.MockTransport(_503_handler))
+    try:
+        j_cb = JencaVideoProvider(cat_valid.providers["jenca"], cfg_bad, http_client=c_503)
+        j_cb._allow_network_in_test = True
+        j_cb._timeout_profile = j_cb._timeout_profile.__class__(
+            retry_max_attempts=2, retry_base_s=0.001, retry_cap_s=0.002
+        )
+        # 4 prior failures -> 5th failure on attempt 0 opens breaker -> retry MUST NOT fire
+        for _ in range(4):
+            j_cb.circuit_breaker.record_failure()
+        resp_503 = await j_cb._request_control_plane("GET", "https://api.jenca.ai/v1/models")
+        assert resp_503.status_code == 503
+        assert get_calls[0] == 1
+    finally:
+        await c_503.aclose()
+
+    # Jenca rejects negative/NaN actual_cost_usd & non-finite live estimate cleanly
+    estimate_post_calls = [0]
+
+    def _nan_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/jobs/estimate" and request.method == "POST":
+            estimate_post_calls[0] += 1
+            return httpx.Response(200, json={"estimated_usd": "NaN"})
+        return httpx.Response(
+            200,
+            json={
+                "status": "completed",
+                "video_url": "https://cdn.jenca.ai/o.mp4",
+                "actual_cost_usd": "-1.5",
+            },
+        )
+
+    c_nan = httpx.AsyncClient(transport=httpx.MockTransport(_nan_handler))
+    try:
+        from persiancraft.providers.video_gen.models import SubmittedJob
+
+        jenca_nan_cfg = cat_valid.providers["jenca"].model_copy(
+            update={
+                "extra": {
+                    **cat_valid.providers["jenca"].extra,
+                    "allow_unverified_contract": True,
+                }
+            }
+        )
+        j_nan = JencaVideoProvider(jenca_nan_cfg, cfg_bad, http_client=c_nan)
+        j_nan._allow_network_in_test = True
+        j_nan._settings = cfg_bad.model_copy(update={})
+        # Use env key cleanly via monkeypatch-free config test via poll_job & estimate_l2
+        j_nan.get_api_key = lambda: "test-jenca-nan-" + "00000000"  # type: ignore[method-assign]
+        est_nan = await j_nan.estimate_l2(
+            VideoGenRequest(prompt="nan test", mode="t2v", duration_sec=5.0),
+            live_estimate=True,
+        )
+        assert estimate_post_calls[0] == 1
+        assert est_nan.source == "rate_card"
+        assert any("Unparseable live estimate payload" in w for w in est_nan.warnings)
+        poll_neg = await j_nan.poll_job(
+            SubmittedJob(
+                provider_id="jenca",
+                remote_job_id="jc-neg",
+                poll_cursor={"status_url": "https://api.jenca.ai/v1/jobs/jc-neg"},
+            )
+        )
+        assert poll_neg.actual_cost_usd is None
+    finally:
+        await c_nan.aclose()
+
+    # CDN transient 502 retries and succeeds on 200; expired URL stops retrying before next GET
+    calls_502 = [0]
+
+    def _502_then_200(_r: httpx.Request) -> httpx.Response:
+        calls_502[0] += 1
+        if calls_502[0] == 1:
+            return httpx.Response(502)
+        return httpx.Response(200, content=valid_mp4_bytes())
+
+    res_retry_dl = await download_video_with_expiry_retry(
+        "https://cdn.example.com/transient.mp4",
+        tmp_path / "transient.mp4",
+        resolver=lambda _h: ["93.184.216.34"],
+        transport=httpx.MockTransport(_502_then_200),
+        backoffs_s=(0.001, 0.001),
+    )
+    assert calls_502[0] == 2 and res_retry_dl["container"] == "mp4"
+
+    exp_calls = [0]
+
+    def _always_503(_r: httpx.Request) -> httpx.Response:
+        exp_calls[0] += 1
+        return httpx.Response(503)
+
+    already_exp = (datetime.now(UTC) + timedelta(seconds=10)).isoformat()
+    with pytest.raises(VideoDownloadError, match="HTTP 503"):
+        await download_video_with_expiry_retry(
+            "https://cdn.example.com/exp.mp4",
+            tmp_path / "exp.mp4",
+            download_url_expires_at=already_exp,
+            resolver=lambda _h: ["93.184.216.34"],
+            transport=httpx.MockTransport(_always_503),
+            backoffs_s=(0.001, 0.001),
+        )
+    assert exp_calls[0] == 1
+
+    # BlenderLocalVideoProvider resolves relative executable outside PATH to absolute path
+    fake_bin = tmp_path / "local_blender_stub"
+    fake_bin.write_text("#!/bin/sh\necho Blender 4.5.0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    monkeypatch.chdir(tmp_path)
+    bl_cfg = cat_valid.providers["blender_local"].model_copy(
+        update={"extra": {"blender_bin": "local_blender_stub"}}
+    )
+    bl_ad = BlenderLocalVideoProvider(bl_cfg, cfg_bad)
+    resolved_bin = bl_ad._resolve_blender_bin()
+    assert resolved_bin == str(fake_bin.resolve())
+    bl_l1 = await bl_ad.probe_l1()
+    assert bl_l1.ok is True and "4.5.0" in str(bl_l1.details.get("version", ""))
+
+    # Idle API maintenance tick advances BOTH stale video RESERVED -> UNKNOWN_OUTCOME
+    # and expired UNKNOWN_OUTCOME -> provisional COMMITTED_FAIL_CLOSED.
+    from persiancraft.api.app import _run_maintenance_tick
+
+    cfg_mt = isolated_settings(tmp_path / "maint_tick")
+    cont_mt = build_container(cfg_mt)
+    try:
+        r_stale = cont_mt.ledger.reserve_with_intent("proj-mt", "h-stale", "jenca", "m1", 500)
+        r_unk = cont_mt.ledger.reserve_with_intent("proj-mt", "h-unk", "jenca", "m1", 700)
+        cont_mt.ledger.mark_unknown_outcome(r_unk, reason="timeout")
+        old_iso = (datetime.now(UTC) - timedelta(seconds=2400)).isoformat()
+        with cont_mt.db.transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE credit_ledger SET created_at = ?, updated_at = ? "
+                "WHERE reservation_id IN (?, ?)",
+                (old_iso, old_iso, r_stale, r_unk),
+            )
+            for rid_old in (r_stale, r_unk):
+                step_p = json.loads(cont_mt.db.get_job_steps(f"vg:{rid_old}")[0]["payload_json"])
+                step_p["heartbeat_at"] = old_iso
+                conn.execute(
+                    "UPDATE job_steps SET payload_json = ?, updated_at = ? WHERE job_id = ?",
+                    (json.dumps(step_p), old_iso, f"vg:{rid_old}"),
+                )
+        await _run_maintenance_tick(cont_mt)
+        assert cont_mt.ledger.get_reservation(r_stale)["status"] == "UNKNOWN_OUTCOME"
+        assert cont_mt.ledger.get_reservation(r_unk)["status"] == "COMMITTED"
+    finally:
+        await cont_mt.aclose()
+
+    # HTTP quote route MUST reject server filesystem path conditioning (CWE-400)
+    app_q = create_app(isolated_settings(tmp_path / "quote_cwe400"))
+    with TestClient(app_q) as tc_q:
+        r_fs = tc_q.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "jenca",
+                "request": {
+                    "prompt": "probe fs",
+                    "mode": "i2v",
+                    "duration_sec": 3.0,
+                    "conditioning": [
+                        {"role": "first_frame", "ref": "/etc/passwd", "mime_type": "image/png"}
+                    ],
+                },
+            },
+        )
+        assert r_fs.status_code == 422

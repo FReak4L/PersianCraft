@@ -1,0 +1,622 @@
+"""Rec. 709 plate_mux normalization/QA, split-unit boundary, and /video-providers API."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from persiancraft.api.app import _run_maintenance_tick, create_app
+from persiancraft.core.db import Database
+from persiancraft.core.ledger import CreditGovernorError, CreditLedger
+from persiancraft.pipeline.media_qa import (
+    build_silent_plate_expectations,
+    measure_video,
+    run_silent_plate_qa,
+)
+from persiancraft.providers.render.plate_mux import (
+    build_plate_mux_ffmpeg_args,
+    build_video_plate_normalize_ffmpeg_args,
+    mux_frames_to_mp4,
+    normalize_video_plate,
+    resolve_safe_asset_path,
+    safe_ffprobe_args,
+    validate_shot_manifest,
+    write_anchors_envelope,
+)
+from persiancraft.providers.video_gen.cas import (
+    VideoContentAddressableStore,
+    compute_video_cas_key,
+)
+from persiancraft.providers.video_gen.models import VideoGenRequest
+from persiancraft.providers.video_gen.resilience import SlidingWindowRateLimiter
+from scripts.blender_cutaway import render_cutaway_manifest
+
+from ._helpers import (
+    FFMPEG,
+    FFPROBE,
+    REPO_ROOT,
+    gen_frozen_mp4,
+    gen_moving_mp4,
+    isolated_settings,
+    valid_mp4_bytes,
+)
+
+
+def test_plate_mux_ffmpeg_args_safe_ffprobe_anchors_and_wrapper_exports(tmp_path: Path) -> None:
+    # Thin re-exports in scripts/blender_cutaway/render_cutaway_manifest.py
+    assert render_cutaway_manifest.build_plate_mux_ffmpeg_args is build_plate_mux_ffmpeg_args
+    assert render_cutaway_manifest.mux_frames_to_mp4 is mux_frames_to_mp4
+    assert render_cutaway_manifest.validate_shot_manifest is validate_shot_manifest
+    assert render_cutaway_manifest.resolve_safe_asset_path is resolve_safe_asset_path
+    assert render_cutaway_manifest.write_anchors_envelope is write_anchors_envelope
+
+    # Video normalize args: NO -framerate, explicit -an, profile-aware threads/rc-lookahead, bt709
+    args_6gb = build_video_plate_normalize_ffmpeg_args(
+        tmp_path / "in.mp4",
+        tmp_path / "out.mp4",
+        fps=30,
+        width=1080,
+        height=1920,
+        n_frames=90,
+        profile="6gb_studio",
+        container_hint="mp4",
+    )
+    assert "-framerate" not in args_6gb
+    assert "-use_editlist" not in args_6gb
+    assert "-allowed_extensions" not in args_6gb
+    assert "-an" in args_6gb
+    assert "-enable_drefs" in args_6gb
+    assert args_6gb[args_6gb.index("-threads") + 1] == "3"
+    assert "open-gop=0:rc-lookahead=30" in args_6gb
+    vf_val = args_6gb[args_6gb.index("-vf") + 1]
+    assert "force_original_aspect_ratio=increase,crop=1080:1920,fps=30,setsar=1" in vf_val
+    assert "out_color_matrix=bt709:out_range=tv,format=yuv420p" in vf_val
+    assert "+faststart" in args_6gb
+
+    # 4gb_safe profile + webm container (NO -enable_drefs 0 on webm!)
+    args_4gb = build_video_plate_normalize_ffmpeg_args(
+        tmp_path / "in.webm",
+        tmp_path / "out.mp4",
+        fps=30,
+        width=1080,
+        height=1920,
+        profile="4gb_safe",
+        container_hint="webm",
+    )
+    assert "-enable_drefs" not in args_4gb
+    assert args_4gb[args_4gb.index("-threads") + 1] == "2"
+    assert "open-gop=0:rc-lookahead=20" in args_4gb
+
+    # Invalid profile / odd dimensions rejected
+    with pytest.raises(ValueError, match="profile"):
+        build_video_plate_normalize_ffmpeg_args(
+            tmp_path / "a.mp4",
+            tmp_path / "b.mp4",
+            fps=30,
+            width=1080,
+            height=1920,
+            profile="bad",  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="even"):
+        build_video_plate_normalize_ffmpeg_args(
+            tmp_path / "a.mp4",
+            tmp_path / "b.mp4",
+            fps=30,
+            width=1081,
+            height=1920,
+        )
+
+    # PNG sequence mux keeps -framerate strictly BEFORE -i
+    png_args = build_plate_mux_ffmpeg_args(
+        tmp_path / "frame_%05d.png",
+        tmp_path / "seq.mp4",
+        fps=30,
+        width=1080,
+        height=1920,
+        n_frames=60,
+        input_fps=15.0,
+    )
+    assert png_args.index("-framerate") < png_args.index("-i")
+    assert png_args[png_args.index("-framerate") + 1] == "15"
+    assert "-an" in png_args
+
+    # Safe ffprobe args: -enable_drefs 0 ONLY for mp4, NEVER -allowed_extensions NONE
+    probe_mp4 = safe_ffprobe_args(tmp_path / "x.mp4", container_hint="mp4")
+    probe_webm = safe_ffprobe_args(tmp_path / "x.webm", container_hint="webm")
+    assert "-protocol_whitelist" in probe_mp4 and "file,pipe" in probe_mp4
+    assert "-enable_drefs" in probe_mp4 and "-allowed_extensions" not in probe_mp4
+    assert "-enable_drefs" not in probe_webm and "-allowed_extensions" not in probe_webm
+
+    # Anchors envelope schema: "anchors" per-frame inside "frames", NEVER top-level
+    anc_path = write_anchors_envelope(
+        tmp_path / "s01_anchors.json",
+        subject_id="jet_engine",
+        shot_id="s01",
+        fps=30,
+        width=1080,
+        height=1920,
+        n_frames=3,
+        telemetry_defaults={"provider_id": "jenca"},
+    )
+    anc = json.loads(anc_path.read_text(encoding="utf-8"))
+    assert "anchors" not in anc
+    assert anc["subject_id"] == "jet_engine"
+    assert anc["shot_id"] == "s01"
+    assert anc["resolution"] == [1080, 1920]
+    assert len(anc["frames"]) == 3
+    assert anc["frames"][0]["frame"] == 1
+    assert anc["frames"][0]["anchors"] == []
+    assert anc["frames"][0]["telemetry"]["provider_id"] == "jenca"
+
+    # validate_shot_manifest preserves PR #36 fields and blocks traversal
+    manifest = validate_shot_manifest(
+        {
+            "subject_id": "engine_01",
+            "fps": 30,
+            "resolution": [1080, 1920],
+            "asset_path": "models/engine.blend",
+            "shots": [
+                {
+                    "id": "s01",
+                    "duration_s": 2.0,
+                    "cutaway_plane_pct": 20.0,
+                    "cutaway_plane_pct_end": 80.0,
+                    "visible_objects": ["Rotor"],
+                    "hidden_objects": ["Casing"],
+                    "geonodes_params": [{"node": "Slice", "value": 0.5}],
+                    "plate_loop": True,
+                }
+            ],
+        },
+        base_dir=tmp_path,
+    )
+    assert manifest["shots"][0]["cutaway_plane_pct_end"] == 80.0
+    assert manifest["shots"][0]["plate_loop"] is True
+    with pytest.raises(ValueError, match="escapes"):
+        resolve_safe_asset_path("../outside.blend", base_dir=tmp_path)
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required")
+def test_real_ffmpeg_normalize_mux_and_calibrated_silent_plate_qa(tmp_path: Path) -> None:
+    expect = build_silent_plate_expectations(width=360, height=640, fps=30.0, duration_s=2.0)
+    assert expect.require_audio is False
+    assert expect.forbid_audio is True
+    assert expect.target_lufs is None
+    assert abs((expect.duration_tolerance_s or 0.0) - (2.0 / 30.0)) < 1e-6
+    assert expect.freeze_threshold_s == 1.0
+    assert expect.freeze_is_error is True
+    assert expect.timeout_s == 30
+
+    # 1) Moving video WITH audio -> normalize_video_plate strips audio (-an) & passes silent QA
+    src_with_audio = gen_moving_mp4(tmp_path / "src_audio.mp4", duration_s=2.0, with_audio=True)
+    # Raw clip with audio MUST fail silent-plate QA on audio_stream_forbidden
+    raw_qa = run_silent_plate_qa(src_with_audio, width=360, height=640, fps=30.0, duration_s=2.0)
+    assert raw_qa["verdict"] == "FAIL"
+    assert "audio_stream_forbidden" in raw_qa["failed_ids"]
+
+    norm_plate = normalize_video_plate(
+        src_with_audio,
+        tmp_path / "norm_silent.mp4",
+        fps=30,
+        width=360,
+        height=640,
+        n_frames=60,
+        profile="4gb_safe",
+    )
+    ok_qa = run_silent_plate_qa(norm_plate, width=360, height=640, fps=30.0, duration_s=2.0)
+    assert ok_qa["verdict"] == "PASS", ok_qa
+    assert ok_qa["probe"]["acodec"] is None
+
+    # 2) Frozen static plate -> HARD ERROR on freeze_longest_s (not merely a warn!)
+    frozen = gen_frozen_mp4(tmp_path / "frozen.mp4", duration_s=2.0)
+    frozen_qa = run_silent_plate_qa(frozen, width=360, height=640, fps=30.0, duration_s=2.0)
+    assert frozen_qa["verdict"] == "FAIL"
+    assert "freeze_longest_s" in frozen_qa["failed_ids"]
+
+    # 3) measure_video accepts custom freeze_threshold_s and timeout_s cleanly
+    meas = measure_video(norm_plate, FFMPEG or "ffmpeg", 2.0, freeze_threshold_s=1.0, timeout_s=30)
+    assert "error" not in meas and meas["freeze_longest_s"] < 1.0
+
+    # 4) PNG sequence mux_frames_to_mp4 works end-to-end
+    frames_dir = tmp_path / "frames"
+    frames_dir.mkdir()
+    extract = subprocess.run(  # noqa: S603
+        [
+            FFMPEG or "ffmpeg",
+            "-y",
+            "-i",
+            str(norm_plate),
+            "-frames:v",
+            "6",
+            str(frames_dir / "frame_%05d.png"),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    assert extract.returncode == 0, extract.stderr
+    muxed = mux_frames_to_mp4(
+        frames_dir / "frame_%05d.png",
+        tmp_path / "muxed.mp4",
+        fps=30,
+        width=360,
+        height=640,
+        n_frames=6,
+    )
+    assert muxed.is_file() and muxed.stat().st_size > 0
+
+
+def test_systemd_split_unit_boundary_api_never_imports_ffmpeg_plate_modules() -> None:
+    """Verify persiancraft/api/ never imports plate_mux, plate_bridge, or media_qa."""
+    api_dir = REPO_ROOT / "persiancraft" / "api"
+    forbidden = ("plate_mux", "plate_bridge", "media_qa")
+    for py_file in sorted(api_dir.rglob("*.py")):
+        content = py_file.read_text(encoding="utf-8")
+        for token in forbidden:
+            assert token not in content, f"API file {py_file} must not reference '{token}'"
+
+
+def test_video_providers_router_auth_rate_limit_manifest_and_plugin_patch_guard(
+    tmp_path: Path,
+) -> None:
+    # 1. Auth enforced when auth_disabled_in_tests=False -> 401 without session cookie
+    auth_app = create_app(isolated_settings(tmp_path / "auth", auth_disabled_in_tests=False))
+    with TestClient(auth_app) as auth_client:
+        assert auth_client.get("/api/v1/video-providers/catalog").status_code == 401
+        assert (
+            auth_client.post(
+                "/api/v1/video-providers/probe",
+                json={"provider_id": "jenca", "level": "L0"},
+            ).status_code
+            == 401
+        )
+
+    # 2. Authenticated test app: catalog, probe, quote (CAS hit/miss), quote-manifest 402, PATCH 422
+    cfg = isolated_settings(tmp_path / "main", video_budget_enabled=False)
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        # Immutable plugin config_patch keys return HTTP 422
+        for forbidden_key in (
+            "base_url",
+            "base_url_allowlist",
+            "adapter_module",
+            "adapter_class",
+            "api_key_env",
+        ):
+            patch_resp = client.patch(
+                "/api/v1/plugins/jenca",
+                json={"config_patch": {forbidden_key: "https://evil.example"}},
+            )
+            assert patch_resp.status_code == 422, f"Expected 422 for {forbidden_key}"
+
+        cat_resp = client.get("/api/v1/video-providers/catalog")
+        assert cat_resp.status_code == 200
+        ids = {p["id"] for p in cat_resp.json()["providers"]}
+        assert {"blender_local", "jenca"}.issubset(ids)
+
+        # L0 / L1 / L2 probes spend 0 credits and perform 0 outbound network
+        for lvl in ("L0", "L1", "L2"):
+            pr = client.post(
+                "/api/v1/video-providers/probe",
+                json={"provider_id": "jenca", "level": lvl},
+            )
+            assert pr.status_code == 200
+            assert pr.json()["credits_spent"] == 0
+
+        # Unknown provider -> 404
+        assert (
+            client.post(
+                "/api/v1/video-providers/probe",
+                json={"provider_id": "no_such_provider", "level": "L0"},
+            ).status_code
+            == 404
+        )
+
+        # Quote miss -> rate card; populate CAS -> quote hit 0 credits!
+        q_payload = {
+            "provider_id": "jenca",
+            "request": {"prompt": "cutaway gearbox", "mode": "t2v", "duration_sec": 5.0},
+        }
+        q1 = client.post("/api/v1/video-providers/quote", json=q_payload)
+        assert q1.status_code == 200
+        q1_data = q1.json()
+        assert q1_data["cas_hit"] is False
+        assert q1_data["estimate"]["estimated_credits"] == 2100
+
+        tmp_mp4 = tmp_path / "cached.mp4"
+        tmp_mp4.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(q1_data["cas_key"], tmp_mp4)
+        q2 = client.post("/api/v1/video-providers/quote", json=q_payload)
+        assert q2.status_code == 200
+        assert q2.json()["cas_hit"] is True
+        assert q2.json()["estimate"]["estimated_credits"] == 0
+
+        # quote-manifest: free_local + CAS hit bypass video_budget_enabled=False and kill-switch!
+        app.state.container.ledger.set_kill_switch(True)
+        m_free = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "p-free",
+                "audio_credits": 500,
+                "expected_max_credits": 1000,
+                "beats": [
+                    {
+                        "beat_id": "b1",
+                        "provider_id": "blender_local",
+                        "request": {"prompt": "3D piston", "mode": "t2v", "duration_sec": 5.0},
+                    },
+                    {
+                        "beat_id": "b2",
+                        "provider_id": "jenca",
+                        "request": {
+                            "prompt": "cutaway gearbox",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                        },
+                    },
+                ],
+            },
+        )
+        assert m_free.status_code == 200
+        assert m_free.json()["video_credits"] == 0
+        assert m_free.json()["total_credits"] == 500
+        assert m_free.json()["cas_hits"] == 1
+
+        # Uncached paid cloud beat when video_budget_enabled=False -> HTTP 402
+        m_paid = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "p-paid",
+                "audio_credits": 500,
+                "beats": [
+                    {
+                        "beat_id": "b1",
+                        "provider_id": "jenca",
+                        "request": {"prompt": "uncached scene", "mode": "t2v", "duration_sec": 5.0},
+                    }
+                ],
+            },
+        )
+        assert m_paid.status_code == 402
+
+        # Rate limiter returns 429 + numeric Retry-After on BOTH /probe AND /quote
+        app.state.container.video_rate_limiter = SlidingWindowRateLimiter(
+            max_requests=1, window_s=60.0
+        )
+        assert (
+            client.post(
+                "/api/v1/video-providers/probe",
+                json={"provider_id": "jenca", "level": "L0"},
+            ).status_code
+            == 200
+        )
+        rl_probe = client.post(
+            "/api/v1/video-providers/probe",
+            json={"provider_id": "jenca", "level": "L0"},
+        )
+        assert rl_probe.status_code == 429
+        assert int(rl_probe.headers["Retry-After"]) >= 1
+
+        assert client.post("/api/v1/video-providers/quote", json=q_payload).status_code == 200
+        rl_quote = client.post("/api/v1/video-providers/quote", json=q_payload)
+        assert rl_quote.status_code == 429
+        assert int(rl_quote.headers["Retry-After"]) >= 1
+
+        # Maintenance tick invokes reconcile_unknown_outcomes cleanly
+        asyncio.run(_run_maintenance_tick(app.state.container))
+
+
+def test_goal1_coderabbit_round3_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CodeRabbit Round-3 fixes across video_providers.py, ledger.py, and cas.py."""
+    from persiancraft.providers.video_gen.providers.runpod_comfy import (
+        validate_comfyui_workflow_single_batch,
+    )
+
+    # 1. Ledger: mark_unknown_outcome applies higher reported_credits in UNKNOWN_OUTCOME
+    cfg_r3 = isolated_settings(tmp_path / "r3_ledger_ws")
+    db = Database(cfg_r3.resolved_db_path())
+    ledger = CreditLedger(db, cfg_r3)
+    res_id = ledger.reserve_with_intent(
+        "proj-r3-unk",
+        "b" * 64,
+        "jenca",
+        "jenca-v1-fast",
+        2000,
+    )
+    ledger.mark_unknown_outcome(res_id, reason="maintenance_stale")
+    assert ledger.get_reservation(res_id)["est_credits"] == 2000  # type: ignore[index]
+    # Higher late report MUST raise est_credits in UNKNOWN_OUTCOME
+    ledger.mark_unknown_outcome(res_id, reason="download_fail_billed", reported_credits=3000)
+    assert ledger.get_reservation(res_id)["est_credits"] == 3000  # type: ignore[index]
+    assert ledger.daily_spent_or_reserved(spend_category="video_gen") == 3000
+    # Lower / unchanged / None report remains idempotent
+    ledger.mark_unknown_outcome(res_id, reason="duplicate_report", reported_credits=2500)
+    ledger.mark_unknown_outcome(res_id, reason="duplicate_none")
+    assert ledger.get_reservation(res_id)["est_credits"] == 3000  # type: ignore[index]
+    # Finalized COMMITTED row cannot be reopened
+    ledger.commit(res_id, 3000)
+    with pytest.raises(CreditGovernorError, match="Cannot mark reservation"):
+        ledger.mark_unknown_outcome(res_id, reason="too_late", reported_credits=4000)
+
+    # 2. CAS lookup(): invalid non-int/bool/negative bytes returns miss and put_file() repairs it
+    cas_a = VideoContentAddressableStore(tmp_path / "r3_cas")
+    cas_b = VideoContentAddressableStore(tmp_path / "r3_cas")
+    src = tmp_path / "r3_clip.mp4"
+    src.write_bytes(valid_mp4_bytes())
+    k1, _ = compute_video_cas_key(
+        provider="jenca",
+        model_id="m1",
+        req=VideoGenRequest(prompt="r3 cas bytes test", mode="t2v", duration_sec=2.0),
+    )
+    stored_a = cas_a.put_file(k1, src, metadata={"provider": "jenca"})
+    assert cas_a.lookup(k1) == stored_a
+    meta_path = cas_a.meta_path(k1)
+    for bad_bytes in ([], "not-an-int", True, -1, 999999):
+        os.chmod(meta_path, 0o644)
+        meta_path.write_text(
+            json.dumps({"filename": stored_a.name, "ext": "mp4", "bytes": bad_bytes}),
+            encoding="utf-8",
+        )
+        assert cas_a.lookup(k1) is None
+    # put_file() repairs the corrupt sidecar cleanly
+    repaired = cas_a.put_file(k1, src, metadata={"provider": "jenca"})
+    assert cas_a.lookup(k1) == repaired
+
+    # 3. CAS put_file(): unique blob path per attempt keeps Writer A intact on Writer B failure
+    k2, _ = compute_video_cas_key(
+        provider="jenca",
+        model_id="m1",
+        req=VideoGenRequest(prompt="r3 concurrent writers", mode="t2v", duration_sec=2.0),
+    )
+    published_a = cas_a.put_file(k2, src, metadata={"provider": "jenca"})
+    assert published_a.is_file()
+    real_replace = os.replace
+    real_lookup = cas_b.lookup
+    monkeypatch.setattr(cas_b, "lookup", lambda _k: None)  # simulate Writer B miss before A
+
+    def _fail_meta_replace(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+        if str(dst_p).endswith(".meta.json"):
+            raise OSError("simulated Writer B sidecar publish failure")
+        real_replace(src_p, dst_p)
+
+    monkeypatch.setattr(os, "replace", _fail_meta_replace)
+    try:
+        with pytest.raises(OSError, match="simulated Writer B"):
+            cas_b.put_file(k2, src, metadata={"provider": "jenca"})
+    finally:
+        monkeypatch.setattr(os, "replace", real_replace)
+        monkeypatch.setattr(cas_b, "lookup", real_lookup)
+    # Writer A's published blob MUST still exist and lookup cleanly!
+    assert published_a.is_file()
+    assert cas_a.lookup(k2) == published_a
+
+    # 4. HTTP /quote and /quote-manifest reject conflicting explicit workflow_hash vs graph
+    settings = isolated_settings(tmp_path / "r3_api")
+    app = create_app(settings)
+    wf_a = {"1": {"class_type": "KSampler", "inputs": {"seed": 1, "batch_size": 1}}}
+    wf_b = {"1": {"class_type": "KSampler", "inputs": {"seed": 2, "batch_size": 1}}}
+    hash_a = validate_comfyui_workflow_single_batch(wf_a)
+    hash_b = validate_comfyui_workflow_single_batch(wf_b)
+    assert hash_a != hash_b
+
+    with TestClient(app) as client:
+        # Seed CAS with graph A using the adapter's resolved model ID
+        runpod_adapter = app.state.container.registry.get("runpod_comfy")
+        req_a = VideoGenRequest(
+            prompt="runpod graph test",
+            mode="t2v",
+            duration_sec=5.0,
+            provider_params={"workflow": wf_a},
+        )
+        runpod_model = runpod_adapter._resolve_model_id(req_a)
+        key_a, _ = compute_video_cas_key(
+            provider="runpod_comfy",
+            model_id=runpod_model,
+            req=req_a,
+            workflow_hash=hash_a,
+        )
+        app.state.container.video_cas.put_file(key_a, src)
+
+        # Supplying graph B with hash_a MUST return HTTP 422 (never 0-credit hit for A!)
+        bad_q = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "runpod_comfy",
+                "workflow_hash": hash_a,
+                "request": {
+                    "prompt": "runpod graph test",
+                    "mode": "t2v",
+                    "duration_sec": 5.0,
+                    "provider_params": {"workflow": wf_b},
+                },
+            },
+        )
+        assert bad_q.status_code == 422, bad_q.text
+        assert "workflow_hash" in bad_q.text
+
+        bad_qm = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-r3-wf",
+                "beats": [
+                    {
+                        "beat_id": "b1",
+                        "provider_id": "runpod_comfy",
+                        "workflow_hash": hash_a,
+                        "request": {
+                            "prompt": "runpod graph test",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                            "provider_params": {"workflow": wf_b},
+                        },
+                    }
+                ],
+            },
+        )
+        assert bad_qm.status_code == 422, bad_qm.text
+        assert "workflow_hash" in bad_qm.text
+
+        # Matching explicit hash_a with graph A on /quote-manifest returns HTTP 200 + CAS hit
+        ok_qm = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-r3-wf",
+                "beats": [
+                    {
+                        "beat_id": "b1",
+                        "provider_id": "runpod_comfy",
+                        "workflow_hash": hash_a,
+                        "request": {
+                            "prompt": "runpod graph test",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                            "provider_params": {"workflow": wf_a},
+                        },
+                    }
+                ],
+            },
+        )
+        assert ok_qm.status_code == 200, ok_qm.text
+        assert ok_qm.json()["beats"][0]["cas_hit"] is True
+
+        # Matching explicit hash_a with graph A succeeds and hits CAS
+        ok_match = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "runpod_comfy",
+                "workflow_hash": hash_a,
+                "request": {
+                    "prompt": "runpod graph test",
+                    "mode": "t2v",
+                    "duration_sec": 5.0,
+                    "provider_params": {"workflow": wf_a},
+                },
+            },
+        )
+        assert ok_match.status_code == 200, ok_match.text
+        assert ok_match.json()["cas_hit"] is True
+
+        # Hash-only lookup (no workflow graph supplied) still works cleanly
+        ok_hash_only = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "runpod_comfy",
+                "workflow_hash": hash_a,
+                "request": {
+                    "prompt": "runpod graph test",
+                    "mode": "t2v",
+                    "duration_sec": 5.0,
+                },
+            },
+        )
+        assert ok_hash_only.status_code == 200, ok_hash_only.text
+        assert ok_hash_only.json()["cas_hit"] is True

@@ -417,7 +417,8 @@ def build_plate_mux_ffmpeg_args(
         "-an",
         "-vf",
         f"scale={int(width)}:{int(height)}:flags=lanczos:"
-        "out_color_matrix=bt709:out_range=tv,format=yuv420p",
+        "out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
         "-r",
         str(int(fps)),
         "-c:v",
@@ -501,7 +502,8 @@ def build_video_plate_normalize_ffmpeg_args(
         f"fps={int(fps)},"
         "setsar=1,"
         "scale=out_color_matrix=bt709:out_range=tv,"
-        "format=yuv420p"
+        "format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
     return [
         *pre_input,

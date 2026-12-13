@@ -459,7 +459,10 @@ def build_video_plate_ffmpeg_args(
         filter_parts.append(f"{cur_v}{ass_opt}[vass]")
         cur_v = "[vass]"
 
-    filter_parts.append(f"{cur_v}scale=out_color_matrix=bt709:out_range=tv,format=yuv420p[vout]")
+    filter_parts.append(
+        f"{cur_v}scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709[vout]"
+    )
 
     audio_idx = input_idx
     if audio_path is not None:
@@ -1758,10 +1761,14 @@ class Chrome158CdpFfmpegBackend:
         if eff_src_w != graph.width or eff_src_h != graph.height:
             vf_filter = (
                 f"scale={graph.width}:{graph.height}:flags=lanczos:"
-                "out_color_matrix=bt709:out_range=tv,format=yuv420p"
+                "out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
             )
         else:
-            vf_filter = "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+            vf_filter = (
+                "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
+            )
 
         # IMPORTANT: STRICTLY NO "-use_editlist 0" so AAC priming delay stays in sync!
         # Stdin video format matches renderer/engine/cdp_pipe.mjs (`image2pipe` + `mjpeg`|`png`).

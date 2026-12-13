@@ -938,8 +938,8 @@ export function buildFfmpegArgs({
   const effSrcH = sourceHeight ?? height;
   const needsResize = effSrcW !== width || effSrcH !== height;
   const vfFilter = needsResize
-    ? `scale=${width}:${height}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p`
-    : "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p";
+    ? `scale=${width}:${height}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709`
+    : "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
 
   const args = [
     "-y",

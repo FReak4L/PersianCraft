@@ -109,7 +109,13 @@ def _make_broadcast_video(
         cmd += ["-f", "lavfi", "-i", f"{audio_expr}:d={a_dur}"]
     cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", pix_fmt]
     if bt709:
-        cmd += ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709"]
+        cmd += [
+            "-vf",
+            f"scale=out_color_matrix=bt709:out_range=tv,format={pix_fmt},"
+            "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-color_range", "tv",
+        ]
     if audio_expr is not None:
         cmd += [
             "-af",
@@ -1724,8 +1730,12 @@ def test_pr40_cr_tail_pad_passes_gate4_while_mid_clip_and_all_silent_fail(
             FFMPEG, "-v", "error", "-y",
             "-f", "lavfi", "-i", "testsrc2=s=320x568:r=30:d=4.0",
             "-i", str(master_m4a),
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+            "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-color_range", "tv",
             "-c:a", "copy", "-shortest",
             str(padded_mp4),
         ],
@@ -1756,10 +1766,13 @@ def test_pr40_cr_tail_pad_passes_gate4_while_mid_clip_and_all_silent_fail(
             "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=1.5",
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:d=0.5",
             "-filter_complex",
+            "[0:v]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+            "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709[v];"
             "[1:a][2:a][3:a]concat=n=3:v=0:a=1,apad=whole_dur=4.0,volume=-12dB[a]",
-            "-map", "0:v", "-map", "[a]",
+            "-map", "[v]", "-map", "[a]",
             "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
             "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+            "-color_range", "tv",
             "-c:a", "aac", "-ar", "48000", "-ac", "2", "-b:a", "96k", "-shortest",
             str(mid_gap_mp4),
         ],

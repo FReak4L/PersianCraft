@@ -60,7 +60,8 @@ def test_python_node_ffmpeg_args_parity_presets_formats_and_scale_elision() -> N
     assert py_studio_default[py_studio_default.index("-preset") + 1] == "faster"
     assert py_studio_default[py_studio_default.index("-crf") + 1] == "20"
     assert py_studio_default[py_studio_default.index("-vf") + 1] == (
-        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
     assert py_studio_default[py_studio_default.index("-colorspace") + 1] == "bt709"
     assert py_studio_default[py_studio_default.index("-color_primaries") + 1] == "bt709"
@@ -73,7 +74,8 @@ def test_python_node_ffmpeg_args_parity_presets_formats_and_scale_elision() -> N
     assert py_safe_default[py_safe_default.index("-preset") + 1] == "veryfast"
     assert py_safe_default[py_safe_default.index("-crf") + 1] == "20"
     assert py_safe_default[py_safe_default.index("-vf") + 1] == (
-        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
 
     # 3. Same-size explicit source dims still elide Lanczos + opt-in PNG + stream copy
@@ -91,7 +93,8 @@ def test_python_node_ffmpeg_args_parity_presets_formats_and_scale_elision() -> N
     assert py_png_same[py_png_same.index("-vcodec") + 1] == "png"
     assert py_png_same[py_png_same.index("-preset") + 1] == "fast"
     assert py_png_same[py_png_same.index("-vf") + 1] == (
-        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p"
+        "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
     assert py_png_same[py_png_same.index("-c:a") + 1] == "copy"
 
@@ -109,7 +112,8 @@ def test_python_node_ffmpeg_args_parity_presets_formats_and_scale_elision() -> N
     assert py_cross_scale[py_cross_scale.index("-vcodec") + 1] == "mjpeg"
     assert py_cross_scale[py_cross_scale.index("-preset") + 1] == "medium"
     assert py_cross_scale[py_cross_scale.index("-vf") + 1] == (
-        "scale=1080:1920:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p"
+        "scale=1080:1920:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p,"
+        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
     )
 
     # 5. Python rejects unknown frame_format and preset

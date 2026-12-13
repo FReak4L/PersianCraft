@@ -14,14 +14,19 @@ import tempfile
 import threading
 import wave
 from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 
 from persiancraft.api.app import create_app
-from persiancraft.compositor.graph import DEFAULT_SAFE_ZONES, check_safe_zone
+from persiancraft.compositor.graph import (
+    DEFAULT_SAFE_ZONES,
+    CompositionGraphBuilder,
+    check_safe_zone,
+)
 from persiancraft.compositor.linter import ProjectLinter
 from persiancraft.core import security as security_mod
 from persiancraft.core.container import build_container
@@ -29,16 +34,19 @@ from persiancraft.core.db import Database
 from persiancraft.core.domain import (
     AudioConfigSpec,
     BeatSpec,
+    DisclosureProfile,
     ProjectMeta,
     ProjectSpecV1,
     RectPx,
     SafeZonePolicy,
+    VoiceProvenance,
     WordTimelineV1,
     WordTiming,
 )
 from persiancraft.core.ledger import CreditGovernorError, CreditLedger
 from persiancraft.core.persian import ZWNJ
 from persiancraft.core.persian_tones import check_tone_register_consistency
+from persiancraft.core.plugins import PluginRegistry
 from persiancraft.core.security import (
     SecurityViolationError,
     has_spoofed_line_breaks,
@@ -47,6 +55,13 @@ from persiancraft.core.security import (
     set_revocation_store,
 )
 from persiancraft.core.settings import Settings
+from persiancraft.pipeline.media_qa import (
+    RECEIPT_SCHEMA,
+    _canonical_sha256,
+    sha256_file,
+    verify_receipt,
+    write_receipt,
+)
 from persiancraft.pipeline.runner import (
     ModularPipelineRunner,
     PipelineRunOptions,
@@ -57,12 +72,16 @@ from persiancraft.providers.aligner.adapters import (
     FasterWhisperStableTsAligner,
     MmsOnnxQ8Aligner,
 )
+from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
+from persiancraft.providers.builtin import register_builtin_plugins
+from persiancraft.providers.export.adapters import build_youtube_status_update_payload
 from persiancraft.providers.media.matting import CommercialMattingProvider
 from persiancraft.providers.persian_nlp.adapters import (
     PersianG2pTinyAdapter,
     PersianTextPipeline,
     ShekarNormalizerAdapter,
 )
+from persiancraft.providers.render.ass_captions import build_ass_subtitles
 from persiancraft.providers.voice.elevenlabs_qa_scribe import compute_persian_wer
 from persiancraft.providers.voice.elevenlabs_rest import (
     LEGACY_VOICE_SUNSET_ISO,
@@ -70,6 +89,7 @@ from persiancraft.providers.voice.elevenlabs_rest import (
     validate_voice_id,
 )
 
+REPO_ROOT: Path = Path(__file__).resolve().parents[1]
 DEFAULT_CASES_PATH: Path = Path(__file__).resolve().parent / "persian_golden_cases.json"
 _COMBINING_RUN_RE = re.compile(r"[\u064b-\u065f\u0670\u0300-\u036f]+")
 _SHEKAR_DIACRITIC_STRIP_RE = re.compile(r"[\u064b-\u065f\u0670]")
@@ -1067,6 +1087,456 @@ def _eval_offline_aligner_real_wav_file(
     return True, ""
 
 
+def _eval_bold_outline_rtl_ass_no_backplate(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    style_pack_id = str(inp.get("style_pack_id", "cutaway_studio"))
+    pack_path = REPO_ROOT / "config" / "style_packs" / f"{style_pack_id}.json"
+    if not pack_path.is_file():
+        return False, f"Style pack not found: {pack_path}"
+
+    theme_pack = json.loads(pack_path.read_text(encoding="utf-8"))
+    caption_style = str((theme_pack.get("captions") or {}).get("style") or "")
+    expected_style = str(exp.get("caption_style", "bold_outline"))
+    if caption_style != expected_style:
+        return False, f"Expected captions.style={expected_style!r}, got {caption_style!r}"
+
+    raw_tokens = inp.get("tokens", [])
+    words: list[WordTiming] = []
+    t_ms = 0
+    for item in raw_tokens:
+        tok = str(item["word"])
+        beat_id = str(item.get("beat_id", "b1"))
+        words.append(
+            WordTiming(
+                word=tok,
+                display_word=tok,
+                start_ms=t_ms,
+                end_ms=t_ms + 300,
+                beat_id=beat_id,
+            )
+        )
+        t_ms += 300
+
+    timeline = WordTimelineV1(
+        source_aligner="eval_case_19",
+        total_duration_ms=max(300, t_ms),
+        words=words,
+    )
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(
+            id="eval_case_19_ass",
+            title="آزمون زیرنویس بولد",
+            lang="fa",
+            aspect_ratio="9:16",
+            safe_zone_profile="triple_safe",
+            style_pack_id=style_pack_id,
+        ),
+        beats=[
+            BeatSpec(
+                id="b1",
+                index=0,
+                is_hook=True,
+                display_text="فشار 35,000 PSI",
+                tts_text="فشار سی و پنج هزار پی اس آی",
+            ),
+            BeatSpec(
+                id="b2",
+                index=1,
+                display_text="در <1 ms",
+                tts_text="در کمتر از یک میلی ثانیه",
+            ),
+        ],
+    )
+    graph = CompositionGraphBuilder().compile(
+        spec, safe_zones_path=REPO_ROOT / "config" / "safe_zones.json"
+    )
+    ass_text = build_ass_subtitles(timeline, graph, theme_pack=theme_pack)
+
+    if bool(exp.get("forbid_backplate", True)) and "BackPlate" in ass_text:
+        return False, "bold_outline ASS unexpectedly emitted BackPlate style/dialogue"
+
+    default_styles = [
+        line for line in ass_text.splitlines() if line.startswith("Style: Default,")
+    ]
+    if len(default_styles) != 1:
+        return False, f"Expected 1 Style: Default line, found {len(default_styles)}"
+
+    fields = default_styles[0][len("Style: ") :].split(",")
+    if len(fields) < 18:
+        return False, f"Malformed Style: Default line: {default_styles[0]!r}"
+    actual_back = fields[6]
+    actual_border = fields[15]
+    actual_outline = fields[16]
+    actual_shadow = fields[17]
+    if (
+        actual_back != str(exp.get("back_colour", "&H80000000"))
+        or actual_border != str(exp.get("border_style", "1"))
+        or actual_outline != str(exp.get("outline", "6"))
+        or actual_shadow != str(exp.get("shadow", "3"))
+    ):
+        return (
+            False,
+            f"Style: Default mismatch: BackColour={actual_back}, BorderStyle={actual_border}, "
+            f"Outline={actual_outline}, Shadow={actual_shadow}",
+        )
+
+    dialogues = [line for line in ass_text.splitlines() if line.startswith("Dialogue: 1,")]
+    if not dialogues:
+        return False, "No Dialogue: 1 lines emitted for bold_outline ASS"
+
+    leading_tag = str(exp.get("leading_tag", "{\\blur0.8}"))
+    payloads: list[str] = []
+    for dline in dialogues:
+        payload = dline.rsplit(",,", 1)[1]
+        payloads.append(payload)
+        if not payload.startswith(leading_tag):
+            return False, f"Dialogue missing leading {leading_tag!r}: {payload!r}"
+        body = payload[len(leading_tag) :]
+        if "{" in body or "}" in body:
+            return False, f"Mid-line ASS override tag leaked in RTL dialogue: {payload!r}"
+        if not (body.startswith("\u202b") and body.endswith("\u202c")):
+            return False, f"RTL dialogue missing RLE/PDF wrapper: {payload!r}"
+
+    joined_payloads = "\n".join(payloads)
+    for si_span in exp.get("required_si_spans", []):
+        span_str = str(si_span)
+        if span_str not in joined_payloads:
+            return False, f"Missing unmirrored LRE+LRM SI span {span_str!r} in ASS output"
+
+    return True, ""
+
+
+def _extract_flag_value(args: list[str], flag: str) -> str | None:
+    for idx, token in enumerate(args[:-1]):
+        if token == flag:
+            return args[idx + 1]
+    return None
+
+
+def _eval_broadcast_stereo_audio_master_chain(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    plugin_id = str(inp.get("plugin_id", "ffmpeg_two_pass_master"))
+    measured = {str(k): float(v) for k, v in dict(inp.get("measured_loudnorm", {})).items()}
+
+    with tempfile.TemporaryDirectory(prefix="persiancraft_eval_audio_") as tmp_dir:
+        root = Path(tmp_dir)
+        settings = Settings(
+            env="test",
+            base_dir=REPO_ROOT,
+            config_dir=REPO_ROOT / "config",
+            data_dir=root / "data",
+            assets_dir=root / "assets",
+            backups_dir=root / "backups",
+            auth_disabled_in_tests=True,
+        )
+        registry = register_builtin_plugins(PluginRegistry(), settings)
+        master = registry.get(plugin_id)
+        if not isinstance(master, FfmpegTwoPassAudioMaster):
+            return False, f"Plugin {plugin_id!r} is not FfmpegTwoPassAudioMaster: {type(master)}"
+
+        expected_tp = float(exp.get("true_peak_dbtp", -1.5))
+        actual_tp = float(master.manifest.config.get("true_peak_dbtp", 0.0))
+        if actual_tp != expected_tp:
+            return False, f"config/plugins.json true_peak_dbtp={actual_tp}, expected {expected_tp}"
+
+        spec = ProjectSpecV1(
+            project_meta=ProjectMeta(
+                id="eval_case_20_audio",
+                title="مسترینگ استریو پخش",
+                lang="fa",
+            ),
+            beats=[
+                BeatSpec(
+                    id="b0",
+                    index=0,
+                    is_hook=True,
+                    display_text="سلام دنیا",
+                    tts_text="سلام دنیا",
+                    target_duration_ms=2000,
+                )
+            ],
+        )
+
+        solo_args = master.build_master_ffmpeg_args(
+            root / "voice.wav",
+            root / "solo_out.m4a",
+            spec,
+            measured_loudnorm=measured,
+        )
+        bgm_args = master.build_master_ffmpeg_args(
+            root / "voice.wav",
+            root / "bgm_out.m4a",
+            spec,
+            bgm_path=root / "bgm.wav",
+            measured_loudnorm=measured,
+        )
+
+        expected_ac = str(exp.get("channels", "2"))
+        tp_token = str(exp.get("tp_token", "TP=-1.5"))
+        ordered_tokens = [str(tok) for tok in exp.get("ordered_chain_tokens", [])]
+
+        for label, args, filter_flag in (
+            ("solo", solo_args, "-af"),
+            ("bgm", bgm_args, "-filter_complex"),
+        ):
+            if _extract_flag_value(args, "-ac") != expected_ac:
+                return False, f"{label} args missing -ac {expected_ac}: {args}"
+            if _extract_flag_value(args, "-ar") != "48000":
+                return False, f"{label} args missing -ar 48000: {args}"
+            filter_graph = _extract_flag_value(args, filter_flag)
+            if not filter_graph:
+                return False, f"{label} args missing {filter_flag}"
+            if tp_token not in filter_graph:
+                return False, f"{label} filtergraph missing {tp_token!r}: {filter_graph}"
+
+            cursor = -1
+            for tok in ordered_tokens:
+                pos = filter_graph.find(tok, cursor + 1)
+                if pos < 0:
+                    return (
+                        False,
+                        f"{label} filtergraph missing ordered token {tok!r} after pos {cursor}: "
+                        f"{filter_graph}",
+                    )
+                cursor = pos
+
+        bgm_graph = _extract_flag_value(bgm_args, "-filter_complex") or ""
+        pre_sc_norm = str(exp.get("bgm_pre_sidechain_norm", ""))
+        sc_tok = str(exp.get("sidechain_token", ""))
+        norm_idx = bgm_graph.find(pre_sc_norm)
+        sc_idx = bgm_graph.find(sc_tok)
+        if norm_idx < 0 or sc_idx < 0 or norm_idx >= sc_idx:
+            return (
+                False,
+                f"BGM stereo normalization must precede sidechaincompress: {bgm_graph}",
+            )
+
+        pass1_args = master.build_pass1_analysis_args(
+            root / "voice.wav", spec, bgm_path=root / "bgm.wav"
+        )
+        pass1_graph = _extract_flag_value(pass1_args, "-filter_complex") or ""
+        if tp_token not in pass1_graph or "print_format=json" not in pass1_graph:
+            return False, f"Pass 1 analysis graph missing {tp_token!r} or print_format=json"
+        if pass1_graph.find(pre_sc_norm) < 0 or pass1_graph.find(pre_sc_norm) >= pass1_graph.find(
+            sc_tok
+        ):
+            return False, f"Pass 1 BGM stereo normalization must precede sidechain: {pass1_graph}"
+
+    return True, ""
+
+
+def _eval_gate4_tamper_and_unverified_export_block(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    artifact_name = str(inp.get("artifact_name", "gate4_eval_short.mp4"))
+    artifact_payload = str(inp.get("artifact_payload", "persiancraft-gate4-eval-artifact-v6"))
+    rejected_verdicts = [str(v) for v in inp.get("rejected_verdicts", ["UNVERIFIED", "FAIL"])]
+    non_ascii_digit = str(inp.get("non_ascii_digit", "۰"))
+
+    with tempfile.TemporaryDirectory(prefix="persiancraft_eval_gate4_") as tmp_dir:
+        root = Path(tmp_dir)
+        artifact = root / artifact_name
+        artifact.write_bytes(artifact_payload.encode("utf-8"))
+        art_sha = sha256_file(artifact)
+        art_bytes = artifact.stat().st_size
+        created_utc = datetime.now(UTC).isoformat()
+
+        def _build_signed_receipt(
+            verdict: str,
+            *,
+            artifact_sha: str = art_sha,
+            receipt_sha_override: str | None = None,
+        ) -> dict[str, Any]:
+            rec: dict[str, Any] = {
+                "schema": RECEIPT_SCHEMA,
+                "created_utc": created_utc,
+                "verdict": verdict,
+                "artifact": {
+                    "path": str(artifact.resolve()),
+                    "bytes": art_bytes,
+                    "sha256": artifact_sha,
+                },
+                "checks": [{"id": "duration_s", "ok": verdict == "PASS"}],
+            }
+            rec["receipt_sha256"] = (
+                receipt_sha_override
+                if receipt_sha_override is not None
+                else _canonical_sha256(rec)
+            )
+            return rec
+
+        # 1. Valid PASS receipt accepted
+        valid_path = write_receipt(_build_signed_receipt("PASS"), root / "valid_pass.json")
+        ok_valid, probs_valid = verify_receipt(
+            valid_path, expected_artifact=artifact, allowed_artifact_roots=[root]
+        )
+        if ok_valid is not bool(exp.get("valid_pass_accepted", True)) or probs_valid:
+            return False, f"Valid PASS receipt rejected: ok={ok_valid}, problems={probs_valid}"
+
+        # 2. Signed UNVERIFIED and FAIL verdicts rejected
+        for bad_verdict in rejected_verdicts:
+            bad_path = write_receipt(
+                _build_signed_receipt(bad_verdict), root / f"bad_{bad_verdict.lower()}.json"
+            )
+            ok_bad, probs_bad = verify_receipt(
+                bad_path, expected_artifact=artifact, allowed_artifact_roots=[root]
+            )
+            if ok_bad is not (not bool(exp.get("rejected_verdicts_blocked", True))) or not any(
+                "PASS" in p for p in probs_bad
+            ):
+                return (
+                    False,
+                    f"Verdict {bad_verdict!r} was not rejected with PASS problem: "
+                    f"ok={ok_bad}, problems={probs_bad}",
+                )
+
+        # 3. Tampered receipt body after signing rejected
+        tampered_rec = _build_signed_receipt("PASS")
+        tampered_rec["checks"].append({"id": "forged_check", "ok": True})
+        tampered_path = write_receipt(tampered_rec, root / "tampered_receipt.json")
+        ok_tamper, probs_tamper = verify_receipt(
+            tampered_path, expected_artifact=artifact, allowed_artifact_roots=[root]
+        )
+        if ok_tamper is not (not bool(exp.get("tampered_receipt_blocked", True))) or not any(
+            "receipt_sha256" in p for p in probs_tamper
+        ):
+            return (
+                False,
+                f"Tampered receipt not rejected: ok={ok_tamper}, problems={probs_tamper}",
+            )
+
+        # 4. Tampered artifact SHA-256 (even with re-signed receipt_sha256) rejected
+        flipped_first = "1" if art_sha[0] == "0" else "0"
+        wrong_art_sha = flipped_first + art_sha[1:]
+        wrong_art_path = write_receipt(
+            _build_signed_receipt("PASS", artifact_sha=wrong_art_sha),
+            root / "tampered_artifact_sha.json",
+        )
+        ok_art, probs_art = verify_receipt(
+            wrong_art_path, expected_artifact=artifact, allowed_artifact_roots=[root]
+        )
+        if ok_art is not (not bool(exp.get("tampered_artifact_sha_blocked", True))) or not any(
+            "sha256" in p for p in probs_art
+        ):
+            return (
+                False,
+                f"Tampered artifact sha256 not rejected: ok={ok_art}, problems={probs_art}",
+            )
+
+        # 5. Non-ASCII digests rejected for BOTH receipt_sha256 and artifact.sha256
+        non_ascii_digest = non_ascii_digit * 64
+        non_ascii_rec_path = write_receipt(
+            _build_signed_receipt("PASS", receipt_sha_override=non_ascii_digest),
+            root / "non_ascii_receipt_sha.json",
+        )
+        ok_na_rec, probs_na_rec = verify_receipt(
+            non_ascii_rec_path, expected_artifact=artifact, allowed_artifact_roots=[root]
+        )
+        non_ascii_art_path = write_receipt(
+            _build_signed_receipt("PASS", artifact_sha=non_ascii_digest),
+            root / "non_ascii_artifact_sha.json",
+        )
+        ok_na_art, probs_na_art = verify_receipt(
+            non_ascii_art_path, expected_artifact=artifact, allowed_artifact_roots=[root]
+        )
+        expect_blocked = bool(exp.get("non_ascii_digest_blocked", True))
+        if (
+            (ok_na_rec is expect_blocked)
+            or (ok_na_art is expect_blocked)
+            or (
+                expect_blocked
+                and (
+                    not any("receipt_sha256" in p for p in probs_na_rec)
+                    or not any("sha256" in p for p in probs_na_art)
+                )
+            )
+        ):
+            return (
+                False,
+                f"Non-ASCII digest not blocked cleanly: rec=({ok_na_rec}, {probs_na_rec}), "
+                f"art=({ok_na_art}, {probs_na_art})",
+            )
+
+    return True, ""
+
+
+def _eval_c2pa_v21_eu_art50_and_youtube_rmw(
+    inp: dict[str, Any], exp: dict[str, Any]
+) -> tuple[bool, str]:
+    for bad_ver in inp.get("rejected_c2pa_versions", ["2.0", "1.4", "۲.۱"]):
+        rejected = False
+        try:
+            DisclosureProfile(c2pa_spec_version=str(bad_ver))
+        except ValidationError:
+            rejected = True
+        if not rejected:
+            return False, f"Legacy/invalid c2pa_spec_version {bad_ver!r} was not rejected"
+
+    watermark_rejected = False
+    try:
+        DisclosureProfile(
+            eu_ai_act_art50_enabled=True,
+            preserve_audio_provenance_watermark=False,
+        )
+    except ValidationError:
+        watermark_rejected = True
+    if not watermark_rejected:
+        return False, "EU AI Act Art. 50 allowed preserve_audio_provenance_watermark=False"
+
+    valid_version = str(inp.get("valid_c2pa_version", "2.1"))
+    profile = DisclosureProfile(
+        voice_provenance=VoiceProvenance.STOCK_AI,
+        realistic_synthetic_visuals=True,
+        studio_disclosure_confirmed=True,
+        c2pa_explicit_opt_in=True,
+        c2pa_spec_version=valid_version,
+        eu_ai_act_art50_enabled=True,
+    )
+    if profile.c2pa_spec_version != valid_version or not profile.requires_youtube_synthetic_label():
+        return False, f"Unexpected DisclosureProfile state: {profile.model_dump()}"
+
+    assertion = profile.build_c2pa_actions_assertion()
+    if assertion.get("spec_version") != valid_version:
+        return False, f"Unexpected C2PA spec_version: {assertion}"
+    if assertion.get("label") != str(exp.get("c2pa_label", "c2pa.actions.v2")):
+        return False, f"Unexpected C2PA label: {assertion}"
+
+    actions = (assertion.get("data") or {}).get("actions") or []
+    if not actions or actions[0].get("action") != str(exp.get("c2pa_action", "c2pa.created")):
+        return False, f"Missing c2pa.created action: {assertion}"
+    if actions[0].get("digitalSourceType") != str(exp["iptc_uri"]):
+        return False, f"Missing IPTC trainedAlgorithmicMedia URI: {assertion}"
+
+    eu_art50 = assertion.get("eu_ai_act_art50") or {}
+    if (
+        eu_art50.get("enabled") is not True
+        or eu_art50.get("enforceable_since") != str(exp.get("eu_art50_date", "2026-08-02"))
+        or eu_art50.get("preserve_audio_provenance_watermark") is not True
+    ):
+        return False, f"Invalid EU AI Act Art. 50 block: {eu_art50}"
+
+    existing = dict(inp.get("existing_youtube_status", {}))
+    snapshot = dict(existing)
+    merged = build_youtube_status_update_payload(existing, contains_synthetic_media=True)
+    if existing != snapshot:
+        return False, "build_youtube_status_update_payload mutated input existing_status dict"
+
+    for field in exp.get("preserved_youtube_fields", []):
+        key = str(field)
+        if merged.get(key) != snapshot.get(key):
+            return (
+                False,
+                f"YouTube RMW clobbered {key!r}: got {merged.get(key)!r}, "
+                f"want {snapshot.get(key)!r}",
+            )
+    if merged.get("containsSyntheticMedia") is not True:
+        return False, f"YouTube RMW did not set containsSyntheticMedia=True: {merged}"
+
+    return True, ""
+
+
 EvaluatorFn = Callable[[dict[str, Any], dict[str, Any]], tuple[bool, str]]
 
 EVALUATORS: dict[str, EvaluatorFn] = {
@@ -1088,6 +1558,10 @@ EVALUATORS: dict[str, EvaluatorFn] = {
     "concurrent_credit_ledger_reserve": _eval_concurrent_credit_ledger_reserve,
     "cancelled_error_credit_release": _eval_cancelled_error_credit_release,
     "offline_aligner_real_wav_file": _eval_offline_aligner_real_wav_file,
+    "bold_outline_rtl_ass_no_backplate": _eval_bold_outline_rtl_ass_no_backplate,
+    "broadcast_stereo_audio_master_chain": _eval_broadcast_stereo_audio_master_chain,
+    "gate4_tamper_and_unverified_export_block": _eval_gate4_tamper_and_unverified_export_block,
+    "c2pa_v21_eu_art50_and_youtube_rmw": _eval_c2pa_v21_eu_art50_and_youtube_rmw,
 }
 
 

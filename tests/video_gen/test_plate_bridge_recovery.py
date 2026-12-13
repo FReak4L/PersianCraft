@@ -1,0 +1,496 @@
+"""plate_bridge recovery: pre-routing staging, cancel cleanup, fence, and QA rollback."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from persiancraft.core.container import build_container
+from persiancraft.providers.video_gen.plate_bridge import (
+    PlateBridgeOptions,
+    materialize_shot_manifest_plates,
+)
+
+from ._helpers import FFMPEG, FFPROBE, gen_moving_mp4, isolated_settings
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for Round-3 tests")
+@pytest.mark.asyncio
+async def test_goal3_coderabbit_round3_plate_bridge_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify CodeRabbit Round-3 plate_bridge fixes: workflow hash, pre-routing recovery,
+    double-cancel cleanup, pending-commit staging preservation, worker cancel cleanup, and
+    atomic QA publication rollback.
+    """
+    import asyncio
+    import os
+    import threading
+
+    from persiancraft.pipeline.media_qa import verify_receipt
+    from persiancraft.providers.video_gen import plate_bridge as pb
+    from persiancraft.providers.video_gen.providers.runpod_comfy import (
+        validate_comfyui_workflow_single_batch,
+    )
+
+    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-r3-" + "00000000")
+    moving_src = gen_moving_mp4(tmp_path / "r3_moving.mp4", duration_s=2.0)
+    moving_bytes = moving_src.read_bytes()
+
+    async def _wait_event_or_fail(
+        ev: threading.Event, task: asyncio.Task[Any], *, timeout_s: float = 10.0
+    ) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout_s
+        while not ev.is_set():
+            if task.done():
+                exc = task.exception()
+                raise AssertionError(f"Task exited before setting event: {exc!r}") from exc
+            if asyncio.get_running_loop().time() > deadline:
+                task.cancel()
+                raise TimeoutError("Timed out waiting for worker gate event")
+            await asyncio.sleep(0.01)
+
+    settings = isolated_settings(tmp_path / "r3_pb_ws")
+    container = build_container(settings)
+    try:
+        jenca = container.registry.get("jenca")
+        assert jenca is not None
+        jenca.config.extra["allow_unverified_contract"] = True  # type: ignore[attr-defined]
+
+        # 1. Conflicting explicit workflow_hash vs shot workflow graph rejected before routing
+        wf_a = {"1": {"class_type": "KSampler", "inputs": {"seed": 11, "batch_size": 1}}}
+        wf_b = {"1": {"class_type": "KSampler", "inputs": {"seed": 22, "batch_size": 1}}}
+        hash_a = validate_comfyui_workflow_single_batch(wf_a)
+        with pytest.raises(ValueError, match="workflow_hash"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "r3_wf",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_wf_bad",
+                            "duration_s": 2.0,
+                            "provider_id": "runpod_comfy",
+                            "workflow_hash": hash_a,
+                            "provider_params": {"workflow": wf_b},
+                            "prompt": "mismatched hash",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-r3-wf",
+                    output_dir=tmp_path / "out_wf",
+                    run_qa=False,
+                ),
+            )
+
+        # 2. Pre-routing settled staging recovery under max_ai_beats_per_project=1
+        assert container.video_providers_catalog is not None
+        one_slot_cat = container.video_providers_catalog.model_copy(
+            update={
+                "routing_policy": container.video_providers_catalog.routing_policy.model_copy(
+                    update={"max_ai_beats_per_project": 1}
+                )
+            }
+        )
+        monkeypatch.setattr(container, "video_providers_catalog", one_slot_cat)
+        submits: list[str] = []
+
+        def _recov_slots_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/jobs" and request.method == "POST":
+                body = json.loads(request.content.decode("utf-8"))
+                submits.append(str(body.get("prompt")))
+                return httpx.Response(202, json={"job_id": f"jc-slot-{len(submits)}"})
+            return httpx.Response(
+                200,
+                json={"status": "succeeded", "video_url": "https://cdn.jenca.ai/slot.mp4"},
+            )
+
+        c_slots = httpx.AsyncClient(transport=httpx.MockTransport(_recov_slots_handler))
+        jenca.set_http_client(c_slots, allow_in_test=True)  # type: ignore[attr-defined]
+        real_put = container.video_cas.put_file
+        fail_first = [True]
+
+        def _fail_once_put(*args: Any, **kwargs: Any) -> Path:
+            if fail_first[0]:
+                fail_first[0] = False
+                raise OSError("temporary CAS outage for shot A")
+            return real_put(*args, **kwargs)
+
+        monkeypatch.setattr(container.video_cas, "put_file", _fail_once_put)
+        out_slots = tmp_path / "out_slots"
+        shot_a = {
+            "id": "shot_a",
+            "duration_s": 2.0,
+            "provider_id": "jenca",
+            "is_hook": False,
+            "prompt": "shot A settled clip",
+        }
+        shot_b = {
+            "id": "shot_b",
+            "duration_s": 2.0,
+            "provider_id": "jenca",
+            "is_hook": True,
+            "prompt": "shot B higher priority hook",
+        }
+        cdn_ok = httpx.MockTransport(lambda _r: httpx.Response(200, content=moving_bytes))
+        with pytest.raises(OSError, match="temporary CAS outage"):
+            await materialize_shot_manifest_plates(
+                {"subject_id": "slot_sub", "fps": 30, "resolution": [360, 640], "shots": [shot_a]},
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-slot", output_dir=out_slots, run_qa=False, poll_base_s=0.005
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn_ok,
+            )
+        # Drop an UNSETTLED (UNKNOWN_OUTCOME) staged clip under shot_b's REAL computed CAS key
+        # to prove unsettled clips are NEVER promoted into CAS during pre-routing recovery!
+        from persiancraft.providers.video_gen.cas import compute_video_cas_key as _cvck
+
+        shot_b_req = pb._build_shot_request(shot_b, width=360, height=640, fps=30)
+        assert shot_b_req.width == 360 and shot_b_req.height == 640
+        assert shot_b_req.aspect_ratio == "360:640"
+        shot_b_model = jenca._resolve_model_id(shot_b_req)  # type: ignore[attr-defined]
+        shot_b_key, _ = _cvck(
+            provider="jenca",
+            model_id=shot_b_model,
+            req=shot_b_req,
+        )
+        unsettled_res = container.ledger.reserve_with_intent(
+            "proj-slot", "c" * 64, "jenca", shot_b_model, 100
+        )
+        container.ledger.mark_unknown_outcome(unsettled_res, reason="unsettled_test")
+        unsettled_file = out_slots / ".videogen_staging" / f"{shot_b_key}.{unsettled_res}.mp4"
+        unsettled_file.write_bytes(moving_bytes)
+
+        # Retry with higher-priority shot B + previously settled shot A under 1-slot cap!
+        res_both = await materialize_shot_manifest_plates(
+            {
+                "subject_id": "slot_sub",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [shot_a, shot_b],
+            },
+            container,
+            PlateBridgeOptions(
+                project_id="proj-slot", output_dir=out_slots, run_qa=False, poll_base_s=0.005
+            ),
+            resolver=lambda _h: ["93.184.216.34"],
+            cdn_transport=cdn_ok,
+        )
+        by_id = {s["shot_id"]: s for s in res_both["shots"]}
+        assert by_id["shot_b"]["cas_key"] == shot_b_key
+        assert by_id["shot_a"]["cas_hit"] is True
+        assert by_id["shot_a"]["provider_id"] == "jenca"
+        assert by_id["shot_b"]["cas_hit"] is False
+        assert by_id["shot_b"]["provider_id"] == "jenca"
+        assert len(submits) == 2  # 1 for A (first run) + 1 for B (retry); zero duplicate for A!
+        assert unsettled_file.is_file()  # unsettled clip stayed staged & was NOT promoted
+        assert container.ledger.is_confirmed_committed(unsettled_res) is False
+        await c_slots.aclose()
+
+        # 3. Cancelled reserve_with_intent hands release to retained task (survives double-cancel)
+        res_started = threading.Event()
+        res_release_gate = threading.Event()
+        cleanup_entered = asyncio.Event()
+        cleanup_done = asyncio.Event()
+        real_reserve = container.ledger.reserve_with_intent
+        real_cleanup = pb._cleanup_cancelled_reservation
+        created_res_ids: list[str] = []
+
+        def _blocking_reserve(*args: Any, **kwargs: Any) -> str:
+            res_started.set()
+            res_release_gate.wait(timeout=5.0)
+            rid = real_reserve(*args, **kwargs)
+            created_res_ids.append(rid)
+            return rid
+
+        async def _spy_cleanup(*args: Any, **kwargs: Any) -> None:
+            cleanup_entered.set()
+            try:
+                await real_cleanup(*args, **kwargs)
+            finally:
+                cleanup_done.set()
+
+        monkeypatch.setattr(container.ledger, "reserve_with_intent", _blocking_reserve)
+        monkeypatch.setattr(pb, "_cleanup_cancelled_reservation", _spy_cleanup)
+        try:
+            task_res = asyncio.create_task(
+                materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "cancel_res",
+                        "fps": 30,
+                        "resolution": [360, 640],
+                        "shots": [
+                            {
+                                "id": "s_cancel_res",
+                                "duration_s": 2.0,
+                                "provider_id": "jenca",
+                                "prompt": "cancel during reserve",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-cancel-res",
+                        output_dir=tmp_path / "out_cancel_res",
+                        run_qa=False,
+                    ),
+                )
+            )
+            await _wait_event_or_fail(res_started, task_res)
+            task_res.cancel()
+            await asyncio.wait_for(cleanup_entered.wait(), timeout=5.0)
+            if not task_res.done():
+                task_res.cancel()  # second cancel after cancellation handling started
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task_res, timeout=2.0)
+            # Caller exited without waiting for the blocked reserve worker
+            assert not res_release_gate.is_set()
+            assert len(created_res_ids) == 0
+            res_release_gate.set()
+            await asyncio.wait_for(cleanup_done.wait(), timeout=5.0)
+            if pb._RETAINED_CLEANUP_TASKS:
+                await asyncio.gather(*list(pb._RETAINED_CLEANUP_TASKS))
+        finally:
+            res_release_gate.set()
+            monkeypatch.setattr(pb, "_cleanup_cancelled_reservation", real_cleanup)
+            monkeypatch.setattr(container.ledger, "reserve_with_intent", real_reserve)
+        assert len(created_res_ids) == 1
+        row_rel = container.ledger.get_reservation(created_res_ids[0])
+        assert row_rel is not None and row_rel["status"] == "RELEASED"
+
+        # 4. Pre-submit fence aborts dispatch if operator released reservation before submit_job
+        fence_submits = [0]
+        c_fence = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: (
+                    fence_submits.__setitem__(0, fence_submits[0] + 1)
+                    or httpx.Response(202, json={"job_id": "should-not-run"})
+                )
+            )
+        )
+        jenca.set_http_client(c_fence, allow_in_test=True)  # type: ignore[attr-defined]
+
+        def _reserve_then_operator_release(*args: Any, **kwargs: Any) -> str:
+            rid = real_reserve(*args, **kwargs)
+            container.ledger.release(rid)
+            return rid
+
+        monkeypatch.setattr(container.ledger, "reserve_with_intent", _reserve_then_operator_release)
+        with pytest.raises(RuntimeError, match="no longer RESERVED"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "fence_sub",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_fence",
+                            "duration_s": 2.0,
+                            "provider_id": "jenca",
+                            "prompt": "pre submit fence test",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-fence", output_dir=tmp_path / "out_fence", run_qa=False
+                ),
+            )
+        assert fence_submits[0] == 0
+        monkeypatch.setattr(container.ledger, "reserve_with_intent", real_reserve)
+        await c_fence.aclose()
+
+        # 5. Cancelled pending ledger.commit() preserves durable_staged & recovers at 0 submits
+        commit_submits = [0]
+
+        def _commit_cancel_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/jobs" and request.method == "POST":
+                commit_submits[0] += 1
+                return httpx.Response(202, json={"job_id": "jc-cc-1"})
+            return httpx.Response(
+                200,
+                json={"status": "succeeded", "video_url": "https://cdn.jenca.ai/cc.mp4"},
+            )
+
+        c_cc = httpx.AsyncClient(transport=httpx.MockTransport(_commit_cancel_handler))
+        jenca.set_http_client(c_cc, allow_in_test=True)  # type: ignore[attr-defined]
+        commit_started = threading.Event()
+        commit_gate = threading.Event()
+        real_commit_reserved = container.ledger.commit_reserved
+
+        def _blocking_commit_reserved(res_id: str, credits: int) -> None:
+            commit_started.set()
+            commit_gate.wait(timeout=5.0)
+            real_commit_reserved(res_id, credits)
+
+        monkeypatch.setattr(container.ledger, "commit_reserved", _blocking_commit_reserved)
+        cc_manifest = {
+            "subject_id": "cc_sub",
+            "fps": 30,
+            "resolution": [360, 640],
+            "shots": [
+                {
+                    "id": "s_cc",
+                    "duration_s": 2.0,
+                    "provider_id": "jenca",
+                    "prompt": "cancel during pending commit",
+                }
+            ],
+        }
+        cc_opts = PlateBridgeOptions(
+            project_id="proj-cc",
+            output_dir=tmp_path / "out_cc",
+            run_qa=False,
+            poll_base_s=0.005,
+        )
+        task_cc = asyncio.create_task(
+            materialize_shot_manifest_plates(
+                cc_manifest,
+                container,
+                cc_opts,
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn_ok,
+            )
+        )
+        await _wait_event_or_fail(commit_started, task_cc)
+        task_cc.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_cc
+        commit_gate.set()
+        if pb._RETAINED_CLEANUP_TASKS:
+            await asyncio.gather(*list(pb._RETAINED_CLEANUP_TASKS))
+        monkeypatch.setattr(container.ledger, "commit_reserved", real_commit_reserved)
+        # Durable staged clip MUST still exist and retry MUST recover with 0 extra submits!
+        assert list((tmp_path / "out_cc" / ".videogen_staging").glob("*.mp4"))
+        res_cc_retry = await materialize_shot_manifest_plates(
+            cc_manifest,
+            container,
+            cc_opts,
+            resolver=lambda _h: ["93.184.216.34"],
+            cdn_transport=cdn_ok,
+        )
+        assert commit_submits[0] == 1
+        assert res_cc_retry["shots"][0]["cas_hit"] is True
+        await c_cc.aclose()
+
+        # 6. Cancelled normalize_video_plate cleans up staged file AFTER worker finishes
+        norm_started = threading.Event()
+        norm_gate = threading.Event()
+        norm_written = threading.Event()
+        real_norm = pb.normalize_video_plate
+
+        def _slow_norm(src_p: Path, dst_p: Path, **kwargs: Any) -> Path:
+            norm_started.set()
+            norm_gate.wait(timeout=5.0)
+            dst_p.write_bytes(moving_bytes)
+            norm_written.set()
+            return dst_p
+
+        monkeypatch.setattr(pb, "normalize_video_plate", _slow_norm)
+        out_norm_cancel = tmp_path / "out_norm_cancel"
+        try:
+            task_norm = asyncio.create_task(
+                materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "norm_cancel",
+                        "fps": 30,
+                        "resolution": [360, 640],
+                        "shots": [
+                            {
+                                "id": "s_nc",
+                                "duration_s": 2.0,
+                                "provider_id": "blender_local",
+                                "source_video": str(moving_src),
+                                "prompt": "cancel during normalize",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-nc", output_dir=out_norm_cancel, run_qa=True
+                    ),
+                )
+            )
+            await _wait_event_or_fail(norm_started, task_norm)
+            task_norm.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(task_norm, timeout=1.0)
+            assert not norm_written.is_set()
+            pending_norm_cleanup = list(pb._RETAINED_CLEANUP_TASKS)
+            norm_gate.set()
+            assert await asyncio.to_thread(norm_written.wait, 5.0)
+            if pending_norm_cleanup:
+                await asyncio.gather(*pending_norm_cleanup)
+            if pb._RETAINED_CLEANUP_TASKS:
+                await asyncio.gather(*list(pb._RETAINED_CLEANUP_TASKS))
+        finally:
+            norm_gate.set()
+            monkeypatch.setattr(pb, "normalize_video_plate", real_norm)
+        assert not list(out_norm_cancel.glob("*.qa_staged*"))
+        assert not (out_norm_cancel / "s_nc.mp4").exists()
+
+        # 7. Atomic QA publication rollback preserves prior passing (plate, anchors, receipt)
+        out_rb = tmp_path / "out_rollback"
+        rb_manifest = {
+            "subject_id": "rb_sub",
+            "fps": 30,
+            "resolution": [360, 640],
+            "shots": [
+                {
+                    "id": "s_rb",
+                    "duration_s": 2.0,
+                    "provider_id": "blender_local",
+                    "source_video": str(moving_src),
+                    "prompt": "rollback test",
+                }
+            ],
+        }
+        rb_opts = PlateBridgeOptions(project_id="proj-rb", output_dir=out_rb, run_qa=True)
+        await materialize_shot_manifest_plates(rb_manifest, container, rb_opts)
+        orig_plate_bytes = (out_rb / "s_rb.mp4").read_bytes()
+        orig_anchors_text = (out_rb / "s_rb_anchors.json").read_text(encoding="utf-8")
+        orig_qa_text = (out_rb / "s_rb.qa.json").read_text(encoding="utf-8")
+        ok_before, probs_before = verify_receipt(
+            out_rb / "s_rb.qa.json", expected_artifact=out_rb / "s_rb.mp4"
+        )
+        assert ok_before is True and probs_before == []
+
+        # Inject OSError when replacing s_rb_anchors.json (AFTER s_rb.mp4 was already swapped!)
+        real_os_replace = os.replace
+
+        def _fail_anchors_replace(
+            src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]
+        ) -> None:
+            if Path(dst_p).name == "s_rb_anchors.json":
+                raise OSError("simulated anchors publish error")
+            real_os_replace(src_p, dst_p)
+
+        monkeypatch.setattr(os, "replace", _fail_anchors_replace)
+        try:
+            with pytest.raises(OSError, match="simulated anchors publish error"):
+                await materialize_shot_manifest_plates(rb_manifest, container, rb_opts)
+        finally:
+            monkeypatch.setattr(os, "replace", real_os_replace)
+
+        # Prior passing trio MUST be completely restored and still verify cleanly!
+        assert (out_rb / "s_rb.mp4").read_bytes() == orig_plate_bytes
+        assert (out_rb / "s_rb_anchors.json").read_text(encoding="utf-8") == orig_anchors_text
+        assert (out_rb / "s_rb.qa.json").read_text(encoding="utf-8") == orig_qa_text
+        ok_after, probs_after = verify_receipt(
+            out_rb / "s_rb.qa.json", expected_artifact=out_rb / "s_rb.mp4"
+        )
+        assert ok_after is True and probs_after == []
+        assert not list(out_rb.glob("*.bak"))
+        assert not list(out_rb.glob("*.qa_staged*"))
+    finally:
+        await container.aclose()
