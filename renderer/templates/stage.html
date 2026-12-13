@@ -376,12 +376,26 @@
         const safeTimeMs = Math.max(0, Number(timeMs || 0));
         const resolved = renderStageScene(safeTimeMs);
         const suppressSystemCaptions = shouldSuppressSystemCaptions(resolved.beat);
+        const beatProps =
+          resolved.beat && resolved.beat.props && typeof resolved.beat.props === "object"
+            ? resolved.beat.props
+            : {};
+        const suppressCaptionText = suppressSystemCaptions
+          ? String(
+              beatProps.headline ||
+                beatProps.title ||
+                beatProps.text ||
+                resolved.beat?.display_text ||
+                resolved.beat?.caption ||
+                "",
+            )
+          : "";
         const overlayResult = renderCompositionLayers(
           overlayRoot,
           stageState.graph,
           safeTimeMs,
           stageState.timeline,
-          { suppressSystemCaptions },
+          { suppressSystemCaptions, suppressCaptionText },
         );
         return {
           ok: true,

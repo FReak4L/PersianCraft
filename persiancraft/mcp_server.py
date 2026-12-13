@@ -1206,9 +1206,16 @@ class PersianCraftMcpToolset:
                     "receipt_path must be a non-empty path.",
                     status_code=400,
                 )
-            data_root = self.container.settings.resolved_data_dir().resolve()
-            raw = Path(receipt_path.strip()).expanduser()
-            candidate = (raw if raw.is_absolute() else (data_root / raw)).resolve()
+            try:
+                data_root = self.container.settings.resolved_data_dir().resolve()
+                raw = Path(receipt_path.strip()).expanduser()
+                candidate = (raw if raw.is_absolute() else (data_root / raw)).resolve()
+            except (OSError, RuntimeError, ValueError) as exc:
+                return self._error_response(
+                    "invalid_argument",
+                    f"invalid receipt_path: {exc}",
+                    status_code=400,
+                )
             if not candidate.is_relative_to(data_root):
                 return self._error_response(
                     "invalid_argument",

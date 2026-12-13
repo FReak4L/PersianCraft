@@ -393,6 +393,7 @@ async def test_e4_validation_error_details_schema_catalog_and_tiers(tmp_path: Pa
     root_tiers = (REPO_ROOT / "TIERS.md").read_text(encoding="utf-8")
     assert tiers_doc == root_tiers
     assert "verdict" in root_tiers and "artifact.sha256" in root_tiers
+    assert "receipt_verification.ok" in root_tiers and "media_qa_verdict" in root_tiers
     assert "verify-receipt" in root_tiers and "studio_health(receipt_path=...)" in root_tiers
     assert "TIERS.md" in (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
     assert "persiancraft://docs/tiers" in load_agent_doc("agent_workflow.md")
@@ -534,7 +535,44 @@ const res = renderCompositionLayers(root, graph, 500, null, {{
   suppressSystemCaptions: true,
 }});
 assert.deepEqual(res.renderedIds, ["system_rtl_captions"]);
+
+const sysGraph = {{
+  width: 1080,
+  height: 1920,
+  fps: 60,
+  total_duration_ms: 3000,
+  layers: [{{
+    id: "system_rtl_captions",
+    source: "system",
+    layer_type: "rtl_captions",
+    z_index: 90,
+    rect: {{ x: 60, y: 1400, width: 840, height: 220 }},
+    time_window: {{ start_ms: 0, end_ms: 3000 }},
+    props: {{ lang: "fa", max_words_per_chunk: 2 }},
+  }}],
+}};
+const timeline = {{
+  words: [
+    {{ display_word: "بیت", start_ms: 0, end_ms: 700 }},
+    {{ display_word: "قبلی", start_ms: 700, end_ms: 1400 }},
+    {{ display_word: "سلام", start_ms: 1400, end_ms: 2100 }},
+    {{ display_word: "دنیا", start_ms: 2100, end_ms: 2900 }},
+  ],
+}};
+const keptOverlap = renderCompositionLayers(root, sysGraph, 800, timeline, {{
+  suppressSystemCaptions: true,
+  suppressCaptionText: "سلام دنیا",
+}});
+assert.deepEqual(keptOverlap.renderedIds, ["system_rtl_captions"]);
+
+const suppressedMatch = renderCompositionLayers(root, sysGraph, 1600, timeline, {{
+  suppressSystemCaptions: true,
+  suppressCaptionText: "سلام دنیا",
+}});
+assert.deepEqual(suppressedMatch.renderedIds, []);
 """
+    stage_html = (REPO_ROOT / "renderer" / "templates" / "stage.html").read_text(encoding="utf-8")
+    assert "suppressCaptionText" in stage_html
     proc = subprocess.run(  # noqa: S603
         [NODE_BIN, "--input-type=module", "-e", script],
         capture_output=True,
@@ -591,6 +629,12 @@ async def test_receipt_verification_via_mcp_studio_health_and_cli(
         trav_res = await toolset.studio_health(receipt_path=str(outside))
         assert trav_res["ok"] is False
         assert trav_res["error"]["code"] == "invalid_argument"
+
+        bad_home_res = await toolset.studio_health(
+            receipt_path="~nonexistent_persiancraft_user/qa_receipt.json"
+        )
+        assert bad_home_res["ok"] is False
+        assert bad_home_res["error"]["code"] == "invalid_argument"
 
         # CLI verify-receipt: exit 0 on valid receipt before tampering
         monkeypatch.setenv("PERSIANCRAFT_DATA_DIR", str(settings.resolved_data_dir()))

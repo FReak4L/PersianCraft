@@ -14,6 +14,6 @@ and quote tool output.
 | Spend credits above the estimate | never | never | yes |
 
 Rules:
-1. A report without a verified QA receipt (`verdict: "PASS"` in `qa_receipt.json` alongside `video_ready: true` in the render manifest) is a draft, not a result.
-2. Verify receipts via MCP `studio_health(receipt_path=...)` or CLI `persiancraft verify-receipt <qa_receipt.json>`; if a file changed after its receipt (`verify_receipt` fails), the receipt is void.
+1. A report without a verified QA receipt (`video_ready: true` in the MCP render response, `media_qa_verdict: "PASS"` in the render manifest, and `verdict: "PASS"` in `qa_receipt.json`) is a draft, not a result.
+2. Verify receipts via MCP `studio_health(receipt_path=...)` (check both `receipt_verification.ok` and `receipt_verification.problems`, not just top-level `ok`) or CLI `persiancraft verify-receipt <qa_receipt.json>`; if a file changed after its receipt (`verify_receipt` fails), the receipt is void.
 3. When tools disagree with a model's impression, the tool wins until a human says otherwise.
