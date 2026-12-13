@@ -62,7 +62,7 @@ audio_config: {"bgm_id": "cutaway_pulse", "model_id": "eleven_v4", "post_atempo"
 - display: سوزنِ اسلحه می‌کوبه بهش و جرقه می‌زنه؛ اسمش چاشنیه.
 - tts: سوزنِ اسلحه می‌کوبه بهش و جرقه می‌زنه؛ [pause] اسمش چاشنیه.
 - sfx_cues: [{"sfx_id": "pin_smash", "offset_ms": 1200, "gain_db": -4.0}]
-- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "energy_trigger", "cutaway_plane_pct": 60.0, "slowmo_factor": 0.2, "highlight_part": "Firing_Pin", "callout_title": "ضربهٔ سوزن به چاشنی", "video_plate_url": "plates/b6.mp4"}
+- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "energy_trigger", "cutaway_plane_pct": 60.0, "slowmo_factor": 0.2, "highlight_part": "Firing_Pin", "callout_title": "ضربهٔ سوزن به چاشنی", "plate_loop": false, "video_plate_url": "plates/b6.mp4"}
 
 ## Beat b7
 - visual_mode: video_plate
@@ -71,7 +71,7 @@ audio_config: {"bgm_id": "cutaway_pulse", "model_id": "eleven_v4", "post_atempo"
 - display: جرقه باروت رو به گازِ داغ تبدیل می‌کنه؛ فشارش می‌رسه به حدودِ 35,000 PSI
 - tts: جرقه باروت رو به گازِ داغ تبدیل می‌کنه؛ [excited] فشارش می‌رسه به حدودِ سی‌وپنج هزار پی‌اس‌آی!
 - sfx_cues: [{"sfx_id": "ignition_boom", "offset_ms": 1600, "gain_db": -4.0}]
-- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "force_metric", "cutaway_plane_pct": 65.0, "slowmo_factor": 0.15, "highlight_part": "Gas_Expansion", "callout_title": "فشارِ گازِ داغ", "badge": "35,000 PSI", "video_plate_url": "plates/b7.mp4"}
+- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "force_metric", "cutaway_plane_pct": 65.0, "slowmo_factor": 0.15, "highlight_part": "Gas_Expansion", "callout_title": "فشارِ گازِ داغ", "badge": "35,000 PSI", "plate_loop": false, "video_plate_url": "plates/b7.mp4"}
 
 ## Beat b8
 - visual_mode: video_plate
@@ -80,7 +80,7 @@ audio_config: {"bgm_id": "cutaway_pulse", "model_id": "eleven_v4", "post_atempo"
 - display: گاز راهِ فرار نداره، پس گلوله رو هُل می‌ده توی لوله.
 - tts: گاز راهِ فرار نداره، پس گلوله رو هُل می‌ده توی لوله.
 - sfx_cues: [{"sfx_id": "barrel_push", "offset_ms": 1700, "gain_db": -5.0}]
-- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "mechanism_cycle", "cutaway_plane_pct": 55.0, "slowmo_factor": 0.2, "highlight_part": "Barrel_Bore", "callout_title": "شتابِ گاز در لوله", "video_plate_url": "plates/b8.mp4"}
+- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "mechanism_cycle", "cutaway_plane_pct": 55.0, "slowmo_factor": 0.2, "highlight_part": "Barrel_Bore", "callout_title": "شتابِ گاز در لوله", "plate_loop": false, "video_plate_url": "plates/b8.mp4"}
 
 ## Beat b9
 - visual_mode: video_plate
@@ -125,7 +125,7 @@ audio_config: {"bgm_id": "cutaway_pulse", "model_id": "eleven_v4", "post_atempo"
 - display: خودِ پوکه! برنج زیرِ فشار باد می‌کنه و مثلِ چوب‌پنبه راه رو می‌بنده (Obturation)؛ فشار که افتاد جمع می‌شه و راحت درمیاد.
 - tts: [slowly] خودِ پوکه! برنج زیرِ فشار یه کم باد می‌کنه و مثلِ چوب‌پنبه راه رو می‌بنده؛ فشار که افتاد، جمع می‌شه و راحت درمیاد.
 - sfx_cues: [{"sfx_id": "cork_seal", "offset_ms": 1500, "gain_db": -6.0}]
-- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "mechanism_cycle", "cutaway_plane_pct": 70.0, "slowmo_factor": 0.25, "highlight_part": "Brass_Case_Wall", "callout_title": "آب‌بندیِ برنجی", "video_plate_url": "plates/b13.mp4"}
+- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "mechanism_cycle", "cutaway_plane_pct": 70.0, "slowmo_factor": 0.25, "highlight_part": "Brass_Case_Wall", "callout_title": "آب‌بندیِ برنجی", "plate_loop": false, "video_plate_url": "plates/b13.mp4"}
 
 ## Beat b14
 - visual_mode: video_plate
@@ -134,7 +134,7 @@ audio_config: {"bgm_id": "cutaway_pulse", "model_id": "eleven_v4", "post_atempo"
 - display: حالا پوکهٔ خالی باید بیرون بیاد؛ گلنگدن و لوله با نیروی لگد عقب می‌رن و قفلِ لوله باز می‌شه.
 - tts: حالا پوکهٔ خالی باید بیرون بیاد؛ گلنگدن و لوله با نیروی لگد عقب می‌رن و قفلِ لوله باز می‌شه.
 - sfx_cues: [{"sfx_id": "slide_clack", "offset_ms": 2200, "gain_db": -5.0}]
-- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "mechanism_cycle", "cutaway_plane_pct": 55.0, "slowmo_factor": 0.35, "highlight_part": "Slide_Assembly", "callout_title": "عقب‌نشینیِ گلنگدن", "video_plate_url": "plates/b14.mp4"}
+- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "mechanism_cycle", "cutaway_plane_pct": 55.0, "slowmo_factor": 0.35, "highlight_part": "Slide_Assembly", "callout_title": "عقب‌نشینیِ گلنگدن", "plate_loop": false, "video_plate_url": "plates/b14.mp4"}
 
 ## Beat b15
 - visual_mode: video_plate
@@ -143,7 +143,7 @@ audio_config: {"bgm_id": "cutaway_pulse", "model_id": "eleven_v4", "post_atempo"
 - display: گلنگدن عقب‌تر می‌ره؛ فشنگ‌کش پوکه رو می‌کشه بیرون و پوکه‌انداز پرتش می‌کنه.
 - tts: گلنگدن عقب‌تر می‌ره؛ [pause] فشنگ‌کش پوکه رو می‌کشه بیرون و پوکه‌انداز پرتش می‌کنه.
 - sfx_cues: [{"sfx_id": "brass_ping", "offset_ms": 2800, "gain_db": -5.0}]
-- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "mechanism_cycle", "cutaway_plane_pct": 45.0, "slowmo_factor": 0.4, "highlight_part": "Extractor_Claw", "callout_title": "فشنگ‌کش و پوکه‌انداز", "video_plate_url": "plates/b15.mp4"}
+- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "mechanism_cycle", "cutaway_plane_pct": 45.0, "slowmo_factor": 0.4, "highlight_part": "Extractor_Claw", "callout_title": "فشنگ‌کش و پوکه‌انداز", "plate_loop": false, "video_plate_url": "plates/b15.mp4"}
 
 ## Beat b16
 - visual_mode: video_plate
@@ -152,4 +152,4 @@ audio_config: {"bgm_id": "cutaway_pulse", "model_id": "eleven_v4", "post_atempo"
 - display: حالا فنرِ برگشت گلنگدن رو جلو می‌بره، فشنگِ بعدی از خشاب می‌ره توی لوله و اسلحه دوباره آماده‌ست.
 - tts: حالا فنرِ برگشت گلنگدن رو جلو می‌بره، فشنگِ بعدی از خشاب می‌ره توی لوله و اسلحه دوباره آماده‌ست.
 - sfx_cues: [{"sfx_id": "spring_lock", "offset_ms": 4800, "gain_db": -5.0}]
-- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "reset_loop", "cutaway_plane_pct": 35.0, "slowmo_factor": 0.5, "highlight_part": "Recoil_Spring", "callout_title": "فنرِ برگشت و تغذیه", "video_plate_url": "plates/b16.mp4"}
+- scene_props: {"subject_id": "cartridge_9mm_parabellum", "archetype": "reset_loop", "cutaway_plane_pct": 35.0, "slowmo_factor": 0.5, "highlight_part": "Recoil_Spring", "callout_title": "فنرِ برگشت و تغذیه", "plate_loop": false, "video_plate_url": "plates/b16.mp4"}
