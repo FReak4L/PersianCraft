@@ -1494,6 +1494,11 @@ export function parseCliArgs(argv) {
     throw new Error("Cannot combine --preview-frames and --contact-sheet in the same invocation");
   }
 
+  if (transparent && explicitFrameFormat && resolveFrameFormat(rawFrameFormat) === "jpeg") {
+    throw new Error(
+      "Cannot combine --transparent with --frame-format jpeg (JPEG does not support alpha)",
+    );
+  }
   if (transparent && !explicitFrameFormat) {
     rawFrameFormat = "png";
   }

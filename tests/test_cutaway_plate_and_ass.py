@@ -158,6 +158,24 @@ def test_ass_filter_path_escaping_blocks_injection(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         escape_ffmpeg_ass_path(tmp_path / "bad\nline.ass")
 
+    # P1.5: trailing backslash in Persian text must be stripped cleanly before {\c...}
+    from persiancraft.compositor.graph import CompositionGraphBuilder
+    from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1, WordTimelineV1
+    from persiancraft.providers.render.ass_captions import build_ass_subtitles
+
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="ass_bs", title="آزمون"),
+        beats=[BeatSpec(id="b1", index=0, is_hook=True, display_text="سلام", tts_text="سلام")],
+    )
+    graph = CompositionGraphBuilder().compile(spec, safe_zones_path=CONFIG_DIR / "safe_zones.json")
+    tl = WordTimelineV1(
+        source_aligner="test",
+        total_duration_ms=400,
+        words=[{"word": "سلام\\", "display_word": "سلام\\", "start_ms": 0, "end_ms": 400}],
+    )
+    ass_out = build_ass_subtitles(tl, graph)
+    assert "\\{" not in ass_out and "سلام{\\c" in ass_out
+
 
 def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
     tmp_path: Path,
@@ -216,6 +234,8 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
     )
     with pytest.raises(VideoPlateRenderError):
         resolve_hud_mode("skia_pipe", skia_available=True, skia_version="144.0")
+    with pytest.raises(VideoPlateRenderError):
+        resolve_hud_mode("cdp_transparent", chrome_available=False)
 
     plate = tmp_path / "plate.mp4"
     ass_path = tmp_path / "subs.ass"
@@ -415,7 +435,7 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(tmp_path: Path) 
     )
     assert cs_proc.stdout.strip() == "bt709"
 
-    # Also test pictex_png timed transparent RGBA HUD PNG overlay via real FFmpeg
+    # Also test pictex_png timed transparent unscaled 200x200 HUD PNG overlay via real FFmpeg
     hud_dir = assets_root / "hud"
     hud_dir.mkdir(parents=True, exist_ok=True)
     hud_png = hud_dir / "callout.png"
@@ -426,7 +446,7 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(tmp_path: Path) 
             "-f",
             "lavfi",
             "-i",
-            "color=c=red@0.5:s=540x960:d=0.1,format=rgba",
+            "color=c=red@0.5:s=200x200:d=0.1,format=rgba",
             "-frames:v",
             "1",
             str(hud_png),
@@ -439,7 +459,7 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(tmp_path: Path) 
     bundle_hud["beats"][0]["scene_props"] = {
         "video_plate_url": "/assets/plates/shot_01.mp4",
         "hud_png_ref": "/assets/hud/callout.png",
-        "hud_mode": "pictex_png",
+        "hud_mode": "auto",
     }
     hud_mp4 = tmp_path / "render" / "plate_hud.mp4"
     res_hud = backend.execute_video_plate_render(
@@ -451,6 +471,98 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(tmp_path: Path) 
     )
     assert res_hud["hud_mode"] == "pictex_png"
     assert Path(res_hud["output_mp4"]).is_file() and res_hud["bytes"] > 0
+
+    # P1.4: short 0.8s video with loop=False on 1.5s beat freeze-holds (~1.5s),
+    # and still PNG with loop=False outputs full 1.5s (not 1 frame!)
+    short_vid = plates_dir / "short_08.mp4"
+    still_png = plates_dir / "still.png"
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#336699:s=320x480:r=30:d=0.8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(short_vid),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#339966:s=320x480:d=0.1",
+            "-frames:v",
+            "1",
+            str(still_png),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    for label, ref in (("short", "plates/short_08.mp4"), ("still", "plates/still.png")):
+        b_no_loop = json.loads(json.dumps(bundle))
+        b_no_loop["beats"][0]["asset_refs"] = [ref]
+        b_no_loop["beats"][0]["scene_props"] = {
+            "video_plate_url": ref,
+            "plate_loop": False,
+        }
+        out_nl = tmp_path / "render" / f"no_loop_{label}.mp4"
+        backend.execute_video_plate_render(
+            b_no_loop, out_nl, audio_path=audio_path, assets_root=assets_root, fonts_dir=fonts_dir
+        )
+        dur_nl = float(
+            subprocess.run(  # noqa: S603
+                [
+                    FFPROBE_BIN,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(out_nl),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            ).stdout.strip()
+        )
+        assert dur_nl >= 1.40, (label, dur_nl)
+
+    # P1.1 / P1.2 / P1.4 rejections: pipe modes, mixed missing beat, bad ext, bad out_ms
+    for bad_props in (
+        {"video_plate_url": "plates/shot_01.mp4", "hud_mode": "skia_pipe"},
+        {"video_plate_url": "plates/shot_01.mp4", "hud_mode": "cdp_transparent"},
+        {"video_plate_url": "plates/shot_01.mp4", "hud_png_ref": "plates/shot_01.mp4"},
+        {"video_plate_url": "plates/shot_01.mp4", "plate_in_ms": 500, "plate_out_ms": 400},
+    ):
+        b_err = json.loads(json.dumps(bundle))
+        b_err["beats"][0]["scene_props"] = bad_props
+        with pytest.raises(VideoPlateRenderError) as err_i:
+            backend.execute_video_plate_render(
+                b_err, tmp_path / "render" / "err.mp4", assets_root=assets_root
+            )
+        assert err_i.value.code == "video_plate_invalid", bad_props
+
+    b_mixed = json.loads(json.dumps(bundle))
+    b_mixed["beats"].append({"id": "b2", "index": 1, "visual_mode": "vector_motion"})
+    with pytest.raises(VideoPlateRenderError) as err_mix:
+        backend.execute_video_plate_render(
+            b_mixed, tmp_path / "render" / "mixed.mp4", assets_root=assets_root
+        )
+    assert err_mix.value.code == "video_plate_invalid"
 
     # Missing / escaping plate fails loudly (never silent fallback)
     bad_bundle = json.loads(json.dumps(bundle))
@@ -477,6 +589,19 @@ const parsed = parseCliArgs([
 ]);
 assert.equal(parsed.transparent, true);
 assert.equal(parsed.frameFormat, "png");
+assert.throws(
+  () =>
+    parseCliArgs([
+      "--bundle",
+      "b.json",
+      "--output",
+      "out.mp4",
+      "--transparent",
+      "--frame-format",
+      "jpeg",
+    ]),
+  /jpeg/i,
+);
 """
     proc = subprocess.run(  # noqa: S603
         [NODE_BIN, "--input-type=module", "-e", script],
@@ -630,7 +755,42 @@ async def test_runner_dispatches_video_plate_and_rejects_unsafe_plate_before_tts
         assert exc_info.value.code == "media_validation_failed"
         assert tts_calls["count"] == 0
 
-        # Live execute_render=True with missing plate on disk -> fails loudly (video_plate_invalid)
+        # Non-string hud_anchors_json also rejected pre-TTS
+        spec_bad_anchor = ProjectSpecV1(
+            project_meta=ProjectMeta(id="plate_bad_anchor", title="آزمون لنگر"),
+            beats=[
+                BeatSpec(
+                    id="b1",
+                    index=0,
+                    is_hook=True,
+                    display_text="تست",
+                    tts_text="تست.",
+                    visual_mode="video_plate",
+                    scene_type="kinetic_typo",
+                    asset_refs=["plates/a.mp4"],
+                    scene_props={
+                        "video_plate_url": "plates/a.mp4",
+                        "hud_anchors_json": {"bad": 1},
+                    },
+                )
+            ],
+        )
+        container.db.upsert_project(
+            project_id=spec_bad_anchor.project_meta.id,
+            title=spec_bad_anchor.project_meta.title,
+            status=spec_bad_anchor.project_meta.status.value,
+            spec_json=json.dumps(spec_bad_anchor.model_dump(mode="json"), ensure_ascii=False),
+        )
+        with pytest.raises(PipelineExecutionError) as exc_anchor:
+            await runner.run(
+                "plate_bad_anchor",
+                PipelineRunOptions(dry_run=True, require_hero_approval=False),
+                synthesizer=_synth,
+            )
+        assert exc_anchor.value.code == "media_validation_failed"
+        assert tts_calls["count"] == 0
+
+        # Live execute_render=True with missing plate on disk -> fails in preflight (0 TTS calls!)
         spec_missing = ProjectSpecV1(
             project_meta=ProjectMeta(id="plate_missing_file", title="آزمون پلیت غایب"),
             beats=[
@@ -665,5 +825,6 @@ async def test_runner_dispatches_video_plate_and_rejects_unsafe_plate_before_tts
                 synthesizer=_synth,
             )
         assert exc_live.value.code == "video_plate_invalid"
+        assert tts_calls["count"] == 0
     finally:
         await container.aclose()

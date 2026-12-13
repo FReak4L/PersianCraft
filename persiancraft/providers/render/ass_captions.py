@@ -14,7 +14,7 @@ _LTR_SI_TOKEN_RE = re.compile(
 )
 _HEX_6_RE = re.compile(r"^#([0-9A-Fa-f]{6})$")
 _HEX_8_RE = re.compile(r"^#([0-9A-Fa-f]{8})$")
-_ASS_STRIP_CHARS_RE = re.compile(r"[\x00\r\n{}\u202b\u202c\u2066\u2069]")
+_ASS_STRIP_CHARS_RE = re.compile(r"[\x00\r\n\\{}\u202b\u202c\u2066\u2069]")
 
 _DEFAULT_PRIMARY_COLOR = "&H00F8FAFC"
 _DEFAULT_ACTIVE_COLOR = "&H003CA9E5"

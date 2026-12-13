@@ -199,8 +199,11 @@ def _sanitize_beat_scene_props(
             cleaned[prop_key] = f"/assets/{allowed_lookup[norm_ref]}"
         else:
             cleaned.pop(prop_key, None)
-    if _HUD_ANCHOR_PROP_KEY in cleaned and isinstance(cleaned[_HUD_ANCHOR_PROP_KEY], str):
-        norm_anchor = _normalize_scene_asset_key(cleaned[_HUD_ANCHOR_PROP_KEY])
+    if _HUD_ANCHOR_PROP_KEY in cleaned:
+        raw_anchor = cleaned[_HUD_ANCHOR_PROP_KEY]
+        norm_anchor = (
+            _normalize_scene_asset_key(raw_anchor) if isinstance(raw_anchor, str) else None
+        )
         if (
             norm_anchor is not None
             and Path(norm_anchor).suffix.lower() == ".json"
@@ -1341,11 +1344,39 @@ class ModularPipelineRunner:
                     raw_val = beat.scene_props.get(prop_key)
                     norm_ref = _normalize_scene_asset_key(raw_val)
                     if norm_ref is None:
-                        if isinstance(raw_val, str) and prop_key in (
-                            "video_plate_url",
-                            "hud_png_ref",
-                        ):
-                            beat_refs.append(raw_val)
+                        if prop_key in ("video_plate_url", "hud_png_ref") and raw_val is not None:
+                            beat_refs.append(str(raw_val))
+                        continue
+                    if prop_key == "video_plate_url" and Path(norm_ref).suffix.lower() not in {
+                        ".mp4",
+                        ".png",
+                        ".jpg",
+                        ".jpeg",
+                        ".webp",
+                    }:
+                        ext = Path(norm_ref).suffix.lower()
+                        validations.append(
+                            {
+                                "valid": False,
+                                "asset_ref": norm_ref,
+                                "plugin_id": plugin.manifest.id,
+                                "reason": f"unsupported_plate_extension:{ext}",
+                            }
+                        )
+                        continue
+                    if prop_key == "hud_png_ref" and Path(norm_ref).suffix.lower() not in {
+                        ".png",
+                        ".webp",
+                    }:
+                        ext = Path(norm_ref).suffix.lower()
+                        validations.append(
+                            {
+                                "valid": False,
+                                "asset_ref": norm_ref,
+                                "plugin_id": plugin.manifest.id,
+                                "reason": f"unsupported_hud_extension:{ext}",
+                            }
+                        )
                         continue
                     if norm_ref in seen_refs:
                         continue
@@ -1356,21 +1387,23 @@ class ModularPipelineRunner:
                     ) or prop_key in ("video_plate_url", "hud_png_ref"):
                         beat_refs.append(norm_ref)
                         seen_refs.add(norm_ref)
-                raw_anchors = beat.scene_props.get(_HUD_ANCHOR_PROP_KEY)
-                if isinstance(raw_anchors, str):
-                    norm_anchors = _normalize_scene_asset_key(raw_anchors)
-                    if (
-                        norm_anchors is None
-                        or Path(norm_anchors).suffix.lower() != ".json"
-                    ):
-                        validations.append(
-                            {
-                                "valid": False,
-                                "asset_ref": raw_anchors,
-                                "plugin_id": plugin.manifest.id,
-                                "reason": "invalid_hud_anchors_json",
-                            }
+                if _HUD_ANCHOR_PROP_KEY in beat.scene_props:
+                    raw_anchors = beat.scene_props.get(_HUD_ANCHOR_PROP_KEY)
+                    if raw_anchors is not None:
+                        norm_anchors = (
+                            _normalize_scene_asset_key(raw_anchors)
+                            if isinstance(raw_anchors, str)
+                            else None
                         )
+                        if norm_anchors is None or Path(norm_anchors).suffix.lower() != ".json":
+                            validations.append(
+                                {
+                                    "valid": False,
+                                    "asset_ref": str(raw_anchors),
+                                    "plugin_id": plugin.manifest.id,
+                                    "reason": "invalid_hud_anchors_json",
+                                }
+                            )
             for idx, asset_ref in enumerate(beat_refs):
                 meta: dict[str, Any] = {"beat_id": beat.id, "visual_mode": beat.visual_mode}
                 if _is_safe_asset_ref(asset_ref):
@@ -2186,6 +2219,31 @@ class ModularPipelineRunner:
                             "health": health,
                         },
                     )
+            if has_video_plate:
+                from persiancraft.providers.render.cdp_ffmpeg import (
+                    VideoPlateRenderError,
+                    validate_video_plate_beats,
+                )
+
+                try:
+                    await asyncio.to_thread(
+                        validate_video_plate_beats,
+                        [b.model_dump() for b in spec.beats],
+                        assets_root=self.container.settings.resolved_assets_dir(),
+                    )
+                except VideoPlateRenderError as exc:
+                    await self._checkpoint_stage(
+                        ctx,
+                        "render_preflight",
+                        JobStage.FAILED,
+                        "render_preflight_rejected",
+                        {"reason": exc.code, "error": str(exc)},
+                    )
+                    raise PipelineExecutionError(
+                        str(exc),
+                        status_code=422,
+                        code=exc.code,
+                    ) from exc
         await self._emit_hook(
             HookEvent.BEFORE_SCRIPT_LOCK,
             {

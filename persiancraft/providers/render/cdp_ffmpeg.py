@@ -69,6 +69,8 @@ HudMode = Literal["ass_only", "pictex_png", "skia_pipe", "cdp_transparent"]
 _ALLOWED_HUD_MODES: frozenset[str] = frozenset(
     {"auto", "ass_only", "pictex_png", "skia_pipe", "cdp_transparent"}
 )
+_PLATE_ALLOWED_EXTS: frozenset[str] = frozenset({".mp4", ".png", ".jpg", ".jpeg", ".webp"})
+_HUD_PNG_ALLOWED_EXTS: frozenset[str] = frozenset({".png", ".webp"})
 
 
 class VideoPlateRenderError(ValueError):
@@ -125,6 +127,11 @@ def resolve_hud_mode(
     if mode == "pictex_png":
         return "pictex_png"
     if mode == "cdp_transparent":
+        if not chrome_available:
+            raise VideoPlateRenderError(
+                "hud_mode='cdp_transparent' requires a Chromium/Chrome binary",
+                code="video_plate_invalid",
+            )
         return "cdp_transparent"
     if mode == "ass_only":
         return "ass_only"
@@ -182,20 +189,45 @@ def build_video_plate_ffmpeg_args(
         seg_dur_ms = max(1, int(seg["duration_ms"]))
         total_dur_ms += seg_dur_ms
         in_ms = max(0, int(seg.get("in_ms", 0) or 0))
+        raw_out_ms = seg.get("out_ms")
+        out_ms = int(raw_out_ms) if raw_out_ms is not None else None
+        if out_ms is not None and out_ms <= in_ms:
+            raise VideoPlateRenderError(
+                f"plate_out_ms ({out_ms}) must be > plate_in_ms ({in_ms})",
+                code="video_plate_invalid",
+            )
         loop_flag = bool(seg.get("loop", True))
         is_image = seg_path.suffix.lower() in _PREVIEW_IMAGE_EXTS
 
         args.extend(["-protocol_whitelist", "file,pipe"])
         if in_ms > 0 and not is_image:
             args.extend(["-ss", f"{in_ms / 1000.0:.3f}"])
-        if loop_flag:
-            args.extend(["-loop", "1"] if is_image else ["-stream_loop", "-1"])
-        args.extend(["-t", f"{seg_dur_ms / 1000.0:.3f}", "-i", str(seg_path)])
+        if is_image:
+            # Always loop still images so loop=False never produces a single 1-frame clip.
+            args.extend(["-loop", "1", "-t", f"{seg_dur_ms / 1000.0:.3f}"])
+            needs_pad = False
+        elif out_ms is not None:
+            window_ms = min(seg_dur_ms, out_ms - in_ms)
+            args.extend(["-t", f"{window_ms / 1000.0:.3f}"])
+            needs_pad = window_ms < seg_dur_ms or not loop_flag
+        elif loop_flag:
+            args.extend(["-stream_loop", "-1", "-t", f"{seg_dur_ms / 1000.0:.3f}"])
+            needs_pad = False
+        else:
+            args.extend(["-t", f"{seg_dur_ms / 1000.0:.3f}"])
+            needs_pad = True
+        args.extend(["-i", str(seg_path)])
 
+        seg_dur_s = seg_dur_ms / 1000.0
+        pad_suffix = (
+            f",tpad=stop_mode=clone:stop_duration={seg_dur_s:.3f},trim=duration={seg_dur_s:.3f}"
+            if needs_pad
+            else ""
+        )
         label = f"[vseg{idx}]"
         filter_parts.append(
             f"[{input_idx}:v]scale={width}:{height}:force_original_aspect_ratio=increase,"
-            f"crop={width}:{height},fps={fps},setsar=1,setpts=PTS-STARTPTS{label}"
+            f"crop={width}:{height},fps={fps},setsar=1{pad_suffix},setpts=PTS-STARTPTS{label}"
         )
         seg_labels.append(label)
         input_idx += 1
@@ -223,9 +255,11 @@ def build_video_plate_ffmpeg_args(
                 str(png_path),
             ]
         )
+        scaled_hud = f"[vhud_s{idx}]"
         next_v = f"[vhud{idx}]"
+        filter_parts.append(f"[{input_idx}:v]scale={width}:{height}{scaled_hud}")
         filter_parts.append(
-            f"{cur_v}[{input_idx}:v]overlay=0:0:enable='between(t,{start_s:.3f},{end_s:.3f})':"
+            f"{cur_v}{scaled_hud}overlay=0:0:enable='between(t,{start_s:.3f},{end_s:.3f})':"
             f"shortest=1{next_v}"
         )
         cur_v = next_v
@@ -350,6 +384,7 @@ def _resolve_and_validate_plate_asset(
     *,
     assets_root: Path,
     validator: UserUploadMediaProvider,
+    allowed_exts: frozenset[str],
     label: str,
 ) -> Path:
     if not isinstance(raw_ref, str) or not raw_ref.strip():
@@ -364,6 +399,12 @@ def _resolve_and_validate_plate_asset(
     if not pre_check.get("valid"):
         raise VideoPlateRenderError(
             f"Invalid {label} reference {raw_ref!r}: {pre_check.get('errors')}",
+            code="video_plate_invalid",
+        )
+    ext = Path(cleaned).suffix.lower()
+    if ext not in allowed_exts:
+        raise VideoPlateRenderError(
+            f"Unsupported extension {ext!r} for {label}; allowed: {sorted(allowed_exts)}",
             code="video_plate_invalid",
         )
     candidate = (assets_root / cleaned).resolve()
@@ -390,6 +431,106 @@ def _resolve_and_validate_plate_asset(
             code="video_plate_invalid",
         )
     return candidate
+
+
+def _coerce_non_neg_ms(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise VideoPlateRenderError(
+            f"{label} must be a non-negative number", code="video_plate_invalid"
+        )
+    val = int(value)
+    if val < 0:
+        raise VideoPlateRenderError(f"{label} must be >= 0, got {val}", code="video_plate_invalid")
+    return val
+
+
+def validate_video_plate_beats(
+    beats: Sequence[dict[str, Any]],
+    *,
+    assets_root: Path,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], HudMode]:
+    """Validate all beats, plate files, trim windows, and HUD overlays before TTS or FFmpeg."""
+    if not beats:
+        raise VideoPlateRenderError("Render bundle contains no beats", code="video_plate_invalid")
+    resolved_assets = Path(assets_root).resolve()
+    validator = UserUploadMediaProvider()
+    plate_segments: list[dict[str, Any]] = []
+    hud_overlays: list[dict[str, Any]] = []
+    requested_hud_mode = "auto"
+
+    for beat in beats:
+        raw_props = beat.get("scene_props")
+        props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
+        if props.get("hud_mode"):
+            requested_hud_mode = str(props["hud_mode"])
+        raw_refs = beat.get("asset_refs")
+        asset_refs: list[Any] = raw_refs if isinstance(raw_refs, list) else []
+        raw_plate = props.get("video_plate_url") or (asset_refs[0] if asset_refs else None)
+        plate_path = _resolve_and_validate_plate_asset(
+            raw_plate,
+            assets_root=resolved_assets,
+            validator=validator,
+            allowed_exts=_PLATE_ALLOWED_EXTS,
+            label=f"beat '{beat.get('id', '?')}' video_plate_url",
+        )
+        in_ms = (
+            _coerce_non_neg_ms(props["plate_in_ms"], "plate_in_ms")
+            if props.get("plate_in_ms") is not None
+            else 0
+        )
+        out_ms: int | None = None
+        if props.get("plate_out_ms") is not None:
+            out_ms = _coerce_non_neg_ms(props["plate_out_ms"], "plate_out_ms")
+            if out_ms <= in_ms:
+                beat_id = beat.get("id", "?")
+                raise VideoPlateRenderError(
+                    f"beat '{beat_id}' plate_out_ms ({out_ms}) must be > plate_in_ms ({in_ms})",
+                    code="video_plate_invalid",
+                )
+        start_ms = int(beat.get("start_ms", 0))
+        end_ms = int(beat.get("end_ms", start_ms + int(beat.get("target_duration_ms", 2500))))
+        seg_dur_ms = max(1, end_ms - start_ms)
+        plate_segments.append(
+            {
+                "path": plate_path,
+                "duration_ms": seg_dur_ms,
+                "in_ms": in_ms,
+                "out_ms": out_ms,
+                "loop": bool(props.get("plate_loop", True)),
+            }
+        )
+        if props.get("hud_png_ref") is not None:
+            hud_path = _resolve_and_validate_plate_asset(
+                props["hud_png_ref"],
+                assets_root=resolved_assets,
+                validator=validator,
+                allowed_exts=_HUD_PNG_ALLOWED_EXTS,
+                label=f"beat '{beat.get('id', '?')}' hud_png_ref",
+            )
+            hud_overlays.append({"path": hud_path, "start_ms": start_ms, "end_ms": end_ms})
+
+    req_norm = str(requested_hud_mode or "auto").strip().lower()
+    if req_norm in ("skia_pipe", "cdp_transparent"):
+        skia_ver = _installed_package_version("skia-python")
+        resolve_hud_mode(
+            req_norm,
+            skia_available=skia_ver is not None,
+            skia_version=skia_ver,
+            chrome_available=resolve_chrome_binary() is not None,
+        )
+        raise VideoPlateRenderError(
+            f"hud_mode={req_norm!r} requires a live HUD pipe producer "
+            "(use 'pictex_png', 'ass_only', or 'auto')",
+            code="video_plate_invalid",
+        )
+    hud_mode = resolve_hud_mode(
+        req_norm,
+        skia_available=False,
+        pictex_available=bool(hud_overlays),
+        chrome_available=False,
+        has_hud_overlays=bool(hud_overlays),
+    )
+    return plate_segments, hud_overlays, hud_mode
 
 
 def _is_executable_file(candidate: Path) -> bool:
@@ -1309,65 +1450,12 @@ class Chrome158CdpFfmpegBackend:
         height = int(canvas.get("height", 1920))
         fps = int(canvas.get("fps", 60))
         beats = bundle_payload.get("beats") or []
-        if not isinstance(beats, list) or not beats:
+        if not isinstance(beats, list):
             raise VideoPlateRenderError(
-                "Render bundle contains no beats", code="video_plate_invalid"
+                "Render bundle 'beats' must be a list", code="video_plate_invalid"
             )
-
-        validator = UserUploadMediaProvider()
-        plate_segments: list[dict[str, Any]] = []
-        hud_overlays: list[dict[str, Any]] = []
-        requested_hud_mode = "auto"
-
-        for beat in beats:
-            props = beat.get("scene_props") if isinstance(beat.get("scene_props"), dict) else {}
-            if props.get("hud_mode"):
-                requested_hud_mode = str(props["hud_mode"])
-            asset_refs = beat.get("asset_refs") if isinstance(beat.get("asset_refs"), list) else []
-            raw_plate = props.get("video_plate_url") or (asset_refs[0] if asset_refs else None)
-            if beat.get("visual_mode") != "video_plate" and raw_plate is None:
-                continue
-            plate_path = _resolve_and_validate_plate_asset(
-                raw_plate,
-                assets_root=resolved_assets,
-                validator=validator,
-                label=f"beat '{beat.get('id', '?')}' video_plate_url",
-            )
-            start_ms = int(beat.get("start_ms", 0))
-            end_ms = int(beat.get("end_ms", start_ms + int(beat.get("target_duration_ms", 2500))))
-            seg_dur_ms = max(1, end_ms - start_ms)
-            plate_segments.append(
-                {
-                    "path": plate_path,
-                    "duration_ms": seg_dur_ms,
-                    "in_ms": int(props.get("plate_in_ms", 0) or 0),
-                    "loop": bool(props.get("plate_loop", True)),
-                }
-            )
-            if props.get("hud_png_ref"):
-                hud_path = _resolve_and_validate_plate_asset(
-                    props["hud_png_ref"],
-                    assets_root=resolved_assets,
-                    validator=validator,
-                    label=f"beat '{beat.get('id', '?')}' hud_png_ref",
-                )
-                hud_overlays.append({"path": hud_path, "start_ms": start_ms, "end_ms": end_ms})
-
-        if not plate_segments:
-            raise VideoPlateRenderError(
-                "No valid video_plate beat segments resolved", code="video_plate_invalid"
-            )
-
-        skia_ver = _installed_package_version("skia-python")
-        pictex_ver = _installed_package_version("pictex")
-        chrome_ok = resolve_chrome_binary() is not None
-        hud_mode = resolve_hud_mode(
-            requested_hud_mode,
-            skia_available=skia_ver is not None,
-            skia_version=skia_ver,
-            pictex_available=bool(pictex_ver is not None or hud_overlays),
-            chrome_available=chrome_ok,
-            has_hud_overlays=bool(hud_overlays),
+        plate_segments, hud_overlays, hud_mode = validate_video_plate_beats(
+            beats, assets_root=resolved_assets
         )
 
         ass_path: Path | None = None
