@@ -29,6 +29,10 @@ cutaway = [
     "skia-harfbuzz>=0.1.0",
     "pictex>=0.1.0",
 ]
+nlp-onnx = [
+    "onnxruntime>=1.19.0,<2.0.0",
+    "numpy>=1.26.0,<3.0.0",
+]
 
 [project.scripts]
 persiancraft = "persiancraft.cli:main"
