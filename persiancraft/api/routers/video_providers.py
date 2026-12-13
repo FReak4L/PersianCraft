@@ -146,16 +146,19 @@ def _validate_http_quote_conditioning(
 
 
 def _derive_effective_workflow_hash(req: VideoGenRequest, explicit_hash: str) -> str:
-    """Derive canonical workflow hash from validated RunPod ComfyUI graph if omitted."""
+    """Derive canonical workflow hash from validated RunPod ComfyUI graph; reject conflicts."""
     cleaned = explicit_hash.strip()
-    if cleaned:
-        return cleaned
     workflow = req.provider_params.get("workflow")
     if workflow is not None:
         if not isinstance(workflow, Mapping):
             raise SecurityViolationError("provider_params.workflow must be a JSON object")
-        return validate_comfyui_workflow_single_batch(workflow)
-    return ""
+        derived = validate_comfyui_workflow_single_batch(workflow)
+        if cleaned and cleaned != derived:
+            raise ValueError(
+                "Explicit workflow_hash does not match canonical provider_params.workflow hash"
+            )
+        return derived
+    return cleaned
 
 
 @router.get("/catalog")

@@ -17,9 +17,10 @@ import contextlib
 import functools
 import json
 import os
+import shutil
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
@@ -45,7 +46,10 @@ from persiancraft.providers.video_gen.cas import (
     compute_conditioning_digests,
     compute_video_cas_key,
 )
-from persiancraft.providers.video_gen.config import load_video_providers_catalog
+from persiancraft.providers.video_gen.config import (
+    VideoProvidersCatalog,
+    load_video_providers_catalog,
+)
 from persiancraft.providers.video_gen.guard import download_video_with_expiry_retry
 from persiancraft.providers.video_gen.models import (
     ConditioningInput,
@@ -64,11 +68,135 @@ from persiancraft.providers.video_gen.resilience import (
 )
 from persiancraft.providers.video_gen.router_policy import (
     BeatRoutingCandidate,
+    _resolve_config_model_id,
     route_manifest_beats,
 )
 
 HEARTBEAT_INTERVAL_S: float = 60.0
 DEFAULT_POLL_TIMEOUT_S: float = 900.0
+_RETAINED_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+_fcntl: Any
+try:
+    import fcntl as _fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    _fcntl = None
+
+
+def _spawn_retained_cleanup(coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+    """Keep a cleanup task strongly referenced until completion across caller cancellations."""
+    task = asyncio.create_task(coro)
+    _RETAINED_CLEANUP_TASKS.add(task)
+    task.add_done_callback(_RETAINED_CLEANUP_TASKS.discard)
+    return task
+
+
+async def _cleanup_cancelled_reservation(
+    reserve_fut: asyncio.Future[str],
+    container: StudioContainer,
+    loop: asyncio.AbstractEventLoop,
+) -> None:
+    """Await a pending reservation future and release the row if it completed before dispatch."""
+    done_res_id: str | None = None
+    with contextlib.suppress(Exception):
+        done_res_id = reserve_fut.result() if reserve_fut.done() else await reserve_fut
+    if done_res_id:
+        with contextlib.suppress(Exception):
+            await loop.run_in_executor(
+                container.videogen_db_executor,
+                functools.partial(container.ledger.release, done_res_id),
+            )
+
+
+async def _reconcile_pending_commit(
+    commit_fut: asyncio.Future[None],
+    *,
+    container: StudioContainer,
+    loop: asyncio.AbstractEventLoop,
+    reservation_id: str,
+    err_reason: str,
+    remote_job_id: str | None,
+    reported_credits: int | None,
+) -> None:
+    """Await in-flight ledger.commit() worker before deciding whether to mark UNKNOWN_OUTCOME."""
+    commit_succeeded = False
+    try:
+        await commit_fut
+        commit_succeeded = True
+    except Exception:
+        commit_succeeded = False
+    if commit_succeeded:
+        return
+
+    def _mark_if_not_committed() -> None:
+        row = container.ledger.get_reservation(reservation_id)
+        if row is not None and row.get("status") == "COMMITTED":
+            return
+        container.ledger.mark_unknown_outcome(
+            reservation_id,
+            reason=err_reason,
+            remote_job_id=remote_job_id,
+            reported_credits=reported_credits,
+        )
+
+    with contextlib.suppress(Exception):
+        await loop.run_in_executor(container.videogen_db_executor, _mark_if_not_committed)
+
+
+async def _cleanup_staged_after_futures(
+    futs: list[asyncio.Future[Any]],
+    paths: tuple[Path, ...],
+) -> None:
+    """Wait for cancelled worker threads to finish writing before deleting staged outputs."""
+    for fut in futs:
+        with contextlib.suppress(BaseException):
+            await fut
+    for path in paths:
+        with contextlib.suppress(OSError):
+            path.unlink(missing_ok=True)
+
+
+def _publish_artifact_bundle(
+    pairs: list[tuple[Path, Path]],
+    *,
+    lock_path: Path,
+) -> None:
+    """Atomically swap staged artifacts with backup/rollback and cross-process flock."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as lock_fh:
+        if _fcntl is not None:
+            _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_EX)
+        try:
+            backups: list[tuple[Path, Path | None]] = []
+            token = uuid.uuid4().hex
+            try:
+                for _src, dest in pairs:
+                    if dest.exists():
+                        bak = dest.parent / f".{dest.name}.{token}.bak"
+                        try:
+                            os.link(dest, bak)
+                        except OSError:
+                            shutil.copy2(dest, bak)
+                        backups.append((dest, bak))
+                    else:
+                        backups.append((dest, None))
+                for src, dest in pairs:
+                    os.replace(src, dest)
+            except BaseException:
+                for dest, bak in reversed(backups):
+                    with contextlib.suppress(OSError):
+                        if bak is not None and bak.exists():
+                            os.replace(bak, dest)
+                        elif bak is None:
+                            dest.unlink(missing_ok=True)
+                raise
+            finally:
+                for _dest, bak in backups:
+                    if bak is not None:
+                        with contextlib.suppress(OSError):
+                            bak.unlink(missing_ok=True)
+        finally:
+            if _fcntl is not None:
+                _fcntl.flock(lock_fh.fileno(), _fcntl.LOCK_UN)
 
 
 @dataclass(frozen=True)
@@ -242,16 +370,19 @@ async def _record_unknown_outcome_shielded(
 
 
 def _derive_shot_workflow_hash(shot: Mapping[str, Any], req: VideoGenRequest) -> str:
-    """Derive canonical workflow hash from validated ComfyUI graph before routing/CAS lookup."""
+    """Derive canonical workflow hash from validated ComfyUI graph; reject explicit conflicts."""
     explicit = str(shot.get("workflow_hash") or "").strip()
-    if explicit:
-        return explicit
     workflow = req.provider_params.get("workflow")
     if workflow is not None:
         if not isinstance(workflow, Mapping):
             raise SecurityViolationError("provider_params.workflow must be a JSON object")
-        return validate_comfyui_workflow_single_batch(workflow)
-    return ""
+        derived = validate_comfyui_workflow_single_batch(workflow)
+        if explicit and explicit != derived:
+            raise ValueError(
+                "Shot explicit workflow_hash does not match canonical provider_params.workflow hash"
+            )
+        return derived
+    return explicit
 
 
 def _find_recoverable_staged_clip(
@@ -273,6 +404,85 @@ def _find_recoverable_staged_clip(
         if row is not None and row.get("status") == "COMMITTED":
             return candidate, staged_res_id, staged_ext
     return None
+
+
+async def _recover_staged_clip_to_cas(
+    *,
+    staging_dir: Path,
+    cas_key: str,
+    provider_id: str,
+    model_id: str,
+    effective_seed: int,
+    workflow_hash: str,
+    container: StudioContainer,
+    loop: asyncio.AbstractEventLoop,
+) -> Path | None:
+    """Promote a settled (COMMITTED) durable staged download into CAS if present."""
+    recovered = await loop.run_in_executor(
+        container.videogen_db_executor,
+        functools.partial(_find_recoverable_staged_clip, staging_dir, cas_key, container),
+    )
+    if recovered is None:
+        return None
+    staged_file, staged_res_id, staged_ext = recovered
+    cached = container.video_cas.put_file(
+        cas_key,
+        staged_file,
+        ext=staged_ext,
+        metadata={
+            "provider": provider_id,
+            "model_id": model_id,
+            "billing_mode": "paid_cloud",
+            "reservation_id": staged_res_id,
+            "effective_seed": effective_seed,
+            "workflow_hash": workflow_hash,
+            "recovered_from_staging": True,
+        },
+    )
+    staged_file.unlink(missing_ok=True)
+    return cached
+
+
+async def _pre_recover_settled_staged_clips(
+    candidates: list[BeatRoutingCandidate],
+    *,
+    staging_dir: Path,
+    catalog: VideoProvidersCatalog,
+    container: StudioContainer,
+    loop: asyncio.AbstractEventLoop,
+) -> None:
+    """Promote settled paid staged clips into CAS BEFORE paid-slot routing runs."""
+    if not staging_dir.is_dir():
+        return
+    for cand in candidates:
+        target_id = (
+            cand.requested_provider or catalog.routing_policy.default_cloud_provider
+        ).strip()
+        cfg = catalog.providers.get(target_id)
+        if cfg is None or cfg.billing_mode != "paid_cloud":
+            continue
+        model_id = _resolve_config_model_id(cfg, cand.request)
+        paid_cas_key, eff_seed = compute_video_cas_key(
+            provider=target_id,
+            model_id=model_id,
+            req=cand.request,
+            conditioning_sha256s=cand.conditioning_sha256s,
+            workflow_hash=cand.workflow_hash,
+        )
+        key_lock = container.video_cas.get_key_lock(paid_cas_key)
+        async with key_lock:
+            if container.video_cas.lookup(paid_cas_key) is not None:
+                continue
+            await _recover_staged_clip_to_cas(
+                staging_dir=staging_dir,
+                cas_key=paid_cas_key,
+                provider_id=target_id,
+                model_id=model_id,
+                effective_seed=eff_seed,
+                workflow_hash=cand.workflow_hash,
+                container=container,
+                loop=loop,
+            )
 
 
 async def materialize_shot_manifest_plates(
@@ -334,6 +544,16 @@ async def materialize_shot_manifest_plates(
             )
         )
 
+    loop = asyncio.get_running_loop()
+    staging_dir = out_dir / ".videogen_staging"
+    await _pre_recover_settled_staged_clips(
+        candidates,
+        staging_dir=staging_dir,
+        catalog=catalog,
+        container=container,
+        loop=loop,
+    )
+
     decisions = route_manifest_beats(
         candidates,
         policy=catalog.routing_policy,
@@ -342,8 +562,6 @@ async def materialize_shot_manifest_plates(
     )
 
     bulkheads = VideoGenBulkheads()
-    loop = asyncio.get_running_loop()
-    staging_dir = out_dir / ".videogen_staging"
     results: list[dict[str, Any]] = []
 
     for dec in decisions:
@@ -396,32 +614,16 @@ async def materialize_shot_manifest_plates(
             cached = container.video_cas.lookup(effective_cas_key)
             if cached is None and adapter.config.billing_mode == "paid_cloud":
                 # Recover durable settled download if an earlier CAS publish failed after commit
-                recovered = await loop.run_in_executor(
-                    container.videogen_db_executor,
-                    functools.partial(
-                        _find_recoverable_staged_clip,
-                        staging_dir,
-                        effective_cas_key,
-                        container,
-                    ),
+                cached = await _recover_staged_clip_to_cas(
+                    staging_dir=staging_dir,
+                    cas_key=effective_cas_key,
+                    provider_id=adapter.config.id,
+                    model_id=resolved_model_id,
+                    effective_seed=eff_seed,
+                    workflow_hash=wf_hash,
+                    container=container,
+                    loop=loop,
                 )
-                if recovered is not None:
-                    staged_file, staged_res_id, staged_ext = recovered
-                    cached = container.video_cas.put_file(
-                        effective_cas_key,
-                        staged_file,
-                        ext=staged_ext,
-                        metadata={
-                            "provider": adapter.config.id,
-                            "model_id": resolved_model_id,
-                            "billing_mode": "paid_cloud",
-                            "reservation_id": staged_res_id,
-                            "effective_seed": eff_seed,
-                            "workflow_hash": wf_hash,
-                            "recovered_from_staging": True,
-                        },
-                    )
-                    staged_file.unlink(missing_ok=True)
             if cached is not None:
                 cas_hit = True
                 raw_source_path = cached
@@ -462,22 +664,32 @@ async def materialize_shot_manifest_plates(
                 try:
                     reservation_id = await asyncio.shield(reserve_fut)
                 except asyncio.CancelledError:
-                    # Release any reservation that completed before dispatch ever began.
-                    done_res_id: str | None = None
-                    with contextlib.suppress(Exception):
-                        done_res_id = (
-                            reserve_fut.result() if reserve_fut.done() else await reserve_fut
-                        )
-                    if done_res_id:
-                        with contextlib.suppress(Exception):
-                            container.ledger.release(done_res_id)
+                    # Hand reservation future + release to a retained task so a second
+                    # cancellation cannot abort cleanup and leak a RESERVED row.
+                    _spawn_retained_cleanup(
+                        _cleanup_cancelled_reservation(reserve_fut, container, loop)
+                    )
                     raise
                 submitted: SubmittedJob | None = None
                 poll_res: PollResult | None = None
+                commit_fut: asyncio.Future[None] | None = None
                 ledger_finalized = False
                 dl_tmp = out_dir / f".{dec.beat_id}_{uuid.uuid4().hex}_raw.mp4"
                 durable_staged: Path | None = None
                 try:
+                    # Re-check reservation status immediately before provider dispatch to narrow
+                    # the pause-after-reserve / operator-release race window.
+                    res_row = await loop.run_in_executor(
+                        container.videogen_db_executor,
+                        functools.partial(container.ledger.get_reservation, reservation_id),
+                    )
+                    if res_row is None or res_row.get("status") != "RESERVED":
+                        ledger_finalized = True
+                        raise RuntimeError(
+                            f"Reservation '{reservation_id}' is no longer RESERVED "
+                            f"(status={res_row.get('status') if res_row else 'missing'}); "
+                            "aborting dispatch"
+                        )
                     async with bulkheads.jobs:
                         submitted = await adapter.submit_job(submit_req)
                     await loop.run_in_executor(
@@ -589,10 +801,11 @@ async def materialize_shot_manifest_plates(
                     )
                     # Commit settlement BEFORE publishing into CAS so no clip becomes reusable
                     # without committed accounting and provenance metadata.
-                    await loop.run_in_executor(
+                    commit_fut = loop.run_in_executor(
                         container.videogen_db_executor,
                         functools.partial(container.ledger.commit, reservation_id, actual_credits),
                     )
+                    await asyncio.shield(commit_fut)
                     ledger_finalized = True
 
                     raw_source_path = container.video_cas.put_file(
@@ -625,15 +838,31 @@ async def materialize_shot_manifest_plates(
                             and poll_res.actual_cost_usd > Decimal("0")
                             else None
                         )
-                        await _record_unknown_outcome_shielded(
-                            container,
-                            reservation_id,
-                            reason=err_reason,
-                            remote_job_id=rem_id,
-                            reported_credits=rep_cr,
-                        )
-                        if durable_staged is not None:
-                            durable_staged.unlink(missing_ok=True)
+                        if commit_fut is not None:
+                            # Keep durable_staged on disk (gated on COMMITTED in recovery) and
+                            # let a retained task await commit_fut before marking UNKNOWN_OUTCOME.
+                            reconcile_task = _spawn_retained_cleanup(
+                                _reconcile_pending_commit(
+                                    commit_fut,
+                                    container=container,
+                                    loop=loop,
+                                    reservation_id=reservation_id,
+                                    err_reason=err_reason,
+                                    remote_job_id=rem_id,
+                                    reported_credits=rep_cr,
+                                )
+                            )
+                            if not isinstance(exc, asyncio.CancelledError):
+                                await asyncio.shield(reconcile_task)
+                        else:
+                            with contextlib.suppress(Exception):
+                                await _record_unknown_outcome_shielded(
+                                    container,
+                                    reservation_id,
+                                    reason=err_reason,
+                                    remote_job_id=rem_id,
+                                    reported_credits=rep_cr,
+                                )
                     raise
                 finally:
                     dl_tmp.unlink(missing_ok=True)
@@ -660,19 +889,26 @@ async def materialize_shot_manifest_plates(
                 staged_anchors = (
                     out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.qa_staged_anchors.json"
                 )
+                staged_qa = out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.qa_staged.json"
+                norm_fut: asyncio.Future[Any] | None = None
+                qa_fut: asyncio.Future[dict[str, Any]] | None = None
                 try:
-                    await asyncio.to_thread(
-                        normalize_video_plate,
-                        raw_source_path,
-                        staged_mp4,
-                        fps=fps,
-                        width=width,
-                        height=height,
-                        n_frames=n_frames,
-                        profile=options.profile,
-                        ffmpeg_bin=options.ffmpeg_bin,
-                        ffprobe_bin=options.ffprobe_bin,
+                    norm_fut = loop.run_in_executor(
+                        None,
+                        functools.partial(
+                            normalize_video_plate,
+                            raw_source_path,
+                            staged_mp4,
+                            fps=fps,
+                            width=width,
+                            height=height,
+                            n_frames=n_frames,
+                            profile=options.profile,
+                            ffmpeg_bin=options.ffmpeg_bin,
+                            ffprobe_bin=options.ffprobe_bin,
+                        ),
                     )
+                    await asyncio.shield(norm_fut)
                     write_anchors_envelope(
                         staged_anchors,
                         subject_id=subject_id,
@@ -689,32 +925,54 @@ async def materialize_shot_manifest_plates(
                         },
                     )
                     async with bulkheads.ffprobe:
-                        qa_receipt = await asyncio.to_thread(
-                            run_silent_plate_qa,
-                            staged_mp4,
-                            width=width,
-                            height=height,
-                            fps=float(fps),
-                            duration_s=duration_s,
-                            ffmpeg_bin=options.ffmpeg_bin,
-                            ffprobe_bin=options.ffprobe_bin,
+                        qa_fut = loop.run_in_executor(
+                            None,
+                            functools.partial(
+                                run_silent_plate_qa,
+                                staged_mp4,
+                                width=width,
+                                height=height,
+                                fps=float(fps),
+                                duration_s=duration_s,
+                                ffmpeg_bin=options.ffmpeg_bin,
+                                ffprobe_bin=options.ffprobe_bin,
+                            ),
                         )
-                    if qa_receipt.get("verdict") != "PASS":
+                        staged_receipt = await asyncio.shield(qa_fut)
+                    if staged_receipt.get("verdict") != "PASS":
                         raise RuntimeError(
                             f"Silent-plate QA did not pass for '{dec.beat_id}': "
-                            f"verdict={qa_receipt.get('verdict')} "
-                            f"failed_ids={qa_receipt.get('failed_ids')}"
+                            f"verdict={staged_receipt.get('verdict')} "
+                            f"failed_ids={staged_receipt.get('failed_ids')}"
                         )
-                    os.replace(staged_mp4, plate_mp4)
+                    # Stage rebound receipt BEFORE touching any final file, then publish
+                    # (plate, anchors, receipt) atomically with backup/rollback protection.
+                    qa_receipt = rebind_receipt_artifact(staged_receipt, plate_mp4)
+                    write_receipt(qa_receipt, staged_qa)
+                    _publish_artifact_bundle(
+                        [
+                            (staged_mp4, plate_mp4),
+                            (staged_anchors, anchors_json),
+                            (staged_qa, qa_json),
+                        ],
+                        lock_path=staging_dir / f"{dec.beat_id}.publish.lock",
+                    )
                     plate_written = True
-                    os.replace(staged_anchors, anchors_json)
                     anchors_written = True
-                    qa_receipt = rebind_receipt_artifact(qa_receipt, plate_mp4)
-                    write_receipt(qa_receipt, qa_json)
                     qa_written = True
                 finally:
-                    staged_mp4.unlink(missing_ok=True)
-                    staged_anchors.unlink(missing_ok=True)
+                    pending_futs = [f for f in (norm_fut, qa_fut) if f is not None and not f.done()]
+                    if pending_futs:
+                        _spawn_retained_cleanup(
+                            _cleanup_staged_after_futures(
+                                pending_futs,
+                                (staged_mp4, staged_anchors, staged_qa),
+                            )
+                        )
+                    else:
+                        staged_mp4.unlink(missing_ok=True)
+                        staged_anchors.unlink(missing_ok=True)
+                        staged_qa.unlink(missing_ok=True)
             else:
                 await asyncio.to_thread(
                     normalize_video_plate,

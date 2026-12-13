@@ -217,10 +217,19 @@ class VideoContentAddressableStore:
             fname = raw_filename.strip()
             if "/" not in fname and "\\" not in fname and ".." not in fname:
                 candidate = shard / fname
-                if candidate.is_file() and candidate.stat().st_size > 0:
-                    expected_bytes = meta.get("bytes")
-                    if expected_bytes is None or candidate.stat().st_size == int(expected_bytes):
-                        return candidate
+                if candidate.is_file():
+                    actual_size = candidate.stat().st_size
+                    if actual_size > 0:
+                        expected_bytes = meta.get("bytes")
+                        if expected_bytes is None:
+                            return candidate
+                        if (
+                            isinstance(expected_bytes, int)
+                            and not isinstance(expected_bytes, bool)
+                            and expected_bytes >= 0
+                            and actual_size == expected_bytes
+                        ):
+                            return candidate
             return None
         raw_ext = str(meta.get("ext") or "").lstrip(".").lower()
         if raw_ext in _ALLOWED_VIDEO_EXTS:
@@ -268,7 +277,8 @@ class VideoContentAddressableStore:
             os.chmod(tmp_video, 0o444)
             file_bytes = tmp_video.stat().st_size
             file_sha256 = _sha256_file(tmp_video)
-            blob_name = f"{key}.{file_sha256[:12]}.{clean_ext}"
+            attempt_id = uuid.uuid4().hex[:8]
+            blob_name = f"{key}.{file_sha256[:12]}.{attempt_id}.{clean_ext}"
             blob_target = shard / blob_name
 
             # 1. Stage content-addressed blob first (invisible to lookup() until .meta.json commits)

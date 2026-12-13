@@ -777,16 +777,18 @@ class CreditLedger:
             ).fetchone()
             if row is None:
                 raise CreditGovernorError(f"Reservation '{reservation_id}' not found")
-            if row["status"] == "UNKNOWN_OUTCOME":
-                return
-            if row["status"] != "RESERVED":
+            current_status = str(row["status"])
+            current_est = int(row["est_credits"])
+            if current_status not in {"RESERVED", "UNKNOWN_OUTCOME"}:
                 raise CreditGovernorError(
                     f"Cannot mark reservation '{reservation_id}' UNKNOWN_OUTCOME "
-                    f"from state '{row['status']}'"
+                    f"from state '{current_status}'"
                 )
-            effective_est = int(row["est_credits"])
+            effective_est = current_est
             if reported_credits is not None and reported_credits > effective_est:
                 effective_est = int(reported_credits)
+            if current_status == "UNKNOWN_OUTCOME" and effective_est == current_est:
+                return
             conn.execute(
                 """
                 UPDATE credit_ledger

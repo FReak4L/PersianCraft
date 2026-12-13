@@ -1738,3 +1738,187 @@ async def test_goal1_cas_base_and_router_branch_coverage(tmp_path: Path) -> None
     finally:
         await c_boom.aclose()
 
+
+def test_goal1_coderabbit_round3_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify CodeRabbit Round-3 fixes across video_providers.py, ledger.py, and cas.py."""
+    from persiancraft.providers.video_gen.providers.runpod_comfy import (
+        validate_comfyui_workflow_single_batch,
+    )
+
+    # 1. Ledger: mark_unknown_outcome applies higher reported_credits in UNKNOWN_OUTCOME
+    cfg_r3 = _isolated_settings(tmp_path / "r3_ledger_ws")
+    db = Database(cfg_r3.resolved_db_path())
+    ledger = CreditLedger(db, cfg_r3)
+    res_id = ledger.reserve_with_intent(
+        "proj-r3-unk",
+        "b" * 64,
+        "jenca",
+        "jenca-v1-fast",
+        2000,
+    )
+    ledger.mark_unknown_outcome(res_id, reason="maintenance_stale")
+    assert ledger.get_reservation(res_id)["est_credits"] == 2000  # type: ignore[index]
+    # Higher late report MUST raise est_credits in UNKNOWN_OUTCOME
+    ledger.mark_unknown_outcome(res_id, reason="download_fail_billed", reported_credits=3000)
+    assert ledger.get_reservation(res_id)["est_credits"] == 3000  # type: ignore[index]
+    assert ledger.daily_spent_or_reserved(spend_category="video_gen") == 3000
+    # Lower / unchanged / None report remains idempotent
+    ledger.mark_unknown_outcome(res_id, reason="duplicate_report", reported_credits=2500)
+    ledger.mark_unknown_outcome(res_id, reason="duplicate_none")
+    assert ledger.get_reservation(res_id)["est_credits"] == 3000  # type: ignore[index]
+    # Finalized COMMITTED row cannot be reopened
+    ledger.commit(res_id, 3000)
+    with pytest.raises(CreditGovernorError, match="Cannot mark reservation"):
+        ledger.mark_unknown_outcome(res_id, reason="too_late", reported_credits=4000)
+
+    # 2. CAS lookup(): invalid non-int/bool/negative bytes returns miss and put_file() repairs it
+    cas_a = VideoContentAddressableStore(tmp_path / "r3_cas")
+    cas_b = VideoContentAddressableStore(tmp_path / "r3_cas")
+    src = tmp_path / "r3_clip.mp4"
+    src.write_bytes(_valid_mp4_bytes())
+    k1, _ = compute_video_cas_key(
+        provider="jenca",
+        model_id="m1",
+        req=VideoGenRequest(prompt="r3 cas bytes test", mode="t2v", duration_sec=2.0),
+    )
+    stored_a = cas_a.put_file(k1, src, metadata={"provider": "jenca"})
+    assert cas_a.lookup(k1) == stored_a
+    meta_path = cas_a.meta_path(k1)
+    for bad_bytes in ([], "not-an-int", True, -1, 999999):
+        os.chmod(meta_path, 0o644)
+        meta_path.write_text(
+            json.dumps({"filename": stored_a.name, "ext": "mp4", "bytes": bad_bytes}),
+            encoding="utf-8",
+        )
+        assert cas_a.lookup(k1) is None
+    # put_file() repairs the corrupt sidecar cleanly
+    repaired = cas_a.put_file(k1, src, metadata={"provider": "jenca"})
+    assert cas_a.lookup(k1) == repaired
+
+    # 3. CAS put_file(): unique blob path per attempt keeps Writer A intact on Writer B failure
+    k2, _ = compute_video_cas_key(
+        provider="jenca",
+        model_id="m1",
+        req=VideoGenRequest(prompt="r3 concurrent writers", mode="t2v", duration_sec=2.0),
+    )
+    published_a = cas_a.put_file(k2, src, metadata={"provider": "jenca"})
+    assert published_a.is_file()
+    real_replace = os.replace
+    real_lookup = cas_b.lookup
+    monkeypatch.setattr(cas_b, "lookup", lambda _k: None)  # simulate Writer B miss before A
+
+    def _fail_meta_replace(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+        if str(dst_p).endswith(".meta.json"):
+            raise OSError("simulated Writer B sidecar publish failure")
+        real_replace(src_p, dst_p)
+
+    monkeypatch.setattr(os, "replace", _fail_meta_replace)
+    try:
+        with pytest.raises(OSError, match="simulated Writer B"):
+            cas_b.put_file(k2, src, metadata={"provider": "jenca"})
+    finally:
+        monkeypatch.setattr(os, "replace", real_replace)
+        monkeypatch.setattr(cas_b, "lookup", real_lookup)
+    # Writer A's published blob MUST still exist and lookup cleanly!
+    assert published_a.is_file()
+    assert cas_a.lookup(k2) == published_a
+
+    # 4. HTTP /quote and /quote-manifest reject conflicting explicit workflow_hash vs graph
+    settings = _isolated_settings(tmp_path / "r3_api")
+    app = create_app(settings)
+    wf_a = {"1": {"class_type": "KSampler", "inputs": {"seed": 1, "batch_size": 1}}}
+    wf_b = {"1": {"class_type": "KSampler", "inputs": {"seed": 2, "batch_size": 1}}}
+    hash_a = validate_comfyui_workflow_single_batch(wf_a)
+    hash_b = validate_comfyui_workflow_single_batch(wf_b)
+    assert hash_a != hash_b
+
+    with TestClient(app) as client:
+        # Seed CAS with graph A using the adapter's resolved model ID
+        runpod_adapter = app.state.container.registry.get("runpod_comfy")
+        req_a = VideoGenRequest(
+            prompt="runpod graph test",
+            mode="t2v",
+            duration_sec=5.0,
+            provider_params={"workflow": wf_a},
+        )
+        runpod_model = runpod_adapter._resolve_model_id(req_a)
+        key_a, _ = compute_video_cas_key(
+            provider="runpod_comfy",
+            model_id=runpod_model,
+            req=req_a,
+            workflow_hash=hash_a,
+        )
+        app.state.container.video_cas.put_file(key_a, src)
+
+        # Supplying graph B with hash_a MUST return HTTP 422 (never 0-credit hit for A!)
+        bad_q = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "runpod_comfy",
+                "workflow_hash": hash_a,
+                "request": {
+                    "prompt": "runpod graph test",
+                    "mode": "t2v",
+                    "duration_sec": 5.0,
+                    "provider_params": {"workflow": wf_b},
+                },
+            },
+        )
+        assert bad_q.status_code == 422, bad_q.text
+        assert "workflow_hash" in bad_q.text
+
+        bad_qm = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-r3-wf",
+                "beats": [
+                    {
+                        "beat_id": "b1",
+                        "provider_id": "runpod_comfy",
+                        "workflow_hash": hash_a,
+                        "request": {
+                            "prompt": "runpod graph test",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                            "provider_params": {"workflow": wf_b},
+                        },
+                    }
+                ],
+            },
+        )
+        assert bad_qm.status_code == 422, bad_qm.text
+
+        # Matching explicit hash_a with graph A succeeds and hits CAS
+        ok_match = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "runpod_comfy",
+                "workflow_hash": hash_a,
+                "request": {
+                    "prompt": "runpod graph test",
+                    "mode": "t2v",
+                    "duration_sec": 5.0,
+                    "provider_params": {"workflow": wf_a},
+                },
+            },
+        )
+        assert ok_match.status_code == 200, ok_match.text
+        assert ok_match.json()["cas_hit"] is True
+
+        # Hash-only lookup (no workflow graph supplied) still works cleanly
+        ok_hash_only = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "runpod_comfy",
+                "workflow_hash": hash_a,
+                "request": {
+                    "prompt": "runpod graph test",
+                    "mode": "t2v",
+                    "duration_sec": 5.0,
+                },
+            },
+        )
+        assert ok_hash_only.status_code == 200, ok_hash_only.text
+        assert ok_hash_only.json()["cas_hit"] is True
