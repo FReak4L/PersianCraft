@@ -59,14 +59,15 @@ Each bullet is `- key: value`. Only these keys exist:
 | `scene_props` | inline JSON object for the scene (see below) | none |
 | `asset_refs`, `tasl_attributions`, `sfx_cues`, `puppet_state`, `beat_overlays` | inline JSON (advanced) | none |
 
-### Useful `scene_props` per scene (all optional)
+### Useful `scene_props` per scene (required where marked)
 
 | scene_type | keys |
 |---|---|
-| `whiteboard_stroke` | `title`, `steps: [{"label","caption"}]` (max 4) |
-| `data_kpi_chart` | `headline`, `value`, `prefix`, `suffix`, `unit`, `decimals`, `bars: [{"label","value","highlight"}]` |
+| `whiteboard_stroke` | `title`, `steps: [{"label","caption"}]` (max 4, **required**) |
+| `data_kpi_chart` | `headline`, `value`, `prefix`, `suffix`, `unit`, `decimals`, `bars: [{"label","value","highlight"}]` (`bars` or `value`/`kpi_value` **required**) |
 | `product_showcase` | `title`, `tagline`, `price`, `badge`, `cta`, `specs: [{"label","value"}]` (max 4) |
-| `split_compare` | `slot_a`/`slot_b: {"title","badge","points":[...]}`, `divider_label` |
+| `split_compare` | `slot_a`/`slot_b: {"title","badge","points":[...]}`, `divider_label` (**required**) |
+| `code_walkthrough` | `code` or `lines: [...]`, `language`, `title`, `callout` (`code`/`lines` **required**) |
 | `comic_drama` | `headline`, `speaker`, `sfx_text`, `panels: [{"caption","speaker","sfx_text","tone"}]` |
 | `photo_kenburns` | `headline`, `caption`, `credit` (images only via declared assets) |
 | `kinetic_typo` | `headline`, `text`, `highlight_words: [...]` |
@@ -93,6 +94,10 @@ Every repair is listed in `input_repairs` in the `project_create_or_update` resu
 5. Audio tags such as `[excited]` belong in `tts` only, at most two per beat.
 6. Never invent ids: take capsule, tone and scene ids from `catalog_list`.
 7. Give every new project its own `id` (ASCII, e.g. `sky_blue_explainer`).
+8. Scenes `whiteboard_stroke`, `data_kpi_chart`, `split_compare` and `code_walkthrough` need
+   their content in `scene_props` on **every** beat that uses them (steps, bars or a KPI value,
+   two compare slots, or code/lines). Without it the beat would show the template's sample data,
+   so lint returns `R23_SCENE_CONTENT_MISSING`. For a text-only beat use `- scene_type: kinetic_typo`.
 
 ## Examples (one per capsule; each parses and lints without errors)
 
@@ -106,12 +111,14 @@ capsule: persian_explainer
 aspect_ratio: 9:16
 ---
 ## Beat b1 [hook]
+- scene_type: kinetic_typo
 - display: آسمان واقعاً آبی نیست!
 - tts: [excited] آسمان واقعاً آبی نیست!
 
 ## Beat b2
 - display: نور خورشید همهٔ رنگ‌ها را دارد
 - tts: نور خورشید ترکیبی از همهٔ رنگ‌هاست.
+- scene_props: {"title": "نور سفید", "steps": [{"label": "قرمز", "caption": "موج بلند"}, {"label": "آبی", "caption": "موج کوتاه"}]}
 
 ## Beat b3
 - display: هوا نور آبی را بیشتر پخش می‌کند
@@ -119,6 +126,7 @@ aspect_ratio: 9:16
 - scene_props: {"title": "پراکندگی نور", "steps": [{"label": "۱. نور سفید", "caption": "همهٔ رنگ‌ها"}, {"label": "۲. برخورد با هوا", "caption": "آبی بیشتر پخش می‌شود"}]}
 
 ## Beat b4
+- scene_type: kinetic_typo
 - display: برای همین آسمان آبی دیده می‌شود
 - tts: برای همین هر جا را نگاه کنی، آبی می‌بینی.
 ```
@@ -181,6 +189,7 @@ aspect_ratio: 9:16
 ## Beat b1 [hook]
 - display: فروش در یک سال دو برابر شد
 - tts: فروش در یک سال دو برابر شد.
+- scene_props: {"chart_type": "kpi_counter", "value": 100, "prefix": "+", "suffix": "٪", "headline": "رشد فروش"}
 
 ## Beat b2
 - display: فصل چهارم بهترین فصل بود
@@ -188,6 +197,7 @@ aspect_ratio: 9:16
 - scene_props: {"headline": "فروش فصلی", "bars": [{"label": "فصل ۱", "value": 40}, {"label": "فصل ۲", "value": 55}, {"label": "فصل ۳", "value": 68}, {"label": "فصل ۴", "value": 82, "highlight": true}]}
 
 ## Beat b3
+- scene_type: kinetic_typo
 - display: هدف سال بعد: سه برابر
 - tts: هدف سال بعد، سه برابر کردن فروش است.
 ```

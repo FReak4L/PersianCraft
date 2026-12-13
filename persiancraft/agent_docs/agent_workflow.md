@@ -45,6 +45,8 @@ audio and spends 0 extra credits; done when `all_videos_ready` is true. Publishi
 
 - Persian `ی` / `ک` only; half-space (ZWNJ) in `می‌شه`, `کتاب‌ها`.
 - Hook beat first, about 3–7 words.
+- Every beat on `whiteboard_stroke` / `data_kpi_chart` / `split_compare` needs its `scene_props`
+  content; otherwise use `kinetic_typo` (lint rule R23 enforces this).
 - One short line per caption (`display`); longer narration goes in `tts`.
 - Audio tags like `[excited]` only in `tts`, at most two per beat.
 - Full grammar and one example per capsule: resource `persiancraft://docs/video-md`.

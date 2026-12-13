@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from persiancraft.compositor.graph import CompositionGraphBuilder, resolve_effective_spec
+from persiancraft.compositor.scene_content import SCENE_CONTENT_HINTS, missing_scene_content
 from persiancraft.core.capsules import REGISTERED_SCENE_TYPES
 from persiancraft.core.domain import (
     AdCampaignSpec,
@@ -803,6 +804,32 @@ class ProjectLinter:
                         )
                     )
 
+    def _check_scene_content(
+        self, spec: ProjectSpecV1, issues: list[LinterIssue], *, live_run: bool = False
+    ) -> None:
+        """R23: list-type scenes without their content would render template sample data."""
+        candidates: list[tuple[str, Any]] = [(beat.id, beat) for beat in spec.beats]
+        for v_idx, variant in enumerate(spec.hook_variants):
+            for beat in variant:
+                candidates.append((f"hook_variant[{v_idx}].{beat.id}", beat))
+        for beat_label, beat in candidates:
+            missing = missing_scene_content(beat.scene_type, beat.scene_props)
+            if missing is None:
+                continue
+            issues.append(
+                LinterIssue(
+                    rule_id="R23_SCENE_CONTENT_MISSING",
+                    severity="ERROR" if live_run else "WARN",
+                    beat_id=beat_label,
+                    message=(
+                        f"Beat '{beat_label}' uses scene '{beat.scene_type}' without {missing}, so "
+                        "it would show the template's sample content. Add "
+                        f"{SCENE_CONTENT_HINTS[beat.scene_type]}, or use scene_type "
+                        "kinetic_typo for a text-only beat."
+                    ),
+                )
+            )
+
     def _check_project_and_audio_rules(
         self,
         spec: ProjectSpecV1,
@@ -844,7 +871,9 @@ class ProjectLinter:
                     severity="ERROR" if live_run else "WARN",
                     message=(
                         "Project requires YouTube synthetic media label, but "
-                        "disclosure.studio_disclosure_confirmed is False."
+                        "disclosure.studio_disclosure_confirmed is False. "
+                        "Set disclosure.studio_disclosure_confirmed=true after confirming "
+                        "YouTube synthetic-media disclosure."
                     ),
                 )
             )
@@ -1138,6 +1167,7 @@ class ProjectLinter:
             effective_spec, total_duration_ms, total_tts_chars, issues, live_run=live_run
         )
         self._check_continuity_and_pacing_rules(effective_spec, issues)
+        self._check_scene_content(effective_spec, issues, live_run=live_run)
 
         error_count = sum(1 for issue in issues if issue.severity == "ERROR")
         warn_count = sum(1 for issue in issues if issue.severity == "WARN")
