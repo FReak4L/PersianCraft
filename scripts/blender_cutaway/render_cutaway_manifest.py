@@ -97,6 +97,10 @@ def validate_shot_manifest(
         raise ValueError(f"Invalid manifest resolution: {raw_res!r}")
     if not (16 <= width <= 4096 and 16 <= height <= 4096):
         raise ValueError(f"Manifest resolution out of bounds: {width}x{height}")
+    if width % 2 != 0 or height % 2 != 0:
+        raise ValueError(
+            f"Manifest resolution must have even dimensions for yuv420p: {width}x{height}"
+        )
 
     raw_shots = manifest.get("shots")
     if not isinstance(raw_shots, list) or not raw_shots:
@@ -237,6 +241,7 @@ def build_plate_mux_ffmpeg_args(
     fps: int,
     width: int,
     height: int,
+    n_frames: int | None = None,
 ) -> list[str]:
     """Build explicit Rec. 709 FFmpeg command muxing rendered PNG frames to plate MP4.
 
@@ -244,6 +249,7 @@ def build_plate_mux_ffmpeg_args(
     avoids ``-use_editlist 0``.
     """
     gop_frames = max(1, int(fps) // 2)
+    frame_limit_args = ["-frames:v", str(int(n_frames))] if n_frames is not None else []
     return [
         "ffmpeg",
         "-y",
@@ -253,6 +259,7 @@ def build_plate_mux_ffmpeg_args(
         str(int(fps)),
         "-i",
         str(frames_pattern),
+        *frame_limit_args,
         "-vf",
         f"scale={int(width)}:{int(height)}:flags=lanczos:"
         "out_color_matrix=bt709:out_range=tv,format=yuv420p",
@@ -302,13 +309,96 @@ def _import_shot_asset(bpy_mod: Any, asset_file: Path) -> None:
         raise ValueError(f"Unsupported 3D asset extension '{suffix}'; expected .glb/.gltf/.obj")
 
 
+def _iter_data_objects(bpy_mod: Any) -> list[Any]:
+    objs = bpy_mod.data.objects
+    if isinstance(objs, Mapping):
+        return list(objs.values())
+    return list(objs)
+
+
+def _read_vec3(val: Any) -> tuple[float, float, float]:
+    if hasattr(val, "x") and hasattr(val, "y") and hasattr(val, "z"):
+        return (float(val.x), float(val.y), float(val.z))
+    return (float(val[0]), float(val[1]), float(val[2]))
+
+
+def _write_vec3(obj: Any, attr: str, coords: tuple[float, float, float]) -> None:
+    cur = getattr(obj, attr, None)
+    if cur is not None and hasattr(cur, "x") and hasattr(cur, "y") and hasattr(cur, "z"):
+        cur.x = float(coords[0])
+        cur.y = float(coords[1])
+        cur.z = float(coords[2])
+    else:
+        setattr(obj, attr, (float(coords[0]), float(coords[1]), float(coords[2])))
+
+
+def _reset_and_capture_baselines(
+    bpy_mod: Any,
+    shot: Mapping[str, Any],
+    baselines: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]],
+    cam_state: dict[str, Any],
+) -> None:
+    scene = bpy_mod.context.scene
+    cam = getattr(scene, "camera", None)
+    if cam is not None and "lens" not in cam_state:
+        cam_data = getattr(cam, "data", None)
+        if cam_data is not None and hasattr(cam_data, "lens"):
+            cam_state["lens"] = float(cam_data.lens)
+
+    touch_objs: list[Any] = []
+    cutter = bpy_mod.data.objects.get("Cutaway_Cutter")
+    if cutter is not None:
+        touch_objs.append(cutter)
+    if cam is not None:
+        touch_objs.append(cam)
+    for pt in shot.get("part_transforms", []):
+        if isinstance(pt, Mapping):
+            obj_name = str(pt.get("object_name") or "").strip()
+            obj = bpy_mod.data.objects.get(obj_name) if obj_name else None
+            if obj is not None:
+                touch_objs.append(obj)
+
+    for obj in touch_objs:
+        name = str(getattr(obj, "name", id(obj)))
+        if name not in baselines:
+            baselines[name] = (
+                _read_vec3(getattr(obj, "location", (0.0, 0.0, 0.0))),
+                _read_vec3(getattr(obj, "rotation_euler", (0.0, 0.0, 0.0))),
+            )
+
+    # Restore every previously touched object and clear stale F-curves before keying new shot.
+    for obj_name, (base_loc, base_rot) in baselines.items():
+        obj = bpy_mod.data.objects.get(obj_name)
+        if obj is None and cam is not None and str(getattr(cam, "name", "")) == obj_name:
+            obj = cam
+        if obj is None:
+            continue
+        if hasattr(obj, "animation_data_clear"):
+            obj.animation_data_clear()
+        _write_vec3(obj, "location", base_loc)
+        _write_vec3(obj, "rotation_euler", base_rot)
+
+    if cam is not None and "lens" in cam_state:
+        if hasattr(cam, "animation_data_clear"):
+            cam.animation_data_clear()
+        cam_data = getattr(cam, "data", None)
+        if cam_data is not None and hasattr(cam_data, "lens"):
+            cam_data.lens = float(cam_state["lens"])
+
+
 def _apply_keyframes_for_shot(
     bpy_mod: Any,
     shot: Mapping[str, Any],
     *,
     start_frame: int,
     end_frame: int,
+    baselines: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]]
+    | None = None,
+    cam_state: dict[str, Any] | None = None,
 ) -> None:
+    if baselines is not None and cam_state is not None:
+        _reset_and_capture_baselines(bpy_mod, shot, baselines, cam_state)
+
     cutter = bpy_mod.data.objects.get("Cutaway_Cutter")
     if cutter is not None:
         cut_pct = float(shot.get("cutaway_plane_pct", 50.0))
@@ -316,6 +406,35 @@ def _apply_keyframes_for_shot(
         cutter.location.y = -0.25 + (cut_pct / 100.0) * 0.25
         if hasattr(cutter, "keyframe_insert"):
             cutter.keyframe_insert(data_path="location", frame=start_frame)
+
+    cam = getattr(bpy_mod.context.scene, "camera", None)
+    cam_track = shot.get("camera_track")
+    if cam is not None and isinstance(cam_track, Mapping):
+        cam_data = getattr(cam, "data", None)
+        if (
+            cam_track.get("fov_mm") is not None
+            and cam_data is not None
+            and hasattr(cam_data, "lens")
+        ):
+            cam_data.lens = float(cam_track["fov_mm"])
+        dx_pct = float(cam_track.get("dx_pct", 0.0) or 0.0)
+        dy_pct = float(cam_track.get("dy_pct", 0.0) or 0.0)
+        if dx_pct != 0.0 or dy_pct != 0.0:
+            base_loc = _read_vec3(getattr(cam, "location", (0.0, 0.0, 0.0)))
+            _write_vec3(cam, "location", base_loc)
+            if hasattr(cam, "keyframe_insert"):
+                cam.keyframe_insert(data_path="location", frame=start_frame)
+            _write_vec3(
+                cam,
+                "location",
+                (
+                    base_loc[0] + (dx_pct / 100.0) * 0.1,
+                    base_loc[1],
+                    base_loc[2] + (dy_pct / 100.0) * 0.1,
+                ),
+            )
+            if hasattr(cam, "keyframe_insert"):
+                cam.keyframe_insert(data_path="location", frame=end_frame)
 
     for pt in shot.get("part_transforms", []):
         if not isinstance(pt, Mapping):
@@ -325,16 +444,16 @@ def _apply_keyframes_for_shot(
         if obj is None:
             continue
         if "location_start" in pt and hasattr(obj, "keyframe_insert"):
-            obj.location = tuple(pt["location_start"])
+            _write_vec3(obj, "location", tuple(pt["location_start"]))
             obj.keyframe_insert(data_path="location", frame=start_frame)
         if "location_end" in pt and hasattr(obj, "keyframe_insert"):
-            obj.location = tuple(pt["location_end"])
+            _write_vec3(obj, "location", tuple(pt["location_end"]))
             obj.keyframe_insert(data_path="location", frame=end_frame)
         if "rotation_end" in pt and hasattr(obj, "keyframe_insert"):
             if "rotation_start" in pt:
-                obj.rotation_euler = tuple(pt["rotation_start"])
+                _write_vec3(obj, "rotation_euler", tuple(pt["rotation_start"]))
                 obj.keyframe_insert(data_path="rotation_euler", frame=start_frame)
-            obj.rotation_euler = tuple(pt["rotation_end"])
+            _write_vec3(obj, "rotation_euler", tuple(pt["rotation_end"]))
             obj.keyframe_insert(data_path="rotation_euler", frame=end_frame)
 
 
@@ -360,7 +479,9 @@ def render_manifest(
     out_root.mkdir(parents=True, exist_ok=True)
 
     proj_fn = world_to_camera_view_fn or _default_world_to_camera_view
-    imported_assets: set[str] = set()
+    imported_asset_objects: dict[str, list[Any]] = {}
+    baselines: dict[str, tuple[tuple[float, float, float], tuple[float, float, float]]] = {}
+    cam_state: dict[str, Any] = {}
     shot_results: list[dict[str, Any]] = []
 
     for shot in manifest["shots"]:
@@ -370,22 +491,59 @@ def render_manifest(
         start_frame = 1
         end_frame = n_frames
 
+        active_asset_key: str | None = None
         if shot.get("asset_path"):
             resolved_asset = resolve_safe_asset_path(str(shot["asset_path"]), base_dir=base_dir)
             if not resolved_asset.is_file():
                 raise FileNotFoundError(
                     f"Manifest shot '{shot_id}' asset_path not found: {resolved_asset}"
                 )
-            if str(resolved_asset) not in imported_assets:
+            active_asset_key = str(resolved_asset)
+            if active_asset_key not in imported_asset_objects:
+                before_names = {getattr(o, "name", id(o)) for o in _iter_data_objects(bpy_mod)}
                 _import_shot_asset(bpy_mod, resolved_asset)
-                imported_assets.add(str(resolved_asset))
+                new_objs = [
+                    o
+                    for o in _iter_data_objects(bpy_mod)
+                    if getattr(o, "name", id(o)) not in before_names
+                ]
+                subject_col = bpy_mod.data.collections.get("Subject_Assembly")
+                if subject_col is not None and hasattr(subject_col, "objects"):
+                    existing_col = {
+                        getattr(o, "name", id(o))
+                        for o in (
+                            list(subject_col.objects.values())
+                            if isinstance(subject_col.objects, Mapping)
+                            else list(subject_col.objects)
+                        )
+                    }
+                    for obj in new_objs:
+                        if getattr(obj, "name", id(obj)) not in existing_col:
+                            subject_col.objects.link(obj)
+                imported_asset_objects[active_asset_key] = new_objs
+
+        # Toggle per-shot visibility so cached multi-asset imports never render simultaneously.
+        for asset_key, objs in imported_asset_objects.items():
+            visible = asset_key == active_asset_key
+            for obj in objs:
+                obj.hide_render = not visible
+                obj.hide_viewport = not visible
 
         scene.frame_start = start_frame
         scene.frame_end = end_frame
-        _apply_keyframes_for_shot(bpy_mod, shot, start_frame=start_frame, end_frame=end_frame)
+        _apply_keyframes_for_shot(
+            bpy_mod,
+            shot,
+            start_frame=start_frame,
+            end_frame=end_frame,
+            baselines=baselines,
+            cam_state=cam_state,
+        )
 
         shot_frames_dir = out_root / f"{shot_id}_frames"
         shot_frames_dir.mkdir(parents=True, exist_ok=True)
+        for stale_png in shot_frames_dir.glob("frame_*.png"):
+            stale_png.unlink()
         anchor_frames: list[dict[str, Any]] = []
 
         for f_idx in range(start_frame, end_frame + 1):
@@ -441,6 +599,7 @@ def render_manifest(
             fps=fps,
             width=width,
             height=height,
+            n_frames=n_frames,
         )
         if run_ffmpeg:
             ffmpeg_bin = shutil.which("ffmpeg")

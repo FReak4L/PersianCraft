@@ -138,11 +138,18 @@ class _FakeObject:
         self.location = _FakeLoc()
         self.rotation_euler = (0.0, 0.0, 0.0)
         self.display_type = "TEXTURED"
+        self.hide_render = False
+        self.hide_viewport = False
         self.modifiers = _FakeModifiers()
         self.keyframes: list[tuple[str, int]] = []
+        self.animation_data_clears = 0
 
     def keyframe_insert(self, data_path: str, frame: int) -> None:
         self.keyframes.append((data_path, frame))
+
+    def animation_data_clear(self) -> None:
+        self.animation_data_clears += 1
+        self.keyframes.clear()
 
 
 class _FakeStore(dict[str, Any]):
@@ -169,9 +176,19 @@ class _FakeCollection:
 def _make_fake_bpy(version: tuple[int, int, int], *, use_v3_attr: bool = False) -> Any:
     materials = _FakeStore(
         lambda name: type(
-            "_Mat", (), {"name": name, "use_nodes": False, "node_tree": _FakeNodeTree()}
+            "_Mat",
+            (),
+            {
+                "name": name,
+                "use_nodes": False,
+                "node_tree": _FakeNodeTree(),
+                "grease_pencil": SimpleNamespace(
+                    show_stroke=False, color=(0.0, 0.0, 0.0, 1.0)
+                ),
+            },
         )()
     )
+    materials.create_gpencil_data = lambda _mat: None  # type: ignore[attr-defined]
     meshes = _FakeStore(
         lambda name: type(
             "_Mesh",
@@ -208,7 +225,7 @@ def _make_fake_bpy(version: tuple[int, int, int], *, use_v3_attr: bool = False) 
                 )
             },
         )()
-        return type("_GpData", (), {"name": name, "layers": layers})()
+        return type("_GpData", (), {"name": name, "layers": layers, "materials": []})()
 
     gp_store = _FakeStore(_new_gp)
 
@@ -345,8 +362,12 @@ def test_build_cutaway_studio_version_guards_and_shaders(
     assert lineart_mod.use_crease is True
     assert lineart_mod.use_material is True
     assert lineart_mod.use_intersection is True
-    assert lineart_mod.camera is cam_obj
+    assert lineart_mod.use_custom_camera is True
+    assert lineart_mod.source_camera is cam_obj
     assert lineart_mod.target_layer == "Lines"
+    assert lineart_mod.target_material is fake_bpy.data.materials["Mat_LineArt_Ink"]
+    assert lineart_mod.target_material in gp_obj.data.materials
+    assert lineart_mod.target_material.grease_pencil.show_stroke is True
     if uses_radius:
         assert math.isclose(lineart_mod.radius, 0.005)
         assert not hasattr(lineart_mod, "thickness")
@@ -368,6 +389,8 @@ def test_build_cutaway_studio_version_guards_and_shaders(
     assert fake_bpy._saved_paths == [str(blend_out.resolve())]
     cutter_created = fake_bpy.data.meshes["Cutaway_Cutter"]
     assert len(cutter_created.verts) == 8 and len(cutter_created.faces) == 6
+    assert (0, 3, 2, 1) in cutter_created.faces
+    assert fake_bpy.data.objects["Cutaway_Cutter"].hide_render is True
 
 
 def test_render_cutaway_manifest_validation_projection_and_rec709_ffmpeg(tmp_path: Path) -> None:
@@ -576,6 +599,119 @@ def test_prototype_video_md_compiles_with_zero_repairs_and_passes_linter_live_ru
     assert spec.project_meta.style_pack_id == "cutaway_studio"
 
     report = ProjectLinter().lint(spec, live_run=True)
-    errors = [issue for issue in report.issues if issue.severity == "error"]
-    assert report.passed is True, f"Linter failed: {errors}"
+    errors = [issue for issue in report.issues if str(issue.severity).upper() == "ERROR"]
+    assert report.passed is True and report.error_count == 0, f"Linter failed: {errors}"
     assert errors == []
+
+
+def test_render_manifest_isolation_camera_track_subject_linking_and_frame_cleanup(
+    tmp_path: Path,
+) -> None:
+    for odd_res in ([1081, 1920], [1080, 1921]):
+        with pytest.raises(ValueError, match="even"):
+            validate_shot_manifest(
+                {
+                    "subject_id": "odd_check",
+                    "fps": 30,
+                    "resolution": odd_res,
+                    "shots": [{"id": "s1", "duration_s": 1.0}],
+                }
+            )
+
+    mux_cmd = build_plate_mux_ffmpeg_args(
+        tmp_path / "frame_%05d.png",
+        tmp_path / "out.mp4",
+        fps=30,
+        width=1080,
+        height=1920,
+        n_frames=6,
+    )
+    assert "-frames:v" in mux_cmd
+    assert mux_cmd[mux_cmd.index("-frames:v") + 1] == "6"
+
+    fake_bpy = _make_fake_bpy((5, 0, 0), use_v3_attr=True)
+    subject_col = fake_bpy.data.collections.new("Subject_Assembly")
+    cam_data = fake_bpy.data.cameras.new("Rig_Camera")
+    cam_data.lens = 50.0
+    cam = fake_bpy.data.objects.new("Rig_Camera", cam_data)
+    cam.location.x, cam.location.y, cam.location.z = (0.0, -0.45, 0.04)
+    fake_bpy.context.scene.camera = cam
+    fake_bpy.data.objects.new("Cutaway_Cutter")
+    part_obj = fake_bpy.data.objects.new("Part_A")
+    part_obj.rotation_euler = (0.0, 0.0, 0.0)
+
+    (tmp_path / "models").mkdir()
+    asset_a = tmp_path / "models" / "a.glb"
+    asset_b = tmp_path / "models" / "b.glb"
+    asset_a.write_bytes(b"glTF-a")
+    asset_b.write_bytes(b"glTF-b")
+
+    def _fake_gltf_import(*, filepath: str) -> None:
+        stem = Path(filepath).stem
+        fake_bpy.data.objects.new(f"Imported_{stem}")
+
+    fake_bpy.ops.import_scene = SimpleNamespace(gltf=_fake_gltf_import)
+
+    # Pre-seed stale frame in s2_frames to verify cleanup before rendering shorter shot.
+    out_dir = tmp_path / "renders"
+    stale_dir = out_dir / "s2_frames"
+    stale_dir.mkdir(parents=True)
+    stale_png = stale_dir / "frame_00099.png"
+    stale_png.write_bytes(b"STALE")
+
+    manifest_path = tmp_path / "shot_manifest.json"
+    manifest_path.write_text(
+        json.dumps(
+            {
+                "subject_id": "iso_demo",
+                "fps": 30,
+                "resolution": [1080, 1920],
+                "shots": [
+                    {
+                        "id": "s1",
+                        "duration_s": 0.1,
+                        "asset_path": "models/a.glb",
+                        "cutaway_plane_pct": 80.0,
+                        "camera_track": {"fov_mm": 35.0, "dx_pct": 10.0, "dy_pct": -5.0},
+                        "part_transforms": [
+                            {
+                                "object_name": "Part_A",
+                                "rotation_start": [0.0, 0.0, 0.0],
+                                "rotation_end": [0.0, 0.0, 1.5],
+                            }
+                        ],
+                    },
+                    {
+                        "id": "s2",
+                        "duration_s": 0.1,
+                        "asset_path": "models/b.glb",
+                        "cutaway_plane_pct": 20.0,
+                        "camera_track": {},
+                        "part_transforms": [],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary = render_manifest(
+        fake_bpy, manifest_path, output_dir=out_dir, run_ffmpeg=False
+    )
+    assert [s["frame_count"] for s in summary["shots"]] == [3, 3]
+    assert not stale_png.exists()
+
+    # Both imported meshes linked into Subject_Assembly for Line Art
+    assert "Imported_a" in subject_col.objects
+    assert "Imported_b" in subject_col.objects
+    # On shot 2, asset_a is hidden while asset_b is visible
+    assert fake_bpy.data.objects["Imported_a"].hide_render is True
+    assert fake_bpy.data.objects["Imported_a"].hide_viewport is True
+    assert fake_bpy.data.objects["Imported_b"].hide_render is False
+    assert fake_bpy.data.objects["Imported_b"].hide_viewport is False
+    # Shot 1 rotation and camera overrides were reset cleanly before shot 2
+    assert part_obj.rotation_euler == (0.0, 0.0, 0.0)
+    assert part_obj.animation_data_clears >= 1
+    assert cam.animation_data_clears >= 1
+    assert math.isclose(cam.data.lens, 50.0)
+    assert math.isclose(cam.location.x, 0.0, abs_tol=1e-6)

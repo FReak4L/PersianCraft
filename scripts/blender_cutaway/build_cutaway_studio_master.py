@@ -204,6 +204,17 @@ def create_lineart_grease_pencil(
     gp_store = get_grease_pencil_collection(bpy_mod.data)
     gp_data = gp_store.new(name)
 
+    ink_mat = _new_or_get(bpy_mod.data.materials, "Mat_LineArt_Ink")
+    if hasattr(bpy_mod.data.materials, "create_gpencil_data"):
+        bpy_mod.data.materials.create_gpencil_data(ink_mat)
+    gp_mat = getattr(ink_mat, "grease_pencil", None)
+    if gp_mat is not None:
+        gp_mat.show_stroke = True
+        gp_mat.color = (0.012, 0.010, 0.008, 1.0)
+    gp_mats = getattr(gp_data, "materials", None)
+    if gp_mats is not None and hasattr(gp_mats, "append") and ink_mat not in gp_mats:
+        gp_mats.append(ink_mat)
+
     layers = getattr(gp_data, "layers", None)
     if layers is not None and len(layers) == 0:
         layer = layers.new("Lines")
@@ -226,8 +237,9 @@ def create_lineart_grease_pencil(
     mod.use_material = True
     mod.use_intersection = True
     mod.use_custom_camera = True
-    mod.camera = camera_obj
+    mod.source_camera = camera_obj
     mod.target_layer = "Lines"
+    mod.target_material = ink_mat
 
     if version >= (4, 5, 0):
         mod.radius = float(stroke_radius)
@@ -362,7 +374,7 @@ def build_studio_master(
             (-hs, hs, hs),
         ]
         faces = [
-            (0, 1, 2, 3),
+            (0, 3, 2, 1),
             (4, 5, 6, 7),
             (0, 1, 5, 4),
             (1, 2, 6, 5),
@@ -373,6 +385,7 @@ def build_studio_master(
     cutter_obj = bpy_mod.data.objects.new("Cutaway_Cutter", cutter_mesh)
     cutter_obj.location = (0.0, -0.15, 0.0)
     cutter_obj.display_type = "WIRE"
+    cutter_obj.hide_render = True
     scene.collection.objects.link(cutter_obj)
     if hasattr(cutter_mesh, "materials"):
         cutter_mesh.materials.append(hatch_mat)
