@@ -260,9 +260,9 @@ class BeatSpec(BaseModel):
     speaker_id: str = "narrator"
     voice_id_override: str | None = None
     tone_tag: str | None = None
-    visual_mode: Literal["hero_art", "real_photo", "vector_motion", "user_upload"] = (
-        "vector_motion"
-    )
+    visual_mode: Literal[
+        "hero_art", "real_photo", "vector_motion", "user_upload", "video_plate"
+    ] = "vector_motion"
     target_duration_ms: int = Field(default=2500, ge=400, le=30000)
     asset_refs: list[str] = Field(default_factory=list)
     tasl_attributions: list[TaslAttribution] = Field(default_factory=list)

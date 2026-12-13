@@ -189,6 +189,11 @@
             ? stageState.bundle.assets
             : {};
 
+        const TRANSPARENT_SAFE_SCENES = new Set(["kinetic_typo"]);
+        const isTransparentHud = Boolean(
+          window.__SC_TRANSPARENT_HUD__ === true ||
+            new URLSearchParams(window.location.search).get("transparent") === "1",
+        );
         const baseState = {
           width,
           height,
@@ -199,6 +204,7 @@
           bundle: stageState.bundle,
           bundleAssets,
           seed: stageState.seed,
+          transparentHud: isTransparentHud,
         };
 
         if (resolved.inTransition && resolved.previousBeat) {
@@ -222,20 +228,24 @@
           const outRenderer = getSceneRenderer(resolved.previousBeat.scene_type);
           const inRenderer = getSceneRenderer(resolved.beat.scene_type);
 
-          outRenderer(outCtx, outDom, {
-            ...baseState,
-            beat: resolved.previousBeat,
-            localTimeMs: resolved.prevLocalTimeMs,
-            durationMs: resolved.prevDurationMs,
-            progress: resolved.prevProgress,
-          });
-          inRenderer(ctx, sceneRoot, {
-            ...baseState,
-            beat: resolved.beat,
-            localTimeMs: resolved.localTimeMs,
-            durationMs: resolved.durationMs,
-            progress: resolved.progress,
-          });
+          if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.previousBeat.scene_type)) {
+            outRenderer(outCtx, outDom, {
+              ...baseState,
+              beat: resolved.previousBeat,
+              localTimeMs: resolved.prevLocalTimeMs,
+              durationMs: resolved.prevDurationMs,
+              progress: resolved.prevProgress,
+            });
+          }
+          if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.beat.scene_type)) {
+            inRenderer(ctx, sceneRoot, {
+              ...baseState,
+              beat: resolved.beat,
+              localTimeMs: resolved.localTimeMs,
+              durationMs: resolved.durationMs,
+              progress: resolved.progress,
+            });
+          }
 
           return resolved;
         }
@@ -250,14 +260,16 @@
         inSlot.style.transform = "none";
         inSlot.style.clipPath = "none";
 
-        const renderer = getSceneRenderer(resolved.beat.scene_type);
-        renderer(ctx, sceneRoot, {
-          ...baseState,
-          beat: resolved.beat,
-          localTimeMs: resolved.localTimeMs,
-          durationMs: resolved.durationMs,
-          progress: resolved.progress,
-        });
+        if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.beat.scene_type)) {
+          const renderer = getSceneRenderer(resolved.beat.scene_type);
+          renderer(ctx, sceneRoot, {
+            ...baseState,
+            beat: resolved.beat,
+            localTimeMs: resolved.localTimeMs,
+            durationMs: resolved.durationMs,
+            progress: resolved.progress,
+          });
+        }
 
         return resolved;
       }
@@ -328,6 +340,13 @@
           outCanvas.height = h;
         }
         applyStageCssVars(w, h, normalizedTheme.css_vars);
+        if (
+          window.__SC_TRANSPARENT_HUD__ === true ||
+          new URLSearchParams(window.location.search).get("transparent") === "1"
+        ) {
+          document.documentElement.style.background = "transparent";
+          document.body.style.background = "transparent";
+        }
 
         const initial = window.__PERSIANCRAFT_SEEK__(0);
         return {

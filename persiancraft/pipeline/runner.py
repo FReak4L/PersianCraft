@@ -108,13 +108,21 @@ _REAL_AUDIO_EXTS: frozenset[str] = frozenset(
     {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".pcm"}
 )
 _PCM_SAMPLE_RATE_RE = re.compile(r"^pcm_(\d{4,6})$", re.IGNORECASE)
-_SCENE_MEDIA_PROP_KEYS: tuple[str, ...] = ("image_url", "media_ref", "asset_ref")
+_SCENE_MEDIA_PROP_KEYS: tuple[str, ...] = (
+    "image_url",
+    "media_ref",
+    "asset_ref",
+    "video_plate_url",
+    "hud_png_ref",
+)
+_HUD_ANCHOR_PROP_KEY = "hud_anchors_json"
 
 _DEFAULT_SCENE_TYPE_BY_VISUAL_MODE: dict[str, str] = {
     "hero_art": "hero_image",
     "real_photo": "photo_card",
     "vector_motion": "puppet_stage",
     "user_upload": "media_frame",
+    "video_plate": "kinetic_typo",
 }
 
 
@@ -191,6 +199,19 @@ def _sanitize_beat_scene_props(
             cleaned[prop_key] = f"/assets/{allowed_lookup[norm_ref]}"
         else:
             cleaned.pop(prop_key, None)
+    if _HUD_ANCHOR_PROP_KEY in cleaned:
+        raw_anchor = cleaned[_HUD_ANCHOR_PROP_KEY]
+        norm_anchor = (
+            _normalize_scene_asset_key(raw_anchor) if isinstance(raw_anchor, str) else None
+        )
+        if (
+            norm_anchor is not None
+            and Path(norm_anchor).suffix.lower() == ".json"
+            and norm_anchor in allowed_lookup
+        ):
+            cleaned[_HUD_ANCHOR_PROP_KEY] = f"/assets/{allowed_lookup[norm_anchor]}"
+        else:
+            cleaned.pop(_HUD_ANCHOR_PROP_KEY, None)
     return cleaned
 
 
@@ -1300,6 +1321,7 @@ class ModularPipelineRunner:
             "real_photo": "real_photo_tasl",
             "vector_motion": "vector_motion",
             "user_upload": "user_upload",
+            "video_plate": "user_upload",
         }
         assets_root = self.container.settings.resolved_assets_dir().resolve()
         used_ids: set[str] = set()
@@ -1317,18 +1339,77 @@ class ModularPipelineRunner:
             seen_refs: set[str] = set(beat_refs)
             if isinstance(beat.scene_props, dict):
                 for prop_key in _SCENE_MEDIA_PROP_KEYS:
-                    norm_ref = _normalize_scene_asset_key(beat.scene_props.get(prop_key))
-                    if norm_ref is None or norm_ref in seen_refs:
+                    if prop_key not in beat.scene_props:
+                        continue
+                    raw_val = beat.scene_props.get(prop_key)
+                    norm_ref = _normalize_scene_asset_key(raw_val)
+                    if norm_ref is None:
+                        if prop_key in ("video_plate_url", "hud_png_ref") and raw_val is not None:
+                            beat_refs.append(str(raw_val))
+                        continue
+                    if prop_key == "video_plate_url" and Path(norm_ref).suffix.lower() not in {
+                        ".mp4",
+                        ".png",
+                        ".jpg",
+                        ".jpeg",
+                        ".webp",
+                    }:
+                        ext = Path(norm_ref).suffix.lower()
+                        validations.append(
+                            {
+                                "valid": False,
+                                "asset_ref": norm_ref,
+                                "plugin_id": plugin.manifest.id,
+                                "reason": f"unsupported_plate_extension:{ext}",
+                            }
+                        )
+                        continue
+                    if prop_key == "hud_png_ref" and Path(norm_ref).suffix.lower() not in {
+                        ".png",
+                        ".webp",
+                    }:
+                        ext = Path(norm_ref).suffix.lower()
+                        validations.append(
+                            {
+                                "valid": False,
+                                "asset_ref": norm_ref,
+                                "plugin_id": plugin.manifest.id,
+                                "reason": f"unsupported_hud_extension:{ext}",
+                            }
+                        )
+                        continue
+                    if norm_ref in seen_refs:
                         continue
                     resolved_candidate = (assets_root / norm_ref).resolve()
                     if (
                         resolved_candidate.is_relative_to(assets_root)
                         and resolved_candidate.is_file()
-                    ):
+                    ) or prop_key in ("video_plate_url", "hud_png_ref"):
                         beat_refs.append(norm_ref)
                         seen_refs.add(norm_ref)
+                if _HUD_ANCHOR_PROP_KEY in beat.scene_props:
+                    raw_anchors = beat.scene_props.get(_HUD_ANCHOR_PROP_KEY)
+                    if raw_anchors is not None:
+                        norm_anchors = (
+                            _normalize_scene_asset_key(raw_anchors)
+                            if isinstance(raw_anchors, str)
+                            else None
+                        )
+                        if norm_anchors is None or Path(norm_anchors).suffix.lower() != ".json":
+                            validations.append(
+                                {
+                                    "valid": False,
+                                    "asset_ref": str(raw_anchors),
+                                    "plugin_id": plugin.manifest.id,
+                                    "reason": "invalid_hud_anchors_json",
+                                }
+                            )
             for idx, asset_ref in enumerate(beat_refs):
                 meta: dict[str, Any] = {"beat_id": beat.id, "visual_mode": beat.visual_mode}
+                if _is_safe_asset_ref(asset_ref):
+                    candidate_file = (assets_root / asset_ref.lstrip("/")).resolve()
+                    if candidate_file.is_relative_to(assets_root) and candidate_file.is_file():
+                        meta["size_bytes"] = candidate_file.stat().st_size
                 if beat.visual_mode == "real_photo" and idx < len(beat.tasl_attributions):
                     meta["tasl"] = beat.tasl_attributions[idx].model_dump()
                 elif beat.visual_mode == "real_photo" and beat.tasl_attributions:
@@ -1505,9 +1586,11 @@ class ModularPipelineRunner:
         for beat in effective_spec.beats:
             if not isinstance(beat.scene_props, dict):
                 continue
-            for prop_key in _SCENE_MEDIA_PROP_KEYS:
+            for prop_key in (*_SCENE_MEDIA_PROP_KEYS, _HUD_ANCHOR_PROP_KEY):
                 norm_ref = _normalize_scene_asset_key(beat.scene_props.get(prop_key))
                 if norm_ref is None or norm_ref in assets_map:
+                    continue
+                if prop_key == _HUD_ANCHOR_PROP_KEY and Path(norm_ref).suffix.lower() != ".json":
                     continue
                 resolved_path = (assets_root / norm_ref).resolve()
                 if resolved_path.is_relative_to(assets_root) and resolved_path.is_file():
@@ -2062,6 +2145,49 @@ class ModularPipelineRunner:
             expected_max_credits=ctx.opts.expected_max_credits,
         )
 
+        # Validate video_plate beats pre-TTS on ALL live runs (execute_render=False or True)
+        # before split-worker or local FFmpeg/Chrome healthchecks.
+        has_video_plate_spec = any(b.visual_mode == "video_plate" for b in spec.beats)
+        resolved_plate_hud_mode: str | None = None
+        if not ctx.opts.dry_run and has_video_plate_spec:
+            from persiancraft.providers.render.cdp_ffmpeg import (
+                VideoPlateRenderError,
+                validate_video_plate_beats,
+            )
+
+            preflight_layers: list[dict[str, Any]] = []
+            with contextlib.suppress(Exception):
+                preflight_graph = await asyncio.to_thread(
+                    self.container.compositor.compile,
+                    spec,
+                    brand_kit=brand_kit,
+                    ad_campaign=ad_campaign,
+                    safe_zones_path=self.container.safe_zones_path(),
+                )
+                preflight_layers = [layer.model_dump() for layer in preflight_graph.layers]
+
+            try:
+                _segs, _ov, resolved_plate_hud_mode = await asyncio.to_thread(
+                    validate_video_plate_beats,
+                    [b.model_dump() for b in spec.beats],
+                    assets_root=self.container.settings.resolved_assets_dir(),
+                    composition_layers=preflight_layers,
+                    require_local_hud_runtime=ctx.opts.execute_render,
+                )
+            except VideoPlateRenderError as exc:
+                await self._checkpoint_stage(
+                    ctx,
+                    "render_preflight",
+                    JobStage.FAILED,
+                    "render_preflight_rejected",
+                    {"reason": exc.code, "error": str(exc)},
+                )
+                raise PipelineExecutionError(
+                    str(exc),
+                    status_code=422,
+                    code=exc.code,
+                ) from exc
+
         # Fail fast BEFORE paid TTS synthesis when live rendering is requested on a split API node
         # or when render prerequisites (Chromium/Node/FFmpeg/cdp_pipe.mjs) are missing.
         if not ctx.opts.dry_run and ctx.opts.execute_render:
@@ -2085,8 +2211,11 @@ class ModularPipelineRunner:
                     details={"split_render_worker": True},
                 )
 
+            req_render_fn = (
+                "execute_video_plate_render" if has_video_plate_spec else "execute_render_bundle"
+            )
             render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
-            if not callable(getattr(render_plugin, "execute_render_bundle", None)):
+            if not callable(getattr(render_plugin, req_render_fn, None)):
                 await self._checkpoint_stage(
                     ctx,
                     "render_preflight",
@@ -2099,7 +2228,7 @@ class ModularPipelineRunner:
                 )
                 raise PipelineExecutionError(
                     f"Active render plugin '{render_plugin.manifest.id}' does not expose "
-                    "live execute_render_bundle()",
+                    f"live {req_render_fn}()",
                     status_code=400,
                     code="live_render_unavailable",
                 )
@@ -2107,8 +2236,12 @@ class ModularPipelineRunner:
             health_fn = getattr(render_plugin, "healthcheck", None)
             if callable(health_fn):
                 health = await asyncio.to_thread(health_fn)
+                needs_full_cdp = (not has_video_plate_spec) or (
+                    resolved_plate_hud_mode == "cdp_transparent"
+                )
+                ready_key = "live_render_ready" if needs_full_cdp else "ffmpeg_available"
                 if isinstance(health, dict) and not bool(
-                    health.get("live_render_ready", health.get("ok", False))
+                    health.get(ready_key, health.get("ok", False))
                 ):
                     await self._checkpoint_stage(
                         ctx,
@@ -2636,8 +2769,10 @@ class ModularPipelineRunner:
                 "output_bytes": 0,
             }
 
+            has_video_plate_eff = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
             render_bundle: dict[str, Any] = {
                 **bundle_base,
+                "render_backend": "video_plate" if has_video_plate_eff else "cdp_pipe",
                 "audio_blocks": tts_state.block_artifacts,
                 "audio_master_filtergraph": audio_filtergraph,
                 "audio_duck_windows": composition_graph.audio_duck_windows,
@@ -2700,11 +2835,15 @@ class ModularPipelineRunner:
                 render_bundle["audio_path"] = (
                     str(effective_audio_path) if effective_audio_path is not None else None
                 )
-                exec_render_fn = getattr(render_plugin, "execute_render_bundle", None)
+                has_video_plate = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
+                exec_fn_name = (
+                    "execute_video_plate_render" if has_video_plate else "execute_render_bundle"
+                )
+                exec_render_fn = getattr(render_plugin, exec_fn_name, None)
                 if not callable(exec_render_fn):
                     raise PipelineExecutionError(
                         f"Active render plugin '{render_plugin.manifest.id}' does not expose "
-                        "live execute_render_bundle()",
+                        f"live {exec_fn_name}()",
                         status_code=400,
                         code="live_render_unavailable",
                     )
@@ -2734,6 +2873,14 @@ class ModularPipelineRunner:
                     )
                     if isinstance(exc, PipelineExecutionError):
                         raise
+                    exc_code = getattr(exc, "code", None)
+                    if isinstance(exc_code, str) and exc_code.startswith("video_plate_"):
+                        raise PipelineExecutionError(
+                            str(exc),
+                            status_code=422,
+                            code=exc_code,
+                            details={"error_type": type(exc).__name__},
+                        ) from exc
                     raise PipelineExecutionError(
                         f"Live render execution failed: {exc}",
                         status_code=500,

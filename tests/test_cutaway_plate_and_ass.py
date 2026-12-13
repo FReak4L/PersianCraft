@@ -1,0 +1,1265 @@
+"""TDD suite for PR-F1: video_plate mode, multi-mode HUD, ASS captions, cutaway theme & capsule."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONFIG_DIR = REPO_ROOT / "config"
+CDP_PIPE_MJS = REPO_ROOT / "renderer" / "engine" / "cdp_pipe.mjs"
+FFMPEG_BIN = shutil.which("ffmpeg")
+FFPROBE_BIN = shutil.which("ffprobe")
+NODE_BIN = shutil.which("node")
+
+
+def test_beat_spec_accepts_video_plate_and_validates_via_user_upload_provider() -> None:
+    from persiancraft.core.domain import BeatSpec
+    from persiancraft.providers.media.adapters import UserUploadMediaProvider
+
+    beat = BeatSpec(
+        id="b1",
+        index=0,
+        is_hook=True,
+        display_text="این فقط یک آزمایش فنی است",
+        tts_text="این فقط یک آزمایش فنی است.",
+        visual_mode="video_plate",
+        scene_type="kinetic_typo",
+        scene_props={
+            "video_plate_url": "plates/shot_01.mp4",
+            "plate_in_ms": 0,
+            "plate_out_ms": 2500,
+            "plate_loop": True,
+            "hud_mode": "auto",
+            "hud_png_ref": "hud/hud_01.png",
+            "hud_anchors_json": "anchors/a1.json",
+            "archetype": "anatomy_cutaway",
+            "subject_id": "demo_assembly",
+            "cutaway_plane_pct": 50,
+            "slowmo_factor": 0.25,
+            "highlight_part": "spring",
+        },
+    )
+    assert beat.visual_mode == "video_plate"
+    assert beat.scene_props["video_plate_url"] == "plates/shot_01.mp4"
+
+    provider = UserUploadMediaProvider()
+    assert provider.validate_asset("plates/shot_01.mp4", {"size_bytes": 1024})["valid"] is True
+    assert provider.validate_asset("plates/bad.exe", {"size_bytes": 1024})["valid"] is False
+    assert provider.validate_asset("../escape.mp4", {"size_bytes": 1024})["valid"] is False
+    assert (
+        provider.validate_asset("plates/huge.mp4", {"size_bytes": 51 * 1024 * 1024})["valid"]
+        is False
+    )
+
+
+def test_ass_captions_rle_pdf_lri_pdi_and_word_boundary_tags() -> None:
+    from persiancraft.compositor.graph import CompositionGraphBuilder
+    from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1, WordTimelineV1
+    from persiancraft.providers.render.ass_captions import build_ass_subtitles
+
+    tokens = ["فشار", "33,100 PSI", "یا", "<1 ms", "خیلی", "زیاد"]
+    words = []
+    t_ms = 0
+    for idx, tok in enumerate(tokens):
+        words.append(
+            {
+                "word": tok,
+                "display_word": tok,
+                "start_ms": t_ms,
+                "end_ms": t_ms + 300,
+                "beat_id": "b1" if idx < 3 else "b2",
+            }
+        )
+        t_ms += 300
+    timeline = WordTimelineV1(
+        source_aligner="test",
+        total_duration_ms=t_ms,
+        words=words,
+    )
+
+    spec_9x16 = ProjectSpecV1(
+        project_meta=ProjectMeta(
+            id="ass_9x16",
+            title="آزمون زیرنویس",
+            aspect_ratio="9:16",
+            safe_zone_profile="triple_safe",
+        ),
+        beats=[
+            BeatSpec(id="b1", index=0, is_hook=True, display_text="فشار", tts_text="فشار"),
+            BeatSpec(id="b2", index=1, display_text="خیلی زیاد", tts_text="خیلی زیاد"),
+        ],
+    )
+    graph_9x16 = CompositionGraphBuilder().compile(
+        spec_9x16, safe_zones_path=CONFIG_DIR / "safe_zones.json"
+    )
+    ass_9x16 = build_ass_subtitles(
+        timeline,
+        graph_9x16,
+        theme_pack={"captions": {"font_caption": "Vazirmatn, sans-serif"}},
+    )
+    assert "ScriptType: v4.00+" in ass_9x16
+    assert "PlayResX: 1080" in ass_9x16
+    assert "PlayResY: 1920" in ass_9x16
+    assert "Vazirmatn" in ass_9x16
+    assert f",{graph_9x16.safe_area.x},{graph_9x16.width - graph_9x16.safe_area.x2}," in ass_9x16
+
+    dialogues = [line for line in ass_9x16.splitlines() if line.startswith("Dialogue:")]
+    assert len(dialogues) == len(tokens)
+    joined = "\n".join(dialogues)
+    assert "\u202b" in joined and "\u202c" in joined
+    assert "\u206633,100 PSI\u2069" in joined
+    assert "\u2066<1 ms\u2069" in joined
+
+    # Highlight tags {\\c...} MUST sit at word boundaries, never breaking a Persian word.
+    for dline in dialogues:
+        payload = dline.rsplit(",,", 1)[1]
+        assert payload.startswith("\u202b") and payload.endswith("\u202c")
+        stripped = payload[1:-1]
+        assert not re.search(r"[\u0600-\u06FF]\{[^}]*\}[\u0600-\u06FF]", stripped), stripped
+
+    spec_16x9 = ProjectSpecV1(
+        project_meta=ProjectMeta(
+            id="ass_16x9",
+            title="آزمون افقی",
+            aspect_ratio="16:9",
+            width=1920,
+            height=1080,
+            safe_zone_profile="youtube_16x9",
+        ),
+        beats=[BeatSpec(id="b1", index=0, is_hook=True, display_text="فشار", tts_text="فشار")],
+    )
+    graph_16x9 = CompositionGraphBuilder().compile(
+        spec_16x9, safe_zones_path=CONFIG_DIR / "safe_zones.json"
+    )
+    ass_16x9 = build_ass_subtitles(timeline, graph_16x9)
+    assert "PlayResX: 1920" in ass_16x9
+    assert "PlayResY: 1080" in ass_16x9
+
+
+def test_ass_filter_path_escaping_blocks_injection(tmp_path: Path) -> None:
+    from persiancraft.providers.render.ass_captions import escape_ffmpeg_ass_path
+
+    hostile = tmp_path / "dir:1" / "sub's [a],b;c.ass"
+    escaped = escape_ffmpeg_ass_path(hostile)
+    # Must escape backslashes/colons/quotes/brackets/commas/semicolons/spaces safely
+    assert "\\:" in escaped
+    assert "\\'" in escaped
+    assert "\\[" in escaped and "\\]" in escaped
+    assert "\\," in escaped and "\\;" in escaped
+    assert "\\ " in escaped
+
+    with pytest.raises(ValueError):
+        escape_ffmpeg_ass_path(tmp_path / "bad\nline.ass")
+
+    # P1.5: trailing backslash in Persian text must be stripped cleanly before {\c...}
+    from persiancraft.compositor.graph import CompositionGraphBuilder
+    from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1, WordTimelineV1
+    from persiancraft.providers.render.ass_captions import build_ass_subtitles
+
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="ass_bs", title="آزمون"),
+        beats=[BeatSpec(id="b1", index=0, is_hook=True, display_text="سلام", tts_text="سلام")],
+    )
+    graph = CompositionGraphBuilder().compile(spec, safe_zones_path=CONFIG_DIR / "safe_zones.json")
+    tl = WordTimelineV1(
+        source_aligner="test",
+        total_duration_ms=400,
+        words=[{"word": "سلام\\", "display_word": "سلام\\", "start_ms": 0, "end_ms": 400}],
+    )
+    ass_out = build_ass_subtitles(tl, graph)
+    assert "\\{" not in ass_out and "سلام{\\c" in ass_out
+
+
+def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
+    tmp_path: Path,
+) -> None:
+    from persiancraft.providers.render.cdp_ffmpeg import (
+        VideoPlateRenderError,
+        build_video_plate_ffmpeg_args,
+        is_skia_version_supported,
+        resolve_hud_mode,
+    )
+
+    assert is_skia_version_supported("138.0") is False
+    assert is_skia_version_supported("144.0") is False
+    assert is_skia_version_supported("144.1") is True
+    assert is_skia_version_supported("145.0.2") is True
+
+    assert (
+        resolve_hud_mode(
+            "auto",
+            skia_available=True,
+            skia_version="144.0",
+            pictex_available=True,
+            chrome_available=True,
+        )
+        == "pictex_png"
+    )
+    assert (
+        resolve_hud_mode(
+            "auto",
+            skia_available=True,
+            skia_version="144.1",
+            pictex_available=True,
+            chrome_available=True,
+        )
+        == "skia_pipe"
+    )
+    assert (
+        resolve_hud_mode(
+            "auto",
+            skia_available=False,
+            pictex_available=False,
+            chrome_available=True,
+            has_hud_overlays=True,
+        )
+        == "cdp_transparent"
+    )
+    assert (
+        resolve_hud_mode(
+            "auto",
+            skia_available=False,
+            pictex_available=False,
+            chrome_available=True,
+            has_hud_overlays=False,
+        )
+        == "ass_only"
+    )
+    with pytest.raises(VideoPlateRenderError):
+        resolve_hud_mode("skia_pipe", skia_available=True, skia_version="144.0")
+    with pytest.raises(VideoPlateRenderError):
+        resolve_hud_mode("cdp_transparent", chrome_available=False)
+
+    plate = tmp_path / "plate.mp4"
+    ass_path = tmp_path / "subs.ass"
+    fonts_dir = tmp_path / "fonts"
+    hud_png = tmp_path / "hud.png"
+    out_mp4 = tmp_path / "out.mp4"
+
+    for mode, extra in (
+        ("ass_only", {}),
+        ("pictex_png", {"hud_overlays": [{"path": hud_png, "start_ms": 500, "end_ms": 1800}]}),
+        ("skia_pipe", {"hud_pipe_input": True, "hud_pipe_pix_fmt": "rgba"}),
+        ("cdp_transparent", {"hud_pipe_input": True, "hud_pipe_pix_fmt": "png"}),
+    ):
+        args = build_video_plate_ffmpeg_args(
+            [{"path": plate, "duration_ms": 2000, "loop": True}],
+            out_mp4,
+            width=1080,
+            height=1920,
+            fps=60,
+            audio_path=None,
+            audio_stream_copy=False,
+            ass_path=ass_path,
+            fonts_dir=fonts_dir,
+            **extra,
+        )
+        joined = " ".join(args)
+        assert "-use_editlist" not in args, mode
+        assert "-protocol_whitelist" in args, mode
+        assert "bt709" in args, mode
+        assert "yuv420p" in args, mode
+        assert "+faststart" in args, mode
+        assert "subtitles=" not in joined, mode
+        assert "ass=filename=" in joined and ":shaping=complex" in joined, mode
+        assert ":fontsdir=" in joined, mode
+        if mode == "pictex_png":
+            assert "overlay=0:0:enable='between(t,0.500,1.800)'" in joined
+        if mode == "skia_pipe":
+            assert "rawvideo" in args and "rgba" in args and "pipe:0" in args
+        if mode == "cdp_transparent":
+            assert "image2pipe" in args and "png" in args and "pipe:0" in args
+
+
+@pytest.mark.skipif(
+    FFMPEG_BIN is None or FFPROBE_BIN is None, reason="ffmpeg/ffprobe required for plate QA test"
+)
+def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    from persiancraft.pipeline.media_qa import MediaExpectations, run_media_qa
+    from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
+    from persiancraft.providers.render.cdp_ffmpeg import (
+        Chrome158CdpFfmpegBackend,
+        VideoPlateRenderError,
+        _stream_skia_hud_frames,
+        build_video_plate_ffmpeg_args,
+        validate_video_plate_beats,
+    )
+
+    assert FFMPEG_BIN is not None and FFPROBE_BIN is not None
+    assets_root = tmp_path / "assets"
+    plates_dir = assets_root / "plates"
+    plates_dir.mkdir(parents=True, exist_ok=True)
+    plate_path = plates_dir / "shot_01.mp4"
+    audio_path = tmp_path / "voice.wav"
+    fonts_dir = tmp_path / "fonts:1"
+    fonts_dir.mkdir(parents=True, exist_ok=True)
+
+    # Generate 1.5s synthetic bt709 plate & 1.5s 48kHz stereo non-silent audio
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#224466:s=540x960:r=30:d=1.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            str(plate_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1.5",
+            "-ac",
+            "2",
+            str(audio_path),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+    bundle = {
+        "project_id": "plate_qa_test",
+        "canvas": {
+            "width": 540,
+            "height": 960,
+            "fps": 30,
+            "total_duration_ms": 1500,
+            "safe_zone_profile": "triple_safe",
+            "safe_area": {"x": 25, "y": 190, "width": 420, "height": 520},
+        },
+        "beats": [
+            {
+                "id": "b1",
+                "index": 0,
+                "visual_mode": "video_plate",
+                "start_ms": 0,
+                "end_ms": 1500,
+                "target_duration_ms": 1500,
+                "asset_refs": ["plates/shot_01.mp4"],
+                "scene_props": {
+                    "video_plate_url": "/assets/plates/shot_01.mp4",
+                    "hud_mode": "ass_only",
+                },
+            }
+        ],
+        "word_timeline": {
+            "version": "1.0",
+            "source_aligner": "test",
+            "total_duration_ms": 1500,
+            "words": [
+                {
+                    "word": "سلام",
+                    "display_word": "سلام",
+                    "start_ms": 100,
+                    "end_ms": 600,
+                    "beat_id": "b1",
+                },
+                {
+                    "word": "33,100 PSI",
+                    "display_word": "33,100 PSI",
+                    "start_ms": 600,
+                    "end_ms": 1300,
+                    "beat_id": "b1",
+                },
+            ],
+        },
+        "theme_pack": {"captions": {"font_caption": "Sans"}},
+    }
+    out_mp4 = tmp_path / "render" / "plate_out.mp4"
+    backend = Chrome158CdpFfmpegBackend()
+    res = backend.execute_video_plate_render(
+        bundle,
+        out_mp4,
+        audio_path=audio_path,
+        assets_root=assets_root,
+        fonts_dir=fonts_dir,
+    )
+    assert Path(res["output_mp4"]).is_file()
+    assert res["bytes"] > 0
+    assert res["hud_mode"] == "ass_only"
+
+    receipt = run_media_qa(
+        out_mp4,
+        MediaExpectations(
+            width=540,
+            height=960,
+            fps=30.0,
+            duration_s=1.5,
+            require_audio=True,
+            target_lufs=None,
+        ),
+        ffmpeg_bin=FFMPEG_BIN,
+        ffprobe_bin=FFPROBE_BIN,
+    )
+    assert receipt["verdict"] == "PASS", receipt["checks"]
+    assert receipt["probe"]["pix_fmt"] == "yuv420p"
+    cs_proc = subprocess.run(  # noqa: S603
+        [
+            FFPROBE_BIN,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=color_space",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(out_mp4),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert cs_proc.stdout.strip() == "bt709"
+
+    # Also test pictex_png timed transparent unscaled 200x200 HUD PNG overlay via real FFmpeg
+    hud_dir = assets_root / "hud"
+    hud_dir.mkdir(parents=True, exist_ok=True)
+    hud_png = hud_dir / "callout.png"
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red@0.5:s=200x200:d=0.1,format=rgba",
+            "-frames:v",
+            "1",
+            str(hud_png),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    bundle_hud = json.loads(json.dumps(bundle))
+    bundle_hud["beats"][0]["scene_props"] = {
+        "video_plate_url": "/assets/plates/shot_01.mp4",
+        "hud_png_ref": "/assets/hud/callout.png",
+        "hud_mode": "auto",
+    }
+    hud_mp4 = tmp_path / "render" / "plate_hud.mp4"
+    res_hud = backend.execute_video_plate_render(
+        bundle_hud,
+        hud_mp4,
+        audio_path=audio_path,
+        assets_root=assets_root,
+        fonts_dir=fonts_dir,
+    )
+    assert res_hud["hud_mode"] == "pictex_png"
+    assert Path(res_hud["output_mp4"]).is_file() and res_hud["bytes"] > 0
+
+    # P1.4: short 0.8s video with loop=False on 1.5s beat freeze-holds (~1.5s),
+    # and still PNG with loop=False outputs full 1.5s (not 1 frame!)
+    short_vid = plates_dir / "short_08.mp4"
+    still_png = plates_dir / "still.png"
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#336699:s=320x480:r=30:d=0.8",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(short_vid),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=#339966:s=320x480:d=0.1",
+            "-frames:v",
+            "1",
+            str(still_png),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    for label, ref in (("short", "plates/short_08.mp4"), ("still", "plates/still.png")):
+        b_no_loop = json.loads(json.dumps(bundle))
+        b_no_loop["beats"][0]["asset_refs"] = [ref]
+        b_no_loop["beats"][0]["scene_props"] = {
+            "video_plate_url": ref,
+            "plate_loop": False,
+        }
+        out_nl = tmp_path / "render" / f"no_loop_{label}.mp4"
+        backend.execute_video_plate_render(
+            b_no_loop, out_nl, audio_path=audio_path, assets_root=assets_root, fonts_dir=fonts_dir
+        )
+        dur_nl = float(
+            subprocess.run(  # noqa: S603
+                [
+                    FFPROBE_BIN,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    str(out_nl),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            ).stdout.strip()
+        )
+        assert dur_nl >= 1.40, (label, dur_nl)
+
+    # P1.1 / P1.2 / P1.4 + CodeRabbit #2..#8 checks:
+    args_r_pad = build_video_plate_ffmpeg_args(
+        [{"path": plate_path, "duration_ms": 1500, "in_ms": 0, "out_ms": 900, "loop": False}],
+        tmp_path / "render" / "pad_out.mp4",
+        width=540,
+        height=960,
+        fps=60,
+        audio_path=None,
+    )
+    joined_args = " ".join(args_r_pad)
+    assert "-r 60" in joined_args
+    assert "tpad=stop_mode=clone:stop_duration=1.500,trim=end_frame=90" in joined_args
+    assert "-t 1.500 -i anullsrc=" in joined_args
+
+    # Bounded clip (plate_out_ms set) NEVER loops even with default plate_loop=True -> reject EOF
+    b_past_eof_bounded = json.loads(json.dumps(bundle))
+    b_past_eof_bounded["beats"][0]["scene_props"] = {
+        "video_plate_url": "plates/short_08.mp4",
+        "plate_in_ms": 1200,
+        "plate_out_ms": 2000,
+    }
+    with pytest.raises(VideoPlateRenderError) as err_eof2:
+        validate_video_plate_beats(b_past_eof_bounded["beats"], assets_root=assets_root)
+    assert err_eof2.value.code == "video_plate_invalid"
+
+    # Past-EOF plate_in_ms on non-looping clip rejected via ffprobe
+    b_past_eof = json.loads(json.dumps(bundle))
+    b_past_eof["beats"][0]["scene_props"] = {
+        "video_plate_url": "plates/short_08.mp4",
+        "plate_in_ms": 1200,
+        "plate_loop": False,
+    }
+    with pytest.raises(VideoPlateRenderError) as err_eof:
+        validate_video_plate_beats(b_past_eof["beats"], assets_root=assets_root)
+    assert err_eof.value.code == "video_plate_invalid"
+
+    # Non-image ad_disclosure cannot be silently dropped in ass_only without Chrome
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_mod, "resolve_chrome_binary", lambda: None)
+        for bad_props in (
+            {"video_plate_url": "plates/shot_01.mp4", "hud_mode": "skia_pipe"},
+            {"video_plate_url": "plates/shot_01.mp4", "hud_mode": "cdp_transparent"},
+            {"video_plate_url": "plates/shot_01.mp4", "hud_png_ref": "plates/shot_01.mp4"},
+            {"video_plate_url": "plates/shot_01.mp4", "plate_in_ms": 500, "plate_out_ms": 400},
+        ):
+            b_err = json.loads(json.dumps(bundle))
+            b_err["beats"][0]["scene_props"] = bad_props
+            with pytest.raises(VideoPlateRenderError) as err_i:
+                backend.execute_video_plate_render(
+                    b_err, tmp_path / "render" / "err.mp4", assets_root=assets_root
+                )
+            assert err_i.value.code == "video_plate_invalid", bad_props
+
+        # Even with hud_png_ref, non-image ad_disclosure cannot fall back to pictex_png
+        b_auto_ov = json.loads(json.dumps(bundle["beats"]))
+        b_auto_ov[0]["scene_props"] = {"video_plate_url": "/assets/plates/shot_01.mp4"}
+        b_disc_with_png = json.loads(json.dumps(b_auto_ov))
+        b_disc_with_png[0]["scene_props"]["hud_png_ref"] = "hud/callout.png"
+        with pytest.raises(VideoPlateRenderError) as err_disc:
+            validate_video_plate_beats(
+                b_disc_with_png,
+                assets_root=assets_root,
+                composition_layers=[
+                    {"id": "ad_disclosure", "layer_type": "ad_disclosure", "enabled": True}
+                ],
+            )
+        assert err_disc.value.code == "video_plate_invalid"
+
+    # With Chrome available + non-image overlay, hud_mode="auto" upgrades to cdp_transparent
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_mod, "resolve_chrome_binary", lambda: Path("/usr/bin/true"))
+        _segs, ov_both, upgraded_mode = validate_video_plate_beats(
+            b_disc_with_png,
+            assets_root=assets_root,
+            composition_layers=[
+                {"id": "brand_watermark", "layer_type": "brand_watermark", "enabled": True}
+            ],
+        )
+        assert upgraded_mode == "cdp_transparent"
+        assert len(ov_both) == 1
+
+    # Mock skia_pipe RGBA streaming writes exact width*height*4*frames bytes
+    class _FakeCanvas:
+        def clear(self, _c: int) -> None:
+            pass
+
+        def drawRect(self, _r: Any, _p: Any) -> None:
+            pass
+
+    class _FakeSurface:
+        def __init__(self, w: int, h: int) -> None:
+            self._len = w * h * 4
+
+        def getCanvas(self) -> _FakeCanvas:
+            return _FakeCanvas()
+
+        def makeImageSnapshot(self) -> Any:
+            return type("_Img", (), {"tobytes": lambda s: b"\x01" * self._len})()
+
+    fake_skia = type(
+        "_Skia",
+        (),
+        {
+            "Surface": _FakeSurface,
+            "Paint": staticmethod(
+                lambda **_kw: type(
+                    "_P",
+                    (),
+                    {"setColor": lambda *_a: None, "setStrokeWidth": lambda *_a: None},
+                )()
+            ),
+            "Rect": type("_R", (), {"MakeXYWH": staticmethod(lambda *a: a)}),
+        },
+    )()
+    sink = io.BytesIO()
+    orig_close = sink.close
+    written_data = {"bytes": b""}
+
+    def _capture_close() -> None:
+        written_data["bytes"] = sink.getvalue()
+        orig_close()
+
+    sink.close = _capture_close  # type: ignore[method-assign]
+    frames_written = _stream_skia_hud_frames(
+        sink,
+        width=8,
+        height=8,
+        fps=30,
+        total_duration_ms=100,
+        beats=bundle["beats"],
+        hud_anchors=[{"x_px": 4, "y_px": 4, "start_ms": 0, "end_ms": 100}],
+        skia_mod=fake_skia,
+    )
+    assert frames_written == 3
+    assert len(written_data["bytes"]) == 3 * 8 * 8 * 4
+
+    # Real-FFmpeg execute_video_plate_render under hud_mode="skia_pipe" (stdin stays open)
+    import sys
+
+    b_skia = json.loads(json.dumps(bundle))
+    b_skia["canvas"]["width"] = 160
+    b_skia["canvas"]["height"] = 240
+    b_skia["canvas"]["fps"] = 10
+    b_skia["canvas"]["total_duration_ms"] = 400
+    b_skia["beats"][0]["end_ms"] = 400
+    b_skia["beats"][0]["target_duration_ms"] = 400
+    b_skia["beats"][0]["scene_props"] = {
+        "video_plate_url": "plates/shot_01.mp4",
+        "hud_mode": "skia_pipe",
+        "highlight_part": "valve",
+    }
+    b_skia.pop("word_timeline", None)
+    skia_mp4 = tmp_path / "render" / "skia_pipe_out.mp4"
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "skia", fake_skia)
+        mp.setattr(
+            cdp_mod,
+            "_installed_package_version",
+            lambda pkg: "144.1" if pkg == "skia-python" else None,
+        )
+        res_skia = backend.execute_video_plate_render(
+            b_skia, skia_mp4, audio_path=audio_path, assets_root=assets_root
+        )
+    assert res_skia["hud_mode"] == "skia_pipe"
+    assert skia_mp4.is_file() and skia_mp4.stat().st_size > 0
+
+    # Offline worker CLI entrypoint (_main_cli) succeeds without Settings() secrets
+    cli_bundle = tmp_path / "cli_bundle.json"
+    cli_out = tmp_path / "render" / "cli_out.mp4"
+    cli_bundle.write_text(json.dumps(bundle), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setenv("PERSIANCRAFT_ASSETS_ROOT", str(assets_root))
+        rc = cdp_mod._main_cli(
+            ["--bundle", str(cli_bundle), "--output", str(cli_out), "--audio", str(audio_path)]
+        )
+    assert rc == 0 and cli_out.is_file() and cli_out.stat().st_size > 0
+
+    b_mixed = json.loads(json.dumps(bundle))
+    b_mixed["beats"].append({"id": "b2", "index": 1, "visual_mode": "vector_motion"})
+    with pytest.raises(VideoPlateRenderError) as err_mix:
+        backend.execute_video_plate_render(
+            b_mixed, tmp_path / "render" / "mixed.mp4", assets_root=assets_root
+        )
+    assert err_mix.value.code == "video_plate_invalid"
+
+    # Missing / escaping plate fails loudly (never silent fallback)
+    bad_bundle = json.loads(json.dumps(bundle))
+    bad_bundle["beats"][0]["scene_props"]["video_plate_url"] = "../outside.mp4"
+    bad_bundle["beats"][0]["asset_refs"] = []
+    with pytest.raises(VideoPlateRenderError) as exc_info:
+        backend.execute_video_plate_render(
+            bad_bundle, tmp_path / "render" / "bad.mp4", assets_root=assets_root
+        )
+    assert exc_info.value.code == "video_plate_invalid"
+
+
+@pytest.mark.skipif(NODE_BIN is None, reason="node binary not installed")
+def test_cdp_pipe_transparent_flag_sets_png_and_alpha_zero() -> None:
+    assert NODE_BIN is not None
+    script = f"""
+import assert from "node:assert/strict";
+import {{ parseCliArgs }} from {json.dumps(CDP_PIPE_MJS.as_uri())};
+
+const parsed = parseCliArgs([
+  "--bundle", "b.json",
+  "--output", "out.mp4",
+  "--transparent",
+]);
+assert.equal(parsed.transparent, true);
+assert.equal(parsed.frameFormat, "png");
+assert.throws(
+  () =>
+    parseCliArgs([
+      "--bundle",
+      "b.json",
+      "--output",
+      "out.mp4",
+      "--transparent",
+      "--frame-format",
+      "jpeg",
+    ]),
+  /jpeg/i,
+);
+assert.throws(
+  () =>
+    parseCliArgs([
+      "--bundle",
+      "b.json",
+      "--output",
+      "preview.jpg",
+      "--transparent",
+      "--preview-frames",
+      "0",
+    ]),
+  /jpeg/i,
+);
+"""
+    proc = subprocess.run(  # noqa: S603
+        [NODE_BIN, "--input-type=module", "-e", script],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    src = CDP_PIPE_MJS.read_text(encoding="utf-8")
+    assert "Emulation.setDefaultBackgroundColorOverride" in src
+    assert "Page.addScriptToEvaluateOnNewDocument" in src
+    assert "__SC_TRANSPARENT_HUD__" in src
+    assert "render_backend" in src and "persiancraft.providers.render.cdp_ffmpeg" in src
+    assert "a: 0" in src
+
+    stage_html = (REPO_ROOT / "renderer" / "templates" / "stage.html").read_text(encoding="utf-8")
+    kinetic_mjs = (REPO_ROOT / "renderer" / "scenes" / "kinetic_typo.mjs").read_text(
+        encoding="utf-8"
+    )
+    assert "__SC_TRANSPARENT_HUD__" in stage_html and "transparentHud" in stage_html
+    assert "TRANSPARENT_SAFE_SCENES" in stage_html
+    assert "isTransparentHud" in kinetic_mjs
+
+
+def test_cutaway_studio_theme_v2_and_cutaway_explainer_capsule_and_gate1_clean() -> None:
+    from persiancraft.core.capsules import load_genre_capsule
+    from persiancraft.core.themes import load_theme_pack
+
+    theme = load_theme_pack("cutaway_studio", CONFIG_DIR)
+    assert theme["schema_version"] == "2.0"
+    assert theme["source_schema_version"] == "2.0"
+    assert theme["family"] == "technical_cutaway"
+    assert "Vazirmatn" in theme["captions"]["font_caption"]
+    assert "Lalezar" in theme["captions"]["font_headline"]
+
+    capsule = load_genre_capsule("cutaway_explainer", CONFIG_DIR)
+    assert capsule.default_style_pack_id == "cutaway_studio"
+    assert capsule.default_safe_zone_profile == "triple_safe"
+    assert capsule.default_tone_id == "conversational_tehrani"
+    assert capsule.beat_structure_hints == [
+        "myth_bust_hook",
+        "anatomy_cutaway",
+        "energy_trigger",
+        "force_metric",
+        "mechanism_cycle",
+        "reset_loop",
+    ]
+
+    # Gate 1: zero subject terms anywhere in persiancraft/, renderer/, scripts/, config/
+    subject_terms = re.compile(r"\b(9mm|parabellum|cartridge)\b", re.IGNORECASE)
+    bullet_term = re.compile(r"\bbullet\b", re.IGNORECASE)
+    for folder in ("persiancraft", "renderer", "scripts", "config"):
+        root = REPO_ROOT / folder
+        if not root.exists():
+            continue
+        for p in root.rglob("*"):
+            if not p.is_file() or p.suffix.lower() not in {
+                ".py",
+                ".mjs",
+                ".js",
+                ".html",
+                ".css",
+                ".json",
+                ".md",
+            }:
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+            assert not subject_terms.search(text), f"Subject leak in {p}"
+            if p.resolve() not in {
+                (
+                    REPO_ROOT / "persiancraft" / "providers" / "director" / "adapters.py"
+                ).resolve(),
+                (
+                    REPO_ROOT / "persiancraft" / "providers" / "persian_nlp" / "adapters.py"
+                ).resolve(),
+                (REPO_ROOT / "persiancraft" / "agent_docs" / "video_md.md").resolve(),
+            }:
+                assert not bullet_term.search(text), f"Unexpected 'bullet' term in {p}"
+
+
+async def test_runner_dispatches_video_plate_and_rejects_unsafe_plate_before_tts(
+    tmp_path: Path,
+) -> None:
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1
+    from persiancraft.core.security import hash_password
+    from persiancraft.core.settings import Settings
+    from persiancraft.pipeline.runner import (
+        ModularPipelineRunner,
+        PipelineExecutionError,
+        PipelineRunOptions,
+    )
+
+    settings = Settings(
+        env="test",
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        runtime_profile="6gb_studio",
+        auth_disabled_in_tests=True,
+        admin_username="admin",
+        admin_password_hash=hash_password("TestPass!2026"),
+        session_secret="test-session-secret-0123456789abcdef",
+        min_free_disk_gib=0.01,
+        min_free_ram_mib=1,
+    )
+    container = build_container(settings)
+    runner = ModularPipelineRunner(container)
+    try:
+        spec = ProjectSpecV1(
+            project_meta=ProjectMeta(id="plate_bad_path", title="آزمون پلیت"),
+            beats=[
+                BeatSpec(
+                    id="b1",
+                    index=0,
+                    is_hook=True,
+                    display_text="تست",
+                    tts_text="تست.",
+                    visual_mode="video_plate",
+                    scene_type="kinetic_typo",
+                    scene_props={"video_plate_url": "../escape.mp4"},
+                )
+            ],
+        )
+        container.db.upsert_project(
+            project_id=spec.project_meta.id,
+            title=spec.project_meta.title,
+            status=spec.project_meta.status.value,
+            spec_json=json.dumps(spec.model_dump(mode="json"), ensure_ascii=False),
+        )
+        tts_calls = {"count": 0}
+
+        def _synth(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            import io
+            import wave
+
+            tts_calls["count"] += 1
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(48000)
+                wf.writeframes(b"\x01\x00" * 48000)
+            return {
+                "audio_bytes": buf.getvalue(),
+                "ext": "wav",
+                "credits_spent": 1,
+                "alignment": {
+                    "characters": list("تست"),
+                    "character_start_times_seconds": [0.0, 0.2, 0.4],
+                    "character_end_times_seconds": [0.2, 0.4, 0.8],
+                },
+            }
+
+        with pytest.raises(PipelineExecutionError) as exc_info:
+            await runner.run(
+                "plate_bad_path",
+                PipelineRunOptions(dry_run=True, require_hero_approval=False),
+                synthesizer=_synth,
+            )
+        assert exc_info.value.code == "media_validation_failed"
+        assert tts_calls["count"] == 0
+
+        # Non-string hud_anchors_json also rejected pre-TTS
+        spec_bad_anchor = ProjectSpecV1(
+            project_meta=ProjectMeta(id="plate_bad_anchor", title="آزمون لنگر"),
+            beats=[
+                BeatSpec(
+                    id="b1",
+                    index=0,
+                    is_hook=True,
+                    display_text="تست",
+                    tts_text="تست.",
+                    visual_mode="video_plate",
+                    scene_type="kinetic_typo",
+                    asset_refs=["plates/a.mp4"],
+                    scene_props={
+                        "video_plate_url": "plates/a.mp4",
+                        "hud_anchors_json": {"bad": 1},
+                    },
+                )
+            ],
+        )
+        container.db.upsert_project(
+            project_id=spec_bad_anchor.project_meta.id,
+            title=spec_bad_anchor.project_meta.title,
+            status=spec_bad_anchor.project_meta.status.value,
+            spec_json=json.dumps(spec_bad_anchor.model_dump(mode="json"), ensure_ascii=False),
+        )
+        with pytest.raises(PipelineExecutionError) as exc_anchor:
+            await runner.run(
+                "plate_bad_anchor",
+                PipelineRunOptions(dry_run=True, require_hero_approval=False),
+                synthesizer=_synth,
+            )
+        assert exc_anchor.value.code == "media_validation_failed"
+        assert tts_calls["count"] == 0
+
+        # Live execute_render=False AND execute_render=True with missing plate on disk ->
+        # fails pre-TTS with video_plate_invalid (even if FFmpeg/Chrome healthcheck would fail)
+        spec_missing = ProjectSpecV1(
+            project_meta=ProjectMeta(id="plate_missing_file", title="آزمون پلیت غایب"),
+            beats=[
+                BeatSpec(
+                    id="b1",
+                    index=0,
+                    is_hook=True,
+                    display_text="تست",
+                    tts_text="تست.",
+                    visual_mode="video_plate",
+                    scene_type="kinetic_typo",
+                    asset_refs=["plates/missing.mp4"],
+                    scene_props={"video_plate_url": "plates/missing.mp4"},
+                )
+            ],
+        )
+        container.db.upsert_project(
+            project_id=spec_missing.project_meta.id,
+            title=spec_missing.project_meta.title,
+            status=spec_missing.project_meta.status.value,
+            spec_json=json.dumps(spec_missing.model_dump(mode="json"), ensure_ascii=False),
+        )
+        for exec_flag in (False, True):
+            with pytest.raises(PipelineExecutionError) as exc_live:
+                await runner.run(
+                    "plate_missing_file",
+                    PipelineRunOptions(
+                        dry_run=False,
+                        execute_render=exec_flag,
+                        expected_max_credits=100,
+                        require_hero_approval=False,
+                    ),
+                    synthesizer=_synth,
+                )
+            assert exc_live.value.code == "video_plate_invalid"
+            assert tts_calls["count"] == 0
+
+        # Split-worker execute_render=False with hud_mode="cdp_transparent" does NOT fail locally
+        # without Chrome (passes pre-TTS runtime check when asset exists).
+        from persiancraft.providers.render.cdp_ffmpeg import validate_video_plate_beats
+
+        (settings.resolved_assets_dir() / "plates").mkdir(parents=True, exist_ok=True)
+        (settings.resolved_assets_dir() / "plates" / "valid_split.mp4").write_bytes(b"MP4DATA")
+        _s, _o, split_hud = validate_video_plate_beats(
+            [
+                {
+                    "id": "b1",
+                    "visual_mode": "video_plate",
+                    "target_duration_ms": 1500,
+                    "scene_props": {
+                        "video_plate_url": "plates/valid_split.mp4",
+                        "hud_mode": "cdp_transparent",
+                    },
+                }
+            ],
+            assets_root=settings.resolved_assets_dir(),
+            require_local_hud_runtime=False,
+        )
+        assert split_hud == "cdp_transparent"
+    finally:
+        await container.aclose()
+
+
+def test_video_plate_cumulative_frame_accounting_zero_drift(tmp_path: Path) -> None:
+    """Cumulative frame accounting eliminates rounding drift across fractional beat durations."""
+    from persiancraft.providers.render.cdp_ffmpeg import build_video_plate_ffmpeg_args
+
+    plate = tmp_path / "p.mp4"
+    plate.write_bytes(b"MP4")
+    # At 30fps: naive round(1010*0.03)=30, round(1010*0.03)=30, round(980*0.03)=29 -> 89 frames!
+    # Cumulative: cum=[1010,2020,3000] -> target=[30,61,90] -> seg_frames=[30,31,29] -> 90 exact!
+    args = build_video_plate_ffmpeg_args(
+        [
+            {"path": plate, "duration_ms": 1010, "in_ms": 0, "out_ms": None, "loop": True},
+            {"path": plate, "duration_ms": 1010, "in_ms": 0, "out_ms": None, "loop": True},
+            {"path": plate, "duration_ms": 980, "in_ms": 0, "out_ms": None, "loop": True},
+        ],
+        tmp_path / "out.mp4",
+        width=540,
+        height=960,
+        fps=30,
+    )
+    joined = " ".join(args)
+    assert "fps=30,trim=end_frame=30,setpts=PTS-STARTPTS[vseg0]" in joined
+    assert "fps=30,trim=end_frame=31,setpts=PTS-STARTPTS[vseg1]" in joined
+    assert "fps=30,trim=end_frame=29,setpts=PTS-STARTPTS[vseg2]" in joined
+
+
+def test_cdp_transparent_filters_system_rtl_captions_when_ass_present(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When ASS burns captions, cdp_transparent bundle strips system_rtl_captions."""
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    plate_file = assets / "plates" / "b1.mp4"
+    plate_file.write_bytes(b"MP4")
+    out_mp4 = tmp_path / "render" / "final.mp4"
+
+    monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        cdp_ffmpeg,
+        "_installed_package_version",
+        lambda name: "144.1" if name == "skia-python" else None,
+    )
+    monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: Path("/usr/bin/chrome"))
+    monkeypatch.setattr(
+        cdp_ffmpeg.Chrome158CdpFfmpegBackend,
+        "_resolve_cdp_pipe_script",
+        staticmethod(lambda: CDP_PIPE_MJS),
+    )
+
+    seen_cdp_bundles: list[dict[str, Any]] = []
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str]) -> None:
+            self.returncode = 0
+            self.stdout = None
+            self.stderr = None
+            self.stdin = None
+            if "--transparent" in cmd:
+                b_idx = cmd.index("--bundle") + 1
+                seen_cdp_bundles.append(json.loads(Path(cmd[b_idx]).read_text(encoding="utf-8")))
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeProc:
+        if "-o" not in cmd and str(out_mp4) in cmd:
+            out_mp4.parent.mkdir(parents=True, exist_ok=True)
+            out_mp4.write_bytes(b"FAKE_MP4")
+        return _FakeProc(cmd)
+
+    monkeypatch.setattr(cdp_ffmpeg.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(
+        cdp_ffmpeg.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="1.500\n", stderr=""),
+    )
+
+    client = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+    bundle = {
+        "canvas": {"width": 540, "height": 960, "fps": 30},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 1500,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/b1.mp4",
+                    "hud_mode": "cdp_transparent",
+                },
+            }
+        ],
+        "composition_graph": {
+            "layers": [
+                {"id": "system_rtl_captions", "enabled": True},
+                {"id": "hud_overlay", "enabled": True},
+            ]
+        },
+        "word_timeline": {"words": [{"word": "سلام", "start_ms": 0, "end_ms": 500}]},
+    }
+    client.execute_video_plate_render(bundle, out_mp4, assets_root=assets)
+    assert len(seen_cdp_bundles) == 1
+    layer_ids = [ly["id"] for ly in seen_cdp_bundles[0]["composition_graph"]["layers"]]
+    assert layer_ids == ["hud_overlay"]
+    orig_bundle = json.loads((out_mp4.parent / "render_bundle.json").read_text(encoding="utf-8"))
+    assert [ly["id"] for ly in orig_bundle["composition_graph"]["layers"]] == [
+        "system_rtl_captions",
+        "hud_overlay",
+    ]
+
+
+def test_skia_pipe_inline_hud_anchors_default_to_beat_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Inline beat scene_props.hud_anchors inherit beat start_ms/end_ms when missing."""
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    (assets / "plates" / "b1.mp4").write_bytes(b"MP4")
+    out_mp4 = tmp_path / "render" / "skia.mp4"
+
+    monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        cdp_ffmpeg,
+        "_installed_package_version",
+        lambda name: "144.1" if name == "skia-python" else None,
+    )
+
+    captured_anchors: list[dict[str, Any]] = []
+
+    def _fake_stream(
+        _stdin: Any,
+        *,
+        hud_anchors: list[dict[str, Any]] | None = None,
+        **_kwargs: Any,
+    ) -> int:
+        if hud_anchors:
+            captured_anchors.extend(hud_anchors)
+        return 1
+
+    monkeypatch.setattr(cdp_ffmpeg, "_stream_skia_hud_frames", _fake_stream)
+
+    class _FakeProc:
+        returncode = 0
+        stdin = None
+        stderr = None
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+    def _fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeProc:
+        if str(out_mp4) in cmd:
+            out_mp4.parent.mkdir(parents=True, exist_ok=True)
+            out_mp4.write_bytes(b"FAKE_MP4")
+        return _FakeProc()
+
+    monkeypatch.setattr(cdp_ffmpeg.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(
+        cdp_ffmpeg.subprocess,
+        "run",
+        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="2.500\n", stderr=""),
+    )
+
+    client = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+    bundle = {
+        "canvas": {"width": 540, "height": 960, "fps": 30},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/b1.mp4",
+                    "hud_mode": "skia_pipe",
+                    "hud_anchors": [{"x_px": 100, "y_px": 200}],
+                },
+            },
+            {
+                "id": "b2",
+                "start_ms": 1000,
+                "end_ms": 2500,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/b1.mp4",
+                    "hud_mode": "skia_pipe",
+                    "hud_anchors": [
+                        {"x_px": 300, "y_px": 400},
+                        {"x_px": 350, "y_px": 450, "start_ms": 1200, "end_ms": 1800},
+                    ],
+                },
+            },
+        ],
+    }
+    client.execute_video_plate_render(bundle, out_mp4, assets_root=assets)
+    assert captured_anchors == [
+        {"x_px": 100, "y_px": 200, "start_ms": 0, "end_ms": 1000},
+        {"x_px": 300, "y_px": 400, "start_ms": 1000, "end_ms": 2500},
+        {"x_px": 350, "y_px": 450, "start_ms": 1200, "end_ms": 1800},
+    ]

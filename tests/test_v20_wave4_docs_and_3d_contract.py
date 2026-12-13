@@ -159,18 +159,18 @@ def test_readme_documents_all_mcp_tools_and_pyproject_entrypoints() -> None:
 def test_readme_documents_all_genre_capsules_and_style_packs() -> None:
     readme_text = README_PATH.read_text(encoding="utf-8")
 
-    # Dynamic check against config/genre_capsules/*.json (5 capsules)
+    # Dynamic check against config/genre_capsules/*.json (6 capsules)
     capsule_files = sorted((REPO_ROOT / "config" / "genre_capsules").glob("*.json"))
-    assert len(capsule_files) == 5
+    assert len(capsule_files) == 6
     disk_capsule_ids = {json.loads(p.read_text(encoding="utf-8"))["id"] for p in capsule_files}
     loaded_capsule_ids = {item["id"] for item in list_genre_capsules(REPO_ROOT / "config")}
     assert disk_capsule_ids == loaded_capsule_ids
     for capsule_id in sorted(disk_capsule_ids):
         assert capsule_id in readme_text, f"Genre capsule {capsule_id!r} missing from README.md"
 
-    # Dynamic check against config/style_packs/*.json (8 style packs)
+    # Dynamic check against config/style_packs/*.json (9 style packs)
     style_files = sorted((REPO_ROOT / "config" / "style_packs").glob("*.json"))
-    assert len(style_files) == 8
+    assert len(style_files) == 9
     disk_style_ids = {json.loads(p.read_text(encoding="utf-8"))["id"] for p in style_files}
     loaded_style_ids = {item["id"] for item in list_theme_packs(REPO_ROOT / "config")}
     assert disk_style_ids == loaded_style_ids

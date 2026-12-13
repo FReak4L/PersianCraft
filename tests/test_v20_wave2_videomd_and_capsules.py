@@ -47,8 +47,9 @@ from persiancraft.providers.director.adapters import MAX_VIDEO_MD_BEATS, MAX_VID
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = REPO_ROOT / "config"
 
-EXPECTED_5_CAPSULES = [
+EXPECTED_6_CAPSULES = [
     "comic_story",
+    "cutaway_explainer",
     "editorial_news",
     "finance_data",
     "persian_explainer",
@@ -61,11 +62,11 @@ EXPECTED_5_CAPSULES = [
 # ---------------------------------------------------------------------------
 
 
-def test_all_five_curated_genre_capsules_validate_against_real_configs() -> None:
+def test_all_six_curated_genre_capsules_validate_against_real_configs() -> None:
     summaries = list_genre_capsules(CONFIG_DIR)
     ids = [item["id"] for item in summaries]
-    assert ids == EXPECTED_5_CAPSULES
-    assert len(summaries) == 5
+    assert ids == EXPECTED_6_CAPSULES
+    assert len(summaries) == 6
 
     safe_zones = load_safe_zones(CONFIG_DIR / "safe_zones.json")
     raw_safe_zones = json.loads((CONFIG_DIR / "safe_zones.json").read_text(encoding="utf-8"))

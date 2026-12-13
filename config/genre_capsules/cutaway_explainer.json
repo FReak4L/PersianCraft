@@ -1,0 +1,42 @@
+{
+  "id": "cutaway_explainer",
+  "name": "Mechanical & Engineering Cutaway Explainer",
+  "description": "Data-driven cutaway explainer combining cel-shaded 3D video plates, RTL ASS captions, HUD callouts, and causal mechanism storytelling",
+  "default_lang": "fa",
+  "default_aspect_ratio": "9:16",
+  "default_format_profile": "shorts",
+  "default_safe_zone_profile": "triple_safe",
+  "default_style_pack_id": "cutaway_studio",
+  "default_tone_id": "conversational_tehrani",
+  "default_scene_type": "kinetic_typo",
+  "recommended_scene_types": [
+    "kinetic_typo",
+    "data_kpi_chart",
+    "split_compare",
+    "whiteboard_stroke",
+    "photo_kenburns"
+  ],
+  "default_transition_in": "cut",
+  "default_transition_ms": 0,
+  "require_hero_approval": true,
+  "beat_structure_hints": [
+    "myth_bust_hook",
+    "anatomy_cutaway",
+    "energy_trigger",
+    "force_metric",
+    "mechanism_cycle",
+    "reset_loop"
+  ],
+  "default_beat_duration_ms": 2500,
+  "extensions": {
+    "target_platforms": ["youtube_shorts", "instagram_reels", "tiktok"],
+    "archetype_library": {
+      "myth_bust_hook": "Cognitive-conflict opener challenging a common misconception",
+      "anatomy_cutaway": "Sliced cross-section reveal labeling core sub-assemblies",
+      "energy_trigger": "Impulse or ignition event paired with synchronized foley cue",
+      "force_metric": "SI metric readout paired with an everyday physical analogy",
+      "mechanism_cycle": "Causal But / So / Therefore slow-motion sequence",
+      "reset_loop": "Seamless return to resting state closing the narrative loop"
+    }
+  }
+}

@@ -15,7 +15,7 @@ import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -423,6 +423,9 @@ function findPlaywrightChromeInDir(cacheBaseDir) {
 export function resolveChromeExecutable() {
   if (process.env.PERSIANCRAFT_CHROME_BIN && process.env.PERSIANCRAFT_CHROME_BIN.trim()) {
     return process.env.PERSIANCRAFT_CHROME_BIN.trim();
+  }
+  if (process.env.CHROME_PATH && process.env.CHROME_PATH.trim()) {
+    return process.env.CHROME_PATH.trim();
   }
   if (process.env.CHROME_BIN && process.env.CHROME_BIN.trim()) {
     return process.env.CHROME_BIN.trim();
@@ -1432,6 +1435,8 @@ export function parseCliArgs(argv) {
   let bundlePath = "";
   let outputPath = "";
   let dryRun = false;
+  let transparent = false;
+  let explicitFrameFormat = false;
   let port = 0;
   let profile = "6gb_studio";
   let audioOverride = null;
@@ -1451,6 +1456,8 @@ export function parseCliArgs(argv) {
       outputPath = argv[++i];
     } else if (arg === "--dry-run") {
       dryRun = true;
+    } else if (arg === "--transparent") {
+      transparent = true;
     } else if (arg === "--port" && i + 1 < argv.length) {
       port = Number(argv[++i]);
     } else if (arg === "--profile" && i + 1 < argv.length) {
@@ -1462,6 +1469,7 @@ export function parseCliArgs(argv) {
     } else if (arg === "--audio-copy-verified") {
       audioCopyVerified = true;
     } else if (arg === "--frame-format" && i + 1 < argv.length) {
+      explicitFrameFormat = true;
       rawFrameFormat = argv[++i];
     } else if (arg === "--jpeg-quality" && i + 1 < argv.length) {
       rawJpegQuality = argv[++i];
@@ -1489,6 +1497,22 @@ export function parseCliArgs(argv) {
     throw new Error("Cannot combine --preview-frames and --contact-sheet in the same invocation");
   }
 
+  if (transparent && explicitFrameFormat && resolveFrameFormat(rawFrameFormat) === "jpeg") {
+    throw new Error(
+      "Cannot combine --transparent with --frame-format jpeg (JPEG does not support alpha)",
+    );
+  }
+  if (transparent && !explicitFrameFormat) {
+    rawFrameFormat = "png";
+  }
+  if (transparent && rawPreviewFrames !== null) {
+    const outExt = path.extname(outputPath).toLowerCase();
+    if (outExt === ".jpg" || outExt === ".jpeg") {
+      throw new Error(
+        "Cannot combine --transparent with JPEG preview output (JPEG does not support alpha)",
+      );
+    }
+  }
   const frameFormat = resolveFrameFormat(rawFrameFormat);
   const jpegQuality = resolveJpegQuality(rawJpegQuality);
   const preset = resolveX264Preset(profile, rawPreset);
@@ -1499,6 +1523,7 @@ export function parseCliArgs(argv) {
     bundlePath,
     outputPath,
     dryRun,
+    transparent,
     port,
     profile,
     audioOverride,
@@ -1614,44 +1639,102 @@ export async function terminateChildProcess(proc, { processGroup = false, graceM
 export async function runCli(argv = process.argv.slice(2)) {
   const cli = parseCliArgs(argv);
   const absBundlePath = path.resolve(cli.bundlePath);
+  const absOutputPath = cli.outputPath === "-" ? "-" : path.resolve(cli.outputPath);
+  const absAudioOverride = cli.audioOverride ? path.resolve(cli.audioOverride) : null;
+  const rawAssetsRoot = cli.assetsRoot || process.env.PERSIANCRAFT_ASSETS_ROOT || "";
+  const absAssetsRoot = rawAssetsRoot ? path.resolve(rawAssetsRoot) : null;
   const rawJson = JSON.parse(fs.readFileSync(absBundlePath, "utf8"));
-  const validated = validateBundle(rawJson, { assetsRoot: cli.assetsRoot || undefined });
-  const effectiveAudio =
-    cli.audioOverride !== null && cli.audioOverride !== undefined
-      ? cli.audioOverride
-      : validated.audioPath;
-
-  const chromeBin = resolveChromeExecutable();
-  const effectivePort = cli.port > 0 ? cli.port : 18765;
   const mode = cli.previewFrames
     ? "preview_frames"
     : cli.contactSheet
       ? "contact_sheet"
-      : "video";
+      : cli.transparent && absOutputPath === "-"
+        ? "transparent_pipe"
+        : "video";
+
+  if (
+    !cli.transparent &&
+    !cli.dryRun &&
+    mode === "video" &&
+    rawJson?.render_backend === "video_plate"
+  ) {
+    const venvPy = path.resolve(RENDERER_ROOT, "..", ".venv", "bin", "python");
+    const pyBin = process.env.PERSIANCRAFT_PYTHON || (fs.existsSync(venvPy) ? venvPy : "python3");
+    const pyArgs = [
+      "-m",
+      "persiancraft.providers.render.cdp_ffmpeg",
+      "--bundle",
+      absBundlePath,
+      "--output",
+      absOutputPath,
+      "--profile",
+      cli.profile,
+    ];
+    if (absAudioOverride) {
+      pyArgs.push("--audio", absAudioOverride);
+    }
+    if (absAssetsRoot) {
+      pyArgs.push("--assets-root", absAssetsRoot);
+    }
+    if (cli.audioCopyVerified) {
+      pyArgs.push("--audio-copy-verified");
+    }
+    if (cli.preset) {
+      pyArgs.push("--preset", cli.preset);
+    }
+    const res = spawnSync(pyBin, pyArgs, {
+      shell: false,
+      cwd: path.resolve(RENDERER_ROOT, ".."),
+      stdio: "inherit",
+    });
+    if (res.error) {
+      throw res.error;
+    }
+    if (res.status !== 0) {
+      throw new Error(`python video_plate renderer exited with code ${res.status}`);
+    }
+    return {
+      dry_run: false,
+      diskless: true,
+      mode: "video_plate",
+      output_path: absOutputPath,
+    };
+  }
+
+  const validated = validateBundle(rawJson, { assetsRoot: absAssetsRoot || undefined });
+  const effectiveAudio =
+    absAudioOverride !== null && absAudioOverride !== undefined
+      ? absAudioOverride
+      : validated.audioPath;
+
+  const chromeBin = resolveChromeExecutable();
+  const effectivePort = cli.port > 0 ? cli.port : 18765;
   const chromeFlags = buildChromeFlags(effectivePort, {
     width: validated.width,
     height: validated.height,
   });
   const ffmpegArgs =
-    mode === "contact_sheet" && cli.contactSheet
-      ? buildContactSheetFfmpegArgs({
-          cols: cli.contactSheet.cols,
-          rows: cli.contactSheet.rows,
-          sourceWidth: validated.width,
-          frameFormat: cli.frameFormat,
-          outputPath: cli.outputPath,
-        })
-      : buildFfmpegArgs({
-          width: validated.width,
-          height: validated.height,
-          fps: validated.fps,
-          audioPath: effectiveAudio,
-          outputPath: cli.outputPath,
-          profile: cli.profile,
-          audioCopyVerified: cli.audioCopyVerified,
-          frameFormat: cli.frameFormat,
-          preset: cli.preset,
-        });
+    mode === "transparent_pipe"
+      ? []
+      : mode === "contact_sheet" && cli.contactSheet
+        ? buildContactSheetFfmpegArgs({
+            cols: cli.contactSheet.cols,
+            rows: cli.contactSheet.rows,
+            sourceWidth: validated.width,
+            frameFormat: cli.frameFormat,
+            outputPath: cli.outputPath,
+          })
+        : buildFfmpegArgs({
+            width: validated.width,
+            height: validated.height,
+            fps: validated.fps,
+            audioPath: effectiveAudio,
+            outputPath: cli.outputPath,
+            profile: cli.profile,
+            audioCopyVerified: cli.audioCopyVerified,
+            frameFormat: cli.frameFormat,
+            preset: cli.preset,
+          });
 
   if (cli.dryRun) {
     const report = {
@@ -1676,7 +1759,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       preset: cli.preset,
       chrome_bin: chromeBin,
       chrome_flags: chromeFlags,
-      ffmpeg_args: mode === "preview_frames" ? [] : ["ffmpeg", ...ffmpegArgs],
+      ffmpeg_args: mode === "preview_frames" || mode === "transparent_pipe" ? [] : ["ffmpeg", ...ffmpegArgs],
       ...(cli.previewFrames ? { preview_frames: cli.previewFrames } : {}),
       ...(cli.contactSheet
         ? {
@@ -1711,7 +1794,9 @@ export async function runCli(argv = process.argv.slice(2)) {
     userDataDir: chromeUserDataDir,
     noSandbox: autoNoSandbox,
   });
-  const stageUrl = `http://127.0.0.1:${stageServer.port}/templates/stage.html`;
+  const stageUrl = `http://127.0.0.1:${stageServer.port}/templates/stage.html${
+    cli.transparent ? "?transparent=1" : ""
+  }`;
 
   let chromeProc = null;
   let ffmpegProc = null;
@@ -1783,6 +1868,14 @@ export async function runCli(argv = process.argv.slice(2)) {
       deviceScaleFactor: 1,
       mobile: false,
     });
+    if (cli.transparent) {
+      await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+        source: "window.__SC_TRANSPARENT_HUD__ = true;",
+      });
+      await cdp.send("Emulation.setDefaultBackgroundColorOverride", {
+        color: { r: 0, g: 0, b: 0, a: 0 },
+      });
+    }
     const captureState = { useBeginFrame: true };
     try {
       await cdp.send("HeadlessExperimental.enable");
@@ -1820,6 +1913,13 @@ export async function runCli(argv = process.argv.slice(2)) {
       `window.__PERSIANCRAFT_LOAD__(${bundleJsonLiteral})`,
       "__PERSIANCRAFT_LOAD__",
     );
+    if (cli.transparent) {
+      await runStageExpression(
+        cdp,
+        'window.__SC_TRANSPARENT_HUD__ = true; document.documentElement.style.background = "transparent"; document.body.style.background = "transparent";',
+        "set transparent stage background",
+      );
+    }
 
     const frameIntervalMs = 1000 / validated.fps;
     const baseTicksMs = Date.now();
@@ -1876,6 +1976,39 @@ export async function runCli(argv = process.argv.slice(2)) {
       };
       process.stdout.write(`${JSON.stringify(result)}\n`);
       return result;
+    }
+
+    if (mode === "transparent_pipe") {
+      const screenshotSpec = buildBeginFrameScreenshotSpec("png", cli.jpegQuality);
+      const stdoutState = attachFfmpegStdinGuard(process.stdout);
+      for (let frameIdx = 0; frameIdx < validated.frameCount; frameIdx += 1) {
+        const timeMs = Number((frameIdx * frameIntervalMs).toFixed(3));
+        await runStageExpression(
+          cdp,
+          `window.__PERSIANCRAFT_SEEK__(${timeMs})`,
+          `__PERSIANCRAFT_SEEK__(${timeMs})`,
+        );
+        const frameBuffer = await captureStageFrame(cdp, captureState, {
+          frameTimeTicks: baseTicksMs + timeMs,
+          interval: frameIntervalMs,
+          screenshotSpec,
+          width: validated.width,
+          height: validated.height,
+          label: `transparent frame ${frameIdx}`,
+        });
+        await writeFrameToFfmpeg(process.stdout, frameBuffer, stdoutState);
+      }
+      const pipeResult = {
+        dry_run: false,
+        diskless: true,
+        mode: "transparent_pipe",
+        output_path: "-",
+        frame_count: validated.frameCount,
+        fps: validated.fps,
+        frame_format: "png",
+      };
+      process.stderr.write(`${JSON.stringify(pipeResult)}\n`);
+      return pipeResult;
     }
 
     // Ensure output parent directory exists before FFmpeg spawn

@@ -49,7 +49,7 @@ Each bullet is `- key: value`. Only these keys exist:
 | `tts` (`tts_text`) | narration; may hold eleven_v3 audio tags like `[excited]` | same as display |
 | `duration_ms` (`target_duration_ms`) | integer 400–30000 | capsule default (2500) |
 | `scene_type` | `blueprint_puppet` · `code_walkthrough` · `comic_drama` · `data_kpi_chart` · `depth_cutout` · `kinetic_typo` · `photo_kenburns` · `product_showcase` · `split_compare` · `whiteboard_stroke` | capsule default |
-| `visual_mode` | `vector_motion` · `hero_art` · `real_photo` · `user_upload` | `vector_motion` |
+| `visual_mode` | `vector_motion` · `hero_art` · `real_photo` · `user_upload` · `video_plate` | `vector_motion` |
 | `transition_in` | `cut` · `crossfade` · `slide_rtl` · `zoom_through` · `wipe` | capsule default |
 | `transition_ms` | integer 0–1200 | 0 for `cut` |
 | `tone_tag` | beat tone label (preset id recommended; non-presets warn in lint) | none |
@@ -223,4 +223,28 @@ aspect_ratio: 9:16
 ## Beat b3
 - display: همین حالا سفارش بده
 - tts: همین حالا سفارش بده.
+```
+
+### cutaway_explainer
+
+```video-md
+---
+id: steam_valve_cutaway
+title: سوپاپ بخار چطور کار می‌کند؟
+capsule: cutaway_explainer
+aspect_ratio: 9:16
+---
+## Beat b1 [hook]
+- display: این فقط یک قطعه فلزی ساده نیست
+- tts: خیلی‌ها فکر می‌کنند این فقط یک قطعه فلزی ساده است.
+
+## Beat b2
+- scene_type: data_kpi_chart
+- display: فشار دیگ به ۲۵۰ بار می‌رسد
+- tts: وقتی بخار داغ جمع می‌شود، فشار داخل محفظه به دویست و پنجاه بار می‌رسد.
+- scene_props: {"chart_type": "kpi_counter", "value": 250, "suffix": " بار", "headline": "فشار بحرانی"}
+
+## Beat b3
+- display: فنر دقیق سر بزنگاه مسیر را باز می‌کند
+- tts: پس فنر داخلی در کسری از ثانیه عقب می‌نشیند و مسیر ایمن را باز می‌کند.
 ```

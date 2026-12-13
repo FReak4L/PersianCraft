@@ -49,9 +49,10 @@ from persiancraft.providers.overlays.builtin_layers import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = REPO_ROOT / "config"
 
-EXPECTED_8_THEMES = [
+EXPECTED_9_THEMES = [
     "blueprint_puppet",
     "cutaway",
+    "cutaway_studio",
     "editorial_noir_gold",
     "fintech_terminal",
     "manhwa_ink_comic",
@@ -324,11 +325,11 @@ def test_beat_spec_backward_compat_and_polymorphic_scene_fields() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_list_and_load_all_8_starter_theme_packs() -> None:
+def test_list_and_load_all_9_starter_theme_packs() -> None:
     packs = list_theme_packs(CONFIG_DIR)
     ids = [p["id"] for p in packs]
-    assert ids == EXPECTED_8_THEMES
-    assert len(packs) == 8
+    assert ids == EXPECTED_9_THEMES
+    assert len(packs) == 9
 
     for pack in packs:
         assert pack["schema_version"] == "2.0"
@@ -356,6 +357,7 @@ def test_list_and_load_all_8_starter_theme_packs() -> None:
     v2_ids = {p["id"] for p in packs if p["source_schema_version"] == "2.0"}
     assert v1_ids == {"blueprint_puppet", "cutaway", "retro_desk"}
     assert v2_ids == {
+        "cutaway_studio",
         "editorial_noir_gold",
         "fintech_terminal",
         "manhwa_ink_comic",

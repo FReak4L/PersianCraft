@@ -92,10 +92,10 @@ def test_plugins_catalog_auth_and_payload_contract(tmp_path: Path) -> None:
         assert r_cat.status_code == 200
         body = r_cat.json()
 
-        # 8 ThemePackV2 themes with palettes & css_vars
+        # 9 ThemePackV2 themes with palettes & css_vars
         themes = body["themes"]
         assert isinstance(themes, list)
-        assert len(themes) == 8
+        assert len(themes) == 9
         for pack in themes:
             assert "palette" in pack
             assert "css_vars" in pack
@@ -103,10 +103,10 @@ def test_plugins_catalog_auth_and_payload_contract(tmp_path: Path) -> None:
             assert "--sc-primary" in pack["css_vars"]
             assert "--sc-accent" in pack["css_vars"]
 
-        # 5 Genre Capsules
+        # 6 Genre Capsules
         capsules = body["capsules"]
         assert isinstance(capsules, list)
-        assert len(capsules) == 5
+        assert len(capsules) == 6
 
         # Dynamically reflects REGISTERED_SCENE_TYPES (>= 7)
         scenes = body["scenes"]
