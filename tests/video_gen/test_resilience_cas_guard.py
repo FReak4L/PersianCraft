@@ -1705,3 +1705,216 @@ def test_pr47_r2_a_legacy_v2_billed_duration_migration_guard(tmp_path: Path) -> 
     assert status_5s == "migrated_v2"
     assert migrated_5s is not None and migrated_5s.read_bytes() == clip_5s.read_bytes()
     assert (cas.read_metadata(w4_5s_key) or {}).get("billed_duration_sec") == 5.0
+
+
+def test_pr47_r3_a_normalized_plate_digest_verification_and_replacement(tmp_path: Path) -> None:
+    """R3 MAJOR #9: Same-size corrupted normalized blob misses PASS lookup and is replaceable."""
+    import hashlib
+
+    cas = VideoContentAddressableStore(tmp_path / "cas_r3a_norm_digest")
+    norm_k = compute_normalized_plate_key(
+        "d" * 64, width=1080, height=1920, fps=30, frame_count=150
+    )
+
+    bytes_v1 = valid_mp4_bytes() + b"\x10" * 256
+    sha_v1 = hashlib.sha256(bytes_v1).hexdigest()
+    src_v1 = tmp_path / "norm_v1.mp4"
+    src_v1.write_bytes(bytes_v1)
+    receipt_v1 = {
+        "verdict": "PASS",
+        "artifact": {"path": str(src_v1), "sha256": sha_v1, "bytes": len(bytes_v1)},
+    }
+
+    stored_v1 = cas.put_normalized_plate(norm_k, src_v1, receipt_v1, precomputed_sha256=sha_v1)
+    hit_ok = cas.lookup_normalized_plate(norm_k)
+    assert hit_ok is not None and hit_ok[0] == stored_v1 and hit_ok[1] == receipt_v1
+
+    # Corrupt cached normalized blob in-place WITHOUT changing byte size (flip last byte)
+    corrupted_bytes = bytes_v1[:-1] + bytes([bytes_v1[-1] ^ 0xFF])
+    assert len(corrupted_bytes) == len(bytes_v1)
+    os.chmod(stored_v1, 0o600)
+    stored_v1.write_bytes(corrupted_bytes)
+    os.chmod(stored_v1, 0o444)
+
+    # Default digest-verified lookup MUST fail closed (return None), not return stale PASS receipt
+    assert cas.lookup_normalized_plate(norm_k) is None
+    # Explicit verify_qa_digest=False still allows non-QA callers to inspect the entry
+    assert cas.lookup_normalized_plate(norm_k, verify_qa_digest=False) is not None
+
+    # Putting a fresh valid plate automatically replaces the corrupted entry (even overwrite=False)
+    bytes_v2 = valid_mp4_bytes() + b"\x20" * 256
+    sha_v2 = hashlib.sha256(bytes_v2).hexdigest()
+    src_v2 = tmp_path / "norm_v2.mp4"
+    src_v2.write_bytes(bytes_v2)
+    receipt_v2 = {
+        "verdict": "PASS",
+        "artifact": {"path": str(src_v2), "sha256": sha_v2, "bytes": len(bytes_v2)},
+    }
+    stored_v2 = cas.put_normalized_plate(norm_k, src_v2, receipt_v2, precomputed_sha256=sha_v2)
+    assert stored_v2 != stored_v1
+    hit_v2 = cas.lookup_normalized_plate(norm_k)
+    assert hit_v2 is not None and hit_v2[0] == stored_v2 and hit_v2[1] == receipt_v2
+    assert hit_v2[0].read_bytes() == bytes_v2
+
+    # Explicit overwrite=True also replaces an existing valid entry cleanly
+    bytes_v3 = valid_mp4_bytes() + b"\x30" * 256
+    sha_v3 = hashlib.sha256(bytes_v3).hexdigest()
+    src_v3 = tmp_path / "norm_v3.mp4"
+    src_v3.write_bytes(bytes_v3)
+    receipt_v3 = {
+        "verdict": "PASS",
+        "artifact": {"path": str(src_v3), "sha256": sha_v3, "bytes": len(bytes_v3)},
+    }
+    stored_v3 = cas.put_normalized_plate(
+        norm_k, src_v3, receipt_v3, precomputed_sha256=sha_v3, overwrite=True
+    )
+    assert stored_v3 != stored_v2
+    hit_v3 = cas.lookup_normalized_plate(norm_k)
+    assert hit_v3 is not None and hit_v3[0] == stored_v3 and hit_v3[1] == receipt_v3
+
+    # Malformed non-64-hex sha256 in a PASS receipt also fails closed
+    bad_norm_k = compute_normalized_plate_key(
+        "e" * 64, width=1080, height=1920, fps=30, frame_count=150
+    )
+    cas.put_normalized_plate(
+        bad_norm_k,
+        src_v3,
+        {"verdict": "PASS", "artifact": {"sha256": "not-a-valid-sha256"}},
+    )
+    assert cas.lookup_normalized_plate(bad_norm_k) is None
+
+
+def test_pr47_r3_a_overflow_duration_and_seed_safe_v2_reuse(tmp_path: Path) -> None:
+    """R3 Minor #10 & MAJOR #11: Reject overflowing durations; never migrate mismatched seeds."""
+    from persiancraft.providers.video_gen.cas import (
+        build_video_cas_input_fingerprint,
+        compute_legacy_video_cas_key_v2,
+    )
+
+    cas = VideoContentAddressableStore(tmp_path / "cas_r3a_seed_overflow")
+    clip_old = tmp_path / "clip_old.mp4"
+    clip_old.write_bytes(valid_mp4_bytes() + b"\x61" * 128)
+
+    # 1. R3 Minor #10: JSON integer >= 10**309 overflows float() -> treated as incompatible miss
+    req_ov = VideoGenRequest(prompt="overflow duration sidecar", mode="t2v", duration_sec=5.0)
+    k_ov_w4, _ = compute_video_cas_key(
+        provider="higgsfield",
+        model_id="higgsfield-dop-standard",
+        req=req_ov,
+        billed_duration_sec=5.0,
+    )
+    k_ov_w3, _ = compute_legacy_video_cas_key_v2(
+        provider="higgsfield",
+        model_id="higgsfield-dop-standard",
+        req=req_ov,
+    )
+    for field_name in ("duration_sec", "billed_duration_sec"):
+        cas_ov = VideoContentAddressableStore(tmp_path / f"cas_ov_{field_name}")
+        cas_ov.put_file(k_ov_w3, clip_old, metadata={"provider": "higgsfield", field_name: 10**309})
+        p_ov, st_ov = cas_ov.lookup_or_migrate_v1(
+            k_ov_w4,
+            legacy_v2_key=k_ov_w3,
+            expected_v2_inputs=build_video_cas_input_fingerprint(req_ov),
+            expected_billed_duration_sec=5.0,
+            legacy_v2_duration_sec=5.0,
+        )
+        assert p_ov is None and st_ov == "miss"
+        assert cas_ov.lookup(k_ov_w4) is None
+
+    # 2. R3 MAJOR #11: WaveSpeed Wan 2.2 T2V omitted-seed clip has different derived seed in W4
+    #    vs W3 -> MUST return ("legacy_v2_hit") WITHOUT writing old-seed clip into new-seed key!
+    ws_model = "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast"
+    req_omitted = VideoGenRequest(
+        prompt="seed safe wavespeed t2v clip",
+        mode="t2v",
+        duration_sec=5.0,
+        width=1080,
+        height=1920,
+        fps=30,
+        seed=None,
+    )
+    w4_key, w4_seed = compute_video_cas_key(
+        provider="wavespeed",
+        model_id=ws_model,
+        req=req_omitted,
+        billed_duration_sec=5.0,
+    )
+    w3_key, w3_seed = compute_legacy_video_cas_key_v2(
+        provider="wavespeed",
+        model_id=ws_model,
+        req=req_omitted,
+    )
+    assert w3_key != w4_key
+    assert w3_seed != w4_seed
+
+    w3_stored = cas.put_file(
+        w3_key, clip_old, metadata={"provider": "wavespeed", "cas_key_version": 2}
+    )
+
+    # Omitted-seed request reuses Wave 3 clip at 0 credits as "legacy_v2_hit" without migrating
+    hit_path, hit_status = cas.lookup_or_migrate_v1(
+        w4_key,
+        legacy_v2_key=w3_key,
+        expected_v2_inputs=build_video_cas_input_fingerprint(req_omitted),
+        expected_billed_duration_sec=5.0,
+        legacy_v2_duration_sec=5.0,
+        expected_seed=w4_seed,
+        legacy_v2_seed=w3_seed,
+    )
+    assert hit_status == "legacy_v2_hit"
+    assert hit_path == w3_stored
+    assert cas.lookup(w4_key) is None  # new-seed key MUST NOT be polluted!
+
+    # Explicit request asking for w4_seed MUST MISS (not receive the w3_seed clip!)
+    req_explicit_w4 = req_omitted.model_copy(update={"seed": w4_seed})
+    exp_key, exp_seed = compute_video_cas_key(
+        provider="wavespeed",
+        model_id=ws_model,
+        req=req_explicit_w4,
+        billed_duration_sec=5.0,
+    )
+    exp_w3_key, exp_w3_seed = compute_legacy_video_cas_key_v2(
+        provider="wavespeed",
+        model_id=ws_model,
+        req=req_explicit_w4,
+    )
+    assert exp_key == w4_key and exp_seed == w4_seed
+    assert exp_w3_key != w3_key
+    exp_path, exp_status = cas.lookup_or_migrate_v1(
+        exp_key,
+        legacy_v2_key=exp_w3_key,
+        expected_v2_inputs=build_video_cas_input_fingerprint(req_explicit_w4),
+        expected_billed_duration_sec=5.0,
+        legacy_v2_duration_sec=5.0,
+        expected_seed=exp_seed,
+        legacy_v2_seed=exp_w3_seed,
+    )
+    assert exp_path is None and exp_status == "miss"
+
+    # When seeds DO agree (explicit seed=42), migration into w4_key proceeds as "migrated_v2"
+    req_same_seed = req_omitted.model_copy(update={"seed": 42})
+    same_w4_key, same_w4_seed = compute_video_cas_key(
+        provider="wavespeed",
+        model_id=ws_model,
+        req=req_same_seed,
+        billed_duration_sec=5.0,
+    )
+    same_w3_key, same_w3_seed = compute_legacy_video_cas_key_v2(
+        provider="wavespeed",
+        model_id=ws_model,
+        req=req_same_seed,
+    )
+    assert same_w4_seed == same_w3_seed == 42
+    assert same_w4_key != same_w3_key
+    cas.put_file(same_w3_key, clip_old, metadata={"provider": "wavespeed", "cas_key_version": 2})
+    mig_path, mig_status = cas.lookup_or_migrate_v1(
+        same_w4_key,
+        legacy_v2_key=same_w3_key,
+        expected_v2_inputs=build_video_cas_input_fingerprint(req_same_seed),
+        expected_billed_duration_sec=5.0,
+        legacy_v2_duration_sec=5.0,
+        expected_seed=same_w4_seed,
+        legacy_v2_seed=same_w3_seed,
+    )
+    assert mig_status == "migrated_v2"
+    assert mig_path is not None and cas.lookup(same_w4_key) == mig_path

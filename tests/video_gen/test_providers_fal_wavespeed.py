@@ -1724,3 +1724,104 @@ async def test_pr47_r2_a_fal_audio_live_pricing_overflow_and_wavespeed_keyframe_
         assert kf_fb["cost_usd"] == Decimal("0.003")
     finally:
         await c_ws.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr47_r3_a_wavespeed_keyframe_price_router_and_settlement_agree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 MAJOR #14: Router quote & WaveSpeed settlement share resolve_keyframe_cost_usd."""
+    from persiancraft.providers.video_gen.base import resolve_keyframe_cost_usd
+    from persiancraft.providers.video_gen.models import VideoProviderModelPricing
+
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws_r3a_kf_price_secret")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+
+    # extra.keyframe_model points to a pricing row with usd_flat="0.02" and is_keyframe_model=False
+    ws_cfg = cat.providers["wavespeed"].model_copy(
+        update={
+            "pricing": {
+                **cat.providers["wavespeed"].pricing,
+                "wavespeed-ai/flux-schnell": VideoProviderModelPricing(
+                    usd_per_second=Decimal("0"),
+                    usd_flat=Decimal("0.02"),
+                    supported_modes=[],
+                    is_keyframe_model=False,
+                ),
+            },
+            "extra": {
+                **cat.providers["wavespeed"].extra,
+                "keyframe_model": "wavespeed-ai/flux-schnell",
+                "keyframe_cost_usd": "0.003",
+            },
+        }
+    )
+    assert resolve_keyframe_cost_usd(ws_cfg, "wavespeed-ai/flux-schnell") == Decimal("0.02")
+
+    # Router quotes $0.02 keyframe + $0.10 (5s Wan 2.2 I2V) = $0.120000 (NOT $0.103000!)
+    routed = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="kf_i2v_pin",
+                request=VideoGenRequest(
+                    prompt="keyframe quote settlement alignment",
+                    mode="t2v",
+                    duration_sec=5.0,
+                    model_id="wavespeed-ai/wan-2.2/i2v-720p-ultra-fast",
+                ),
+            )
+        ],
+        policy=cat.routing_policy,
+        providers={"blender_local": cat.providers["blender_local"], "wavespeed": ws_cfg},
+        configured_providers={"wavespeed"},
+    )
+    assert len(routed) == 1
+    assert routed[0].assigned_provider == "wavespeed"
+    assert routed[0].keyframe_provider_id == "wavespeed"
+    assert routed[0].keyframe_model_id == "wavespeed-ai/flux-schnell"
+    assert routed[0].keyframe_cost_usd == Decimal("0.02")
+    assert routed[0].estimated_usd == Decimal("0.120000")
+
+    # WaveSpeed generate_keyframe settles at the exact same $0.02 cost
+    c_ws = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "completed",
+                        "outputs": ["https://cdn.wavespeed.ai/kf_r3a.png"],
+                    }
+                },
+            )
+        )
+    )
+    try:
+        ws_provider = WavespeedVideoProvider(ws_cfg, cfg, http_client=c_ws)
+        kf_res = await ws_provider.generate_keyframe("aligned keyframe", poll_interval_s=0.001)
+        assert kf_res["model_id"] == "wavespeed-ai/flux-schnell"
+        assert kf_res["cost_usd"] == routed[0].keyframe_cost_usd == Decimal("0.02")
+    finally:
+        await c_ws.aclose()
+
+    # Fallback precedence: row usd_flat=0 -> positive extra.keyframe_cost_usd -> default $0.003
+    ws_zero_row = ws_cfg.model_copy(
+        update={
+            "pricing": {
+                **ws_cfg.pricing,
+                "wavespeed-ai/flux-schnell": VideoProviderModelPricing(
+                    usd_per_second=Decimal("0"),
+                    usd_flat=Decimal("0"),
+                    supported_modes=[],
+                    is_keyframe_model=False,
+                ),
+            },
+            "extra": {**ws_cfg.extra, "keyframe_cost_usd": "0.007"},
+        }
+    )
+    assert resolve_keyframe_cost_usd(ws_zero_row, "wavespeed-ai/flux-schnell") == Decimal("0.007")
+    ws_bad_extra = ws_zero_row.model_copy(
+        update={"extra": {**ws_zero_row.extra, "keyframe_cost_usd": "0"}}
+    )
+    assert resolve_keyframe_cost_usd(ws_bad_extra, "wavespeed-ai/flux-schnell") == Decimal("0.003")

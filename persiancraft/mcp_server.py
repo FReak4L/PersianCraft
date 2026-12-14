@@ -473,25 +473,43 @@ class PersianCraftMcpToolset:
                 details={**extra, "ref_kind": exc.ref_kind, "ref_id": exc.ref_id},
             )
         if isinstance(exc, KillSwitchActiveError):
+            raw_spent = getattr(exc, "run_credits_spent", 0)
+            spent = (
+                int(raw_spent)
+                if isinstance(raw_spent, int) and not isinstance(raw_spent, bool) and raw_spent > 0
+                else 0
+            )
             return self._error_response(
                 "kill_switch_active",
                 str(exc),
                 status_code=409,
-                details={"credits_spent": 0, **extra},
+                details={"credits_spent": spent, **extra},
             )
         if isinstance(exc, QuotaCapExceededError):
+            raw_spent = getattr(exc, "run_credits_spent", 0)
+            spent = (
+                int(raw_spent)
+                if isinstance(raw_spent, int) and not isinstance(raw_spent, bool) and raw_spent > 0
+                else 0
+            )
             return self._error_response(
                 "quota_cap_exceeded",
                 str(exc),
                 status_code=409,
-                details={"credits_spent": 0, **extra},
+                details={"credits_spent": spent, **extra},
             )
         if isinstance(exc, CreditGovernorError):
+            raw_spent = getattr(exc, "run_credits_spent", 0)
+            spent = (
+                int(raw_spent)
+                if isinstance(raw_spent, int) and not isinstance(raw_spent, bool) and raw_spent > 0
+                else 0
+            )
             return self._error_response(
                 "credit_governor_error",
                 str(exc),
                 status_code=400,
-                details={"credits_spent": 0, **extra},
+                details={"credits_spent": spent, **extra},
             )
         if isinstance(exc, PluginNotFoundError):
             return self._error_response(
@@ -710,6 +728,7 @@ class PersianCraftMcpToolset:
         *,
         promo_mult: float = 1.0,
         aspect_ratio: AspectRatio | None = None,
+        stitch_prosody: bool = False,
     ) -> dict[str, Any]:
         """Estimate the TTS credits a live run would spend (dry run, spends nothing).
 
@@ -717,11 +736,15 @@ class PersianCraftMcpToolset:
             project_id: Id of a saved project.
             promo_mult: Credit multiplier, >0 and <=2 (1.0 = list price).
             aspect_ratio: Optional override: "9:16", "16:9", "1:1" or "4:5".
+            stitch_prosody: Opt in to sequential ElevenLabs prosody stitching across
+                body blocks (default false). Pass the same value to estimate_credits and
+                approve_and_render so cached stitched blocks are quoted accurately.
 
         Returns:
             {ok, credits_estimated, blocks_total, blocks_cached, credits_spent: 0,
             qa_passed, ledger_summary}. Pass credits_estimated as expected_max_credits to
-            approve_and_render once the user accepts the cost.
+            approve_and_render (using the same stitch_prosody value) once the user accepts
+            the cost.
         """
         try:
             validated_aspect = _validate_optional_aspect_ratio(aspect_ratio)
@@ -731,6 +754,7 @@ class PersianCraftMcpToolset:
                     dry_run=True,
                     promo_mult=promo_mult,
                     aspect_ratio=validated_aspect,
+                    stitch_prosody=stitch_prosody,
                 ),
             )
             kill_switch_active = await asyncio.to_thread(
@@ -1048,11 +1072,19 @@ class PersianCraftMcpToolset:
                     synthesizer=self._synthesizer,
                 )
             except Exception as exc:
-                run_spent = (
-                    int(exc.details.get("run_credits_spent") or 0)
-                    if isinstance(exc, PipelineExecutionError)
-                    else 0
-                )
+                if isinstance(exc, PipelineExecutionError):
+                    run_spent = int(exc.details.get("run_credits_spent") or 0)
+                else:
+                    raw_run_spent = getattr(exc, "run_credits_spent", 0)
+                    run_spent = (
+                        int(raw_run_spent)
+                        if (
+                            isinstance(raw_run_spent, int)
+                            and not isinstance(raw_run_spent, bool)
+                            and raw_run_spent > 0
+                        )
+                        else 0
+                    )
                 err_payload = self._exception_to_error(
                     exc,
                     extra_details={

@@ -1723,3 +1723,268 @@ def test_pr47_r2_a_static_runpod_warm_batch_gate_and_jenca_default_fallback(
     assert cas_dur.lookup(m_dur["hf_4s_clamped_5s"].cas_key) is None
     assert m_dur["hf_5s_migrates"].cas_hit is True
     assert m_dur["hf_5s_migrates"].assigned_provider == "higgsfield"
+
+
+def test_pr47_r3_a_explicit_invalid_duration_seed_safe_routing_and_retired_alias_case(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 Minor #1, MAJOR #11 (router), and Minor #15 (registry case-collision guard)."""
+    from persiancraft.providers.video_gen.cas import compute_legacy_video_cas_key_v2
+    from persiancraft.providers.video_gen.registry import get_registered_video_catalog
+
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws_r3a_router_secret")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+
+    # 1. R3 Minor #1: Explicit paid provider with invalid fractional duration (6.0004s with
+    #    max_duration_sec=6.5) MUST NEVER hit a cached 6.0s clip via route_manifest_beats or
+    #    /api/v1/video-providers/quote-manifest (422), while valid 6.0s hits CAS & free_local works!
+    wan26_id = "alibaba/wan-2.6/image-to-video-flash"
+    ws_tight = cat.providers["wavespeed"].model_copy(
+        update={
+            "pricing": {
+                **cat.providers["wavespeed"].pricing,
+                wan26_id: cat.providers["wavespeed"].pricing[wan26_id].model_copy(
+                    update={"max_duration_sec": 6.5}
+                ),
+            }
+        }
+    )
+    tight_providers = {**cat.providers, "wavespeed": ws_tight}
+    cas_dur = VideoContentAddressableStore(tmp_path / "cas_r3a_explicit_dur")
+    clip_6s = tmp_path / "wan26_6s.mp4"
+    clip_6s.write_bytes(valid_mp4_bytes() + b"\x60" * 64)
+
+    req_6s = VideoGenRequest(
+        prompt="wan26 explicit routed invalid duration",
+        mode="i2v",
+        duration_sec=6.0,
+        model_id=wan26_id,
+        conditioning=[ConditioningInput(role="first_frame", ref="https://cdn.example.com/kf.png")],
+    )
+    k_6s, _ = compute_video_cas_key(
+        provider="wavespeed",
+        model_id=wan26_id,
+        req=req_6s,
+        billed_duration_sec=6.0,
+    )
+    cas_dur.put_file(k_6s, clip_6s)
+
+    decs_dur = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="invalid_6_0004",
+                requested_provider="wavespeed",
+                request=req_6s.model_copy(update={"duration_sec": 6.0004}),
+            ),
+            BeatRoutingCandidate(
+                beat_id="valid_6_0",
+                requested_provider="wavespeed",
+                request=req_6s,
+            ),
+            BeatRoutingCandidate(
+                beat_id="local_6_0004",
+                requested_provider="blender_local",
+                request=req_6s.model_copy(update={"duration_sec": 6.0004}),
+            ),
+        ],
+        policy=cat.routing_policy,
+        providers=tight_providers,
+        cas=cas_dur,
+    )
+    by_dur = {d.beat_id: d for d in decs_dur}
+    assert by_dur["invalid_6_0004"].assigned_provider == "wavespeed"
+    assert by_dur["invalid_6_0004"].cas_hit is False
+    assert by_dur["invalid_6_0004"].billed_duration_sec is None
+    assert by_dur["invalid_6_0004"].cas_key == ""
+    assert by_dur["valid_6_0"].cas_hit is True
+    assert by_dur["valid_6_0"].billed_duration_sec == 6.0
+    assert by_dur["valid_6_0"].estimated_usd == Decimal("0")
+    assert by_dur["local_6_0004"].assigned_provider == "blender_local"
+    assert by_dur["local_6_0004"].reason == "free_local_selected"
+
+    # End-to-end API /quote-manifest with apply_routing_policy=True rejects 6.0004s with HTTP 422
+    # BOTH when the 6.0s clip is cached AND when uncached, while 6.0s hits CAS & blender_local works
+    app = create_app(isolated_settings(tmp_path / "api_r3a_dur"))
+    with TestClient(app) as client:
+        ws_adapter = app.state.container.registry.get("wavespeed")
+        orig_adapter_p = ws_adapter.config.pricing[wan26_id]
+        orig_cat = app.state.container.video_providers_catalog
+        ws_adapter.config.pricing[wan26_id] = orig_adapter_p.model_copy(
+            update={"max_duration_sec": 6.5}
+        )
+        assert orig_cat is not None
+        app.state.container.video_providers_catalog = orig_cat.model_copy(
+            update={
+                "providers": {
+                    **orig_cat.providers,
+                    "wavespeed": orig_cat.providers["wavespeed"].model_copy(
+                        update={
+                            "pricing": {
+                                **orig_cat.providers["wavespeed"].pricing,
+                                wan26_id: orig_adapter_p.model_copy(
+                                    update={"max_duration_sec": 6.5}
+                                ),
+                            }
+                        }
+                    ),
+                }
+            }
+        )
+        try:
+            req_bad_payload = req_6s.model_copy(update={"duration_sec": 6.0004}).model_dump(
+                mode="json"
+            )
+            bad_manifest_body = {
+                "project_id": "proj-r3a-dur",
+                "apply_routing_policy": True,
+                "check_cas": True,
+                "beats": [
+                    {
+                        "beat_id": "bad_frac",
+                        "provider_id": "wavespeed",
+                        "request": req_bad_payload,
+                    }
+                ],
+            }
+            # Uncached 6.0004s returns HTTP 422
+            resp_bad_uncached = client.post(
+                "/api/v1/video-providers/quote-manifest", json=bad_manifest_body
+            )
+            assert resp_bad_uncached.status_code == 422, resp_bad_uncached.text
+            assert "whole-second durations" in resp_bad_uncached.text
+
+            # Cached 6.0s clip MUST still reject 6.0004s with HTTP 422 (NOT 0-credit CAS hit!)
+            app.state.container.video_cas.put_file(k_6s, clip_6s)
+            resp_bad = client.post(
+                "/api/v1/video-providers/quote-manifest", json=bad_manifest_body
+            )
+            assert resp_bad.status_code == 422, resp_bad.text
+            assert "whole-second durations" in resp_bad.text
+
+            resp_good = client.post(
+                "/api/v1/video-providers/quote-manifest",
+                json={
+                    "project_id": "proj-r3a-dur",
+                    "apply_routing_policy": True,
+                    "check_cas": True,
+                    "beats": [
+                        {
+                            "beat_id": "good_6s",
+                            "provider_id": "wavespeed",
+                            "request": req_6s.model_dump(mode="json"),
+                        },
+                        {
+                            "beat_id": "local_ok",
+                            "provider_id": "blender_local",
+                            "request": req_bad_payload,
+                        },
+                    ],
+                },
+            )
+            assert resp_good.status_code == 200, resp_good.text
+            good_body = resp_good.json()
+            assert good_body["cas_hits"] == 1
+            assert good_body["video_credits"] == 0
+        finally:
+            ws_adapter.config.pricing[wan26_id] = orig_adapter_p
+            app.state.container.video_providers_catalog = orig_cat
+
+    # 2. R3 MAJOR #11 (router): Omitted-seed Wave 3 WaveSpeed clip hits via legacy_v2_hit at 0 cr
+    #    WITHOUT migrating into w4_key, so an explicit request for w4_seed still misses!
+    cas_seed = VideoContentAddressableStore(tmp_path / "cas_r3a_seed_router")
+    ws_t2v = "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast"
+    req_ws_omitted = VideoGenRequest(
+        prompt="router seed safe wave3 clip",
+        mode="t2v",
+        duration_sec=5.0,
+        width=1080,
+        height=1920,
+        fps=30,
+        seed=None,
+    )
+    w4_k, w4_seed = compute_video_cas_key(
+        provider="wavespeed", model_id=ws_t2v, req=req_ws_omitted, billed_duration_sec=5.0
+    )
+    w3_k, w3_seed = compute_legacy_video_cas_key_v2(
+        provider="wavespeed", model_id=ws_t2v, req=req_ws_omitted
+    )
+    assert w4_k != w3_k and w4_seed != w3_seed
+    cas_seed.put_file(w3_k, clip_6s, metadata={"provider": "wavespeed", "cas_key_version": 2})
+
+    seed_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="omitted_seed_w3_hit",
+                requested_provider="wavespeed",
+                request=req_ws_omitted,
+            ),
+            BeatRoutingCandidate(
+                beat_id="explicit_w4_seed_miss",
+                requested_provider="wavespeed",
+                request=req_ws_omitted.model_copy(update={"seed": w4_seed}),
+            ),
+        ],
+        policy=cat.routing_policy,
+        providers=cat.providers,
+        cas=cas_seed,
+    )
+    by_seed = {d.beat_id: d for d in seed_decs}
+    assert by_seed["omitted_seed_w3_hit"].cas_hit is True
+    assert by_seed["omitted_seed_w3_hit"].consumes_ai_quota is False
+    assert by_seed["omitted_seed_w3_hit"].estimated_usd == Decimal("0")
+    assert cas_seed.lookup(w4_k) is None
+    assert by_seed["explicit_w4_seed_miss"].cas_hit is False
+    assert by_seed["explicit_w4_seed_miss"].consumes_ai_quota is True
+
+    # 3. R3 Minor #15: Active default_cloud_provider="fal" is preserved even when a retired
+    #    uppercase alias "FAL" (jenca module) is skipped, while retired "FAL"/"jenca" migrate!
+    base_cat_data = json.loads(
+        (Path(__file__).resolve().parents[2] / "config" / "video_providers.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    retired_fal_alias = {
+        **base_cat_data["providers"]["fal"],
+        "id": "FAL",
+        "adapter_module": "persiancraft.providers.video_gen.providers.jenca",
+        "adapter_class": "JencaVideoProvider",
+    }
+    case_collision_data = {
+        **base_cat_data,
+        "routing_policy": {
+            **base_cat_data["routing_policy"],
+            "default_cloud_provider": "fal",
+            "enable_dynamic_cost_routing": False,
+        },
+        "providers": {
+            **base_cat_data["providers"],
+            "FAL": retired_fal_alias,
+        },
+    }
+    case_cat_file = tmp_path / "case_collision_fal.json"
+    case_cat_file.write_text(json.dumps(case_collision_data), encoding="utf-8")
+
+    reg_case = PluginRegistry()
+    load_video_gen_plugins(reg_case, cfg, catalog_path=case_cat_file)
+    loaded_case_cat = get_registered_video_catalog(reg_case)
+    assert loaded_case_cat is not None
+    assert "fal" in loaded_case_cat.providers
+    assert "FAL" not in loaded_case_cat.providers
+    assert loaded_case_cat.routing_policy.default_cloud_provider == "fal"
+
+    # Pointing default_cloud_provider explicitly at the retired uppercase "FAL" still migrates!
+    retired_upper_data = {
+        **case_collision_data,
+        "routing_policy": {
+            **case_collision_data["routing_policy"],
+            "default_cloud_provider": "FAL",
+        },
+    }
+    upper_cat_file = tmp_path / "retired_upper_fal.json"
+    upper_cat_file.write_text(json.dumps(retired_upper_data), encoding="utf-8")
+    reg_upper = PluginRegistry()
+    load_video_gen_plugins(reg_upper, cfg, catalog_path=upper_cat_file)
+    loaded_upper_cat = get_registered_video_catalog(reg_upper)
+    assert loaded_upper_cat is not None
+    assert loaded_upper_cat.routing_policy.default_cloud_provider == "wavespeed"

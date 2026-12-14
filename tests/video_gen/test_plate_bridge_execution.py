@@ -1448,3 +1448,115 @@ async def test_pr47_fix_b_bridge_budget_reap_kf_cost_profile_relative_img_and_cl
         await c_ws_fail.aclose()
     finally:
         await container.aclose()
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for R3 exec tests")
+@pytest.mark.asyncio
+async def test_pr47_r3_major6_serialized_paid_overage_enforces_max_run_credits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 MAJOR #6: Budget=2, 2 beats est=1, beat A settles at 2 -> beat B blocked pre-submit."""
+    from decimal import Decimal
+
+    from persiancraft.providers.video_gen import plate_bridge as pb
+    from persiancraft.providers.video_gen.models import CostEstimate
+
+    moving_src = gen_moving_mp4(tmp_path / "r3_m6_clip.mp4", duration_s=2.0)
+    moving_bytes = moving_src.read_bytes()
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf-r3-m6-key-0000")
+    cfg = isolated_settings(tmp_path / "r3_m6_ws")
+    container = build_container(cfg)
+    try:
+        hf_submits = [0]
+
+        def _hf_overage_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                hf_submits[0] += 1
+                return httpx.Response(
+                    201,
+                    json={
+                        "request_id": f"hf-r3-m6-{hf_submits[0]}",
+                        "status_url": (
+                            f"https://api.higgsfield.ai/requests/hf-r3-m6-{hf_submits[0]}/status"
+                        ),
+                    },
+                )
+            # Settle at $0.0003 -> 2 canonical credits (overage above 1-credit estimate!)
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "video_url": f"https://cdn.higgsfield.ai/r3_m6_{hf_submits[0]}.mp4",
+                    "actual_cost_usd": "0.0003",
+                },
+            )
+
+        c_hf = httpx.AsyncClient(transport=httpx.MockTransport(_hf_overage_handler))
+        hf = container.registry.get("higgsfield")
+        hf.set_http_client(c_hf, allow_in_test=True)  # type: ignore[attr-defined]
+        cdn = httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200, content=moving_bytes, headers={"content-type": "video/mp4"}
+            )
+        )
+
+        # Both beats estimate 1 credit each against max_run_credits=2!
+        async def _est_one_credit(req: Any, **_kw: Any) -> CostEstimate:
+            return CostEstimate(
+                provider_id="higgsfield",
+                model_id=req.model_id or "higgsfield-dop-standard",
+                billing_mode="paid_cloud",
+                estimated_usd=Decimal("0.00015"),
+                estimated_credits=1,
+                source="rate_card",
+            )
+
+        monkeypatch.setattr(hf, "estimate_l2", _est_one_credit)
+
+        with pytest.raises(pb.RunCreditBudgetExceededError) as exc_info:
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "r3_m6_overage",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "beat_a",
+                            "duration_s": 2.0,
+                            "provider_id": "higgsfield",
+                            "prompt": "r3 m6 overage beat alpha",
+                        },
+                        {
+                            "id": "beat_b",
+                            "duration_s": 2.0,
+                            "provider_id": "higgsfield",
+                            "prompt": "r3 m6 overage beat beta",
+                        },
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-r3-m6",
+                    output_dir=tmp_path / "out_r3_m6",
+                    profile="4gb_safe",
+                    run_qa=False,
+                    poll_base_s=0.005,
+                    max_run_credits=2,
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn,
+            )
+
+        # Beat A settled at 2 -> Beat B was blocked BEFORE dispatch/reservation!
+        assert hf_submits[0] == 1
+        committed_total = container.ledger.project_spent_or_reserved(
+            "proj-r3-m6", spend_category="video_gen"
+        )
+        assert committed_total == 2
+        assert getattr(exc_info.value, "video_credits_spent", 0) == 2
+        assert exc_info.value.details.get("video_credits_spent") == 2
+
+        await c_hf.aclose()
+    finally:
+        await container.aclose()

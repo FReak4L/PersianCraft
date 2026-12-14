@@ -4,13 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
-from decimal import Decimal
 from typing import Any
 
 import httpx
 
 from persiancraft.core.security import redact_secrets
-from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
+from persiancraft.providers.video_gen.base import BaseVideoGenAdapter, resolve_keyframe_cost_usd
 from persiancraft.providers.video_gen.models import (
     PollResult,
     PollStatus,
@@ -199,14 +198,7 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
             raise RuntimeError("Wavespeed generate_keyframe response missing HTTPS image url")
         image_url = await self._validate_external_media_url(image_url, resolver=resolver)
 
-        pricing = self._config.pricing.get(kf_model)
-        if pricing is not None and pricing.usd_flat.is_finite() and pricing.usd_flat > 0:
-            cost_usd = pricing.usd_flat
-        else:
-            parsed_kf_cost = self._parse_non_negative_decimal(
-                self._config.extra.get("keyframe_cost_usd", "0.003")
-            )
-            cost_usd = parsed_kf_cost if parsed_kf_cost is not None else Decimal("0.003")
+        cost_usd = resolve_keyframe_cost_usd(self._config, kf_model)
 
         return {
             "provider_id": self._config.id,

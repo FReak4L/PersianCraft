@@ -993,6 +993,8 @@ async def test_pr47_fix_b_wave3_v2_staged_clip_recovery_zero_submits(
         await container.aclose()
 
 
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for R2 recovery")
+@pytest.mark.asyncio
 async def test_pr47_r2_major12_generated_keyframe_skips_v1_cas_and_staged_recovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1133,12 +1135,13 @@ async def test_pr47_r2_major12_generated_keyframe_skips_v1_cas_and_staged_recove
         assert res_kf["shots"][0]["cas_hit"] is False
         assert res_kf["shots"][0]["keyframe_provider_id"] == "fal"
 
-        # Non-keyframe direct route still migrates verified v1 cleanly at 0 submits!
+        # Non-keyframe direct route (with matching seed) still migrates verified v1 at 0 submits!
         direct_shot = {
             "id": "s_direct_v1",
             "duration_s": 5.0,
             "mode": "t2v",
             "provider_id": "wavespeed",
+            "seed": 77,
             "prompt": "r2 m12 direct non keyframe v1 still migrates",
         }
         direct_req = pb._build_shot_request(direct_shot, width=360, height=640, fps=30)
@@ -1181,6 +1184,346 @@ async def test_pr47_r2_major12_generated_keyframe_skips_v1_cas_and_staged_recove
         assert res_direct["shots"][0]["credits_spent"] == 0
 
         await c_fal.aclose()
+        await c_ws.aclose()
+    finally:
+        await container.aclose()
+
+
+def test_pr47_r3_minor10_staged_duration_overflow_rejected_safely() -> None:
+    """R3 Minor #10: Overflowing JSON ints in staged sidecar duration return False cleanly."""
+    from persiancraft.providers.video_gen import plate_bridge as pb
+
+    assert pb._staged_meta_duration_compatible({"duration_sec": 10**309}, 5.0) is False
+    assert pb._staged_meta_duration_compatible({"billed_duration_sec": 10**400}, 5.0) is False
+    assert pb._staged_meta_duration_compatible({"duration_s_3dp": "1e400"}, 5.0) is False
+    assert pb._staged_meta_duration_compatible({"duration_sec": 5}, 5.0) is True
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for R3 recovery")
+@pytest.mark.asyncio
+async def test_pr47_r3_major11_and_major12_seed_safety_and_v1_optin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R3 MAJOR #11 (in-place legacy_v2_hit seed preservation + staged) & #12 (4s v1 opt-in)."""
+    from persiancraft.providers.video_gen import plate_bridge as pb
+    from persiancraft.providers.video_gen.cas import (
+        build_video_cas_input_fingerprint,
+        compute_legacy_video_cas_key_v1,
+        compute_legacy_video_cas_key_v2,
+        compute_video_cas_key,
+    )
+
+    moving_src = gen_moving_mp4(tmp_path / "r3_rec_clip.mp4", duration_s=5.0)
+    moving_bytes = moving_src.read_bytes()
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-r3-m11-key-0000")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf-r3-m12-key-0000")
+    cfg = isolated_settings(tmp_path / "r3_m11_m12_ws")
+    container = build_container(cfg)
+    try:
+        # 1. R3 MAJOR #11 (stored Wave 3 clip): omitted-seed 5s WaveSpeed Wan 2.2 T2V clip
+        #    reuses in-place at legacy_v2_key without writing under Wave 4 key, reports w3_seed!
+        ws_submits = [0]
+
+        def _forbid_ws(_request: httpx.Request) -> httpx.Response:
+            ws_submits[0] += 1
+            raise AssertionError("Must reuse Wave 3 clip in-place at 0 submits")
+
+        c_ws = httpx.AsyncClient(transport=httpx.MockTransport(_forbid_ws))
+        container.registry.get("wavespeed").set_http_client(c_ws, allow_in_test=True)  # type: ignore[attr-defined]
+
+        t2v_model = "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast"
+        shot_w3 = {
+            "id": "s_w3_seed",
+            "duration_s": 5.0,
+            "mode": "t2v",
+            "provider_id": "wavespeed",
+            "model_id": t2v_model,
+            "prompt": "r3 major11 omitted seed wan22 t2v stored",
+        }
+        req_w3 = pb._build_shot_request(shot_w3, width=360, height=640, fps=30)
+        w3_key, w3_seed = compute_legacy_video_cas_key_v2(
+            provider="wavespeed", model_id=t2v_model, req=req_w3
+        )
+        w4_key, w4_seed = compute_video_cas_key(
+            provider="wavespeed", model_id=t2v_model, req=req_w3, billed_duration_sec=5.0
+        )
+        assert w3_key != w4_key
+        assert w3_seed != w4_seed
+
+        container.video_cas.put_file(
+            w3_key,
+            moving_src,
+            metadata={
+                "cas_key_version": 2,
+                "provider": "wavespeed",
+                "model_id": t2v_model,
+                "billing_mode": "paid_cloud",
+                "effective_seed": w3_seed,
+                **build_video_cas_input_fingerprint(req_w3),
+            },
+        )
+        out_stored = tmp_path / "out_r3_m11_stored"
+        res_stored = await materialize_shot_manifest_plates(
+            {
+                "subject_id": "r3_m11_stored",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [shot_w3],
+            },
+            container,
+            PlateBridgeOptions(
+                project_id="proj-r3-m11-stored",
+                output_dir=out_stored,
+                profile="4gb_safe",
+                run_qa=False,
+            ),
+        )
+        assert ws_submits[0] == 0
+        s_res = res_stored["shots"][0]
+        assert s_res["cas_hit"] is True
+        assert s_res["credits_spent"] == 0
+        assert s_res["cas_key"] == w3_key
+        assert s_res["effective_seed"] == w3_seed
+        assert container.video_cas.lookup(w4_key) is None
+        anchors_data = json.loads(Path(s_res["anchors_json"]).read_text(encoding="utf-8"))
+        assert anchors_data["frames"][0]["telemetry"]["effective_seed"] == w3_seed
+
+        # Explicit request for w4_seed MUST NOT hit the w3_seed clip!
+        req_explicit_w4 = req_w3.model_copy(update={"seed": w4_seed})
+        exp_key, exp_seed = compute_video_cas_key(
+            provider="wavespeed",
+            model_id=t2v_model,
+            req=req_explicit_w4,
+            billed_duration_sec=5.0,
+        )
+        assert exp_key == w4_key and exp_seed == w4_seed
+        assert container.video_cas.lookup(exp_key) is None
+
+        # 2. R3 MAJOR #11 (staged Wave 3 clip): recover into legacy_v2_key (NOT w4_key)!
+        shot_staged = {
+            "id": "s_w3_staged_seed",
+            "duration_s": 5.0,
+            "mode": "t2v",
+            "provider_id": "wavespeed",
+            "model_id": t2v_model,
+            "prompt": "r3 major11 omitted seed wan22 t2v staged",
+        }
+        req_staged = pb._build_shot_request(shot_staged, width=360, height=640, fps=30)
+        st_w3_key, st_w3_seed = compute_legacy_video_cas_key_v2(
+            provider="wavespeed", model_id=t2v_model, req=req_staged
+        )
+        st_w4_key, st_w4_seed = compute_video_cas_key(
+            provider="wavespeed", model_id=t2v_model, req=req_staged, billed_duration_sec=5.0
+        )
+        assert st_w3_seed != st_w4_seed
+
+        res_id_st = container.ledger.reserve_with_intent(
+            "proj-r3-m11-staged", st_w3_key, "wavespeed", t2v_model, 10
+        )
+        container.ledger.commit_reserved(res_id_st, 10)
+        out_staged = tmp_path / "out_r3_m11_staged"
+        st_dir = out_staged / ".videogen_staging"
+        st_dir.mkdir(parents=True, exist_ok=True)
+        (st_dir / f"{st_w3_key}.tokw3.mp4").write_bytes(moving_bytes)
+        pb._write_staged_sidecar_atomic(
+            st_dir / f"{st_w3_key}.tokw3.meta.json",
+            {
+                "cas_key_version": 2,
+                "beat_id": "s_w3_staged_seed",
+                "provider": "wavespeed",
+                "model_id": t2v_model,
+                "billing_mode": "paid_cloud",
+                "reservation_id": res_id_st,
+                "effective_seed": st_w3_seed,
+                **build_video_cas_input_fingerprint(req_staged),
+            },
+        )
+        assert (
+            pb._check_recoverable_staged_clip_status(
+                staging_dir=st_dir,
+                cas_key=st_w4_key,
+                container=container,
+                legacy_v2_key=st_w3_key,
+                expected_v2_inputs=build_video_cas_input_fingerprint(req_staged),
+                expected_billed_duration_sec=5.0,
+                legacy_v2_duration_sec=5.0,
+                expected_seed=st_w4_seed,
+                legacy_v2_seed=st_w3_seed,
+            )
+            == "recoverable_legacy_v2_in_place"
+        )
+        res_staged = await materialize_shot_manifest_plates(
+            {
+                "subject_id": "r3_m11_staged",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [shot_staged],
+            },
+            container,
+            PlateBridgeOptions(
+                project_id="proj-r3-m11-staged",
+                output_dir=out_staged,
+                profile="4gb_safe",
+                run_qa=False,
+            ),
+        )
+        assert ws_submits[0] == 0
+        st_out = res_staged["shots"][0]
+        assert st_out["cas_hit"] is True
+        assert st_out["credits_spent"] == 0
+        assert st_out["cas_key"] == st_w3_key
+        assert st_out["effective_seed"] == st_w3_seed
+        assert container.video_cas.lookup(st_w3_key) is not None
+        assert container.video_cas.lookup(st_w4_key) is None
+
+        # 3. R3 MAJOR #12: 4s Higgsfield shot with unverified pre-v2 v1 clip (stored AND staged)
+        #    MUST STILL require allow_legacy_cas_regeneration=True before paid regeneration!
+        hf_submits = [0]
+
+        def _hf_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                hf_submits[0] += 1
+                return httpx.Response(
+                    201,
+                    json={
+                        "request_id": f"hf-r3-m12-{hf_submits[0]}",
+                        "status_url": f"https://api.higgsfield.ai/requests/hf-r3-m12-{hf_submits[0]}/status",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "video_url": f"https://cdn.higgsfield.ai/r3_m12_{hf_submits[0]}.mp4",
+                    "actual_cost_usd": "0.125",
+                },
+            )
+
+        c_hf = httpx.AsyncClient(transport=httpx.MockTransport(_hf_handler))
+        container.registry.get("higgsfield").set_http_client(c_hf, allow_in_test=True)  # type: ignore[attr-defined]
+        cdn = httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200, content=moving_bytes, headers={"content-type": "video/mp4"}
+            )
+        )
+
+        # 3a. Stored unverified v1 clip for 4.0s Higgsfield shot (billed 5.0s -> dur_compat=False)
+        shot_4s_stored = {
+            "id": "s_hf4_v1_stored",
+            "duration_s": 4.0,
+            "provider_id": "higgsfield",
+            "prompt": "r3 major12 4s higgsfield stored unverified v1",
+        }
+        req_4s_stored = pb._build_shot_request(shot_4s_stored, width=360, height=640, fps=30)
+        v1_4s_key, _ = compute_legacy_video_cas_key_v1(
+            provider="higgsfield",
+            model_id="higgsfield-dop-standard",
+            req=req_4s_stored,
+        )
+        container.video_cas.put_file(
+            v1_4s_key,
+            moving_src,
+            metadata={"provider": "higgsfield", "billing_mode": "paid_cloud"},
+        )
+        with pytest.raises(RuntimeError, match="allow_legacy_cas_regeneration"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "r3_m12_stored",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [shot_4s_stored],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-r3-m12-stored-deny",
+                    output_dir=tmp_path / "out_r3_m12_stored_deny",
+                    profile="4gb_safe",
+                    run_qa=False,
+                    allow_legacy_cas_regeneration=False,
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn,
+            )
+        assert hf_submits[0] == 0
+
+        # With explicit opt-in, does fresh paid 5s regeneration (does NOT migrate 4s v1 clip!)
+        res_optin = await materialize_shot_manifest_plates(
+            {
+                "subject_id": "r3_m12_stored",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [shot_4s_stored],
+            },
+            container,
+            PlateBridgeOptions(
+                project_id="proj-r3-m12-stored-allow",
+                output_dir=tmp_path / "out_r3_m12_stored_allow",
+                profile="4gb_safe",
+                run_qa=False,
+                poll_base_s=0.005,
+                allow_legacy_cas_regeneration=True,
+            ),
+            resolver=lambda _h: ["93.184.216.34"],
+            cdn_transport=cdn,
+        )
+        assert hf_submits[0] == 1
+        assert res_optin["shots"][0]["cas_hit"] is False
+
+        # 3b. Staged unverified v1 clip for 4.0s Higgsfield shot ALSO requires opt-in!
+        shot_4s_staged = {
+            "id": "s_hf4_v1_staged",
+            "duration_s": 4.0,
+            "provider_id": "higgsfield",
+            "prompt": "r3 major12 4s higgsfield staged unverified v1",
+        }
+        req_4s_staged = pb._build_shot_request(shot_4s_staged, width=360, height=640, fps=30)
+        v1_4s_staged_key, _ = compute_legacy_video_cas_key_v1(
+            provider="higgsfield",
+            model_id="higgsfield-dop-standard",
+            req=req_4s_staged,
+        )
+        res_v1_st = container.ledger.reserve_with_intent(
+            "proj-r3-m12-staged-deny", v1_4s_staged_key, "higgsfield", "higgsfield-dop-standard", 10
+        )
+        container.ledger.commit_reserved(res_v1_st, 10)
+        out_m12_st = tmp_path / "out_r3_m12_staged_deny"
+        st_m12_dir = out_m12_st / ".videogen_staging"
+        st_m12_dir.mkdir(parents=True, exist_ok=True)
+        (st_m12_dir / f"{v1_4s_staged_key}.tokv1.mp4").write_bytes(moving_bytes)
+        pb._write_staged_sidecar_atomic(
+            st_m12_dir / f"{v1_4s_staged_key}.tokv1.meta.json",
+            {
+                "cas_key_version": 1,
+                "beat_id": "s_hf4_v1_staged",
+                "provider": "higgsfield",
+                "model_id": "higgsfield-dop-standard",
+                "billing_mode": "paid_cloud",
+                "reservation_id": res_v1_st,
+            },
+        )
+        with pytest.raises(RuntimeError, match="allow_legacy_cas_regeneration"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "r3_m12_staged",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [shot_4s_staged],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-r3-m12-staged-deny",
+                    output_dir=out_m12_st,
+                    profile="4gb_safe",
+                    run_qa=False,
+                    allow_legacy_cas_regeneration=False,
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn,
+            )
+        assert hf_submits[0] == 1  # Still 1 (staged 4s unverified v1 blocked!)
+
+        await c_hf.aclose()
         await c_ws.aclose()
     finally:
         await container.aclose()

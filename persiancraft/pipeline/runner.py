@@ -1678,6 +1678,8 @@ class _PreflightState:
     video_gen_manifest: dict[str, Any] | None = None
     video_gen_manifest_path: Path | None = None
     video_gen_manifest_base_dir: Path | None = None
+    video_gen_manifest_base_dir_stat: tuple[int, int] | None = None
+    video_gen_local_input_stats: dict[Path, tuple[int, int]] = field(default_factory=dict)
     video_gen_credits_estimated: int = 0
     video_gen_plan_summary: dict[str, Any] | None = None
     allow_legacy_cas_regeneration: bool = False
@@ -2587,7 +2589,8 @@ class ModularPipelineRunner:
         *,
         manifest_base_dir: Path | None = None,
         allow_legacy_cas_regeneration: bool = False,
-    ) -> tuple[dict[str, Any], int, dict[str, Any]]:
+        video_gen_run_qa: bool = True,
+    ) -> tuple[dict[str, Any], int, dict[str, Any], dict[Path, tuple[int, int]]]:
         """Phase 1 VideoGen validation: validate all beats + check aggregate CreditLedger caps."""
         from persiancraft.providers.render.plate_mux import validate_shot_manifest
         from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
@@ -2596,6 +2599,7 @@ class ModularPipelineRunner:
             compute_conditioning_digests,
             compute_legacy_video_cas_key_v1,
             compute_legacy_video_cas_key_v2,
+            compute_normalized_plate_key,
             compute_video_cas_key,
         )
         from persiancraft.providers.video_gen.config import load_video_providers_catalog
@@ -2605,10 +2609,13 @@ class ModularPipelineRunner:
             _collect_video_adapters,
             _derive_legacy_shot_workflow_hash_v1,
             _derive_shot_workflow_hash,
+            _detect_unverified_legacy_v1,
             _estimate_keyframe_cost_usd,
             _is_legacy_duration_compatible,
+            _normalized_receipt_matches_blob,
             _pre_recover_settled_staged_clips,
             _resolve_billed_duration_sec,
+            _sha256_file_bytes,
         )
         from persiancraft.providers.video_gen.router_policy import (
             BeatRoutingCandidate,
@@ -2651,6 +2658,7 @@ class ModularPipelineRunner:
         shot_cond_digests: dict[str, tuple[str, ...]] = {}
         shot_wf_hashes: dict[str, str] = {}
         shot_by_id: dict[str, dict[str, Any]] = {}
+        local_input_stats: dict[Path, tuple[int, int]] = {}
 
         for shot in manifest["shots"]:
             sid = str(shot["id"])
@@ -2683,6 +2691,14 @@ class ModularPipelineRunner:
                     code="videogen_preflight_invalid",
                     details={"beat_id": sid},
                 ) from exc
+            for cond_item in req.conditioning:
+                raw_ref = cond_item.ref.strip()
+                if raw_ref and not raw_ref.lower().startswith(("http://", "https://")):
+                    cond_path = Path(raw_ref)
+                    with contextlib.suppress(OSError):
+                        st_cond = cond_path.stat()
+                        if stat.S_ISREG(st_cond.st_mode):
+                            local_input_stats[cond_path] = (st_cond.st_dev, st_cond.st_ino)
             shot_requests[sid] = req
             shot_cond_digests[sid] = cond_digests
             shot_wf_hashes[sid] = wf_hash
@@ -2750,6 +2766,53 @@ class ModularPipelineRunner:
         uncached_paid_beats = 0
         seen_uncached_keys: set[tuple[str, str]] = set()
         planned_shots: list[dict[str, Any]] = []
+        raw_prof_vg = str(self.container.settings.runtime_profile or "6gb_studio")
+        pb_profile_vg = "4gb_safe" if raw_prof_vg == "4gb_safe" else "6gb_studio"
+        norm_profile_vg = f"bt709_tv:{pb_profile_vg}"
+        needs_ffmpeg_normalization = False
+
+        def _shot_hits_normalized_cas_sync(
+            *,
+            shot_cas_key: str,
+            raw_source_path: Path | None,
+            raw_source_from_cas: bool,
+            shot_n_frames: int,
+        ) -> bool:
+            if raw_source_path is None or not raw_source_path.is_file():
+                return False
+            raw_blob_sha: str | None = None
+            if raw_source_from_cas:
+                raw_meta = self.container.video_cas.read_metadata(shot_cas_key)
+                if isinstance(raw_meta, Mapping):
+                    meta_fname = str(raw_meta.get("filename") or "").strip()
+                    meta_sha = raw_meta.get("sha256")
+                    if (
+                        (not meta_fname or meta_fname == raw_source_path.name)
+                        and isinstance(meta_sha, str)
+                        and len(meta_sha.strip()) == 64
+                        and all(c in "0123456789abcdef" for c in meta_sha.strip().lower())
+                    ):
+                        raw_blob_sha = meta_sha.strip().lower()
+            if raw_blob_sha is None:
+                try:
+                    raw_blob_sha = _sha256_file_bytes(raw_source_path)
+                except OSError:
+                    return False
+            norm_raw_key = hashlib.sha256(f"{shot_cas_key}:{raw_blob_sha}".encode()).hexdigest()
+            norm_key = compute_normalized_plate_key(
+                norm_raw_key,
+                width=width,
+                height=height,
+                fps=fps,
+                frame_count=shot_n_frames,
+                profile=norm_profile_vg,
+            )
+            cached_norm = self.container.video_cas.lookup_normalized_plate(norm_key)
+            if cached_norm is None or not cached_norm[0].is_file():
+                return False
+            if not video_gen_run_qa:
+                return True
+            return _normalized_receipt_matches_blob(cached_norm[0], cached_norm[1])
 
         for dec in decisions:
             shot = shot_by_id[dec.beat_id]
@@ -2819,23 +2882,27 @@ class ModularPipelineRunner:
             has_kf_recipe = bool(dec.keyframe_provider_id or dec.keyframe_model_id)
             dur_compat = _is_legacy_duration_compatible(cas_req.duration_sec, billed_dur)
             legacy_v2_key: str | None = None
+            legacy_v2_seed: int | None = None
             legacy_v1_key: str | None = None
-            if not has_kf_recipe and dur_compat:
-                legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
-                    provider=adapter.config.id,
-                    model_id=resolved_model_id,
-                    req=cas_req,
-                    conditioning_sha256s=cond_digests,
-                    workflow_hash=wf_hash,
-                )
+            legacy_v1_candidate_key: str | None = None
+            if not has_kf_recipe:
                 legacy_wf = _derive_legacy_shot_workflow_hash_v1(cas_req, v2_workflow_hash=wf_hash)
-                legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+                legacy_v1_candidate_key, _ = compute_legacy_video_cas_key_v1(
                     provider=adapter.config.id,
                     model_id=resolved_model_id,
                     req=cas_req,
                     conditioning_sha256s=cond_digests,
                     workflow_hash=legacy_wf,
                 )
+                if dur_compat:
+                    legacy_v2_key, legacy_v2_seed = compute_legacy_video_cas_key_v2(
+                        provider=adapter.config.id,
+                        model_id=resolved_model_id,
+                        req=cas_req,
+                        conditioning_sha256s=cond_digests,
+                        workflow_hash=wf_hash,
+                    )
+                    legacy_v1_key = legacy_v1_candidate_key
             v2_inputs = build_video_cas_input_fingerprint(cas_req)
             cached_path, cas_lookup_status = await asyncio.to_thread(
                 self.container.video_cas.lookup_or_migrate_v1,
@@ -2845,6 +2912,8 @@ class ModularPipelineRunner:
                 expected_v2_inputs=v2_inputs,
                 expected_billed_duration_sec=billed_dur,
                 legacy_v2_duration_sec=cas_req.duration_sec,
+                expected_seed=eff_seed,
+                legacy_v2_seed=legacy_v2_seed,
             )
             staged_status = "miss"
             if (
@@ -2863,10 +2932,50 @@ class ModularPipelineRunner:
                     expected_v2_inputs=v2_inputs,
                     expected_billed_duration_sec=billed_dur,
                     legacy_v2_duration_sec=cas_req.duration_sec,
+                    expected_seed=eff_seed,
+                    legacy_v2_seed=legacy_v2_seed,
                 )
             has_reusable_clip = (cached_path is not None) or (
-                staged_status in {"recoverable_v2", "recoverable_legacy_v2", "recoverable_v1"}
+                staged_status
+                in {
+                    "recoverable_v2",
+                    "recoverable_legacy_v2",
+                    "recoverable_legacy_v2_in_place",
+                    "recoverable_v1",
+                }
             )
+            resolved_cas_key = (
+                legacy_v2_key
+                if (
+                    (
+                        cas_lookup_status == "legacy_v2_hit"
+                        or staged_status == "recoverable_legacy_v2_in_place"
+                    )
+                    and legacy_v2_key is not None
+                )
+                else effective_cas_key
+            )
+            if (
+                not has_reusable_clip
+                and adapter.config.billing_mode == "paid_cloud"
+                and cas_lookup_status != "legacy_v1_unverified"
+                and staged_status != "legacy_v1_staged_unverified"
+                and legacy_v1_candidate_key is not None
+            ):
+                unverified_v1_status = await asyncio.to_thread(
+                    _detect_unverified_legacy_v1,
+                    container=self.container,
+                    legacy_v1_key=legacy_v1_candidate_key,
+                    cas_key=effective_cas_key,
+                    expected_v2_inputs=v2_inputs,
+                    staging_dir=staging_dir,
+                )
+                if unverified_v1_status == "legacy_v1_unverified":
+                    cas_lookup_status = "legacy_v1_unverified"
+                    legacy_v1_key = legacy_v1_candidate_key
+                elif unverified_v1_status == "legacy_v1_staged_unverified":
+                    staged_status = "legacy_v1_staged_unverified"
+                    legacy_v1_key = legacy_v1_candidate_key
             legacy_unverified = (
                 not has_reusable_clip
                 and (
@@ -2907,43 +3016,75 @@ class ModularPipelineRunner:
                     },
                 )
 
-            if adapter.config.billing_mode == "free_local" and not has_reusable_clip:
-                raw_local = shot.get("source_video") or req.provider_params.get("plate_path")
-                local_source_ok = False
-                if isinstance(raw_local, str) and raw_local.strip():
-                    candidate_local = Path(raw_local.strip())
-                    if not candidate_local.is_absolute() and base_dir is not None:
-                        candidate_local = base_dir / candidate_local
-                    try:
-                        st_local = candidate_local.stat()
-                    except OSError:
-                        st_local = None
-                    if (
-                        st_local is not None
-                        and stat.S_ISREG(st_local.st_mode)
-                        and st_local.st_size > 0
-                    ):
-                        local_source_ok = True
-                if not local_source_ok and not ctx.opts.dry_run:
-                    await self._checkpoint_stage(
-                        ctx,
-                        "videogen_preflight",
-                        JobStage.FAILED,
-                        "videogen_preflight_rejected",
-                        {
-                            "reason": "videogen_local_source_missing",
-                            "beat_id": dec.beat_id,
-                            "provider_id": adapter.config.id,
-                        },
+            validated_local_path: Path | None = None
+            raw_local = shot.get("source_video") or req.provider_params.get("plate_path")
+            if isinstance(raw_local, str) and raw_local.strip():
+                candidate_local = Path(raw_local.strip())
+                if not candidate_local.is_absolute() and base_dir is not None:
+                    candidate_local = base_dir / candidate_local
+                try:
+                    st_local = candidate_local.stat()
+                except OSError:
+                    st_local = None
+                if (
+                    st_local is not None
+                    and stat.S_ISREG(st_local.st_mode)
+                    and st_local.st_size > 0
+                ):
+                    validated_local_path = candidate_local
+                    local_input_stats[candidate_local] = (st_local.st_dev, st_local.st_ino)
+
+            if (
+                adapter.config.billing_mode == "free_local"
+                and not has_reusable_clip
+                and validated_local_path is None
+                and not ctx.opts.dry_run
+            ):
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "videogen_local_source_missing",
+                        "beat_id": dec.beat_id,
+                        "provider_id": adapter.config.id,
+                    },
+                )
+                raise PipelineExecutionError(
+                    f"VideoGen beat '{dec.beat_id}' routed to free_local provider "
+                    f"'{adapter.config.id}' requires an existing non-empty local source_video "
+                    "or plate_path before TTS",
+                    status_code=422,
+                    code="videogen_local_source_missing",
+                    details={"beat_id": dec.beat_id, "provider_id": adapter.config.id},
+                )
+
+            if not ctx.opts.dry_run and not needs_ffmpeg_normalization:
+                shot_n_frames = max(1, round(float(shot["duration_s"]) * fps))
+                if cached_path is not None:
+                    shot_norm_hit = await asyncio.to_thread(
+                        _shot_hits_normalized_cas_sync,
+                        shot_cas_key=resolved_cas_key,
+                        raw_source_path=cached_path,
+                        raw_source_from_cas=True,
+                        shot_n_frames=shot_n_frames,
                     )
-                    raise PipelineExecutionError(
-                        f"VideoGen beat '{dec.beat_id}' routed to free_local provider "
-                        f"'{adapter.config.id}' requires an existing non-empty local source_video "
-                        "or plate_path before TTS",
-                        status_code=422,
-                        code="videogen_local_source_missing",
-                        details={"beat_id": dec.beat_id, "provider_id": adapter.config.id},
+                elif (
+                    adapter.config.billing_mode == "free_local"
+                    and validated_local_path is not None
+                ):
+                    shot_norm_hit = await asyncio.to_thread(
+                        _shot_hits_normalized_cas_sync,
+                        shot_cas_key=resolved_cas_key,
+                        raw_source_path=validated_local_path,
+                        raw_source_from_cas=False,
+                        shot_n_frames=shot_n_frames,
                     )
+                else:
+                    shot_norm_hit = False
+                if not shot_norm_hit:
+                    needs_ffmpeg_normalization = True
 
             if (
                 has_reusable_clip
@@ -2955,7 +3096,7 @@ class ModularPipelineRunner:
                         "shot_id": dec.beat_id,
                         "provider_id": adapter.config.id,
                         "model_id": resolved_model_id,
-                        "cas_key": effective_cas_key,
+                        "cas_key": resolved_cas_key,
                         "cas_hit": has_reusable_clip,
                         "estimated_credits": 0,
                         "routing_reason": dec.reason,
@@ -3090,6 +3231,35 @@ class ModularPipelineRunner:
                 }
             )
 
+        if not ctx.opts.dry_run and needs_ffmpeg_normalization:
+            missing_bins: list[str] = []
+            if not shutil.which("ffmpeg"):
+                missing_bins.append("ffmpeg")
+            if not shutil.which("ffprobe"):
+                missing_bins.append("ffprobe")
+            if missing_bins:
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "render_prerequisites_missing",
+                        "missing_binaries": missing_bins,
+                        "video_gen_manifest": True,
+                    },
+                )
+                raise PipelineExecutionError(
+                    "VideoGen plate normalization prerequisites are missing before TTS "
+                    f"({', '.join(missing_bins)} unavailable in PATH)",
+                    status_code=503,
+                    code="render_prerequisites_missing",
+                    details={
+                        "missing_binaries": missing_bins,
+                        "video_gen_manifest": True,
+                    },
+                )
+
         if not ctx.opts.dry_run and (uncached_paid_beats > 0 or total_video_credits > 0):
 
             def _read_video_ledger() -> tuple[int, int, bool]:
@@ -3162,7 +3332,7 @@ class ModularPipelineRunner:
             "uncached_paid_beats": uncached_paid_beats,
             "shots": planned_shots,
         }
-        return manifest, total_video_credits, plan_summary
+        return manifest, total_video_credits, plan_summary, local_input_stats
 
     async def _invoke_synthesizer(
         self,
@@ -5013,7 +5183,13 @@ class ModularPipelineRunner:
         vg_manifest_base_dir: Path | None = (
             vg_manifest_path.parent if vg_manifest_path is not None else None
         )
+        vg_manifest_base_dir_stat: tuple[int, int] | None = None
+        if vg_manifest_base_dir is not None:
+            with contextlib.suppress(OSError):
+                st_vg_base = vg_manifest_base_dir.stat()
+                vg_manifest_base_dir_stat = (st_vg_base.st_dev, st_vg_base.st_ino)
         vg_shot_ids: set[str] = set()
+        vg_shot_planned_dur_ms: dict[str, int] = {}
         if isinstance(raw_vg_manifest, Mapping):
             from persiancraft.providers.render.plate_mux import validate_shot_manifest
 
@@ -5024,14 +5200,36 @@ class ModularPipelineRunner:
             except (ValueError, SecurityViolationError):
                 validated_early_vg = None
             if validated_early_vg is not None:
+                vg_fps = int(validated_early_vg["fps"])
                 for s_item in validated_early_vg["shots"]:
-                    vg_shot_ids.add(str(s_item["id"]))
+                    sid = str(s_item["id"])
+                    vg_shot_ids.add(sid)
+                    n_frames = max(1, round(float(s_item["duration_s"]) * vg_fps))
+                    vg_shot_planned_dur_ms[sid] = int(round((n_frames / vg_fps) * 1000.0))
             elif isinstance(raw_vg_manifest.get("shots"), Sequence):
+                raw_fps = raw_vg_manifest.get("fps")
+                parsed_fps = (
+                    int(raw_fps)
+                    if isinstance(raw_fps, int) and not isinstance(raw_fps, bool) and raw_fps > 0
+                    else None
+                )
                 for s_item in raw_vg_manifest["shots"]:
                     if isinstance(s_item, Mapping) and s_item.get("id"):
                         trimmed_sid = str(s_item["id"]).strip()
                         if trimmed_sid:
                             vg_shot_ids.add(trimmed_sid)
+                            raw_dur = s_item.get("duration_s")
+                            if (
+                                parsed_fps is not None
+                                and isinstance(raw_dur, (int, float))
+                                and not isinstance(raw_dur, bool)
+                                and math.isfinite(float(raw_dur))
+                                and float(raw_dur) > 0
+                            ):
+                                n_frames = max(1, round(float(raw_dur) * parsed_fps))
+                                vg_shot_planned_dur_ms[trimmed_sid] = int(
+                                    round((n_frames / parsed_fps) * 1000.0)
+                                )
 
         # Validate video_plate beats pre-TTS on ALL live runs (execute_render=False or True)
         # across the FULL beat list (deferring ONLY file-existence/duration checks for
@@ -5107,6 +5305,7 @@ class ModularPipelineRunner:
                                 f"plate_in_ms ({in_ms})",
                                 code="video_plate_invalid",
                             )
+                    loop_flag = bool(props.get("plate_loop", True))
                     if beat_id_str not in vg_shot_ids:
                         raw_refs = beat.get("asset_refs")
                         asset_refs: list[Any] = raw_refs if isinstance(raw_refs, list) else []
@@ -5120,7 +5319,6 @@ class ModularPipelineRunner:
                             allowed_exts=cdp_ffmpeg._PLATE_ALLOWED_EXTS,
                             label=f"beat '{beat.get('id', '?')}' video_plate_url",
                         )
-                        loop_flag = bool(props.get("plate_loop", True))
                         if (
                             in_ms > 0
                             and (not loop_flag or out_ms is not None)
@@ -5136,6 +5334,19 @@ class ModularPipelineRunner:
                                     f"source duration ({src_dur_ms}ms)",
                                     code="video_plate_invalid",
                                 )
+                    else:
+                        planned_dur_ms = vg_shot_planned_dur_ms.get(beat_id_str)
+                        if (
+                            in_ms > 0
+                            and (not loop_flag or out_ms is not None)
+                            and planned_dur_ms is not None
+                            and in_ms >= planned_dur_ms
+                        ):
+                            raise cdp_ffmpeg.VideoPlateRenderError(
+                                f"beat '{beat.get('id', '?')}' plate_in_ms ({in_ms}) >= "
+                                f"planned generated plate duration ({planned_dur_ms}ms)",
+                                code="video_plate_invalid",
+                            )
                     if props.get("hud_png_ref") is not None:
                         cdp_ffmpeg._resolve_and_validate_plate_asset(
                             props["hud_png_ref"],
@@ -5267,8 +5478,10 @@ class ModularPipelineRunner:
             if raw_vg_manifest is not None:
                 msg = (
                     "In-process VideoGen plate materialization/normalization is blocked when "
-                    "split_render_worker=True; run VideoGen plate materialization on the "
-                    "dedicated persiancraft-render worker"
+                    "split_render_worker=True; materialize plates on a render-capable host via "
+                    "`persiancraft materialize-plates`, reference the materialized outputs as "
+                    "static `video_plate_url` / `plate_path` entries under the studio assets "
+                    "tree, and remove `shot_manifest` / `video_gen_manifest` before retrying"
                 )
                 await self._checkpoint_stage(
                     ctx,
@@ -5755,17 +5968,20 @@ class ModularPipelineRunner:
         validated_vg_manifest: dict[str, Any] | None = None
         vg_credits_estimated = 0
         vg_plan_summary: dict[str, Any] | None = None
+        vg_local_input_stats: dict[Path, tuple[int, int]] = {}
         if raw_vg_manifest is not None:
             (
                 validated_vg_manifest,
                 vg_credits_estimated,
                 vg_plan_summary,
+                vg_local_input_stats,
             ) = await self._preflight_video_gen_manifest(
                 ctx,
                 raw_vg_manifest,
                 vg_manifest_path,
                 manifest_base_dir=vg_manifest_base_dir,
                 allow_legacy_cas_regeneration=allow_legacy_cas_regeneration,
+                video_gen_run_qa=bool(spec.extensions.get("video_gen_run_qa", True)),
             )
 
         uncached_credits = audio_uncached_credits + vg_credits_estimated
@@ -5927,6 +6143,8 @@ class ModularPipelineRunner:
             video_gen_manifest=validated_vg_manifest,
             video_gen_manifest_path=vg_manifest_path,
             video_gen_manifest_base_dir=vg_manifest_base_dir,
+            video_gen_manifest_base_dir_stat=vg_manifest_base_dir_stat,
+            video_gen_local_input_stats=vg_local_input_stats,
             video_gen_credits_estimated=vg_credits_estimated,
             video_gen_plan_summary=vg_plan_summary,
             allow_legacy_cas_regeneration=allow_legacy_cas_regeneration,
@@ -6210,8 +6428,10 @@ class ModularPipelineRunner:
             if self.container.settings.split_render_worker:
                 msg = (
                     "In-process VideoGen plate materialization/normalization is blocked when "
-                    "split_render_worker=True; run VideoGen plate materialization on the "
-                    "dedicated persiancraft-render worker"
+                    "split_render_worker=True; materialize plates on a render-capable host via "
+                    "`persiancraft materialize-plates`, reference the materialized outputs as "
+                    "static `video_plate_url` / `plate_path` entries under the studio assets "
+                    "tree, and remove `shot_manifest` / `video_gen_manifest` before retrying"
                 )
                 await self._checkpoint_stage(
                     ctx,
@@ -6221,13 +6441,18 @@ class ModularPipelineRunner:
                     {
                         "reason": "split_render_worker_required",
                         "video_gen_manifest": True,
+                        "run_credits_spent": tts_state.credits_spent,
                     },
                 )
                 raise PipelineExecutionError(
                     msg,
                     status_code=409,
                     code="split_render_worker_required",
-                    details={"split_render_worker": True, "video_gen_manifest": True},
+                    details={
+                        "split_render_worker": True,
+                        "video_gen_manifest": True,
+                        "run_credits_spent": tts_state.credits_spent,
+                    },
                 )
             from persiancraft.providers.video_gen.plate_bridge import (
                 PlateBridgeOptions,
@@ -6243,13 +6468,84 @@ class ModularPipelineRunner:
                     "videogen_plates",
                     JobStage.FAILED,
                     "videogen_plates_failed",
-                    {"reason": "invalid_plates_dir"},
+                    {
+                        "reason": "invalid_plates_dir",
+                        "run_credits_spent": tts_state.credits_spent,
+                    },
                 )
                 raise PipelineExecutionError(
                     "VideoGen plates output directory escapes assets root",
                     status_code=422,
                     code="invalid_plates_dir",
+                    details={"run_credits_spent": tts_state.credits_spent},
                 )
+
+            def _verify_videogen_input_identities() -> tuple[str, dict[str, Any]] | None:
+                if (
+                    preflight.video_gen_manifest_base_dir is not None
+                    and preflight.video_gen_manifest_base_dir_stat is not None
+                ):
+                    try:
+                        cur_base = preflight.video_gen_manifest_base_dir.stat()
+                    except OSError:
+                        return (
+                            "VideoGen manifest base directory is no longer accessible after TTS",
+                            {"base_dir": str(preflight.video_gen_manifest_base_dir)},
+                        )
+                    if (
+                        cur_base.st_dev,
+                        cur_base.st_ino,
+                    ) != preflight.video_gen_manifest_base_dir_stat:
+                        return (
+                            "VideoGen manifest base directory changed between preflight and "
+                            "plate materialization; aborting to prevent relative input "
+                            "substitution",
+                            {"base_dir": str(preflight.video_gen_manifest_base_dir)},
+                        )
+                for src_path, expected_id in preflight.video_gen_local_input_stats.items():
+                    try:
+                        cur_st = src_path.stat()
+                    except OSError:
+                        return (
+                            f"VideoGen local input '{src_path.name}' disappeared between "
+                            "preflight and plate materialization",
+                            {"path": str(src_path)},
+                        )
+                    if (cur_st.st_dev, cur_st.st_ino) != expected_id:
+                        return (
+                            f"VideoGen local input '{src_path.name}' changed identity between "
+                            "preflight and plate materialization",
+                            {"path": str(src_path)},
+                        )
+                return None
+
+            vg_identity_err = await asyncio.to_thread(_verify_videogen_input_identities)
+            if vg_identity_err is not None:
+                id_err_msg, id_err_details = vg_identity_err
+                id_details = {
+                    **id_err_details,
+                    "run_credits_spent": tts_state.credits_spent,
+                }
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_plates",
+                    JobStage.FAILED,
+                    "videogen_plates_failed",
+                    {
+                        "reason": "videogen_manifest_dir_changed",
+                        "error": id_err_msg,
+                        **id_details,
+                    },
+                    error_type="PipelineExecutionError",
+                    error=id_err_msg,
+                )
+                raise PipelineExecutionError(
+                    id_err_msg,
+                    status_code=409,
+                    code="videogen_manifest_dir_changed",
+                    details=id_details,
+                )
+
             raw_prof = str(self.container.settings.runtime_profile or "6gb_studio")
             pb_profile: Literal["4gb_safe", "6gb_studio"] = (
                 "4gb_safe" if raw_prof == "4gb_safe" else "6gb_studio"
@@ -6264,6 +6560,18 @@ class ModularPipelineRunner:
                 allow_legacy_cas_regeneration=preflight.allow_legacy_cas_regeneration,
                 max_run_credits=remaining_run_credits,
             )
+
+            def _extract_video_credits_spent(exc_obj: BaseException) -> int:
+                raw_attr = getattr(exc_obj, "video_credits_spent", 0)
+                if isinstance(raw_attr, int) and not isinstance(raw_attr, bool) and raw_attr > 0:
+                    return raw_attr
+                raw_details = getattr(exc_obj, "details", None)
+                if isinstance(raw_details, Mapping):
+                    raw_det = raw_details.get("video_credits_spent", 0)
+                    if isinstance(raw_det, int) and not isinstance(raw_det, bool) and raw_det > 0:
+                        return raw_det
+                return 0
+
             try:
                 video_gen_plates = await materialize_shot_manifest_plates(
                     preflight.video_gen_manifest,
@@ -6273,11 +6581,15 @@ class ModularPipelineRunner:
                 )
             except RunCreditBudgetExceededError as exc:
                 safe_err = redact_secrets(str(exc))
+                spent_vid = _extract_video_credits_spent(exc)
+                run_spent = tts_state.credits_spent + spent_vid
                 budget_details = {
                     "expected_max_credits": ctx.opts.expected_max_credits,
                     "used_before_video_credits": used_before_video,
                     "remaining_run_credits": remaining_run_credits,
                     **exc.details,
+                    "video_credits_spent": spent_vid,
+                    "run_credits_spent": run_spent,
                 }
                 await self._checkpoint_stage(
                     ctx,
@@ -6301,6 +6613,8 @@ class ModularPipelineRunner:
                 ) from exc
             except (PipelineExecutionError, CreditGovernorError) as exc:
                 safe_err = redact_secrets(str(exc))
+                spent_vid = _extract_video_credits_spent(exc)
+                run_spent = tts_state.credits_spent + spent_vid
                 await self._checkpoint_stage(
                     ctx,
                     "videogen_plates",
@@ -6314,13 +6628,27 @@ class ModularPipelineRunner:
                         ),
                         "error_type": type(exc).__name__,
                         "error": safe_err,
+                        "video_credits_spent": spent_vid,
+                        "run_credits_spent": run_spent,
                     },
                     error_type=type(exc).__name__,
                     error=safe_err,
                 )
+                if isinstance(exc, PipelineExecutionError):
+                    exc.details = {
+                        **exc.details,
+                        "video_credits_spent": spent_vid,
+                        "run_credits_spent": run_spent,
+                    }
+                else:
+                    run_spent_attr = "run_credits_spent"
+                    with contextlib.suppress(AttributeError, TypeError):
+                        setattr(exc, run_spent_attr, run_spent)
                 raise
             except Exception as exc:
                 safe_err = redact_secrets(str(exc))
+                spent_vid = _extract_video_credits_spent(exc)
+                run_spent = tts_state.credits_spent + spent_vid
                 await self._checkpoint_stage(
                     ctx,
                     "videogen_plates",
@@ -6330,6 +6658,8 @@ class ModularPipelineRunner:
                         "reason": "videogen_plate_materialization_failed",
                         "error_type": type(exc).__name__,
                         "error": safe_err,
+                        "video_credits_spent": spent_vid,
+                        "run_credits_spent": run_spent,
                     },
                     error_type=type(exc).__name__,
                     error=safe_err,
@@ -6341,7 +6671,11 @@ class ModularPipelineRunner:
                     f"VideoGen plate materialization failed: {safe_err}",
                     status_code=err_status,
                     code="videogen_plate_materialization_failed",
-                    details={"error_type": type(exc).__name__},
+                    details={
+                        "error_type": type(exc).__name__,
+                        "video_credits_spent": spent_vid,
+                        "run_credits_spent": run_spent,
+                    },
                 ) from exc
             shots_by_id: dict[str, dict[str, Any]] = {}
             for s_res in video_gen_plates.get("shots", []):
@@ -6401,6 +6735,7 @@ class ModularPipelineRunner:
                     "VideoGen plate materialization incomplete for required shot(s): "
                     f"{', '.join(missing_ids)}"
                 )
+                run_spent = tts_state.credits_spent + video_credits_spent
                 await self._checkpoint_stage(
                     ctx,
                     "videogen_plates",
@@ -6409,13 +6744,19 @@ class ModularPipelineRunner:
                     {
                         "reason": "videogen_plate_incomplete",
                         "incomplete_shots": incomplete_shots,
+                        "video_credits_spent": video_credits_spent,
+                        "run_credits_spent": run_spent,
                     },
                 )
                 raise PipelineExecutionError(
                     err_msg,
                     status_code=422,
                     code="videogen_plate_incomplete",
-                    details={"incomplete_shots": incomplete_shots},
+                    details={
+                        "incomplete_shots": incomplete_shots,
+                        "video_credits_spent": video_credits_spent,
+                        "run_credits_spent": run_spent,
+                    },
                 )
 
             if shots_by_id:

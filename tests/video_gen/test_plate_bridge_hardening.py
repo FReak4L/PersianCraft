@@ -885,3 +885,119 @@ async def test_pr47_fix_b_norm_race_receipt_raw_digest_key_and_cancel_materializ
         await c_m10.aclose()
     finally:
         await container.aclose()
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for R3 QA test")
+@pytest.mark.asyncio
+async def test_pr47_r3_major9_tampered_normalized_blob_same_size_triggers_renormalization(
+    tmp_path: Path,
+) -> None:
+    """R3 MAJOR #9: Same-size tampered normalized CAS blob MUST miss QA lookup & be replaced."""
+    import hashlib
+
+    from persiancraft.pipeline.media_qa import verify_receipt
+    from persiancraft.providers.video_gen import plate_bridge as pb
+    from persiancraft.providers.video_gen.cas import (
+        compute_normalized_plate_key,
+        compute_video_cas_key,
+    )
+
+    src_clip = gen_moving_mp4(tmp_path / "r3_m9_src.mp4", duration_s=2.0)
+    cfg = isolated_settings(tmp_path / "r3_m9_ws")
+    container = build_container(cfg)
+    try:
+        manifest = {
+            "subject_id": "r3_m9_tamper",
+            "fps": 30,
+            "resolution": [360, 640],
+            "shots": [
+                {
+                    "id": "s_tamper",
+                    "duration_s": 2.0,
+                    "provider_id": "blender_local",
+                    "source_video": str(src_clip),
+                    "prompt": "r3 major9 normalized blob digest verification",
+                }
+            ],
+        }
+        # 1. Cold run populates normalized Rec. 709 plate CAS + PASS QA receipt
+        out_1 = tmp_path / "out_r3_m9_1"
+        res_1 = await materialize_shot_manifest_plates(
+            manifest,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-r3-m9-1",
+                output_dir=out_1,
+                profile="4gb_safe",
+                run_qa=True,
+            ),
+        )
+        assert res_1["shots"][0]["normalized_cas_hit"] is False
+        ok_1, probs_1 = verify_receipt(
+            Path(res_1["shots"][0]["qa_receipt"]),
+            expected_artifact=Path(res_1["shots"][0]["plate_mp4"]),
+        )
+        assert ok_1, probs_1
+
+        # Compute exact norm_key and flip bytes inside the cached normalized blob WITHOUT
+        # changing its file size!
+        req = pb._build_shot_request(manifest["shots"][0], width=360, height=640, fps=30)
+        bl_adapter = container.registry.get("blender_local")
+        bl_model = bl_adapter._resolve_model_id(req)  # type: ignore[attr-defined]
+        raw_cas_key, _ = compute_video_cas_key(
+            provider="blender_local", model_id=bl_model, req=req, billed_duration_sec=2.0
+        )
+        raw_sha = hashlib.sha256(src_clip.read_bytes()).hexdigest()
+        norm_raw_key = hashlib.sha256(f"{raw_cas_key}:{raw_sha}".encode()).hexdigest()
+        norm_key = compute_normalized_plate_key(
+            norm_raw_key, width=360, height=640, fps=30, frame_count=60, profile="bt709_tv:4gb_safe"
+        )
+        norm_meta = container.video_cas.read_metadata(norm_key)
+        assert norm_meta is not None
+        norm_blob = container.video_cas._shard_dir(norm_key) / str(norm_meta["filename"])
+        orig_bytes = norm_blob.read_bytes()
+        tampered_bytes = bytes([orig_bytes[0] ^ 0xFF]) + orig_bytes[1:]
+        assert len(tampered_bytes) == len(orig_bytes)
+        norm_blob.chmod(0o644)
+        norm_blob.write_bytes(tampered_bytes)
+        norm_blob.chmod(0o444)
+
+        # 2. Second QA-enabled run MUST treat tampered entry as miss, re-normalize & replace CAS!
+        out_2 = tmp_path / "out_r3_m9_2"
+        res_2 = await materialize_shot_manifest_plates(
+            manifest,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-r3-m9-2",
+                output_dir=out_2,
+                profile="4gb_safe",
+                run_qa=True,
+            ),
+        )
+        assert res_2["shots"][0]["normalized_cas_hit"] is False
+        ok_2, probs_2 = verify_receipt(
+            Path(res_2["shots"][0]["qa_receipt"]),
+            expected_artifact=Path(res_2["shots"][0]["plate_mp4"]),
+        )
+        assert ok_2, probs_2
+
+        # 3. Third run hits the freshly repaired normalized CAS entry without FFmpeg!
+        out_3 = tmp_path / "out_r3_m9_3"
+        res_3 = await materialize_shot_manifest_plates(
+            manifest,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-r3-m9-3",
+                output_dir=out_3,
+                profile="4gb_safe",
+                run_qa=True,
+            ),
+        )
+        assert res_3["shots"][0]["normalized_cas_hit"] is True
+        ok_3, probs_3 = verify_receipt(
+            Path(res_3["shots"][0]["qa_receipt"]),
+            expected_artifact=Path(res_3["shots"][0]["plate_mp4"]),
+        )
+        assert ok_3, probs_3
+    finally:
+        await container.aclose()

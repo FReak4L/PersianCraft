@@ -53,11 +53,13 @@ _HTTPS_ONLY_PORTS: frozenset[int] = frozenset({443})
 DEFAULT_GPU_SECONDS_PER_VIDEO_SEC: Decimal = Decimal("24.0")
 DEFAULT_GPU_RESERVATION_MULTIPLIER: Decimal = Decimal("1.5")
 DEFAULT_GPU_USD_PER_SEC: Decimal = Decimal("0.000525")
+DEFAULT_KEYFRAME_COST_USD: Decimal = Decimal("0.003")
 
 __all__ = [
     "DEFAULT_GPU_RESERVATION_MULTIPLIER",
     "DEFAULT_GPU_SECONDS_PER_VIDEO_SEC",
     "DEFAULT_GPU_USD_PER_SEC",
+    "DEFAULT_KEYFRAME_COST_USD",
     "BaseVideoGenAdapter",
     "VideoGenProvider",
     "clamp_billed_duration_sec",
@@ -66,6 +68,7 @@ __all__ = [
     "resolve_config_model_id",
     "resolve_discrete_duration_buckets",
     "resolve_gpu_usd_per_sec",
+    "resolve_keyframe_cost_usd",
 ]
 
 
@@ -120,6 +123,32 @@ def resolve_gpu_usd_per_sec(
     if cfg.id == "runpod_comfy":
         return DEFAULT_GPU_USD_PER_SEC
     return Decimal("0")
+
+
+def resolve_keyframe_cost_usd(
+    cfg: VideoProviderConfig,
+    model_id: str | None = None,
+    *,
+    default_usd: Decimal = DEFAULT_KEYFRAME_COST_USD,
+) -> Decimal:
+    """Resolve canonical USD keyframe cost shared across routing and keyframe generation.
+
+    Precedence:
+    1. Selected pricing row's positive finite `usd_flat` (regardless of `is_keyframe_model`).
+    2. Positive finite `cfg.extra["keyframe_cost_usd"]`.
+    3. `default_usd` fallback.
+    """
+    clean_mid = (model_id or "").strip()
+    if clean_mid:
+        pricing = cfg.pricing.get(clean_mid)
+        if pricing is not None and pricing.usd_flat.is_finite() and pricing.usd_flat > 0:
+            return pricing.usd_flat
+    parsed_extra = BaseVideoGenAdapter._parse_non_negative_decimal(
+        cfg.extra.get("keyframe_cost_usd")
+    )
+    if parsed_extra is not None and parsed_extra > 0:
+        return parsed_extra
+    return default_usd
 
 
 def estimate_gpu_execution_seconds(

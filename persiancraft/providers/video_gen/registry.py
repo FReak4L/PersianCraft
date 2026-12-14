@@ -98,7 +98,7 @@ def load_video_gen_plugins(
 
     routing_policy = catalog.routing_policy
     default_cloud = routing_policy.default_cloud_provider.strip()
-    if (
+    if default_cloud not in active_providers and (
         default_cloud.lower() in _RETIRED_BUILTIN_PROVIDER_IDS
         or default_cloud.lower() in skipped_retired_ids
     ):

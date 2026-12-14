@@ -1208,3 +1208,162 @@ def test_pr47_fix_b_api_quote_routed_mode_wave3_v2_billed_dur_and_kf_recipe(
         assert beat_kf_v1["keyframe_provider_id"] == "fal"
         assert beat_kf_v1["cas_hit"] is False
         assert beat_kf_v1["estimated_credits"] > 0
+
+        # R3 Minor #1: /quote-manifest with apply_routing_policy=True MUST validate explicit
+        # paid provider durations BEFORE accepting a routed cache hit (6.0004s -> 422 even when
+        # 6.0s clip is cached, while valid 6.0s hits and auto falls back to free_local!).
+        ws_adapter_r3 = app.state.container.registry.get("wavespeed")
+        orig_w26_r3 = ws_adapter_r3.config.pricing[wan26_id]
+        ws_adapter_r3.config.pricing[wan26_id] = orig_w26_r3.model_copy(
+            update={"max_duration_sec": 6.5}
+        )
+        try:
+            req_r3_6s = VideoGenRequest(
+                prompt="r3 minor1 quote-manifest invalid paid duration",
+                mode="i2v",
+                model_id=wan26_id,
+                duration_sec=6.0,
+                conditioning=[
+                    {
+                        "role": "first_frame",
+                        "ref": "https://cdn.example.com/start_r3_m1.png",
+                        "mime_type": "image/png",
+                    }
+                ],
+            )
+            k_r3_6s, _ = compute_video_cas_key(
+                provider="wavespeed",
+                model_id=wan26_id,
+                req=req_r3_6s,
+                billed_duration_sec=6.0,
+            )
+            mp4_r3_6s = tmp_path / "r3_m1_6s.mp4"
+            mp4_r3_6s.write_bytes(valid_mp4_bytes())
+            app.state.container.video_cas.put_file(k_r3_6s, mp4_r3_6s)
+
+            # 6.0004s rounds to 7s (> 6.5s) -> MUST return HTTP 422 even with 6.0s clip cached!
+            resp_r3_bad = client.post(
+                "/api/v1/video-providers/quote-manifest",
+                json={
+                    "project_id": "proj-r3-m1-bad",
+                    "apply_routing_policy": True,
+                    "beats": [
+                        {
+                            "beat_id": "b_bad_dur",
+                            "provider_id": "wavespeed",
+                            "request": req_r3_6s.model_copy(
+                                update={"duration_sec": 6.0004}
+                            ).model_dump(mode="json"),
+                        }
+                    ],
+                },
+            )
+            assert resp_r3_bad.status_code == 422, resp_r3_bad.text
+
+            # Valid 6.0s STILL hits cached 6.0s clip at 0 credits!
+            resp_r3_good = client.post(
+                "/api/v1/video-providers/quote-manifest",
+                json={
+                    "project_id": "proj-r3-m1-good",
+                    "apply_routing_policy": True,
+                    "beats": [
+                        {
+                            "beat_id": "b_good_dur",
+                            "provider_id": "wavespeed",
+                            "request": req_r3_6s.model_dump(mode="json"),
+                        }
+                    ],
+                },
+            )
+            assert resp_r3_good.status_code == 200, resp_r3_good.text
+            assert resp_r3_good.json()["beats"][0]["cas_hit"] is True
+            assert resp_r3_good.json()["beats"][0]["estimated_credits"] == 0
+
+            # Free-local fallback for explicit blender_local with 6.0004s still succeeds!
+            resp_r3_local = client.post(
+                "/api/v1/video-providers/quote-manifest",
+                json={
+                    "project_id": "proj-r3-m1-local",
+                    "apply_routing_policy": True,
+                    "beats": [
+                        {
+                            "beat_id": "b_local_dur",
+                            "provider_id": "blender_local",
+                            "request": req_r3_6s.model_copy(
+                                update={"duration_sec": 6.0004, "model_id": None}
+                            ).model_dump(mode="json"),
+                        }
+                    ],
+                },
+            )
+            assert resp_r3_local.status_code == 200, resp_r3_local.text
+            assert resp_r3_local.json()["beats"][0]["billing_mode"] == "free_local"
+        finally:
+            ws_adapter_r3.config.pricing[wan26_id] = orig_w26_r3
+
+        # R3 MAJOR #11 (API side): Wave 3 Wan 2.2 T2V clip with omitted seed returns
+        # legacy_v2_hit (cas_hit=True, estimated_credits=0, cas_key=w3_key, effective_seed=w3_seed)
+        # on BOTH /quote and /quote-manifest without writing under Wave 4 key!
+        t2v_mid = "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast"
+        req_w3_api = VideoGenRequest(
+            prompt="r3 major11 api quote legacy v2 seed safety",
+            mode="t2v",
+            model_id=t2v_mid,
+            duration_sec=5.0,
+            width=360,
+            height=640,
+            fps=30,
+        )
+        w3_api_key, w3_api_seed = compute_legacy_video_cas_key_v2(
+            provider="wavespeed", model_id=t2v_mid, req=req_w3_api
+        )
+        w4_api_key, w4_api_seed = compute_video_cas_key(
+            provider="wavespeed", model_id=t2v_mid, req=req_w3_api, billed_duration_sec=5.0
+        )
+        assert w3_api_seed != w4_api_seed
+        mp4_w3_api = tmp_path / "r3_m11_api.mp4"
+        mp4_w3_api.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(
+            w3_api_key,
+            mp4_w3_api,
+            metadata={
+                "cas_key_version": 2,
+                "provider": "wavespeed",
+                "model_id": t2v_mid,
+                "billing_mode": "paid_cloud",
+                "effective_seed": w3_api_seed,
+            },
+        )
+        resp_q_w3 = client.post(
+            "/api/v1/video-providers/quote",
+            json={"provider_id": "wavespeed", "request": req_w3_api.model_dump(mode="json")},
+        )
+        assert resp_q_w3.status_code == 200, resp_q_w3.text
+        q_w3_body = resp_q_w3.json()
+        assert q_w3_body["cas_hit"] is True
+        assert q_w3_body["cas_key"] == w3_api_key
+        assert q_w3_body["effective_seed"] == w3_api_seed
+        assert q_w3_body["estimate"]["estimated_credits"] == 0
+        assert app.state.container.video_cas.lookup(w4_api_key) is None
+
+        resp_qm_w3 = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-r3-m11-api",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_w3_api",
+                        "provider_id": "wavespeed",
+                        "request": req_w3_api.model_dump(mode="json"),
+                    }
+                ],
+            },
+        )
+        assert resp_qm_w3.status_code == 200, resp_qm_w3.text
+        qm_beat = resp_qm_w3.json()["beats"][0]
+        assert qm_beat["cas_hit"] is True
+        assert qm_beat["cas_key"] == w3_api_key
+        assert qm_beat["effective_seed"] == w3_api_seed
+        assert qm_beat["estimated_credits"] == 0
+        assert app.state.container.video_cas.lookup(w4_api_key) is None

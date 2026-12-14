@@ -345,6 +345,13 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         workflow_hash = validate_comfyui_workflow_single_batch(workflow)
         exec_deadline_s = self._parse_execution_deadline_s(req)
         model_id = self._resolve_model_id(req)
+        pricing = self._config.pricing.get(model_id)
+        gpu_rate = resolve_gpu_usd_per_sec(
+            self._config,
+            pricing,
+            model_id=model_id,
+            generate_audio=bool(req.generate_audio),
+        )
 
         input_payload: dict[str, Any] = {
             "workflow": dict(workflow),
@@ -414,6 +421,8 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
                 "execution_deadline_s": exec_deadline_s,
                 "poll_cap_s": RUNPOD_POLL_CAP_S,
                 "workflow_hash": workflow_hash,
+                "gpu_usd_per_sec": str(gpu_rate),
+                "generate_audio": bool(req.generate_audio),
             },
             submitted_at=datetime.now(UTC).isoformat(),
             model_id=model_id,
@@ -490,7 +499,17 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
 
         actual_usd: Decimal | None = None
         exec_ms = self._parse_non_negative_decimal(body.get("executionTime"))
-        gpu_rate = resolve_gpu_usd_per_sec(self._config, model_id=job.model_id)
+        cursor_gpu_rate = self._parse_non_negative_decimal(
+            job.poll_cursor.get("gpu_usd_per_sec")
+        )
+        if cursor_gpu_rate is not None and cursor_gpu_rate > 0:
+            gpu_rate = cursor_gpu_rate
+        else:
+            gpu_rate = resolve_gpu_usd_per_sec(
+                self._config,
+                model_id=job.model_id,
+                generate_audio=bool(job.poll_cursor.get("generate_audio", False)),
+            )
         if exec_ms is not None and exec_ms > 0 and gpu_rate > 0:
             try:
                 actual_usd = ((exec_ms / Decimal("1000")) * gpu_rate).quantize(Decimal("0.000001"))

@@ -6,6 +6,7 @@ import asyncio
 import errno
 import fcntl
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -762,7 +763,37 @@ class VideoContentAddressableStore:
                 return None
         return self.qa_path(key)
 
-    def _lookup_normalized_plate_unlocked(self, key: str) -> tuple[Path, dict[str, Any]] | None:
+    @staticmethod
+    def _normalized_blob_matches_qa_receipt(
+        blob: Path,
+        receipt: Mapping[str, Any],
+    ) -> bool:
+        """Verify normalized blob SHA-256 against a PASS QA receipt's `artifact.sha256`."""
+        if receipt.get("verdict") != "PASS":
+            return True
+        artifact = receipt.get("artifact")
+        if not isinstance(artifact, Mapping):
+            return True
+        raw_sha = artifact.get("sha256")
+        if raw_sha is None:
+            return True
+        if not isinstance(raw_sha, str):
+            return False
+        expected_sha = raw_sha.strip().lower()
+        if len(expected_sha) != 64 or any(c not in _HEX_CHARS for c in expected_sha):
+            return False
+        try:
+            actual_sha = _sha256_file(blob)
+        except OSError:
+            return False
+        return hmac.compare_digest(expected_sha, actual_sha)
+
+    def _lookup_normalized_plate_unlocked(
+        self,
+        key: str,
+        *,
+        verify_qa_digest: bool = True,
+    ) -> tuple[Path, dict[str, Any]] | None:
         meta = self.read_metadata(key)
         if meta is None or meta.get("kind") != "normalized_plate":
             return None
@@ -778,15 +809,25 @@ class VideoContentAddressableStore:
             return None
         if not isinstance(receipt, dict):
             return None
+        if verify_qa_digest and not self._normalized_blob_matches_qa_receipt(blob, receipt):
+            return None
         with suppress(OSError):
             os.utime(self.meta_path(key), None)
         return blob, receipt
 
-    def lookup_normalized_plate(self, norm_key: str) -> tuple[Path, dict[str, Any]] | None:
+    def lookup_normalized_plate(
+        self,
+        norm_key: str,
+        *,
+        verify_qa_digest: bool = True,
+    ) -> tuple[Path, dict[str, Any]] | None:
         """Look up a normalized Rec. 709 plate and its QA receipt under shared flock."""
-        key = self._validate_key(norm_key)
+        validated_norm_key = self._validate_key(norm_key)
         with self._video_cas_lock(exclusive=False):
-            return self._lookup_normalized_plate_unlocked(key)
+            return self._lookup_normalized_plate_unlocked(
+                validated_norm_key,
+                verify_qa_digest=verify_qa_digest,
+            )
 
     def put_normalized_plate(
         self,
@@ -796,6 +837,7 @@ class VideoContentAddressableStore:
         *,
         metadata: dict[str, Any] | None = None,
         precomputed_sha256: str | None = None,
+        overwrite: bool = False,
     ) -> Path:
         """Atomically store a normalized Rec. 709 plate + QA receipt under flock + fsync."""
         key = self._validate_key(norm_key)
@@ -806,8 +848,14 @@ class VideoContentAddressableStore:
             raise FileNotFoundError(f"Normalized plate source not found: {src}")
 
         with self._video_cas_lock(exclusive=False):
-            existing = self._lookup_normalized_plate_unlocked(key)
-            if existing is not None:
+            existing = (
+                None
+                if overwrite
+                else self._lookup_normalized_plate_unlocked(key, verify_qa_digest=True)
+            )
+            if existing is not None and not (
+                qa_receipt.get("verdict") == "PASS" and existing[1].get("verdict") != "PASS"
+            ):
                 return existing[0]
 
             shard = self._shard_dir(key)
@@ -904,7 +952,7 @@ class VideoContentAddressableStore:
             return None
         try:
             val = float(raw)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         return val if math.isfinite(val) and val > 0 else None
 
@@ -936,6 +984,25 @@ class VideoContentAddressableStore:
                     return False
         return True
 
+    @staticmethod
+    def _legacy_seed_matches_expected(
+        meta: Mapping[str, Any],
+        *,
+        expected_seed: int | None,
+        legacy_seed: int | None,
+    ) -> bool:
+        """Return True iff the legacy clip's seed agrees with `expected_seed` (or is unsplit)."""
+        if expected_seed is None:
+            return True
+        if legacy_seed is not None and int(legacy_seed) != int(expected_seed):
+            return False
+        raw_meta_seed = meta.get("seed")
+        return not (
+            isinstance(raw_meta_seed, int)
+            and not isinstance(raw_meta_seed, bool)
+            and raw_meta_seed != int(expected_seed)
+        )
+
     def lookup_or_migrate_v1(
         self,
         cache_key: str,
@@ -945,6 +1012,8 @@ class VideoContentAddressableStore:
         expected_v2_inputs: Mapping[str, Any] | None = None,
         expected_billed_duration_sec: float | None = None,
         legacy_v2_duration_sec: float | None = None,
+        expected_seed: int | None = None,
+        legacy_v2_seed: int | None = None,
     ) -> tuple[Path | None, str]:
         """Look up CAS key; migrate exact Wave 3 v2 entry or verified legacy v1 entry."""
         key = self._validate_key(cache_key)
@@ -963,6 +1032,12 @@ class VideoContentAddressableStore:
                             expected_billed_duration_sec=expected_billed_duration_sec,
                             legacy_v2_duration_sec=legacy_v2_duration_sec,
                         ):
+                            if not self._legacy_seed_matches_expected(
+                                legacy_v2_meta,
+                                expected_seed=expected_seed,
+                                legacy_seed=legacy_v2_seed,
+                            ):
+                                return legacy_v2_path, "legacy_v2_hit"
                             raw_ext = str(
                                 legacy_v2_meta.get("ext")
                                 or legacy_v2_path.suffix.lstrip(".")
@@ -1000,8 +1075,14 @@ class VideoContentAddressableStore:
                 legacy_v2_duration_sec=legacy_v2_duration_sec,
             ):
                 return None, "miss"
-            if expected_v2_inputs is not None and self._legacy_meta_matches_v2_inputs(
-                legacy_meta, expected_v2_inputs
+            if (
+                expected_v2_inputs is not None
+                and self._legacy_meta_matches_v2_inputs(legacy_meta, expected_v2_inputs)
+                and self._legacy_seed_matches_expected(
+                    legacy_meta,
+                    expected_seed=expected_seed,
+                    legacy_seed=legacy_v2_seed,
+                )
             ):
                 raw_ext = str(legacy_meta.get("ext") or legacy_path.suffix.lstrip(".") or "mp4")
                 migrated_meta = {

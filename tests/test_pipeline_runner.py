@@ -6,6 +6,7 @@ import asyncio
 import json
 import shutil
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -4351,8 +4352,11 @@ async def test_pr47_r2_b_mcp_stitch_prosody_and_runner_preflight_hardening(
         # ------------------------------------------------------------------
         assert len(TOOL_NAMES) == 10
         toolset = PersianCraftMcpToolset(container)
+        sig_estimate = inspect.signature(toolset.estimate_credits)
         sig_approve = inspect.signature(toolset.approve_and_render)
         sig_multi = inspect.signature(toolset.render_multi_aspect)
+        assert "stitch_prosody" in sig_estimate.parameters
+        assert sig_estimate.parameters["stitch_prosody"].default is False
         assert "stitch_prosody" in sig_approve.parameters
         assert sig_approve.parameters["stitch_prosody"].default is False
         assert "stitch_prosody" in sig_multi.parameters
@@ -4428,6 +4432,18 @@ async def test_pr47_r2_b_mcp_stitch_prosody_and_runner_preflight_hardening(
 
         toolset._synthesizer = _forbid_st_synth
         monkeypatch.setattr(toolset.runner, "run", _spy_run)
+
+        # R3 Minor #2: estimate_credits matches approve_and_render on stitched vs unstitched
+        est_nostitch = await toolset.estimate_credits("proj_mcp_stitch")
+        assert captured_opts[-1].stitch_prosody is False
+        assert est_nostitch["ok"] is True
+        assert est_nostitch["credits_estimated"] > 0
+
+        est_stitch = await toolset.estimate_credits("proj_mcp_stitch", stitch_prosody=True)
+        assert captured_opts[-1].stitch_prosody is True
+        assert est_stitch["ok"] is True
+        assert est_stitch["credits_estimated"] == 0
+        assert est_stitch["blocks_cached"] == est_stitch["blocks_total"]
 
         # Default stitch_prosody=False fails budget=0 because stitched second Body key misses!
         res_mcp_nostitch = await toolset.approve_and_render(
@@ -4820,6 +4836,10 @@ async def test_pr47_r2_b_mcp_stitch_prosody_and_runner_preflight_hardening(
                 )
             assert exc_split_vg.value.status_code == 409
             assert exc_split_vg.value.code == "split_render_worker_required"
+            split_err_text = str(exc_split_vg.value)
+            assert "persiancraft materialize-plates" in split_err_text
+            assert "plate_path" in split_err_text
+            assert "persiancraft-render" not in split_err_text
             assert split_tts_calls[0] == 0
 
             # Dry run on split API node still succeeds cleanly!
@@ -4912,12 +4932,14 @@ async def test_pr47_r2_b_mcp_stitch_prosody_and_runner_preflight_hardening(
             }
 
         swapped = [False]
+        swap_lock = threading.Lock()
 
         def _synth_repoint_symlink(blk: AudioBlockSpec) -> bytes:
-            if not swapped[0]:
-                manifest_a.unlink()
-                manifest_a.symlink_to(manifest_b)
-                swapped[0] = True
+            with swap_lock:
+                if not swapped[0]:
+                    manifest_a.unlink()
+                    manifest_a.symlink_to(manifest_b)
+                    swapped[0] = True
             return b"fLaC\x00\x00\x00\x22" + f"m7-{blk.block_index}".encode()
 
         monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", _capture_base_dir)
@@ -5059,5 +5081,527 @@ async def test_pr47_r2_b_mcp_stitch_prosody_and_runner_preflight_hardening(
             assert disc_row is not None
             assert int(disc_row["youtube_contains_synthetic_media"]) == 1
         await c_hf_zero_r.aclose()
+    finally:
+        await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr47_r3_b_runner_and_mcp_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR47-R3-B regressions: MAJOR #3, #5, #7, #8, #12 across runner & MCP."""
+    import hashlib
+    from decimal import Decimal
+
+    import httpx
+
+    from persiancraft.mcp_server import PersianCraftMcpToolset
+    from persiancraft.providers.video_gen import plate_bridge as pb_mod
+    from persiancraft.providers.video_gen.cas import (
+        compute_legacy_video_cas_key_v1,
+        compute_normalized_plate_key,
+        compute_video_cas_key,
+    )
+    from persiancraft.providers.video_gen.models import CostEstimate
+
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "test-hf-r3b-key-0000")
+    settings = _make_settings(tmp_path / "r3b_main").model_copy(
+        update={
+            "video_budget_enabled": True,
+            "video_max_credits_per_job": 10000,
+            "video_daily_credit_cap": 50000,
+        }
+    )
+    container = build_container(settings)
+    try:
+        runner = ModularPipelineRunner(container)
+        assets_dir = settings.resolved_assets_dir()
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        local_clip = assets_dir / "r3b_local_clip.mp4"
+        local_clip.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 128)
+
+        # ------------------------------------------------------------------
+        # 1. R3 MAJOR #3: Generated-plate beat with plate_in_ms >= planned duration
+        #    and plate_loop=False MUST reject pre-TTS (422 video_plate_invalid, 0 TTS)!
+        # ------------------------------------------------------------------
+        trim_spec = _seed_studio_project(
+            container,
+            project_id="proj_r3m3_trim",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "r3m3_trim_sub",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "b0",
+                            "duration_s": 2.0,
+                            "provider_id": "blender_local",
+                            "source_video": str(local_clip),
+                            "prompt": "r3 m3 planned trim check",
+                        }
+                    ],
+                },
+                "video_gen_run_qa": False,
+            },
+        )
+        trim_beats = [
+            trim_spec.beats[0].model_copy(
+                update={
+                    "visual_mode": "video_plate",
+                    "scene_props": {
+                        **trim_spec.beats[0].scene_props,
+                        "plate_in_ms": 3000,
+                        "plate_loop": False,
+                    },
+                }
+            ),
+            trim_spec.beats[1].model_copy(
+                update={
+                    "visual_mode": "video_plate",
+                    "scene_props": {
+                        **trim_spec.beats[1].scene_props,
+                        "video_plate_url": local_clip.name,
+                    },
+                }
+            ),
+        ]
+        trim_spec = trim_spec.model_copy(update={"beats": trim_beats})
+        container.db.upsert_project(
+            project_id=trim_spec.project_meta.id,
+            title=trim_spec.project_meta.title,
+            status=trim_spec.project_meta.status.value,
+            spec_json=trim_spec.model_dump_json(),
+            brand_kit_id=trim_spec.project_meta.brand_kit_id,
+            ad_campaign_id=trim_spec.project_meta.ad_campaign_id,
+        )
+        trim_tts_calls = [0]
+
+        def _forbid_trim_tts(_b: Any) -> bytes:
+            trim_tts_calls[0] += 1
+            raise AssertionError("TTS must NOT run when generated plate_in_ms >= planned duration")
+
+        with pytest.raises(PipelineExecutionError) as exc_trim:
+            await runner.run(
+                "proj_r3m3_trim",
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=False,
+                    expected_max_credits=500,
+                    job_id="job_r3m3_trim",
+                ),
+                synthesizer=_forbid_trim_tts,
+            )
+        assert exc_trim.value.status_code == 422
+        assert exc_trim.value.code == "video_plate_invalid"
+        assert "planned generated plate duration" in str(exc_trim.value)
+        assert trim_tts_calls[0] == 0
+
+        # ------------------------------------------------------------------
+        # 2. R3 MAJOR #5: Non-split host with execute_render=False and shot_manifest
+        #    MUST fail pre-TTS when normalized CAS misses and ffmpeg/ffprobe are absent,
+        #    while preserving the normalized-CAS-hit path (0 FFmpeg required)!
+        # ------------------------------------------------------------------
+        norm_src = assets_dir / "r3m5_src.mp4"
+        norm_src.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x11" * 128)
+        m5_shot = {
+            "id": "b0",
+            "duration_s": 2.0,
+            "provider_id": "blender_local",
+            "source_video": str(norm_src),
+            "prompt": "r3 m5 ffmpeg preflight check",
+        }
+        _seed_studio_project(
+            container,
+            project_id="proj_r3m5_ffmpeg",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "r3m5_sub",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [m5_shot],
+                },
+                "video_gen_run_qa": False,
+            },
+        )
+        orig_which = shutil.which
+        monkeypatch.setattr(
+            shutil,
+            "which",
+            lambda name, *a, **kw: (
+                None if name in {"ffmpeg", "ffprobe"} else orig_which(name, *a, **kw)
+            ),
+        )
+        m5_tts_calls = [0]
+
+        def _forbid_m5_tts(_b: Any) -> bytes:
+            m5_tts_calls[0] += 1
+            raise AssertionError("TTS must NOT run when normalization misses CAS without FFmpeg")
+
+        with pytest.raises(PipelineExecutionError) as exc_m5:
+            await runner.run(
+                "proj_r3m5_ffmpeg",
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=False,
+                    expected_max_credits=500,
+                    job_id="job_r3m5_miss",
+                ),
+                synthesizer=_forbid_m5_tts,
+            )
+        assert exc_m5.value.status_code == 503
+        assert exc_m5.value.code == "render_prerequisites_missing"
+        assert m5_tts_calls[0] == 0
+
+        # Populate normalized plate CAS entry -> run MUST succeed with NO ffmpeg/ffprobe!
+        m5_req = pb_mod._build_shot_request(m5_shot, width=360, height=640, fps=30)
+        bl_adapter = container.registry.get("blender_local")
+        bl_model = bl_adapter._resolve_model_id(m5_req)  # type: ignore[attr-defined]
+        m5_raw_cas_key, _ = compute_video_cas_key(
+            provider="blender_local",
+            model_id=bl_model,
+            req=m5_req,
+            billed_duration_sec=2.0,
+        )
+        m5_raw_sha = hashlib.sha256(norm_src.read_bytes()).hexdigest()
+        m5_norm_raw_key = hashlib.sha256(f"{m5_raw_cas_key}:{m5_raw_sha}".encode()).hexdigest()
+        m5_norm_key = compute_normalized_plate_key(
+            m5_norm_raw_key,
+            width=360,
+            height=640,
+            fps=30,
+            frame_count=60,
+            profile="bt709_tv:6gb_studio",
+        )
+        fake_norm_plate = tmp_path / "r3m5_cached_norm.mp4"
+        fake_norm_bytes = b"\x00\x00\x00\x18ftypisom" + b"\x22" * 256
+        fake_norm_plate.write_bytes(fake_norm_bytes)
+        fake_norm_sha = hashlib.sha256(fake_norm_bytes).hexdigest()
+        container.video_cas.put_normalized_plate(
+            m5_norm_key,
+            fake_norm_plate,
+            {
+                "verdict": "PASS",
+                "artifact": {"sha256": fake_norm_sha, "path": str(fake_norm_plate)},
+            },
+        )
+        res_m5_hit = await runner.run(
+            "proj_r3m5_ffmpeg",
+            PipelineRunOptions(
+                dry_run=False,
+                execute_render=False,
+                expected_max_credits=500,
+                job_id="job_r3m5_hit",
+            ),
+            synthesizer=lambda b: b"fLaC\x00\x00\x00\x22" + f"m5-{b.block_index}".encode(),
+        )
+        assert res_m5_hit.final_stage == JobStage.EXPORTED
+        monkeypatch.setattr(shutil, "which", orig_which)
+
+        # ------------------------------------------------------------------
+        # 3. R3 MAJOR #7: Parent directory rename + symlink swap during TTS
+        #    MUST reject Phase 3 BEFORE materialize_shot_manifest_plates with
+        #    409 videogen_manifest_dir_changed and report TTS run_credits_spent!
+        # ------------------------------------------------------------------
+        dir_orig = assets_dir / "r3m7_dir_orig"
+        dir_orig.mkdir(parents=True, exist_ok=True)
+        dir_swap_target = assets_dir / "r3m7_dir_evil"
+        dir_swap_target.mkdir(parents=True, exist_ok=True)
+        dir_backup = assets_dir / "r3m7_dir_moved"
+        (dir_orig / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x33" * 64)
+        (dir_swap_target / "clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x44" * 64)
+        mf_m7 = dir_orig / "shot_manifest.json"
+        mf_m7.write_text(
+            json.dumps(
+                {
+                    "subject_id": "r3m7_dir_swap",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "b0",
+                            "duration_s": 2.0,
+                            "provider_id": "blender_local",
+                            "source_video": "clip.mp4",
+                            "prompt": "parent dir rename symlink swap test",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        _seed_studio_project(
+            container,
+            project_id="proj_r3m7_dirswap",
+            tts_suffix=" د۷",
+            extensions={
+                "shot_manifest": "r3m7_dir_orig/shot_manifest.json",
+                "video_gen_run_qa": False,
+            },
+        )
+        mat_calls_m7 = [0]
+        orig_mat_fn = pb_mod.materialize_shot_manifest_plates
+
+        async def _forbid_m7_mat(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            mat_calls_m7[0] += 1
+            raise AssertionError("materialize_shot_manifest_plates must NOT run after dir swap")
+
+        dir_swapped = [False]
+        dir_swap_lock = threading.Lock()
+
+        def _synth_swap_parent_dir(blk: AudioBlockSpec) -> bytes:
+            with dir_swap_lock:
+                if not dir_swapped[0]:
+                    dir_orig.rename(dir_backup)
+                    dir_orig.symlink_to(dir_swap_target)
+                    dir_swapped[0] = True
+            return b"fLaC\x00\x00\x00\x22" + f"r3m7-{blk.block_index}".encode()
+
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", _forbid_m7_mat)
+        with pytest.raises(PipelineExecutionError) as exc_m7:
+            await runner.run(
+                "proj_r3m7_dirswap",
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=False,
+                    expected_max_credits=500,
+                    job_id="job_r3m7_dirswap",
+                ),
+                synthesizer=_synth_swap_parent_dir,
+            )
+        assert exc_m7.value.status_code == 409
+        assert exc_m7.value.code == "videogen_manifest_dir_changed"
+        assert mat_calls_m7[0] == 0
+        assert exc_m7.value.details.get("run_credits_spent", 0) > 0
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", orig_mat_fn)
+
+        # ------------------------------------------------------------------
+        # 4. R3 MAJOR #8: Report committed TTS + settled video credits on plate
+        #    materialization failure (both PipelineExecutionError & MCP render_multi_aspect)!
+        # ------------------------------------------------------------------
+        # 4a. TTS spends credits, then plate normalization fails -> MCP render_multi_aspect
+        #     reports exact non-zero TTS spend!
+        _seed_studio_project(
+            container,
+            project_id="proj_r3m8_tts_fail",
+            tts_suffix=" م۸",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "r3m8_tts",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "b0",
+                            "duration_s": 2.0,
+                            "provider_id": "blender_local",
+                            "source_video": str(local_clip),
+                            "prompt": "r3 m8 normalization fail spend propagation",
+                        }
+                    ],
+                },
+                "video_gen_run_qa": False,
+            },
+        )
+
+        async def _boom_norm(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            raise RuntimeError("simulated FFmpeg normalization failure")
+
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", _boom_norm)
+        mcp_toolset_r3 = PersianCraftMcpToolset(
+            container,
+            synthesizer=lambda b: b"fLaC\x00\x00\x00\x22" + f"r3m8a-{b.block_index}".encode(),
+        )
+        multi_err_a = await mcp_toolset_r3.render_multi_aspect(
+            "proj_r3m8_tts_fail",
+            aspect_ratios=["9:16"],
+            dry_run=False,
+            execute_render=False,
+            hero_approved=True,
+            expected_max_credits=500,
+        )
+        assert multi_err_a["ok"] is False
+        assert multi_err_a["error"]["code"] == "videogen_plate_materialization_failed"
+        tts_ledger_a = container.ledger.project_spent_or_reserved("proj_r3m8_tts_fail")
+        assert tts_ledger_a > 0
+        assert multi_err_a["error"]["details"]["run_credits_spent"] == tts_ledger_a
+        assert multi_err_a["error"]["details"]["credits_spent"] == tts_ledger_a
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", orig_mat_fn)
+
+        # 4b. TTS spends credits AND paid video beat A settles BEFORE normalization fails ->
+        #     render_multi_aspect reports TTS + video spend!
+        hf_m8_submits = [0]
+
+        def _hf_m8_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                hf_m8_submits[0] += 1
+                return httpx.Response(
+                    201,
+                    json={
+                        "request_id": f"hf-r3m8-{hf_m8_submits[0]}",
+                        "status_url": (
+                            f"https://api.higgsfield.ai/requests/hf-r3m8-{hf_m8_submits[0]}/status"
+                        ),
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "video_url": "https://cdn.higgsfield.ai/r3m8_settled.mp4",
+                    "actual_cost_usd": "0.001",  # 7 canonical credits
+                },
+            )
+
+        c_hf_m8 = httpx.AsyncClient(transport=httpx.MockTransport(_hf_m8_handler))
+        hf_adp = container.registry.get("higgsfield")
+        hf_adp.set_http_client(c_hf_m8, allow_in_test=True)  # type: ignore[attr-defined]
+        orig_est_l2 = hf_adp.estimate_l2  # type: ignore[attr-defined]
+
+        async def _est_7_cr(req: Any, **_kw: Any) -> CostEstimate:
+            return CostEstimate(
+                provider_id="higgsfield",
+                model_id=req.model_id or "higgsfield-dop-standard",
+                billing_mode="paid_cloud",
+                estimated_usd=Decimal("0.001"),
+                estimated_credits=7,
+                source="rate_card",
+            )
+
+        monkeypatch.setattr(hf_adp, "estimate_l2", _est_7_cr)
+
+        async def _real_mat_with_mock_cdn(m_in: Any, cont: Any, opts: Any, **kw: Any) -> Any:
+            return await orig_mat_fn(
+                m_in,
+                cont,
+                opts,
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=httpx.MockTransport(
+                    lambda _r: httpx.Response(
+                        200,
+                        content=b"\x00\x00\x00\x18ftypisom" + b"\x55" * 128,
+                        headers={"content-type": "video/mp4"},
+                    )
+                ),
+                **kw,
+            )
+
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", _real_mat_with_mock_cdn)
+        orig_norm_fn = pb_mod.normalize_video_plate
+
+        def _fail_norm(*_a: Any, **_kw: Any) -> Path:
+            raise RuntimeError("normalization boom after paid video commit")
+
+        monkeypatch.setattr(pb_mod, "normalize_video_plate", _fail_norm)
+
+        _seed_studio_project(
+            container,
+            project_id="proj_r3m8_vid_fail",
+            tts_suffix=" و۸",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "r3m8_vid",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "b0",
+                            "duration_s": 5.0,
+                            "provider_id": "higgsfield",
+                            "prompt": "r3 m8 video commit then norm fail",
+                        }
+                    ],
+                },
+                "video_gen_run_qa": False,
+            },
+        )
+        mcp_toolset_r3b = PersianCraftMcpToolset(
+            container,
+            synthesizer=lambda b: b"fLaC\x00\x00\x00\x22" + f"r3m8b-{b.block_index}".encode(),
+        )
+        multi_err_b = await mcp_toolset_r3b.render_multi_aspect(
+            "proj_r3m8_vid_fail",
+            aspect_ratios=["9:16"],
+            dry_run=False,
+            execute_render=False,
+            hero_approved=True,
+            expected_max_credits=500,
+        )
+        assert multi_err_b["ok"] is False
+        assert multi_err_b["error"]["code"] == "videogen_plate_materialization_failed"
+        vid_spent_b = container.ledger.project_spent_or_reserved(
+            "proj_r3m8_vid_fail", spend_category="video_gen"
+        )
+        tts_spent_b = container.ledger.project_spent_or_reserved(
+            "proj_r3m8_vid_fail", spend_category="audio_llm"
+        )
+        assert vid_spent_b == 7
+        assert tts_spent_b > 0
+        assert multi_err_b["error"]["details"]["video_credits_spent"] == 7
+        assert multi_err_b["error"]["details"]["run_credits_spent"] == tts_spent_b + 7
+        assert multi_err_b["error"]["details"]["credits_spent"] == tts_spent_b + 7
+        monkeypatch.setattr(pb_mod, "normalize_video_plate", orig_norm_fn)
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", orig_mat_fn)
+        monkeypatch.setattr(hf_adp, "estimate_l2", orig_est_l2)
+
+        # ------------------------------------------------------------------
+        # 5. R3 MAJOR #12 (runner preflight side): 4.0s Higgsfield shot with
+        #    unverified pre-v2 v1 entry rejects pre-TTS (409, 0 TTS calls)!
+        # ------------------------------------------------------------------
+        shot_4s_r3 = {
+            "id": "b0",
+            "duration_s": 4.0,
+            "mode": "t2v",
+            "provider_id": "higgsfield",
+            "prompt": "r3 major12 runner preflight 4s unverified v1 guard",
+        }
+        req_4s_r3 = pb_mod._build_shot_request(shot_4s_r3, width=360, height=640, fps=30)
+        v1_4s_r3_key, _ = compute_legacy_video_cas_key_v1(
+            provider="higgsfield",
+            model_id="higgsfield-dop-standard",
+            req=req_4s_r3,
+        )
+        container.video_cas.put_file(
+            v1_4s_r3_key,
+            local_clip,
+            metadata={"provider": "higgsfield", "billing_mode": "paid_cloud"},
+        )
+        _seed_studio_project(
+            container,
+            project_id="proj_r3m12_v1_4s",
+            tts_suffix=" ل۱۲",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "r3m12_4s",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [shot_4s_r3],
+                },
+                "video_gen_run_qa": False,
+            },
+        )
+        m12_tts_calls = [0]
+
+        def _forbid_m12_tts(_b: Any) -> bytes:
+            m12_tts_calls[0] += 1
+            raise AssertionError("TTS must NOT run when 4s unverified v1 entry blocks shot")
+
+        with pytest.raises(PipelineExecutionError) as exc_m12:
+            await runner.run(
+                "proj_r3m12_v1_4s",
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=False,
+                    expected_max_credits=5000,
+                    job_id="job_r3m12_4s",
+                ),
+                synthesizer=_forbid_m12_tts,
+            )
+        assert exc_m12.value.status_code == 409
+        assert exc_m12.value.code == "legacy_video_cas_unverified"
+        assert m12_tts_calls[0] == 0
+
+        await c_hf_m8.aclose()
     finally:
         await container.aclose()

@@ -228,6 +228,17 @@ def _is_legacy_duration_compatible(
     return abs(float(requested_duration_sec) - float(billed_duration_sec)) <= 1e-3
 
 
+def _extract_meta_seed(meta: Mapping[str, Any] | None) -> int | None:
+    """Return recorded integer seed (`effective_seed` or `seed`) from CAS metadata if present."""
+    if not isinstance(meta, Mapping):
+        return None
+    for field_name in ("effective_seed", "seed"):
+        raw = meta.get(field_name)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+    return None
+
+
 @router.get("/catalog")
 def list_video_providers_catalog(
     container: ContainerDep,
@@ -367,35 +378,61 @@ async def quote_video_request(
         )
         legacy_cas_unverified = False
         legacy_v1_key: str | None = None
-        if (
-            cas_path is None
-            and body.check_cas
-            and _is_legacy_duration_compatible(body.request.duration_sec, billed_dur)
-        ):
-            legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+        if cas_path is None and body.check_cas:
+            v2_inputs = build_video_cas_input_fingerprint(body.request)
+            legacy_v1_candidate_key, _ = compute_legacy_video_cas_key_v1(
                 provider=adapter.config.id,
                 model_id=model_id,
                 req=body.request,
                 conditioning_sha256s=body.conditioning_sha256s,
                 workflow_hash=eff_wf_hash,
             )
-            legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
-                provider=adapter.config.id,
-                model_id=model_id,
-                req=body.request,
-                conditioning_sha256s=body.conditioning_sha256s,
-                workflow_hash=eff_wf_hash,
-            )
-            cas_path, cas_status = await asyncio.to_thread(
-                container.video_cas.lookup_or_migrate_v1,
-                cache_key,
-                legacy_v1_key=legacy_v1_key,
-                legacy_v2_key=legacy_v2_key,
-                expected_v2_inputs=build_video_cas_input_fingerprint(body.request),
-                expected_billed_duration_sec=billed_dur,
-                legacy_v2_duration_sec=body.request.duration_sec,
-            )
-            legacy_cas_unverified = cas_status == "legacy_v1_unverified"
+            if _is_legacy_duration_compatible(body.request.duration_sec, billed_dur):
+                legacy_v1_key = legacy_v1_candidate_key
+                legacy_v2_key, legacy_v2_seed = compute_legacy_video_cas_key_v2(
+                    provider=adapter.config.id,
+                    model_id=model_id,
+                    req=body.request,
+                    conditioning_sha256s=body.conditioning_sha256s,
+                    workflow_hash=eff_wf_hash,
+                )
+                cas_path, cas_status = await asyncio.to_thread(
+                    container.video_cas.lookup_or_migrate_v1,
+                    cache_key,
+                    legacy_v1_key=legacy_v1_key,
+                    legacy_v2_key=legacy_v2_key,
+                    expected_v2_inputs=v2_inputs,
+                    expected_billed_duration_sec=billed_dur,
+                    legacy_v2_duration_sec=body.request.duration_sec,
+                    expected_seed=effective_seed,
+                    legacy_v2_seed=legacy_v2_seed,
+                )
+                if cas_path is not None and cas_status == "legacy_v2_hit":
+                    cache_key = legacy_v2_key
+                    legacy_meta = await asyncio.to_thread(
+                        container.video_cas.read_metadata, legacy_v2_key
+                    )
+                    meta_seed = _extract_meta_seed(legacy_meta)
+                    effective_seed = meta_seed if meta_seed is not None else legacy_v2_seed
+                legacy_cas_unverified = cas_status == "legacy_v1_unverified"
+            if (
+                cas_path is None
+                and not legacy_cas_unverified
+                and adapter.config.billing_mode == "paid_cloud"
+                and legacy_v1_candidate_key != cache_key
+            ):
+                v1_stored = await asyncio.to_thread(
+                    container.video_cas.lookup, legacy_v1_candidate_key
+                )
+                if v1_stored is not None:
+                    v1_meta = await asyncio.to_thread(
+                        container.video_cas.read_metadata, legacy_v1_candidate_key
+                    )
+                    if not container.video_cas._legacy_meta_matches_v2_inputs(
+                        v1_meta or {}, v2_inputs
+                    ):
+                        legacy_cas_unverified = True
+                        legacy_v1_key = legacy_v1_candidate_key
         if cas_path is not None:
             estimate = CostEstimate(
                 provider_id=adapter.config.id,
@@ -554,34 +591,34 @@ async def quote_manifest_preflight(
         eff_kf_provider = routed_dec.keyframe_provider_id if routed_dec is not None else None
         eff_kf_model = routed_dec.keyframe_model_id if routed_dec is not None else None
         try:
+            validated_billed_dur = _resolve_billed_duration_sec(adapter, model_id, cas_req)
             billed_dur = (
                 routed_dec.billed_duration_sec
-                if routed_dec is not None and routed_dec.billed_duration_sec is not None
-                else _resolve_billed_duration_sec(adapter, model_id, cas_req)
+                if (
+                    routed_dec is not None
+                    and routed_dec.billed_duration_sec is not None
+                    and adapter.config.billing_mode == "free_local"
+                )
+                else validated_billed_dur
             )
-            if routed_dec is not None:
+            computed_cache_key, effective_seed = compute_video_cas_key(
+                provider=adapter.config.id,
+                model_id=model_id,
+                req=cas_req,
+                conditioning_sha256s=item.conditioning_sha256s,
+                workflow_hash=beat_wf_hashes[idx],
+                billed_duration_sec=billed_dur,
+                keyframe_provider=eff_kf_provider,
+                keyframe_model=eff_kf_model,
+            )
+            if routed_dec is not None and (
+                routed_dec.billed_duration_sec is None
+                or billed_dur is None
+                or abs(float(routed_dec.billed_duration_sec) - float(billed_dur)) <= 1e-9
+            ):
                 cache_key = routed_dec.cas_key
-                _, effective_seed = compute_video_cas_key(
-                    provider=adapter.config.id,
-                    model_id=model_id,
-                    req=cas_req,
-                    conditioning_sha256s=item.conditioning_sha256s,
-                    workflow_hash=beat_wf_hashes[idx],
-                    billed_duration_sec=billed_dur,
-                    keyframe_provider=eff_kf_provider,
-                    keyframe_model=eff_kf_model,
-                )
             else:
-                cache_key, effective_seed = compute_video_cas_key(
-                    provider=adapter.config.id,
-                    model_id=model_id,
-                    req=cas_req,
-                    conditioning_sha256s=item.conditioning_sha256s,
-                    workflow_hash=beat_wf_hashes[idx],
-                    billed_duration_sec=billed_dur,
-                    keyframe_provider=eff_kf_provider,
-                    keyframe_model=eff_kf_model,
-                )
+                cache_key = computed_cache_key
         except (SecurityViolationError, ValueError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -602,17 +639,17 @@ async def quote_manifest_preflight(
         )
 
     # Batch ALL per-beat CAS lookups into ONE thread-pool hop (never N sequential hops).
-    cas_outcomes: list[tuple[bool, bool, str | None]] = [(False, False, None)] * len(
-        resolved_beats
-    )
+    cas_outcomes: list[tuple[bool, bool, str | None, str, int]] = [
+        (False, False, None, rb[6], rb[7]) for rb in resolved_beats
+    ]
     if body.check_cas and resolved_beats:
 
-        def lookup() -> list[tuple[bool, bool, str | None]]:
+        def lookup() -> list[tuple[bool, bool, str | None, str, int]]:
             seen_cache: dict[
-                tuple[str, str | None, str | None, float | None],
-                tuple[bool, bool, str | None],
+                tuple[str, str | None, str | None, str | None, float | None, int, int | None],
+                tuple[bool, bool, str | None, str, int],
             ] = {}
-            out: list[tuple[bool, bool, str | None]] = []
+            out: list[tuple[bool, bool, str | None, str, int]] = []
             for (
                 idx,
                 item,
@@ -621,7 +658,7 @@ async def quote_manifest_preflight(
                 model_id,
                 _routing_reason,
                 cache_key,
-                _effective_seed,
+                b_effective_seed,
                 b_billed_dur,
             ) in resolved_beats:
                 b_mode = (
@@ -639,23 +676,35 @@ async def quote_manifest_preflight(
                 has_generated_kf = bool(b_kf_prov or b_kf_model)
                 dur_compat = _is_legacy_duration_compatible(b_req.duration_sec, b_billed_dur)
                 legacy_key: str | None = None
+                legacy_v1_candidate: str | None = None
                 legacy_v2_key: str | None = None
-                if not has_generated_kf and dur_compat:
-                    legacy_key, _ = compute_legacy_video_cas_key_v1(
+                legacy_v2_seed: int | None = None
+                if not has_generated_kf:
+                    legacy_v1_candidate, _ = compute_legacy_video_cas_key_v1(
                         provider=adapter.config.id,
                         model_id=model_id,
                         req=b_req,
                         conditioning_sha256s=item.conditioning_sha256s,
                         workflow_hash=beat_wf_hashes[idx],
                     )
-                    legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
-                        provider=adapter.config.id,
-                        model_id=model_id,
-                        req=b_req,
-                        conditioning_sha256s=item.conditioning_sha256s,
-                        workflow_hash=beat_wf_hashes[idx],
-                    )
-                memo_key = (cache_key, legacy_v2_key, legacy_key, b_billed_dur)
+                    if dur_compat:
+                        legacy_key = legacy_v1_candidate
+                        legacy_v2_key, legacy_v2_seed = compute_legacy_video_cas_key_v2(
+                            provider=adapter.config.id,
+                            model_id=model_id,
+                            req=b_req,
+                            conditioning_sha256s=item.conditioning_sha256s,
+                            workflow_hash=beat_wf_hashes[idx],
+                        )
+                memo_key = (
+                    cache_key,
+                    legacy_v2_key,
+                    legacy_key,
+                    legacy_v1_candidate,
+                    b_billed_dur,
+                    b_effective_seed,
+                    legacy_v2_seed,
+                )
                 cached_outcome = seen_cache.get(memo_key)
                 if cached_outcome is not None:
                     out.append(cached_outcome)
@@ -663,18 +712,56 @@ async def quote_manifest_preflight(
                 cas_path = container.video_cas.lookup(cache_key)
                 beat_legacy_unverified = False
                 beat_legacy_key: str | None = None
+                resolved_cas_key = cache_key
+                resolved_seed = b_effective_seed
+                v2_inputs = build_video_cas_input_fingerprint(b_req)
                 if cas_path is None and (legacy_key is not None or legacy_v2_key is not None):
                     beat_legacy_key = legacy_key
                     cas_path, beat_cas_status = container.video_cas.lookup_or_migrate_v1(
                         cache_key,
                         legacy_v1_key=beat_legacy_key,
                         legacy_v2_key=legacy_v2_key,
-                        expected_v2_inputs=build_video_cas_input_fingerprint(b_req),
+                        expected_v2_inputs=v2_inputs,
                         expected_billed_duration_sec=b_billed_dur,
                         legacy_v2_duration_sec=b_req.duration_sec,
+                        expected_seed=b_effective_seed,
+                        legacy_v2_seed=legacy_v2_seed,
                     )
+                    if (
+                        cas_path is not None
+                        and beat_cas_status == "legacy_v2_hit"
+                        and legacy_v2_key is not None
+                    ):
+                        resolved_cas_key = legacy_v2_key
+                        legacy_meta = container.video_cas.read_metadata(legacy_v2_key)
+                        meta_seed = _extract_meta_seed(legacy_meta)
+                        if meta_seed is not None:
+                            resolved_seed = meta_seed
+                        elif legacy_v2_seed is not None:
+                            resolved_seed = legacy_v2_seed
                     beat_legacy_unverified = beat_cas_status == "legacy_v1_unverified"
-                result_tuple = (cas_path is not None, beat_legacy_unverified, beat_legacy_key)
+                if (
+                    cas_path is None
+                    and not beat_legacy_unverified
+                    and adapter.config.billing_mode == "paid_cloud"
+                    and legacy_v1_candidate is not None
+                    and legacy_v1_candidate != cache_key
+                ):
+                    v1_stored = container.video_cas.lookup(legacy_v1_candidate)
+                    if v1_stored is not None:
+                        v1_meta = container.video_cas.read_metadata(legacy_v1_candidate) or {}
+                        if not container.video_cas._legacy_meta_matches_v2_inputs(
+                            v1_meta, v2_inputs
+                        ):
+                            beat_legacy_unverified = True
+                            beat_legacy_key = legacy_v1_candidate
+                result_tuple = (
+                    cas_path is not None,
+                    beat_legacy_unverified,
+                    beat_legacy_key,
+                    resolved_cas_key,
+                    resolved_seed,
+                )
                 seen_cache[memo_key] = result_tuple
                 out.append(result_tuple)
             return out
@@ -688,12 +775,16 @@ async def quote_manifest_preflight(
         adapter,
         model_id,
         routing_reason,
+        _orig_cache_key,
+        _orig_effective_seed,
+        _billed_dur,
+    ), (
+        is_cas_hit,
+        beat_legacy_unverified,
+        beat_legacy_key,
         cache_key,
         effective_seed,
-        _billed_dur,
-    ), (is_cas_hit, beat_legacy_unverified, beat_legacy_key) in zip(
-        resolved_beats, cas_outcomes, strict=True
-    ):
+    ) in zip(resolved_beats, cas_outcomes, strict=True):
         if is_cas_hit:
             cas_hits += 1
             beat_quotes.append(

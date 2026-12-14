@@ -9,10 +9,12 @@ from decimal import Decimal
 
 from persiancraft.core.security import SecurityViolationError
 from persiancraft.providers.video_gen.base import (
+    DEFAULT_KEYFRAME_COST_USD,
     BaseVideoGenAdapter,
     estimate_gpu_execution_seconds,
     is_gpu_seconds_billed,
     resolve_gpu_usd_per_sec,
+    resolve_keyframe_cost_usd,
 )
 from persiancraft.providers.video_gen.base import (
     resolve_config_model_id as _resolve_config_model_id,
@@ -38,7 +40,6 @@ from persiancraft.providers.video_gen.providers.runpod_comfy import (
 )
 
 DEFAULT_KEYFRAME_MODEL_ID = "fal-ai/flux/schnell"
-DEFAULT_KEYFRAME_COST_USD = Decimal("0.003")
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,7 @@ class _RouteQuoteOption:
     keyframe_provider_id: str | None = None
     keyframe_model_id: str | None = None
     keyframe_cost_usd: Decimal = Decimal("0")
+    duration_valid: bool = True
 
 
 def deduplicate_beat_cas_keys(
@@ -227,25 +229,18 @@ def _enumerate_keyframe_sources(
         ):
             continue
         kf_mid: str | None = None
-        kf_cost: Decimal | None = None
         for mid, mp in cfg.pricing.items():
             if mp.is_keyframe_model:
                 kf_mid = mid
-                kf_cost = (
-                    mp.usd_flat
-                    if (mp.usd_flat.is_finite() and mp.usd_flat > 0)
-                    else DEFAULT_KEYFRAME_COST_USD
-                )
                 break
         if kf_mid is None:
             raw_kf = cfg.extra.get("keyframe_model")
             if isinstance(raw_kf, str) and raw_kf.strip():
                 kf_mid = raw_kf.strip()
-                parsed_cost = BaseVideoGenAdapter._parse_non_negative_decimal(
-                    cfg.extra.get("keyframe_cost_usd", "0.003")
-                )
-                kf_cost = parsed_cost if parsed_cost is not None else DEFAULT_KEYFRAME_COST_USD
-        if kf_mid is not None and kf_cost is not None:
+        if kf_mid is not None:
+            kf_cost = resolve_keyframe_cost_usd(
+                cfg, kf_mid, default_usd=DEFAULT_KEYFRAME_COST_USD
+            )
             # Prefer fal-ai/flux/schnell on price ties
             tie_rank = 0 if kf_mid == DEFAULT_KEYFRAME_MODEL_ID else 1
             options.append((kf_cost, tie_rank, pid, kf_mid))
@@ -548,6 +543,7 @@ def _lookup_cas_with_verified_migration(
     conditioning_sha256s: tuple[str, ...],
     workflow_hash: str,
     cas_key: str,
+    expected_seed: int | None = None,
     billed_duration_sec: float | None = None,
     allow_legacy: bool = True,
 ) -> bool:
@@ -561,9 +557,10 @@ def _lookup_cas_with_verified_migration(
         or abs(float(req.duration_sec) - float(billed_duration_sec)) <= 1e-3
     )
     legacy_v2_key: str | None = None
+    legacy_v2_seed: int | None = None
     legacy_v1_key: str | None = None
     if duration_agrees:
-        legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
+        legacy_v2_key, legacy_v2_seed = compute_legacy_video_cas_key_v2(
             provider=provider,
             model_id=model_id,
             req=req,
@@ -577,15 +574,17 @@ def _lookup_cas_with_verified_migration(
             conditioning_sha256s=conditioning_sha256s,
             workflow_hash=workflow_hash,
         )
-    path, _status = cas.lookup_or_migrate_v1(
+    path, status = cas.lookup_or_migrate_v1(
         cas_key,
         legacy_v1_key=legacy_v1_key,
         legacy_v2_key=legacy_v2_key,
         expected_v2_inputs=build_video_cas_input_fingerprint(req),
         expected_billed_duration_sec=billed_duration_sec,
         legacy_v2_duration_sec=req.duration_sec,
+        expected_seed=expected_seed,
+        legacy_v2_seed=legacy_v2_seed,
     )
-    return path is not None
+    return path is not None and status in {"v2_hit", "migrated_v2", "legacy_v2_hit", "migrated_v1"}
 
 
 def _find_cached_dynamic_route(
@@ -638,7 +637,7 @@ def _find_cached_dynamic_route(
             if opt.effective_mode == req.mode
             else req.model_copy(update={"mode": opt.effective_mode})
         )
-        cas_key, _ = compute_video_cas_key(
+        cas_key, current_seed = compute_video_cas_key(
             provider=opt.provider_id,
             model_id=opt.model_id,
             req=cas_req,
@@ -656,6 +655,7 @@ def _find_cached_dynamic_route(
             conditioning_sha256s=beat.conditioning_sha256s,
             workflow_hash=beat.workflow_hash,
             cas_key=cas_key,
+            expected_seed=current_seed,
             billed_duration_sec=opt.billed_duration_sec,
             allow_legacy=opt.keyframe_provider_id is None,
         ):
@@ -671,7 +671,7 @@ def _build_local_fallback_decision(
     cas: VideoContentAddressableStore | None,
     reason: str,
 ) -> RoutedBeatDecision:
-    fb_key, _ = compute_video_cas_key(
+    fb_key, fb_seed = compute_video_cas_key(
         provider=fallback_id,
         model_id=fallback_model,
         req=beat.request,
@@ -686,6 +686,7 @@ def _build_local_fallback_decision(
         conditioning_sha256s=beat.conditioning_sha256s,
         workflow_hash=beat.workflow_hash,
         cas_key=fb_key,
+        expected_seed=fb_seed,
         billed_duration_sec=beat.request.duration_sec,
     )
     return RoutedBeatDecision(
@@ -762,7 +763,7 @@ def route_manifest_beats(
                 str,
                 str,
                 str,
-                float,
+                float | None,
                 Decimal,
                 VideoGenMode,
                 str | None,
@@ -795,11 +796,13 @@ def route_manifest_beats(
 
                 model_id = _resolve_config_model_id(cfg, beat.request)
                 mp = cfg.pricing.get(model_id)
+                duration_valid = True
                 try:
                     billed_dur, _ = clamp_billed_duration_sec(
                         beat.request.duration_sec, mp, model_id=model_id
                     )
                 except ValueError:
+                    duration_valid = False
                     billed_dur = beat.request.duration_sec
                 est_usd = (
                     _compute_model_usd(
@@ -808,7 +811,7 @@ def route_manifest_beats(
                         generate_audio=bool(beat.request.generate_audio),
                         cfg=cfg,
                     )
-                    if mp is not None
+                    if (mp is not None and duration_valid)
                     else Decimal("0")
                 )
                 chosen_opt = _RouteQuoteOption(
@@ -817,8 +820,9 @@ def route_manifest_beats(
                     effective_mode=beat.request.mode,
                     billed_duration_sec=billed_dur,
                     total_usd=est_usd,
-                    is_native_fit=True,
+                    is_native_fit=duration_valid,
                     provider_priority=cfg.default_priority,
+                    duration_valid=duration_valid,
                 )
             elif policy.enable_dynamic_cost_routing:
                 cached_match = _find_cached_dynamic_route(
@@ -898,8 +902,15 @@ def route_manifest_beats(
                         beat.request.duration_sec, mp, model_id=model_id
                     )
                 except ValueError:
-                    billed_dur = beat.request.duration_sec
-                static_cas_key, _ = compute_video_cas_key(
+                    decisions[idx] = _build_local_fallback_decision(
+                        beat,
+                        fallback_id=fallback_id,
+                        fallback_model=fallback_model,
+                        cas=cas,
+                        reason="implicit_default_ineligible_routed_to_local",
+                    )
+                    continue
+                static_cas_key, static_seed = compute_video_cas_key(
                     provider=target_id,
                     model_id=model_id,
                     req=beat.request,
@@ -915,6 +926,7 @@ def route_manifest_beats(
                     conditioning_sha256s=beat.conditioning_sha256s,
                     workflow_hash=beat.workflow_hash,
                     cas_key=static_cas_key,
+                    expected_seed=static_seed,
                     billed_duration_sec=billed_dur,
                 ):
                     decisions[idx] = RoutedBeatDecision(
@@ -977,43 +989,53 @@ def route_manifest_beats(
                 if chosen_opt.effective_mode == beat.request.mode
                 else beat.request.model_copy(update={"mode": chosen_opt.effective_mode})
             )
-            cas_key, _ = compute_video_cas_key(
-                provider=chosen_opt.provider_id,
-                model_id=chosen_opt.model_id,
-                req=cas_req,
-                conditioning_sha256s=beat.conditioning_sha256s,
-                workflow_hash=beat.workflow_hash,
-                billed_duration_sec=chosen_opt.billed_duration_sec,
-                keyframe_provider=chosen_opt.keyframe_provider_id,
-                keyframe_model=chosen_opt.keyframe_model_id,
-            )
-            if _lookup_cas_with_verified_migration(
-                cas,
-                provider=chosen_opt.provider_id,
-                model_id=chosen_opt.model_id,
-                req=cas_req,
-                conditioning_sha256s=beat.conditioning_sha256s,
-                workflow_hash=beat.workflow_hash,
-                cas_key=cas_key,
-                billed_duration_sec=chosen_opt.billed_duration_sec,
-                allow_legacy=chosen_opt.keyframe_provider_id is None,
-            ):
-                decisions[idx] = RoutedBeatDecision(
-                    beat_id=beat.beat_id,
-                    assigned_provider=chosen_opt.provider_id,
+            eff_billed_dur: float | None
+            if not chosen_opt.duration_valid:
+                # Explicit paid provider failed duration validation (e.g. 6.0004s rounds to 7s
+                # above max_duration_sec=6.5): NEVER build a rounded CAS key or accept a CAS hit.
+                # Emit billed_duration_sec=None so quote/execution validation rejects it (422).
+                cas_key = ""
+                eff_billed_dur = None
+            else:
+                eff_billed_dur = chosen_opt.billed_duration_sec
+                cas_key, current_seed = compute_video_cas_key(
+                    provider=chosen_opt.provider_id,
                     model_id=chosen_opt.model_id,
-                    cas_key=cas_key,
-                    cas_hit=True,
-                    consumes_ai_quota=False,
-                    reason="video_cas_hit_zero_credits",
-                    billed_duration_sec=chosen_opt.billed_duration_sec,
-                    estimated_usd=Decimal("0"),
-                    effective_mode=chosen_opt.effective_mode,
-                    keyframe_provider_id=chosen_opt.keyframe_provider_id,
-                    keyframe_model_id=chosen_opt.keyframe_model_id,
-                    keyframe_cost_usd=Decimal("0"),
+                    req=cas_req,
+                    conditioning_sha256s=beat.conditioning_sha256s,
+                    workflow_hash=beat.workflow_hash,
+                    billed_duration_sec=eff_billed_dur,
+                    keyframe_provider=chosen_opt.keyframe_provider_id,
+                    keyframe_model=chosen_opt.keyframe_model_id,
                 )
-                continue
+                if _lookup_cas_with_verified_migration(
+                    cas,
+                    provider=chosen_opt.provider_id,
+                    model_id=chosen_opt.model_id,
+                    req=cas_req,
+                    conditioning_sha256s=beat.conditioning_sha256s,
+                    workflow_hash=beat.workflow_hash,
+                    cas_key=cas_key,
+                    expected_seed=current_seed,
+                    billed_duration_sec=eff_billed_dur,
+                    allow_legacy=chosen_opt.keyframe_provider_id is None,
+                ):
+                    decisions[idx] = RoutedBeatDecision(
+                        beat_id=beat.beat_id,
+                        assigned_provider=chosen_opt.provider_id,
+                        model_id=chosen_opt.model_id,
+                        cas_key=cas_key,
+                        cas_hit=True,
+                        consumes_ai_quota=False,
+                        reason="video_cas_hit_zero_credits",
+                        billed_duration_sec=eff_billed_dur,
+                        estimated_usd=Decimal("0"),
+                        effective_mode=chosen_opt.effective_mode,
+                        keyframe_provider_id=chosen_opt.keyframe_provider_id,
+                        keyframe_model_id=chosen_opt.keyframe_model_id,
+                        keyframe_cost_usd=Decimal("0"),
+                    )
+                    continue
 
             rank, rank_reason = _priority_rank(beat, policy.priority_order)
             if (
@@ -1029,7 +1051,7 @@ def route_manifest_beats(
                     chosen_opt.model_id,
                     cas_key,
                     rank_reason,
-                    chosen_opt.billed_duration_sec,
+                    eff_billed_dur,
                     chosen_opt.total_usd,
                     chosen_opt.effective_mode,
                     chosen_opt.keyframe_provider_id,
@@ -1043,7 +1065,8 @@ def route_manifest_beats(
 
         # Deduplicate identical cas_key beats BEFORE counting against max_ai_beats_per_project
         dedup_keys_order = [
-            (f"{item[1]}:{beats[item[1]].beat_id}", item[4]) for item in uncached_cloud
+            (f"{item[1]}:{beats[item[1]].beat_id}", item[4] or f"__invalid_cas__:{item[1]}")
+            for item in uncached_cloud
         ]
         _unique_tokens, dup_map = deduplicate_beat_cas_keys(dedup_keys_order)
 
