@@ -14,7 +14,7 @@ _RESTRICTED_PHOTO_LICENSE_RE = re.compile(
     r"(?:^|[\s\-_/])(?:nc|nd)(?:$|[\s\-_/])"
     r"|non[- ]?commercial"
     r"|no[- ]?derivatives"
-    r"|all\s+rights\s+reserved",
+    r"|all[\s\-]+rights[\s\-]+reserved",
     re.IGNORECASE,
 )
 

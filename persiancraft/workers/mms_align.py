@@ -173,6 +173,10 @@ class MmsAlignValidationError(ValueError):
     """Raised when MMS alignment inputs, paths, audio headers, or transcripts fail validation."""
 
 
+class MmsCtcBudgetExceededError(MmsAlignValidationError):
+    """Raised when a CTC alignment matrix exceeds MAX_CTC_DP_CELLS before allocation."""
+
+
 class MmsRuntimeUnavailableError(RuntimeError):
     """Raised when optional onnxruntime or model.q8.onnx weights are unavailable."""
 
@@ -363,28 +367,59 @@ def romanize_persian_for_mms(text: str, *, uroman_module: Any = None) -> str:
 
 
 def load_mms_vocab(model_path: Path | None = None) -> tuple[dict[str, int], int]:
-    """Load sibling ``vocab.json`` if present; otherwise return the checkpoint's 31-token vocab."""
+    """Load sibling ``vocab.json`` if present; reject invalid schemas rather than falling back."""
     if model_path is not None:
         vocab_file = Path(model_path).parent / "vocab.json"
-        if vocab_file.is_file() and not vocab_file.is_symlink():
+        if vocab_file.is_symlink():
+            raise MmsAlignValidationError(
+                f"Symlink rejected for MMS checkpoint vocab.json: '{vocab_file}'"
+            )
+        if vocab_file.exists():
+            if not vocab_file.is_file():
+                raise MmsAlignValidationError(
+                    f"MMS checkpoint vocab.json is not a regular file: '{vocab_file}'"
+                )
             try:
                 raw = json.loads(vocab_file.read_text(encoding="utf-8"))
             except (OSError, ValueError) as exc:
                 raise MmsAlignValidationError(
                     f"Invalid MMS checkpoint vocab.json at '{vocab_file}': {exc}"
                 ) from exc
-            if isinstance(raw, dict) and raw:
-                vocab: dict[str, int] = {}
-                for k, v in raw.items():
-                    if isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool):
-                        vocab[k] = v
-                if vocab:
-                    blank_id = MMS_BLANK_ID
-                    for blank_key in ("<blank>", "-", "<blk>"):
-                        if blank_key in vocab:
-                            blank_id = vocab[blank_key]
-                            break
-                    return vocab, blank_id
+            if not isinstance(raw, dict) or not raw:
+                raise MmsAlignValidationError(
+                    f"Invalid MMS checkpoint vocab.json at '{vocab_file}': "
+                    "expected a non-empty JSON object mapping tokens to integer IDs"
+                )
+            vocab: dict[str, int] = {}
+            seen_ids: set[int] = set()
+            for k, v in raw.items():
+                if (
+                    not isinstance(k, str)
+                    or not k
+                    or isinstance(v, bool)
+                    or not isinstance(v, int)
+                    or v < 0
+                ):
+                    raise MmsAlignValidationError(
+                        f"Invalid MMS checkpoint vocab.json entry ({k!r}: {v!r}) at '{vocab_file}'"
+                    )
+                if v in seen_ids:
+                    raise MmsAlignValidationError(
+                        f"Duplicate token ID {v} in MMS checkpoint vocab.json at '{vocab_file}'"
+                    )
+                seen_ids.add(v)
+                vocab[k] = v
+            blank_id: int | None = None
+            for blank_key in ("<blank>", "-", "<blk>"):
+                if blank_key in vocab:
+                    blank_id = vocab[blank_key]
+                    break
+            if blank_id is None:
+                raise MmsAlignValidationError(
+                    f"MMS checkpoint vocab.json at '{vocab_file}' is missing a blank token "
+                    "('<blank>', '-', or '<blk>')"
+                )
+            return vocab, blank_id
     return dict(MMS_DEFAULT_VOCAB_MAP), MMS_BLANK_ID
 
 
@@ -734,7 +769,7 @@ def ctc_viterbi_align(
     num_states = 2 * num_tokens + 1
     total_cells = num_frames * num_states
     if total_cells > max_dp_cells:
-        raise MmsAlignValidationError(
+        raise MmsCtcBudgetExceededError(
             f"CTC alignment memory budget exceeded: {num_frames} frames x {num_states} states "
             f"({total_cells} cells > max {max_dp_cells} cells); split into smaller segments."
         )
@@ -743,10 +778,10 @@ def ctc_viterbi_align(
     for k, tid in enumerate(tokens):
         states[2 * k + 1] = tid
 
-    # Two-row O(S) Viterbi DP + compact 1-byte delta traceback (0=stay, 1=s-1, 2=s-2).
+    # Two-row O(S) Viterbi DP + single flat bytearray(T*S) delta traceback (no per-frame lists).
     neg_inf = float("-inf")
     prev_dp: list[float] = [neg_inf] * num_states
-    backptr: list[bytearray] = [bytearray(num_states) for _ in range(num_frames)]
+    backptr = bytearray(total_cells)
 
     lp0 = _log_softmax_row(frames[0])
     prev_dp[0] = lp0[states[0]]
@@ -755,7 +790,7 @@ def ctc_viterbi_align(
 
     for t in range(1, num_frames):
         cur_dp: list[float] = [neg_inf] * num_states
-        cur_bp = backptr[t]
+        row_off = t * num_states
         frame_lp = _log_softmax_row(frames[t])
         for s in range(num_states):
             best_score = prev_dp[s]
@@ -773,7 +808,7 @@ def ctc_viterbi_align(
                 best_delta = 2
             if best_score > neg_inf:
                 cur_dp[s] = best_score + frame_lp[states[s]]
-                cur_bp[s] = best_delta
+                backptr[row_off + s] = best_delta
         prev_dp = cur_dp
 
     end_last = prev_dp[num_states - 1]
@@ -790,7 +825,7 @@ def ctc_viterbi_align(
     path: list[int] = [0] * num_frames
     for t in range(num_frames - 1, -1, -1):
         path[t] = cur_s
-        cur_s -= backptr[t][cur_s]
+        cur_s -= backptr[t * num_states + cur_s]
 
     tok_first: list[int | None] = [None] * num_tokens
     tok_last: list[int | None] = [None] * num_tokens
@@ -922,6 +957,7 @@ def align_audio_file_mms(
     ort_module: Any = None,
     np_module: Any = None,
     uroman_module: Any = None,
+    max_dp_cells: int = MAX_CTC_DP_CELLS,
 ) -> dict[str, Any]:
     """Run isolated MMS-300M INT8 ONNX CTC forced alignment and optionally write atomic JSON."""
     eff_input_root = allowed_input_root if allowed_input_root is not None else allowed_root
@@ -971,6 +1007,8 @@ def align_audio_file_mms(
     sess_options = build_mms_session_options(ort, cpu_threads=cpu_threads)
 
     session: Any = None
+    estimated_fallback = False
+    fallback_reason: str | None = None
     try:
         try:
             session = ort.InferenceSession(
@@ -986,22 +1024,29 @@ def align_audio_file_mms(
         outputs = session.run(None, feeds)
         if not outputs:
             raise MmsAlignValidationError("MMS ONNX session returned no outputs")
-        aligned_words = ctc_viterbi_align(
-            outputs[0],
-            words,
-            romanized_words=rom_words,
-            audio_duration_ms=duration_ms,
-            vocab=vocab,
-            blank_id=blank_id,
-            uroman_module=uroman_module,
-        )
+        try:
+            aligned_words = ctc_viterbi_align(
+                outputs[0],
+                words,
+                romanized_words=rom_words,
+                audio_duration_ms=duration_ms,
+                vocab=vocab,
+                blank_id=blank_id,
+                uroman_module=uroman_module,
+                max_dp_cells=max_dp_cells,
+            )
+        except MmsCtcBudgetExceededError:
+            estimated_fallback = True
+            fallback_reason = "ctc_dp_budget_exceeded"
+            aligned_words = _proportional_fallback_words(words, rom_words, duration_ms)
     finally:
         session = None
         _trim_process_memory()
 
     payload: dict[str, Any] = {
         "ok": True,
-        "source_aligner": "mms_q8_onnx",
+        "source_aligner": "mms_q8_onnx:drift_fallback" if estimated_fallback else "mms_q8_onnx",
+        "estimated_fallback": estimated_fallback,
         "model_repo": MMS_MODEL_REPO,
         "sample_rate_hz": MMS_SAMPLE_RATE_HZ,
         "total_duration_ms": duration_ms,
@@ -1009,6 +1054,8 @@ def align_audio_file_mms(
         "onnx_mem_pattern": False,
         "words": aligned_words,
     }
+    if fallback_reason is not None:
+        payload["fallback_reason"] = fallback_reason
     if validated_output is not None:
         _atomic_write_json(validated_output, payload, mode=0o600)
         payload["output_path"] = str(validated_output)

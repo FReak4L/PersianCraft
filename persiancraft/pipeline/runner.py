@@ -9,12 +9,14 @@ import functools
 import hashlib
 import importlib
 import inspect
+import io
 import json
 import logging
 import math
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import threading
@@ -36,6 +38,8 @@ from persiancraft.core.cas import (
     _is_valid_mpeg_frame_sync,
     build_semantic_audio_blocks,
     build_whole_project_local_audio_block,
+    compute_legacy_dry_mono_cache_keys,
+    is_compatible_legacy_cas_entry,
     prepare_billable_audio_blocks,
     resolve_billable_tts_text,
 )
@@ -90,6 +94,7 @@ from persiancraft.providers.audio.sfx_bus import mix_sfx_bus
 from persiancraft.providers.audio.sfx_vault import SfxVault
 from persiancraft.providers.export.adapters import resolve_publish_sheet_exporter
 from persiancraft.providers.voice.elevenlabs_rest import (
+    HistoryLookupIncompleteError,
     hold_product_semaphore,
     supports_request_stitching,
 )
@@ -135,6 +140,66 @@ _REAL_AUDIO_EXTS: frozenset[str] = frozenset(
     {".wav", ".mp3", ".m4a", ".aac", ".flac", ".ogg", ".opus", ".pcm"}
 )
 _PCM_SAMPLE_RATE_RE = re.compile(r"^pcm_(\d{4,6})$", re.IGNORECASE)
+_G711_OUTPUT_FORMAT_RE = re.compile(r"^(u|mu|a)law(?:_(\d{4,6}))?$", re.IGNORECASE)
+
+
+def _build_g711_tables() -> tuple[tuple[int, ...], tuple[int, ...]]:
+    ulaw: list[int] = []
+    alaw: list[int] = []
+    for byte_val in range(256):
+        u = (~byte_val) & 0xFF
+        u_sign = u & 0x80
+        u_exp = (u >> 4) & 0x07
+        u_mant = u & 0x0F
+        u_sample = (((u_mant << 3) + 0x84) << u_exp) - 0x84
+        ulaw.append(-u_sample if u_sign else u_sample)
+
+        a = byte_val ^ 0x55
+        a_sign = a & 0x80
+        a_exp = (a >> 4) & 0x07
+        a_mant = a & 0x0F
+        a_sample = ((a_mant << 4) + 8) if a_exp == 0 else (((a_mant << 4) + 0x108) << (a_exp - 1))
+        alaw.append(a_sample if a_sign else -a_sample)
+    return tuple(ulaw), tuple(alaw)
+
+
+_ULAW_DECODE_TABLE, _ALAW_DECODE_TABLE = _build_g711_tables()
+
+
+def _is_g711_output_format(raw_fmt: str | None) -> bool:
+    return bool(isinstance(raw_fmt, str) and _G711_OUTPUT_FORMAT_RE.match(raw_fmt.strip()))
+
+
+def _decode_g711_to_wav_bytes(raw_bytes: bytes, output_format: str) -> tuple[bytes, int]:
+    """Decode headerless ITU-T G.711 u-law/A-law bytes into a mono 16-bit PCM RIFF/WAVE blob."""
+    match = _G711_OUTPUT_FORMAT_RE.match(output_format.strip())
+    if match is None:
+        raise PipelineExecutionError(
+            f"Unsupported G.711 output format '{output_format}'",
+            status_code=422,
+            code="unsupported_output_format",
+            details={"output_format": output_format},
+        )
+    codec = match.group(1).lower()
+    raw_rate = match.group(2)
+    sample_rate = int(raw_rate) if raw_rate else 8000
+    if not (4000 <= sample_rate <= 96000):
+        raise PipelineExecutionError(
+            f"Unsupported G.711 sample rate in '{output_format}'",
+            status_code=422,
+            code="unsupported_output_format",
+            details={"output_format": output_format},
+        )
+    table = _ALAW_DECODE_TABLE if codec == "a" else _ULAW_DECODE_TABLE
+    pcm_samples = [table[b] for b in raw_bytes]
+    pcm_bytes = struct.pack(f"<{len(pcm_samples)}h", *pcm_samples) if pcm_samples else b""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue(), sample_rate
 _SCENE_MEDIA_PROP_KEYS: tuple[str, ...] = (
     "image_url",
     "media_ref",
@@ -1277,6 +1342,13 @@ class PipelineRunResult(BaseModel):
 
 def _sanitize_cas_ext(raw_ext: str) -> str:
     cleaned = str(raw_ext or "flac").strip().lstrip(".").lower()
+    if _G711_OUTPUT_FORMAT_RE.match(cleaned):
+        raise PipelineExecutionError(
+            f"Headerless G.711 output_format '{raw_ext}' cannot be stored under a FLAC container",
+            status_code=422,
+            code="unsupported_output_format",
+            details={"output_format": str(raw_ext)},
+        )
     if cleaned in {"flac", "wav", "mp3", "opus", "pcm"}:
         return cleaned
     for prefix in ("pcm", "opus", "mp3", "wav"):
@@ -1413,11 +1485,40 @@ def _normalize_synthesis_output(
             raw_credits = raw.get("credits_spent")
         credits_val = default_credits if raw_credits is None else raw_credits
         raw_ext = raw.get("ext")
+        raw_out_fmt_str = str(raw.get("output_format") or "").strip()
         if not raw_ext:
-            raw_ext = raw.get("output_format") or default_ext
-        ext_val = _sanitize_cas_ext(str(raw_ext))
+            raw_ext = raw_out_fmt_str or default_ext
         meta_val = raw.get("meta")
         meta_dict = dict(meta_val) if isinstance(meta_val, dict) else {}
+        audio_bytes = bytes(audio_b)
+        g711_fmt = (
+            raw_out_fmt_str
+            if _is_g711_output_format(raw_out_fmt_str)
+            else (str(raw_ext).strip() if _is_g711_output_format(str(raw_ext)) else "")
+        )
+        if g711_fmt:
+            already_container = (
+                audio_bytes.startswith(b"fLaC")
+                or (
+                    len(audio_bytes) >= 12
+                    and audio_bytes[:4] == b"RIFF"
+                    and audio_bytes[8:12] == b"WAVE"
+                )
+                or audio_bytes.startswith(b"OggS")
+                or audio_bytes.startswith(b"ID3")
+                or _is_valid_mpeg_frame_sync(audio_bytes)
+            )
+            if not already_container:
+                audio_bytes, g711_sr = _decode_g711_to_wav_bytes(audio_bytes, g711_fmt)
+                ext_val = "wav"
+                meta_dict["output_format"] = "wav"
+                meta_dict["decoded_from_output_format"] = g711_fmt
+                meta_dict["sample_rate_hz"] = g711_sr
+                meta_dict["channels"] = 1
+            else:
+                ext_val = "wav" if audio_bytes[:4] == b"RIFF" else _sanitize_cas_ext(default_ext)
+        else:
+            ext_val = _sanitize_cas_ext(str(raw_ext))
         raw_req_id = raw.get("request_id")
         if isinstance(raw_req_id, str) and raw_req_id.strip():
             meta_dict.setdefault("request_id", raw_req_id.strip())
@@ -1427,7 +1528,7 @@ def _normalize_synthesis_output(
         for passthrough_key in ("sample_rate_hz", "channels"):
             if passthrough_key in raw and raw[passthrough_key] is not None:
                 meta_dict.setdefault(passthrough_key, raw[passthrough_key])
-        return bytes(audio_b), alignment_dict, int(credits_val), ext_val, meta_dict
+        return audio_bytes, alignment_dict, int(credits_val), ext_val, meta_dict
 
     raise PipelineExecutionError(
         f"Unsupported synthesizer return type: {type(raw).__name__}",
@@ -1461,6 +1562,37 @@ def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: An
     if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
         return fn(*args, **kwargs)
     return fn(*args, **{k: v for k, v in kwargs.items() if k in sig.parameters})
+
+
+def _callable_accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return True iff `fn` accepts keyword argument `name` directly or via `**kwargs`."""
+    sig = inspect.signature(fn)
+    return name in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
+
+
+def _reconcile_unrestricted_qa_critic_report(report: QAReportV1) -> QAReportV1:
+    """Match preflight unrestricted-license policy for default_qa_critic R09 TASL issues."""
+    updated_issues = [
+        issue.model_copy(update={"severity": "INFO"})
+        if issue.rule_id == "R09_TASL_LICENSE_GUARD" and issue.severity == "ERROR"
+        else issue
+        for issue in report.issues
+    ]
+    error_count = sum(1 for item in updated_issues if item.severity == "ERROR")
+    warn_count = sum(1 for item in updated_issues if item.severity == "WARN")
+    info_count = sum(1 for item in updated_issues if item.severity == "INFO")
+    metrics = dict(report.metrics)
+    metrics["info_count"] = info_count
+    return QAReportV1(
+        project_id=report.project_id,
+        passed=error_count == 0,
+        error_count=error_count,
+        warn_count=warn_count,
+        issues=updated_issues,
+        metrics=metrics,
+    )
 
 
 async def _call_async_or_thread(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -1520,6 +1652,8 @@ class _RunContext:
     deepfilter_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     deepfilter_cache: dict[tuple[str, Path], Path] = field(default_factory=dict)
     resolved_deepfilter_bin: str | None = None
+    human_mic_snapshot_path: Path | None = None
+    human_mic_dsp_options: tuple[float, bool] | None = None
 
 
 @dataclass
@@ -1537,6 +1671,7 @@ class _PreflightState:
     media_validations: list[dict[str, Any]]
     matting_results: list[dict[str, Any]] = field(default_factory=list)
     human_mic_whole_project: bool = False
+    legacy_key_map: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -2175,6 +2310,7 @@ class ModularPipelineRunner:
         beats_by_id = {b.id: b for b in spec.beats}
         all_words: list[WordTiming] = []
         all_crosswalk: list[dict[str, Any]] = []
+        block_sources: list[str] = []
         offset_ms = 0
         display_offset = 0
         tts_offset = 0
@@ -2198,6 +2334,9 @@ class ModularPipelineRunner:
                 block_display_text,
                 raw_alignment=block_raw_alignment,
             )
+            raw_src = str(block_timeline.source_aligner or "").strip()
+            if raw_src and raw_src not in block_sources:
+                block_sources.append(raw_src)
 
             raw_ws_token_beat_ids: list[str] = []
             ascii_token_beat_ids: list[str] = []
@@ -2346,8 +2485,15 @@ class ModularPipelineRunner:
                 block_duration_ms = sum(b.target_duration_ms for b in block_beats)
             offset_ms += block_duration_ms
 
+        if len(block_sources) == 1:
+            aggregate_source = block_sources[0]
+        elif len(block_sources) > 1:
+            aggregate_source = f"{aligner_plugin.manifest.id}:mixed"
+        else:
+            aggregate_source = aligner_plugin.manifest.id
+
         return WordTimelineV1(
-            source_aligner=aligner_plugin.manifest.id,
+            source_aligner=aggregate_source,
             total_duration_ms=offset_ms,
             words=all_words,
             token_crosswalk=all_crosswalk,
@@ -2480,108 +2626,310 @@ class ModularPipelineRunner:
     def _recovery_step_key(cache_key: str) -> str:
         return f"audio_recovery_{cache_key}"
 
+    @staticmethod
+    def _normalize_recovery_attempt(raw: dict[str, Any]) -> dict[str, Any] | None:
+        if not isinstance(raw, dict):
+            return None
+        hist_id = str(raw.get("history_item_id") or "").strip()
+        req_id = str(raw.get("request_id") or "").strip()
+        res_id = str(
+            raw.get("recovery_reservation_id") or raw.get("reservation_id") or ""
+        ).strip()
+        if not hist_id and not req_id and not res_id:
+            return None
+        raw_reported = raw.get("reported_credits")
+        reported_credits = (
+            int(raw_reported)
+            if isinstance(raw_reported, int)
+            and not isinstance(raw_reported, bool)
+            and raw_reported >= 0
+            else None
+        )
+        raw_align = raw.get("alignment")
+        return {
+            "reservation_id": res_id,
+            "reported_credits": reported_credits,
+            "history_item_id": hist_id,
+            "request_id": req_id,
+            "output_format": str(raw.get("output_format") or "").strip(),
+            "ext": str(raw.get("ext") or "").strip(),
+            "alignment": dict(raw_align) if isinstance(raw_align, dict) else {},
+            "voice_id": str(raw.get("voice_id") or "").strip(),
+            "provider": str(raw.get("provider") or "").strip(),
+            "settled": bool(raw.get("settled", False)),
+        }
+
+    @staticmethod
+    def _merge_recovery_attempt(
+        existing: dict[str, Any],
+        incoming: dict[str, Any],
+    ) -> dict[str, Any]:
+        merged = dict(existing)
+        if incoming.get("history_item_id"):
+            merged["history_item_id"] = incoming["history_item_id"]
+        if incoming.get("request_id"):
+            merged["request_id"] = incoming["request_id"]
+        if incoming.get("reservation_id"):
+            merged["reservation_id"] = incoming["reservation_id"]
+        if incoming.get("reported_credits") is not None:
+            merged["reported_credits"] = incoming["reported_credits"]
+        if incoming.get("output_format"):
+            merged["output_format"] = incoming["output_format"]
+        if incoming.get("ext"):
+            merged["ext"] = incoming["ext"]
+        if incoming.get("alignment"):
+            merged["alignment"] = dict(incoming["alignment"])
+        if incoming.get("voice_id"):
+            merged["voice_id"] = incoming["voice_id"]
+        if incoming.get("provider"):
+            merged["provider"] = incoming["provider"]
+        merged["settled"] = bool(existing.get("settled")) or bool(incoming.get("settled"))
+        return merged
+
+    @classmethod
+    def _upsert_attempt_list(
+        cls,
+        attempts: list[dict[str, Any]],
+        incoming: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        result = [dict(a) for a in attempts]
+        in_res = str(incoming.get("reservation_id") or "").strip()
+        in_hist = str(incoming.get("history_item_id") or "").strip()
+        in_req = str(incoming.get("request_id") or "").strip()
+        for idx, existing in enumerate(result):
+            ex_res = str(existing.get("reservation_id") or "").strip()
+            ex_hist = str(existing.get("history_item_id") or "").strip()
+            ex_req = str(existing.get("request_id") or "").strip()
+            same_res = bool(in_res and ex_res and in_res == ex_res)
+            same_id_without_res_conflict = (
+                not (in_res and ex_res and in_res != ex_res)
+                and (
+                    (bool(in_hist) and in_hist == ex_hist)
+                    or (bool(in_req) and in_req == ex_req)
+                )
+            )
+            if same_res or same_id_without_res_conflict:
+                result[idx] = cls._merge_recovery_attempt(existing, incoming)
+                return result
+        result.append(dict(incoming))
+        return result
+
+    @staticmethod
+    def _select_best_recovery_attempt(attempts: list[dict[str, Any]]) -> dict[str, Any] | None:
+        for att in reversed(attempts):
+            if att.get("history_item_id"):
+                return dict(att)
+        for att in reversed(attempts):
+            if att.get("request_id"):
+                return dict(att)
+        return None
+
+    def _load_recovery_state(self, cache_key: str) -> dict[str, Any]:
+        """Load normalized multi-attempt recovery state from audio_recovery + legacy steps."""
+        empty_state: dict[str, Any] = {
+            "exists": False,
+            "stage": "",
+            "cache_key": cache_key,
+            "audio_path": "",
+            "attempts": [],
+        }
+        if not cache_key:
+            return empty_state
+        rec_step_key = self._recovery_step_key(cache_key)
+        with self.container.db.read_connection() as conn:
+            rec_row = conn.execute(
+                "SELECT stage, payload_json FROM job_steps WHERE job_id = ? AND step_key = ?",
+                (_AUDIO_RECOVERY_JOB_ID, rec_step_key),
+            ).fetchone()
+            legacy_rows = conn.execute(
+                "SELECT step_key, stage, payload_json FROM job_steps "
+                "WHERE step_key LIKE 'audio_block_%' "
+                "  AND stage != ? "
+                "  AND payload_json IS NOT NULL "
+                "  AND payload_json LIKE ? "
+                "ORDER BY updated_at ASC LIMIT 20",
+                (JobStage.CAS_COMMITTED.value, f"%{cache_key}%"),
+            ).fetchall()
+
+        attempts: list[dict[str, Any]] = []
+        audio_path = ""
+        stage = ""
+        exists = False
+        if rec_row is not None:
+            exists = True
+            stage = str(rec_row["stage"] or "")
+            try:
+                rec_payload = json.loads(rec_row["payload_json"] or "{}")
+            except (TypeError, ValueError):
+                rec_payload = {}
+            if isinstance(rec_payload, dict) and rec_payload.get("cache_key") == cache_key:
+                audio_path = str(rec_payload.get("audio_path") or "").strip()
+                raw_attempts = rec_payload.get("attempts")
+                if isinstance(raw_attempts, list):
+                    for item in raw_attempts:
+                        norm = self._normalize_recovery_attempt(item)
+                        if norm is not None:
+                            attempts = self._upsert_attempt_list(attempts, norm)
+                else:
+                    norm = self._normalize_recovery_attempt(rec_payload)
+                    if norm is not None:
+                        if stage == JobStage.CAS_COMMITTED.value and not norm.get("reservation_id"):
+                            norm["settled"] = True
+                        attempts = self._upsert_attempt_list(attempts, norm)
+
+        if stage != JobStage.CAS_COMMITTED.value:
+            for row in legacy_rows:
+                try:
+                    payload = json.loads(row["payload_json"])
+                except (TypeError, ValueError):
+                    continue
+                if not isinstance(payload, dict) or payload.get("cache_key") != cache_key:
+                    continue
+                if not (payload.get("history_item_id") or payload.get("request_id")):
+                    continue
+                norm = self._normalize_recovery_attempt(payload)
+                if norm is not None:
+                    attempts = self._upsert_attempt_list(attempts, norm)
+
+        return {
+            "exists": exists,
+            "stage": stage,
+            "cache_key": cache_key,
+            "audio_path": audio_path,
+            "attempts": attempts,
+        }
+
+    def _write_recovery_state(self, cache_key: str, state: dict[str, Any]) -> None:
+        if not cache_key:
+            return
+        attempts = list(state.get("attempts") or [])
+        audio_path = str(state.get("audio_path") or "").strip()
+        has_unsettled = any(
+            not att.get("settled") and bool(att.get("reservation_id")) for att in attempts
+        )
+        target_stage = (
+            JobStage.CAS_COMMITTED
+            if (audio_path and not has_unsettled)
+            else JobStage.CALLING_CLOUD
+        )
+        best = self._select_best_recovery_attempt(attempts)
+        payload: dict[str, Any] = {
+            "cache_key": cache_key,
+            "attempts": attempts,
+        }
+        if audio_path:
+            payload["audio_path"] = audio_path
+        if best is not None:
+            payload["history_item_id"] = best["history_item_id"]
+            payload["request_id"] = best["request_id"]
+            payload["reservation_id"] = best["reservation_id"]
+            payload["recovery_reservation_id"] = best["reservation_id"]
+            payload["reported_credits"] = best["reported_credits"]
+            payload["output_format"] = best["output_format"]
+            payload["ext"] = best["ext"]
+            payload["alignment"] = best["alignment"]
+        self._persist_step(
+            _AUDIO_RECOVERY_JOB_ID,
+            self._recovery_step_key(cache_key),
+            target_stage,
+            payload,
+        )
+
     def _persist_recovery_record(
         self,
         cache_key: str,
         payload: dict[str, Any],
+        *,
+        audio_path: str | None = None,
     ) -> None:
-        """Persist recovery metadata separately from mutable job steps without erasing valid IDs."""
+        """Append/merge an independent paid attempt into the recovery record without clobbering."""
         if not cache_key:
             return
-        new_hist = str(payload.get("history_item_id") or "").strip()
-        new_req = str(payload.get("request_id") or "").strip()
-        if not new_hist and not new_req:
+        norm = self._normalize_recovery_attempt(payload)
+        if norm is None:
             return
-        step_key = self._recovery_step_key(cache_key)
-        existing = self._find_recoverable_history_step(cache_key)
-        if existing is not None and existing.get("history_item_id") and not new_hist:
-            # Never clobber an existing genuine history_item_id with a request_id-only record.
-            return
-        self._persist_step(
-            _AUDIO_RECOVERY_JOB_ID,
-            step_key,
-            JobStage.CALLING_CLOUD,
-            payload,
-        )
-
-    def _mark_recovery_record_committed(self, cache_key: str, audio_path: str) -> None:
-        if not cache_key:
-            return
-        step_key = self._recovery_step_key(cache_key)
-        with self.container.db.read_connection() as conn:
-            row = conn.execute(
-                "SELECT 1 FROM job_steps WHERE job_id = ? AND step_key = ?",
-                (_AUDIO_RECOVERY_JOB_ID, step_key),
-            ).fetchone()
-        if row is None:
-            return
-        self._persist_step(
-            _AUDIO_RECOVERY_JOB_ID,
-            step_key,
-            JobStage.CAS_COMMITTED,
-            {"cache_key": cache_key, "audio_path": audio_path},
-        )
+        state = self._load_recovery_state(cache_key)
+        state["attempts"] = self._upsert_attempt_list(state["attempts"], norm)
+        if audio_path:
+            state["audio_path"] = str(audio_path)
+        self._write_recovery_state(cache_key, state)
 
     def _find_recoverable_history_step(self, cache_key: str) -> dict[str, Any] | None:
-        """Find a prior uncommitted recovery/job_steps checkpoint for `cache_key`."""
+        """Find the best recoverable attempt (preferring history_item_id) for `cache_key`."""
         if not cache_key:
             return None
-        rec_step_key = self._recovery_step_key(cache_key)
-        with self.container.db.read_connection() as conn:
-            rows = conn.execute(
-                "SELECT step_key, stage, payload_json FROM job_steps "
-                "WHERE (step_key = ? OR step_key LIKE 'audio_block_%') "
-                "  AND stage != ? "
-                "  AND payload_json IS NOT NULL "
-                "  AND payload_json LIKE ? "
-                "ORDER BY CASE WHEN step_key = ? THEN 0 ELSE 1 END, updated_at DESC LIMIT 20",
-                (rec_step_key, JobStage.CAS_COMMITTED.value, f"%{cache_key}%", rec_step_key),
-            ).fetchall()
-        fallback_req_only: dict[str, Any] | None = None
-        for row in rows:
+        state = self._load_recovery_state(cache_key)
+        attempts = list(state.get("attempts") or [])
+        has_unsettled = any(
+            not att.get("settled") and bool(att.get("reservation_id")) for att in attempts
+        )
+        if state["stage"] == JobStage.CAS_COMMITTED.value and not has_unsettled:
+            return None
+        best = self._select_best_recovery_attempt(attempts)
+        if best is None:
+            return None
+        best["all_attempts"] = attempts
+        return best
+
+    def _settle_pending_recovery_attempts(
+        self,
+        cache_key: str,
+        *,
+        audio_path: str | None = None,
+        skip_reservation_ids: set[str] | None = None,
+    ) -> tuple[dict[str, int], list[tuple[str, Exception]]]:
+        """Settle all unsettled paid attempts for `cache_key`; retain any failed attempts."""
+        if not cache_key:
+            return {}, []
+        state = self._load_recovery_state(cache_key)
+        attempts = list(state.get("attempts") or [])
+        unsettled_indices = [
+            idx
+            for idx, att in enumerate(attempts)
+            if not att.get("settled") and bool(att.get("reservation_id"))
+        ]
+        if not unsettled_indices:
+            if state["exists"] and state["stage"] != JobStage.CAS_COMMITTED.value and audio_path:
+                state["audio_path"] = str(audio_path)
+                self._write_recovery_state(cache_key, state)
+            return {}, []
+
+        if audio_path:
+            state["audio_path"] = str(audio_path)
+        skip_ids = {str(rid).strip() for rid in (skip_reservation_ids or set()) if str(rid).strip()}
+        settled_map: dict[str, int] = {}
+        failures: list[tuple[str, Exception]] = []
+
+        for idx in unsettled_indices:
+            att = dict(attempts[idx])
+            res_id = str(att["reservation_id"]).strip()
+            if res_id in skip_ids:
+                att["settled"] = True
+                attempts[idx] = att
+                continue
             try:
-                payload = json.loads(row["payload_json"])
-            except (TypeError, ValueError):
+                settled_credits = self._settle_recovered_reservation(
+                    res_id,
+                    att.get("reported_credits"),
+                )
+            except CreditGovernorError as exc:
+                failures.append((res_id, exc))
                 continue
-            if not isinstance(payload, dict) or payload.get("cache_key") != cache_key:
-                continue
-            hist_id = str(payload.get("history_item_id") or "").strip()
-            req_id = str(payload.get("request_id") or "").strip()
-            if not hist_id and not req_id:
-                continue
-            raw_align = payload.get("alignment")
-            raw_res_id = str(
-                payload.get("recovery_reservation_id") or payload.get("reservation_id") or ""
-            ).strip()
-            raw_reported = payload.get("reported_credits")
-            reported_credits = (
-                int(raw_reported)
-                if isinstance(raw_reported, int)
-                and not isinstance(raw_reported, bool)
-                and raw_reported >= 0
-                else None
-            )
-            record = {
-                "history_item_id": hist_id,
-                "request_id": req_id,
-                "reservation_id": raw_res_id,
-                "reported_credits": reported_credits,
-                "output_format": str(payload.get("output_format") or "").strip(),
-                "ext": str(payload.get("ext") or "").strip(),
-                "alignment": dict(raw_align) if isinstance(raw_align, dict) else {},
-            }
-            if hist_id:
-                return record
-            if fallback_req_only is None:
-                fallback_req_only = record
-        return fallback_req_only
+            att["settled"] = True
+            attempts[idx] = att
+            if settled_credits is not None:
+                settled_map[res_id] = settled_credits
+
+        state["attempts"] = attempts
+        self._write_recovery_state(cache_key, state)
+        return settled_map, failures
 
     def _settle_recovered_reservation(
         self,
         reservation_id: str,
         reported_credits: int | None,
     ) -> int | None:
-        """Idempotently settle the original paid reservation after history recovery succeeds."""
+        """Idempotently settle a paid reservation after history recovery or CAS commit."""
         cleaned_id = str(reservation_id or "").strip()
         if not cleaned_id:
             return None
@@ -2610,18 +2958,9 @@ class ModularPipelineRunner:
         self.container.ledger.commit(cleaned_id, settle_credits)
         return settle_credits
 
-    def _compute_human_mic_identity(
-        self,
-        human_mic_path: Path,
-        df_provider: Any | None,
-    ) -> dict[str, Any]:
-        """Hash the authorized mic recording bytes + denoise settings for CAS cache identity."""
-        digest = hashlib.sha256()
-        size_bytes = 0
-        with human_mic_path.open("rb") as fh:
-            while chunk := fh.read(65536):
-                digest.update(chunk)
-                size_bytes += len(chunk)
+    @staticmethod
+    def _resolve_deepfilter_dsp_options(df_provider: Any | None) -> tuple[float, bool]:
+        """Resolve (attenuation_limit_db, compensate_delay) once for both CAS key & denoise."""
         cfg = getattr(getattr(df_provider, "manifest", None), "config", None)
         cfg_dict = cfg if isinstance(cfg, dict) else {}
         raw_atten = cfg_dict.get("attenuation_limit_db", 18)
@@ -2631,13 +2970,68 @@ class ModularPipelineRunner:
             else 18.0
         )
         comp_delay = bool(cfg_dict.get("compensate_delay", True))
-        return {
+        return atten, comp_delay
+
+    def _compute_human_mic_identity_from_bytes(
+        self,
+        mic_bytes: bytes,
+        df_provider: Any | None,
+    ) -> tuple[dict[str, Any], tuple[float, bool]]:
+        """Derive CAS cache identity and resolved DSP options from exact mic bytes."""
+        atten, comp_delay = self._resolve_deepfilter_dsp_options(df_provider)
+        identity = {
             "kind": "human_deepfilter_mic_v1",
-            "input_sha256": digest.hexdigest(),
-            "input_size_bytes": size_bytes,
+            "input_sha256": hashlib.sha256(mic_bytes).hexdigest(),
+            "input_size_bytes": len(mic_bytes),
             "attenuation_limit_db": atten,
             "compensate_delay": comp_delay,
         }
+        return identity, (atten, comp_delay)
+
+    def _compute_human_mic_identity(
+        self,
+        human_mic_path: Path,
+        df_provider: Any | None,
+    ) -> dict[str, Any]:
+        """Hash the authorized mic recording bytes + denoise settings for CAS cache identity."""
+        identity, _opts = self._compute_human_mic_identity_from_bytes(
+            human_mic_path.read_bytes(), df_provider
+        )
+        return identity
+
+    def _snapshot_human_mic_for_run(
+        self,
+        human_mic_path: Path,
+        render_dir: Path,
+        df_provider: Any | None,
+    ) -> tuple[Path, dict[str, Any], tuple[float, bool]]:
+        """Read mic bytes once, derive identity, and write a run-scoped immutable snapshot."""
+        mic_bytes = human_mic_path.read_bytes()
+        identity, dsp_options = self._compute_human_mic_identity_from_bytes(mic_bytes, df_provider)
+        snap_dir = render_dir / "deepfilter_input"
+        snap_dir.mkdir(parents=True, exist_ok=True)
+        safe_name = Path(human_mic_path.name).name or "human_mic.wav"
+        snap_path = snap_dir / safe_name
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=snap_dir,
+                prefix=f".{safe_name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(mic_bytes)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, snap_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                with contextlib.suppress(OSError):
+                    tmp_path.unlink(missing_ok=True)
+        return snap_path.resolve(), identity, dsp_options
 
     def _resolve_human_mic_path(self, spec: ProjectSpecV1) -> Path | None:
         """Resolve an optional human_mic_path under assets_root with strict path containment."""
@@ -2678,16 +3072,31 @@ class ModularPipelineRunner:
         provider_id = str(
             getattr(getattr(df_provider, "manifest", None), "id", "human_deepfilter")
         )
-        cache_key = (provider_id, human_mic_path.resolve())
+        resolved_input = human_mic_path.resolve()
+        cache_key = (provider_id, resolved_input)
         async with ctx.deepfilter_lock:
             cached = ctx.deepfilter_cache.get(cache_key)
             if cached is not None and cached.is_file():
                 return cached
             assets_root = self.container.settings.resolved_assets_dir().resolve()
+            if (
+                ctx.human_mic_snapshot_path is not None
+                and resolved_input == ctx.human_mic_snapshot_path.resolve()
+            ):
+                allowed_in_root = ctx.human_mic_snapshot_path.parent.resolve()
+            else:
+                allowed_in_root = assets_root
+            atten, comp_delay = (
+                ctx.human_mic_dsp_options
+                if ctx.human_mic_dsp_options is not None
+                else self._resolve_deepfilter_dsp_options(df_provider)
+            )
             df_out_dir = ctx.render_dir / "deepfilter"
             denoise_kwargs: dict[str, Any] = {
-                "allowed_input_root": assets_root,
+                "allowed_input_root": allowed_in_root,
                 "allowed_output_root": ctx.render_dir,
+                "attenuation_limit_db": atten,
+                "compensate_delay": comp_delay,
             }
             if "denoise_wav" not in getattr(df_provider, "__dict__", {}):
                 resolved_bin = ctx.resolved_deepfilter_bin
@@ -2700,7 +3109,7 @@ class ModularPipelineRunner:
             denoised_wav = await asyncio.to_thread(
                 _call_with_supported_kwargs,
                 df_provider.denoise_wav,
-                human_mic_path,
+                resolved_input,
                 df_out_dir,
                 **denoise_kwargs,
             )
@@ -2738,29 +3147,30 @@ class ModularPipelineRunner:
         if not needs_mic_denoise:
             return
 
-        try:
-            self._resolve_human_mic_path(spec)
-        except PipelineExecutionError as exc:
-            await self._checkpoint_stage(
-                ctx,
-                "audio_preflight",
-                JobStage.FAILED,
-                "audio_preflight_rejected",
-                {"reason": exc.code, "human_mic_path": str(raw_ref)},
-            )
-            await self._checkpoint_stage(
-                ctx,
-                "finalize",
-                JobStage.FAILED,
-                "pipeline_failed",
-                {
-                    "dry_run": ctx.opts.dry_run,
-                    "qa_passed": False,
-                    "disclosure_persisted": False,
-                    "code": exc.code,
-                },
-            )
-            raise
+        if ctx.human_mic_snapshot_path is None:
+            try:
+                self._resolve_human_mic_path(spec)
+            except PipelineExecutionError as exc:
+                await self._checkpoint_stage(
+                    ctx,
+                    "audio_preflight",
+                    JobStage.FAILED,
+                    "audio_preflight_rejected",
+                    {"reason": exc.code, "human_mic_path": str(raw_ref)},
+                )
+                await self._checkpoint_stage(
+                    ctx,
+                    "finalize",
+                    JobStage.FAILED,
+                    "pipeline_failed",
+                    {
+                        "dry_run": ctx.opts.dry_run,
+                        "qa_passed": False,
+                        "disclosure_persisted": False,
+                        "code": exc.code,
+                    },
+                )
+                raise
 
         # Check deep-filter CLI availability unless denoise_wav was explicitly overridden or cached.
         if (
@@ -2840,13 +3250,35 @@ class ModularPipelineRunner:
                 raw_ref = beat.asset_refs[0]
 
             norm_ref = _normalize_scene_asset_key(raw_ref) if isinstance(raw_ref, str) else None
-            if norm_ref is None:
-                updated_beats.append(beat)
-                continue
-            candidate_path = (assets_root / norm_ref).resolve()
-            if not candidate_path.is_relative_to(assets_root) or not candidate_path.is_file():
-                updated_beats.append(beat)
-                continue
+            candidate_path = (assets_root / norm_ref).resolve() if norm_ref is not None else None
+            if (
+                norm_ref is None
+                or candidate_path is None
+                or not candidate_path.is_relative_to(assets_root)
+                or not candidate_path.is_file()
+            ):
+                if ctx.opts.dry_run:
+                    matting_results.append(
+                        {
+                            "beat_id": beat.id,
+                            "asset_ref": str(raw_ref) if raw_ref is not None else None,
+                            "ok": False,
+                            "skipped_dry_run": True,
+                            "reason": "still_matting_input_missing",
+                        }
+                    )
+                    updated_beats.append(beat)
+                    continue
+                raise PipelineExecutionError(
+                    f"Required still matting input is missing or invalid on beat '{beat.id}': "
+                    f"{raw_ref!r}",
+                    status_code=422,
+                    code="still_matting_input_missing",
+                    details={
+                        "beat_id": beat.id,
+                        "asset_ref": str(raw_ref) if raw_ref is not None else None,
+                    },
+                )
 
             from persiancraft.workers.onnx_matting import (
                 MattingRuntimeUnavailableError,
@@ -2949,6 +3381,7 @@ class ModularPipelineRunner:
         previous_request_ids: list[str] | None = None,
         cancel_event: threading.Event | None = None,
         first_error: list[Exception] | None = None,
+        legacy_cache_keys: list[str] | None = None,
     ) -> tuple[dict[str, Any], bool, int]:
         """Process one audio block under a per-cache_key lock to prevent concurrent double-spend."""
         step_key = f"audio_block_{block.block_index}"
@@ -2964,27 +3397,58 @@ class ModularPipelineRunner:
 
         async with self._get_cache_key_lock(block.cache_key):
             cas_entry = await asyncio.to_thread(self.container.cas.get_entry, block.cache_key)
-            if cas_entry is not None and str(cas_entry.get("key", "")) == block.cache_key:
+            matched_cas_key = block.cache_key
+            matched_legacy_key: str | None = None
+            if (
+                cas_entry is None or str(cas_entry.get("key", "")) != block.cache_key
+            ) and legacy_cache_keys:
+                for cand_legacy_key in legacy_cache_keys:
+                    cand_entry = await asyncio.to_thread(
+                        self.container.cas.get_entry, cand_legacy_key
+                    )
+                    if is_compatible_legacy_cas_entry(
+                        cand_entry,
+                        block,
+                        expected_provider=voice_provider.manifest.id,
+                    ):
+                        cas_entry = cand_entry
+                        matched_cas_key = cand_legacy_key
+                        matched_legacy_key = cand_legacy_key
+                        break
+
+            if cas_entry is not None and str(cas_entry.get("key", "")) == matched_cas_key:
                 if block.is_hook_block and not cas_entry.get("pinned"):
-                    await asyncio.to_thread(self.container.cas.set_pinned, block.cache_key, True)
+                    await asyncio.to_thread(self.container.cas.set_pinned, matched_cas_key, True)
                 audio_path_str = str(cas_entry["audio_path"])
+                # Finish any unsettled recovery/commit reservations without re-downloading audio
+                # or re-emitting AFTER_AUDIO_COMMIT.
+                _hit_settled, hit_settle_failures = await _run_in_thread_uninterruptibly(
+                    self._settle_pending_recovery_attempts,
+                    block.cache_key,
+                    audio_path=audio_path_str,
+                )
+                if hit_settle_failures:
+                    raise hit_settle_failures[0][1]
                 cached_meta = cas_entry.get("meta")
                 cached_req_id = (
                     str(cached_meta.get("request_id") or "").strip()
                     if isinstance(cached_meta, dict)
                     else ""
                 )
+                hit_cp_payload: dict[str, Any] = {
+                    **block_ref,
+                    "is_hook_block": block.is_hook_block,
+                    "credits_spent": 0,
+                    "audio_path": audio_path_str,
+                }
+                if matched_legacy_key is not None:
+                    hit_cp_payload["legacy_cache_key"] = matched_legacy_key
                 await self._checkpoint_stage(
                     ctx,
                     step_key,
                     JobStage.CAS_HIT,
                     "audio_block_cas_hit",
-                    {
-                        **block_ref,
-                        "is_hook_block": block.is_hook_block,
-                        "credits_spent": 0,
-                        "audio_path": audio_path_str,
-                    },
+                    hit_cp_payload,
                 )
                 hit_artifact: dict[str, Any] = {
                     **base_artifact,
@@ -2993,6 +3457,8 @@ class ModularPipelineRunner:
                     "audio_path": audio_path_str,
                     "alignment": cas_entry["alignment"],
                 }
+                if matched_legacy_key is not None:
+                    hit_artifact["legacy_cache_key"] = matched_legacy_key
                 if cached_req_id:
                     hit_artifact["request_id"] = cached_req_id
                 if isinstance(cached_meta, dict):
@@ -3075,7 +3541,11 @@ class ModularPipelineRunner:
                 == "human_deepfilter"
                 and callable(getattr(voice_provider, "denoise_wav", None))
             ):
-                human_mic_path = self._resolve_human_mic_path(spec)
+                human_mic_path = (
+                    ctx.human_mic_snapshot_path
+                    if ctx.human_mic_snapshot_path is not None
+                    else self._resolve_human_mic_path(spec)
+                )
                 if human_mic_path is not None:
                     denoised_wav = await self._denoise_human_mic_once(
                         ctx, voice_provider, human_mic_path
@@ -3136,33 +3606,77 @@ class ModularPipelineRunner:
             )
             recover_fn = getattr(voice_provider, "recover_history_audio", None)
             if callable(recover_fn) and prior_recoverable is not None:
-                hist_id = str(prior_recoverable.get("history_item_id") or "").strip()
                 set_http_client = getattr(voice_provider, "set_http_client", None)
                 if (
                     callable(set_http_client)
                     and getattr(voice_provider, "_http_client", None) is None
                 ):
                     set_http_client(self.container.http_client)
-                if not hist_id and prior_recoverable.get("request_id"):
-                    resolve_hist_fn = getattr(voice_provider, "resolve_history_item_id", None)
-                    if callable(resolve_hist_fn):
+                raw_all_attempts = prior_recoverable.get("all_attempts")
+                candidate_attempts: list[dict[str, Any]] = (
+                    [dict(a) for a in reversed(raw_all_attempts) if isinstance(a, dict)]
+                    if isinstance(raw_all_attempts, list) and raw_all_attempts
+                    else [dict(prior_recoverable)]
+                )
+                # Prefer attempts that already have a resolved history_item_id first.
+                candidate_attempts.sort(
+                    key=lambda a: 0 if str(a.get("history_item_id") or "").strip() else 1
+                )
+                resolve_hist_fn = getattr(voice_provider, "resolve_history_item_id", None)
+                seen_tried_hids: set[str] = set()
+                for cand in candidate_attempts:
+                    hist_id = str(cand.get("history_item_id") or "").strip()
+                    req_id = str(cand.get("request_id") or "").strip()
+                    if not hist_id and req_id and callable(resolve_hist_fn):
                         try:
                             resolved_id = await _call_with_supported_kwargs(
                                 resolve_hist_fn,
-                                prior_recoverable["request_id"],
+                                req_id,
                                 voice_id=block.voice_id,
                                 api_key=self.container.settings.get_elevenlabs_api_key(),
                             )
                             hist_id = str(resolved_id or "").strip()
+                        except HistoryLookupIncompleteError as inc_exc:
+                            await self._checkpoint_stage(
+                                ctx,
+                                step_key,
+                                JobStage.FAILED,
+                                "history_recovery_incomplete",
+                                {
+                                    **block_ref,
+                                    "request_id": req_id,
+                                    "error": str(inc_exc),
+                                },
+                            )
+                            raise PipelineExecutionError(
+                                f"History lookup incomplete for block {block.block_index} "
+                                f"(request_id={req_id}); refusing to re-bill synthesis: {inc_exc}",
+                                status_code=503,
+                                code="history_recovery_incomplete",
+                                details={"block_index": block.block_index, "request_id": req_id},
+                            ) from inc_exc
                         except Exception as res_exc:
                             logger.warning(
                                 "History ID resolution failed for block %s (req=%s): %s",
                                 block.block_index,
-                                prior_recoverable["request_id"],
+                                req_id,
                                 res_exc,
                             )
                             hist_id = ""
-                if hist_id:
+                        if hist_id:
+                            cand["history_item_id"] = hist_id
+                            await _run_in_thread_held_until_settled(
+                                self._persist_recovery_record,
+                                block.cache_key,
+                                {
+                                    "cache_key": block.cache_key,
+                                    **cand,
+                                    "history_item_id": hist_id,
+                                },
+                            )
+                    if not hist_id or hist_id in seen_tried_hids:
+                        continue
+                    seen_tried_hids.add(hist_id)
                     try:
                         rec_out = await _call_with_supported_kwargs(
                             recover_fn,
@@ -3171,7 +3685,7 @@ class ModularPipelineRunner:
                         )
                     except Exception as rec_exc:
                         logger.warning(
-                            "History recovery failed for block %s (%s): %s; falling back to TTS",
+                            "History recovery failed for block %s (%s): %s; trying next/fallback",
                             block.block_index,
                             hist_id,
                             rec_exc,
@@ -3186,10 +3700,10 @@ class ModularPipelineRunner:
                         rec_ext, rec_out_fmt = _sniff_recovered_audio_format(
                             rec_bytes,
                             str(rec_out.get("content_type") or ""),
-                            prior_recoverable,
+                            cand,
                             default_ext,
                         )
-                        rec_align = prior_recoverable.get("alignment") or {}
+                        rec_align = cand.get("alignment") or {}
                         cas_meta_rec: dict[str, Any] = {
                             "project_id": ctx.project_id,
                             "job_id": ctx.job_id,
@@ -3199,7 +3713,7 @@ class ModularPipelineRunner:
                             "provider": voice_provider.manifest.id,
                             "model_id": block.model_id,
                             "voice_id": block.voice_id,
-                            "request_id": prior_recoverable["request_id"],
+                            "request_id": req_id,
                             "history_item_id": hist_id,
                             "output_format": rec_out_fmt,
                             "recovered_from_history": True,
@@ -3214,33 +3728,34 @@ class ModularPipelineRunner:
                             pinned=block.is_hook_block,
                         )
                         audio_path_str = str(cas_entry["audio_path"])
-                        await asyncio.to_thread(
-                            self._mark_recovery_record_committed,
+                        # Retain pending reservation records until settlement succeeds; if
+                        # interrupted or rejected, the next CAS hit finishes settlement cleanly.
+                        settled_map, settle_failures = await _run_in_thread_uninterruptibly(
+                            self._settle_pending_recovery_attempts,
                             block.cache_key,
-                            audio_path_str,
+                            audio_path=audio_path_str,
                         )
-                        orig_res_id = str(prior_recoverable.get("reservation_id") or "").strip()
-                        settled_original_credits: int | None = None
-                        if orig_res_id:
-                            with contextlib.suppress(CreditGovernorError):
-                                settled_original_credits = await _run_in_thread_uninterruptibly(
-                                    self._settle_recovered_reservation,
-                                    orig_res_id,
-                                    prior_recoverable.get("reported_credits"),
-                                )
+                        if settle_failures:
+                            raise settle_failures[0][1]
+                        orig_res_id = str(cand.get("reservation_id") or "").strip()
+                        settled_original_credits = (
+                            settled_map.get(orig_res_id) if orig_res_id else None
+                        )
                         rec_cp_payload: dict[str, Any] = {
                             **block_ref,
                             "is_hook_block": block.is_hook_block,
                             "credits_spent": 0,
                             "recovered_from_history": True,
                             "history_item_id": hist_id,
-                            "request_id": prior_recoverable["request_id"],
+                            "request_id": req_id,
                             "audio_path": audio_path_str,
                         }
                         if orig_res_id:
                             rec_cp_payload["original_reservation_id"] = orig_res_id
                         if settled_original_credits is not None:
                             rec_cp_payload["settled_original_credits"] = settled_original_credits
+                        if settled_map:
+                            rec_cp_payload["settled_reservations"] = settled_map
                         await self._checkpoint_stage(
                             ctx,
                             step_key,
@@ -3267,7 +3782,7 @@ class ModularPipelineRunner:
                             "credits_spent": 0,
                             "audio_path": audio_path_str,
                             "alignment": rec_align,
-                            "request_id": prior_recoverable["request_id"],
+                            "request_id": req_id,
                             "history_item_id": hist_id,
                             "output_format": rec_out_fmt,
                             "recovered_from_history": True,
@@ -3501,7 +4016,7 @@ class ModularPipelineRunner:
                             else None
                         )
                         resolved_out_fmt = str(
-                            raw_out_fmt or extra_meta.get("output_format") or ""
+                            extra_meta.get("output_format") or raw_out_fmt or ""
                         ).strip()
                         cas_meta_payload: dict[str, Any] = {
                             "project_id": ctx.project_id,
@@ -3519,36 +4034,44 @@ class ModularPipelineRunner:
 
                         synth_req_id = str(extra_meta.get("request_id") or "").strip()
                         synth_hist_id = str(extra_meta.get("history_item_id") or "").strip()
-                        has_prior_valid_hist = bool(
-                            persisted_recovery_fields.get("history_item_id")
-                        )
-                        if synth_hist_id or (synth_req_id and not has_prior_valid_hist):
-                            persisted_recovery_fields = {
-                                "request_id": synth_req_id,
-                                "history_item_id": synth_hist_id,
+                        if synth_hist_id or synth_req_id:
+                            attempt_payload = {
+                                **block_ref,
+                                "reservation_id": reservation_id,
                                 "recovery_reservation_id": reservation_id,
                                 "reported_credits": actual_credits,
+                                "provider": voice_provider.manifest.id,
+                                "voice_id": block.voice_id,
+                                "request_id": synth_req_id,
+                                "history_item_id": synth_hist_id,
                                 "output_format": resolved_out_fmt or block_ext,
                                 "ext": block_ext,
                                 "alignment": alignment_dict,
                             }
-                            recovery_step_payload = {
-                                **block_ref,
-                                "reservation_id": reservation_id,
-                                "provider": voice_provider.manifest.id,
-                                "voice_id": block.voice_id,
-                                **persisted_recovery_fields,
-                            }
+                            if synth_hist_id or not persisted_recovery_fields.get(
+                                "history_item_id"
+                            ):
+                                persisted_recovery_fields = {
+                                    "request_id": synth_req_id,
+                                    "history_item_id": synth_hist_id,
+                                    "recovery_reservation_id": reservation_id,
+                                    "reported_credits": actual_credits,
+                                    "output_format": resolved_out_fmt or block_ext,
+                                    "ext": block_ext,
+                                    "alignment": alignment_dict,
+                                }
                             await self._persist_step_async(
                                 ctx.job_id,
                                 step_key,
                                 JobStage.CALLING_CLOUD,
-                                recovery_step_payload,
+                                attempt_payload,
                             )
+                            # Always append this paid attempt independently without clobbering
+                            # any prior unsettled attempt or valid history_item_id.
                             await _run_in_thread_held_until_settled(
                                 self._persist_recovery_record,
                                 block.cache_key,
-                                recovery_step_payload,
+                                attempt_payload,
                             )
 
                         put_task = asyncio.create_task(
@@ -3564,11 +4087,6 @@ class ModularPipelineRunner:
                         )
                         cas_entry = await asyncio.shield(put_task)
                         cas_published = True
-                        await asyncio.to_thread(
-                            self._mark_recovery_record_committed,
-                            block.cache_key,
-                            str(cas_entry["audio_path"]),
-                        )
 
                         commit_task = asyncio.create_task(
                             asyncio.to_thread(
@@ -3577,6 +4095,18 @@ class ModularPipelineRunner:
                         )
                         await asyncio.shield(commit_task)
                         committed = True
+                        # Settle any earlier unsettled recovery attempts now that CAS is live
+                        # and current reservation is committed.
+                        _settled_prior, prior_settle_failures = (
+                            await _run_in_thread_uninterruptibly(
+                                self._settle_pending_recovery_attempts,
+                                block.cache_key,
+                                audio_path=str(cas_entry["audio_path"]),
+                                skip_reservation_ids={reservation_id},
+                            )
+                        )
+                        if prior_settle_failures:
+                            raise prior_settle_failures[0][1]
                     except BaseException as exc:
                         if (
                             first_error is not None
@@ -3608,7 +4138,7 @@ class ModularPipelineRunner:
                                 reservation_id = await _await_uninterruptibly(reserve_task)
                         if not cas_published and put_task is not None:
                             with contextlib.suppress(BaseException):
-                                await _await_uninterruptibly(put_task)
+                                cas_entry = await _await_uninterruptibly(put_task)
                                 cas_published = True
                         if reservation_id is not None and not committed:
                             if cas_published:
@@ -3622,6 +4152,33 @@ class ModularPipelineRunner:
                                             actual_credits,
                                         )
                                     committed = True
+                                published_audio_path = (
+                                    str(cas_entry["audio_path"])
+                                    if isinstance(cas_entry, dict) and cas_entry.get("audio_path")
+                                    else None
+                                )
+                                if not committed:
+                                    # Keep current reservation pending so next CAS hit finishes it.
+                                    with contextlib.suppress(Exception):
+                                        await _run_in_thread_uninterruptibly(
+                                            self._persist_recovery_record,
+                                            block.cache_key,
+                                            {
+                                                **block_ref,
+                                                "reservation_id": reservation_id,
+                                                "reported_credits": actual_credits,
+                                                "settled": False,
+                                            },
+                                            audio_path=published_audio_path,
+                                        )
+                                else:
+                                    with contextlib.suppress(Exception):
+                                        await _run_in_thread_uninterruptibly(
+                                            self._settle_pending_recovery_attempts,
+                                            block.cache_key,
+                                            audio_path=published_audio_path,
+                                            skip_reservation_ids={reservation_id},
+                                        )
                             elif was_dispatched or synth_returned:
                                 if isinstance(exc, asyncio.CancelledError):
                                     reason = "tts_cancelled_after_dispatch"
@@ -3928,6 +4485,25 @@ class ModularPipelineRunner:
         )
 
         await asyncio.to_thread(self.container.ledger.reconcile_stale_reservations)
+        raw_ext_output_format = spec.extensions.get("output_format")
+        if _is_g711_output_format(
+            str(raw_ext_output_format) if raw_ext_output_format is not None else None
+        ):
+            cleaned_g711_fmt = str(raw_ext_output_format).strip()
+            await self._checkpoint_stage(
+                ctx,
+                "audio_preflight",
+                JobStage.FAILED,
+                "audio_preflight_rejected",
+                {"reason": "unsupported_output_format", "output_format": cleaned_g711_fmt},
+            )
+            raise PipelineExecutionError(
+                f"Unsupported headerless G.711 output_format override '{cleaned_g711_fmt}'; "
+                "use pcm_*, opus_*, mp3_*, wav, or flac",
+                status_code=422,
+                code="unsupported_output_format",
+                details={"output_format": cleaned_g711_fmt},
+            )
         run_model_id = (spec.audio_config.model_id or "").strip()
         stitching_eligible = bool(
             ctx.opts.stitch_prosody and supports_request_stitching(run_model_id)
@@ -3975,9 +4551,16 @@ class ModularPipelineRunner:
             except PluginNotFoundError:
                 df_plugin_for_key = None
             assert resolved_mic is not None
-            mic_identity = await asyncio.to_thread(
-                self._compute_human_mic_identity, resolved_mic, df_plugin_for_key
+            # Read mic bytes ONCE, derive identity from those bytes, and snapshot them for Phase 2
+            # so a recording replacement after BEFORE_TTS_SPEND never corrupts the CAS key.
+            snapshot_path, mic_identity, dsp_options = await asyncio.to_thread(
+                self._snapshot_human_mic_for_run,
+                resolved_mic,
+                ctx.render_dir,
+                df_plugin_for_key,
             )
+            ctx.human_mic_snapshot_path = snapshot_path
+            ctx.human_mic_dsp_options = dsp_options
             blocks = [
                 await asyncio.to_thread(
                     build_whole_project_local_audio_block,
@@ -3987,6 +4570,7 @@ class ModularPipelineRunner:
             ]
             human_mic_whole_project = True
             stitching_eligible = False
+            legacy_key_map: dict[str, list[str]] = {}
         else:
             blocks = await asyncio.to_thread(
                 build_semantic_audio_blocks,
@@ -3996,9 +4580,33 @@ class ModularPipelineRunner:
                 text_normalizer=text_normalizer,
                 sanitize_for_rest=sanitize_for_rest,
             )
-        cached_keys = await asyncio.to_thread(
-            lambda: {b.cache_key for b in blocks if self.container.cas.has(b.cache_key)}
-        )
+            legacy_key_map = await asyncio.to_thread(
+                compute_legacy_dry_mono_cache_keys,
+                spec,
+                blocks,
+                stitch_body_context=stitching_eligible,
+                text_normalizer=text_normalizer,
+                sanitize_for_rest=sanitize_for_rest,
+            )
+
+        def _resolve_cached_keys() -> set[str]:
+            found: set[str] = set()
+            for blk in blocks:
+                if self.container.cas.has(blk.cache_key):
+                    found.add(blk.cache_key)
+                    continue
+                for leg_key in legacy_key_map.get(blk.cache_key, ()):
+                    leg_entry = self.container.cas.get_entry(leg_key)
+                    if is_compatible_legacy_cas_entry(
+                        leg_entry,
+                        blk,
+                        expected_provider=spec.audio_config.voice_provider,
+                    ):
+                        found.add(blk.cache_key)
+                        break
+            return found
+
+        cached_keys = await asyncio.to_thread(_resolve_cached_keys)
         preflight_zero_cost_keys = set(cached_keys)
         try:
             registered_voice = self.container.registry.get(spec.audio_config.voice_provider)
@@ -4007,16 +4615,89 @@ class ModularPipelineRunner:
         if registered_voice is not None and callable(
             getattr(registered_voice, "recover_history_audio", None)
         ):
-            recoverable_keys = await asyncio.to_thread(
-                lambda: {
-                    b.cache_key
-                    for b in blocks
-                    if b.cache_key not in cached_keys
-                    and (rec := self._find_recoverable_history_step(b.cache_key)) is not None
-                    and bool(rec.get("history_item_id"))
-                }
-            )
-            preflight_zero_cost_keys.update(recoverable_keys)
+            set_http_client = getattr(registered_voice, "set_http_client", None)
+            resolve_hist_fn = getattr(registered_voice, "resolve_history_item_id", None)
+            for blk in blocks:
+                if blk.cache_key in cached_keys:
+                    continue
+                rec = await asyncio.to_thread(self._find_recoverable_history_step, blk.cache_key)
+                if rec is None:
+                    continue
+                if rec.get("history_item_id"):
+                    preflight_zero_cost_keys.add(blk.cache_key)
+                    continue
+                if not ctx.opts.dry_run and callable(resolve_hist_fn):
+                    if (
+                        callable(set_http_client)
+                        and getattr(registered_voice, "_http_client", None) is None
+                    ):
+                        set_http_client(self.container.http_client)
+                    raw_all = rec.get("all_attempts")
+                    req_candidates = (
+                        [
+                            a
+                            for a in reversed(raw_all)
+                            if isinstance(a, dict) and a.get("request_id")
+                        ]
+                        if isinstance(raw_all, list) and raw_all
+                        else ([rec] if rec.get("request_id") else [])
+                    )
+                    for req_cand in req_candidates:
+                        req_id_val = str(req_cand.get("request_id") or "").strip()
+                        if not req_id_val:
+                            continue
+                        try:
+                            resolved_hid = await _call_with_supported_kwargs(
+                                resolve_hist_fn,
+                                req_id_val,
+                                voice_id=blk.voice_id,
+                                api_key=self.container.settings.get_elevenlabs_api_key(),
+                            )
+                        except HistoryLookupIncompleteError as inc_exc:
+                            await self._checkpoint_stage(
+                                ctx,
+                                "audio_preflight",
+                                JobStage.FAILED,
+                                "history_recovery_incomplete",
+                                {
+                                    "block_index": blk.block_index,
+                                    "cache_key": blk.cache_key,
+                                    "request_id": req_id_val,
+                                    "error": str(inc_exc),
+                                },
+                            )
+                            raise PipelineExecutionError(
+                                f"History lookup incomplete for block {blk.block_index} "
+                                f"(request_id={req_id_val}); refusing to re-bill synthesis: "
+                                f"{inc_exc}",
+                                status_code=503,
+                                code="history_recovery_incomplete",
+                                details={
+                                    "block_index": blk.block_index,
+                                    "request_id": req_id_val,
+                                },
+                            ) from inc_exc
+                        except Exception as res_exc:
+                            logger.warning(
+                                "Preflight history ID resolution failed for block %s (req=%s): %s",
+                                blk.block_index,
+                                req_id_val,
+                                res_exc,
+                            )
+                            continue
+                        cleaned_hid = str(resolved_hid or "").strip()
+                        if cleaned_hid:
+                            await _run_in_thread_held_until_settled(
+                                self._persist_recovery_record,
+                                blk.cache_key,
+                                {
+                                    "cache_key": blk.cache_key,
+                                    **req_cand,
+                                    "history_item_id": cleaned_hid,
+                                },
+                            )
+                            preflight_zero_cost_keys.add(blk.cache_key)
+                            break
         if human_mic_whole_project or (
             spec.audio_config.voice_provider == "human_deepfilter"
             and raw_human_mic_ref is not None
@@ -4188,6 +4869,7 @@ class ModularPipelineRunner:
             media_validations=media_validations,
             matting_results=matting_results,
             human_mic_whole_project=human_mic_whole_project,
+            legacy_key_map=legacy_key_map,
         )
 
     async def _run_tts_phase(
@@ -4283,6 +4965,7 @@ class ModularPipelineRunner:
                         previous_request_ids=None,
                         cancel_event=cancel_event,
                         first_error=first_error,
+                        legacy_cache_keys=preflight.legacy_key_map.get(block.cache_key),
                     )
                 )
                 for block in preflight.blocks
@@ -4327,6 +5010,7 @@ class ModularPipelineRunner:
                         synthesizer=synthesizer,
                         previous_request_ids=prev_ids,
                         cancel_event=cancel_event,
+                        legacy_cache_keys=preflight.legacy_key_map.get(block.cache_key),
                     )
                     block_results.append(res)
                     # Keep Hook block strictly isolated; chain Body request_ids only.
@@ -4447,7 +5131,11 @@ class ModularPipelineRunner:
             )
             denoise_fn = getattr(df_plugin, "denoise_wav", None) if df_enabled else None
             if callable(denoise_fn):
-                resolved_mic = self._resolve_human_mic_path(effective_spec)
+                resolved_mic = (
+                    ctx.human_mic_snapshot_path
+                    if ctx.human_mic_snapshot_path is not None
+                    else self._resolve_human_mic_path(effective_spec)
+                )
                 if resolved_mic is not None:
                     denoised_out = await self._denoise_human_mic_once(
                         ctx, df_plugin, resolved_mic
@@ -4548,9 +5236,21 @@ class ModularPipelineRunner:
                 }
 
             qa_plugin: Any = self.container.registry.resolve(PluginKind.QA_CRITIC)
+            enforce_commercial_licenses = not bool(self.container.settings.unrestricted_licenses)
             qa_critic_report = await asyncio.to_thread(
-                qa_plugin.evaluate, effective_spec, composition_graph
+                _call_with_supported_kwargs,
+                qa_plugin.evaluate,
+                effective_spec,
+                composition_graph,
+                enforce_commercial_licenses=enforce_commercial_licenses,
             )
+            if (
+                not enforce_commercial_licenses
+                and getattr(getattr(qa_plugin, "manifest", None), "id", "")
+                in {"deterministic_qa_critic", "default_qa_critic"}
+                and not _callable_accepts_kwarg(qa_plugin.evaluate, "enforce_commercial_licenses")
+            ):
+                qa_critic_report = _reconcile_unrestricted_qa_critic_report(qa_critic_report)
             qa_passed = bool(preflight.linter_report.passed and qa_critic_report.passed)
 
             export_plugin = resolve_publish_sheet_exporter(self.container.registry)

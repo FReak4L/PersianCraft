@@ -382,10 +382,7 @@ def _canonicalize_effects_spec(effects_spec: dict[str, Any] | None) -> dict[str,
             if cleaned:
                 normalized[key] = cleaned
         elif isinstance(v, float) and not isinstance(v, bool):
-            if key == "pan":
-                normalized[key] = round(v, 6) if abs(v) > 1e-6 else 0.0
-            else:
-                normalized[key] = 0.0 if v == 0.0 else float(v)
+            normalized[key] = 0.0 if v == 0.0 else float(v)
         elif isinstance(v, dict):
             sub = _canonicalize_effects_spec(v)
             if sub:
@@ -730,6 +727,207 @@ def build_semantic_audio_blocks(
             next_index += 1
 
     return blocks
+
+
+def _compute_legacy_flac_block_key(
+    *,
+    text_norm: str,
+    voice_id: str,
+    model_id: str,
+    voice_settings: dict[str, Any],
+    pronunciation_dict_ver: str,
+    lang: str,
+    seed: int | None,
+    context_hash: str,
+    voice_provider: str,
+    preserve_v4_seed: bool = False,
+) -> str:
+    """Compute a pre-upgrade dry-mono ('flac') CAS key matching merge-base hashing semantics."""
+    cleaned_model = (model_id or "").strip()
+    cleaned_lower = cleaned_model.lower()
+    is_v4 = cleaned_lower.startswith("eleven_v4") or cleaned_lower == "hybrid_v4"
+    effective_seed = seed if (preserve_v4_seed or not is_v4) else None
+    canonical_voice_settings = _canonicalize_voice_settings(voice_settings, cleaned_model)
+    canonical_payload: dict[str, Any] = {
+        "v": 1,
+        "voice_provider": voice_provider,
+        "text_norm": text_norm,
+        "voice_id": voice_id,
+        "model_id": cleaned_model,
+        "voice_settings": canonical_voice_settings,
+        "pronunciation_dict_ver": pronunciation_dict_ver,
+        "output_format": "flac",
+        "lang": lang,
+        "seed": effective_seed,
+        "context_hash": context_hash,
+    }
+    encoded = json.dumps(
+        canonical_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_legacy_dry_mono_cache_keys(
+    spec: ProjectSpecV1,
+    blocks: list[AudioBlockSpec],
+    *,
+    stitch_body_context: bool = False,
+    text_normalizer: Callable[[str, str], str] | None = None,
+    sanitize_for_rest: bool | None = None,
+    local_audio_identity: dict[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    """Map current dry-mono ('pcm_24000') block cache keys to pre-upgrade ('flac') candidate keys.
+
+    Only returns legacy candidates when the project has no explicit `extensions.output_format`,
+    no audio effects / stereo pan / environment, no local audio identity, and resolves to the
+    default dry-mono `pcm_24000` wire format. New writes still use the corrected `pcm_24000` key;
+    callers MUST validate any hit with `is_compatible_legacy_cas_entry`.
+    """
+    if local_audio_identity is not None or not blocks:
+        return {}
+    raw_ext_format = spec.extensions.get("output_format")
+    explicit_fmt = str(raw_ext_format).strip() if raw_ext_format is not None else ""
+    if explicit_fmt:
+        return {}
+    audio_cfg = spec.audio_config
+    raw_ext_effects = spec.extensions.get("effects_spec")
+    effective_effects = (
+        dict(raw_ext_effects)
+        if isinstance(raw_ext_effects, dict)
+        else _derive_default_effects_spec(audio_cfg.environment_id, audio_cfg.stereo_pan)
+    )
+    if _canonicalize_effects_spec(effective_effects) is not None:
+        return {}
+    wire_fmt = select_tts_wire_output_format(
+        audio_cfg.stereo_pan,
+        audio_cfg.environment_id,
+        effects_spec=effective_effects,
+        prefer_mp3_stereo=bool(spec.extensions.get("prefer_mp3_stereo")),
+        explicit_output_format=None,
+    )
+    if wire_fmt != "pcm_24000":
+        return {}
+
+    voice_settings = {
+        "stability": audio_cfg.stability,
+        "similarity_boost": audio_cfg.similarity_boost,
+        "stereo_pan": audio_cfg.stereo_pan,
+        "environment_id": audio_cfg.environment_id,
+        "clone_strength": audio_cfg.clone_strength,
+    }
+    legacy_map: dict[str, list[str]] = {}
+    prev_std_body: list[str] = []
+    prev_v4seed_body: list[str] = []
+
+    for block in blocks:
+        effective_text = resolve_billable_tts_text(
+            block.combined_tts_text,
+            block.model_id,
+            voice_provider=audio_cfg.voice_provider,
+            text_normalizer=text_normalizer,
+            sanitize_for_rest=sanitize_for_rest,
+        )
+        if stitch_body_context and not block.is_hook_block and prev_std_body:
+            std_ctx = hashlib.sha256(
+                ("stitch_v1:" + "|".join(prev_std_body[-3:])).encode("utf-8")
+            ).hexdigest()[:16]
+        else:
+            std_ctx = ""
+
+        cand_std = _compute_legacy_flac_block_key(
+            text_norm=effective_text,
+            voice_id=block.voice_id,
+            model_id=block.model_id,
+            voice_settings=voice_settings,
+            pronunciation_dict_ver=audio_cfg.pronunciation_dict_version,
+            lang=spec.project_meta.lang,
+            seed=audio_cfg.seed,
+            context_hash=std_ctx,
+            voice_provider=audio_cfg.voice_provider,
+            preserve_v4_seed=False,
+        )
+        candidates: list[str] = []
+        if cand_std != block.cache_key:
+            candidates.append(cand_std)
+        if not block.is_hook_block:
+            prev_std_body.append(cand_std)
+
+        cleaned_lower = (block.model_id or "").strip().lower()
+        is_v4 = cleaned_lower.startswith("eleven_v4") or cleaned_lower == "hybrid_v4"
+        if is_v4 and audio_cfg.seed is not None:
+            if stitch_body_context and not block.is_hook_block and prev_v4seed_body:
+                v4_ctx = hashlib.sha256(
+                    ("stitch_v1:" + "|".join(prev_v4seed_body[-3:])).encode("utf-8")
+                ).hexdigest()[:16]
+            else:
+                v4_ctx = ""
+            cand_v4 = _compute_legacy_flac_block_key(
+                text_norm=effective_text,
+                voice_id=block.voice_id,
+                model_id=block.model_id,
+                voice_settings=voice_settings,
+                pronunciation_dict_ver=audio_cfg.pronunciation_dict_version,
+                lang=spec.project_meta.lang,
+                seed=audio_cfg.seed,
+                context_hash=v4_ctx,
+                voice_provider=audio_cfg.voice_provider,
+                preserve_v4_seed=True,
+            )
+            if cand_v4 != block.cache_key and cand_v4 not in candidates:
+                candidates.append(cand_v4)
+            if not block.is_hook_block:
+                prev_v4seed_body.append(cand_v4)
+
+        if candidates:
+            legacy_map[block.cache_key] = candidates
+    return legacy_map
+
+
+def is_compatible_legacy_cas_entry(
+    entry: dict[str, Any] | None,
+    block: AudioBlockSpec,
+    *,
+    expected_provider: str,
+    expected_output_format: str = "pcm_24000",
+) -> bool:
+    """Return True iff a legacy 'flac'-keyed CAS entry matches the exact dry-mono request."""
+    if not isinstance(entry, dict):
+        return False
+    audio_path = str(entry.get("audio_path") or "").strip()
+    if not audio_path:
+        return False
+    meta = entry.get("meta")
+    if not isinstance(meta, dict):
+        return False
+
+    if str(meta.get("provider") or "").strip() != expected_provider.strip():
+        return False
+    if str(meta.get("model_id") or "").strip() != block.model_id.strip():
+        return False
+    if str(meta.get("voice_id") or "").strip() != block.voice_id.strip():
+        return False
+    if _canonicalize_effects_spec(meta.get("effects_spec")) is not None:
+        return False
+    if _canonicalize_effects_spec(meta.get("audio_effects")) is not None:
+        return False
+
+    audio_ext = Path(audio_path).suffix.lstrip(".").lower()
+    meta_fmt = str(meta.get("output_format") or "").strip().lower()
+    exp_fmt = expected_output_format.strip().lower()
+    if exp_fmt == "pcm_24000":
+        if audio_ext not in {"flac", "pcm", "wav"}:
+            return False
+        if meta_fmt not in {"", "flac", "pcm_24000"}:
+            return False
+        raw_ch = meta.get("channels")
+        if raw_ch is not None and (isinstance(raw_ch, bool) or int(raw_ch) != 1):
+            return False
+        raw_sr = meta.get("sample_rate_hz")
+        return not (raw_sr is not None and (isinstance(raw_sr, bool) or int(raw_sr) != 24000))
+    return meta_fmt == exp_fmt
 
 
 def build_whole_project_local_audio_block(

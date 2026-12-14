@@ -364,7 +364,30 @@ def test_tasl_overlay_and_export_providers() -> None:
     )
     assert strict_null["valid"] is False
     assert "incomplete_tasl_attribution" in strict_null["errors"]
+    for arr_label in ("All Rights Reserved", "All-Rights-Reserved"):
+        strict_arr = tasl_provider.validate_asset(
+            "photos/arr.jpg",
+            {
+                "title": "ARR Photo",
+                "author": "Jane Doe",
+                "source_url": "https://example.com/arr",
+                "license_id": arr_label,
+            },
+        )
+        assert strict_arr["valid"] is False
+        assert any("restricted_license" in err for err in strict_arr["errors"])
     tasl_provider.manifest.config["strict_commercial_licenses"] = False
+    for arr_label in ("All Rights Reserved", "All-Rights-Reserved"):
+        unrestricted_arr = tasl_provider.validate_asset(
+            "photos/arr.jpg",
+            {
+                "title": "ARR Photo",
+                "author": "Jane Doe",
+                "source_url": "https://example.com/arr",
+                "license_id": arr_label,
+            },
+        )
+        assert unrestricted_arr["valid"] is True
 
     # Overlay providers cover all 11 OverlayLayerTypes and escape XSS vectors
     builtin_ov = BuiltinOverlayProvider()

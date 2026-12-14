@@ -309,7 +309,7 @@ def test_ram_tiered_matting_safety_aliases_single_read_and_hardlink_cas(
     assert res["onnx_cpu_mem_arena"] is False
     assert seen[-1]["onnx_cpu_mem_arena"] is False
     cas_png = (tmp_path / "cas") / f"{res['cache_key']}.png"
-    assert (cas_png.stat().st_mode & 0o777) == 0o444
+    assert (cas_png.stat().st_mode & 0o777) == 0o400
     assert os.path.samefile(linked_out, cas_png)
 
     # CLI honors --bria-min-free-ram-gib and Settings().bria_min_free_ram_gib
@@ -435,7 +435,14 @@ async def test_matte_still_governed_enforces_ram_and_eliminates_double_disk_read
 # ---------------------------------------------------------------------------
 
 
-def test_mms_aligner_unlocked_worker_ctc_viterbi_and_plugin_route(tmp_path: Path) -> None:
+def test_mms_aligner_unlocked_worker_ctc_viterbi_and_plugin_route(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Isolate missing-weight fallback assertions from any host-installed MMS weights
+    monkeypatch.delenv("PERSIANCRAFT_MMS_MODEL_PATH", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_ALIGNER_MODELS_DIR", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_MODELS_DIR", raising=False)
     # 1. Verify MMS 31-token CTC vocab & deterministic Persian romanization
     assert len(MMS_CTC_VOCAB) == 31
     assert romanize_persian_for_mms("سلام دنیا") == "slam dnya"
@@ -1354,3 +1361,209 @@ def test_pr46_mms_vocab_memory_budget_romanizer_retry_scratch_dir_and_whisper_of
         {"device": "cpu", "compute_type": "int8", "cpu_threads": 2, "local_files_only": True},
     )
     assert ok_res["words"] == [{"word": "سلام", "start_ms": 100, "end_ms": 400}]
+
+
+def test_pr46_r2_restrictive_mms_enforcement_vocab_validation_dp_fallback_and_aligner_fixes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #46 R2: #1/Arch #3 restrictive MMS, #12 vocab validation, DP fallback, aligner fixes."""
+    from persiancraft.core.plugins import PluginKind
+    from persiancraft.providers.aligner.adapters import FasterWhisperStableTsAligner
+    from persiancraft.workers.mms_align import load_mms_vocab
+
+    monkeypatch.delenv("PERSIANCRAFT_MMS_MODEL_PATH", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_ALIGNER_MODELS_DIR", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_MODELS_DIR", raising=False)
+
+    wav_file = tmp_path / "r2_sample.wav"
+    with wave.open(str(wav_file), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<16000h", *([800, -800] * 8000)))
+
+    fake_model = tmp_path / "mms_r2" / "model.q8.onnx"
+    fake_model.parent.mkdir(parents=True, exist_ok=True)
+    fake_model.write_bytes(b"FAKE_MMS_Q8_R2")
+
+    # 1. #1 + Arch #3: Restrictive startup disables mms_q8_onnx & blocks execution until opt-in.
+    c_restrictive = build_container(
+        _make_test_settings(tmp_path / "c_restrict", unrestricted_licenses=False)
+    )
+    try:
+        reg_mms = c_restrictive.registry.get("mms_q8_onnx")
+        assert isinstance(reg_mms, MmsOnnxQ8Aligner)
+        assert reg_mms.manifest.enabled is False
+        assert reg_mms.allow_unrestricted_licenses is False
+        assert c_restrictive.registry.resolve(PluginKind.ALIGNER).manifest.id != "mms_q8_onnx"
+
+        with pytest.raises(PermissionError, match="unrestricted_licenses=False"):
+            reg_mms.align(wav_file, "سلام دنیا")
+        with pytest.raises(PermissionError, match="unrestricted_licenses=False"):
+            reg_mms.run_subprocess_align(wav_file, "سلام دنیا", model_path=fake_model)
+
+        # Explicit per-call opt-in succeeds even under restrictive instance
+        tl_opt_in = reg_mms.align(wav_file, "سلام دنیا", allow_non_commercial=True)
+        assert tl_opt_in.source_aligner == "mms_q8_onnx:drift_fallback"
+        assert len(tl_opt_in.words) == 2
+    finally:
+        c_restrictive.db.close_all()
+
+    # Explicit per-call deny overrides even a default unrestricted aligner instance
+    default_mms = MmsOnnxQ8Aligner()
+    assert default_mms.allow_unrestricted_licenses is True
+    with pytest.raises(PermissionError, match="non-commercial"):
+        default_mms.align(wav_file, "سلام دنیا", allow_non_commercial=False)
+
+    # PATCH API: license is immutable (422), enable requires opt-in (403 -> 200) and syncs runtime
+    app_r2 = create_app(_make_test_settings(tmp_path / "api_r2", unrestricted_licenses=False))
+    with TestClient(app_r2) as client:
+        r_spoof = client.patch(
+            "/api/v1/plugins/mms_q8_onnx",
+            json={"config_patch": {"license": "MIT"}},
+        )
+        assert r_spoof.status_code == 422
+
+        r_deny = client.patch("/api/v1/plugins/mms_q8_onnx", json={"enabled": True})
+        assert r_deny.status_code == 403
+        live_mms = app_r2.state.container.registry.get("mms_q8_onnx")
+        with pytest.raises(PermissionError):
+            live_mms.align(wav_file, "سلام دنیا")
+
+        r_allow = client.patch(
+            "/api/v1/plugins/mms_q8_onnx",
+            json={"enabled": True, "allow_non_commercial": True},
+        )
+        assert r_allow.status_code == 200
+        assert live_mms.allow_unrestricted_licenses is True
+        assert live_mms.align(wav_file, "سلام دنیا").words
+
+        r_relock = client.patch("/api/v1/plugins/mms_q8_onnx", json={"enabled": False})
+        assert r_relock.status_code == 200
+        assert live_mms.allow_unrestricted_licenses is False
+        with pytest.raises(PermissionError):
+            live_mms.align(wav_file, "سلام دنیا")
+
+    # 2. #12: Invalid checkpoint vocab.json schemas fail closed with MmsAlignValidationError
+    bad_vocab_cases = [
+        "[]",
+        "{}",
+        json.dumps({"<blank>": -1, "a": 1}),
+        json.dumps({"<blank>": True, "a": 1}),
+        json.dumps({"<blank>": 0, "a": 0}),
+        json.dumps({"a": 0, "b": 1}),
+    ]
+    vocab_file = fake_model.parent / "vocab.json"
+    for raw_bad in bad_vocab_cases:
+        vocab_file.write_text(raw_bad, encoding="utf-8")
+        with pytest.raises(MmsAlignValidationError):
+            load_mms_vocab(fake_model)
+    vocab_file.unlink()
+    target_outside = tmp_path / "outside_vocab.json"
+    target_outside.write_text(json.dumps({"<blank>": 0, "a": 1}), encoding="utf-8")
+    vocab_file.symlink_to(target_outside)
+    with pytest.raises(MmsAlignValidationError, match="(?i)symlink"):
+        load_mms_vocab(fake_model)
+    vocab_file.unlink()
+
+    # 3. R2 Minor mms_align.py:736-740: DP budget exceeded keeps measured duration & drift label
+    logits = [[-5.0] * 31 for _ in range(20)]
+
+    class _FakeOpts:
+        enable_cpu_mem_arena = True
+        enable_mem_pattern = True
+        intra_op_num_threads = 4
+        inter_op_num_threads = 4
+
+    class _FakeSess:
+        def __init__(self, _path: str, **_kw: Any) -> None:
+            pass
+
+        def get_inputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="input_values", type="tensor(float)")]
+
+        def run(self, _out: Any, _feeds: dict[str, Any]) -> list[Any]:
+            return [[logits]]
+
+    fake_ort = types.SimpleNamespace(SessionOptions=_FakeOpts, InferenceSession=_FakeSess)
+    dp_res = align_audio_file_mms(
+        wav_file,
+        "سلام دنیا",
+        model_path=fake_model,
+        allowed_root=tmp_path,
+        ort_module=fake_ort,
+        max_dp_cells=100,
+    )
+    assert dp_res["ok"] is True
+    assert dp_res["estimated_fallback"] is True
+    assert dp_res["source_aligner"] == "mms_q8_onnx:drift_fallback"
+    assert dp_res["fallback_reason"] == "ctc_dp_budget_exceeded"
+    assert dp_res["total_duration_ms"] == 1000
+    parsed_dp = default_mms.parse_worker_output(dp_res, "سلام دنیا", audio_path=wav_file)
+    assert parsed_dp.source_aligner == "mms_q8_onnx:drift_fallback"
+    assert parsed_dp.total_duration_ms == 1000
+
+    # 4. R2 Minor aligner/adapters.py:1157: empty raw_alignment {"words": []} still invokes worker
+    empty_raw_calls = 0
+
+    def _empty_raw_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal empty_raw_calls
+        empty_raw_calls += 1
+        out_p = Path(cmd[cmd.index("--output") + 1])
+        payload = {
+            "ok": True,
+            "source_aligner": "mms_q8_onnx",
+            "total_duration_ms": 1000,
+            "words": [
+                {"word": "سلام", "start_ms": 120, "end_ms": 450},
+                {"word": "دنیا", "start_ms": 500, "end_ms": 920},
+            ],
+        }
+        out_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    mms_empty_raw = MmsOnnxQ8Aligner(model_path=fake_model, subprocess_runner=_empty_raw_runner)
+    tl_empty_raw = mms_empty_raw.align(wav_file, "سلام دنیا", raw_alignment={"words": []})
+    assert empty_raw_calls == 1
+    assert tl_empty_raw.source_aligner == "mms_q8_onnx"
+    assert [(w.start_ms, w.end_ms) for w in tl_empty_raw.words] == [(120, 450), (500, 920)]
+
+    # 5. R2 Minor aligner/adapters.py:658: constructor model_path used when omitted in transcribe
+    whisper_dir = tmp_path / "whisper_ctor_bundle"
+    whisper_dir.mkdir()
+    (whisper_dir / "model.bin").write_bytes(b"BIN")
+    (whisper_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    override_dir = tmp_path / "whisper_override_bundle"
+    override_dir.mkdir()
+    (override_dir / "model.bin").write_bytes(b"BIN2")
+    (override_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+
+    seen_whisper_paths: list[str] = []
+
+    class _RecordingWhisper:
+        def __init__(self, path: str, **_kwargs: Any) -> None:
+            seen_whisper_paths.append(path)
+
+        def transcribe(self, _audio: str, **_kw: Any) -> tuple[list[Any], Any]:
+            return (
+                [{"words": [{"word": "سلام", "start": 0.1, "end": 0.5}]}],
+                types.SimpleNamespace(duration=1.0),
+            )
+
+    fw_ctor = FasterWhisperStableTsAligner(model_path=whisper_dir)
+    fw_ctor.transcribe_words(
+        wav_file,
+        whisper_module=types.SimpleNamespace(WhisperModel=_RecordingWhisper),
+        local_files_only=True,
+    )
+    assert seen_whisper_paths[-1] == str(whisper_dir)
+    fw_ctor.transcribe_words(
+        wav_file,
+        model_size_or_path=str(override_dir),
+        whisper_module=types.SimpleNamespace(WhisperModel=_RecordingWhisper),
+        local_files_only=True,
+    )
+    assert seen_whisper_paths[-1] == str(override_dir)

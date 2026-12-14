@@ -816,7 +816,7 @@ class FasterWhisperStableTsAligner:
         self,
         audio_path: Path,
         *,
-        model_size_or_path: str = "small",
+        model_size_or_path: str | None = None,
         language: str = "fa",
         whisper_module: Any = None,
         model_instance: Any = None,
@@ -825,6 +825,11 @@ class FasterWhisperStableTsAligner:
         """Run CPU INT8 faster-whisper transcription offline with VAD and word-level timestamps."""
         if not isinstance(language, str) or not language.strip():
             raise ValueError("language must be a non-empty language code")
+        eff_model_spec = (
+            model_size_or_path
+            if model_size_or_path is not None
+            else (str(self._model_path) if self._model_path is not None else "small")
+        )
         owned_model = False
         model = model_instance
         if model is None:
@@ -844,7 +849,7 @@ class FasterWhisperStableTsAligner:
                 (whisper_module is None) if local_files_only is None else bool(local_files_only)
             )
             if enforce_offline:
-                local_dir = self._resolve_offline_whisper_bundle(model_size_or_path, fw_mod)
+                local_dir = self._resolve_offline_whisper_bundle(eff_model_spec, fw_mod)
                 model = whisper_cls(
                     str(local_dir),
                     device="cpu",
@@ -854,7 +859,7 @@ class FasterWhisperStableTsAligner:
                 )
             else:
                 model = whisper_cls(
-                    model_size_or_path,
+                    eff_model_spec,
                     device="cpu",
                     compute_type=str(cfg["compute_type"]),
                     cpu_threads=int(cfg["cpu_threads"]),
@@ -942,7 +947,7 @@ class MmsOnnxQ8Aligner:
             kind=PluginKind.ALIGNER,
             name="MMS-300M INT8 ONNX Forced Aligner",
             version="2.0.0",
-            enabled=True,
+            enabled=self.allow_unrestricted_licenses,
             priority=20,
             ram_budget_mb=1150,
             requires_network=False,
@@ -1027,6 +1032,16 @@ class MmsOnnxQ8Aligner:
     ) -> WordTimelineV1:
         """Parse ``persiancraft.workers.mms_align`` JSON output into a monotonic WordTimelineV1."""
         known_duration_ms = _probe_audio_duration_ms(audio_path, worker_payload)
+        is_estimated = bool(worker_payload.get("estimated_fallback")) or str(
+            worker_payload.get("source_aligner") or ""
+        ).endswith(":drift_fallback")
+        if is_estimated:
+            return _build_fallback_timeline(
+                self.manifest.id,
+                display_text,
+                known_duration_ms=known_duration_ms,
+                drift_fallback=True,
+            )
         raw_words = worker_payload.get("words")
         if isinstance(raw_words, list) and raw_words:
             normalized = FasterWhisperStableTsAligner._normalize_word_items(
@@ -1039,6 +1054,26 @@ class MmsOnnxQ8Aligner:
         return _build_fallback_timeline(
             self.manifest.id, display_text, known_duration_ms=known_duration_ms
         )
+
+    def _require_mms_license_permission(
+        self,
+        *,
+        allow_non_commercial: bool | None = None,
+        allow_unrestricted_licenses: bool | None = None,
+    ) -> None:
+        """Enforce explicit restrictive policy unless operator opts in."""
+        if allow_non_commercial is False or allow_unrestricted_licenses is False:
+            permitted = False
+        elif allow_non_commercial is True or allow_unrestricted_licenses is True:
+            permitted = True
+        else:
+            permitted = self.allow_unrestricted_licenses
+        if not permitted:
+            raise PermissionError(
+                "mms_q8_onnx uses a non-commercial CC-BY-NC-4.0 license and is blocked while "
+                "unrestricted_licenses=False; pass allow_non_commercial=True or enable "
+                "PERSIANCRAFT_UNRESTRICTED_LICENSES=true to opt in"
+            )
 
     def run_subprocess_align(
         self,
@@ -1053,8 +1088,14 @@ class MmsOnnxQ8Aligner:
         allowed_model_root: Path | None = None,
         timeout_s: float = 120.0,
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+        allow_non_commercial: bool | None = None,
+        allow_unrestricted_licenses: bool | None = None,
     ) -> WordTimelineV1:
         """Invoke ``persiancraft.workers.mms_align`` in an isolated shell=False subprocess."""
+        self._require_mms_license_permission(
+            allow_non_commercial=allow_non_commercial,
+            allow_unrestricted_licenses=allow_unrestricted_licenses,
+        )
         exec_fn = runner or self._subprocess_runner or subprocess.run
         spoken_text = transcript_text if transcript_text is not None else display_text
         tmp_parent: Path | None = None
@@ -1138,17 +1179,24 @@ class MmsOnnxQ8Aligner:
         display_text: str,
         raw_alignment: dict[str, Any] | None = None,
         *,
-        allow_non_commercial: bool = True,
-        allow_unrestricted_licenses: bool = True,
+        allow_non_commercial: bool | None = None,
+        allow_unrestricted_licenses: bool | None = None,
         model_path: Path | None = None,
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ) -> WordTimelineV1:
         """Align Persian words via supplied timestamps, isolated MMS worker, or labeled fallback."""
-        _ = (allow_non_commercial, allow_unrestricted_licenses)
-        if raw_alignment and isinstance(raw_alignment.get("words"), list):
-            return self.parse_worker_output(raw_alignment, display_text, audio_path=audio_path)
-
+        self._require_mms_license_permission(
+            allow_non_commercial=allow_non_commercial,
+            allow_unrestricted_licenses=allow_unrestricted_licenses,
+        )
         known_duration_ms = _probe_audio_duration_ms(audio_path, raw_alignment)
+        if raw_alignment and isinstance(raw_alignment.get("words"), list):
+            supplied = FasterWhisperStableTsAligner._normalize_word_items(
+                [w for w in raw_alignment["words"] if isinstance(w, dict)]
+            )
+            if supplied:
+                return self.parse_worker_output(raw_alignment, display_text, audio_path=audio_path)
+
         audio_supported = False
         if isinstance(audio_path, Path) and audio_path.suffix.lower() in _MMS_SUPPORTED_AUDIO_EXTS:
             with contextlib.suppress(OSError):
@@ -1171,6 +1219,8 @@ class MmsOnnxQ8Aligner:
                         transcript_text=spoken_text,
                         model_path=resolved_model,
                         runner=runner,
+                        allow_non_commercial=allow_non_commercial,
+                        allow_unrestricted_licenses=allow_unrestricted_licenses,
                     )
                 except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
                     return _build_fallback_timeline(

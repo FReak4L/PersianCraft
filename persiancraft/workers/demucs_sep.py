@@ -298,7 +298,12 @@ def _decode_audio_to_44k_stereo_f32(
 ) -> Any:
     """Decode any audio file into (2, T) float32 normalized to [-1, 1] at 44.1 kHz."""
     frame_limit = _validate_max_decoded_frames(max_decoded_frames)
-    native = _read_wav_44k_stereo_native(path, np_mod, max_decoded_frames=frame_limit)
+    try:
+        native = _read_wav_44k_stereo_native(path, np_mod, max_decoded_frames=frame_limit)
+    except ValueError as exc:
+        if "native read limit" not in str(exc):
+            raise
+        native = None
     if native is not None:
         return native
 
@@ -495,6 +500,11 @@ def _publish_stem_pair_atomic(
 
     If writing either stem fails (e.g. ENOSPC), the staging directory is removed and any
     previously published stem pair and manifest in ``out_dir`` remain untouched and coherent.
+
+    Returns ``(vocals_path, accomp_path, manifest_path)``. The manifest identifies the current
+    generation; superseded ``run_*`` directories are intentionally retained on commit so concurrent
+    readers holding returned paths are never unlinked mid-read, and callers own cleanup of older
+    generations once no readers remain.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     generation = uuid.uuid4().hex[:12]
@@ -610,10 +620,42 @@ def _resolve_input_name(session: Any) -> str:
 def _compute_chunk_starts(total_frames: int, chunk_len: int, hop: int) -> list[int]:
     if total_frames <= chunk_len:
         return [0]
-    starts = list(range(0, total_frames - chunk_len + 1, hop))
-    if starts[-1] + chunk_len < total_frames:
-        starts.append(total_frames - chunk_len)
+    if hop >= chunk_len:
+        return list(range(0, total_frames, hop))
+    starts: list[int] = []
+    pos = 0
+    while pos < total_frames:
+        starts.append(pos)
+        if pos + chunk_len >= total_frames:
+            break
+        pos += hop
     return starts
+
+
+def _check_pre_conversion_frame_limit(mix_stereo_f32: Any, frame_limit: int) -> None:
+    """Reject oversized sized stereo inputs BEFORE full-track NumPy/list conversion allocates."""
+    raw_shape = getattr(mix_stereo_f32, "shape", None)
+    if isinstance(raw_shape, tuple) and len(raw_shape) == 2:
+        try:
+            n_frames = int(raw_shape[1])
+        except (TypeError, ValueError):
+            n_frames = -1
+        if n_frames > frame_limit:
+            raise ValueError(
+                f"Input audio length ({n_frames} frames) exceeds "
+                f"max_decoded_frames limit ({frame_limit})"
+            )
+        return
+    if isinstance(mix_stereo_f32, (list, tuple)) and len(mix_stereo_f32) == DEMUCS_CHANNELS:
+        ch0, ch1 = mix_stereo_f32[0], mix_stereo_f32[1]
+        if hasattr(ch0, "__len__") and hasattr(ch1, "__len__"):
+            len0 = len(ch0)
+            len1 = len(ch1)
+            if max(len0, len1) > frame_limit:
+                raise ValueError(
+                    f"Input audio length ({max(len0, len1)} frames) exceeds "
+                    f"max_decoded_frames limit ({frame_limit})"
+                )
 
 
 def separate_stereo_array(
@@ -640,6 +682,7 @@ def separate_stereo_array(
     ):
         raise ValueError(f"overlap must be in [0.0, 0.5), got {overlap!r}")
     frame_limit = _validate_max_decoded_frames(max_decoded_frames)
+    _check_pre_conversion_frame_limit(mix_stereo_f32, frame_limit)
 
     np_mod = _try_import_numpy()
     chunk_len = int(chunk_samples)
@@ -866,6 +909,8 @@ class DemucsOnnxSeparator:
             f"--model={model_str}",
             f"--threads={self.intra_op_num_threads}",
             f"--overlap={self.overlap!r}",
+            f"--chunk-samples={self.chunk_samples}",
+            f"--max-decoded-frames={self.max_decoded_frames}",
         ]
 
     def build_subprocess_env(self) -> dict[str, str]:
@@ -929,6 +974,8 @@ class DemucsOnnxSeparator:
                 in_path, np_mod, max_decoded_frames=self.max_decoded_frames
             )
             num_frames = int(mix.shape[1]) if np_mod is not None else len(mix[0])
+            if num_frames <= 0:
+                raise ValueError(f"Decoded input audio '{in_path.name}' contains zero frames")
             vocals, accompaniment, chunks = separate_stereo_array(
                 mix,
                 session,
@@ -987,6 +1034,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="ONNX intra_op_num_threads ceiling (1 or 2, default: 2)",
     )
     parser.add_argument(
+        "--chunk-samples",
+        type=int,
+        default=DEMUCS_CHUNK_SAMPLES,
+        help=f"Fixed inference chunk size in samples (default: {DEMUCS_CHUNK_SAMPLES})",
+    )
+    parser.add_argument(
+        "--max-decoded-frames",
+        type=int,
+        default=DEMUCS_MAX_DECODED_FRAMES,
+        help=f"Maximum decoded stereo frames allowed (default: {DEMUCS_MAX_DECODED_FRAMES})",
+    )
+    parser.add_argument(
         "--allowed-input-root",
         default=None,
         help="Optional root directory enforcing input path containment",
@@ -1007,7 +1066,9 @@ def main(argv: list[str] | None = None) -> int:
         separator = DemucsOnnxSeparator(
             model_path=Path(args.model),
             intra_op_num_threads=args.threads,
+            chunk_samples=args.chunk_samples,
             overlap=args.overlap,
+            max_decoded_frames=args.max_decoded_frames,
         )
         in_root = Path(args.allowed_input_root) if args.allowed_input_root else None
         out_root = Path(args.allowed_output_root) if args.allowed_output_root else None

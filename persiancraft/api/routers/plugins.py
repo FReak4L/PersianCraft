@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, ValidationError
@@ -64,6 +64,7 @@ def _load_safe_zones_catalog(config_dir: Path) -> dict[str, Any]:
 _IMMUTABLE_CONFIG_PATCH_KEYS: frozenset[str] = frozenset(
     {
         "commercial_safe",
+        "license",
         "base_url",
         "base_url_allowlist",
         "adapter_module",
@@ -188,9 +189,10 @@ def configure_plugin(
                     detail="rules_file must resolve inside the config directory",
                 )
 
+    is_non_commercial = _is_non_commercial_plugin(existing.manifest.config)
     if (
         body.enabled is True
-        and _is_non_commercial_plugin(existing.manifest.config)
+        and is_non_commercial
         and not body.allow_non_commercial
         and not container.settings.unrestricted_licenses
     ):
@@ -226,6 +228,16 @@ def configure_plugin(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=redact_secrets(str(exc)),
         ) from exc
+
+    # Keep runtime plugin instance permission synchronized with explicit PATCH opt-in/disable.
+    if is_non_commercial and hasattr(existing, "allow_unrestricted_licenses"):
+        plugin_obj = cast(Any, existing)
+        if body.enabled is True and (
+            body.allow_non_commercial or container.settings.unrestricted_licenses
+        ):
+            plugin_obj.allow_unrestricted_licenses = True
+        elif body.enabled is False and not container.settings.unrestricted_licenses:
+            plugin_obj.allow_unrestricted_licenses = False
 
     container.db.append_audit_log(
         operator,

@@ -1868,3 +1868,414 @@ def test_pr46_cra_demucs_atomic_pair_memory_bound_overlap_and_cli_error(
     assert Path(res1["vocals_path"]).read_bytes() == first_vocals_bytes
     assert Path(res1["accompaniment_path"]).read_bytes() == first_accomp_bytes
     assert list(out_dir.glob(".*")) == []
+
+
+# ----------------------------------------------------------------------
+# 9. PR #46 CodeRabbit Round 2 Track A Regressions (CAS, REST, Demucs)
+# ----------------------------------------------------------------------
+
+
+def test_pr46_r2_cas_legacy_dry_mono_lookup_and_exact_pan_precision() -> None:
+    import hashlib
+
+    from persiancraft.core.cas import (
+        build_semantic_audio_blocks,
+        compute_legacy_dry_mono_cache_keys,
+        is_compatible_legacy_cas_entry,
+    )
+    from persiancraft.core.domain import AudioConfigSpec, BeatSpec, ProjectMeta, ProjectSpecV1
+
+    # 1. Exact pan float precision matches REST wire values (no 6dp collision).
+    k_pan_1 = compute_audio_cache_key(
+        "سلام",
+        "v1",
+        "eleven_v4_turbo",
+        {"stability": 0.45},
+        "v1",
+        "opus_48000_128",
+        "fa",
+        seed=None,
+        effects_spec={"pan": 0.1000001},
+    )
+    k_pan_2 = compute_audio_cache_key(
+        "سلام",
+        "v1",
+        "eleven_v4_turbo",
+        {"stability": 0.45},
+        "v1",
+        "opus_48000_128",
+        "fa",
+        seed=None,
+        effects_spec={"pan": 0.1000002},
+    )
+    assert k_pan_1 != k_pan_2
+
+    # 2. Pre-upgrade dry-mono project (no extensions.output_format -> merge-base hashed "flac").
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_leg", title="Legacy", lang="fa"),
+        audio_config=AudioConfigSpec(
+            voice_provider="elevenlabs_rest",
+            voice_id="v_fa_leg",
+            model_id="eleven_v4_turbo",
+            stability=0.45,
+            similarity_boost=0.75,
+        ),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="سلام دنیا",
+                tts_text="سلام دنیا",
+                target_duration_ms=2000,
+            ),
+            BeatSpec(
+                id="b1",
+                index=1,
+                is_hook=False,
+                display_text="ادامه متن",
+                tts_text="ادامه متن",
+                target_duration_ms=2000,
+            ),
+        ],
+    )
+    blocks = build_semantic_audio_blocks(spec)
+    legacy_map = compute_legacy_dry_mono_cache_keys(spec, blocks)
+    assert len(legacy_map) == len(blocks)
+
+    # Compute exact merge-base (07942f6) hook key with output_format="flac".
+    base_payload = {
+        "v": 1,
+        "voice_provider": "elevenlabs_rest",
+        "text_norm": blocks[0].combined_tts_text,
+        "voice_id": "v_fa_leg",
+        "model_id": "eleven_v4_turbo",
+        "voice_settings": {
+            "stability": 0.45,
+            "similarity_boost": 0.75,
+            "stereo_pan": 0.0,
+            "environment_id": None,
+        },
+        "pronunciation_dict_ver": spec.audio_config.pronunciation_dict_version,
+        "output_format": "flac",
+        "lang": "fa",
+        "seed": None,
+        "context_hash": "",
+    }
+    expected_legacy_key = hashlib.sha256(
+        json.dumps(
+            base_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    assert expected_legacy_key in legacy_map[blocks[0].cache_key]
+    assert blocks[0].cache_key != expected_legacy_key
+
+    # Compatible metadata is accepted; changed model, effects, or format are rejected.
+    good_entry = {
+        "key": expected_legacy_key,
+        "audio_path": "cas/a.flac",
+        "meta": {
+            "provider": "elevenlabs_rest",
+            "model_id": "eleven_v4_turbo",
+            "voice_id": "v_fa_leg",
+            "output_format": "pcm_24000",
+        },
+    }
+    assert is_compatible_legacy_cas_entry(
+        good_entry, blocks[0], expected_provider="elevenlabs_rest"
+    )
+    assert not is_compatible_legacy_cas_entry(
+        {**good_entry, "meta": {**good_entry["meta"], "model_id": "eleven_v3"}},
+        blocks[0],
+        expected_provider="elevenlabs_rest",
+    )
+    assert not is_compatible_legacy_cas_entry(
+        {**good_entry, "meta": {**good_entry["meta"], "effects_spec": {"effect_id": "phone"}}},
+        blocks[0],
+        expected_provider="elevenlabs_rest",
+    )
+    assert not is_compatible_legacy_cas_entry(
+        {
+            **good_entry,
+            "audio_path": "cas/a.mp3",
+            "meta": {**good_entry["meta"], "output_format": "mp3_44100_128"},
+        },
+        blocks[0],
+        expected_provider="elevenlabs_rest",
+    )
+
+
+@pytest.mark.asyncio
+async def test_pr46_r2_elevenlabs_resolve_history_paginates_and_guards_truncation() -> None:
+    from persiancraft.providers.voice.elevenlabs_rest import HistoryLookupIncompleteError
+
+    provider = ElevenLabsRestVoiceProvider()
+    seen_cursors: list[str | None] = []
+
+    def _paginated_handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/history"
+        cursor = request.url.params.get("start_after_history_item_id")
+        seen_cursors.append(cursor)
+        if cursor is None:
+            return httpx.Response(
+                200,
+                json={
+                    "history": [
+                        {"history_item_id": f"h_p1_{i}", "request_id": f"r_p1_{i}"}
+                        for i in range(60)
+                    ],
+                    "last_history_item_id": "h_p1_59",
+                    "has_more": True,
+                },
+            )
+        if cursor == "h_p1_59":
+            return httpx.Response(
+                200,
+                json={
+                    "history": [
+                        {"history_item_id": f"h_p2_{i}", "request_id": f"r_p2_{i}"}
+                        for i in range(60)
+                    ],
+                    "last_history_item_id": "h_p2_59",
+                    "has_more": True,
+                },
+            )
+        assert cursor == "h_p2_59"
+        return httpx.Response(
+            200,
+            json={
+                "history": [
+                    {"history_item_id": "h_p3_target", "request_id": "req_deep_121"},
+                ],
+                "last_history_item_id": "h_p3_target",
+                "has_more": False,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_paginated_handler)) as client:
+        found = await provider.resolve_history_item_id(
+            "req_deep_121", voice_id="v1", api_key="test-key", page_size=60, client=client
+        )
+        assert found == "h_p3_target"
+        assert seen_cursors == [None, "h_p1_59", "h_p2_59"]
+
+        # Exhausted history (has_more=False) returns None cleanly.
+        seen_cursors.clear()
+        not_found = await provider.resolve_history_item_id(
+            "req_absent", voice_id="v1", api_key="test-key", page_size=60, client=client
+        )
+        assert not_found is None
+        assert seen_cursors == [None, "h_p1_59", "h_p2_59"]
+
+        # Truncated pagination (max_pages reached while has_more=True) raises loud error!
+        with pytest.raises(HistoryLookupIncompleteError, match="max_pages"):
+            await provider.resolve_history_item_id(
+                "req_deep_121",
+                voice_id="v1",
+                api_key="test-key",
+                page_size=60,
+                max_pages=2,
+                client=client,
+            )
+
+    # Cyclic / missing cursor while has_more=True also raises HistoryLookupIncompleteError.
+    def _cyclic_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "history": [{"history_item_id": "h_loop", "request_id": "r_other"}],
+                "last_history_item_id": "h_loop",
+                "has_more": True,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_cyclic_handler)) as client:
+        with pytest.raises(HistoryLookupIncompleteError, match="stalled"):
+            await provider.resolve_history_item_id(
+                "req_target", voice_id="v1", api_key="test-key", client=client
+            )
+
+
+def test_pr46_r2_demucs_disjoint_zero_overlap_cli_flags_precheck_empty_wav_and_ffmpeg_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import struct
+    import wave
+
+    from persiancraft.workers import demucs_sep as demucs_mod
+
+    # 1. Zero-overlap tail stays strictly disjoint on hop grid: total=9, chunk=8, hop=8 -> [0, 8].
+    assert demucs_mod._compute_chunk_starts(9, 8, 8) == [0, 8]
+
+    class _RecordChunkSession:
+        def __init__(self) -> None:
+            self.seen_inputs: list[list[float]] = []
+
+        def get_inputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="mix")]
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[Any]:
+            x = feed["mix"]
+            left = [float(v) for v in x[0][0]]
+            self.seen_inputs.append(left)
+            zeros = [[0.0] * len(left), [0.0] * len(left)]
+            vocals = [list(left), [float(v) for v in x[0][1]]]
+            return [[[zeros, zeros, zeros, vocals]]]
+
+    ramp = [0.05 * (i + 1) for i in range(9)]
+    for disable_np in (False, True):
+        sess = _RecordChunkSession()
+        if disable_np:
+            monkeypatch.setattr(demucs_mod, "_try_import_numpy", lambda: None)
+        else:
+            monkeypatch.undo()
+        voc, _acc, chunks = separate_stereo_array(
+            [ramp, ramp], sess, chunk_samples=8, overlap=0.0, max_decoded_frames=32
+        )
+        assert chunks == 2
+        assert len(sess.seen_inputs) == 2
+        # Chunk 0 saw frames 0..7; chunk 1 saw ONLY frame 8 padded with 7 zeros (no overlap!).
+        assert sess.seen_inputs[0] == pytest.approx(ramp[:8], abs=1e-6)
+        assert sess.seen_inputs[1] == pytest.approx([ramp[8]] + [0.0] * 7, abs=1e-6)
+        out_l = [float(v) for v in voc[0]]
+        assert len(out_l) == 9
+        assert out_l == pytest.approx(ramp, abs=1e-6)
+
+    # 2. build_subprocess_cmd propagates --chunk-samples and --max-decoded-frames; CLI enforces it.
+    model_file = tmp_path / "htdemucs.onnx"
+    model_file.write_bytes(b"FAKE_DEMUCS")
+    sep_cfg = DemucsOnnxSeparator(
+        model_path=model_file,
+        chunk_samples=128,
+        overlap=0.0,
+        max_decoded_frames=64,
+    )
+    cmd = sep_cfg.build_subprocess_cmd(tmp_path / "in.wav", tmp_path / "out")
+    parsed = demucs_mod._build_parser().parse_args(cmd[3:])
+    assert parsed.chunk_samples == 128
+    assert parsed.max_decoded_frames == 64
+
+    wav_65 = tmp_path / "frames65.wav"
+    with wave.open(str(wav_65), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(struct.pack("<130h", *([100, -100] * 65)))
+
+    class _FakeOpts:
+        enable_cpu_mem_arena = True
+        enable_mem_pattern = True
+        intra_op_num_threads = 2
+        inter_op_num_threads = 1
+
+    class _DummySess:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def get_inputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="mix")]
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[Any]:
+            x = feed["mix"][0]
+            zeros = [[0.0 for _ in ch] for ch in x]
+            return [[[zeros, zeros, zeros, x]]]
+
+    fake_ort = types.SimpleNamespace(SessionOptions=_FakeOpts, InferenceSession=_DummySess)
+    monkeypatch.setattr(demucs_mod.importlib, "import_module", lambda _name: fake_ort)
+    rc_cap = demucs_mod.main(
+        [
+            f"--input={wav_65}",
+            f"--output-dir={tmp_path / 'cap_out'}",
+            f"--model={model_file}",
+            "--chunk-samples=128",
+            "--max-decoded-frames=64",
+        ]
+    )
+    assert rc_cap == 2
+
+    # 3. Pre-conversion frame-cap check rejects oversized sequence BEFORE allocating/iterating.
+    class _ExplodingChannel:
+        def __len__(self) -> int:
+            return 100
+
+        def __iter__(self) -> Any:
+            raise AssertionError("must reject oversized sized input before converting")
+
+    with pytest.raises(ValueError, match="max_decoded_frames"):
+        separate_stereo_array(
+            [_ExplodingChannel(), _ExplodingChannel()],
+            _DummySess(),
+            chunk_samples=32,
+            max_decoded_frames=64,
+        )
+
+    # 4. Zero-frame WAV is rejected before publishing or overwriting an existing valid manifest.
+    out_dir = tmp_path / "reuse_out"
+    sep_live = DemucsOnnxSeparator(
+        model_path=model_file, ort_module=fake_ort, chunk_samples=64, max_decoded_frames=256
+    )
+    res_good = sep_live.separate_file(wav_65, out_dir)
+    good_manifest = json.loads(Path(res_good["manifest_path"]).read_text(encoding="utf-8"))
+
+    empty_wav = tmp_path / "empty.wav"
+    with wave.open(str(empty_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(b"")
+
+    with pytest.raises(ValueError, match="zero frames"):
+        sep_live.separate_file(empty_wav, out_dir)
+    assert json.loads(Path(res_good["manifest_path"]).read_text(encoding="utf-8")) == good_manifest
+
+    # 5. Native >100 MiB read-limit error falls back to bounded FFmpeg streaming decode.
+    ffmpeg_called = {"n": 0}
+    sample_f32 = struct.pack("<4f", 0.25, -0.25, 0.5, -0.5)
+
+    class _FakeStreamStdout:
+        def __init__(self, payload: bytes) -> None:
+            self._payload = payload
+            self._sent = False
+
+        def read(self, _n: int = -1) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return self._payload
+
+        def close(self) -> None:
+            pass
+
+    class _FakeFFmpegProc:
+        def __init__(self) -> None:
+            self.stdout = _FakeStreamStdout(sample_f32)
+            self.returncode = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        demucs_mod,
+        "_read_wav_44k_stereo_native",
+        lambda *_a, **_kw: (_ for _ in ()).throw(
+            ValueError("WAV file 'big.wav' exceeds 104857600-byte native read limit")
+        ),
+    )
+    monkeypatch.setattr(demucs_mod.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+
+    def _fake_popen(*_a: Any, **_kw: Any) -> _FakeFFmpegProc:
+        ffmpeg_called["n"] += 1
+        return _FakeFFmpegProc()
+
+    monkeypatch.setattr(demucs_mod.subprocess, "Popen", _fake_popen)
+    decoded = demucs_mod._decode_audio_to_44k_stereo_f32(wav_65, None, max_decoded_frames=64)
+    assert ffmpeg_called["n"] == 1
+    assert len(decoded) == 2 and len(decoded[0]) == 2
+    assert decoded[0] == pytest.approx([0.25, 0.5], abs=1e-6)
+    assert decoded[1] == pytest.approx([-0.25, -0.5], abs=1e-6)

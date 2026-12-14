@@ -75,7 +75,10 @@ _FALLBACK_GUIDANCE_MSG = (
     "fall back to pre-cut alpha PNG upload for depth_cutout scene."
 )
 _IN_SUBPROCESS_ENV = "PERSIANCRAFT_MATTING_IN_SUBPROCESS"
-CAS_BLOB_MODE: int = 0o444
+CAS_BLOB_MODE: int = 0o400
+_PREPROCESS_REV: str = "pp1"
+_CHECKPOINT_HASH_CACHE: dict[tuple[str, int, int, int, int], str] = {}
+_AUTO_MATTE_TIERS: tuple[str, ...] = ("rmbg-2.0", "birefnet-general-lite", "ben2", "modnet")
 
 
 class MattingRuntimeUnavailableError(RuntimeError):
@@ -179,13 +182,88 @@ def _trim_process_memory() -> bool:
     return False
 
 
-def compute_matting_cache_key(image_bytes: bytes, model_id: str) -> str:
+def _model_env_key(model_id: str) -> str:
+    """Return uppercase alphanumeric/underscore suffix for per-model env overrides."""
+    canonical = resolve_matting_model_id(model_id)
+    return re.sub(r"[^A-Z0-9]+", "_", canonical.upper()).strip("_")
+
+
+def compute_checkpoint_fingerprint(model_path: Path | None) -> str | None:
+    """Return a 16-hex SHA-256 content fingerprint for a resolved ONNX checkpoint file."""
+    if model_path is None:
+        return None
+    try:
+        resolved = Path(model_path).resolve(strict=True)
+        st = resolved.stat()
+        if not stat.S_ISREG(st.st_mode):
+            return None
+    except OSError:
+        return None
+    stat_key = (
+        str(resolved),
+        int(st.st_dev),
+        int(st.st_ino),
+        int(st.st_size),
+        int(st.st_mtime_ns),
+    )
+    cached = _CHECKPOINT_HASH_CACHE.get(stat_key)
+    if cached is not None:
+        return cached
+    hasher = hashlib.sha256()
+    try:
+        with resolved.open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                hasher.update(chunk)
+    except OSError:
+        return None
+    digest = hasher.hexdigest()[:16]
+    if len(_CHECKPOINT_HASH_CACHE) >= 256:
+        _CHECKPOINT_HASH_CACHE.clear()
+    _CHECKPOINT_HASH_CACHE[stat_key] = digest
+    return digest
+
+
+def _build_preprocess_signature(model_info: dict[str, Any]) -> str:
+    """Return a deterministic short digest of model input size and normalization parameters."""
+    model_id = resolve_matting_model_id(str(model_info.get("model_id", "")))
+    catalog_meta = ALLOWED_MATTING_MODELS.get(model_id, {})
+    default_size = 512 if model_id == "modnet" else 1024
+    input_size = int(model_info.get("input_size") or catalog_meta.get("input_size") or default_size)
+    default_mean = catalog_meta.get(
+        "norm_mean", (0.5, 0.5, 0.5) if model_id == "modnet" else (0.485, 0.456, 0.406)
+    )
+    default_std = catalog_meta.get(
+        "norm_std", (0.5, 0.5, 0.5) if model_id == "modnet" else (0.229, 0.224, 0.225)
+    )
+    raw_mean = model_info.get("norm_mean", default_mean)
+    raw_std = model_info.get("norm_std", default_std)
+    norm_mean = tuple(round(float(x), 6) for x in raw_mean)
+    norm_std = tuple(round(float(x), 6) for x in raw_std)
+    spec = f"{_PREPROCESS_REV}:{input_size}:{norm_mean}:{norm_std}"
+    return hashlib.sha256(spec.encode("utf-8")).hexdigest()[:8]
+
+
+def compute_matting_cache_key(
+    image_bytes: bytes,
+    model_id: str,
+    *,
+    checkpoint_fingerprint: str | None = None,
+    preprocess_signature: str | None = None,
+) -> str:
     """Return deterministic CAS cache key ``matting_<model_id>_<sha256>``."""
     normalized_model = resolve_matting_model_id(model_id) if isinstance(model_id, str) else ""
     if not _SAFE_MODEL_ID_RE.match(normalized_model):
         raise MattingValidationError(f"Invalid model_id for cache key: {model_id!r}")
-    digest = hashlib.sha256(image_bytes).hexdigest()
-    return f"matting_{normalized_model}_{digest}"
+    if checkpoint_fingerprint is None and preprocess_signature is None:
+        digest = hashlib.sha256(image_bytes).hexdigest()
+        return f"matting_{normalized_model}_{digest}"
+    hasher = hashlib.sha256()
+    hasher.update(image_bytes)
+    hasher.update(b"\x00ckpt=")
+    hasher.update((checkpoint_fingerprint or "").encode("utf-8"))
+    hasher.update(b"\x00pp=")
+    hasher.update((preprocess_signature or "").encode("utf-8"))
+    return f"matting_{normalized_model}_{hasher.hexdigest()}"
 
 
 def _validate_target_output_path(output_path: Path) -> Path:
@@ -444,34 +522,44 @@ def _materialize_cas_output(
     png_bytes: bytes | None = None,
     mode: int = CAS_BLOB_MODE,
 ) -> None:
-    """Materialize a read-only CAS PNG to ``target`` via atomic ``os.link`` with copy fallback."""
+    """Materialize a private read-only CAS PNG to ``target`` via ``os.link`` with copy fallback."""
     target.parent.mkdir(parents=True, exist_ok=True)
+    # Never hard-link a writable or group/world-readable legacy blob without hardening it first.
+    can_hardlink = True
     try:
-        if target.exists() and os.path.samefile(cached_png, target):
-            return
+        src_mode = stat.S_IMODE(cached_png.stat().st_mode)
+        if src_mode != mode:
+            os.chmod(cached_png, mode)
     except OSError:
-        pass
-    tmp_link = target.parent / f".tmp_link_{uuid.uuid4().hex}_{target.name}"
-    try:
-        os.link(cached_png, tmp_link)
+        can_hardlink = False
+
+    if can_hardlink:
         try:
-            os.replace(tmp_link, target)
-        finally:
-            # POSIX rename(2) is a no-op if both names already link the same inode;
-            # always unlink any residual temporary link name.
+            if target.exists() and os.path.samefile(cached_png, target):
+                return
+        except OSError:
+            pass
+        tmp_link = target.parent / f".tmp_link_{uuid.uuid4().hex}_{target.name}"
+        try:
+            os.link(cached_png, tmp_link)
+            try:
+                os.replace(tmp_link, target)
+            finally:
+                # POSIX rename(2) is a no-op if both names already link the same inode;
+                # always unlink any residual temporary link name.
+                tmp_link.unlink(missing_ok=True)
+            return
+        except OSError as exc:
             tmp_link.unlink(missing_ok=True)
-        return
-    except OSError as exc:
-        tmp_link.unlink(missing_ok=True)
-        if exc.errno not in {
-            errno.EXDEV,
-            errno.EPERM,
-            errno.EACCES,
-            errno.EMLINK,
-            getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
-            getattr(errno, "ENOTSUP", errno.EPERM),
-        }:
-            raise
+            if exc.errno not in {
+                errno.EXDEV,
+                errno.EPERM,
+                errno.EACCES,
+                errno.EMLINK,
+                getattr(errno, "EOPNOTSUPP", errno.ENOTSUP),
+                getattr(errno, "ENOTSUP", errno.EPERM),
+            }:
+                raise
     data = png_bytes if png_bytes is not None else cached_png.read_bytes()
     _atomic_write_bytes(target, data, mode=mode)
 
@@ -654,8 +742,23 @@ class StillOnnxMattingWorker:
                 candidate = self._model_path_resolver(model_id)
             return Path(candidate) if candidate is not None else None
 
+        # Model-specific env override (e.g. PERSIANCRAFT_MATTING_MODEL_PATH_BIREFNET_GENERAL_LITE)
+        specific_env = os.environ.get(
+            f"PERSIANCRAFT_MATTING_MODEL_PATH_{_model_env_key(canonical)}", ""
+        ).strip()
+        if specific_env:
+            cand_specific = Path(specific_env)
+            if cand_specific.is_file() and not cand_specific.is_symlink():
+                return cand_specific
+
+        # Single-path env override applies ONLY when explicitly bound to this canonical model ID.
         env_model_file = os.environ.get("PERSIANCRAFT_MATTING_MODEL_PATH", "").strip()
-        if env_model_file:
+        env_model_bound = os.environ.get("PERSIANCRAFT_MATTING_MODEL_ID", "").strip()
+        if (
+            env_model_file
+            and env_model_bound
+            and resolve_matting_model_id(env_model_bound) == canonical
+        ):
             cand_file = Path(env_model_file)
             if cand_file.is_file() and not cand_file.is_symlink():
                 return cand_file
@@ -684,6 +787,8 @@ class StillOnnxMattingWorker:
         self,
         image_bytes: bytes,
         model_info: dict[str, Any],
+        *,
+        resolved_model_path: Path | None = None,
     ) -> bytes:
         ort: Any = None
         try:
@@ -700,7 +805,11 @@ class StillOnnxMattingWorker:
             raise MattingRuntimeUnavailableError(_FALLBACK_GUIDANCE_MSG) from exc
 
         model_id = resolve_matting_model_id(str(model_info["model_id"]))
-        model_path = self._resolve_model_weights_path(model_id)
+        model_path = (
+            resolved_model_path
+            if resolved_model_path is not None
+            else self._resolve_model_weights_path(model_id)
+        )
         if model_path is None or not model_path.is_file():
             raise MattingRuntimeUnavailableError(_FALLBACK_GUIDANCE_MSG)
 
@@ -811,6 +920,82 @@ class StillOnnxMattingWorker:
             cmd.extend(["--output", str(output_path)])
         return cmd
 
+    def _compute_effective_cache_key(
+        self,
+        raw_bytes: bytes,
+        model_info: dict[str, Any],
+    ) -> tuple[str, Path | None, str | None, str | None]:
+        """Compute cache key incorporating checkpoint fingerprint + preprocessing revision."""
+        model_id = str(model_info["model_id"])
+        if self._inference_fn is not None:
+            return compute_matting_cache_key(raw_bytes, model_id), None, None, None
+        resolved_model = self._resolve_model_weights_path(model_id)
+        ckpt_fp = compute_checkpoint_fingerprint(resolved_model)
+        if ckpt_fp is None:
+            return compute_matting_cache_key(raw_bytes, model_id), resolved_model, None, None
+        pp_sig = _build_preprocess_signature(model_info)
+        cache_key = compute_matting_cache_key(
+            raw_bytes,
+            model_id,
+            checkpoint_fingerprint=ckpt_fp,
+            preprocess_signature=pp_sig,
+        )
+        return cache_key, resolved_model, ckpt_fp, pp_sig
+
+    def _select_auto_model_preferring_available_weights(
+        self,
+        *,
+        allow_4gb_override: bool,
+        allow_unrestricted_licenses: bool | None,
+        available_ram_gib: float | None,
+        bria_min_free_ram_gib: float,
+        birefnet_allowed: bool = True,
+    ) -> dict[str, Any]:
+        """Select highest-tier auto model that passes RAM/license AND has local weights if any."""
+        primary = self._select_model_checked(
+            requested_model=None,
+            allow_4gb_override=allow_4gb_override,
+            allow_unrestricted_licenses=allow_unrestricted_licenses,
+            available_ram_gib=available_ram_gib,
+            bria_min_free_ram_gib=bria_min_free_ram_gib,
+        )
+        if primary["model_id"] == "birefnet-general-lite" and not birefnet_allowed:
+            primary = self._select_model_checked(
+                requested_model="modnet",
+                allow_4gb_override=allow_4gb_override,
+                allow_unrestricted_licenses=allow_unrestricted_licenses,
+                available_ram_gib=available_ram_gib,
+                bria_min_free_ram_gib=bria_min_free_ram_gib,
+            )
+        raw_6gb = str(self.provider.manifest.config.get("default_6gb_model") or "auto").strip()
+        norm_6gb = resolve_matting_model_id(raw_6gb) if raw_6gb else "auto"
+        if (
+            self._inference_fn is not None
+            or self.runtime_profile != "6gb_studio"
+            or norm_6gb != "auto"
+        ):
+            return primary
+        primary_weights = self._resolve_model_weights_path(str(primary["model_id"]))
+        if primary_weights is not None and primary_weights.is_file():
+            return primary
+        for cand_id in _AUTO_MATTE_TIERS:
+            if cand_id == "birefnet-general-lite" and not birefnet_allowed:
+                continue
+            cand_weights = self._resolve_model_weights_path(cand_id)
+            if cand_weights is None or not cand_weights.is_file():
+                continue
+            try:
+                return self._select_model_checked(
+                    requested_model=cand_id,
+                    allow_4gb_override=allow_4gb_override,
+                    allow_unrestricted_licenses=allow_unrestricted_licenses,
+                    available_ram_gib=available_ram_gib,
+                    bria_min_free_ram_gib=bria_min_free_ram_gib,
+                )
+            except MattingValidationError:
+                continue
+        return primary
+
     def build_subprocess_env(
         self,
         *,
@@ -824,11 +1009,16 @@ class StillOnnxMattingWorker:
         env["MKL_NUM_THREADS"] = "1"
         env["PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA"] = "1"
         env[_IN_SUBPROCESS_ENV] = "1"
+        canonical = resolve_matting_model_id(model_id)
         resolved_model = resolved_model_path
         if resolved_model is None and self._model_path_resolver is not None:
-            resolved_model = self._resolve_model_weights_path(model_id)
+            resolved_model = self._resolve_model_weights_path(canonical)
         if resolved_model is not None and resolved_model.is_file():
             env["PERSIANCRAFT_MATTING_MODEL_PATH"] = str(resolved_model)
+            env["PERSIANCRAFT_MATTING_MODEL_ID"] = canonical
+            env[f"PERSIANCRAFT_MATTING_MODEL_PATH_{_model_env_key(canonical)}"] = str(
+                resolved_model
+            )
             env["PERSIANCRAFT_MATTING_MODELS_DIR"] = str(resolved_model.parent)
         return env
 
@@ -844,13 +1034,16 @@ class StillOnnxMattingWorker:
         bria_min_free_ram_gib: float,
         allowed_root: Path | None,
         output_path: Path | None,
+        resolved_model_path: Path | None = None,
         timeout_s: float = 180.0,
     ) -> dict[str, Any]:
         """Execute >150 MB ONNX matting in an isolated subprocess on the validated snapshot."""
         _ = allowed_root  # Parent already validated containment; child uses private staged dir.
         model_id = str(model_info["model_id"])
         resolved_model: Path | None = None
-        if self._model_path_resolver is not None:
+        if resolved_model_path is not None and resolved_model_path.is_file():
+            resolved_model = resolved_model_path
+        elif self._model_path_resolver is not None:
             cand_model = self._resolve_model_weights_path(model_id)
             if cand_model is not None and cand_model.is_file():
                 resolved_model = cand_model
@@ -984,13 +1177,24 @@ class StillOnnxMattingWorker:
             if bria_min_free_ram_gib is None
             else float(bria_min_free_ram_gib)
         )
-        model_info = self._select_model_checked(
-            requested_model=requested_model,
-            allow_4gb_override=allow_4gb_override,
-            allow_unrestricted_licenses=eff_unrestricted,
-            available_ram_gib=available_ram_gib,
-            bria_min_free_ram_gib=eff_min_ram,
+        is_auto_select = (
+            requested_model is None or resolve_matting_model_id(requested_model) == "auto"
         )
+        if is_auto_select:
+            model_info = self._select_auto_model_preferring_available_weights(
+                allow_4gb_override=allow_4gb_override,
+                allow_unrestricted_licenses=eff_unrestricted,
+                available_ram_gib=available_ram_gib,
+                bria_min_free_ram_gib=eff_min_ram,
+            )
+        else:
+            model_info = self._select_model_checked(
+                requested_model=requested_model,
+                allow_4gb_override=allow_4gb_override,
+                allow_unrestricted_licenses=eff_unrestricted,
+                available_ram_gib=available_ram_gib,
+                bria_min_free_ram_gib=eff_min_ram,
+            )
         if _prevalidated_bytes is not None:
             resolved_path = (
                 _prevalidated_path if _prevalidated_path is not None else Path(image_path)
@@ -1003,7 +1207,9 @@ class StillOnnxMattingWorker:
         validated_output = _validate_target_output_path(output_path) if output_path else None
 
         model_id = str(model_info["model_id"])
-        cache_key = compute_matting_cache_key(raw_bytes, model_id)
+        cache_key, resolved_model, ckpt_fp, pp_sig = self._compute_effective_cache_key(
+            raw_bytes, model_info
+        )
         cached_hit = self._try_read_cas_hit(cache_key, model_info, validated_output)
         if cached_hit is not None:
             return cached_hit
@@ -1028,6 +1234,7 @@ class StillOnnxMattingWorker:
                 bria_min_free_ram_gib=eff_min_ram,
                 allowed_root=allowed_root,
                 output_path=validated_output,
+                resolved_model_path=resolved_model,
             )
 
         run_info: dict[str, Any] = {
@@ -1040,7 +1247,9 @@ class StillOnnxMattingWorker:
         if self._inference_fn is not None:
             raw_out = self._inference_fn(raw_bytes, run_info)
         else:
-            raw_out = self._run_real_onnx_still_inference(raw_bytes, run_info)
+            raw_out = self._run_real_onnx_still_inference(
+                raw_bytes, run_info, resolved_model_path=resolved_model
+            )
 
         if not isinstance(raw_out, (bytes, bytearray)):
             raise MattingRuntimeUnavailableError("Matting inference did not return PNG bytes")
@@ -1065,6 +1274,8 @@ class StillOnnxMattingWorker:
             "input_sha256": hashlib.sha256(raw_bytes).hexdigest(),
             "output_sha256": hashlib.sha256(png_bytes).hexdigest(),
             "output_bytes": len(png_bytes),
+            "checkpoint_fingerprint": ckpt_fp,
+            "preprocess_signature": pp_sig,
         }
         _atomic_write_bytes(
             cached_meta,
@@ -1136,18 +1347,26 @@ class StillOnnxMattingWorker:
             )
         else:
             pre_lock_ram = eff_ram
-        model_info = self._select_model_checked(
-            requested_model=requested_model,
-            allow_4gb_override=allow_4gb_override,
-            allow_unrestricted_licenses=allow_unrestricted_licenses,
-            available_ram_gib=pre_lock_ram,
-            bria_min_free_ram_gib=eff_min_ram,
-        )
+        if is_auto_select:
+            model_info = self._select_auto_model_preferring_available_weights(
+                allow_4gb_override=allow_4gb_override,
+                allow_unrestricted_licenses=allow_unrestricted_licenses,
+                available_ram_gib=pre_lock_ram,
+                bria_min_free_ram_gib=eff_min_ram,
+            )
+        else:
+            model_info = self._select_model_checked(
+                requested_model=requested_model,
+                allow_4gb_override=allow_4gb_override,
+                allow_unrestricted_licenses=allow_unrestricted_licenses,
+                available_ram_gib=pre_lock_ram,
+                bria_min_free_ram_gib=eff_min_ram,
+            )
         resolved_path, raw_bytes = self.validate_still_input(image_path, allowed_root=allowed_root)
         validated_output = _validate_target_output_path(output_path) if output_path else None
 
         model_id = str(model_info["model_id"])
-        cache_key = compute_matting_cache_key(raw_bytes, model_id)
+        cache_key, _, _, _ = self._compute_effective_cache_key(raw_bytes, model_info)
         cached_hit = self._try_read_cas_hit(cache_key, model_info, validated_output)
         if cached_hit is not None:
             return cached_hit
@@ -1235,26 +1454,21 @@ class StillOnnxMattingWorker:
             effective_live_ram = (
                 min(live_ram_gib, eff_ram) if eff_ram is not None else live_ram_gib
             )
-            selected_info = self._select_model_checked(
-                requested_model=None,
+            birefnet_ok = (
+                governor.can_run_birefnet(snapshot)
+                and effective_live_ram >= governor.settings.birefnet_min_free_ram_gib
+            )
+            selected_info = self._select_auto_model_preferring_available_weights(
                 allow_4gb_override=allow_4gb_override,
                 allow_unrestricted_licenses=allow_unrestricted_licenses,
                 available_ram_gib=effective_live_ram,
                 bria_min_free_ram_gib=eff_min_ram,
+                birefnet_allowed=birefnet_ok,
             )
-            if selected_info["model_id"] == "birefnet-general-lite" and (
-                not governor.can_run_birefnet(snapshot)
-                or effective_live_ram < governor.settings.birefnet_min_free_ram_gib
-            ):
-                selected_info = self._select_model_checked(
-                    requested_model="modnet",
-                    allow_4gb_override=allow_4gb_override,
-                    allow_unrestricted_licenses=allow_unrestricted_licenses,
-                    available_ram_gib=effective_live_ram,
-                    bria_min_free_ram_gib=eff_min_ram,
-                )
             selected_model_id = str(selected_info["model_id"])
-            selected_cache_key = compute_matting_cache_key(raw_bytes, selected_model_id)
+            selected_cache_key, _, _, _ = self._compute_effective_cache_key(
+                raw_bytes, selected_info
+            )
             post_hit = self._try_read_cas_hit(
                 selected_cache_key, selected_info, validated_output
             )
@@ -1356,8 +1570,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if "\x00" in raw_mp or any(part == ".." for part in mp.parts) or mp.is_symlink():
             print(f"ERROR: Invalid --model-path: {raw_mp!r}", file=sys.stderr)
             return 2
-        def _resolve_fixed_model(_model_id: str) -> Path | None:
-            return mp
+        bound_cli_model = resolve_matting_model_id(str(args.model)) if args.model else ""
+        if (
+            not bound_cli_model
+            or bound_cli_model == "auto"
+            or bound_cli_model not in ALLOWED_MATTING_MODELS
+        ):
+            print(
+                "ERROR: --model-path requires an explicit known --model ID (not 'auto')",
+                file=sys.stderr,
+            )
+            return 2
+
+        def _resolve_fixed_model(requested_mid: str) -> Path | None:
+            return mp if resolve_matting_model_id(requested_mid) == bound_cli_model else None
 
         explicit_model_resolver = _resolve_fixed_model
     live_free_ram_gib = matting_mod._detect_available_ram_gib()

@@ -73,6 +73,10 @@ ENVIRONMENT_EFFECT_IDS: frozenset[str] = frozenset(
 )
 HISTORY_DOWNLOAD_FORMATS: frozenset[str] = frozenset({"default", "wav"})
 
+
+class HistoryLookupIncompleteError(RuntimeError):
+    """Raised when GET /v1/history cannot exhaust all pages to prove a request_id is absent."""
+
 # Per-product concurrency ceilings enforced via asyncio.Semaphore.
 PRODUCT_CONCURRENCY_LIMITS: dict[str, int] = {
     "tts": 4,
@@ -1056,50 +1060,75 @@ class ElevenLabsRestVoiceProvider:
         *,
         voice_id: str | None = None,
         api_key: str | None = None,
-        page_size: int = 50,
+        page_size: int = 100,
+        max_pages: int = 50,
         client: httpx.AsyncClient | None = None,
     ) -> str | None:
-        """Resolve an ElevenLabs synthesis request_id to its history_item_id via GET /v1/history."""
+        """Resolve an ElevenLabs request_id to its history_item_id across all /v1/history pages."""
         cleaned_req = str(request_id or "").strip()
         if not cleaned_req:
             return None
         bounded_page_size = max(1, min(1000, int(page_size)))
+        bounded_max_pages = max(1, int(max_pages))
         auth_headers = await self._build_auth_headers(api_key, client=client)
         base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
-        params: dict[str, Any] = {"page_size": bounded_page_size}
-        if voice_id and str(voice_id).strip():
-            params["voice_id"] = str(voice_id).strip()
-        query = urllib.parse.urlencode(params)
-        url = f"{base_url}/v1/history?{query}"
+        cleaned_voice = str(voice_id).strip() if voice_id and str(voice_id).strip() else ""
         headers = {**auth_headers, "Accept": "application/json"}
+
+        async def _scan_pages(http_client: httpx.AsyncClient) -> str | None:
+            start_after: str | None = None
+            seen_cursors: set[str] = set()
+            for _page_idx in range(bounded_max_pages):
+                params: dict[str, Any] = {"page_size": bounded_page_size}
+                if cleaned_voice:
+                    params["voice_id"] = cleaned_voice
+                if start_after:
+                    params["start_after_history_item_id"] = start_after
+                query = urllib.parse.urlencode(params)
+                url = f"{base_url}/v1/history?{query}"
+                resp = await http_client.get(
+                    url,
+                    headers=headers,
+                    timeout=30.0,
+                    follow_redirects=False,
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                if not isinstance(body, dict) or not isinstance(body.get("history"), list):
+                    raise HistoryLookupIncompleteError(
+                        "Malformed ElevenLabs /v1/history response payload"
+                    )
+                raw_history = body["history"]
+                for entry in raw_history:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_req_id = str(entry.get("request_id") or "").strip()
+                    if entry_req_id == cleaned_req:
+                        hist_id = str(entry.get("history_item_id") or "").strip()
+                        if hist_id:
+                            return hist_id
+                if not bool(body.get("has_more")):
+                    return None
+                next_cursor = str(body.get("last_history_item_id") or "").strip()
+                if not next_cursor and raw_history and isinstance(raw_history[-1], dict):
+                    next_cursor = str(raw_history[-1].get("history_item_id") or "").strip()
+                if not next_cursor or next_cursor in seen_cursors:
+                    raise HistoryLookupIncompleteError(
+                        "ElevenLabs /v1/history pagination stalled with missing or cyclic cursor "
+                        "while has_more=True"
+                    )
+                seen_cursors.add(next_cursor)
+                start_after = next_cursor
+            raise HistoryLookupIncompleteError(
+                f"ElevenLabs /v1/history pagination exceeded max_pages={bounded_max_pages} "
+                f"while has_more=True for request_id={cleaned_req!r}"
+            )
 
         active_client = self._get_reusable_client(client)
         if active_client is not None:
-            resp = await active_client.get(
-                url,
-                headers=headers,
-                timeout=30.0,
-                follow_redirects=False,
-            )
-        else:
-            async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as owned_client:
-                resp = await owned_client.get(url, headers=headers, follow_redirects=False)
-        resp.raise_for_status()
-        body = resp.json()
-        if not isinstance(body, dict):
-            return None
-        raw_history = body.get("history")
-        if not isinstance(raw_history, list):
-            return None
-        for entry in raw_history:
-            if not isinstance(entry, dict):
-                continue
-            entry_req_id = str(entry.get("request_id") or "").strip()
-            if entry_req_id == cleaned_req:
-                hist_id = str(entry.get("history_item_id") or "").strip()
-                if hist_id:
-                    return hist_id
-        return None
+            return await _scan_pages(active_client)
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as owned_client:
+            return await _scan_pages(owned_client)
 
     async def recover_history_audio(
         self,

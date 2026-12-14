@@ -366,13 +366,26 @@ def _eval_ram_tiered_matting(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[
 def _eval_tiered_offline_aligners(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
     whisper = FasterWhisperStableTsAligner()
     sample_text = str(inp.get("sample_text", "سلام دنیا"))
-    sample_words = [tok for tok in sample_text.split() if tok]
+    # Split display tokens on ASCII whitespace (preserving NBSP inside a single display token),
+    # while generating distinct spoken sub-token spans and deriving expected display spans.
+    display_tokens = [tok for tok in re.split(r"[ \t\r\n]+", sample_text.strip()) if tok]
+    spoken_spans: list[tuple[int, int]] = []
+    expected_display_spans: list[tuple[int, int]] = []
+    sub_idx = 0
+    for disp_tok in display_tokens:
+        sub_tokens = [s for s in disp_tok.split() if s] or [disp_tok]
+        first_start = 110 + sub_idx * 430
+        last_end = first_start
+        for _ in sub_tokens:
+            s_ms = 110 + sub_idx * 430
+            e_ms = 390 + sub_idx * 430
+            spoken_spans.append((s_ms, e_ms))
+            last_end = e_ms
+            sub_idx += 1
+        expected_display_spans.append((first_start, last_end))
 
     worker_invocations: list[list[str]] = []
-    expected_spans: list[tuple[int, int]] = [
-        (110 + idx * 430, 390 + idx * 430) for idx in range(len(sample_words))
-    ]
-    expected_total_ms = (expected_spans[-1][1] + 90) if expected_spans else 1000
+    expected_total_ms = (spoken_spans[-1][1] + 90) if spoken_spans else 1000
 
     def _fake_mms_worker(
         cmd: list[str], **_kwargs: Any
@@ -388,8 +401,8 @@ def _eval_tiered_offline_aligners(inp: dict[str, Any], exp: dict[str, Any]) -> t
             "words": [
                 {
                     "word": tok,
-                    "start_ms": expected_spans[idx][0],
-                    "end_ms": expected_spans[idx][1],
+                    "start_ms": spoken_spans[idx][0],
+                    "end_ms": spoken_spans[idx][1],
                 }
                 for idx, tok in enumerate(spoken_tokens)
             ],
@@ -429,26 +442,22 @@ def _eval_tiered_offline_aligners(inp: dict[str, Any], exp: dict[str, Any]) -> t
         ):
             return False, f"Unexpected mms worker_available: {mms_hc}"
 
-        raised_perm = False
-        mms_tl: WordTimelineV1 | None = None
         try:
-            mms_tl = mms.align(wav_path, sample_text)
-        except PermissionError:
-            raised_perm = True
-        if raised_perm is not bool(exp.get("mms_raises_permission_error", False)):
-            return False, "MmsOnnxQ8Aligner.align unexpectedly raised PermissionError"
+            mms_tl: WordTimelineV1 = mms.align(wav_path, sample_text)
+        except PermissionError as exc:
+            return False, f"MmsOnnxQ8Aligner.align unexpectedly raised PermissionError: {exc}"
         if len(worker_invocations) != 1:
             return (
                 False,
                 f"Expected MMS aligner to invoke worker once, got {len(worker_invocations)}",
             )
-        if mms_tl is None or mms_tl.source_aligner != mms.manifest.id or not mms_tl.words:
+        if mms_tl.source_aligner != mms.manifest.id or not mms_tl.words:
             return False, f"MmsOnnxQ8Aligner failed to produce WordTimelineV1: {mms_tl}"
         actual_spans = [(w.start_ms, w.end_ms) for w in mms_tl.words]
-        if actual_spans != expected_spans:
+        if actual_spans != expected_display_spans:
             return (
                 False,
-                f"MMS worker timestamps mismatch: expected {expected_spans}, got {actual_spans}",
+                f"MMS timestamps mismatch: expected {expected_display_spans}, got {actual_spans}",
             )
 
         # Separate estimated-timing fallback case when model weights are absent

@@ -50,8 +50,8 @@ ALLOWED_MATTING_MODELS: dict[str, dict[str, Any]] = {
         "min_free_ram_gib": 2.5,
         "requires_subprocess": True,
         "input_size": 1024,
-        "norm_mean": (0.485, 0.456, 0.406),
-        "norm_std": (0.229, 0.224, 0.225),
+        "norm_mean": (0.0, 0.0, 0.0),
+        "norm_std": (1.0, 1.0, 1.0),
     },
     "rmbg-2.0": {
         "size_mb": 350,
