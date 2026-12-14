@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import sqlite3
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter
@@ -13,7 +15,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from persiancraft.api.deps import ContainerDep, OperatorDep
-from persiancraft.core.governor import probe_resources
+from persiancraft.core.governor import _resolve_existing_dir, probe_resources
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
 
@@ -119,23 +121,105 @@ def health_ready(
         }
 
     min_gib = float(container.settings.min_free_disk_gib)
+    min_ram_mib = float(container.settings.min_free_ram_mib)
+    max_psi_mem = float(container.settings.max_psi_memory_avg10)
+
+    candidates: list[tuple[str, Path]] = [
+        ("data", container.settings.resolved_data_dir()),
+        ("tmp", Path("/tmp")),  # noqa: S108
+        ("assets", container.settings.resolved_assets_dir()),
+        ("backups", container.settings.resolved_backups_dir()),
+    ]
+    raw_queue_dir = os.environ.get("PERSIANCRAFT_QUEUE_DIR", "").strip()
+    queue_path = Path(raw_queue_dir) if raw_queue_dir else Path("/var/lib/persiancraft/queue")
+    if queue_path.exists():
+        candidates.append(("queue", queue_path))
+
+    deduped_mounts: list[tuple[list[str], Path]] = []
+    seen_devs: dict[int, int] = {}
+    for label, candidate in candidates:
+        existing = _resolve_existing_dir(candidate)
+        try:
+            dev_id = os.stat(existing).st_dev
+        except OSError:
+            deduped_mounts.append(([label], candidate))
+            continue
+        if dev_id in seen_devs:
+            deduped_mounts[seen_devs[dev_id]][0].append(label)
+        else:
+            seen_devs[dev_id] = len(deduped_mounts)
+            deduped_mounts.append(([label], candidate))
+
+    mount_results: list[dict[str, Any]] = []
+    primary_snap: Any = None
+    min_observed_gib: float | None = None
+    all_mounts_ok = True
     try:
-        snap = probe_resources(container.settings.resolved_data_dir())
-        free_gib = float(getattr(snap, "free_disk_gib", getattr(snap, "disk_free_gib", 0.0)))
+        for labels, mount_path in deduped_mounts:
+            snap = probe_resources(mount_path)
+            if primary_snap is None:
+                primary_snap = snap
+            free_gib = float(getattr(snap, "free_disk_gib", getattr(snap, "disk_free_gib", 0.0)))
+            mount_ok = free_gib >= min_gib
+            all_mounts_ok = all_mounts_ok and mount_ok
+            min_observed_gib = (
+                free_gib if min_observed_gib is None else min(min_observed_gib, free_gib)
+            )
+            mount_results.append(
+                {
+                    "labels": labels,
+                    "path": str(mount_path),
+                    "ok": mount_ok,
+                    "free_disk_gib": round(free_gib, 4),
+                }
+            )
         disk_check: dict[str, Any] = {
-            "ok": free_gib >= min_gib,
-            "free_disk_gib": round(free_gib, 4),
+            "ok": all_mounts_ok,
+            "free_disk_gib": round(min_observed_gib or 0.0, 4),
             "min_free_disk_gib": min_gib,
+            "mounts": mount_results,
         }
     except OSError as exc:
         disk_check = {
             "ok": False,
             "free_disk_gib": None,
             "min_free_disk_gib": min_gib,
+            "mounts": mount_results,
             "error": type(exc).__name__,
         }
 
-    all_ok = bool(sqlite_check["ok"] and binaries_check["ok"] and disk_check["ok"])
+    if primary_snap is not None:
+        free_ram_mib = float(getattr(primary_snap, "free_ram_mib", 0.0))
+        memory_check: dict[str, Any] = {
+            "ok": free_ram_mib >= min_ram_mib,
+            "free_ram_mib": round(free_ram_mib, 2),
+            "min_free_ram_mib": min_ram_mib,
+        }
+        psi_mem_val = getattr(primary_snap, "psi_memory_some_avg10", None)
+        psi_check: dict[str, Any] = {
+            "ok": psi_mem_val is None or float(psi_mem_val) <= max_psi_mem,
+            "psi_memory_some_avg10": psi_mem_val,
+            "max_psi_memory_avg10": max_psi_mem,
+        }
+    else:
+        memory_check = {
+            "ok": False,
+            "free_ram_mib": None,
+            "min_free_ram_mib": min_ram_mib,
+        }
+        psi_check = {
+            "ok": False,
+            "psi_memory_some_avg10": None,
+            "max_psi_memory_avg10": max_psi_mem,
+        }
+
+    all_ok = bool(
+        sqlite_check["ok"]
+        and binaries_check["ok"]
+        and disk_check["ok"]
+        and memory_check["ok"]
+        and psi_check["ok"]
+    )
     return JSONResponse(
         status_code=200 if all_ok else 503,
         content={
@@ -144,6 +228,8 @@ def health_ready(
                 "sqlite_wal_write": sqlite_check,
                 "binaries": binaries_check,
                 "disk_space": disk_check,
+                "memory": memory_check,
+                "psi_memory": psi_check,
             },
         },
     )
@@ -157,6 +243,7 @@ def system_resources(
     snap = probe_resources(container.settings.resolved_data_dir())
     return {
         "runtime_profile": container.settings.runtime_profile,
+        "profile_limits": container.governor.profile_limits,
         "snapshot": snap.to_dict(),
         "birefnet_allowed": container.governor.can_run_birefnet(snap),
         "daily_credits_used": container.ledger.daily_spent_or_reserved(),

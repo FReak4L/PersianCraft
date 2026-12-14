@@ -392,6 +392,16 @@ class StudioContainer:
                 )
 
             try:
+                wal_checkpoint = getattr(self.db, "wal_checkpoint", None)
+                if callable(wal_checkpoint):
+                    await asyncio.to_thread(wal_checkpoint, "TRUNCATE")
+            except Exception as exc:
+                logger.warning(
+                    "container.aclose(): db.wal_checkpoint('TRUNCATE') failed: %s",
+                    sanitize_exception_message(exc),
+                )
+
+            try:
                 close_all = getattr(self.db, "close_all", None)
                 if callable(close_all):
                     result = close_all()
@@ -430,6 +440,10 @@ class StudioContainer:
                 self._videogen_db_executor.shutdown(wait=False, cancel_futures=False)
         with contextlib.suppress(Exception):
             clear_revocation_store_if_matches(self.db)
+        wal_checkpoint = getattr(self.db, "wal_checkpoint", None)
+        if callable(wal_checkpoint):
+            with contextlib.suppress(Exception):
+                wal_checkpoint("TRUNCATE")
         close_all = getattr(self.db, "close_all", None)
         if callable(close_all):
             with contextlib.suppress(Exception):

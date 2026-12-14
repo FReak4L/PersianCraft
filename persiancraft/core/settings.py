@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, model_validator
+from pydantic import AliasChoices, Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
     DotEnvSettingsSource,
+    NoDecode,
     PydanticBaseSettingsSource,
     SecretsSettingsSource,
     SettingsConfigDict,
@@ -126,6 +128,12 @@ class Settings(BaseSettings):
     admin_username: str = "admin"
     admin_password_hash: str = ""
     auth_disabled_in_tests: bool = False
+    trusted_proxy_cidrs: Annotated[tuple[str, ...], NoDecode] = ()
+    max_http_body_bytes: int = Field(
+        default=16 * 1024 * 1024,
+        ge=1024,
+        le=100 * 1024 * 1024,
+    )
 
     # ElevenLabs credentials (loaded via systemd LoadCredentialEncrypted first, then env/.env)
     elevenlabs_api_key: SecretStr | None = None
@@ -197,9 +205,35 @@ class Settings(BaseSettings):
     min_free_ram_mib: int = 400
     birefnet_min_free_ram_gib: float = 2.6
     bria_min_free_ram_gib: float = Field(default=3.5, ge=1.0, le=64.0, allow_inf_nan=False)
+    max_psi_memory_avg10: float = Field(default=20.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    video_cas_max_total_bytes: int = Field(default=2 * 1024 * 1024 * 1024, ge=0)
 
     # License policy (unrestricted by default; execution gated solely on technical safety)
     unrestricted_licenses: bool = True
+
+    @field_validator("trusted_proxy_cidrs", mode="before")
+    @classmethod
+    def _validate_trusted_proxy_cidrs(cls, value: Any) -> tuple[str, ...]:
+        if value is None or value == "":
+            return ()
+        raw_items: list[str]
+        if isinstance(value, str):
+            raw_items = [part.strip() for part in value.split(",") if part.strip()]
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            raw_items = [str(part).strip() for part in value if str(part).strip()]
+        else:
+            raise ValueError("trusted_proxy_cidrs must be a CIDR string or sequence of CIDRs")
+        normalized: list[str] = []
+        for item in raw_items:
+            net = ipaddress.ip_network(item, strict=False)
+            normalized.append(str(net))
+        return tuple(normalized)
+
+    def parsed_trusted_proxy_networks(
+        self,
+    ) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """Return parsed trusted reverse-proxy CIDR networks (empty = fail-closed)."""
+        return tuple(ipaddress.ip_network(cidr, strict=False) for cidr in self.trusted_proxy_cidrs)
 
     def resolved_config_dir(self) -> Path:
         return self.config_dir or (self.base_dir / "config")

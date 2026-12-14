@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import fcntl
 import logging
+import os
+import re
 import shutil
+import threading
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -18,10 +23,13 @@ logger = logging.getLogger(__name__)
 
 _PROC_MEMINFO_PATH = Path("/proc/meminfo")
 _PROC_CGROUP_PATH = Path("/proc/self/cgroup")
+_PROC_PRESSURE_DIR = Path("/proc/pressure")
 _CGROUP_V2_ROOT = Path("/sys/fs/cgroup")
 _CGROUP_MEM_MAX_PATH = _CGROUP_V2_ROOT / "memory.max"
 _CGROUP_MEM_CURRENT_PATH = _CGROUP_V2_ROOT / "memory.current"
 _MEMINFO_TARGET_KEYS: frozenset[str] = frozenset({"MemTotal", "MemAvailable", "MemFree"})
+_PSI_AVG10_RE = re.compile(r"\bavg10=([0-9]+(?:\.[0-9]+)?)")
+_HEAVY_LOCK_FILENAME = ".heavy_stage.lock"
 
 RUNTIME_PROFILE_LIMITS: dict[str, dict[str, Any]] = {
     "4gb_safe": {
@@ -53,7 +61,7 @@ class InsufficientResourcesError(ResourceGovernorError):
 
 @dataclass(frozen=True)
 class ResourceSnapshot:
-    """Point-in-time host memory and disk capacity snapshot."""
+    """Point-in-time host memory, load, PSI, cgroup v2, and disk capacity snapshot."""
 
     total_ram_mib: float
     free_ram_mib: float
@@ -62,6 +70,16 @@ class ResourceSnapshot:
     free_disk_gib: float
     probed_path: str
     captured_at: str
+    load_1m: float | None = None
+    load_5m: float | None = None
+    cpu_count: int = 1
+    psi_cpu_some_avg10: float | None = None
+    psi_memory_some_avg10: float | None = None
+    psi_io_some_avg10: float | None = None
+    cgroup_memory_high_mib: float | None = None
+    cgroup_memory_current_mib: float | None = None
+    cgroup_swap_current_mib: float | None = None
+    cgroup_oom_kill_count: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -194,6 +212,136 @@ def _resolve_existing_dir(path: Path) -> Path:
     return candidate
 
 
+def _read_load_and_cpus() -> tuple[float | None, float | None, int]:
+    """Return (load_1m, load_5m, cpu_count) using os.getloadavg() and os.cpu_count()."""
+    cpus = max(1, int(os.cpu_count() or 1))
+    try:
+        load_1m, load_5m, _ = os.getloadavg()
+        return (round(float(load_1m), 3), round(float(load_5m), 3), cpus)
+    except (AttributeError, OSError):
+        return (None, None, cpus)
+
+
+def _read_single_psi_some_avg10(path: Path) -> float | None:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        if line.startswith("some "):
+            match = _PSI_AVG10_RE.search(line)
+            if match is not None:
+                return round(float(match.group(1)), 2)
+    return None
+
+
+def _read_psi_some_avg10(
+    pressure_dir: Path = _PROC_PRESSURE_DIR,
+) -> tuple[float | None, float | None, float | None]:
+    """Return Linux PSI `some avg10` values for (cpu, memory, io), or None when absent."""
+    pdir = Path(pressure_dir)
+    return (
+        _read_single_psi_some_avg10(pdir / "cpu"),
+        _read_single_psi_some_avg10(pdir / "memory"),
+        _read_single_psi_some_avg10(pdir / "io"),
+    )
+
+
+def _read_cgroup_int(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not raw or raw == "max" or not raw.isdigit():
+        return None
+    return int(raw)
+
+
+def _read_cgroup_oom_kills(path: Path) -> int | None:
+    try:
+        raw = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    for line in raw.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "oom_kill" and parts[1].isdigit():
+            return int(parts[1])
+    return None
+
+
+def _read_cgroup_v2_extra(
+    *,
+    proc_cgroup_path: Path = _PROC_CGROUP_PATH,
+    cgroup_root: Path = _CGROUP_V2_ROOT,
+) -> tuple[float | None, float | None, float | None, int | None]:
+    """Return (tightest_high_mib, current_mib, swap_current_mib, oom_kill_count) from cgroup v2."""
+    mib = float(1024 * 1024)
+    tightest_high: float | None = None
+    current_mib: float | None = None
+    swap_mib: float | None = None
+    oom_kills: int | None = None
+
+    for cg_dir in _resolve_cgroup_v2_dirs(proc_cgroup_path, cgroup_root):
+        high_bytes = _read_cgroup_int(cg_dir / "memory.high")
+        if high_bytes is not None and high_bytes > 0:
+            high_val = round(high_bytes / mib, 2)
+            tightest_high = high_val if tightest_high is None else min(tightest_high, high_val)
+        if current_mib is None:
+            cur_bytes = _read_cgroup_int(cg_dir / "memory.current")
+            if cur_bytes is not None:
+                current_mib = round(cur_bytes / mib, 2)
+        if swap_mib is None:
+            swap_bytes = _read_cgroup_int(cg_dir / "memory.swap.current")
+            if swap_bytes is not None:
+                swap_mib = round(swap_bytes / mib, 2)
+        if oom_kills is None:
+            oom_val = _read_cgroup_oom_kills(cg_dir / "memory.events")
+            if oom_val is not None:
+                oom_kills = oom_val
+
+    return (tightest_high, current_mib, swap_mib, oom_kills)
+
+
+def _acquire_flock(lock_path: Path, cancel_event: threading.Event | None = None) -> int:
+    """Acquire cancellation-safe exclusive cross-process flock on a permanent lockfile."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("flock acquisition cancelled")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except BlockingIOError:
+                if cancel_event is not None:
+                    cancel_event.wait(0.05)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    acquired = True
+            if acquired:
+                if cancel_event is not None and cancel_event.is_set():
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    acquired = False
+                    raise InterruptedError("flock acquisition cancelled")
+                return fd
+    except BaseException:
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        raise
+
+
+def _release_flock(fd: int) -> None:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
 def probe_resources(
     path: Path,
     *,
@@ -202,8 +350,9 @@ def probe_resources(
     cgroup_current_path: Path | None = None,
     proc_cgroup_path: Path = _PROC_CGROUP_PATH,
     cgroup_root: Path = _CGROUP_V2_ROOT,
+    pressure_dir: Path = _PROC_PRESSURE_DIR,
 ) -> ResourceSnapshot:
-    """Probe free/total RAM (clamped by cgroup v2 ceiling if active) and disk usage."""
+    """Probe RAM (cgroup v2 clamped), loadavg, Linux PSI, cgroup metrics, and disk usage."""
     total_ram_mib, free_ram_mib = _read_proc_meminfo(meminfo_path)
     cg_mem = _read_cgroup_v2_memory(
         cgroup_max_path,
@@ -215,6 +364,12 @@ def probe_resources(
         cg_limit_mib, cg_avail_mib = cg_mem
         total_ram_mib = min(total_ram_mib, cg_limit_mib)
         free_ram_mib = min(free_ram_mib, cg_avail_mib)
+    cg_high_mib, cg_current_mib, cg_swap_mib, cg_oom_kills = _read_cgroup_v2_extra(
+        proc_cgroup_path=proc_cgroup_path,
+        cgroup_root=cgroup_root,
+    )
+    load_1m, load_5m, cpu_count = _read_load_and_cpus()
+    psi_cpu, psi_mem, psi_io = _read_psi_some_avg10(pressure_dir)
     disk_target = _resolve_existing_dir(path)
     usage = shutil.disk_usage(disk_target)
 
@@ -227,6 +382,16 @@ def probe_resources(
         free_disk_gib=round(usage.free / gib, 4),
         probed_path=str(disk_target),
         captured_at=utc_now_iso(),
+        load_1m=load_1m,
+        load_5m=load_5m,
+        cpu_count=cpu_count,
+        psi_cpu_some_avg10=psi_cpu,
+        psi_memory_some_avg10=psi_mem,
+        psi_io_some_avg10=psi_io,
+        cgroup_memory_high_mib=cg_high_mib,
+        cgroup_memory_current_mib=cg_current_mib,
+        cgroup_swap_current_mib=cg_swap_mib,
+        cgroup_oom_kill_count=cg_oom_kills,
     )
 
 
@@ -243,7 +408,11 @@ class ResourceGovernor:
         self.settings = settings
         self.db = db
         self._snapshot_provider = snapshot_provider or probe_resources
-        self._heavy_semaphore = asyncio.Semaphore(1)
+        max_conc = max(
+            1,
+            int(RUNTIME_PROFILE_LIMITS[self.settings.runtime_profile]["max_heavy_concurrency"]),
+        )
+        self._heavy_semaphore = asyncio.Semaphore(max_conc)
         self._evictable_caches: dict[str, Callable[[], None]] = {}
         self._active_stage: str | None = None
 
@@ -254,6 +423,7 @@ class ResourceGovernor:
         base["min_free_ram_mib"] = self.settings.min_free_ram_mib
         base["min_free_disk_gib"] = self.settings.min_free_disk_gib
         base["birefnet_min_free_ram_gib"] = self.settings.birefnet_min_free_ram_gib
+        base["max_psi_memory_avg10"] = self.settings.max_psi_memory_avg10
         return base
 
     @property
@@ -289,9 +459,18 @@ class ResourceGovernor:
         probe_path: Path | None = None,
         snapshot_provider: Callable[[Path], ResourceSnapshot] | None = None,
     ) -> AsyncGenerator[ResourceSnapshot]:
-        """Serialize heavy pipeline stages, evict warm caches, and enforce RAM/disk gates."""
+        """Serialize heavy stages across tasks & processes, evict warm caches, and gate RAM/PSI."""
         await self._heavy_semaphore.acquire()
+        lock_fd: int | None = None
+        cancel_ev = threading.Event()
         try:
+            lock_path = self.settings.resolved_data_dir() / _HEAVY_LOCK_FILENAME
+            try:
+                lock_fd = await asyncio.to_thread(_acquire_flock, lock_path, cancel_ev)
+            except BaseException:
+                cancel_ev.set()
+                raise
+
             # Auto-evict warm caches (e.g. tiny-ava-v2) BEFORE probing RAM and running heavy stage
             self.evict_warm_caches()
 
@@ -311,6 +490,16 @@ class ResourceGovernor:
                     f"< required {self.settings.min_free_ram_mib} MiB"
                 )
 
+            if (
+                snapshot.psi_memory_some_avg10 is not None
+                and snapshot.psi_memory_some_avg10 > self.settings.max_psi_memory_avg10
+            ):
+                raise InsufficientResourcesError(
+                    f"Stage '{stage_name}' blocked: PSI memory avg10 "
+                    f"{snapshot.psi_memory_some_avg10:.2f} > limit "
+                    f"{self.settings.max_psi_memory_avg10:.2f}"
+                )
+
             if "birefnet" in stage_name.lower() and not self.can_run_birefnet(snapshot):
                 raise InsufficientResourcesError(
                     f"Stage '{stage_name}' blocked: free RAM {snapshot.free_ram_gib:.2f} GiB "
@@ -321,4 +510,6 @@ class ResourceGovernor:
             yield snapshot
         finally:
             self._active_stage = None
+            if lock_fd is not None:
+                _release_flock(lock_fd)
             self._heavy_semaphore.release()

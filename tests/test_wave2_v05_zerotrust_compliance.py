@@ -140,8 +140,9 @@ def test_dual_unit_systemd_hardening_invariants() -> None:
     assert render["PrivateDevices"] == ["yes"]
     assert render["CapabilityBoundingSet"] == [""]
     assert render["AmbientCapabilities"] == [""]
-    assert render["MemoryHigh"] == ["2.6G"]
-    assert render["MemoryMax"] == ["3.2G"]
+    assert "PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe" in render.get("Environment", [])
+    assert render["MemoryHigh"] == ["1.9G"]
+    assert render["MemoryMax"] == ["2.3G"]
     assert render["TimeoutStartSec"] == ["900s"]
     assert render["TasksMax"] == ["256"]
     assert render["RestrictAddressFamilies"] == ["AF_UNIX AF_INET AF_INET6 AF_NETLINK"]

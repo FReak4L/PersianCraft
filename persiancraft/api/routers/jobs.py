@@ -130,10 +130,9 @@ async def stream_job_events(
     _op: OperatorDep,
 ) -> StreamingResponse:
     """Stream redacted JSON Server-Sent Events (SSE) for a job ID."""
-    events = runner.get_job_events(job_id)
-    if not events:
-        step_rows = await asyncio.to_thread(container.db.get_job_steps, job_id)
-        events = [
+    def _load_db_step_events() -> list[dict[str, Any]]:
+        step_rows = container.db.get_job_steps(job_id)
+        return [
             redact_value(
                 {
                     "job_id": job_id,
@@ -146,9 +145,15 @@ async def stream_job_events(
             for row in step_rows
         ]
 
+    events = runner.get_job_events(job_id)
+    already_redacted = False
+    if not events:
+        events = await asyncio.to_thread(_load_db_step_events)
+        already_redacted = True
+
     async def _event_stream() -> AsyncIterator[str]:
         for idx, event in enumerate(events, start=1):
-            safe_event = redact_value(event)
+            safe_event = event if already_redacted else redact_value(event)
             event_name = (
                 redact_secrets(str(safe_event.get("event", "message")))
                 .replace("\r", " ")

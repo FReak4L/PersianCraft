@@ -729,6 +729,50 @@ def build_semantic_audio_blocks(
     return blocks
 
 
+def compute_tts_block_char_budgets(
+    spec: ProjectSpecV1,
+    *,
+    max_body_beats_per_block: int = 3,
+    hybrid_hook_body: bool = True,
+) -> list[tuple[str, int]]:
+    """Return authoritative per-request billable TTS char counts matching `ledger.reserve()`.
+
+    Covers all semantic main audio blocks (sorted by `beat.index`) plus every non-empty
+    `hook_variants[i]` block using the exact same normalization as `prepare_billable_audio_blocks`.
+    """
+    raw_blocks = build_semantic_audio_blocks(
+        spec,
+        max_body_beats_per_block=max_body_beats_per_block,
+        hybrid_hook_body=hybrid_hook_body,
+    )
+    voice_provider = spec.audio_config.voice_provider
+    billable_blocks = prepare_billable_audio_blocks(
+        raw_blocks,
+        voice_provider=voice_provider,
+    )
+    budgets: list[tuple[str, int]] = [
+        (f"block[{blk.block_index}]", len(blk.combined_tts_text)) for blk in billable_blocks
+    ]
+
+    hook_model_id = resolve_hybrid_block_model_id(
+        spec.audio_config.model_id,
+        is_hook_block=True,
+        hybrid_hook_body=hybrid_hook_body,
+    )
+    for v_idx, variant in enumerate(spec.hook_variants):
+        if not variant:
+            continue
+        ordered_variant = sorted(variant, key=lambda b: b.index)
+        combined_text = _normalize_block_text(ordered_variant)
+        billable_text = resolve_billable_tts_text(
+            combined_text,
+            hook_model_id,
+            voice_provider=voice_provider,
+        )
+        budgets.append((f"hook_variant[{v_idx}]", len(billable_text)))
+    return budgets
+
+
 def _compute_legacy_flac_block_key(
     *,
     text_norm: str,
@@ -1120,10 +1164,11 @@ class ContentAddressableStore:
         """Return True iff key is tracked in media_blobs and its audio file exists on disk."""
         if not key or not _SAFE_KEY_RE.match(key):
             return False
-        blob = self.db.get_media_blob(key)
-        if blob is None:
-            return False
-        return Path(blob["path"]).is_file()
+        with self._cas_lock(exclusive=False):
+            blob = self.db.get_media_blob(key)
+            if blob is None:
+                return False
+            return Path(blob["path"]).is_file()
 
     def get_entry(self, key: str) -> dict[str, Any] | None:
         """Retrieve stored audio path, alignment, and metadata under LOCK_SH, touching last_used."""
@@ -1237,7 +1282,7 @@ class ContentAddressableStore:
             meta_payload, sort_keys=True, ensure_ascii=False, indent=2
         ).encode("utf-8")
 
-        with self._cas_lock(exclusive=False):
+        with self._cas_lock(exclusive=True):
             for target_path, payload in (
                 (audio_path, payload_bytes),
                 (align_path, align_bytes),
@@ -1268,8 +1313,8 @@ class ContentAddressableStore:
         }
 
     def set_pinned(self, key: str, pinned: bool) -> bool:
-        """Toggle pinned status on an existing CAS blob."""
-        with self.db.transaction(immediate=True) as conn:
+        """Toggle pinned status on an existing CAS blob under exclusive CAS lock."""
+        with self._cas_lock(exclusive=True), self.db.transaction(immediate=True) as conn:
             cur = conn.execute(
                 "UPDATE media_blobs SET pinned = ? WHERE sha256 = ?",
                 (1 if pinned else 0, key),

@@ -8,8 +8,8 @@ PersianCraft Studio supports photorealistic 3D product renders, turntables, and 
 
 PersianCraft targets a hardened **CPU-only 4–6 GiB VPS** with a strict dual-unit `systemd` boundary:
 
-- **Isolated Offline Render Unit (`deploy/persiancraft-render@.service`):** Enforces `PrivateNetwork=yes`, `MemoryMax=3.2G` (`MemoryHigh=2.6G`, `OOMPolicy=stop`), `PrivateDevices=yes`, and zero credentials (`InaccessiblePaths=-/opt/persiancraft/.env`). The render unit has no outbound LAN, WAN, or Tailscale socket.
-- **Credential-Holding API Unit (`deploy/persiancraft-api.service`):** Enforces `MemoryMax=1.6G` and `InaccessiblePaths=-/usr/bin/chromium -/usr/bin/chromium-browser -/usr/bin/google-chrome -/usr/bin/ffmpeg` so rendering processes never share memory with encrypted ElevenLabs/session secrets.
+- **Isolated Offline Render Unit (`deploy/persiancraft-render@.service`):** Enforces `PrivateNetwork=yes`, 4 GiB safe defaults `MemoryMax=2.3G` (`MemoryHigh=1.9G`, `OOMPolicy=stop`; upgradeable via `6gb_studio` systemd drop-in to `MemoryMax=3.2G` / `MemoryHigh=2.6G`), `PrivateDevices=yes`, and zero credentials (`InaccessiblePaths=-/opt/persiancraft/.env`). The render unit has no outbound LAN, WAN, or Tailscale socket.
+- **Credential-Holding API Unit (`deploy/persiancraft-api.service`):** Enforces 4 GiB safe defaults `MemoryMax=950M` (`MemoryHigh=700M`; `6gb_studio` drop-in `MemoryMax=1.6G`, combined 4 GiB ceiling `3.25G`) and `InaccessiblePaths=-/usr/bin/chromium -/usr/bin/chromium-browser -/usr/bin/google-chrome -/usr/bin/ffmpeg` so rendering processes never share memory with encrypted ElevenLabs/session secrets.
 - **SSRF Guard (`persiancraft/core/security.py`):** `ssrf_safe_fetch` blocks loopback, link-local, RFC 1918 private LAN, and CGNAT/Tailscale addresses during runtime.
 
 **Architectural Consequence:**
@@ -35,7 +35,7 @@ flowchart LR
 
   subgraph VPS["Hardened CPU VPS (persiancraft-render@.service)"]
     ALLOW["cdp_pipe.mjs assetAllowlist (/assets/<key> inside ASSETS_ROOT)"] --> SCENES["10 Pure-ESM Scenes (product_showcase / depth_cutout / comic_drama / photo_kenburns)"]
-    SCENES --> FFM["PrivateNetwork=yes | MemoryMax=3.2G | Chrome CDP -> FFmpeg x264 MP4"]
+    SCENES --> FFM["PrivateNetwork=yes | MemoryMax=2.3G (3.2G 6gb drop-in) | Chrome CDP -> FFmpeg x264 MP4"]
   end
 
   PLATE -.->|"Manual / SCP / Brand Pack .zip (Zero Render-Time RPC)"| HASH
@@ -82,7 +82,7 @@ Every dependency or external tool paired with PersianCraft must be commercially 
   - Enable **Render Properties -> Film -> Transparent** (`scene.render.film_transparent = True`).
   - Export transparent `.png` plates with **Straight (Unassociated) Alpha** (`PNG` RGBA 8-bit in Blender writes straight alpha automatically). Browser DOM `<img>` / CSS `drop-shadow()` compositing in `depth_cutout` and `product_showcase` expects straight alpha; premultiplied alpha produces dark outline halos on soft edges.
   - Use opaque/premultiplied renders **only** when the 3D background is already flattened into the plate (for example, a full-bleed `photo_kenburns` or `comic_drama` panel).
-- **Avoid Oversized Textures:** Cap plates to `<= 4096x4096` and `<= 25 MiB` (matches `MAX_IMAGE_DIMENSION = 4096` and `MAX_INPUT_IMAGE_BYTES = 25 MiB` in `persiancraft/workers/onnx_matting.py`). For `1080x1920` / `1920x1080` delivery, rendering subject plates at `1600–2160 px` on the long edge gives crisp supersampling while keeping Chromium decode RAM well under `MemoryMax=3.2G`.
+- **Avoid Oversized Textures:** Cap plates to `<= 4096x4096` and `<= 25 MiB` (matches `MAX_IMAGE_DIMENSION = 4096` and `MAX_INPUT_IMAGE_BYTES = 25 MiB` in `persiancraft/workers/onnx_matting.py`). For `1080x1920` / `1920x1080` delivery, rendering subject plates at `1600–2160 px` on the long edge gives crisp supersampling while keeping Chromium decode RAM well under `MemoryMax=2.3G` (`3.2G` on `6gb_studio`).
 
 ### 4.3 Multi-Aspect Safe-Zone Framing (`config/safe_zones.json`)
 

@@ -610,7 +610,7 @@ async def test_render_multi_aspect_surfaces_media_qa_verdict(
     monkeypatch.setattr(toolset.runner, "run", _fake_run)
     try:
         out = await toolset.render_multi_aspect(
-            "p1", aspect_ratios=["9:16"], dry_run=False, execute_render=True, hero_approved=True
+            "p1", aspect_ratios=["9:16"], dry_run=False, execute_render=True
         )
         assert out["ok"] is True
         assert out["runs"][0]["media_qa_verdict"] == "PASS"
@@ -764,7 +764,6 @@ async def test_runner_checkpoints_media_qa_pass_and_unverified_and_multi_aspect_
             aspect_ratios=["9:16", "16:9"],
             dry_run=False,
             execute_render=True,
-            hero_approved=True,
         )
         assert multi_err["ok"] is False
         assert multi_err["error"]["details"]["credits_spent"] == 59

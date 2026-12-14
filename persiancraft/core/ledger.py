@@ -186,10 +186,23 @@ class CreditLedger:
     def _maybe_reconcile_stale(self) -> int:
         now_mono = time.monotonic()
         with self._reconcile_lock:
+            if getattr(self, "_reconcile_in_progress", False):
+                return 0
             if (now_mono - self._last_reconcile_mono) < self._reconcile_interval_seconds:
                 return 0
-            self._last_reconcile_mono = now_mono
-        return self.reconcile_stale_reservations() + self.reconcile_unknown_outcomes()
+            self._reconcile_in_progress = True
+        try:
+            reconciled = (
+                self.reconcile_stale_reservations() + self.reconcile_unknown_outcomes()
+            )
+        except BaseException:
+            with self._reconcile_lock:
+                self._reconcile_in_progress = False
+            raise
+        with self._reconcile_lock:
+            self._last_reconcile_mono = time.monotonic()
+            self._reconcile_in_progress = False
+        return reconciled
 
     def set_kill_switch(self, enabled: bool) -> None:
         """Persist instant synthesis kill-switch state in system_flags + audit log."""
@@ -266,9 +279,11 @@ class CreditLedger:
         self,
         *,
         spend_category: Literal["audio_llm", "video_gen", "all"] = "audio_llm",
+        reconcile: bool = False,
     ) -> int:
         """Return total credits COMMITTED/RESERVED/UNKNOWN_OUTCOME within the rolling 24h window."""
-        self._maybe_reconcile_stale()
+        if reconcile:
+            self._maybe_reconcile_stale()
         with self.db.read_connection() as conn:
             return self._daily_spent_or_reserved_on_conn(conn, spend_category=spend_category)
 
@@ -292,9 +307,11 @@ class CreditLedger:
         project_id: str,
         *,
         spend_category: Literal["audio_llm", "video_gen", "all"] = "audio_llm",
+        reconcile: bool = False,
     ) -> int:
         """Return total project credits for a spend category."""
-        self._maybe_reconcile_stale()
+        if reconcile:
+            self._maybe_reconcile_stale()
         with self.db.read_connection() as conn:
             return self._project_spent_or_reserved_on_conn(
                 conn,
@@ -1115,7 +1132,6 @@ class CreditLedger:
         if video_gen_stale_ttl_s < 0:
             raise ValueError("video_gen_stale_ttl_s must be >= 0")
         with self._reconcile_lock:
-            self._last_reconcile_mono = time.monotonic()
             excluded = set(self._active_job_ids)
         if exclude_job_ids:
             excluded.update(exclude_job_ids)
@@ -1244,6 +1260,8 @@ class CreditLedger:
                     (now_iso, res_id),
                 )
                 transitioned += int(cur.rowcount)
+        with self._reconcile_lock:
+            self._last_reconcile_mono = time.monotonic()
         return transitioned
 
     def reconcile_unknown_outcomes(

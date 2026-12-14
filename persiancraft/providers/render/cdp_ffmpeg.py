@@ -28,6 +28,7 @@ from persiancraft.core.domain import (
     PluginKind,
     PluginManifest,
 )
+from persiancraft.core.governor import RUNTIME_PROFILE_LIMITS
 from persiancraft.core.security import redact_secrets
 from persiancraft.core.settings import Settings
 from persiancraft.providers.media.adapters import UserUploadMediaProvider
@@ -2672,16 +2673,28 @@ class Chrome158CdpFfmpegBackend:
         }
 
     def _load_profile(self, profile: str) -> dict[str, Any]:
+        resolved: dict[str, Any] | None = None
         cfg_path = self._settings.resolved_config_dir() / "runtime_profiles.json"
         if cfg_path.is_file():
             try:
                 raw = json.loads(cfg_path.read_text(encoding="utf-8"))
                 profiles = raw.get("profiles", raw)
                 if isinstance(profiles, dict) and isinstance(profiles.get(profile), dict):
-                    return profiles[profile]
+                    resolved = dict(profiles[profile])
             except (OSError, ValueError):
                 pass
-        return _DEFAULT_PROFILES.get(profile, _DEFAULT_PROFILES["6gb_studio"])
+        if resolved is None:
+            resolved = dict(_DEFAULT_PROFILES.get(profile, _DEFAULT_PROFILES["6gb_studio"]))
+        gov_limits = RUNTIME_PROFILE_LIMITS.get(profile)
+        if gov_limits is not None:
+            max_threads = int(gov_limits["ffmpeg_threads"])
+            raw_threads = resolved.get("x264_threads", max_threads)
+            try:
+                parsed_threads = int(raw_threads)
+            except (TypeError, ValueError):
+                parsed_threads = max_threads
+            resolved["x264_threads"] = max(1, min(parsed_threads, max_threads))
+        return resolved
 
     def build_ffmpeg_args(
         self,

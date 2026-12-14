@@ -5452,7 +5452,6 @@ async def test_pr47_r3_b_runner_and_mcp_regressions(
             aspect_ratios=["9:16"],
             dry_run=False,
             execute_render=False,
-            hero_approved=True,
             expected_max_credits=500,
         )
         assert multi_err_a["ok"] is False
@@ -5559,7 +5558,6 @@ async def test_pr47_r3_b_runner_and_mcp_regressions(
             aspect_ratios=["9:16"],
             dry_run=False,
             execute_render=False,
-            hero_approved=True,
             expected_max_credits=500,
         )
         assert multi_err_b["ok"] is False
