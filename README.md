@@ -1,43 +1,75 @@
-# PersianCraft Studio (`v2.1.0`)
+# PersianCraft Studio (`v2.2.0`)
 
-**PersianCraft Studio** is a standalone, modular, Persian-first multi-aspect video studio engine (`9:16`, `16:9`, `1:1`, `4:5`) built to run reliably on a hardened **4–6 GiB CPU-only VPS** (`<70 MiB` idle control plane, **7 core runtime Python dependencies**, **0 npm runtime dependencies**).
+[![Release](https://img.shields.io/badge/release-v2.2.0-blue)](https://github.com/FReak4L/PersianCraft/releases/tag/persiancraft-studio-v2.2.0)
+[![Python](https://img.shields.io/badge/python-%3E%3D3.12-3776AB)](pyproject.toml)
+[![Core Deps](https://img.shields.io/badge/core%20deps-7%20Python%20%7C%200%20npm-2ea44f)](pyproject.toml)
+[![Claude Code](https://img.shields.io/badge/Claude%20Ecosystem-CLAUDE.md%20%7C%2011--Tool%20MCP%20%7C%20Skills-7C3AED)](docs/CLAUDE_ECOSYSTEM.md)
 
-`v2.1.0` builds on the `v1.0` Zero-Trust core and `v2.0` studio engine with a single unified Chrome CDP stage, **10 pure-ESM scene plugins**, **9 `ThemePackV2` niches** (W3C DTCG), **6 declarative Genre Capsules**, lossless **`VIDEO.md`** authoring, a **`BEFORE_TTS_SPEND` 1-Hero-Shot Approval Gate**, an optional **10-tool `persiancraft-mcp`** server (`fastmcp>=4.2.9,<5.0.0`), multi-platform **YouTube / Reels / TikTok / Aparat / Telegram** publish-sheet export + structured timeline summaries, isolated still-only CPU ONNX matting, Zero-Trust portable **Brand Pack `.zip`** bundles, a Mobbin-informed Web Studio, and an offline GPU 3D asset lane.
+**PersianCraft Studio** is a standalone, modular, Persian-first multi-aspect video studio engine (`9:16`, `16:9`, `1:1`, `4:5`) engineered to run reliably on a hardened **4–6 GiB CPU-only VPS** (`<70 MiB` idle control plane, **7 core runtime Python dependencies**, **0 npm runtime dependencies**, **$0.00 offline TDD**).
+
+Built natively for both human creators and the **Claude Code / MCP agentic ecosystem** ([`CLAUDE.md`](CLAUDE.md), [`AGENTS.md`](AGENTS.md), [`TIERS.md`](TIERS.md), [`.claude/skills/persiancraft-architect/`](.claude/skills/persiancraft-architect/SKILL.md), and an optional **11-tool `persiancraft-mcp`** server via `fastmcp>=4.2.9,<5.0.0`), `v2.2.0` delivers:
+
+- **Zero-Chrome `video_plate` + RTL `libass` rendering**, a unified **Chrome CDP stage** with **10 pure-ESM scene plugins**, an opt-in **Skia `pictex_pill`** single-`image2pipe` caption renderer, and **Hybrid Pattern A/B** closed-GOP assembly.
+- **27 hot-swappable plugins** across **9 `@runtime_checkable` `PluginKind` protocols** + an **8-event `HookBus`**, including a **5-provider cost-per-second VideoGen router** (`blender_local`, `wavespeed`, `fal`, `higgsfield`, `runpod_comfy` + `$0.003` FLUX Schnell I2V arbitrage).
+- **Persian-first linguistics & audio:** dual-track beats (`display_text` + `tts_text`), 4 Kurdish/Urdu look-alike & closed-class ZWNJ normalization, optional ONNX Ezafe prediction, **5 Persian tone presets**, ElevenLabs `eleven_v4_turbo`/`eleven_v4` + offline local fallbacks (`PiperFarsiProvider`, `TinyAvaPreviewProvider`, `HumanDeepFilterProvider`, `FasterWhisperStableTsAligner`, `mms_q8_onnx`, SQLite FTS5 `SfxVault`, 2-pass `-14 LUFS` stereo mastering).
+- **Zero-Waste Financial & Quality Gates:** **`BEFORE_TTS_SPEND` 1-Hero-Shot Approval Gate** (`3x2` contact sheet), Block-Level Audio CAS (1 synthesis serves all 4 aspects at `0` extra TTS credits), byte-hashed Video CAS with `@character` sheets, 17+23-rule `ProjectLinter`, **Gate 4 SHA-256 tamper-evident `qa_receipt.json`**, and **22 deterministic Persian golden evals**.
 
 ---
 
-## Architecture Overview (`v2.1.0`)
+## Architecture Overview (`v2.2.0`)
 
 ```mermaid
 flowchart TD
-  IN["VIDEO.md / 6 Genre Capsules / Web Studio / persiancraft-mcp (10 tools)"] --> DIR["PluginKind.DIRECTOR: MarkdownVideoDirector -> ProjectSpecV1"]
-  DIR --> LINT["17-Rule ProjectLinter: Format-Aware Caps + RTL Hygiene + TASL"]
+  IN["VIDEO.md / 6 Genre Capsules / Web Studio / persiancraft-mcp (11 tools) / 43-Route API"] --> DIR["PluginKind.DIRECTOR: MarkdownVideoDirector -> ProjectSpecV1 (+ @character)"]
+  DIR --> LINT["17+23-Rule ProjectLinter: RTL Hygiene + Kurdish/Urdu/ZWNJ + Safe Zones + TASL"]
   LINT --> HERO["BEFORE_TTS_SPEND 1-Hero-Shot Gate: cdp_pipe.mjs --contact-sheet 3x2 (0 Credits)"]
-  HERO -->|"HTTP 412 until SQLite BEGIN IMMEDIATE digest approval"| TTS["ElevenLabs v4 / v4_turbo + Local Fallbacks + Audio CAS (1 Synthesis = 4 Aspects)"]
-  TTS --> STAGE["Unified Chrome CDP Stage (0 npm deps): 10 Pure-ESM Scenes + 9 ThemePackV2 + @container"]
-  STAGE --> FFM["Diskless image2pipe -> FFmpeg x264 (0.5s Closed GOP) + 2-Pass -14 LUFS MP4"]
-  FFM --> EXP["PluginKind.EXPORT: Shorts/16:9 + Reels + TikTok + Aparat + Telegram + Timeline Summary"]
+  HERO -->|"HTTP 412 until SQLite BEGIN IMMEDIATE digest approval"| TTS["ElevenLabs v4/v4_turbo + Piper/TinyAva/Mic + Audio CAS (1 Synthesis = 4 Aspects)"]
+  TTS --> VGEN["5-Provider Cost/s VideoGen Router (Wavespeed/Fal/Higgsfield/RunPod/Blender) + Video CAS"]
+  VGEN --> STAGE["3 Render Paths: Zero-Chrome video_plate+ASS | Chrome CDP (10 ESM Scenes, 9 DTCG Themes) | Opt-in Skia pictex_pill"]
+  STAGE --> FFM["Single-Pass Rec. 709 libx264 (0.5s Closed GOP) + 2-Pass -14 LUFS Stereo + FTS5 SfxVault"]
+  FFM --> QA["Gate 4 Media QA -> SHA-256 qa_receipt.json (video_ready: true)"]
+  QA --> EXP["PluginKind.EXPORT: MultiPlatformExportProvider (YT Shorts/16:9, Reels, TikTok, Aparat, Telegram, C2PA >= 2.1)"]
   BLENDER["Offline GPU Workstation: EL4CTEO/rust-blender-mcp (Apache-2.0)"] -.->|"Pre-rendered PNG/WebP/MP4 -> CAS (Zero Render-Time RPC)"| STAGE
 ```
 
 ---
 
-## Core `v2.1.0` Capabilities
+## Documentation Map (Progressive Disclosure)
+
+Every fact has **one canonical owner** across the repository so humans and AI agents load only what they need (see [`docs/INDEX.md`](docs/INDEX.md)):
+
+| Audience / Need | Canonical Document |
+|---|---|
+| **Master Index & Governance** | [docs/INDEX.md](docs/INDEX.md) — Diátaxis map, Living Docs roles, CI contract tests |
+| **Claude Code Root Guide** | [CLAUDE.md](CLAUDE.md) — Exact commands, mental model, invariants, context pointers |
+| **Agent Golden Path & Tiers** | [AGENTS.md](AGENTS.md) · [TIERS.md](TIERS.md) · [persiancraft/agent_docs/agent_workflow.md](persiancraft/agent_docs/agent_workflow.md) · [persiancraft/agent_docs/video_md.md](persiancraft/agent_docs/video_md.md) |
+| **Claude & 11-Tool MCP Guide** | [docs/CLAUDE_ECOSYSTEM.md](docs/CLAUDE_ECOSYSTEM.md) — `.mcp.json`, all 11 tools, 3 resources, error hints, `.claude/skills/persiancraft-architect/` |
+| **Deep System Architecture** | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · [docs/c4/c4-architecture.md](docs/c4/c4-architecture.md) · [GLOSSARY.md](GLOSSARY.md) |
+| **Exhaustive Capabilities Catalog** | [docs/CAPABILITIES_CATALOG.md](docs/CAPABILITIES_CATALOG.md) — Every subsystem, 27 plugins, NLP, VideoGen, Tier-2 opt-ins, Taste Profiler |
+| **CLI & REST API Reference** | [docs/CLI_AND_API_REFERENCE.md](docs/CLI_AND_API_REFERENCE.md) — All 9 CLI commands/flags/exit codes & all 43 FastAPI endpoints |
+| **Security, QA, Env Vars & Ops** | [docs/SECURITY_QA_AND_OPERATIONS.md](docs/SECURITY_QA_AND_OPERATIONS.md) · [SECURITY.md](SECURITY.md) — 17+23 lint rules, Gate 4 QA, 22 evals, 38 env vars |
+| **Offline GPU 3D Blender Lane** | [docs/OFFLINE_3D_BLENDER_WORKFLOW.md](docs/OFFLINE_3D_BLENDER_WORKFLOW.md) — Zero Blender on VPS; GPU workstation -> CAS ingest |
+| **Architecture Decision Records** | [ADR-001](docs/adr/ADR-001-dual-elevenlabs-protocol.md) · [ADR-002](docs/adr/ADR-002-persian-v4-and-v4-turbo.md) · [ADR-003](docs/adr/ADR-003-block-cas-and-hook-ab.md) · [ADR-004](docs/adr/ADR-004-pcm24k-zero-drift-and-aac-editlist.md) · [ADR-005](docs/adr/ADR-005-loadcredential-and-credit-governor.md) · [ADR-006](docs/adr/ADR-006-composable-overlay-and-ad-engine.md) |
+| **Deployment & Config Templates** | [.env.example](.env.example) · [deploy/persiancraft-api.service](deploy/persiancraft-api.service) · [deploy/persiancraft-render@.service](deploy/persiancraft-render@.service) · [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet) · [.agents/mcp_config.json.example](.agents/mcp_config.json.example) |
+
+---
+
+## Core `v2.2.0` Capabilities
 
 ### 1. Multi-Aspect Rendering from 1 Voice Synthesis
 
-One ElevenLabs synthesis populates Block-Level Audio CAS, letting you render all **4 aspect ratios** with **0 extra TTS credits** on aspects 2–4:
+One synthesis populates Block-Level Audio CAS (with Block 0 Hook isolated from Body blocks), letting you render all **4 aspect ratios** with **0 extra TTS credits** on aspects 2–4:
 
-| Aspect Ratio | Canvas (`W x H`) | Default Safe-Zone Profile | Primary Destinations |
+| Aspect Ratio | Canvas (`W x H`) | Safe-Zone Profiles (`config/safe_zones.json`) | Primary Destinations |
 | :--- | :--- | :--- | :--- |
-| **`9:16`** | `1080x1920` | `universal` (`youtube_shorts`, `instagram_reels`, `tiktok`, `triple_safe`) | YouTube Shorts, Instagram Reels, TikTok |
+| **`9:16`** | `1080x1920` | `universal`, `youtube_shorts`, `instagram_reels`, `tiktok`, `triple_safe` | YouTube Shorts, Instagram Reels, TikTok |
 | **`16:9`** | `1920x1080` | `youtube_16x9`, `aparat_16x9` | YouTube Long-Form, **Aparat** |
 | **`1:1`** | `1080x1080` | `square_1x1` | **Telegram Channel**, Square Feed |
 | **`4:5`** | `1080x1350` | `instagram_feed_4x5` | Instagram Feed, Product Showcases |
 
 ### 2. 10 Pure-ESM Scene Plugins (`renderer/scenes/`, 0 npm deps)
 
-All scenes run inside the single seekable Chrome CDP stage (`__PERSIANCRAFT_SEEK__`) with pure-ESM spring transitions (`spring.mjs`) and Persian cursive-safe RTL animation (word/grapheme/transform/opacity/stroke only — never per-character opacity splits):
+All scenes run deterministically via `__PERSIANCRAFT_SEEK__` with pure-ESM physics (`spring.mjs`, `eye_fsm.mjs`, `ik2bone.mjs`) and Persian cursive-safe RTL animation (word/grapheme/transform/opacity/stroke only — never per-character opacity splits):
 
 | Scene Plugin | Best For | Visual Mechanism |
 | :--- | :--- | :--- |
@@ -52,9 +84,9 @@ All scenes run inside the single seekable Chrome CDP stage (`__PERSIANCRAFT_SEEK
 | `comic_drama` | Illustrated storytelling | Multi-panel framed ink artwork with dramatic speech beats |
 | `product_showcase` | E-commerce & launch reels | Hero product plate, spec badges, and Persian pricing card |
 
-### 3. 9 `ThemePackV2` Niches & 6 Declarative Genre Capsules
+### 3. 9 W3C DTCG `ThemePackV2` Niches & 6 Declarative Genre Capsules
 
-`persiancraft/core/themes.py` validates W3C DTCG v2.0 packs and automatically upcasts v1.0 packs into strict `--sc-*` CSS custom properties with CSS-injection guards.
+`persiancraft/core/themes.py` validates W3C DTCG v2.0 style packs and auto-upcasts v1.0 packs into sanitized `--sc-*` CSS custom properties with CSS-injection guards.
 
 - **9 Style Packs (`config/style_packs/*.json`):** `blueprint_puppet`, `cutaway`, `cutaway_studio`, `editorial_noir_gold`, `fintech_terminal`, `manhwa_ink_comic`, `retro_desk`, `swiss_minimal_paper`, `terminal_obsidian`.
 - **6 Genre Capsules (`config/genre_capsules/*.json`):**
@@ -70,34 +102,37 @@ All scenes run inside the single seekable Chrome CDP stage (`__PERSIANCRAFT_SEEK
 
 - **Lossless `VIDEO.md` Director (`MarkdownVideoDirector`):** Round-trips human- and agent-readable Markdown frontmatter + `## Beat` sections directly to and from canonical `ProjectSpecV1` without PyYAML.
 
-### 4. Zero-Waste Approval Gate, Export, Matting, Brand Packs & Web Studio
+### 4. End-to-End Studio Subsystems & Opt-In Tier-2 Modules
 
-| Subsystem | Verified `v2.1.0` Implementation |
+| Subsystem | Verified `v2.2.0` Implementation |
 | :--- | :--- |
-| **1-Hero-Shot Approval Gate** | When enabled via `PipelineRunOptions(require_hero_approval=True)`, `spec.extensions["require_hero_approval"] = True` (default on all 6 Genre Capsules), or a `HookEvent.BEFORE_TTS_SPEND` subscriber, the gate blocks live cloud synthesis with HTTP `412` (`hero_approval_required`, `0` credits spent) until a `3x2` contact sheet is approved and bound to the project revision digest via atomic SQLite `BEGIN IMMEDIATE`. Projects that leave `require_hero_approval` disabled proceed directly to synthesis without HTTP `412`. |
-| **Multi-Platform & Iranian Export** | `MultiPlatformExportProvider` emits publish sheets and disclosure checklists for YouTube Shorts (`youtube_shorts`), Instagram Reels (`instagram_reels`), TikTok (`tiktok`), **Aparat** (`aparat`), and **Telegram Channel** (`telegram_channel`, 1024-char ZWNJ-safe caption), and `export_nle_and_platforms` returns those platform publish sheets alongside a structured timeline summary (`fps`, `width`, `height`, `beat_count`, `layer_count`). |
-| **Isolated Still-Only ONNX Matting** | `persiancraft/workers/onnx_matting.py` + `CommercialMattingProvider` run commercial-safe **`modnet`** (Apache-2.0, `4gb_safe`) and **`birefnet-general-lite`** (MIT, `6gb_studio`) strictly on still/keyframe images (`<= 4096x4096`, `<= 25 MiB`) with `enable_cpu_mem_arena=False`, CWE-367 `dir_fd` path hardening, CAS caching by `(image_sha256, model_id)`, and explicit block on non-commercial `bria-rmbg-2.0`. |
-| **Zero-Trust Brand Pack `.zip`** | `persiancraft/core/brand_pack.py` imports/exports portable theme + brand + asset `.zip` bundles under **7 archive guards** (CWE-22 path traversal, CWE-59 symlink/special-file rejection, encrypted-entry block, file-count cap `64`, per-member `10 MiB` & total `32 MiB` caps, `50x` decompression-ratio zip-bomb guard, and `defusedxml` SVG sanitization) verified by Hypothesis fuzzing. |
-| **Mobbin-Informed Web Studio** | RTL Admin Web Studio (`persiancraft/web/index.html`) with visual theme-pack picker, multi-aspect switcher & live safe-zone simulator, dual-pane script/storyboard view, Persian caption presets, Brand Kit drawer, and frame preview scrubbing. |
-| **Persian Linguistics & Voice** | Dual-track beats (`display_text` + `tts_text`), 5 calibrated Persian tone presets (`conversational_tehrani`, `fast_viral_explainer`, `suspense_dramatic`, `sarcastic_genz`, `newsreader_doc`), W3C ALREQ RTL CSS (`Vazirmatn` `ss01`), ElevenLabs (`eleven_v4_turbo`/`eleven_v4`, `music_v2_5`, `scribe_v3`, `dubbing_v2`) + commercial-safe local fallbacks (`tiny_ava_v2`, `DeepFilterNet3`, `SileroVadSegmenter`, `FasterWhisperStableTsAligner`, 2-pass `-14 LUFS` `loudnorm`). |
-| **Offline 3D Asset Lane** | Zero Blender/Rust on VPS. Render plates offline on a GPU workstation with Apache-2.0 `EL4CTEO/rust-blender-mcp` -> verified `CAS` / `UserUploadMediaProvider` ingestion. See [docs/OFFLINE_3D_BLENDER_WORKFLOW.md](docs/OFFLINE_3D_BLENDER_WORKFLOW.md). |
+| **1-Hero-Shot Approval Gate** | When enabled via `PipelineRunOptions(require_hero_approval=True)`, `spec.extensions["require_hero_approval"] = True` (default on all 6 Genre Capsules), or a `HookEvent.BEFORE_TTS_SPEND` subscriber, live cloud synthesis blocks with HTTP `412` (`hero_approval_required`, `0` credits spent) until a `3x2` contact sheet is approved and bound to the project revision digest via atomic SQLite `BEGIN IMMEDIATE`. Projects leaving `require_hero_approval` disabled proceed directly. |
+| **Persian NLP, Tones & RTL Captions** | Dual-track beats (`display_text` + `tts_text`), Arabic + 4 Kurdish/Urdu look-alike & closed-class ZWNJ normalization, optional ONNX Ezafe (`nlp-onnx` extra), 5 tone presets (`conversational_tehrani`, `fast_viral_explainer`, `suspense_dramatic`, `sarcastic_genz`, `newsreader_doc`), `ass_captions` RTL word-order + `CalloutRTL` + configurable `BackPlate` + `bold_outline` scrim, and opt-in Skia `caption_renderer="pictex_pill"` (Path A `skia-python>=144.1`, single deadline-enforced `image2pipe` stream). |
+| **Voice, Local Fallbacks & Audio Master** | ElevenLabs REST (`eleven_v4_turbo`/`eleven_v4`, SFX v3, pronunciation sync) + commercial-safe local fallbacks (`PiperFarsiProvider`, `TinyAvaPreviewProvider`, `HumanDeepFilterProvider`/`DeepFilterNet3`, `SileroVadSegmenter`, pre-alignment `silenceremove`, `FasterWhisperStableTsAligner`, `mms_q8_onnx`), SQLite FTS5 CC0 `SfxVault` + stereo `sfx_bus`, and 2-pass `-14 LUFS` / `TP=-1.5` stereo `loudnorm` mastering. |
+| **5-Provider VideoGen Router & Characters** | Cost-per-second routing across `blender_local`, `wavespeed`, `fal`, `higgsfield`, and `runpod_comfy` with `$0.003` FLUX Schnell I2V arbitrage, normalized Video CAS, `CharacterSheetSpec`/`@character` byte-hashed continuity, `VideoGenBulkheads`, `SlidingWindowRateLimiter`, and WAI 3-state ledger isolation. |
+| **Offline Icons, Matting & Brand Packs** | `VectorMotionProvider` offline `@iconify/json` + `resvg` PNG rasterization (`0` Chrome); isolated still-only ONNX matting (`modnet` Apache-2.0 on `4gb_safe`, `birefnet-general-lite` MIT on `6gb_studio`, `enable_cpu_mem_arena=False`, `bria-rmbg-2.0` blocked); Zero-Trust Brand Pack `.zip` (`brand_pack.py`, 7 archive guards); and reference visual `taste_profiler.py`. |
+| **Tier-2 Option #5 Opt-Ins (0 Overhead Off)** | Strictly opt-in (`0 MiB` RAM / `0 ms` CPU when disabled): `auto-editor` talking-head pre-tightener (`pre_tighten_talking_head_video`), `DRAFT`-only batched LLM proofreader (`proofread_draft_beats_batched`), Openverse/Wikimedia CC0 archival stills (`ArchivalCc0MediaSource` with isolated 2-worker DNS pool + TASL), zero-Chrome `ThorVgLottieSidecar`, and `PySceneDetect` shot-pacing audit (`measure_scene_pacing`). |
+| **Multi-Platform Export, QA & Web Studio** | `MultiPlatformExportProvider` emits publish sheets & C2PA >= 2.1 / EU AI Act Art. 50 checklists for `youtube_shorts`, `instagram_reels`, `tiktok`, **Aparat** (`aparat`), and **Telegram Channel** (`telegram_channel`, 1024-char ZWNJ-safe caption), and `export_nle_and_platforms` returns those publish sheets with a structured timeline summary; Gate 4 `run_media_qa` writes tamper-evident SHA-256 `qa_receipt.json` (with `caption_eof_overrun` & ASS/HUD safe-zone overlap checks); RTL Mobbin-informed Web Studio (`persiancraft/web/index.html`). |
+| **Offline 3D Asset Lane** | Zero Blender/Rust on VPS. Render plates offline on a GPU workstation with Apache-2.0 `EL4CTEO/rust-blender-mcp` -> verified CAS / `UserUploadMediaProvider` ingestion. See [docs/OFFLINE_3D_BLENDER_WORKFLOW.md](docs/OFFLINE_3D_BLENDER_WORKFLOW.md). |
+
+*(Full module-by-module specification: [docs/CAPABILITIES_CATALOG.md](docs/CAPABILITIES_CATALOG.md).)*
 
 ---
 
-## Optional 10-Tool `persiancraft-mcp` Server
+## Claude Code Ecosystem & 11-Tool `persiancraft-mcp` Server
 
-The core installation stays lean at **7 runtime dependencies** (`fastapi`, `uvicorn`, `pydantic`, `pydantic-settings`, `httpx`, `argon2-cffi`, `defusedxml`). Install the optional MCP extra (`fastmcp>=4.2.9,<5.0.0`, 0 OSV advisories) only when connecting coding/director agents:
+The core installation stays lean at **7 runtime dependencies** (`fastapi`, `uvicorn`, `pydantic`, `pydantic-settings`, `httpx`, `argon2-cffi`, `defusedxml`). Install the optional MCP extra (`fastmcp>=4.2.9,<5.0.0`, 0 OSV advisories) only when connecting Claude Code, Claude Desktop, or director agents:
 
 ```bash
-pip install 'persiancraft-studio[mcp]'
-# or with uv:
 uv sync --locked --extra mcp
+# or pip:
+pip install 'persiancraft-studio[mcp]'
 ```
 
-Run over `stdio` (default) or loopback-only `streamable-http` guarded by `LoopbackAuthOriginASGIMiddleware` (constant-time Bearer token via `PERSIANCRAFT_MCP_TOKEN`, loopback-only `Host` DNS-rebinding guard, and loopback-only `Origin` CSRF guard):
+Run over `stdio` (default) or hardened loopback `streamable-http` guarded by `LoopbackAuthOriginASGIMiddleware` (constant-time Bearer token via `PERSIANCRAFT_MCP_TOKEN`, loopback-only `Host` DNS-rebinding guard, and loopback-only `Origin` CSRF guard):
 
 ```bash
-# Default stdio transport
+# Default stdio transport (register in Claude Code: claude mcp add persiancraft -- .venv/bin/persiancraft-mcp)
 .venv/bin/persiancraft-mcp
 
 # Hardened loopback Streamable HTTP transport (refuses non-loopback --host)
@@ -111,45 +146,22 @@ export PERSIANCRAFT_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token
 | :--- | :--- | :--- |
 | 1 | `project_create_or_update` | Create or update a `ProjectSpecV1` from `VIDEO.md` or canonical JSON |
 | 2 | `rework_beat` | Surgically patch a single beat while preserving untouched Audio CAS block keys |
-| 3 | `project_lint` | Run the 17-rule deterministic `ProjectLinter` (RTL, TASL, safe zones) |
+| 3 | `project_lint` | Run the 17+23-rule deterministic `ProjectLinter` (RTL, TASL, safe zones) |
 | 4 | `estimate_credits` | Zero-spend dry-run credit estimate + live Credit Governor ledger summary |
 | 5 | `preview_frame` | Render/queue zero-credit preview frames at millisecond timestamps |
 | 6 | `preview_contact_sheet` | Render/queue a zero-credit `cols x rows` hero contact sheet (`3x2`) |
 | 7 | `approve_and_render` | Atomically record hero approval and run the full modular render pipeline |
 | 8 | `render_multi_aspect` | Render multiple aspect ratios sequentially reusing Audio CAS (`0` extra TTS credits) |
 | 9 | `export_nle_and_platforms` | Export YouTube/Reels/TikTok/Aparat/Telegram publish sheets, disclosure checklists, and a structured timeline summary |
-| 10 | `catalog_list` | Inspect available themes, genre capsules, plugins, tones, and scenes |
-| 11 | `studio_health` | Return plugin health, credit ledger summary, resources, and runtime profile |
+| 10 | `catalog_list` | Inspect available themes, genre capsules, plugins, tones, scenes, and schema |
+| 11 | `studio_health` | Return plugin health, credit ledger summary, resources, runtime profile, and Gate 4 receipt verification |
 
-### For AI agents (any model tier)
+### Built-In Agent Surfaces (Any Model Tier)
 
-Start with [`AGENTS.md`](AGENTS.md). The server ships its own workflow as MCP `instructions`
-and two resources: `persiancraft://docs/agent-workflow` (the 6-step golden path) and
-`persiancraft://docs/video-md` (VIDEO.md grammar with one tested example per capsule).
-Safety defaults: `approve_hero=false`, `expected_max_credits=0`, and hero approval needs a real
-contact sheet produced by `preview_contact_sheet`. Every error carries `error.details.hint`, and
-render results report `video_ready` (true only when a playable MP4 exists and QA passed).
-
----
-
-## Documentation Map
-
-- **Offline 3D Workstation Guide**: [docs/OFFLINE_3D_BLENDER_WORKFLOW.md](docs/OFFLINE_3D_BLENDER_WORKFLOW.md)
-- **Domain Glossary**: [GLOSSARY.md](GLOSSARY.md)
-- **C4 Architecture & RAM Blueprint**: [docs/c4/c4-architecture.md](docs/c4/c4-architecture.md)
-- **Architecture Decision Records**:
-  - [ADR-001: Dual ElevenLabs Protocol (REST Primary + Isolated Read-Only MCP)](docs/adr/ADR-001-dual-elevenlabs-protocol.md)
-  - [ADR-002: Persian-First Synthesis (`eleven_v4_turbo` / `eleven_v4`) & Dual-Track Beats](docs/adr/ADR-002-persian-v4-and-v4-turbo.md)
-  - [ADR-003: Block-Level Audio CAS & Isolated Hook A/B Variants](docs/adr/ADR-003-block-cas-and-hook-ab.md)
-  - [ADR-004: PCM 24 kHz Zero-Drift Stitching & AAC Edit-List Mastering](docs/adr/ADR-004-pcm24k-zero-drift-and-aac-editlist.md)
-  - [ADR-005: `LoadCredentialEncrypted` & Atomic 2-Phase Credit Governor](docs/adr/ADR-005-loadcredential-and-credit-governor.md)
-  - [ADR-006: Composable Overlay & Ad Engine (`CompositionGraphV1`)](docs/adr/ADR-006-composable-overlay-and-ad-engine.md)
-- **Deployment & Config Templates**:
-  - [.env.example](.env.example)
-  - [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (Zero-Trust API unit)
-  - [deploy/persiancraft-render@.service](deploy/persiancraft-render@.service) (Isolated offline render template unit)
-  - [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet)
-  - [.agents/mcp_config.json.example](.agents/mcp_config.json.example)
+- **Repository Constitution:** [`CLAUDE.md`](CLAUDE.md) (Claude Code) and [`AGENTS.md`](AGENTS.md) (harness-neutral).
+- **MCP Resources:** `persiancraft://docs/agent-workflow` (6-step golden path), `persiancraft://docs/video-md` (`VIDEO.md` grammar + 6 tested capsule examples), and `persiancraft://docs/tiers` (model-tier authority boundaries, byte-identical to [`TIERS.md`](TIERS.md)).
+- **Architect Skill Package:** [`.claude/skills/persiancraft-architect/SKILL.md`](.claude/skills/persiancraft-architect/SKILL.md) + 4 progressive `references/*.md` files.
+- **Safety Defaults:** `approve_hero=false`, `expected_max_credits=0`, hero approval requires a studio-generated contact sheet, every error returns `error.details.hint`, and renders report `video_ready: true` only when a playable MP4 passes Gate 4 Media QA. See [docs/CLAUDE_ECOSYSTEM.md](docs/CLAUDE_ECOSYSTEM.md).
 
 ---
 
@@ -161,51 +173,54 @@ Requires **Python >= 3.12**, **`uv`**, **Node 22** (renderer checks), and **FFmp
 git clone https://github.com/FReak4L/PersianCraft.git
 cd PersianCraft
 
-# 1. Sync locked runtime + dev dependencies (add --extra mcp for persiancraft-mcp)
+# 1. Sync locked runtime + dev dependencies (add --extra mcp / --extra cutaway / --extra nlp-onnx as needed)
 uv sync --locked --extra dev
 
 # 2. Create local untracked .env from template (never commit .env!)
 cp .env.example .env
 python3 -c "import secrets; print(secrets.token_hex(32))"
 
-# 3. Run full test suite with branch coverage gate & deterministic evals
-.venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80
+# 3. Run full offline test suite with branch coverage gate & 22 deterministic golden evals
+.venv/bin/pytest -m "not slow" -q --cov=persiancraft --cov-branch --cov-fail-under=80
 .venv/bin/python -m evals.harness --trials 3
 ```
 
-Run the API server locally (loopback only, structured JSON logs enabled on startup):
+Run the API server & Web Studio locally (loopback only, structured JSON logs):
 
 ```bash
 .venv/bin/uvicorn persiancraft.api.app:create_app --factory --host 127.0.0.1 --port 8765 --workers 1
 ```
 
-Inspect CLI commands, generate a zero-credit `3x2` contact sheet, or scrape loopback metrics:
+Inspect CLI commands (9 subcommands, lazy cold-start), generate a zero-credit `3x2` contact sheet, verify a QA receipt, or scrape loopback metrics:
 
 ```bash
 .venv/bin/persiancraft --help
 .venv/bin/persiancraft health
 .venv/bin/persiancraft render --project demo_project --aspect 9:16 --contact-sheet 3x2
+.venv/bin/persiancraft verify-receipt data/renders/demo_project/qa_receipt.json
 .venv/bin/persiancraft-mcp --help
 curl -fsS http://127.0.0.1:8765/metrics | head -n 20
 ```
+
+*(Full CLI flags, exit codes & all 43 REST endpoints: [docs/CLI_AND_API_REFERENCE.md](docs/CLI_AND_API_REFERENCE.md).)*
 
 ---
 
 ## Modular 9-Contract Plugin System & HookBus
 
-PersianCraft separates core orchestration from replaceable implementations through **9 runtime-checkable `Protocol` contracts** in `persiancraft/core/plugins.py`:
+PersianCraft separates core orchestration from replaceable implementations through **9 runtime-checkable `Protocol` contracts** in `persiancraft/core/plugins.py` (27 built-in plugins registered via `providers/builtin.py`):
 
 | # | `PluginKind` | Protocol | Responsibility |
 | :--- | :--- | :--- | :--- |
 | 1 | `director` | `DirectorProvider` | Script, `VIDEO.md` round-trip, and dual-track Persian beat handoff |
-| 2 | `voice` | `VoiceProvider` | Credit estimation & TTS synthesis (REST primary + local fallbacks) |
-| 3 | `aligner` | `AlignerProvider` | `token_crosswalk` -> `WordTimelineV1` |
-| 4 | `media` | `MediaProvider` | Fail-closed asset ingestion, commercial matting & TASL license check |
-| 5 | `overlay` | `OverlayProvider` | Watermarks, sponsor banners, ads, QR, CTA, HTML |
-| 6 | `audio_master` | `AudioMasterProvider` | 2-pass LUFS `-14.0` mastering, BGM & ad ducking |
-| 7 | `render` | `RenderBackend` | `CompositionGraphV1` -> hardened Chrome CDP + FFmpeg render args |
-| 8 | `qa_critic` | `QACriticProvider` | Safe-zone, RTL orthography, golden media & compliance linter |
-| 9 | `export` | `ExportPublishProvider` | Multi-platform publish sheets (YouTube, Reels, TikTok, Aparat, Telegram, disclosure checklists) & timeline summary |
+| 2 | `voice` | `VoiceProvider` | Credit estimation & TTS synthesis (ElevenLabs REST + local fallbacks) |
+| 3 | `aligner` | `AlignerProvider` | `token_crosswalk` -> `WordTimelineV1` (Native, Faster-Whisper, MMS Q8) |
+| 4 | `media` | `MediaProvider` | Fail-closed asset ingestion, Iconify/resvg, ONNX matting, TASL & 5 VideoGen providers |
+| 5 | `overlay` | `OverlayProvider` | Watermarks, sponsor banners, ads, QR, CTA, lower-thirds, captions, HTML |
+| 6 | `audio_master` | `AudioMasterProvider` | 2-pass `-14.0 LUFS` / `TP=-1.5` stereo mastering, BGM & ad ducking |
+| 7 | `render` | `RenderBackend` | `CompositionGraphV1` -> zero-Chrome `video_plate`, Chrome CDP, or `pictex_pill` |
+| 8 | `qa_critic` | `QACriticProvider` | Safe-zone, WCAG contrast, RTL orthography & compliance critic |
+| 9 | `export` | `ExportPublishProvider` | Multi-platform publish sheets (YouTube, Reels, TikTok, Aparat, Telegram, C2PA) & timeline summary |
 
 ### Registering a Custom Plugin & Lifecycle Hook
 
@@ -258,7 +273,7 @@ Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or your systemd unit (`config/runti
 | Setting | `4gb_safe` | `6gb_studio` (Default) | Notes |
 | :--- | :--- | :--- | :--- |
 | `PERSIANCRAFT_RUNTIME_PROFILE` | `4gb_safe` | `6gb_studio` | Switches x264 threads/lookahead & still matting profile |
-| Dual-unit `systemd` (`api` / `render@`) | `1.6G` / `2.2G` | `1.6G` / `3.2G` | Enforced via cgroup v2 (`OOMPolicy=stop`) |
+| Dual-unit `systemd` (`api` / `render@`) | `950M` / `2.3G` | `1.6G` / `3.2G` | Enforced via cgroup v2 (`OOMPolicy=stop`) |
 | `x264_threads` / `x264_rc_lookahead` | `2` / `20` | `3` / `30` | Active keys in `config/runtime_profiles.json` |
 | Still Matting Default (`commercial_matting`) | `modnet` (Apache-2.0) | `birefnet-general-lite` (MIT) | Configured in `config/plugins.json` (`enable_cpu_mem_arena=False`) |
 | `PERSIANCRAFT_MIN_FREE_RAM_MIB` | `400` | `400` | Resource Governor minimum free RAM floor |
@@ -268,7 +283,7 @@ Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or your systemd unit (`config/runti
 
 ## Hardened Zero-Trust Production Deployment
 
-1. **Seal Secrets with `systemd-creds`** (zero plaintext keys on disk):
+1. **Seal Secrets with `systemd-creds`** (zero plaintext keys on disk; `$CREDENTIALS_DIRECTORY` takes precedence over env/`.env`):
    ```bash
    sudo install -d -m 0700 /etc/credstore.encrypted
    printf '%s' '<YOUR_ELEVENLABS_API_KEY>' | sudo systemd-creds encrypt \
@@ -276,7 +291,7 @@ Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or your systemd unit (`config/runti
    openssl rand -hex 32 | tr -d '\n' | sudo systemd-creds encrypt \
      --name=session_secret - /etc/credstore.encrypted/persiancraft-session.cred
    ```
-2. **Install Dual-Unit Zero-Trust `systemd` Services:** Copy [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (`InaccessiblePaths` blocks `.env` and Chrome/FFmpeg; shipped 4 GiB default `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe`, `MemoryHigh=700M`, `MemoryMax=950M`) and [deploy/persiancraft-render@.service](deploy/persiancraft-render@.service) (`PrivateNetwork=yes`, static `persiancraft-render` user + shared `persiancraft-ipc` group, shipped 4 GiB default `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe`, `MemoryHigh=1.9G`, `MemoryMax=2.3G`, combined `3.25G`) to `/etc/systemd/system/`, verify directory ownership/permissions (`data/` `0700`, `assets/` `0750`, `queue/` `2770`, `backups/` `0700`), then run:
+2. **Install Dual-Unit Zero-Trust `systemd` Services:** Copy [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (`InaccessiblePaths` blocks `.env` and Chrome/FFmpeg; shipped 4 GiB default `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe`, `MemoryHigh=700M`, `MemoryMax=950M`) and [deploy/persiancraft-render@.service](deploy/persiancraft-render@.service) (`PrivateNetwork=yes`, static `persiancraft-render` user + shared `persiancraft-ipc` group, shipped 4 GiB default `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe`, `MemoryHigh=1.9G`, `MemoryMax=2.3G`, combined `3.25G`) to `/etc/systemd/system/`, verify directory permissions (`data/` `0700`, `assets/` `0750`, `queue/` `2770`, `backups/` `0700`), then run:
    ```bash
    sudo systemctl daemon-reload
    sudo systemctl enable --now persiancraft-api.service
@@ -286,24 +301,28 @@ Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or your systemd unit (`config/runti
 4. **Verify Readiness & Smoke Test (0 Credits):**
    ```bash
    curl -fsS http://127.0.0.1:8765/api/v1/health/ready | python3 -m json.tool
-   curl -fsS -H "xi-api-key: ${PERSIANCRAFT_ELEVENLABS_API_KEY}" \
-     https://api.elevenlabs.io/v1/user/subscription | python3 -m json.tool | head -n 15
+   curl -fsS http://127.0.0.1:8765/api/v1/system/resources | python3 -m json.tool
    ```
+
+*(All 38 environment variables, security controls & troubleshooting: [docs/SECURITY_QA_AND_OPERATIONS.md](docs/SECURITY_QA_AND_OPERATIONS.md).)*
 
 ---
 
 ## Quality, Security & Supply-Chain Verification Suite
 
 ```bash
-# 1. Static analysis, typing & workflow supply-chain audit
+# 1. Lockfile, lint, typecheck, dead-code, workflow audit & TIERS parity
+uv lock --check --python 3.12
 uvx ruff==0.17.7 check .
-uvx ty==1.4.0 check persiancraft evals tests/property tests/contract --python .venv/bin/python
+uvx ty==1.4.0 check persiancraft --python .venv/bin/python
+uvx vulture==2.16 persiancraft scripts tests --min-confidence 100 --sort-by-size
 uvx zizmor==1.33.1 .github/workflows/
+cmp -s TIERS.md persiancraft/agent_docs/tiers.md
 
-# 2. Full TDD + Hypothesis stateful/brand-pack fuzzing + Schemathesis v4 OpenAPI fuzzing + branch coverage
-.venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80
+# 2. Full TDD + Hypothesis brand-pack/stateful fuzzing + Schemathesis v4 OpenAPI fuzzing + branch coverage
+.venv/bin/pytest -m "not slow" -q --cov=persiancraft --cov-branch --cov-fail-under=80
 
-# 3. Deterministic Persian & compliance golden evals (pass^3 = 1.00)
+# 3. Deterministic 22-case Persian & compliance golden evals (pass^3 = 1.00)
 .venv/bin/python -m evals.harness --trials 3
 
 # 4. Dependency CVE scan & CycloneDX 1.5 SBOM export
