@@ -367,19 +367,17 @@ class RenderProfileSpec(BaseModel):
             override_dict = dict(override)
         else:
             return self
-        merged_routes: dict[str, list[str]] = {
-            k: list(v) for k, v in self.prop_scene_routes.items()
-        }
         if "prop_scene_routes" in override_dict and override_dict["prop_scene_routes"] is not None:
             parsed_routes = RenderProfileSpec._normalize_prop_scene_routes(
                 override_dict["prop_scene_routes"]
             )
-            for scene_k, prop_list in parsed_routes.items():
-                existing = merged_routes.setdefault(scene_k, [])
-                for pk in prop_list:
-                    if pk not in existing:
-                        existing.append(pk)
+            merged_routes: dict[str, list[str]] = {k: list(v) for k, v in parsed_routes.items()}
+            for scene_k, prop_list in self.prop_scene_routes.items():
+                if scene_k not in merged_routes:
+                    merged_routes[scene_k] = list(prop_list)
             override_dict = {k: v for k, v in override_dict.items() if k != "prop_scene_routes"}
+        else:
+            merged_routes = {k: list(v) for k, v in self.prop_scene_routes.items()}
         base.update(override_dict)
         base["prop_scene_routes"] = merged_routes
         return RenderProfileSpec.model_validate(base)

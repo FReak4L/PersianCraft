@@ -55,6 +55,7 @@ from persiancraft.pipeline.runner import (
     _HERO_APPROVAL_EXTENSION_KEYS,
     ModularPipelineRunner,
     PipelineExecutionError,
+    _normalize_order_sensitive_for_digest,
     _run_in_thread_held_until_settled,
 )
 from persiancraft.providers.render.cdp_ffmpeg import (
@@ -494,34 +495,52 @@ def _enum_str(value: Any) -> str:
 
 
 def _canonical_sha256(payload: dict[str, Any]) -> str:
-    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    normalized = _normalize_order_sensitive_for_digest(payload)
+    canonical = json.dumps(normalized, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _project_beat_for_digest(beat: Any) -> dict[str, Any]:
+    fields_set = getattr(beat, "model_fields_set", ())
+    scene_type_explicit = "scene_type" in fields_set
+    beat_dict: dict[str, Any] = {
+        "id": str(beat.id),
+        "index": int(beat.index),
+        "is_hook": bool(beat.is_hook),
+        "display_text": str(beat.display_text),
+        "tts_text": str(beat.tts_text),
+        "target_duration_ms": int(beat.target_duration_ms),
+        "visual_mode": _enum_str(beat.visual_mode),
+        "scene_type_explicit": scene_type_explicit,
+        "scene_props": dict(beat.scene_props),
+        "asset_refs": list(beat.asset_refs),
+        "camera_preset": str(beat.camera_preset),
+        "puppet_state": dict(beat.puppet_state),
+        "beat_overlays": [ov.model_dump(mode="json") for ov in beat.beat_overlays],
+        "transition_in": _enum_str(beat.transition_in),
+        "transition_ms": int(beat.transition_ms),
+    }
+    if scene_type_explicit:
+        beat_dict["scene_type"] = str(beat.scene_type).strip()
+    return beat_dict
 
 
 def compute_project_revision_digest(spec: ProjectSpecV1) -> str:
     """Compute a deterministic SHA-256 revision digest covering all render-affecting inputs."""
     spec = normalize_project_references(spec)
     meta = spec.project_meta
-    beats_projection = [
-        {
-            "id": str(beat.id),
-            "index": int(beat.index),
-            "is_hook": bool(beat.is_hook),
-            "display_text": str(beat.display_text),
-            "tts_text": str(beat.tts_text),
-            "target_duration_ms": int(beat.target_duration_ms),
-            "visual_mode": _enum_str(beat.visual_mode),
-            "scene_type": str(beat.scene_type).strip(),
-            "scene_props": dict(beat.scene_props),
-            "asset_refs": list(beat.asset_refs),
-            "camera_preset": str(beat.camera_preset),
-            "puppet_state": dict(beat.puppet_state),
-            "beat_overlays": [ov.model_dump(mode="json") for ov in beat.beat_overlays],
-            "transition_in": _enum_str(beat.transition_in),
-            "transition_ms": int(beat.transition_ms),
-        }
-        for beat in spec.beats
+    beats_projection = [_project_beat_for_digest(beat) for beat in spec.beats]
+    hook_variants_projection = [
+        [_project_beat_for_digest(beat) for beat in variant]
+        for variant in (spec.hook_variants or [])
     ]
+    disclosure_payload = spec.disclosure.model_dump(mode="json")
+    if (
+        hasattr(spec.disclosure, "model_fields_set")
+        and "voice_provenance" not in spec.disclosure.model_fields_set
+        and isinstance(disclosure_payload, dict)
+    ):
+        disclosure_payload.pop("voice_provenance", None)
     filtered_extensions = {
         k: v
         for k, v in (spec.extensions or {}).items()
@@ -544,9 +563,10 @@ def compute_project_revision_digest(spec: ProjectSpecV1) -> str:
             "height": int(meta.height),
             "clean_plate_export": bool(meta.clean_plate_export),
             "custom_overlays": [ov.model_dump(mode="json") for ov in spec.custom_overlays],
-            "disclosure": spec.disclosure.model_dump(mode="json"),
+            "disclosure": disclosure_payload,
             "extensions": filtered_extensions,
             "beats": beats_projection,
+            "hook_variants": hook_variants_projection,
         }
     )
 
@@ -1382,6 +1402,13 @@ class PreviewQueueWorker:
                         prebuilt_bundle = None
                     else:
                         raise
+                except OSError as exc:
+                    logger.info(
+                        "Prebuilt preview bundle %s is unreadable (%s); rebuilding via runner.",
+                        validated_bundle_path.name,
+                        redact_secrets(str(exc)),
+                    )
+                    prebuilt_bundle = None
                 if prebuilt_bundle is not None:
                     bundle_digest = compute_bundle_revision_digest(prebuilt_bundle)
                     bundle_comp_digest = compute_bundle_composition_digest(prebuilt_bundle)
@@ -1401,6 +1428,7 @@ class PreviewQueueWorker:
                     expected_ar = aspect_ratio or current_spec.project_meta.aspect_ratio
                     ar_ok = bundle_ar is not None and bundle_ar == expected_ar
                     if prebuilt_bundle.get("project_id") == project_id and digest_ok and ar_ok:
+                        raw_attempt = req_data.get("attempt_id")
                         result = await self._execute_prebuilt_bundle(
                             project_id,
                             prebuilt_bundle,
@@ -1412,6 +1440,7 @@ class PreviewQueueWorker:
                             frame_format=frame_format,
                             jpeg_quality=raw_quality,
                             timeout_seconds=timeout_seconds,
+                            attempt_id=raw_attempt if isinstance(raw_attempt, str) else None,
                         )
                         return result, current_spec_digest
 
@@ -1440,6 +1469,7 @@ class PreviewQueueWorker:
         frame_format: str,
         jpeg_quality: int,
         timeout_seconds: float,
+        attempt_id: str | None = None,
     ) -> dict[str, Any]:
         """Render a pre-built preview bundle directly under ResourceGovernor without rebuilding."""
         render_plugin: Any = self._local_container.registry.resolve(PluginKind.RENDER)
@@ -1460,20 +1490,39 @@ class PreviewQueueWorker:
                 else f"preview{default_ext}"
             )
             derived_kind = "contact_sheet" if contact_sheet is not None else "frame"
-            target_output = _validate_preview_output_target(
-                bundle_path.parent / default_name,
+            # Validate parent dir first so symlinked artifacts in bundle_path.parent are rejected.
+            _validate_preview_output_target(
+                bundle_path.parent,
                 self._allowed_output_roots,
                 kind=derived_kind,
                 preview_frames=preview_frames,
                 contact_sheet=contact_sheet,
                 frame_format=frame_format,
             )
+            raw_aid = (
+                re.sub(r"[^A-Za-z0-9_-]", "", attempt_id.strip())[:48]
+                if isinstance(attempt_id, str)
+                else ""
+            )
+            safe_attempt_id = raw_aid or uuid.uuid4().hex[:16]
+            attempt_dir = bundle_path.parent / f"attempt_{safe_attempt_id}"
+            target_output = _validate_preview_output_target(
+                attempt_dir / default_name,
+                self._allowed_output_roots,
+                kind=derived_kind,
+                preview_frames=preview_frames,
+                contact_sheet=contact_sheet,
+                frame_format=frame_format,
+            )
+            await asyncio.to_thread(target_output.parent.mkdir, exist_ok=True)
         else:
             target_output = output_path
 
         with tempfile.TemporaryDirectory(prefix="pc_pq_bundle_") as tmp_dir:
             staged_bundle_path = Path(tmp_dir) / bundle_path.name
-            await asyncio.to_thread(_write_json_atomic_secure, staged_bundle_path, bundle_payload)
+            await _run_in_thread_held_until_settled(
+                _write_json_atomic_secure, staged_bundle_path, bundle_payload
+            )
             try:
                 async with self._local_container.governor.acquire_heavy_lock("preview_render"):
                     preview_res = await _run_in_thread_held_until_settled(

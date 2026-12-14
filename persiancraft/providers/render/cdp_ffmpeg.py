@@ -743,6 +743,30 @@ def _probe_media_video_fps(
     return None
 
 
+def _is_assetless_qr_promo_layer(layer: Mapping[str, Any]) -> bool:
+    """Return True iff an enabled layer is an assetless ``qr_promo`` with ``qr_target_url``."""
+    if not bool(layer.get("enabled", True)):
+        return False
+    raw_img = (
+        layer.get("image_path")
+        or layer.get("asset_path")
+        or layer.get("asset_ref")
+        or layer.get("png_path")
+        or layer.get("src")
+    )
+    if isinstance(raw_img, str) and raw_img.strip():
+        return False
+    layer_type_norm = str(layer.get("layer_type") or layer.get("type") or "").strip().lower()
+    if layer_type_norm != OverlayLayerType.QR_PROMO.value:
+        return False
+    raw_layer_props = layer.get("props")
+    layer_props: Mapping[str, Any] = (
+        raw_layer_props if isinstance(raw_layer_props, Mapping) else {}
+    )
+    raw_qr_url = layer.get("qr_target_url") or layer_props.get("qr_target_url")
+    return isinstance(raw_qr_url, str) and bool(raw_qr_url.strip())
+
+
 def _inspect_browser_only_overlays(
     composition_layers: Sequence[Any] | None,
 ) -> tuple[bool, bool]:
@@ -770,13 +794,19 @@ def _inspect_browser_only_overlays(
         layer_props: Mapping[str, Any] = (
             raw_layer_props if isinstance(raw_layer_props, Mapping) else {}
         )
-        if (
+        is_custom_html = (
             layer_type_norm == OverlayLayerType.CUSTOM_HTML.value
             or bool(layer.get("html"))
             or bool(layer_props.get("html"))
-        ):
+        )
+        is_assetless_qr = _is_assetless_qr_promo_layer(layer)
+        if is_custom_html or is_assetless_qr:
             has_browser_only = True
-            if bool(layer.get("required")) or bool(layer_props.get("required")):
+            if (
+                is_assetless_qr
+                or bool(layer.get("required"))
+                or bool(layer_props.get("required"))
+            ):
                 has_required = True
     return has_browser_only, has_required
 
@@ -1287,7 +1317,8 @@ def validate_video_plate_beats(
             hud_overlays.append({"path": hud_path, "start_ms": start_ms, "end_ms": end_ms})
 
     has_browser_only_overlay = False
-    has_required_browser_overlay = False
+    has_required_custom_html = False
+    has_required_qr_promo = False
     for layer in composition_layers or ():
         if not isinstance(layer, dict) or not bool(layer.get("enabled", True)):
             continue
@@ -1332,21 +1363,17 @@ def validate_video_plate_beats(
                 ov_entry["layer_id"] = layer_id
             hud_overlays.append(ov_entry)
         else:
-            layer_type_norm = layer_type.strip().lower()
-            raw_layer_props = layer.get("props")
-            layer_props: Mapping[str, Any] = (
-                raw_layer_props if isinstance(raw_layer_props, Mapping) else {}
-            )
             # Disclosures, sponsor banners, watermarks, lower thirds, and callouts render via
-            # zero-Chrome libass BorderStyle=1/3 pill boxes; only custom HTML needs browser DOM.
-            if (
-                layer_type_norm == OverlayLayerType.CUSTOM_HTML.value
-                or bool(layer.get("html"))
-                or bool(layer_props.get("html"))
-            ):
+            # zero-Chrome libass BorderStyle=1/3 pill boxes; custom_html and assetless qr_promo
+            # (with qr_target_url) require browser DOM via cdp_transparent.
+            is_br_ly, is_req_ly = _inspect_browser_only_overlays([layer])
+            if is_br_ly:
                 has_browser_only_overlay = True
-                if bool(layer.get("required")) or bool(layer_props.get("required")):
-                    has_required_browser_overlay = True
+                if is_req_ly:
+                    if _is_assetless_qr_promo_layer(layer):
+                        has_required_qr_promo = True
+                    else:
+                        has_required_custom_html = True
 
     req_norm = str(requested_hud_mode or "auto").strip().lower()
     chrome_ok = _resolve_chrome_binary_compat(chrome_bin) is not None
@@ -1357,11 +1384,6 @@ def validate_video_plate_beats(
             chrome_available=chrome_ok,
             has_browser_only_overlays=has_browser_only_overlay,
         )
-        if has_required_browser_overlay and hud_mode != "cdp_transparent":
-            raise VideoPlateRenderError(
-                "Required custom_html overlay layer requires cdp_transparent (Chromium/Chrome)",
-                code="video_plate_invalid",
-            )
     else:
         hud_mode = resolve_hud_mode(
             req_norm,
@@ -1369,11 +1391,16 @@ def validate_video_plate_beats(
             chrome_available=(req_norm == "cdp_transparent") or has_browser_only_overlay,
             has_browser_only_overlays=has_browser_only_overlay,
         )
-        if has_required_browser_overlay and hud_mode != "cdp_transparent":
-            raise VideoPlateRenderError(
-                "Required custom_html overlay layer requires cdp_transparent (Chromium/Chrome)",
-                code="video_plate_invalid",
-            )
+    if has_required_custom_html and hud_mode != "cdp_transparent":
+        raise VideoPlateRenderError(
+            "Required custom_html overlay layer requires cdp_transparent (Chromium/Chrome)",
+            code="video_plate_invalid",
+        )
+    if has_required_qr_promo and hud_mode != "cdp_transparent":
+        raise VideoPlateRenderError(
+            "Assetless qr_promo overlay layer requires cdp_transparent (Chromium/Chrome)",
+            code="video_plate_hud_unavailable",
+        )
     return plate_segments, hud_overlays, hud_mode
 
 
@@ -3210,7 +3237,7 @@ class Chrome158CdpFfmpegBackend:
                     raise VideoPlateRenderError(
                         "Node.js and renderer/engine/cdp_pipe.mjs are required for "
                         "cdp_transparent HUD",
-                        code="video_plate_render_failed",
+                        code="video_plate_hud_unavailable",
                     )
                 ffmpeg_owned_layer_ids = {
                     str(ov.get("layer_id") or "")
@@ -3522,34 +3549,83 @@ class Chrome158CdpFfmpegBackend:
             is_image = seg_path.suffix.lower() in _PREVIEW_IMAGE_EXTS
             src_dur_ms = probed_dur_by_path.get(seg_path)
             src_fps = probed_fps_by_path.get(seg_path)
-            eff_guard_fps = (
-                min(float(fps), src_fps)
+            decode_fps = (
+                float(src_fps)
                 if (src_fps is not None and src_fps > 0.0)
                 else float(fps)
             )
-            seg_frame_guard_ms = max(1, int(round(1500.0 / max(1.0, eff_guard_fps))))
+            frame_period_ms = 1000.0 / max(1.0, decode_fps)
+            safe_guard_ms = int(math.ceil(1.5 * frame_period_ms))
+            last_decodable_ms: int | None = (
+                max(0, int(math.floor(float(src_dur_ms) - frame_period_ms)))
+                if (src_dur_ms is not None and src_dur_ms > 0)
+                else None
+            )
+            safe_last_ms: int | None = (
+                max(0, int(src_dur_ms) - safe_guard_ms)
+                if (src_dur_ms is not None and src_dur_ms > 0)
+                else None
+            )
+            clamped_source_max: int | None = None
+            if last_decodable_ms is not None:
+                clamped_source_max = (
+                    safe_last_ms
+                    if (safe_last_ms is not None and safe_last_ms >= in_ms)
+                    else last_decodable_ms
+                )
 
             eff_global_ms = int(ts_ms)
             if is_image:
                 local_seek_ms = 0
             elif out_ms is not None:
-                bound_end = min(int(out_ms), src_dur_ms) if src_dur_ms else int(out_ms)
-                max_local = max(in_ms, bound_end - seg_frame_guard_ms)
-                if src_dur_ms and src_dur_ms > 0:
-                    max_local = min(max_local, max(0, src_dur_ms - seg_frame_guard_ms))
-                local_seek_ms = min(in_ms + offset_ms, max_local)
+                out_int = int(out_ms)
+                if last_decodable_ms is not None and last_decodable_ms < in_ms:
+                    raise VideoPlateRenderError(
+                        f"video_plate trim [{in_ms}ms, {out_int}ms] has no decodable frame "
+                        f"(last decodable source frame is at {last_decodable_ms}ms)",
+                        code="video_plate_invalid",
+                    )
+                safe_out_max = max(0, out_int - safe_guard_ms)
+                decodable_out_max = max(0, int(math.floor(float(out_int) - frame_period_ms)))
+                max_local = (
+                    safe_out_max if safe_out_max >= in_ms else max(in_ms, decodable_out_max)
+                )
+                if clamped_source_max is not None:
+                    max_local = min(max_local, clamped_source_max)
+                max_local = max(in_ms, min(out_int, max_local))
+                local_seek_ms = max(in_ms, min(in_ms + offset_ms, max_local))
             elif loop_flag and src_dur_ms and src_dur_ms > 0:
+                if in_ms > 0 and last_decodable_ms is not None and last_decodable_ms < in_ms:
+                    raise VideoPlateRenderError(
+                        f"video_plate plate_in_ms ({in_ms}ms) exceeds last decodable source "
+                        f"frame ({last_decodable_ms}ms)",
+                        code="video_plate_invalid",
+                    )
                 if in_ms > 0 and src_dur_ms > in_ms:
                     wrapped = in_ms + (offset_ms % (src_dur_ms - in_ms))
                 else:
                     wrapped = offset_ms % src_dur_ms
-                max_local = max(0, src_dur_ms - seg_frame_guard_ms)
-                local_seek_ms = min(wrapped, max_local)
+                max_local = (
+                    max(in_ms, clamped_source_max)
+                    if clamped_source_max is not None
+                    else max(in_ms, src_dur_ms - 1)
+                )
+                local_seek_ms = max(in_ms, min(wrapped, max_local))
             else:
                 raw_local = in_ms + offset_ms
-                if src_dur_ms and src_dur_ms > 0:
-                    max_local = max(0, src_dur_ms - seg_frame_guard_ms)
-                    local_seek_ms = min(raw_local, max_local)
+                if last_decodable_ms is not None:
+                    if in_ms > 0 and last_decodable_ms < in_ms:
+                        raise VideoPlateRenderError(
+                            f"video_plate plate_in_ms ({in_ms}ms) exceeds last decodable source "
+                            f"frame ({last_decodable_ms}ms)",
+                            code="video_plate_invalid",
+                        )
+                    eff_max = (
+                        clamped_source_max
+                        if clamped_source_max is not None
+                        else last_decodable_ms
+                    )
+                    local_seek_ms = max(in_ms, min(raw_local, eff_max))
                 else:
                     local_seek_ms = raw_local
 
@@ -3609,8 +3685,9 @@ class Chrome158CdpFfmpegBackend:
                 chrome_path = _resolve_chrome_binary_compat(chrome_bin)
                 if not node_bin or not cdp_script.is_file() or chrome_path is None:
                     raise VideoPlateRenderError(
-                        "video_plate contact sheet with browser-only custom_html overlays "
-                        "requires Node.js, renderer/engine/cdp_pipe.mjs, and Chromium/Chrome",
+                        "video_plate contact sheet with browser-only overlays "
+                        "(custom_html/qr_promo) requires Node.js, renderer/engine/cdp_pipe.mjs, "
+                        "and Chromium/Chrome",
                         code="video_plate_unsupported_preview",
                     )
                 used_chrome_path = chrome_path

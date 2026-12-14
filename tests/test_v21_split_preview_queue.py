@@ -19,6 +19,7 @@ from persiancraft.cli import _build_parser as build_cli_parser
 from persiancraft.cli import main as cli_main
 from persiancraft.compositor.linter import ProjectLinter
 from persiancraft.core.container import StudioContainer, build_container
+from persiancraft.core.db import serialize_project_spec_json
 from persiancraft.core.domain import (
     AdCampaignSpec,
     AnchorPosition,
@@ -135,7 +136,7 @@ def _seed_project(
         project_id=spec.project_meta.id,
         title=spec.project_meta.title,
         status=spec.project_meta.status.value,
-        spec_json=spec.model_dump_json(),
+        spec_json=serialize_project_spec_json(spec),
         brand_kit_id=None,
         ad_campaign_id=None,
     )
@@ -1284,7 +1285,7 @@ async def test_revision_mismatch_returns_409_and_attempt_id_isolates_reused_job_
             project_id=mutated.project_meta.id,
             title=mutated.project_meta.title,
             status=mutated.project_meta.status.value,
-            spec_json=mutated.model_dump_json(),
+            spec_json=serialize_project_spec_json(mutated),
             brand_kit_id=None,
             ad_campaign_id=None,
         )
@@ -1508,6 +1509,7 @@ async def test_wave5_m1_prebuilt_bundle_reuse_fails_closed_on_missing_digest_or_
             json.dumps(
                 {
                     "project_id": "proj_m1_fail_closed",
+                    "effective_composition_digest": current_comp_digest,
                     "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
                 }
             ),
@@ -1773,7 +1775,7 @@ async def test_pr48_r2_preview_queue_ref_norm_cwe61_effective_digest_deleted_and
             project_id=ws_spec.project_meta.id,
             title=ws_spec.project_meta.title,
             status=ws_spec.project_meta.status.value,
-            spec_json=ws_spec.model_dump_json(),
+            spec_json=serialize_project_spec_json(ws_spec),
             brand_kit_id=None,
             ad_campaign_id=None,
         )
@@ -1872,7 +1874,7 @@ async def test_pr48_r2_preview_queue_ref_norm_cwe61_effective_digest_deleted_and
             project_id=linked_spec.project_meta.id,
             title=linked_spec.project_meta.title,
             status=linked_spec.project_meta.status.value,
-            spec_json=linked_spec.model_dump_json(),
+            spec_json=serialize_project_spec_json(linked_spec),
             brand_kit_id=bk.id,
             ad_campaign_id=ad.id,
         )
@@ -2050,6 +2052,296 @@ async def test_pr48_r2_preview_queue_ref_norm_cwe61_effective_digest_deleted_and
         assert st_prod_after.st_ino == st_prod_before.st_ino
         assert stat.S_IMODE(st_prod_after.st_mode) == 0o644
         assert prod_bundle.read_bytes() == prod_bytes
+    finally:
+        await container.aclose()
+
+
+async def test_pr48_r3_preview_queue_scene_type_routes_oserror_staging_and_attempts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #48 R3 (#1, #3, #4, #5, #6): scene_type omission, prop_scene_routes order,
+    OSError bundle fallback, staging write cancel-settle, and per-attempt output dirs."""
+    from persiancraft.core.themes import RenderProfileSpec
+    from persiancraft.pipeline import preview_queue as pq_mod
+
+    container = build_container(_make_settings(tmp_path, split_render_worker=True))
+    try:
+        # #1: Omitted scene_type vs explicit "blueprint_puppet" on beats AND hook_variants
+        raw_base: dict[str, Any] = {
+            "schema_version": "1.0",
+            "project_meta": {"id": "proj_r3_pq", "title": "تست R3 صف پیش‌نمایش"},
+            "beats": [
+                {
+                    "id": "b0",
+                    "index": 0,
+                    "is_hook": True,
+                    "display_text": "تیتر",
+                    "tts_text": "تیتر",
+                    "target_duration_ms": 1500,
+                    "scene_props": {"left": "الف", "right": "ب"},
+                }
+            ],
+            "hook_variants": [
+                [
+                    {
+                        "id": "hv0",
+                        "index": 0,
+                        "is_hook": True,
+                        "display_text": "نسخه دوم",
+                        "tts_text": "نسخه دوم",
+                        "target_duration_ms": 1500,
+                    }
+                ]
+            ],
+        }
+        spec_omitted = ProjectSpecV1.model_validate(raw_base)
+        raw_explicit_beat = json.loads(json.dumps(raw_base))
+        raw_explicit_beat["beats"][0]["scene_type"] = "blueprint_puppet"
+        spec_explicit_beat = ProjectSpecV1.model_validate(raw_explicit_beat)
+        assert compute_project_revision_digest(spec_omitted) != compute_project_revision_digest(
+            spec_explicit_beat
+        )
+
+        raw_explicit_hv = json.loads(json.dumps(raw_base))
+        raw_explicit_hv["hook_variants"][0][0]["scene_type"] = "blueprint_puppet"
+        spec_explicit_hv = ProjectSpecV1.model_validate(raw_explicit_hv)
+        assert compute_project_revision_digest(spec_omitted) != compute_project_revision_digest(
+            spec_explicit_hv
+        )
+
+        # #3: prop_scene_routes order affects both revision & composition digests,
+        # while unrelated mapping key order remains canonical/invariant.
+        raw_ext_ab = json.loads(json.dumps(raw_base))
+        raw_ext_ab["extensions"] = {
+            "render_profile": {
+                "prop_scene_routes": {
+                    "split_compare": ["left", "right"],
+                    "kinetic_typo": ["left"],
+                }
+            },
+            "meta_b": 2,
+            "meta_a": 1,
+        }
+        raw_ext_ba = json.loads(json.dumps(raw_base))
+        raw_ext_ba["extensions"] = {
+            "render_profile": {
+                "prop_scene_routes": {
+                    "kinetic_typo": ["left"],
+                    "split_compare": ["left", "right"],
+                }
+            },
+            "meta_b": 2,
+            "meta_a": 1,
+        }
+        raw_ext_ab_reordered_other = json.loads(json.dumps(raw_base))
+        raw_ext_ab_reordered_other["extensions"] = {
+            "meta_a": 1,
+            "meta_b": 2,
+            "render_profile": {
+                "prop_scene_routes": {
+                    "split_compare": ["left", "right"],
+                    "kinetic_typo": ["left"],
+                }
+            },
+        }
+        s_ab = ProjectSpecV1.model_validate(raw_ext_ab)
+        s_ba = ProjectSpecV1.model_validate(raw_ext_ba)
+        s_ab_other = ProjectSpecV1.model_validate(raw_ext_ab_reordered_other)
+        assert compute_project_revision_digest(s_ab) != compute_project_revision_digest(s_ba)
+        assert compute_project_revision_digest(s_ab) == compute_project_revision_digest(s_ab_other)
+
+        rp_ab = RenderProfileSpec(
+            prop_scene_routes={"split_compare": ["left", "right"], "kinetic_typo": ["left"]}
+        )
+        rp_ba = RenderProfileSpec(
+            prop_scene_routes={"kinetic_typo": ["left"], "split_compare": ["left", "right"]}
+        )
+        assert pq_mod.compute_effective_composition_digest(
+            spec_omitted, render_profile=rp_ab
+        ) != pq_mod.compute_effective_composition_digest(spec_omitted, render_profile=rp_ba)
+
+        # #4: OSError / PermissionError reading prebuilt bundle falls back to runner rebuild
+        spec_seeded = _seed_project(container, "proj_r3_oserr")
+        queue_dir = container.settings.resolved_data_dir() / "preview_queue"
+        worker = PreviewQueueWorker(container, queue_dir=queue_dir)
+        bundles_dir = container.settings.resolved_data_dir() / "previews" / "r3_cases"
+        bundles_dir.mkdir(parents=True, exist_ok=True)
+        unreadable_bundle = bundles_dir / "unreadable_bundle.json"
+        unreadable_bundle.write_text("{}", encoding="utf-8")
+
+        rebuilt_projects: list[str] = []
+
+        async def _spy_rebuild(project_id: str, **_kw: Any) -> dict[str, Any]:
+            rebuilt_projects.append(project_id)
+            return {"ok": True, "images": [str(bundles_dir / "rebuilt.jpg")]}
+
+        real_read = pq_mod._read_json_nofollow
+
+        def _failing_bundle_read(path: Path) -> dict[str, Any]:
+            if path.resolve() == unreadable_bundle.resolve():
+                raise PermissionError("EACCES reading prebuilt bundle")
+            return real_read(path)
+
+        req_oserr = {
+            "schema_version": 1,
+            "job_id": "pq_r3_oserr_0001",
+            "attempt_id": "att_oserr_01",
+            "kind": "frame",
+            "project_id": "proj_r3_oserr",
+            "bundle_path": str(unreadable_bundle),
+            "output_path": None,
+            "params": {
+                "preview_frames": [0],
+                "contact_sheet": None,
+                "frame_format": "jpeg",
+                "jpeg_quality": 85,
+                "aspect_ratio": "9:16",
+                "timeout_seconds": 10.0,
+            },
+        }
+        (queue_dir / "requests" / "pq_r3_oserr_0001.json").write_text(
+            json.dumps(req_oserr), encoding="utf-8"
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(pq_mod, "_read_json_nofollow", _failing_bundle_read)
+            mp.setattr(worker._runner, "generate_preview_frames", _spy_rebuild)
+            assert await worker.process_once() is True
+        assert rebuilt_projects == ["proj_r3_oserr"]
+        resp_oserr = json.loads(
+            (queue_dir / "responses" / "pq_r3_oserr_0001.json").read_text(encoding="utf-8")
+        )
+        assert resp_oserr["ok"] is True
+
+        # #5: Cancellation during staging write settles thread before temp-dir cleanup
+        write_entered = threading.Event()
+        write_release = threading.Event()
+        write_dir_existed_at_finish: list[bool] = []
+        real_write_atomic = pq_mod._write_json_atomic_secure
+
+        def _blocking_stage_write(path: Path, payload: dict[str, Any]) -> None:
+            write_entered.set()
+            write_release.wait(timeout=5.0)
+            write_dir_existed_at_finish.append(path.parent.is_dir())
+            real_write_atomic(path, payload)
+
+        stage_bundle = bundles_dir / "stage_bundle.json"
+        stage_payload = {
+            "project_id": "proj_r3_oserr",
+            "project_spec_digest": compute_project_revision_digest(spec_seeded),
+            "effective_composition_digest": pq_mod.compute_live_effective_composition_digest(
+                container, spec_seeded
+            ),
+            "canvas": {"width": 1080, "height": 1920, "fps": 30, "aspect_ratio": "9:16"},
+        }
+        stage_bundle.write_text(json.dumps(stage_payload), encoding="utf-8")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(pq_mod, "_write_json_atomic_secure", _blocking_stage_write)
+            stage_task = asyncio.create_task(
+                worker._execute_prebuilt_bundle(
+                    "proj_r3_oserr",
+                    stage_payload,
+                    bundle_path=stage_bundle,
+                    preview_frames=[0],
+                    contact_sheet=None,
+                    aspect_ratio="9:16",
+                    output_path=None,
+                    frame_format="jpeg",
+                    jpeg_quality=85,
+                    timeout_seconds=10.0,
+                    attempt_id="att_cancel_stage",
+                )
+            )
+            assert await asyncio.to_thread(write_entered.wait, 5.0)
+            stage_task.cancel()
+            await asyncio.sleep(0.05)
+            assert not stage_task.done()
+            write_release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await stage_task
+        assert write_dir_existed_at_finish == [True]
+
+        # #6: output_path=None writes into per-attempt subdirectories without clobbering
+        #     and rejects symlinks on attempt_dir before creating/rendering.
+        seen_outputs: list[Path] = []
+
+        def _record_preview(_payload: dict[str, Any], out_p: Path, **_kw: Any) -> dict[str, Any]:
+            seen_outputs.append(Path(out_p))
+            Path(out_p).write_bytes(f"attempt:{Path(out_p).parent.name}".encode())
+            return {"images": [str(out_p)], "elapsed_ms": 1}
+
+        render_plugin = container.registry.resolve(PluginKind.RENDER)
+        with monkeypatch.context() as mp:
+            mp.setattr(render_plugin, "execute_preview_frames", _record_preview)
+            res_a1 = await worker._execute_prebuilt_bundle(
+                "proj_r3_oserr",
+                stage_payload,
+                bundle_path=stage_bundle,
+                preview_frames=[0],
+                contact_sheet=None,
+                aspect_ratio="9:16",
+                output_path=None,
+                frame_format="jpeg",
+                jpeg_quality=85,
+                timeout_seconds=10.0,
+                attempt_id="att_one",
+            )
+            res_a2 = await worker._execute_prebuilt_bundle(
+                "proj_r3_oserr",
+                stage_payload,
+                bundle_path=stage_bundle,
+                preview_frames=[0],
+                contact_sheet=None,
+                aspect_ratio="9:16",
+                output_path=None,
+                frame_format="jpeg",
+                jpeg_quality=85,
+                timeout_seconds=10.0,
+                attempt_id="att_two",
+            )
+            # Missing attempt_id falls back to unique UUID-scoped directory
+            res_a3 = await worker._execute_prebuilt_bundle(
+                "proj_r3_oserr",
+                stage_payload,
+                bundle_path=stage_bundle,
+                preview_frames=[0],
+                contact_sheet=None,
+                aspect_ratio="9:16",
+                output_path=None,
+                frame_format="jpeg",
+                jpeg_quality=85,
+                timeout_seconds=10.0,
+            )
+        assert res_a1["ok"] is True and res_a2["ok"] is True and res_a3["ok"] is True
+        assert len({p.resolve() for p in seen_outputs}) == 3
+        assert seen_outputs[0].parent.name == "attempt_att_one"
+        assert seen_outputs[1].parent.name == "attempt_att_two"
+        assert seen_outputs[2].parent.name.startswith("attempt_")
+        assert seen_outputs[0].read_bytes() == b"attempt:attempt_att_one"
+        assert seen_outputs[1].read_bytes() == b"attempt:attempt_att_two"
+
+        # Symlink at attempt directory is rejected before rendering
+        outside_dir = tmp_path / "outside_attempt"
+        outside_dir.mkdir()
+        sym_attempt_dir = bundles_dir / "attempt_evil_sym"
+        sym_attempt_dir.symlink_to(outside_dir)
+        with pytest.raises(PreviewQueueSecurityError) as exc_sym_att:
+            await worker._execute_prebuilt_bundle(
+                "proj_r3_oserr",
+                stage_payload,
+                bundle_path=stage_bundle,
+                preview_frames=[0],
+                contact_sheet=None,
+                aspect_ratio="9:16",
+                output_path=None,
+                frame_format="jpeg",
+                jpeg_quality=85,
+                timeout_seconds=10.0,
+                attempt_id="evil_sym",
+            )
+        assert exc_sym_att.value.code == "symlink_not_allowed"
+        sym_attempt_dir.unlink()
     finally:
         await container.aclose()
 

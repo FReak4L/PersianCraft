@@ -7293,11 +7293,13 @@ async def test_pr48_r2_hybrid_caption_none_xfade_hud_png_once_and_preview_effect
                 )
             ],
         )
+        from persiancraft.core.db import serialize_project_spec_json
+
         container.db.upsert_project(
             project_id=spec_r2.project_meta.id,
             title=spec_r2.project_meta.title,
             status=spec_r2.project_meta.status.value,
-            spec_json=spec_r2.model_dump_json(),
+            spec_json=serialize_project_spec_json(spec_r2),
             brand_kit_id=bk.id,
             ad_campaign_id=ad.id,
         )
@@ -7329,6 +7331,111 @@ async def test_pr48_r2_hybrid_caption_none_xfade_hud_png_once_and_preview_effect
         )
         assert bp["effective_composition_digest"] == expected_eff
         assert call_kw["expected_composition_digest"] == expected_eff
+    finally:
+        await container.aclose()
+
+
+async def test_pr48_r3_pattern_b_xfade_caption_mode_none_suppresses_cdp_captions(
+    tmp_path: Path,
+) -> None:
+    """PR #48 R3 (#7): Pattern B (xfade) honors caption_mode='none' on CDP sub-bundles
+    even when global ASS is not emitted, while preserving non-caption overlays."""
+    settings = _make_settings(tmp_path)
+    container = build_container(settings)
+    try:
+        runner = ModularPipelineRunner(container)
+        assets_dir = settings.resolved_assets_dir()
+        (assets_dir / "plates").mkdir(parents=True, exist_ok=True)
+        (assets_dir / "hud").mkdir(parents=True, exist_ok=True)
+        png_1x1 = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        (assets_dir / "plates" / "p.png").write_bytes(png_1x1)
+        (assets_dir / "hud" / "wm.png").write_bytes(png_1x1)
+
+        seen_cdp_bundles: list[dict[str, Any]] = []
+        seen_xfade_calls: list[dict[str, Any]] = []
+
+        class _SpyXfadePlugin:
+            def execute_render_bundle(
+                self, b: dict[str, Any], out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                seen_cdp_bundles.append(b)
+                Path(out).write_bytes(b"CDP_NONE")
+                return {"output_mp4": str(out), "bytes": 8}
+
+            def assemble_hybrid_segments_xfade(
+                self, seg_specs: list[dict[str, Any]], _aud: Path | None, out: Path, **kw: Any
+            ) -> dict[str, Any]:
+                seen_xfade_calls.append({"segment_specs": seg_specs, **kw})
+                Path(out).write_bytes(b"OUT_NONE")
+                return {"output_mp4": str(out), "bytes": 8}
+
+        # No ASS pills + caption_mode="none" => ass_path is None (use_global_ass=False),
+        # yet CDP sub-bundle MUST still strip captions & clear word_timeline while keeping
+        # non-caption overlays (like progress_bar).
+        bundle = {
+            "lang": "fa",
+            "render_profile": {"caption_mode": "none"},
+            "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2400},
+            "word_timeline": {
+                "total_duration_ms": 2400,
+                "words": [{"word": "سلام", "start_ms": 100, "end_ms": 500}],
+            },
+            "composition_graph": {
+                "width": 360,
+                "height": 640,
+                "fps": 30,
+                "total_duration_ms": 2400,
+                "layers": [
+                    {
+                        "id": "system_rtl_captions",
+                        "layer_type": "rtl_captions",
+                        "enabled": True,
+                        "time_window": {"start_ms": 0, "end_ms": 2400},
+                    },
+                    {
+                        "id": "prog_bar",
+                        "layer_type": "progress_bar",
+                        "enabled": True,
+                        "time_window": {"start_ms": 0, "end_ms": 2400},
+                    },
+                ],
+            },
+            "beats": [
+                {"id": "b0", "visual_mode": "vector_motion", "start_ms": 0, "end_ms": 1200},
+                {
+                    "id": "b1",
+                    "visual_mode": "video_plate",
+                    "start_ms": 1200,
+                    "end_ms": 2400,
+                    "transition_in": "crossfade",
+                    "transition_ms": 200,
+                    "scene_props": {"video_plate_url": "plates/p.png"},
+                },
+            ],
+        }
+        res = runner._execute_hybrid_render(
+            _SpyXfadePlugin(),
+            bundle,
+            tmp_path / "render_b_none" / "out.mp4",
+            render_dir=tmp_path / "render_b_none",
+            audio_path=None,
+            assets_root=assets_dir,
+            profile="4gb_safe",
+            audio_stream_copy=False,
+        )
+        assert res["hybrid_pattern"] == "xfade"
+        assert len(seen_xfade_calls) == 1
+        assert seen_xfade_calls[0]["ass_path"] is None
+        assert len(seen_cdp_bundles) == 1
+        cdp_layers = {ly["id"] for ly in seen_cdp_bundles[0]["composition_graph"]["layers"]}
+        assert "system_rtl_captions" not in cdp_layers
+        assert "prog_bar" in cdp_layers
+        assert seen_cdp_bundles[0]["word_timeline"]["words"] == []
+        assert seen_cdp_bundles[0]["timeline"]["words"] == []
     finally:
         await container.aclose()
 

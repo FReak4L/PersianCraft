@@ -50,8 +50,13 @@ from persiancraft.core.container import (
     MissingProjectReferenceError,
     ProjectNotFoundError,
     StudioContainer,
+    normalize_project_references,
 )
-from persiancraft.core.db import ProjectRevisionConflictError, utc_now_iso
+from persiancraft.core.db import (
+    ProjectRevisionConflictError,
+    serialize_project_spec_json,
+    utc_now_iso,
+)
 from persiancraft.core.domain import (
     AdCampaignSpec,
     AnchorPosition,
@@ -1429,15 +1434,92 @@ _HERO_APPROVAL_EXTENSION_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _compute_hero_approval_digest(spec: ProjectSpecV1) -> str:
-    """Compute a deterministic SHA-256 digest of a project spec excluding hero approval metadata."""
-    payload = spec.model_dump(mode="json")
+_ORDER_SENSITIVE_DIGEST_KEYS: frozenset[str] = frozenset({"prop_scene_routes"})
+
+
+def _normalize_order_sensitive_for_digest(value: Any) -> Any:
+    """Encode order-sensitive mappings (like ``prop_scene_routes``) as ordered pairs for hashing."""
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str in _ORDER_SENSITIVE_DIGEST_KEYS and isinstance(v, Mapping):
+                out[key_str] = [
+                    [str(rk), _normalize_order_sensitive_for_digest(rv)]
+                    for rk, rv in v.items()
+                ]
+            else:
+                out[key_str] = _normalize_order_sensitive_for_digest(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_normalize_order_sensitive_for_digest(item) for item in value]
+    return value
+
+
+def _compute_hero_approval_digest(
+    spec: ProjectSpecV1,
+    *,
+    brand_kit: BrandKitSpec | None = None,
+    ad_campaign: AdCampaignSpec | None = None,
+    ad_campaign_active: bool | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 digest of effective approval-bound project inputs."""
+    normalized = normalize_project_references(spec)
+    payload = normalized.model_dump(mode="json")
     extensions = payload.get("extensions")
     if isinstance(extensions, dict):
         payload["extensions"] = {
             k: v for k, v in extensions.items() if k not in _HERO_APPROVAL_EXTENSION_KEYS
         }
-    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+    disclosure = getattr(normalized, "disclosure", None)
+    if (
+        disclosure is not None
+        and hasattr(disclosure, "model_fields_set")
+        and "voice_provenance" not in disclosure.model_fields_set
+        and isinstance(payload.get("disclosure"), dict)
+    ):
+        payload["disclosure"].pop("voice_provenance", None)
+
+    payload_beats = payload.get("beats")
+    if isinstance(payload_beats, list):
+        for beat, beat_payload in zip(normalized.beats, payload_beats, strict=False):
+            if isinstance(beat_payload, dict):
+                scene_type_explicit = "scene_type" in getattr(beat, "model_fields_set", ())
+                beat_payload["scene_type_explicit"] = scene_type_explicit
+                if not scene_type_explicit:
+                    beat_payload.pop("scene_type", None)
+
+    payload_variants = payload.get("hook_variants")
+    if isinstance(payload_variants, list):
+        for variant_beats, variant_payload in zip(
+            normalized.hook_variants, payload_variants, strict=False
+        ):
+            if not (isinstance(variant_beats, list) and isinstance(variant_payload, list)):
+                continue
+            for beat, beat_payload in zip(variant_beats, variant_payload, strict=False):
+                if isinstance(beat_payload, dict):
+                    scene_type_explicit = "scene_type" in getattr(beat, "model_fields_set", ())
+                    beat_payload["scene_type_explicit"] = scene_type_explicit
+                    if not scene_type_explicit:
+                        beat_payload.pop("scene_type", None)
+
+    eff_campaign_active = (
+        bool(ad_campaign_active)
+        if ad_campaign_active is not None
+        else (ad_campaign is not None and ad_campaign.is_active_at(now))
+    )
+    digest_payload: dict[str, Any] = {
+        "spec": payload,
+        "brand_kit": brand_kit.model_dump(mode="json") if brand_kit is not None else None,
+        "ad_campaign": ad_campaign.model_dump(mode="json") if ad_campaign is not None else None,
+        "ad_campaign_active": eff_campaign_active,
+    }
+    canonical_payload = _normalize_order_sensitive_for_digest(digest_payload)
+    canonical = json.dumps(
+        canonical_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -5600,7 +5682,12 @@ class ModularPipelineRunner:
         raw_spec, brand_kit, ad_campaign = await asyncio.to_thread(
             self._load_raw_project_context, ctx.project_id
         )
-        raw_spec_digest = _compute_hero_approval_digest(raw_spec)
+        raw_spec_digest = _compute_hero_approval_digest(
+            raw_spec,
+            brand_kit=brand_kit,
+            ad_campaign=ad_campaign,
+            now=datetime.now(UTC),
+        )
         spec = resolve_effective_spec(raw_spec, brand_kit)
         spec = _apply_aspect_ratio_override(spec, ctx.opts.aspect_ratio)
         self._record_event(
@@ -5818,7 +5905,8 @@ class ModularPipelineRunner:
                         has_hud_png_overlay = True
 
                 has_browser_only_overlay = False
-                has_required_browser_overlay = False
+                has_required_custom_html = False
+                has_required_qr_promo = False
                 for layer in preflight_layers:
                     if not isinstance(layer, dict) or not bool(layer.get("enabled", True)):
                         continue
@@ -5843,17 +5931,14 @@ class ModularPipelineRunner:
                         )
                         has_hud_png_overlay = True
                     else:
-                        layer_type_norm = layer_type.strip().lower()
-                        raw_lp = layer.get("props")
-                        lp_map: Mapping[str, Any] = raw_lp if isinstance(raw_lp, Mapping) else {}
-                        if (
-                            layer_type_norm == "custom_html"
-                            or bool(layer.get("html"))
-                            or bool(lp_map.get("html"))
-                        ):
+                        is_br_ly, is_req_ly = cdp_ffmpeg._inspect_browser_only_overlays([layer])
+                        if is_br_ly:
                             has_browser_only_overlay = True
-                            if bool(layer.get("required")) or bool(lp_map.get("required")):
-                                has_required_browser_overlay = True
+                            if is_req_ly:
+                                if cdp_ffmpeg._is_assetless_qr_promo_layer(layer):
+                                    has_required_qr_promo = True
+                                else:
+                                    has_required_custom_html = True
 
                 req_norm = str(requested_hud_mode or "auto").strip().lower()
                 chrome_ok = cdp_ffmpeg.resolve_chrome_binary() is not None
@@ -5877,11 +5962,17 @@ class ModularPipelineRunner:
                             has_browser_only_overlays=has_browser_only_overlay,
                         )
                     )
-                if has_required_browser_overlay and full_hud_mode != "cdp_transparent":
+                if has_required_custom_html and full_hud_mode != "cdp_transparent":
                     raise cdp_ffmpeg.VideoPlateRenderError(
                         "Required custom_html overlay layer requires cdp_transparent "
                         "(Chromium/Chrome)",
                         code="video_plate_invalid",
+                    )
+                if has_required_qr_promo and full_hud_mode != "cdp_transparent":
+                    raise cdp_ffmpeg.VideoPlateRenderError(
+                        "Assetless qr_promo overlay layer requires cdp_transparent "
+                        "(Chromium/Chrome)",
+                        code="video_plate_hud_unavailable",
                     )
                 return full_hud_mode
 
@@ -6914,6 +7005,8 @@ class ModularPipelineRunner:
                 overlap_tail_ms: int,
                 suppress_captions: bool,
                 suppress_layer_ids: frozenset[str],
+                strip_beat_ass_overlays: bool = False,
+                clear_timeline_words: bool = False,
             ) -> Path:
                 beat_copy = dict(beat)
                 raw_sp = beat_copy.get("scene_props")
@@ -6922,7 +7015,7 @@ class ModularPipelineRunner:
                 # Beat-local hud_png_ref is already collected in global hud_overlays for final
                 # xfade assembly; strip it here so it is composited exactly once in exact z-order.
                 sp_copy.pop("hud_png_ref", None)
-                if suppress_captions:
+                if strip_beat_ass_overlays:
                     sp_copy.pop("callout_title", None)
                     sp_copy.pop("badge", None)
                 beat_copy["scene_props"] = sp_copy
@@ -6942,7 +7035,7 @@ class ModularPipelineRunner:
                     suppress_captions=suppress_captions,
                     overlap_tail_ms=overlap_tail_ms,
                     suppress_layer_ids=suppress_layer_ids,
-                    clear_timeline_words=suppress_captions,
+                    clear_timeline_words=clear_timeline_words or suppress_captions,
                 )
                 seg_mp4 = hybrid_dir / f"seg_{seg_idx:02d}_plate_hud.mp4"
                 seg_json = hybrid_dir / f"seg_{seg_idx:02d}_plate_hud.bundle.json"
@@ -7274,9 +7367,10 @@ class ModularPipelineRunner:
                 if plan["kind"] == "cdp":
                     cdp_mp4 = _render_cdp_run(
                         plan["run"],
-                        suppress_captions=use_global_ass,
+                        suppress_captions=(captions_disabled or use_global_ass),
                         overlap_tail_ms=tail_ms,
                         suppress_layer_ids=suppressed_layer_ids,
+                        clear_timeline_words=captions_disabled,
                     )
                     segment_specs.append(
                         {
@@ -7294,8 +7388,10 @@ class ModularPipelineRunner:
                         b_start=int(plan["b_start"]),
                         b_end=int(plan["b_end"]),
                         overlap_tail_ms=tail_ms,
-                        suppress_captions=use_global_ass,
+                        suppress_captions=(captions_disabled or use_global_ass),
                         suppress_layer_ids=suppressed_layer_ids,
+                        strip_beat_ass_overlays=use_global_ass,
+                        clear_timeline_words=(captions_disabled or use_global_ass),
                     )
                     segment_specs.append(
                         {
@@ -8640,8 +8736,30 @@ class ModularPipelineRunner:
                     code="invalid_project_spec",
                 ) from exc
 
+            normalized_live_spec = normalize_project_references(live_spec)
+            live_brand_kit: BrandKitSpec | None = None
+            if normalized_live_spec.project_meta.brand_kit_id is not None:
+                bk_row = self.container.db.get_brand_kit(
+                    normalized_live_spec.project_meta.brand_kit_id
+                )
+                if bk_row is not None:
+                    live_brand_kit = BrandKitSpec.model_validate_json(bk_row["spec_json"])
+            live_ad_campaign: AdCampaignSpec | None = None
+            if normalized_live_spec.project_meta.ad_campaign_id is not None:
+                ad_row = self.container.db.get_ad_campaign(
+                    normalized_live_spec.project_meta.ad_campaign_id
+                )
+                if ad_row is not None:
+                    live_ad_campaign = AdCampaignSpec.model_validate_json(ad_row["spec_json"])
+
             approved_at = now_iso
-            approval_digest = _compute_hero_approval_digest(live_spec)
+            approval_now = datetime.fromisoformat(now_iso)
+            approval_digest = _compute_hero_approval_digest(
+                normalized_live_spec,
+                brand_kit=live_brand_kit,
+                ad_campaign=live_ad_campaign,
+                now=approval_now,
+            )
             updated_extensions = dict(live_spec.extensions)
             updated_extensions["hero_approved"] = True
             updated_extensions["hero_approved_at"] = approved_at
@@ -8656,14 +8774,14 @@ class ModularPipelineRunner:
             try:
                 raw_payload = json.loads(live_row["spec_json"])
             except json.JSONDecodeError:
-                raw_payload = live_spec.model_dump(mode="json")
+                raw_payload = None
             if isinstance(raw_payload, dict):
                 raw_payload["extensions"] = updated_extensions
                 updated_spec = validate_stored_project_dict(raw_payload)
                 serialized_spec_json = json.dumps(raw_payload, ensure_ascii=False)
             else:
                 updated_spec = live_spec.model_copy(update={"extensions": updated_extensions})
-                serialized_spec_json = updated_spec.model_dump_json()
+                serialized_spec_json = serialize_project_spec_json(updated_spec)
 
             return (
                 updated_spec.project_meta.title,

@@ -893,3 +893,221 @@ async def test_preview_frames_enforces_governor_admission_and_holds_lock_until_t
         assert container.governor.active_stage is None
     finally:
         await container.aclose()
+
+
+async def test_pr48_r3_hero_approval_digest_presence_routes_and_live_brand_ad(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #48 R3 (#2): _compute_hero_approval_digest binds scene_type presence,
+    prop_scene_routes order, and live BrandKit/AdCampaign state & schedule expiry."""
+    from datetime import UTC, datetime, timedelta
+
+    from persiancraft.core.db import serialize_project_spec_json
+    from persiancraft.core.domain import (
+        AdCampaignSpec,
+        AnchorPosition,
+        BrandKitSpec,
+        OverlayLayerSpec,
+        OverlayLayerType,
+        RectPx,
+    )
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.pipeline.runner import _compute_hero_approval_digest
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        # 1. Single-arg backward compatibility + scene_type omission + prop_scene_routes order
+        raw_omitted: dict[str, Any] = {
+            "schema_version": "1.0",
+            "project_meta": {"id": "proj_r3_hero", "title": "گیت تأیید R3"},
+            "beats": [
+                {
+                    "id": "b0",
+                    "index": 0,
+                    "is_hook": True,
+                    "display_text": "قبل از خرج اعتبار",
+                    "tts_text": "قبل از خرج اعتبار",
+                    "target_duration_ms": 2000,
+                    "scene_props": {"left": "الف", "right": "ب"},
+                }
+            ],
+            "disclosure": {
+                "has_paid_product_placement": True,
+                "studio_disclosure_confirmed": True,
+            },
+            "extensions": {
+                "require_hero_approval": True,
+                "render_profile": {
+                    "prop_scene_routes": {
+                        "split_compare": ["left", "right"],
+                        "kinetic_typo": ["left"],
+                    }
+                },
+            },
+        }
+        spec_omitted = ProjectSpecV1.model_validate(raw_omitted)
+        raw_explicit = json.loads(json.dumps(raw_omitted))
+        raw_explicit["beats"][0]["scene_type"] = "blueprint_puppet"
+        spec_explicit = ProjectSpecV1.model_validate(raw_explicit)
+        assert _compute_hero_approval_digest(spec_omitted) != _compute_hero_approval_digest(
+            spec_explicit
+        )
+
+        raw_rev_routes = json.loads(json.dumps(raw_omitted))
+        raw_rev_routes["extensions"]["render_profile"]["prop_scene_routes"] = {
+            "kinetic_typo": ["left"],
+            "split_compare": ["left", "right"],
+        }
+        spec_rev_routes = ProjectSpecV1.model_validate(raw_rev_routes)
+        assert _compute_hero_approval_digest(spec_omitted) != _compute_hero_approval_digest(
+            spec_rev_routes
+        )
+
+        # 2. End-to-end gate invalidation for omitted scene_type, route order, BrandKit,
+        #    AdCampaign edits, and campaign expiry window flip!
+        now_utc = datetime.now(UTC)
+        bk = BrandKitSpec(
+            id="bk_r3_hero",
+            name="Brand Hero R3",
+            watermark_layer=OverlayLayerSpec(
+                id="bk_wm_r3",
+                layer_type=OverlayLayerType.WATERMARK,
+                anchor=AnchorPosition.TOP_LEFT,
+                rect=RectPx(x=80, y=300, width=200, height=60),
+                props={"text": "نسخه ۱"},
+            ),
+        )
+        ad = AdCampaignSpec(
+            id="ad_r3_hero",
+            name="Ad Hero R3",
+            sponsor_name="حامی ۱",
+            enabled=True,
+            starts_at=now_utc - timedelta(hours=1),
+            ends_at=now_utc + timedelta(hours=1),
+        )
+        container.db.upsert_brand_kit(bk.id, bk.name, bk.model_dump_json())
+        container.db.upsert_ad_campaign(
+            ad.id, ad.name, ad.sponsor_name, ad.enabled, ad.model_dump_json()
+        )
+
+        linked_raw = json.loads(json.dumps(raw_explicit))
+        linked_raw["project_meta"]["brand_kit_id"] = bk.id
+        linked_raw["project_meta"]["ad_campaign_id"] = ad.id
+        linked_spec = ProjectSpecV1.model_validate(linked_raw)
+        container.db.upsert_project(
+            project_id=linked_spec.project_meta.id,
+            title=linked_spec.project_meta.title,
+            status=linked_spec.project_meta.status.value,
+            spec_json=serialize_project_spec_json(linked_spec),
+            brand_kit_id=bk.id,
+            ad_campaign_id=ad.id,
+        )
+
+        runner = ModularPipelineRunner(container)
+        approval = runner.approve_hero(linked_spec.project_meta.id, note="approved v1")
+        approved_row = container.db.get_project(linked_spec.project_meta.id)
+        assert approved_row is not None
+        approved_payload = json.loads(approved_row["spec_json"])
+
+        async def _assert_blocked(job_id: str) -> None:
+            synth_calls: list[int] = []
+            with pytest.raises(PipelineExecutionError) as exc:
+                await runner.run(
+                    linked_spec.project_meta.id,
+                    PipelineRunOptions(
+                        dry_run=False, expected_max_credits=500, job_id=job_id
+                    ),
+                    synthesizer=_fake_synth(synth_calls),
+                )
+            assert exc.value.status_code == 412
+            assert exc.value.code == "hero_approval_required"
+            assert synth_calls == []
+
+        # 2a. Switching beat from explicit "blueprint_puppet" to omitted scene_type blocks!
+        omitted_after_approve = json.loads(json.dumps(approved_payload))
+        omitted_after_approve["beats"][0].pop("scene_type", None)
+        container.db.upsert_project(
+            project_id=linked_spec.project_meta.id,
+            title=linked_spec.project_meta.title,
+            status=linked_spec.project_meta.status.value,
+            spec_json=json.dumps(omitted_after_approve, ensure_ascii=False),
+            brand_kit_id=bk.id,
+            ad_campaign_id=ad.id,
+        )
+        await _assert_blocked("job_r3_omit_scene")
+
+        # 2b. Reversing prop_scene_routes blocks!
+        rev_after_approve = json.loads(json.dumps(approved_payload))
+        rev_after_approve["extensions"]["render_profile"]["prop_scene_routes"] = {
+            "kinetic_typo": ["left"],
+            "split_compare": ["left", "right"],
+        }
+        container.db.upsert_project(
+            project_id=linked_spec.project_meta.id,
+            title=linked_spec.project_meta.title,
+            status=linked_spec.project_meta.status.value,
+            spec_json=json.dumps(rev_after_approve, ensure_ascii=False),
+            brand_kit_id=bk.id,
+            ad_campaign_id=ad.id,
+        )
+        await _assert_blocked("job_r3_rev_routes")
+
+        # Restore exact approved project payload
+        container.db.upsert_project(
+            project_id=linked_spec.project_meta.id,
+            title=linked_spec.project_meta.title,
+            status=linked_spec.project_meta.status.value,
+            spec_json=json.dumps(approved_payload, ensure_ascii=False),
+            brand_kit_id=bk.id,
+            ad_campaign_id=ad.id,
+        )
+
+        # 2c. In-place BrandKit edit invalidates hero approval!
+        bk_v2 = bk.model_copy(
+            update={
+                "watermark_layer": OverlayLayerSpec(
+                    id="bk_wm_r3",
+                    layer_type=OverlayLayerType.WATERMARK,
+                    anchor=AnchorPosition.TOP_LEFT,
+                    rect=RectPx(x=80, y=300, width=200, height=60),
+                    props={"text": "نسخه ۲"},
+                )
+            }
+        )
+        container.db.upsert_brand_kit(bk_v2.id, bk_v2.name, bk_v2.model_dump_json())
+        await _assert_blocked("job_r3_bk_edit")
+        container.db.upsert_brand_kit(bk.id, bk.name, bk.model_dump_json())
+
+        # 2d. In-place AdCampaign edit invalidates hero approval!
+        ad_v2 = ad.model_copy(update={"sponsor_name": "حامی ۲"})
+        container.db.upsert_ad_campaign(
+            ad_v2.id, ad_v2.name, ad_v2.sponsor_name, ad_v2.enabled, ad_v2.model_dump_json()
+        )
+        await _assert_blocked("job_r3_ad_edit")
+        container.db.upsert_ad_campaign(
+            ad.id, ad.name, ad.sponsor_name, ad.enabled, ad.model_dump_json()
+        )
+
+        # 2e. AdCampaign schedule window expiry invalidates hero approval!
+        class _ExpiredDatetime(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> datetime:
+                return now_utc + timedelta(hours=3)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(runner_mod, "datetime", _ExpiredDatetime)
+            await _assert_blocked("job_r3_ad_expired")
+
+        # 2f. Unchanged project + BrandKit + active AdCampaign proceeds cleanly!
+        assert approval["hero_approved"] is True
+        ok_calls: list[int] = []
+        ok_res = await runner.run(
+            linked_spec.project_meta.id,
+            PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_r3_ok"),
+            synthesizer=_fake_synth(ok_calls),
+        )
+        assert ok_res.final_stage == JobStage.EXPORTED
+        assert len(ok_calls) == 1
+    finally:
+        await container.aclose()

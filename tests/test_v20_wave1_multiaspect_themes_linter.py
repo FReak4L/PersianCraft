@@ -1280,3 +1280,29 @@ def test_linter_custom_config_dir_string_false_override_and_speaker_id_r19(
     assert not any(
         i.rule_id == "R19_CONTINUITY_BIBLE" for i in ProjectLinter().lint(suppressed_spec).issues
     )
+
+
+def test_pr48_r3_render_profile_merged_with_override_prop_scene_routes_precedence() -> None:
+    """PR #48 R3 (#8): Higher-priority override prop_scene_routes win before inherited routes."""
+    inherited = RenderProfileSpec(
+        prop_scene_routes={
+            "split_compare": ["left", "right"],
+            "bar_chart": ["bars"],
+        }
+    )
+    merged = inherited.merged_with(
+        RenderProfileSpec(prop_scene_routes={"kinetic_typo": ["left"]})
+    )
+    assert list(merged.prop_scene_routes.keys()) == [
+        "kinetic_typo",
+        "split_compare",
+        "bar_chart",
+    ]
+    # Overlapping prop "left" resolves to higher-priority override ("kinetic_typo")
+    assert merged.resolve_scene_for_props({"left": "الف", "right": "ب"}) == "kinetic_typo"
+    # Non-overridden prop still falls back cleanly to inherited routes
+    assert merged.resolve_scene_for_props({"right": "ب"}) == "split_compare"
+    assert merged.resolve_scene_for_props({"bars": [{"label": "A", "value": 10}]}) == "bar_chart"
+    # Empty dict override preserves inherited routes cleanly
+    kept = inherited.merged_with({"prop_scene_routes": {}})
+    assert list(kept.prop_scene_routes.keys()) == ["split_compare", "bar_chart"]
