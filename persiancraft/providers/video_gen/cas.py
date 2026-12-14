@@ -703,8 +703,9 @@ class VideoContentAddressableStore:
                     if touch_mtime:
                         with suppress(OSError):
                             os.utime(meta_file, None)
-                        with suppress(OSError):
-                            os.utime(candidate, None)
+                        if meta.get("kind") != "normalized_plate":
+                            with suppress(OSError):
+                                os.utime(candidate, None)
                     return candidate
             return None
         raw_ext = str(meta.get("ext") or "").lstrip(".").lower()
@@ -714,8 +715,9 @@ class VideoContentAddressableStore:
                 if touch_mtime:
                     with suppress(OSError):
                         os.utime(meta_file, None)
-                    with suppress(OSError):
-                        os.utime(candidate, None)
+                    if meta.get("kind") != "normalized_plate":
+                        with suppress(OSError):
+                            os.utime(candidate, None)
                 return candidate
         return None
 
@@ -778,10 +780,6 @@ class VideoContentAddressableStore:
             return None
         with suppress(OSError):
             os.utime(self.meta_path(key), None)
-        with suppress(OSError):
-            os.utime(blob, None)
-        with suppress(OSError):
-            os.utime(qa_file, None)
         return blob, receipt
 
     def lookup_normalized_plate(self, norm_key: str) -> tuple[Path, dict[str, Any]] | None:
@@ -899,6 +897,45 @@ class VideoContentAddressableStore:
         except (TypeError, ValueError):
             return False
 
+    @staticmethod
+    def _parse_duration_sec(raw: Any) -> float | None:
+        """Parse a finite positive duration in seconds from metadata/arguments, else None."""
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if math.isfinite(val) and val > 0 else None
+
+    @classmethod
+    def _legacy_duration_matches_expected(
+        cls,
+        meta: Mapping[str, Any],
+        *,
+        expected_billed_duration_sec: float | None,
+        legacy_v2_duration_sec: float | None = None,
+    ) -> bool:
+        """Verify legacy entry duration matches `expected_billed_duration_sec` within 1e-3s."""
+        if expected_billed_duration_sec is None:
+            return True
+        expected = cls._parse_duration_sec(expected_billed_duration_sec)
+        if expected is None:
+            return False
+        if legacy_v2_duration_sec is not None:
+            legacy_dur = cls._parse_duration_sec(legacy_v2_duration_sec)
+            if legacy_dur is None or abs(legacy_dur - expected) > 1e-3:
+                return False
+        if "billed_duration_sec" in meta and meta["billed_duration_sec"] is not None:
+            recorded = cls._parse_duration_sec(meta["billed_duration_sec"])
+            return recorded is not None and abs(recorded - expected) <= 1e-3
+        for field_name in ("duration_sec", "duration_s_3dp"):
+            if field_name in meta and meta[field_name] is not None:
+                recorded = cls._parse_duration_sec(meta[field_name])
+                if recorded is None or abs(recorded - expected) > 1e-3:
+                    return False
+        return True
+
     def lookup_or_migrate_v1(
         self,
         cache_key: str,
@@ -906,6 +943,8 @@ class VideoContentAddressableStore:
         legacy_v1_key: str | None = None,
         legacy_v2_key: str | None = None,
         expected_v2_inputs: Mapping[str, Any] | None = None,
+        expected_billed_duration_sec: float | None = None,
+        legacy_v2_duration_sec: float | None = None,
     ) -> tuple[Path | None, str]:
         """Look up CAS key; migrate exact Wave 3 v2 entry or verified legacy v1 entry."""
         key = self._validate_key(cache_key)
@@ -919,24 +958,33 @@ class VideoContentAddressableStore:
                     legacy_v2_path = self._lookup_in_locked_op(v2_legacy_key)
                     if legacy_v2_path is not None:
                         legacy_v2_meta = self.read_metadata(v2_legacy_key) or {}
-                        raw_ext = str(
-                            legacy_v2_meta.get("ext")
-                            or legacy_v2_path.suffix.lstrip(".")
-                            or "mp4"
-                        )
-                        migrated_v2_meta: dict[str, Any] = {
-                            **legacy_v2_meta,
-                            **(dict(expected_v2_inputs) if expected_v2_inputs else {}),
-                            "cas_key_version": 2,
-                            "migrated_from_v2_key": legacy_v2_key,
-                        }
-                        migrated_v2_path = self._put_file_unlocked(
-                            key,
-                            legacy_v2_path,
-                            ext=raw_ext,
-                            metadata=migrated_v2_meta,
-                        )
-                        return migrated_v2_path, "migrated_v2"
+                        if self._legacy_duration_matches_expected(
+                            legacy_v2_meta,
+                            expected_billed_duration_sec=expected_billed_duration_sec,
+                            legacy_v2_duration_sec=legacy_v2_duration_sec,
+                        ):
+                            raw_ext = str(
+                                legacy_v2_meta.get("ext")
+                                or legacy_v2_path.suffix.lstrip(".")
+                                or "mp4"
+                            )
+                            migrated_v2_meta: dict[str, Any] = {
+                                **legacy_v2_meta,
+                                **(dict(expected_v2_inputs) if expected_v2_inputs else {}),
+                                "cas_key_version": 2,
+                                "migrated_from_v2_key": legacy_v2_key,
+                            }
+                            if expected_billed_duration_sec is not None:
+                                migrated_v2_meta["billed_duration_sec"] = float(
+                                    expected_billed_duration_sec
+                                )
+                            migrated_v2_path = self._put_file_unlocked(
+                                key,
+                                legacy_v2_path,
+                                ext=raw_ext,
+                                metadata=migrated_v2_meta,
+                            )
+                            return migrated_v2_path, "migrated_v2"
             if not legacy_v1_key:
                 return None, "miss"
             legacy_key = self._validate_key(legacy_v1_key)
@@ -946,6 +994,12 @@ class VideoContentAddressableStore:
             if legacy_path is None:
                 return None, "miss"
             legacy_meta = self.read_metadata(legacy_key) or {}
+            if not self._legacy_duration_matches_expected(
+                legacy_meta,
+                expected_billed_duration_sec=expected_billed_duration_sec,
+                legacy_v2_duration_sec=legacy_v2_duration_sec,
+            ):
+                return None, "miss"
             if expected_v2_inputs is not None and self._legacy_meta_matches_v2_inputs(
                 legacy_meta, expected_v2_inputs
             ):
@@ -956,6 +1010,8 @@ class VideoContentAddressableStore:
                     "cas_key_version": 2,
                     "migrated_from_v1_key": legacy_v1_key,
                 }
+                if expected_billed_duration_sec is not None:
+                    migrated_meta["billed_duration_sec"] = float(expected_billed_duration_sec)
                 migrated_path = self._put_file_unlocked(
                     key,
                     legacy_path,
@@ -1306,12 +1362,14 @@ class VideoContentAddressableStore:
 
                     blob_size_bytes = 0
                     qa_size_bytes = 0
+                    is_normalized = meta.get("kind") == "normalized_plate"
                     last_used_ts = meta_mtime
                     if blob_path is not None:
                         try:
                             blob_stat = blob_path.stat()
                             blob_size_bytes = int(blob_stat.st_size)
-                            last_used_ts = max(last_used_ts, blob_stat.st_mtime)
+                            if not is_normalized:
+                                last_used_ts = max(last_used_ts, blob_stat.st_mtime)
                             referenced_blob_paths.add(blob_path)
                         except OSError:
                             blob_path = None
@@ -1319,7 +1377,8 @@ class VideoContentAddressableStore:
                         try:
                             qa_stat = qa_path.stat()
                             qa_size_bytes = int(qa_stat.st_size)
-                            last_used_ts = max(last_used_ts, qa_stat.st_mtime)
+                            if not is_normalized:
+                                last_used_ts = max(last_used_ts, qa_stat.st_mtime)
                             referenced_qa_paths.add(qa_path)
                         except OSError:
                             qa_path = None

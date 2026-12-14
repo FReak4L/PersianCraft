@@ -54,6 +54,7 @@ def load_video_gen_plugins(
     catalog = load_video_providers_catalog(settings, catalog_path=catalog_path)
     loaded: list[BaseVideoGenAdapter] = []
     active_providers: dict[str, VideoProviderConfig] = {}
+    skipped_retired_ids: set[str] = set()
 
     for provider_id, cfg in catalog.providers.items():
         _validate_adapter_path(cfg.adapter_module, cfg.adapter_class)
@@ -61,12 +62,15 @@ def load_video_gen_plugins(
             provider_id.strip().lower() in _RETIRED_BUILTIN_PROVIDER_IDS
             or cfg.adapter_module in _RETIRED_BUILTIN_ADAPTER_MODULES
         ):
+            skipped_retired_ids.add(provider_id.strip().lower())
             logger.warning(
                 "Skipping retired built-in video_gen provider '%s' (module '%s'); "
                 "remove this entry from your video_providers catalog or "
-                "PERSIANCRAFT_VIDEO_PROVIDERS_OVERRIDE",
+                "PERSIANCRAFT_VIDEO_PROVIDERS_OVERRIDE and replace any stale "
+                "routing_policy.default_cloud_provider='%s' reference",
                 provider_id,
                 cfg.adapter_module,
+                provider_id,
             )
             continue
         try:
@@ -92,7 +96,45 @@ def load_video_gen_plugins(
         loaded.append(adapter)
         active_providers[provider_id] = cfg
 
-    _CATALOG_BY_REGISTRY[registry] = catalog.model_copy(update={"providers": active_providers})
+    routing_policy = catalog.routing_policy
+    default_cloud = routing_policy.default_cloud_provider.strip()
+    if (
+        default_cloud.lower() in _RETIRED_BUILTIN_PROVIDER_IDS
+        or default_cloud.lower() in skipped_retired_ids
+    ):
+        enabled_cloud = [
+            pid
+            for pid, pcfg in active_providers.items()
+            if pcfg.billing_mode == "paid_cloud" and pcfg.default_enabled
+        ]
+        all_cloud = [
+            pid for pid, pcfg in active_providers.items() if pcfg.billing_mode == "paid_cloud"
+        ]
+        if "wavespeed" in enabled_cloud:
+            fallback_cloud = "wavespeed"
+        elif enabled_cloud:
+            fallback_cloud = enabled_cloud[0]
+        elif "wavespeed" in all_cloud:
+            fallback_cloud = "wavespeed"
+        elif all_cloud:
+            fallback_cloud = all_cloud[0]
+        else:
+            fallback_cloud = ""
+        logger.warning(
+            "Catalog routing_policy.default_cloud_provider references retired built-in "
+            "provider '%s'; falling back to '%s'. Replace routing_policy.default_cloud_provider "
+            "in your video_providers catalog or PERSIANCRAFT_VIDEO_PROVIDERS_OVERRIDE "
+            "(required for static routing when enable_dynamic_cost_routing=False)",
+            default_cloud,
+            fallback_cloud,
+        )
+        routing_policy = routing_policy.model_copy(
+            update={"default_cloud_provider": fallback_cloud}
+        )
+
+    _CATALOG_BY_REGISTRY[registry] = catalog.model_copy(
+        update={"providers": active_providers, "routing_policy": routing_policy}
+    )
     return loaded
 
 

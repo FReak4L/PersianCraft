@@ -78,7 +78,8 @@ async def test_fal_adapter_key_auth_poll_cursor_and_l1_l2(
         assert l1.ok is True and l1.auth_verified is True and l1.credits_spent == 0
         assert all(a == "Key fal_id_123456:fal_secret_abcdef" for a in seen_auth)
 
-        # Audio-on I2V resolves Kling 2.6 Pro ($0.14/s rate card; live pricing $0.07 base)
+        # Audio-on I2V resolves Kling 2.6 Pro ($0.14/s rate card; live response omits audio price)
+        # -> MUST keep audio-inclusive rate-card estimate ($0.70), never base-only $0.35!
         req_audio = VideoGenRequest(
             prompt="turboprop blades rotating",
             mode="i2v",
@@ -98,11 +99,23 @@ async def test_fal_adapter_key_auth_poll_cursor_and_l1_l2(
             ],
         )
         l2 = await fal.estimate_l2(req_audio, live_estimate=True)
-        assert l2.source == "live_estimate_api"
+        assert l2.source == "rate_card"
         assert l2.model_id == "fal-ai/kling-video/v2.6/pro/image-to-video"
-        assert l2.estimated_usd == Decimal("0.350000")
+        assert l2.estimated_usd == Decimal("0.700000")  # 5s * $0.14/s audio-inclusive card
+        assert any("audio" in w.lower() for w in l2.warnings)
         l2_card = await fal.estimate_l2(req_audio, live_estimate=False)
         assert l2_card.estimated_usd == Decimal("0.700000")  # 5s * $0.14/s with audio
+        l2_silent_live = await fal.estimate_l2(
+            req_audio.model_copy(
+                update={
+                    "model_id": "fal-ai/kling-video/v2.6/pro/image-to-video",
+                    "generate_audio": False,
+                }
+            ),
+            live_estimate=True,
+        )
+        assert l2_silent_live.source == "live_estimate_api"
+        assert l2_silent_live.estimated_usd == Decimal("0.350000")
 
         sub = await fal.submit_job(req_audio)
         assert sub.poll_cursor["status_url"].endswith("/status")
@@ -1567,3 +1580,147 @@ async def test_pr47_fix_a_fal_wavespeed_and_base_regressions(
         custom_cfg, VideoGenRequest(prompt="5s t2v", mode="t2v", duration_sec=5.0)
     )
     assert resolved_5s == "short-8s-t2v"
+
+
+@pytest.mark.asyncio
+async def test_pr47_r2_a_fal_audio_live_pricing_overflow_and_wavespeed_keyframe_usd_flat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 Minor #13 (Fal base-only audio fallback), Fal 1e1000000 Overflow, WS keyframe usd_flat."""
+    from persiancraft.providers.video_gen.models import VideoProviderModelPricing
+
+    monkeypatch.setenv("FAL_KEY", "fal_r2a:secret")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws_r2a_secret")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+
+    kling_t2v = "fal-ai/kling-video/v2.6/pro/text-to-video"
+    mode_ref = ["base_only"]
+
+    def _fal_pricing_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models/pricing":
+            if mode_ref[0] == "base_only":
+                return httpx.Response(
+                    200,
+                    json={
+                        "prices": [
+                            {
+                                "endpoint_id": kling_t2v,
+                                "unit_price": "0.07",
+                                "unit": "second",
+                                "currency": "USD",
+                            }
+                        ]
+                    },
+                )
+            if mode_ref[0] == "with_audio":
+                return httpx.Response(
+                    200,
+                    json={
+                        "prices": [
+                            {
+                                "endpoint_id": kling_t2v,
+                                "unit_price": "0.07",
+                                "unit_price_with_audio": "0.15",
+                                "unit": "second",
+                                "currency": "USD",
+                            }
+                        ]
+                    },
+                )
+            if mode_ref[0] == "overflow":
+                return httpx.Response(
+                    200,
+                    json={
+                        "prices": [
+                            {
+                                "endpoint_id": kling_t2v,
+                                "unit_price": "1e1000000",
+                                "unit": "second",
+                                "currency": "USD",
+                            }
+                        ]
+                    },
+                )
+        return httpx.Response(404)
+
+    c_fal = httpx.AsyncClient(transport=httpx.MockTransport(_fal_pricing_handler))
+    try:
+        fal = FalVideoProvider(cat.providers["fal"], cfg, http_client=c_fal)
+        req_audio = VideoGenRequest(
+            prompt="turbine audio quote",
+            mode="t2v",
+            model_id=kling_t2v,
+            duration_sec=5.0,
+            generate_audio=True,
+        )
+
+        # Base-only live row with generate_audio=True keeps audio-inclusive rate card ($0.70)
+        mode_ref[0] = "base_only"
+        est_base_only = await fal.estimate_l2(req_audio, live_estimate=True)
+        assert est_base_only.source == "rate_card"
+        assert est_base_only.estimated_usd == Decimal("0.700000")
+        assert any("audio" in w.lower() for w in est_base_only.warnings)
+
+        # Explicit live audio price is honored when present
+        mode_ref[0] = "with_audio"
+        est_live_aud = await fal.estimate_l2(req_audio, live_estimate=True)
+        assert est_live_aud.source == "live_estimate_api"
+        assert est_live_aud.estimated_usd == Decimal("0.750000")
+
+        # Extreme unit_price="1e1000000" triggers decimal.Overflow -> falls back cleanly to card
+        mode_ref[0] = "overflow"
+        est_ov = await fal.estimate_l2(
+            req_audio.model_copy(update={"generate_audio": False}),
+            live_estimate=True,
+        )
+        assert est_ov.source == "rate_card"
+        assert est_ov.estimated_usd == Decimal("0.350000")
+        assert any("unquantizable" in w for w in est_ov.warnings)
+    finally:
+        await c_fal.aclose()
+
+    # WaveSpeed keyframe settles at selected model row's configured usd_flat ($0.02) over extra
+    ws_kf_cfg = cat.providers["wavespeed"].model_copy(
+        update={
+            "pricing": {
+                **cat.providers["wavespeed"].pricing,
+                "wavespeed-ai/flux-schnell": VideoProviderModelPricing(
+                    usd_per_second=Decimal("0"),
+                    usd_flat=Decimal("0.02"),
+                    supported_modes=[],
+                    is_keyframe_model=True,
+                ),
+            },
+            "extra": {
+                **cat.providers["wavespeed"].extra,
+                "keyframe_model": "wavespeed-ai/flux-schnell",
+                "keyframe_cost_usd": "0.003",
+            },
+        }
+    )
+    c_ws = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "completed",
+                        "outputs": ["https://cdn.wavespeed.ai/kf_priced.png"],
+                    }
+                },
+            )
+        )
+    )
+    try:
+        ws_priced = WavespeedVideoProvider(ws_kf_cfg, cfg, http_client=c_ws)
+        kf_res = await ws_priced.generate_keyframe("priced keyframe", poll_interval_s=0.001)
+        assert kf_res["model_id"] == "wavespeed-ai/flux-schnell"
+        assert kf_res["cost_usd"] == Decimal("0.02")
+
+        # Fallback to extra.keyframe_cost_usd when model row supplies no positive usd_flat
+        ws_fallback = WavespeedVideoProvider(cat.providers["wavespeed"], cfg, http_client=c_ws)
+        kf_fb = await ws_fallback.generate_keyframe("fallback keyframe", poll_interval_s=0.001)
+        assert kf_fb["cost_usd"] == Decimal("0.003")
+    finally:
+        await c_ws.aclose()

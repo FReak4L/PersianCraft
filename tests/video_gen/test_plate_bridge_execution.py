@@ -1064,6 +1064,12 @@ async def test_pr47_fix_b_bridge_budget_reap_kf_cost_profile_relative_img_and_cl
             container.ledger.project_spent_or_reserved("proj-b3-zero", spend_category="video_gen")
             == 0
         )
+        with container.db.read_connection() as conn:
+            zero_budget_rows = conn.execute(
+                "SELECT COUNT(*) FROM credit_ledger WHERE project_id = ?",
+                ("proj-b3-zero",),
+            ).fetchone()[0]
+        assert zero_budget_rows == 0
 
         # 1b. Concurrent beats cannot collectively exceed max_run_credits (limit allows 1, not 2)
         est_one_hf = await hf.estimate_l2(  # type: ignore[attr-defined]
@@ -1163,12 +1169,42 @@ async def test_pr47_fix_b_bridge_budget_reap_kf_cost_profile_relative_img_and_cl
             )
         assert i2v_post_count[0] == 0
 
-        # 3. Minor plate_bridge.py:1194: URL-only keyframe return keeps reported_credits=None
-        # on I2V failure (does NOT fabricate provider-reported evidence from fallback estimate).
-        async def _fake_kf_url_only(*_a: Any, **_kw: Any) -> str:
-            return "https://cdn.fal.media/url_only_kf.png"
+        # 3. Minor plate_bridge.py:1194 & R2 Review Minor (plate_bridge.py:1393-1397):
+        # URL-only AND local-pricing cost_usd keyframe dicts keep reported_credits=None on
+        # I2V failure while keeping settlement_usd available; only explicit actual_cost_usd /
+        # reported_cost_usd populates reported_usd!
+        url_est, sett_est, rep_est = pb._parse_keyframe_output(
+            {"image_url": "https://cdn.fal.media/est_kf.png", "cost_usd": "0.003"},
+            default_cost_usd=Decimal("0.005"),
+            resolver=lambda _h: ["93.184.216.34"],
+        )
+        assert url_est == "https://cdn.fal.media/est_kf.png"
+        assert sett_est == Decimal("0.003000")
+        assert rep_est is None
+        _, sett_act, rep_act = pb._parse_keyframe_output(
+            {"image_url": "https://cdn.fal.media/act_kf.png", "actual_cost_usd": "0.004"},
+            default_cost_usd=Decimal("0.005"),
+            resolver=lambda _h: ["93.184.216.34"],
+        )
+        assert sett_act == Decimal("0.004000")
+        assert rep_act == Decimal("0.004000")
+        _, sett_rep_field, rep_field = pb._parse_keyframe_output(
+            {"image_url": "https://cdn.fal.media/rep_kf.png", "reported_cost_usd": "0.006"},
+            default_cost_usd=Decimal("0.005"),
+            resolver=lambda _h: ["93.184.216.34"],
+        )
+        assert sett_rep_field == Decimal("0.006000")
+        assert rep_field == Decimal("0.006000")
 
-        monkeypatch.setattr(fal_adapter, "generate_keyframe", _fake_kf_url_only)
+        async def _fake_kf_local_cost_only(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {
+                "provider_id": "fal",
+                "model_id": "fal-ai/flux/schnell",
+                "image_url": "https://cdn.fal.media/local_cost_only_kf.png",
+                "cost_usd": Decimal("0.003"),
+            }
+
+        monkeypatch.setattr(fal_adapter, "generate_keyframe", _fake_kf_local_cost_only)
         c_ws_fail = httpx.AsyncClient(
             transport=httpx.MockTransport(
                 lambda _r: httpx.Response(500, text="upstream i2v error")
@@ -1187,7 +1223,7 @@ async def test_pr47_fix_b_bridge_budget_reap_kf_cost_profile_relative_img_and_cl
                             "duration_s": 5.0,
                             "mode": "t2v",
                             "hero_consistency": True,
-                            "prompt": "kf url only i2v fail",
+                            "prompt": "kf local cost only i2v fail",
                         }
                     ],
                 },
@@ -1340,6 +1376,73 @@ async def test_pr47_fix_b_bridge_budget_reap_kf_cost_profile_relative_img_and_cl
         assert cli_out["shots"][0]["status"] == "local_render_required"
         assert cli_out["shots"][0]["plate_mp4"] is None
 
+        # 5. R2 MAJOR #8: $0-reported Higgsfield cloud job sets cloud_generated=True on BOTH
+        # first generation (credits_spent==0) AND subsequent CAS reuse!
+        def _hf_zero_cost_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(
+                    201,
+                    json={
+                        "request_id": "hf-zero-cost-1",
+                        "status_url": "https://api.higgsfield.ai/requests/hf-zero-cost-1/status",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "video_url": "https://cdn.higgsfield.ai/zero_cost.mp4",
+                    "actual_cost_usd": "0",
+                },
+            )
+
+        c_hf_zero = httpx.AsyncClient(transport=httpx.MockTransport(_hf_zero_cost_handler))
+        hf.set_http_client(c_hf_zero, allow_in_test=True)  # type: ignore[attr-defined]
+        zero_manifest = {
+            "subject_id": "r2_m8_zero",
+            "fps": 30,
+            "resolution": [360, 640],
+            "shots": [
+                {
+                    "id": "s_zero",
+                    "duration_s": 2.0,
+                    "provider_id": "higgsfield",
+                    "prompt": "zero reported cost cloud provenance test",
+                }
+            ],
+        }
+        res_zero_1 = await materialize_shot_manifest_plates(
+            zero_manifest,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-r2-m8-zero",
+                output_dir=tmp_path / "out_r2_m8_1",
+                run_qa=False,
+                poll_base_s=0.005,
+            ),
+            resolver=lambda _h: ["93.184.216.34"],
+            cdn_transport=cdn,
+        )
+        assert res_zero_1["shots"][0]["credits_spent"] == 0
+        assert res_zero_1["shots"][0]["cas_hit"] is False
+        assert res_zero_1["shots"][0]["cloud_generated"] is True
+        res_zero_2 = await materialize_shot_manifest_plates(
+            zero_manifest,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-r2-m8-zero-2",
+                output_dir=tmp_path / "out_r2_m8_2",
+                run_qa=False,
+                poll_base_s=0.005,
+            ),
+            resolver=lambda _h: ["93.184.216.34"],
+            cdn_transport=cdn,
+        )
+        assert res_zero_2["shots"][0]["credits_spent"] == 0
+        assert res_zero_2["shots"][0]["cas_hit"] is True
+        assert res_zero_2["shots"][0]["cloud_generated"] is True
+
+        await c_hf_zero.aclose()
         await c_hf.aclose()
         await c_ws_reap.aclose()
         await c_ws_fail.aclose()

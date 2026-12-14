@@ -1472,3 +1472,254 @@ def test_pr47_fix_a_registry_models_and_router_policy_regressions(
     assert m_st["static_uncached"].assigned_provider == "blender_local"
     assert m_st["static_uncached"].reason == "no_healthy_cloud_provider_routed_to_local"
     assert m_st["explicit_ws"].assigned_provider == "wavespeed"
+
+
+def test_pr47_r2_a_static_runpod_warm_batch_gate_and_jenca_default_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """R2 MAJOR #15 (static RunPod warm/batch gate) + registry Minor (stale jenca default)."""
+    import logging
+
+    from persiancraft.providers.video_gen.providers.runpod_comfy import (
+        validate_comfyui_workflow_single_batch,
+    )
+    from persiancraft.providers.video_gen.registry import get_registered_video_catalog
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp-r2a-key")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-r2a-key")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/l40s-static"}
+    )
+    provs_rp = {**cat.providers, "runpod_comfy": rp_cfg}
+    valid_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}
+    wf_hash = validate_comfyui_workflow_single_batch(valid_wf)
+    static_rp_policy = cat.routing_policy.model_copy(
+        update={
+            "enable_dynamic_cost_routing": False,
+            "default_cloud_provider": "runpod_comfy",
+            "max_ai_beats_per_project": 10,
+            "runpod_warm_batch_min_beats": 3,
+        }
+    )
+
+    def _rp_beat(
+        beat_id: str,
+        prompt: str,
+        *,
+        requested_provider: str | None = "auto",
+    ) -> BeatRoutingCandidate:
+        return BeatRoutingCandidate(
+            beat_id=beat_id,
+            requested_provider=requested_provider,
+            workflow_hash=wf_hash,
+            request=VideoGenRequest(
+                prompt=prompt,
+                mode="t2v",
+                duration_sec=5.0,
+                provider_params={"workflow": valid_wf},
+            ),
+        )
+
+    # 1. Single cold uncached auto beat -> gated out to blender_local (never cold RunPod)
+    cold_single = route_manifest_beats(
+        [_rp_beat("cold_1", "single cold static")],
+        policy=static_rp_policy,
+        providers=provs_rp,
+        runpod_warm=False,
+    )
+    assert cold_single[0].assigned_provider == "blender_local"
+    assert cold_single[0].reason == "no_healthy_cloud_provider_routed_to_local"
+
+    # 2. Single warm auto beat -> allowed on RunPod
+    warm_single = route_manifest_beats(
+        [_rp_beat("warm_1", "single warm static")],
+        policy=static_rp_policy,
+        providers=provs_rp,
+        runpod_warm=True,
+    )
+    assert warm_single[0].assigned_provider == "runpod_comfy"
+
+    # 3. 3 distinct cold uncached auto beats -> batch satisfies min_beats=3 -> RunPod
+    batched_3 = route_manifest_beats(
+        [_rp_beat(f"b_{i}", f"distinct static {i}") for i in range(3)],
+        policy=static_rp_policy,
+        providers=provs_rp,
+        runpod_warm=False,
+    )
+    assert all(d.assigned_provider == "runpod_comfy" for d in batched_3)
+
+    # 4. 3 identical cold auto beats dedup to 1 unique submission (<3) -> reselects local
+    dup_3 = route_manifest_beats(
+        [_rp_beat(f"dup_{i}", "identical static prompt") for i in range(3)],
+        policy=static_rp_policy,
+        providers=provs_rp,
+        runpod_warm=False,
+    )
+    assert all(d.assigned_provider == "blender_local" for d in dup_3)
+
+    # 5. Compatible CAS hit & explicit RunPod bypass cold-start gate; uncached auto falls back
+    cas = VideoContentAddressableStore(tmp_path / "cas_static_rp")
+    src = tmp_path / "rp_cached.mp4"
+    src.write_bytes(valid_mp4_bytes())
+    cached_beat = _rp_beat("cached_auto", "cached static runpod")
+    k_rp_cached, _ = compute_video_cas_key(
+        provider="runpod_comfy",
+        model_id="comfyui-wan22-l40s",
+        req=cached_beat.request,
+        workflow_hash=wf_hash,
+        billed_duration_sec=5.0,
+    )
+    cas.put_file(k_rp_cached, src)
+
+    mixed_decs = route_manifest_beats(
+        [
+            cached_beat,
+            _rp_beat("uncached_auto_1", "uncached static 1"),
+            _rp_beat("uncached_auto_2", "uncached static 2"),
+        ],
+        policy=static_rp_policy,
+        providers=provs_rp,
+        cas=cas,
+        runpod_warm=False,
+    )
+    m_mix = {d.beat_id: d for d in mixed_decs}
+    assert m_mix["cached_auto"].assigned_provider == "runpod_comfy"
+    assert m_mix["cached_auto"].cas_hit is True
+    assert m_mix["uncached_auto_1"].assigned_provider == "blender_local"
+    assert m_mix["uncached_auto_2"].assigned_provider == "blender_local"
+
+    explicit_and_auto = route_manifest_beats(
+        [
+            _rp_beat("explicit_rp", "explicit cold rp", requested_provider="runpod_comfy"),
+            _rp_beat("auto_rp", "auto cold rp", requested_provider="auto"),
+        ],
+        policy=static_rp_policy,
+        providers=provs_rp,
+        cas=cas,
+        runpod_warm=False,
+    )
+    m_ea = {d.beat_id: d for d in explicit_and_auto}
+    assert m_ea["explicit_rp"].assigned_provider == "runpod_comfy"
+    assert m_ea["auto_rp"].assigned_provider == "blender_local"
+
+    # 6. Registry Minor: stale routing_policy.default_cloud_provider="jenca" warns & falls back
+    base_cat_data = json.loads(
+        (Path(__file__).resolve().parents[2] / "config" / "video_providers.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    base_cat_data["routing_policy"]["default_cloud_provider"] = "jenca"
+    base_cat_data["routing_policy"]["enable_dynamic_cost_routing"] = False
+    stale_jenca_cat = tmp_path / "stale_jenca_default.json"
+    stale_jenca_cat.write_text(json.dumps(base_cat_data), encoding="utf-8")
+
+    reg_stale = PluginRegistry()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="persiancraft.providers.video_gen.registry"):
+        load_video_gen_plugins(reg_stale, cfg, catalog_path=stale_jenca_cat)
+    reg_cat = get_registered_video_catalog(reg_stale)
+    assert reg_cat is not None
+    assert reg_cat.routing_policy.default_cloud_provider == "wavespeed"
+    assert any(
+        "default_cloud_provider" in rec.message and "jenca" in rec.message
+        for rec in caplog.records
+    )
+    # Static routing with loaded catalog now routes to wavespeed (not Blender free_local_selected)
+    static_after_migration = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="after_jenca",
+                request=VideoGenRequest(prompt="static after jenca", mode="t2v", duration_sec=5.0),
+            )
+        ],
+        policy=reg_cat.routing_policy,
+        providers=reg_cat.providers,
+    )
+    assert static_after_migration[0].assigned_provider == "wavespeed"
+
+    # Local-only catalog with stale default_cloud_provider="jenca" falls back to ""
+    local_only_data = {
+        "schema_version": "1.0",
+        "routing_policy": {
+            **base_cat_data["routing_policy"],
+            "default_cloud_provider": "jenca",
+        },
+        "providers": {"blender_local": base_cat_data["providers"]["blender_local"]},
+    }
+    local_only_file = tmp_path / "local_only_jenca.json"
+    local_only_file.write_text(json.dumps(local_only_data), encoding="utf-8")
+    reg_local = PluginRegistry()
+    load_video_gen_plugins(reg_local, cfg, catalog_path=local_only_file)
+    local_cat = get_registered_video_catalog(reg_local)
+    assert local_cat is not None and local_cat.routing_policy.default_cloud_provider == ""
+
+    # 7. MAJOR #11: Router never migrates a 4s Wave 3 Higgsfield clip into a 5s billed-duration key
+    from persiancraft.providers.video_gen.cas import compute_legacy_video_cas_key_v2
+
+    cas_dur = VideoContentAddressableStore(tmp_path / "cas_dur_router")
+    clip_4s = tmp_path / "hf_4s.mp4"
+    clip_5s = tmp_path / "hf_5s.mp4"
+    clip_4s.write_bytes(valid_mp4_bytes() + b"\x40" * 64)
+    clip_5s.write_bytes(valid_mp4_bytes() + b"\x50" * 64)
+
+    hf_req_4s = VideoGenRequest(
+        prompt="higgsfield four second wave3",
+        mode="t2v",
+        duration_sec=4.0,
+        width=1080,
+        height=1920,
+        fps=30,
+    )
+    hf_req_5s_same = hf_req_4s.model_copy(update={"duration_sec": 5.0})
+    k_w3_4s, _ = compute_legacy_video_cas_key_v2(
+        provider="higgsfield", model_id="higgsfield-dop-standard", req=hf_req_4s
+    )
+    cas_dur.put_file(k_w3_4s, clip_4s, metadata={"provider": "higgsfield", "cas_key_version": 2})
+
+    # Seed a separate 5s Wave 3 clip (metadata-free) to verify 5s -> 5s migration still works
+    hf_req_5s_ok = VideoGenRequest(
+        prompt="higgsfield five second wave3",
+        mode="t2v",
+        duration_sec=5.0,
+        width=1080,
+        height=1920,
+        fps=30,
+    )
+    k_w3_5s_ok, _ = compute_legacy_video_cas_key_v2(
+        provider="higgsfield", model_id="higgsfield-dop-standard", req=hf_req_5s_ok
+    )
+    cas_dur.put_file(k_w3_5s_ok, clip_5s, metadata={"provider": "higgsfield", "cas_key_version": 2})
+
+    dur_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="hf_4s_clamped_5s",
+                requested_provider="higgsfield",
+                request=hf_req_4s,
+            ),
+            BeatRoutingCandidate(
+                beat_id="hf_5s_after_4s",
+                requested_provider="higgsfield",
+                request=hf_req_5s_same,
+            ),
+            BeatRoutingCandidate(
+                beat_id="hf_5s_migrates",
+                requested_provider="higgsfield",
+                request=hf_req_5s_ok,
+            ),
+        ],
+        policy=cat.routing_policy,
+        providers=cat.providers,
+        cas=cas_dur,
+    )
+    m_dur = {d.beat_id: d for d in dur_decs}
+    assert m_dur["hf_4s_clamped_5s"].billed_duration_sec == 5.0
+    assert m_dur["hf_4s_clamped_5s"].cas_hit is False
+    assert m_dur["hf_5s_after_4s"].cas_hit is False
+    assert cas_dur.lookup(m_dur["hf_4s_clamped_5s"].cas_key) is None
+    assert m_dur["hf_5s_migrates"].cas_hit is True
+    assert m_dur["hf_5s_migrates"].assigned_provider == "higgsfield"

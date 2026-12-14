@@ -953,12 +953,14 @@ def test_pr47_fix_b_api_quote_routed_mode_wave3_v2_billed_dur_and_kf_recipe(
         assert resp_w3.json()["cas_hit"] is True
         assert resp_w3.json()["estimate"]["estimated_credits"] == 0
 
-        # MAJOR #6: Rate-card override affects billed_duration_sec in /quote CAS key!
+        # MAJOR #6 + R2 Minor #1 + R2 Review Minor:
+        # 1) Rate-card override using duration_buckets_sec=[4, 7] actually changes billed
+        #    duration (6.0s -> 7.0s) so this fails if billed_duration_sec is omitted from /quote!
         ws_adapter = app.state.container.registry.get("wavespeed")
         wan26_id = "alibaba/wan-2.6/image-to-video-flash"
         orig_pricing = ws_adapter.config.pricing[wan26_id]
         ws_adapter.config.pricing[wan26_id] = orig_pricing.model_copy(
-            update={"max_duration_sec": 6.5}
+            update={"duration_buckets_sec": [4, 7], "max_duration_sec": 7.0}
         )
         try:
             req_6s = VideoGenRequest(
@@ -974,38 +976,136 @@ def test_pr47_fix_b_api_quote_routed_mode_wave3_v2_billed_dur_and_kf_recipe(
                     }
                 ],
             )
-            k_6s, _ = compute_video_cas_key(
+            k_7s, _ = compute_video_cas_key(
                 provider="wavespeed",
                 model_id=wan26_id,
                 req=req_6s,
-                billed_duration_sec=6.0,
+                billed_duration_sec=7.0,
             )
-            mp4_6s = tmp_path / "wan26_6s.mp4"
-            mp4_6s.write_bytes(valid_mp4_bytes())
-            app.state.container.video_cas.put_file(k_6s, mp4_6s)
-            # 7.0s exceeds max_duration_sec=6.5 -> MUST NOT get a free CAS hit and MUST 422!
-            resp_7s = client.post(
-                "/api/v1/video-providers/quote",
-                json={
-                    "provider_id": "wavespeed",
-                    "request": req_6s.model_copy(update={"duration_sec": 7.0}).model_dump(
-                        mode="json"
-                    ),
-                },
-            )
-            assert resp_7s.status_code == 422
-            # 6.0s hits the cached key cleanly at 0 credits!
-            resp_6s = client.post(
+            mp4_7s = tmp_path / "wan26_7s.mp4"
+            mp4_7s.write_bytes(valid_mp4_bytes())
+            app.state.container.video_cas.put_file(k_7s, mp4_7s)
+            resp_6s_bucket = client.post(
                 "/api/v1/video-providers/quote",
                 json={
                     "provider_id": "wavespeed",
                     "request": req_6s.model_dump(mode="json"),
                 },
             )
-            assert resp_6s.status_code == 200, resp_6s.text
-            assert resp_6s.json()["cas_hit"] is True
+            assert resp_6s_bucket.status_code == 200, resp_6s_bucket.text
+            assert resp_6s_bucket.json()["cas_hit"] is True
+            assert resp_6s_bucket.json()["cas_key"] == k_7s
+            assert resp_6s_bucket.json()["estimate"]["estimated_credits"] == 0
         finally:
             ws_adapter.config.pricing[wan26_id] = orig_pricing
+
+        # 2) Separate invalid-duration check (R2 Minor #1): max_duration_sec=6.5 with cached 6.0s
+        #    clip MUST reject BOTH 6.0004s (rounds to 7s > 6.5s) AND 7.0s with HTTP 422 BEFORE
+        #    checking CAS, while valid 6.0s still hits the 6.0s cached clip!
+        ws_adapter.config.pricing[wan26_id] = orig_pricing.model_copy(
+            update={"max_duration_sec": 6.5}
+        )
+        try:
+            req_6s_cont = VideoGenRequest(
+                prompt="wan26 fractional invalid test",
+                mode="i2v",
+                model_id=wan26_id,
+                duration_sec=6.0,
+                conditioning=[
+                    {
+                        "role": "first_frame",
+                        "ref": "https://cdn.example.com/start_w26_cont.png",
+                        "mime_type": "image/png",
+                    }
+                ],
+            )
+            k_6s, _ = compute_video_cas_key(
+                provider="wavespeed",
+                model_id=wan26_id,
+                req=req_6s_cont,
+                billed_duration_sec=6.0,
+            )
+            mp4_6s = tmp_path / "wan26_6s.mp4"
+            mp4_6s.write_bytes(valid_mp4_bytes())
+            app.state.container.video_cas.put_file(k_6s, mp4_6s)
+            # 6.0004s rounds to 7s (> 6.5s max) -> MUST 422 (NOT free 6.0s CAS hit!)
+            resp_60004 = client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "wavespeed",
+                    "request": req_6s_cont.model_copy(update={"duration_sec": 6.0004}).model_dump(
+                        mode="json"
+                    ),
+                },
+            )
+            assert resp_60004.status_code == 422, resp_60004.text
+            # 7.0s also exceeds max_duration_sec=6.5 -> MUST 422
+            resp_7s = client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "wavespeed",
+                    "request": req_6s_cont.model_copy(update={"duration_sec": 7.0}).model_dump(
+                        mode="json"
+                    ),
+                },
+            )
+            assert resp_7s.status_code == 422, resp_7s.text
+            # Valid 6.0s hits the cached key cleanly at 0 credits!
+            resp_6s = client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "wavespeed",
+                    "request": req_6s_cont.model_dump(mode="json"),
+                },
+            )
+            assert resp_6s.status_code == 200, resp_6s.text
+            assert resp_6s.json()["cas_hit"] is True
+            assert resp_6s.json()["cas_key"] == k_6s
+        finally:
+            ws_adapter.config.pricing[wan26_id] = orig_pricing
+
+        # R2 MAJOR #11: A 4.0s Wave 3 Higgsfield clip MUST NOT migrate to or satisfy a 5.0s
+        # billed-duration key on /quote (nor pollute the 5.0s key for a later 5.0s request).
+        hf_4s_req = VideoGenRequest(
+            prompt="higgsfield 4s wave3 mismatch guard",
+            mode="t2v",
+            duration_sec=4.0,
+            width=1080,
+            height=1920,
+            fps=60,
+        )
+        w3_4s_key, _ = compute_legacy_video_cas_key_v2(
+            provider="higgsfield",
+            model_id=hf_model,
+            req=hf_4s_req,
+        )
+        mp4_4s = tmp_path / "hf_w3_4s.mp4"
+        mp4_4s.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(
+            w3_4s_key,
+            mp4_4s,
+            metadata={"provider": "higgsfield", "model_id": hf_model, "billing_mode": "paid_cloud"},
+        )
+        resp_4s_q = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "higgsfield",
+                "request": hf_4s_req.model_dump(mode="json"),
+            },
+        )
+        assert resp_4s_q.status_code == 200, resp_4s_q.text
+        assert resp_4s_q.json()["cas_hit"] is False
+        resp_5s_after = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "higgsfield",
+                "request": hf_4s_req.model_copy(update={"duration_sec": 5.0}).model_dump(
+                    mode="json"
+                ),
+            },
+        )
+        assert resp_5s_after.status_code == 200, resp_5s_after.text
+        assert resp_5s_after.json()["cas_hit"] is False
 
         # MAJOR #8: Fal-keyframe cached clip MUST NOT hit when Fal is unavailable and router
         # switches keyframe provider to WaveSpeed!
@@ -1057,3 +1157,54 @@ def test_pr47_fix_b_api_quote_routed_mode_wave3_v2_billed_dur_and_kf_recipe(
             keyframe_model="wavespeed-ai/flux-schnell",
         )
         assert ws_kf_key != fal_kf_key
+
+        # R2 MAJOR #12: Verified legacy v1 clip MUST NOT migrate into a generated-keyframe route
+        # on /quote-manifest (current-key-only rule applies to both v1 and v2 legacy keys).
+        from persiancraft.providers.video_gen.cas import (
+            build_video_cas_input_fingerprint,
+            compute_legacy_video_cas_key_v1,
+        )
+
+        kf_v1_req = VideoGenRequest(
+            prompt="legacy v1 must not satisfy fal keyframe route",
+            mode="t2v",
+            duration_sec=5.0,
+        )
+        kf_v1_i2v_req = kf_v1_req.model_copy(update={"mode": "i2v"})
+        v1_blind_key, _ = compute_legacy_video_cas_key_v1(
+            provider="wavespeed",
+            model_id=i2v_model,
+            req=kf_v1_i2v_req,
+        )
+        mp4_v1_blind = tmp_path / "v1_blind_i2v.mp4"
+        mp4_v1_blind.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(
+            v1_blind_key,
+            mp4_v1_blind,
+            metadata={
+                "provider": "wavespeed",
+                "model_id": i2v_model,
+                "billing_mode": "paid_cloud",
+                **build_video_cas_input_fingerprint(kf_v1_i2v_req),
+            },
+        )
+        resp_kf_v1 = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-r2-m12-quote",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_kf_v1",
+                        "provider_id": "auto",
+                        "hero_consistency": True,
+                        "request": kf_v1_req.model_dump(mode="json"),
+                    }
+                ],
+            },
+        )
+        assert resp_kf_v1.status_code == 200, resp_kf_v1.text
+        beat_kf_v1 = resp_kf_v1.json()["beats"][0]
+        assert beat_kf_v1["keyframe_provider_id"] == "fal"
+        assert beat_kf_v1["cas_hit"] is False
+        assert beat_kf_v1["estimated_credits"] > 0

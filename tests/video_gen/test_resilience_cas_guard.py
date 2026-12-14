@@ -1537,3 +1537,171 @@ def test_pr47_fix_a_cas_legacy_v2_snapshot_zero_byte_and_gc_orphan_accounting(
     assert exp_blob.exists()  # stuck expired blob stayed on disk & counted in protected_bytes
     assert not orphan_qa_sib.exists()  # orphan QA cleaned up, did NOT mask stuck blob bytes
     assert not fresh_blob.exists()  # fresh entry evicted so total bytes obey max_total_bytes!
+
+
+def test_pr47_r2_a_normalized_plate_read_preserves_hardlink_mtime_and_meta_lru(
+    tmp_path: Path,
+) -> None:
+    """R2 MAJOR #10: Reading normalized plate >1s later leaves hardlinked published mtime intact."""
+    import time
+
+    cas = VideoContentAddressableStore(tmp_path / "cas_r2a_norm_mtime")
+    plate_bytes = valid_mp4_bytes() + b"\x33" * 512
+    src_a = tmp_path / "norm_a.mp4"
+    src_b = tmp_path / "norm_b.mp4"
+    src_a.write_bytes(plate_bytes)
+    src_b.write_bytes(plate_bytes)
+
+    norm_a = compute_normalized_plate_key(
+        "a" * 64, width=1080, height=1920, fps=30, frame_count=150
+    )
+    norm_b = compute_normalized_plate_key(
+        "b" * 64, width=1080, height=1920, fps=30, frame_count=150
+    )
+    receipt = {"passed": True, "has_audio": False, "fps": 30, "frames": 150}
+
+    blob_a = cas.put_normalized_plate(norm_a, src_a, receipt)
+    published_a = tmp_path / "published" / "plate_a.mp4"
+    cas.materialize_plate(blob_a, published_a)
+    assert os.path.samefile(blob_a, published_a)
+
+    meta_a = cas.meta_path(norm_a)
+    initial_blob_mtime = published_a.stat().st_mtime
+    initial_meta_mtime = meta_a.stat().st_mtime
+
+    # Wait >1s, then read the normalized plate from CAS via both lookup_normalized_plate and lookup
+    time.sleep(1.1)
+    hit = cas.lookup_normalized_plate(norm_a)
+    assert hit is not None and hit[0] == blob_a and hit[1] == receipt
+    assert cas.lookup(norm_a) == blob_a
+
+    # Hardlinked published plate's inode mtime MUST remain completely unchanged!
+    assert published_a.stat().st_mtime == initial_blob_mtime
+    assert blob_a.stat().st_mtime == initial_blob_mtime
+    # Metadata sidecar mtime MUST advance to track LRU recency!
+    assert meta_a.stat().st_mtime > initial_meta_mtime + 0.5
+
+    # Normalized-entry LRU eviction ordering MUST use metadata sidecar mtime (not blob mtime):
+    # backdate norm_a (5d) older than norm_b (2d), read norm_a -> norm_a's blob stays 5d old while
+    # norm_a's meta becomes fresh -> GC budget keeps norm_a and evicts norm_b!
+    blob_b = cas.put_normalized_plate(norm_b, src_b, receipt)
+    qa_a = blob_a.parent / str((cas.read_metadata(norm_a) or {})["qa_filename"])
+    qa_b = blob_b.parent / str((cas.read_metadata(norm_b) or {})["qa_filename"])
+    meta_b = cas.meta_path(norm_b)
+
+    now = time.time()
+    age_5d = now - (5 * 86400)
+    age_2d = now - (2 * 86400)
+    for p in (blob_a, qa_a, meta_a):
+        os.utime(p, (age_5d, age_5d))
+    for p in (blob_b, qa_b, meta_b):
+        os.utime(p, (age_2d, age_2d))
+
+    assert cas.lookup_normalized_plate(norm_a) is not None
+    # norm_a's blob stayed at age_5d (untouched), while its meta_a is now fresh!
+    assert abs(published_a.stat().st_mtime - age_5d) < 1e-2
+    assert meta_a.stat().st_mtime > now - 5.0
+
+    one_entry_bytes = blob_a.stat().st_size + qa_a.stat().st_size
+    evicted = cas.gc_lru_ttl(max_age_days=14, max_total_bytes=one_entry_bytes + 64)
+    assert evicted == 1
+    assert cas.lookup_normalized_plate(norm_a) is not None
+    assert cas.lookup_normalized_plate(norm_b) is None
+
+
+def test_pr47_r2_a_legacy_v2_billed_duration_migration_guard(tmp_path: Path) -> None:
+    """R2 MAJOR #11: 4s Wave 3 clips never migrate into 5s keys; 5s->5s metadata-free migrates."""
+    from persiancraft.providers.video_gen.cas import (
+        build_video_cas_input_fingerprint,
+        compute_legacy_video_cas_key_v2,
+    )
+
+    cas = VideoContentAddressableStore(tmp_path / "cas_r2a_dur_guard")
+    clip_4s = tmp_path / "clip_4s.mp4"
+    clip_5s = tmp_path / "clip_5s.mp4"
+    clip_4s.write_bytes(valid_mp4_bytes() + b"\x44" * 128)
+    clip_5s.write_bytes(valid_mp4_bytes() + b"\x55" * 128)
+
+    req_4s = VideoGenRequest(
+        prompt="higgsfield duration guard",
+        mode="t2v",
+        duration_sec=4.0,
+        width=1080,
+        height=1920,
+        fps=30,
+    )
+    req_5s = req_4s.model_copy(update={"duration_sec": 5.0})
+    w4_5s_key, _ = compute_video_cas_key(
+        provider="higgsfield",
+        model_id="higgsfield-dop-standard",
+        req=req_4s,
+        billed_duration_sec=5.0,
+    )
+    w3_4s_key, _ = compute_legacy_video_cas_key_v2(
+        provider="higgsfield",
+        model_id="higgsfield-dop-standard",
+        req=req_4s,
+    )
+    assert w4_5s_key != w3_4s_key
+
+    # (a) 4s clip rejected when legacy_v2_duration_sec=4.0 vs expected_billed_duration_sec=5.0
+    cas.put_file(w3_4s_key, clip_4s, metadata={"provider": "higgsfield", "cas_key_version": 2})
+    path_4_vs_5, status_4_vs_5 = cas.lookup_or_migrate_v1(
+        w4_5s_key,
+        legacy_v2_key=w3_4s_key,
+        expected_v2_inputs=build_video_cas_input_fingerprint(req_4s),
+        expected_billed_duration_sec=5.0,
+        legacy_v2_duration_sec=4.0,
+    )
+    assert path_4_vs_5 is None and status_4_vs_5 == "miss"
+    assert cas.lookup(w4_5s_key) is None
+
+    # (b) Explicit mismatched or unparseable duration metadata in legacy_meta is rejected
+    for idx, bad_meta in enumerate(
+        (
+            {"provider": "higgsfield", "duration_sec": 4.0},
+            {"provider": "higgsfield", "duration_s_3dp": "4.000"},
+            {"provider": "higgsfield", "billed_duration_sec": 4.0},
+            {"provider": "higgsfield", "duration_sec": "not-a-number"},
+        )
+    ):
+        req_m = req_5s.model_copy(update={"prompt": f"mismatched meta {idx}"})
+        k_w4, _ = compute_video_cas_key(
+            provider="higgsfield",
+            model_id="higgsfield-dop-standard",
+            req=req_m,
+            billed_duration_sec=5.0,
+        )
+        k_w3, _ = compute_legacy_video_cas_key_v2(
+            provider="higgsfield",
+            model_id="higgsfield-dop-standard",
+            req=req_m,
+        )
+        cas.put_file(k_w3, clip_4s, metadata=bad_meta)
+        p_bad, st_bad = cas.lookup_or_migrate_v1(
+            k_w4,
+            legacy_v2_key=k_w3,
+            expected_v2_inputs=build_video_cas_input_fingerprint(req_m),
+            expected_billed_duration_sec=5.0,
+            legacy_v2_duration_sec=5.0,
+        )
+        assert p_bad is None and st_bad == "miss"
+        assert cas.lookup(k_w4) is None
+
+    # (c) Real Wave 3 metadata-free 5s -> 5s clip migrates cleanly
+    w3_5s_key, _ = compute_legacy_video_cas_key_v2(
+        provider="higgsfield",
+        model_id="higgsfield-dop-standard",
+        req=req_5s,
+    )
+    cas.put_file(w3_5s_key, clip_5s, metadata={"provider": "higgsfield", "cas_key_version": 2})
+    migrated_5s, status_5s = cas.lookup_or_migrate_v1(
+        w4_5s_key,
+        legacy_v2_key=w3_5s_key,
+        expected_v2_inputs=build_video_cas_input_fingerprint(req_5s),
+        expected_billed_duration_sec=5.0,
+        legacy_v2_duration_sec=5.0,
+    )
+    assert status_5s == "migrated_v2"
+    assert migrated_5s is not None and migrated_5s.read_bytes() == clip_5s.read_bytes()
+    assert (cas.read_metadata(w4_5s_key) or {}).get("billed_duration_sec") == 5.0

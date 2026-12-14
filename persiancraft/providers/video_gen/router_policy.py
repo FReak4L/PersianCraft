@@ -12,6 +12,7 @@ from persiancraft.providers.video_gen.base import (
     BaseVideoGenAdapter,
     estimate_gpu_execution_seconds,
     is_gpu_seconds_billed,
+    resolve_gpu_usd_per_sec,
 )
 from persiancraft.providers.video_gen.base import (
     resolve_config_model_id as _resolve_config_model_id,
@@ -195,20 +196,15 @@ def _compute_model_usd(
     generate_audio: bool,
     cfg: VideoProviderConfig | None = None,
 ) -> Decimal:
-    rate = (
-        mp.audio_usd_per_second
-        if (generate_audio and mp.audio_usd_per_second is not None)
-        else mp.usd_per_second
-    )
     if cfg is not None and is_gpu_seconds_billed(cfg):
-        if rate <= 0:
-            extra_gpu_rate = BaseVideoGenAdapter._parse_non_negative_decimal(
-                cfg.extra.get("gpu_usd_per_sec")
-            )
-            if extra_gpu_rate is not None and extra_gpu_rate > 0:
-                rate = extra_gpu_rate
+        rate = resolve_gpu_usd_per_sec(cfg, mp, generate_audio=generate_audio)
         billed_units = estimate_gpu_execution_seconds(cfg, billed_duration_sec)
     else:
+        rate = (
+            mp.audio_usd_per_second
+            if (generate_audio and mp.audio_usd_per_second is not None)
+            else mp.usd_per_second
+        )
         billed_units = Decimal(str(billed_duration_sec))
     raw = mp.usd_flat + (rate * billed_units)
     return (raw * mp.fx_buffer).quantize(Decimal("0.000001"))
@@ -552,6 +548,7 @@ def _lookup_cas_with_verified_migration(
     conditioning_sha256s: tuple[str, ...],
     workflow_hash: str,
     cas_key: str,
+    billed_duration_sec: float | None = None,
     allow_legacy: bool = True,
 ) -> bool:
     if cas is None:
@@ -559,25 +556,34 @@ def _lookup_cas_with_verified_migration(
     if not allow_legacy:
         path, _status = cas.lookup_or_migrate_v1(cas_key)
         return path is not None
-    legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
-        provider=provider,
-        model_id=model_id,
-        req=req,
-        conditioning_sha256s=conditioning_sha256s,
-        workflow_hash=workflow_hash,
+    duration_agrees = (
+        billed_duration_sec is None
+        or abs(float(req.duration_sec) - float(billed_duration_sec)) <= 1e-3
     )
-    legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
-        provider=provider,
-        model_id=model_id,
-        req=req,
-        conditioning_sha256s=conditioning_sha256s,
-        workflow_hash=workflow_hash,
-    )
+    legacy_v2_key: str | None = None
+    legacy_v1_key: str | None = None
+    if duration_agrees:
+        legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
+            provider=provider,
+            model_id=model_id,
+            req=req,
+            conditioning_sha256s=conditioning_sha256s,
+            workflow_hash=workflow_hash,
+        )
+        legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+            provider=provider,
+            model_id=model_id,
+            req=req,
+            conditioning_sha256s=conditioning_sha256s,
+            workflow_hash=workflow_hash,
+        )
     path, _status = cas.lookup_or_migrate_v1(
         cas_key,
         legacy_v1_key=legacy_v1_key,
         legacy_v2_key=legacy_v2_key,
         expected_v2_inputs=build_video_cas_input_fingerprint(req),
+        expected_billed_duration_sec=billed_duration_sec,
+        legacy_v2_duration_sec=req.duration_sec,
     )
     return path is not None
 
@@ -650,6 +656,7 @@ def _find_cached_dynamic_route(
             conditioning_sha256s=beat.conditioning_sha256s,
             workflow_hash=beat.workflow_hash,
             cas_key=cas_key,
+            billed_duration_sec=opt.billed_duration_sec,
             allow_legacy=opt.keyframe_provider_id is None,
         ):
             return opt, cas_key
@@ -679,6 +686,7 @@ def _build_local_fallback_decision(
         conditioning_sha256s=beat.conditioning_sha256s,
         workflow_hash=beat.workflow_hash,
         cas_key=fb_key,
+        billed_duration_sec=beat.request.duration_sec,
     )
     return RoutedBeatDecision(
         beat_id=beat.beat_id,
@@ -907,6 +915,7 @@ def route_manifest_beats(
                     conditioning_sha256s=beat.conditioning_sha256s,
                     workflow_hash=beat.workflow_hash,
                     cas_key=static_cas_key,
+                    billed_duration_sec=billed_dur,
                 ):
                     decisions[idx] = RoutedBeatDecision(
                         beat_id=beat.beat_id,
@@ -921,7 +930,15 @@ def route_manifest_beats(
                         effective_mode=beat.request.mode,
                     )
                     continue
-                if not _is_provider_configured_and_healthy(
+                if (
+                    target_id == "runpod_comfy"
+                    and not _is_runpod_warm_or_batched(
+                        cfg,
+                        policy=policy,
+                        cloud_batch_size=eff_cloud_batch_size,
+                        runpod_warm=runpod_warm,
+                    )
+                ) or not _is_provider_configured_and_healthy(
                     target_id,
                     cfg,
                     adapters=adapters,
@@ -978,6 +995,7 @@ def route_manifest_beats(
                 conditioning_sha256s=beat.conditioning_sha256s,
                 workflow_hash=beat.workflow_hash,
                 cas_key=cas_key,
+                billed_duration_sec=chosen_opt.billed_duration_sec,
                 allow_legacy=chosen_opt.keyframe_provider_id is None,
             ):
                 decisions[idx] = RoutedBeatDecision(

@@ -9,7 +9,7 @@ import logging
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow
 from typing import Any
 
 import httpx
@@ -20,7 +20,7 @@ from persiancraft.core.security import (
     ssrf_safe_fetch,
     validate_external_url,
 )
-from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
+from persiancraft.providers.video_gen.base import BaseVideoGenAdapter, resolve_gpu_usd_per_sec
 from persiancraft.providers.video_gen.cas import _jcs_canonicalize
 from persiancraft.providers.video_gen.models import (
     ConditioningInput,
@@ -196,12 +196,13 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
         """Bound preflight credit reservation by RunPod's enforced executionTimeout ceiling."""
         _ = billed_duration_sec
         exec_deadline_s = Decimal(str(self._parse_execution_deadline_s(req)))
+        floor_s = max(expected_gpu_seconds, exec_deadline_s)
         custom_cap = self._parse_non_negative_decimal(
             self._config.extra.get("reservation_gpu_seconds")
         )
         if custom_cap is not None and custom_cap > 0:
-            return max(expected_gpu_seconds, custom_cap)
-        return max(expected_gpu_seconds, exec_deadline_s)
+            return max(floor_s, custom_cap)
+        return floor_s
 
     def validate_request(
         self,
@@ -489,13 +490,11 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
 
         actual_usd: Decimal | None = None
         exec_ms = self._parse_non_negative_decimal(body.get("executionTime"))
-        gpu_rate = self._parse_non_negative_decimal(
-            self._config.extra.get("gpu_usd_per_sec", "0.000525")
-        )
-        if exec_ms is not None and gpu_rate is not None and exec_ms > 0 and gpu_rate > 0:
+        gpu_rate = resolve_gpu_usd_per_sec(self._config, model_id=job.model_id)
+        if exec_ms is not None and exec_ms > 0 and gpu_rate > 0:
             try:
                 actual_usd = ((exec_ms / Decimal("1000")) * gpu_rate).quantize(Decimal("0.000001"))
-            except (InvalidOperation, OverflowError):
+            except (InvalidOperation, Overflow, OverflowError):
                 logger.warning(
                     "RunPod poll_job could not quantize executionTime cost for job '%s'; "
                     "continuing without actual_cost_usd",

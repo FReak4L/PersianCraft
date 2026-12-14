@@ -52,10 +52,12 @@ _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 50
 _HTTPS_ONLY_PORTS: frozenset[int] = frozenset({443})
 DEFAULT_GPU_SECONDS_PER_VIDEO_SEC: Decimal = Decimal("24.0")
 DEFAULT_GPU_RESERVATION_MULTIPLIER: Decimal = Decimal("1.5")
+DEFAULT_GPU_USD_PER_SEC: Decimal = Decimal("0.000525")
 
 __all__ = [
     "DEFAULT_GPU_RESERVATION_MULTIPLIER",
     "DEFAULT_GPU_SECONDS_PER_VIDEO_SEC",
+    "DEFAULT_GPU_USD_PER_SEC",
     "BaseVideoGenAdapter",
     "VideoGenProvider",
     "clamp_billed_duration_sec",
@@ -63,6 +65,7 @@ __all__ = [
     "is_gpu_seconds_billed",
     "resolve_config_model_id",
     "resolve_discrete_duration_buckets",
+    "resolve_gpu_usd_per_sec",
 ]
 
 
@@ -72,6 +75,51 @@ def is_gpu_seconds_billed(cfg: VideoProviderConfig) -> bool:
     if raw_unit:
         return raw_unit == "gpu_seconds"
     return cfg.id == "runpod_comfy" or cfg.extra.get("gpu_usd_per_sec") is not None
+
+
+def resolve_gpu_usd_per_sec(
+    cfg: VideoProviderConfig,
+    pricing: VideoProviderModelPricing | None = None,
+    *,
+    model_id: str | None = None,
+    generate_audio: bool = False,
+) -> Decimal:
+    """Resolve the canonical USD/GPU-second rate across ranking, reservation, and settlement.
+
+    Precedence:
+    1. Explicit positive `cfg.extra["gpu_usd_per_sec"]` operator override.
+    2. Model rate card (`audio_usd_per_second` when `generate_audio=True`, else `usd_per_second`).
+    3. `DEFAULT_GPU_USD_PER_SEC` fallback for `runpod_comfy` when neither supplies a positive rate
+       and no flat model fee is configured.
+    """
+    extra_gpu_rate = BaseVideoGenAdapter._parse_non_negative_decimal(
+        cfg.extra.get("gpu_usd_per_sec")
+    )
+    if extra_gpu_rate is not None and extra_gpu_rate > 0:
+        return extra_gpu_rate
+
+    eff_pricing = pricing
+    if eff_pricing is None and cfg.pricing:
+        cand_mid = (model_id or "").strip() or cfg.default_model.strip()
+        eff_pricing = cfg.pricing.get(cand_mid)
+        if eff_pricing is None:
+            fallback_mid = cfg.default_model.strip() or next(iter(cfg.pricing))
+            eff_pricing = cfg.pricing.get(fallback_mid)
+
+    if eff_pricing is not None:
+        model_rate = (
+            eff_pricing.audio_usd_per_second
+            if (generate_audio and eff_pricing.audio_usd_per_second is not None)
+            else eff_pricing.usd_per_second
+        )
+        if model_rate.is_finite() and model_rate > 0:
+            return model_rate
+        if eff_pricing.usd_flat.is_finite() and eff_pricing.usd_flat > 0:
+            return Decimal("0")
+
+    if cfg.id == "runpod_comfy":
+        return DEFAULT_GPU_USD_PER_SEC
+    return Decimal("0")
 
 
 def estimate_gpu_execution_seconds(
@@ -921,18 +969,13 @@ class BaseVideoGenAdapter(ABC):
             )
         except ValueError:
             billed_dur = req.duration_sec
-        rate = (
-            pricing.audio_usd_per_second
-            if (req.generate_audio and pricing.audio_usd_per_second is not None)
-            else pricing.usd_per_second
-        )
         if is_gpu_seconds_billed(self._config):
-            if rate <= 0:
-                extra_gpu_rate = self._parse_non_negative_decimal(
-                    self._config.extra.get("gpu_usd_per_sec")
-                )
-                if extra_gpu_rate is not None and extra_gpu_rate > 0:
-                    rate = extra_gpu_rate
+            rate = resolve_gpu_usd_per_sec(
+                self._config,
+                pricing,
+                model_id=model_id,
+                generate_audio=bool(req.generate_audio),
+            )
             expected_gpu_s = estimate_gpu_execution_seconds(self._config, billed_dur)
             reservation_gpu_s = self._reservation_gpu_seconds(req, billed_dur, expected_gpu_s)
             expected_raw_usd = pricing.usd_flat + (rate * expected_gpu_s)
@@ -952,6 +995,11 @@ class BaseVideoGenAdapter(ABC):
                 "reservation_gpu_seconds": str(reservation_gpu_s),
             }
         else:
+            rate = (
+                pricing.audio_usd_per_second
+                if (req.generate_audio and pricing.audio_usd_per_second is not None)
+                else pricing.usd_per_second
+            )
             duration_dec = Decimal(str(billed_dur))
             raw_usd = pricing.usd_flat + (rate * duration_dec)
             effective_usd = (raw_usd * pricing.fx_buffer).quantize(Decimal("0.000001"))

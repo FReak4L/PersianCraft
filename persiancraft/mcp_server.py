@@ -861,6 +861,7 @@ class PersianCraftMcpToolset:
         promo_mult: PromoMult = 1.0,
         include_clean_plate: bool = False,
         include_hook_ab: bool = False,
+        stitch_prosody: bool = False,
     ) -> dict[str, Any]:
         """Approve the hero contact sheet (optional) and run the full pipeline.
 
@@ -880,6 +881,8 @@ class PersianCraftMcpToolset:
             expected_max_credits: Max uncached credits this call may spend (0 = none).
             promo_mult: Credit multiplier, >0 and <=2.
             include_clean_plate / include_hook_ab: Extra deliverables.
+            stitch_prosody: Opt in to sequential ElevenLabs prosody stitching across
+                body blocks (default false).
 
         Returns:
             {ok, final_stage, qa_passed, credits_spent, rendered_mp4_path, video_ready,
@@ -911,6 +914,7 @@ class PersianCraftMcpToolset:
                     promo_mult=promo_mult,
                     include_clean_plate=include_clean_plate,
                     include_hook_ab=include_hook_ab,
+                    stitch_prosody=stitch_prosody,
                     hero_approved=False,
                 ),
                 synthesizer=self._synthesizer,
@@ -967,6 +971,7 @@ class PersianCraftMcpToolset:
         hero_approved: bool = False,
         expected_max_credits: CreditBudget = 0,
         promo_mult: PromoMult = 1.0,
+        stitch_prosody: bool = False,
     ) -> dict[str, Any]:
         """Render one project in several aspect ratios, reusing cached audio (0 extra credits).
 
@@ -980,6 +985,8 @@ class PersianCraftMcpToolset:
                 through approve_and_render(approve_hero=true, contact_sheet_path=...) instead.
             expected_max_credits: Max uncached credits per run (0 = none).
             promo_mult: Credit multiplier, >0 and <=2.
+            stitch_prosody: Opt in to sequential ElevenLabs prosody stitching across
+                body blocks (default false).
 
         Returns:
             {ok, runs[{aspect_ratio, final_stage, qa_passed, rendered_mp4_path,
@@ -1035,6 +1042,7 @@ class PersianCraftMcpToolset:
                         aspect_ratio=ratio,
                         expected_max_credits=expected_max_credits,
                         promo_mult=promo_mult,
+                        stitch_prosody=stitch_prosody,
                         hero_approved=hero_approved,
                     ),
                     synthesizer=self._synthesizer,

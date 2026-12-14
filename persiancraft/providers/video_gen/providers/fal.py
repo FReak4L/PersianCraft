@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, Overflow
 from typing import Any
 
 from persiancraft.core.ledger import usd_to_canonical_credits
@@ -214,10 +214,11 @@ class FalVideoProvider(BaseVideoGenAdapter):
             if audio_price_key is not None:
                 unit_price_raw = matched_row[audio_price_key]
             else:
-                live_warnings.append(
-                    "generate_audio=True requested; live Fal pricing row omits separate "
-                    "audio surcharge (using base unit_price)"
+                fallback.warnings.append(
+                    "generate_audio=True requested; live Fal pricing row omits explicit "
+                    "audio price; fell back to audio-inclusive rate card"
                 )
+                return fallback
 
         unit = str(matched_row.get("unit") or "").strip().lower()
         per_second_units = {"second", "seconds", "sec", "video_second", "video_seconds"}
@@ -240,7 +241,7 @@ class FalVideoProvider(BaseVideoGenAdapter):
             )
             usd = raw_usd.quantize(Decimal("0.000001"))
             est_credits = usd_to_canonical_credits(usd)
-        except (InvalidOperation, OverflowError):
+        except (InvalidOperation, Overflow, OverflowError):
             fallback.warnings.append(
                 "Live /v1/models/pricing returned unquantizable unit_price; fell back to card"
             )

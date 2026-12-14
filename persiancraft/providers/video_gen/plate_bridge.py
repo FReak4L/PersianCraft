@@ -18,8 +18,10 @@ import functools
 import hashlib
 import inspect
 import json
+import math
 import os
 import shutil
+import stat as stat_mod
 import time
 import uuid
 from collections.abc import (
@@ -32,7 +34,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, DecimalException, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -188,6 +190,41 @@ def _resolve_billed_duration_sec(
         return billed_dur
     except ValueError:
         return float(req.duration_sec)
+
+
+def _is_legacy_duration_compatible(
+    requested_duration_sec: float,
+    billed_duration_sec: float | None,
+) -> bool:
+    """Return True iff legacy unquantized duration agrees with current billed duration."""
+    if billed_duration_sec is None:
+        return True
+    return abs(float(requested_duration_sec) - float(billed_duration_sec)) <= 1e-3
+
+
+def _staged_meta_duration_compatible(
+    sidecar_meta: Mapping[str, Any],
+    expected_billed_duration_sec: float | None,
+) -> bool:
+    """Reject staged legacy clips whose recorded duration contradicts expected billed duration."""
+    if expected_billed_duration_sec is None:
+        return True
+    for field_name in ("billed_duration_sec", "duration_sec", "duration_s_3dp"):
+        raw_dur = sidecar_meta.get(field_name)
+        if raw_dur is None:
+            continue
+        if isinstance(raw_dur, bool):
+            return False
+        try:
+            recorded = float(raw_dur)
+        except (TypeError, ValueError):
+            return False
+        if (
+            not math.isfinite(recorded)
+            or abs(recorded - float(expected_billed_duration_sec)) > 1e-3
+        ):
+            return False
+    return True
 _fcntl: Any
 try:
     import fcntl as _fcntl
@@ -885,21 +922,29 @@ def _check_recoverable_staged_clip_status(
     legacy_v2_key: str | None = None,
     legacy_v1_key: str | None = None,
     expected_v2_inputs: Mapping[str, Any] | None = None,
+    expected_billed_duration_sec: float | None = None,
+    legacy_v2_duration_sec: float | None = None,
 ) -> str:
     """Read-only eligibility check matching `_recover_staged_clip_to_cas` for preflight."""
     if not staging_dir.is_dir():
         return "miss"
     if _find_recoverable_staged_clip(staging_dir, cas_key, container) is not None:
         return "recoverable_v2"
-    if (
-        legacy_v2_key
-        and legacy_v2_key != cas_key
-        and _find_recoverable_staged_clip(staging_dir, legacy_v2_key, container) is not None
-    ):
-        return "recoverable_legacy_v2"
-    if legacy_v1_key and legacy_v1_key not in {cas_key, legacy_v2_key}:
+    legacy_dur_ok = (
+        legacy_v2_duration_sec is None
+        or _is_legacy_duration_compatible(legacy_v2_duration_sec, expected_billed_duration_sec)
+    )
+    if legacy_dur_ok and legacy_v2_key and legacy_v2_key != cas_key:
+        v2_rec = _find_recoverable_staged_clip(staging_dir, legacy_v2_key, container)
+        if v2_rec is not None and _staged_meta_duration_compatible(
+            v2_rec[4], expected_billed_duration_sec
+        ):
+            return "recoverable_legacy_v2"
+    if legacy_dur_ok and legacy_v1_key and legacy_v1_key not in {cas_key, legacy_v2_key}:
         v1_rec = _find_recoverable_staged_clip(staging_dir, legacy_v1_key, container)
-        if v1_rec is not None:
+        if v1_rec is not None and _staged_meta_duration_compatible(
+            v1_rec[4], expected_billed_duration_sec
+        ):
             if expected_v2_inputs and container.video_cas._legacy_meta_matches_v2_inputs(
                 v1_rec[4], expected_v2_inputs
             ):
@@ -921,6 +966,8 @@ async def _recover_staged_clip_to_cas(
     legacy_v1_key: str | None = None,
     legacy_v2_key: str | None = None,
     expected_v2_inputs: Mapping[str, Any] | None = None,
+    expected_billed_duration_sec: float | None = None,
+    legacy_v2_duration_sec: float | None = None,
 ) -> tuple[Path | None, str]:
     """Promote a settled (COMMITTED) durable staged download into CAS if present.
 
@@ -937,20 +984,33 @@ async def _recover_staged_clip_to_cas(
     )
     recovered_from_legacy_v2 = False
     recovered_from_v1 = False
-    if recovered is None and legacy_v2_key and legacy_v2_key != cas_key:
+    legacy_dur_ok = (
+        legacy_v2_duration_sec is None
+        or _is_legacy_duration_compatible(legacy_v2_duration_sec, expected_billed_duration_sec)
+    )
+    if recovered is None and legacy_dur_ok and legacy_v2_key and legacy_v2_key != cas_key:
         v2_rec = await loop.run_in_executor(
             container.videogen_db_executor,
             functools.partial(_find_recoverable_staged_clip, staging_dir, legacy_v2_key, container),
         )
-        if v2_rec is not None:
+        if v2_rec is not None and _staged_meta_duration_compatible(
+            v2_rec[4], expected_billed_duration_sec
+        ):
             recovered = v2_rec
             recovered_from_legacy_v2 = True
-    if recovered is None and legacy_v1_key and legacy_v1_key not in {cas_key, legacy_v2_key}:
+    if (
+        recovered is None
+        and legacy_dur_ok
+        and legacy_v1_key
+        and legacy_v1_key not in {cas_key, legacy_v2_key}
+    ):
         v1_rec = await loop.run_in_executor(
             container.videogen_db_executor,
             functools.partial(_find_recoverable_staged_clip, staging_dir, legacy_v1_key, container),
         )
-        if v1_rec is not None:
+        if v1_rec is not None and _staged_meta_duration_compatible(
+            v1_rec[4], expected_billed_duration_sec
+        ):
             if expected_v2_inputs and container.video_cas._legacy_meta_matches_v2_inputs(
                 v1_rec[4], expected_v2_inputs
             ):
@@ -970,6 +1030,8 @@ async def _recover_staged_clip_to_cas(
         "effective_seed": effective_seed,
         "workflow_hash": workflow_hash,
     }
+    if expected_billed_duration_sec is not None:
+        merged_meta["billed_duration_sec"] = float(expected_billed_duration_sec)
     if expected_v2_inputs:
         merged_meta.update(dict(expected_v2_inputs))
     merged_meta.update(sidecar_meta)
@@ -978,6 +1040,8 @@ async def _recover_staged_clip_to_cas(
     merged_meta["billing_mode"] = "paid_cloud"
     merged_meta["reservation_id"] = staged_res_id
     merged_meta["recovered_from_staging"] = True
+    if expected_billed_duration_sec is not None:
+        merged_meta["billed_duration_sec"] = float(expected_billed_duration_sec)
     if recovered_from_legacy_v2 and legacy_v2_key:
         merged_meta["migrated_from_v2_key"] = legacy_v2_key
     if recovered_from_v1 and legacy_v1_key:
@@ -1164,8 +1228,10 @@ async def _pre_recover_settled_staged_clips(
                     keyframe_provider=r_kf_prov,
                     keyframe_model=r_kf_model,
                 )
-                c_legacy_v2_key: str | None = None
-                if not r_kf_prov:
+                c_has_kf = bool(r_kf_prov or r_kf_model)
+                c_dur_compat = _is_legacy_duration_compatible(c_req.duration_sec, c_billed_dur)
+                matching_keys = {c_v2_key}
+                if not c_has_kf and c_dur_compat:
                     c_legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
                         provider=r_prov,
                         model_id=r_model,
@@ -1173,20 +1239,19 @@ async def _pre_recover_settled_staged_clips(
                         conditioning_sha256s=cand.conditioning_sha256s,
                         workflow_hash=cand.workflow_hash,
                     )
-                c_legacy_wf = _derive_legacy_shot_workflow_hash_v1(
-                    c_req,
-                    v2_workflow_hash=cand.workflow_hash,
-                )
-                c_v1_key, _ = compute_legacy_video_cas_key_v1(
-                    provider=r_prov,
-                    model_id=r_model,
-                    req=c_req,
-                    conditioning_sha256s=cand.conditioning_sha256s,
-                    workflow_hash=c_legacy_wf,
-                )
-                matching_keys = {c_v2_key, c_v1_key}
-                if c_legacy_v2_key is not None:
+                    c_legacy_wf = _derive_legacy_shot_workflow_hash_v1(
+                        c_req,
+                        v2_workflow_hash=cand.workflow_hash,
+                    )
+                    c_v1_key, _ = compute_legacy_video_cas_key_v1(
+                        provider=r_prov,
+                        model_id=r_model,
+                        req=c_req,
+                        conditioning_sha256s=cand.conditioning_sha256s,
+                        workflow_hash=c_legacy_wf,
+                    )
                     matching_keys.add(c_legacy_v2_key)
+                    matching_keys.add(c_v1_key)
                 if staged_key in matching_keys:
                     _append_unique_target(
                         targets,
@@ -1224,8 +1289,11 @@ async def _pre_recover_settled_staged_clips(
             if paid_cas_key in attempted_keys:
                 continue
             attempted_keys.add(paid_cas_key)
+            has_kf_recipe = bool(kf_prov or kf_model)
+            dur_compat = _is_legacy_duration_compatible(eff_req.duration_sec, t_billed_dur)
             legacy_v2_key: str | None = None
-            if not kf_prov:
+            legacy_v1_key: str | None = None
+            if not has_kf_recipe and dur_compat:
                 legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
                     provider=target_id,
                     model_id=model_id,
@@ -1233,17 +1301,17 @@ async def _pre_recover_settled_staged_clips(
                     conditioning_sha256s=cand.conditioning_sha256s,
                     workflow_hash=cand.workflow_hash,
                 )
-            legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
-                eff_req,
-                v2_workflow_hash=cand.workflow_hash,
-            )
-            legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
-                provider=target_id,
-                model_id=model_id,
-                req=eff_req,
-                conditioning_sha256s=cand.conditioning_sha256s,
-                workflow_hash=legacy_wf_hash,
-            )
+                legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
+                    eff_req,
+                    v2_workflow_hash=cand.workflow_hash,
+                )
+                legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+                    provider=target_id,
+                    model_id=model_id,
+                    req=eff_req,
+                    conditioning_sha256s=cand.conditioning_sha256s,
+                    workflow_hash=legacy_wf_hash,
+                )
             v2_inputs = build_video_cas_input_fingerprint(eff_req)
             key_lock = container.video_cas.get_key_lock(paid_cas_key)
             async with key_lock:
@@ -1252,6 +1320,8 @@ async def _pre_recover_settled_staged_clips(
                     legacy_v1_key=legacy_v1_key,
                     legacy_v2_key=legacy_v2_key,
                     expected_v2_inputs=v2_inputs,
+                    expected_billed_duration_sec=t_billed_dur,
+                    legacy_v2_duration_sec=eff_req.duration_sec,
                 )
                 if existing is not None:
                     continue
@@ -1267,6 +1337,8 @@ async def _pre_recover_settled_staged_clips(
                     legacy_v1_key=legacy_v1_key,
                     legacy_v2_key=legacy_v2_key,
                     expected_v2_inputs=v2_inputs,
+                    expected_billed_duration_sec=t_billed_dur,
+                    legacy_v2_duration_sec=eff_req.duration_sec,
                 )
 
 
@@ -1341,18 +1413,20 @@ def _parse_keyframe_output(
 ) -> tuple[str, Decimal, Decimal | None]:
     """Normalize `generate_keyframe()` output to `(image_url, settlement_usd, reported_usd)`.
 
-    `reported_usd` is populated ONLY when the adapter explicitly reported a valid finite
-    nonnegative cost; `settlement_usd` falls back to `default_cost_usd` for conservative
-    settlement without fabricating provider-reported reconciliation evidence.
+    `reported_usd` is populated ONLY from explicit actual provider-charge fields
+    (`actual_cost_usd` / `reported_cost_usd`), NEVER from local pricing estimates
+    (`cost_usd`); `settlement_usd` uses reported -> local estimate -> `default_cost_usd`
+    for conservative settlement without fabricating provider-reported reconciliation evidence.
     """
     image_url = ""
-    raw_cost: Any = None
+    raw_reported_cost: Any = None
+    raw_estimated_cost: Any = None
     if isinstance(raw_result, str):
         image_url = raw_result.strip()
     elif isinstance(raw_result, tuple) and len(raw_result) >= 1:
         image_url = str(raw_result[0] or "").strip()
         if len(raw_result) >= 2:
-            raw_cost = raw_result[1]
+            raw_estimated_cost = raw_result[1]
     elif isinstance(raw_result, Mapping):
         image_url = str(
             raw_result.get("image_url")
@@ -1360,11 +1434,10 @@ def _parse_keyframe_output(
             or raw_result.get("image_path")
             or ""
         ).strip()
-        raw_cost = (
-            raw_result.get("actual_cost_usd")
-            if raw_result.get("actual_cost_usd") is not None
-            else raw_result.get("cost_usd")
-        )
+        raw_reported_cost = raw_result.get("actual_cost_usd")
+        if raw_reported_cost is None:
+            raw_reported_cost = raw_result.get("reported_cost_usd")
+        raw_estimated_cost = raw_result.get("cost_usd")
     else:
         image_url = str(
             getattr(raw_result, "image_url", None)
@@ -1372,9 +1445,10 @@ def _parse_keyframe_output(
             or getattr(raw_result, "image_path", None)
             or ""
         ).strip()
-        raw_cost = getattr(raw_result, "actual_cost_usd", None)
-        if raw_cost is None:
-            raw_cost = getattr(raw_result, "cost_usd", None)
+        raw_reported_cost = getattr(raw_result, "actual_cost_usd", None)
+        if raw_reported_cost is None:
+            raw_reported_cost = getattr(raw_result, "reported_cost_usd", None)
+        raw_estimated_cost = getattr(raw_result, "cost_usd", None)
 
     if not image_url:
         raise RuntimeError("Keyframe provider generate_keyframe() returned an empty image URL")
@@ -1385,15 +1459,24 @@ def _parse_keyframe_output(
         allowed_ports=_HTTPS_ONLY_PORTS,
     )
 
-    reported_usd: Decimal | None = None
-    if raw_cost is not None:
+    def _parse_nonneg_usd(raw_val: Any) -> Decimal | None:
+        if raw_val is None or isinstance(raw_val, bool):
+            return None
         try:
-            parsed = Decimal(str(raw_cost))
+            parsed = Decimal(str(raw_val))
             if parsed.is_finite() and parsed >= Decimal("0"):
-                reported_usd = parsed.quantize(Decimal("0.000001"))
-        except InvalidOperation:
+                return parsed.quantize(Decimal("0.000001"))
+        except (InvalidOperation, DecimalException, ValueError, OverflowError):
             pass
-    settlement_usd = reported_usd if reported_usd is not None else default_cost_usd
+        return None
+
+    reported_usd = _parse_nonneg_usd(raw_reported_cost)
+    estimated_usd = _parse_nonneg_usd(raw_estimated_cost)
+    settlement_usd = (
+        reported_usd
+        if reported_usd is not None
+        else (estimated_usd if estimated_usd is not None else default_cost_usd)
+    )
     return image_url, settlement_usd, reported_usd
 
 
@@ -1972,8 +2055,11 @@ async def materialize_shot_manifest_plates(
         i2v_cost_usd_out: Decimal | None = None
 
         # 1. Zero-cost Video CAS lookup (bypasses CreditLedger & kill-switch completely)
+        has_kf_recipe = bool(dec.keyframe_provider_id or dec.keyframe_model_id)
+        dur_compat = _is_legacy_duration_compatible(cas_req.duration_sec, billed_dur)
         legacy_v2_key: str | None = None
-        if not dec.keyframe_provider_id:
+        legacy_v1_key: str | None = None
+        if not has_kf_recipe and dur_compat:
             legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
                 provider=adapter.config.id,
                 model_id=resolved_model_id,
@@ -1981,17 +2067,17 @@ async def materialize_shot_manifest_plates(
                 conditioning_sha256s=cond_digests,
                 workflow_hash=wf_hash,
             )
-        legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
-            cas_req,
-            v2_workflow_hash=wf_hash,
-        )
-        legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
-            provider=adapter.config.id,
-            model_id=resolved_model_id,
-            req=cas_req,
-            conditioning_sha256s=cond_digests,
-            workflow_hash=legacy_wf_hash,
-        )
+            legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
+                cas_req,
+                v2_workflow_hash=wf_hash,
+            )
+            legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+                provider=adapter.config.id,
+                model_id=resolved_model_id,
+                req=cas_req,
+                conditioning_sha256s=cond_digests,
+                workflow_hash=legacy_wf_hash,
+            )
         v2_inputs = build_video_cas_input_fingerprint(cas_req)
         key_lock = container.video_cas.get_key_lock(effective_cas_key)
         async with key_lock:
@@ -2000,6 +2086,8 @@ async def materialize_shot_manifest_plates(
                 legacy_v1_key=legacy_v1_key,
                 legacy_v2_key=legacy_v2_key,
                 expected_v2_inputs=v2_inputs,
+                expected_billed_duration_sec=billed_dur,
+                legacy_v2_duration_sec=cas_req.duration_sec,
             )
             staged_status = "miss"
             if cached is None and adapter.config.billing_mode == "paid_cloud":
@@ -2016,6 +2104,8 @@ async def materialize_shot_manifest_plates(
                     legacy_v1_key=legacy_v1_key,
                     legacy_v2_key=legacy_v2_key,
                     expected_v2_inputs=v2_inputs,
+                    expected_billed_duration_sec=billed_dur,
+                    legacy_v2_duration_sec=cas_req.duration_sec,
                 )
             if (
                 cached is None
@@ -2053,7 +2143,10 @@ async def materialize_shot_manifest_plates(
                     raw_container_hint = "webm"
                 elif raw_c == "matroska":
                     raw_container_hint = "matroska"
-                if cached_meta.get("billing_mode") == "paid_cloud":
+                if (
+                    cached_meta.get("billing_mode") == "paid_cloud"
+                    or adapter.config.billing_mode != "free_local"
+                ):
                     paid_cloud_used = True
             elif adapter.config.billing_mode == "free_local":
                 # Free local bypasses CreditLedger & kill-switch completely
@@ -2062,7 +2155,15 @@ async def materialize_shot_manifest_plates(
                     candidate_local = Path(raw_local.strip())
                     if not candidate_local.is_absolute() and base_dir is not None:
                         candidate_local = base_dir / candidate_local
-                    if candidate_local.is_file():
+                    try:
+                        st_local = candidate_local.stat()
+                    except OSError:
+                        st_local = None
+                    if (
+                        st_local is not None
+                        and stat_mod.S_ISREG(st_local.st_mode)
+                        and st_local.st_size > 0
+                    ):
                         raw_source_path = candidate_local
                 if raw_source_path is None:
                     shot_status = "local_render_required"
@@ -2465,6 +2566,11 @@ async def materialize_shot_manifest_plates(
                             "effective_seed": eff_seed,
                             "workflow_hash": wf_hash,
                             "container": dl_container,
+                            **(
+                                {"billed_duration_sec": float(billed_dur)}
+                                if billed_dur is not None
+                                else {}
+                            ),
                             **v2_inputs,
                         }
                         if kf_settlement_usd is not None:
@@ -2686,6 +2792,7 @@ async def materialize_shot_manifest_plates(
             "normalized_cas_hit": normalized_cas_hit,
             "effective_seed": eff_seed,
             "credits_spent": credits_spent,
+            "cloud_generated": bool(paid_cloud_used),
             "plate_mp4": str(plate_mp4) if plate_written else None,
             "anchors_json": str(anchors_json) if anchors_written else None,
             "qa_receipt": str(qa_json) if qa_written else None,
