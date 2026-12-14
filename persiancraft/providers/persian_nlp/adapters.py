@@ -122,6 +122,106 @@ _PROTECTED_COLLOQUIAL_TOKENS: tuple[str, ...] = (
     f"کتاب{ZWNJ}ها",
 )
 
+# Closed-class ZWNJ affix insertion guards (MIT logic adapted from negaresh).
+NON_JOINING: frozenset[str] = frozenset("اآأإؤدذرزژو")
+_MI_NOUNS: frozenset[str] = frozenset(
+    {
+        "و",
+        "یا",
+        "در",
+        "از",
+        "به",
+        "با",
+        "تا",
+        "که",
+        "را",
+        "این",
+        "آن",
+        "است",
+        "هست",
+        "هم",
+        "خود",
+        "نیز",
+        "برای",
+        "اما",
+        "ولی",
+        "اگر",
+        "چون",
+        "همه",
+        "هر",
+        "یک",
+        "دو",
+        "سه",
+        "می",
+        "نمی",
+        "ناب",
+        "کهنه",
+        "سرخ",
+        "گلگون",
+        "شراب",
+        "خانه",
+        "کده",
+        "فروش",
+        "نوش",
+        "خوار",
+        "گسار",
+        "پرست",
+        "زده",
+        "آلود",
+    }
+)
+_ZWNJ_SUFFIX_SKIP_STEMS: frozenset[str] = frozenset(
+    {
+        "در",
+        "از",
+        "به",
+        "با",
+        "تا",
+        "بر",
+        "بی",
+        "که",
+        "را",
+        "یا",
+        "هم",
+        "چه",
+        "کی",
+        "نه",
+        "می",
+        "نمی",
+    }
+)
+_PERSIAN_LETTER_CLS = (
+    r"\u0621-\u0628\u062a-\u063a\u0641-\u0642\u0644-\u0648\u067e\u0686\u0698\u06a9\u06af\u06cc"
+)
+_MI_PREFIX_RE = re.compile(
+    rf"(?<![{_PERSIAN_LETTER_CLS}{ZWNJ}])"
+    rf"(ن?می) +([{_PERSIAN_LETTER_CLS}]{{2,}})"
+    rf"(?![{_PERSIAN_LETTER_CLS}{ZWNJ}])"
+)
+_ZWNJ_SUFFIX_RE = re.compile(
+    rf"(?<![{_PERSIAN_LETTER_CLS}{ZWNJ}])"
+    rf"([{_PERSIAN_LETTER_CLS}]{{2,}}) +(های?|تر(?:ین)?)"
+    rf"(?![{_PERSIAN_LETTER_CLS}{ZWNJ}])"
+)
+
+
+def _insert_closed_class_zwnj(text: str) -> str:
+    """Insert ZWNJ for closed-class `می`/`نمی` + `ها`/`های`/`تر`/`ترین` safely."""
+    def _rep_mi(match: re.Match[str]) -> str:
+        prefix, word = match.group(1), match.group(2)
+        if word in _MI_NOUNS:
+            return match.group(0)
+        return f"{prefix}{ZWNJ}{word}"
+
+    def _rep_suffix(match: re.Match[str]) -> str:
+        stem, suffix = match.group(1), match.group(2)
+        if stem in _ZWNJ_SUFFIX_SKIP_STEMS or stem[-1] in NON_JOINING:
+            return match.group(0)
+        return f"{stem}{ZWNJ}{suffix}"
+
+    updated = _MI_PREFIX_RE.sub(_rep_mi, text)
+    return _ZWNJ_SUFFIX_RE.sub(_rep_suffix, updated)
+
 # Common Persian compound verb light verbs and preverbs for caption span protection.
 _COMPOUND_LIGHT_VERBS: frozenset[str] = frozenset(
     {
@@ -866,6 +966,7 @@ class ShekarNormalizerAdapter:
                 working = str(self._shekar_normalizer.normalize(working))
 
         working = normalize_persian(working)
+        working = _insert_closed_class_zwnj(working)
         working = working.translate(_ARABIC_INDIC_TO_PERSIAN)
 
         # Restore all protected words in a single O(N) pass (zero chained re-expansion).
@@ -978,12 +1079,17 @@ class PersianG2pTinyAdapter:
         *,
         encoder_path: Path | str | None = None,
         decoder_path: Path | str | None = None,
+        ezafe_onnx_path: Path | str | None = None,
         use_onnx: bool = True,
         ort_module: Any = None,
     ) -> None:
         self.model_path = Path(model_path) if model_path is not None else None
         self.encoder_path = Path(encoder_path) if encoder_path is not None else None
         self.decoder_path = Path(decoder_path) if decoder_path is not None else None
+        self.ezafe_onnx_path = Path(ezafe_onnx_path) if ezafe_onnx_path is not None else None
+        self._ezafe_use_onnx = bool(use_onnx)
+        self._ezafe_session: Any = None
+        self._ezafe_session_attempted: bool = False
         if (
             self.encoder_path is None
             and self.decoder_path is None
@@ -1363,10 +1469,75 @@ class PersianG2pTinyAdapter:
             "kasra_tokens": kasra_tokens,
         }
 
+    def _get_ezafe_onnx_session(self) -> Any:
+        """Lazily load optional Apache-2.0 ONNX Ezafe session (0 RAM when unset/absent)."""
+        if self._ezafe_session is not None or self._ezafe_session_attempted:
+            return self._ezafe_session
+        self._ezafe_session_attempted = True
+        if not self._ezafe_use_onnx or self.ezafe_onnx_path is None or self._ort is None:
+            return None
+        if not self.ezafe_onnx_path.is_file():
+            return None
+        try:
+            opts = create_onnx_session_options(self._ort)
+            self._ezafe_session = self._ort.InferenceSession(
+                str(self.ezafe_onnx_path),
+                sess_options=opts,
+                providers=["CPUExecutionProvider"],
+            )
+            self.session_options = self.session_options or opts
+        except Exception:
+            self._ezafe_session = None
+        return self._ezafe_session
+
+    def _predict_ezafe_onnx_scores(self, tokens: list[str]) -> list[float] | None:
+        """Run optional ONNX Ezafe scorer returning per-token probabilities, or None on fallback."""
+        sess = self._get_ezafe_onnx_session()
+        if sess is None or len(tokens) < 2:
+            return None
+        try:
+            import math as _math
+
+            token_ids = [
+                (sum((idx + 1) * ord(ch) for idx, ch in enumerate(tok)) % 30000) + 1
+                for tok in tokens
+            ]
+            mask = [1] * len(token_ids)
+            in_names = [inp.name for inp in sess.get_inputs()]
+            feed: dict[str, Any] = {}
+            ids_val: Any = [token_ids]
+            mask_val: Any = [mask]
+            if _np_mod is not None:
+                ids_val = _np_mod.asarray([token_ids], dtype=_np_mod.int64)
+                mask_val = _np_mod.asarray([mask], dtype=_np_mod.int64)
+            if in_names:
+                feed[in_names[0]] = ids_val
+                if len(in_names) > 1 and "mask" in in_names[1].lower():
+                    feed[in_names[1]] = mask_val
+            outputs = sess.run(None, feed)
+            if not outputs:
+                return None
+            logits = outputs[0]
+            seq_logits = logits[0] if len(logits) == 1 else logits
+            scores: list[float] = []
+            for idx in range(min(len(tokens), len(seq_logits))):
+                row = seq_logits[idx]
+                if hasattr(row, "__len__") and len(row) >= 2:
+                    l0, l1 = float(row[0]), float(row[1])
+                    m = max(l0, l1)
+                    e0, e1 = _math.exp(l0 - m), _math.exp(l1 - m)
+                    scores.append(e1 / (e0 + e1))
+                else:
+                    raw_val = float(row[0] if hasattr(row, "__len__") else row)
+                    scores.append(1.0 / (1.0 + _math.exp(-max(-30.0, min(30.0, raw_val)))))
+            return scores
+        except Exception:
+            return None
+
     def predict_ezafe_candidates(
         self, text: str, *, pre_normalized: bool = False
     ) -> list[dict[str, Any]]:
-        """Predict Persian ezafe boundary candidates (deterministic rules)."""
+        """Predict Persian ezafe boundary candidates (opt-in ONNX with deterministic fallback)."""
         if not text:
             return []
 
@@ -1374,6 +1545,7 @@ class PersianG2pTinyAdapter:
         base = cleaned if (pre_normalized and not spans) else normalize_persian(cleaned)
         normalized = base.replace(NBSP, " ")
         tokens = [tok for tok in re.split(r"\s+", normalized) if tok]
+        onnx_scores = self._predict_ezafe_onnx_scores(tokens)
         candidates: list[dict[str, Any]] = []
 
         for idx in range(len(tokens) - 1):
@@ -1397,9 +1569,29 @@ class PersianG2pTinyAdapter:
                         "explicit": True,
                         "suggested_form": cur,
                         "confidence": 1.0,
-                        "backend": "pure_python",
+                        "backend": "onnx_ezafe" if onnx_scores is not None else "pure_python",
                     }
                 )
+            elif onnx_scores is not None and idx < len(onnx_scores):
+                prob = onnx_scores[idx]
+                if prob >= 0.5 and nxt not in _NON_EZAFE_FOLLOWERS:
+                    if cur_base.endswith("ه") and not _is_pronounced_final_heh(cur_base):
+                        suggested = f"{cur_base}\u0654"
+                    elif cur_base.endswith(("ا", "و")):
+                        suggested = f"{cur_base}ی"
+                    else:
+                        suggested = f"{cur_base}{KASRA}"
+                    candidates.append(
+                        {
+                            "index": idx,
+                            "token": cur,
+                            "next_token": raw_next.strip(_EDGE_PUNCT),
+                            "explicit": False,
+                            "suggested_form": suggested,
+                            "confidence": round(prob, 4),
+                            "backend": "onnx_ezafe",
+                        }
+                    )
             elif (
                 (cur_base in _EZAFE_HEAD_NOUNS or cur_base in _EZAFE_PREPOSITIONS)
                 and nxt not in _NON_EZAFE_FOLLOWERS

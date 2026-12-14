@@ -1031,6 +1031,7 @@ def test_ledger_estimators_voice_exports_and_pruned_dead_code() -> None:
         "ElevenLabsRestVoiceProvider",
         "GeminiFlashTtsProvider",
         "HumanDeepFilterProvider",
+        "PiperFarsiProvider",
         "SileroVadSegmenter",
         "TinyAvaPreviewProvider",
         "create_onnx_session_options",

@@ -151,7 +151,7 @@ def test_readme_documents_all_mcp_tools_and_pyproject_entrypoints() -> None:
     assert "fastmcp>=4.2.9" in readme_text
 
     # Every single MCP tool name from live TOOL_NAMES must be documented
-    assert len(TOOL_NAMES) == 10
+    assert len(TOOL_NAMES) == 11
     for tool_name in TOOL_NAMES:
         assert tool_name in readme_text, f"MCP tool {tool_name!r} missing from README.md"
 

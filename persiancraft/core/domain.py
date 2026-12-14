@@ -475,6 +475,42 @@ class ProjectMeta(BaseModel):
         return self
 
 
+class CharacterSheetSpec(BaseModel):
+    """Reusable cross-shot character identity referenced via ``@<id>`` in video prompts."""
+
+    id: str = Field(pattern=_SAFE_ID_PATTERN)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = Field(min_length=1, max_length=600)
+    reference_images: list[str] = Field(default_factory=list, max_length=8)
+    wardrobe: str = Field(default="", max_length=300)
+    style_tokens: list[str] = Field(default_factory=list, max_length=16)
+    negative_prompt: str = Field(default="", max_length=400)
+
+    @field_validator("name", "description", "wardrobe", "negative_prompt")
+    @classmethod
+    def check_no_spoofing(cls, value: str) -> str:
+        try:
+            return reject_line_break_spoofing(value).strip()
+        except SecurityViolationError as exc:
+            raise ValueError(str(exc)) from exc
+
+    @field_validator("reference_images")
+    @classmethod
+    def check_reference_images(cls, items: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for raw in items:
+            ref = str(raw).strip()
+            if not ref:
+                raise ValueError("CharacterSheetSpec.reference_images entries must be non-empty")
+            cleaned.append(ref)
+        return cleaned
+
+    @field_validator("style_tokens")
+    @classmethod
+    def check_style_tokens(cls, items: list[str]) -> list[str]:
+        return [str(tok).strip() for tok in items if str(tok).strip()]
+
+
 class ProjectSpecV1(BaseModel):
     """Central versioned contract connecting all 9 PersianCraft Studio plugin layers."""
 
@@ -484,8 +520,23 @@ class ProjectSpecV1(BaseModel):
     hook_variants: list[list[BeatSpec]] = Field(default_factory=list)
     audio_config: AudioConfigSpec = Field(default_factory=AudioConfigSpec)
     custom_overlays: list[OverlayLayerSpec] = Field(default_factory=list)
+    character_sheets: dict[str, CharacterSheetSpec] = Field(default_factory=dict)
     disclosure: DisclosureProfile = Field(default_factory=DisclosureProfile)
     extensions: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("character_sheets")
+    @classmethod
+    def ensure_character_sheet_keys(
+        cls, sheets: dict[str, CharacterSheetSpec]
+    ) -> dict[str, CharacterSheetSpec]:
+        for key, sheet in sheets.items():
+            if not _SAFE_ID_RE.fullmatch(key):
+                raise ValueError(f"Invalid character_sheets key {key!r}")
+            if sheet.id != key:
+                raise ValueError(
+                    f"character_sheets key {key!r} must match CharacterSheetSpec.id {sheet.id!r}"
+                )
+        return sheets
 
     @field_validator("beats")
     @classmethod

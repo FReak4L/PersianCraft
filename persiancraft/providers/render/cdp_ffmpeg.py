@@ -2610,6 +2610,45 @@ def assemble_hybrid_segments_xfade(
     }
 
 
+def build_static_icon_overlay_filter(
+    icon_overlays: Sequence[Mapping[str, Any]],
+    *,
+    base_label: str = "0:v",
+    first_input_index: int = 1,
+) -> tuple[list[str], str, str]:
+    """Build zero-Chrome FFmpeg input args + timed overlay chain for rasterized PNG icons."""
+    input_args: list[str] = []
+    filter_parts: list[str] = []
+    cur_label = base_label
+    inp_idx = int(first_input_index)
+
+    for idx, item in enumerate(icon_overlays):
+        raw_path = str(item.get("png_path") or "").strip()
+        if not raw_path:
+            continue
+        png_path = Path(raw_path)
+        if png_path.suffix.lower() != ".png":
+            raise VideoPlateRenderError(f"Static icon overlay must be a .png file: {raw_path!r}")
+        x_px = int(item.get("x", 0))
+        y_px = int(item.get("y", 0))
+        start_s = max(0.0, float(item.get("start_s", 0.0)))
+        end_s = float(item.get("end_s", start_s + 2.0))
+        if not (math.isfinite(start_s) and math.isfinite(end_s) and end_s > start_s):
+            raise VideoPlateRenderError(
+                f"Static icon overlay requires finite end_s > start_s (got {start_s}..{end_s})"
+            )
+        input_args.extend([*STATIC_IMAGE_INPUT_ARGS, "-i", str(png_path)])
+        out_label = f"icv{idx}"
+        filter_parts.append(
+            f"[{cur_label}][{inp_idx}:v]overlay=x={x_px}:y={y_px}:"
+            f"enable='between(t,{start_s:.3f},{end_s:.3f})'[{out_label}]"
+        )
+        cur_label = out_label
+        inp_idx += 1
+
+    return input_args, ";".join(filter_parts), cur_label
+
+
 class Chrome158CdpFfmpegBackend:
     """Deterministic BeginFrame Chrome 158 CDP + FFmpeg libx264 BT.709 render backend."""
 

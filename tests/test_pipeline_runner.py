@@ -4357,7 +4357,7 @@ async def test_pr47_r2_b_mcp_stitch_prosody_and_runner_preflight_hardening(
         #    stitch_prosody (default False), keep exact 10 TOOL_NAMES, and forward
         #    stitch_prosody=True so cached 2-body stitched projects resume at 0 credits!
         # ------------------------------------------------------------------
-        assert len(TOOL_NAMES) == 10
+        assert len(TOOL_NAMES) == 11
         toolset = PersianCraftMcpToolset(container)
         sig_estimate = inspect.signature(toolset.estimate_credits)
         sig_approve = inspect.signature(toolset.approve_and_render)

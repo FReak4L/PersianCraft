@@ -43,6 +43,7 @@ MAX_TRUE_PEAK_DBTP = -1.0
 SILENCE_NOISE_DB = -50.0
 MAX_SILENCE_SEGMENT_S = 1.20
 MAX_AV_DURATION_DELTA_S = 0.25
+CAPTION_EOF_TOLERANCE_S = 0.15
 
 _BLACK_RE = re.compile(r"black_start:\s*([0-9.]+)\s+black_end:\s*([0-9.]+)")
 _FREEZE_START_RE = re.compile(r"freeze_start:\s*([0-9.]+)")
@@ -84,6 +85,11 @@ class MediaExpectations:
     max_av_delta_s: float | None = MAX_AV_DURATION_DELTA_S
     min_bytes: int | None = 1
     max_bytes: int | None = None
+    caption_end_s: float | None = None
+    caption_eof_tolerance_s: float = CAPTION_EOF_TOLERANCE_S
+    caption_bboxes: Sequence[dict[str, Any]] | None = None
+    hud_bboxes: Sequence[dict[str, Any]] | None = None
+    safe_zone_rect: dict[str, int] | None = None
 
 
 def build_silent_plate_expectations(
@@ -444,6 +450,98 @@ def measure_audio_qa(
 
 _DEFAULT_MEASURE_LOUDNESS = measure_loudness
 _DEFAULT_MEASURE_AUDIO_SILENCE = measure_audio_silence
+
+
+def _coerce_bbox(raw: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    try:
+        x = float(raw["x"])
+        y = float(raw["y"])
+        w = float(raw["width"])
+        h = float(raw["height"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (x, y, w, h)) or w <= 0 or h <= 0:
+        return None
+    return (x, y, x + w, y + h)
+
+
+def _time_windows_overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        return True
+    a_start = a.get("start_s")
+    a_end = a.get("end_s")
+    b_start = b.get("start_s")
+    b_end = b.get("end_s")
+    if a_start is None or a_end is None or b_start is None or b_end is None:
+        return True
+    try:
+        a0, a1, b0, b1 = float(a_start), float(a_end), float(b_start), float(b_end)
+    except (TypeError, ValueError):
+        return True
+    return a0 < b1 and b0 < a1
+
+
+def evaluate_caption_hud_layout(
+    caption_bboxes: Sequence[dict[str, Any]] | None,
+    hud_bboxes: Sequence[dict[str, Any]] | None,
+    *,
+    safe_zone_rect: dict[str, int] | None = None,
+) -> dict[str, Any]:
+    """Deterministically verify ASS/HUD safe-zone containment and 2D BBox non-overlap."""
+    safe_violations: list[dict[str, Any]] = []
+    overlaps: list[dict[str, Any]] = []
+    sz = _coerce_bbox(safe_zone_rect) if isinstance(safe_zone_rect, dict) else None
+
+    cap_list = list(caption_bboxes or ())
+    hud_list = list(hud_bboxes or ())
+
+    if sz is not None:
+        sx0, sy0, sx1, sy1 = sz
+        for kind_name, boxes in (("caption", cap_list), ("hud", hud_list)):
+            for idx, box in enumerate(boxes):
+                rect = _coerce_bbox(box)
+                if rect is None:
+                    continue
+                x0, y0, x1, y1 = rect
+                if x0 < sx0 or y0 < sy0 or x1 > sx1 or y1 > sy1:
+                    safe_violations.append(
+                        {
+                            "kind": kind_name,
+                            "id": str(box.get("id") or f"{kind_name}_{idx}"),
+                            "rect": [x0, y0, x1, y1],
+                            "safe_zone": [sx0, sy0, sx1, sy1],
+                        }
+                    )
+
+    for c_idx, c_box in enumerate(cap_list):
+        c_rect = _coerce_bbox(c_box)
+        if c_rect is None:
+            continue
+        cx0, cy0, cx1, cy1 = c_rect
+        for h_idx, h_box in enumerate(hud_list):
+            if not _time_windows_overlap(c_box, h_box):
+                continue
+            h_rect = _coerce_bbox(h_box)
+            if h_rect is None:
+                continue
+            hx0, hy0, hx1, hy1 = h_rect
+            ix = min(cx1, hx1) - max(cx0, hx0)
+            iy = min(cy1, hy1) - max(cy0, hy0)
+            if ix > 0.0 and iy > 0.0:
+                overlaps.append(
+                    {
+                        "caption_id": str(c_box.get("id") or f"caption_{c_idx}"),
+                        "hud_id": str(h_box.get("id") or f"hud_{h_idx}"),
+                        "overlap_area_px": round(ix * iy, 2),
+                    }
+                )
+
+    return {
+        "safe_zone_ok": len(safe_violations) == 0,
+        "safe_zone_violations": safe_violations,
+        "overlap_ok": len(overlaps) == 0,
+        "overlaps": overlaps,
+    }
 
 
 def _check(
@@ -884,6 +982,45 @@ def _measure_checks(
                     MAX_TRUE_PEAK_DBTP,
                     "<=",
                     peak is not None and peak <= MAX_TRUE_PEAK_DBTP,
+                )
+            )
+    if expect.caption_end_s is not None:
+        cap_end = float(expect.caption_end_s)
+        tol = max(0.0, float(expect.caption_eof_tolerance_s))
+        eof_limit = round(video_dur + tol, 6)
+        checks.append(
+            _check(
+                "caption_eof_overrun",
+                round(cap_end, 6),
+                eof_limit,
+                "<=",
+                math.isfinite(cap_end) and cap_end <= eof_limit,
+            )
+        )
+    if expect.caption_bboxes is not None or expect.hud_bboxes is not None:
+        layout = evaluate_caption_hud_layout(
+            expect.caption_bboxes,
+            expect.hud_bboxes,
+            safe_zone_rect=expect.safe_zone_rect,
+        )
+        if expect.safe_zone_rect is not None:
+            checks.append(
+                _check(
+                    "caption_hud_safe_zone",
+                    len(layout["safe_zone_violations"]),
+                    0,
+                    "==",
+                    layout["safe_zone_ok"],
+                )
+            )
+        if expect.caption_bboxes is not None and expect.hud_bboxes is not None:
+            checks.append(
+                _check(
+                    "caption_hud_bbox_overlap",
+                    len(layout["overlaps"]),
+                    0,
+                    "==",
+                    layout["overlap_ok"],
                 )
             )
     return checks

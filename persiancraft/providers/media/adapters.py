@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from persiancraft.core.domain import PluginKind, PluginManifest
-from persiancraft.core.security import SecurityViolationError, validate_upload_bytes
+from persiancraft.core.security import (
+    SecurityViolationError,
+    validate_svg_payload,
+    validate_upload_bytes,
+)
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
 _RESTRICTED_PHOTO_LICENSE_RE = re.compile(
@@ -164,8 +174,14 @@ class RealPhotoTaslProvider:
         }
 
 
+_ICONIFY_ID_RE = re.compile(r"^([a-z0-9][a-z0-9-]{0,31}):([a-z0-9][a-z0-9-]{0,63})$")
+_SAFE_SVG_COLOR_RE = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_MAX_ICON_RASTER_PX = 2048
+
+
 class VectorMotionProvider:
-    """Validates lightweight SVG / Lottie / CSS vector motion assets."""
+    """Validates lightweight SVG / Lottie / CSS vector assets and rasterizes offline icons."""
 
     _ALLOWED_EXTS = frozenset({".svg", ".json", ".css"})
 
@@ -177,15 +193,133 @@ class VectorMotionProvider:
             version="1.0.0",
             enabled=True,
             priority=30,
-            ram_budget_mb=64,
+            ram_budget_mb=48,
             requires_network=False,
             requires_subprocess=False,
-            capabilities=["vector_motion", "svg", "lottie_json", "css_keyframes"],
-            description="Validates SVG/Lottie/CSS procedural motion graphics.",
+            capabilities=[
+                "vector_motion",
+                "svg",
+                "lottie_json",
+                "css_keyframes",
+                "iconify_resvg_png",
+            ],
+            description="Validates SVG/Lottie/CSS assets and rasterizes local SVG icons via resvg.",
         )
 
     def healthcheck(self) -> dict[str, Any]:
-        return {"ok": True, "allowed_extensions": sorted(self._ALLOWED_EXTS)}
+        resvg_path = shutil.which("resvg")
+        return {
+            "ok": True,
+            "allowed_extensions": sorted(self._ALLOWED_EXTS),
+            "resvg_available": resvg_path is not None,
+            "resvg_path": resvg_path,
+        }
+
+    def resolve_iconify_svg(
+        self,
+        icon_id: str,
+        *,
+        collections_dir: Path,
+        size_px: int = 128,
+        color: str = "#FFFFFF",
+    ) -> bytes:
+        """Build and strictly sanitize an offline SVG from a local `@iconify/json` collection."""
+        match = _ICONIFY_ID_RE.fullmatch(str(icon_id or "").strip().lower())
+        if match is None:
+            raise SecurityViolationError(f"Invalid Iconify icon id: {icon_id!r}")
+        prefix, name = match.group(1), match.group(2)
+        safe_color = str(color or "#FFFFFF").strip()
+        if _SAFE_SVG_COLOR_RE.fullmatch(safe_color) is None:
+            raise SecurityViolationError(f"Invalid SVG hex color: {color!r}")
+        px = max(8, min(_MAX_ICON_RASTER_PX, int(size_px)))
+
+        root = Path(collections_dir).resolve()
+        candidates = (
+            (root / f"{prefix}.json").resolve(),
+            (root / "json" / f"{prefix}.json").resolve(),
+        )
+        json_path = next(
+            (cand for cand in candidates if cand.is_relative_to(root) and cand.is_file()),
+            None,
+        )
+        if json_path is None:
+            raise FileNotFoundError(
+                f"Offline Iconify collection '{prefix}.json' not found under '{root}'"
+            )
+
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+        icons = data.get("icons") if isinstance(data, dict) else None
+        icon_entry = icons.get(name) if isinstance(icons, dict) else None
+        if not isinstance(icon_entry, dict) or not isinstance(icon_entry.get("body"), str):
+            raise KeyError(f"Icon '{prefix}:{name}' not found in '{json_path.name}'")
+
+        vb_w = int(icon_entry.get("width") or data.get("width") or 24)
+        vb_h = int(icon_entry.get("height") or data.get("height") or 24)
+        body = icon_entry["body"].replace("currentColor", safe_color)
+        svg_text = (
+            f'<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" '
+            f'viewBox="0 0 {vb_w} {vb_h}" fill="none">{body}</svg>'
+        )
+        svg_bytes = svg_text.encode("utf-8")
+        validate_svg_payload(svg_bytes)
+        return svg_bytes
+
+    def rasterize_svg_to_png(
+        self,
+        svg_bytes: bytes,
+        output_png: Path,
+        *,
+        width: int = 128,
+        height: int = 128,
+        resvg_bin: str | None = None,
+        runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+    ) -> Path:
+        """Sanitize SVG and rasterize to a static PNG via `resvg` (0 Chrome, <50 MiB RSS)."""
+        validate_svg_payload(svg_bytes)
+        w = max(8, min(_MAX_ICON_RASTER_PX, int(width)))
+        h = max(8, min(_MAX_ICON_RASTER_PX, int(height)))
+        resolved_bin = resvg_bin or shutil.which("resvg")
+        if not resolved_bin:
+            raise RuntimeError(
+                "resvg binary not found on PATH; offline SVG rasterization unavailable"
+            )
+
+        out_path = Path(output_png).resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        svg_fd, tmp_svg_name = tempfile.mkstemp(
+            prefix=".icon_", suffix=".svg", dir=str(out_path.parent)
+        )
+        os.close(svg_fd)
+        png_fd, tmp_png_name = tempfile.mkstemp(
+            prefix=".icon_", suffix=".png", dir=str(out_path.parent)
+        )
+        os.close(png_fd)
+        tmp_svg = Path(tmp_svg_name)
+        tmp_png = Path(tmp_png_name)
+        exec_fn = runner or subprocess.run
+        try:
+            tmp_svg.write_bytes(svg_bytes)
+            cmd = [
+                str(resolved_bin),
+                "--width",
+                str(w),
+                "--height",
+                str(h),
+                str(tmp_svg),
+                str(tmp_png),
+            ]
+            proc = exec_fn(cmd, check=False, capture_output=True, timeout=15)
+            if proc.returncode != 0 or not tmp_png.is_file():
+                err = (proc.stderr or b"").decode("utf-8", errors="ignore")[:240]
+                raise RuntimeError(f"resvg rasterization failed (rc={proc.returncode}): {err}")
+            png_head = tmp_png.read_bytes()[:8]
+            if not png_head.startswith(_PNG_MAGIC):
+                raise RuntimeError("resvg did not produce a valid PNG header")
+            tmp_png.replace(out_path)
+            return out_path
+        finally:
+            tmp_svg.unlink(missing_ok=True)
+            tmp_png.unlink(missing_ok=True)
 
     def validate_asset(self, asset_ref: str, metadata: dict[str, Any]) -> dict[str, Any]:
         return _validate_extension_asset(

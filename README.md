@@ -110,15 +110,16 @@ export PERSIANCRAFT_MCP_TOKEN="$(python3 -c 'import secrets; print(secrets.token
 | # | Tool Name | Purpose |
 | :--- | :--- | :--- |
 | 1 | `project_create_or_update` | Create or update a `ProjectSpecV1` from `VIDEO.md` or canonical JSON |
-| 2 | `project_lint` | Run the 17-rule deterministic `ProjectLinter` (RTL, TASL, safe zones) |
-| 3 | `estimate_credits` | Zero-spend dry-run credit estimate + live Credit Governor ledger summary |
-| 4 | `preview_frame` | Render/queue zero-credit preview frames at millisecond timestamps |
-| 5 | `preview_contact_sheet` | Render/queue a zero-credit `cols x rows` hero contact sheet (`3x2`) |
-| 6 | `approve_and_render` | Atomically record hero approval and run the full modular render pipeline |
-| 7 | `render_multi_aspect` | Render multiple aspect ratios sequentially reusing Audio CAS (`0` extra TTS credits) |
-| 8 | `export_nle_and_platforms` | Export YouTube/Reels/TikTok/Aparat/Telegram publish sheets, disclosure checklists, and a structured timeline summary |
-| 9 | `catalog_list` | Inspect available themes, genre capsules, plugins, tones, and scenes |
-| 10 | `studio_health` | Return plugin health, credit ledger summary, resources, and runtime profile |
+| 2 | `rework_beat` | Surgically patch a single beat while preserving untouched Audio CAS block keys |
+| 3 | `project_lint` | Run the 17-rule deterministic `ProjectLinter` (RTL, TASL, safe zones) |
+| 4 | `estimate_credits` | Zero-spend dry-run credit estimate + live Credit Governor ledger summary |
+| 5 | `preview_frame` | Render/queue zero-credit preview frames at millisecond timestamps |
+| 6 | `preview_contact_sheet` | Render/queue a zero-credit `cols x rows` hero contact sheet (`3x2`) |
+| 7 | `approve_and_render` | Atomically record hero approval and run the full modular render pipeline |
+| 8 | `render_multi_aspect` | Render multiple aspect ratios sequentially reusing Audio CAS (`0` extra TTS credits) |
+| 9 | `export_nle_and_platforms` | Export YouTube/Reels/TikTok/Aparat/Telegram publish sheets, disclosure checklists, and a structured timeline summary |
+| 10 | `catalog_list` | Inspect available themes, genre capsules, plugins, tones, and scenes |
+| 11 | `studio_health` | Return plugin health, credit ledger summary, resources, and runtime profile |
 
 ### For AI agents (any model tier)
 

@@ -40,6 +40,13 @@ ERROR_HINTS: dict[str, str] = {
     "project_not_found": (
         "Create the project with project_create_or_update first, or check the project_id."
     ),
+    "beat_not_found": (
+        "Check beat_id against the project's beats (call project_lint or inspect video_md)."
+    ),
+    "project_revision_conflict": (
+        "The project changed concurrently; reload it and retry rework_beat "
+        "with the latest updated_at."
+    ),
     "invalid_aspect_ratio": "Use one of: 9:16, 16:9, 1:1, 4:5.",
     "invalid_aspect_ratios": "Pass a non-empty list using only: 9:16, 16:9, 1:1, 4:5.",
     "kill_switch_active": ("Spending is disabled by the operator. Do not retry; tell the user."),
