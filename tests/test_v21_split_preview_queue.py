@@ -1402,12 +1402,16 @@ async def test_wave5_m1_prebuilt_bundle_reuse_fails_closed_on_missing_digest_or_
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """M1: Missing bundle_digest or canvas.aspect_ratio MUST rebuild instead of reusing bundle."""
-    from persiancraft.pipeline.preview_queue import compute_project_revision_digest
+    from persiancraft.pipeline.preview_queue import (
+        compute_live_effective_composition_digest,
+        compute_project_revision_digest,
+    )
 
     container = build_container(_make_settings(tmp_path, split_render_worker=True))
     try:
         spec = _seed_project(container, "proj_m1_fail_closed")
         current_digest = compute_project_revision_digest(spec)
+        current_comp_digest = compute_live_effective_composition_digest(container, spec)
         queue_dir = container.settings.resolved_data_dir() / "preview_queue"
         worker = PreviewQueueWorker(container, queue_dir=queue_dir)
 
@@ -1459,13 +1463,14 @@ async def test_wave5_m1_prebuilt_bundle_reuse_fails_closed_on_missing_digest_or_
                 json.dumps(payload), encoding="utf-8"
             )
 
-        # 1. Valid prebuilt bundle with matching digest AND matching aspect_ratio IS reused
+        # 1. Valid prebuilt bundle with matching spec+composition digests & aspect_ratio IS reused
         valid_bundle = bundles_dir / "valid_bundle.json"
         valid_bundle.write_text(
             json.dumps(
                 {
                     "project_id": "proj_m1_fail_closed",
                     "project_spec_digest": current_digest,
+                    "effective_composition_digest": current_comp_digest,
                     "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
                 }
             ),
@@ -1475,6 +1480,25 @@ async def test_wave5_m1_prebuilt_bundle_reuse_fails_closed_on_missing_digest_or_
         assert await worker.process_once() is True
         assert len(prebuilt_calls) == 1
         assert len(runner_calls) == 0
+
+        # 1b. Bundle with ONLY project_spec_digest (no effective_composition_digest) MUST rebuild
+        prebuilt_calls.clear()
+        runner_calls.clear()
+        no_comp_bundle = bundles_dir / "no_comp_digest_bundle.json"
+        no_comp_bundle.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_m1_fail_closed",
+                    "project_spec_digest": current_digest,
+                    "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        _drop_bundle_request("pq_m1_nocomp_0001", no_comp_bundle, aspect_ratio="9:16")
+        assert await worker.process_once() is True
+        assert len(prebuilt_calls) == 0
+        assert len(runner_calls) == 1
 
         # 2. Missing bundle_digest (when current_spec_digest is present) MUST rebuild, NOT reuse!
         prebuilt_calls.clear()
@@ -1503,6 +1527,7 @@ async def test_wave5_m1_prebuilt_bundle_reuse_fails_closed_on_missing_digest_or_
                 {
                     "project_id": "proj_m1_fail_closed",
                     "project_spec_digest": current_digest,
+                    "effective_composition_digest": current_comp_digest,
                     "canvas": {"width": 1080, "height": 1920, "fps": 60},
                 }
             ),
@@ -1575,11 +1600,13 @@ async def test_pr48_fix_b_preview_queue_cwe61_large_bundle_digest_and_cancel(
         sym_preview = bundles_dir / "preview.jpg"
         sym_preview.symlink_to(outside_file)
         valid_bundle = bundles_dir / "preview_bundle.json"
+        base_comp_digest = pq_mod.compute_live_effective_composition_digest(container, spec)
         valid_bundle.write_text(
             json.dumps(
                 {
                     "project_id": "proj_pr48_pq",
                     "project_spec_digest": base_digest,
+                    "effective_composition_digest": base_comp_digest,
                     "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
                 }
             ),
@@ -1707,4 +1734,323 @@ async def test_pr48_fix_b_preview_queue_cwe61_large_bundle_digest_and_cancel(
         assert not container.governor._heavy_semaphore.locked()
     finally:
         await container.aclose()
+
+
+async def test_pr48_r2_preview_queue_ref_norm_cwe61_effective_digest_deleted_and_bundle_copy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Finding #4: whitespace ref norm, combined CWE-61, effective composition digest
+    invalidation (BrandKit/AdCampaign edit & schedule flip), deleted project fail-closed,
+    and worker-owned temp copy of prebuilt bundle JSON."""
+    import stat
+    from datetime import UTC, datetime, timedelta
+
+    from persiancraft.core.domain import (
+        AdCampaignSpec,
+        BrandKitSpec,
+        OverlayLayerSpec,
+        OverlayLayerType,
+    )
+    from persiancraft.pipeline import preview_queue as pq_mod
+
+    container = build_container(_make_settings(tmp_path, split_render_worker=True))
+    try:
+        # 4a. Inline #1 Major: Whitespace-only brand_kit_id / ad_campaign_id normalize to None
+        legacy_spec = _seed_project(container, "proj_r2_ws_ref")
+        ws_spec = legacy_spec.model_copy(
+            update={
+                "project_meta": legacy_spec.project_meta.model_copy(
+                    update={"brand_kit_id": "   ", "ad_campaign_id": "\t "}
+                )
+            }
+        )
+        assert pq_mod.compute_project_revision_digest(ws_spec) == (
+            pq_mod.compute_project_revision_digest(legacy_spec)
+        )
+        # Persist legacy whitespace-only IDs directly in DB and verify dispatch->worker succeeds!
+        container.db.upsert_project(
+            project_id=ws_spec.project_meta.id,
+            title=ws_spec.project_meta.title,
+            status=ws_spec.project_meta.status.value,
+            spec_json=ws_spec.model_dump_json(),
+            brand_kit_id=None,
+            ad_campaign_id=None,
+        )
+        queue_dir = container.settings.resolved_data_dir() / "preview_queue"
+        dispatcher = FileQueuePreviewDispatcher(queue_dir, timeout_seconds=10.0)
+        worker = PreviewQueueWorker(container, queue_dir=queue_dir)
+        runner = ModularPipelineRunner(container, preview_dispatcher=dispatcher)
+        _install_mock_preview(container, monkeypatch)
+
+        worker_task = asyncio.create_task(worker.run_forever(poll_ms=10, max_jobs=1))
+        ws_res = await runner.generate_preview_frames("proj_r2_ws_ref", preview_frames=[0])
+        await worker_task
+        assert ws_res["ok"] is True
+
+        # 4b. Inline #2 Security Major CWE-61: Combined contact_sheet + preview_frames validates
+        #     `<stem>_preview_f<ms>ms<ext>` symlinks for file, directory, AND output_path=None!
+        cwe_dir = container.settings.resolved_data_dir() / "previews" / "r2_cwe61"
+        cwe_dir.mkdir(parents=True, exist_ok=True)
+        outside_target = tmp_path / "outside_r2.txt"
+        outside_target.write_text("SECRET_INTACT", encoding="utf-8")
+
+        sym_comb_file = cwe_dir / "sheet_preview_f0000ms.jpg"
+        sym_comb_file.symlink_to(outside_target)
+        with pytest.raises(PreviewQueueSecurityError) as exc_file:
+            pq_mod._validate_preview_output_target(
+                cwe_dir / "sheet.jpg",
+                (container.settings.resolved_data_dir(),),
+                kind="contact_sheet",
+                preview_frames=[0, 1000],
+                contact_sheet="2x2",
+                frame_format="jpeg",
+            )
+        assert exc_file.value.code == "symlink_not_allowed"
+        sym_comb_file.unlink()
+
+        sym_comb_default = cwe_dir / "contact_sheet_preview_f1000ms.jpg"
+        sym_comb_default.symlink_to(outside_target)
+        with pytest.raises(PreviewQueueSecurityError) as exc_dir:
+            pq_mod._validate_preview_output_target(
+                cwe_dir,
+                (container.settings.resolved_data_dir(),),
+                kind="contact_sheet",
+                preview_frames=[0, 1000],
+                contact_sheet="2x2",
+                frame_format="jpeg",
+            )
+        assert exc_dir.value.code == "symlink_not_allowed"
+        with pytest.raises(PreviewQueueSecurityError) as exc_none_default:
+            pq_mod._validate_preview_output_target(
+                cwe_dir / "contact_sheet.jpg",
+                (container.settings.resolved_data_dir(),),
+                kind="contact_sheet",
+                preview_frames=[0, 1000],
+                contact_sheet="2x2",
+                frame_format="jpeg",
+            )
+        assert exc_none_default.value.code == "symlink_not_allowed"
+        sym_comb_default.unlink()
+        assert outside_target.read_text(encoding="utf-8") == "SECRET_INTACT"
+
+        # 4c. Arch Major: Effective composition digest invalidation on BrandKit edit,
+        #     AdCampaign edit, and AdCampaign active/expiry window flip!
+        now_utc = datetime.now(UTC)
+        bk = BrandKitSpec(
+            id="bk_pq_r2",
+            name="Brand PQ R2",
+            style_pack_id="blueprint_puppet",
+            watermark_layer=OverlayLayerSpec(
+                id="bk_wm",
+                layer_type=OverlayLayerType.WATERMARK,
+                props={"text": "نسخه ۱"},
+            ),
+        )
+        ad = AdCampaignSpec(
+            id="ad_pq_r2",
+            name="Campaign PQ R2",
+            sponsor_name="اسپانسر ۱",
+            enabled=True,
+            starts_at=now_utc - timedelta(hours=1),
+            ends_at=now_utc + timedelta(hours=1),
+        )
+        container.db.upsert_brand_kit(bk.id, bk.name, bk.model_dump_json())
+        container.db.upsert_ad_campaign(
+            ad.id, ad.name, ad.sponsor_name, ad.enabled, ad.model_dump_json()
+        )
+
+        base_spec = _seed_project(container, "proj_r2_eff")
+        linked_spec = base_spec.model_copy(
+            update={
+                "project_meta": base_spec.project_meta.model_copy(
+                    update={"brand_kit_id": bk.id, "ad_campaign_id": ad.id}
+                )
+            }
+        )
+        container.db.upsert_project(
+            project_id=linked_spec.project_meta.id,
+            title=linked_spec.project_meta.title,
+            status=linked_spec.project_meta.status.value,
+            spec_json=linked_spec.model_dump_json(),
+            brand_kit_id=bk.id,
+            ad_campaign_id=ad.id,
+        )
+
+        # Build a genuine prebuilt bundle via runner's effective composition helper
+        spec_dig = pq_mod.compute_project_revision_digest(linked_spec)
+        comp_dig = pq_mod.compute_live_effective_composition_digest(
+            container, linked_spec, brand_kit=bk, ad_campaign=ad, now=now_utc
+        )
+        eff_bundle_path = cwe_dir / "eff_bundle.json"
+        eff_bundle_payload = {
+            "project_id": "proj_r2_eff",
+            "project_spec_digest": spec_dig,
+            "effective_composition_digest": comp_dig,
+            "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
+        }
+        eff_bundle_path.write_text(json.dumps(eff_bundle_payload), encoding="utf-8")
+
+        prebuilt_hits: list[str] = []
+        rebuild_hits: list[str] = []
+
+        async def _spy_prebuilt(project_id: str, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            prebuilt_hits.append(project_id)
+            return {"ok": True, "images": [str(cwe_dir / "reused.jpg")]}
+
+        async def _spy_rebuild(project_id: str, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            rebuild_hits.append(project_id)
+            return {"ok": True, "images": [str(cwe_dir / "rebuilt.jpg")]}
+
+        def _drop_eff_req(job_id: str, *, project_id: str = "proj_r2_eff") -> None:
+            payload = {
+                "schema_version": 1,
+                "job_id": job_id,
+                "kind": "frame",
+                "project_id": project_id,
+                "bundle_path": str(eff_bundle_path),
+                "output_path": None,
+                "params": {
+                    "preview_frames": [0],
+                    "contact_sheet": None,
+                    "frame_format": "jpeg",
+                    "jpeg_quality": 85,
+                    "aspect_ratio": "9:16",
+                    "timeout_seconds": 10.0,
+                },
+            }
+            (queue_dir / "requests" / f"{job_id}.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "_execute_prebuilt_bundle", _spy_prebuilt)
+            mp.setattr(worker._runner, "generate_preview_frames", _spy_rebuild)
+
+            # Unchanged -> REUSE prebuilt bundle
+            _drop_eff_req("pq_r2_eff_reuse_1")
+            assert await worker.process_once() is True
+            assert prebuilt_hits == ["proj_r2_eff"] and rebuild_hits == []
+
+            # BrandKit edited in place -> STALE -> REBUILD (NOT reused, NOT 409!)
+            prebuilt_hits.clear()
+            rebuild_hits.clear()
+            bk_edited = bk.model_copy(
+                update={
+                    "watermark_layer": OverlayLayerSpec(
+                        id="bk_wm",
+                        layer_type=OverlayLayerType.WATERMARK,
+                        props={"text": "نسخه ۲ جدید"},
+                    )
+                }
+            )
+            container.db.upsert_brand_kit(bk_edited.id, bk_edited.name, bk_edited.model_dump_json())
+            _drop_eff_req("pq_r2_eff_bk_edit")
+            assert await worker.process_once() is True
+            assert prebuilt_hits == [] and rebuild_hits == ["proj_r2_eff"]
+
+            # Restore BrandKit, then edit AdCampaign in place -> STALE -> REBUILD!
+            container.db.upsert_brand_kit(bk.id, bk.name, bk.model_dump_json())
+            prebuilt_hits.clear()
+            rebuild_hits.clear()
+            ad_edited = ad.model_copy(update={"sponsor_name": "اسپانسر ۲"})
+            container.db.upsert_ad_campaign(
+                ad_edited.id,
+                ad_edited.name,
+                ad_edited.sponsor_name,
+                ad_edited.enabled,
+                ad_edited.model_dump_json(),
+            )
+            _drop_eff_req("pq_r2_eff_ad_edit")
+            assert await worker.process_once() is True
+            assert prebuilt_hits == [] and rebuild_hits == ["proj_r2_eff"]
+
+            # AdCampaign schedule window flip: bundle built with active=True, then campaign
+            # expires (now > ends_at) -> STALE -> REBUILD!
+            container.db.upsert_ad_campaign(
+                ad.id, ad.name, ad.sponsor_name, ad.enabled, ad.model_dump_json()
+            )
+            prebuilt_hits.clear()
+            rebuild_hits.clear()
+
+            class _FutureDatetime(datetime):
+                @classmethod
+                def now(cls, tz: Any = None) -> datetime:
+                    return now_utc + timedelta(hours=3)
+
+            mp.setattr(pq_mod, "datetime", _FutureDatetime)
+            _drop_eff_req("pq_r2_eff_ad_exp1")
+            assert await worker.process_once() is True
+            assert prebuilt_hits == [] and rebuild_hits == ["proj_r2_eff"]
+
+        # 4d. Arch Minor #2: Deleted project NEVER authorizes prebuilt reuse even with NO
+        #     expected_spec_digest — fails closed with 404 project_not_found!
+        with container.db.connect() as conn:
+            conn.execute("DELETE FROM projects WHERE id = ?", ("proj_r2_eff",))
+            conn.commit()
+        prebuilt_called_deleted = False
+
+        async def _forbid_prebuilt(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            nonlocal prebuilt_called_deleted
+            prebuilt_called_deleted = True
+            return {"ok": True, "images": []}
+
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "_execute_prebuilt_bundle", _forbid_prebuilt)
+            _drop_eff_req("pq_r2_deleted_001")
+            assert await worker.process_once() is True
+        assert prebuilt_called_deleted is False
+        resp_del = json.loads(
+            (queue_dir / "responses" / "pq_r2_deleted_001.json").read_text(encoding="utf-8")
+        )
+        assert resp_del["ok"] is False
+        assert resp_del["error"]["code"] == "project_not_found"
+        assert resp_del["error"]["status_code"] == 404
+
+        # 4e. Arch Minor #1: _execute_prebuilt_bundle renders from a worker-owned temp copy
+        #     (cleaned up in finally) and NEVER modifies the producer's bundle_path!
+        prod_bundle = cwe_dir / "producer_bundle.json"
+        prod_bytes = json.dumps(eff_bundle_payload).encode("utf-8")
+        prod_bundle.write_bytes(prod_bytes)
+        prod_bundle.chmod(0o644)
+        st_prod_before = prod_bundle.stat()
+
+        seen_staged_paths: list[Path] = []
+
+        def _mutating_exec_preview(
+            _payload: dict[str, Any], out_p: Path, *, bundle_path: Path | None = None, **_kw: Any
+        ) -> dict[str, Any]:
+            assert bundle_path is not None
+            seen_staged_paths.append(bundle_path)
+            assert bundle_path != prod_bundle
+            # Simulate a renderer trying to overwrite whatever bundle_path it received
+            bundle_path.write_text('{"clobbered": true}', encoding="utf-8")
+            Path(out_p).write_bytes(b"\xff\xd8\xff\xe0img")
+            return {"images": [str(out_p)], "elapsed_ms": 1}
+
+        render_plugin = container.registry.resolve(PluginKind.RENDER)
+        with monkeypatch.context() as mp:
+            mp.setattr(render_plugin, "execute_preview_frames", _mutating_exec_preview)
+            pb_res = await worker._execute_prebuilt_bundle(
+                "proj_r2_eff",
+                eff_bundle_payload,
+                bundle_path=prod_bundle,
+                preview_frames=[0],
+                contact_sheet=None,
+                aspect_ratio="9:16",
+                output_path=None,
+                frame_format="jpeg",
+                jpeg_quality=85,
+                timeout_seconds=10.0,
+            )
+        assert pb_res["ok"] is True
+        assert len(seen_staged_paths) == 1
+        assert not seen_staged_paths[0].exists()
+        st_prod_after = prod_bundle.stat()
+        assert st_prod_after.st_ino == st_prod_before.st_ino
+        assert stat.S_IMODE(st_prod_after.st_mode) == 0o644
+        assert prod_bundle.read_bytes() == prod_bytes
+    finally:
+        await container.aclose()
+
 

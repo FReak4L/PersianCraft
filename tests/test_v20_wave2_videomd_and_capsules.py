@@ -1064,4 +1064,73 @@ def test_pr48_r1_cutaway_explainer_plate_fallback_and_profile_scene_visual_defau
     assert spec_legacy_win.beats[0].scene_type == "whiteboard_stroke"
 
 
+def test_pr48_r2_videomd_honors_project_extensions_render_profile_overrides() -> None:
+    """PR #48 Round 2: _build_beat_spec uses full theme -> capsule -> extensions.render_profile."""
+    director = MarkdownVideoDirector()
+
+    # 1. cutaway style pack (default_visual_mode='video_plate') overridden by project
+    #    extensions.render_profile.default_visual_mode='vector_motion' + default_scene_type
+    #    keeps asset_refs plate beats on 'vector_motion' while honoring explicit beat overrides.
+    md_cutaway_override = (
+        "---\n"
+        "id: cutaway_ext_rp_override\n"
+        "title: تست بازنویسی پروفایل رندر پروژه\n"
+        "style_pack_id: cutaway\n"
+        'extensions: {"render_profile": {"default_visual_mode": "vector_motion", '
+        '"default_scene_type": "data_kpi_chart", '
+        '"prop_scene_routes": {"split_compare": ["left", "right"]}}}\n'
+        "---\n"
+        "## Beat b1 [hook]\n"
+        '- asset_refs: ["plates/shot_01.mp4"]\n'
+        "- display: پلیت در asset_refs اما پیش‌فرض پروژه vector_motion است\n\n"
+        "## Beat b2\n"
+        '- scene_props: {"left": "قدیم", "right": "جدید"}\n'
+        "- display: مسیر‌یابی از prop_scene_routes پروژه\n\n"
+        "## Beat b3\n"
+        "- visual_mode: video_plate\n"
+        "- scene_type: photo_kenburns\n"
+        "- display: مقادیر صریح بیت همیشه بر پروفایل غلبه دارند\n"
+    )
+    spec_override = director.parse_video_md(md_cutaway_override, config_dir=CONFIG_DIR)
+    assert spec_override.beats[0].visual_mode == "vector_motion"
+    assert spec_override.beats[0].scene_type == "data_kpi_chart"
+    assert spec_override.beats[1].visual_mode == "vector_motion"
+    assert spec_override.beats[1].scene_type == "split_compare"
+    assert spec_override.beats[2].visual_mode == "video_plate"
+    assert spec_override.beats[2].scene_type == "photo_kenburns"
+
+    # 2. Capsule + extensions.render_profile.default_visual_mode='video_plate':
+    #    overrides capsule defaults AND keeps plate-source guard for plate-less beats.
+    md_cap_override = (
+        "---\n"
+        "id: cap_ext_rp_override\n"
+        "title: تست بازنویسی کپسول با پروفایل پروژه\n"
+        "capsule: persian_explainer\n"
+        'extensions: {"render_profile": {"default_visual_mode": "video_plate", '
+        '"default_scene_type": "data_kpi_chart"}}\n'
+        "---\n"
+        "## Beat b1 [hook]\n"
+        "- display: بدون منبع پلیت باید به vector_motion برگردد\n\n"
+        "## Beat b2\n"
+        '- asset_refs: ["plates/shot_02.mp4"]\n'
+        "- display: با منبع پلیت باید video_plate شود\n\n"
+        "## Beat b3\n"
+        "- visual_mode: vector_motion\n"
+        '- asset_refs: ["plates/shot_03.mp4"]\n'
+        "- display: حالت صریح بیت حفظ می‌شود\n"
+    )
+    spec_cap = director.parse_video_md(md_cap_override, config_dir=CONFIG_DIR)
+    assert [b.visual_mode for b in spec_cap.beats] == [
+        "vector_motion",
+        "video_plate",
+        "vector_motion",
+    ]
+    assert [b.scene_type for b in spec_cap.beats] == [
+        "data_kpi_chart",
+        "data_kpi_chart",
+        "data_kpi_chart",
+    ]
+
+
+
 

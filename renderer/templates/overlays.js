@@ -1542,7 +1542,7 @@ function getCachedCaptionChunks(words, chunkSize) {
     const w = words[i];
     wordTexts[i] = w ? String(w.display_word || w.word || "") : "";
   }
-  const key = `${len}:${chunkSize}:${wordTexts.join("\u001f")}`;
+  const key = `${len}:${chunkSize}:${JSON.stringify(wordTexts)}`;
   let chunks = bySize.get(key);
   if (!chunks) {
     if (bySize.size >= 8) {

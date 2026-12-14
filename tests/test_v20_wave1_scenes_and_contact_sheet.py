@@ -1813,8 +1813,30 @@ const sevenBefore = getActiveCaptionChunkText(sevenTimeline, 100, 3);
 sevenWords[2] = {{ word: "در", display_word: "در", start_ms: 400, end_ms: 600 }};
 const sevenAfter = getActiveCaptionChunkText(sevenTimeline, 100, 3);
 
+// PR #48 Round 2: Words containing U+001F must not collide across word boundaries!
+const usWords = [
+  {{ word: "سلام", display_word: "سلام", start_ms: 0, end_ms: 200 }},
+  {{ word: "دنیا\\u001fخوب", display_word: "دنیا\\u001fخوب", start_ms: 200, end_ms: 400 }},
+  {{ word: "در", display_word: "در", start_ms: 400, end_ms: 600 }},
+  {{ word: "تهران", display_word: "تهران", start_ms: 600, end_ms: 800 }},
+];
+const usTimeline = {{ words: usWords }};
+const usBefore = getActiveCaptionChunkText(usTimeline, 100, 3);
+usWords[1] = {{ word: "دنیا", display_word: "دنیا", start_ms: 200, end_ms: 400 }};
+usWords[2] = {{ word: "خوب\\u001fدر", display_word: "خوب\\u001fدر", start_ms: 400, end_ms: 600 }};
+const usAfter = getActiveCaptionChunkText(usTimeline, 100, 3);
+
 console.log(
-  JSON.stringify({{ beforeText, beforeDom, afterText, afterDom, sevenBefore, sevenAfter }}),
+  JSON.stringify({{
+    beforeText,
+    beforeDom,
+    afterText,
+    afterDom,
+    sevenBefore,
+    sevenAfter,
+    usBefore,
+    usAfter,
+  }}),
 );
 """
     )
@@ -1825,6 +1847,13 @@ console.log(
     assert "سلام" in mut_res["afterDom"] and "در" not in mut_res["afterDom"]
     assert mut_res["sevenBefore"] == "یک دو سه"
     assert mut_res["sevenAfter"] == "یک دو"
+    assert mut_res["usBefore"] == "سلام دنیا\u001fخوب"
+    assert mut_res["usAfter"] == "سلام دنیا خوب\u001fدر"
+
+    # PR #48 CI flake fix: waitForPageWebSocketUrl defaults to 30000ms for cold CI Chromium launch
+    cdp_src = CDP_PIPE_MJS.read_text(encoding="utf-8")
+    assert "async function waitForPageWebSocketUrl(debugPort, timeoutMs = 30000)" in cdp_src
+    assert "@param {number} [timeoutMs=30000]" in cdp_src
 
 
 

@@ -1020,6 +1020,8 @@ def test_themes_minor_regressions_merged_with_beat_dur_pacing_and_wcag(
     assert themes_mod._probe_scdet_pacing_ms(dummy_mp4, "/usr/bin/ffmpeg") == 2000
 
     # Short non-truncated video (<= 180s) retains total_dur_s as final shot boundary
+    # Single cut at 2s in a 9s clip -> intervals [2s, 7s] -> median 4.5s (4500ms);
+    # dropping the final interval would yield 2000ms instead.
     monkeypatch.setattr(
         themes_mod.subprocess,
         "run",
@@ -1027,10 +1029,10 @@ def test_themes_minor_regressions_merged_with_beat_dur_pacing_and_wcag(
             args=cmd,
             returncode=0,
             stdout="",
-            stderr="Duration: 00:00:09.00\nlavfi.scd.time: 3.0\nlavfi.scd.time: 6.0\n",
+            stderr="Duration: 00:00:09.00\nlavfi.scd.time: 2.0\n",
         ),
     )
-    assert themes_mod._probe_scdet_pacing_ms(dummy_mp4, "/usr/bin/ffmpeg") == 3000
+    assert themes_mod._probe_scdet_pacing_ms(dummy_mp4, "/usr/bin/ffmpeg") == 4500
 
     # 5e. Mid-gray (#808080, #909090) guarantees WCAG >= 7.0:1 while dark/light stay intact
     for rgb in ((128, 128, 128), (144, 144, 144)):
@@ -1042,6 +1044,109 @@ def test_themes_minor_regressions_merged_with_beat_dur_pacing_and_wcag(
     dark_pal = themes_mod._distill_palette_from_lab_samples(dark_samples)
     assert dark_pal["bg_base"] == "#0F172A"
     assert themes_mod._wcag_contrast_ratio(dark_pal["bg_base"], dark_pal["text_primary"]) >= 7.0
+
+
+def test_pr48_r2_dtcg_overflow_guard_p3_color_and_generic_dimension_export() -> None:
+    """PR #48 Round 2: huge int -> ValueError, preserve display-p3 & 80px spacing in export."""
+    base = json.loads(
+        (CONFIG_DIR / "style_packs" / "editorial_noir_gold.json").read_text(encoding="utf-8")
+    )
+    huge_int = 10**309
+
+    # 1. Huge ints in structured radius, sRGB component, alpha, unit float & beat_dur raise
+    #    ValueError (never OverflowError).
+    bad_radius_doc = json.loads(json.dumps(base))
+    bad_radius_doc["semantic"]["radius_md"] = {
+        "$type": "dimension",
+        "$value": {"value": huge_int, "unit": "px"},
+    }
+    with pytest.raises(ValueError, match="Radius"):
+        validate_theme_pack(bad_radius_doc)
+
+    bad_srgb_doc = json.loads(json.dumps(base))
+    bad_srgb_doc["primitives"]["color"]["noir_950"] = {
+        "$type": "color",
+        "$value": {"colorSpace": "srgb", "components": [huge_int, 0.0, 0.0]},
+    }
+    with pytest.raises(ValueError, match="sRGB component"):
+        validate_theme_pack(bad_srgb_doc)
+
+    bad_alpha_doc = json.loads(json.dumps(base))
+    bad_alpha_doc["semantic"]["border"] = {
+        "$type": "color",
+        "$value": {"colorSpace": "srgb", "components": [0.5, 0.5, 0.5], "alpha": huge_int},
+    }
+    with pytest.raises(ValueError, match="alpha"):
+        validate_theme_pack(bad_alpha_doc)
+
+    bad_grain_doc = json.loads(json.dumps(base))
+    bad_grain_doc["canvas_effects"] = {"grain_opacity": huge_int, "vignette": 0.2}
+    with pytest.raises(ValueError, match="grain_opacity"):
+        validate_theme_pack(bad_grain_doc)
+
+    bad_dur_doc = json.loads(json.dumps(base))
+    bad_dur_doc["default_beat_duration_ms"] = huge_int
+    with pytest.raises(ValueError, match="default_beat_duration_ms"):
+        validate_theme_pack(bad_dur_doc)
+
+    # 2. to_dtcg_dict() preserves authored display-p3 color object & 80px spacing primitive,
+    #    while still converting legacy hex strings and enforcing 0-64px cap on semantic.radius_md.
+    p3_color = {
+        "colorSpace": "display-p3",
+        "components": [0.91, 0.22, 0.14],
+        "hex": "#E63824",
+        "alpha": 0.85,
+    }
+    pack_obj = ThemePackV2(
+        id="p3_and_spacing_pack",
+        name="P3 & Spacing Pack",
+        primitives={
+            "color": {
+                "brand_p3": {"$type": "color", "$value": p3_color},
+                "legacy_bg": {"$type": "color", "$value": "#0A0B12"},
+            },
+            "spacing": {
+                "hero_gap": {"$type": "dimension", "$value": {"value": 80, "unit": "px"}},
+                "section_pad": {"$type": "dimension", "$value": {"value": 2.5, "unit": "rem"}},
+            },
+        },
+        semantic={
+            "bg": {"$type": "color", "$value": "{primitives.color.legacy_bg}"},
+            "surface": {"$type": "color", "$value": "#121622"},
+            "primary": {"$type": "color", "$value": "{primitives.color.brand_p3}"},
+            "accent": {"$type": "color", "$value": p3_color},
+            "text_primary": {"$type": "color", "$value": "#F8FAFC"},
+            "text_muted": {"$type": "color", "$value": "#94A3B8"},
+            "radius_md": {"$type": "dimension", "$value": {"value": 16, "unit": "px"}},
+        },
+    )
+    exported = pack_obj.to_dtcg_dict()
+    assert exported["primitives"]["color"]["brand_p3"]["$value"] == p3_color
+    assert exported["semantic"]["accent"]["$value"] == p3_color
+    assert exported["primitives"]["color"]["legacy_bg"]["$value"]["colorSpace"] == "srgb"
+    assert exported["primitives"]["color"]["legacy_bg"]["$value"]["hex"] == "#0A0B12"
+    assert exported["primitives"]["spacing"]["hero_gap"]["$value"] == {"value": 80, "unit": "px"}
+    assert exported["primitives"]["spacing"]["section_pad"]["$value"] == {
+        "value": 2.5,
+        "unit": "rem",
+    }
+    assert exported["semantic"]["radius_md"]["$value"] == {"value": 16, "unit": "px"}
+
+    # Exported DTCG document validates cleanly via validate_theme_pack
+    reloaded = validate_theme_pack(exported)
+    assert reloaded["palette"]["primary"] == "#E63824D9"
+    assert reloaded["captions"]["radius_md_px"] == 16
+
+    # Caption radius (semantic.radius_md) STILL rejects values > 64px in to_dtcg_dict()
+    oversized_radius_pack = ThemePackV2(
+        id="oversized_radius_pack",
+        name="Oversized Radius",
+        semantic={
+            "radius_md": {"$type": "dimension", "$value": {"value": 80, "unit": "px"}},
+        },
+    )
+    with pytest.raises(ValueError, match="Radius"):
+        oversized_radius_pack.to_dtcg_dict()
 
 
 def test_linter_custom_config_dir_string_false_override_and_speaker_id_r19(

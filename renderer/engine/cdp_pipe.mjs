@@ -1361,10 +1361,10 @@ async function captureStageFrame(
 /**
  * Poll Chrome DevTools `/json/list` until a page WebSocket URL is available.
  * @param {number} debugPort
- * @param {number} [timeoutMs=15000]
+ * @param {number} [timeoutMs=30000]
  * @returns {Promise<string>}
  */
-async function waitForPageWebSocketUrl(debugPort, timeoutMs = 15000) {
+async function waitForPageWebSocketUrl(debugPort, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   const endpoint = `http://127.0.0.1:${debugPort}/json/list`;
 

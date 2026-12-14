@@ -26,6 +26,7 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -6834,6 +6835,7 @@ class ModularPipelineRunner:
 
         with tempfile.TemporaryDirectory(prefix="pc_hybrid_", dir=render_dir) as tmp:
             hybrid_dir = Path(tmp)
+            captions_disabled = render_profile.caption_mode == "none"
 
             def _render_cdp_run(
                 run: dict[str, Any],
@@ -6842,6 +6844,7 @@ class ModularPipelineRunner:
                 overlap_tail_ms: int = 0,
                 suppress_layer_ids: frozenset[str] | None = None,
                 target_frames: int | None = None,
+                clear_timeline_words: bool = False,
             ) -> Path:
                 seg_bundle = _build_hybrid_segment_sub_bundle(
                     render_bundle,
@@ -6850,6 +6853,7 @@ class ModularPipelineRunner:
                     overlap_tail_ms=overlap_tail_ms,
                     suppress_layer_ids=suppress_layer_ids,
                     target_frames=target_frames,
+                    clear_timeline_words=clear_timeline_words,
                 )
                 seg_mp4 = hybrid_dir / f"seg_{run['index']:02d}_cdp.mp4"
                 seg_json = hybrid_dir / f"seg_{run['index']:02d}_cdp.bundle.json"
@@ -6878,8 +6882,9 @@ class ModularPipelineRunner:
                 seg_bundle = _build_hybrid_segment_sub_bundle(
                     render_bundle,
                     run,
-                    suppress_captions=False,
+                    suppress_captions=captions_disabled,
                     target_frames=target_frames,
+                    clear_timeline_words=captions_disabled,
                 )
                 seg_mp4 = hybrid_dir / f"seg_{run['index']:02d}_plate.mp4"
                 seg_json = hybrid_dir / f"seg_{run['index']:02d}_plate.bundle.json"
@@ -6914,6 +6919,9 @@ class ModularPipelineRunner:
                 raw_sp = beat_copy.get("scene_props")
                 sp_copy: dict[str, Any] = dict(raw_sp) if isinstance(raw_sp, Mapping) else {}
                 sp_copy["hud_mode"] = "cdp_transparent"
+                # Beat-local hud_png_ref is already collected in global hud_overlays for final
+                # xfade assembly; strip it here so it is composited exactly once in exact z-order.
+                sp_copy.pop("hud_png_ref", None)
                 if suppress_captions:
                     sp_copy.pop("callout_title", None)
                     sp_copy.pop("badge", None)
@@ -6974,7 +6982,10 @@ class ModularPipelineRunner:
                     else:
                         seg_paths.append(
                             _render_cdp_run(
-                                run, suppress_captions=False, target_frames=run_frames
+                                run,
+                                suppress_captions=captions_disabled,
+                                target_frames=run_frames,
+                                clear_timeline_words=captions_disabled,
                             )
                         )
 
@@ -8739,12 +8750,14 @@ class ModularPipelineRunner:
         )
         spec = resolve_effective_spec(raw_spec, brand_kit)
         effective_spec = _apply_aspect_ratio_override(spec, aspect_ratio)
+        compile_now = datetime.now(UTC)
         composition_graph = await asyncio.to_thread(
             self.container.compositor.compile,
             effective_spec,
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
+            now=compile_now,
         )
         render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
         preview_job_id = f"preview_{project_id}_{uuid.uuid4().hex[:8]}"
@@ -8763,12 +8776,24 @@ class ModularPipelineRunner:
             dry_run=True,
             audio_path=None,
         )
-        from persiancraft.pipeline.preview_queue import compute_project_revision_digest
+        from persiancraft.pipeline.preview_queue import (
+            compute_effective_composition_digest,
+            compute_project_revision_digest,
+        )
 
         project_spec_digest = compute_project_revision_digest(raw_spec)
+        effective_composition_digest = compute_effective_composition_digest(
+            raw_spec,
+            brand_kit=brand_kit,
+            ad_campaign=ad_campaign,
+            campaign_active=(ad_campaign is not None and ad_campaign.is_active_at(compile_now)),
+            theme_pack=bundle_base.get("theme_pack"),
+            render_profile=bundle_base.get("render_profile"),
+        )
         bundle_payload: dict[str, Any] = {
             **bundle_base,
             "project_spec_digest": project_spec_digest,
+            "effective_composition_digest": effective_composition_digest,
             "credits_spent": 0,
             "audio_blocks": [],
             "audio_duck_windows": composition_graph.audio_duck_windows,
@@ -8818,6 +8843,7 @@ class ModularPipelineRunner:
                     aspect_ratio=effective_spec.project_meta.aspect_ratio,
                     timeout_seconds=timeout_seconds,
                     expected_spec_digest=project_spec_digest,
+                    expected_composition_digest=effective_composition_digest,
                 )
             except PipelineExecutionError:
                 raise

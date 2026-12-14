@@ -7022,4 +7022,316 @@ async def test_pr48_fix_b_runner_hybrid_scene_clock_lifted_scrim_and_lock_cancel
         await container.aclose()
 
 
+@pytest.mark.asyncio
+async def test_pr48_r2_hybrid_caption_none_xfade_hud_png_once_and_preview_effective_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2 Finding #3: Pattern A caption_mode='none', Pattern B hud_png_ref once, preview digest."""
+    from datetime import UTC, datetime, timedelta
+
+    from persiancraft.core.domain import (
+        AdCampaignSpec,
+        BeatSpec,
+        BrandKitSpec,
+        OverlayLayerSpec,
+        ProjectMeta,
+    )
+    from persiancraft.pipeline.preview_queue import compute_effective_composition_digest
+    from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
+
+    settings = _make_settings(tmp_path)
+    container = build_container(settings)
+    try:
+        runner = ModularPipelineRunner(container)
+        assets_dir = settings.resolved_assets_dir()
+        (assets_dir / "plates").mkdir(parents=True, exist_ok=True)
+        (assets_dir / "hud").mkdir(parents=True, exist_ok=True)
+        png_1x1 = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        (assets_dir / "plates" / "p.png").write_bytes(png_1x1)
+        (assets_dir / "hud" / "wm.png").write_bytes(png_1x1)
+        (assets_dir / "hud" / "beat_badge.png").write_bytes(png_1x1)
+
+        # 3a. Pattern A (concat_copy) with caption_mode="none" clears caption words & caption
+        #     layers on plate & CDP sub-bundles while preserving non-caption HUD layers!
+        seen_cdp_a: list[dict[str, Any]] = []
+        seen_plate_a: list[dict[str, Any]] = []
+
+        class _SpyPluginA:
+            def execute_render_bundle(
+                self, b: dict[str, Any], out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                seen_cdp_a.append(b)
+                Path(out).write_bytes(b"CDP_A")
+                return {"output_mp4": str(out), "bytes": 5}
+
+            def execute_video_plate_render(
+                self, b: dict[str, Any], out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                seen_plate_a.append(b)
+                Path(out).write_bytes(b"PLATE_A")
+                return {"output_mp4": str(out), "bytes": 7}
+
+            def assemble_hybrid_segments_concat_copy(
+                self, _segs: list[Path], _aud: Path | None, out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                Path(out).write_bytes(b"OUT_A")
+                return {"output_mp4": str(out), "bytes": 5}
+
+        bundle_cap_none = {
+            "render_profile": {"caption_mode": "none"},
+            "canvas": {
+                "width": 360,
+                "height": 640,
+                "fps": 30,
+                "total_duration_ms": 2000,
+                "total_frames": 60,
+            },
+            "composition_graph": {
+                "width": 360,
+                "height": 640,
+                "fps": 30,
+                "total_duration_ms": 2000,
+                "layers": [
+                    {
+                        "id": "system_rtl_captions",
+                        "layer_type": "rtl_captions",
+                        "enabled": True,
+                        "time_window": {"start_ms": 0, "end_ms": 2000},
+                    },
+                    {
+                        "id": "wm_png",
+                        "layer_type": "watermark",
+                        "enabled": True,
+                        "asset_ref": "hud/wm.png",
+                        "time_window": {"start_ms": 0, "end_ms": 2000},
+                    },
+                    {
+                        "id": "sponsor_pill",
+                        "layer_type": "sponsor_banner",
+                        "enabled": True,
+                        "props": {"disclosure_text": "حمایت‌شده"},
+                        "time_window": {"start_ms": 0, "end_ms": 2000},
+                    },
+                ],
+            },
+            "beats": [
+                {"id": "b0", "visual_mode": "vector_motion", "start_ms": 0, "end_ms": 1000},
+                {
+                    "id": "b1",
+                    "visual_mode": "video_plate",
+                    "start_ms": 1000,
+                    "end_ms": 2000,
+                    "scene_props": {"video_plate_url": "plates/p.png"},
+                },
+            ],
+            "word_timeline": {
+                "total_duration_ms": 2000,
+                "words": [
+                    {"word": "اول", "display_word": "اول", "start_ms": 100, "end_ms": 500},
+                    {"word": "دوم", "display_word": "دوم", "start_ms": 1100, "end_ms": 1600},
+                ],
+            },
+        }
+        res_a = runner._execute_hybrid_render(
+            _SpyPluginA(),
+            bundle_cap_none,
+            tmp_path / "render_cap_none" / "out.mp4",
+            render_dir=tmp_path / "render_cap_none",
+            audio_path=None,
+            assets_root=assets_dir,
+            profile="4gb_safe",
+            audio_stream_copy=False,
+        )
+        assert res_a["hybrid_pattern"] == "concat_copy"
+        assert len(seen_plate_a) == 1 and len(seen_cdp_a) == 1
+        assert seen_plate_a[0]["word_timeline"]["words"] == []
+        assert seen_plate_a[0]["timeline"]["words"] == []
+        assert seen_cdp_a[0]["word_timeline"]["words"] == []
+        plate_layer_ids = {ly["id"] for ly in seen_plate_a[0]["composition_graph"]["layers"]}
+        assert "system_rtl_captions" not in plate_layer_ids
+        assert {"wm_png", "sponsor_pill"}.issubset(plate_layer_ids)
+
+        # 3b. Pattern B (xfade) plate beat with BOTH required custom_html AND beat-local
+        #     hud_png_ref composites beat-local PNG EXACTLY ONCE (stripped in pre-render,
+        #     drawn once in final xfade assembly with global HUD overlays).
+        seen_plate_hud_b: list[dict[str, Any]] = []
+        seen_xfade_b: list[dict[str, Any]] = []
+
+        class _SpyPluginB:
+            def execute_render_bundle(
+                self, _b: dict[str, Any], out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                Path(out).write_bytes(b"CDP_B")
+                return {"output_mp4": str(out), "bytes": 5}
+
+            def execute_video_plate_render(
+                self, b: dict[str, Any], out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                seen_plate_hud_b.append(b)
+                Path(out).write_bytes(b"PLATE_HUD_B")
+                return {"output_mp4": str(out), "bytes": 11}
+
+            def assemble_hybrid_segments_xfade(
+                self, seg_specs: list[dict[str, Any]], _aud: Path | None, out: Path, **kw: Any
+            ) -> dict[str, Any]:
+                seen_xfade_b.append({"segment_specs": seg_specs, **kw})
+                Path(out).write_bytes(b"OUT_B")
+                return {"output_mp4": str(out), "bytes": 5}
+
+        bundle_b = {
+            "lang": "fa",
+            "render_profile": {"caption_mode": "ass_rtl"},
+            "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2400},
+            "composition_graph": {
+                "width": 360,
+                "height": 640,
+                "fps": 30,
+                "total_duration_ms": 2400,
+                "layers": [
+                    {
+                        "id": "wm_png",
+                        "layer_type": "watermark",
+                        "enabled": True,
+                        "asset_ref": "hud/wm.png",
+                        "time_window": {"start_ms": 0, "end_ms": 2400},
+                    },
+                    {
+                        "id": "plate_html",
+                        "layer_type": "custom_html",
+                        "enabled": True,
+                        "required": True,
+                        "html": "<div>Live HTML</div>",
+                        "time_window": {"start_ms": 1200, "end_ms": 2400},
+                    },
+                ],
+            },
+            "beats": [
+                {"id": "b0", "visual_mode": "vector_motion", "start_ms": 0, "end_ms": 1200},
+                {
+                    "id": "b1",
+                    "visual_mode": "video_plate",
+                    "start_ms": 1200,
+                    "end_ms": 2400,
+                    "transition_in": "crossfade",
+                    "transition_ms": 200,
+                    "scene_props": {
+                        "video_plate_url": "plates/p.png",
+                        "hud_png_ref": "hud/beat_badge.png",
+                    },
+                },
+            ],
+        }
+        with monkeypatch.context() as mp:
+            mp.setattr(cdp_mod, "resolve_chrome_binary", lambda *_a, **_kw: Path("/usr/bin/chrome"))
+            runner._execute_hybrid_render(
+                _SpyPluginB(),
+                bundle_b,
+                tmp_path / "render_b_once" / "out.mp4",
+                render_dir=tmp_path / "render_b_once",
+                audio_path=None,
+                assets_root=assets_dir,
+                profile="4gb_safe",
+                audio_stream_copy=False,
+            )
+
+        assert len(seen_plate_hud_b) == 1
+        assert "hud_png_ref" not in seen_plate_hud_b[0]["beats"][0]["scene_props"]
+        assert len(seen_xfade_b) == 1
+        final_huds = seen_xfade_b[0]["hud_overlays"]
+        beat_badge_entries = [
+            ov for ov in final_huds if Path(ov["path"]).name == "beat_badge.png"
+        ]
+        wm_entries = [ov for ov in final_huds if Path(ov["path"]).name == "wm.png"]
+        assert len(beat_badge_entries) == 1
+        assert beat_badge_entries[0]["start_ms"] == 1200
+        assert beat_badge_entries[0]["end_ms"] == 2400
+        assert len(wm_entries) == 1
+
+        # 3c. generate_preview_frames computes & dispatches effective_composition_digest
+        bk = BrandKitSpec(
+            id="bk_r2_digest",
+            name="Brand R2",
+            watermark_layer=OverlayLayerSpec(
+                id="bk_wm",
+                layer_type=OverlayLayerType.WATERMARK,
+                props={"text": "برند"},
+            ),
+        )
+        now_utc = datetime.now(UTC)
+        ad = AdCampaignSpec(
+            id="ad_r2_digest",
+            name="Ad R2",
+            sponsor_name="حامی R2",
+            enabled=True,
+            starts_at=now_utc - timedelta(hours=1),
+            ends_at=now_utc + timedelta(hours=1),
+        )
+        container.db.upsert_brand_kit(bk.id, bk.name, bk.model_dump_json())
+        container.db.upsert_ad_campaign(
+            ad.id, ad.name, ad.sponsor_name, ad.enabled, ad.model_dump_json()
+        )
+        spec_r2 = ProjectSpecV1(
+            project_meta=ProjectMeta(
+                id="proj_r2_eff_digest",
+                title="تست دایجست مؤثر",
+                brand_kit_id=bk.id,
+                ad_campaign_id=ad.id,
+            ),
+            beats=[
+                BeatSpec(
+                    id="b0",
+                    index=0,
+                    is_hook=True,
+                    display_text="سلام",
+                    tts_text="سلام",
+                    target_duration_ms=1500,
+                )
+            ],
+        )
+        container.db.upsert_project(
+            project_id=spec_r2.project_meta.id,
+            title=spec_r2.project_meta.title,
+            status=spec_r2.project_meta.status.value,
+            spec_json=spec_r2.model_dump_json(),
+            brand_kit_id=bk.id,
+            ad_campaign_id=ad.id,
+        )
+        split_container = container.with_settings(
+            settings.model_copy(update={"split_render_worker": True})
+        )
+        split_runner = ModularPipelineRunner(split_container)
+        dispatched_calls: list[dict[str, Any]] = []
+
+        def _spy_dispatcher(**kw: Any) -> dict[str, Any]:
+            dispatched_calls.append(kw)
+            return {"ok": True, "images": [str(tmp_path / "preview.jpg")]}
+
+        await split_runner.generate_preview_frames(
+            spec_r2.project_meta.id,
+            preview_frames=[0],
+            preview_dispatcher=_spy_dispatcher,
+        )
+        assert len(dispatched_calls) == 1
+        call_kw = dispatched_calls[0]
+        bp = call_kw["bundle_payload"]
+        expected_eff = compute_effective_composition_digest(
+            spec_r2,
+            brand_kit=bk,
+            ad_campaign=ad,
+            campaign_active=True,
+            theme_pack=bp["theme_pack"],
+            render_profile=bp["render_profile"],
+        )
+        assert bp["effective_composition_digest"] == expected_eff
+        assert call_kw["expected_composition_digest"] == expected_eff
+    finally:
+        await container.aclose()
+
+
+
 

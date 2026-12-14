@@ -1079,7 +1079,7 @@ def test_pr48_fix_b_xfade_concat_timebase_and_contact_sheet_hud_zorder(
         fps=30,
     )
     xf_fc = xf_cmd[xf_cmd.index("-filter_complex") + 1]
-    assert "[xs0][xs1]concat=n=2:v=1:a=0,fps=30,settb=1/30,setpts=PTS-STARTPTS[xf1]" in xf_fc
+    assert "[xs0][xs1]concat=n=2:v=1:a=0,settb=1/30,setpts=N[xf1]" in xf_fc
     assert "[xf1][xs2]xfade=transition=fade:duration=0.300000:offset=1.700000[xf2]" in xf_fc
 
     # 3. REAL FFmpeg 30fps execution: 3 segments (hard cut seg0->seg1, fade seg1->seg2)
@@ -1143,5 +1143,590 @@ def test_pr48_fix_b_xfade_concat_timebase_and_contact_sheet_hud_zorder(
         assert v_stream["pix_fmt"] == "yuv420p"
         assert v_stream["color_space"] == "bt709"
         assert abs(float(v_stream["duration"]) - 2.70) <= 0.08
+
+
+def test_pr48_r2_1frame_hard_cut_then_fade_real_ffmpeg(tmp_path: Path) -> None:
+    """R2 Finding #1: 1-frame (33ms@30fps) opening -> hard cut -> 30f -> 300ms fade -> 30f."""
+    import json
+
+    from persiancraft.providers.render.cdp_ffmpeg import assemble_hybrid_segments_xfade
+    from persiancraft.providers.render.ffmpeg_spec import build_hybrid_xfade_cmd
+
+    seg_red = tmp_path / "seg_red.mp4"
+    seg_green = tmp_path / "seg_green.mp4"
+    seg_blue = tmp_path / "seg_blue.mp4"
+    cmd_specs = [
+        {"path": seg_red, "duration_ms": 33, "loop": False, "transition": "none"},
+        {
+            "path": seg_green,
+            "duration_ms": 1000,
+            "loop": False,
+            "transition": "none",
+            "transition_duration_ms": 0,
+        },
+        {
+            "path": seg_blue,
+            "duration_ms": 1000,
+            "loop": False,
+            "transition": "fade",
+            "transition_duration_ms": 300,
+        },
+    ]
+    xf_cmd = build_hybrid_xfade_cmd(
+        cmd_specs,
+        tmp_path / "one_frame_open.mp4",
+        width=160,
+        height=160,
+        fps=30,
+    )
+    xf_fc = xf_cmd[xf_cmd.index("-filter_complex") + 1]
+    assert "[xs0][xs1]concat=n=2:v=1:a=0,settb=1/30,setpts=N[xf1]" in xf_fc
+    assert "concat=n=2:v=1:a=0,fps=" not in xf_fc
+    # 1f + 30f = 31f = 1.033333s; fade 9f (0.3s) starts at 22/30 = 0.733333s
+    assert "[xf1][xs2]xfade=transition=fade:duration=0.300000:offset=0.733333[xf2]" in xf_fc
+
+    if FFMPEG_BIN is None or FFPROBE_BIN is None:
+        pytest.skip("ffmpeg/ffprobe required for real 1-frame hard-cut + fade verification")
+
+    for seg_p, col in ((seg_red, "red"), (seg_green, "green"), (seg_blue, "blue")):
+        subprocess.run(  # noqa: S603
+            [
+                FFMPEG_BIN,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={col}:s=160x160:r=30:d=1.5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(seg_p),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    out_mp4 = tmp_path / "real_1frame_cut_fade.mp4"
+    res = assemble_hybrid_segments_xfade(
+        cmd_specs,
+        None,
+        out_mp4,
+        width=160,
+        height=160,
+        fps=30,
+        profile="4gb_safe",
+        preset="ultrafast",
+        ffmpeg_bin=FFMPEG_BIN,
+        allowed_roots=[tmp_path],
+    )
+    assert out_mp4.is_file() and res["bytes"] > 500
+
+    probe = subprocess.run(  # noqa: S603
+        [
+            FFPROBE_BIN,
+            "-v",
+            "error",
+            "-count_frames",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=nb_read_frames,r_frame_rate,avg_frame_rate,pix_fmt,"
+            "color_space,color_primaries,color_transfer",
+            "-of",
+            "json",
+            str(out_mp4),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    v_stream = json.loads(probe.stdout)["streams"][0]
+    # 1 + 30 + 30 - 9 = 52 frames (opening 1-frame segment NOT dropped!)
+    assert int(v_stream["nb_read_frames"]) == 52
+    assert v_stream["r_frame_rate"] == "30/1"
+    assert v_stream["avg_frame_rate"] == "30/1"
+    assert v_stream["pix_fmt"] == "yuv420p"
+    assert v_stream["color_space"] == "bt709"
+    assert v_stream["color_primaries"] == "bt709"
+    assert v_stream["color_transfer"] == "bt709"
+
+    # Frame 0 must remain RED (1-frame opener preserved); Frame 1 must be GREEN.
+    f0 = subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-v",
+            "error",
+            "-i",
+            str(out_mp4),
+            "-vf",
+            "select=eq(n\\,0)",
+            "-vframes",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    ).stdout
+    f1 = subprocess.run(  # noqa: S603
+        [
+            FFMPEG_BIN,
+            "-v",
+            "error",
+            "-i",
+            str(out_mp4),
+            "-vf",
+            "select=eq(n\\,1)",
+            "-vframes",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        check=True,
+        capture_output=True,
+        timeout=15,
+    ).stdout
+    assert f0[0] > 200 and f0[1] < 40 and f0[2] < 40
+    assert f1[1] > 90 and f1[0] < 40 and f1[2] < 40
+
+
+def test_pr48_r2_cdp_ffmpeg_fixes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R2 Finding #2: QR_PROMO, video stream duration, frame alloc, deadline, chrome_bin,
+    16-ts chunking, FFmpeg-owned HUD exclusion, and caller bundle_path immutability."""
+    import json
+    import stat
+
+    from persiancraft.core.domain import OverlayLayerType
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    # 2a. Inline #4 Major: qr_promo layers MUST NOT be lifted into ASS pills
+    lifted_ids: set[str] = set()
+    discs, badges = cdp_ffmpeg._extract_ass_pill_events(
+        [
+            {
+                "id": "qr_corner",
+                "layer_type": OverlayLayerType.QR_PROMO.value,
+                "enabled": True,
+                "required": True,
+                "props": {"cta_text": "اسکن کن"},
+                "time_window": {"start_ms": 0, "end_ms": 2000},
+            },
+            {
+                "id": "sponsor_top",
+                "layer_type": OverlayLayerType.SPONSOR_BANNER.value,
+                "enabled": True,
+                "props": {"disclosure_text": "تبلیغ"},
+                "time_window": {"start_ms": 0, "end_ms": 2000},
+            },
+        ],
+        total_dur_ms=2000,
+        lang="fa",
+        lifted_ids_out=lifted_ids,
+    )
+    assert "qr_corner" not in lifted_ids
+    assert "sponsor_top" in lifted_ids
+    assert len(discs) == 1 and len(badges) == 0
+
+    # 2c. Minor 260-261: Explicit n_frames on beat 0 MUST NOT double/crush beat 1
+    dummy_clip = tmp_path / "dummy.mp4"
+    dummy_clip.write_bytes(b"MP4")
+    args_short_ovr = cdp_ffmpeg.build_video_plate_ffmpeg_args(
+        [
+            {"path": dummy_clip, "duration_ms": 2000, "n_frames": 30},
+            {"path": dummy_clip, "duration_ms": 1000},
+        ],
+        tmp_path / "out_short_ovr.mp4",
+        width=360,
+        height=640,
+        fps=30,
+        no_audio=True,
+    )
+    fc_short = args_short_ovr[args_short_ovr.index("-filter_complex") + 1]
+    assert "trim=end_frame=30,setpts=PTS-STARTPTS[vseg0]" in fc_short
+    assert "trim=end_frame=30,setpts=PTS-STARTPTS[vseg1]" in fc_short
+
+    args_long_ovr = cdp_ffmpeg.build_video_plate_ffmpeg_args(
+        [
+            {"path": dummy_clip, "duration_ms": 1000, "n_frames": 90},
+            {"path": dummy_clip, "duration_ms": 1000},
+        ],
+        tmp_path / "out_long_ovr.mp4",
+        width=360,
+        height=640,
+        fps=30,
+        no_audio=True,
+    )
+    fc_long = args_long_ovr[args_long_ovr.index("-filter_complex") + 1]
+    assert "trim=end_frame=90,setpts=PTS-STARTPTS[vseg0]" in fc_long
+    assert "trim=end_frame=30,setpts=PTS-STARTPTS[vseg1]" in fc_long
+
+    # 2b. Inline #5 Major: Video stream duration (excluding attached_pic) + 1s-video/4s-audio clamp
+    fake_probe_json = json.dumps(
+        {
+            "streams": [
+                {
+                    "codec_type": "video",
+                    "duration": "5.000000",
+                    "disposition": {"attached_pic": 1},
+                },
+                {
+                    "codec_type": "video",
+                    "duration": "1.000000",
+                    "disposition": {"attached_pic": 0},
+                },
+            ],
+            "format": {"duration": "4.000000"},
+        }
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cdp_ffmpeg.subprocess,
+            "run",
+            lambda *_a, **_kw: subprocess.CompletedProcess(
+                [], 0, stdout=fake_probe_json, stderr=""
+            ),
+        )
+        assert (
+            cdp_ffmpeg._probe_media_duration_ms(dummy_clip, ffprobe_bin="/usr/bin/ffprobe") == 1000
+        )
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    (assets / "hud").mkdir(parents=True)
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+        b"\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    (assets / "plates" / "bg.png").write_bytes(png_1x1)
+    (assets / "hud" / "wm.png").write_bytes(png_1x1)
+
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+
+    if FFMPEG_BIN is not None and FFPROBE_BIN is not None:
+        v1a4 = assets / "plates" / "v1a4.mp4"
+        subprocess.run(  # noqa: S603
+            [
+                FFMPEG_BIN,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=#224466:s=160x160:r=30:d=1.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=4.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-t",
+                "4.0",
+                str(v1a4),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        probed_v1a4 = cdp_ffmpeg._probe_media_duration_ms(v1a4, ffprobe_bin=FFPROBE_BIN)
+        assert probed_v1a4 is not None and 900 <= probed_v1a4 <= 1150
+        v1a4_bundle = {
+            "render_backend": "video_plate",
+            "canvas": {"width": 160, "height": 160, "fps": 30, "total_duration_ms": 4000},
+            "beats": [
+                {
+                    "id": "b1",
+                    "start_ms": 0,
+                    "end_ms": 4000,
+                    "visual_mode": "video_plate",
+                    "scene_props": {"video_plate_url": "plates/v1a4.mp4", "plate_loop": False},
+                }
+            ],
+        }
+        v1a4_sheet = tmp_path / "v1a4_sheet.jpg"
+        v1a4_res = backend.execute_video_plate_contact_sheet(
+            v1a4_bundle, v1a4_sheet, contact_sheet="2x2", assets_root=assets
+        )
+        assert v1a4_sheet.is_file() and v1a4_sheet.stat().st_size > 200
+        # Tile timestamps stay unchanged for overlays (span > 1000ms), while seek clamped <= 1s!
+        assert max(v1a4_res["timestamps_ms"]) > 2000
+
+    # 2d + 2e + 2f + 2g: deadline -> validate_video_plate_beats, chrome_bin forwarding,
+    # 5x4 (20-tile) chunking into [16, 4], and FFmpeg-owned asset_ref excluded from browser HUD!
+    fake_chrome = tmp_path / "custom_chrome"
+    fake_chrome.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_chrome.chmod(0o755)
+    fake_cdp_script = tmp_path / "fake_cdp_pipe.mjs"
+    fake_cdp_script.write_text("// stub", encoding="utf-8")
+    (assets / "plates" / "clip.mp4").write_bytes(b"MP4_DATA")
+
+    probe_timeouts: list[float] = []
+    cdp_batches: list[list[int]] = []
+    cdp_envs: list[dict[str, str]] = []
+    seen_hud_bundles: list[dict[str, Any]] = []
+    seen_sheet_tile_specs: list[list[dict[str, Any]]] = []
+
+    def _spy_probe(
+        _path: Path, _ffprobe: str | None = None, *, timeout_seconds: float = 15.0
+    ) -> int | None:
+        probe_timeouts.append(timeout_seconds)
+        return 5000
+
+    def _fake_cdp_sub(
+        cmd: list[str], *, env: dict[str, str], timeout_seconds: float, **_kw: Any
+    ) -> subprocess.CompletedProcess[str]:
+        assert 0.0 < timeout_seconds <= 4.0
+        cdp_envs.append(dict(env))
+        if "--transparent" in cmd:
+            b_path = Path(cmd[cmd.index("--bundle") + 1])
+            seen_hud_bundles.append(json.loads(b_path.read_text(encoding="utf-8")))
+            ts_list = [int(t) for t in cmd[cmd.index("--preview-frames") + 1].split(",")]
+            cdp_batches.append(ts_list)
+            out_p = Path(cmd[cmd.index("--output") + 1])
+            out_paths: list[str] = []
+            for ts_val in ts_list:
+                dest = (
+                    out_p
+                    if len(ts_list) == 1
+                    else out_p.with_name(f"{out_p.stem}_f{str(ts_val).zfill(4)}ms.png")
+                )
+                dest.write_bytes(png_1x1)
+                out_paths.append(str(dest))
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=json.dumps({"output_paths": out_paths}), stderr=""
+            )
+        out_p = Path(cmd[cmd.index("--output") + 1])
+        out_p.write_bytes(b"\xff\xd8\xff\xe0frame")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"output_path": str(out_p)}), stderr=""
+        )
+
+    def _fake_ffmpeg_sub(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        Path(cmd[-1]).write_bytes(b"\xff\xd8\xff\xe0sheet")
+        return 0, "", ""
+
+    orig_build_sheet = cdp_ffmpeg.build_direct_seek_contact_sheet_cmd
+
+    def _spy_build_sheet(
+        tile_specs: list[dict[str, Any]], *a: Any, **kw: Any
+    ) -> list[str]:
+        seen_sheet_tile_specs.append(tile_specs)
+        return orig_build_sheet(tile_specs, *a, **kw)
+
+    html_wm_bundle = {
+        "render_backend": "video_plate",
+        "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 4000},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 4000,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/clip.mp4",
+                    "plate_in_ms": 100,
+                    "plate_loop": False,
+                },
+            }
+        ],
+        "composition_graph": {
+            "width": 360,
+            "height": 640,
+            "fps": 30,
+            "total_duration_ms": 4000,
+            "layers": [
+                {
+                    "id": "wm_logo",
+                    "layer_type": "watermark",
+                    "enabled": True,
+                    "asset_ref": "hud/wm.png",
+                    "time_window": {"start_ms": 0, "end_ms": 4000},
+                },
+                {
+                    "id": "html_cta",
+                    "layer_type": "custom_html",
+                    "enabled": True,
+                    "required": True,
+                    "html": "<div>CTA</div>",
+                    "time_window": {"start_ms": 0, "end_ms": 4000},
+                },
+            ],
+        },
+        "overlay_descriptors": [
+            {"id": "wm_logo", "layer_type": "watermark", "asset_ref": "hud/wm.png"},
+            {"id": "html_cta", "layer_type": "custom_html", "required": True},
+        ],
+    }
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_ffmpeg.shutil, "which", lambda n: f"/usr/bin/{n}")
+        # Default lookup returns None; explicit caller chrome_bin MUST succeed!
+        mp.setattr(
+            cdp_ffmpeg,
+            "resolve_chrome_binary",
+            lambda explicit=None: Path(explicit) if explicit else None,
+        )
+        mp.setattr(backend, "_resolve_cdp_pipe_script", lambda: fake_cdp_script)
+        mp.setattr(cdp_ffmpeg, "_probe_media_duration_ms", _spy_probe)
+        mp.setattr(cdp_ffmpeg, "_probe_media_video_fps", lambda *_a, **_kw: 30.0)
+        mp.setattr(cdp_ffmpeg, "_run_cdp_subprocess", _fake_cdp_sub)
+        mp.setattr(cdp_ffmpeg, "_run_ffmpeg_subprocess", _fake_ffmpeg_sub)
+        mp.setattr(cdp_ffmpeg, "build_direct_seek_contact_sheet_cmd", _spy_build_sheet)
+
+        # Path 1: Sheet-only 5x4 (20 tiles) with explicit chrome_bin
+        sheet_5x4 = tmp_path / "sheet_5x4.jpg"
+        res_5x4 = backend.execute_preview_frames(
+            html_wm_bundle,
+            sheet_5x4,
+            contact_sheet="5x4",
+            assets_root=assets,
+            chrome_bin=str(fake_chrome),
+            timeout_seconds=3.5,
+        )
+        assert res_5x4["contact_sheet"] == "5x4"
+        assert res_5x4["chrome_path"] == str(fake_chrome)
+        assert [len(b) for b in cdp_batches] == [16, 4]
+        assert all(env["PERSIANCRAFT_CHROME_BIN"] == str(fake_chrome) for env in cdp_envs)
+        assert all(0.0 < t <= 3.5 for t in probe_timeouts)
+        # wm_logo MUST be excluded from browser HUD bundle, while html_cta stays
+        assert seen_hud_bundles
+        cg_ids = [ly["id"] for ly in seen_hud_bundles[0]["composition_graph"]["layers"]]
+        od_ids = [ly["id"] for ly in seen_hud_bundles[0]["overlay_descriptors"]]
+        assert cg_ids == ["html_cta"]
+        assert od_ids == ["html_cta"]
+        assert len(seen_sheet_tile_specs[0]) == 20
+        # Each tile gets wm.png (FFmpeg-owned) + 1 transparent browser HUD PNG
+        assert len(seen_sheet_tile_specs[0][0]["hud_overlays"]) == 2
+
+        # Path 2: Combined preview_frames + contact_sheet forwards chrome_bin & remaining deadline
+        probe_timeouts.clear()
+        cdp_batches.clear()
+        cdp_envs.clear()
+        comb_out = tmp_path / "combined_2x1.jpg"
+        res_comb = backend.execute_preview_frames(
+            html_wm_bundle,
+            comb_out,
+            preview_frames=[200],
+            contact_sheet="2x1",
+            assets_root=assets,
+            chrome_bin=str(fake_chrome),
+            timeout_seconds=3.5,
+        )
+        assert res_comb["chrome_path"] == str(fake_chrome)
+        assert [len(b) for b in cdp_batches] == [2]
+        assert all(env["PERSIANCRAFT_CHROME_BIN"] == str(fake_chrome) for env in cdp_envs)
+        assert probe_timeouts and all(0.0 < t <= 3.5 for t in probe_timeouts)
+
+        # Native-only video_plate sheet still succeeds with NO Chrome available!
+        native_bundle = {
+            "render_backend": "video_plate",
+            "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2000},
+            "beats": [
+                {
+                    "id": "b1",
+                    "start_ms": 0,
+                    "end_ms": 2000,
+                    "visual_mode": "video_plate",
+                    "scene_props": {"video_plate_url": "plates/bg.png"},
+                }
+            ],
+        }
+        native_out = tmp_path / "native_sheet.jpg"
+        res_native = backend.execute_preview_frames(
+            native_bundle,
+            native_out,
+            contact_sheet="2x1",
+            assets_root=assets,
+            timeout_seconds=3.5,
+        )
+        assert res_native["chrome_path"] is None
+
+    # 2h. Minor deploy/persiancraft-render@.service:48 + Arch Minor #1:
+    # Existing caller bundle_path MUST retain original inode, permissions, and content!
+    caller_dir = tmp_path / "ipc_job"
+    caller_dir.mkdir()
+    existing_bundle = caller_dir / "bundle.json"
+    cdp_payload = {
+        "render_backend": "cdp_pipe",
+        "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 1000},
+        "beats": [{"id": "b1", "visual_mode": "vector_motion"}],
+    }
+    raw_bytes = json.dumps(cdp_payload).encode("utf-8")
+    existing_bundle.write_bytes(raw_bytes)
+    existing_bundle.chmod(0o644)
+    st_before = existing_bundle.stat()
+
+    seen_cli_bundle_paths: list[Path] = []
+
+    def _fake_render_sub(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        b_arg = Path(cmd[cmd.index("--bundle") + 1])
+        seen_cli_bundle_paths.append(b_arg)
+        assert b_arg != existing_bundle.resolve()
+        assert b_arg.is_file()
+        out_arg = Path(cmd[cmd.index("--output") + 1])
+        if "fail" in out_arg.name:
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="simulated render fail")
+        out_arg.write_bytes(b"FAKE_OUTPUT")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"output_path": str(out_arg)}), stderr=""
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_ffmpeg.shutil, "which", lambda n: f"/usr/bin/{n}")
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda *_a, **_kw: fake_chrome)
+        mp.setattr(backend, "_resolve_cdp_pipe_script", lambda: fake_cdp_script)
+        mp.setattr(cdp_ffmpeg, "_run_cdp_subprocess", _fake_render_sub)
+
+        res_ok = backend.execute_render_bundle(
+            cdp_payload, caller_dir / "ok.mp4", bundle_path=existing_bundle
+        )
+        assert res_ok["bundle_path"] == str(existing_bundle.resolve())
+        with pytest.raises(RuntimeError, match="exit code 1"):
+            backend.execute_render_bundle(
+                cdp_payload, caller_dir / "fail.mp4", bundle_path=existing_bundle
+            )
+
+        res_prev = backend.execute_preview_frames(
+            cdp_payload,
+            caller_dir / "prev_ok.jpg",
+            preview_frames=[0],
+            bundle_path=existing_bundle,
+        )
+        assert res_prev["bundle_path"] == str(existing_bundle.resolve())
+        with pytest.raises(RuntimeError, match="exit code 1"):
+            backend.execute_preview_frames(
+                cdp_payload,
+                caller_dir / "prev_fail.jpg",
+                preview_frames=[0],
+                bundle_path=existing_bundle,
+            )
+
+    st_after = existing_bundle.stat()
+    assert st_after.st_ino == st_before.st_ino
+    assert stat.S_IMODE(st_after.st_mode) == 0o644
+    assert existing_bundle.read_bytes() == raw_bytes
+    # Every temporary worker bundle copy was cleaned up on exit
+    assert seen_cli_bundle_paths and all(not p.exists() for p in seen_cli_bundle_paths)
+
 
 

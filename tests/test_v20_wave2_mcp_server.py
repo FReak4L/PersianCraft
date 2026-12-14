@@ -1320,3 +1320,108 @@ async def test_fastmcp_error_handling_middleware_redacts_secrets(
         assert "[REDACTED]" in legacy_err.error.message
     finally:
         await container.aclose()
+
+
+async def test_pr48_r2_save_reload_preserves_omitted_scene_type_api_and_mcp(
+    tmp_path: Path,
+) -> None:
+    """PR #48 R2 Major #3: API PUT & MCP save preserve omitted scene_type across DB reload."""
+    from fastapi.testclient import TestClient
+
+    from persiancraft.api.app import create_app
+    from persiancraft.compositor.graph import resolve_effective_spec
+    from persiancraft.pipeline.runner import ModularPipelineRunner
+
+    def _payload(project_id: str) -> dict[str, Any]:
+        return {
+            "schema_version": "1.0",
+            "project_meta": {
+                "id": project_id,
+                "title": "آزمون حفظ scene_type حذف‌شده در دیتابیس",
+                "lang": "fa",
+                "style_pack_id": "blueprint_puppet",
+                "typography_pack_id": "fa_bold_lalezar",
+                "safe_zone_profile": "universal",
+                "fps": 30,
+            },
+            "beats": [
+                {
+                    "id": "b_omit",
+                    "index": 0,
+                    "is_hook": True,
+                    "display_text": "نمودار رشد فروش ماهانه",
+                    "tts_text": "نمودار رشد فروش ماهانه",
+                    "target_duration_ms": 2500,
+                    "scene_props": {"bars": [{"label": "فروردین", "value": 42}]},
+                },
+                {
+                    "id": "b_explicit_bp",
+                    "index": 1,
+                    "is_hook": False,
+                    "display_text": "توضیح راوی روی تخته",
+                    "tts_text": "توضیح راوی روی تخته",
+                    "target_duration_ms": 2500,
+                    "scene_type": "blueprint_puppet",
+                    "scene_props": {"bars": [{"label": "اردیبهشت", "value": 84}]},
+                },
+            ],
+            "extensions": {
+                "render_profile": {
+                    "default_scene_type": "blueprint_puppet",
+                    "prop_scene_routes": {"bar_chart": ["bars"]},
+                }
+            },
+        }
+
+    def _assert_reloaded_bundle_scene_types(container: StudioContainer, project_id: str) -> None:
+        raw_row = container.db.get_project(project_id)
+        assert raw_row is not None
+        raw_saved = json.loads(raw_row["spec_json"])
+        assert "scene_type" not in raw_saved["beats"][0]
+        assert raw_saved["beats"][1]["scene_type"] == "blueprint_puppet"
+
+        reloaded_spec, brand_kit, ad_campaign = container.load_project_context(project_id)
+        assert "scene_type" not in reloaded_spec.beats[0].model_fields_set
+        assert "scene_type" in reloaded_spec.beats[1].model_fields_set
+        assert reloaded_spec.beats[1].scene_type == "blueprint_puppet"
+
+        effective_spec = resolve_effective_spec(reloaded_spec, brand_kit)
+        graph = container.compositor.compile(
+            effective_spec,
+            brand_kit=brand_kit,
+            ad_campaign=ad_campaign,
+            safe_zones_path=container.safe_zones_path(),
+        )
+        runner = ModularPipelineRunner(container)
+        render_plugin = container.registry.resolve(PluginKind.RENDER, strict=False)
+        _synced_graph, bundle_base, _overlays, _frames = runner._build_render_bundle_base(
+            job_id=f"job_{project_id}",
+            effective_spec=effective_spec,
+            composition_graph=graph,
+            word_timeline=None,
+            render_plugin=render_plugin,
+            dry_run=True,
+            audio_path=None,
+        )
+        assert [b["scene_type"] for b in bundle_base["beats"]] == [
+            "bar_chart",
+            "blueprint_puppet",
+        ]
+
+    # 1. HTTP PUT /api/v1/projects/{id} -> DB reload -> render bundle build
+    api_app = create_app(_make_settings(tmp_path / "api_case"))
+    with TestClient(api_app) as client:
+        put_resp = client.put("/api/v1/projects/proj_api_omit", json=_payload("proj_api_omit"))
+        assert put_resp.status_code == 200, put_resp.text
+        _assert_reloaded_bundle_scene_types(api_app.state.container, "proj_api_omit")
+
+    # 2. MCP project_create_or_update(spec_json=...) -> DB reload -> render bundle build
+    mcp_container = build_container(_make_settings(tmp_path / "mcp_case"))
+    toolset = PersianCraftMcpToolset(mcp_container)
+    try:
+        created = await toolset.project_create_or_update(spec_json=_payload("proj_mcp_omit"))
+        assert created["ok"] is True, created
+        _assert_reloaded_bundle_scene_types(mcp_container, "proj_mcp_omit")
+    finally:
+        await mcp_container.aclose()
+

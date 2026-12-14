@@ -308,6 +308,52 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def serialize_project_spec_json(spec: Any) -> str:
+    """Serialize a ProjectSpecV1 to JSON while omitting unset disclosure/beat defaults.
+
+    Omitting unset `disclosure.voice_provenance` preserves brand-kit inheritance on reload,
+    and omitting unset `beat.scene_type` (on both `beats` and `hook_variants`) preserves
+    deferred `RenderProfileSpec.resolve_scene_for_props(...)` routing on reload while still
+    persisting explicit overrides such as `scene_type="blueprint_puppet"`.
+    """
+    payload = spec.model_dump(mode="json")
+    disclosure = getattr(spec, "disclosure", None)
+    if (
+        disclosure is not None
+        and hasattr(disclosure, "model_fields_set")
+        and "voice_provenance" not in disclosure.model_fields_set
+        and isinstance(payload.get("disclosure"), dict)
+    ):
+        payload["disclosure"].pop("voice_provenance", None)
+
+    beats = getattr(spec, "beats", None)
+    payload_beats = payload.get("beats")
+    if isinstance(beats, list) and isinstance(payload_beats, list):
+        for beat, beat_payload in zip(beats, payload_beats, strict=False):
+            if (
+                isinstance(beat_payload, dict)
+                and hasattr(beat, "model_fields_set")
+                and "scene_type" not in beat.model_fields_set
+            ):
+                beat_payload.pop("scene_type", None)
+
+    hook_variants = getattr(spec, "hook_variants", None)
+    payload_variants = payload.get("hook_variants")
+    if isinstance(hook_variants, list) and isinstance(payload_variants, list):
+        for variant_beats, variant_payload in zip(hook_variants, payload_variants, strict=False):
+            if not (isinstance(variant_beats, list) and isinstance(variant_payload, list)):
+                continue
+            for beat, beat_payload in zip(variant_beats, variant_payload, strict=False):
+                if (
+                    isinstance(beat_payload, dict)
+                    and hasattr(beat, "model_fields_set")
+                    and "scene_type" not in beat.model_fields_set
+                ):
+                    beat_payload.pop("scene_type", None)
+
+    return json.dumps(payload, ensure_ascii=False)
+
+
 def _safe_close_conn(conn: sqlite3.Connection) -> None:
     """Best-effort rollback and close for a retired or explicitly closed SQLite connection."""
     with suppress(sqlite3.Error):

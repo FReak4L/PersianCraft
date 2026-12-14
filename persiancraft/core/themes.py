@@ -538,6 +538,8 @@ def _validate_easing(value: str, field_name: str) -> str:
 def _validate_unit_float(value: Any, field_name: str, *, lo: float = 0.0, hi: float = 1.0) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"Expected numeric value for '{field_name}', got {value!r}")
+    if isinstance(value, int) and not (lo <= value <= hi):
+        raise ValueError(f"Value for '{field_name}' must be in [{lo}, {hi}], got {value!r}")
     num = float(value)
     if not math.isfinite(num) or num < lo or num > hi:
         raise ValueError(f"Value for '{field_name}' must be in [{lo}, {hi}], got {value!r}")
@@ -567,12 +569,15 @@ def _validate_radius_px(value: Any, field_name: str) -> int:
             raise ValueError(
                 f"Invalid DTCG dimension numeric value for '{field_name}': {raw_num!r}"
             )
-        num_f = float(raw_num)
-        if not math.isfinite(num_f) or not num_f.is_integer():
-            raise ValueError(
-                f"DTCG dimension value for '{field_name}' must be an integer, got {raw_num!r}"
-            )
-        num = int(num_f)
+        if isinstance(raw_num, int):
+            num = raw_num
+        else:
+            num_f = float(raw_num)
+            if not math.isfinite(num_f) or not num_f.is_integer():
+                raise ValueError(
+                    f"DTCG dimension value for '{field_name}' must be an integer, got {raw_num!r}"
+                )
+            num = int(num_f)
     elif isinstance(value, str):
         cleaned = _reject_css_injection(value.strip(), field_name)
         if cleaned.endswith("px"):
@@ -644,11 +649,18 @@ def _normalize_dtcg_color_hex(value: Any, field_name: str) -> str:
                     raise ValueError(
                         f"Invalid sRGB component[{idx}] for '{field_name}': {comp!r}"
                     )
-                comp_f = float(comp)
-                if not math.isfinite(comp_f) or not (0.0 <= comp_f <= 1.0):
-                    raise ValueError(
-                        f"sRGB component[{idx}] out of [0, 1] for '{field_name}': {comp!r}"
-                    )
+                if isinstance(comp, int):
+                    if not (0 <= comp <= 1):
+                        raise ValueError(
+                            f"sRGB component[{idx}] out of [0, 1] for '{field_name}': {comp!r}"
+                        )
+                    comp_f = float(comp)
+                else:
+                    comp_f = float(comp)
+                    if not math.isfinite(comp_f) or not (0.0 <= comp_f <= 1.0):
+                        raise ValueError(
+                            f"sRGB component[{idx}] out of [0, 1] for '{field_name}': {comp!r}"
+                        )
                 channels.append(max(0, min(255, int(round(comp_f * 255.0)))))
             comp_hex = _rgb_to_hex(channels[0], channels[1], channels[2])
 
@@ -675,11 +687,18 @@ def _normalize_dtcg_color_hex(value: Any, field_name: str) -> str:
     if raw_alpha is not None:
         if isinstance(raw_alpha, bool) or not isinstance(raw_alpha, (int, float)):
             raise ValueError(f"Invalid DTCG color 'alpha' for '{field_name}': {raw_alpha!r}")
-        alpha_f = float(raw_alpha)
-        if not math.isfinite(alpha_f) or not (0.0 <= alpha_f <= 1.0):
-            raise ValueError(
-                f"DTCG color 'alpha' out of [0, 1] for '{field_name}': {raw_alpha!r}"
-            )
+        if isinstance(raw_alpha, int):
+            if not (0 <= raw_alpha <= 1):
+                raise ValueError(
+                    f"DTCG color 'alpha' out of [0, 1] for '{field_name}': {raw_alpha!r}"
+                )
+            alpha_f = float(raw_alpha)
+        else:
+            alpha_f = float(raw_alpha)
+            if not math.isfinite(alpha_f) or not (0.0 <= alpha_f <= 1.0):
+                raise ValueError(
+                    f"DTCG color 'alpha' out of [0, 1] for '{field_name}': {raw_alpha!r}"
+                )
         if alpha_f < 1.0:
             alpha_u8 = max(0, min(255, int(round(alpha_f * 255.0))))
             return f"{base_hex[:7]}{alpha_u8:02X}"
@@ -696,6 +715,53 @@ def _normalize_dtcg_css_color_or_gradient(value: Any, field_name: str) -> str:
     raise ValueError(f"Unsupported CSS color/gradient for '{field_name}': {value!r}")
 
 
+def _serialize_dtcg_dimension(
+    value: Any,
+    field_name: str,
+    *,
+    is_caption_radius: bool,
+) -> dict[str, Any]:
+    """Serialize a DTCG dimension token, applying the 0-64px radius cap only to `radius_md`."""
+    if is_caption_radius:
+        return _px_to_dtcg_dimension(value, field_name)
+    if isinstance(value, Mapping):
+        if "value" not in value or "unit" not in value:
+            raise ValueError(
+                f"DTCG dimension object for '{field_name}' must contain 'value' and 'unit', "
+                f"got {dict(value)!r}"
+            )
+        raw_unit = value["unit"]
+        if not isinstance(raw_unit, str) or not raw_unit.strip():
+            raise ValueError(
+                f"Invalid DTCG dimension unit for '{field_name}': got {raw_unit!r}"
+            )
+        cleaned_unit = _reject_css_injection(raw_unit.strip(), f"{field_name}.unit")
+        raw_num = value["value"]
+        if isinstance(raw_num, bool) or not isinstance(raw_num, (int, float)):
+            raise ValueError(
+                f"Invalid DTCG dimension numeric value for '{field_name}': {raw_num!r}"
+            )
+        if isinstance(raw_num, float) and not math.isfinite(raw_num):
+            raise ValueError(
+                f"Non-finite DTCG dimension value for '{field_name}': {raw_num!r}"
+            )
+        out_dim = dict(value)
+        out_dim["unit"] = cleaned_unit
+        return out_dim
+    if isinstance(value, str):
+        cleaned = _reject_css_injection(value.strip(), field_name)
+        if cleaned.endswith("px"):
+            num_part = cleaned[:-2].strip()
+            if num_part.isdigit():
+                return {"value": int(num_part), "unit": "px"}
+        raise ValueError(f"Invalid dimension value for '{field_name}': {value!r}")
+    if isinstance(value, int) and not isinstance(value, bool):
+        return {"value": value, "unit": "px"}
+    if isinstance(value, float) and math.isfinite(value):
+        return {"value": value, "unit": "px"}
+    raise ValueError(f"Invalid dimension value for '{field_name}': {value!r}")
+
+
 def _serialize_dtcg_token_tree(node: Any, path: str = "") -> Any:
     """Serialize literal color/dimension tokens to W3C DTCG 2025.10 objects, keeping aliases."""
     if not isinstance(node, Mapping):
@@ -708,14 +774,19 @@ def _serialize_dtcg_token_tree(node: Any, path: str = "") -> Any:
             return out
         if tok_type == "color":
             if isinstance(val, Mapping):
-                out["$value"] = _hex_to_dtcg_color(
-                    _normalize_dtcg_color_hex(val, path or "color"),
-                    path or "color",
-                )
+                _normalize_dtcg_color_hex(val, path or "color")
+                preserved = dict(val)
+                if isinstance(preserved.get("components"), (list, tuple)):
+                    preserved["components"] = list(preserved["components"])
+                out["$value"] = preserved
             elif isinstance(val, str) and _HEX_COLOR_RE.match(val.strip()):
                 out["$value"] = _hex_to_dtcg_color(val, path or "color")
         elif tok_type == "dimension":
-            out["$value"] = _px_to_dtcg_dimension(val, path or "dimension")
+            out["$value"] = _serialize_dtcg_dimension(
+                val,
+                path or "dimension",
+                is_caption_radius=(path == "semantic.radius_md"),
+            )
         return out
     return {
         k: _serialize_dtcg_token_tree(v, f"{path}.{k}" if path else str(k))
@@ -1149,18 +1220,26 @@ def _normalize_v2_dtcg_pack(raw: dict[str, Any]) -> dict[str, Any]:
                 "Invalid default_beat_duration_ms: expected integer in [400, 30000], "
                 f"got {raw_beat_dur!r}"
             )
-        beat_dur_num = float(raw_beat_dur)
-        if not math.isfinite(beat_dur_num) or not (400.0 <= beat_dur_num <= 30000.0):
-            raise ValueError(
-                "Value for 'default_beat_duration_ms' must be in [400.0, 30000.0], "
-                f"got {raw_beat_dur!r}"
-            )
-        if not beat_dur_num.is_integer():
-            raise ValueError(
-                "Invalid default_beat_duration_ms: expected integer in [400, 30000], "
-                f"got {raw_beat_dur!r}"
-            )
-        normalized_pack["default_beat_duration_ms"] = int(beat_dur_num)
+        if isinstance(raw_beat_dur, int):
+            if not (400 <= raw_beat_dur <= 30000):
+                raise ValueError(
+                    "Value for 'default_beat_duration_ms' must be in [400.0, 30000.0], "
+                    f"got {raw_beat_dur!r}"
+                )
+            normalized_pack["default_beat_duration_ms"] = raw_beat_dur
+        else:
+            beat_dur_num = float(raw_beat_dur)
+            if not math.isfinite(beat_dur_num) or not (400.0 <= beat_dur_num <= 30000.0):
+                raise ValueError(
+                    "Value for 'default_beat_duration_ms' must be in [400.0, 30000.0], "
+                    f"got {raw_beat_dur!r}"
+                )
+            if not beat_dur_num.is_integer():
+                raise ValueError(
+                    "Invalid default_beat_duration_ms: expected integer in [400, 30000], "
+                    f"got {raw_beat_dur!r}"
+                )
+            normalized_pack["default_beat_duration_ms"] = int(beat_dur_num)
     return normalized_pack
 
 

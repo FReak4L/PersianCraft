@@ -13,6 +13,7 @@ import struct
 import tempfile
 import zipfile
 import zlib
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
@@ -520,8 +521,32 @@ def _normalized_theme_to_dtcg_v2(normalized: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+_ORDER_SENSITIVE_JSON_KEYS: frozenset[str] = frozenset({"prop_scene_routes"})
+
+
+def _sort_json_preserving_order_sensitive(value: Any, *, preserve_order: bool = False) -> Any:
+    """Recursively sort mapping keys except inside order-sensitive maps like `prop_scene_routes`."""
+    if isinstance(value, Mapping):
+        items = (
+            value.items()
+            if preserve_order
+            else sorted(value.items(), key=lambda kv: str(kv[0]))
+        )
+        return {
+            k: _sort_json_preserving_order_sensitive(
+                v,
+                preserve_order=(k in _ORDER_SENSITIVE_JSON_KEYS),
+            )
+            for k, v in items
+        }
+    if isinstance(value, list):
+        return [_sort_json_preserving_order_sensitive(item) for item in value]
+    return value
+
+
 def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:
-    return (json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode(
+    canonical = _sort_json_preserving_order_sensitive(payload)
+    return (json.dumps(canonical, ensure_ascii=False, indent=2, sort_keys=False) + "\n").encode(
         "utf-8"
     )
 

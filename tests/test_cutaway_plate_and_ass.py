@@ -1280,3 +1280,110 @@ async def test_align_all_blocks_assigns_per_word_beat_id_across_multibeat_block(
         ]
     finally:
         await container.aclose()
+
+
+def test_pr48_r2_video_plate_render_preserves_caller_bundle_and_excludes_ffmpeg_image_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2: execute_video_plate_render preserves caller bundle inode/mode & strips FFmpeg PNGs."""
+    import stat
+
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    (assets / "hud").mkdir(parents=True)
+    (assets / "plates" / "b1.mp4").write_bytes(b"MP4")
+    (assets / "hud" / "wm.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+        b"\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    out_mp4 = tmp_path / "render" / "final.mp4"
+    caller_bundle = tmp_path / "ipc" / "bundle.json"
+    caller_bundle.parent.mkdir(parents=True)
+
+    bundle = {
+        "render_backend": "video_plate",
+        "canvas": {"width": 540, "height": 960, "fps": 30, "total_duration_ms": 1000},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/b1.mp4",
+                    "hud_mode": "cdp_transparent",
+                },
+            }
+        ],
+        "composition_graph": {
+            "layers": [
+                {"id": "wm_logo", "layer_type": "watermark", "asset_ref": "hud/wm.png"},
+                {
+                    "id": "html_hud",
+                    "layer_type": "custom_html",
+                    "required": True,
+                    "html": "<p>H</p>",
+                },
+            ]
+        },
+    }
+    raw_bytes = json.dumps(bundle).encode("utf-8")
+    caller_bundle.write_bytes(raw_bytes)
+    caller_bundle.chmod(0o444)
+    st_before = caller_bundle.stat()
+
+    seen_hud_bundles: list[dict[str, Any]] = []
+    seen_bundle_args: list[Path] = []
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str]) -> None:
+            self.returncode = 0
+            self.stdout = None
+            self.stderr = None
+            self.stdin = None
+            if "--transparent" in cmd:
+                b_path = Path(cmd[cmd.index("--bundle") + 1])
+                seen_bundle_args.append(b_path)
+                seen_hud_bundles.append(json.loads(b_path.read_text(encoding="utf-8")))
+            else:
+                out_mp4.parent.mkdir(parents=True, exist_ok=True)
+                out_mp4.write_bytes(b"FAKE_MP4_DATA")
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: Path("/usr/bin/chrome"))
+        mp.setattr(
+            cdp_ffmpeg.Chrome158CdpFfmpegBackend,
+            "_resolve_cdp_pipe_script",
+            staticmethod(lambda: CDP_PIPE_MJS),
+        )
+        mp.setattr(cdp_ffmpeg.subprocess, "Popen", lambda cmd, **_kw: _FakeProc(cmd))
+
+        client = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+            Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+        )
+        res = client.execute_video_plate_render(
+            bundle, out_mp4, bundle_path=caller_bundle, assets_root=assets
+        )
+
+    assert res["bundle_path"] == str(caller_bundle.resolve())
+    assert len(seen_hud_bundles) == 1
+    assert [ly["id"] for ly in seen_hud_bundles[0]["composition_graph"]["layers"]] == ["html_hud"]
+    # Temporary HUD bundle cleaned up; read-only caller bundle untouched!
+    assert seen_bundle_args and all(not p.exists() for p in seen_bundle_args)
+    st_after = caller_bundle.stat()
+    assert st_after.st_ino == st_before.st_ino
+    assert stat.S_IMODE(st_after.st_mode) == 0o444
+    assert caller_bundle.read_bytes() == raw_bytes
+

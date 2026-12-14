@@ -32,6 +32,7 @@ from persiancraft.core.container import (
     build_container,
     normalize_project_references,
 )
+from persiancraft.core.db import serialize_project_spec_json
 from persiancraft.core.domain import (
     ASPECT_RATIO_DIMENSIONS,
     AspectRatio,
@@ -565,13 +566,7 @@ class PersianCraftMcpToolset:
         }
 
     def _upsert_project_spec(self, spec: ProjectSpecV1) -> dict[str, Any]:
-        payload = spec.model_dump(mode="json")
-        if (
-            "voice_provenance" not in spec.disclosure.model_fields_set
-            and isinstance(payload.get("disclosure"), dict)
-        ):
-            payload["disclosure"].pop("voice_provenance", None)
-        spec_json = json.dumps(payload, ensure_ascii=False)
+        spec_json = serialize_project_spec_json(spec)
         return self.container.db.upsert_project(
             project_id=spec.project_meta.id,
             title=spec.project_meta.title,

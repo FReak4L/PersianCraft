@@ -884,12 +884,34 @@ class MarkdownVideoDirector:
                         f"hook_variants[{v_idx}][{b_idx}] (beat '{variant_beat.id}')",
                     )
 
-        theme_render_profile: RenderProfileSpec | None = None
-        if capsule is None:
-            theme_tokens = resolve_theme_tokens(style_pack_id, config_dir=config_dir)
-            raw_theme_rp = theme_tokens.get("render_profile")
-            if isinstance(raw_theme_rp, Mapping):
-                theme_render_profile = RenderProfileSpec.model_validate(raw_theme_rp)
+        effective_theme_id = style_pack_id
+        raw_ext_theme = extensions.get("theme_pack")
+        if isinstance(raw_ext_theme, str) and raw_ext_theme.strip():
+            effective_theme_id = raw_ext_theme.strip()
+        theme_tokens = resolve_theme_tokens(effective_theme_id, config_dir=config_dir)
+        raw_theme_rp = theme_tokens.get("render_profile")
+        theme_render_profile: RenderProfileSpec | None = (
+            RenderProfileSpec.model_validate(raw_theme_rp)
+            if isinstance(raw_theme_rp, Mapping)
+            else None
+        )
+
+        # Effective render profile cascade: theme -> capsule -> project extensions.render_profile
+        effective_render_profile = RenderProfileSpec()
+        if theme_render_profile is not None:
+            effective_render_profile = effective_render_profile.merged_with(theme_render_profile)
+        if capsule is not None:
+            if "default_scene_type" not in capsule.render_profile.model_fields_set:
+                effective_render_profile = effective_render_profile.merged_with(
+                    {"default_scene_type": capsule.default_scene_type}
+                )
+            effective_render_profile = effective_render_profile.merged_with(capsule.render_profile)
+        raw_ext_rp = extensions.get("render_profile")
+        if isinstance(raw_ext_rp, (RenderProfileSpec, Mapping)):
+            try:
+                effective_render_profile = effective_render_profile.merged_with(raw_ext_rp)
+            except (ValidationError, ValueError) as exc:
+                raise ValueError(f"Invalid VIDEO.md extensions.render_profile: {exc}") from exc
 
         vg_shot_ids_set: set[str] = set()
         raw_vg_manifest = extensions.get("shot_manifest")
@@ -913,6 +935,7 @@ class MarkdownVideoDirector:
                 idx=idx,
                 capsule=capsule,
                 theme_render_profile=theme_render_profile,
+                effective_render_profile=effective_render_profile,
                 vg_shot_ids=vg_shot_ids,
             )
             if beat.id in seen_ids:
@@ -1242,6 +1265,7 @@ class MarkdownVideoDirector:
         idx: int,
         capsule: GenreCapsuleV1 | None,
         theme_render_profile: RenderProfileSpec | None = None,
+        effective_render_profile: RenderProfileSpec | None = None,
         vg_shot_ids: frozenset[str] = frozenset(),
     ) -> BeatSpec:
         beat_id = str(raw_beat["id"])
@@ -1287,6 +1311,11 @@ class MarkdownVideoDirector:
         scene_type_raw = fields.get("scene_type")
         if scene_type_raw is not None and scene_type_raw.strip():
             scene_type = _parse_text_field(scene_type_raw)
+        elif effective_render_profile is not None:
+            scene_type = effective_render_profile.resolve_scene_for_props(
+                parsed_scene_props,
+                fallback=effective_render_profile.default_scene_type or "kinetic_typo",
+            )
         elif capsule is not None:
             rp_default_scene = (
                 capsule.render_profile.default_scene_type
@@ -1318,7 +1347,9 @@ class MarkdownVideoDirector:
         if visual_mode_raw is not None and visual_mode_raw.strip():
             visual_mode = _parse_text_field(visual_mode_raw)
         else:
-            if capsule is not None:
+            if effective_render_profile is not None:
+                implicit_mode = effective_render_profile.default_visual_mode
+            elif capsule is not None:
                 implicit_mode = capsule.render_profile.default_visual_mode
             elif theme_render_profile is not None:
                 implicit_mode = theme_render_profile.default_visual_mode

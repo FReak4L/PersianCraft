@@ -730,7 +730,7 @@ def build_hybrid_xfade_cmd(
             next_v = f"[xf{idx}]"
             filter_parts.append(
                 f"{cur_v}{seg_labels[idx]}concat=n=2:v=1:a=0,"
-                f"fps={fps},settb=1/{fps},setpts=PTS-STARTPTS{next_v}"
+                f"settb=1/{fps},setpts=N{next_v}"
             )
             running_s += seg_durs_s[idx]
             cur_v = next_v

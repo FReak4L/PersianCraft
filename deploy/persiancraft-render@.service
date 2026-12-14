@@ -45,9 +45,12 @@ Environment=PYTHONDONTWRITEBYTECODE=1
 # Invoked per render job with template instance %i under shared IPC queue/.
 # Dispatches video_plate bundles directly to Python FFmpeg and non-plate CDP
 # bundles via renderer/engine/cdp_pipe.mjs inside this same isolated unit.
+# Worker deadline (855s) is aligned with TimeoutStartSec=900s minus TimeoutStopSec=45s
+# graceful stop headroom so 5-14m CDP renders are not terminated early by the 300s default.
 ExecStart=/opt/persiancraft/.venv/bin/python -m persiancraft.providers.render.cdp_ffmpeg \
     --bundle /var/lib/persiancraft/queue/%i/bundle.json \
-    --output /var/lib/persiancraft/queue/%i/output.mp4
+    --output /var/lib/persiancraft/queue/%i/output.mp4 \
+    --timeout-seconds 855
 
 TimeoutStartSec=900s
 TimeoutStopSec=45s

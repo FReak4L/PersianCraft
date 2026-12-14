@@ -619,9 +619,11 @@ def test_systemd_units_lint() -> None:
         "/opt/persiancraft/.venv/bin/python -m persiancraft.providers.render.cdp_ffmpeg" in cmd
         and "--bundle /var/lib/persiancraft/queue/%i/bundle.json" in cmd
         and "--output /var/lib/persiancraft/queue/%i/output.mp4" in cmd
+        and "--timeout-seconds 855" in cmd
         for cmd in render_svc["ExecStart"]
     )
     assert render_svc["TimeoutStartSec"] == ["900s"]
+    assert render_svc["TimeoutStopSec"] == ["45s"]
     assert render_svc["TasksMax"] == ["256"]
     assert render_svc["RestrictAddressFamilies"] == ["AF_UNIX AF_INET AF_INET6 AF_NETLINK"]
     assert "chroot pivot_root unshare setns mount umount2" in render_svc["SystemCallFilter"]

@@ -22,32 +22,45 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any
 
+from persiancraft.compositor.graph import resolve_effective_spec
+from persiancraft.core.capsules import resolve_project_render_profile
 from persiancraft.core.container import (
     MissingProjectReferenceError,
     ProjectNotFoundError,
     StudioContainer,
+    normalize_project_references,
 )
 from persiancraft.core.domain import (
+    AdCampaignSpec,
     AspectRatio,
+    BrandKitSpec,
     PluginKind,
     ProjectSpecV1,
     validate_stored_project_json,
 )
 from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernorError
 from persiancraft.core.security import redact_secrets, redact_value
+from persiancraft.core.themes import (
+    DEFAULT_STYLE_PACK_ID,
+    RenderProfileSpec,
+    resolve_theme_tokens,
+)
 from persiancraft.pipeline.runner import (
     _HERO_APPROVAL_EXTENSION_KEYS,
     ModularPipelineRunner,
     PipelineExecutionError,
     _run_in_thread_held_until_settled,
 )
-from persiancraft.providers.render.cdp_ffmpeg import compute_beat_midpoint_timestamps
+from persiancraft.providers.render.cdp_ffmpeg import (
+    compute_beat_midpoint_timestamps,
+    derive_preview_output_paths,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -408,9 +421,13 @@ def _validate_preview_output_target(
             "preview_000.png",
             f"{concrete_target.stem}_preview{default_ext}",
         }
-        if preview_frames:
-            for ms in preview_frames:
-                derived_names.add(f"{concrete_target.stem}_f{str(ms).zfill(4)}ms{default_ext}")
+        for derived in derive_preview_output_paths(
+            concrete_target,
+            preview_frames=preview_frames,
+            has_contact_sheet=is_sheet,
+            frame_format=frame_format,
+        ):
+            derived_names.add(derived.name)
         for name in sorted(derived_names):
             derived_path = validated_output / name
             if derived_path.is_symlink():
@@ -430,10 +447,23 @@ def _validate_preview_output_target(
     derived_paths: list[Path] = [
         target_dir / "preview_bundle.json",
         target_dir / f"{stem}_preview{effective_ext}",
+        *derive_preview_output_paths(
+            validated_output,
+            preview_frames=preview_frames,
+            has_contact_sheet=is_sheet,
+            frame_format=frame_format,
+        ),
     ]
-    if preview_frames and len(preview_frames) > 1:
-        for ms in preview_frames:
-            derived_paths.append(target_dir / f"{stem}_f{str(ms).zfill(4)}ms{effective_ext}")
+    if validated_output.suffix != effective_ext and preview_frames:
+        alt_target = target_dir / f"{stem}{effective_ext}"
+        derived_paths.extend(
+            derive_preview_output_paths(
+                alt_target,
+                preview_frames=preview_frames,
+                has_contact_sheet=is_sheet,
+                frame_format=frame_format,
+            )
+        )
     if out_ext not in _PREVIEW_IMAGE_EXTS:
         for candidate_name in (
             f"contact_sheet{default_ext}",
@@ -442,7 +472,11 @@ def _validate_preview_output_target(
         ):
             derived_paths.append(target_dir / candidate_name)
 
+    seen_derived: set[Path] = set()
     for derived_path in derived_paths:
+        if derived_path in seen_derived:
+            continue
+        seen_derived.add(derived_path)
         if derived_path.is_symlink():
             raise PreviewQueueSecurityError(
                 f"Refusing symlink derived preview output: {derived_path.name!r}",
@@ -466,6 +500,7 @@ def _canonical_sha256(payload: dict[str, Any]) -> str:
 
 def compute_project_revision_digest(spec: ProjectSpecV1) -> str:
     """Compute a deterministic SHA-256 revision digest covering all render-affecting inputs."""
+    spec = normalize_project_references(spec)
     meta = spec.project_meta
     beats_projection = [
         {
@@ -523,6 +558,108 @@ def compute_bundle_revision_digest(bundle_payload: dict[str, Any]) -> str | None
     and rebuilds from the live project spec rather than reusing a potentially stale bundle.
     """
     for key in ("project_spec_digest", "spec_digest"):
+        raw = bundle_payload.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def compute_effective_composition_digest(
+    spec: ProjectSpecV1,
+    *,
+    brand_kit: BrandKitSpec | None = None,
+    ad_campaign: AdCampaignSpec | None = None,
+    campaign_active: bool | None = None,
+    theme_pack: Mapping[str, Any] | None = None,
+    render_profile: RenderProfileSpec | Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 digest of the effective resolved preview composition.
+
+    Incorporates the normalized project spec, live resolved ``BrandKit``, live resolved
+    ``AdCampaign`` (including its schedule window and active status at ``now``), resolved
+    ``theme_pack``, and resolved ``render_profile`` so in-place edits or campaign start/expiry
+    transitions invalidate prebuilt bundle reuse cleanly.
+    """
+    normalized = normalize_project_references(spec)
+    spec_digest = compute_project_revision_digest(normalized)
+    bk_payload = brand_kit.model_dump(mode="json") if brand_kit is not None else None
+    ad_payload = ad_campaign.model_dump(mode="json") if ad_campaign is not None else None
+    eff_campaign_active = (
+        bool(campaign_active)
+        if campaign_active is not None
+        else (ad_campaign is not None and ad_campaign.is_active_at(now))
+    )
+    rp_payload: dict[str, Any] | None
+    if isinstance(render_profile, RenderProfileSpec):
+        rp_payload = render_profile.model_dump(mode="json")
+    elif isinstance(render_profile, Mapping):
+        rp_payload = dict(render_profile)
+    else:
+        rp_payload = None
+    tp_payload = dict(theme_pack) if isinstance(theme_pack, Mapping) else None
+    return _canonical_sha256(
+        {
+            "schema_version": 1,
+            "project_spec_digest": spec_digest,
+            "brand_kit": bk_payload,
+            "ad_campaign": ad_payload,
+            "ad_campaign_active": eff_campaign_active,
+            "theme_pack": tp_payload,
+            "render_profile": rp_payload,
+        }
+    )
+
+
+def compute_live_effective_composition_digest(
+    container: StudioContainer,
+    spec: ProjectSpecV1,
+    *,
+    brand_kit: BrandKitSpec | None = None,
+    ad_campaign: AdCampaignSpec | None = None,
+    campaign_active: bool | None = None,
+    theme_pack: Mapping[str, Any] | None = None,
+    render_profile: RenderProfileSpec | Mapping[str, Any] | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Resolve theme_pack/render_profile identically to runner and compute effective digest."""
+    normalized = normalize_project_references(spec)
+    effective_spec = resolve_effective_spec(normalized, brand_kit)
+    config_dir = container.settings.resolved_config_dir()
+    resolved_theme_pack: Mapping[str, Any]
+    if isinstance(theme_pack, Mapping):
+        resolved_theme_pack = theme_pack
+    else:
+        raw_theme_pack_id = (
+            effective_spec.extensions.get("theme_pack")
+            or effective_spec.project_meta.style_pack_id
+            or DEFAULT_STYLE_PACK_ID
+        )
+        theme_pack_id = str(raw_theme_pack_id).strip() or DEFAULT_STYLE_PACK_ID
+        resolved_theme_pack = resolve_theme_tokens(theme_pack_id, config_dir=config_dir)
+    resolved_render_profile: RenderProfileSpec | Mapping[str, Any]
+    if render_profile is not None:
+        resolved_render_profile = render_profile
+    else:
+        resolved_render_profile, _ = resolve_project_render_profile(
+            effective_spec,
+            theme_pack=resolved_theme_pack,
+            config_dir=config_dir,
+        )
+    return compute_effective_composition_digest(
+        normalized,
+        brand_kit=brand_kit,
+        ad_campaign=ad_campaign,
+        campaign_active=campaign_active,
+        theme_pack=resolved_theme_pack,
+        render_profile=resolved_render_profile,
+        now=now,
+    )
+
+
+def compute_bundle_composition_digest(bundle_payload: dict[str, Any]) -> str | None:
+    """Extract the effective composition digest embedded in a preview bundle payload."""
+    for key in ("effective_composition_digest", "composition_digest"):
         raw = bundle_payload.get(key)
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
@@ -738,6 +875,7 @@ class FileQueuePreviewDispatcher:
         timeout_seconds: float | None = None,
         job_id: str | None = None,
         expected_spec_digest: str | None = None,
+        expected_composition_digest: str | None = None,
     ) -> dict[str, Any]:
         """Enqueue a preview request atomically and await the worker's response JSON."""
         if not isinstance(bundle_payload, dict):
@@ -785,6 +923,11 @@ class FileQueuePreviewDispatcher:
             if isinstance(expected_spec_digest, str) and expected_spec_digest.strip()
             else compute_bundle_revision_digest(bundle_payload)
         )
+        resolved_comp_digest = (
+            expected_composition_digest.strip()
+            if isinstance(expected_composition_digest, str) and expected_composition_digest.strip()
+            else compute_bundle_composition_digest(bundle_payload)
+        )
 
         requests_dir, responses_dir, _processing_dir = await asyncio.to_thread(
             _ensure_queue_dirs, self.queue_dir
@@ -820,6 +963,8 @@ class FileQueuePreviewDispatcher:
         }
         if resolved_spec_digest is not None:
             request_payload["expected_spec_digest"] = resolved_spec_digest
+        if resolved_comp_digest is not None:
+            request_payload["expected_composition_digest"] = resolved_comp_digest
 
         enqueue_task: asyncio.Task[None] = asyncio.create_task(
             asyncio.to_thread(_write_json_atomic_secure, req_path, request_payload)
@@ -1135,14 +1280,31 @@ class PreviewQueueWorker:
                 )
             expected_spec_digest = raw_expected_digest.strip()
 
+        raw_expected_comp_digest = req_data.get("expected_composition_digest")
+        expected_composition_digest: str | None = None
+        if raw_expected_comp_digest is not None:
+            if (
+                not isinstance(raw_expected_comp_digest, str)
+                or not raw_expected_comp_digest.strip()
+            ):
+                raise PreviewQueueError(
+                    "expected_composition_digest must be a non-empty string when provided.",
+                    status_code=400,
+                    code="invalid_preview_options",
+                )
+            expected_composition_digest = raw_expected_comp_digest.strip()
+
         current_spec: ProjectSpecV1 | None = None
         current_spec_digest: str | None = None
+        current_composition_digest: str | None = None
         project_row = await asyncio.to_thread(self._local_container.db.get_project, project_id)
         if project_row is None:
-            if expected_spec_digest is not None:
+            if expected_spec_digest is not None or expected_composition_digest is not None:
                 raise ProjectNotFoundError(project_id)
         else:
-            current_spec = validate_stored_project_json(project_row["spec_json"])
+            current_spec = normalize_project_references(
+                validate_stored_project_json(project_row["spec_json"])
+            )
             current_spec_digest = compute_project_revision_digest(current_spec)
             if expected_spec_digest is not None and current_spec_digest != expected_spec_digest:
                 raise PreviewQueueError(
@@ -1157,11 +1319,46 @@ class PreviewQueueWorker:
                     },
                 )
 
+            def _resolve_live_comp_digest(live_spec: ProjectSpecV1) -> str | None:
+                bk_obj: BrandKitSpec | None = None
+                if live_spec.project_meta.brand_kit_id is not None:
+                    bk_row = self._local_container.db.get_brand_kit(
+                        live_spec.project_meta.brand_kit_id
+                    )
+                    if bk_row is None:
+                        return None
+                    bk_obj = BrandKitSpec.model_validate_json(bk_row["spec_json"])
+
+                ad_obj: AdCampaignSpec | None = None
+                if live_spec.project_meta.ad_campaign_id is not None:
+                    ad_row = self._local_container.db.get_ad_campaign(
+                        live_spec.project_meta.ad_campaign_id
+                    )
+                    if ad_row is None:
+                        return None
+                    ad_obj = AdCampaignSpec.model_validate_json(ad_row["spec_json"])
+
+                return compute_live_effective_composition_digest(
+                    self._local_container,
+                    live_spec,
+                    brand_kit=bk_obj,
+                    ad_campaign=ad_obj,
+                    now=datetime.now(UTC),
+                )
+
+            current_composition_digest = await asyncio.to_thread(
+                _resolve_live_comp_digest, current_spec
+            )
+
         # Reuse the pre-built preview_bundle.json written by the API dispatcher so split-preview
-        # never compiles the composition graph and builds the render bundle twice.
+        # never compiles the composition graph and builds the render bundle twice, ONLY when the
+        # live project row exists and its full effective resolved composition still matches.
         raw_bundle_path = req_data.get("bundle_path")
         if (
             self._uses_default_runner
+            and current_spec is not None
+            and current_spec_digest is not None
+            and current_composition_digest is not None
             and isinstance(raw_bundle_path, str)
             and raw_bundle_path.strip()
         ):
@@ -1187,18 +1384,22 @@ class PreviewQueueWorker:
                         raise
                 if prebuilt_bundle is not None:
                     bundle_digest = compute_bundle_revision_digest(prebuilt_bundle)
+                    bundle_comp_digest = compute_bundle_composition_digest(prebuilt_bundle)
                     raw_canvas = prebuilt_bundle.get("canvas")
                     canvas_obj: dict[str, Any] = raw_canvas if isinstance(raw_canvas, dict) else {}
                     bundle_ar = canvas_obj.get("aspect_ratio")
-                    digest_ok = current_spec_digest is None or (
-                        bundle_digest is not None and bundle_digest == current_spec_digest
+                    digest_ok = (
+                        bundle_digest is not None
+                        and bundle_digest == current_spec_digest
+                        and bundle_comp_digest is not None
+                        and bundle_comp_digest == current_composition_digest
+                        and (
+                            expected_composition_digest is None
+                            or bundle_comp_digest == expected_composition_digest
+                        )
                     )
-                    expected_ar = aspect_ratio or (
-                        current_spec.project_meta.aspect_ratio if current_spec is not None else None
-                    )
-                    ar_ok = expected_ar is None or (
-                        bundle_ar is not None and bundle_ar == expected_ar
-                    )
+                    expected_ar = aspect_ratio or current_spec.project_meta.aspect_ratio
+                    ar_ok = bundle_ar is not None and bundle_ar == expected_ar
                     if prebuilt_bundle.get("project_id") == project_id and digest_ok and ar_ok:
                         result = await self._execute_prebuilt_bundle(
                             project_id,
@@ -1270,45 +1471,48 @@ class PreviewQueueWorker:
         else:
             target_output = output_path
 
-        try:
-            async with self._local_container.governor.acquire_heavy_lock("preview_render"):
-                preview_res = await _run_in_thread_held_until_settled(
-                    _call_with_supported_kwargs,
-                    exec_preview_fn,
-                    bundle_payload,
-                    target_output,
-                    preview_frames=preview_frames,
-                    contact_sheet=contact_sheet,
-                    bundle_path=bundle_path,
-                    assets_root=self._local_container.settings.resolved_assets_dir(),
-                    frame_format=frame_format,
-                    jpeg_quality=jpeg_quality,
-                    timeout_seconds=timeout_seconds,
-                )
-        except InsufficientResourcesError as exc:
-            raise PipelineExecutionError(
-                str(exc),
-                status_code=503,
-                code="insufficient_resources",
-            ) from exc
-        except ResourceGovernorError as exc:
-            raise PipelineExecutionError(
-                str(exc),
-                status_code=503,
-                code="resource_admission_denied",
-            ) from exc
-        except ValueError as exc:
-            raise PipelineExecutionError(
-                f"Invalid preview render options: {exc}",
-                status_code=400,
-                code="invalid_preview_options",
-            ) from exc
-        except RuntimeError as exc:
-            raise PipelineExecutionError(
-                f"Preview frame rendering failed: {exc}",
-                status_code=422,
-                code="preview_render_failed",
-            ) from exc
+        with tempfile.TemporaryDirectory(prefix="pc_pq_bundle_") as tmp_dir:
+            staged_bundle_path = Path(tmp_dir) / bundle_path.name
+            await asyncio.to_thread(_write_json_atomic_secure, staged_bundle_path, bundle_payload)
+            try:
+                async with self._local_container.governor.acquire_heavy_lock("preview_render"):
+                    preview_res = await _run_in_thread_held_until_settled(
+                        _call_with_supported_kwargs,
+                        exec_preview_fn,
+                        bundle_payload,
+                        target_output,
+                        preview_frames=preview_frames,
+                        contact_sheet=contact_sheet,
+                        bundle_path=staged_bundle_path,
+                        assets_root=self._local_container.settings.resolved_assets_dir(),
+                        frame_format=frame_format,
+                        jpeg_quality=jpeg_quality,
+                        timeout_seconds=timeout_seconds,
+                    )
+            except InsufficientResourcesError as exc:
+                raise PipelineExecutionError(
+                    str(exc),
+                    status_code=503,
+                    code="insufficient_resources",
+                ) from exc
+            except ResourceGovernorError as exc:
+                raise PipelineExecutionError(
+                    str(exc),
+                    status_code=503,
+                    code="resource_admission_denied",
+                ) from exc
+            except ValueError as exc:
+                raise PipelineExecutionError(
+                    f"Invalid preview render options: {exc}",
+                    status_code=400,
+                    code="invalid_preview_options",
+                ) from exc
+            except RuntimeError as exc:
+                raise PipelineExecutionError(
+                    f"Preview frame rendering failed: {exc}",
+                    status_code=422,
+                    code="preview_render_failed",
+                ) from exc
 
         res_dict = preview_res if isinstance(preview_res, dict) else {}
         images = [str(p) for p in (res_dict.get("images") or [])]
