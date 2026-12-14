@@ -5,16 +5,25 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import sqlite3
 import struct
 import subprocess
 import tempfile
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
+from urllib.parse import quote
 
 __all__ = [
+    "DEFAULT_FTS5_INDEX_NAME",
     "SfxVault",
+    "sanitize_fts5_query",
     "validate_audio_asset_id",
 ]
+
+DEFAULT_FTS5_INDEX_NAME = "sfx_index.sqlite"
+_FTS5_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_FTS5_RESERVED_OPS: frozenset[str] = frozenset({"and", "or", "not", "near"})
 
 _ASSET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ALLOWED_RAW_PCM_FORMATS: frozenset[str] = frozenset(
@@ -81,6 +90,23 @@ def validate_audio_asset_id(asset_id: str) -> str:
     return asset_id
 
 
+def sanitize_fts5_query(query: str, *, max_terms: int = 12) -> str:
+    """Extract safe quoted FTS5 terms, stripping all FTS5 operators and punctuation."""
+    if not isinstance(query, str):
+        return ""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw in _FTS5_WORD_RE.findall(query):
+        low = raw.lower()
+        if low in _FTS5_RESERVED_OPS or low in seen:
+            continue
+        seen.add(low)
+        tokens.append(f'"{raw}"')
+        if len(tokens) >= max_terms:
+            break
+    return " ".join(tokens)
+
+
 class SfxVault:
     """Resolves local audio first, optionally generating and normalizing SFX to 48 kHz WAV."""
 
@@ -108,6 +134,154 @@ class SfxVault:
             if candidate.is_file():
                 return candidate
         return None
+
+    def _resolve_index_path(self, index_path: Path | None = None) -> Path:
+        if index_path is not None:
+            return Path(index_path).resolve()
+        return (self.root / DEFAULT_FTS5_INDEX_NAME).resolve()
+
+    def build_fts5_index(
+        self,
+        entries: Sequence[Mapping[str, Any]],
+        *,
+        index_path: Path | None = None,
+    ) -> Path:
+        """Build or atomically replace the offline SQLite FTS5 CC0 SFX/BGM index."""
+        dest = self._resolve_index_path(index_path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".sfx_fts_", suffix=".sqlite", dir=str(dest.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            conn = sqlite3.connect(str(tmp_path), timeout=10.0)
+            try:
+                conn.execute(
+                    "CREATE VIRTUAL TABLE sfx_fts USING fts5("
+                    "asset_id UNINDEXED, kind UNINDEXED, tags, description, "
+                    "license UNINDEXED, tokenize='unicode61')"
+                )
+                rows: list[tuple[str, str, str, str, str]] = []
+                for entry in entries:
+                    aid = validate_audio_asset_id(str(entry.get("asset_id") or ""))
+                    raw_kind = str(entry.get("kind") or "sfx").strip().lower()
+                    if raw_kind not in _ALLOWED_KINDS:
+                        raise ValueError(f"Unsupported audio vault kind {raw_kind!r}")
+                    raw_tags = entry.get("tags", "")
+                    if isinstance(raw_tags, (list, tuple, set)):
+                        tags_str = " ".join(str(t).strip() for t in raw_tags if str(t).strip())
+                    else:
+                        tags_str = str(raw_tags or "").strip()
+                    desc_str = str(entry.get("description") or "").strip()
+                    lic_str = str(entry.get("license") or "CC0-1.0").strip()
+                    rows.append((aid, raw_kind, tags_str, desc_str, lic_str))
+                if rows:
+                    conn.executemany(
+                        "INSERT INTO sfx_fts(asset_id, kind, tags, description, license) "
+                        "VALUES (?, ?, ?, ?, ?)",
+                        rows,
+                    )
+                conn.commit()
+            finally:
+                conn.close()
+            os.replace(tmp_path, dest)
+            return dest
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def search_fts5(
+        self,
+        query: str,
+        *,
+        kind: Literal["sfx", "bgm"] | str = "sfx",
+        exclude_ids: Collection[str] = (),
+        limit: int = 5,
+        index_path: Path | None = None,
+    ) -> list[dict[str, Any]]:
+        """Search offline FTS5 CC0 SFX index safely; clean no-op when index is absent."""
+        norm_kind = str(kind).strip().lower()
+        if norm_kind not in _ALLOWED_KINDS:
+            raise ValueError(
+                f"Unsupported audio vault kind {kind!r}; expected one of {_ALLOWED_KINDS}"
+            )
+        if limit <= 0:
+            return []
+        db_path = self._resolve_index_path(index_path)
+        if not db_path.is_file():
+            return []
+        safe_query = sanitize_fts5_query(query)
+        if not safe_query:
+            return []
+
+        excluded = {str(x).strip() for x in exclude_ids if str(x).strip()}
+        uri = f"file:{quote(str(db_path), safe='/')}?mode=ro"
+        try:
+            conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+        except sqlite3.Error:
+            return []
+        hits: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        try:
+            cur = conn.execute(
+                "SELECT asset_id, kind, tags, description, license, bm25(sfx_fts) AS rank "
+                "FROM sfx_fts WHERE sfx_fts MATCH ? AND kind = ? "
+                "ORDER BY rank ASC",
+                (safe_query, norm_kind),
+            )
+            for aid, rkind, tags, desc, lic, rank in cur:
+                aid_str = str(aid)
+                if aid_str in excluded or aid_str in seen_ids:
+                    continue
+                try:
+                    resolved = self.resolve(aid_str, kind=norm_kind)
+                except ValueError:
+                    continue
+                if resolved is None:
+                    continue
+                seen_ids.add(aid_str)
+                hits.append(
+                    {
+                        "asset_id": aid_str,
+                        "kind": str(rkind),
+                        "path": resolved,
+                        "tags": str(tags or ""),
+                        "description": str(desc or ""),
+                        "license": str(lic or "CC0-1.0"),
+                        "rank": float(rank) if rank is not None else 0.0,
+                    }
+                )
+                if len(hits) >= limit:
+                    break
+        except sqlite3.Error:
+            return []
+        finally:
+            conn.close()
+        return hits
+
+    def resolve_or_match(
+        self,
+        query_or_id: str,
+        *,
+        kind: Literal["sfx", "bgm"] | str = "sfx",
+        exclude_ids: Collection[str] = (),
+        index_path: Path | None = None,
+    ) -> Path | None:
+        """Resolve exact local filename first; fall back to offline FTS5 match if available."""
+        cleaned = str(query_or_id or "").strip()
+        if not cleaned:
+            return None
+        if _ASSET_ID_RE.fullmatch(cleaned):
+            exact = self.resolve(cleaned, kind=kind)
+            if exact is not None:
+                return exact
+        hits = self.search_fts5(
+            cleaned,
+            kind=kind,
+            exclude_ids=exclude_ids,
+            limit=1,
+            index_path=index_path,
+        )
+        return hits[0]["path"] if hits else None
 
     @staticmethod
     def _inspect_adts_header(raw: bytes) -> tuple[Literal["none", "complete", "truncated"], int]:

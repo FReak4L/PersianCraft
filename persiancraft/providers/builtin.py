@@ -33,6 +33,7 @@ from persiancraft.providers.voice import (
     ElevenLabsRestVoiceProvider,
     GeminiFlashTtsProvider,
     HumanDeepFilterProvider,
+    PiperFarsiProvider,
     TinyAvaPreviewProvider,
 )
 
@@ -72,6 +73,7 @@ def register_builtin_plugins(
         ElevenLabsRestVoiceProvider(settings=settings),
         GeminiFlashTtsProvider(settings=settings),
         HumanDeepFilterProvider(),
+        PiperFarsiProvider(),
         TinyAvaPreviewProvider(),
         # 3. Aligner
         ElevenLabsNativeAligner(),

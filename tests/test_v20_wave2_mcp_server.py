@@ -171,9 +171,10 @@ def test_pyproject_keeps_fastmcp_strictly_optional_and_registers_script() -> Non
 
 
 def test_tool_names_exact_ten_async_methods(tmp_path: Path) -> None:
-    assert len(TOOL_NAMES) == 10
+    assert len(TOOL_NAMES) == 11
     assert TOOL_NAMES == (
         "project_create_or_update",
+        "rework_beat",
         "project_lint",
         "estimate_credits",
         "preview_frame",

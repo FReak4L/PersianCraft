@@ -187,6 +187,7 @@
   },
   "captions": {
     "font_headline": "JetBrains Mono, Vazirmatn, monospace",
+    "font_headline_rtl": "Vazirmatn",
     "font_caption": "Vazirmatn, JetBrains Mono, sans-serif",
     "style": "terminal_cursor"
   }

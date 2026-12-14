@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import functools
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
@@ -472,19 +474,27 @@ class BaseVideoGenAdapter(ABC):
     @staticmethod
     def _extract_conditioning_refs(req: VideoGenRequest) -> dict[str, str]:
         """Extract canonical conditioning refs (`first_frame` outranks `reference_image`)."""
+        prepared_map: Mapping[str, str] = {}
+        ctx = getattr(req, "_prepared_context", None)
+        if isinstance(ctx, Mapping) and isinstance(ctx.get("prepared_conditioning_refs"), Mapping):
+            prepared_map = ctx["prepared_conditioning_refs"]
+
+        def _resolve_ref(raw: str) -> str:
+            return str(prepared_map.get(raw, raw))
+
         first_frame_ref: str | None = None
         ref_image_ref: str | None = None
         last_frame_ref: str | None = None
         source_video_ref: str | None = None
         for cond in req.conditioning:
             if cond.role == "first_frame" and first_frame_ref is None:
-                first_frame_ref = cond.ref
+                first_frame_ref = _resolve_ref(cond.ref)
             elif cond.role == "reference_image" and ref_image_ref is None:
-                ref_image_ref = cond.ref
+                ref_image_ref = _resolve_ref(cond.ref)
             elif cond.role == "last_frame" and last_frame_ref is None:
-                last_frame_ref = cond.ref
+                last_frame_ref = _resolve_ref(cond.ref)
             elif cond.role == "source_video" and source_video_ref is None:
-                source_video_ref = cond.ref
+                source_video_ref = _resolve_ref(cond.ref)
         refs: dict[str, str] = {}
         primary_image = first_frame_ref if first_frame_ref is not None else ref_image_ref
         if primary_image is not None:
@@ -494,6 +504,38 @@ class BaseVideoGenAdapter(ABC):
         if source_video_ref is not None:
             refs["source_video"] = source_video_ref
         return refs
+
+    def _prepare_local_image_conditioning(
+        self, req: VideoGenRequest, *, max_bytes: int = 25 * 1024 * 1024
+    ) -> VideoGenRequest:
+        """Encode local conditioning image files as RFC 2397 data URIs for paid_cloud dispatch."""
+        if self._config.billing_mode != "paid_cloud":
+            return req
+        prepared_refs: dict[str, str] = {}
+        for cond in req.conditioning:
+            if cond.role not in {"first_frame", "reference_image", "last_frame"}:
+                continue
+            raw_ref = cond.ref.strip()
+            if not raw_ref or raw_ref.lower().startswith(("http://", "https://", "data:")):
+                continue
+            local_path = Path(raw_ref)
+            if not local_path.is_file():
+                continue
+            size = local_path.stat().st_size
+            if size <= 0 or size > max_bytes:
+                raise ValueError(
+                    f"Local conditioning image '{cond.role}' size {size} exceeds {max_bytes} B cap"
+                )
+            b64 = base64.b64encode(local_path.read_bytes()).decode("ascii")
+            prepared_refs[cond.ref] = f"data:{cond.mime_type};base64,{b64}"
+        if not prepared_refs:
+            return req
+        cloned = req.model_copy()
+        existing_ctx = getattr(req, "_prepared_context", None)
+        merged_ctx = dict(existing_ctx) if isinstance(existing_ctx, Mapping) else {}
+        merged_ctx["prepared_conditioning_refs"] = prepared_refs
+        cloned._prepared_context = merged_ctx
+        return cloned
 
     @classmethod
     def _apply_conditioning_to_payload(
@@ -1218,7 +1260,7 @@ class BaseVideoGenAdapter(ABC):
             self._require_api_key()
             self._base_url()
         self.validate_request(req)
-        return req
+        return self._prepare_local_image_conditioning(req)
 
     @abstractmethod
     async def submit_job(self, req: VideoGenRequest) -> SubmittedJob:

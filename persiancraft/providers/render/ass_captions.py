@@ -217,6 +217,35 @@ def _graph_top_margin(graph: CompositionGraphV1 | dict[str, Any]) -> int:
     return max(24, min(h // 3, sy))
 
 
+_PERSIAN_CAPABLE_FONTS: frozenset[str] = frozenset(
+    {
+        "vazirmatn",
+        "vazir",
+        "lalezar",
+        "estedad",
+        "sahel",
+        "shabnam",
+        "samim",
+        "tanha",
+        "parastoo",
+        "gandom",
+        "noto naskh arabic",
+        "noto sans arabic",
+        "tahoma",
+        "dejavu sans",
+    }
+)
+
+
+def _select_persian_font(font_chain: str, *, default: str = "Vazirmatn") -> str:
+    """Pick the first Persian-capable OFL/system font from a CSS fallback chain."""
+    for part in str(font_chain or "").split(","):
+        cleaned = _ASS_STRIP_CHARS_RE.sub("", part.strip().strip("'\""))
+        if cleaned and cleaned.lower() in _PERSIAN_CAPABLE_FONTS:
+            return cleaned
+    return default
+
+
 def _extract_caption_style(theme_pack: dict[str, Any] | None) -> dict[str, Any]:
     pack: dict[str, Any] = theme_pack if isinstance(theme_pack, dict) else {}
     raw_captions = pack.get("captions")
@@ -226,13 +255,36 @@ def _extract_caption_style(theme_pack: dict[str, Any] | None) -> dict[str, Any]:
     raw_css_vars = pack.get("css_vars")
     css_vars: dict[str, Any] = raw_css_vars if isinstance(raw_css_vars, dict) else {}
 
-    raw_font = str(captions.get("font_caption") or "Vazirmatn").split(",")[0].strip().strip("'\"")
+    raw_caption_chain = str(captions.get("font_caption") or "Vazirmatn")
+    raw_font = raw_caption_chain.split(",")[0].strip().strip("'\"")
     font_name = _ASS_STRIP_CHARS_RE.sub("", raw_font) or "Vazirmatn"
-    raw_headline = (
-        str(captions.get("font_headline") or font_name).split(",")[0].strip().strip("'\"")
-    )
+    caption_font_rtl = _select_persian_font(raw_caption_chain, default="Vazirmatn")
+    raw_headline_chain = str(captions.get("font_headline") or raw_caption_chain)
+    raw_headline = raw_headline_chain.split(",")[0].strip().strip("'\"")
     headline_font = _ASS_STRIP_CHARS_RE.sub("", raw_headline) or font_name
+    explicit_headline_rtl = str(captions.get("font_headline_rtl") or "").strip()
+    headline_font_rtl = (
+        _ASS_STRIP_CHARS_RE.sub("", explicit_headline_rtl.split(",")[0].strip().strip("'\""))
+        if explicit_headline_rtl
+        else _select_persian_font(raw_headline_chain, default=caption_font_rtl)
+    ) or caption_font_rtl
     caption_style = str(captions.get("style") or "").strip().lower()
+    backplate_enabled = bool(captions.get("backplate_enabled", True))
+    raw_bp_color = (
+        captions.get("backplate_color")
+        or palette.get("backplate")
+        or css_vars.get("--sc-backplate")
+    )
+    backplate_ass = (
+        str(raw_bp_color).strip()
+        if isinstance(raw_bp_color, str) and raw_bp_color.strip().startswith("&H")
+        else _css_hex_to_ass_color(raw_bp_color, default="&H78000000")
+    )
+    raw_bp_border = captions.get("backplate_border", 12)
+    try:
+        backplate_border = max(0, min(32, int(raw_bp_border)))
+    except (TypeError, ValueError):
+        backplate_border = 12
 
     primary_hex = (
         palette.get("active_ink")
@@ -257,7 +309,11 @@ def _extract_caption_style(theme_pack: dict[str, Any] | None) -> dict[str, Any]:
     return {
         "font_name": font_name,
         "headline_font": headline_font,
+        "headline_font_rtl": headline_font_rtl,
         "caption_style": caption_style,
+        "backplate_enabled": backplate_enabled,
+        "backplate_ass": backplate_ass,
+        "backplate_border": backplate_border,
         "primary_ass": primary_ass,
         "active_ass": active_ass,
         "outline_ass": outline_ass,
@@ -547,6 +603,7 @@ def build_ass_subtitles(
             "Alignment, MarginL, MarginR, MarginV, Encoding"
         ),
     ]
+    emit_backplate = (not is_bold_outline) and bool(style["backplate_enabled"])
     if is_bold_outline:
         lines.append(
             f"Style: Default,{style['font_name']},{font_size},{style['primary_ass']},"
@@ -554,11 +611,13 @@ def build_ass_subtitles(
             f"-1,0,0,0,100,100,0,0,1,{outline_px},3,2,{margin_l},{margin_r},{margin_v},1"
         )
     else:
-        lines.append(
-            f"Style: BackPlate,{style['font_name']},{font_size},&HFF000000,"
-            f"&HFF000000,&H78000000,&H78000000,"
-            f"-1,0,0,0,100,100,0,0,3,12,0,2,{margin_l},{margin_r},{margin_v},1"
-        )
+        if emit_backplate:
+            lines.append(
+                f"Style: BackPlate,{style['font_name']},{font_size},&HFF000000,"
+                f"&HFF000000,{style['backplate_ass']},{style['backplate_ass']},"
+                f"-1,0,0,0,100,100,0,0,3,{style['backplate_border']},0,2,"
+                f"{margin_l},{margin_r},{margin_v},1"
+            )
         lines.append(
             f"Style: Default,{style['font_name']},{font_size},{style['primary_ass']},"
             f"{style['active_ass']},{style['outline_ass']},{_DEFAULT_BACK_COLOR},"
@@ -566,12 +625,24 @@ def build_ass_subtitles(
         )
 
     callout_size = max(32, min(64, round(font_size * 0.78)))
+    needs_callout_rtl = bool(
+        has_callouts
+        and style["headline_font_rtl"] != style["headline_font"]
+        and any(c is not None and _RTL_SCRIPT_RE.search(c) for _, _, c, _ in callout_events)
+    )
     if has_callouts:
         lines.append(
             f"Style: Callout,{style['headline_font']},{callout_size},{style['primary_ass']},"
             f"{style['active_ass']},{style['outline_ass']},{_BOLD_OUTLINE_BACK_COLOR},"
             f"-1,0,0,0,100,100,0,0,1,5,2,8,{margin_l},{margin_r},{margin_top},1"
         )
+        if needs_callout_rtl:
+            lines.append(
+                f"Style: CalloutRTL,{style['headline_font_rtl']},{callout_size},"
+                f"{style['primary_ass']},{style['active_ass']},{style['outline_ass']},"
+                f"{_BOLD_OUTLINE_BACK_COLOR},"
+                f"-1,0,0,0,100,100,0,0,1,5,2,8,{margin_l},{margin_r},{margin_top},1"
+            )
     if has_badges:
         badge_size = max(26, min(52, round(font_size * 0.62)))
         badge_margin_v = margin_top + (callout_size + 18 if has_callouts else 0)
@@ -598,12 +669,15 @@ def build_ass_subtitles(
     active_c = style["active_ass"]
 
     flat_events: list[tuple[int, int, str]] = []
+    # Kept for caller API compatibility; RTL Persian chunks never emit mid-line {\c} tags
+    # because libass splits FriBidi runs at override tags and reverses RTL word order.
+    _ = highlight_active_word
     for chunk in chunks:
         raw_chunk_text = " ".join(item["raw_token"] for item in chunk)
         has_rtl = bool(_RTL_SCRIPT_RE.search(raw_chunk_text))
-        if has_rtl and not highlight_active_word:
-            # Never emit mid-line {...} override tags in RTL Persian lines: libass 0.17.1
-            # splits FriBidi runs at each tag and reverses RTL word order left-to-right.
+        if has_rtl:
+            # Never emit mid-line {...} override tags in RTL Persian lines (even when
+            # highlight_active_word=True): libass splits FriBidi runs and reverses RTL order.
             rtl_payload = wrap_rtl_bidi_line(raw_chunk_text)
             if is_bold_outline:
                 rtl_payload = f"{_BOLD_OUTLINE_BLUR_TAG}{rtl_payload}"
@@ -628,7 +702,7 @@ def build_ass_subtitles(
         eff_end = max(start_ms + 10, min(end_ms, next_start) if next_start > start_ms else end_ms)
         start_str = format_ass_timestamp(start_ms)
         end_str = format_ass_timestamp(eff_end)
-        if not is_bold_outline:
+        if emit_backplate:
             lines.append(f"Dialogue: 0,{start_str},{end_str},BackPlate,,0,0,0,,{text}")
         lines.append(f"Dialogue: 1,{start_str},{end_str},Default,,0,0,0,,{text}")
 
@@ -641,9 +715,14 @@ def build_ass_subtitles(
         ]
     )
     for start_ms, eff_end, c_text in callout_list:
+        c_style = (
+            "CalloutRTL"
+            if (needs_callout_rtl and _RTL_SCRIPT_RE.search(c_text))
+            else "Callout"
+        )
         lines.append(
             f"Dialogue: 2,{format_ass_timestamp(start_ms)},{format_ass_timestamp(eff_end)},"
-            f"Callout,,0,0,0,,{c_text}"
+            f"{c_style},,0,0,0,,{c_text}"
         )
 
     badge_list = _resolve_non_overlapping_overlay_events(

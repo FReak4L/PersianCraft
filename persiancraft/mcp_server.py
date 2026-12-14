@@ -25,6 +25,7 @@ from persiancraft.compositor.graph import resolve_effective_spec
 from persiancraft.compositor.scene_content import SCENE_CONTENT_HINTS
 from persiancraft.core.agent_hints import hint_for
 from persiancraft.core.capsules import REGISTERED_SCENE_TYPES, list_genre_capsules
+from persiancraft.core.cas import build_semantic_audio_blocks
 from persiancraft.core.container import (
     MissingProjectReferenceError,
     ProjectNotFoundError,
@@ -32,13 +33,16 @@ from persiancraft.core.container import (
     build_container,
     normalize_project_references,
 )
-from persiancraft.core.db import serialize_project_spec_json
+from persiancraft.core.db import ProjectRevisionConflictError, serialize_project_spec_json
 from persiancraft.core.domain import (
     ASPECT_RATIO_DIMENSIONS,
     AspectRatio,
+    BeatSpec,
     PluginKind,
     ProjectMeta,
     ProjectSpecV1,
+    TransitionInKind,
+    validate_stored_project_dict,
 )
 from persiancraft.core.governor import probe_resources
 from persiancraft.core.ledger import (
@@ -73,6 +77,7 @@ _CONTACT_SHEET_IMAGE_SUFFIXES: frozenset[str] = frozenset({".jpg", ".jpeg", ".pn
 
 TOOL_NAMES: tuple[str, ...] = (
     "project_create_or_update",
+    "rework_beat",
     "project_lint",
     "estimate_credits",
     "preview_frame",
@@ -307,6 +312,10 @@ class _ContactSheetRequiredError(ValueError):
     """Hero approval was requested without a real, studio-produced contact sheet."""
 
 
+class _BeatNotFoundError(LookupError):
+    """Requested beat_id does not exist in the target project."""
+
+
 def _video_ready(render_manifest: dict[str, Any], qa_passed: bool) -> bool:
     """True only when QA passed, the MP4 exists, and post-render media QA returned PASS."""
     rendered_mp4_path = render_manifest.get("output_mp4")
@@ -465,6 +474,14 @@ class PersianCraftMcpToolset:
         if isinstance(exc, ProjectNotFoundError):
             return self._error_response(
                 "project_not_found", str(exc), status_code=404, details=extra
+            )
+        if isinstance(exc, _BeatNotFoundError):
+            return self._error_response(
+                "beat_not_found", str(exc), status_code=404, details=extra
+            )
+        if isinstance(exc, ProjectRevisionConflictError):
+            return self._error_response(
+                "project_revision_conflict", str(exc), status_code=409, details=extra
             )
         if isinstance(exc, MissingProjectReferenceError):
             return self._error_response(
@@ -664,6 +681,224 @@ class PersianCraftMcpToolset:
                 "hero_approved": bool(spec.extensions.get("hero_approved")),
                 "input_repairs": input_repairs,
                 "video_md": dumped_md,
+            }
+        )
+
+    async def rework_beat(
+        self,
+        project_id: str,
+        beat_id: str,
+        *,
+        display_text: str | None = None,
+        tts_text: str | None = None,
+        target_duration_ms: int | None = None,
+        scene_type: str | None = None,
+        scene_props: dict[str, Any] | None = None,
+        visual_mode: Literal[
+            "hero_art", "real_photo", "vector_motion", "user_upload", "video_plate"
+        ]
+        | None = None,
+        transition_in: TransitionInKind | None = None,
+        stitch_prosody: bool = False,
+        expected_updated_at: str | None = None,
+    ) -> dict[str, Any]:
+        """Surgically patch a single beat while preserving untouched audio block CAS keys.
+
+        Args:
+            project_id: Saved project identifier.
+            beat_id: Target beat ID inside the project to modify.
+            display_text: Optional replacement on-screen Persian caption text.
+            tts_text: Optional replacement spoken TTS script (dual-track preserved).
+            target_duration_ms: Optional replacement duration in milliseconds (400..30000).
+            scene_type: Optional replacement scene template id.
+            scene_props: Optional partial dict merged into the target beat's scene_props.
+            visual_mode: Optional replacement visual mode.
+            transition_in: Optional replacement incoming transition kind.
+            stitch_prosody: Compute Audio CAS impact for stitched body prosody mode.
+            expected_updated_at: Optional optimistic-concurrency timestamp guard.
+
+        Returns:
+            {ok, project_id, beat_id, updated_fields, updated_beat, hero_approved,
+            lint_passed, lint_issues, affected_block_indices, preserved_block_cache_keys,
+            invalidated_block_cache_keys, updated_at}.
+        """
+        patch_fields: dict[str, Any] = {}
+        if display_text is not None:
+            patch_fields["display_text"] = display_text
+        if tts_text is not None:
+            patch_fields["tts_text"] = tts_text
+        if target_duration_ms is not None:
+            patch_fields["target_duration_ms"] = target_duration_ms
+        if scene_type is not None:
+            patch_fields["scene_type"] = scene_type
+        if scene_props is not None:
+            if not isinstance(scene_props, dict):
+                return self._error_response(
+                    "invalid_input",
+                    "scene_props must be a JSON object.",
+                    status_code=400,
+                )
+            patch_fields["scene_props"] = scene_props
+        if visual_mode is not None:
+            patch_fields["visual_mode"] = visual_mode
+        if transition_in is not None:
+            patch_fields["transition_in"] = transition_in
+
+        if not patch_fields:
+            return self._error_response(
+                "invalid_input",
+                "Provide at least one beat field to rework.",
+                status_code=400,
+            )
+
+        clean_beat_id = str(beat_id or "").strip()
+        if not clean_beat_id:
+            return self._error_response(
+                "invalid_input",
+                "beat_id must be a non-empty string.",
+                status_code=400,
+            )
+
+        captured: dict[str, Any] = {}
+
+        def _apply_rework() -> tuple[dict[str, Any], ProjectSpecV1, ProjectSpecV1, BeatSpec]:
+            def _updater(
+                live_row: dict[str, Any], _now_iso: str
+            ) -> tuple[str, str, str, str | None, str | None]:
+                raw_spec = json.loads(str(live_row["spec_json"]))
+                if not isinstance(raw_spec, dict):
+                    raise ValueError("Stored project spec_json must be a JSON object.")
+                before_spec = validate_stored_project_dict(raw_spec)
+                raw_beats = raw_spec.get("beats")
+                if not isinstance(raw_beats, list):
+                    raise ValueError("Stored project beats must be a list.")
+                target_idx: int | None = None
+                for idx, beat in enumerate(before_spec.beats):
+                    if beat.id == clean_beat_id:
+                        target_idx = idx
+                        break
+                if target_idx is None or target_idx >= len(raw_beats):
+                    raise _BeatNotFoundError(
+                        f"Beat '{clean_beat_id}' not found in project '{project_id}'"
+                    )
+
+                old_beat = before_spec.beats[target_idx]
+                old_raw_beat = raw_beats[target_idx]
+                updated_beat_data = (
+                    dict(old_raw_beat)
+                    if isinstance(old_raw_beat, dict)
+                    else old_beat.model_dump(exclude_unset=True)
+                )
+                for field_name, field_val in patch_fields.items():
+                    if field_name == "scene_props":
+                        merged_props = dict(old_beat.scene_props)
+                        merged_props.update(field_val)
+                        updated_beat_data["scene_props"] = merged_props
+                    else:
+                        updated_beat_data[field_name] = field_val
+                new_beat = BeatSpec.model_validate(
+                    updated_beat_data,
+                    context={"allow_legacy_beat_ids": True},
+                )
+                new_raw_beats = list(raw_beats)
+                new_raw_beats[target_idx] = updated_beat_data
+
+                raw_ext = raw_spec.get("extensions")
+                new_ext = dict(raw_ext) if isinstance(raw_ext, dict) else {}
+                new_ext["hero_approved"] = False
+                new_ext.pop("hero_approved_at", None)
+                new_ext.pop("hero_approved_contact_sheet_path", None)
+
+                after_raw_spec = dict(raw_spec)
+                after_raw_spec["beats"] = new_raw_beats
+                after_raw_spec["extensions"] = new_ext
+                after_spec = validate_stored_project_dict(after_raw_spec)
+                after_spec = normalize_project_references(after_spec)
+                captured["before_spec"] = before_spec
+                captured["after_spec"] = after_spec
+                captured["updated_beat"] = new_beat
+                return (
+                    after_spec.project_meta.title,
+                    after_spec.project_meta.status.value,
+                    serialize_project_spec_json(after_spec),
+                    after_spec.project_meta.brand_kit_id,
+                    after_spec.project_meta.ad_campaign_id,
+                )
+
+            updated_row = self.container.db.update_project_spec_atomic(
+                project_id,
+                _updater,
+                expected_updated_at=expected_updated_at,
+            )
+            if updated_row is None:
+                raise ProjectNotFoundError(f"Project '{project_id}' not found")
+            return (
+                updated_row,
+                captured["before_spec"],
+                captured["after_spec"],
+                captured["updated_beat"],
+            )
+
+        try:
+            updated_row, before_spec, after_spec, updated_beat = await asyncio.to_thread(
+                _apply_rework
+            )
+            _loaded_spec, brand_kit, ad_campaign = await asyncio.to_thread(
+                self.container.load_project_context,
+                project_id,
+                require_references=False,
+            )
+            before_eff = resolve_effective_spec(before_spec, brand_kit)
+            after_eff = resolve_effective_spec(after_spec, brand_kit)
+            use_stitch = bool(
+                stitch_prosody and after_eff.audio_config.voice_provider == "elevenlabs_rest"
+            )
+            before_blocks = build_semantic_audio_blocks(
+                before_eff, stitch_body_context=use_stitch
+            )
+            after_blocks = build_semantic_audio_blocks(
+                after_eff, stitch_body_context=use_stitch
+            )
+            before_by_idx = {blk.block_index: blk.cache_key for blk in before_blocks}
+
+            preserved_keys: list[str] = []
+            invalidated_keys: list[str] = []
+            affected_indices: list[int] = []
+            for blk in after_blocks:
+                prev_key = before_by_idx.get(blk.block_index)
+                if prev_key == blk.cache_key:
+                    preserved_keys.append(blk.cache_key)
+                else:
+                    invalidated_keys.append(blk.cache_key)
+                    affected_indices.append(blk.block_index)
+
+            lint_report = await asyncio.to_thread(
+                self.container.linter.lint,
+                after_eff,
+                brand_kit=brand_kit,
+                ad_campaign=ad_campaign,
+                safe_zones_path=self.container.safe_zones_path(),
+                live_run=True,
+            )
+        except Exception as exc:
+            return self._exception_to_error(exc)
+
+        return redact_value(
+            {
+                "ok": True,
+                "project_id": project_id,
+                "beat_id": clean_beat_id,
+                "updated_fields": sorted(patch_fields.keys()),
+                "updated_beat": updated_beat.model_dump(mode="json"),
+                "hero_approved": bool(after_spec.extensions.get("hero_approved")),
+                "lint_passed": lint_report.passed,
+                "lint_issues": [
+                    issue.model_dump(mode="json") for issue in lint_report.issues
+                ],
+                "affected_block_indices": affected_indices,
+                "preserved_block_cache_keys": preserved_keys,
+                "invalidated_block_cache_keys": invalidated_keys,
+                "updated_at": updated_row.get("updated_at"),
             }
         )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import re
@@ -951,7 +952,11 @@ def _upcast_v1_pack(raw: dict[str, Any]) -> dict[str, Any]:
         "duration_ms": 360,
         "camera_presets": camera_presets,
     }
-    captions = {
+    raw_legacy_captions = raw.get("captions")
+    legacy_cap_map: dict[str, Any] = (
+        raw_legacy_captions if isinstance(raw_legacy_captions, dict) else {}
+    )
+    captions: dict[str, Any] = {
         "font_headline": font_headline,
         "font_caption": font_caption,
         "text_color": text_primary,
@@ -960,6 +965,24 @@ def _upcast_v1_pack(raw: dict[str, Any]) -> dict[str, Any]:
         "radius_md_px": radius_md,
         "style": "pill_highlight",
     }
+    raw_hl_rtl_legacy = legacy_cap_map.get("font_headline_rtl") or raw.get("font_headline_rtl")
+    if isinstance(raw_hl_rtl_legacy, str) and raw_hl_rtl_legacy.strip():
+        captions["font_headline_rtl"] = _validate_font_stack(
+            raw_hl_rtl_legacy, "captions.font_headline_rtl"
+        )
+    if "backplate_enabled" in legacy_cap_map:
+        captions["backplate_enabled"] = bool(legacy_cap_map["backplate_enabled"])
+    raw_bp_col_legacy = legacy_cap_map.get("backplate_color")
+    if isinstance(raw_bp_col_legacy, str) and raw_bp_col_legacy.strip():
+        bp_col_str = raw_bp_col_legacy.strip()
+        _reject_css_injection(bp_col_str, "captions.backplate_color")
+        captions["backplate_color"] = bp_col_str
+    if "backplate_border" in legacy_cap_map and not isinstance(
+        legacy_cap_map["backplate_border"], bool
+    ):
+        with contextlib.suppress(TypeError, ValueError):
+            bp_border = int(legacy_cap_map["backplate_border"])
+            captions["backplate_border"] = max(0, min(32, bp_border))
     css_vars = {
         "--sc-bg": bg,
         "--sc-bg-end": bg_end,
@@ -1162,7 +1185,7 @@ def _normalize_v2_dtcg_pack(raw: dict[str, Any]) -> dict[str, Any]:
         "duration_ms": duration_ms,
         "camera_presets": camera_presets,
     }
-    captions = {
+    captions: dict[str, Any] = {
         "font_headline": font_headline,
         "font_caption": font_caption,
         "text_color": text_primary,
@@ -1171,6 +1194,23 @@ def _normalize_v2_dtcg_pack(raw: dict[str, Any]) -> dict[str, Any]:
         "radius_md_px": radius_md,
         "style": caption_style,
     }
+    raw_hl_rtl = _extract_token(raw_captions, "font_headline_rtl", raw, None)
+    if isinstance(raw_hl_rtl, str) and raw_hl_rtl.strip():
+        captions["font_headline_rtl"] = _validate_font_stack(
+            raw_hl_rtl, "captions.font_headline_rtl"
+        )
+    raw_bp_enabled = _extract_token(raw_captions, "backplate_enabled", raw, None)
+    if isinstance(raw_bp_enabled, bool):
+        captions["backplate_enabled"] = raw_bp_enabled
+    raw_bp_color = _extract_token(raw_captions, "backplate_color", raw, None)
+    if isinstance(raw_bp_color, str) and raw_bp_color.strip():
+        bp_color_str = raw_bp_color.strip()
+        _reject_css_injection(bp_color_str, "captions.backplate_color")
+        captions["backplate_color"] = bp_color_str
+    raw_bp_border = _extract_token(raw_captions, "backplate_border", raw, None)
+    if raw_bp_border is not None and not isinstance(raw_bp_border, bool):
+        with contextlib.suppress(TypeError, ValueError):
+            captions["backplate_border"] = max(0, min(32, int(raw_bp_border)))
     css_vars = {
         "--sc-bg": bg_css,
         "--sc-bg-end": bg_end,

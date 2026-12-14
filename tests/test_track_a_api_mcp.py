@@ -520,8 +520,8 @@ async def test_studio_health_symlinked_renders_and_bounded_receipt(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Locked MCP surface invariant: exactly 10 tools
-    assert len(TOOL_NAMES) == 10
+    # Locked MCP surface invariant: exactly 11 tools (v7.2 adds rework_beat)
+    assert len(TOOL_NAMES) == 11
 
     settings = _make_settings(tmp_path)
     data_dir = settings.resolved_data_dir()

@@ -241,6 +241,54 @@ def compute_conditioning_digests(
     return tuple(digests)
 
 
+def compute_character_reference_digests(
+    character_sheets: Sequence[Any] | Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+    require_existing_files: bool = True,
+    max_file_bytes: int = MAX_CONDITIONING_HASH_BYTES,
+) -> tuple[str, ...]:
+    """Hash character sheet reference image bytes deterministically for Video CAS keys."""
+    if isinstance(character_sheets, Mapping):
+        ordered_items = [(str(k), v) for k, v in sorted(character_sheets.items())]
+    else:
+        ordered_items = [
+            (str(getattr(s, "id", None) or (s.get("id") if isinstance(s, Mapping) else i)), s)
+            for i, s in enumerate(character_sheets)
+        ]
+
+    conds: list[ConditioningInput] = []
+    for _cid, sheet in ordered_items:
+        raw_refs = (
+            sheet.get("reference_images", [])
+            if isinstance(sheet, Mapping)
+            else getattr(sheet, "reference_images", [])
+        )
+        for raw_ref in raw_refs or []:
+            cleaned = str(raw_ref).strip()
+            if not cleaned:
+                continue
+            if not cleaned.lower().startswith(("http://", "https://")) and base_dir is not None:
+                p = Path(cleaned)
+                if not p.is_absolute():
+                    cleaned = str((base_dir / p).resolve())
+            low = cleaned.lower()
+            mime = (
+                "image/jpeg"
+                if low.endswith((".jpg", ".jpeg"))
+                else "image/webp"
+                if low.endswith(".webp")
+                else "image/png"
+            )
+            conds.append(ConditioningInput(role="reference_image", ref=cleaned, mime_type=mime))
+    return compute_conditioning_digests(
+        conds,
+        allow_local_files=True,
+        require_existing_files=require_existing_files,
+        max_file_bytes=max_file_bytes,
+    )
+
+
 def compute_video_cas_key(
     *,
     provider: str,
@@ -251,6 +299,7 @@ def compute_video_cas_key(
     billed_duration_sec: float | None = None,
     keyframe_provider: str | None = None,
     keyframe_model: str | None = None,
+    allow_local_conditioning_files: bool = False,
 ) -> tuple[str, int]:
     """Compute provider-effective SHA-256 Raw Video CAS key and deterministic seed.
 
@@ -273,7 +322,13 @@ def compute_video_cas_key(
     effective_conditioning = (
         [str(x) for x in conditioning_sha256s]
         if conditioning_sha256s
-        else list(compute_conditioning_digests(req.conditioning, allow_local_files=False))
+        else list(
+            compute_conditioning_digests(
+                req.conditioning,
+                allow_local_files=allow_local_conditioning_files,
+                require_existing_files=allow_local_conditioning_files,
+            )
+        )
     )
     effective_seed = (
         req.seed

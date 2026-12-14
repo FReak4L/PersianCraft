@@ -1577,6 +1577,11 @@ def _detect_magic_format(data: bytes) -> tuple[str, str] | None:
     return None
 
 
+def validate_svg_payload(data: bytes) -> None:
+    """Public SVG sanitizer rejecting DTD/entities, active tags, handlers, and unsafe URIs."""
+    _validate_svg_payload(data)
+
+
 def _validate_svg_payload(data: bytes) -> None:
     """Strictly parse and reject SVGs containing DTD/entities, active tags, handlers, or URIs."""
     try:

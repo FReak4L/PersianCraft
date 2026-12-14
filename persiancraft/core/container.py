@@ -524,8 +524,9 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     cas = ContentAddressableStore(cfg.resolved_cas_dir(), db)
     governor = ResourceGovernor(cfg, db)
 
-    # Wire warm tiny-ava-v2 and SFX decode cache eviction into ResourceGovernor.
-    for plugin in registry.resolve_chain(PluginKind.VOICE):
+    # Wire warm local TTS (tiny-ava-v2, piper-farsi) and SFX decode cache eviction into governor.
+    for voice_manifest in registry.list_manifests(kind=PluginKind.VOICE, enabled_only=False):
+        plugin = registry.get(voice_manifest.id)
         evict_fn = getattr(plugin, "evict", None)
         if callable(evict_fn):
             governor.register_evictable_cache(plugin.manifest.id, evict_fn)

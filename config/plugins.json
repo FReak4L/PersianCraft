@@ -56,6 +56,19 @@
         "compensate_delay": true
       }
     },
+    "piper_farsi": {
+      "enabled": false,
+      "priority": 45,
+      "config": {
+        "role": "opt_in_local_tts",
+        "evictable": true,
+        "license": "MIT",
+        "commercial_safe": true,
+        "max_rtf": 0.25,
+        "onnx_cpu_mem_arena": false,
+        "warm_idle_evict": true
+      }
+    },
     "tiny_ava_v2": {
       "enabled": true,
       "priority": 50,

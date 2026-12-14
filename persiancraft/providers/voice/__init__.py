@@ -4,6 +4,7 @@ from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProv
 from persiancraft.providers.voice.local_fallbacks import (
     GeminiFlashTtsProvider,
     HumanDeepFilterProvider,
+    PiperFarsiProvider,
     SileroVadSegmenter,
     TinyAvaPreviewProvider,
     create_onnx_session_options,
@@ -14,6 +15,7 @@ __all__ = [
     "ElevenLabsRestVoiceProvider",
     "GeminiFlashTtsProvider",
     "HumanDeepFilterProvider",
+    "PiperFarsiProvider",
     "SileroVadSegmenter",
     "TinyAvaPreviewProvider",
     "create_onnx_session_options",

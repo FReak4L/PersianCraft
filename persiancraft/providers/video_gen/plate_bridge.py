@@ -21,6 +21,7 @@ import inspect
 import json
 import math
 import os
+import re
 import shutil
 import stat as stat_mod
 import time
@@ -43,7 +44,7 @@ from urllib.parse import urlparse
 import httpx
 
 from persiancraft.core.container import StudioContainer
-from persiancraft.core.domain import PluginKind
+from persiancraft.core.domain import CharacterSheetSpec, PluginKind
 from persiancraft.core.ledger import QuotaCapExceededError, usd_to_canonical_credits
 from persiancraft.core.security import (
     SecurityViolationError,
@@ -471,6 +472,118 @@ def _resolve_manifest_local_ref(raw_ref: str, *, base_dir: Path | None) -> str:
     return cleaned
 
 
+_CHARACTER_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9_-]{1,64})(?![A-Za-z0-9_-])"
+)
+
+
+def _guess_image_mime(ref: str) -> str:
+    low = ref.lower().split("?", 1)[0]
+    if low.endswith((".jpg", ".jpeg")):
+        return "image/jpeg"
+    if low.endswith(".webp"):
+        return "image/webp"
+    return "image/png"
+
+
+def _resolve_character_ref_safe(raw_ref: str, *, base_dir: Path | None) -> str:
+    cleaned = raw_ref.strip()
+    if not cleaned or cleaned.lower().startswith(("http://", "https://")):
+        return cleaned
+    if base_dir is not None:
+        p = Path(cleaned)
+        resolved = p.resolve() if p.is_absolute() else (base_dir / p).resolve()
+        if not resolved.is_relative_to(base_dir.resolve()):
+            raise SecurityViolationError(
+                f"Character reference image escapes manifest base_dir: {raw_ref!r}"
+            )
+        return str(resolved)
+    return cleaned
+
+
+def resolve_character_sheets_for_shot(
+    prompt: str,
+    *,
+    character_sheets: Mapping[str, CharacterSheetSpec | Mapping[str, Any]] | None,
+    explicit_character_ids: Sequence[str] = (),
+    base_dir: Path | None = None,
+    existing_conditioning: Sequence[ConditioningInput] = (),
+    negative_prompt: str = "",
+) -> tuple[str, list[ConditioningInput], str]:
+    """Expand ``@<character_id>`` mentions into consistent descriptors and reference images."""
+    conditioning = list(existing_conditioning)
+    if not character_sheets:
+        return prompt, conditioning, negative_prompt
+
+    sheets: dict[str, CharacterSheetSpec] = {}
+    for cid, raw in character_sheets.items():
+        if isinstance(raw, CharacterSheetSpec):
+            sheets[cid] = raw
+        elif isinstance(raw, Mapping):
+            payload = dict(raw)
+            payload.setdefault("id", str(cid))
+            sheets[str(cid)] = CharacterSheetSpec.model_validate(payload)
+
+    ordered_ids: list[str] = []
+    for match in _CHARACTER_MENTION_RE.finditer(prompt):
+        cid = match.group(1)
+        if cid in sheets and cid not in ordered_ids:
+            ordered_ids.append(cid)
+    for raw_cid in explicit_character_ids:
+        cid = str(raw_cid).strip().lstrip("@")
+        if cid in sheets and cid not in ordered_ids:
+            ordered_ids.append(cid)
+
+    if not ordered_ids:
+        return prompt, conditioning, negative_prompt
+
+    def _sheet_descriptor(sheet: CharacterSheetSpec) -> str:
+        details: list[str] = [sheet.description]
+        if sheet.wardrobe:
+            details.append(f"wearing {sheet.wardrobe}")
+        if sheet.style_tokens:
+            details.append(", ".join(sheet.style_tokens))
+        return f"{sheet.name} ({'; '.join(details)})"
+
+    mentioned_in_prompt: set[str] = set()
+
+    def _replace_mention(match: re.Match[str]) -> str:
+        cid = match.group(1)
+        sheet = sheets.get(cid)
+        if sheet is None:
+            return match.group(0)
+        mentioned_in_prompt.add(cid)
+        return _sheet_descriptor(sheet)
+
+    expanded_prompt = _CHARACTER_MENTION_RE.sub(_replace_mention, prompt)
+    unmentioned_suffixes = [
+        _sheet_descriptor(sheets[cid]) for cid in ordered_ids if cid not in mentioned_in_prompt
+    ]
+    if unmentioned_suffixes:
+        expanded_prompt = f"{expanded_prompt}. Characters: {'; '.join(unmentioned_suffixes)}"
+
+    seen_refs = {(c.role, c.ref) for c in conditioning}
+    neg_parts = [negative_prompt.strip()] if negative_prompt.strip() else []
+    for cid in ordered_ids:
+        sheet = sheets[cid]
+        for ref_img in sheet.reference_images:
+            resolved_ref = _resolve_character_ref_safe(ref_img, base_dir=base_dir)
+            key = ("reference_image", resolved_ref)
+            if resolved_ref and key not in seen_refs:
+                seen_refs.add(key)
+                conditioning.append(
+                    ConditioningInput(
+                        role="reference_image",
+                        ref=resolved_ref,
+                        mime_type=_guess_image_mime(resolved_ref),
+                    )
+                )
+        if sheet.negative_prompt and sheet.negative_prompt not in neg_parts:
+            neg_parts.append(sheet.negative_prompt)
+
+    return expanded_prompt, conditioning, ", ".join(neg_parts)
+
+
 def _build_shot_request(
     shot: Mapping[str, Any],
     *,
@@ -478,6 +591,7 @@ def _build_shot_request(
     height: int,
     fps: int,
     base_dir: Path | None = None,
+    character_sheets: Mapping[str, CharacterSheetSpec | Mapping[str, Any]] | None = None,
 ) -> VideoGenRequest:
     raw_mode = str(shot.get("mode") or "t2v").strip().lower()
     mode: VideoGenMode = (
@@ -486,6 +600,7 @@ def _build_shot_request(
         else "t2v"
     )
     prompt = str(shot.get("prompt") or f"3D studio cutaway shot {shot['id']}").strip()
+    negative_prompt = str(shot.get("negative_prompt") or "")
     conditioning_raw = shot.get("conditioning")
     conditioning: list[ConditioningInput] = []
     if isinstance(conditioning_raw, list):
@@ -509,6 +624,18 @@ def _build_shot_request(
                 mime_type="image/png",
             )
         )
+    raw_char_ids = shot.get("character_ids")
+    explicit_char_ids = (
+        [str(c) for c in raw_char_ids] if isinstance(raw_char_ids, (list, tuple)) else []
+    )
+    prompt, conditioning, negative_prompt = resolve_character_sheets_for_shot(
+        prompt,
+        character_sheets=character_sheets,
+        explicit_character_ids=explicit_char_ids,
+        base_dir=base_dir,
+        existing_conditioning=conditioning,
+        negative_prompt=negative_prompt,
+    )
     aspect = f"{width}:{height}"
     if (width, height) == (1080, 1920):
         aspect = "9:16"
@@ -536,7 +663,7 @@ def _build_shot_request(
         height=height,
         fps=fps,
         seed=int(shot["seed"]) if shot.get("seed") is not None else None,
-        negative_prompt=str(shot.get("negative_prompt") or ""),
+        negative_prompt=negative_prompt,
         conditioning=conditioning,
         generate_audio=generate_audio,
         audio_prompt=(
@@ -2001,9 +2128,21 @@ async def materialize_shot_manifest_plates(
     shot_wf_hashes: dict[str, str] = {}
     shot_by_id: dict[str, dict[str, Any]] = {}
 
+    raw_manifest_chars = manifest.get("character_sheets")
+    manifest_character_sheets = (
+        raw_manifest_chars if isinstance(raw_manifest_chars, Mapping) else None
+    )
+
     for shot in manifest["shots"]:
         sid = str(shot["id"])
-        req = _build_shot_request(shot, width=width, height=height, fps=fps, base_dir=base_dir)
+        req = _build_shot_request(
+            shot,
+            width=width,
+            height=height,
+            fps=fps,
+            base_dir=base_dir,
+            character_sheets=manifest_character_sheets,
+        )
         cond_digests = compute_conditioning_digests(
             req.conditioning,
             allow_local_files=True,
