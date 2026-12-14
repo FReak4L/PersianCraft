@@ -2328,6 +2328,34 @@ async def test_pr46_r3_resolve_history_item_id_fails_closed_on_http_error_or_mis
                     "req_missing", voice_id="voice_fa_01", api_key="test-key", client=client
                 )
 
+    # 4. Matching request_id row without usable history_item_id fails closed (never returns None)
+    def _unresolved_row(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "history": [{"request_id": "req_empty_hid", "history_item_id": ""}],
+                "has_more": False,
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_unresolved_row)) as client:
+        with pytest.raises(HistoryLookupIncompleteError, match="usable history_item_id"):
+            await provider.resolve_history_item_id(
+                "req_empty_hid", voice_id="voice_fa_01", api_key="test-key", client=client
+            )
+
+    # 5. Auth header / OAuth failure classifies as HistoryLookupIncompleteError
+    async def _broken_auth(*_a: Any, **_kw: Any) -> dict[str, str]:
+        raise RuntimeError("OAuth token refresh returned 503")
+
+    orig_build_auth = provider._build_auth_headers
+    provider._build_auth_headers = _broken_auth  # type: ignore[method-assign]
+    try:
+        with pytest.raises(HistoryLookupIncompleteError, match="authentication failed"):
+            await provider.resolve_history_item_id("req_auth_503", voice_id="voice_fa_01")
+    finally:
+        provider._build_auth_headers = orig_build_auth  # type: ignore[method-assign]
+
 
 def test_pr46_r3_legacy_cas_key_uses_original_block_text_and_validates_exact_int_meta(
     tmp_path: Path,
@@ -2423,6 +2451,7 @@ def test_pr46_r3_legacy_cas_key_uses_original_block_text_and_validates_exact_int
     for bad_fields in (
         {"channels": "mono", "sample_rate_hz": 24000},
         {"channels": 1, "sample_rate_hz": 24000.5},
+        {"channels": 1, "sample_rate_hz": "24000.000000000001"},
         {"channels": True, "sample_rate_hz": 24000},
         {"channels": 1, "sample_rate_hz": "24k"},
     ):
@@ -2443,6 +2472,66 @@ def test_pr46_r3_legacy_cas_key_uses_original_block_text_and_validates_exact_int
         )
         is True
     )
+
+    # Custom text_normalizer remapping alpha -> beta MUST NOT emit original-text ('alpha') key
+    custom_spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_r4_custom", title="Custom Normalizer"),
+        beats=[BeatSpec(id="b0", index=0, tts_text="alpha", display_text="alpha")],
+        audio_config=AudioConfigSpec(
+            voice_id="voice_fa_01",
+            model_id="eleven_v4_turbo",
+            voice_provider="elevenlabs_rest",
+        ),
+    )
+
+    def _remap(txt: str, _mid: str) -> str:
+        return "beta" if txt == "alpha" else txt
+
+    custom_blocks = build_semantic_audio_blocks(custom_spec, text_normalizer=_remap)
+    custom_legacy = compute_legacy_dry_mono_cache_keys(
+        custom_spec, custom_blocks, text_normalizer=_remap
+    )
+    alpha_legacy = _compute_legacy_flac_block_key(
+        text_norm="alpha",
+        voice_id=custom_blocks[0].voice_id,
+        model_id=custom_blocks[0].model_id,
+        voice_settings=voice_settings,
+        pronunciation_dict_ver=custom_spec.audio_config.pronunciation_dict_version,
+        lang=custom_spec.project_meta.lang,
+        seed=custom_spec.audio_config.seed,
+        context_hash="",
+        voice_provider="elevenlabs_rest",
+    )
+    assert alpha_legacy not in custom_legacy.get(custom_blocks[0].cache_key, [])
+
+    # Two blocks sharing a current cache_key MUST merge/dedup legacy candidates (never overwrite!)
+    dup_spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_r4_dup", title="Shared Key Merge"),
+        beats=[
+            BeatSpec(id="b0", index=0, tts_text="[whispers] سلام", display_text="سلام"),
+            BeatSpec(id="b1", index=1, tts_text="سلام", display_text="سلام"),
+        ],
+        audio_config=AudioConfigSpec(
+            voice_id="voice_fa_01",
+            model_id="eleven_multilingual_v2",
+            voice_provider="elevenlabs_rest",
+        ),
+    )
+    dup_blocks = build_semantic_audio_blocks(dup_spec, sanitize_for_rest=True)
+    assert dup_blocks[0].cache_key == dup_blocks[1].cache_key
+    dup_legacy = compute_legacy_dry_mono_cache_keys(dup_spec, dup_blocks, sanitize_for_rest=True)
+    hook_orig_key = _compute_legacy_flac_block_key(
+        text_norm=dup_blocks[0].combined_tts_text,
+        voice_id=dup_blocks[0].voice_id,
+        model_id=dup_blocks[0].model_id,
+        voice_settings=voice_settings,
+        pronunciation_dict_ver=dup_spec.audio_config.pronunciation_dict_version,
+        lang=dup_spec.project_meta.lang,
+        seed=dup_spec.audio_config.seed,
+        context_hash="",
+        voice_provider="elevenlabs_rest",
+    )
+    assert hook_orig_key in dup_legacy[dup_blocks[0].cache_key]
 
 
 @pytest.mark.asyncio

@@ -2129,10 +2129,14 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
 
         monkeypatch.setattr(container.cas, "put_atomic", orig_put)
 
-        async def _recover_503(_ids: list[str], **_kw: Any) -> dict[str, Any]:
-            raise RuntimeError("HTTP 503 history temporarily unavailable")
+        import httpx as _httpx
 
-        monkeypatch.setattr(voice_plugin, "recover_history_audio", _recover_503)
+        async def _recover_404(_ids: list[str], **_kw: Any) -> dict[str, Any]:
+            req = _httpx.Request("POST", "https://api.elevenlabs.io/v1/history/download")
+            resp = _httpx.Response(404, request=req, text="Not Found")
+            raise _httpx.HTTPStatusError("404 Not Found", request=req, response=resp)
+
+        monkeypatch.setattr(voice_plugin, "recover_history_audio", _recover_404)
 
         async def _synth_fail_no_id(_block: AudioBlockSpec) -> dict[str, Any]:
             raise RuntimeError("replacement synthesis failed before returning ID")
@@ -2143,6 +2147,30 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
                 PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_same_id"),
                 synthesizer=_synth_fail_no_id,
             )
+
+        # Transient HTTP 503 on history download MUST NOT fall through to paid synthesis!
+        synth_called_on_503 = 0
+
+        async def _recover_503(_ids: list[str], **_kw: Any) -> dict[str, Any]:
+            req = _httpx.Request("POST", "https://api.elevenlabs.io/v1/history/download")
+            resp = _httpx.Response(503, request=req, text="Service Unavailable")
+            raise _httpx.HTTPStatusError("503 Unavailable", request=req, response=resp)
+
+        async def _synth_should_not_run(_block: AudioBlockSpec) -> dict[str, Any]:
+            nonlocal synth_called_on_503
+            synth_called_on_503 += 1
+            raise AssertionError("must not re-bill synthesis on transient 503 history download")
+
+        monkeypatch.setattr(voice_plugin, "recover_history_audio", _recover_503)
+        with pytest.raises(PipelineExecutionError, match="refusing to re-bill") as exc_503:
+            await runner.run(
+                "proj_rec_keep",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_same_id"),
+                synthesizer=_synth_should_not_run,
+            )
+        assert exc_503.value.code == "history_recovery_incomplete"
+        assert exc_503.value.status_code == 503
+        assert synth_called_on_503 == 0
 
         # History is healthy again -> retrying SAME job_id still recovers the original history ID!
         seen_hist_ids: list[list[str]] = []
@@ -2591,7 +2619,14 @@ async def test_pr46_r2_recovery_settlement_retry_on_cas_hit_and_multi_attempt_tr
                 "ext": "flac",
             }
 
-        monkeypatch.setattr(voice_plugin, "recover_history_audio", _recover_503)
+        import httpx as _httpx
+
+        async def _recover_404_b2(_ids: list[str], **_kw: Any) -> dict[str, Any]:
+            req = _httpx.Request("POST", "https://api.elevenlabs.io/v1/history/download")
+            resp = _httpx.Response(404, request=req, text="Not Found")
+            raise _httpx.HTTPStatusError("404 Not Found", request=req, response=resp)
+
+        monkeypatch.setattr(voice_plugin, "recover_history_audio", _recover_404_b2)
         with pytest.raises(PipelineExecutionError):
             await runner.run(
                 "proj_r2_two_att",

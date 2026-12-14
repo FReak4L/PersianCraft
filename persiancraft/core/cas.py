@@ -893,16 +893,34 @@ def compute_legacy_dry_mono_cache_keys(
         cleaned_lower = (block.model_id or "").strip().lower()
         is_v4 = cleaned_lower.startswith("eleven_v4") or cleaned_lower == "hybrid_v4"
 
-        # Merge-base candidates hash the original block-normalized text (plus stitched Body chain).
-        _append_variant(
-            block,
-            original_text,
-            is_v4,
-            prev_orig_std_body,
-            prev_orig_v4seed_body,
-            candidates,
-        )
-        if effective_text != original_text:
+        # Merge-base REST requests hashed the original block-normalized text (plus stitched Body
+        # chain). Only generate original-text candidates when no custom text_normalizer remaps the
+        # request text; otherwise hash only effective_text so custom normalizers cannot hit stale
+        # legacy REST audio for a different input string.
+        if text_normalizer is None:
+            _append_variant(
+                block,
+                original_text,
+                is_v4,
+                prev_orig_std_body,
+                prev_orig_v4seed_body,
+                candidates,
+            )
+            if effective_text != original_text:
+                _append_variant(
+                    block,
+                    effective_text,
+                    is_v4,
+                    prev_san_std_body,
+                    prev_san_v4seed_body,
+                    candidates,
+                )
+            else:
+                if not block.is_hook_block and prev_orig_std_body:
+                    prev_san_std_body.append(prev_orig_std_body[-1])
+                if not block.is_hook_block and prev_orig_v4seed_body:
+                    prev_san_v4seed_body.append(prev_orig_v4seed_body[-1])
+        else:
             _append_variant(
                 block,
                 effective_text,
@@ -911,14 +929,12 @@ def compute_legacy_dry_mono_cache_keys(
                 prev_san_v4seed_body,
                 candidates,
             )
-        else:
-            if not block.is_hook_block and prev_orig_std_body:
-                prev_san_std_body.append(prev_orig_std_body[-1])
-            if not block.is_hook_block and prev_orig_v4seed_body:
-                prev_san_v4seed_body.append(prev_orig_v4seed_body[-1])
 
         if candidates:
-            legacy_map[block.cache_key] = candidates
+            existing = legacy_map.setdefault(block.cache_key, [])
+            for cand in candidates:
+                if cand not in existing:
+                    existing.append(cand)
     return legacy_map
 
 
@@ -971,11 +987,13 @@ def is_compatible_legacy_cas_entry(
                 cleaned = raw_val.strip()
                 if not cleaned:
                     return False
+                from decimal import Decimal, InvalidOperation
+
                 try:
-                    parsed = float(cleaned)
-                except ValueError:
+                    parsed = Decimal(cleaned)
+                except InvalidOperation:
                     return False
-                return parsed.is_integer() and int(parsed) == expected
+                return parsed.is_finite() and parsed == Decimal(expected)
             return False
 
         if not _matches_exact_int(meta.get("channels"), 1):

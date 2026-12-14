@@ -3624,6 +3624,7 @@ class ModularPipelineRunner:
                 )
                 resolve_hist_fn = getattr(voice_provider, "resolve_history_item_id", None)
                 seen_tried_hids: set[str] = set()
+                incomplete_download_err: tuple[str, Exception] | None = None
                 for cand in candidate_attempts:
                     hist_id = str(cand.get("history_item_id") or "").strip()
                     req_id = str(cand.get("request_id") or "").strip()
@@ -3684,12 +3685,18 @@ class ModularPipelineRunner:
                             api_key=self.container.settings.get_elevenlabs_api_key(),
                         )
                     except Exception as rec_exc:
+                        resp_obj = getattr(rec_exc, "response", None)
+                        status_code = getattr(resp_obj, "status_code", None)
+                        is_confirmed_absent = status_code in {404, 410}
                         logger.warning(
-                            "History recovery failed for block %s (%s): %s; trying next/fallback",
+                            "History recovery failed for block %s (%s, confirmed_absent=%s): %s",
                             block.block_index,
                             hist_id,
+                            is_confirmed_absent,
                             rec_exc,
                         )
+                        if not is_confirmed_absent and incomplete_download_err is None:
+                            incomplete_download_err = (hist_id, rec_exc)
                         rec_out = None
                     if (
                         isinstance(rec_out, dict)
@@ -3788,6 +3795,32 @@ class ModularPipelineRunner:
                             "recovered_from_history": True,
                         }
                         return rec_artifact, True, 0
+                    elif rec_out is not None and incomplete_download_err is None:
+                        incomplete_download_err = (
+                            hist_id,
+                            RuntimeError("History download returned empty audio payload"),
+                        )
+
+                if incomplete_download_err is not None:
+                    inc_hid, inc_err = incomplete_download_err
+                    await self._checkpoint_stage(
+                        ctx,
+                        step_key,
+                        JobStage.FAILED,
+                        "history_recovery_incomplete",
+                        {
+                            **block_ref,
+                            "history_item_id": inc_hid,
+                            "error": str(inc_err),
+                        },
+                    )
+                    raise PipelineExecutionError(
+                        f"History download failed for block {block.block_index} "
+                        f"(history_item_id={inc_hid}); refusing to re-bill synthesis: {inc_err}",
+                        status_code=503,
+                        code="history_recovery_incomplete",
+                        details={"block_index": block.block_index, "history_item_id": inc_hid},
+                    ) from inc_err
 
             # Enforce kill-switch and synthesizer availability BEFORE reserving any credits.
             if await asyncio.to_thread(self.container.ledger.is_kill_switch_active):

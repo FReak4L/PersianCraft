@@ -1386,33 +1386,8 @@ class StillOnnxMattingWorker:
         resolved_path, raw_bytes = self.validate_still_input(image_path, allowed_root=allowed_root)
         validated_output = _validate_target_output_path(output_path) if output_path else None
 
-        model_id = str(model_info["model_id"])
-        cached_hit = await asyncio.to_thread(
-            self._lookup_effective_cas_hit, raw_bytes, model_info, validated_output
-        )
-        if cached_hit is not None:
-            return cached_hit
-
-        async def _run_in_worker_thread_settled(
-            *,
-            admitted_ram_gib: float | None,
-            admitted_model: str | None = requested_model,
-        ) -> dict[str, Any]:
-            thread_future = asyncio.ensure_future(
-                asyncio.to_thread(
-                    self.matte_still,
-                    resolved_path,
-                    requested_model=admitted_model,
-                    allow_4gb_override=allow_4gb_override,
-                    allow_unrestricted_licenses=allow_unrestricted_licenses,
-                    available_ram_gib=admitted_ram_gib,
-                    bria_min_free_ram_gib=eff_min_ram,
-                    allowed_root=allowed_root,
-                    output_path=validated_output,
-                    _prevalidated_bytes=raw_bytes,
-                    _prevalidated_path=resolved_path,
-                )
-            )
+        async def _run_settled_thread(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            thread_future = asyncio.ensure_future(asyncio.to_thread(func, *args, **kwargs))
             try:
                 return await asyncio.shield(thread_future)
             except asyncio.CancelledError:
@@ -1424,6 +1399,32 @@ class StillOnnxMattingWorker:
                     except Exception:
                         break
                 raise
+
+        model_id = str(model_info["model_id"])
+        cached_hit = await _run_settled_thread(
+            self._lookup_effective_cas_hit, raw_bytes, model_info, validated_output
+        )
+        if cached_hit is not None:
+            return cached_hit
+
+        async def _run_in_worker_thread_settled(
+            *,
+            admitted_ram_gib: float | None,
+            admitted_model: str | None = requested_model,
+        ) -> dict[str, Any]:
+            return await _run_settled_thread(
+                self.matte_still,
+                resolved_path,
+                requested_model=admitted_model,
+                allow_4gb_override=allow_4gb_override,
+                allow_unrestricted_licenses=allow_unrestricted_licenses,
+                available_ram_gib=admitted_ram_gib,
+                bria_min_free_ram_gib=eff_min_ram,
+                allowed_root=allowed_root,
+                output_path=validated_output,
+                _prevalidated_bytes=raw_bytes,
+                _prevalidated_path=resolved_path,
+            )
 
         if governor is None:
             return await _run_in_worker_thread_settled(
@@ -1488,7 +1489,7 @@ class StillOnnxMattingWorker:
                 birefnet_allowed=birefnet_ok,
             )
             selected_model_id = str(selected_info["model_id"])
-            post_hit = await asyncio.to_thread(
+            post_hit = await _run_settled_thread(
                 self._lookup_effective_cas_hit,
                 raw_bytes,
                 selected_info,

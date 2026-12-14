@@ -1070,7 +1070,12 @@ class ElevenLabsRestVoiceProvider:
             return None
         bounded_page_size = max(1, min(1000, int(page_size)))
         bounded_max_pages = max(1, int(max_pages))
-        auth_headers = await self._build_auth_headers(api_key, client=client)
+        try:
+            auth_headers = await self._build_auth_headers(api_key, client=client)
+        except Exception as exc:
+            raise HistoryLookupIncompleteError(
+                f"ElevenLabs /v1/history authentication failed during recovery lookup: {exc}"
+            ) from exc
         base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         cleaned_voice = str(voice_id).strip() if voice_id and str(voice_id).strip() else ""
         headers = {**auth_headers, "Accept": "application/json"}
@@ -1078,6 +1083,7 @@ class ElevenLabsRestVoiceProvider:
         async def _scan_pages(http_client: httpx.AsyncClient) -> str | None:
             start_after: str | None = None
             seen_cursors: set[str] = set()
+            saw_matching_unresolved_row = False
             for _page_idx in range(bounded_max_pages):
                 params: dict[str, Any] = {"page_size": bounded_page_size}
                 if cleaned_voice:
@@ -1112,12 +1118,18 @@ class ElevenLabsRestVoiceProvider:
                         hist_id = str(entry.get("history_item_id") or "").strip()
                         if hist_id:
                             return hist_id
+                        saw_matching_unresolved_row = True
                 raw_has_more = body.get("has_more")
                 if not isinstance(raw_has_more, bool):
                     raise HistoryLookupIncompleteError(
                         "ElevenLabs /v1/history response missing boolean 'has_more' flag"
                     )
                 if not raw_has_more:
+                    if saw_matching_unresolved_row:
+                        raise HistoryLookupIncompleteError(
+                            f"ElevenLabs /v1/history matched request_id={cleaned_req!r} "
+                            "without a usable history_item_id"
+                        )
                     return None
                 next_cursor = str(body.get("last_history_item_id") or "").strip()
                 if not next_cursor and raw_history and isinstance(raw_history[-1], dict):
