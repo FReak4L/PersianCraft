@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import binascii
 import contextlib
+import errno
 import functools
 import hashlib
 import inspect
@@ -34,7 +35,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from persiancraft import __version__
-from persiancraft.compositor.graph import resolve_effective_spec
+from persiancraft.compositor.graph import resolve_effective_spec, resolve_safe_area_rect
 from persiancraft.compositor.scene_content import fill_scene_text_defaults
 from persiancraft.core.capsules import resolve_project_render_profile
 from persiancraft.core.cas import (
@@ -1715,6 +1716,118 @@ def _write_json_atomic(target_path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+_CONTACT_SHEET_META_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _contact_sheet_meta_path(sheet_path: Path) -> Path:
+    return sheet_path.with_name(f"{sheet_path.name}.meta.json")
+
+
+def _write_contact_sheet_digest_meta(
+    sheet_path: Path,
+    *,
+    project_id: str,
+    aspect_ratio: str | None,
+    project_spec_digest: str,
+    effective_composition_digest: str,
+    generated_at_utc: str,
+    overwrite: bool = True,
+) -> None:
+    """Atomically write the contact sheet's composition-digest sidecar next to ``sheet_path``."""
+    if sheet_path.is_symlink() or not sheet_path.is_file():
+        return
+    meta_path = _contact_sheet_meta_path(sheet_path)
+    if meta_path.is_symlink():
+        raise PipelineExecutionError(
+            f"Refusing symlink contact-sheet metadata target: {meta_path.name}",
+            status_code=400,
+            code="hero_contact_sheet_invalid",
+        )
+    if not overwrite and meta_path.is_file():
+        return
+    _write_json_atomic(
+        meta_path,
+        {
+            "schema_version": 1,
+            "project_id": project_id,
+            "aspect_ratio": aspect_ratio,
+            "project_spec_digest": project_spec_digest,
+            "effective_composition_digest": effective_composition_digest,
+            "generated_at_utc": generated_at_utc,
+        },
+    )
+
+
+def _read_json_file_nofollow_bounded(path: Path, *, max_bytes: int) -> dict[str, Any]:
+    """Read a regular JSON object file with O_NOFOLLOW and a strict byte limit."""
+    if path.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing symlink JSON metadata file", str(path))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Metadata target is not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError("Metadata file exceeds size limit")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            parsed = json.load(handle)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(parsed, dict):
+        raise ValueError("Metadata file is not a JSON object")
+    return parsed
+
+
+def _read_contact_sheet_digest_meta(sheet_path: Path) -> dict[str, Any] | None:
+    """Load recorded composition-digest metadata from a sheet's sidecar or sibling bundle.
+
+    Returns ``None`` only when no sidecar or sibling ``preview_bundle.json`` exists (preserving
+    backward compatibility for standalone mock sheet paths in tests). Fails closed with
+    ``hero_contact_sheet_stale`` if a sidecar exists as a symlink or is corrupted.
+    """
+    meta_path = _contact_sheet_meta_path(sheet_path)
+    if meta_path.is_symlink():
+        raise PipelineExecutionError(
+            "Contact sheet metadata sidecar is a symlink; generate a fresh hero contact sheet.",
+            status_code=409,
+            code="hero_contact_sheet_stale",
+        )
+    if meta_path.exists():
+        try:
+            return _read_json_file_nofollow_bounded(
+                meta_path, max_bytes=_CONTACT_SHEET_META_MAX_BYTES
+            )
+        except (OSError, ValueError) as exc:
+            raise PipelineExecutionError(
+                f"Contact sheet metadata sidecar is unreadable ({exc}); "
+                "generate a fresh hero contact sheet before approval.",
+                status_code=409,
+                code="hero_contact_sheet_stale",
+            ) from exc
+
+    bundle_candidates: list[Path] = [sheet_path.parent / "preview_bundle.json"]
+    if sheet_path.parent.name.startswith("attempt_"):
+        bundle_candidates.append(sheet_path.parent.parent / "preview_bundle.json")
+    for bundle_candidate in bundle_candidates:
+        if bundle_candidate.is_symlink() or not bundle_candidate.is_file():
+            continue
+        try:
+            bundle_data = _read_json_file_nofollow_bounded(
+                bundle_candidate, max_bytes=_CONTACT_SHEET_META_MAX_BYTES
+            )
+        except (OSError, ValueError):
+            continue
+        raw_comp = bundle_data.get("effective_composition_digest") or bundle_data.get(
+            "composition_digest"
+        )
+        if isinstance(raw_comp, str) and raw_comp.strip():
+            return bundle_data
+    return None
+
+
 def _partition_hybrid_beat_runs(
     timed_beats: Sequence[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -2133,6 +2246,7 @@ class _PreflightState:
     video_gen_credits_estimated: int = 0
     video_gen_plan_summary: dict[str, Any] | None = None
     allow_legacy_cas_regeneration: bool = False
+    campaign_eval_now: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass
@@ -5682,11 +5796,12 @@ class ModularPipelineRunner:
         raw_spec, brand_kit, ad_campaign = await asyncio.to_thread(
             self._load_raw_project_context, ctx.project_id
         )
+        campaign_eval_now = datetime.now(UTC)
         raw_spec_digest = _compute_hero_approval_digest(
             raw_spec,
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
-            now=datetime.now(UTC),
+            now=campaign_eval_now,
         )
         spec = resolve_effective_spec(raw_spec, brand_kit)
         spec = _apply_aspect_ratio_override(spec, ctx.opts.aspect_ratio)
@@ -5779,6 +5894,7 @@ class ModularPipelineRunner:
                     brand_kit=brand_kit,
                     ad_campaign=ad_campaign,
                     safe_zones_path=self.container.safe_zones_path(),
+                    now=campaign_eval_now,
                 )
                 raw_pf_layers = [layer.model_dump() for layer in vp_graph.layers]
                 if is_hybrid_spec:
@@ -5906,7 +6022,6 @@ class ModularPipelineRunner:
 
                 has_browser_only_overlay = False
                 has_required_custom_html = False
-                has_required_qr_promo = False
                 for layer in preflight_layers:
                     if not isinstance(layer, dict) or not bool(layer.get("enabled", True)):
                         continue
@@ -5931,18 +6046,28 @@ class ModularPipelineRunner:
                         )
                         has_hud_png_overlay = True
                     else:
+                        if cdp_ffmpeg._is_assetless_qr_promo_layer(layer):
+                            raise cdp_ffmpeg.VideoPlateRenderError(
+                                "Assetless qr_promo layer requires a pre-rendered QR PNG image "
+                                "asset (browser HUD does not encode scannable QR codes)",
+                                code="video_plate_invalid",
+                            )
                         is_br_ly, is_req_ly = cdp_ffmpeg._inspect_browser_only_overlays([layer])
                         if is_br_ly:
                             has_browser_only_overlay = True
                             if is_req_ly:
-                                if cdp_ffmpeg._is_assetless_qr_promo_layer(layer):
-                                    has_required_qr_promo = True
-                                else:
-                                    has_required_custom_html = True
+                                has_required_custom_html = True
 
                 req_norm = str(requested_hud_mode or "auto").strip().lower()
-                chrome_ok = cdp_ffmpeg.resolve_chrome_binary() is not None
                 if ctx.opts.execute_render:
+                    needs_chrome_probe = req_norm == "cdp_transparent" or (
+                        req_norm == "auto" and has_browser_only_overlay
+                    )
+                    chrome_ok = (
+                        cdp_ffmpeg.resolve_chrome_binary() is not None
+                        if needs_chrome_probe
+                        else False
+                    )
                     full_hud_mode = str(
                         cdp_ffmpeg.resolve_hud_mode(
                             req_norm,
@@ -5967,12 +6092,6 @@ class ModularPipelineRunner:
                         "Required custom_html overlay layer requires cdp_transparent "
                         "(Chromium/Chrome)",
                         code="video_plate_invalid",
-                    )
-                if has_required_qr_promo and full_hud_mode != "cdp_transparent":
-                    raise cdp_ffmpeg.VideoPlateRenderError(
-                        "Assetless qr_promo overlay layer requires cdp_transparent "
-                        "(Chromium/Chrome)",
-                        code="video_plate_hud_unavailable",
                     )
                 return full_hud_mode
 
@@ -6127,6 +6246,7 @@ class ModularPipelineRunner:
             ad_campaign=ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
             config_dir=self.container.settings.resolved_config_dir(),
+            now=campaign_eval_now,
             live_run=not ctx.opts.dry_run,
             enforce_commercial_licenses=not bool(self.container.settings.unrestricted_licenses),
         )
@@ -6177,6 +6297,7 @@ class ModularPipelineRunner:
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
+            now=campaign_eval_now,
         )
         preflight_render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
         preflight_ffmpeg_args: list[str] = await asyncio.to_thread(
@@ -6702,6 +6823,7 @@ class ModularPipelineRunner:
             video_gen_credits_estimated=vg_credits_estimated,
             video_gen_plan_summary=vg_plan_summary,
             allow_legacy_cas_regeneration=allow_legacy_cas_regeneration,
+            campaign_eval_now=campaign_eval_now,
         )
 
     async def _run_tts_phase(
@@ -7534,6 +7656,7 @@ class ModularPipelineRunner:
             brand_kit=preflight.brand_kit,
             ad_campaign=preflight.ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
+            now=preflight.campaign_eval_now,
         )
         await self._emit_hook(
             HookEvent.AFTER_COMPOSE_LAYERS,
@@ -8753,7 +8876,85 @@ class ModularPipelineRunner:
                     live_ad_campaign = AdCampaignSpec.model_validate_json(ad_row["spec_json"])
 
             approved_at = now_iso
-            approval_now = datetime.fromisoformat(now_iso)
+            approval_now = datetime.now(UTC)
+            if contact_sheet_path is not None:
+                sheet_meta = _read_contact_sheet_digest_meta(Path(contact_sheet_path))
+                if sheet_meta is not None:
+                    recorded_pid = sheet_meta.get("project_id")
+                    if (
+                        isinstance(recorded_pid, str)
+                        and recorded_pid.strip()
+                        and recorded_pid.strip() != project_id
+                    ):
+                        raise PipelineExecutionError(
+                            f"Contact sheet belongs to project '{recorded_pid}', not "
+                            f"'{project_id}'; generate a fresh hero contact sheet before approval.",
+                            status_code=409,
+                            code="hero_contact_sheet_stale",
+                            details={
+                                "project_id": project_id,
+                                "sheet_project_id": recorded_pid,
+                            },
+                        )
+                    from persiancraft.pipeline.preview_queue import (
+                        compute_live_effective_composition_digest,
+                        compute_project_revision_digest,
+                    )
+
+                    raw_sheet_ar = sheet_meta.get("aspect_ratio")
+                    if raw_sheet_ar is None and isinstance(sheet_meta.get("canvas"), Mapping):
+                        raw_sheet_ar = sheet_meta["canvas"].get("aspect_ratio")
+                    recorded_ar: Literal["9:16", "16:9", "1:1", "4:5"] | None = None
+                    if raw_sheet_ar == "9:16":
+                        recorded_ar = "9:16"
+                    elif raw_sheet_ar == "16:9":
+                        recorded_ar = "16:9"
+                    elif raw_sheet_ar == "1:1":
+                        recorded_ar = "1:1"
+                    elif raw_sheet_ar == "4:5":
+                        recorded_ar = "4:5"
+                    live_comp_digest = compute_live_effective_composition_digest(
+                        self.container,
+                        normalized_live_spec,
+                        brand_kit=live_brand_kit,
+                        ad_campaign=live_ad_campaign,
+                        aspect_ratio=recorded_ar,
+                        now=approval_now,
+                    )
+                    live_spec_digest = compute_project_revision_digest(normalized_live_spec)
+                    raw_recorded_comp = sheet_meta.get(
+                        "effective_composition_digest"
+                    ) or sheet_meta.get("composition_digest")
+                    raw_recorded_spec = sheet_meta.get("project_spec_digest") or sheet_meta.get(
+                        "spec_digest"
+                    )
+                    comp_matches = (
+                        isinstance(raw_recorded_comp, str)
+                        and raw_recorded_comp.strip() == live_comp_digest
+                    )
+                    spec_matches = (
+                        not isinstance(raw_recorded_spec, str)
+                        or not raw_recorded_spec.strip()
+                        or raw_recorded_spec.strip() == live_spec_digest
+                    )
+                    if not (comp_matches and spec_matches):
+                        raise PipelineExecutionError(
+                            "Hero contact sheet is stale for the current project, brand kit, "
+                            "ad campaign schedule, or render configuration; generate a fresh "
+                            "hero contact sheet before approval.",
+                            status_code=409,
+                            code="hero_contact_sheet_stale",
+                            details={
+                                "project_id": project_id,
+                                "expected_composition_digest": live_comp_digest,
+                                "sheet_composition_digest": (
+                                    raw_recorded_comp.strip()
+                                    if isinstance(raw_recorded_comp, str)
+                                    else None
+                                ),
+                            },
+                        )
+
             approval_digest = _compute_hero_approval_digest(
                 normalized_live_spec,
                 brand_kit=live_brand_kit,
@@ -8861,11 +9062,45 @@ class ModularPipelineRunner:
         jpeg_quality: int = 85,
         preview_dispatcher: Callable[..., Any] | None = None,
         timeout_seconds: float = 90.0,
+        expected_spec_digest: str | None = None,
+        expected_legacy_spec_digest: str | None = None,
     ) -> dict[str, Any]:
         """Render or dispatch zero-credit preview frames / contact sheet without invoking TTS."""
         raw_spec, brand_kit, ad_campaign = await asyncio.to_thread(
             self._load_raw_project_context, project_id
         )
+        from persiancraft.pipeline.preview_queue import (
+            compute_effective_composition_digest,
+            compute_legacy_project_revision_digest,
+            compute_project_revision_digest,
+        )
+
+        project_spec_digest = compute_project_revision_digest(raw_spec)
+        if expected_spec_digest is not None and project_spec_digest != expected_spec_digest:
+            raise PipelineExecutionError(
+                f"Project '{project_id}' spec revision changed before preview render executed.",
+                status_code=409,
+                code="preview_project_revision_mismatch",
+                details={
+                    "project_id": project_id,
+                    "expected_spec_digest": expected_spec_digest,
+                    "actual_spec_digest": project_spec_digest,
+                },
+            )
+        if expected_legacy_spec_digest is not None:
+            actual_legacy_digest = compute_legacy_project_revision_digest(raw_spec)
+            if actual_legacy_digest != expected_legacy_spec_digest:
+                raise PipelineExecutionError(
+                    f"Project '{project_id}' spec revision changed before preview render executed.",
+                    status_code=409,
+                    code="preview_project_revision_mismatch",
+                    details={
+                        "project_id": project_id,
+                        "expected_legacy_spec_digest": expected_legacy_spec_digest,
+                        "actual_legacy_spec_digest": actual_legacy_digest,
+                        "actual_spec_digest": project_spec_digest,
+                    },
+                )
         spec = resolve_effective_spec(raw_spec, brand_kit)
         effective_spec = _apply_aspect_ratio_override(spec, aspect_ratio)
         compile_now = datetime.now(UTC)
@@ -8894,12 +9129,9 @@ class ModularPipelineRunner:
             dry_run=True,
             audio_path=None,
         )
-        from persiancraft.pipeline.preview_queue import (
-            compute_effective_composition_digest,
-            compute_project_revision_digest,
+        resolved_safe_area = resolve_safe_area_rect(
+            effective_spec, safe_zones_path=self.container.safe_zones_path()
         )
-
-        project_spec_digest = compute_project_revision_digest(raw_spec)
         effective_composition_digest = compute_effective_composition_digest(
             raw_spec,
             brand_kit=brand_kit,
@@ -8907,6 +9139,7 @@ class ModularPipelineRunner:
             campaign_active=(ad_campaign is not None and ad_campaign.is_active_at(compile_now)),
             theme_pack=bundle_base.get("theme_pack"),
             render_profile=bundle_base.get("render_profile"),
+            safe_area=resolved_safe_area,
         )
         bundle_payload: dict[str, Any] = {
             **bundle_base,
@@ -9007,6 +9240,28 @@ class ModularPipelineRunner:
                     resolved_contact_sheet_path = str(raw_sheet_path)
                 else:
                     resolved_contact_sheet_path = images[-1]
+                dispatched_comp_digest = (
+                    str(dispatch_res["effective_composition_digest"]).strip()
+                    if isinstance(dispatch_res.get("effective_composition_digest"), str)
+                    and str(dispatch_res["effective_composition_digest"]).strip()
+                    else effective_composition_digest
+                )
+                dispatched_spec_digest = (
+                    str(dispatch_res["project_spec_digest"]).strip()
+                    if isinstance(dispatch_res.get("project_spec_digest"), str)
+                    and str(dispatch_res["project_spec_digest"]).strip()
+                    else project_spec_digest
+                )
+                await asyncio.to_thread(
+                    _write_contact_sheet_digest_meta,
+                    Path(resolved_contact_sheet_path),
+                    project_id=project_id,
+                    aspect_ratio=effective_spec.project_meta.aspect_ratio,
+                    project_spec_digest=dispatched_spec_digest,
+                    effective_composition_digest=dispatched_comp_digest,
+                    generated_at_utc=compile_now.isoformat(),
+                    overwrite=False,
+                )
 
             sheet_label = (
                 f"{contact_sheet[0]}x{contact_sheet[1]}"
@@ -9043,6 +9298,8 @@ class ModularPipelineRunner:
                     "width": effective_spec.project_meta.width,
                     "height": effective_spec.project_meta.height,
                     "bundle_path": str(bundle_path),
+                    "project_spec_digest": project_spec_digest,
+                    "effective_composition_digest": effective_composition_digest,
                     "images": images,
                     "contact_sheet_path": resolved_contact_sheet_path,
                     "elapsed_ms": dispatch_res.get("elapsed_ms"),
@@ -9107,6 +9364,17 @@ class ModularPipelineRunner:
                 resolved_contact_sheet_path = raw_sheet_path
             elif images:
                 resolved_contact_sheet_path = images[-1]
+            if resolved_contact_sheet_path is not None:
+                await asyncio.to_thread(
+                    _write_contact_sheet_digest_meta,
+                    Path(resolved_contact_sheet_path),
+                    project_id=project_id,
+                    aspect_ratio=effective_spec.project_meta.aspect_ratio,
+                    project_spec_digest=project_spec_digest,
+                    effective_composition_digest=effective_composition_digest,
+                    generated_at_utc=compile_now.isoformat(),
+                    overwrite=True,
+                )
 
         return redact_value(
             {
@@ -9116,6 +9384,8 @@ class ModularPipelineRunner:
                 "aspect_ratio": effective_spec.project_meta.aspect_ratio,
                 "width": effective_spec.project_meta.width,
                 "height": effective_spec.project_meta.height,
+                "project_spec_digest": project_spec_digest,
+                "effective_composition_digest": effective_composition_digest,
                 "images": images,
                 "contact_sheet_path": resolved_contact_sheet_path,
                 "elapsed_ms": res_dict.get("elapsed_ms"),

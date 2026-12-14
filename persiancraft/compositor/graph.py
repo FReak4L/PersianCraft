@@ -111,6 +111,29 @@ def load_safe_zones(config_path: Path | None = None) -> dict[str, RectPx]:
     return {name: rect.model_copy() for name, rect in cached.items()}
 
 
+def resolve_safe_area_rect(
+    spec: ProjectSpecV1,
+    *,
+    safe_zones_path: Path | None = None,
+) -> RectPx:
+    """Resolve and clamp the active safe-area rectangle for ``spec``'s canvas."""
+    safe_zones = load_safe_zones(safe_zones_path)
+    canvas_w = spec.project_meta.width
+    canvas_h = spec.project_meta.height
+    profile = spec.project_meta.safe_zone_profile
+    safe_area = safe_zones.get(profile, DEFAULT_SAFE_ZONES["universal"])
+    if safe_area.x2 > canvas_w or safe_area.y2 > canvas_h:
+        clamped_x = min(safe_area.x, max(0, canvas_w - 1))
+        clamped_y = min(safe_area.y, max(0, canvas_h - 1))
+        safe_area = RectPx(
+            x=clamped_x,
+            y=clamped_y,
+            width=max(1, min(safe_area.width, canvas_w - clamped_x)),
+            height=max(1, min(safe_area.height, canvas_h - clamped_y)),
+        )
+    return safe_area
+
+
 def resolve_layer_rect(
     layer: OverlayLayerSpec,
     canvas_w: int = 1080,
@@ -394,20 +417,10 @@ class CompositionGraphBuilder:
         now: datetime | None = None,
     ) -> CompositionGraphV1:
         """Compile 5 modular overlay sources into a CompositionGraphV1."""
-        safe_zones = load_safe_zones(safe_zones_path)
         canvas_w = spec.project_meta.width
         canvas_h = spec.project_meta.height
         profile = spec.project_meta.safe_zone_profile
-        safe_area = safe_zones.get(profile, DEFAULT_SAFE_ZONES["universal"])
-        if safe_area.x2 > canvas_w or safe_area.y2 > canvas_h:
-            clamped_x = min(safe_area.x, max(0, canvas_w - 1))
-            clamped_y = min(safe_area.y, max(0, canvas_h - 1))
-            safe_area = RectPx(
-                x=clamped_x,
-                y=clamped_y,
-                width=max(1, min(safe_area.width, canvas_w - clamped_x)),
-                height=max(1, min(safe_area.height, canvas_h - clamped_y)),
-            )
+        safe_area = resolve_safe_area_rect(spec, safe_zones_path=safe_zones_path)
         total_duration_ms = spec.total_target_duration_ms()
 
         merged: dict[str, tuple[OverlayLayerSpec, LayerSource]] = {}

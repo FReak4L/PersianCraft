@@ -7337,6 +7337,7 @@ async def test_pr48_r2_hybrid_caption_none_xfade_hud_png_once_and_preview_effect
 
 async def test_pr48_r3_pattern_b_xfade_caption_mode_none_suppresses_cdp_captions(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """PR #48 R3 (#7): Pattern B (xfade) honors caption_mode='none' on CDP sub-bundles
     even when global ASS is not emitted, while preserving non-caption overlays."""
@@ -7417,6 +7418,9 @@ async def test_pr48_r3_pattern_b_xfade_caption_mode_none_suppresses_cdp_captions
                 },
             ],
         }
+        from persiancraft.providers.render import cdp_ffmpeg
+
+        monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: None)
         res = runner._execute_hybrid_render(
             _SpyXfadePlugin(),
             bundle,

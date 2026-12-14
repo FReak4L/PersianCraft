@@ -1596,7 +1596,8 @@ async def test_pr48_fix_b_preview_queue_cwe61_large_bundle_digest_and_cancel(
         bundles_dir = container.settings.resolved_data_dir() / "previews" / "pr48_b"
         bundles_dir.mkdir(parents=True, exist_ok=True)
 
-        # 2. Security Major CWE-61 (Line 1265): output_path=None MUST validate derived symlink
+        # 2. Security Major CWE-61: explicit dir output_path MUST reject derived symlink
+        #    before rendering (while output_path=None isolates into an exclusive attempt dir).
         outside_file = tmp_path / "outside_secret.txt"
         outside_file.write_text("KEEP_ME", encoding="utf-8")
         sym_preview = bundles_dir / "preview.jpg"
@@ -1640,8 +1641,9 @@ async def test_pr48_fix_b_preview_queue_cwe61_large_bundle_digest_and_cancel(
                 "timeout_seconds": 10.0,
             },
         }
+        req_sym_dir = {**req_sym, "output_path": str(bundles_dir)}
         (queue_dir / "requests" / "pq_pr48_cwe61_01.json").write_text(
-            json.dumps(req_sym), encoding="utf-8"
+            json.dumps(req_sym_dir), encoding="utf-8"
         )
         assert await worker.process_once() is True
         assert render_called is False
@@ -2315,19 +2317,21 @@ async def test_pr48_r3_preview_queue_scene_type_routes_oserror_staging_and_attem
             )
         assert res_a1["ok"] is True and res_a2["ok"] is True and res_a3["ok"] is True
         assert len({p.resolve() for p in seen_outputs}) == 3
-        assert seen_outputs[0].parent.name == "attempt_att_one"
-        assert seen_outputs[1].parent.name == "attempt_att_two"
+        assert seen_outputs[0].parent.name.startswith("attempt_att_one_")
+        assert seen_outputs[1].parent.name.startswith("attempt_att_two_")
         assert seen_outputs[2].parent.name.startswith("attempt_")
-        assert seen_outputs[0].read_bytes() == b"attempt:attempt_att_one"
-        assert seen_outputs[1].read_bytes() == b"attempt:attempt_att_two"
+        assert seen_outputs[0].read_bytes() == f"attempt:{seen_outputs[0].parent.name}".encode()
+        assert seen_outputs[1].read_bytes() == f"attempt:{seen_outputs[1].parent.name}".encode()
 
-        # Symlink at attempt directory is rejected before rendering
+        # Reusing the same attempt_id still allocates a fresh exclusive attempt directory,
+        # and an unrelated sibling symlink inside bundle_path.parent must not block omission.
         outside_dir = tmp_path / "outside_attempt"
         outside_dir.mkdir()
-        sym_attempt_dir = bundles_dir / "attempt_evil_sym"
-        sym_attempt_dir.symlink_to(outside_dir)
-        with pytest.raises(PreviewQueueSecurityError) as exc_sym_att:
-            await worker._execute_prebuilt_bundle(
+        unrelated_sibling_sym = bundles_dir / "unrelated_sibling_sym"
+        unrelated_sibling_sym.symlink_to(outside_dir)
+        with monkeypatch.context() as mp:
+            mp.setattr(render_plugin, "execute_preview_frames", _record_preview)
+            res_a1_dup = await worker._execute_prebuilt_bundle(
                 "proj_r3_oserr",
                 stage_payload,
                 bundle_path=stage_bundle,
@@ -2338,10 +2342,319 @@ async def test_pr48_r3_preview_queue_scene_type_routes_oserror_staging_and_attem
                 frame_format="jpeg",
                 jpeg_quality=85,
                 timeout_seconds=10.0,
-                attempt_id="evil_sym",
+                attempt_id="att_one",
             )
-        assert exc_sym_att.value.code == "symlink_not_allowed"
-        sym_attempt_dir.unlink()
+        assert res_a1_dup["ok"] is True
+        assert len({p.resolve() for p in seen_outputs}) == 4
+        assert seen_outputs[3].parent != seen_outputs[0].parent
+        unrelated_sibling_sym.unlink()
+
+        # Real directory containing a symlinked preview.jpg pointing outside allowed roots
+        # MUST be rejected by concrete output validation before the renderer ever runs.
+        real_attempt_dir = bundles_dir / "real_attempt_with_sym_file"
+        real_attempt_dir.mkdir()
+        outside_target = outside_dir / "escape.jpg"
+        outside_target.write_bytes(b"SECRET")
+        (real_attempt_dir / "preview.jpg").symlink_to(outside_target)
+        with pytest.raises(PreviewQueueSecurityError) as exc_sym_file:
+            pq_mod._validate_preview_output_target(
+                real_attempt_dir / "preview.jpg",
+                worker._allowed_output_roots,
+                kind="frame",
+                preview_frames=[0],
+                contact_sheet=None,
+                frame_format="jpeg",
+            )
+        assert exc_sym_file.value.code == "symlink_not_allowed"
+        with pytest.raises(PreviewQueueSecurityError) as exc_sym_dir:
+            pq_mod._validate_preview_output_target(
+                real_attempt_dir,
+                worker._allowed_output_roots,
+                kind="frame",
+                preview_frames=[0],
+                contact_sheet=None,
+                frame_format="jpeg",
+            )
+        assert exc_sym_dir.value.code == "symlink_not_allowed"
+
+        render_calls_on_sym: list[Path] = []
+
+        def _forbid_render(_payload: dict[str, Any], out_p: Path, **_kw: Any) -> dict[str, Any]:
+            render_calls_on_sym.append(Path(out_p))
+            return {"images": [str(out_p)], "elapsed_ms": 1}
+
+        req_sym_out = {
+            "schema_version": 1,
+            "job_id": "pq_r4_sym_out_001",
+            "attempt_id": "att_sym_out",
+            "kind": "frame",
+            "project_id": "proj_r3_oserr",
+            "bundle_path": str(stage_bundle),
+            "output_path": str(real_attempt_dir),
+            "params": {
+                "preview_frames": [0],
+                "contact_sheet": None,
+                "frame_format": "jpeg",
+                "jpeg_quality": 85,
+                "aspect_ratio": "9:16",
+                "timeout_seconds": 10.0,
+            },
+        }
+        (queue_dir / "requests" / "pq_r4_sym_out_001.json").write_text(
+            json.dumps(req_sym_out), encoding="utf-8"
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(render_plugin, "execute_preview_frames", _forbid_render)
+            assert await worker.process_once() is True
+        assert render_calls_on_sym == []
+        resp_sym_out = json.loads(
+            (queue_dir / "responses" / "pq_r4_sym_out_001.json").read_text(encoding="utf-8")
+        )
+        assert resp_sym_out["ok"] is False
+        assert resp_sym_out["error"]["code"] == "symlink_not_allowed"
+    finally:
+        await container.aclose()
+
+
+async def test_pr48_r4_preview_queue_fallback_rev_safe_area_and_legacy_pinning(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #48 R4 (Outside-diff, Inline #1, Arch Minor):
+    1. Fallback generate_preview_frames validates expected_spec_digest before rendering
+       (mutating Rev A -> Rev B after unreadable bundle fails with 409, never returning Rev B
+       images labeled with Rev A spec_digest).
+    2. Editing safe_zones.json for the active profile invalidates prebuilt bundle reuse,
+       while editing an unrelated profile preserves reuse.
+    3. Legacy FileQueuePreviewDispatcher bundle_payload without project_spec_digest still
+       pins expected_legacy_spec_digest and rejects 409 on mid-flight project mutation."""
+    from persiancraft.core.db import serialize_project_spec_json
+    from persiancraft.core.domain import PluginKind
+    from persiancraft.pipeline import preview_queue as pq_mod
+
+    config_dir = tmp_path / "cfg"
+    config_dir.mkdir(parents=True)
+    safe_zones_file = config_dir / "safe_zones.json"
+    base_zones = {
+        "schema_version": "1.0",
+        "profiles": {
+            "universal": {"safe_area": {"x": 60, "y": 250, "width": 840, "height": 1120}},
+            "youtube_16x9": {"safe_area": {"x": 96, "y": 64, "width": 1728, "height": 860}},
+        },
+    }
+    safe_zones_file.write_text(json.dumps(base_zones), encoding="utf-8")
+
+    settings = _make_settings(tmp_path, split_render_worker=True).model_copy(
+        update={"config_dir": config_dir}
+    )
+    container = build_container(settings)
+    try:
+        spec_a = _seed_project(container, "proj_r4_pq")
+        digest_a = compute_project_revision_digest(spec_a)
+        comp_digest_a = pq_mod.compute_live_effective_composition_digest(container, spec_a)
+        queue_dir = container.settings.resolved_data_dir() / "preview_queue"
+        worker = PreviewQueueWorker(container, queue_dir=queue_dir)
+        bundles_dir = container.settings.resolved_data_dir() / "previews"
+        bundles_dir.mkdir(parents=True, exist_ok=True)
+
+        # 1. Safe-area rect digest invalidation: unrelated profile edit keeps reuse;
+        #    active universal profile edit invalidates reuse and forces rebuild.
+        sa_bundle = bundles_dir / "sa_bundle.json"
+        sa_bundle.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_r4_pq",
+                    "project_spec_digest": digest_a,
+                    "effective_composition_digest": comp_digest_a,
+                    "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        prebuilt_hits: list[str] = []
+        rebuild_hits: list[str] = []
+
+        async def _spy_prebuilt(
+            project_id: str, _payload: dict[str, Any], **_kw: Any
+        ) -> dict[str, Any]:
+            prebuilt_hits.append(project_id)
+            return {"ok": True, "images": [str(bundles_dir / "reused.jpg")]}
+
+        async def _spy_rebuild(project_id: str, **_kw: Any) -> dict[str, Any]:
+            rebuild_hits.append(project_id)
+            return {"ok": True, "images": [str(bundles_dir / "rebuilt.jpg")]}
+
+        def _drop_sa_req(job_id: str) -> None:
+            (queue_dir / "requests" / f"{job_id}.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "job_id": job_id,
+                        "attempt_id": f"att_{job_id}",
+                        "kind": "frame",
+                        "project_id": "proj_r4_pq",
+                        "bundle_path": str(sa_bundle),
+                        "output_path": None,
+                        "expected_spec_digest": digest_a,
+                        "params": {
+                            "preview_frames": [0],
+                            "contact_sheet": None,
+                            "frame_format": "jpeg",
+                            "jpeg_quality": 85,
+                            "aspect_ratio": "9:16",
+                            "timeout_seconds": 10.0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(worker, "_execute_prebuilt_bundle", _spy_prebuilt)
+            mp.setattr(worker._runner, "generate_preview_frames", _spy_rebuild)
+
+            # Edit unrelated 16:9 profile -> 9:16 universal safe_area unchanged -> REUSED!
+            unrelated_zones = json.loads(json.dumps(base_zones))
+            unrelated_zones["profiles"]["youtube_16x9"]["safe_area"]["x"] = 120
+            safe_zones_file.write_text(json.dumps(unrelated_zones), encoding="utf-8")
+            _drop_sa_req("pq_r4_sa_unrel_01")
+            assert await worker.process_once() is True
+            assert len(prebuilt_hits) == 1 and len(rebuild_hits) == 0
+
+            # Edit active universal profile -> safe_area changed -> REBUILT!
+            active_zones = json.loads(json.dumps(base_zones))
+            active_zones["profiles"]["universal"]["safe_area"]["y"] = 300
+            safe_zones_file.write_text(json.dumps(active_zones), encoding="utf-8")
+            _drop_sa_req("pq_r4_sa_active_1")
+            assert await worker.process_once() is True
+            assert len(prebuilt_hits) == 1 and len(rebuild_hits) == 1
+
+        # Restore safe_zones.json
+        safe_zones_file.write_text(json.dumps(base_zones), encoding="utf-8")
+
+        # 2. Outside-diff fallback race: prebuilt bundle raises OSError AND concurrent update
+        #    mutates project Rev A -> Rev B before fallback generate_preview_frames runs ->
+        #    MUST fail with 409 preview_project_revision_mismatch without invoking render plugin!
+        race_bundle = bundles_dir / "race_bundle.json"
+        race_bundle.write_text("{}", encoding="utf-8")
+        spec_b = spec_a.model_copy(deep=True)
+        spec_b.beats[0].display_text = "نسخه جدید همزمان در حین خطای باندل"
+
+        real_read_nofollow = pq_mod._read_json_nofollow
+        fallback_render_calls: list[Path] = []
+
+        def _mutate_and_fail_bundle(path: Path) -> dict[str, Any]:
+            if path.resolve() == race_bundle.resolve():
+                container.db.upsert_project(
+                    project_id=spec_b.project_meta.id,
+                    title=spec_b.project_meta.title,
+                    status=spec_b.project_meta.status.value,
+                    spec_json=serialize_project_spec_json(spec_b),
+                    brand_kit_id=None,
+                    ad_campaign_id=None,
+                )
+                raise PermissionError("EACCES mid-flight bundle read")
+            return real_read_nofollow(path)
+
+        def _spy_render_plugin(_payload: dict[str, Any], out_p: Path, **_kw: Any) -> dict[str, Any]:
+            fallback_render_calls.append(Path(out_p))
+            return {"images": [str(out_p)], "elapsed_ms": 1}
+
+        (queue_dir / "requests" / "pq_r4_race_fb_001.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": 1,
+                    "job_id": "pq_r4_race_fb_001",
+                    "attempt_id": "att_race_fb",
+                    "kind": "frame",
+                    "project_id": "proj_r4_pq",
+                    "bundle_path": str(race_bundle),
+                    "output_path": None,
+                    "expected_spec_digest": digest_a,
+                    "params": {
+                        "preview_frames": [0],
+                        "contact_sheet": None,
+                        "frame_format": "jpeg",
+                        "jpeg_quality": 85,
+                        "aspect_ratio": "9:16",
+                        "timeout_seconds": 10.0,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        render_plugin = container.registry.resolve(PluginKind.RENDER)
+        with monkeypatch.context() as mp:
+            mp.setattr(pq_mod, "_read_json_nofollow", _mutate_and_fail_bundle)
+            mp.setattr(render_plugin, "execute_preview_frames", _spy_render_plugin)
+            assert await worker.process_once() is True
+        assert fallback_render_calls == []
+        resp_race = json.loads(
+            (queue_dir / "responses" / "pq_r4_race_fb_001.json").read_text(encoding="utf-8")
+        )
+        assert resp_race["ok"] is False
+        assert resp_race["error"]["status_code"] == 409
+        assert resp_race["error"]["code"] == "preview_project_revision_mismatch"
+        assert resp_race["spec_digest"] == compute_project_revision_digest(spec_b)
+
+        # 3. Legacy bundle dispatch pinning: FileQueuePreviewDispatcher given a legacy bundle
+        #    (beats + canvas.fps, NO project_spec_digest) still pins expected_legacy_spec_digest
+        #    and returns 409 if the project mutates before the worker executes!
+        dispatcher = FileQueuePreviewDispatcher(
+            queue_dir=queue_dir, timeout_seconds=5.0, poll_interval_seconds=0.02
+        )
+        legacy_bundle_payload = {
+            "project_id": spec_b.project_meta.id,
+            "lang": spec_b.project_meta.lang,
+            "style_pack_id": spec_b.project_meta.style_pack_id,
+            "typography_pack_id": spec_b.project_meta.typography_pack_id,
+            "canvas": {"width": 1080, "height": 1920, "fps": int(spec_b.project_meta.fps)},
+            "beats": [
+                {
+                    "id": b.id,
+                    "index": b.index,
+                    "is_hook": b.is_hook,
+                    "display_text": b.display_text,
+                    "tts_text": b.tts_text,
+                    "target_duration_ms": b.target_duration_ms,
+                    "visual_mode": b.visual_mode,
+                    "scene_type": b.scene_type,
+                }
+                for b in spec_b.beats
+            ],
+        }
+        dispatch_task = asyncio.create_task(
+            dispatcher(
+                bundle_payload=legacy_bundle_payload,
+                preview_frames=[0],
+                job_id="pq_r4_legacy_pin1",
+            )
+        )
+        req_file = queue_dir / "requests" / "pq_r4_legacy_pin1.json"
+        for _ in range(100):
+            if req_file.is_file():
+                break
+            await asyncio.sleep(0.01)
+        assert req_file.is_file()
+        enqueued_legacy = json.loads(req_file.read_text(encoding="utf-8"))
+        assert "expected_legacy_spec_digest" in enqueued_legacy
+
+        # Mutate project to Rev C before worker runs -> MUST fail 409!
+        spec_c = spec_b.model_copy(deep=True)
+        spec_c.beats[0].display_text = "تغییر پس از ارسال باندل قدیمی"
+        container.db.upsert_project(
+            project_id=spec_c.project_meta.id,
+            title=spec_c.project_meta.title,
+            status=spec_c.project_meta.status.value,
+            spec_json=serialize_project_spec_json(spec_c),
+            brand_kit_id=None,
+            ad_campaign_id=None,
+        )
+        assert await worker.process_once() is True
+        with pytest.raises(PreviewQueueError) as exc_legacy:
+            await dispatch_task
+        assert exc_legacy.value.status_code == 409
+        assert exc_legacy.value.code == "preview_project_revision_mismatch"
     finally:
         await container.aclose()
 

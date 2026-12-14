@@ -28,7 +28,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any
 
-from persiancraft.compositor.graph import resolve_effective_spec
+from persiancraft.compositor.graph import resolve_effective_spec, resolve_safe_area_rect
 from persiancraft.core.capsules import resolve_project_render_profile
 from persiancraft.core.container import (
     MissingProjectReferenceError,
@@ -42,6 +42,7 @@ from persiancraft.core.domain import (
     BrandKitSpec,
     PluginKind,
     ProjectSpecV1,
+    RectPx,
     validate_stored_project_json,
 )
 from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernorError
@@ -55,6 +56,7 @@ from persiancraft.pipeline.runner import (
     _HERO_APPROVAL_EXTENSION_KEYS,
     ModularPipelineRunner,
     PipelineExecutionError,
+    _apply_aspect_ratio_override,
     _normalize_order_sensitive_for_digest,
     _run_in_thread_held_until_settled,
 )
@@ -422,6 +424,15 @@ def _validate_preview_output_target(
             "preview_000.png",
             f"{concrete_target.stem}_preview{default_ext}",
         }
+        if is_sheet:
+            derived_names.update(
+                {
+                    f"{default_name}.meta.json",
+                    "contact_sheet.jpg.meta.json",
+                    "contact_sheet.jpeg.meta.json",
+                    "contact_sheet.png.meta.json",
+                }
+            )
         for derived in derive_preview_output_paths(
             concrete_target,
             preview_frames=preview_frames,
@@ -472,6 +483,11 @@ def _validate_preview_output_target(
             f"preview_000{default_ext}",
         ):
             derived_paths.append(target_dir / candidate_name)
+    if is_sheet:
+        derived_paths.append(validated_output.with_name(f"{validated_output.name}.meta.json"))
+        if validated_output.suffix != effective_ext:
+            derived_paths.append(target_dir / f"{stem}{effective_ext}.meta.json")
+        derived_paths.append(target_dir / f"contact_sheet{default_ext}.meta.json")
 
     seen_derived: set[Path] = set()
     for derived_path in derived_paths:
@@ -584,6 +600,94 @@ def compute_bundle_revision_digest(bundle_payload: dict[str, Any]) -> str | None
     return None
 
 
+def compute_legacy_project_revision_digest(spec: ProjectSpecV1) -> str:
+    """Compute the pre-Wave-5 legacy revision digest for backwards-compatible queue pinning."""
+    spec = normalize_project_references(spec)
+    beats_projection = [
+        {
+            "id": str(beat.id),
+            "index": int(beat.index),
+            "is_hook": bool(beat.is_hook),
+            "display_text": str(beat.display_text),
+            "tts_text": str(beat.tts_text),
+            "target_duration_ms": int(beat.target_duration_ms),
+            "visual_mode": _enum_str(beat.visual_mode),
+            "scene_type": str(beat.scene_type).strip(),
+        }
+        for beat in spec.beats
+    ]
+    return _canonical_sha256(
+        {
+            "project_id": str(spec.project_meta.id),
+            "lang": str(spec.project_meta.lang),
+            "style_pack_id": str(spec.project_meta.style_pack_id),
+            "typography_pack_id": str(spec.project_meta.typography_pack_id),
+            "fps": int(spec.project_meta.fps),
+            "beats": beats_projection,
+        }
+    )
+
+
+def compute_legacy_bundle_revision_digest(bundle_payload: Mapping[str, Any]) -> str | None:
+    """Compute the legacy revision digest from a digest-less bundle carrying beats/canvas metadata.
+
+    Returns ``None`` for minimal synthetic payloads that omit beats or canvas FPS metadata.
+    """
+    project_id = bundle_payload.get("project_id")
+    raw_beats = bundle_payload.get("beats")
+    raw_canvas = bundle_payload.get("canvas")
+    if (
+        not isinstance(project_id, str)
+        or not isinstance(raw_beats, list)
+        or not isinstance(raw_canvas, dict)
+        or "fps" not in raw_canvas
+    ):
+        return None
+
+    fps_raw = raw_canvas.get("fps")
+    if isinstance(fps_raw, bool) or not isinstance(fps_raw, int):
+        return None
+
+    beats_projection: list[dict[str, Any]] = []
+    for raw_beat in raw_beats:
+        if not isinstance(raw_beat, dict):
+            return None
+        beat_id = raw_beat.get("id")
+        beat_index = raw_beat.get("index")
+        target_ms = raw_beat.get("target_duration_ms")
+        if (
+            not isinstance(beat_id, str)
+            or isinstance(beat_index, bool)
+            or not isinstance(beat_index, int)
+            or isinstance(target_ms, bool)
+            or not isinstance(target_ms, int)
+        ):
+            return None
+        beats_projection.append(
+            {
+                "id": beat_id,
+                "index": beat_index,
+                "is_hook": bool(raw_beat.get("is_hook", False)),
+                "display_text": str(raw_beat.get("display_text", "")),
+                "tts_text": str(raw_beat.get("tts_text", "")),
+                "target_duration_ms": target_ms,
+                "visual_mode": _enum_str(raw_beat.get("visual_mode", "")),
+                "scene_type": str(raw_beat.get("scene_type", "")).strip(),
+            }
+        )
+
+    return _canonical_sha256(
+        {
+            "project_id": project_id,
+            "lang": str(bundle_payload.get("lang", "")),
+            "style_pack_id": str(bundle_payload.get("style_pack_id", "")),
+            "typography_pack_id": str(bundle_payload.get("typography_pack_id", "")),
+            "fps": fps_raw,
+            "beats": beats_projection,
+        }
+    )
+
+
 def compute_effective_composition_digest(
     spec: ProjectSpecV1,
     *,
@@ -592,14 +696,17 @@ def compute_effective_composition_digest(
     campaign_active: bool | None = None,
     theme_pack: Mapping[str, Any] | None = None,
     render_profile: RenderProfileSpec | Mapping[str, Any] | None = None,
+    safe_area: RectPx | Mapping[str, Any] | None = None,
+    safe_zones_path: Path | None = None,
     now: datetime | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 digest of the effective resolved preview composition.
 
     Incorporates the normalized project spec, live resolved ``BrandKit``, live resolved
     ``AdCampaign`` (including its schedule window and active status at ``now``), resolved
-    ``theme_pack``, and resolved ``render_profile`` so in-place edits or campaign start/expiry
-    transitions invalidate prebuilt bundle reuse cleanly.
+    ``theme_pack``, resolved ``render_profile``, and clamped effective ``safe_area`` rectangle
+    so in-place edits, safe-zone updates, or campaign start/expiry transitions invalidate
+    prebuilt bundle reuse cleanly.
     """
     normalized = normalize_project_references(spec)
     spec_digest = compute_project_revision_digest(normalized)
@@ -618,6 +725,15 @@ def compute_effective_composition_digest(
     else:
         rp_payload = None
     tp_payload = dict(theme_pack) if isinstance(theme_pack, Mapping) else None
+    sa_payload: dict[str, Any]
+    if isinstance(safe_area, RectPx):
+        sa_payload = safe_area.model_dump(mode="json")
+    elif isinstance(safe_area, Mapping):
+        sa_payload = dict(safe_area)
+    else:
+        sa_payload = resolve_safe_area_rect(
+            normalized, safe_zones_path=safe_zones_path
+        ).model_dump(mode="json")
     return _canonical_sha256(
         {
             "schema_version": 1,
@@ -627,6 +743,7 @@ def compute_effective_composition_digest(
             "ad_campaign_active": eff_campaign_active,
             "theme_pack": tp_payload,
             "render_profile": rp_payload,
+            "safe_area": sa_payload,
         }
     )
 
@@ -640,11 +757,15 @@ def compute_live_effective_composition_digest(
     campaign_active: bool | None = None,
     theme_pack: Mapping[str, Any] | None = None,
     render_profile: RenderProfileSpec | Mapping[str, Any] | None = None,
+    safe_area: RectPx | Mapping[str, Any] | None = None,
+    aspect_ratio: AspectRatio | None = None,
     now: datetime | None = None,
 ) -> str:
-    """Resolve theme_pack/render_profile identically to runner and compute effective digest."""
+    """Resolve theme_pack/render_profile/safe_area identically to runner and compute digest."""
     normalized = normalize_project_references(spec)
     effective_spec = resolve_effective_spec(normalized, brand_kit)
+    if aspect_ratio is not None:
+        effective_spec = _apply_aspect_ratio_override(effective_spec, aspect_ratio)
     config_dir = container.settings.resolved_config_dir()
     resolved_theme_pack: Mapping[str, Any]
     if isinstance(theme_pack, Mapping):
@@ -666,6 +787,13 @@ def compute_live_effective_composition_digest(
             theme_pack=resolved_theme_pack,
             config_dir=config_dir,
         )
+    resolved_safe_area = (
+        safe_area
+        if safe_area is not None
+        else resolve_safe_area_rect(
+            effective_spec, safe_zones_path=container.safe_zones_path()
+        )
+    )
     return compute_effective_composition_digest(
         normalized,
         brand_kit=brand_kit,
@@ -673,6 +801,7 @@ def compute_live_effective_composition_digest(
         campaign_active=campaign_active,
         theme_pack=resolved_theme_pack,
         render_profile=resolved_render_profile,
+        safe_area=resolved_safe_area,
         now=now,
     )
 
@@ -943,6 +1072,11 @@ class FileQueuePreviewDispatcher:
             if isinstance(expected_spec_digest, str) and expected_spec_digest.strip()
             else compute_bundle_revision_digest(bundle_payload)
         )
+        resolved_legacy_spec_digest = (
+            None
+            if resolved_spec_digest is not None
+            else compute_legacy_bundle_revision_digest(bundle_payload)
+        )
         resolved_comp_digest = (
             expected_composition_digest.strip()
             if isinstance(expected_composition_digest, str) and expected_composition_digest.strip()
@@ -983,6 +1117,8 @@ class FileQueuePreviewDispatcher:
         }
         if resolved_spec_digest is not None:
             request_payload["expected_spec_digest"] = resolved_spec_digest
+        elif resolved_legacy_spec_digest is not None:
+            request_payload["expected_legacy_spec_digest"] = resolved_legacy_spec_digest
         if resolved_comp_digest is not None:
             request_payload["expected_composition_digest"] = resolved_comp_digest
 
@@ -1300,6 +1436,20 @@ class PreviewQueueWorker:
                 )
             expected_spec_digest = raw_expected_digest.strip()
 
+        raw_expected_legacy_digest = req_data.get("expected_legacy_spec_digest")
+        expected_legacy_spec_digest: str | None = None
+        if raw_expected_legacy_digest is not None:
+            if (
+                not isinstance(raw_expected_legacy_digest, str)
+                or not raw_expected_legacy_digest.strip()
+            ):
+                raise PreviewQueueError(
+                    "expected_legacy_spec_digest must be a non-empty string when provided.",
+                    status_code=400,
+                    code="invalid_preview_options",
+                )
+            expected_legacy_spec_digest = raw_expected_legacy_digest.strip()
+
         raw_expected_comp_digest = req_data.get("expected_composition_digest")
         expected_composition_digest: str | None = None
         if raw_expected_comp_digest is not None:
@@ -1319,7 +1469,11 @@ class PreviewQueueWorker:
         current_composition_digest: str | None = None
         project_row = await asyncio.to_thread(self._local_container.db.get_project, project_id)
         if project_row is None:
-            if expected_spec_digest is not None or expected_composition_digest is not None:
+            if (
+                expected_spec_digest is not None
+                or expected_legacy_spec_digest is not None
+                or expected_composition_digest is not None
+            ):
                 raise ProjectNotFoundError(project_id)
         else:
             current_spec = normalize_project_references(
@@ -1338,6 +1492,21 @@ class PreviewQueueWorker:
                         "actual_spec_digest": current_spec_digest,
                     },
                 )
+            if expected_legacy_spec_digest is not None:
+                current_legacy_digest = compute_legacy_project_revision_digest(current_spec)
+                if current_legacy_digest != expected_legacy_spec_digest:
+                    raise PreviewQueueError(
+                        f"Project '{project_id}' spec revision changed before preview worker "
+                        "executed the queued request.",
+                        status_code=409,
+                        code="preview_project_revision_mismatch",
+                        details={
+                            "project_id": project_id,
+                            "expected_legacy_spec_digest": expected_legacy_spec_digest,
+                            "actual_legacy_spec_digest": current_legacy_digest,
+                            "actual_spec_digest": current_spec_digest,
+                        },
+                    )
 
             def _resolve_live_comp_digest(live_spec: ProjectSpecV1) -> str | None:
                 bk_obj: BrandKitSpec | None = None
@@ -1363,6 +1532,7 @@ class PreviewQueueWorker:
                     live_spec,
                     brand_kit=bk_obj,
                     ad_campaign=ad_obj,
+                    aspect_ratio=aspect_ratio,
                     now=datetime.now(UTC),
                 )
 
@@ -1444,7 +1614,8 @@ class PreviewQueueWorker:
                         )
                         return result, current_spec_digest
 
-        result = await self._runner.generate_preview_frames(
+        result = await _call_with_supported_kwargs(
+            self._runner.generate_preview_frames,
             project_id,
             preview_frames=preview_frames,
             contact_sheet=contact_sheet,
@@ -1453,8 +1624,31 @@ class PreviewQueueWorker:
             frame_format=frame_format,
             jpeg_quality=raw_quality,
             timeout_seconds=timeout_seconds,
+            expected_spec_digest=expected_spec_digest,
+            expected_legacy_spec_digest=expected_legacy_spec_digest,
         )
-        return result, current_spec_digest
+        rendered_spec_digest: str | None = current_spec_digest
+        if isinstance(result, dict):
+            raw_res_digest = result.get("project_spec_digest")
+            if isinstance(raw_res_digest, str) and raw_res_digest.strip():
+                rendered_spec_digest = raw_res_digest.strip()
+        if (
+            expected_spec_digest is not None
+            and rendered_spec_digest is not None
+            and rendered_spec_digest != expected_spec_digest
+        ):
+            raise PreviewQueueError(
+                f"Project '{project_id}' spec revision changed before fallback preview render "
+                "completed.",
+                status_code=409,
+                code="preview_project_revision_mismatch",
+                details={
+                    "project_id": project_id,
+                    "expected_spec_digest": expected_spec_digest,
+                    "actual_spec_digest": rendered_spec_digest,
+                },
+            )
+        return result, rendered_spec_digest
 
     async def _execute_prebuilt_bundle(
         self,
@@ -1490,22 +1684,31 @@ class PreviewQueueWorker:
                 else f"preview{default_ext}"
             )
             derived_kind = "contact_sheet" if contact_sheet is not None else "frame"
-            # Validate parent dir first so symlinked artifacts in bundle_path.parent are rejected.
-            _validate_preview_output_target(
-                bundle_path.parent,
-                self._allowed_output_roots,
-                kind=derived_kind,
-                preview_frames=preview_frames,
-                contact_sheet=contact_sheet,
-                frame_format=frame_format,
+            # Verify containment of bundle_path.parent without scanning unrelated sibling entries
+            # (symlink & derived-output checks apply strictly to our exclusive attempt directory).
+            validated_parent = _validate_contained_path(
+                bundle_path.parent, self._allowed_output_roots
             )
             raw_aid = (
-                re.sub(r"[^A-Za-z0-9_-]", "", attempt_id.strip())[:48]
+                re.sub(r"[^A-Za-z0-9_-]", "", attempt_id.strip())[:32]
                 if isinstance(attempt_id, str)
                 else ""
             )
-            safe_attempt_id = raw_aid or uuid.uuid4().hex[:16]
-            attempt_dir = bundle_path.parent / f"attempt_{safe_attempt_id}"
+            safe_attempt = raw_aid or uuid.uuid4().hex[:12]
+            attempt_dir: Path | None = None
+            for _ in range(8):
+                candidate_dir = validated_parent / f"attempt_{safe_attempt}_{secrets.token_hex(6)}"
+                try:
+                    await asyncio.to_thread(candidate_dir.mkdir, mode=0o750, exist_ok=False)
+                    attempt_dir = candidate_dir
+                    break
+                except FileExistsError:
+                    continue
+            if attempt_dir is None:
+                raise PreviewQueueSecurityError(
+                    "Failed to allocate exclusive preview attempt directory.",
+                    code="invalid_preview_path",
+                )
             target_output = _validate_preview_output_target(
                 attempt_dir / default_name,
                 self._allowed_output_roots,
@@ -1514,7 +1717,6 @@ class PreviewQueueWorker:
                 contact_sheet=contact_sheet,
                 frame_format=frame_format,
             )
-            await asyncio.to_thread(target_output.parent.mkdir, exist_ok=True)
         else:
             target_output = output_path
 
@@ -1575,20 +1777,46 @@ class PreviewQueueWorker:
 
         raw_canvas_out = bundle_payload.get("canvas")
         canvas_obj: dict[str, Any] = raw_canvas_out if isinstance(raw_canvas_out, dict) else {}
-        return redact_value(
-            {
-                "ok": True,
-                "mode": "rendered",
-                "project_id": project_id,
-                "aspect_ratio": aspect_ratio or canvas_obj.get("aspect_ratio"),
-                "width": canvas_obj.get("width"),
-                "height": canvas_obj.get("height"),
-                "images": images,
-                "contact_sheet_path": resolved_contact_sheet_path,
-                "elapsed_ms": res_dict.get("elapsed_ms"),
-                "credits_spent": 0,
-            }
-        )
+        bundle_spec_digest = compute_bundle_revision_digest(bundle_payload)
+        bundle_comp_digest = compute_bundle_composition_digest(bundle_payload)
+        resolved_ar = aspect_ratio or canvas_obj.get("aspect_ratio")
+        if (
+            contact_sheet is not None
+            and resolved_contact_sheet_path is not None
+            and bundle_comp_digest is not None
+        ):
+            sheet_p = Path(resolved_contact_sheet_path)
+            if not sheet_p.is_symlink() and sheet_p.is_file():
+                meta_p = sheet_p.with_name(f"{sheet_p.name}.meta.json")
+                await _run_in_thread_held_until_settled(
+                    _write_json_atomic_secure,
+                    meta_p,
+                    {
+                        "schema_version": 1,
+                        "project_id": project_id,
+                        "aspect_ratio": resolved_ar,
+                        "project_spec_digest": bundle_spec_digest,
+                        "effective_composition_digest": bundle_comp_digest,
+                        "generated_at_utc": datetime.now(UTC).isoformat(),
+                    },
+                )
+        out_payload: dict[str, Any] = {
+            "ok": True,
+            "mode": "rendered",
+            "project_id": project_id,
+            "aspect_ratio": resolved_ar,
+            "width": canvas_obj.get("width"),
+            "height": canvas_obj.get("height"),
+            "images": images,
+            "contact_sheet_path": resolved_contact_sheet_path,
+            "elapsed_ms": res_dict.get("elapsed_ms"),
+            "credits_spent": 0,
+        }
+        if bundle_spec_digest is not None:
+            out_payload["project_spec_digest"] = bundle_spec_digest
+        if bundle_comp_digest is not None:
+            out_payload["effective_composition_digest"] = bundle_comp_digest
+        return redact_value(out_payload)
 
     @staticmethod
     def _exception_to_error_payload(exc: Exception) -> dict[str, Any]:

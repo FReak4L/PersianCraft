@@ -1111,3 +1111,159 @@ async def test_pr48_r3_hero_approval_digest_presence_routes_and_live_brand_ad(
         assert len(ok_calls) == 1
     finally:
         await container.aclose()
+
+
+async def test_pr48_r4_campaign_eval_now_consistency_and_stale_contact_sheet_rejection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #48 R4 (#4 & #5):
+    - #5: approve_hero() rejects a contact sheet with 409 hero_contact_sheet_stale when an
+      AdCampaign becomes active after generate_hero_contact_sheet() ran.
+    - #4: runner.run() carries one campaign_eval_now from preflight through approval check,
+      linting, and final composition so a campaign cannot flip inactive->active mid-TTS."""
+    from datetime import UTC, datetime, timedelta
+
+    from persiancraft.core.db import serialize_project_spec_json
+    from persiancraft.core.domain import AdCampaignSpec, PluginKind
+    from persiancraft.pipeline import runner as runner_mod
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        t0 = datetime(2026, 12, 14, 12, 0, 0, tzinfo=UTC)
+        clock = [t0]
+
+        class _ControllableDatetime(datetime):
+            @classmethod
+            def now(cls, tz: Any = None) -> datetime:
+                return clock[0]
+
+        ad_future = AdCampaignSpec(
+            id="ad_r4_window",
+            name="Future Campaign R4",
+            sponsor_name="حامی زمان‌بندی",
+            enabled=True,
+            starts_at=t0 + timedelta(hours=1),
+            ends_at=t0 + timedelta(hours=5),
+        )
+        container.db.upsert_ad_campaign(
+            ad_future.id,
+            ad_future.name,
+            ad_future.sponsor_name,
+            ad_future.enabled,
+            ad_future.model_dump_json(),
+        )
+
+        spec = _seed_project(
+            container,
+            project_id="proj_r4_campaign_gate",
+            extensions={"require_hero_approval": True},
+        )
+        spec_linked = spec.model_copy(
+            update={
+                "project_meta": spec.project_meta.model_copy(
+                    update={"ad_campaign_id": ad_future.id}
+                )
+            }
+        )
+        container.db.upsert_project(
+            project_id=spec_linked.project_meta.id,
+            title=spec_linked.project_meta.title,
+            status=spec_linked.project_meta.status.value,
+            spec_json=serialize_project_spec_json(spec_linked),
+            brand_kit_id=None,
+            ad_campaign_id=ad_future.id,
+        )
+
+        runner = ModularPipelineRunner(container)
+        render_plugin = container.registry.resolve(PluginKind.RENDER)
+
+        def _fake_sheet(_bundle: dict[str, Any], out_path: Path, **_kw: Any) -> dict[str, Any]:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG")
+            return {
+                "images": [str(out_path)],
+                "contact_sheet_path": str(out_path),
+                "elapsed_ms": 2,
+            }
+
+        with monkeypatch.context() as mp:
+            mp.setattr(runner_mod, "datetime", _ControllableDatetime)
+            mp.setattr(render_plugin, "execute_preview_frames", _fake_sheet)
+
+            # 1. Generate contact sheet at T0 (campaign INACTIVE)
+            stale_sheet_res = await runner.generate_hero_contact_sheet(
+                spec_linked.project_meta.id, cols=2, rows=1
+            )
+            stale_sheet_path = Path(stale_sheet_res["contact_sheet_path"])
+            assert stale_sheet_path.is_file()
+            assert Path(f"{stale_sheet_path}.meta.json").is_file()
+
+            # 2. Campaign becomes ACTIVE at T0 + 2h BEFORE approve_hero() -> MUST reject 409!
+            clock[0] = t0 + timedelta(hours=2)
+            with pytest.raises(PipelineExecutionError) as stale_exc:
+                runner.approve_hero(
+                    spec_linked.project_meta.id,
+                    contact_sheet_path=str(stale_sheet_path),
+                    note="attempting stale sheet approval",
+                )
+            assert stale_exc.value.status_code == 409
+            assert stale_exc.value.code == "hero_contact_sheet_stale"
+            row_after_reject = container.db.get_project(spec_linked.project_meta.id)
+            assert row_after_reject is not None
+            assert (
+                ProjectSpecV1.model_validate_json(row_after_reject["spec_json"]).extensions.get(
+                    "hero_approved"
+                )
+                is None
+            )
+
+            # 3. Generating a fresh contact sheet at T0 + 2h lets approve_hero() succeed!
+            fresh_sheet_res = await runner.generate_hero_contact_sheet(
+                spec_linked.project_meta.id, cols=2, rows=1
+            )
+            fresh_approval = runner.approve_hero(
+                spec_linked.project_meta.id,
+                contact_sheet_path=str(fresh_sheet_res["contact_sheet_path"]),
+                note="fresh active sheet approved",
+            )
+            assert fresh_approval["hero_approved"] is True
+
+            # 4. Single campaign_eval_now across run(): approve at T0 (INACTIVE), then advance
+            #    clock past starts_at mid-TTS -> final composition_graph MUST stay INACTIVE!
+            clock[0] = t0
+            t0_sheet_res = await runner.generate_hero_contact_sheet(
+                spec_linked.project_meta.id, cols=2, rows=1
+            )
+            t0_approval = runner.approve_hero(
+                spec_linked.project_meta.id,
+                contact_sheet_path=str(t0_sheet_res["contact_sheet_path"]),
+                note="approved inactive campaign at T0",
+            )
+            assert t0_approval["hero_approved"] is True
+
+            base_synth = _fake_synth([])
+
+            def _mid_tts_clock_advancing_synth(block: AudioBlockSpec) -> Any:
+                # Advance wall clock into the active campaign window during TTS synthesis!
+                clock[0] = t0 + timedelta(hours=2)
+                return base_synth(block)
+
+            run_res = await runner.run(
+                spec_linked.project_meta.id,
+                PipelineRunOptions(
+                    dry_run=False,
+                    expected_max_credits=500,
+                    job_id="job_r4_single_eval_now",
+                    require_hero_approval=True,
+                ),
+                synthesizer=_mid_tts_clock_advancing_synth,
+            )
+            assert run_res.final_stage == JobStage.EXPORTED
+            assert run_res.composition_graph is not None
+            assert not any(
+                ly.source == "ad_campaign" for ly in run_res.composition_graph.layers
+            )
+            assert run_res.composition_graph.auto_paid_placement_triggered is False
+    finally:
+        await container.aclose()
