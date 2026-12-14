@@ -686,7 +686,10 @@ def test_cr16_shared_v3_stability_and_v4_clone_strength_cas_keys() -> None:
         assert k0 == k8
 
 
-def test_m1_shekar_pua_sentinel_nonce_blocks_soft_hyphen_injection_and_amplification() -> None:
+def test_m1_shekar_pua_sentinel_nonce_blocks_soft_hyphen_injection_and_amplification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from persiancraft.providers.persian_nlp import adapters as nlp_adapters
     from persiancraft.providers.persian_nlp.adapters import _make_unique_alpha_sentinel
 
     class _MockShekarStripSoftHyphen:
@@ -697,23 +700,39 @@ def test_m1_shekar_pua_sentinel_nonce_blocks_soft_hyphen_injection_and_amplifica
     norm._shekar_normalizer = _MockShekarStripSoftHyphen()
     norm.backend = "shekar"
 
-    # 1. Nonce sentinel must be unpredictable 10-char lowercase ASCII (never deterministic "a")
+    # 1. Nonce sentinel must be unpredictable 10-char lowercase ASCII and redraw on input collision
     s1 = _make_unique_alpha_sentinel("سلام دنیا", prefix="\ue100")
     s2 = _make_unique_alpha_sentinel("سلام دنیا", prefix="\ue100")
     assert len(s1) == 10 and s1.isascii() and s1.isalpha() and s1.islower()
     assert len(s2) == 10 and s2.isascii() and s2.isalpha() and s2.islower()
     assert s1 != "a" and s2 != "a" and s1 != s2
 
-    # 2. Exact soft-hyphen smuggling probe: '\ue100\xadapa\ue101 برمی‌گردم' must NOT expand
-    smuggled = f"\ue100\xadapa\ue101 برمی{ZWNJ}گردم"
+    candidates = iter(["abcdefghij", "klmnopqrst"])
+    draw_count = 0
+
+    def _stub_choices(_alphabet: str, *, k: int) -> list[str]:
+        nonlocal draw_count
+        draw_count += 1
+        val = next(candidates)
+        assert len(val) == k
+        return list(val)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(nlp_adapters._SENTINEL_RNG, "choices", _stub_choices)
+        redrawn = _make_unique_alpha_sentinel("سلام \ue100abcdefghij دنیا", prefix="\ue100")
+    assert redrawn == "klmnopqrst"
+    assert draw_count == 2
+
+    # 2. Exact soft-hyphen smuggling probe using 10-letter marker matching _RESTORE_NORM_RE
+    smuggled = f"\ue100\xadabcdefghijpa\ue101 برمی{ZWNJ}گردم"
     out_smuggled = norm.normalize(smuggled)
     assert out_smuggled.count(f"برمی{ZWNJ}گردم") == 1
-    assert "\ue100apa\ue101" in out_smuggled
+    assert "\ue100abcdefghijpa\ue101" in out_smuggled
 
-    # 3. 247-char ZWNJ token + repeated soft-hyphen spoofed placeholders -> ZERO amplification
+    # 3. 247-char ZWNJ token + repeated soft-hyphen spoofed 10-letter markers -> ZERO amplification
     long_zwnj_word = ("ا" * 123) + ZWNJ + ("ب" * 123)
     assert len(long_zwnj_word) == 247
-    bomb_payload = f"{long_zwnj_word} " + ("\ue100\xadaza\ue101" * 200)
+    bomb_payload = f"{long_zwnj_word} " + ("\ue100\xadabcdefghijza\ue101" * 200)
     out_bomb = norm.normalize(bomb_payload)
     assert out_bomb.count(long_zwnj_word) == 1
     assert len(out_bomb) <= len(bomb_payload) + 16

@@ -290,3 +290,33 @@ def test_persian_text_pipeline_prepare_normalizes_once_on_default_path() -> None
     assert "$50" in disp
     assert "پنجاه دلار" in tts
     assert report["zwnj_preserved"] is True
+
+
+def test_pr46_persian_title_after_latin_unicode_icase_and_ezafe_tag_boundary() -> None:
+    from persiancraft.providers.persian_nlp import compute_persian_wer
+
+    verbalizer = ParsiNormTtsVerbalizer()
+    pipeline = PersianTextPipeline(g2p=PersianG2pTinyAdapter(use_onnx=False))
+
+    # #44: Persian title "د." expands AFTER Latin abbreviations ("د. AI" -> "دکتر ای آی")
+    assert verbalizer.verbalize("د. AI") == "دکتر ای آی"
+    assert verbalizer.verbalize("د. علی") == "دکتر علی"
+    wer_title = compute_persian_wer("د. AI", "دکتر ای آی")
+    assert wer_title["wer_normalized"] == 0.0
+
+    # #45: Unicode case-insensitive matches (e.g. Turkish dotless ı in ıPhone, long s in ſhorts)
+    #      resolve cleanly via matched alternative instead of raising KeyError.
+    assert verbalizer.verbalize("iPhone") == "آیفون"
+    assert verbalizer.verbalize("ıPhone") == "آیفون"
+    assert verbalizer.verbalize("ſhorts") == "شورتس"
+    assert verbalizer.verbalize("Saaſ") == "سَس"
+    _, tts_u, _ = pipeline.prepare("نقد ıPhone جدید")
+    assert "آیفون" in tts_u
+    wer_u = compute_persian_wer("ıPhone", "آیفون")
+    assert wer_u["wer_normalized"] == 0.0
+
+    # #46: Tag stripping before ezafe analysis normalizes newly adjacent space + ZWNJ
+    _, _, rep_tag = pipeline.prepare(f"کتاب [warm]{ZWNJ}خوب")
+    assert rep_tag["ezafe_candidates"] == []
+    g2p = PersianG2pTinyAdapter(use_onnx=False)
+    assert g2p.predict_ezafe_candidates(f"کتاب [warm]{ZWNJ}خوب", pre_normalized=True) == []

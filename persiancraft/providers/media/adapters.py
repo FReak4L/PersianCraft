@@ -10,6 +10,13 @@ from persiancraft.core.domain import PluginKind, PluginManifest
 from persiancraft.core.security import SecurityViolationError, validate_upload_bytes
 
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
+_RESTRICTED_PHOTO_LICENSE_RE = re.compile(
+    r"(?:^|[\s\-_/])(?:nc|nd)(?:$|[\s\-_/])"
+    r"|non[- ]?commercial"
+    r"|no[- ]?derivatives"
+    r"|all\s+rights\s+reserved",
+    re.IGNORECASE,
+)
 
 
 def _has_unsafe_path(asset_ref: str) -> bool:
@@ -115,10 +122,11 @@ class RealPhotoTaslProvider:
         )
 
     def healthcheck(self) -> dict[str, Any]:
+        strict_mode = bool(self.manifest.config.get("strict_commercial_licenses", False))
         return {
             "ok": True,
-            "blocks_nc_nd": False,
-            "unrestricted_licenses": True,
+            "blocks_nc_nd": strict_mode,
+            "unrestricted_licenses": not strict_mode,
             "allowed_extensions": sorted(self._ALLOWED_EXTS),
         }
 
@@ -132,17 +140,27 @@ class RealPhotoTaslProvider:
         )
         raw_tasl = metadata.get("tasl")
         tasl: dict[str, Any] = raw_tasl if isinstance(raw_tasl, dict) else metadata
-        raw_license = str(tasl.get("license_id", "")).strip()
+        license_val = tasl.get("license_id")
+        raw_license = license_val.strip() if isinstance(license_val, str) else ""
         required_fields = ("title", "author", "source_url", "license_id")
-        tasl_complete = all(bool(str(tasl.get(key, "")).strip()) for key in required_fields)
+        tasl_complete = all(
+            isinstance(tasl.get(key), str) and bool(tasl[key].strip())
+            for key in required_fields
+        )
+        errors: list[str] = list(base["errors"])
+        if bool(self.manifest.config.get("strict_commercial_licenses", False)):
+            if not tasl_complete:
+                errors.append("incomplete_tasl_attribution")
+            elif _RESTRICTED_PHOTO_LICENSE_RE.search(raw_license):
+                errors.append(f"restricted_license:{raw_license}")
 
         return {
-            "valid": base["valid"],
+            "valid": len(errors) == 0,
             "provider_id": self.manifest.id,
             "asset_ref": asset_ref,
             "license_id": raw_license,
             "tasl_complete": tasl_complete,
-            "errors": base["errors"],
+            "errors": errors,
         }
 
 

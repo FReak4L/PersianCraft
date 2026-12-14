@@ -1370,8 +1370,8 @@ class PersianG2pTinyAdapter:
         if not text:
             return []
 
-        cleaned, _ = strip_audio_tags(text)
-        base = cleaned if pre_normalized else normalize_persian(cleaned)
+        cleaned, spans = strip_audio_tags(text)
+        base = cleaned if (pre_normalized and not spans) else normalize_persian(cleaned)
         normalized = base.replace(NBSP, " ")
         tokens = [tok for tok in re.split(r"\s+", normalized) if tok]
         candidates: list[dict[str, Any]] = []
@@ -1613,6 +1613,22 @@ _ABBREV_EXACT_MAP: dict[str, str] = {
     "URL": f"یو{ZWNJ}آر{ZWNJ}ال",
 }
 
+_ABBREV_ICASE_SPECS: tuple[tuple[str, str, str], ...] = (
+    ("ic_youtube", "(?i:YouTube)", "یوتیوب"),
+    ("ic_python", "(?i:Python)", "پایتون"),
+    ("ic_github", "(?i:GitHub)", f"گیت{ZWNJ}هاب"),
+    ("ic_ffmpeg", "(?i:FFmpeg)", f"اف{ZWNJ}اف{ZWNJ}امپگ"),
+    ("ic_docker", "(?i:Docker)", "داکر"),
+    ("ic_iphone", "(?i:iPhone)", "آیفون"),
+    ("ic_shorts", "(?i:Shorts)", "شورتس"),
+    ("ic_wifi", "(?i:Wi-?Fi)", f"وای{ZWNJ}فای"),
+    ("ic_cloud", "(?i:Cloud)", "کلاود"),
+    ("ic_json", "(?i:JSON)", "جیسون"),
+    ("ic_saas", "(?i:SaaS)", "سَس"),
+)
+_ABBREV_GROUP_REPLACEMENTS: dict[str, str] = {
+    group_name: replacement for group_name, _, replacement in _ABBREV_ICASE_SPECS
+}
 _ABBREV_ICASE_MAP: dict[str, str] = {
     "iphone": "آیفون",
     "wifi": f"وای{ZWNJ}فای",
@@ -1627,19 +1643,7 @@ _ABBREV_ICASE_MAP: dict[str, str] = {
     "cloud": "کلاود",
 }
 
-# Single precompiled longest-first alternation regex replacing 32 sequential regex passes.
-_LATIN_ABBREV_ALTS: tuple[str, ...] = (
-    "(?i:YouTube)",
-    "(?i:Python)",
-    "(?i:GitHub)",
-    "(?i:FFmpeg)",
-    "(?i:Docker)",
-    "(?i:iPhone)",
-    "(?i:Shorts)",
-    "(?i:Wi-?Fi)",
-    "(?i:Cloud)",
-    "(?i:JSON)",
-    "(?i:SaaS)",
+_LATIN_EXACT_ALTS: tuple[str, ...] = (
     "API",
     "CPU",
     "GPU",
@@ -1660,13 +1664,21 @@ _LATIN_ABBREV_ALTS: tuple[str, ...] = (
     "UI",
     "UX",
 )
+# Single precompiled longest-first alternation regex replacing 32 sequential regex passes.
+# Named groups per case-insensitive alternative ensure Unicode case-folds (e.g. ıPhone, ſhorts)
+# resolve directly to their matched alternative's replacement without KeyError.
+_LATIN_ABBREV_ALTS: tuple[str, ...] = (
+    *(f"(?P<{group_name}>{pattern})" for group_name, pattern, _ in _ABBREV_ICASE_SPECS),
+    "(?P<lat_exact>" + "|".join(_LATIN_EXACT_ALTS) + ")",
+)
 _ABBREV_SINGLE_RE = re.compile(
-    r"(?<![A-Za-z])(?P<lat>"
+    r"(?<![A-Za-z])(?:"
     + "|".join(_LATIN_ABBREV_ALTS)
     + r")(?![A-Za-z])"
     + r"|(?<!\w)(?P<hs>ه\u200d?\.ش\.?)(?!\w)"
-    + r"|(?<!\w)(?P<dr>د\.\s+)(?=[\u0621-\u06cc])"
 )
+# Runs AFTER the Latin pass so "د. AI" -> "د. ای آی" -> "دکتر ای آی".
+_DR_TITLE_RE = re.compile(r"(?<!\w)د\.\s+(?=[\u0621-\u06cc])")
 
 
 def _to_ascii_digits(raw: str) -> str:
@@ -1775,24 +1787,27 @@ def _persian_superlative_ordinal(value: int) -> str:
 
 
 def _sub_all_abbreviations(text: str) -> str:
-    """Substitute all abbreviations & tech loanwords in one compiled alternation pass."""
+    """Substitute all Latin abbreviations/loanwords first, then expand Persian titles (د.)."""
 
     def _repl(match: re.Match[str]) -> str:
-        if match.group("hs") is not None:
+        group = match.lastgroup
+        if group == "hs":
             return "هجری شمسی"
-        if match.group("dr") is not None:
-            return "دکتر "
-        token = match.group("lat")
-        replacement = _ABBREV_EXACT_MAP.get(token)
-        if replacement is None:
-            replacement = _ABBREV_ICASE_MAP[token.lower().replace("-", "")]
+        if group == "lat_exact":
+            replacement = _ABBREV_EXACT_MAP[match.group("lat_exact")]
+        else:
+            assert group is not None
+            replacement = _ABBREV_GROUP_REPLACEMENTS[group]
         if replacement.endswith(("ا", "و", "ی", "ه")) and text[match.end() :].startswith(
             ("های", "ها", "ی")
         ):
             return f"{replacement}{ZWNJ}"
         return replacement
 
-    return _ABBREV_SINGLE_RE.sub(_repl, text)
+    out = _ABBREV_SINGLE_RE.sub(_repl, text)
+    if "د." in out:
+        out = _DR_TITLE_RE.sub("دکتر ", out)
+    return out
 
 
 class ParsiNormTtsVerbalizer:
@@ -2065,7 +2080,7 @@ class PersianTextPipeline:
         )
         ezafe_candidates = self.g2p.predict_ezafe_candidates(
             prepared_tts,
-            pre_normalized=True,
+            pre_normalized=False,
         )
         kasra_check = self.g2p.preserve_explicit_kasra(
             raw_tts_source,

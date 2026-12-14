@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +71,20 @@ _IMMUTABLE_CONFIG_PATCH_KEYS: frozenset[str] = frozenset(
         "api_key_env",
     }
 )
+_NON_COMMERCIAL_LICENSE_RE = re.compile(
+    r"(?:^|[\s\-_/])nc(?:$|[\s\-_/])|non[- ]?commercial",
+    re.IGNORECASE,
+)
+
+
+def _is_non_commercial_plugin(config: dict[str, Any]) -> bool:
+    """Return True if a plugin declares commercial_safe=False or a non-commercial license."""
+    if config.get("commercial_safe") is False:
+        return True
+    if config.get("commercial_safe") is True:
+        return False
+    raw_license = config.get("license")
+    return isinstance(raw_license, str) and bool(_NON_COMMERCIAL_LICENSE_RE.search(raw_license))
 
 
 class PluginConfigureRequest(BaseModel):
@@ -129,7 +144,7 @@ def configure_plugin(
     operator: OperatorDep,
 ) -> dict[str, Any]:
     try:
-        container.registry.get(plugin_id)
+        existing = container.registry.get(plugin_id)
     except PluginNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -172,6 +187,21 @@ def configure_plugin(
                     status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail="rules_file must resolve inside the config directory",
                 )
+
+    if (
+        body.enabled is True
+        and _is_non_commercial_plugin(existing.manifest.config)
+        and not body.allow_non_commercial
+        and not container.settings.unrestricted_licenses
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                f"Plugin '{plugin_id}' uses a non-commercial license and is blocked while "
+                "unrestricted_licenses=False; pass allow_non_commercial=True or enable "
+                "PERSIANCRAFT_UNRESTRICTED_LICENSES=true to opt in"
+            ),
+        )
 
     try:
         updated = container.registry.configure(

@@ -9,6 +9,8 @@ import functools
 import json
 import re
 import secrets
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -362,32 +364,99 @@ def _eval_ram_tiered_matting(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[
 
 
 def _eval_tiered_offline_aligners(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
-    mms = MmsOnnxQ8Aligner()
     whisper = FasterWhisperStableTsAligner()
     sample_text = str(inp.get("sample_text", "سلام دنیا"))
+    sample_words = [tok for tok in sample_text.split() if tok]
 
-    if mms.manifest.id != str(exp.get("mms_id", "mms_q8_onnx")):
-        return False, f"Unexpected mms id: {mms.manifest.id}"
-    if mms.manifest.enabled is not bool(exp.get("mms_enabled", True)):
-        return False, f"Expected mms enabled={exp.get('mms_enabled')}, got {mms.manifest.enabled}"
-    mms_hc = mms.healthcheck()
-    if bool(mms_hc.get("requires_subprocess")) is not bool(
-        exp.get("mms_requires_subprocess", True)
-    ):
-        return False, f"Unexpected mms requires_subprocess: {mms_hc}"
-    if bool(mms_hc.get("worker_available")) is not bool(exp.get("mms_worker_available", True)):
-        return False, f"Unexpected mms worker_available: {mms_hc}"
+    worker_invocations: list[list[str]] = []
+    expected_spans: list[tuple[int, int]] = [
+        (110 + idx * 430, 390 + idx * 430) for idx in range(len(sample_words))
+    ]
+    expected_total_ms = (expected_spans[-1][1] + 90) if expected_spans else 1000
 
-    raised_perm = False
-    mms_tl: WordTimelineV1 | None = None
-    try:
-        mms_tl = mms.align(Path("sample.wav"), sample_text)
-    except PermissionError:
-        raised_perm = True
-    if raised_perm is not bool(exp.get("mms_raises_permission_error", False)):
-        return False, "MmsOnnxQ8Aligner.align unexpectedly raised PermissionError"
-    if mms_tl is None or mms_tl.source_aligner != mms.manifest.id or not mms_tl.words:
-        return False, f"MmsOnnxQ8Aligner failed to produce WordTimelineV1: {mms_tl}"
+    def _fake_mms_worker(
+        cmd: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        worker_invocations.append(list(cmd))
+        out_path = Path(cmd[cmd.index("--output") + 1])
+        transcript_path = Path(cmd[cmd.index("--transcript") + 1])
+        spoken_tokens = [tok for tok in transcript_path.read_text(encoding="utf-8").split() if tok]
+        payload = {
+            "ok": True,
+            "source_aligner": "mms_q8_onnx",
+            "total_duration_ms": expected_total_ms,
+            "words": [
+                {
+                    "word": tok,
+                    "start_ms": expected_spans[idx][0],
+                    "end_ms": expected_spans[idx][1],
+                }
+                for idx, tok in enumerate(spoken_tokens)
+            ],
+        }
+        out_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload, ensure_ascii=False), stderr=""
+        )
+
+    with tempfile.TemporaryDirectory(prefix="eval_mms_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        wav_path = tmp_root / "sample.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            n_samples = max(16000, round(16000 * (expected_total_ms / 1000.0)))
+            wf.writeframes(struct.pack(f"<{n_samples}h", *([0] * n_samples)))
+        fake_weights = tmp_root / "model.q8.onnx"
+        fake_weights.write_bytes(b"FAKE_MMS_WEIGHTS")
+
+        mms = MmsOnnxQ8Aligner(model_path=fake_weights, subprocess_runner=_fake_mms_worker)
+        if mms.manifest.id != str(exp.get("mms_id", "mms_q8_onnx")):
+            return False, f"Unexpected mms id: {mms.manifest.id}"
+        if mms.manifest.enabled is not bool(exp.get("mms_enabled", True)):
+            return (
+                False,
+                f"Expected mms enabled={exp.get('mms_enabled')}, got {mms.manifest.enabled}",
+            )
+        mms_hc = mms.healthcheck()
+        if bool(mms_hc.get("requires_subprocess")) is not bool(
+            exp.get("mms_requires_subprocess", True)
+        ):
+            return False, f"Unexpected mms requires_subprocess: {mms_hc}"
+        if bool(mms_hc.get("worker_available")) is not bool(
+            exp.get("mms_worker_available", True)
+        ):
+            return False, f"Unexpected mms worker_available: {mms_hc}"
+
+        raised_perm = False
+        mms_tl: WordTimelineV1 | None = None
+        try:
+            mms_tl = mms.align(wav_path, sample_text)
+        except PermissionError:
+            raised_perm = True
+        if raised_perm is not bool(exp.get("mms_raises_permission_error", False)):
+            return False, "MmsOnnxQ8Aligner.align unexpectedly raised PermissionError"
+        if len(worker_invocations) != 1:
+            return (
+                False,
+                f"Expected MMS aligner to invoke worker once, got {len(worker_invocations)}",
+            )
+        if mms_tl is None or mms_tl.source_aligner != mms.manifest.id or not mms_tl.words:
+            return False, f"MmsOnnxQ8Aligner failed to produce WordTimelineV1: {mms_tl}"
+        actual_spans = [(w.start_ms, w.end_ms) for w in mms_tl.words]
+        if actual_spans != expected_spans:
+            return (
+                False,
+                f"MMS worker timestamps mismatch: expected {expected_spans}, got {actual_spans}",
+            )
+
+        # Separate estimated-timing fallback case when model weights are absent
+        mms_no_weights = MmsOnnxQ8Aligner(model_path=tmp_root / "missing.onnx")
+        fallback_tl = mms_no_weights.align(wav_path, sample_text)
+        expected_fb = f"{mms.manifest.id}:drift_fallback"
+        if fallback_tl.source_aligner != expected_fb or not fallback_tl.words:
+            return False, f"Expected labeled MMS fallback timeline, got {fallback_tl}"
 
     whisper_hc = whisper.healthcheck()
     if whisper.manifest.id != str(exp["whisper_id"]):

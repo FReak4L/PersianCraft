@@ -7,11 +7,14 @@ import contextlib
 import ctypes
 import gc
 import importlib
+import importlib.util
 import io
+import json
 import math
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -32,6 +35,7 @@ from persiancraft.core.domain import (
     WordTimelineV1,
     WordTiming,
 )
+from persiancraft.core.persian import normalize_persian
 from persiancraft.core.security import register_runtime_secret
 from persiancraft.core.settings import Settings, _read_systemd_credential
 
@@ -485,6 +489,180 @@ class SileroVadSegmenter:
 
 _TINY_AVA_INLINE_TAG_RE = re.compile(r"\[[^\[\]\n]{1,80}\]")
 _TINY_AVA_SAMPLE_RATE_HZ: int = 24000
+_WAV_PCM_SUBFORMAT_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_WAV_IEEE_FLOAT_SUBFORMAT_GUID = (
+    b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+)
+
+_TINY_AVA_DEFAULT_SYMBOLS: tuple[str, ...] = (
+    "<pad>",
+    "<unk>",
+    "<bos>",
+    "<eos>",
+    " ",
+    # Persian & Arabic letters + ZWNJ + diacritics
+    "ا",
+    "آ",
+    "أ",
+    "إ",
+    "ب",
+    "پ",
+    "ت",
+    "ث",
+    "ج",
+    "چ",
+    "ح",
+    "خ",
+    "د",
+    "ذ",
+    "ر",
+    "ز",
+    "ژ",
+    "س",
+    "ش",
+    "ص",
+    "ض",
+    "ط",
+    "ظ",
+    "ع",
+    "غ",
+    "ف",
+    "ق",
+    "ک",
+    "گ",
+    "ل",
+    "م",
+    "ن",
+    "و",
+    "ه",
+    "ی",
+    "ئ",
+    "ؤ",
+    "ء",
+    "ة",
+    "ۀ",
+    "ك",
+    "ي",
+    "\u200c",
+    "\u064e",  # fatha
+    "\u064f",  # damma
+    "\u0650",  # kasra
+    "\u0651",  # shadda
+    "\u064b",  # fathatan
+    "\u064c",  # dammatan
+    "\u064d",  # kasratan
+    "\u0652",  # sukun
+    # Persian, Arabic-Indic & ASCII digits
+    *"۰۱۲۳۴۵۶۷۸۹",
+    *"٠١٢٣٤٥٦٧٨٩",
+    *"0123456789",
+    # Distinct Latin uppercase & lowercase letters
+    *"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    *"abcdefghijklmnopqrstuvwxyz",
+    # Persian & ASCII punctuation
+    ".",
+    ",",
+    "،",
+    "؛",
+    "!",
+    "?",
+    "؟",
+    ":",
+    ";",
+    "-",
+    "—",
+    "–",
+    "'",
+    '"',
+    "(",
+    ")",
+    "«",
+    "»",
+    "/",
+    "%",
+    "+",
+    "=",
+    "_",
+)
+_TINY_AVA_DEFAULT_VOCAB: dict[str, int] = {
+    sym: idx for idx, sym in enumerate(_TINY_AVA_DEFAULT_SYMBOLS)
+}
+
+
+def _extract_vocab_from_json(payload: Any) -> dict[str, int] | None:
+    """Extract a {symbol: int_id} mapping from HuggingFace tokenizer.json or VITS config JSON."""
+    if not isinstance(payload, dict):
+        return None
+    candidates: list[Any] = []
+    model_section = payload.get("model")
+    if isinstance(model_section, dict) and isinstance(model_section.get("vocab"), dict):
+        candidates.append(model_section["vocab"])
+    for key in ("vocab", "symbol_to_id", "char_to_id", "token_to_id"):
+        if isinstance(payload.get(key), dict):
+            candidates.append(payload[key])
+    phoneme_map = payload.get("phoneme_id_map")
+    if isinstance(phoneme_map, dict):
+        flat: dict[str, int] = {}
+        for sym, ids in phoneme_map.items():
+            if not isinstance(sym, str):
+                continue
+            if (
+                isinstance(ids, list)
+                and ids
+                and isinstance(ids[0], int)
+                and not isinstance(ids[0], bool)
+            ):
+                flat[sym] = int(ids[0])
+            elif isinstance(ids, int) and not isinstance(ids, bool):
+                flat[sym] = int(ids)
+        if flat:
+            candidates.append(flat)
+    # Direct flat vocab JSON (e.g., vocab.json: {"ا": 5, "K": 80, ...})
+    if payload and all(
+        isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+        for k, v in payload.items()
+    ):
+        candidates.append(payload)
+
+    for raw_map in candidates:
+        cleaned = {
+            str(k): int(v)
+            for k, v in raw_map.items()
+            if isinstance(k, str)
+            and k
+            and isinstance(v, int)
+            and not isinstance(v, bool)
+            and v >= 0
+        }
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _load_tiny_ava_vocab(
+    model_path: Path | None,
+    tokenizer_path: Path | None = None,
+) -> dict[str, int]:
+    """Load Tiny Ava checkpoint tokenizer/vocab JSON if present, else collision-free map."""
+    search_paths: list[Path] = []
+    if tokenizer_path is not None:
+        search_paths.append(Path(tokenizer_path))
+    elif model_path is not None:
+        parent = Path(model_path).parent
+        for name in ("tokenizer.json", "vocab.json", "tokens.json", "config.json"):
+            search_paths.append(parent / name)
+
+    for cand in search_paths:
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        extracted = _extract_vocab_from_json(data)
+        if extracted:
+            return extracted
+    return dict(_TINY_AVA_DEFAULT_VOCAB)
 
 
 def _encode_mono_pcm16_wav(samples: Any, *, sample_rate: int = _TINY_AVA_SAMPLE_RATE_HZ) -> bytes:
@@ -525,20 +703,49 @@ def _encode_mono_pcm16_wav(samples: Any, *, sample_rate: int = _TINY_AVA_SAMPLE_
 
 def _tokenize_for_tiny_ava(
     text: str,
+    *,
+    vocab: dict[str, int] | None = None,
 ) -> tuple[list[str], list[int], list[int], list[tuple[int, int]]]:
-    """Tokenize Persian/Latin text into deterministic Tiny Ava v2 int64 token & stress sequences."""
+    """Tokenize Persian/Latin text using the Tiny Ava vocabulary without character collisions."""
     cleaned = _TINY_AVA_INLINE_TAG_RE.sub("", text or "")
-    words = [tok for tok in cleaned.split() if tok]
+    normalized = normalize_persian(cleaned)
+    words = [tok for tok in normalized.split() if tok]
     if not words:
         return [], [], [], []
+    active_vocab = vocab if vocab else _TINY_AVA_DEFAULT_VOCAB
+    unk_id = active_vocab.get(
+        "<unk>",
+        active_vocab.get("[UNK]", active_vocab.get("unk", 1)),
+    )
+    max_tok_len = max((len(k) for k in active_vocab if not k.startswith("<")), default=1)
     token_ids: list[int] = []
     stress_ids: list[int] = []
     word_spans: list[tuple[int, int]] = []
     for word in words:
         start_idx = len(token_ids)
-        for pos, ch in enumerate(word):
-            token_ids.append((ord(ch) % 250) + 1)
-            stress_ids.append(1 if pos == len(word) - 1 else 0)
+        word_toks: list[int] = []
+        i = 0
+        wlen = len(word)
+        while i < wlen:
+            matched_id: int | None = None
+            matched_len = 1
+            if max_tok_len > 1:
+                upper = min(max_tok_len, wlen - i)
+                for span_len in range(upper, 1, -1):
+                    piece = word[i : i + span_len]
+                    if piece in active_vocab:
+                        matched_id = active_vocab[piece]
+                        matched_len = span_len
+                        break
+            if matched_id is None:
+                ch = word[i]
+                matched_id = active_vocab.get(ch, active_vocab.get(ch.lower(), unk_id))
+                matched_len = 1
+            word_toks.append(int(matched_id))
+            i += matched_len
+        for pos, tid in enumerate(word_toks):
+            token_ids.append(tid)
+            stress_ids.append(1 if pos == len(word_toks) - 1 else 0)
         word_spans.append((start_idx, len(token_ids)))
     return words, token_ids, stress_ids, word_spans
 
@@ -583,6 +790,8 @@ class TinyAvaPreviewProvider:
     def __init__(self) -> None:
         self._loaded: bool = False
         self._model_path: Path | None = None
+        self._tokenizer_path: Path | None = None
+        self._vocab: dict[str, int] | None = None
         self._session: Any = None
         self._session_options: Any = None
         self.manifest = PluginManifest(
@@ -623,10 +832,14 @@ class TinyAvaPreviewProvider:
         model_path: Path | None = None,
         *,
         ort_module: Any = None,
+        tokenizer_path: Path | None = None,
+        vocab: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         new_options = create_onnx_session_options(ort_module=ort_module)
         if model_path is None:
             self._model_path = None
+            self._tokenizer_path = Path(tokenizer_path) if tokenizer_path is not None else None
+            self._vocab = dict(vocab) if vocab else _load_tiny_ava_vocab(None, tokenizer_path)
             self._session_options = new_options
             self._session = None
             self._loaded = True
@@ -649,7 +862,10 @@ class TinyAvaPreviewProvider:
                 "file missing or onnxruntime unavailable"
             )
 
+        loaded_vocab = dict(vocab) if vocab else _load_tiny_ava_vocab(model_path, tokenizer_path)
         self._model_path = model_path
+        self._tokenizer_path = Path(tokenizer_path) if tokenizer_path is not None else None
+        self._vocab = loaded_vocab
         self._session_options = new_options
         self._session = new_session
         self._loaded = True
@@ -666,6 +882,8 @@ class TinyAvaPreviewProvider:
         self._loaded = False
         self._session = None
         self._model_path = None
+        self._tokenizer_path = None
+        self._vocab = None
         self._session_options = None
         _trim_process_memory()
         return {
@@ -674,6 +892,25 @@ class TinyAvaPreviewProvider:
             "freed_budget_mb": self.manifest.ram_budget_mb if was_loaded else 0,
             "provider_id": self.manifest.id,
         }
+
+    def _resolve_configured_model_path(self, model_path: Path | None = None) -> Path | None:
+        if model_path is not None:
+            return Path(model_path)
+        raw_cfg = self.manifest.config.get("model_path")
+        if isinstance(raw_cfg, Path):
+            return raw_cfg
+        if isinstance(raw_cfg, str) and raw_cfg.strip():
+            return Path(raw_cfg.strip())
+        return None
+
+    def can_synthesize_live(self, *, model_path: Path | None = None) -> bool:
+        """Return True iff an ONNX session is loaded or a valid model file + onnxruntime exist."""
+        if self._session is not None and callable(getattr(self._session, "run", None)):
+            return True
+        candidate = self._resolve_configured_model_path(model_path)
+        if candidate is None or not candidate.is_file():
+            return False
+        return importlib.util.find_spec("onnxruntime") is not None
 
     def durations_to_word_timeline(
         self,
@@ -759,24 +996,47 @@ class TinyAvaPreviewProvider:
         *,
         model_path: Path | None = None,
         ort_module: Any = None,
+        tokenizer_path: Path | None = None,
+        vocab: dict[str, int] | None = None,
         voice_index: int = 0,
         speed: float = 1.0,
         pitch_shift: float = 0.0,
         pitch_range: float = 1.0,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Run zero-credit Tiny Ava v2 ONNX preview TTS or deterministic offline alignment."""
-        if model_path is not None and (
-            self._session is None or self._model_path != Path(model_path)
-        ):
-            self.load(model_path=Path(model_path), ort_module=ort_module)
+        """Run zero-credit Tiny Ava v2 ONNX synthesis or dry-run timing-only fallback.
 
+        Live synthesis (``dry_run=False``) strictly requires a loaded ONNX session and never
+        emits preview silence as narration.
+        """
+        eff_model_path = self._resolve_configured_model_path(model_path)
+        if eff_model_path is not None and (
+            self._session is None or self._model_path != eff_model_path
+        ):
+            self.load(
+                model_path=eff_model_path,
+                ort_module=ort_module,
+                tokenizer_path=tokenizer_path,
+                vocab=vocab,
+            )
+
+        active_vocab = (
+            dict(vocab)
+            if vocab
+            else (
+                self._vocab
+                if self._vocab is not None
+                else _load_tiny_ava_vocab(self._model_path, tokenizer_path)
+            )
+        )
         frame_ms = float(self.manifest.config.get("frame_ms", 10.67))
         words, token_ids, stress_ids, word_spans = _tokenize_for_tiny_ava(
-            block.combined_tts_text
+            block.combined_tts_text,
+            vocab=active_vocab,
         )
 
         mode = "offline_fallback"
-        audio_bytes: bytes
+        audio_bytes: bytes | None
         timeline: WordTimelineV1
 
         session = self._session
@@ -847,13 +1107,16 @@ class TinyAvaPreviewProvider:
 
             timeline = self.durations_to_word_timeline(words, word_durations, frame_ms=frame_ms)
             mode = "onnx"
-        else:
+        elif dry_run:
             fallback_durations = [max(10.0, min(60.0, len(word) * 5.0)) for word in words]
             timeline = self.durations_to_word_timeline(
                 words, fallback_durations, frame_ms=frame_ms
             )
-            audio_bytes = _encode_mono_pcm16_wav(
-                [0.0] * 240, sample_rate=_TINY_AVA_SAMPLE_RATE_HZ
+            audio_bytes = None
+        else:
+            raise RuntimeError(
+                "Tiny Ava v2 ONNX model is unavailable for live synthesis; "
+                "load a valid model_path or pass dry_run=True for timing-only preview"
             )
 
         alignment = _word_timeline_to_char_alignment(timeline)
@@ -870,6 +1133,79 @@ class TinyAvaPreviewProvider:
             "provider_id": self.manifest.id,
             "mode": mode,
         }
+
+
+def _is_valid_wav_file(path: Path) -> bool:
+    """Validate RIFF/WAVE header, supported PCM/IEEE-float fmt chunk, and >=1 complete frame."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size < 44:
+        return False
+    file_size = st.st_size
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(12)
+            if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return False
+            pos = 12
+            fmt_ok = False
+            frame_bytes = 0
+            data_sizes: list[int] = []
+            while pos + 8 <= file_size:
+                fh.seek(pos)
+                chunk_hdr = fh.read(8)
+                if len(chunk_hdr) < 8:
+                    return False
+                cid = chunk_hdr[:4]
+                csize = struct.unpack("<I", chunk_hdr[4:8])[0]
+                body_end = pos + 8 + csize
+                if body_end > file_size:
+                    return False
+                if cid == b"fmt ":
+                    if csize < 16 or csize > 65536:
+                        return False
+                    cbody = fh.read(csize)
+                    if len(cbody) < 16:
+                        return False
+                    fmt_tag, channels, sample_rate, _br, _ba, bits_per_sample = struct.unpack(
+                        "<HHIIHH", cbody[:16]
+                    )
+                    if channels < 1 or channels > 8 or sample_rate <= 0:
+                        return False
+                    if fmt_tag == 0xFFFE:
+                        if len(cbody) < 40:
+                            return False
+                        subfmt = cbody[24:40]
+                        if subfmt == _WAV_PCM_SUBFORMAT_GUID:
+                            fmt_tag = 1
+                        elif subfmt == _WAV_IEEE_FLOAT_SUBFORMAT_GUID:
+                            fmt_tag = 3
+                        else:
+                            return False
+                    if fmt_tag == 1:
+                        if bits_per_sample not in (8, 16, 24, 32):
+                            return False
+                    elif fmt_tag == 3:
+                        if bits_per_sample not in (32, 64):
+                            return False
+                    else:
+                        return False
+                    frame_bytes = channels * (bits_per_sample // 8)
+                    fmt_ok = frame_bytes > 0
+                elif cid == b"data":
+                    data_sizes.append(csize)
+                pos = body_end + (csize & 1)
+    except OSError:
+        return False
+
+    return (
+        fmt_ok
+        and frame_bytes > 0
+        and bool(data_sizes)
+        and all(sz >= frame_bytes and (sz % frame_bytes) == 0 for sz in data_sizes)
+    )
 
 
 def _validate_contained_path(
@@ -973,7 +1309,7 @@ class HumanDeepFilterProvider:
         *,
         attenuation_limit_db: float | None = None,
         compensate_delay: bool = True,
-        deepfilter_bin: str = "deep-filter",
+        deepfilter_bin: str | None = None,
         timeout_s: float = 60.0,
         allowed_input_root: Path | None = None,
         allowed_output_root: Path | None = None,
@@ -987,7 +1323,7 @@ class HumanDeepFilterProvider:
         ):
             raise ValueError(f"timeout_s must be a finite positive number, got {timeout_s!r}")
 
-        if (
+        if deepfilter_bin is not None and (
             not isinstance(deepfilter_bin, str)
             or not deepfilter_bin.strip()
             or "\x00" in deepfilter_bin
@@ -1040,14 +1376,14 @@ class HumanDeepFilterProvider:
                 if (
                     resolved_cand.is_relative_to(run_dir)
                     and resolved_cand.is_file()
-                    and resolved_cand.stat().st_size > 0
+                    and _is_valid_wav_file(resolved_cand)
                 ):
                     produced = resolved_cand
                     break
 
             if produced is None:
                 raise RuntimeError(
-                    f"deep-filter succeeded but produced no non-empty WAV output in '{out_dir}' "
+                    f"deep-filter succeeded but produced no valid WAV output in '{out_dir}' "
                     f"for '{in_path.name}'"
                 )
 

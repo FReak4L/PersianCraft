@@ -328,6 +328,44 @@ def test_tasl_overlay_and_export_providers() -> None:
     assert tasl_provider.validate_asset("../escape.jpg", {})["valid"] is False
     assert tasl_provider.validate_asset("photos/payload.exe", {})["valid"] is False
 
+    # #35: Null / non-string TASL attribution fields must NOT report tasl_complete=True or "None"
+    null_tasl_res = tasl_provider.validate_asset(
+        "photos/null_attr.jpg",
+        {
+            "tasl": {
+                "title": None,
+                "author": None,
+                "source_url": None,
+                "license_id": None,
+            }
+        },
+    )
+    assert null_tasl_res["valid"] is True
+    assert null_tasl_res["tasl_complete"] is False
+    assert null_tasl_res["license_id"] == ""
+
+    # Explicit strict_commercial_licenses=True opt-in enforces complete non-NC/ND attribution
+    tasl_provider.manifest.config["strict_commercial_licenses"] = True
+    assert tasl_provider.healthcheck()["blocks_nc_nd"] is True
+    strict_nc = tasl_provider.validate_asset(
+        "photos/nc_photo.jpg",
+        {
+            "title": "NC Photo",
+            "author": "John Doe",
+            "source_url": "https://example.com/nc",
+            "license_id": "CC-BY-NC-4.0",
+        },
+    )
+    assert strict_nc["valid"] is False
+    assert any("restricted_license" in err for err in strict_nc["errors"])
+    strict_null = tasl_provider.validate_asset(
+        "photos/null_attr.jpg",
+        {"tasl": {"title": None, "author": None, "source_url": None, "license_id": None}},
+    )
+    assert strict_null["valid"] is False
+    assert "incomplete_tasl_attribution" in strict_null["errors"]
+    tasl_provider.manifest.config["strict_commercial_licenses"] = False
+
     # Overlay providers cover all 11 OverlayLayerTypes and escape XSS vectors
     builtin_ov = BuiltinOverlayProvider()
     sponsor_ov = SponsorAdOverlayProvider()

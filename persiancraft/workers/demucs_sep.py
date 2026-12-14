@@ -21,12 +21,15 @@ import io
 import json
 import math
 import os
+import select
 import shutil
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 import wave
 from pathlib import Path
 from typing import Any
@@ -36,6 +39,7 @@ DEMUCS_CHANNELS: int = 2
 DEMUCS_CHUNK_SAMPLES: int = 343_980
 DEMUCS_STEM_ORDER: tuple[str, str, str, str] = ("drums", "bass", "other", "vocals")
 DEMUCS_OVERLAP_RATIO: float = 0.25
+DEMUCS_MAX_DECODED_FRAMES: int = DEMUCS_SAMPLE_RATE * 300
 _MAX_NATIVE_WAV_BYTES: int = 100 * 1024 * 1024
 
 _IEEE_FLOAT_SUBFORMAT_GUID = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
@@ -44,6 +48,7 @@ _PCM_SUBFORMAT_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38
 __all__ = [
     "DEMUCS_CHANNELS",
     "DEMUCS_CHUNK_SAMPLES",
+    "DEMUCS_MAX_DECODED_FRAMES",
     "DEMUCS_OVERLAP_RATIO",
     "DEMUCS_SAMPLE_RATE",
     "DEMUCS_STEM_ORDER",
@@ -138,8 +143,26 @@ def _clamp_sample(v: float) -> float:
     return v
 
 
-def _read_wav_44k_stereo_native(path: Path, np_mod: Any | None) -> Any | None:
+def _validate_max_decoded_frames(max_decoded_frames: int) -> int:
+    if (
+        isinstance(max_decoded_frames, bool)
+        or not isinstance(max_decoded_frames, int)
+        or max_decoded_frames <= 0
+    ):
+        raise ValueError(
+            f"max_decoded_frames must be a positive integer, got {max_decoded_frames!r}"
+        )
+    return max_decoded_frames
+
+
+def _read_wav_44k_stereo_native(
+    path: Path,
+    np_mod: Any | None,
+    *,
+    max_decoded_frames: int = DEMUCS_MAX_DECODED_FRAMES,
+) -> Any | None:
     """Decode 44.1 kHz mono/stereo PCM16/PCM32/f32 WAV into (2, T) float32 without FFmpeg."""
+    frame_limit = _validate_max_decoded_frames(max_decoded_frames)
     try:
         st = path.stat()
     except OSError:
@@ -184,6 +207,16 @@ def _read_wav_44k_stereo_native(path: Path, np_mod: Any | None) -> Any | None:
         return None
     if not raw_audio:
         return np_mod.zeros((2, 0), dtype=np_mod.float32) if np_mod is not None else [[], []]
+
+    if (fmt_tag == 1 and bits == 16) or (fmt_tag in (1, 3) and bits == 32):
+        bytes_per_sample = bits // 8
+        step = bytes_per_sample * channels
+        num_frames = len(raw_audio) // step
+        if num_frames > frame_limit:
+            raise ValueError(
+                f"Decoded audio '{path.name}' ({num_frames} frames) exceeds "
+                f"max_decoded_frames limit ({frame_limit})"
+            )
 
     if np_mod is not None:
         if fmt_tag == 1 and bits == 16:
@@ -256,9 +289,16 @@ def _read_wav_44k_stereo_native(path: Path, np_mod: Any | None) -> Any | None:
     return None
 
 
-def _decode_audio_to_44k_stereo_f32(path: Path, np_mod: Any | None) -> Any:
+def _decode_audio_to_44k_stereo_f32(
+    path: Path,
+    np_mod: Any | None,
+    *,
+    max_decoded_frames: int = DEMUCS_MAX_DECODED_FRAMES,
+    timeout_s: float = 120.0,
+) -> Any:
     """Decode any audio file into (2, T) float32 normalized to [-1, 1] at 44.1 kHz."""
-    native = _read_wav_44k_stereo_native(path, np_mod)
+    frame_limit = _validate_max_decoded_frames(max_decoded_frames)
+    native = _read_wav_44k_stereo_native(path, np_mod, max_decoded_frames=frame_limit)
     if native is not None:
         return native
 
@@ -267,53 +307,136 @@ def _decode_audio_to_44k_stereo_f32(path: Path, np_mod: Any | None) -> Any:
         raise RuntimeError(
             f"FFmpeg is required to resample '{path.name}' to {DEMUCS_SAMPLE_RATE} Hz stereo"
         )
-    proc = subprocess.run(  # noqa: S603
-        [
-            ffmpeg,
-            "-hide_banner",
-            "-v",
-            "error",
-            "-max_alloc",
-            "67108864",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-i",
-            str(path),
-            "-ar",
-            str(DEMUCS_SAMPLE_RATE),
-            "-ac",
-            str(DEMUCS_CHANNELS),
-            "-f",
-            "f32le",
-            "pipe:1",
-        ],
-        capture_output=True,
-        check=False,
-        timeout=120,
-        shell=False,
-    )
-    if proc.returncode != 0:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"FFmpeg failed decoding '{path}': {err}")
-    raw = proc.stdout
-    usable = (len(raw) // 8) * 8
+    frame_bytes = DEMUCS_CHANNELS * 4  # stereo f32le = 8 bytes/frame
+    max_raw_bytes = frame_limit * frame_bytes
+    cmd = [
+        ffmpeg,
+        "-hide_banner",
+        "-v",
+        "error",
+        "-max_alloc",
+        "67108864",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        str(path),
+        "-ar",
+        str(DEMUCS_SAMPLE_RATE),
+        "-ac",
+        str(DEMUCS_CHANNELS),
+        "-f",
+        "f32le",
+        "pipe:1",
+    ]
+    raw_buf = bytearray()
+    with tempfile.SpooledTemporaryFile(max_size=65536) as stderr_file:
+        proc = subprocess.Popen(  # noqa: S603
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=stderr_file,
+            shell=False,
+        )
+        assert proc.stdout is not None
+        deadline = time.monotonic() + float(timeout_s)
+        exceeded = False
+        timed_out = False
+        try:
+            stdout_fd: int | None
+            try:
+                stdout_fd = proc.stdout.fileno()
+            except (AttributeError, OSError, io.UnsupportedOperation):
+                stdout_fd = None
+
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    break
+                if stdout_fd is not None:
+                    ready, _, _ = select.select([stdout_fd], [], [], min(remaining, 0.5))
+                    if not ready:
+                        if proc.poll() is not None:
+                            # Process exited; drain any remaining buffered bytes.
+                            chunk = os.read(stdout_fd, 65536)
+                            if not chunk:
+                                break
+                        else:
+                            continue
+                    else:
+                        chunk = os.read(stdout_fd, 65536)
+                        if not chunk:
+                            break
+                else:
+                    chunk = proc.stdout.read(65536)
+                    if not chunk:
+                        break
+                raw_buf.extend(chunk)
+                if len(raw_buf) > max_raw_bytes:
+                    exceeded = True
+                    break
+
+            if exceeded or timed_out:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.SubprocessError):
+                    proc.wait(timeout=5.0)
+            else:
+                remaining_wait = max(0.1, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=remaining_wait)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+                    with contextlib.suppress(subprocess.SubprocessError):
+                        proc.wait(timeout=5.0)
+        finally:
+            with contextlib.suppress(OSError):
+                proc.stdout.close()
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(subprocess.SubprocessError):
+                    proc.wait(timeout=5.0)
+
+        if exceeded:
+            raise ValueError(
+                f"Decoded audio '{path.name}' exceeds max_decoded_frames limit "
+                f"({frame_limit} frames / {max_raw_bytes} decoded f32 bytes)"
+            )
+        if timed_out:
+            raise RuntimeError(f"FFmpeg timed out decoding '{path}' after {timeout_s:.0f}s")
+        if proc.returncode != 0:
+            stderr_file.seek(0)
+            err = stderr_file.read(8192).decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"FFmpeg failed decoding '{path}': {err}")
+
+    usable = (len(raw_buf) // frame_bytes) * frame_bytes
     if usable == 0:
         return np_mod.zeros((2, 0), dtype=np_mod.float32) if np_mod is not None else [[], []]
     if np_mod is not None:
-        interleaved = np_mod.frombuffer(raw[:usable], dtype="<f4").reshape(-1, 2)
+        interleaved = np_mod.frombuffer(raw_buf[:usable], dtype="<f4").reshape(-1, 2)
         stereo = interleaved.T.astype(np_mod.float32, copy=True)
         return np_mod.clip(np_mod.nan_to_num(stereo, nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0)
     left: list[float] = []
     right: list[float] = []
-    for f_l, f_r in struct.iter_unpack("<ff", raw[:usable]):
+    for f_l, f_r in struct.iter_unpack("<ff", raw_buf[:usable]):
         left.append(_clamp_sample(float(f_l)))
         right.append(_clamp_sample(float(f_r)))
     return [left, right]
 
 
-def _write_stereo_pcm16_wav_atomic(target_path: Path, stereo_f32: Any, np_mod: Any | None) -> Path:
-    """Atomically write a (2, T) float32 stereo array as a 44.1 kHz 16-bit PCM WAV file."""
-    target_path.parent.mkdir(parents=True, exist_ok=True)
+def _fsync_dir(dir_path: Path) -> None:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(str(dir_path), flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _encode_stereo_pcm16_wav_bytes(stereo_f32: Any, np_mod: Any | None) -> bytes:
+    """Encode a (2, T) float32 stereo array as 44.1 kHz 16-bit PCM RIFF/WAVE bytes."""
     if np_mod is not None:
         arr = np_mod.asarray(stereo_f32, dtype=np_mod.float32)
         if arr.ndim != 2 or arr.shape[0] != 2:
@@ -338,7 +461,13 @@ def _write_stereo_pcm16_wav_atomic(target_path: Path, stereo_f32: Any, np_mod: A
         wf.setsampwidth(2)
         wf.setframerate(DEMUCS_SAMPLE_RATE)
         wf.writeframes(pcm_bytes)
-    payload = buf.getvalue()
+    return buf.getvalue()
+
+
+def _write_stereo_pcm16_wav_atomic(target_path: Path, stereo_f32: Any, np_mod: Any | None) -> Path:
+    """Atomically write a (2, T) float32 stereo array as a 44.1 kHz 16-bit PCM WAV file."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = _encode_stereo_pcm16_wav_bytes(stereo_f32, np_mod)
 
     fd, tmp_name = tempfile.mkstemp(
         prefix=f".{target_path.stem}_", suffix=".wav", dir=str(target_path.parent)
@@ -354,6 +483,71 @@ def _write_stereo_pcm16_wav_atomic(target_path: Path, stereo_f32: Any, np_mod: A
         tmp_path.unlink(missing_ok=True)
         raise
     return target_path
+
+
+def _publish_stem_pair_atomic(
+    out_dir: Path,
+    vocals: Any,
+    accompaniment: Any,
+    np_mod: Any | None,
+) -> tuple[Path, Path, Path]:
+    """Publish both stems together via a versioned directory + single atomic manifest switch.
+
+    If writing either stem fails (e.g. ENOSPC), the staging directory is removed and any
+    previously published stem pair and manifest in ``out_dir`` remain untouched and coherent.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    generation = uuid.uuid4().hex[:12]
+    stage_dir = out_dir / f".stage_{generation}"
+    published_dir = out_dir / f"run_{generation}"
+    manifest_path = out_dir / "stems_manifest.json"
+    promoted = False
+    tmp_manifest: Path | None = None
+    try:
+        stage_dir.mkdir(mode=0o700)
+        _write_stereo_pcm16_wav_atomic(stage_dir / "vocals.wav", vocals, np_mod)
+        _write_stereo_pcm16_wav_atomic(stage_dir / "accompaniment.wav", accompaniment, np_mod)
+        with contextlib.suppress(OSError):
+            _fsync_dir(stage_dir)
+
+        os.replace(stage_dir, published_dir)
+        promoted = True
+        with contextlib.suppress(OSError):
+            _fsync_dir(out_dir)
+
+        vocals_path = published_dir / "vocals.wav"
+        accomp_path = published_dir / "accompaniment.wav"
+        manifest_payload = {
+            "generation": generation,
+            "vocals_relpath": f"{published_dir.name}/vocals.wav",
+            "accompaniment_relpath": f"{published_dir.name}/accompaniment.wav",
+            "vocals_path": str(vocals_path),
+            "accompaniment_path": str(accomp_path),
+        }
+        manifest_bytes = json.dumps(
+            manifest_payload, sort_keys=True, ensure_ascii=False, indent=2
+        ).encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".stems_manifest_", suffix=".json", dir=str(out_dir)
+        )
+        tmp_manifest = Path(tmp_name)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(manifest_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_manifest, manifest_path)
+        tmp_manifest = None
+        with contextlib.suppress(OSError):
+            _fsync_dir(out_dir)
+        return vocals_path, accomp_path, manifest_path
+    except Exception:
+        if tmp_manifest is not None:
+            with contextlib.suppress(OSError):
+                tmp_manifest.unlink(missing_ok=True)
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        if promoted:
+            shutil.rmtree(published_dir, ignore_errors=True)
+        raise
 
 
 def _build_overlap_window_py(
@@ -428,11 +622,13 @@ def separate_stereo_array(
     *,
     chunk_samples: int = DEMUCS_CHUNK_SAMPLES,
     overlap: float = DEMUCS_OVERLAP_RATIO,
+    max_decoded_frames: int = DEMUCS_MAX_DECODED_FRAMES,
 ) -> tuple[Any, Any, int]:
     """Separate (2, T) 44.1 kHz stereo float32 mix into (vocals, accompaniment, chunks_processed).
 
-    Uses Hann-tapered sliding-window overlap-add across arbitrary lengths so RAM stays flat at
-    one fixed chunk size (343,980 samples ~= 7.8s for htdemucs.onnx).
+    Uses Hann-tapered sliding-window overlap-add across bounded track lengths so both inference
+    chunks (343,980 samples ~= 7.8s for htdemucs.onnx) and full-track accumulators stay within
+    VPS RAM ceilings.
     """
     if isinstance(chunk_samples, bool) or int(chunk_samples) <= 0:
         raise ValueError(f"chunk_samples must be a positive integer, got {chunk_samples!r}")
@@ -443,6 +639,7 @@ def separate_stereo_array(
         or not (0.0 <= float(overlap) < 0.5)
     ):
         raise ValueError(f"overlap must be in [0.0, 0.5), got {overlap!r}")
+    frame_limit = _validate_max_decoded_frames(max_decoded_frames)
 
     np_mod = _try_import_numpy()
     chunk_len = int(chunk_samples)
@@ -455,6 +652,11 @@ def separate_stereo_array(
         if mix.ndim != 2 or mix.shape[0] != DEMUCS_CHANNELS:
             raise ValueError(f"mix_stereo_f32 must have shape (2, T), got {mix.shape}")
         total_frames = int(mix.shape[1])
+        if total_frames > frame_limit:
+            raise ValueError(
+                f"Input audio length ({total_frames} frames) exceeds "
+                f"max_decoded_frames limit ({frame_limit})"
+            )
         if total_frames == 0:
             empty = np_mod.zeros((2, 0), dtype=np_mod.float32)
             return empty, empty.copy(), 0
@@ -518,6 +720,11 @@ def separate_stereo_array(
     if len(left_in) != len(right_in):
         raise ValueError("Stereo channels must have matching frame counts")
     total_frames = len(left_in)
+    if total_frames > frame_limit:
+        raise ValueError(
+            f"Input audio length ({total_frames} frames) exceeds "
+            f"max_decoded_frames limit ({frame_limit})"
+        )
     if total_frames == 0:
         return [[], []], [[], []], 0
 
@@ -597,6 +804,7 @@ class DemucsOnnxSeparator:
         intra_op_num_threads: int = 2,
         chunk_samples: int = DEMUCS_CHUNK_SAMPLES,
         overlap: float = DEMUCS_OVERLAP_RATIO,
+        max_decoded_frames: int = DEMUCS_MAX_DECODED_FRAMES,
     ) -> None:
         if (
             isinstance(intra_op_num_threads, bool)
@@ -619,6 +827,7 @@ class DemucsOnnxSeparator:
             or not (0.0 <= float(overlap) < 0.5)
         ):
             raise ValueError(f"overlap must be in [0.0, 0.5), got {overlap!r}")
+        self.max_decoded_frames = _validate_max_decoded_frames(max_decoded_frames)
         self.model_path: Path | None = Path(model_path) if model_path is not None else None
         self._ort_module = ort_module
         self.intra_op_num_threads = intra_op_num_threads
@@ -656,7 +865,7 @@ class DemucsOnnxSeparator:
             f"--output-dir={out_str}",
             f"--model={model_str}",
             f"--threads={self.intra_op_num_threads}",
-            f"--overlap={self.overlap:g}",
+            f"--overlap={self.overlap!r}",
         ]
 
     def build_subprocess_env(self) -> dict[str, str]:
@@ -716,23 +925,25 @@ class DemucsOnnxSeparator:
             except TypeError:
                 session = runtime.InferenceSession(str(mdl_path), sess_options=sess_options)
 
-            mix = _decode_audio_to_44k_stereo_f32(in_path, np_mod)
+            mix = _decode_audio_to_44k_stereo_f32(
+                in_path, np_mod, max_decoded_frames=self.max_decoded_frames
+            )
             num_frames = int(mix.shape[1]) if np_mod is not None else len(mix[0])
             vocals, accompaniment, chunks = separate_stereo_array(
                 mix,
                 session,
                 chunk_samples=self.chunk_samples,
                 overlap=self.overlap,
+                max_decoded_frames=self.max_decoded_frames,
             )
-            out_dir.mkdir(parents=True, exist_ok=True)
-            vocals_path = _write_stereo_pcm16_wav_atomic(out_dir / "vocals.wav", vocals, np_mod)
-            accomp_path = _write_stereo_pcm16_wav_atomic(
-                out_dir / "accompaniment.wav", accompaniment, np_mod
+            vocals_path, accomp_path, manifest_path = _publish_stem_pair_atomic(
+                out_dir, vocals, accompaniment, np_mod
             )
             return {
                 "ok": True,
                 "vocals_path": str(vocals_path),
                 "accompaniment_path": str(accomp_path),
+                "manifest_path": str(manifest_path),
                 "sample_rate_hz": DEMUCS_SAMPLE_RATE,
                 "channels": DEMUCS_CHANNELS,
                 "num_frames": num_frames,
@@ -792,12 +1003,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     os.environ.setdefault("PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA", "1")
-    separator = DemucsOnnxSeparator(
-        model_path=Path(args.model),
-        intra_op_num_threads=args.threads,
-        overlap=args.overlap,
-    )
     try:
+        separator = DemucsOnnxSeparator(
+            model_path=Path(args.model),
+            intra_op_num_threads=args.threads,
+            overlap=args.overlap,
+        )
         in_root = Path(args.allowed_input_root) if args.allowed_input_root else None
         out_root = Path(args.allowed_output_root) if args.allowed_output_root else None
         result = separator.separate_file(

@@ -309,7 +309,7 @@ def test_ram_tiered_matting_safety_aliases_single_read_and_hardlink_cas(
     assert res["onnx_cpu_mem_arena"] is False
     assert seen[-1]["onnx_cpu_mem_arena"] is False
     cas_png = (tmp_path / "cas") / f"{res['cache_key']}.png"
-    assert (cas_png.stat().st_mode & 0o777) == 0o600
+    assert (cas_png.stat().st_mode & 0o777) == 0o444
     assert os.path.samefile(linked_out, cas_png)
 
     # CLI honors --bria-min-free-ram-gib and Settings().bria_min_free_ram_gib
@@ -492,9 +492,17 @@ def test_mms_aligner_unlocked_worker_ctc_viterbi_and_plugin_route(tmp_path: Path
             seen_opts.append(sess_options)
 
         def get_inputs(self) -> list[Any]:
-            return [types.SimpleNamespace(name="input_values")]
+            return [
+                types.SimpleNamespace(name="waveform", type="tensor(float)"),
+                types.SimpleNamespace(name="attention_mask", type="tensor(int64)"),
+            ]
 
-        def run(self, _out: Any, _feeds: dict[str, Any]) -> list[Any]:
+        def run(self, _out: Any, feeds: dict[str, Any]) -> list[Any]:
+            assert set(feeds.keys()) == {"waveform", "attention_mask"}
+            wf_in = feeds["waveform"]
+            mask_in = feeds["attention_mask"]
+            assert len(mask_in[0]) == len(wf_in[0])
+            assert all(v == 1 for v in mask_in[0])
             return [[logits]]
 
     fake_ort = types.SimpleNamespace(SessionOptions=_FakeOpts, InferenceSession=_FakeSess)
@@ -537,13 +545,44 @@ def test_mms_aligner_unlocked_worker_ctc_viterbi_and_plugin_route(tmp_path: Path
     )
     assert rc_missing == 3
 
-    # 4. MmsOnnxQ8Aligner is unlocked by default (no PermissionError!) & PATCH succeeds (200)
+    # 4. MmsOnnxQ8Aligner is unlocked by default (no PermissionError!):
+    #    - Missing weights on real WAV returns labeled fallback (:drift_fallback).
+    #    - Installed weights + WAV invoke the MMS subprocess worker and return its timestamps.
     mms = MmsOnnxQ8Aligner()
     assert mms.manifest.enabled is True
     assert mms.healthcheck()["worker_available"] is True
-    tl = mms.align(wav_path, "سلام دنیا")
-    assert tl.source_aligner == "mms_q8_onnx"
-    assert len(tl.words) == 2
+    tl_fallback = mms.align(wav_path, "سلام دنیا")
+    assert tl_fallback.source_aligner == "mms_q8_onnx:drift_fallback"
+    assert len(tl_fallback.words) == 2
+
+    worker_calls = 0
+
+    def _fake_align_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal worker_calls
+        worker_calls += 1
+        out_p = Path(cmd[cmd.index("--output") + 1])
+        payload = {
+            "ok": True,
+            "source_aligner": "mms_q8_onnx",
+            "total_duration_ms": 1000,
+            "words": [
+                {"word": "سلام", "start_ms": 150, "end_ms": 480},
+                {"word": "دنیا", "start_ms": 540, "end_ms": 960},
+            ],
+        }
+        out_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    mms_wired = MmsOnnxQ8Aligner(model_path=fake_model, subprocess_runner=_fake_align_runner)
+    tl_worker = mms_wired.align(wav_path, "سلام دنیا")
+    assert worker_calls == 1
+    assert tl_worker.source_aligner == "mms_q8_onnx"
+    assert [(w.word, w.start_ms, w.end_ms) for w in tl_worker.words] == [
+        ("سلام", 150, 480),
+        ("دنیا", 540, 960),
+    ]
 
     container = build_container(
         _make_test_settings(tmp_path / "c_default", unrestricted_licenses=True)
@@ -553,17 +592,38 @@ def test_mms_aligner_unlocked_worker_ctc_viterbi_and_plugin_route(tmp_path: Path
         assert isinstance(reg_mms, MmsOnnxQ8Aligner)
         assert reg_mms.manifest.enabled is True
         tl_container = reg_mms.align(wav_path, "سلام دنیا")
-        assert tl_container.source_aligner == "mms_q8_onnx"
+        assert tl_container.source_aligner == "mms_q8_onnx:drift_fallback"
     finally:
         container.db.close_all()
 
-    app_default = create_app(
-        _make_test_settings(tmp_path / "api_unlocked", unrestricted_licenses=False)
+    # Default unrestricted_licenses=True allows enabling mms_q8_onnx with zero license block (200)
+    app_unrestricted = create_app(
+        _make_test_settings(tmp_path / "api_unrestricted", unrestricted_licenses=True)
     )
-    with TestClient(app_default) as client:
+    with TestClient(app_unrestricted) as client:
         r_enable = client.patch("/api/v1/plugins/mms_q8_onnx", json={"enabled": True})
         assert r_enable.status_code == 200
         assert r_enable.json()["plugin"]["enabled"] is True
+
+        r_disable = client.patch("/api/v1/plugins/mms_q8_onnx", json={"enabled": False})
+        assert r_disable.status_code == 200
+        assert r_disable.json()["plugin"]["enabled"] is False
+
+    # Explicit restrictive opt-in (unrestricted_licenses=False) blocks enabling non-commercial
+    # mms_q8_onnx without allow_non_commercial=True (403), and allows explicit opt-in (200).
+    app_restrictive = create_app(
+        _make_test_settings(tmp_path / "api_restrictive", unrestricted_licenses=False)
+    )
+    with TestClient(app_restrictive) as client:
+        r_denied = client.patch("/api/v1/plugins/mms_q8_onnx", json={"enabled": True})
+        assert r_denied.status_code == 403
+
+        r_opt_in = client.patch(
+            "/api/v1/plugins/mms_q8_onnx",
+            json={"enabled": True, "allow_non_commercial": True},
+        )
+        assert r_opt_in.status_code == 200
+        assert r_opt_in.json()["plugin"]["enabled"] is True
 
         r_disable = client.patch("/api/v1/plugins/mms_q8_onnx", json={"enabled": False})
         assert r_disable.status_code == 200
@@ -1103,3 +1163,194 @@ def test_mms_ctc_viterbi_m2_final_frame_nan_and_inf_fallback() -> None:
             {"word": "سلام", "start_ms": 0, "end_ms": 1000},
             {"word": "دنیا", "start_ms": 1000, "end_ms": 2000},
         ]
+
+
+def test_pr46_matting_default_6gb_and_explicit_restrictive_mode() -> None:
+    # #15: Named default_6gb_model is honored (not overridden by rmbg-2.0 at 4.0 GiB),
+    # while "auto" uses RAM-ranked selection and explicit rmbg-2.0 remains selectable.
+    provider = CommercialMattingProvider()
+    provider.manifest.config["default_6gb_model"] = "birefnet-general-lite"
+    assert provider.select_model("6gb_studio", available_ram_gib=4.0)["model_id"] == (
+        "birefnet-general-lite"
+    )
+    with pytest.raises(ValueError, match="ram_insufficient"):
+        provider.select_model("6gb_studio", available_ram_gib=2.0)
+    assert (
+        provider.select_model(
+            "6gb_studio", requested_model="rmbg-2.0", available_ram_gib=4.0
+        )["model_id"]
+        == "rmbg-2.0"
+    )
+
+    provider.manifest.config["default_6gb_model"] = "ben2"
+    assert provider.select_model("6gb_studio", available_ram_gib=4.0)["model_id"] == "ben2"
+
+    provider.manifest.config["default_6gb_model"] = "auto"
+    assert provider.select_model("6gb_studio", available_ram_gib=4.0)["model_id"] == "rmbg-2.0"
+    assert provider.select_model("6gb_studio", available_ram_gib=3.0)["model_id"] == (
+        "birefnet-general-lite"
+    )
+    assert provider.select_model("6gb_studio", available_ram_gib=2.0)["model_id"] == "modnet"
+
+    # Arch Minor #2: explicit allow_unrestricted_licenses=False enforces commercial-only mode
+    restrictive = CommercialMattingProvider(allow_unrestricted_licenses=False)
+    assert "rmbg-2.0" in restrictive.healthcheck()["blocked_models"]
+    assert restrictive.select_model("6gb_studio", available_ram_gib=4.0)["model_id"] == (
+        "birefnet-general-lite"
+    )
+    with pytest.raises(ValueError, match="non-commercial"):
+        restrictive.select_model(
+            "6gb_studio", requested_model="rmbg-2.0", available_ram_gib=4.0
+        )
+    assert (
+        restrictive.select_model(
+            "6gb_studio",
+            requested_model="rmbg-2.0",
+            allow_unrestricted_licenses=True,
+            available_ram_gib=4.0,
+        )["model_id"]
+        == "rmbg-2.0"
+    )
+
+
+def test_pr46_mms_vocab_memory_budget_romanizer_retry_scratch_dir_and_whisper_offline(
+    tmp_path: Path,
+) -> None:
+    from persiancraft.providers.aligner.adapters import FasterWhisperStableTsAligner
+    from persiancraft.workers.mms_align import load_mms_vocab, romanize_words_for_mms
+
+    # #20: Built-in MMS vocab matches published romara-labs/mms-300m-1130-forced-aligner-ONNX
+    assert MMS_DEFAULT_VOCAB_MAP["<blank>"] == 0
+    assert MMS_DEFAULT_VOCAB_MAP["<pad>"] == 1
+    assert MMS_DEFAULT_VOCAB_MAP["</s>"] == 2
+    assert MMS_DEFAULT_VOCAB_MAP["<unk>"] == 3
+    assert MMS_DEFAULT_VOCAB_MAP["a"] == 4
+    assert MMS_DEFAULT_VOCAB_MAP["i"] == 5
+    assert MMS_DEFAULT_VOCAB_MAP["b"] == 20
+    assert MMS_DEFAULT_VOCAB_MAP["'"] == 28
+    assert MMS_DEFAULT_VOCAB_MAP["x"] == 30
+
+    # Sibling vocab.json overrides built-in map; corrupt vocab.json fails closed
+    model_dir = tmp_path / "mms_vocab"
+    model_dir.mkdir()
+    model_file = model_dir / "model.q8.onnx"
+    model_file.write_bytes(b"FAKE")
+    custom_vocab = {"<blank>": 0, "a": 1, "b": 2, "<unk>": 3}
+    (model_dir / "vocab.json").write_text(json.dumps(custom_vocab), encoding="utf-8")
+    loaded_vocab, loaded_blank = load_mms_vocab(model_file)
+    assert loaded_vocab == custom_vocab
+    assert loaded_blank == 0
+    (model_dir / "vocab.json").write_text("{bad json", encoding="utf-8")
+    with pytest.raises(MmsAlignValidationError, match="vocab.json"):
+        load_mms_vocab(model_file)
+
+    # #19: CTC alignment enforces frame*state memory budget BEFORE allocation
+    small_logits = [[0.0] * 31 for _ in range(20)]
+    with pytest.raises(MmsAlignValidationError, match="memory budget"):
+        ctc_viterbi_align(
+            small_logits,
+            ["سلام", "دنیا"],
+            romanized_words=["slam", "dnya"],
+            audio_duration_ms=2000,
+            max_dp_cells=100,
+        )
+
+    # #42: Positional-only romanizer raising ValueError on retry still falls back cleanly,
+    #      while a working positional-only romanizer succeeds.
+    class _FailingPosOnlyUroman:
+        def romanize_string(self, text: str) -> str:
+            raise ValueError(f"unsupported spelling: {text}")
+
+    class _WorkingPosOnlyUroman:
+        def romanize_string(self, text: str) -> str:
+            return "salam" if text == "سلام" else "donya"
+
+    assert romanize_words_for_mms(
+        ["سلام", "دنیا"],
+        uroman_module=types.SimpleNamespace(Uroman=_FailingPosOnlyUroman),
+    ) == ["slam", "dnya"]
+    assert romanize_words_for_mms(
+        ["سلام", "دنیا"],
+        uroman_module=types.SimpleNamespace(Uroman=_WorkingPosOnlyUroman),
+    ) == ["salam", "donya"]
+
+    # #37: MmsOnnxQ8Aligner.run_subprocess_align creates scratch dir INSIDE allowed_output_root
+    audio_dir = tmp_path / "sep_audio"
+    out_root = tmp_path / "sep_out"
+    audio_dir.mkdir()
+    wav_file = audio_dir / "clip.wav"
+    with wave.open(str(wav_file), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(struct.pack("<1600h", *([0] * 1600)))
+
+    seen_scratch: dict[str, Path] = {}
+
+    def _check_scratch_runner(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        tr_p = Path(cmd[cmd.index("--transcript") + 1]).resolve()
+        out_p = Path(cmd[cmd.index("--output") + 1]).resolve()
+        seen_scratch["transcript"] = tr_p
+        seen_scratch["output"] = out_p
+        assert tr_p.is_relative_to(out_root.resolve())
+        assert out_p.is_relative_to(out_root.resolve())
+        payload = {
+            "ok": True,
+            "total_duration_ms": 100,
+            "words": [{"word": "سلام", "start_ms": 10, "end_ms": 90}],
+        }
+        out_p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    mms = MmsOnnxQ8Aligner()
+    tl_sep = mms.run_subprocess_align(
+        wav_file,
+        "سلام",
+        model_path=model_file,
+        allowed_input_root=audio_dir,
+        allowed_output_root=out_root,
+        allowed_model_root=model_dir,
+        runner=_check_scratch_runner,
+    )
+    assert tl_sep.words[0].start_ms == 10
+    assert seen_scratch["transcript"].is_relative_to(out_root.resolve())
+
+    # #36: FasterWhisperStableTsAligner.transcribe_words enforces offline local bundle
+    fw = FasterWhisperStableTsAligner()
+    incomplete_dir = tmp_path / "whisper_missing_tok"
+    incomplete_dir.mkdir()
+    (incomplete_dir / "model.bin").write_bytes(b"BIN")
+    fake_fw_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _OfflineWhisper:
+        def __init__(self, path: str, **kwargs: Any) -> None:
+            fake_fw_calls.append((path, kwargs))
+
+        def transcribe(self, _audio: str, **_kw: Any) -> tuple[list[Any], Any]:
+            return (
+                [{"words": [{"word": "سلام", "start": 0.1, "end": 0.4}]}],
+                types.SimpleNamespace(duration=0.5),
+            )
+
+    fake_fw = types.SimpleNamespace(WhisperModel=_OfflineWhisper)
+    with pytest.raises(RuntimeError, match="tokenizer.json"):
+        fw.transcribe_words(
+            wav_file,
+            model_size_or_path=str(incomplete_dir),
+            whisper_module=fake_fw,
+            local_files_only=True,
+        )
+    (incomplete_dir / "tokenizer.json").write_text("{}", encoding="utf-8")
+    ok_res = fw.transcribe_words(
+        wav_file,
+        model_size_or_path=str(incomplete_dir),
+        whisper_module=fake_fw,
+        local_files_only=True,
+    )
+    assert fake_fw_calls[-1] == (
+        str(incomplete_dir),
+        {"device": "cpu", "compute_type": "int8", "cpu_threads": 2, "local_files_only": True},
+    )
+    assert ok_res["words"] == [{"word": "سلام", "start_ms": 100, "end_ms": 400}]

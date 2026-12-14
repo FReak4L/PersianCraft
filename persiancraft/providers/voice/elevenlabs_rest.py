@@ -1050,6 +1050,57 @@ class ElevenLabsRestVoiceProvider:
         _effects_catalog_cache[base_url] = (now + _EFFECTS_CATALOG_TTL_SECONDS, items)
         return [dict(item) for item in items]
 
+    async def resolve_history_item_id(
+        self,
+        request_id: str,
+        *,
+        voice_id: str | None = None,
+        api_key: str | None = None,
+        page_size: int = 50,
+        client: httpx.AsyncClient | None = None,
+    ) -> str | None:
+        """Resolve an ElevenLabs synthesis request_id to its history_item_id via GET /v1/history."""
+        cleaned_req = str(request_id or "").strip()
+        if not cleaned_req:
+            return None
+        bounded_page_size = max(1, min(1000, int(page_size)))
+        auth_headers = await self._build_auth_headers(api_key, client=client)
+        base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
+        params: dict[str, Any] = {"page_size": bounded_page_size}
+        if voice_id and str(voice_id).strip():
+            params["voice_id"] = str(voice_id).strip()
+        query = urllib.parse.urlencode(params)
+        url = f"{base_url}/v1/history?{query}"
+        headers = {**auth_headers, "Accept": "application/json"}
+
+        active_client = self._get_reusable_client(client)
+        if active_client is not None:
+            resp = await active_client.get(
+                url,
+                headers=headers,
+                timeout=30.0,
+                follow_redirects=False,
+            )
+        else:
+            async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as owned_client:
+                resp = await owned_client.get(url, headers=headers, follow_redirects=False)
+        resp.raise_for_status()
+        body = resp.json()
+        if not isinstance(body, dict):
+            return None
+        raw_history = body.get("history")
+        if not isinstance(raw_history, list):
+            return None
+        for entry in raw_history:
+            if not isinstance(entry, dict):
+                continue
+            entry_req_id = str(entry.get("request_id") or "").strip()
+            if entry_req_id == cleaned_req:
+                hist_id = str(entry.get("history_item_id") or "").strip()
+                if hist_id:
+                    return hist_id
+        return None
+
     async def recover_history_audio(
         self,
         history_item_ids: list[str],
@@ -1369,8 +1420,8 @@ class ElevenLabsRestVoiceProvider:
         ).strip()
         history_item_id = (
             resp.headers.get("history-item-id")
+            or resp.headers.get("x-history-item-id")
             or str(body.get("history_item_id") or "")
-            or request_id
         ).strip()
         return {
             "audio_bytes": audio_bytes,

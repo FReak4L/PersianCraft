@@ -26,6 +26,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import uuid
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -74,6 +75,7 @@ _FALLBACK_GUIDANCE_MSG = (
     "fall back to pre-cut alpha PNG upload for depth_cutout scene."
 )
 _IN_SUBPROCESS_ENV = "PERSIANCRAFT_MATTING_IN_SUBPROCESS"
+CAS_BLOB_MODE: int = 0o444
 
 
 class MattingRuntimeUnavailableError(RuntimeError):
@@ -199,7 +201,7 @@ def _validate_target_output_path(output_path: Path) -> Path:
 
 
 def _atomic_write_bytes(target: Path, data: bytes, *, mode: int = 0o600) -> None:
-    """Atomically write ``data`` to ``target`` with strict ``0o600`` permissions."""
+    """Atomically write ``data`` to ``target`` and apply ``mode`` before replace."""
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.parent / f".tmp_{uuid.uuid4().hex}_{target.name}"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -207,7 +209,7 @@ def _atomic_write_bytes(target: Path, data: bytes, *, mode: int = 0o600) -> None
         flags |= os.O_NOFOLLOW
     fd: int | None = None
     try:
-        fd = os.open(tmp_path, flags, mode)
+        fd = os.open(tmp_path, flags, 0o600)
         with os.fdopen(fd, "wb") as fh:
             fd = None
             fh.write(data)
@@ -440,19 +442,24 @@ def _materialize_cas_output(
     target: Path,
     *,
     png_bytes: bytes | None = None,
-    mode: int = 0o600,
+    mode: int = CAS_BLOB_MODE,
 ) -> None:
-    """Materialize a CAS PNG to ``target`` via atomic ``os.link`` with copy fallback on EXDEV."""
+    """Materialize a read-only CAS PNG to ``target`` via atomic ``os.link`` with copy fallback."""
     target.parent.mkdir(parents=True, exist_ok=True)
     try:
-        if target.exists() and cached_png.resolve() == target.resolve():
+        if target.exists() and os.path.samefile(cached_png, target):
             return
     except OSError:
         pass
     tmp_link = target.parent / f".tmp_link_{uuid.uuid4().hex}_{target.name}"
     try:
         os.link(cached_png, tmp_link)
-        os.replace(tmp_link, target)
+        try:
+            os.replace(tmp_link, target)
+        finally:
+            # POSIX rename(2) is a no-op if both names already link the same inode;
+            # always unlink any residual temporary link name.
+            tmp_link.unlink(missing_ok=True)
         return
     except OSError as exc:
         tmp_link.unlink(missing_ok=True)
@@ -599,10 +606,33 @@ class StillOnnxMattingWorker:
         if header != _PNG_SIGNATURE:
             return None
 
+        cached_meta = self.cache_dir / f"{cache_key}.json"
+        if cached_meta.is_file() and not cached_meta.is_symlink():
+            try:
+                meta = json.loads(cached_meta.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                meta = None
+            if isinstance(meta, dict):
+                expected_bytes = meta.get("output_bytes")
+                if (
+                    isinstance(expected_bytes, int)
+                    and not isinstance(expected_bytes, bool)
+                    and int(st.st_size) != expected_bytes
+                ):
+                    return None
+                expected_sha = meta.get("output_sha256")
+                if isinstance(expected_sha, str) and expected_sha:
+                    try:
+                        actual_sha = hashlib.sha256(cached_png.read_bytes()).hexdigest()
+                    except OSError:
+                        return None
+                    if actual_sha != expected_sha:
+                        return None
+
         final_path = cached_png
         if output_path is not None:
             final_path = _validate_target_output_path(output_path)
-            _materialize_cas_output(cached_png, final_path, mode=0o600)
+            _materialize_cas_output(cached_png, final_path, mode=CAS_BLOB_MODE)
 
         return {
             "ok": True,
@@ -623,6 +653,12 @@ class StillOnnxMattingWorker:
             if candidate is None and canonical != model_id:
                 candidate = self._model_path_resolver(model_id)
             return Path(candidate) if candidate is not None else None
+
+        env_model_file = os.environ.get("PERSIANCRAFT_MATTING_MODEL_PATH", "").strip()
+        if env_model_file:
+            cand_file = Path(env_model_file)
+            if cand_file.is_file() and not cand_file.is_symlink():
+                return cand_file
 
         weight_file = str(ALLOWED_MATTING_MODELS.get(canonical, {}).get("weight_file") or "")
         candidate_names: list[str] = [f"{canonical}.onnx"]
@@ -698,12 +734,16 @@ class StillOnnxMattingWorker:
                 target_size = int(model_info.get("input_size") or default_size)
                 resized = rgb_img.resize((target_size, target_size))
                 arr = np.asarray(resized, dtype=np.float32) / 255.0
-                if model_id == "modnet":
-                    arr = (arr - 0.5) / 0.5
-                else:
-                    mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
-                    std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
-                    arr = (arr - mean) / std
+                catalog_meta = ALLOWED_MATTING_MODELS.get(model_id, {})
+                default_mean = catalog_meta.get(
+                    "norm_mean", (0.5, 0.5, 0.5) if model_id == "modnet" else (0.485, 0.456, 0.406)
+                )
+                default_std = catalog_meta.get(
+                    "norm_std", (0.5, 0.5, 0.5) if model_id == "modnet" else (0.229, 0.224, 0.225)
+                )
+                mean = np.array(model_info.get("norm_mean", default_mean), dtype=np.float32)
+                std = np.array(model_info.get("norm_std", default_std), dtype=np.float32)
+                arr = (arr - mean) / std
                 tensor = np.transpose(arr, (2, 0, 1))[None, ...]
                 input_name = session.get_inputs()[0].name
                 outputs = session.run(None, {input_name: tensor})
@@ -733,6 +773,7 @@ class StillOnnxMattingWorker:
         image_path: Path,
         *,
         model_id: str,
+        model_path: Path | None = None,
         allow_4gb_override: bool = False,
         allow_unrestricted_licenses: bool = True,
         bria_min_free_ram_gib: float | None = None,
@@ -754,10 +795,14 @@ class StillOnnxMattingWorker:
             self.runtime_profile,
             "--in-subprocess",
         ]
+        if model_path is not None:
+            cmd.extend(["--model-path", str(model_path)])
         if allow_4gb_override:
             cmd.append("--allow-4gb-override")
         if allow_unrestricted_licenses:
             cmd.append("--allow-unrestricted-licenses")
+        else:
+            cmd.append("--no-allow-unrestricted-licenses")
         if bria_min_free_ram_gib is not None:
             cmd.extend(["--bria-min-free-ram-gib", str(bria_min_free_ram_gib)])
         if allowed_root is not None:
@@ -766,7 +811,12 @@ class StillOnnxMattingWorker:
             cmd.extend(["--output", str(output_path)])
         return cmd
 
-    def build_subprocess_env(self, *, model_id: str) -> dict[str, str]:
+    def build_subprocess_env(
+        self,
+        *,
+        model_id: str,
+        resolved_model_path: Path | None = None,
+    ) -> dict[str, str]:
         """Return memory-safe ORT CPU thread env vars for isolated matting subprocess."""
         env = os.environ.copy()
         env["OMP_NUM_THREADS"] = "2"
@@ -774,16 +824,19 @@ class StillOnnxMattingWorker:
         env["MKL_NUM_THREADS"] = "1"
         env["PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA"] = "1"
         env[_IN_SUBPROCESS_ENV] = "1"
-        if self._model_path_resolver is not None:
+        resolved_model = resolved_model_path
+        if resolved_model is None and self._model_path_resolver is not None:
             resolved_model = self._resolve_model_weights_path(model_id)
-            if resolved_model is not None and resolved_model.is_file():
-                env["PERSIANCRAFT_MATTING_MODELS_DIR"] = str(resolved_model.parent)
+        if resolved_model is not None and resolved_model.is_file():
+            env["PERSIANCRAFT_MATTING_MODEL_PATH"] = str(resolved_model)
+            env["PERSIANCRAFT_MATTING_MODELS_DIR"] = str(resolved_model.parent)
         return env
 
     def _run_isolated_subprocess(
         self,
         resolved_path: Path,
         *,
+        raw_bytes: bytes,
         cache_key: str,
         model_info: dict[str, Any],
         allow_4gb_override: bool,
@@ -793,33 +846,56 @@ class StillOnnxMattingWorker:
         output_path: Path | None,
         timeout_s: float = 180.0,
     ) -> dict[str, Any]:
-        """Execute >150 MB ONNX matting in an isolated subprocess so OS reclaims RSS on exit."""
+        """Execute >150 MB ONNX matting in an isolated subprocess on the validated snapshot."""
+        _ = allowed_root  # Parent already validated containment; child uses private staged dir.
         model_id = str(model_info["model_id"])
-        cmd = self.build_subprocess_cmd(
-            resolved_path,
-            model_id=model_id,
-            allow_4gb_override=allow_4gb_override,
-            allow_unrestricted_licenses=allow_unrestricted_licenses,
-            bria_min_free_ram_gib=bria_min_free_ram_gib,
-            allowed_root=allowed_root,
-            output_path=output_path,
+        resolved_model: Path | None = None
+        if self._model_path_resolver is not None:
+            cand_model = self._resolve_model_weights_path(model_id)
+            if cand_model is not None and cand_model.is_file():
+                resolved_model = cand_model
+
+        stage_ext = (
+            resolved_path.suffix.lower()
+            if resolved_path.suffix.lower() in ALLOWED_STILL_EXTS
+            else ".png"
         )
-        sub_env = self.build_subprocess_env(model_id=model_id)
-        exec_fn = self._subprocess_runner if self._subprocess_runner is not None else subprocess.run
-        try:
-            proc = exec_fn(  # noqa: S603
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                shell=False,
-                timeout=timeout_s,
-                env=sub_env,
+        with tempfile.TemporaryDirectory(prefix="persiancraft_matte_stage_") as stage_dir:
+            stage_root = Path(stage_dir)
+            staged_input = stage_root / f"input{stage_ext}"
+            _atomic_write_bytes(staged_input, raw_bytes, mode=0o600)
+
+            cmd = self.build_subprocess_cmd(
+                staged_input,
+                model_id=model_id,
+                model_path=resolved_model,
+                allow_4gb_override=allow_4gb_override,
+                allow_unrestricted_licenses=allow_unrestricted_licenses,
+                bria_min_free_ram_gib=bria_min_free_ram_gib,
+                allowed_root=stage_root,
+                output_path=output_path,
             )
-        except subprocess.TimeoutExpired as exc:
-            raise MattingRuntimeUnavailableError(
-                f"Isolated matting subprocess timed out after {timeout_s:.0f}s for '{model_id}'"
-            ) from exc
+            sub_env = self.build_subprocess_env(
+                model_id=model_id,
+                resolved_model_path=resolved_model,
+            )
+            exec_fn = (
+                self._subprocess_runner if self._subprocess_runner is not None else subprocess.run
+            )
+            try:
+                proc = exec_fn(  # noqa: S603
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    shell=False,
+                    timeout=timeout_s,
+                    env=sub_env,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise MattingRuntimeUnavailableError(
+                    f"Isolated matting subprocess timed out after {timeout_s:.0f}s for '{model_id}'"
+                ) from exc
 
         detail = (proc.stderr or proc.stdout or "").strip()
         if proc.returncode == 2:
@@ -842,13 +918,31 @@ class StillOnnxMattingWorker:
             except json.JSONDecodeError:
                 payload = None
 
-        if output_path is not None and not output_path.exists() and cached_png.is_file():
-            _materialize_cas_output(cached_png, output_path, mode=0o600)
-
         if payload is not None:
+            got_key = payload.get("cache_key")
+            got_model = resolve_matting_model_id(str(payload.get("model_id", "")))
+            if got_key != cache_key or got_model != model_id:
+                raise MattingRuntimeUnavailableError(
+                    "Matting subprocess cache_key/model mismatch: "
+                    f"got ({got_key!r}, {got_model!r}), expected ({cache_key!r}, {model_id!r})"
+                )
+            if output_path is not None and cached_png.is_file():
+                _materialize_cas_output(cached_png, output_path, mode=CAS_BLOB_MODE)
             return payload
 
         if cached_png.is_file():
+            try:
+                with cached_png.open("rb") as fh:
+                    if fh.read(len(_PNG_SIGNATURE)) != _PNG_SIGNATURE:
+                        raise MattingRuntimeUnavailableError(
+                            f"Matting subprocess wrote invalid PNG to '{cached_png}'"
+                        )
+            except OSError as exc:
+                raise MattingRuntimeUnavailableError(
+                    f"Matting subprocess output unreadable at '{cached_png}': {exc}"
+                ) from exc
+            if output_path is not None:
+                _materialize_cas_output(cached_png, output_path, mode=CAS_BLOB_MODE)
             final_path = output_path if output_path is not None else cached_png
             return {
                 "ok": True,
@@ -926,6 +1020,7 @@ class StillOnnxMattingWorker:
         ):
             return self._run_isolated_subprocess(
                 resolved_path,
+                raw_bytes=raw_bytes,
                 cache_key=cache_key,
                 model_info=model_info,
                 allow_4gb_override=allow_4gb_override,
@@ -957,7 +1052,7 @@ class StillOnnxMattingWorker:
 
         cached_png = self.cache_dir / f"{cache_key}.png"
         cached_meta = self.cache_dir / f"{cache_key}.json"
-        _atomic_write_bytes(cached_png, png_bytes, mode=0o600)
+        _atomic_write_bytes(cached_png, png_bytes, mode=CAS_BLOB_MODE)
         meta_payload = {
             "cache_key": cache_key,
             "model_id": model_id,
@@ -968,6 +1063,7 @@ class StillOnnxMattingWorker:
             "intra_op_num_threads": 2,
             "inter_op_num_threads": 1,
             "input_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "output_sha256": hashlib.sha256(png_bytes).hexdigest(),
             "output_bytes": len(png_bytes),
         }
         _atomic_write_bytes(
@@ -979,7 +1075,9 @@ class StillOnnxMattingWorker:
         final_path = cached_png
         if validated_output is not None:
             final_path = validated_output
-            _materialize_cas_output(cached_png, final_path, png_bytes=png_bytes, mode=0o600)
+            _materialize_cas_output(
+                cached_png, final_path, png_bytes=png_bytes, mode=CAS_BLOB_MODE
+            )
 
         return {
             "ok": True,
@@ -1018,10 +1116,21 @@ class StillOnnxMattingWorker:
             )
         )
 
-        # When a governor is supplied and a specific model is requested without explicit RAM,
-        # check profile/model validity before lock (so CAS hits bypass the heavy lock) and
-        # enforce live RAM against the governor's post-eviction snapshot on cache miss below.
-        if governor is not None and eff_ram is None and requested_model is not None:
+        raw_6gb_default = str(
+            self.provider.manifest.config.get("default_6gb_model") or "auto"
+        ).strip()
+        norm_6gb_default = resolve_matting_model_id(raw_6gb_default) if raw_6gb_default else "auto"
+        is_auto_select = (
+            requested_model is None
+            and self.runtime_profile == "6gb_studio"
+            and norm_6gb_default == "auto"
+        )
+
+        # When a governor is supplied and a fixed model (explicit or named default) is selected
+        # without explicit RAM, check profile/model/license validity pre-lock (so valid CAS hits
+        # bypass the heavy lock) and enforce live RAM against the governor's post-eviction
+        # snapshot on cache miss below.
+        if governor is not None and eff_ram is None and not is_auto_select:
             pre_lock_ram: float | None = max(
                 eff_min_ram, 2.5, matting_mod._detect_available_ram_gib()
             )
@@ -1076,25 +1185,38 @@ class StillOnnxMattingWorker:
                 raise
 
         if governor is None:
-            return await _run_in_worker_thread_settled(admitted_ram_gib=eff_ram)
+            return await _run_in_worker_thread_settled(
+                admitted_ram_gib=eff_ram,
+                admitted_model=model_id,
+            )
 
-        stage_name = (
-            "onnx_still_matting_rmbg"
-            if model_id == "rmbg-2.0"
-            else (
-                "onnx_still_matting_birefnet"
-                if model_id == "birefnet-general-lite"
-                else ("onnx_still_matting_ben2" if model_id == "ben2" else "onnx_still_matting")
-            )
-        )
-        async with governor.acquire_heavy_lock(stage_name) as snapshot:
-            live_ram_gib = snapshot.free_ram_gib
-            effective_live_ram = (
-                min(live_ram_gib, eff_ram) if eff_ram is not None else live_ram_gib
-            )
-            required_ram = float(model_info.get("min_free_ram_gib", 0.0))
-            if requested_model is not None and required_ram > 0.0:
-                if effective_live_ram < required_ram:
+        def _stage_name_for(mid: str) -> str:
+            if mid == "rmbg-2.0":
+                return "onnx_still_matting_rmbg"
+            if mid == "birefnet-general-lite":
+                return "onnx_still_matting_birefnet"
+            if mid == "ben2":
+                return "onnx_still_matting_ben2"
+            return "onnx_still_matting"
+
+        if not is_auto_select:
+            stage_name = _stage_name_for(model_id)
+            async with governor.acquire_heavy_lock(stage_name) as snapshot:
+                live_ram_gib = snapshot.free_ram_gib
+                effective_live_ram = (
+                    min(live_ram_gib, eff_ram) if eff_ram is not None else live_ram_gib
+                )
+                if (
+                    model_id == "birefnet-general-lite"
+                    and effective_live_ram < governor.settings.birefnet_min_free_ram_gib
+                ):
+                    raise InsufficientResourcesError(
+                        f"Stage '{stage_name}' blocked: free RAM {effective_live_ram:.2f} GiB "
+                        f"< birefnet_min_free_ram_gib "
+                        f"({governor.settings.birefnet_min_free_ram_gib:.2f})"
+                    )
+                required_ram = float(model_info.get("min_free_ram_gib", 0.0))
+                if required_ram > 0.0 and effective_live_ram < required_ram:
                     raise InsufficientResourcesError(
                         f"ram_insufficient_for_{model_id}: Stage '{stage_name}' blocked: "
                         f"free RAM {effective_live_ram:.2f} GiB "
@@ -1104,9 +1226,44 @@ class StillOnnxMattingWorker:
                     admitted_ram_gib=effective_live_ram,
                     admitted_model=model_id,
                 )
+
+        # Automatic selection on 6gb_studio: acquire generic lock first (evicts warm caches),
+        # select from the post-eviction snapshot, enforce governor model limits, and pass that
+        # exact admitted model into matte_still so it cannot reselect a different model.
+        async with governor.acquire_heavy_lock("onnx_still_matting") as snapshot:
+            live_ram_gib = snapshot.free_ram_gib
+            effective_live_ram = (
+                min(live_ram_gib, eff_ram) if eff_ram is not None else live_ram_gib
+            )
+            selected_info = self._select_model_checked(
+                requested_model=None,
+                allow_4gb_override=allow_4gb_override,
+                allow_unrestricted_licenses=allow_unrestricted_licenses,
+                available_ram_gib=effective_live_ram,
+                bria_min_free_ram_gib=eff_min_ram,
+            )
+            if selected_info["model_id"] == "birefnet-general-lite" and (
+                not governor.can_run_birefnet(snapshot)
+                or effective_live_ram < governor.settings.birefnet_min_free_ram_gib
+            ):
+                selected_info = self._select_model_checked(
+                    requested_model="modnet",
+                    allow_4gb_override=allow_4gb_override,
+                    allow_unrestricted_licenses=allow_unrestricted_licenses,
+                    available_ram_gib=effective_live_ram,
+                    bria_min_free_ram_gib=eff_min_ram,
+                )
+            selected_model_id = str(selected_info["model_id"])
+            selected_cache_key = compute_matting_cache_key(raw_bytes, selected_model_id)
+            post_hit = self._try_read_cas_hit(
+                selected_cache_key, selected_info, validated_output
+            )
+            if post_hit is not None:
+                return post_hit
+            governor._active_stage = _stage_name_for(selected_model_id)
             return await _run_in_worker_thread_settled(
                 admitted_ram_gib=effective_live_ram,
-                admitted_model=requested_model,
+                admitted_model=selected_model_id,
             )
 
     matte_still_async = matte_still_governed
@@ -1130,6 +1287,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Matting model ID ('modnet', 'birefnet-general-lite', 'ben2', 'rmbg-2.0')",
     )
     parser.add_argument(
+        "--model-path",
+        default=None,
+        help="Optional exact path to the resolved ONNX model weight file",
+    )
+    parser.add_argument(
         "--profile",
         default="4gb_safe",
         choices=("4gb_safe", "6gb_studio"),
@@ -1142,8 +1304,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--allow-unrestricted-licenses",
-        action="store_true",
-        help="Deprecated compatibility flag (models are gated solely on technical RAM ceilings)",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Allow non-commercial matting models such as rmbg-2.0 "
+            "(defaults to Settings().unrestricted_licenses)"
+        ),
     )
     parser.add_argument(
         "--bria-min-free-ram-gib",
@@ -1172,16 +1338,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(list(argv) if argv is not None else None)
     os.environ.setdefault("PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA", "1")
+    settings = Settings()
     bria_min_ram = (
         float(args.bria_min_free_ram_gib)
         if args.bria_min_free_ram_gib is not None
-        else float(Settings().bria_min_free_ram_gib)
+        else float(settings.bria_min_free_ram_gib)
     )
+    eff_unrestricted = (
+        bool(settings.unrestricted_licenses)
+        if args.allow_unrestricted_licenses is None
+        else bool(args.allow_unrestricted_licenses)
+    )
+    explicit_model_resolver: Callable[[str], Path | None] | None = None
+    if args.model_path:
+        raw_mp = str(args.model_path)
+        mp = Path(raw_mp)
+        if "\x00" in raw_mp or any(part == ".." for part in mp.parts) or mp.is_symlink():
+            print(f"ERROR: Invalid --model-path: {raw_mp!r}", file=sys.stderr)
+            return 2
+        def _resolve_fixed_model(_model_id: str) -> Path | None:
+            return mp
+
+        explicit_model_resolver = _resolve_fixed_model
     live_free_ram_gib = matting_mod._detect_available_ram_gib()
     worker = StillOnnxMattingWorker(
         cache_dir=Path(args.cache_dir),
         runtime_profile=args.profile,
-        allow_unrestricted_licenses=bool(args.allow_unrestricted_licenses),
+        model_path_resolver=explicit_model_resolver,
+        allow_unrestricted_licenses=eff_unrestricted,
         available_ram_gib=live_free_ram_gib,
         bria_min_free_ram_gib=bria_min_ram,
         _in_subprocess=True,
@@ -1191,7 +1375,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             Path(args.input),
             requested_model=args.model,
             allow_4gb_override=bool(args.allow_4gb_override),
-            allow_unrestricted_licenses=bool(args.allow_unrestricted_licenses),
+            allow_unrestricted_licenses=eff_unrestricted,
             available_ram_gib=live_free_ram_gib,
             bria_min_free_ram_gib=bria_min_ram,
             allowed_root=Path(args.allowed_root) if args.allowed_root else None,

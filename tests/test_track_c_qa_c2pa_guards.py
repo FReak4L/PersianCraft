@@ -665,6 +665,16 @@ async def test_runner_real_photo_tasl_disabled_falls_back_cleanly_under_unrestri
             PipelineRunOptions(dry_run=True, expected_max_credits=500),
         )
         assert result.qa_passed is True
+        validations = result.render_bundle["media_validations"]
+        assert any(
+            rec.get("provider_id") == "real_photo_technical_fallback"
+            and rec.get("asset_ref") == "photos/street.jpg"
+            and rec.get("valid") is True
+            for rec in validations
+        ), (
+            "Expected valid real_photo_technical_fallback validation for photos/street.jpg, "
+            f"got {validations!r}"
+        )
     finally:
         await container.aclose()
 
@@ -1327,6 +1337,16 @@ async def test_b5_real_photo_tasl_disabled_still_validates_hook_variants_safely(
         runner = ModularPipelineRunner(container)
         result = await runner.run("proj_b5_hv_tasl", PipelineRunOptions(dry_run=True))
         assert result.qa_passed is True
+        validations = result.render_bundle["media_validations"]
+        assert any(
+            rec.get("provider_id") == "real_photo_technical_fallback"
+            and rec.get("asset_ref") == "photos/hook.jpg"
+            and rec.get("valid") is True
+            for rec in validations
+        ), (
+            "Expected valid real_photo_technical_fallback validation for photos/hook.jpg, "
+            f"got {validations!r}"
+        )
     finally:
         await container.aclose()
 

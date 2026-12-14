@@ -30,6 +30,9 @@ from persiancraft.core.persian import (
 _CROSSWALK_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 _CROSSWALK_EDGE_PUNCT = ".,،؛!؟:…«»\"'()[]{}"
 _ASCII_WS_RE = re.compile(r"[ \t\r\n]+")
+_MMS_SUPPORTED_AUDIO_EXTS: frozenset[str] = frozenset(
+    {".wav", ".flac", ".opus", ".mp3", ".ogg", ".m4a", ".aac", ".webm"}
+)
 
 
 def _flac_duration_ms(header: bytes | bytearray) -> int | None:
@@ -648,8 +651,16 @@ class ElevenLabsNativeAligner:
 class FasterWhisperStableTsAligner:
     """Tier 2 MIT offline aligner via faster-whisper INT8 CPU + VAD + word timestamps."""
 
-    def __init__(self, *, allow_unrestricted_licenses: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        allow_unrestricted_licenses: bool = True,
+        model_path: Path | None = None,
+        subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
         self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
+        self._model_path = Path(model_path) if model_path is not None else None
+        self._subprocess_runner = subprocess_runner
         self.manifest = PluginManifest(
             id="faster_whisper_stable_ts",
             kind=PluginKind.ALIGNER,
@@ -761,6 +772,46 @@ class FasterWhisperStableTsAligner:
             normalized.append({"word": token, "start_ms": start_ms, "end_ms": end_ms})
         return normalized
 
+    @staticmethod
+    def _resolve_offline_whisper_bundle(model_size_or_path: str, fw_mod: Any) -> Path:
+        """Resolve a complete local CTranslate2 Whisper bundle without triggering hub downloads."""
+        raw = str(model_size_or_path).strip()
+        if not raw:
+            raise ValueError("model_size_or_path must be a non-empty local path or cached alias")
+        candidate = Path(raw)
+        if candidate.is_dir():
+            model_dir = candidate
+        else:
+            download_fn = getattr(fw_mod, "download_model", None)
+            if not callable(download_fn):
+                with contextlib.suppress(ImportError):
+                    utils_mod = importlib.import_module("faster_whisper.utils")
+                    download_fn = getattr(utils_mod, "download_model", None)
+            if not callable(download_fn):
+                raise RuntimeError(
+                    f"Offline faster-whisper model directory not found: {raw!r}; "
+                    "pass a local bundle directory containing model.bin and tokenizer.json."
+                )
+            try:
+                resolved = download_fn(raw, local_files_only=True)
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Offline faster-whisper model {raw!r} is unavailable in local cache "
+                    f"(network downloads disabled): {exc}"
+                ) from exc
+            model_dir = Path(str(resolved))
+
+        if not model_dir.is_dir() or not (model_dir / "model.bin").is_file():
+            raise RuntimeError(
+                f"Incomplete local faster-whisper bundle at '{model_dir}': missing model.bin"
+            )
+        if not (model_dir / "tokenizer.json").is_file():
+            raise RuntimeError(
+                f"Incomplete local faster-whisper bundle at '{model_dir}': missing tokenizer.json "
+                "(offline mode forbids downloading missing tokenizers)"
+            )
+        return model_dir
+
     def transcribe_words(
         self,
         audio_path: Path,
@@ -769,8 +820,9 @@ class FasterWhisperStableTsAligner:
         language: str = "fa",
         whisper_module: Any = None,
         model_instance: Any = None,
+        local_files_only: bool | None = None,
     ) -> dict[str, Any]:
-        """Run CPU INT8 faster-whisper transcription with VAD and word-level timestamps."""
+        """Run CPU INT8 faster-whisper transcription offline with VAD and word-level timestamps."""
         if not isinstance(language, str) or not language.strip():
             raise ValueError("language must be a non-empty language code")
         owned_model = False
@@ -788,12 +840,25 @@ class FasterWhisperStableTsAligner:
             if not callable(whisper_cls):
                 raise RuntimeError("faster_whisper module is missing WhisperModel class")
             cfg = self.build_runtime_config()
-            model = whisper_cls(
-                model_size_or_path,
-                device="cpu",
-                compute_type=str(cfg["compute_type"]),
-                cpu_threads=int(cfg["cpu_threads"]),
+            enforce_offline = (
+                (whisper_module is None) if local_files_only is None else bool(local_files_only)
             )
+            if enforce_offline:
+                local_dir = self._resolve_offline_whisper_bundle(model_size_or_path, fw_mod)
+                model = whisper_cls(
+                    str(local_dir),
+                    device="cpu",
+                    compute_type=str(cfg["compute_type"]),
+                    cpu_threads=int(cfg["cpu_threads"]),
+                    local_files_only=True,
+                )
+            else:
+                model = whisper_cls(
+                    model_size_or_path,
+                    device="cpu",
+                    compute_type=str(cfg["compute_type"]),
+                    cpu_threads=int(cfg["cpu_threads"]),
+                )
             owned_model = True
 
         try:
@@ -862,8 +927,16 @@ class FasterWhisperStableTsAligner:
 class MmsOnnxQ8Aligner:
     """Tier 1 unlocked offline MMS-300M INT8 ONNX CTC forced aligner (subprocess isolated)."""
 
-    def __init__(self, *, allow_unrestricted_licenses: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        allow_unrestricted_licenses: bool = True,
+        model_path: Path | None = None,
+        subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ) -> None:
         self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
+        self._model_path = Path(model_path) if model_path is not None else None
+        self._subprocess_runner = subprocess_runner
         self.manifest = PluginManifest(
             id="mms_q8_onnx",
             kind=PluginKind.ALIGNER,
@@ -982,9 +1055,16 @@ class MmsOnnxQ8Aligner:
         runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ) -> WordTimelineV1:
         """Invoke ``persiancraft.workers.mms_align`` in an isolated shell=False subprocess."""
-        exec_fn = runner or subprocess.run
+        exec_fn = runner or self._subprocess_runner or subprocess.run
         spoken_text = transcript_text if transcript_text is not None else display_text
-        with tempfile.TemporaryDirectory(prefix="persiancraft_mms_") as tmp_dir:
+        tmp_parent: Path | None = None
+        if allowed_output_root is not None:
+            tmp_parent = Path(allowed_output_root)
+            tmp_parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(
+            prefix="persiancraft_mms_",
+            dir=str(tmp_parent) if tmp_parent is not None else None,
+        ) as tmp_dir:
             tmp_root = Path(tmp_dir)
             transcript_path = tmp_root / "transcript.txt"
             output_json_path = tmp_root / "aligned.json"
@@ -994,7 +1074,9 @@ class MmsOnnxQ8Aligner:
                 if allowed_input_root is not None
                 else (allowed_root if allowed_root is not None else audio_path.parent)
             )
-            eff_output_root = allowed_output_root if allowed_output_root is not None else tmp_root
+            eff_output_root = (
+                allowed_output_root if allowed_output_root is not None else tmp_root
+            )
             eff_model_root = (
                 allowed_model_root
                 if allowed_model_root is not None
@@ -1035,6 +1117,21 @@ class MmsOnnxQ8Aligner:
                 raise RuntimeError("MMS aligner worker emitted non-object JSON payload")
             return self.parse_worker_output(payload, display_text, audio_path=audio_path)
 
+    def _resolve_configured_model_path(
+        self, explicit_model_path: Path | None = None
+    ) -> Path | None:
+        """Resolve local MMS model.q8.onnx path from explicit arg, instance, manifest, or env."""
+        if explicit_model_path is not None:
+            return Path(explicit_model_path)
+        if self._model_path is not None:
+            return self._model_path
+        cfg_model = self.manifest.config.get("model_path")
+        if isinstance(cfg_model, str) and cfg_model.strip():
+            return Path(cfg_model.strip())
+        from persiancraft.workers.mms_align import resolve_mms_model_path
+
+        return resolve_mms_model_path()
+
     def align(
         self,
         audio_path: Path,
@@ -1043,13 +1140,52 @@ class MmsOnnxQ8Aligner:
         *,
         allow_non_commercial: bool = True,
         allow_unrestricted_licenses: bool = True,
+        model_path: Path | None = None,
+        runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     ) -> WordTimelineV1:
-        """Align Persian words without artificial license blocks (always unlocked)."""
+        """Align Persian words via supplied timestamps, isolated MMS worker, or labeled fallback."""
         _ = (allow_non_commercial, allow_unrestricted_licenses)
         if raw_alignment and isinstance(raw_alignment.get("words"), list):
             return self.parse_worker_output(raw_alignment, display_text, audio_path=audio_path)
 
         known_duration_ms = _probe_audio_duration_ms(audio_path, raw_alignment)
+        audio_supported = False
+        if isinstance(audio_path, Path) and audio_path.suffix.lower() in _MMS_SUPPORTED_AUDIO_EXTS:
+            with contextlib.suppress(OSError):
+                audio_supported = audio_path.is_file() and audio_path.stat().st_size > 0
+
+        if audio_supported and display_text.strip():
+            resolved_model = self._resolve_configured_model_path(model_path)
+            if resolved_model is not None and resolved_model.is_file():
+                spoken_text: str | None = None
+                if isinstance(raw_alignment, dict):
+                    for key in ("tts_text", "transcript_text"):
+                        val = raw_alignment.get(key)
+                        if isinstance(val, str) and val.strip():
+                            spoken_text = val
+                            break
+                try:
+                    return self.run_subprocess_align(
+                        audio_path,
+                        display_text,
+                        transcript_text=spoken_text,
+                        model_path=resolved_model,
+                        runner=runner,
+                    )
+                except (RuntimeError, OSError, subprocess.SubprocessError, ValueError):
+                    return _build_fallback_timeline(
+                        self.manifest.id,
+                        display_text,
+                        known_duration_ms=known_duration_ms,
+                        drift_fallback=True,
+                    )
+            return _build_fallback_timeline(
+                self.manifest.id,
+                display_text,
+                known_duration_ms=known_duration_ms,
+                drift_fallback=True,
+            )
+
         return _build_fallback_timeline(
             self.manifest.id, display_text, known_duration_ms=known_duration_ms
         )

@@ -16,7 +16,10 @@ from fastapi import APIRouter, HTTPException, Query, status
 from pydantic import BaseModel, Field, ValidationError
 
 from persiancraft.api.deps import ContainerDep, OperatorDep
-from persiancraft.core.cas import build_semantic_audio_blocks
+from persiancraft.core.cas import (
+    build_semantic_audio_blocks,
+    prepare_billable_audio_blocks,
+)
 from persiancraft.core.container import (
     ProjectNotFoundError,
     StudioContainer,
@@ -247,8 +250,11 @@ def preflight_estimate(
     container.ledger.reconcile_stale_reservations()
     blocks = build_semantic_audio_blocks(spec)
     cached_keys = {b.cache_key for b in blocks if container.cas.has(b.cache_key)}
+    billable_blocks = prepare_billable_audio_blocks(
+        blocks, voice_provider=spec.audio_config.voice_provider
+    )
     estimate = container.ledger.estimate_project_preflight(
-        blocks, cached_keys, promo_mult=promo_mult, project_id=project_id
+        billable_blocks, cached_keys, promo_mult=promo_mult, project_id=project_id
     )
     return {
         "project_id": project_id,

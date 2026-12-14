@@ -49,6 +49,7 @@ def _make_settings(
     *,
     min_free_disk_gib: float = 0.01,
     min_free_ram_mib: int = 1,
+    birefnet_min_free_ram_gib: float = 0.01,
 ) -> Settings:
     return Settings(
         env="test",
@@ -62,6 +63,7 @@ def _make_settings(
         session_secret="test-session-secret-0123456789abcdef",
         min_free_disk_gib=min_free_disk_gib,
         min_free_ram_mib=min_free_ram_mib,
+        birefnet_min_free_ram_gib=birefnet_min_free_ram_gib,
     )
 
 
@@ -953,8 +955,13 @@ async def test_runner_zero_credit_history_crash_recovery_after_cas_failure(
 
 async def test_runner_sanitized_credit_reservation_and_dry_run_tiny_ava_preview(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Runner reserves credits on sanitized text and runs TinyAvaPreviewProvider on dry_run."""
+    """REST path reserves sanitized credits; custom synth preserves unsanitized identity."""
+    import base64
+
+    import httpx
+
     container = build_container(_make_settings(tmp_path))
     try:
         spec = _seed_studio_project(container, project_id="proj_san_credits")
@@ -986,9 +993,10 @@ async def test_runner_sanitized_credit_reservation_and_dry_run_tiny_ava_preview(
         assert dry_res.credits_spent == 0
         assert dry_res.final_stage == JobStage.QA_PASS
         assert dry_res.render_bundle["audio_blocks"][0]["preview_provider"] == "tiny_ava_v2"
+        assert dry_res.render_bundle["audio_blocks"][0]["audio_path"] is None
         assert len(dry_res.render_bundle["word_timeline"]["words"]) > 0
 
-        # 2. Live reservation uses sanitized text (strictly lower credits than raw noisy text).
+        # 2. Live REST reservation uses sanitized text (strictly lower credits than raw text).
         from persiancraft.core.cas import sanitize_tts_text_for_model
         from persiancraft.core.ledger import estimate_tts_credits
 
@@ -999,13 +1007,72 @@ async def test_runner_sanitized_credit_reservation_and_dry_run_tiny_ava_preview(
         )
         assert san_est < raw_est
 
-        live_res = await runner.run(
-            "proj_san_credits",
-            PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_san_live"),
-            synthesizer=lambda b: b"fLaC\x00\x00\x00\x22" + f"s-{b.block_index}".encode(),
-        )
+        monkeypatch.setattr(Settings, "get_elevenlabs_api_key", lambda _self: "el_test_san")
+        voice_plugin = container.registry.resolve(PluginKind.VOICE, "elevenlabs_rest", strict=True)
+
+        def _rest_handler(request: httpx.Request) -> httpx.Response:
+            req_body = json.loads(request.content.decode("utf-8"))
+            est = estimate_tts_credits(str(req_body["text"]), str(req_body["model_id"]))
+            return httpx.Response(
+                200,
+                headers={"character-cost": str(est), "request-id": "req_san_1"},
+                json={
+                    "audio_base64": base64.b64encode(b"ID3\x04\x00" + b"\x00" * 32).decode("ascii"),
+                    "alignment": {
+                        "characters": ["س", "ل", "ا", "م"],
+                        "character_start_times_seconds": [0.0, 0.1, 0.2, 0.3],
+                        "character_end_times_seconds": [0.1, 0.2, 0.3, 0.4],
+                    },
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_rest_handler)) as mock_client:
+            voice_plugin.set_http_client(mock_client)
+            live_res = await runner.run(
+                "proj_san_credits",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_san_live"),
+            )
         assert live_res.render_bundle["audio_blocks"][0]["credits_spent"] == san_est
         assert live_res.credits_spent == live_res.credits_estimated
+
+        # 3. Custom synthesizer callback keeps distinct CAS keys for unsanitized [ABC] text!
+        seen_custom_texts: list[str] = []
+
+        def _literal_cb(block: AudioBlockSpec) -> bytes:
+            seen_custom_texts.append(block.combined_tts_text)
+            return b"fLaC\x00\x00\x00\x22" + block.combined_tts_text.encode("utf-8")
+
+        for idx, text_val in enumerate(("Say [ABC] now", "Say now")):
+            proj_custom = f"proj_custom_txt_{idx}"
+            base_c = _seed_studio_project(container, project_id=proj_custom)
+            c_spec = base_c.model_copy(
+                update={
+                    "project_meta": base_c.project_meta.model_copy(update={"lang": "en"}),
+                    "audio_config": base_c.audio_config.model_copy(
+                        update={"model_id": "eleven_multilingual_v2"}
+                    ),
+                    "beats": [
+                        base_c.beats[0].model_copy(
+                            update={"display_text": "Say now", "tts_text": text_val}
+                        )
+                    ],
+                }
+            )
+            container.db.upsert_project(
+                project_id=c_spec.project_meta.id,
+                title=c_spec.project_meta.title,
+                status=c_spec.project_meta.status.value,
+                spec_json=c_spec.model_dump_json(),
+                brand_kit_id=c_spec.project_meta.brand_kit_id,
+                ad_campaign_id=c_spec.project_meta.ad_campaign_id,
+            )
+            c_res = await runner.run(
+                proj_custom,
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id=f"job_ct_{idx}"),
+                synthesizer=_literal_cb,
+            )
+            assert c_res.blocks_cached == 0
+        assert seen_custom_texts == ["Say [ABC] now", "Say now"]
     finally:
         await container.aclose()
 
@@ -1615,7 +1682,536 @@ async def test_r3a_m3_human_deepfilter_dedup_multiblock_and_phase1_preflight(
             PipelineRunOptions(dry_run=False, expected_max_credits=0, job_id="job_m3_multi"),
         )
         assert res_multi.final_stage == JobStage.EXPORTED
-        assert len(res_multi.render_bundle["audio_blocks"]) >= 3
+        # Multi-block HumanDeepFilter emits ONE whole-project narration artifact so mastering
+        # plays the recording once rather than concatenating the full recording N times.
+        assert len(res_multi.render_bundle["audio_blocks"]) == 1
+        assert res_multi.render_bundle["audio_blocks"][0]["beat_ids"] == ["b0", "b1", "b2", "b3"]
+        aligned_beat_ids = {
+            w["beat_id"] for w in res_multi.render_bundle["word_timeline"]["words"]
+        }
+        assert aligned_beat_ids == {"b0", "b1", "b2", "b3"}
         assert denoise_call_count == 1
+    finally:
+        await container.aclose()
+
+
+async def test_pr46_cra_human_deepfilter_cache_identity_and_preflight_bin(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HumanDeepFilter CAS key binds to recording SHA-256 and runs validated deepfilter_bin."""
+    import stat
+    import struct
+    import wave
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        assets_dir = container.settings.resolved_assets_dir()
+        mic_dir = assets_dir / "mic"
+        mic_dir.mkdir(parents=True, exist_ok=True)
+
+        def _write_wav(path: Path, sample_val: int) -> None:
+            with wave.open(str(path), "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(48000)
+                wf.writeframes(struct.pack("<480h", *([sample_val] * 480)))
+
+        take1 = mic_dir / "take1.wav"
+        take2 = mic_dir / "take2.wav"
+        _write_wav(take1, 1000)
+        _write_wav(take2, 2000)
+
+        # Configure deepfilter_bin OUTSIDE PATH while PATH lookup returns None!
+        exec_log = tmp_path / "df_exec.log"
+        custom_df_dir = tmp_path / "opt_df"
+        custom_df_dir.mkdir()
+        custom_df = custom_df_dir / "custom-deep-filter"
+        custom_df.write_text(
+            "#!/bin/sh\n"
+            f"echo 'ran' >> \"{exec_log}\"\n"
+            "OUT_DIR=''\n"
+            "while [ $# -gt 0 ]; do\n"
+            "  case \"$1\" in\n"
+            "    -o) OUT_DIR=\"$2\"; shift 2 ;;\n"
+            "    -a) shift 2 ;;\n"
+            "    -D|--) shift ;;\n"
+            "    *) IN_FILE=\"$1\"; shift ;;\n"
+            "  esac\n"
+            "done\n"
+            "cp \"$IN_FILE\" \"$OUT_DIR/$(basename \"$IN_FILE\")\"\n",
+            encoding="utf-8",
+        )
+        custom_df.chmod(custom_df.stat().st_mode | stat.S_IXUSR)
+
+        monkeypatch.setattr(shutil, "which", lambda _name, *_a, **_kw: None)
+        df_plugin = container.registry.resolve(PluginKind.VOICE, "human_deepfilter", strict=True)
+        df_plugin.manifest.config["deepfilter_bin"] = str(custom_df)
+
+        _seed_studio_project(
+            container,
+            project_id="proj_df_identity",
+            voice_provider="human_deepfilter",
+            extensions={"human_mic_path": "mic/take1.wav"},
+        )
+        runner = ModularPipelineRunner(container)
+
+        # 1. Run 1 denoises take1.wav via custom_df outside PATH
+        r1 = await runner.run(
+            "proj_df_identity",
+            PipelineRunOptions(dry_run=False, expected_max_credits=0, job_id="job_df_id_1"),
+        )
+        assert r1.final_stage == JobStage.EXPORTED
+        assert r1.blocks_cached == 0
+        assert len(exec_log.read_text(encoding="utf-8").splitlines()) == 1
+        key1 = r1.render_bundle["audio_blocks"][0]["cache_key"]
+
+        # 2. Run 2 with unchanged take1.wav hits CAS (no second deep-filter invocation)
+        r2 = await runner.run(
+            "proj_df_identity",
+            PipelineRunOptions(dry_run=False, expected_max_credits=0, job_id="job_df_id_2"),
+        )
+        assert r2.blocks_cached == 1
+        assert r2.render_bundle["audio_blocks"][0]["cache_key"] == key1
+        assert len(exec_log.read_text(encoding="utf-8").splitlines()) == 1
+
+        # 3. Switching human_mic_path to take2.wav (different bytes) invalidates CAS!
+        _seed_studio_project(
+            container,
+            project_id="proj_df_identity",
+            voice_provider="human_deepfilter",
+            extensions={"human_mic_path": "mic/take2.wav"},
+        )
+        r3 = await runner.run(
+            "proj_df_identity",
+            PipelineRunOptions(dry_run=False, expected_max_credits=0, job_id="job_df_id_3"),
+        )
+        assert r3.blocks_cached == 0
+        key2 = r3.render_bundle["audio_blocks"][0]["cache_key"]
+        assert key2 != key1
+        assert len(exec_log.read_text(encoding="utf-8").splitlines()) == 2
+
+        # 4. Overwriting take2.wav IN PLACE with new bytes invalidates CAS!
+        _write_wav(take2, 3000)
+        r4 = await runner.run(
+            "proj_df_identity",
+            PipelineRunOptions(dry_run=False, expected_max_credits=0, job_id="job_df_id_4"),
+        )
+        assert r4.blocks_cached == 0
+        key3 = r4.render_bundle["audio_blocks"][0]["cache_key"]
+        assert key3 != key2
+        assert len(exec_log.read_text(encoding="utf-8").splitlines()) == 3
+    finally:
+        await container.aclose()
+
+
+async def test_pr46_cra_matting_preflight_before_tts_cutout_wiring_and_real_photo_avif(
+    tmp_path: Path,
+) -> None:
+    """Matting fails before paid TTS, cutout wires to depth_cutout, and .avif works disabled."""
+    import struct
+    import zlib
+
+    from persiancraft.workers.onnx_matting import (
+        MattingRuntimeUnavailableError,
+        StillOnnxMattingWorker,
+    )
+
+    def _minimal_rgba_png(w: int = 4, h: int = 4) -> bytes:
+        def _chunk(tag: bytes, data: bytes) -> bytes:
+            return (
+                struct.pack(">I", len(data))
+                + tag
+                + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            )
+
+        ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+        raw = b"".join(b"\x00" + b"\x10\x20\x30\xff" * w for _ in range(h))
+        return (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(raw))
+            + _chunk(b"IEND", b"")
+        )
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        assets_dir = container.settings.resolved_assets_dir()
+        uploads = assets_dir / "uploads"
+        uploads.mkdir(parents=True, exist_ok=True)
+        (uploads / "portrait.png").write_bytes(_minimal_rgba_png())
+        (uploads / "precut.png").write_bytes(_minimal_rgba_png())
+        (uploads / "scene.avif").write_bytes(b"\x00\x00\x00\x1cftypavif" + b"\x00" * 32)
+
+        # 1. Missing matting runtime fails BEFORE paid TTS (0 synth calls, 0 credits spent),
+        #    while dry_run keeps reporting skipped_dry_run=True.
+        def _unavailable_infer(_b: bytes, _i: dict[str, Any]) -> bytes:
+            raise MattingRuntimeUnavailableError("no onnxruntime weights")
+
+        unavail_worker = StillOnnxMattingWorker(
+            cache_dir=assets_dir / "matting_unavail",
+            runtime_profile="6gb_studio",
+            inference_fn=_unavailable_infer,
+        )
+        _seed_studio_project(
+            container,
+            project_id="proj_matte_pre_tts",
+            extra_beat_fields={
+                "scene_type": "depth_cutout",
+                "visual_mode": "hero_art",
+                "asset_refs": ["uploads/portrait.png"],
+                "scene_props": {"matte_subject": "uploads/portrait.png"},
+            },
+        )
+        synth_calls = 0
+
+        def _counting_synth(block: AudioBlockSpec) -> bytes:
+            nonlocal synth_calls
+            synth_calls += 1
+            return b"fLaC\x00\x00\x00\x22" + f"m-{block.block_index}".encode()
+
+        runner_unavail = ModularPipelineRunner(container, matting_worker=unavail_worker)
+        with pytest.raises(PipelineExecutionError) as exc_matte:
+            await runner_unavail.run(
+                "proj_matte_pre_tts",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_m_live"),
+                synthesizer=_counting_synth,
+            )
+        assert exc_matte.value.code == "still_matting_unavailable"
+        assert synth_calls == 0
+        assert container.ledger.daily_spent_or_reserved() == 0
+
+        dry_res = await runner_unavail.run(
+            "proj_matte_pre_tts",
+            PipelineRunOptions(dry_run=True, job_id="job_m_dry"),
+        )
+        assert dry_res.final_stage == JobStage.QA_PASS
+        assert dry_res.render_bundle["matting_results"][0]["skipped_dry_run"] is True
+
+        # 2. Successful matting wires cutout_url into depth_cutout props AND bundle assets allowlist
+        ok_worker = StillOnnxMattingWorker(
+            cache_dir=assets_dir / "matting_ok",
+            runtime_profile="6gb_studio",
+            inference_fn=lambda _b, _i: _minimal_rgba_png(),
+        )
+        runner_ok = ModularPipelineRunner(container, matting_worker=ok_worker)
+        res_ok = await runner_ok.run(
+            "proj_matte_pre_tts",
+            PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_m_ok"),
+            synthesizer=_counting_synth,
+        )
+        rel_cutout = res_ok.render_bundle["matting_results"][0]["cutout_url"]
+        assert isinstance(rel_cutout, str) and rel_cutout.startswith("matting_ok/")
+        assert rel_cutout in res_ok.render_bundle["assets"]
+        beat1_props = res_ok.render_bundle["beats"][1]["scene_props"]
+        assert beat1_props["cutout_url"] == f"/assets/{rel_cutout}"
+        assert beat1_props["cutout_png_ref"] == f"/assets/{rel_cutout}"
+
+        # 3. Explicit cutout_url preserved when matting is NOT requested
+        _seed_studio_project(
+            container,
+            project_id="proj_explicit_cutout",
+            extra_beat_fields={
+                "scene_type": "depth_cutout",
+                "visual_mode": "hero_art",
+                "asset_refs": ["uploads/precut.png"],
+                "scene_props": {"cutout_url": "uploads/precut.png"},
+            },
+        )
+        res_exp = await runner_ok.run(
+            "proj_explicit_cutout",
+            PipelineRunOptions(dry_run=True, job_id="job_exp_cut"),
+        )
+        assert res_exp.render_bundle["matting_results"] == []
+        assert "uploads/precut.png" in res_exp.render_bundle["assets"]
+        exp_props = res_exp.render_bundle["beats"][1]["scene_props"]
+        assert exp_props["cutout_url"] == "/assets/uploads/precut.png"
+
+        # 4. Disabled real_photo_tasl still accepts .avif real photos (no HeroArt fallback reject)
+        container.registry.configure("real_photo_tasl", enabled=False)
+        _seed_studio_project(
+            container,
+            project_id="proj_real_avif",
+            extra_beat_fields={
+                "visual_mode": "real_photo",
+                "asset_refs": ["uploads/scene.avif"],
+                "tasl_attributions": [
+                    {
+                        "title": "Scene",
+                        "author": "Studio",
+                        "source_url": "https://example.com/scene.avif",
+                        "license_id": "CC-BY-4.0",
+                    }
+                ],
+            },
+        )
+        res_avif = await runner_ok.run(
+            "proj_real_avif",
+            PipelineRunOptions(dry_run=True, job_id="job_avif_ok"),
+        )
+        assert res_avif.final_stage == JobStage.QA_PASS
+    finally:
+        await container.aclose()
+
+
+async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify reservation settlement, stale-release settlement, ID retention, hook, & req_id."""
+    container = build_container(_make_settings(tmp_path))
+    try:
+        runner = ModularPipelineRunner(container)
+        voice_plugin = container.registry.resolve(PluginKind.VOICE, "elevenlabs_rest", strict=True)
+
+        # --- Case 1: Reserved > reported (e.g. 10 vs 6) + AFTER_AUDIO_COMMIT hook ---
+        _seed_studio_project(container, project_id="proj_rec_settle")
+        orig_put = container.cas.put_atomic
+        monkeypatch.setattr(
+            container.cas,
+            "put_atomic",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("cas down")),
+        )
+
+        async def _synth_reported_6(block: AudioBlockSpec) -> dict[str, Any]:
+            return {
+                "audio_bytes": b"fLaC\x00\x00\x00\x22audio",
+                "alignment": {
+                    "characters": ["ت"],
+                    "character_start_times_seconds": [0.0],
+                    "character_end_times_seconds": [0.2],
+                },
+                "actual_credits": 6,
+                "request_id": f"req_s_{block.block_index}",
+                "history_item_id": f"hist_s_{block.block_index}",
+                "ext": "flac",
+            }
+
+        with pytest.raises(PipelineExecutionError, match="cas down"):
+            await runner.run(
+                "proj_rec_settle",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_s_1"),
+                synthesizer=_synth_reported_6,
+            )
+
+        with container.db.read_connection() as conn:
+            rows_before = conn.execute(
+                "SELECT reservation_id, status, est_credits, actual_credits FROM credit_ledger "
+                "WHERE project_id = ?",
+                ("proj_rec_settle",),
+            ).fetchall()
+        assert len(rows_before) >= 1
+        assert any(r["status"] == "UNKNOWN_OUTCOME" for r in rows_before)
+
+        # Restore CAS and subscribe to AFTER_AUDIO_COMMIT
+        monkeypatch.setattr(container.cas, "put_atomic", orig_put)
+        commit_events: list[dict[str, Any]] = []
+        container.hooks.subscribe(
+            HookEvent.AFTER_AUDIO_COMMIT,
+            "test_rec_observer",
+            lambda payload: commit_events.append(dict(payload)),
+        )
+
+        async def _ok_recover(ids: list[str], **_kw: Any) -> dict[str, Any]:
+            return {
+                "audio_bytes": b"fLaC\x00\x00\x00\x22recovered",
+                "content_type": "audio/flac",
+                "credits_spent": 0,
+                "recovered_ids": list(ids),
+            }
+
+        monkeypatch.setattr(voice_plugin, "recover_history_audio", _ok_recover)
+        res_rec = await runner.run(
+            "proj_rec_settle",
+            PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_s_2"),
+            synthesizer=_synth_reported_6,
+        )
+        assert res_rec.final_stage == JobStage.EXPORTED
+        recovered_hooks = [e for e in commit_events if e.get("recovered_from_history") is True]
+        assert len(recovered_hooks) >= 1
+        assert all(e["actual_credits"] == 0 for e in recovered_hooks)
+
+        with container.db.read_connection() as conn:
+            rows_after = conn.execute(
+                "SELECT status, actual_credits FROM credit_ledger WHERE project_id = ?",
+                ("proj_rec_settle",),
+            ).fetchall()
+        assert all(r["status"] == "COMMITTED" and r["actual_credits"] == 6 for r in rows_after)
+
+        # Later CAS hit MUST NOT emit AFTER_AUDIO_COMMIT again!
+        commit_events.clear()
+        res_hit = await runner.run(
+            "proj_rec_settle",
+            PipelineRunOptions(dry_run=False, expected_max_credits=0, job_id="job_s_3"),
+        )
+        assert res_hit.blocks_cached == res_hit.blocks_total
+        assert commit_events == []
+
+        # --- Case 2: Stale reconciliation released RESERVED row before recovery ---
+        _seed_studio_project(container, project_id="proj_rec_stale", tts_suffix=" استیل")
+        monkeypatch.setattr(
+            container.cas,
+            "put_atomic",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("cas down stale")),
+        )
+        with pytest.raises(PipelineExecutionError):
+            await runner.run(
+                "proj_rec_stale",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_st_1"),
+                synthesizer=_synth_reported_6,
+            )
+        # Simulate crash leaving row RESERVED -> stale reaper marks RELEASED at 0 credits
+        with container.db.transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE credit_ledger SET status = 'RELEASED', actual_credits = 0 "
+                "WHERE project_id = ?",
+                ("proj_rec_stale",),
+            )
+        monkeypatch.setattr(container.cas, "put_atomic", orig_put)
+        await runner.run(
+            "proj_rec_stale",
+            PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_st_2"),
+            synthesizer=_synth_reported_6,
+        )
+        with container.db.read_connection() as conn:
+            stale_rows = conn.execute(
+                "SELECT status, actual_credits FROM credit_ledger WHERE project_id = ?",
+                ("proj_rec_stale",),
+            ).fetchall()
+        assert all(r["status"] == "COMMITTED" and r["actual_credits"] == 6 for r in stale_rows)
+
+        # --- Case 3: Retry with SAME job_id while history returns 503 preserves history_item_id ---
+        keep_base = _seed_studio_project(container, project_id="proj_rec_keep", tts_suffix=" نگه")
+        keep_1beat = keep_base.model_copy(update={"beats": [keep_base.beats[0]]})
+        container.db.upsert_project(
+            project_id=keep_1beat.project_meta.id,
+            title=keep_1beat.project_meta.title,
+            status=keep_1beat.project_meta.status.value,
+            spec_json=keep_1beat.model_dump_json(),
+            brand_kit_id=keep_1beat.project_meta.brand_kit_id,
+            ad_campaign_id=keep_1beat.project_meta.ad_campaign_id,
+        )
+        monkeypatch.setattr(
+            container.cas,
+            "put_atomic",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("cas down keep")),
+        )
+        with pytest.raises(PipelineExecutionError):
+            await runner.run(
+                "proj_rec_keep",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_same_id"),
+                synthesizer=_synth_reported_6,
+            )
+
+        monkeypatch.setattr(container.cas, "put_atomic", orig_put)
+
+        async def _recover_503(_ids: list[str], **_kw: Any) -> dict[str, Any]:
+            raise RuntimeError("HTTP 503 history temporarily unavailable")
+
+        monkeypatch.setattr(voice_plugin, "recover_history_audio", _recover_503)
+
+        async def _synth_fail_no_id(_block: AudioBlockSpec) -> dict[str, Any]:
+            raise RuntimeError("replacement synthesis failed before returning ID")
+
+        with pytest.raises(PipelineExecutionError, match="replacement synthesis failed"):
+            await runner.run(
+                "proj_rec_keep",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_same_id"),
+                synthesizer=_synth_fail_no_id,
+            )
+
+        # History is healthy again -> retrying SAME job_id still recovers the original history ID!
+        seen_hist_ids: list[list[str]] = []
+
+        async def _recover_track(ids: list[str], **_kw: Any) -> dict[str, Any]:
+            seen_hist_ids.append(list(ids))
+            return {
+                "audio_bytes": b"fLaC\x00\x00\x00\x22kept_hist",
+                "content_type": "audio/flac",
+                "credits_spent": 0,
+                "recovered_ids": list(ids),
+            }
+
+        monkeypatch.setattr(voice_plugin, "recover_history_audio", _recover_track)
+        res_kept = await runner.run(
+            "proj_rec_keep",
+            PipelineRunOptions(dry_run=False, expected_max_credits=0, job_id="job_same_id"),
+            synthesizer=_synth_fail_no_id,
+        )
+        assert res_kept.final_stage == JobStage.EXPORTED
+        assert any("hist_s_0" in batch for batch in seen_hist_ids)
+
+        # --- Case 4: request_id alone is never sent to recover_history_audio ---
+        _seed_studio_project(container, project_id="proj_req_only", tts_suffix=" ریک")
+        monkeypatch.setattr(
+            container.cas,
+            "put_atomic",
+            lambda *_a, **_kw: (_ for _ in ()).throw(OSError("cas down req")),
+        )
+
+        async def _synth_req_only(block: AudioBlockSpec) -> dict[str, Any]:
+            return {
+                "audio_bytes": b"fLaC\x00\x00\x00\x22audio",
+                "alignment": {},
+                "request_id": f"req_only_{block.block_index}",
+                "ext": "flac",
+            }
+
+        with pytest.raises(PipelineExecutionError):
+            await runner.run(
+                "proj_req_only",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_req_1"),
+                synthesizer=_synth_req_only,
+            )
+        monkeypatch.setattr(container.cas, "put_atomic", orig_put)
+        called_recover_ids: list[list[str]] = []
+
+        async def _resolve_map(req_id: str, **_kw: Any) -> str | None:
+            return "hist_mapped_0" if req_id == "req_only_0" else None
+
+        async def _recover_spy(ids: list[str], **_kw: Any) -> dict[str, Any]:
+            called_recover_ids.append(list(ids))
+            return {
+                "audio_bytes": b"fLaC\x00\x00\x00\x22mapped",
+                "content_type": "audio/flac",
+                "credits_spent": 0,
+                "recovered_ids": list(ids),
+            }
+
+        monkeypatch.setattr(voice_plugin, "resolve_history_item_id", _resolve_map)
+        monkeypatch.setattr(voice_plugin, "recover_history_audio", _recover_spy)
+        await runner.run(
+            "proj_req_only",
+            PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_req_2"),
+            synthesizer=_synth_req_only,
+        )
+        assert all("req_only_" not in hid for batch in called_recover_ids for hid in batch)
+        assert ["hist_mapped_0"] in called_recover_ids
+    finally:
+        await container.aclose()
+
+
+async def test_pr46_cra_tiny_ava_live_rejected_before_credit_reservation(tmp_path: Path) -> None:
+    """Live tiny_ava_v2 without loaded model fails voice_synthesis_unavailable before reserving."""
+    container = build_container(_make_settings(tmp_path))
+    try:
+        _seed_studio_project(
+            container,
+            project_id="proj_tiny_live_reject",
+            voice_provider="tiny_ava_v2",
+        )
+        runner = ModularPipelineRunner(container)
+        with pytest.raises(PipelineExecutionError) as exc_info:
+            await runner.run(
+                "proj_tiny_live_reject",
+                PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_tiny_1"),
+            )
+        assert exc_info.value.code == "voice_synthesis_unavailable"
+        with container.db.read_connection() as conn:
+            ledger_cnt = conn.execute("SELECT COUNT(*) FROM credit_ledger").fetchone()[0]
+            blob_cnt = conn.execute("SELECT COUNT(*) FROM media_blobs").fetchone()[0]
+        assert ledger_cnt == 0
+        assert blob_cnt == 0
     finally:
         await container.aclose()

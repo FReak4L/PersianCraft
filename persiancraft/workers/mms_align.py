@@ -1,9 +1,10 @@
 """Isolated CPU ONNX MMS-300M-1130 Persian CTC forced alignment worker.
 
 Verified contract for ``romara-labs/mms-300m-1130-forced-aligner-ONNX`` (``model.q8.onnx``):
-- Input: 16 kHz mono float32 zero-mean/unit-variance waveform ``input_values: f32[1, N]``.
-- Output: frame CTC logits ``logits: f32[1, T, 31]`` over 31-token vocab
-  (``<blank>``, ``a-z``, ``'``, ``<pad>``, ``</s>``, ``<unk>``).
+- Inputs: 16 kHz mono float32 zero-mean/unit-variance waveform (``input_values`` / ``waveform``:
+  ``f32[1, N]``) and ``attention_mask: i64[1, N]`` (all ones) when declared by the checkpoint.
+- Output: frame CTC logits ``logits: f32[1, T, 31]`` over the checkpoint's 31-token vocab
+  (``vocab.json``: ``<blank>``, ``<pad>``, ``</s>``, ``<unk>``, ``a, i, e, ..., x``).
 - Romanizes Persian (``fas``) via optional ``uroman`` with a deterministic pure-Python fallback,
   runs numerically stable log-softmax + Viterbi CTC forced alignment, and maps character frame
   spans back to the exact original Persian words as monotonic millisecond JSON.
@@ -41,15 +42,42 @@ MMS_BLANK_ID: int = 0
 MAX_AUDIO_BYTES: int = 100 * 1024 * 1024
 MAX_AUDIO_DURATION_SECONDS: float = 1800.0
 MAX_TRANSCRIPT_BYTES: int = 512 * 1024
+# Hard ceiling on CTC Viterbi traceback matrix cells (1 byte/cell in bytearray -> <= 32 MiB peak).
+MAX_CTC_DP_CELLS: int = 32_000_000
 
-# 31-token CTC vocabulary: <blank> (0), a-z (1..26), ' (27), <pad> (28), </s> (29), <unk> (30).
+# Published 31-token CTC vocabulary from romara-labs/mms-300m-1130-forced-aligner-ONNX/vocab.json.
 MMS_CTC_VOCAB: tuple[str, ...] = (
     "<blank>",
-    *"abcdefghijklmnopqrstuvwxyz",
-    "'",
     "<pad>",
     "</s>",
     "<unk>",
+    "a",
+    "i",
+    "e",
+    "n",
+    "o",
+    "u",
+    "t",
+    "s",
+    "r",
+    "m",
+    "k",
+    "l",
+    "d",
+    "g",
+    "h",
+    "y",
+    "b",
+    "p",
+    "w",
+    "c",
+    "v",
+    "j",
+    "z",
+    "f",
+    "'",
+    "q",
+    "x",
 )
 MMS_DEFAULT_VOCAB_MAP: dict[str, int] = {tok: idx for idx, tok in enumerate(MMS_CTC_VOCAB)}
 
@@ -301,7 +329,10 @@ def romanize_words_for_mms(
                     try:
                         rom_raw = str(fn(norm, lcode="fas"))
                     except TypeError:
-                        rom_raw = str(fn(norm))
+                        try:
+                            rom_raw = str(fn(norm))
+                        except Exception:
+                            rom_raw = None
                     except Exception:
                         rom_raw = None
                     break
@@ -332,11 +363,16 @@ def romanize_persian_for_mms(text: str, *, uroman_module: Any = None) -> str:
 
 
 def load_mms_vocab(model_path: Path | None = None) -> tuple[dict[str, int], int]:
-    """Load sibling ``vocab.json`` if present; otherwise return default 31-token MMS CTC vocab."""
+    """Load sibling ``vocab.json`` if present; otherwise return the checkpoint's 31-token vocab."""
     if model_path is not None:
         vocab_file = Path(model_path).parent / "vocab.json"
         if vocab_file.is_file() and not vocab_file.is_symlink():
-            raw = json.loads(vocab_file.read_text(encoding="utf-8"))
+            try:
+                raw = json.loads(vocab_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise MmsAlignValidationError(
+                    f"Invalid MMS checkpoint vocab.json at '{vocab_file}': {exc}"
+                ) from exc
             if isinstance(raw, dict) and raw:
                 vocab: dict[str, int] = {}
                 for k, v in raw.items():
@@ -594,19 +630,21 @@ def _coerce_logits_2d(logits: Any) -> list[list[float]]:
     return rows
 
 
+def _log_softmax_row(row: list[float]) -> list[float]:
+    """Numerically stable log-softmax for a single frame logit vector."""
+    if any(not math.isfinite(v) for v in row):
+        raise MmsAlignValidationError("Non-finite logit encountered during CTC log-softmax")
+    max_v = max(row)
+    sum_exp = sum(math.exp(v - max_v) for v in row)
+    if not math.isfinite(sum_exp) or sum_exp <= 0.0:
+        raise MmsAlignValidationError("Non-finite softmax denominator during CTC log-softmax")
+    log_denom = max_v + math.log(sum_exp)
+    return [v - log_denom for v in row]
+
+
 def _log_softmax_frames(frames: list[list[float]]) -> list[list[float]]:
     """Numerically stable log-softmax over vocabulary axis for each frame."""
-    log_probs: list[list[float]] = []
-    for row in frames:
-        if any(not math.isfinite(v) for v in row):
-            raise MmsAlignValidationError("Non-finite logit encountered during CTC log-softmax")
-        max_v = max(row)
-        sum_exp = sum(math.exp(v - max_v) for v in row)
-        if not math.isfinite(sum_exp) or sum_exp <= 0.0:
-            raise MmsAlignValidationError("Non-finite softmax denominator during CTC log-softmax")
-        log_denom = max_v + math.log(sum_exp)
-        log_probs.append([v - log_denom for v in row])
-    return log_probs
+    return [_log_softmax_row(row) for row in frames]
 
 
 def _proportional_fallback_words(
@@ -638,8 +676,13 @@ def ctc_viterbi_align(
     vocab: dict[str, int] | None = None,
     blank_id: int = MMS_BLANK_ID,
     uroman_module: Any = None,
+    max_dp_cells: int = MAX_CTC_DP_CELLS,
 ) -> list[dict[str, Any]]:
-    """Run log-softmax + Viterbi CTC forced alignment mapping frames back to original words."""
+    """Run log-softmax + memory-bounded Viterbi CTC forced alignment back to original words."""
+    if isinstance(max_dp_cells, bool) or not isinstance(max_dp_cells, int) or max_dp_cells < 1:
+        raise MmsAlignValidationError(
+            f"max_dp_cells must be a positive integer, got {max_dp_cells!r}"
+        )
     clean_words = [str(w) for w in words if str(w).strip()]
     if not clean_words:
         return []
@@ -687,33 +730,39 @@ def ctc_viterbi_align(
     if num_frames < num_tokens or num_tokens == 0:
         return _proportional_fallback_words(clean_words, rom_list, duration_ms)
 
-    log_probs = _log_softmax_frames(frames)
-
     # Expanded CTC state sequence: [blank, t_0, blank, t_1, ..., t_{L-1}, blank]
     num_states = 2 * num_tokens + 1
+    total_cells = num_frames * num_states
+    if total_cells > max_dp_cells:
+        raise MmsAlignValidationError(
+            f"CTC alignment memory budget exceeded: {num_frames} frames x {num_states} states "
+            f"({total_cells} cells > max {max_dp_cells} cells); split into smaller segments."
+        )
+
     states: list[int] = [blank_id] * num_states
     for k, tid in enumerate(tokens):
         states[2 * k + 1] = tid
 
+    # Two-row O(S) Viterbi DP + compact 1-byte delta traceback (0=stay, 1=s-1, 2=s-2).
     neg_inf = float("-inf")
-    dp: list[list[float]] = [[neg_inf] * num_states for _ in range(num_frames)]
-    backptr: list[list[int]] = [[0] * num_states for _ in range(num_frames)]
+    prev_dp: list[float] = [neg_inf] * num_states
+    backptr: list[bytearray] = [bytearray(num_states) for _ in range(num_frames)]
 
-    dp[0][0] = log_probs[0][states[0]]
+    lp0 = _log_softmax_row(frames[0])
+    prev_dp[0] = lp0[states[0]]
     if num_states > 1:
-        dp[0][1] = log_probs[0][states[1]]
+        prev_dp[1] = lp0[states[1]]
 
     for t in range(1, num_frames):
-        prev_dp = dp[t - 1]
-        cur_dp = dp[t]
+        cur_dp: list[float] = [neg_inf] * num_states
         cur_bp = backptr[t]
-        frame_lp = log_probs[t]
+        frame_lp = _log_softmax_row(frames[t])
         for s in range(num_states):
             best_score = prev_dp[s]
-            best_prev = s
+            best_delta = 0
             if s >= 1 and prev_dp[s - 1] > best_score:
                 best_score = prev_dp[s - 1]
-                best_prev = s - 1
+                best_delta = 1
             if (
                 s >= 2
                 and states[s] != blank_id
@@ -721,13 +770,14 @@ def ctc_viterbi_align(
                 and prev_dp[s - 2] > best_score
             ):
                 best_score = prev_dp[s - 2]
-                best_prev = s - 2
+                best_delta = 2
             if best_score > neg_inf:
                 cur_dp[s] = best_score + frame_lp[states[s]]
-                cur_bp[s] = best_prev
+                cur_bp[s] = best_delta
+        prev_dp = cur_dp
 
-    end_last = dp[num_frames - 1][num_states - 1]
-    end_prev = dp[num_frames - 1][num_states - 2] if num_states >= 2 else neg_inf
+    end_last = prev_dp[num_states - 1]
+    end_prev = prev_dp[num_states - 2] if num_states >= 2 else neg_inf
     if not math.isfinite(end_last) and not math.isfinite(end_prev):
         return _proportional_fallback_words(clean_words, rom_list, duration_ms)
 
@@ -740,7 +790,7 @@ def ctc_viterbi_align(
     path: list[int] = [0] * num_frames
     for t in range(num_frames - 1, -1, -1):
         path[t] = cur_s
-        cur_s = backptr[t][cur_s]
+        cur_s -= backptr[t][cur_s]
 
     tok_first: list[int | None] = [None] * num_tokens
     tok_last: list[int | None] = [None] * num_tokens
@@ -806,6 +856,56 @@ def resolve_mms_model_path(model_path: Path | None = None) -> Path | None:
         if cand.is_file():
             return cand
     return None
+
+
+def _build_mms_onnx_feeds(
+    inputs_meta: Sequence[Any],
+    input_values: Any,
+    *,
+    np_module: Any = None,
+) -> dict[str, Any]:
+    """Build ONNX feed dict supplying waveform and optional attention_mask for checkpoint."""
+    if not inputs_meta:
+        return {"input_values": input_values}
+
+    np = np_module
+    if np is None and hasattr(input_values, "shape"):
+        try:
+            np = importlib.import_module("numpy")
+        except ImportError:
+            np = None
+
+    def _make_attention_mask(inp_meta: Any) -> Any:
+        meta_type = str(getattr(inp_meta, "type", "")).lower()
+        if np is not None and hasattr(input_values, "shape"):
+            if "bool" in meta_type:
+                dtype = np.bool_
+            elif "int32" in meta_type:
+                dtype = np.int32
+            elif "float" in meta_type:
+                dtype = np.float32
+            else:
+                dtype = np.int64
+            return np.ones(input_values.shape, dtype=dtype)
+        fill: Any = True if "bool" in meta_type else (1.0 if "float" in meta_type else 1)
+        return [[fill] * len(row) for row in input_values]
+
+    feeds: dict[str, Any] = {}
+    waveform_bound = False
+    for inp in inputs_meta:
+        name = str(getattr(inp, "name", "")).strip()
+        if not name:
+            continue
+        if "mask" in name.lower():
+            feeds[name] = _make_attention_mask(inp)
+        elif not waveform_bound:
+            feeds[name] = input_values
+            waveform_bound = True
+
+    if not waveform_bound:
+        first_name = str(getattr(inputs_meta[0], "name", "input_values")).strip() or "input_values"
+        feeds[first_name] = input_values
+    return feeds
 
 
 def align_audio_file_mms(
@@ -882,10 +982,8 @@ def align_audio_file_mms(
             session = ort.InferenceSession(str(resolved_model), sess_options=sess_options)
 
         inputs_meta = session.get_inputs() if hasattr(session, "get_inputs") else []
-        input_name = (
-            str(getattr(inputs_meta[0], "name", "input_values")) if inputs_meta else "input_values"
-        )
-        outputs = session.run(None, {input_name: input_values})
+        feeds = _build_mms_onnx_feeds(inputs_meta, input_values, np_module=np_module)
+        outputs = session.run(None, feeds)
         if not outputs:
             raise MmsAlignValidationError("MMS ONNX session returned no outputs")
         aligned_words = ctc_viterbi_align(

@@ -572,11 +572,25 @@ def test_cas_v4_seed_exclusion_sanitized_text_effects_and_hybrid_routing() -> No
     )
     assert k_raw_tags == k_clean_tags
 
-    # 3. Canonical effects_spec and wire output_format separate CAS keys cleanly.
-    k_dry = compute_audio_cache_key(
+    # 3. Canonical effects_spec (with wire format fixed) and wire output_format separate CAS keys.
+    k_pcm_dry = compute_audio_cache_key(
         "سلام", "v1", "eleven_v4_turbo", {}, "v1", "pcm_24000", "fa", seed=None
     )
-    k_hall = compute_audio_cache_key(
+    k_opus_dry = compute_audio_cache_key(
+        "سلام", "v1", "eleven_v4_turbo", {}, "v1", "opus_48000_128", "fa", seed=None
+    )
+    k_hall_03 = compute_audio_cache_key(
+        "سلام",
+        "v1",
+        "eleven_v4_turbo",
+        {},
+        "v1",
+        "opus_48000_128",
+        "fa",
+        seed=None,
+        effects_spec={"environment_id": "hall", "send_level": 0.3},
+    )
+    k_hall_07 = compute_audio_cache_key(
         "سلام",
         "v1",
         "eleven_v4_turbo",
@@ -587,7 +601,34 @@ def test_cas_v4_seed_exclusion_sanitized_text_effects_and_hybrid_routing() -> No
         seed=None,
         effects_spec={"environment_id": "hall", "send_level": 0.7},
     )
-    assert k_dry != k_hall
+    assert k_hall_03 != k_hall_07
+    assert k_opus_dry != k_hall_07
+    assert k_pcm_dry != k_opus_dry
+
+    # Exact validated float precision in effects_spec matches REST wire values (no 4dp rounding).
+    k_hall_70001 = compute_audio_cache_key(
+        "سلام",
+        "v1",
+        "eleven_v4_turbo",
+        {},
+        "v1",
+        "opus_48000_128",
+        "fa",
+        seed=None,
+        effects_spec={"environment_id": "hall", "send_level": 0.70001},
+    )
+    k_hall_70002 = compute_audio_cache_key(
+        "سلام",
+        "v1",
+        "eleven_v4_turbo",
+        {},
+        "v1",
+        "opus_48000_128",
+        "fa",
+        seed=None,
+        effects_spec={"environment_id": "hall", "send_level": 0.70002},
+    )
+    assert k_hall_70001 != k_hall_70002
 
     # 4. Hybrid Hook/Body routing: Hook=eleven_v4 (1.0x), Body=eleven_v4_turbo (0.5x) >=40% off.
     beats = [
@@ -648,12 +689,17 @@ def test_tiny_ava_synthesize_onnx_and_offline_fallback(tmp_path: Path) -> None:
         model_id="tiny_ava_v2",
     )
 
-    # 1. Zero-credit offline fallback without ONNX weights on disk.
-    offline = provider.synthesize(block)
+    # 1. Live synthesis without ONNX weights MUST fail (never emit preview silence);
+    #    dry_run=True retains timing-only offline fallback without audio_bytes.
+    assert provider.can_synthesize_live() is False
+    with pytest.raises(RuntimeError, match="unavailable for live synthesis"):
+        provider.synthesize(block)
+
+    offline = provider.synthesize(block, dry_run=True)
     assert offline["mode"] == "offline_fallback"
     assert offline["credits_spent"] == 0
     assert offline["sample_rate_hz"] == 24000
-    assert offline["audio_bytes"][:4] == b"RIFF"
+    assert offline["audio_bytes"] is None
     assert [w.word for w in offline["word_timeline"].words] == ["سلام", "دنیا", "تست"]
     assert offline["alignment"]["total_duration_ms"] == offline["word_timeline"].total_duration_ms
 
@@ -1284,12 +1330,12 @@ def test_r3a_m3_deepfilter_option_delimiter_and_stale_output_isolation(tmp_path:
     noop_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     noop_bin.chmod(noop_bin.stat().st_mode | stat.S_IXUSR)
 
-    with pytest.raises(RuntimeError, match="produced no non-empty WAV"):
+    with pytest.raises(RuntimeError, match="produced no valid WAV"):
         deep.denoise_wav(wav_in, out_dir, deepfilter_bin=str(noop_bin))
 
-    # When deep-filter writes <stem>_DeepFilterNet3.wav, it must return the FRESH output, not stale!
-    df3_bin = tmp_path / "deep-filter-df3"
-    df3_bin.write_text(
+    # Malformed non-WAV text written by deep-filter MUST be rejected before publishing.
+    malformed_bin = tmp_path / "deep-filter-malformed"
+    malformed_bin.write_text(
         "#!/bin/sh\n"
         "OUT_DIR=''\n"
         "while [ $# -gt 0 ]; do\n"
@@ -1303,11 +1349,32 @@ def test_r3a_m3_deepfilter_option_delimiter_and_stale_output_isolation(tmp_path:
         "printf 'FRESH_DF3_WAV' > \"$OUT_DIR/mic_DeepFilterNet3.wav\"\n",
         encoding="utf-8",
     )
+    malformed_bin.chmod(malformed_bin.stat().st_mode | stat.S_IXUSR)
+    with pytest.raises(RuntimeError, match="produced no valid WAV"):
+        deep.denoise_wav(wav_in, out_dir, deepfilter_bin=str(malformed_bin))
+    assert not (out_dir / "mic_DeepFilterNet3.wav").exists()
+
+    # When deep-filter writes a valid <stem>_DeepFilterNet3.wav, it returns the FRESH WAV!
+    df3_bin = tmp_path / "deep-filter-df3"
+    df3_bin.write_text(
+        "#!/bin/sh\n"
+        "OUT_DIR=''\n"
+        "while [ $# -gt 0 ]; do\n"
+        "  case \"$1\" in\n"
+        "    -o) OUT_DIR=\"$2\"; shift 2 ;;\n"
+        "    -a) shift 2 ;;\n"
+        "    -D|--) shift ;;\n"
+        "    *) IN_FILE=\"$1\"; shift ;;\n"
+        "  esac\n"
+        "done\n"
+        "cp \"$IN_FILE\" \"$OUT_DIR/mic_DeepFilterNet3.wav\"\n",
+        encoding="utf-8",
+    )
     df3_bin.chmod(df3_bin.stat().st_mode | stat.S_IXUSR)
 
     fresh_out = deep.denoise_wav(wav_in, out_dir, deepfilter_bin=str(df3_bin))
     assert fresh_out.name == "mic_DeepFilterNet3.wav"
-    assert fresh_out.read_bytes() == b"FRESH_DF3_WAV"
+    assert fresh_out.read_bytes() == wav_in.read_bytes()
 
 
 def test_r3a_m1_demucs_guards_shape_init_and_option_injection(tmp_path: Path) -> None:
@@ -1426,3 +1493,378 @@ def test_r3a_m5_settings_removed_elevenlabs_mcp_fields(
     assert not hasattr(s, "elevenlabs_mcp_promo_active")
     assert not hasattr(sfx_bus_mod, "decode_audio_to_stereo_f32")
     assert not hasattr(master_mod, "build_smart_pacing_filter")
+
+
+# ----------------------------------------------------------------------
+# 8. PR #46 CodeRabbit Track A Regressions (CAS, REST, Demucs, Local DSP)
+# ----------------------------------------------------------------------
+
+
+def test_pr46_cra_cas_upgrade_compat_partial_pcm_frame_and_custom_synth_text() -> None:
+    import hashlib
+
+    from persiancraft.core import cas as cas_mod
+
+    # 1. Pre-upgrade CAS key parity for unchanged dry mono requests (effects_spec omitted when None)
+    legacy_payload = {
+        "v": 1,
+        "voice_provider": "elevenlabs_rest",
+        "text_norm": "سلام دنیا",
+        "voice_id": "v1",
+        "model_id": "eleven_v4_turbo",
+        "voice_settings": {"stability": 0.45},
+        "pronunciation_dict_ver": "v1",
+        "output_format": "pcm_24000",
+        "lang": "fa",
+        "seed": None,
+        "context_hash": "",
+    }
+    legacy_key = hashlib.sha256(
+        json.dumps(
+            legacy_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    ).hexdigest()
+    upgraded_key = compute_audio_cache_key(
+        "سلام دنیا",
+        "v1",
+        "eleven_v4_turbo",
+        {"stability": 0.45},
+        "v1",
+        "pcm_24000",
+        "fa",
+        seed=None,
+    )
+    assert upgraded_key == legacy_key
+
+    # 2. Non-REST / custom synthesizer text preserves distinct keys for literal [ABC]
+    k_rest_a = compute_audio_cache_key(
+        "Say [ABC] now", "v1", "eleven_multilingual_v2", {}, "v1", "pcm_24000", "en", seed=None
+    )
+    k_rest_b = compute_audio_cache_key(
+        "Say now", "v1", "eleven_multilingual_v2", {}, "v1", "pcm_24000", "en", seed=None
+    )
+    assert k_rest_a == k_rest_b
+
+    k_custom_a = compute_audio_cache_key(
+        "Say [ABC] now",
+        "v1",
+        "eleven_multilingual_v2",
+        {},
+        "v1",
+        "pcm_24000",
+        "en",
+        seed=None,
+        sanitize_for_rest=False,
+    )
+    k_custom_b = compute_audio_cache_key(
+        "Say now",
+        "v1",
+        "eleven_multilingual_v2",
+        {},
+        "v1",
+        "pcm_24000",
+        "en",
+        seed=None,
+        sanitize_for_rest=False,
+    )
+    assert k_custom_a != k_custom_b
+
+    # Non-REST voice_provider also keeps literal text distinct by default
+    k_other_a = compute_audio_cache_key(
+        "Say [ABC] now",
+        "v1",
+        "eleven_multilingual_v2",
+        {},
+        "v1",
+        "pcm_24000",
+        "en",
+        seed=None,
+        voice_provider="custom_voice_plugin",
+    )
+    k_other_b = compute_audio_cache_key(
+        "Say now",
+        "v1",
+        "eleven_multilingual_v2",
+        {},
+        "v1",
+        "pcm_24000",
+        "en",
+        seed=None,
+        voice_provider="custom_voice_plugin",
+    )
+    assert k_other_a != k_other_b
+
+    # 3. _is_integer_pcm_wav requires >=1 complete PCM frame (rejects partial frames, keeps 1-frame)
+    def _wav_with_raw_data(channels: int, bits: int, raw_data: bytes) -> bytes:
+        block_align = channels * (bits // 8)
+        fmt_body = struct.pack(
+            "<HHIIHH", 1, channels, 24000, 24000 * block_align, block_align, bits
+        )
+        riff_body = (
+            b"WAVE"
+            + b"fmt "
+            + struct.pack("<I", len(fmt_body))
+            + fmt_body
+            + b"data"
+            + struct.pack("<I", len(raw_data))
+            + raw_data
+        )
+        return b"RIFF" + struct.pack("<I", len(riff_body)) + riff_body
+
+    # Mono 16-bit: 1-byte data is incomplete (<2 bytes), 2-byte data is 1 complete frame
+    assert cas_mod._is_integer_pcm_wav(_wav_with_raw_data(1, 16, b"\x00")) is False
+    assert cas_mod._is_integer_pcm_wav(_wav_with_raw_data(1, 16, b"\x00\x00")) is True
+    assert cas_mod._is_integer_pcm_wav(_wav_with_raw_data(1, 16, b"\x00\x00\x00")) is False
+    # Stereo 16-bit: 4 bytes = 1 complete frame; 2 or 6 bytes rejected
+    assert cas_mod._is_integer_pcm_wav(_wav_with_raw_data(2, 16, b"\x00" * 2)) is False
+    assert cas_mod._is_integer_pcm_wav(_wav_with_raw_data(2, 16, b"\x00" * 4)) is True
+    assert cas_mod._is_integer_pcm_wav(_wav_with_raw_data(2, 16, b"\x00" * 6)) is False
+    # Partial frame WAV rejected by encode_audio_to_flac_bytes
+    assert cas_mod.encode_audio_to_flac_bytes(_wav_with_raw_data(1, 16, b"\x00")) is None
+
+
+@pytest.mark.asyncio
+async def test_pr46_cra_elevenlabs_never_confuses_request_id_with_history_item_id() -> None:
+    provider = ElevenLabsRestVoiceProvider()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/history":
+            assert request.url.params.get("voice_id") == "voice_fa_01"
+            return httpx.Response(
+                200,
+                json={
+                    "history": [
+                        {"history_item_id": "hist_other", "request_id": "req_other"},
+                        {"history_item_id": "hist_real_42", "request_id": "req_only_42"},
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            headers={"character-cost": "10", "request-id": "req_only_42"},
+            json={"audio_base64": base64.b64encode(b"PCM_DATA").decode("ascii")},
+        )
+
+    block = AudioBlockSpec(
+        block_index=0,
+        is_hook_block=True,
+        beat_ids=["b0"],
+        combined_tts_text="سلام دنیا",
+        voice_id="voice_fa_01",
+        model_id="eleven_v4_turbo",
+    )
+    cfg = AudioConfigSpec(voice_id="voice_fa_01", model_id="eleven_v4_turbo")
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        res = await provider.synthesize(block, audio_config=cfg, api_key="test-key", client=client)
+        assert res["request_id"] == "req_only_42"
+        assert res["history_item_id"] == ""
+
+        resolved = await provider.resolve_history_item_id(
+            "req_only_42", voice_id="voice_fa_01", api_key="test-key", client=client
+        )
+        assert resolved == "hist_real_42"
+
+        missing = await provider.resolve_history_item_id(
+            "req_not_found", voice_id="voice_fa_01", api_key="test-key", client=client
+        )
+        assert missing is None
+
+
+def test_pr46_cra_tiny_ava_tokenizer_no_persian_latin_collision_and_checkpoint_vocab(
+    tmp_path: Path,
+) -> None:
+    seen_feeds: list[dict[str, Any]] = []
+
+    class _FakeOpts:
+        enable_cpu_mem_arena = True
+        enable_mem_pattern = True
+        intra_op_num_threads = 4
+        inter_op_num_threads = 4
+
+    class _CaptureSession:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[Any]:
+            seen_feeds.append(feed)
+            return [[0.0] * 480, [4.0] * len(feed["tokens"][0])]
+
+    fake_ort = types.SimpleNamespace(SessionOptions=_FakeOpts, InferenceSession=_CaptureSession)
+    model_file = tmp_path / "tiny-ava.onnx"
+    model_file.write_bytes(b"FAKE_TINY_AVA")
+
+    # 1. Default collision-free vocabulary separates Persian 'ا' and Latin 'K'
+    provider = TinyAvaPreviewProvider()
+    for ch in ("ا", "K"):
+        blk = AudioBlockSpec(
+            block_index=0,
+            is_hook_block=True,
+            beat_ids=["b0"],
+            combined_tts_text=ch,
+            voice_id="tiny_ava",
+            model_id="tiny_ava_v2",
+        )
+        provider.synthesize(blk, model_path=model_file, ort_module=fake_ort)
+    toks_alef = [int(x) for x in seen_feeds[0]["tokens"][0]]
+    toks_latin_k = [int(x) for x in seen_feeds[1]["tokens"][0]]
+    assert toks_alef != toks_latin_k
+    provider.evict()
+
+    # 2. Companion checkpoint tokenizer.json is loaded and applied to both Persian & Latin text
+    seen_feeds.clear()
+    tok_json = tmp_path / "tokenizer.json"
+    tok_json.write_text(
+        json.dumps({"model": {"vocab": {"<unk>": 1, "ا": 301, "K": 402, "س": 305}}}),
+        encoding="utf-8",
+    )
+    provider2 = TinyAvaPreviewProvider()
+    for txt in ("اس", "K"):
+        blk = AudioBlockSpec(
+            block_index=0,
+            is_hook_block=True,
+            beat_ids=["b0"],
+            combined_tts_text=txt,
+            voice_id="tiny_ava",
+            model_id="tiny_ava_v2",
+        )
+        provider2.synthesize(blk, model_path=model_file, ort_module=fake_ort)
+    assert [int(x) for x in seen_feeds[0]["tokens"][0]] == [301, 305]
+    assert [int(x) for x in seen_feeds[1]["tokens"][0]] == [402]
+    provider2.evict()
+
+
+def test_pr46_cra_demucs_atomic_pair_memory_bound_overlap_and_cli_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from persiancraft.workers import demucs_sep as demucs_mod
+
+    # 1. Overlap 0.4999999 round-trips cleanly without ':g' rounding to 0.5
+    model_file = tmp_path / "htdemucs.onnx"
+    model_file.write_bytes(b"FAKE_HTDEMUCS")
+    sep_edge = DemucsOnnxSeparator(model_path=model_file, overlap=0.4999999)
+    cmd_edge = sep_edge.build_subprocess_cmd(tmp_path / "in.wav", tmp_path / "out")
+    assert "--overlap=0.4999999" in cmd_edge
+    parsed_edge = demucs_mod._build_parser().parse_args(cmd_edge[3:])
+    assert parsed_edge.overlap == pytest.approx(0.4999999)
+    assert DemucsOnnxSeparator(model_path=model_file, overlap=parsed_edge.overlap).overlap < 0.5
+
+    sep_def = DemucsOnnxSeparator(model_path=model_file)
+    cmd_def = sep_def.build_subprocess_cmd(tmp_path / "in.wav", tmp_path / "out")
+    assert "--overlap=0.25" in cmd_def
+
+    # 2. Direct CLI call with --overlap=0.5 returns exit code 2 and ERROR: on stderr
+    rc = demucs_mod.main(
+        [
+            "--input",
+            str(tmp_path / "in.wav"),
+            "--output-dir",
+            str(tmp_path / "out"),
+            "--model",
+            str(model_file),
+            "--overlap",
+            "0.5",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert captured.err.startswith("ERROR:")
+
+    # 3. Decoded audio memory cap enforced in separate_stereo_array, native WAV, and FFmpeg stream
+    class _DummySession:
+        def run(self, *_a: Any) -> Any:
+            raise AssertionError("must reject oversized audio before ONNX inference")
+
+    with pytest.raises(ValueError, match="max_decoded_frames"):
+        separate_stereo_array(
+            [[0.0] * 128, [0.0] * 128],
+            _DummySession(),
+            chunk_samples=64,
+            max_decoded_frames=64,
+        )
+
+    # Streaming FFmpeg stdout cap terminates early when decoded stream exceeds frame limit
+    fake_mp3 = tmp_path / "long.mp3"
+    fake_mp3.write_bytes(b"ID3_FAKE_LONG")
+    killed = {"flag": False}
+
+    class _FakeInfiniteStdout:
+        def read(self, n: int = 65536) -> bytes:
+            return b"\x00" * n
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProc:
+        stdout = _FakeInfiniteStdout()
+        returncode = 0
+
+        def poll(self) -> int | None:
+            return -9 if killed["flag"] else None
+
+        def kill(self) -> None:
+            killed["flag"] = True
+
+        def wait(self, timeout: float | None = None) -> int:
+            return -9 if killed["flag"] else 0
+
+    monkeypatch.setattr(demucs_mod.shutil, "which", lambda _name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(demucs_mod.subprocess, "Popen", lambda *_a, **_kw: _FakeProc())
+    with pytest.raises(ValueError, match="max_decoded_frames"):
+        demucs_mod._decode_audio_to_44k_stereo_f32(fake_mp3, None, max_decoded_frames=32)
+    assert killed["flag"] is True
+
+    # 4. Atomic stem-pair publication leaves previous complete pair untouched on mid-write failure
+    in_wav = tmp_path / "pair_in.wav"
+    with wave.open(str(in_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(44100)
+        wf.writeframes(struct.pack("<128h", *([1000, -1000] * 64)))
+
+    class _FakeOpts:
+        enable_cpu_mem_arena = True
+        enable_mem_pattern = True
+        intra_op_num_threads = 2
+        inter_op_num_threads = 1
+
+    class _FakePairSession:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def get_inputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="mix")]
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[Any]:
+            x = feed["mix"][0]
+            zeros = [[0.0 for _ in ch] for ch in x]
+            return [[[zeros, zeros, zeros, x]]]
+
+    fake_ort = types.SimpleNamespace(SessionOptions=_FakeOpts, InferenceSession=_FakePairSession)
+    sep = DemucsOnnxSeparator(model_path=model_file, ort_module=fake_ort, chunk_samples=64)
+    out_dir = tmp_path / "atomic_stems"
+    res1 = sep.separate_file(in_wav, out_dir)
+    manifest_path = Path(res1["manifest_path"])
+    first_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    first_vocals_bytes = Path(res1["vocals_path"]).read_bytes()
+    first_accomp_bytes = Path(res1["accompaniment_path"]).read_bytes()
+
+    orig_write_wav = demucs_mod._write_stereo_pcm16_wav_atomic
+    write_calls = {"n": 0}
+
+    def _fail_second_stem(target: Path, stereo: Any, np_mod: Any) -> Path:
+        write_calls["n"] += 1
+        if write_calls["n"] == 2:
+            raise OSError("ENOSPC simulated on accompaniment.wav")
+        return orig_write_wav(target, stereo, np_mod)
+
+    monkeypatch.setattr(demucs_mod, "_write_stereo_pcm16_wav_atomic", _fail_second_stem)
+    with pytest.raises(OSError, match="ENOSPC"):
+        sep.separate_file(in_wav, out_dir)
+
+    # Previous complete pair & manifest remain intact and zero hidden staging dirs remain!
+    assert json.loads(manifest_path.read_text(encoding="utf-8")) == first_manifest
+    assert Path(res1["vocals_path"]).read_bytes() == first_vocals_bytes
+    assert Path(res1["accompaniment_path"]).read_bytes() == first_accomp_bytes
+    assert list(out_dir.glob(".*")) == []
