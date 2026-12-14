@@ -700,7 +700,7 @@ async def test_pr47_r3_a_runpod_submit_persists_reserved_gpu_rate_for_settlement
 
     monkeypatch.setenv("RUNPOD_API_KEY", "rpa_r3a_rate_test_secret")
     monkeypatch.setenv("RUNPOD_COMFY_BASE_URL", "https://api.runpod.ai/v2/comfyui")
-    cfg = isolated_settings(tmp_path)
+    cfg = isolated_settings(tmp_path, synthesis_kill_switch=True)
     cat = load_video_providers_catalog(cfg)
 
     valid_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}

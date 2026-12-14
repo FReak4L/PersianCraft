@@ -1679,7 +1679,7 @@ class _PreflightState:
     video_gen_manifest_path: Path | None = None
     video_gen_manifest_base_dir: Path | None = None
     video_gen_manifest_base_dir_stat: tuple[int, int] | None = None
-    video_gen_local_input_stats: dict[Path, tuple[int, int]] = field(default_factory=dict)
+    video_gen_local_input_stats: dict[Path, tuple[int, int, str]] = field(default_factory=dict)
     video_gen_credits_estimated: int = 0
     video_gen_plan_summary: dict[str, Any] | None = None
     allow_legacy_cas_regeneration: bool = False
@@ -2590,7 +2590,7 @@ class ModularPipelineRunner:
         manifest_base_dir: Path | None = None,
         allow_legacy_cas_regeneration: bool = False,
         video_gen_run_qa: bool = True,
-    ) -> tuple[dict[str, Any], int, dict[str, Any], dict[Path, tuple[int, int]]]:
+    ) -> tuple[dict[str, Any], int, dict[str, Any], dict[Path, tuple[int, int, str]]]:
         """Phase 1 VideoGen validation: validate all beats + check aggregate CreditLedger caps."""
         from persiancraft.providers.render.plate_mux import validate_shot_manifest
         from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
@@ -2658,7 +2658,7 @@ class ModularPipelineRunner:
         shot_cond_digests: dict[str, tuple[str, ...]] = {}
         shot_wf_hashes: dict[str, str] = {}
         shot_by_id: dict[str, dict[str, Any]] = {}
-        local_input_stats: dict[Path, tuple[int, int]] = {}
+        local_input_stats: dict[Path, tuple[int, int, str]] = {}
 
         for shot in manifest["shots"]:
             sid = str(shot["id"])
@@ -2698,7 +2698,12 @@ class ModularPipelineRunner:
                     with contextlib.suppress(OSError):
                         st_cond = cond_path.stat()
                         if stat.S_ISREG(st_cond.st_mode):
-                            local_input_stats[cond_path] = (st_cond.st_dev, st_cond.st_ino)
+                            cond_sha = await asyncio.to_thread(_sha256_file_bytes, cond_path)
+                            local_input_stats[cond_path] = (
+                                st_cond.st_dev,
+                                st_cond.st_ino,
+                                cond_sha,
+                            )
             shot_requests[sid] = req
             shot_cond_digests[sid] = cond_digests
             shot_wf_hashes[sid] = wf_hash
@@ -3032,7 +3037,13 @@ class ModularPipelineRunner:
                     and st_local.st_size > 0
                 ):
                     validated_local_path = candidate_local
-                    local_input_stats[candidate_local] = (st_local.st_dev, st_local.st_ino)
+                    if adapter.config.billing_mode == "free_local" and not has_reusable_clip:
+                        local_sha = await asyncio.to_thread(_sha256_file_bytes, candidate_local)
+                        local_input_stats[candidate_local] = (
+                            st_local.st_dev,
+                            st_local.st_ino,
+                            local_sha,
+                        )
 
             if (
                 adapter.config.billing_mode == "free_local"
@@ -3235,7 +3246,7 @@ class ModularPipelineRunner:
             missing_bins: list[str] = []
             if not shutil.which("ffmpeg"):
                 missing_bins.append("ffmpeg")
-            if not shutil.which("ffprobe"):
+            if video_gen_run_qa and not shutil.which("ffprobe"):
                 missing_bins.append("ffprobe")
             if missing_bins:
                 await self._checkpoint_stage(
@@ -5479,9 +5490,11 @@ class ModularPipelineRunner:
                 msg = (
                     "In-process VideoGen plate materialization/normalization is blocked when "
                     "split_render_worker=True; materialize plates on a render-capable host via "
-                    "`persiancraft materialize-plates`, reference the materialized outputs as "
-                    "static `video_plate_url` / `plate_path` entries under the studio assets "
-                    "tree, and remove `shot_manifest` / `video_gen_manifest` before retrying"
+                    "`persiancraft materialize-plates <manifest.json> --project <project_id> "
+                    "--output-dir <assets_dir>/plates`, set each beat's "
+                    "`scene_props.video_plate_url` to the asset-relative MP4 path, set "
+                    "`disclosure.realistic_synthetic_visuals=true` when attaching cloud-generated "
+                    "plates, and remove `shot_manifest` / `video_gen_manifest` before retrying"
                 )
                 await self._checkpoint_stage(
                     ctx,
@@ -5968,7 +5981,7 @@ class ModularPipelineRunner:
         validated_vg_manifest: dict[str, Any] | None = None
         vg_credits_estimated = 0
         vg_plan_summary: dict[str, Any] | None = None
-        vg_local_input_stats: dict[Path, tuple[int, int]] = {}
+        vg_local_input_stats: dict[Path, tuple[int, int, str]] = {}
         if raw_vg_manifest is not None:
             (
                 validated_vg_manifest,
@@ -6429,9 +6442,11 @@ class ModularPipelineRunner:
                 msg = (
                     "In-process VideoGen plate materialization/normalization is blocked when "
                     "split_render_worker=True; materialize plates on a render-capable host via "
-                    "`persiancraft materialize-plates`, reference the materialized outputs as "
-                    "static `video_plate_url` / `plate_path` entries under the studio assets "
-                    "tree, and remove `shot_manifest` / `video_gen_manifest` before retrying"
+                    "`persiancraft materialize-plates <manifest.json> --project <project_id> "
+                    "--output-dir <assets_dir>/plates`, set each beat's "
+                    "`scene_props.video_plate_url` to the asset-relative MP4 path, set "
+                    "`disclosure.realistic_synthetic_visuals=true` when attaching cloud-generated "
+                    "plates, and remove `shot_manifest` / `video_gen_manifest` before retrying"
                 )
                 await self._checkpoint_stage(
                     ctx,
@@ -6457,6 +6472,7 @@ class ModularPipelineRunner:
             from persiancraft.providers.video_gen.plate_bridge import (
                 PlateBridgeOptions,
                 RunCreditBudgetExceededError,
+                _sha256_file_bytes,
                 materialize_shot_manifest_plates,
             )
 
@@ -6505,16 +6521,17 @@ class ModularPipelineRunner:
                 for src_path, expected_id in preflight.video_gen_local_input_stats.items():
                     try:
                         cur_st = src_path.stat()
+                        cur_sha = _sha256_file_bytes(src_path)
                     except OSError:
                         return (
                             f"VideoGen local input '{src_path.name}' disappeared between "
                             "preflight and plate materialization",
                             {"path": str(src_path)},
                         )
-                    if (cur_st.st_dev, cur_st.st_ino) != expected_id:
+                    if (cur_st.st_dev, cur_st.st_ino, cur_sha) != expected_id:
                         return (
-                            f"VideoGen local input '{src_path.name}' changed identity between "
-                            "preflight and plate materialization",
+                            f"VideoGen local input '{src_path.name}' changed identity or content "
+                            "between preflight and plate materialization",
                             {"path": str(src_path)},
                         )
                 return None

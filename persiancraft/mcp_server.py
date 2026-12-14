@@ -1010,7 +1010,9 @@ class PersianCraftMcpToolset:
             expected_max_credits: Max uncached credits per run (0 = none).
             promo_mult: Credit multiplier, >0 and <=2.
             stitch_prosody: Opt in to sequential ElevenLabs prosody stitching across
-                body blocks (default false).
+                body blocks (default false). Pass the same stitch_prosody value used
+                with estimate_credits and approve_and_render so cached audio is reused
+                at 0 credits.
 
         Returns:
             {ok, runs[{aspect_ratio, final_stage, qa_passed, rendered_mp4_path,

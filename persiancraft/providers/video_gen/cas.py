@@ -773,10 +773,8 @@ class VideoContentAddressableStore:
             return True
         artifact = receipt.get("artifact")
         if not isinstance(artifact, Mapping):
-            return True
+            return False
         raw_sha = artifact.get("sha256")
-        if raw_sha is None:
-            return True
         if not isinstance(raw_sha, str):
             return False
         expected_sha = raw_sha.strip().lower()

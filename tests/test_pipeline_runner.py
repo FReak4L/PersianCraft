@@ -4838,7 +4838,8 @@ async def test_pr47_r2_b_mcp_stitch_prosody_and_runner_preflight_hardening(
             assert exc_split_vg.value.code == "split_render_worker_required"
             split_err_text = str(exc_split_vg.value)
             assert "persiancraft materialize-plates" in split_err_text
-            assert "plate_path" in split_err_text
+            assert "scene_props.video_plate_url" in split_err_text
+            assert "realistic_synthetic_visuals" in split_err_text
             assert "persiancraft-render" not in split_err_text
             assert split_tts_calls[0] == 0
 
@@ -5530,6 +5531,15 @@ async def test_pr47_r3_b_runner_and_mcp_regressions(
         )
         assert multi_err_b["ok"] is False
         assert multi_err_b["error"]["code"] == "videogen_plate_materialization_failed"
+        with container.db.connect() as conn:
+            vid_rows_b = conn.execute(
+                "SELECT status, actual_credits FROM credit_ledger "
+                "WHERE project_id = ? AND provider GLOB 'video_gen:*'",
+                ("proj_r3m8_vid_fail",),
+            ).fetchall()
+        assert len(vid_rows_b) == 1
+        assert vid_rows_b[0]["status"] == "COMMITTED"
+        assert vid_rows_b[0]["actual_credits"] == 7
         vid_spent_b = container.ledger.project_spent_or_reserved(
             "proj_r3m8_vid_fail", spend_category="video_gen"
         )

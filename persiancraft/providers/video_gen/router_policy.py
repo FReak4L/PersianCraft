@@ -989,53 +989,65 @@ def route_manifest_beats(
                 if chosen_opt.effective_mode == beat.request.mode
                 else beat.request.model_copy(update={"mode": chosen_opt.effective_mode})
             )
-            eff_billed_dur: float | None
             if not chosen_opt.duration_valid:
                 # Explicit paid provider failed duration validation (e.g. 6.0004s rounds to 7s
-                # above max_duration_sec=6.5): NEVER build a rounded CAS key or accept a CAS hit.
-                # Emit billed_duration_sec=None so quote/execution validation rejects it (422).
-                cas_key = ""
-                eff_billed_dur = None
-            else:
-                eff_billed_dur = chosen_opt.billed_duration_sec
-                cas_key, current_seed = compute_video_cas_key(
-                    provider=chosen_opt.provider_id,
+                # above max_duration_sec=6.5): NEVER build a rounded CAS key, accept a CAS hit,
+                # or let AI quota caps replace the invalid explicit request with a local fallback.
+                decisions[idx] = RoutedBeatDecision(
+                    beat_id=beat.beat_id,
+                    assigned_provider=chosen_opt.provider_id,
                     model_id=chosen_opt.model_id,
-                    req=cas_req,
-                    conditioning_sha256s=beat.conditioning_sha256s,
-                    workflow_hash=beat.workflow_hash,
-                    billed_duration_sec=eff_billed_dur,
-                    keyframe_provider=chosen_opt.keyframe_provider_id,
-                    keyframe_model=chosen_opt.keyframe_model_id,
+                    cas_key="",
+                    cas_hit=False,
+                    consumes_ai_quota=False,
+                    reason="explicit_duration_invalid",
+                    billed_duration_sec=None,
+                    estimated_usd=Decimal("0"),
+                    effective_mode=chosen_opt.effective_mode,
+                    keyframe_provider_id=chosen_opt.keyframe_provider_id,
+                    keyframe_model_id=chosen_opt.keyframe_model_id,
+                    keyframe_cost_usd=chosen_opt.keyframe_cost_usd,
                 )
-                if _lookup_cas_with_verified_migration(
-                    cas,
-                    provider=chosen_opt.provider_id,
+                continue
+            eff_billed_dur = chosen_opt.billed_duration_sec
+            cas_key, current_seed = compute_video_cas_key(
+                provider=chosen_opt.provider_id,
+                model_id=chosen_opt.model_id,
+                req=cas_req,
+                conditioning_sha256s=beat.conditioning_sha256s,
+                workflow_hash=beat.workflow_hash,
+                billed_duration_sec=eff_billed_dur,
+                keyframe_provider=chosen_opt.keyframe_provider_id,
+                keyframe_model=chosen_opt.keyframe_model_id,
+            )
+            if _lookup_cas_with_verified_migration(
+                cas,
+                provider=chosen_opt.provider_id,
+                model_id=chosen_opt.model_id,
+                req=cas_req,
+                conditioning_sha256s=beat.conditioning_sha256s,
+                workflow_hash=beat.workflow_hash,
+                cas_key=cas_key,
+                expected_seed=current_seed,
+                billed_duration_sec=eff_billed_dur,
+                allow_legacy=chosen_opt.keyframe_provider_id is None,
+            ):
+                decisions[idx] = RoutedBeatDecision(
+                    beat_id=beat.beat_id,
+                    assigned_provider=chosen_opt.provider_id,
                     model_id=chosen_opt.model_id,
-                    req=cas_req,
-                    conditioning_sha256s=beat.conditioning_sha256s,
-                    workflow_hash=beat.workflow_hash,
                     cas_key=cas_key,
-                    expected_seed=current_seed,
+                    cas_hit=True,
+                    consumes_ai_quota=False,
+                    reason="video_cas_hit_zero_credits",
                     billed_duration_sec=eff_billed_dur,
-                    allow_legacy=chosen_opt.keyframe_provider_id is None,
-                ):
-                    decisions[idx] = RoutedBeatDecision(
-                        beat_id=beat.beat_id,
-                        assigned_provider=chosen_opt.provider_id,
-                        model_id=chosen_opt.model_id,
-                        cas_key=cas_key,
-                        cas_hit=True,
-                        consumes_ai_quota=False,
-                        reason="video_cas_hit_zero_credits",
-                        billed_duration_sec=eff_billed_dur,
-                        estimated_usd=Decimal("0"),
-                        effective_mode=chosen_opt.effective_mode,
-                        keyframe_provider_id=chosen_opt.keyframe_provider_id,
-                        keyframe_model_id=chosen_opt.keyframe_model_id,
-                        keyframe_cost_usd=Decimal("0"),
-                    )
-                    continue
+                    estimated_usd=Decimal("0"),
+                    effective_mode=chosen_opt.effective_mode,
+                    keyframe_provider_id=chosen_opt.keyframe_provider_id,
+                    keyframe_model_id=chosen_opt.keyframe_model_id,
+                    keyframe_cost_usd=Decimal("0"),
+                )
+                continue
 
             rank, rank_reason = _priority_rank(beat, policy.priority_order)
             if (

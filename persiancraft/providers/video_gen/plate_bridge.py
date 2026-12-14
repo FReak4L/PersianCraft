@@ -61,7 +61,7 @@ from persiancraft.providers.render.plate_mux import (
     validate_shot_manifest,
     write_anchors_envelope,
 )
-from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
+from persiancraft.providers.video_gen.base import BaseVideoGenAdapter, resolve_keyframe_cost_usd
 from persiancraft.providers.video_gen.cas import (
     build_video_cas_input_fingerprint,
     compute_conditioning_digests,
@@ -1488,21 +1488,7 @@ def _estimate_keyframe_cost_usd(
     raw_dec_usd = dec.keyframe_cost_usd
     if isinstance(raw_dec_usd, Decimal) and raw_dec_usd.is_finite() and raw_dec_usd > Decimal("0"):
         return raw_dec_usd.quantize(Decimal("0.000001"))
-    if kf_model_id:
-        pricing = kf_adapter.config.pricing.get(kf_model_id)
-        if pricing is not None:
-            raw_usd = (pricing.usd_flat + pricing.usd_per_second) * pricing.fx_buffer
-            if raw_usd.is_finite() and raw_usd >= Decimal("0"):
-                return raw_usd.quantize(Decimal("0.000001"))
-    raw_extra = kf_adapter.config.extra.get("keyframe_cost_usd")
-    if raw_extra is not None:
-        try:
-            extra_dec = Decimal(str(raw_extra))
-            if extra_dec.is_finite() and extra_dec >= Decimal("0"):
-                return extra_dec.quantize(Decimal("0.000001"))
-        except InvalidOperation:
-            pass
-    return Decimal("0.003000")
+    return resolve_keyframe_cost_usd(kf_adapter.config, kf_model_id).quantize(Decimal("0.000001"))
 
 
 def _sanitize_persisted_url(raw_url: str | None) -> str:
@@ -1686,6 +1672,7 @@ async def _normalize_and_publish_plate(
     height: int,
     n_frames: int,
     duration_s: float,
+    tail_pad_sec: float = 0.0,
     out_dir: Path,
     staging_dir: Path,
     plate_mp4: Path,
@@ -1788,6 +1775,7 @@ async def _normalize_and_publish_plate(
                         n_frames=n_frames,
                         profile=options.profile,
                         container_hint=raw_container_hint,
+                        tail_pad_sec=tail_pad_sec,
                         ffmpeg_bin=options.ffmpeg_bin,
                         ffprobe_bin=options.ffprobe_bin,
                     ),
@@ -2049,6 +2037,8 @@ async def materialize_shot_manifest_plates(
     primary_outcomes: dict[str, BaseException | bool] = {}
     ordered_results: list[dict[str, Any] | None] = [None] * len(decisions)
     committed_video_credits = 0
+    counted_commit_res_ids: set[str] = set()
+    in_flight_commits: list[tuple[asyncio.Future[Any], str, int]] = []
     outer_task = asyncio.current_task()
     any_beat_failed = False
 
@@ -2800,10 +2790,13 @@ async def materialize_shot_manifest_plates(
                                     actual_credits,
                                 ),
                             )
+                            in_flight_commits.append((commit_fut, reservation_id, actual_credits))
                             await asyncio.shield(commit_fut)
                             ledger_finalized = True
                             credits_spent = actual_credits
-                            committed_video_credits += actual_credits
+                            if reservation_id not in counted_commit_res_ids:
+                                counted_commit_res_ids.add(reservation_id)
+                                committed_video_credits += actual_credits
                             if run_budget is not None and budget_claimed > 0:
                                 await run_budget.record_committed_excess(
                                     budget_claimed, actual_credits
@@ -2946,6 +2939,15 @@ async def materialize_shot_manifest_plates(
             norm_raw_key = hashlib.sha256(
                 f"{resolved_cas_key}:{raw_blob_sha}".encode()
             ).hexdigest()
+            discrete_tail_pad_sec = (
+                round(min(0.6, (duration_s - billed_dur) + 0.05), 3)
+                if (
+                    billed_dur is not None
+                    and duration_s > billed_dur + 1e-6
+                    and (duration_s - billed_dur) <= 0.55 + 1e-6
+                )
+                else 0.0
+            )
             (
                 qa_receipt,
                 plate_written,
@@ -2967,6 +2969,7 @@ async def materialize_shot_manifest_plates(
                 height=height,
                 n_frames=n_frames,
                 duration_s=duration_s,
+                tail_pad_sec=discrete_tail_pad_sec,
                 out_dir=out_dir,
                 staging_dir=staging_dir,
                 plate_mp4=plate_mp4,
@@ -3029,6 +3032,18 @@ async def materialize_shot_manifest_plates(
                         functools.partial(_on_primary_task_done, bid=dec.beat_id)
                     )
     except ExceptionGroup as eg:
+        for pending_fut, pending_res_id, pending_cr in list(in_flight_commits):
+            if pending_res_id in counted_commit_res_ids:
+                continue
+            try:
+                await asyncio.shield(pending_fut)
+            except BaseException as commit_err:
+                # Failed/cancelled commits remain handled by _reconcile_pending_commit.
+                _ = commit_err
+                continue
+            if pending_res_id not in counted_commit_res_ids:
+                counted_commit_res_ids.add(pending_res_id)
+                committed_video_credits += pending_cr
         flat_excs: list[BaseException] = []
         stack: list[BaseException] = list(reversed(eg.exceptions))
         while stack:

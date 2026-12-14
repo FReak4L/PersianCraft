@@ -146,7 +146,7 @@ def resolve_keyframe_cost_usd(
     parsed_extra = BaseVideoGenAdapter._parse_non_negative_decimal(
         cfg.extra.get("keyframe_cost_usd")
     )
-    if parsed_extra is not None and parsed_extra > 0:
+    if parsed_extra is not None:
         return parsed_extra
     return default_usd
 

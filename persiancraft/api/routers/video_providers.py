@@ -15,7 +15,7 @@ from persiancraft.core.domain import PluginKind
 from persiancraft.core.ledger import CreditGovernorError, usd_to_canonical_credits
 from persiancraft.core.plugins import PluginNotFoundError
 from persiancraft.core.security import SecurityViolationError, redact_secrets, redact_value
-from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
+from persiancraft.providers.video_gen.base import BaseVideoGenAdapter, resolve_keyframe_cost_usd
 from persiancraft.providers.video_gen.cas import (
     build_video_cas_input_fingerprint,
     compute_legacy_video_cas_key_v1,
@@ -874,18 +874,9 @@ async def quote_manifest_preflight(
                     kf_adapter = _get_video_adapter(container, kf_provider_id)
                 except HTTPException:
                     kf_adapter = None
-                kf_pricing = (
-                    kf_adapter.config.pricing.get(str(kf_model_id or ""))
-                    if kf_adapter is not None and kf_model_id
-                    else None
-                )
-                if kf_pricing is not None:
-                    kf_usd = (
-                        (kf_pricing.usd_flat + kf_pricing.usd_per_second) * kf_pricing.fx_buffer
-                    ).quantize(Decimal("0.000001"))
-                elif kf_adapter is not None and kf_adapter.config.extra.get("keyframe_cost_usd"):
-                    kf_usd = Decimal(
-                        str(kf_adapter.config.extra["keyframe_cost_usd"])
+                if kf_adapter is not None:
+                    kf_usd = resolve_keyframe_cost_usd(
+                        kf_adapter.config, kf_model_id
                     ).quantize(Decimal("0.000001"))
                 else:
                     kf_usd = Decimal("0.003000")

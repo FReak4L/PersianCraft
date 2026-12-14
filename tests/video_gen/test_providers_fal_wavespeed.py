@@ -1735,7 +1735,7 @@ async def test_pr47_r3_a_wavespeed_keyframe_price_router_and_settlement_agree(
     from persiancraft.providers.video_gen.models import VideoProviderModelPricing
 
     monkeypatch.setenv("WAVESPEED_API_KEY", "ws_r3a_kf_price_secret")
-    cfg = isolated_settings(tmp_path)
+    cfg = isolated_settings(tmp_path, synthesis_kill_switch=True)
     cat = load_video_providers_catalog(cfg)
 
     # extra.keyframe_model points to a pricing row with usd_flat="0.02" and is_keyframe_model=False
@@ -1821,7 +1821,11 @@ async def test_pr47_r3_a_wavespeed_keyframe_price_router_and_settlement_agree(
         }
     )
     assert resolve_keyframe_cost_usd(ws_zero_row, "wavespeed-ai/flux-schnell") == Decimal("0.007")
-    ws_bad_extra = ws_zero_row.model_copy(
+    ws_zero_extra = ws_zero_row.model_copy(
         update={"extra": {**ws_zero_row.extra, "keyframe_cost_usd": "0"}}
+    )
+    assert resolve_keyframe_cost_usd(ws_zero_extra, "wavespeed-ai/flux-schnell") == Decimal("0")
+    ws_bad_extra = ws_zero_row.model_copy(
+        update={"extra": {**ws_zero_row.extra, "keyframe_cost_usd": "-1"}}
     )
     assert resolve_keyframe_cost_usd(ws_bad_extra, "wavespeed-ai/flux-schnell") == Decimal("0.003")
