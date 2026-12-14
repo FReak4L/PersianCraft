@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import os
@@ -496,27 +497,28 @@ def pre_tighten_talking_head_video(
         return {"applied": False, "reason": "auto_editor_not_installed", "output_path": src}
 
     dest = Path(output_video).resolve()
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        prefix=".auto_editor_", suffix=dest.suffix or ".mp4", dir=str(dest.parent)
-    )
-    os.close(tmp_fd)
-    tmp_out = Path(tmp_name)
+    tmp_out: Path | None = None
     exec_fn = runner or subprocess.run
-    cmd = [
-        str(resolved_bin),
-        str(src),
-        "--margin",
-        cleaned_margin,
-        "--edit",
-        f"audio:threshold={float(threshold):g}",
-        "--silent-speed",
-        f"{float(silent_speed):g}",
-        "--no-open",
-        "--output",
-        str(tmp_out),
-    ]
     try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=".auto_editor_", suffix=dest.suffix or ".mp4", dir=str(dest.parent)
+        )
+        os.close(tmp_fd)
+        tmp_out = Path(tmp_name)
+        cmd = [
+            str(resolved_bin),
+            str(src),
+            "--margin",
+            cleaned_margin,
+            "--edit",
+            f"audio:threshold={float(threshold):g}",
+            "--silent-speed",
+            f"{float(silent_speed):g}",
+            "--no-open",
+            "--output",
+            str(tmp_out),
+        ]
         proc = exec_fn(cmd, check=False, capture_output=True, text=True, timeout=300)
         if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
             os.replace(tmp_out, dest)
@@ -530,7 +532,8 @@ def pre_tighten_talking_head_video(
             "output_path": src,
         }
     finally:
-        tmp_out.unlink(missing_ok=True)
+        if tmp_out is not None:
+            tmp_out.unlink(missing_ok=True)
 
 
 class ArchivalCc0MediaSource:
@@ -539,6 +542,9 @@ class ArchivalCc0MediaSource:
     OPENVERSE_API = "https://api.openverse.org/v1/images/"
     WIKIMEDIA_API = "https://commons.wikimedia.org/w/api.php"
     ALLOWED_SOURCES: frozenset[str] = frozenset({"openverse", "wikimedia"})
+    ALLOWED_STILL_MIMES: frozenset[str] = frozenset(
+        {"image/png", "image/jpeg", "image/webp", "image/gif", "image/avif", "image/svg+xml"}
+    )
 
     def __init__(self, *, enabled: bool = False, max_image_bytes: int = 10 * 1024 * 1024) -> None:
         self.enabled = bool(enabled)
@@ -550,6 +556,21 @@ class ArchivalCc0MediaSource:
         if not cleaned or _RESTRICTED_PHOTO_LICENSE_RE.search(cleaned):
             return False
         return bool(_CC0_LICENSE_RE.fullmatch(cleaned))
+
+    @staticmethod
+    async def _is_safe_public_url(
+        url: str,
+        *,
+        resolver: Callable[[str], Iterable[str]] | None = None,
+        timeout_s: float = 5.0,
+    ) -> bool:
+        """Validate external URL off the event loop with bounded DNS timeout."""
+        try:
+            async with asyncio.timeout(timeout_s):
+                await asyncio.to_thread(validate_external_url, url, resolver=resolver)
+            return True
+        except (SecurityViolationError, ValueError, TimeoutError):
+            return False
 
     async def search_cc0_stills(
         self,
@@ -620,13 +641,9 @@ class ArchivalCc0MediaSource:
                 src_url = str(raw_item.get("foreign_landing_url") or img_url).strip()
                 if not self._is_cc0_license(lic) or not img_url:
                     continue
-                try:
-                    validate_external_url(img_url, resolver=resolver)
-                except SecurityViolationError:
+                if not await self._is_safe_public_url(img_url, resolver=resolver):
                     continue
-                try:
-                    validate_external_url(src_url, resolver=resolver)
-                except SecurityViolationError:
+                if not await self._is_safe_public_url(src_url, resolver=resolver):
                     src_url = img_url
                 lic_id = "PDM-1.0" if "pdm" in lic.lower() or "public" in lic.lower() else "CC0-1.0"
                 tasl = TaslAttribution(
@@ -666,13 +683,9 @@ class ArchivalCc0MediaSource:
                     src_url = str(info.get("descriptionurl") or img_url).strip()
                     if not self._is_cc0_license(lic_raw) or not img_url:
                         continue
-                    try:
-                        validate_external_url(img_url, resolver=resolver)
-                    except SecurityViolationError:
+                    if not await self._is_safe_public_url(img_url, resolver=resolver):
                         continue
-                    try:
-                        validate_external_url(src_url, resolver=resolver)
-                    except SecurityViolationError:
+                    if not await self._is_safe_public_url(src_url, resolver=resolver):
                         src_url = img_url
                     art_entry = extmeta.get("Artist")
                     artist_raw = (
@@ -734,6 +747,10 @@ class ArchivalCc0MediaSource:
             raw_bytes,
             max_bytes=self.max_image_bytes,
         )
+        if detected_mime not in self.ALLOWED_STILL_MIMES:
+            raise SecurityViolationError(
+                f"Archival still download rejected non-image MIME type: {detected_mime!r}"
+            )
         out_dir = Path(dest_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         out_path = out_dir / safe_name
@@ -766,7 +783,11 @@ class ThorVgLottieSidecar:
             return None
         if self._explicit_bin:
             return self._explicit_bin
-        return shutil.which("thorvg") or shutil.which("tvg-lottie")
+        return (
+            shutil.which("tvg-lottie2gif")
+            or shutil.which("thorvg")
+            or shutil.which("tvg-lottie")
+        )
 
     def healthcheck(self) -> dict[str, Any]:
         resolved = self.resolve_binary()
@@ -842,19 +863,31 @@ class ThorVgLottieSidecar:
         w = max(16, min(2048, int(width)))
         h = max(16, min(2048, int(height)))
         eff_fps = max(1, min(120, int(fps)))
-        thorvg_cmd = [
-            str(binary),
-            "--input",
-            str(meta["path"]),
-            "--width",
-            str(w),
-            "--height",
-            str(h),
-            "--fps",
-            str(eff_fps),
-            "--format",
-            "png-pipe",
-        ]
+        bin_name = Path(str(binary)).name.lower()
+        if "lottie2gif" in bin_name:
+            # Documented ThorVG tvg-lottie2gif CLI options (-r WxH -f fps <file>).
+            thorvg_cmd = [
+                str(binary),
+                "-r",
+                f"{w}x{h}",
+                "-f",
+                str(eff_fps),
+                str(meta["path"]),
+            ]
+        else:
+            thorvg_cmd = [
+                str(binary),
+                "--input",
+                str(meta["path"]),
+                "--width",
+                str(w),
+                "--height",
+                str(h),
+                "--fps",
+                str(eff_fps),
+                "--format",
+                "png-pipe",
+            ]
         ffmpeg_input_args = [
             "-protocol_whitelist",
             "file,pipe",
@@ -867,9 +900,10 @@ class ThorVgLottieSidecar:
             "-i",
             "pipe:0",
         ]
+        # Preserve base-video duration after short animation EOF (never truncate with shortest=1).
         overlay_filter = (
             f"[{base_label}][{int(pipe_input_index)}:v]"
-            f"overlay=x={int(x)}:y={int(y)}:shortest=1[vtvg]"
+            f"overlay=x={int(x)}:y={int(y)}:shortest=0:eof_action=pass[vtvg]"
         )
         return {
             "enabled": True,

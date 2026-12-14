@@ -3379,18 +3379,50 @@ class Chrome158CdpFfmpegBackend:
                 if candidate_fonts.is_dir():
                     eff_fonts_dir = candidate_fonts
 
-            ass_path = _build_video_plate_ass_file(
-                bundle_payload,
-                plate_segments,
-                width=width,
-                height=height,
-                fps=fps,
-                hud_mode=hud_mode,
-                fonts_dir=eff_fonts_dir,
-                ass_out_path=resolved_output.parent / "captions.ass",
-            )
-
             raw_theme = bundle_payload.get("theme_pack")
+            req_caption_renderer = bundle_payload.get("caption_renderer")
+            caption_renderer = resolve_caption_renderer(
+                str(req_caption_renderer) if req_caption_renderer is not None else "ass"
+            )
+            pill_plan: dict[str, Any] | None = None
+            ass_path: Path | None = None
+            if caption_renderer == "pictex_pill" and hud_mode != "cdp_transparent":
+                from persiancraft.providers.render.pictex_pill import (
+                    build_pictex_pill_stream_plan,
+                    stream_pictex_pill_png_pipe,
+                )
+
+                raw_comp_graph = bundle_payload.get("composition_graph")
+                pill_graph: dict[str, Any] = (
+                    dict(raw_comp_graph)
+                    if isinstance(raw_comp_graph, Mapping)
+                    else {"width": width, "height": height}
+                )
+                plate_total_ms = sum(max(1, int(seg["duration_ms"])) for seg in plate_segments)
+                pill_graph["total_duration_ms"] = max(
+                    int(pill_graph.get("total_duration_ms") or 0), plate_total_ms
+                )
+                raw_tl = bundle_payload.get("word_timeline")
+                pill_tl = raw_tl if isinstance(raw_tl, Mapping) else {"words": []}
+                pill_plan = build_pictex_pill_stream_plan(
+                    pill_tl,
+                    pill_graph,
+                    fps=fps,
+                    theme_pack=raw_theme if isinstance(raw_theme, Mapping) else None,
+                )
+                hud_mode = "pictex_png"
+            else:
+                ass_path = _build_video_plate_ass_file(
+                    bundle_payload,
+                    plate_segments,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    hud_mode=hud_mode,
+                    fonts_dir=eff_fonts_dir,
+                    ass_out_path=resolved_output.parent / "captions.ass",
+                )
+
             theme_captions = raw_theme.get("captions") if isinstance(raw_theme, dict) else None
             theme_caption_style = (
                 str(theme_captions.get("style") or "").strip().lower()
@@ -3411,7 +3443,9 @@ class Chrome158CdpFfmpegBackend:
             )
 
             effective_no_audio = bool(no_audio or bundle_payload.get("no_audio") is True)
-            use_pipe = hud_mode == "cdp_transparent"
+            use_pipe = (hud_mode == "cdp_transparent") or (pill_plan is not None)
+            pipe_x = int(pill_plan["band_rect"]["x"]) if pill_plan is not None else 0
+            pipe_y = int(pill_plan["band_rect"]["y"]) if pill_plan is not None else 0
             cmd = build_video_plate_ffmpeg_args(
                 plate_segments,
                 resolved_output,
@@ -3426,6 +3460,8 @@ class Chrome158CdpFfmpegBackend:
                 hud_overlays=hud_overlays or None,
                 hud_pipe_input=use_pipe,
                 hud_pipe_pix_fmt="png",
+                hud_pipe_x=pipe_x,
+                hud_pipe_y=pipe_y,
                 profile=profile or self._settings.runtime_profile,
                 preset=preset,
                 bottom_scrim_path=bottom_scrim_path,
@@ -3596,6 +3632,47 @@ class Chrome158CdpFfmpegBackend:
                         )
                     returncode = int(ff_proc.returncode or 0)
                     stderr_raw = b"".join(ff_err_chunks).decode("utf-8", errors="replace")
+            elif pill_plan is not None:
+                ff_proc = None
+                ff_err_chunks = []
+                try:
+                    ff_proc = subprocess.Popen(  # noqa: S603
+                        cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                    ff_err_t = threading.Thread(
+                        target=_drain_stream,
+                        args=(ff_proc.stderr, ff_err_chunks),
+                        daemon=True,
+                    )
+                    ff_err_t.start()
+                    if ff_proc.stdin is not None:
+                        try:
+                            stream_pictex_pill_png_pipe(
+                                pill_plan["frame_spans"],
+                                total_frames=int(pill_plan["total_frames"]),
+                                empty_png=pill_plan["empty_png"],
+                                stream=ff_proc.stdin,
+                            )
+                        except BrokenPipeError:
+                            pass
+                        finally:
+                            with contextlib.suppress(Exception):
+                                ff_proc.stdin.close()
+                    ff_proc.wait(timeout=render_remaining)
+                    ff_err_t.join(timeout=5.0)
+                except BaseException as exc:
+                    _reap_proc(ff_proc)
+                    if isinstance(exc, Exception):
+                        raise VideoPlateRenderError(
+                            f"pictex_pill pipe render failed: {exc}",
+                            code="video_plate_render_failed",
+                        ) from exc
+                    raise
+                returncode = int(ff_proc.returncode or 0)
+                stderr_raw = b"".join(ff_err_chunks).decode("utf-8", errors="replace")
             else:
                 returncode, ff_stdout, ff_stderr = _run_ffmpeg_subprocess(
                     cmd,

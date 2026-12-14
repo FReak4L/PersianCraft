@@ -139,7 +139,9 @@ def _make_fake_skia() -> tuple[Any, list[tuple[str, Any]]]:
             self._buf: list[str] = []
 
         @classmethod
-        def make(cls, _ps: Any, _fc: Any) -> _FakeParagraphBuilder:
+        def make(cls, _ps: Any, _fc: Any, _unicode: Any) -> _FakeParagraphBuilder:
+            assert _unicode == "fake-icu-unicode"
+            log.append(("ParagraphBuilder.make", 3))
             return cls()
 
         def pushStyle(self, _ts: Any) -> None:
@@ -181,12 +183,21 @@ def _make_fake_skia() -> tuple[Any, list[tuple[str, Any]]]:
         def MakeRectXY(rect: Any, rx: float, ry: float) -> tuple[Any, float, float]:
             return (rect, rx, ry)
 
+    class _FakeICU:
+        @staticmethod
+        def Make() -> str:
+            return "fake-icu-unicode"
+
+    class _FakeUnicodes:
+        ICU = _FakeICU
+
     class _FakeSkia:
         Surface = _FakeSurface
         Paint = _FakeSkiaPaint
         Rect = _FakeRect
         RRect = _FakeRRect
         textlayout = _FakeTextLayout
+        Unicodes = _FakeUnicodes
 
         @staticmethod
         def Color(r: int, g: int, b: int, a: int) -> tuple[int, int, int, int]:
@@ -241,7 +252,25 @@ def test_pictex_pill_opt_in_zero_overhead_and_single_image2pipe_stream(tmp_path:
     )
     assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
     assert ("setTextDirection", "rtl") in log
+    assert ("ParagraphBuilder.make", 3) in log
     assert ("Surface", band["width"], band["height"]) in log
+
+    # Safe-area clamping on small 360x360 universal canvas never overflows safe_area
+    small_band = compute_caption_band_rect(
+        {"width": 360, "height": 360, "safe_area": {"x": 60, "y": 250, "width": 300, "height": 110}}
+    )
+    assert small_band["y"] >= 250
+    assert small_band["y"] + small_band["height"] <= 360
+    assert small_band["x"] + small_band["width"] <= 360
+
+    # Empty/short timeline still keeps caption pipe open for full composition total_duration_ms
+    empty_plan = build_pictex_pill_stream_plan(
+        WordTimelineV1(source_aligner="test", total_duration_ms=1000, words=[]),
+        graph,
+        fps=60,
+        skia_module=fake_skia,
+    )
+    assert empty_plan["total_frames"] == 180
 
     # Build deduplicated stream plan: 180 frames at 60fps across 2 unique chunks -> only 2 PNGs
     tl = WordTimelineV1(
@@ -487,6 +516,12 @@ async def test_openverse_wikimedia_cc0_archival_stills_ssrf_and_tasl(tmp_path: P
                 "license": "cc0",
                 "url": "http://127.0.0.1/secret.png",
             },
+            {
+                "title": "Malformed URL Syntax",
+                "creator": "Bad",
+                "license": "cc0",
+                "url": "https://[broken/a.png",
+            },
         ]
     }
     wm_payload = {
@@ -518,6 +553,8 @@ async def test_openverse_wikimedia_cc0_archival_stills_ssrf_and_tasl(tmp_path: P
             return httpx.Response(200, content=json.dumps(wm_payload).encode("utf-8"))
         if "redirect.example" in host:
             return httpx.Response(302, headers={"Location": "http://127.0.0.1/internal"})
+        if "wav.example" in host:
+            return httpx.Response(200, content=b"RIFF\x24\x00\x00\x00WAVEfmt " + b"\x00" * 36)
         return httpx.Response(200, content=valid_png)
 
     transport = httpx.MockTransport(_handler)
@@ -540,6 +577,15 @@ async def test_openverse_wikimedia_cc0_archival_stills_ssrf_and_tasl(tmp_path: P
     with pytest.raises(SecurityViolationError, match="redirect"):
         await src.download_still(
             "https://redirect.example/img.png",
+            tmp_path,
+            resolver=public_resolver,
+            transport=transport,
+        )
+
+    # Non-image payloads (e.g. WAV audio disguised as image URL) are rejected fail-closed
+    with pytest.raises(SecurityViolationError, match="non-image"):
+        await src.download_still(
+            "https://wav.example/sound.wav",
             tmp_path,
             resolver=public_resolver,
             transport=transport,
@@ -582,7 +628,16 @@ def test_thorvg_pipe_lottie_sidecar_opt_in_zero_chrome(tmp_path: Path) -> None:
     assert recipe["available"] is True
     assert recipe["thorvg_cmd"][0] == "/usr/local/bin/thorvg"
     assert "image2pipe" in recipe["ffmpeg_input_args"]
-    assert recipe["overlay_filter"] == "[0:v][1:v]overlay=x=80:y=420:shortest=1[vtvg]"
+    assert (
+        recipe["overlay_filter"] == "[0:v][1:v]overlay=x=80:y=420:shortest=0:eof_action=pass[vtvg]"
+    )
+
+    # Documented tvg-lottie2gif CLI uses -r WxH -f fps flags
+    gif_cli = ThorVgLottieSidecar(enabled=True, thorvg_bin="/usr/bin/tvg-lottie2gif")
+    gif_recipe = gif_cli.build_thorvg_pipe_overlay_args(
+        lottie_file, width=200, height=200, fps=30, base_dir=tmp_path
+    )
+    assert gif_recipe["thorvg_cmd"][:5] == ["/usr/bin/tvg-lottie2gif", "-r", "200x200", "-f", "30"]
 
     # Traversal escaping base_dir rejected
     outside = tmp_path.parent / "outside_lottie.json"

@@ -14,7 +14,7 @@ import struct
 import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import IO, Any, Literal
 
 from persiancraft.core.domain import CompositionGraphV1, WordTimelineV1
 from persiancraft.providers.render.ass_captions import (
@@ -100,15 +100,19 @@ def compute_caption_band_rect(
         sw = int(graph.safe_area.width)
         sh = int(graph.safe_area.height)
 
-    eff_h = (
-        max(64, min(sh, int(band_height)))
-        if band_height is not None
-        else max(120, min(220, sh // 5))
-    )
-    eff_w = max(120, sw)
-    # Keep even dimensions for clean overlay compositing.
-    eff_w = eff_w - (eff_w % 2)
-    eff_h = eff_h - (eff_h % 2)
+    min_w, min_h = 64, 48
+    if sw < min_w or sh < min_h:
+        raise ValueError(
+            f"safe_area ({sw}x{sh}) is smaller than minimum pill caption band ({min_w}x{min_h})"
+        )
+    if band_height is not None:
+        eff_h = max(min_h, min(sh, int(band_height)))
+    else:
+        eff_h = min(sh, max(min_h, min(220, max(120, sh // 5))))
+    eff_w = sw
+    # Keep even dimensions strictly inside safe_area.
+    eff_w = max(min_w, eff_w - (eff_w % 2))
+    eff_h = max(min_h, eff_h - (eff_h % 2))
     band_y = max(sy, sy + sh - eff_h)
     return {"x": sx, "y": band_y, "width": eff_w, "height": eff_h}
 
@@ -187,8 +191,17 @@ def render_rtl_pill_caption_png(
     rtl_line = wrap_rtl_bidi_line(cleaned)
 
     textlayout = getattr(skia, "textlayout", None)
+    skia_unicode: Any = None
+    unicodes_ns = getattr(skia, "Unicodes", None)
+    icu_ns = getattr(unicodes_ns, "ICU", None) if unicodes_ns is not None else None
+    if icu_ns is not None and callable(getattr(icu_ns, "Make", None)):
+        skia_unicode = icu_ns.Make()
+    elif hasattr(skia, "Unicode") and callable(getattr(skia.Unicode, "Make", None)):
+        skia_unicode = skia.Unicode.Make()
+
     if (
         textlayout is not None
+        and skia_unicode is not None
         and hasattr(textlayout, "ParagraphBuilder")
         and hasattr(textlayout, "ParagraphStyle")
         and hasattr(textlayout, "FontCollection")
@@ -204,7 +217,8 @@ def render_rtl_pill_caption_png(
         fc = textlayout.FontCollection()
         if hasattr(fc, "setDefaultFontManager") and hasattr(skia, "FontMgr"):
             fc.setDefaultFontManager(skia.FontMgr())
-        builder = textlayout.ParagraphBuilder.make(p_style, fc)
+        # skia-python>=144.1 ParagraphBuilder.make takes 3 args: (style, fontCollection, unicode).
+        builder = textlayout.ParagraphBuilder.make(p_style, fc, skia_unicode)
         builder.pushStyle(t_style)
         builder.addText(cleaned)
         paragraph = builder.Build()
@@ -259,6 +273,12 @@ def build_pictex_pill_stream_plan(
         total_ms = int(timeline.get("total_duration_ms") or 0)
     else:
         total_ms = int(timeline.total_duration_ms)
+    graph_ms = (
+        int(graph.get("total_duration_ms") or 0)
+        if isinstance(graph, Mapping)
+        else int(getattr(graph, "total_duration_ms", 0) or 0)
+    )
+    total_ms = max(total_ms, graph_ms)
     if words:
         total_ms = max(total_ms, int(words[-1]["end_ms"]))
     total_frames = max(1, round(total_ms * fps / 1000.0))
@@ -305,7 +325,7 @@ def stream_pictex_pill_png_pipe(
     *,
     total_frames: int,
     empty_png: bytes,
-    stream: BinaryIO,
+    stream: IO[bytes],
 ) -> int:
     """Stream tight-cropped PNG bytes frame-by-frame to a single FFmpeg image2pipe stdin."""
     span_idx = 0
