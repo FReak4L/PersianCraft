@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
 
+from persiancraft.core import security as security_mod
 from persiancraft.core.domain import PluginKind, PluginManifest
 from persiancraft.core.ledger import usd_to_canonical_credits
 from persiancraft.core.security import (
@@ -25,12 +27,16 @@ from persiancraft.providers.media.adapters import UserUploadMediaProvider
 from persiancraft.providers.video_gen.models import (
     CostEstimate,
     PollResult,
+    PollStatus,
     ProbeResult,
     SubmittedJob,
     VideoGenMode,
     VideoGenRequest,
     VideoProviderConfig,
+    VideoProviderModelPricing,
+    clamp_billed_duration_sec,
     is_pricing_stale,
+    resolve_discrete_duration_buckets,
 )
 from persiancraft.providers.video_gen.resilience import (
     DEFAULT_TIMEOUT_PROFILE,
@@ -43,6 +49,93 @@ from persiancraft.providers.video_gen.resilience import (
 )
 
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_HTTPS_ONLY_PORTS: frozenset[int] = frozenset({443})
+
+__all__ = [
+    "BaseVideoGenAdapter",
+    "VideoGenProvider",
+    "clamp_billed_duration_sec",
+    "resolve_config_model_id",
+    "resolve_discrete_duration_buckets",
+]
+
+
+def _model_supports_request_natively(
+    model_id: str,
+    pricing: VideoProviderModelPricing,
+    req: VideoGenRequest,
+) -> tuple[bool, bool]:
+    """Return `(qualifies, native_duration_fit)` for a single catalog pricing entry."""
+    if pricing.is_keyframe_model or req.mode not in pricing.supported_modes:
+        return False, False
+    if req.generate_audio and not pricing.supports_native_audio:
+        return False, False
+    try:
+        _billed, native_fit = clamp_billed_duration_sec(
+            req.duration_sec,
+            pricing,
+            model_id=model_id,
+        )
+    except ValueError:
+        return False, False
+    return True, native_fit
+
+
+def resolve_config_model_id(cfg: VideoProviderConfig, req: VideoGenRequest) -> str:
+    """Resolve canonical model ID for `(cfg, req)` respecting mode, audio, and duration fit."""
+    if req.model_id and req.model_id.strip():
+        return req.model_id.strip()
+
+    default_m = cfg.default_model.strip()
+    if default_m:
+        default_pricing = cfg.pricing.get(default_m)
+        if default_pricing is None:
+            return default_m
+        qualifies, native_fit = _model_supports_request_natively(default_m, default_pricing, req)
+        if qualifies and native_fit:
+            return default_m
+
+    if req.mode == "t2v":
+        t2v_default = cfg.extra.get("t2v_default_model")
+        if isinstance(t2v_default, str) and t2v_default.strip():
+            t2v_mid = t2v_default.strip()
+            t2v_pricing = cfg.pricing.get(t2v_mid)
+            if t2v_pricing is None:
+                return t2v_mid
+            qualifies, native_fit = _model_supports_request_natively(t2v_mid, t2v_pricing, req)
+            if qualifies and native_fit:
+                return t2v_mid
+
+    fallback_qualifying: str | None = None
+    for mid, mp in cfg.pricing.items():
+        qualifies, native_fit = _model_supports_request_natively(mid, mp, req)
+        if qualifies and native_fit:
+            return mid
+        if qualifies and fallback_qualifying is None:
+            fallback_qualifying = mid
+
+    if default_m:
+        default_pricing = cfg.pricing.get(default_m)
+        if default_pricing is None or (
+            not default_pricing.is_keyframe_model
+            and req.mode in default_pricing.supported_modes
+            and (not req.generate_audio or default_pricing.supports_native_audio)
+        ):
+            return default_m
+    if req.mode == "t2v":
+        t2v_default = cfg.extra.get("t2v_default_model")
+        if isinstance(t2v_default, str) and t2v_default.strip():
+            return t2v_default.strip()
+    if fallback_qualifying is not None:
+        return fallback_qualifying
+    for mid, mp in cfg.pricing.items():
+        if not mp.is_keyframe_model and req.mode in mp.supported_modes:
+            return mid
+    if default_m:
+        return default_m
+    if cfg.pricing:
+        return next(iter(cfg.pricing))
+    return "default"
 
 
 @runtime_checkable
@@ -73,6 +166,7 @@ class VideoGenProvider(Protocol):
         req: VideoGenRequest,
         *,
         live_estimate: bool = False,
+        has_pending_keyframe: bool = False,
     ) -> CostEstimate: ...
 
     async def submit_job(self, req: VideoGenRequest) -> SubmittedJob: ...
@@ -81,11 +175,12 @@ class VideoGenProvider(Protocol):
 
     async def cancel_job(self, job: SubmittedJob) -> bool: ...
 
-    def parse_webhook(self, headers: Mapping[str, str], body: bytes) -> PollResult | None: ...
-
 
 class BaseVideoGenAdapter(ABC):
-    """Abstract base adapter implementing MediaProvider + resilience + 2027 default hooks."""
+    """Abstract base adapter implementing MediaProvider + resilience + hoisted provider helpers."""
+
+    _AUTH_SCHEME: str = "Bearer"
+    _DEFAULT_BASE_URL: str | None = None
 
     def __init__(
         self,
@@ -96,6 +191,7 @@ class BaseVideoGenAdapter(ABC):
         shutdown_event: asyncio.Event | None = None,
         timeout_profile: TimeoutProfile = DEFAULT_TIMEOUT_PROFILE,
         allow_network_in_test: bool = False,
+        resolver: Callable[[str], Iterable[str]] | None = None,
     ) -> None:
         self._config = config.model_copy(deep=True)
         self._settings = settings
@@ -103,6 +199,7 @@ class BaseVideoGenAdapter(ABC):
         self._shutdown_event: asyncio.Event | None = shutdown_event
         self._timeout_profile = timeout_profile
         self._allow_network_in_test = bool(allow_network_in_test or http_client is not None)
+        self._url_resolver: Callable[[str], Iterable[str]] | None = resolver
         self._upload_validator = UserUploadMediaProvider()
         self.circuit_breaker = SlidingWindowCircuitBreaker(
             window_s=180.0,
@@ -170,29 +267,397 @@ class BaseVideoGenAdapter(ABC):
             self._config.api_key_env,
         )
 
+    def _require_api_key(self) -> str:
+        api_key = self.get_api_key()
+        if not api_key:
+            raise RuntimeError(f"Provider '{self._config.id}' API key is not configured")
+        return api_key
+
+    def _auth_headers(self, *, extra: Mapping[str, str] | None = None) -> dict[str, str]:
+        """Build standard JSON + Authorization headers using `_AUTH_SCHEME`."""
+        api_key = self.get_api_key()
+        headers: dict[str, str] = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        }
+        if api_key:
+            headers["Authorization"] = f"{self._AUTH_SCHEME} {api_key}"
+        if extra:
+            headers.update(extra)
+        return headers
+
     def effective_base_url(self) -> str | None:
         """Return the effective control-plane HTTPS endpoint used for readiness and requests."""
-        raw = self._config.base_url
+        raw = self._config.base_url or self._DEFAULT_BASE_URL
         return raw.strip().rstrip("/") if isinstance(raw, str) and raw.strip() else None
+
+    def _base_url(self, *, missing_msg: str | None = None) -> str:
+        """Resolve and SSRF-allowlist-validate the control-plane base URL."""
+        raw = self.effective_base_url()
+        if not raw:
+            raise RuntimeError(
+                missing_msg or f"Provider '{self._config.id}' base_url is not configured"
+            )
+        self._validate_base_url_allowlist(raw)
+        return raw
 
     def is_configured(self) -> bool:
         if self._config.billing_mode == "free_local":
             return True
         return bool(self.get_api_key() and self.effective_base_url())
 
-    def validate_request(self, req: VideoGenRequest) -> None:
+    def validate_request(
+        self,
+        req: VideoGenRequest,
+        *,
+        has_pending_keyframe: bool = False,
+    ) -> None:
         """Pre-dispatch request validation run BEFORE reserving credits or dispatching."""
+        _ = has_pending_keyframe
         if self.supported_modes and req.mode not in self.supported_modes:
             raise ValueError(
                 f"Provider '{self._config.id}' does not support mode '{req.mode}' "
                 f"(supported: {sorted(self.supported_modes)})"
             )
 
+    def _validate_model_pricing_contract(self, req: VideoGenRequest) -> tuple[str, float]:
+        """Validate URL-safe model_id, mode, native-audio flag, and duration bounds/clamping."""
+        model_id = self._validate_url_path_model_id(self._resolve_model_id(req))
+        pricing = self._config.pricing.get(model_id)
+        if pricing is not None:
+            if pricing.is_keyframe_model or req.mode not in pricing.supported_modes:
+                raise ValueError(
+                    f"Provider '{self._config.id}' model '{model_id}' does not support mode "
+                    f"'{req.mode}' (supported: {pricing.supported_modes})"
+                )
+            if req.generate_audio and not pricing.supports_native_audio:
+                raise ValueError(
+                    f"Provider '{self._config.id}' model '{model_id}' does not support "
+                    "native audio (generate_audio=True)"
+                )
+        elif req.generate_audio and not self.supports_native_audio:
+            raise ValueError(
+                f"Provider '{self._config.id}' model '{model_id}' does not support "
+                "native audio (generate_audio=True)"
+            )
+        billed_dur, _native_fit = clamp_billed_duration_sec(
+            req.duration_sec,
+            pricing,
+            model_id=model_id,
+        )
+        return model_id, billed_dur
+
+    @staticmethod
+    def _extract_conditioning_refs(req: VideoGenRequest) -> dict[str, str]:
+        """Extract canonical conditioning refs (`first_frame` outranks `reference_image`)."""
+        first_frame_ref: str | None = None
+        ref_image_ref: str | None = None
+        last_frame_ref: str | None = None
+        source_video_ref: str | None = None
+        for cond in req.conditioning:
+            if cond.role == "first_frame" and first_frame_ref is None:
+                first_frame_ref = cond.ref
+            elif cond.role == "reference_image" and ref_image_ref is None:
+                ref_image_ref = cond.ref
+            elif cond.role == "last_frame" and last_frame_ref is None:
+                last_frame_ref = cond.ref
+            elif cond.role == "source_video" and source_video_ref is None:
+                source_video_ref = cond.ref
+        refs: dict[str, str] = {}
+        primary_image = first_frame_ref if first_frame_ref is not None else ref_image_ref
+        if primary_image is not None:
+            refs["image"] = primary_image
+        if last_frame_ref is not None:
+            refs["last_frame"] = last_frame_ref
+        if source_video_ref is not None:
+            refs["source_video"] = source_video_ref
+        return refs
+
+    @classmethod
+    def _apply_conditioning_to_payload(
+        cls,
+        payload: dict[str, Any],
+        req: VideoGenRequest,
+        *,
+        image_key: str = "image_url",
+        last_frame_key: str | None = None,
+        video_key: str | None = None,
+    ) -> dict[str, str]:
+        """Populate provider JSON payload with canonical conditioning refs and return them."""
+        refs = cls._extract_conditioning_refs(req)
+        if "image" in refs:
+            payload[image_key] = refs["image"]
+        if last_frame_key and "last_frame" in refs and last_frame_key not in payload:
+            payload[last_frame_key] = refs["last_frame"]
+        if video_key and "source_video" in refs and video_key not in payload:
+            payload[video_key] = refs["source_video"]
+        return refs
+
+    def _require_image_conditioning(self, req: VideoGenRequest, model_id: str) -> None:
+        """Require a `first_frame` or `reference_image` conditioning input for I2V/FLF2V models."""
+        if "image" not in self._extract_conditioning_refs(req):
+            raise ValueError(
+                f"Provider '{self._config.id}' model '{model_id}' (mode='{req.mode}') "
+                "requires a first_frame or reference_image conditioning input"
+            )
+
+    @staticmethod
+    def _parse_non_negative_decimal(raw: Any) -> Decimal | None:
+        """Parse a finite non-negative Decimal from provider payloads, else return None."""
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            parsed = Decimal(str(raw))
+        except InvalidOperation:
+            return None
+        return parsed if parsed.is_finite() and parsed >= 0 else None
+
+    @staticmethod
+    def _response_json_dict(resp: httpx.Response) -> dict[str, Any]:
+        raw = resp.json()
+        return raw if isinstance(raw, dict) else {}
+
+    def _ensure_submit_ok(
+        self,
+        resp: httpx.Response,
+        *,
+        action: str = "submit_job",
+        accepted_codes: frozenset[int] = frozenset({200, 201, 202}),
+    ) -> dict[str, Any]:
+        if resp.status_code not in accepted_codes:
+            raise RuntimeError(
+                f"{self._config.name} {action} failed with HTTP {resp.status_code}: "
+                f"{redact_secrets(resp.text[:200])}"
+            )
+        return self._response_json_dict(resp)
+
+    def _build_poll_result(
+        self,
+        job: SubmittedJob,
+        *,
+        status: PollStatus,
+        raw_status: str,
+        download_url: str | None = None,
+        actual_cost_usd: Decimal | None = None,
+        error: Any = None,
+        raw_metadata: dict[str, Any] | None = None,
+    ) -> PollResult:
+        meta: dict[str, Any] = {"provider_status": raw_status}
+        if raw_metadata:
+            meta.update(raw_metadata)
+        return PollResult(
+            status=status,
+            remote_job_id=job.remote_job_id,
+            progress_pct=100.0 if status == "succeeded" else None,
+            download_url=download_url,
+            download_url_expires_at=self._default_expiry_iso() if download_url else None,
+            actual_cost_usd=actual_cost_usd,
+            error=redact_secrets(str(error)) if error else None,
+            raw_metadata=meta,
+        )
+
+    def _make_l1_result(
+        self,
+        t0: float,
+        *,
+        ok: bool,
+        configured: bool,
+        auth_verified: bool,
+        stale: bool,
+        warnings: list[str] | None = None,
+        details: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> ProbeResult:
+        return ProbeResult(
+            provider_id=self._config.id,
+            level="L1",
+            ok=ok,
+            configured=configured,
+            auth_verified=auth_verified,
+            credits_spent=0,
+            latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
+            pricing_stale=stale,
+            warnings=list(warnings or ()),
+            details=dict(details or {}),
+            error=error,
+        )
+
+    async def _run_l1_probe(
+        self,
+        *,
+        primary_path: str,
+        primary_params: dict[str, Any] | None = None,
+        fallback_path: str | None = None,
+        parse_details: Callable[[httpx.Response], dict[str, Any]] | None = None,
+        base_details: dict[str, Any] | None = None,
+        missing_base_reason: str = "Skipped live L1 probe (unconfigured or test network guard)",
+    ) -> ProbeResult:
+        """Shared zero-credit L1 HTTP probe supporting optional public-catalog fallback."""
+        t0 = time.monotonic()
+        stale = is_pricing_stale(self._config.pricing_updated_at)
+        warnings: list[str] = []
+        if stale:
+            warnings.append(
+                f"pricing_updated_at ({self._config.pricing_updated_at}) is older than 30 days"
+            )
+
+        api_key = self.get_api_key()
+        endpoint_url = self.effective_base_url()
+        if not api_key or not endpoint_url or self._outbound_blocked_in_test():
+            return self._make_l1_result(
+                t0,
+                ok=False,
+                configured=bool(api_key and endpoint_url),
+                auth_verified=False,
+                stale=stale,
+                warnings=[*warnings, missing_base_reason],
+            )
+
+        headers = self._auth_headers()
+        try:
+            base = self._base_url()
+            resp = await self._request_control_plane(
+                "GET",
+                f"{base}{primary_path}",
+                headers=headers,
+                params=primary_params,
+            )
+        except Exception as exc:
+            return self._make_l1_result(
+                t0,
+                ok=False,
+                configured=True,
+                auth_verified=False,
+                stale=stale,
+                warnings=warnings,
+                error=sanitize_exception_message(exc),
+            )
+
+        if resp.status_code == 200:
+            details: dict[str, Any] = {
+                "retention_ttl_s": self._config.retention_ttl_s,
+                **(base_details or {}),
+            }
+            if parse_details is not None:
+                details.update(parse_details(resp))
+            return self._make_l1_result(
+                t0,
+                ok=True,
+                configured=True,
+                auth_verified=True,
+                stale=stale,
+                warnings=warnings,
+                details=details,
+            )
+
+        if resp.status_code in {401, 403}:
+            return self._make_l1_result(
+                t0,
+                ok=False,
+                configured=True,
+                auth_verified=False,
+                stale=stale,
+                warnings=warnings,
+                error=(
+                    f"{self._config.name} authentication rejected on {primary_path} "
+                    f"(HTTP {resp.status_code})"
+                ),
+            )
+
+        if fallback_path:
+            warnings.append(
+                f"{primary_path} returned HTTP {resp.status_code}; falling back to public catalog"
+            )
+            try:
+                cat_resp = await self._request_control_plane(
+                    "GET",
+                    f"{base}{fallback_path}",
+                    headers=headers,
+                )
+                ok = cat_resp.status_code == 200
+                err = None if ok else f"Catalog fallback returned HTTP {cat_resp.status_code}"
+            except Exception as exc:
+                ok = False
+                err = sanitize_exception_message(exc)
+            return self._make_l1_result(
+                t0,
+                ok=ok,
+                configured=True,
+                auth_verified=False,
+                stale=stale,
+                warnings=warnings,
+                error=err,
+            )
+
+        return self._make_l1_result(
+            t0,
+            ok=False,
+            configured=True,
+            auth_verified=False,
+            stale=stale,
+            warnings=warnings,
+            error=f"Unexpected HTTP {resp.status_code} from {primary_path}",
+        )
+
+    async def _cancel_via_url(self, method: str, url: str) -> bool:
+        self._validate_base_url_allowlist(url)
+        resp = await self._request_control_plane(
+            method,
+            url,
+            headers=self._auth_headers(),
+            retry_idempotent=False,
+        )
+        return 200 <= resp.status_code < 300
+
     def _outbound_blocked_in_test(self) -> bool:
         return (
             self._config.billing_mode == "paid_cloud"
             and self._settings.env == "test"
             and not self._allow_network_in_test
+        )
+
+    def _is_mock_http_transport_in_test(self) -> bool:
+        return (
+            self._settings.env == "test"
+            and self._http_client is not None
+            and isinstance(getattr(self._http_client, "_transport", None), httpx.MockTransport)
+        )
+
+    @staticmethod
+    def _offline_mock_dns_resolver(hostname: str) -> list[str]:
+        host = hostname.strip().rstrip(".").lower()
+        labels = host.split(".")
+        if len(labels) < 2 or not any(ch.isalpha() for ch in labels[-1]):
+            raise SecurityViolationError(
+                f"SSRF blocked: non-FQDN or obfuscated host '{hostname}' rejected"
+            )
+        return ["93.184.216.34"]
+
+    async def _validate_external_media_url(
+        self,
+        url: str,
+        *,
+        resolver: Callable[[str], Iterable[str]] | None = None,
+    ) -> str:
+        """Validate external HTTPS:443 media URL against SSRF (offline-safe under MockTransport)."""
+        eff_resolver = resolver if resolver is not None else self._url_resolver
+        if eff_resolver is None and self._is_mock_http_transport_in_test():
+            eff_resolver = self._offline_mock_dns_resolver
+        if eff_resolver is not None:
+            return security_mod.validate_external_url(
+                url,
+                resolver=eff_resolver,
+                allowed_ports=_HTTPS_ONLY_PORTS,
+            )
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            security_mod._get_dns_executor(),
+            functools.partial(
+                security_mod.validate_external_url,
+                url,
+                resolver=None,
+                allowed_ports=_HTTPS_ONLY_PORTS,
+            ),
         )
 
     def _validate_base_url_allowlist(
@@ -334,25 +799,7 @@ class BaseVideoGenAdapter(ABC):
 
     def _resolve_model_id(self, req: VideoGenRequest) -> str:
         """Resolve canonical model ID consistently with router_policy."""
-        if req.model_id and req.model_id.strip():
-            return req.model_id.strip()
-        default_m = self._config.default_model.strip()
-        if default_m:
-            default_pricing = self._config.pricing.get(default_m)
-            if default_pricing is None or req.mode in default_pricing.supported_modes:
-                return default_m
-        if req.mode == "t2v":
-            t2v_default = self._config.extra.get("t2v_default_model")
-            if isinstance(t2v_default, str) and t2v_default.strip():
-                return t2v_default.strip()
-        for mid, mp in self._config.pricing.items():
-            if req.mode in mp.supported_modes:
-                return mid
-        if default_m:
-            return default_m
-        if self._config.pricing:
-            return next(iter(self._config.pricing))
-        return "default"
+        return resolve_config_model_id(self._config, req)
 
     def _estimate_from_rate_card(self, req: VideoGenRequest) -> CostEstimate:
         """Exact Decimal cost estimate from declarative catalog rate card (0 credits spent)."""
@@ -393,8 +840,21 @@ class BaseVideoGenAdapter(ABC):
                 f"(model='{model_id}')"
             )
 
-        duration_dec = Decimal(str(req.duration_sec))
-        raw_usd = pricing.usd_flat + (pricing.usd_per_second * duration_dec)
+        try:
+            billed_dur, _ = clamp_billed_duration_sec(
+                req.duration_sec,
+                pricing,
+                model_id=model_id,
+            )
+        except ValueError:
+            billed_dur = req.duration_sec
+        rate = (
+            pricing.audio_usd_per_second
+            if (req.generate_audio and pricing.audio_usd_per_second is not None)
+            else pricing.usd_per_second
+        )
+        duration_dec = Decimal(str(billed_dur))
+        raw_usd = pricing.usd_flat + (rate * duration_dec)
         effective_usd = (raw_usd * pricing.fx_buffer).quantize(Decimal("0.000001"))
         est_credits = usd_to_canonical_credits(effective_usd)
         return CostEstimate(
@@ -410,6 +870,8 @@ class BaseVideoGenAdapter(ABC):
                 "raw_usd": str(raw_usd),
                 "fx_buffer": str(pricing.fx_buffer),
                 "duration_sec": req.duration_sec,
+                "billed_duration_sec": billed_dur,
+                "generate_audio": bool(req.generate_audio),
             },
         )
 
@@ -561,29 +1023,23 @@ class BaseVideoGenAdapter(ABC):
     async def probe_l1(self) -> ProbeResult:
         """Zero-credit live probe validating reachability and (where supported) credentials."""
 
-    @abstractmethod
     async def estimate_l2(
         self,
         req: VideoGenRequest,
         *,
         live_estimate: bool = False,
+        has_pending_keyframe: bool = False,
     ) -> CostEstimate:
-        """Zero-credit cost estimate using live estimate endpoint or declarative rate card."""
+        """Zero-credit cost estimate using declarative rate card (subclasses may add live API)."""
+        _ = live_estimate
+        self.validate_request(req, has_pending_keyframe=has_pending_keyframe)
+        return self._estimate_from_rate_card(req)
 
     async def prepare_submission(self, req: VideoGenRequest) -> VideoGenRequest:
-        """Pre-dispatch validation & preparation run BEFORE `dispatch_started = True`.
-
-        Validates credentials, base URL allowlist, and request constraints locally so
-        configuration/validation failures release reservations cleanly instead of marking
-        UNKNOWN_OUTCOME. Adapters that upload/fetch conditioning assets extend this hook.
-        """
+        """Pre-dispatch validation & preparation run BEFORE `dispatch_started = True`."""
         if self._config.billing_mode == "paid_cloud":
-            if not self.get_api_key():
-                raise RuntimeError(f"Provider '{self._config.id}' API key is not configured")
-            base_url = self.effective_base_url()
-            if not base_url:
-                raise RuntimeError(f"Provider '{self._config.id}' base_url is not configured")
-            self._validate_base_url_allowlist(base_url)
+            self._require_api_key()
+            self._base_url()
         self.validate_request(req)
         return req
 
@@ -599,8 +1055,3 @@ class BaseVideoGenAdapter(ABC):
         """Optional hook to cancel an in-flight remote job (default False)."""
         _ = job
         return False
-
-    def parse_webhook(self, headers: Mapping[str, str], body: bytes) -> PollResult | None:
-        """Optional hook to parse an incoming provider webhook payload (default None)."""
-        _ = (headers, body)
-        return None

@@ -45,15 +45,12 @@ class BlenderLocalVideoProvider(BaseVideoGenAdapter):
         stale = is_pricing_stale(self._config.pricing_updated_at)
         blender_bin = self._resolve_blender_bin()
         if not blender_bin:
-            return ProbeResult(
-                provider_id=self._config.id,
-                level="L1",
+            return self._make_l1_result(
+                t0,
                 ok=False,
                 configured=False,
                 auth_verified=False,
-                credits_spent=0,
-                latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
-                pricing_stale=stale,
+                stale=stale,
                 warnings=["blender binary not found in PATH"],
                 error="blender_not_installed",
             )
@@ -77,27 +74,21 @@ class BlenderLocalVideoProvider(BaseVideoGenAdapter):
                         proc.kill()
                 with contextlib.suppress(TimeoutError, ProcessLookupError):
                     await asyncio.wait_for(proc.wait(), timeout=5.0)
-            return ProbeResult(
-                provider_id=self._config.id,
-                level="L1",
+            return self._make_l1_result(
+                t0,
                 ok=False,
                 configured=True,
                 auth_verified=False,
-                credits_spent=0,
-                latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
-                pricing_stale=stale,
+                stale=stale,
                 error="blender --version timed out after 5s",
             )
         except OSError as exc:
-            return ProbeResult(
-                provider_id=self._config.id,
-                level="L1",
+            return self._make_l1_result(
+                t0,
                 ok=False,
                 configured=False,
                 auth_verified=False,
-                credits_spent=0,
-                latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
-                pricing_stale=stale,
+                stale=stale,
                 error=redact_secrets(str(exc)),
             )
 
@@ -106,27 +97,21 @@ class BlenderLocalVideoProvider(BaseVideoGenAdapter):
         )[0]
         if proc.returncode != 0:
             err = stderr_b.decode("utf-8", errors="replace").strip()[:200]
-            return ProbeResult(
-                provider_id=self._config.id,
-                level="L1",
+            return self._make_l1_result(
+                t0,
                 ok=False,
                 configured=True,
                 auth_verified=False,
-                credits_spent=0,
-                latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
-                pricing_stale=stale,
+                stale=stale,
                 error=redact_secrets(err or f"blender exited with code {proc.returncode}"),
             )
 
-        return ProbeResult(
-            provider_id=self._config.id,
-            level="L1",
+        return self._make_l1_result(
+            t0,
             ok=True,
             configured=True,
             auth_verified=True,
-            credits_spent=0,
-            latency_ms=round((time.monotonic() - t0) * 1000.0, 3),
-            pricing_stale=stale,
+            stale=stale,
             details={
                 "blender_bin": blender_bin,
                 "version": version_line,
@@ -140,8 +125,9 @@ class BlenderLocalVideoProvider(BaseVideoGenAdapter):
         req: VideoGenRequest,
         *,
         live_estimate: bool = False,
+        has_pending_keyframe: bool = False,
     ) -> CostEstimate:
-        _ = live_estimate
+        _ = (live_estimate, has_pending_keyframe)
         return CostEstimate(
             provider_id=self._config.id,
             model_id=self._resolve_model_id(req),

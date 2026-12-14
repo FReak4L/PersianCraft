@@ -38,7 +38,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         validate_comfyui_workflow_single_batch,
     )
 
-    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-r3-" + "00000000")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "test-higgs-r3-" + "00000000")
     moving_src = gen_moving_mp4(tmp_path / "r3_moving.mp4", duration_s=2.0)
     moving_bytes = moving_src.read_bytes()
 
@@ -58,9 +58,8 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
     settings = isolated_settings(tmp_path / "r3_pb_ws")
     container = build_container(settings)
     try:
-        jenca = container.registry.get("jenca")
-        assert jenca is not None
-        jenca.config.extra["allow_unverified_contract"] = True  # type: ignore[attr-defined]
+        higgs = container.registry.get("higgsfield")
+        assert higgs is not None
 
         # 1. Conflicting explicit workflow_hash vs shot workflow graph rejected before routing
         wf_a = {"1": {"class_type": "KSampler", "inputs": {"seed": 11, "batch_size": 1}}}
@@ -104,17 +103,24 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         submits: list[str] = []
 
         def _recov_slots_handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/v1/jobs" and request.method == "POST":
+            if request.method == "POST" and "/higgsfield-dop-standard" in request.url.path:
                 body = json.loads(request.content.decode("utf-8"))
                 submits.append(str(body.get("prompt")))
-                return httpx.Response(202, json={"job_id": f"jc-slot-{len(submits)}"})
+                idx = len(submits)
+                return httpx.Response(
+                    201,
+                    json={
+                        "request_id": f"hf-slot-{idx}",
+                        "status_url": f"https://api.higgsfield.ai/requests/hf-slot-{idx}/status",
+                    },
+                )
             return httpx.Response(
                 200,
-                json={"status": "succeeded", "video_url": "https://cdn.jenca.ai/slot.mp4"},
+                json={"status": "completed", "video_url": "https://cdn.higgsfield.ai/slot.mp4"},
             )
 
         c_slots = httpx.AsyncClient(transport=httpx.MockTransport(_recov_slots_handler))
-        jenca.set_http_client(c_slots, allow_in_test=True)  # type: ignore[attr-defined]
+        higgs.set_http_client(c_slots, allow_in_test=True)  # type: ignore[attr-defined]
         real_put = container.video_cas.put_file
         fail_first = [True]
 
@@ -129,14 +135,14 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         shot_a = {
             "id": "shot_a",
             "duration_s": 2.0,
-            "provider_id": "jenca",
+            "provider_id": "higgsfield",
             "is_hook": False,
             "prompt": "shot A settled clip",
         }
         shot_b = {
             "id": "shot_b",
             "duration_s": 2.0,
-            "provider_id": "jenca",
+            "provider_id": "higgsfield",
             "is_hook": True,
             "prompt": "shot B higher priority hook",
         }
@@ -158,14 +164,14 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         shot_b_req = pb._build_shot_request(shot_b, width=360, height=640, fps=30)
         assert shot_b_req.width == 360 and shot_b_req.height == 640
         assert shot_b_req.aspect_ratio == "360:640"
-        shot_b_model = jenca._resolve_model_id(shot_b_req)  # type: ignore[attr-defined]
+        shot_b_model = higgs._resolve_model_id(shot_b_req)  # type: ignore[attr-defined]
         shot_b_key, _ = _cvck(
-            provider="jenca",
+            provider="higgsfield",
             model_id=shot_b_model,
             req=shot_b_req,
         )
         unsettled_res = container.ledger.reserve_with_intent(
-            "proj-slot", "c" * 64, "jenca", shot_b_model, 100
+            "proj-slot", "c" * 64, "higgsfield", shot_b_model, 100
         )
         container.ledger.mark_unknown_outcome(unsettled_res, reason="unsettled_test")
         unsettled_file = out_slots / ".videogen_staging" / f"{shot_b_key}.{unsettled_res}.mp4"
@@ -189,9 +195,9 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         by_id = {s["shot_id"]: s for s in res_both["shots"]}
         assert by_id["shot_b"]["cas_key"] == shot_b_key
         assert by_id["shot_a"]["cas_hit"] is True
-        assert by_id["shot_a"]["provider_id"] == "jenca"
+        assert by_id["shot_a"]["provider_id"] == "higgsfield"
         assert by_id["shot_b"]["cas_hit"] is False
-        assert by_id["shot_b"]["provider_id"] == "jenca"
+        assert by_id["shot_b"]["provider_id"] == "higgsfield"
         assert len(submits) == 2  # 1 for A (first run) + 1 for B (retry); zero duplicate for A!
         assert unsettled_file.is_file()  # unsettled clip stayed staged & was NOT promoted
         assert container.ledger.is_confirmed_committed(unsettled_res) is False
@@ -233,7 +239,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
                             {
                                 "id": "s_cancel_res",
                                 "duration_s": 2.0,
-                                "provider_id": "jenca",
+                                "provider_id": "higgsfield",
                                 "prompt": "cancel during reserve",
                             }
                         ],
@@ -274,11 +280,11 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
             transport=httpx.MockTransport(
                 lambda _r: (
                     fence_submits.__setitem__(0, fence_submits[0] + 1)
-                    or httpx.Response(202, json={"job_id": "should-not-run"})
+                    or httpx.Response(201, json={"request_id": "should-not-run"})
                 )
             )
         )
-        jenca.set_http_client(c_fence, allow_in_test=True)  # type: ignore[attr-defined]
+        higgs.set_http_client(c_fence, allow_in_test=True)  # type: ignore[attr-defined]
 
         def _reserve_then_operator_release(*args: Any, **kwargs: Any) -> str:
             rid = real_reserve(*args, **kwargs)
@@ -296,7 +302,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
                         {
                             "id": "s_fence",
                             "duration_s": 2.0,
-                            "provider_id": "jenca",
+                            "provider_id": "higgsfield",
                             "prompt": "pre submit fence test",
                         }
                     ],
@@ -314,16 +320,22 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         commit_submits = [0]
 
         def _commit_cancel_handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/v1/jobs" and request.method == "POST":
+            if request.method == "POST" and "/higgsfield-dop-standard" in request.url.path:
                 commit_submits[0] += 1
-                return httpx.Response(202, json={"job_id": "jc-cc-1"})
+                return httpx.Response(
+                    201,
+                    json={
+                        "request_id": "hf-cc-1",
+                        "status_url": "https://api.higgsfield.ai/requests/hf-cc-1/status",
+                    },
+                )
             return httpx.Response(
                 200,
-                json={"status": "succeeded", "video_url": "https://cdn.jenca.ai/cc.mp4"},
+                json={"status": "completed", "video_url": "https://cdn.higgsfield.ai/cc.mp4"},
             )
 
         c_cc = httpx.AsyncClient(transport=httpx.MockTransport(_commit_cancel_handler))
-        jenca.set_http_client(c_cc, allow_in_test=True)  # type: ignore[attr-defined]
+        higgs.set_http_client(c_cc, allow_in_test=True)  # type: ignore[attr-defined]
         commit_started = threading.Event()
         commit_gate = threading.Event()
         real_commit_reserved = container.ledger.commit_reserved
@@ -342,7 +354,7 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
                 {
                     "id": "s_cc",
                     "duration_s": 2.0,
-                    "provider_id": "jenca",
+                    "provider_id": "higgsfield",
                     "prompt": "cancel during pending commit",
                 }
             ],
@@ -492,5 +504,297 @@ async def test_goal3_coderabbit_round3_plate_bridge_regressions(
         assert ok_after is True and probs_after == []
         assert not list(out_rb.glob("*.bak"))
         assert not list(out_rb.glob("*.qa_staged*"))
+    finally:
+        await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_v7_wave4_b1_taskgroup_child_cancel_no_deadlock_and_no_silent_drop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1: Child CancelledError in TaskGroup must NEVER deadlock duplicates or drop beats."""
+    import asyncio
+
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-b1-cancel-key-0000")
+    cfg = isolated_settings(tmp_path / "b1_ws")
+    container = build_container(cfg)
+    try:
+        # 1. Single paid beat raising child-only CancelledError during poll_job:
+        #    MUST raise RuntimeError (NOT return {"shots": []}) AND mark UNKNOWN_OUTCOME!
+        ws = container.registry.get("wavespeed")
+        submits_single = [0]
+
+        def _single_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and "/api/v3/" in request.url.path:
+                submits_single[0] += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "id": f"ws-b1-single-{submits_single[0]}",
+                            "urls": {
+                                "get": (
+                                    "https://api.wavespeed.ai/api/v3/predictions/"
+                                    f"ws-b1-single-{submits_single[0]}/result"
+                                )
+                            },
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        c_single = httpx.AsyncClient(transport=httpx.MockTransport(_single_handler))
+        ws.set_http_client(c_single, allow_in_test=True)  # type: ignore[attr-defined]
+        real_poll_job = ws.poll_job  # type: ignore[attr-defined]
+
+        async def _raise_child_cancel(_job: Any) -> Any:
+            raise asyncio.CancelledError("injected unexpected child cancel")
+
+        monkeypatch.setattr(ws, "poll_job", _raise_child_cancel)
+        with pytest.raises(RuntimeError, match="cancelled|incomplete"):
+            await asyncio.wait_for(
+                materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "b1_single",
+                        "fps": 30,
+                        "resolution": [360, 640],
+                        "shots": [
+                            {
+                                "id": "s_child_cancel",
+                                "duration_s": 5.0,
+                                "provider_id": "wavespeed",
+                                "prompt": "child cancel must not drop",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-b1-single",
+                        output_dir=tmp_path / "out_b1_single",
+                        run_qa=False,
+                        poll_base_s=0.005,
+                    ),
+                ),
+                timeout=5.0,
+            )
+        assert submits_single[0] == 1
+        with container.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                ("proj-b1-single",),
+            ).fetchall()
+        assert len(rows) == 1 and rows[0]["status"] == "UNKNOWN_OUTCOME"
+
+        # 2. Primary beat + duplicate sibling sharing cas_key:
+        #    Primary child-only CancelledError MUST wake duplicate (no hang/deadlock!),
+        #    abort with error, and NEVER let duplicate issue a second paid submit!
+        submits_dup = [0]
+
+        def _dup_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and "/api/v3/" in request.url.path:
+                submits_dup[0] += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "id": f"ws-b1-dup-{submits_dup[0]}",
+                            "urls": {
+                                "get": (
+                                    "https://api.wavespeed.ai/api/v3/predictions/"
+                                    f"ws-b1-dup-{submits_dup[0]}/result"
+                                )
+                            },
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        c_dup = httpx.AsyncClient(transport=httpx.MockTransport(_dup_handler))
+        ws.set_http_client(c_dup, allow_in_test=True)  # type: ignore[attr-defined]
+        with pytest.raises(RuntimeError, match="cancelled|aborted|incomplete"):
+            await asyncio.wait_for(
+                materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "b1_dup",
+                        "fps": 30,
+                        "resolution": [360, 640],
+                        "shots": [
+                            {
+                                "id": "s_primary",
+                                "duration_s": 5.0,
+                                "is_hook": True,
+                                "provider_id": "wavespeed",
+                                "prompt": "shared duplicate prompt b1",
+                            },
+                            {
+                                "id": "s_sibling",
+                                "duration_s": 5.0,
+                                "provider_id": "wavespeed",
+                                "prompt": "shared duplicate prompt b1",
+                            },
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-b1-dup",
+                        output_dir=tmp_path / "out_b1_dup",
+                        run_qa=False,
+                        poll_base_s=0.005,
+                    ),
+                ),
+                timeout=5.0,
+            )
+        assert submits_dup[0] == 1  # Duplicate sibling MUST NOT submit a second paid job!
+        monkeypatch.setattr(ws, "poll_job", real_poll_job)
+        await c_single.aclose()
+        await c_dup.aclose()
+    finally:
+        await container.aclose()
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for M5 test")
+@pytest.mark.asyncio
+async def test_v7_wave4_m5_pre_recover_staged_clips_auto_routing_and_keyframe_i2v(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M5: Pre-routing staging recovery works for provider_id='auto' and Keyframe->I2V mode."""
+    moving_src = gen_moving_mp4(tmp_path / "m5_moving.mp4", duration_s=5.0)
+    moving_bytes = moving_src.read_bytes()
+
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-test-key")
+    monkeypatch.setenv("FAL_KEY", "fal-test-key")
+    cfg = isolated_settings(tmp_path / "m5_ws")
+    container = build_container(cfg)
+    try:
+        assert container.video_providers_catalog is not None
+        one_slot_cat = container.video_providers_catalog.model_copy(
+            update={
+                "routing_policy": container.video_providers_catalog.routing_policy.model_copy(
+                    update={"max_ai_beats_per_project": 1}
+                )
+            }
+        )
+        monkeypatch.setattr(container, "video_providers_catalog", one_slot_cat)
+
+        kf_calls: list[str] = []
+        ws_calls: list[str] = []
+
+        def _fal_handler(request: httpx.Request) -> httpx.Response:
+            if "flux/schnell" in request.url.path and request.method == "POST":
+                body = json.loads(request.content.decode("utf-8"))
+                kf_calls.append(str(body.get("prompt")))
+                return httpx.Response(
+                    200,
+                    json={"images": [{"url": "https://cdn.fal.media/m5_kf.png"}]},
+                )
+            return httpx.Response(404)
+
+        def _ws_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and "/api/v3/" in request.url.path:
+                body = json.loads(request.content.decode("utf-8"))
+                ws_calls.append(str(body.get("prompt")))
+                idx = len(ws_calls)
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "id": f"ws-m5-{idx}",
+                            "urls": {
+                                "get": (
+                                    f"https://api.wavespeed.ai/api/v3/predictions/ws-m5-{idx}/result"
+                                )
+                            },
+                        }
+                    },
+                )
+            if request.method == "GET" and "/predictions/" in request.url.path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "status": "completed",
+                            "outputs": ["https://cdn.wavespeed.ai/m5_clip.mp4"],
+                            "cost_usd": "0.10",
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        c_fal = httpx.AsyncClient(transport=httpx.MockTransport(_fal_handler))
+        c_ws = httpx.AsyncClient(transport=httpx.MockTransport(_ws_handler))
+        fal = container.registry.get("fal")
+        ws = container.registry.get("wavespeed")
+        fal.set_http_client(c_fal, allow_in_test=True)  # type: ignore[attr-defined]
+        ws.set_http_client(c_ws, allow_in_test=True)  # type: ignore[attr-defined]
+
+        real_put = container.video_cas.put_file
+        fail_once = [True]
+
+        def _fail_first_put(*args: Any, **kwargs: Any) -> Path:
+            if fail_once[0]:
+                fail_once[0] = False
+                raise OSError("temporary CAS outage during auto keyframe-i2v")
+            return real_put(*args, **kwargs)
+
+        monkeypatch.setattr(container.video_cas, "put_file", _fail_first_put)
+        cdn_ok = httpx.MockTransport(lambda _r: httpx.Response(200, content=moving_bytes))
+        out_m5 = tmp_path / "out_m5"
+
+        shot_a = {
+            "id": "shot_a_auto_kf",
+            "duration_s": 5.0,
+            "mode": "t2v",
+            "provider_id": "auto",
+            "hero_consistency": True,
+            "is_hook": False,
+            "prompt": "auto keyframe i2v turbine cutaway",
+        }
+        shot_b = {
+            "id": "shot_b_auto_hook",
+            "duration_s": 5.0,
+            "mode": "t2v",
+            "provider_id": "auto",
+            "is_hook": True,
+            "prompt": "auto hook priority jet intake",
+        }
+
+        with pytest.raises(OSError, match="temporary CAS outage"):
+            await materialize_shot_manifest_plates(
+                {"subject_id": "m5_sub", "fps": 30, "resolution": [360, 640], "shots": [shot_a]},
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-m5", output_dir=out_m5, run_qa=False, poll_base_s=0.005
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn_ok,
+            )
+
+        # Retry with higher-priority hook shot_b + previously settled shot_a under 1-slot cap!
+        res_retry = await materialize_shot_manifest_plates(
+            {
+                "subject_id": "m5_sub",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [shot_a, shot_b],
+            },
+            container,
+            PlateBridgeOptions(
+                project_id="proj-m5", output_dir=out_m5, run_qa=False, poll_base_s=0.005
+            ),
+            resolver=lambda _h: ["93.184.216.34"],
+            cdn_transport=cdn_ok,
+        )
+        by_id = {s["shot_id"]: s for s in res_retry["shots"]}
+        assert by_id["shot_a_auto_kf"]["cas_hit"] is True
+        assert by_id["shot_a_auto_kf"]["provider_id"] == "wavespeed"
+        assert by_id["shot_a_auto_kf"]["credits_spent"] == 0
+        assert by_id["shot_b_auto_hook"]["cas_hit"] is False
+        assert by_id["shot_b_auto_hook"]["provider_id"] == "wavespeed"
+        assert len(kf_calls) == 1  # zero duplicate keyframe calls for shot_a!
+        assert len(ws_calls) == 2  # 1 for shot_a (run 1) + 1 for shot_b (run 2)!
+        await c_fal.aclose()
+        await c_ws.aclose()
     finally:
         await container.aclose()

@@ -25,7 +25,9 @@ from persiancraft.core.security import (
 )
 from persiancraft.providers.video_gen.cas import (
     VideoContentAddressableStore,
+    compute_normalized_plate_key,
     compute_video_cas_key,
+    materialize_plate,
 )
 from persiancraft.providers.video_gen.config import load_video_providers_catalog
 from persiancraft.providers.video_gen.guard import (
@@ -35,7 +37,7 @@ from persiancraft.providers.video_gen.guard import (
 )
 from persiancraft.providers.video_gen.models import VideoGenRequest
 from persiancraft.providers.video_gen.providers.blender_local import BlenderLocalVideoProvider
-from persiancraft.providers.video_gen.providers.jenca import JencaVideoProvider
+from persiancraft.providers.video_gen.providers.wavespeed import WavespeedVideoProvider
 from persiancraft.providers.video_gen.registry import load_video_gen_plugins
 from persiancraft.providers.video_gen.resilience import (
     AsyncTokenBucket,
@@ -65,26 +67,28 @@ async def test_resilience_circuit_breaker_token_bucket_jitter_and_shutdown() -> 
     assert cb.state == "closed"
     cb.record_failure()  # 5th sample -> 100% >= 50% -> open
     assert cb.state == "open"
-    assert cb.allow_request() is False
+    assert not hasattr(cb, "allow_request")
+    assert not hasattr(cb, "acquire_request_token")
+    assert cb.acquire_request_context()[0] is False
 
     now[0] += 31.0
-    allowed1, tok1 = cb.acquire_request_token()
+    allowed1, tok1, gen1 = cb.acquire_request_context()
     assert allowed1 is True and tok1 is not None
     assert cb.state == "half_open"
-    cb.record_success(probe_token=tok1)
+    cb.record_success(probe_token=tok1, generation=gen1)
     assert cb.state == "half_open"
-    allowed2, tok2 = cb.acquire_request_token()
+    allowed2, tok2, gen2 = cb.acquire_request_context()
     assert allowed2 is True and tok2 is not None
-    cb.record_success(probe_token=tok2)
+    cb.record_success(probe_token=tok2, generation=gen2)
     assert cb.state == "closed"
 
     # Re-open from half_open on failure
     for _ in range(5):
         cb.record_failure()
     now[0] += 31.0
-    allowed3, tok3 = cb.acquire_request_token()
+    allowed3, tok3, gen3 = cb.acquire_request_context()
     assert allowed3 is True and tok3 is not None
-    cb.record_failure(probe_token=tok3)
+    cb.record_failure(probe_token=tok3, generation=gen3)
     assert cb.state == "open"
 
     # Token bucket & shutdown-interruptible sleep
@@ -124,23 +128,30 @@ def test_video_cas_nfc_key_atomic_0444_and_exdev_fallback(
         duration_sec=5.0,
     )
     req_nfd = VideoGenRequest(
-        prompt="cafe\u0301 \u06a9\u0627\u0641\u0647\u200c\u06cc مدرن",
+        prompt="  cafe\u0301   \t\n  \u06a9\u0627\u0641\u0647\u200c\u06cc   مدرن  ",
         mode="t2v",
-        duration_sec=5.0000,
+        duration_sec=5.3,
+        width=720,
+        height=1280,
+        fps=24,
     )
     assert req_nfc.prompt != req_nfd.prompt
-    key1, seed1 = compute_video_cas_key(provider="jenca", model_id="m1", req=req_nfc)
-    key2, seed2 = compute_video_cas_key(provider="jenca", model_id="m1", req=req_nfd)
+    key1, seed1 = compute_video_cas_key(
+        provider="wavespeed", model_id="wavespeed-ai/wan-2.2/t2v-720p-ultra-fast", req=req_nfc
+    )
+    key2, seed2 = compute_video_cas_key(
+        provider="wavespeed", model_id="wavespeed-ai/wan-2.2/t2v-720p-ultra-fast", req=req_nfd
+    )
     assert key1 == key2 and seed1 == seed2
     assert cas.get_key_lock(key1) is cas.get_key_lock(key1)
 
     src = tmp_path / "raw.mp4"
     src.write_bytes(valid_mp4_bytes())
-    stored = cas.put_file(key1, src, metadata={"provider": "jenca"})
+    stored = cas.put_file(key1, src, metadata={"provider": "wavespeed"})
     assert stored.is_file()
     assert (os.stat(stored).st_mode & 0o777) == 0o444
     assert cas.lookup(key1) == stored
-    assert cas.read_metadata(key1)["provider"] == "jenca"
+    assert cas.read_metadata(key1)["provider"] == "wavespeed"
 
     # Hardlink materialization
     plate1 = tmp_path / "plates" / "s01.mp4"
@@ -286,20 +297,20 @@ async def test_goal1_coderabbit_hardening_regressions(
     )
     cb2.record_failure()
     cb2.record_failure()
-    assert cb2.allow_request() is False
+    assert cb2.acquire_request_context()[0] is False
     t_cb[0] = 15.0
-    ok1, tok1 = cb2.acquire_request_token()
+    ok1, tok1, gen1 = cb2.acquire_request_context()
     assert ok1 is True and tok1 is not None
-    assert cb2.allow_request() is False
+    assert cb2.acquire_request_context()[0] is False
     # Stale completion / release with wrong token MUST NOT release active probe slot
-    cb2.release_half_open_probe(tok1 + 999)
-    cb2.record_success(probe_token=tok1 + 999)
-    assert cb2.allow_request() is False
-    cb2.record_success(probe_token=tok1)
+    cb2.release_half_open_probe(tok1 + 999, generation=gen1)
+    cb2.record_success(probe_token=tok1 + 999, generation=gen1)
+    assert cb2.acquire_request_context()[0] is False
+    cb2.record_success(probe_token=tok1, generation=gen1)
     assert cb2.state == "half_open"
-    ok2, tok2 = cb2.acquire_request_token()
+    ok2, tok2, gen2 = cb2.acquire_request_context()
     assert ok2 is True and tok2 is not None
-    cb2.record_success(probe_token=tok2)
+    cb2.record_success(probe_token=tok2, generation=gen2)
     assert cb2.state == "closed"
 
     # Token bucket checks shutdown_event before consuming an available token
@@ -350,12 +361,13 @@ async def test_goal1_coderabbit_hardening_regressions(
     # CAS refuses partial orphan .mp4 lacking .meta.json, and repairing with a .webm returns
     # ONLY the exact repaired .webm bytes (never the stale orphan .mp4).
     cas_rep = VideoContentAddressableStore(tmp_path / "cas_repair")
+    assert not hasattr(cas_rep, "target_path")
     k_rep, _ = compute_video_cas_key(
-        provider="jenca",
-        model_id="m1",
-        req=VideoGenRequest(prompt="repair test", mode="t2v", duration_sec=2.0),
+        provider="wavespeed",
+        model_id="wavespeed-ai/wan-2.2/t2v-720p-ultra-fast",
+        req=VideoGenRequest(prompt="repair test", mode="t2v", duration_sec=5.0),
     )
-    orphan_mp4 = cas_rep.target_path(k_rep, ext="mp4")
+    orphan_mp4 = cas_rep._blob_path(k_rep, ext="mp4")
     orphan_mp4.parent.mkdir(parents=True, exist_ok=True)
     orphan_mp4.write_bytes(valid_mp4_bytes())
     assert cas_rep.lookup(k_rep) is None
@@ -375,7 +387,7 @@ async def test_goal1_coderabbit_hardening_regressions(
     with pytest.raises(ValueError, match="does not match"):
         load_video_providers_catalog(
             cfg_bad,
-            override_raw=json.dumps({"providers": {"jenca": {"id": "jenca_alt"}}}),
+            override_raw=json.dumps({"providers": {"wavespeed": {"id": "wavespeed_alt"}}}),
         )
     with pytest.raises(SecurityViolationError, match="collides with existing non-video plugin"):
         from persiancraft.providers.builtin import register_builtin_plugins
@@ -406,11 +418,13 @@ async def test_goal1_coderabbit_hardening_regressions(
     # Unpriced paid provider raises explicit ValueError (never silently quotes $0),
     # and control-plane retries recheck circuit breaker before sending a second GET.
     cat_valid = load_video_providers_catalog(cfg_bad)
-    unpriced_cfg = cat_valid.providers["jenca"].model_copy(update={"pricing": {}})
-    unpriced_jenca = JencaVideoProvider(unpriced_cfg, cfg_bad)
+    unpriced_cfg = cat_valid.providers["wavespeed"].model_copy(
+        update={"pricing": {}, "default_model": "custom-unpriced", "extra": {}}
+    )
+    unpriced_ws = WavespeedVideoProvider(unpriced_cfg, cfg_bad)
     with pytest.raises(ValueError, match="No rate card pricing"):
-        await unpriced_jenca.estimate_l2(
-            VideoGenRequest(prompt="unpriced", mode="t2v", duration_sec=3.0)
+        await unpriced_ws.estimate_l2(
+            VideoGenRequest(prompt="unpriced", mode="t2v", duration_sec=5.0)
         )
 
     get_calls = [0]
@@ -421,65 +435,49 @@ async def test_goal1_coderabbit_hardening_regressions(
 
     c_503 = httpx.AsyncClient(transport=httpx.MockTransport(_503_handler))
     try:
-        j_cb = JencaVideoProvider(cat_valid.providers["jenca"], cfg_bad, http_client=c_503)
-        j_cb._allow_network_in_test = True
-        j_cb._timeout_profile = j_cb._timeout_profile.__class__(
+        ws_cb = WavespeedVideoProvider(cat_valid.providers["wavespeed"], cfg_bad, http_client=c_503)
+        ws_cb._allow_network_in_test = True
+        ws_cb._timeout_profile = ws_cb._timeout_profile.__class__(
             retry_max_attempts=2, retry_base_s=0.001, retry_cap_s=0.002
         )
         # 4 prior failures -> 5th failure on attempt 0 opens breaker -> retry MUST NOT fire
         for _ in range(4):
-            j_cb.circuit_breaker.record_failure()
-        resp_503 = await j_cb._request_control_plane("GET", "https://api.jenca.ai/v1/models")
+            ws_cb.circuit_breaker.record_failure()
+        resp_503 = await ws_cb._request_control_plane(
+            "GET", "https://api.wavespeed.ai/api/v3/models"
+        )
         assert resp_503.status_code == 503
         assert get_calls[0] == 1
     finally:
         await c_503.aclose()
 
-    # Jenca rejects negative/NaN actual_cost_usd & non-finite live estimate cleanly
-    estimate_post_calls = [0]
-
-    def _nan_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/jobs/estimate" and request.method == "POST":
-            estimate_post_calls[0] += 1
-            return httpx.Response(200, json={"estimated_usd": "NaN"})
-        return httpx.Response(
-            200,
-            json={
-                "status": "completed",
-                "video_url": "https://cdn.jenca.ai/o.mp4",
-                "actual_cost_usd": "-1.5",
-            },
+    # Wavespeed rejects negative/NaN cost_usd cleanly on poll
+    c_nan = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "completed",
+                        "outputs": ["https://cdn.wavespeed.ai/o.mp4"],
+                        "cost_usd": "NaN",
+                    }
+                },
+            )
         )
-
-    c_nan = httpx.AsyncClient(transport=httpx.MockTransport(_nan_handler))
+    )
     try:
         from persiancraft.providers.video_gen.models import SubmittedJob
 
-        jenca_nan_cfg = cat_valid.providers["jenca"].model_copy(
-            update={
-                "extra": {
-                    **cat_valid.providers["jenca"].extra,
-                    "allow_unverified_contract": True,
-                }
-            }
+        ws_nan = WavespeedVideoProvider(
+            cat_valid.providers["wavespeed"], cfg_bad, http_client=c_nan
         )
-        j_nan = JencaVideoProvider(jenca_nan_cfg, cfg_bad, http_client=c_nan)
-        j_nan._allow_network_in_test = True
-        j_nan._settings = cfg_bad.model_copy(update={})
-        # Use env key cleanly via monkeypatch-free config test via poll_job & estimate_l2
-        j_nan.get_api_key = lambda: "test-jenca-nan-" + "00000000"  # type: ignore[method-assign]
-        est_nan = await j_nan.estimate_l2(
-            VideoGenRequest(prompt="nan test", mode="t2v", duration_sec=5.0),
-            live_estimate=True,
-        )
-        assert estimate_post_calls[0] == 1
-        assert est_nan.source == "rate_card"
-        assert any("Unparseable live estimate payload" in w for w in est_nan.warnings)
-        poll_neg = await j_nan.poll_job(
+        ws_nan.get_api_key = lambda: "test-ws-nan-" + "00000000"  # type: ignore[method-assign]
+        poll_neg = await ws_nan.poll_job(
             SubmittedJob(
-                provider_id="jenca",
-                remote_job_id="jc-neg",
-                poll_cursor={"status_url": "https://api.jenca.ai/v1/jobs/jc-neg"},
+                provider_id="wavespeed",
+                remote_job_id="ws-neg",
+                poll_cursor={"status_url": "https://api.wavespeed.ai/api/v3/predictions/ws-neg/result"},
             )
         )
         assert poll_neg.actual_cost_usd is None
@@ -543,8 +541,8 @@ async def test_goal1_coderabbit_hardening_regressions(
     cfg_mt = isolated_settings(tmp_path / "maint_tick")
     cont_mt = build_container(cfg_mt)
     try:
-        r_stale = cont_mt.ledger.reserve_with_intent("proj-mt", "h-stale", "jenca", "m1", 500)
-        r_unk = cont_mt.ledger.reserve_with_intent("proj-mt", "h-unk", "jenca", "m1", 700)
+        r_stale = cont_mt.ledger.reserve_with_intent("proj-mt", "h-stale", "wavespeed", "m1", 500)
+        r_unk = cont_mt.ledger.reserve_with_intent("proj-mt", "h-unk", "wavespeed", "m1", 700)
         cont_mt.ledger.mark_unknown_outcome(r_unk, reason="timeout")
         old_iso = (datetime.now(UTC) - timedelta(seconds=2400)).isoformat()
         with cont_mt.db.transaction(immediate=True) as conn:
@@ -572,7 +570,7 @@ async def test_goal1_coderabbit_hardening_regressions(
         r_fs = tc_q.post(
             "/api/v1/video-providers/quote",
             json={
-                "provider_id": "jenca",
+                "provider_id": "wavespeed",
                 "request": {
                     "prompt": "probe fs",
                     "mode": "i2v",
@@ -732,18 +730,18 @@ async def test_wave2_r2a_video_cas_lock_normalization_fresh_mtime_and_orphan_gc(
     k_orphan_active = "d" * 64
     k_orphan_fresh = "e" * 64
 
-    orphan_old = cas.target_path(k_orphan_old, ext="mp4")
+    orphan_old = cas._blob_path(k_orphan_old, ext="mp4")
     orphan_old.parent.mkdir(parents=True, exist_ok=True)
     orphan_old.write_bytes(valid_mp4_bytes())
     os.chmod(orphan_old, 0o444)
     os.utime(orphan_old, (age_30d, age_30d))
 
-    orphan_active = cas.target_path(k_orphan_active, ext="webm")
+    orphan_active = cas._blob_path(k_orphan_active, ext="webm")
     orphan_active.parent.mkdir(parents=True, exist_ok=True)
     orphan_active.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 32)
     os.utime(orphan_active, (age_30d, age_30d))
 
-    orphan_fresh = cas.target_path(k_orphan_fresh, ext="mkv")
+    orphan_fresh = cas._blob_path(k_orphan_fresh, ext="mkv")
     orphan_fresh.parent.mkdir(parents=True, exist_ok=True)
     orphan_fresh.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 32)
 
@@ -891,7 +889,7 @@ def test_wave2_coderabbit_r1_video_cas_gc_hardening(
     # 4. ID 4906880073: fresh inactive orphan retained without byte cap, reclaimed under byte cap
     cas_orp = VideoContentAddressableStore(tmp_path / "cas_orphan_budget")
     k_orp = "cc" + "4" * 62
-    fresh_orphan = cas_orp.target_path(k_orp, ext="mp4")
+    fresh_orphan = cas_orp._blob_path(k_orp, ext="mp4")
     fresh_orphan.parent.mkdir(parents=True, exist_ok=True)
     fresh_orphan.write_bytes(payload_1k)
     os.chmod(fresh_orphan, 0o444)
@@ -907,7 +905,7 @@ def test_wave2_coderabbit_r1_video_cas_gc_hardening(
     # Mixed budget: older fresh orphan + newer valid entry -> orphan evicted first, entry survives
     k_orp_mix = "cc" + "5" * 62
     k_entry_mix = "cc" + "6" * 62
-    mix_orphan = cas_orp.target_path(k_orp_mix, ext="mp4")
+    mix_orphan = cas_orp._blob_path(k_orp_mix, ext="mp4")
     mix_orphan.write_bytes(payload_1k)
     os.utime(mix_orphan, (age_5d, age_5d))
     mix_entry = cas_orp.put_file(k_entry_mix, src1, metadata={"tag": "keep"})
@@ -962,10 +960,10 @@ async def test_wave2_coderabbit_r2_gc_retains_failed_ttl_and_active_orphan_bytes
     cas2 = VideoContentAddressableStore(tmp_path / "cas_r2_active_orphan")
     k_active = "ee" + "1" * 62
     k_inactive = "ee" + "2" * 62
-    active_orphan = cas2.target_path(k_active, ext="mp4")
+    active_orphan = cas2._blob_path(k_active, ext="mp4")
     active_orphan.parent.mkdir(parents=True, exist_ok=True)
     active_orphan.write_bytes(payload)
-    inactive_orphan = cas2.target_path(k_inactive, ext="mp4")
+    inactive_orphan = cas2._blob_path(k_inactive, ext="mp4")
     inactive_orphan.parent.mkdir(parents=True, exist_ok=True)
     inactive_orphan.write_bytes(payload)
 
@@ -975,3 +973,374 @@ async def test_wave2_coderabbit_r2_gc_retains_failed_ttl_and_active_orphan_bytes
     assert evicted2 == 1
     assert active_orphan.exists()  # protected because key is active
     assert not inactive_orphan.exists()  # evicted because active_orphan counted toward budget
+
+
+@pytest.mark.asyncio
+async def test_wave4_provider_effective_raw_cas_normalized_plate_cas_and_guard_client_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Wave 4 raw CAS canonicalization, Normalized Rec. 709 Plate CAS, and guard reuse."""
+    import hashlib
+    import time
+
+    from persiancraft.providers.video_gen import guard as guard_mod
+
+    # 1. Provider-effective raw CAS: excludes ignored width/height/fps and quantizes duration
+    req_a = VideoGenRequest(
+        prompt="  hero   engine   cutaway ",
+        mode="t2v",
+        duration_sec=5.0,
+        width=1080,
+        height=1920,
+        fps=30,
+    )
+    req_b = VideoGenRequest(
+        prompt="hero\n\tengine cutaway",
+        mode="t2v",
+        duration_sec=5.3,
+        width=720,
+        height=1280,
+        fps=24,
+    )
+    # Fal & Higgsfield ignore width/height/fps & clamp 5.3s -> 5s
+    k_fal_a, s_fal_a = compute_video_cas_key(
+        provider="fal", model_id="fal-ai/kling-video/v2.6/pro/text-to-video", req=req_a
+    )
+    k_fal_b, s_fal_b = compute_video_cas_key(
+        provider="fal", model_id="fal-ai/kling-video/v2.6/pro/text-to-video", req=req_b
+    )
+    assert k_fal_a == k_fal_b and s_fal_a == s_fal_b
+
+    # WaveSpeed Wan 2.2 T2V binds orientation ("720*1280" vs "1280*720") but ignores exact px/fps
+    k_ws_port_a, _ = compute_video_cas_key(
+        provider="wavespeed", model_id="wavespeed-ai/wan-2.2/t2v-720p-ultra-fast", req=req_a
+    )
+    k_ws_port_b, _ = compute_video_cas_key(
+        provider="wavespeed", model_id="wavespeed-ai/wan-2.2/t2v-720p-ultra-fast", req=req_b
+    )
+    k_ws_land, _ = compute_video_cas_key(
+        provider="wavespeed",
+        model_id="wavespeed-ai/wan-2.2/t2v-720p-ultra-fast",
+        req=req_a.model_copy(update={"width": 1920, "height": 1080}),
+    )
+    assert k_ws_port_a == k_ws_port_b
+    assert k_ws_port_a != k_ws_land
+
+    # RunPod & BlenderLocal still differentiate width/height/fps
+    k_rp_a, _ = compute_video_cas_key(
+        provider="runpod_comfy", model_id="comfyui-wan22-l40s", req=req_a
+    )
+    k_rp_b, _ = compute_video_cas_key(
+        provider="runpod_comfy", model_id="comfyui-wan22-l40s", req=req_b
+    )
+    assert k_rp_a != k_rp_b
+
+    # 2. Normalized Rec. 709 Plate + QA Receipt CAS
+    cas = VideoContentAddressableStore(tmp_path / "norm_cas")
+    norm_k1 = compute_normalized_plate_key(
+        k_fal_a, width=1080, height=1920, fps=30, frame_count=150, profile="bt709_tv"
+    )
+    norm_k2 = cas.compute_normalized_plate_key(
+        k_fal_a, width=1080, height=1920, fps=30, frame_count=159, profile="bt709_tv"
+    )
+    assert norm_k1 != norm_k2 and len(norm_k1) == 64
+    with pytest.raises(ValueError, match="positive integers"):
+        compute_normalized_plate_key(k_fal_a, width=0, height=1920, fps=30, frame_count=150)
+
+    assert cas.lookup_normalized_plate(norm_k1) is None
+
+    plate_src = tmp_path / "norm_src.mp4"
+    plate_bytes = valid_mp4_bytes() + b"\x42" * 512
+    plate_src.write_bytes(plate_bytes)
+    expected_sha = hashlib.sha256(plate_bytes).hexdigest()
+    qa_receipt = {"passed": True, "has_audio": False, "fps": 30, "frames": 150}
+
+    stored_norm = cas.put_normalized_plate(
+        norm_k1,
+        plate_src,
+        qa_receipt,
+        metadata={"raw_cas_key": k_fal_a},
+        precomputed_sha256=expected_sha,
+    )
+    assert stored_norm.is_file()
+    assert (os.stat(stored_norm).st_mode & 0o777) == 0o444
+    # Idempotent re-put returns identical blob path
+    assert cas.put_normalized_plate(norm_k1, plate_src, qa_receipt) == stored_norm
+
+    hit = cas.lookup_normalized_plate(norm_k1)
+    assert hit is not None
+    hit_path, hit_receipt = hit
+    assert hit_path == stored_norm
+    assert hit_receipt == qa_receipt
+    assert (cas.read_metadata(norm_k1) or {}).get("sha256") == expected_sha
+
+    # materialize_plate: hardlink, same-inode no-op safety, EXDEV copy fallback
+    out_plate = tmp_path / "nested" / "dir" / "s01.mp4"
+    mat_path = cas.materialize_plate(hit_path, out_plate)
+    assert mat_path == out_plate
+    assert os.path.samefile(hit_path, out_plate)
+    # Calling materialize_plate when src & dest are already the same inode is a safe no-op!
+    assert materialize_plate(hit_path, out_plate) == out_plate
+    assert out_plate.read_bytes() == plate_bytes
+
+    def _raise_exdev(_s: Any, _d: Any) -> None:
+        raise OSError(errno.EXDEV, "Cross-device link")
+
+    monkeypatch.setattr(os, "link", _raise_exdev)
+    out_copy = tmp_path / "copy_dir" / "s02.mp4"
+    assert materialize_plate(hit_path, out_copy) == out_copy
+    assert out_copy.read_bytes() == plate_bytes
+
+    # Missing/corrupt .qa.json fails closed on lookup_normalized_plate
+    meta_norm = cas.read_metadata(norm_k1) or {}
+    corrupt_qa = stored_norm.parent / str(meta_norm["qa_filename"])
+    os.chmod(corrupt_qa, 0o600)
+    corrupt_qa.write_text("{bad-json", encoding="utf-8")
+    assert cas.lookup_normalized_plate(norm_k1) is None
+
+    # gc_lru_ttl reclaims aged normalized plate + its .qa.json sidecar cleanly
+    old_ts = time.time() - (20 * 86400)
+    os.utime(stored_norm, (old_ts, old_ts))
+    os.utime(cas.meta_path(norm_k1), (old_ts, old_ts))
+    os.utime(corrupt_qa, (old_ts, old_ts))
+    assert cas.gc_lru_ttl(max_age_days=14) == 1
+    assert not stored_norm.exists()
+    assert not corrupt_qa.exists()
+
+    # 3. guard.py reuses ONE httpx.AsyncClient across download retries & returns exact sha256
+    client_builds = [0]
+    real_build = guard_mod._build_isolated_cdn_client
+
+    def _spy_build_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        client_builds[0] += 1
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(guard_mod, "_build_isolated_cdn_client", _spy_build_client)
+    retry_attempts = [0]
+
+    def _flaky_3(_req: httpx.Request) -> httpx.Response:
+        retry_attempts[0] += 1
+        if retry_attempts[0] < 3:
+            return httpx.Response(503, content=b"try again")
+        return httpx.Response(200, content=plate_bytes)
+
+    dl_dest = tmp_path / "reused_client.mp4"
+    dl_info = await download_video_with_expiry_retry(
+        "https://cdn.example.com/retry3.mp4",
+        dl_dest,
+        resolver=lambda _h: ["93.184.216.34"],
+        transport=httpx.MockTransport(_flaky_3),
+        backoffs_s=(0.001, 0.001, 0.001),
+    )
+    assert retry_attempts[0] == 3
+    assert client_builds[0] == 1  # ONE isolated client reused across all 3 attempts!
+    assert dl_info["sha256"] == expected_sha
+    stored_reused = cas.put_file(k_fal_a, dl_dest, precomputed_sha256=dl_info["sha256"])
+    assert (cas.read_metadata(k_fal_a) or {}).get("sha256") == expected_sha
+    assert stored_reused.is_file()
+
+    # 4. Additional Normalized Plate CAS & materialize_plate edge branches
+    with pytest.raises(ValueError, match="profile"):
+        compute_normalized_plate_key(
+            k_fal_a, width=1080, height=1920, fps=30, frame_count=150, profile="   "
+        )
+    with pytest.raises(ValueError, match="qa_receipt"):
+        cas.put_normalized_plate(norm_k2, plate_src, "not-a-dict")  # type: ignore[arg-type]
+    with pytest.raises(FileNotFoundError):
+        cas.put_normalized_plate(norm_k2, tmp_path / "missing_plate.mp4", qa_receipt)
+    with pytest.raises(FileNotFoundError):
+        materialize_plate(tmp_path / "no_src.mp4", tmp_path / "no_dst.mp4")
+    with pytest.raises(FileNotFoundError):
+        cas.materialize_plate("f" * 64, tmp_path / "missing_key.mp4")
+
+    # Raw CAS entry is NOT returned by lookup_normalized_plate
+    assert cas.lookup_normalized_plate(k_fal_a) is None
+
+    # String path materialization & aged orphaned .qa.json cleanup
+    str_dst = tmp_path / "str_mat" / "out.mp4"
+    assert cas.materialize_plate(str(plate_src), str_dst) == str_dst
+    assert str_dst.read_bytes() == plate_bytes
+
+    orphan_qa_key = "ab" + "9" * 62
+    orphan_qa = cas.qa_path(orphan_qa_key)
+    orphan_qa.parent.mkdir(parents=True, exist_ok=True)
+    orphan_qa.write_text('{"orphan": true}', encoding="utf-8")
+    os.utime(orphan_qa, (old_ts, old_ts))
+    cas.gc_lru_ttl(max_age_days=14)
+    assert not orphan_qa.exists()
+
+
+def test_r4a_m3_put_normalized_plate_concurrent_rollback_preserves_live_qa(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M3: Failing concurrent put_normalized_plate() rollback NEVER deletes live .qa.json."""
+    from persiancraft.providers.video_gen import cas as cas_mod
+
+    cas = VideoContentAddressableStore(tmp_path / "cas_m3_race")
+    raw_k = "a" * 64
+    norm_k = compute_normalized_plate_key(
+        raw_k, width=1080, height=1920, fps=30, frame_count=150
+    )
+    src_a = tmp_path / "plate_a.mp4"
+    src_b = tmp_path / "plate_b.mp4"
+    src_a.write_bytes(valid_mp4_bytes() + b"\x11" * 128)
+    src_b.write_bytes(valid_mp4_bytes() + b"\x22" * 128)
+    receipt_a = {"passed": True, "writer": "A"}
+    receipt_b = {"passed": True, "writer": "B"}
+
+    # Intercept Writer B right after it has published its own qa_file & right before writing meta:
+    # let Writer A complete concurrently, then force Writer B to fail and roll back!
+    real_write_json = cas_mod._write_json_file_fsync
+    writer_a_blob: list[Path] = []
+    intercepted = [False]
+
+    def _race_write_json(dst_path: Path, payload: Any) -> None:
+        if (
+            not intercepted[0]
+            and dst_path.name.endswith(".meta.tmp")
+            and payload.get("writer") == "B"
+        ):
+            intercepted[0] = True
+            # Writer A completes end-to-end while Writer B is mid-flight
+            writer_a_blob.append(
+                cas.put_normalized_plate(
+                    norm_k, src_a, receipt_a, metadata={"writer": "A"}
+                )
+            )
+            raise OSError("Simulated Writer B disk failure before meta publish")
+        real_write_json(dst_path, payload)
+
+    monkeypatch.setattr(cas_mod, "_write_json_file_fsync", _race_write_json)
+    with pytest.raises(OSError, match="Simulated Writer B"):
+        cas.put_normalized_plate(norm_k, src_b, receipt_b, metadata={"writer": "B"})
+
+    assert len(writer_a_blob) == 1
+    meta_a = cas.read_metadata(norm_k)
+    assert meta_a is not None
+    qa_name_a = str(meta_a.get("qa_filename") or "")
+    # Unique attempt-scoped qa_filename (not legacy bare `{norm_k}.qa.json`)
+    assert qa_name_a != f"{norm_k}.qa.json"
+    assert qa_name_a.startswith(f"{norm_k}.") and qa_name_a.endswith(".qa.json")
+
+    # Writer A's live entry MUST still be intact and readable!
+    hit = cas.lookup_normalized_plate(norm_k)
+    assert hit is not None
+    assert hit[0] == writer_a_blob[0]
+    assert hit[1] == receipt_a
+
+    # Only Writer A's single .qa.json and single .mp4 should exist in shard (Writer B cleaned up)
+    shard = cas._shard_dir(norm_k)
+    assert [p.name for p in shard.glob("*.qa.json")] == [qa_name_a]
+
+    # Legacy normalized plate without qa_filename still works in lookup & GC eviction
+    legacy_k = compute_normalized_plate_key(
+        "b" * 64, width=1080, height=1920, fps=30, frame_count=90
+    )
+    leg_shard = cas._shard_dir(legacy_k)
+    leg_shard.mkdir(parents=True, exist_ok=True)
+    leg_blob = leg_shard / f"{legacy_k}.mp4"
+    leg_blob.write_bytes(src_a.read_bytes())
+    leg_qa = cas.qa_path(legacy_k)
+    leg_qa.write_text(json.dumps({"passed": True, "legacy": True}), encoding="utf-8")
+    cas.meta_path(legacy_k).write_text(
+        json.dumps(
+            {
+                "kind": "normalized_plate",
+                "cache_key": legacy_k,
+                "ext": "mp4",
+                "bytes": leg_blob.stat().st_size,
+            }
+        ),
+        encoding="utf-8",
+    )
+    leg_hit = cas.lookup_normalized_plate(legacy_k)
+    assert leg_hit is not None and leg_hit[1]["legacy"] is True
+    assert cas.gc_lru_ttl(max_age_days=14, max_total_bytes=0) >= 2
+    assert not leg_qa.exists() and not leg_blob.exists()
+    assert not (shard / qa_name_a).exists() and not writer_a_blob[0].exists()
+
+
+@pytest.mark.asyncio
+async def test_r4a_m6_guard_ebml_header_4091_to_4096_bytes_not_truncated(tmp_path: Path) -> None:
+    """M6: download_video_ssrf_safe accepts valid 4096-byte EBML WebM header without truncating."""
+    # Valid EBML WebM with header_size=4096 (4B magic + 2B VINT + 4096B body = 4102B header)
+    void_payload = b"\x00" * 4086
+    void_elem = b"\xec" + (0x4000 | len(void_payload)).to_bytes(2, "big") + void_payload
+    doctype_elem = b"\x42\x82\x84webm"
+    ebml_header_body = void_elem + doctype_elem
+    assert len(ebml_header_body) == 4096
+    webm_bytes = (
+        b"\x1a\x45\xdf\xa3"
+        + (0x4000 | len(ebml_header_body)).to_bytes(2, "big")
+        + ebml_header_body
+        + b"\x18\x53\x80\x67"
+        + b"\x00" * 64
+    )
+
+    out_path = tmp_path / "ebml_4096.webm"
+    info = await download_video_ssrf_safe(
+        "https://cdn.example.com/big_ebml.webm",
+        out_path,
+        resolver=lambda _h: ["93.184.216.34"],
+        transport=httpx.MockTransport(lambda _r: httpx.Response(200, content=webm_bytes)),
+    )
+    assert info["container"] == "webm"
+    assert out_path.read_bytes() == webm_bytes
+
+    # Also verify multi-chunk streaming path (aiter_raw) preserves all 4112 sniff bytes
+    class _ChunkedWebmStream(httpx.AsyncByteStream):
+        async def __aiter__(self):  # type: ignore[no-untyped-def]
+            for off in range(0, len(webm_bytes), 512):
+                yield webm_bytes[off : off + 512]
+
+    out_stream = tmp_path / "ebml_4096_stream.webm"
+    info_stream = await download_video_ssrf_safe(
+        "https://cdn.example.com/big_ebml_stream.webm",
+        out_stream,
+        resolver=lambda _h: ["93.184.216.34"],
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(200, stream=_ChunkedWebmStream())
+        ),
+    )
+    assert info_stream["container"] == "webm"
+    assert out_stream.read_bytes() == webm_bytes
+
+
+def test_r4a_m3_minor_orphan_qa_byte_budget_and_materialize_symlink_replace(
+    tmp_path: Path,
+) -> None:
+    """m3: gc_lru_ttl reclaims fresh orphan .qa.json under max_total_bytes=0 & replaces symlinks."""
+    cas = VideoContentAddressableStore(tmp_path / "cas_m3_minor")
+    k_leg = "aa" + "1" * 62
+    k_uniq = "aa" + "2" * 62
+
+    fresh_legacy_qa = cas.qa_path(k_leg)
+    fresh_legacy_qa.parent.mkdir(parents=True, exist_ok=True)
+    fresh_legacy_qa.write_text('{"orphan": "legacy"}', encoding="utf-8")
+
+    fresh_unique_qa = cas._shard_dir(k_uniq) / f"{k_uniq}.deadbeef.qa.json"
+    fresh_unique_qa.write_text('{"orphan": "unique"}', encoding="utf-8")
+
+    # Without byte budget, fresh inactive orphans are retained
+    assert cas.gc_lru_ttl(max_age_days=14) == 0
+    assert fresh_legacy_qa.exists() and fresh_unique_qa.exists()
+
+    # With max_total_bytes=0, fresh inactive orphan .qa.json files MUST be reclaimed
+    evicted = cas.gc_lru_ttl(max_age_days=14, max_total_bytes=0)
+    assert evicted == 2
+    assert not fresh_legacy_qa.exists()
+    assert not fresh_unique_qa.exists()
+
+    # materialize_plate replaces an existing symlink pointing to src_plate with a real hardlink
+    src_plate = tmp_path / "src_plate.mp4"
+    src_plate.write_bytes(valid_mp4_bytes())
+    dest_link = tmp_path / "out" / "plate.mp4"
+    dest_link.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(src_plate, dest_link)
+    assert dest_link.is_symlink()
+    assert os.path.samefile(src_plate, dest_link)
+
+    materialize_plate(src_plate, dest_link)
+    assert not dest_link.is_symlink()
+    assert dest_link.is_file()
+    assert os.path.samefile(src_plate, dest_link)

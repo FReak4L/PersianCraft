@@ -13,7 +13,6 @@ import httpx
 import pytest
 
 from persiancraft.core.container import build_container
-from persiancraft.core.security import SecurityViolationError
 from persiancraft.pipeline.media_qa import run_silent_plate_qa
 from persiancraft.providers.render.plate_mux import normalize_video_plate
 from persiancraft.providers.video_gen.plate_bridge import (
@@ -30,14 +29,13 @@ async def test_goal3_coderabbit_hardening_regressions(
 ) -> None:
     """Verify conditioning CAS isolation, pre-dispatch zero-credit reject, missing-URL fail-closed,
     local_render_required, QA PASS-only, short-plate reject, and stdlib Blender importability."""
-    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-cr3-" + "00000000")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "test-hf-cr3-" + "00000000")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-cr3-" + "00000000")
     cfg = isolated_settings(tmp_path / "cr3")
     container = build_container(cfg)
     try:
-        # 1. Pre-dispatch rejection (local V2V source) MUST NOT reserve credits or UNKNOWN
-        local_v2v = tmp_path / "local.mp4"
-        local_v2v.write_bytes(b"dummy-local-video")
-        with pytest.raises(SecurityViolationError, match="external HTTPS"):
+        # 1. Pre-dispatch rejection (wavespeed i2v missing first_frame) MUST NOT reserve credits
+        with pytest.raises(ValueError, match="first_frame|reference_image"):
             await materialize_shot_manifest_plates(
                 {
                     "subject_id": "predisp",
@@ -45,18 +43,11 @@ async def test_goal3_coderabbit_hardening_regressions(
                     "resolution": [360, 640],
                     "shots": [
                         {
-                            "id": "s_bad_v2v",
-                            "duration_s": 2.0,
-                            "mode": "v2v",
-                            "provider_id": "jenca",
-                            "prompt": "bad local v2v",
-                            "conditioning": [
-                                {
-                                    "role": "source_video",
-                                    "ref": str(local_v2v),
-                                    "mime_type": "video/mp4",
-                                }
-                            ],
+                            "id": "s_bad_i2v",
+                            "duration_s": 5.0,
+                            "mode": "i2v",
+                            "provider_id": "wavespeed",
+                            "prompt": "missing i2v image",
                         }
                     ],
                 },
@@ -79,14 +70,19 @@ async def test_goal3_coderabbit_hardening_regressions(
         # 2. Provider succeeded with NO download_url -> MUST mark UNKNOWN_OUTCOME (not RELEASED)
         c_nourl = httpx.AsyncClient(
             transport=httpx.MockTransport(
-                lambda r: httpx.Response(202, json={"job_id": "jc-nourl"})
+                lambda r: httpx.Response(
+                    201,
+                    json={
+                        "request_id": "hf-nourl",
+                        "status_url": "https://api.higgsfield.ai/requests/hf-nourl/status",
+                    },
+                )
                 if r.method == "POST"
                 else httpx.Response(200, json={"status": "completed"})
             )
         )
-        jenca = container.registry.get("jenca")
-        jenca.config.extra["allow_unverified_contract"] = True  # type: ignore[attr-defined]
-        jenca.set_http_client(c_nourl, allow_in_test=True)  # type: ignore[attr-defined]
+        hf = container.registry.get("higgsfield")
+        hf.set_http_client(c_nourl, allow_in_test=True)  # type: ignore[attr-defined]
         with pytest.raises(RuntimeError, match="succeeded without download_url"):
             await materialize_shot_manifest_plates(
                 {
@@ -97,7 +93,7 @@ async def test_goal3_coderabbit_hardening_regressions(
                         {
                             "id": "s_nourl",
                             "duration_s": 2.0,
-                            "provider_id": "jenca",
+                            "provider_id": "higgsfield",
                             "prompt": "missing url",
                         }
                     ],
@@ -156,23 +152,27 @@ async def test_goal3_coderabbit_hardening_regressions(
             submit_calls = [0]
 
             def _cond_handler(request: httpx.Request) -> httpx.Response:
-                if request.url.path == "/v1/media/upload":
-                    return httpx.Response(
-                        200, json={"url": f"https://cdn.jenca.ai/u/{submit_calls[0]}.png"}
-                    )
-                if request.url.path == "/v1/jobs" and request.method == "POST":
+                if request.url.path == "/higgsfield-dop-standard" and request.method == "POST":
                     submit_calls[0] += 1
-                    return httpx.Response(202, json={"job_id": f"jc-cond-{submit_calls[0]}"})
+                    return httpx.Response(
+                        201,
+                        json={
+                            "request_id": f"hf-cond-{submit_calls[0]}",
+                            "status_url": (
+                                f"https://api.higgsfield.ai/requests/hf-cond-{submit_calls[0]}/status"
+                            ),
+                        },
+                    )
                 return httpx.Response(
                     200,
                     json={
-                        "status": "succeeded",
-                        "video_url": "https://cdn.jenca.ai/out.mp4",
+                        "status": "completed",
+                        "video_url": "https://cdn.higgsfield.ai/out.mp4",
                     },
                 )
 
             c_cond = httpx.AsyncClient(transport=httpx.MockTransport(_cond_handler))
-            jenca.set_http_client(c_cond, allow_in_test=True)  # type: ignore[attr-defined]
+            hf.set_http_client(c_cond, allow_in_test=True)  # type: ignore[attr-defined]
             res_cond = await materialize_shot_manifest_plates(
                 {
                     "subject_id": "cond_sub",
@@ -183,7 +183,7 @@ async def test_goal3_coderabbit_hardening_regressions(
                             "id": "s_f1",
                             "duration_s": 2.0,
                             "mode": "i2v",
-                            "provider_id": "jenca",
+                            "provider_id": "higgsfield",
                             "prompt": "same prompt",
                             "conditioning": [
                                 {"role": "first_frame", "ref": str(f1), "mime_type": "image/png"}
@@ -193,7 +193,7 @@ async def test_goal3_coderabbit_hardening_regressions(
                             "id": "s_f2",
                             "duration_s": 2.0,
                             "mode": "i2v",
-                            "provider_id": "jenca",
+                            "provider_id": "higgsfield",
                             "prompt": "same prompt",
                             "conditioning": [
                                 {"role": "first_frame", "ref": str(f2), "mime_type": "image/png"}
@@ -280,16 +280,25 @@ async def test_goal3_coderabbit_hardening_regressions(
             recov_submits = [0]
 
             def _recov_handler(request: httpx.Request) -> httpx.Response:
-                if request.url.path == "/v1/jobs" and request.method == "POST":
+                if request.url.path == "/higgsfield-dop-standard" and request.method == "POST":
                     recov_submits[0] += 1
-                    return httpx.Response(202, json={"job_id": "jc-recov-1"})
+                    return httpx.Response(
+                        201,
+                        json={
+                            "request_id": "hf-recov-1",
+                            "status_url": "https://api.higgsfield.ai/requests/hf-recov-1/status",
+                        },
+                    )
                 return httpx.Response(
                     200,
-                    json={"status": "succeeded", "video_url": "https://cdn.jenca.ai/recov.mp4"},
+                    json={
+                        "status": "completed",
+                        "video_url": "https://cdn.higgsfield.ai/recov.mp4",
+                    },
                 )
 
             c_recov = httpx.AsyncClient(transport=httpx.MockTransport(_recov_handler))
-            jenca.set_http_client(c_recov, allow_in_test=True)  # type: ignore[attr-defined]
+            hf.set_http_client(c_recov, allow_in_test=True)  # type: ignore[attr-defined]
             real_put = container.video_cas.put_file
             fail_once = [True]
 
@@ -308,7 +317,7 @@ async def test_goal3_coderabbit_hardening_regressions(
                     {
                         "id": "s_recov",
                         "duration_s": 2.0,
-                        "provider_id": "jenca",
+                        "provider_id": "higgsfield",
                         "prompt": "recoverable cas outage test",
                     }
                 ],
@@ -379,14 +388,20 @@ async def test_goal3_coderabbit_hardening_regressions(
             # 6c. Terminal failure WITH positive reported cost marks UNKNOWN_OUTCOME (not RELEASED)
             c_billed_fail = httpx.AsyncClient(
                 transport=httpx.MockTransport(
-                    lambda r: httpx.Response(202, json={"job_id": "jc-bf-1"})
+                    lambda r: httpx.Response(
+                        201,
+                        json={
+                            "request_id": "hf-bf-1",
+                            "status_url": "https://api.higgsfield.ai/requests/hf-bf-1/status",
+                        },
+                    )
                     if r.method == "POST"
                     else httpx.Response(
                         200, json={"status": "failed", "actual_cost_usd": "0.15", "error": "oom"}
                     )
                 )
             )
-            jenca.set_http_client(c_billed_fail, allow_in_test=True)  # type: ignore[attr-defined]
+            hf.set_http_client(c_billed_fail, allow_in_test=True)  # type: ignore[attr-defined]
             with pytest.raises(RuntimeError, match="UNKNOWN_OUTCOME"):
                 await materialize_shot_manifest_plates(
                     {
@@ -397,7 +412,7 @@ async def test_goal3_coderabbit_hardening_regressions(
                             {
                                 "id": "s_bf",
                                 "duration_s": 2.0,
-                                "provider_id": "jenca",
+                                "provider_id": "higgsfield",
                                 "prompt": "billed failure",
                             }
                         ],
@@ -495,3 +510,168 @@ async def test_goal3_coderabbit_hardening_regressions(
     )
     assert qa_unknown_audio["verdict"] == "FAIL"
     assert "audio_stream_forbidden" in qa_unknown_audio["failed_ids"]
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for B2 test")
+@pytest.mark.asyncio
+async def test_v7_wave4_b2_keyframe_url_ssrf_blocked_and_cas_metadata_sanitized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B2: Keyframe URLs must pass HTTPS:443 SSRF validation & strip secrets before CAS write."""
+    from decimal import Decimal
+
+    from persiancraft.core.security import SecurityViolationError
+    from persiancraft.providers.video_gen import plate_bridge as pb
+
+    # 1. Direct _parse_keyframe_output() rejects SSRF IP literals, HTTP, non-443 ports & userinfo
+    for bad_url in (
+        "https://169.254.169.254/latest/meta-data/iam/security-credentials/",
+        "https://127.0.0.1/internal.png",
+        "https://[::1]/internal.png",
+        "https://cdn.fal.media:8443/frame.png",
+        "http://cdn.fal.media/frame.png",
+        "https://user:secretpass@cdn.fal.media/frame.png",
+    ):
+        with pytest.raises(SecurityViolationError):
+            pb._parse_keyframe_output(
+                {"image_url": bad_url, "cost_usd": "0.003"},
+                default_cost_usd=Decimal("0.003"),
+            )
+
+    # 2. End-to-end keyframe->I2V flow: hostile metadata URL blocked BEFORE I2V submit_job!
+    moving_src = gen_moving_mp4(tmp_path / "b2_moving.mp4", duration_s=5.0)
+    moving_bytes = moving_src.read_bytes()
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-b2-ssrf-key-0000")
+    monkeypatch.setenv("FAL_KEY", "fal-b2-ssrf-key-0000")
+    cfg = isolated_settings(tmp_path / "b2_ws")
+    container = build_container(cfg)
+    try:
+        i2v_submits: list[dict[str, Any]] = []
+        kf_return_url = ["https://169.254.169.254/latest/meta-data"]
+
+        def _fal_b2_handler(request: httpx.Request) -> httpx.Response:
+            if "flux/schnell" in request.url.path and request.method == "POST":
+                return httpx.Response(200, json={"images": [{"url": kf_return_url[0]}]})
+            return httpx.Response(404)
+
+        def _ws_b2_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST" and "/api/v3/" in request.url.path:
+                i2v_submits.append(json.loads(request.content.decode("utf-8")))
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "id": "ws-b2-1",
+                            "urls": {
+                                "get": "https://api.wavespeed.ai/api/v3/predictions/ws-b2-1/result"
+                            },
+                        }
+                    },
+                )
+            if request.method == "GET" and "/predictions/ws-b2-1/result" in request.url.path:
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "status": "completed",
+                            "outputs": ["https://cdn.wavespeed.ai/b2.mp4"],
+                            "cost_usd": "0.10",
+                        }
+                    },
+                )
+            return httpx.Response(404)
+
+        c_fal = httpx.AsyncClient(transport=httpx.MockTransport(_fal_b2_handler))
+        c_ws = httpx.AsyncClient(transport=httpx.MockTransport(_ws_b2_handler))
+        fal = container.registry.get("fal")
+        ws = container.registry.get("wavespeed")
+        fal.set_http_client(c_fal, allow_in_test=True)  # type: ignore[attr-defined]
+        ws.set_http_client(c_ws, allow_in_test=True)  # type: ignore[attr-defined]
+        cdn_ok = httpx.MockTransport(lambda _r: httpx.Response(200, content=moving_bytes))
+
+        with pytest.raises(SecurityViolationError):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "b2_ssrf",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_ssrf",
+                            "duration_s": 5.0,
+                            "mode": "t2v",
+                            "hero_consistency": True,
+                            "prompt": "hostile keyframe ssrf test",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-b2-ssrf",
+                    output_dir=tmp_path / "out_b2_ssrf",
+                    run_qa=False,
+                    poll_base_s=0.005,
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn_ok,
+            )
+        assert len(i2v_submits) == 0
+
+        # 3. Signed keyframe URL query token MUST NOT persist in staging OR CAS .meta.json!
+        kf_return_url[0] = (
+            "https://cdn.fal.media/out/kf_signed.png?token=LEAKED_KF_TOKEN_12345&sig=SECRET#frag"
+        )
+        out_b2_ok = tmp_path / "out_b2_ok"
+        real_put = container.video_cas.put_file
+        staged_meta_snapshots: list[str] = []
+
+        def _spy_put(*args: Any, **kwargs: Any) -> Path:
+            for meta_f in (out_b2_ok / ".videogen_staging").glob("*.meta.json"):
+                staged_meta_snapshots.append(meta_f.read_text(encoding="utf-8"))
+            return real_put(*args, **kwargs)
+
+        monkeypatch.setattr(container.video_cas, "put_file", _spy_put)
+        res_ok = await materialize_shot_manifest_plates(
+            {
+                "subject_id": "b2_signed",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [
+                    {
+                        "id": "s_signed",
+                        "duration_s": 5.0,
+                        "mode": "t2v",
+                        "hero_consistency": True,
+                        "prompt": "signed keyframe url scrub test",
+                    }
+                ],
+            },
+            container,
+            PlateBridgeOptions(
+                project_id="proj-b2-signed",
+                output_dir=out_b2_ok,
+                run_qa=False,
+                poll_base_s=0.005,
+            ),
+            resolver=lambda _h: ["93.184.216.34"],
+            cdn_transport=cdn_ok,
+        )
+        assert len(i2v_submits) == 1
+        assert staged_meta_snapshots
+        for snap in staged_meta_snapshots:
+            assert "LEAKED_KF_TOKEN_12345" not in snap
+            assert "SECRET" not in snap
+            assert "#frag" not in snap
+        cas_key = res_ok["shots"][0]["cas_key"]
+        perm_meta_text = container.video_cas.meta_path(cas_key).read_text(encoding="utf-8")
+        assert "LEAKED_KF_TOKEN_12345" not in perm_meta_text
+        assert "SECRET" not in perm_meta_text
+        assert "#frag" not in perm_meta_text
+        perm_meta = json.loads(perm_meta_text)
+        assert perm_meta["keyframe_url"] == "https://cdn.fal.media/out/kf_signed.png"
+
+        await c_fal.aclose()
+        await c_ws.aclose()
+    finally:
+        await container.aclose()

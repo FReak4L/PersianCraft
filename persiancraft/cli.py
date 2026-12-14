@@ -160,6 +160,46 @@ def _build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional expected rendered artifact path that the receipt must reference",
     )
+
+    mp = sub.add_parser(
+        "materialize-plates",
+        help="Materialize a shot_manifest.json into Rec. 709 silent plates, anchors & QA receipts",
+    )
+    mp.add_argument("manifest_path", help="Path to shot_manifest.json")
+    mp.add_argument("--project", required=True, help="Target project ID")
+    mp.add_argument(
+        "--output-dir",
+        required=True,
+        help="Output directory for Rec. 709 plates, anchors, and QA receipts",
+    )
+    mp.add_argument(
+        "--profile",
+        choices=("4gb_safe", "6gb_studio"),
+        default="6gb_studio",
+        help="FFmpeg normalization runtime profile (default: 6gb_studio)",
+    )
+    mp.add_argument(
+        "--no-qa",
+        action="store_true",
+        help="Skip silent-plate QA verification",
+    )
+    mp.add_argument(
+        "--poll-timeout",
+        type=float,
+        default=900.0,
+        help="Per-job cloud poll timeout in seconds (default: 900)",
+    )
+    mp.add_argument(
+        "--poll-base",
+        type=float,
+        default=2.0,
+        help="Initial poll backoff in seconds (default: 2.0)",
+    )
+    mp.add_argument(
+        "--allow-legacy-cas-regeneration",
+        action="store_true",
+        help="Allow paid regeneration when unverified pre-v2 Video CAS entries exist",
+    )
     return parser
 
 
@@ -549,6 +589,58 @@ def _cmd_preview_worker(container: StudioContainer, args: argparse.Namespace) ->
         return 4
 
 
+def _cmd_materialize_plates(container: StudioContainer, args: argparse.Namespace) -> int:
+    import asyncio
+
+    from persiancraft.core.ledger import CreditGovernorError
+    from persiancraft.core.security import SecurityViolationError, redact_secrets
+    from persiancraft.providers.video_gen.plate_bridge import (
+        PlateBridgeOptions,
+        materialize_shot_manifest_plates,
+    )
+
+    manifest_path = Path(args.manifest_path)
+    if not manifest_path.is_file():
+        print(f"ERROR: Manifest file not found: {manifest_path}", file=sys.stderr)
+        return 2
+    if args.poll_timeout <= 0:
+        print("ERROR: --poll-timeout must be > 0.", file=sys.stderr)
+        return 2
+    if args.poll_base <= 0:
+        print("ERROR: --poll-base must be > 0.", file=sys.stderr)
+        return 2
+
+    options = PlateBridgeOptions(
+        project_id=args.project,
+        output_dir=Path(args.output_dir),
+        profile=args.profile,
+        run_qa=not bool(args.no_qa),
+        poll_timeout_s=float(args.poll_timeout),
+        poll_base_s=float(args.poll_base),
+        allow_legacy_cas_regeneration=bool(args.allow_legacy_cas_regeneration),
+    )
+
+    async def _run_materialize() -> int:
+        try:
+            result = await materialize_shot_manifest_plates(manifest_path, container, options)
+            _print_json({"ok": True, **result})
+            return 0
+        finally:
+            await container.aclose()
+
+    try:
+        return asyncio.run(_run_materialize())
+    except CreditGovernorError as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 3
+    except (ValueError, SecurityViolationError, FileNotFoundError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(f"ERROR: {redact_secrets(str(exc))}", file=sys.stderr)
+        return 4
+
+
 def _cmd_verify_receipt(args: argparse.Namespace) -> int:
     from persiancraft.pipeline.media_qa import verify_receipt
 
@@ -577,6 +669,7 @@ _COMMAND_HANDLERS: dict[str, Callable[[StudioContainer, argparse.Namespace], int
     "smoke-test-elevenlabs": _cmd_smoke_test_elevenlabs,
     "render": _cmd_render,
     "preview-worker": _cmd_preview_worker,
+    "materialize-plates": _cmd_materialize_plates,
 }
 
 

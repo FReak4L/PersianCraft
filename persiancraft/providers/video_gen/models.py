@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, PrivateAttr, field_validator
@@ -96,7 +96,7 @@ class SubmittedJob(BaseModel):
 
 
 class PollResult(BaseModel):
-    """Normalized status returned by provider poll_job() or parse_webhook()."""
+    """Normalized status returned by provider poll_job()."""
 
     status: PollStatus
     remote_job_id: str
@@ -115,24 +115,6 @@ class PollResult(BaseModel):
         return v
 
 
-class VideoGenResult(BaseModel):
-    """Final materialized video plate output with native audio hooks and provenance."""
-
-    provider_id: str
-    model_id: str
-    video_path: Path
-    has_audio: bool = False
-    audio_path: Path | None = None
-    duration_sec: float = Field(gt=0.0)
-    fps: int = Field(ge=1, le=120)
-    resolution: tuple[int, int]
-    actual_cost_usd: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
-    credits_spent: int = Field(default=0, ge=0)
-    cas_hit: bool = False
-    sha256: str = Field(min_length=64, max_length=64)
-    provenance: dict[str, Any] = Field(default_factory=dict)
-
-
 def _default_supported_modes() -> list[VideoGenMode]:
     return ["t2v"]
 
@@ -141,12 +123,15 @@ class VideoProviderModelPricing(BaseModel):
     """Exact Decimal rate card entry for one provider model."""
 
     usd_per_second: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
+    audio_usd_per_second: Decimal | None = Field(default=None, ge=Decimal("0"))
     usd_flat: Decimal = Field(default=Decimal("0"), ge=Decimal("0"))
     fx_buffer: Decimal = Field(default=Decimal("1.0"), ge=Decimal("1.0"))
     min_duration_sec: float = Field(default=1.0, gt=0.0)
     max_duration_sec: float = Field(default=30.0, gt=0.0)
+    duration_buckets_sec: list[int] = Field(default_factory=list)
     supported_modes: list[VideoGenMode] = Field(default_factory=_default_supported_modes)
     supports_native_audio: bool = False
+    is_keyframe_model: bool = False
 
 
 class VideoProviderConfig(BaseModel):
@@ -184,7 +169,10 @@ class RoutingPolicyConfig(BaseModel):
     priority_order: list[str] = Field(
         default_factory=lambda: ["is_hook", "hero_or_climax", "explicit"]
     )
-    default_cloud_provider: str = "fal"
+    default_cloud_provider: str = "wavespeed"
+    enable_dynamic_cost_routing: bool = True
+    enable_keyframe_i2v_arbitrage: bool = True
+    runpod_warm_batch_min_beats: int = Field(default=3, ge=1, le=64)
 
 
 class VideoProvidersCatalog(BaseModel):
@@ -214,3 +202,70 @@ def is_pricing_stale(
     if ref_now.tzinfo is None:
         ref_now = ref_now.replace(tzinfo=UTC)
     return (ref_now - parsed) > timedelta(days=max_age_days)
+
+
+_DISCRETE_5S_CLAMP_CEILING_S: float = 5.5
+
+
+def resolve_discrete_duration_buckets(
+    pricing: VideoProviderModelPricing | None,
+    model_id: str = "",
+) -> tuple[int, ...]:
+    """Return sorted discrete duration buckets for a model, or empty tuple if continuous."""
+    if pricing is not None and pricing.duration_buckets_sec:
+        return tuple(sorted(set(pricing.duration_buckets_sec)))
+    low_mid = model_id.strip().lower()
+    if "wan-2.2" in low_mid:
+        return (5, 8)
+    if any(
+        tag in low_mid
+        for tag in ("kling-video/v2.1", "kling-video/v2.5", "kling-video/v2.6")
+    ):
+        return (5, 10)
+    if "higgsfield-dop" in low_mid:
+        return (5,)
+    return ()
+
+
+def clamp_billed_duration_sec(
+    duration_sec: float,
+    pricing: VideoProviderModelPricing | None = None,
+    *,
+    model_id: str = "",
+) -> tuple[float, bool]:
+    """Quantize requested duration into billed model duration and return `(billed_sec, native_fit)`.
+
+    Discrete `{5, 8}` / `{5, 10}` / `{5}` models clamp any beat `<= 5.5s` to `5s` so a
+    `5.3s` beat is never bumped into an `8s` or `10s` billing bucket. Continuous models
+    enforce `[min_duration_sec, max_duration_sec]`.
+    """
+    buckets = resolve_discrete_duration_buckets(pricing, model_id)
+    if buckets:
+        max_bucket = max(buckets)
+        if duration_sec <= _DISCRETE_5S_CLAMP_CEILING_S + 1e-6 and 5 in buckets:
+            billed = 5.0
+            return billed, abs(duration_sec - billed) <= 0.5 + 1e-6
+        if duration_sec > max_bucket + 1e-6:
+            bucket_label = " or ".join(str(b) for b in buckets)
+            raise ValueError(
+                f"Model '{model_id or 'default'}' accepts duration {bucket_label} seconds "
+                f"(got {duration_sec})"
+            )
+        chosen = next((b for b in buckets if b >= duration_sec - 1e-6), max_bucket)
+        billed = float(chosen)
+        return billed, abs(duration_sec - billed) <= 0.5 + 1e-6
+
+    if pricing is not None and (
+        duration_sec < pricing.min_duration_sec - 1e-6
+        or duration_sec > pricing.max_duration_sec + 1e-6
+    ):
+        raise ValueError(
+            f"Model '{model_id or 'default'}' accepts duration "
+            f"{pricing.min_duration_sec:g}-{pricing.max_duration_sec:g} seconds "
+            f"(got {duration_sec})"
+        )
+    if "wan-2.6" in model_id.strip().lower():
+        lo = int(math.ceil(pricing.min_duration_sec)) if pricing is not None else 2
+        hi = int(math.floor(pricing.max_duration_sec)) if pricing is not None else 15
+        return float(max(lo, min(hi, int(math.ceil(duration_sec - 1e-9))))), True
+    return float(duration_sec), True

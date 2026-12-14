@@ -1,4 +1,4 @@
-"""Catalog/config validation, plugin registry allowlist, model resolution, and router policy."""
+"""Catalog/config validation, registry allowlist, Dec-2026 dynamic cost router & arbitrage."""
 
 from __future__ import annotations
 
@@ -13,18 +13,29 @@ from fastapi.testclient import TestClient
 from persiancraft.api.app import create_app
 from persiancraft.core.plugins import PluginRegistry
 from persiancraft.core.security import SecurityViolationError
+from persiancraft.providers.video_gen.base import resolve_config_model_id
 from persiancraft.providers.video_gen.cas import (
     VideoContentAddressableStore,
+    compute_conditioning_digests,
     compute_video_cas_key,
 )
 from persiancraft.providers.video_gen.config import load_video_providers_catalog
-from persiancraft.providers.video_gen.models import ConditioningInput, VideoGenRequest
+from persiancraft.providers.video_gen.models import (
+    ConditioningInput,
+    VideoGenRequest,
+    VideoProviderModelPricing,
+    clamp_billed_duration_sec,
+)
 from persiancraft.providers.video_gen.providers.fal import FalVideoProvider
-from persiancraft.providers.video_gen.providers.jenca import JencaVideoProvider
+from persiancraft.providers.video_gen.providers.higgsfield import HiggsfieldVideoProvider
+from persiancraft.providers.video_gen.providers.runpod_comfy import RunpodComfyVideoProvider
+from persiancraft.providers.video_gen.providers.wavespeed import WavespeedVideoProvider
 from persiancraft.providers.video_gen.registry import load_video_gen_plugins
 from persiancraft.providers.video_gen.router_policy import (
     BeatRoutingCandidate,
+    deduplicate_beat_cas_keys,
     route_manifest_beats,
+    select_cheapest_qualifying_route,
 )
 
 from ._helpers import isolated_settings, valid_mp4_bytes
@@ -33,21 +44,23 @@ from ._helpers import isolated_settings, valid_mp4_bytes
 def test_override_base_url_ssrf_validation_and_registry_allowlist(tmp_path: Path) -> None:
     cfg = isolated_settings(tmp_path)
     # Valid HTTPS public override passes
-    ok_override = json.dumps({"providers": {"jenca": {"base_url": "https://alt.jenca.ai"}}})
+    ok_override = json.dumps(
+        {"providers": {"wavespeed": {"base_url": "https://alt.wavespeed.ai"}}}
+    )
     cat = load_video_providers_catalog(
         cfg,
         override_raw=ok_override,
         resolver=lambda _h: ["93.184.216.34"],
     )
-    assert cat.providers["jenca"].base_url == "https://alt.jenca.ai"
+    assert cat.providers["wavespeed"].base_url == "https://alt.wavespeed.ai"
 
     # Bad overrides (HTTP, loopback, non-443 port) rejected before attaching credentials
     for bad_url in [
-        "http://api.jenca.ai",
+        "http://api.wavespeed.ai",
         "https://127.0.0.1/v1",
-        "https://api.jenca.ai:8443",
+        "https://api.wavespeed.ai:8443",
     ]:
-        bad_override = json.dumps({"providers": {"jenca": {"base_url": bad_url}}})
+        bad_override = json.dumps({"providers": {"wavespeed": {"base_url": bad_url}}})
         with pytest.raises(SecurityViolationError):
             load_video_providers_catalog(
                 cfg,
@@ -82,7 +95,6 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
     cat = load_video_providers_catalog(cfg)
     assert set(cat.providers) == {
         "blender_local",
-        "jenca",
         "fal",
         "wavespeed",
         "higgsfield",
@@ -105,7 +117,7 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
         BeatRoutingCandidate(
             beat_id="b_body1",
             request=VideoGenRequest(prompt="body 1", mode="t2v", duration_sec=5.0),
-            requested_provider="jenca",
+            requested_provider="wavespeed",
             scene_role="body",
         ),
         BeatRoutingCandidate(
@@ -129,13 +141,13 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
         BeatRoutingCandidate(
             beat_id="b_hero",
             request=VideoGenRequest(prompt="hero reveal", mode="t2v", duration_sec=5.0),
-            requested_provider="jenca",
+            requested_provider="fal",
             scene_role="hero",
         ),
         BeatRoutingCandidate(
             beat_id="b_overflow",
             request=VideoGenRequest(prompt="body 2 overflow", mode="t2v", duration_sec=5.0),
-            requested_provider="jenca",
+            requested_provider="wavespeed",
             scene_role="body",
         ),
     ]
@@ -155,7 +167,7 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
     # Priority order: hook (1), climax (2), hero (3) win the 3 AI slots
     assert by_id["b_hook"].assigned_provider == "higgsfield"
     assert by_id["b_climax"].assigned_provider == "wavespeed"
-    assert by_id["b_hero"].assigned_provider == "jenca"
+    assert by_id["b_hero"].assigned_provider == "fal"
     assert sum(1 for d in decisions if d.consumes_ai_quota) == 3
 
     # Remaining beats route to blender_local (0 cr)
@@ -165,10 +177,10 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
     # API test: quote-manifest with apply_routing_policy=True + POST /reconcile-unknown
     app = create_app(cfg)
     with TestClient(app) as client:
-        # Catalog lists all 6 providers
+        # Catalog lists all 5 active providers (Jenca pruned)
         cat_resp = client.get("/api/v1/video-providers/catalog")
         assert cat_resp.status_code == 200
-        assert cat_resp.json()["count"] == 6
+        assert cat_resp.json()["count"] == 5
 
         # Quote-manifest with 5 cloud beats & routing policy caps paid beats at 3
         qm = client.post(
@@ -180,7 +192,7 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
                 "beats": [
                     {
                         "beat_id": f"b{i}",
-                        "provider_id": "jenca",
+                        "provider_id": "wavespeed",
                         "is_hook": i == 0,
                         "scene_role": "hero" if i in {1, 2} else "body",
                         "request": {"prompt": f"shot {i}", "mode": "t2v", "duration_sec": 5.0},
@@ -205,7 +217,7 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
             json={
                 "step_id": f"vg:{res_id}",
                 "resolution": "release",
-                "evidence_ref": "fal-dashboard-empty-2026-12-13",
+                "evidence_ref": "fal-dashboard-empty-2026-12-14",
             },
         )
         assert rec.status_code == 200
@@ -234,6 +246,287 @@ def test_hybrid_cost_routing_policy_and_reconcile_unknown_route(tmp_path: Path) 
             },
         )
         assert rec404.status_code == 404
+
+
+def test_dec2026_dynamic_cheapest_router_arbitrage_clamping_health_and_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify Dec-2026 cost-per-second routing, odd durations, FLUX->I2V, RunPod warm & dedup."""
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-key")
+    monkeypatch.setenv("FAL_KEY", "fal-id:fal-sec")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf-id:hf-sec")
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp-key")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+    policy = cat.routing_policy.model_copy(update={"max_ai_beats_per_project": 10})
+
+    # 1. Default silent 5s, 5.3s (clamped to 5s!), and 8s T2V/I2V -> WaveSpeed Wan 2.2 ultra-fast
+    img_cond = [
+        ConditioningInput(
+            role="first_frame", ref="https://cdn.example.com/start.png", mime_type="image/png"
+        )
+    ]
+    decs_std = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="t2v_5s",
+                request=VideoGenRequest(prompt="5s t2v", mode="t2v", duration_sec=5.0),
+            ),
+            BeatRoutingCandidate(
+                beat_id="t2v_53s",
+                request=VideoGenRequest(prompt="5.3s clamp", mode="t2v", duration_sec=5.3),
+            ),
+            BeatRoutingCandidate(
+                beat_id="t2v_8s",
+                request=VideoGenRequest(prompt="8s t2v", mode="t2v", duration_sec=8.0),
+            ),
+            BeatRoutingCandidate(
+                beat_id="i2v_5s",
+                request=VideoGenRequest(
+                    prompt="5s i2v", mode="i2v", duration_sec=5.0, conditioning=img_cond
+                ),
+            ),
+        ],
+        policy=policy,
+        providers=cat.providers,
+    )
+    m_std = {d.beat_id: d for d in decs_std}
+    assert m_std["t2v_5s"].assigned_provider == "wavespeed"
+    assert m_std["t2v_5s"].model_id == "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast"
+    assert m_std["t2v_5s"].estimated_usd == Decimal("0.100000")
+    assert m_std["t2v_53s"].model_id == "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast"
+    assert m_std["t2v_53s"].billed_duration_sec == 5.0
+    assert m_std["t2v_53s"].estimated_usd == Decimal("0.100000")
+    assert m_std["t2v_8s"].model_id == "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast"
+    assert m_std["t2v_8s"].billed_duration_sec == 8.0
+    assert m_std["t2v_8s"].estimated_usd == Decimal("0.160000")
+    assert m_std["i2v_5s"].model_id == "wavespeed-ai/wan-2.2/i2v-720p-ultra-fast"
+
+    # 2. Odd durations (2s, 3s, 4s, 6s, 7s, 9s) I2V -> alibaba/wan-2.6/image-to-video-flash
+    odd_beats = [
+        BeatRoutingCandidate(
+            beat_id=f"odd_{d}s",
+            request=VideoGenRequest(
+                prompt=f"odd {d}s", mode="i2v", duration_sec=float(d), conditioning=img_cond
+            ),
+        )
+        for d in (2, 3, 4, 6, 7, 9)
+    ]
+    odd_decs = route_manifest_beats(odd_beats, policy=policy, providers=cat.providers)
+    for d, dec in zip((2, 3, 4, 6, 7, 9), odd_decs, strict=True):
+        assert dec.assigned_provider == "wavespeed"
+        assert dec.model_id == "alibaba/wan-2.6/image-to-video-flash"
+        assert dec.estimated_usd == (Decimal("0.025") * Decimal(d)).quantize(Decimal("0.000001"))
+
+    # 3. Odd duration T2V (3s, 6s, 9s) & hero_consistency=True -> FLUX Schnell Keyframe -> I2V!
+    kf_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="odd_t2v_3s",
+                request=VideoGenRequest(prompt="3s kinetic", mode="t2v", duration_sec=3.0),
+            ),
+            BeatRoutingCandidate(
+                beat_id="hero_5s",
+                request=VideoGenRequest(prompt="hero anchor", mode="t2v", duration_sec=5.0),
+                hero_consistency=True,
+            ),
+        ],
+        policy=policy,
+        providers=cat.providers,
+    )
+    m_kf = {d.beat_id: d for d in kf_decs}
+    assert m_kf["odd_t2v_3s"].assigned_provider == "wavespeed"
+    assert m_kf["odd_t2v_3s"].model_id == "alibaba/wan-2.6/image-to-video-flash"
+    assert m_kf["odd_t2v_3s"].effective_mode == "i2v"
+    assert m_kf["odd_t2v_3s"].keyframe_provider_id == "fal"
+    assert m_kf["odd_t2v_3s"].keyframe_model_id == "fal-ai/flux/schnell"
+    assert m_kf["odd_t2v_3s"].keyframe_cost_usd == Decimal("0.003")
+    assert m_kf["odd_t2v_3s"].keyframe_estimated_usd == Decimal("0.003")
+    assert m_kf["odd_t2v_3s"].estimated_usd == Decimal("0.078000")
+
+    assert m_kf["hero_5s"].keyframe_provider_id == "fal"
+    assert m_kf["hero_5s"].keyframe_model_id == "fal-ai/flux/schnell"
+    assert m_kf["hero_5s"].model_id == "wavespeed-ai/wan-2.2/i2v-720p-ultra-fast"
+    assert m_kf["hero_5s"].estimated_usd == Decimal("0.103000")
+
+    # 4. Fal-only T2V arbitrage: FLUX ($0.003) + Kling 2.5 Turbo ($0.21) < Kling 2.6 Pro ($0.35)
+    fal_only = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="fal_arb",
+                request=VideoGenRequest(prompt="fal arbitrage", mode="t2v", duration_sec=5.3),
+            )
+        ],
+        policy=policy,
+        providers=cat.providers,
+        configured_providers={"fal"},
+    )
+    assert fal_only[0].assigned_provider == "fal"
+    assert fal_only[0].model_id == "fal-ai/kling-video/v2.5-turbo/standard/image-to-video"
+    assert fal_only[0].keyframe_model_id == "fal-ai/flux/schnell"
+    assert fal_only[0].billed_duration_sec == 5.0
+    assert fal_only[0].estimated_usd == Decimal("0.213000")
+
+    # 5. Circuit breaker OPEN skips unhealthy WaveSpeed -> routes to next cheapest healthy provider
+    ws_ad = WavespeedVideoProvider(cat.providers["wavespeed"], cfg)
+    fal_ad = FalVideoProvider(cat.providers["fal"], cfg)
+    hf_ad = HiggsfieldVideoProvider(cat.providers["higgsfield"], cfg)
+    for _ in range(5):
+        ws_ad.circuit_breaker.record_failure()
+    assert ws_ad.circuit_breaker.state == "open"
+
+    cb_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="cb_failover",
+                request=VideoGenRequest(prompt="cb failover", mode="t2v", duration_sec=5.0),
+            )
+        ],
+        policy=policy,
+        providers=cat.providers,
+        adapters={"wavespeed": ws_ad, "fal": fal_ad, "higgsfield": hf_ad},
+    )
+    assert cb_decs[0].assigned_provider == "higgsfield"
+    assert cb_decs[0].estimated_usd == Decimal("0.125000")
+
+    # All cloud circuit breakers OPEN -> graceful fallback to blender_local
+    for ad in (fal_ad, hf_ad):
+        for _ in range(5):
+            ad.circuit_breaker.record_failure()
+    all_open_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="all_down",
+                request=VideoGenRequest(prompt="all down", mode="t2v", duration_sec=5.0),
+            )
+        ],
+        policy=policy,
+        providers=cat.providers,
+        adapters={"wavespeed": ws_ad, "fal": fal_ad, "higgsfield": hf_ad},
+    )
+    assert all_open_decs[0].assigned_provider == "blender_local"
+    assert all_open_decs[0].reason == "no_healthy_cloud_provider_routed_to_local"
+
+    # 6. RunPod L40S ($0.000525/s): cold single beat skipped, warm OR >=3 batch routes to RunPod!
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/l40s-ep"}
+    )
+    provs_with_rp = {**cat.providers, "runpod_comfy": rp_cfg}
+    rp_ad = RunpodComfyVideoProvider(rp_cfg, cfg)
+    assert rp_ad.is_configured()
+
+    valid_rp_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}
+    cold_rp = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="cold_1",
+                request=VideoGenRequest(
+                    prompt="cold single",
+                    mode="t2v",
+                    duration_sec=5.0,
+                    provider_params={"workflow": valid_rp_wf},
+                ),
+            )
+        ],
+        policy=policy,
+        providers=provs_with_rp,
+        runpod_warm=False,
+    )
+    assert cold_rp[0].assigned_provider == "wavespeed"  # cold RunPod gated out
+
+    warm_rp = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="warm_1",
+                request=VideoGenRequest(
+                    prompt="warm single",
+                    mode="t2v",
+                    duration_sec=5.0,
+                    provider_params={"workflow": valid_rp_wf},
+                ),
+            )
+        ],
+        policy=policy,
+        providers=provs_with_rp,
+        runpod_warm=True,
+    )
+    assert warm_rp[0].assigned_provider == "runpod_comfy"
+    assert warm_rp[0].model_id == "comfyui-wan22-l40s"
+
+    batched_rp = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id=f"batch_{i}",
+                request=VideoGenRequest(
+                    prompt=f"batch beat {i}",
+                    mode="t2v",
+                    duration_sec=5.0,
+                    provider_params={"workflow": valid_rp_wf},
+                ),
+            )
+            for i in range(3)
+        ],
+        policy=policy,
+        providers=provs_with_rp,
+        runpod_warm=False,
+    )
+    assert all(d.assigned_provider == "runpod_comfy" for d in batched_rp)
+
+    # 7. Manifest beat deduplication BEFORE counting against max_ai_beats_per_project!
+    uniq, dups = deduplicate_beat_cas_keys([("b1", "k1"), ("b2", "k1"), ("b3", "k2")])
+    assert uniq == ["b1", "b3"] and dups == {"b2": "b1"}
+
+    dedup_policy = cat.routing_policy.model_copy(update={"max_ai_beats_per_project": 2})
+    dup_req = VideoGenRequest(prompt="repeated  hero   shot", mode="t2v", duration_sec=5.0)
+    dup_req_ws = VideoGenRequest(prompt="repeated hero shot", mode="t2v", duration_sec=5.3)
+    dedup_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(beat_id="rep_1", request=dup_req, is_hook=True),
+            BeatRoutingCandidate(beat_id="rep_2", request=dup_req_ws),
+            BeatRoutingCandidate(beat_id="rep_3", request=dup_req),
+            BeatRoutingCandidate(
+                beat_id="uniq_2",
+                request=VideoGenRequest(prompt="second unique shot", mode="t2v", duration_sec=5.0),
+            ),
+            BeatRoutingCandidate(
+                beat_id="overflow_3",
+                request=VideoGenRequest(prompt="third unique shot", mode="t2v", duration_sec=5.0),
+            ),
+        ],
+        policy=dedup_policy,
+        providers=cat.providers,
+    )
+    m_dup = {d.beat_id: d for d in dedup_decs}
+    assert m_dup["rep_1"].consumes_ai_quota is True
+    assert m_dup["rep_2"].consumes_ai_quota is False
+    assert m_dup["rep_2"].deduplicated_of_beat_id == "rep_1"
+    assert m_dup["rep_2"].cas_key == m_dup["rep_1"].cas_key
+    assert m_dup["rep_3"].deduplicated_of_beat_id == "rep_1"
+    assert m_dup["uniq_2"].consumes_ai_quota is True  # won 2nd slot thanks to dedup!
+    assert m_dup["overflow_3"].assigned_provider == "blender_local"
+    assert sum(1 for d in dedup_decs if d.consumes_ai_quota) == 2
+
+    # 8. Legacy static default_cloud_provider mode (enable_dynamic_cost_routing=False)
+    static_policy = cat.routing_policy.model_copy(
+        update={"enable_dynamic_cost_routing": False, "default_cloud_provider": "fal"}
+    )
+    static_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="s_ok",
+                request=VideoGenRequest(prompt="static ok", mode="t2v", duration_sec=5.0),
+            ),
+            BeatRoutingCandidate(
+                beat_id="s_inelig",
+                request=VideoGenRequest(prompt="static v2v", mode="v2v", duration_sec=5.0),
+            ),
+        ],
+        policy=static_policy,
+        providers=cat.providers,
+    )
+    assert static_decs[0].assigned_provider == "fal"
+    assert static_decs[1].assigned_provider == "blender_local"
+    assert static_decs[1].reason == "implicit_default_ineligible_routed_to_local"
 
 
 def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
@@ -296,9 +589,9 @@ def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
                 "beats": [
                     {
                         "beat_id": "same_id",
-                        "provider_id": "jenca",
+                        "provider_id": "wavespeed",
                         "is_hook": i == 0,
-                        "request": {"prompt": f"shot {i}", "mode": "t2v", "duration_sec": 3.0},
+                        "request": {"prompt": f"shot {i}", "mode": "t2v", "duration_sec": 5.0},
                     }
                     for i in range(4)
                 ],
@@ -306,12 +599,12 @@ def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
         )
         assert r_dup.status_code == 200
         assigned = [b["provider_id"] for b in r_dup.json()["beats"]]
-        assert assigned.count("jenca") == 3
+        assert assigned.count("wavespeed") == 3
         assert assigned.count("blender_local") == 1
 
     # Routing rejects paid fallback_provider & honors custom priority_order
     bad_policy = cat.routing_policy.model_copy(
-        update={"max_ai_beats_per_project": 0, "fallback_provider": "jenca"}
+        update={"max_ai_beats_per_project": 0, "fallback_provider": "wavespeed"}
     )
     with pytest.raises(ValueError, match="free_local"):
         route_manifest_beats(
@@ -319,7 +612,7 @@ def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
                 BeatRoutingCandidate(
                     beat_id="b1",
                     request=VideoGenRequest(prompt="x", mode="t2v", duration_sec=5.0),
-                    requested_provider="jenca",
+                    requested_provider="wavespeed",
                 )
             ],
             policy=bad_policy,
@@ -337,13 +630,13 @@ def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
             BeatRoutingCandidate(
                 beat_id="hook_first",
                 request=VideoGenRequest(prompt="h", mode="t2v", duration_sec=5.0),
-                requested_provider="jenca",
+                requested_provider="wavespeed",
                 is_hook=True,
             ),
             BeatRoutingCandidate(
                 beat_id="hero_second",
                 request=VideoGenRequest(prompt="c", mode="t2v", duration_sec=5.0),
-                requested_provider="jenca",
+                requested_provider="wavespeed",
                 scene_role="hero",
             ),
         ],
@@ -351,7 +644,7 @@ def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
         providers=cat.providers,
     )
     custom_map = {d.beat_id: d for d in custom_decs}
-    assert custom_map["hero_second"].assigned_provider == "jenca"
+    assert custom_map["hero_second"].assigned_provider == "wavespeed"
     assert custom_map["hook_first"].assigned_provider == "blender_local"
 
     # Tiny-duration uncached paid beat still triggers video_budget_enabled=False 402 preflight
@@ -365,7 +658,7 @@ def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
                 "beats": [
                     {
                         "beat_id": "b_tiny",
-                        "provider_id": "jenca",
+                        "provider_id": "wavespeed",
                         "request": {"prompt": "tiny", "mode": "t2v", "duration_sec": 0.000001},
                     }
                 ],
@@ -376,11 +669,7 @@ def test_foreman_audit_hardening_quote_manifest_422_url_allowlist_and_model_id(
 
 @pytest.mark.asyncio
 async def test_goal1_cas_base_and_router_branch_coverage(tmp_path: Path) -> None:
-    """Cover newly added defensive branches in cas.py, base.py, and router_policy.py."""
-    from persiancraft.providers.video_gen.cas import compute_conditioning_digests
-    from persiancraft.providers.video_gen.models import VideoProviderModelPricing
-    from persiancraft.providers.video_gen.router_policy import _resolve_config_model_id
-
+    """Cover defensive branches in cas.py, base.py, and router_policy.py."""
     # 1. compute_conditioning_digests: https URL, HTTP string ref, size cap, missing, unverified
     small_f = tmp_path / "small.png"
     small_f.write_bytes(b"\x89PNG\r\n\x1a\n1234")
@@ -429,11 +718,11 @@ async def test_goal1_cas_base_and_router_branch_coverage(tmp_path: Path) -> None
     # 2. VideoCAS legacy .meta.json (ext only, no filename) & unsupported ext rejection
     cas = VideoContentAddressableStore(tmp_path / "cas_legacy")
     k_leg, _ = compute_video_cas_key(
-        provider="jenca",
-        model_id="m1",
-        req=VideoGenRequest(prompt="legacy meta", mode="t2v", duration_sec=2.0),
+        provider="wavespeed",
+        model_id="wavespeed-ai/wan-2.2/t2v-720p-ultra-fast",
+        req=VideoGenRequest(prompt="legacy meta", mode="t2v", duration_sec=5.0),
     )
-    leg_mp4 = cas.target_path(k_leg, ext="mp4")
+    leg_mp4 = cas._blob_path(k_leg, ext="mp4")
     leg_mp4.parent.mkdir(parents=True, exist_ok=True)
     leg_mp4.write_bytes(valid_mp4_bytes())
     cas.meta_path(k_leg).write_text(json.dumps({"ext": "mp4"}), encoding="utf-8")
@@ -446,11 +735,11 @@ async def test_goal1_cas_base_and_router_branch_coverage(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="Unsupported video CAS extension"):
         cas.put_file(k_leg, small_f, ext="avi")
 
-    # 3. BaseVideoGenAdapter._resolve_model_id & _resolve_config_model_id mode fallbacks
+    # 3. BaseVideoGenAdapter._resolve_model_id & resolve_config_model_id mode fallbacks
     cfg_s = isolated_settings(tmp_path / "base_cov")
     cat = load_video_providers_catalog(cfg_s)
-    j_cfg = cat.providers["jenca"]
-    no_def_cfg = j_cfg.model_copy(
+    ws_cfg = cat.providers["wavespeed"]
+    no_def_cfg = ws_cfg.model_copy(
         update={
             "default_model": "",
             "pricing": {
@@ -458,27 +747,28 @@ async def test_goal1_cas_base_and_router_branch_coverage(tmp_path: Path) -> None
                     usd_per_second=Decimal("0.05"), supported_modes=["i2v"]
                 )
             },
+            "extra": {},
         }
     )
-    j_no_def = JencaVideoProvider(no_def_cfg, cfg_s)
-    assert j_no_def._resolve_model_id(
+    ws_no_def = WavespeedVideoProvider(no_def_cfg, cfg_s)
+    assert ws_no_def._resolve_model_id(
         VideoGenRequest(prompt="p", mode="i2v", duration_sec=3.0)
     ) == "only-i2v"
     assert (
-        _resolve_config_model_id(
+        resolve_config_model_id(
             no_def_cfg, VideoGenRequest(prompt="p", mode="i2v", duration_sec=3.0)
         )
         == "only-i2v"
     )
-    empty_cfg = j_cfg.model_copy(update={"default_model": "", "pricing": {}})
+    empty_cfg = ws_cfg.model_copy(update={"default_model": "", "pricing": {}, "extra": {}})
     assert (
-        _resolve_config_model_id(
+        resolve_config_model_id(
             empty_cfg, VideoGenRequest(prompt="p", mode="t2v", duration_sec=3.0)
         )
         == "default"
     )
     assert (
-        JencaVideoProvider(empty_cfg, cfg_s)._resolve_model_id(
+        WavespeedVideoProvider(empty_cfg, cfg_s)._resolve_model_id(
             VideoGenRequest(prompt="p", mode="t2v", duration_sec=3.0)
         )
         == "default"
@@ -490,12 +780,222 @@ async def test_goal1_cas_base_and_router_branch_coverage(tmp_path: Path) -> None
 
     c_boom = httpx.AsyncClient(transport=httpx.MockTransport(_boom_transport))
     try:
-        j_boom = JencaVideoProvider(j_cfg, cfg_s, http_client=c_boom)
-        j_boom._allow_network_in_test = True
-        j_boom._timeout_profile = j_boom._timeout_profile.__class__(
+        ws_boom = WavespeedVideoProvider(ws_cfg, cfg_s, http_client=c_boom)
+        ws_boom._allow_network_in_test = True
+        ws_boom._timeout_profile = ws_boom._timeout_profile.__class__(
             retry_max_attempts=1, retry_base_s=0.001, retry_cap_s=0.002
         )
         with pytest.raises(RuntimeError):
-            await j_boom._request_control_plane("GET", "https://api.jenca.ai/v1/models")
+            await ws_boom._request_control_plane("GET", "https://api.wavespeed.ai/api/v3/models")
     finally:
         await c_boom.aclose()
+
+
+def test_r4a_b3_router_never_picks_runpod_without_valid_workflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """B3: Dynamic & static implicit routing never pick runpod_comfy without valid workflow."""
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-key")
+    monkeypatch.setenv("FAL_KEY", "fal-id:fal-sec")
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp-key")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+    policy = cat.routing_policy.model_copy(update={"max_ai_beats_per_project": 10})
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/l40s-ep"}
+    )
+    provs_with_rp = {**cat.providers, "runpod_comfy": rp_cfg}
+    valid_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}
+    bad_batch_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 4}}}
+
+    # Workflow-less warm beat MUST NOT route to runpod_comfy
+    warm_no_wf = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="warm_no_wf",
+                request=VideoGenRequest(prompt="no workflow warm", mode="t2v", duration_sec=5.0),
+            )
+        ],
+        policy=policy,
+        providers=provs_with_rp,
+        runpod_warm=True,
+    )
+    assert warm_no_wf[0].assigned_provider == "wavespeed"
+
+    # Workflow-less >=3 beat batch MUST NOT route to runpod_comfy
+    batch_no_wf = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id=f"batch_no_wf_{i}",
+                request=VideoGenRequest(prompt=f"no wf batch {i}", mode="t2v", duration_sec=5.0),
+            )
+            for i in range(3)
+        ],
+        policy=policy,
+        providers=provs_with_rp,
+        runpod_warm=False,
+    )
+    assert all(d.assigned_provider != "runpod_comfy" for d in batch_no_wf)
+
+    # Empty, non-dict, or multi-batch workflows MUST NOT route to runpod_comfy
+    for bad_params in ({"workflow": {}}, {"workflow": "invalid"}, {"workflow": bad_batch_wf}):
+        bad_decs = route_manifest_beats(
+            [
+                BeatRoutingCandidate(
+                    beat_id="bad_wf",
+                    request=VideoGenRequest(
+                        prompt="bad wf",
+                        mode="t2v",
+                        duration_sec=5.0,
+                        provider_params=bad_params,
+                    ),
+                )
+            ],
+            policy=policy,
+            providers=provs_with_rp,
+            runpod_warm=True,
+        )
+        assert bad_decs[0].assigned_provider == "wavespeed"
+
+    # Valid single-batch workflow WITH warm OR >=3 batch DOES route to runpod_comfy
+    warm_ok = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="warm_ok",
+                request=VideoGenRequest(
+                    prompt="valid wf warm",
+                    mode="t2v",
+                    duration_sec=5.0,
+                    provider_params={"workflow": valid_wf},
+                ),
+            )
+        ],
+        policy=policy,
+        providers=provs_with_rp,
+        runpod_warm=True,
+    )
+    assert warm_ok[0].assigned_provider == "runpod_comfy"
+
+    # Static implicit routing with default_cloud_provider="runpod_comfy" rejects workflow-less
+    static_rp_policy = policy.model_copy(
+        update={"enable_dynamic_cost_routing": False, "default_cloud_provider": "runpod_comfy"}
+    )
+    static_no_wf = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="static_no_wf",
+                request=VideoGenRequest(prompt="static no wf", mode="t2v", duration_sec=5.0),
+            )
+        ],
+        policy=static_rp_policy,
+        providers=provs_with_rp,
+    )
+    assert static_no_wf[0].assigned_provider == "blender_local"
+
+
+def test_r4a_m2_continuous_duration_uses_ceil_not_bankers_round() -> None:
+    """m2: Continuous wan-2.6 duration rounds UP with math.ceil (never shorter than beat)."""
+    wan26_pricing = VideoProviderModelPricing(
+        usd_per_second=Decimal("0.025"),
+        min_duration_sec=2.0,
+        max_duration_sec=15.0,
+        supported_modes=["i2v"],
+        supports_native_audio=True,
+    )
+    mid = "alibaba/wan-2.6/image-to-video-flash"
+    assert clamp_billed_duration_sec(4.5, wan26_pricing, model_id=mid) == (5.0, True)
+    assert clamp_billed_duration_sec(3.4, wan26_pricing, model_id=mid) == (4.0, True)
+    assert clamp_billed_duration_sec(2.5, wan26_pricing, model_id=mid) == (3.0, True)
+    assert clamp_billed_duration_sec(5.0, wan26_pricing, model_id=mid) == (5.0, True)
+    assert clamp_billed_duration_sec(2.0, wan26_pricing, model_id=mid) == (2.0, True)
+    assert clamp_billed_duration_sec(15.0, wan26_pricing, model_id=mid) == (15.0, True)
+
+
+def test_r4a_m4_dynamic_router_respects_explicit_model_id_when_provider_auto(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """m4: select_cheapest_qualifying_route honors explicit req.model_id when provider is auto."""
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-key")
+    monkeypatch.setenv("FAL_KEY", "fal-id:fal-sec")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf-id:hf-sec")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+    policy = cat.routing_policy.model_copy(update={"max_ai_beats_per_project": 10})
+
+    # Explicit Fal model with requested_provider=None -> picks Fal + exact model
+    fal_beat = BeatRoutingCandidate(
+        beat_id="exp_fal_model",
+        requested_provider=None,
+        request=VideoGenRequest(
+            prompt="explicit fal model",
+            mode="t2v",
+            model_id="fal-ai/kling-video/v2.6/pro/text-to-video",
+            duration_sec=5.0,
+        ),
+    )
+    opt_fal = select_cheapest_qualifying_route(
+        fal_beat, policy=policy, providers=cat.providers
+    )
+    assert opt_fal is not None
+    assert opt_fal.provider_id == "fal"
+    assert opt_fal.model_id == "fal-ai/kling-video/v2.6/pro/text-to-video"
+
+    # Explicit Higgsfield model with requested_provider="auto" -> picks Higgsfield + exact model
+    hf_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="exp_hf_model",
+                requested_provider="auto",
+                request=VideoGenRequest(
+                    prompt="explicit hf model",
+                    mode="t2v",
+                    model_id="higgsfield-dop-standard",
+                    duration_sec=5.0,
+                ),
+            )
+        ],
+        policy=policy,
+        providers=cat.providers,
+    )
+    assert hf_decs[0].assigned_provider == "higgsfield"
+    assert hf_decs[0].model_id == "higgsfield-dop-standard"
+
+    # Explicit I2V model requested on T2V beat -> uses keyframe arbitrage to satisfy requested model
+    arb_opt = select_cheapest_qualifying_route(
+        BeatRoutingCandidate(
+            beat_id="exp_wan26_arb",
+            requested_provider="auto",
+            request=VideoGenRequest(
+                prompt="explicit wan26 i2v",
+                mode="t2v",
+                model_id="alibaba/wan-2.6/image-to-video-flash",
+                duration_sec=5.0,
+            ),
+        ),
+        policy=policy,
+        providers=cat.providers,
+    )
+    assert arb_opt is not None
+    assert arb_opt.provider_id == "wavespeed"
+    assert arb_opt.model_id == "alibaba/wan-2.6/image-to-video-flash"
+    assert arb_opt.keyframe_provider_id is not None
+
+    # Unknown model_id with provider="auto" -> returns None & falls back to blender_local
+    unknown_decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="exp_unknown",
+                requested_provider="auto",
+                request=VideoGenRequest(
+                    prompt="nonexistent",
+                    mode="t2v",
+                    model_id="no-such-vendor/no-such-model",
+                    duration_sec=5.0,
+                ),
+            )
+        ],
+        policy=policy,
+        providers=cat.providers,
+    )
+    assert unknown_decs[0].assigned_provider == "blender_local"
+    assert unknown_decs[0].reason == "no_healthy_cloud_provider_routed_to_local"

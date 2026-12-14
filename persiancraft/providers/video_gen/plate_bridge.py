@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import functools
+import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -30,17 +32,21 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 
 from persiancraft.core.container import StudioContainer
+from persiancraft.core.domain import PluginKind
 from persiancraft.core.ledger import usd_to_canonical_credits
 from persiancraft.core.security import (
     SecurityViolationError,
+    redact_secrets,
     sanitize_exception_message,
+    validate_external_url,
 )
 from persiancraft.pipeline.media_qa import (
     rebind_receipt_artifact,
@@ -57,6 +63,7 @@ from persiancraft.providers.video_gen.cas import (
     build_video_cas_input_fingerprint,
     compute_conditioning_digests,
     compute_legacy_video_cas_key_v1,
+    compute_normalized_plate_key,
     compute_video_cas_key,
 )
 from persiancraft.providers.video_gen.config import (
@@ -86,13 +93,23 @@ from persiancraft.providers.video_gen.resilience import (
 )
 from persiancraft.providers.video_gen.router_policy import (
     BeatRoutingCandidate,
+    RoutedBeatDecision,
     _resolve_config_model_id,
     route_manifest_beats,
 )
 
 HEARTBEAT_INTERVAL_S: float = 60.0
 DEFAULT_POLL_TIMEOUT_S: float = 900.0
+_HTTPS_ONLY_PORTS: frozenset[int] = frozenset({443})
 _RETAINED_CLEANUP_TASKS: set[asyncio.Task[Any]] = set()
+
+
+class _UnexpectedBeatCancellationError(RuntimeError):
+    """Raised when a TaskGroup beat child is cancelled without outer task cancellation."""
+
+
+class _PrimaryBeatDependencyError(RuntimeError):
+    """Raised when a deduplicated beat wakes up after its primary beat failed."""
 _fcntl: Any
 try:
     import fcntl as _fcntl
@@ -279,6 +296,19 @@ def _build_shot_request(
         for item in conditioning_raw:
             if isinstance(item, Mapping):
                 conditioning.append(ConditioningInput.model_validate(item))
+    raw_image_path = shot.get("image_path")
+    if (
+        isinstance(raw_image_path, str)
+        and raw_image_path.strip()
+        and not any(c.role in {"first_frame", "reference_image"} for c in conditioning)
+    ):
+        conditioning.append(
+            ConditioningInput(
+                role="first_frame",
+                ref=raw_image_path.strip(),
+                mime_type="image/png",
+            )
+        )
     aspect = f"{width}:{height}"
     if (width, height) == (1080, 1920):
         aspect = "9:16"
@@ -825,6 +855,34 @@ async def _recover_staged_clip_to_cas(
     return cached, ("recovered_v1" if recovered_from_v1 else "recovered_v2")
 
 
+def _iter_committed_staged_receipts(
+    staging_dir: Path,
+    container: StudioContainer,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return `(cas_key, sidecar_meta)` pairs for staged `.meta.json` rows confirmed COMMITTED."""
+    if not staging_dir.is_dir():
+        return []
+    committed: list[tuple[str, dict[str, Any]]] = []
+    for sidecar in sorted(staging_dir.glob("*.meta.json")):
+        if sidecar.name.endswith(".tmp") or not sidecar.is_file():
+            continue
+        stem = sidecar.name[: -len(".meta.json")]
+        parts = stem.split(".")
+        if len(parts) != 2 or len(parts[0]) != 64:
+            continue
+        staged_cas_key = parts[0].strip().lower()
+        try:
+            loaded = json.loads(sidecar.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(loaded, dict):
+            continue
+        staged_res_id = str(loaded.get("reservation_id") or "").strip()
+        if staged_res_id and container.ledger.is_confirmed_committed(staged_res_id):
+            committed.append((staged_cas_key, loaded))
+    return committed
+
+
 async def _pre_recover_settled_staged_clips(
     candidates: list[BeatRoutingCandidate],
     *,
@@ -832,58 +890,570 @@ async def _pre_recover_settled_staged_clips(
     catalog: VideoProvidersCatalog,
     container: StudioContainer,
     loop: asyncio.AbstractEventLoop,
+    adapters: Mapping[str, BaseVideoGenAdapter] | None = None,
 ) -> None:
     """Promote settled paid staged clips into CAS BEFORE paid-slot routing runs."""
     if not staging_dir.is_dir():
         return
-    for cand in candidates:
-        target_id = (
-            cand.requested_provider or catalog.routing_policy.default_cloud_provider
-        ).strip()
-        cfg = catalog.providers.get(target_id)
-        if cfg is None or cfg.billing_mode != "paid_cloud":
-            continue
-        model_id = _resolve_config_model_id(cfg, cand.request)
-        paid_cas_key, eff_seed = compute_video_cas_key(
-            provider=target_id,
-            model_id=model_id,
-            req=cand.request,
-            conditioning_sha256s=cand.conditioning_sha256s,
-            workflow_hash=cand.workflow_hash,
+
+    committed_receipts = await loop.run_in_executor(
+        container.videogen_db_executor,
+        functools.partial(_iter_committed_staged_receipts, staging_dir, container),
+    )
+    receipts_by_beat: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    untagged_receipts: list[tuple[str, dict[str, Any]]] = []
+    for staged_key, meta in committed_receipts:
+        raw_bid = str(meta.get("beat_id") or "").strip()
+        if raw_bid:
+            receipts_by_beat.setdefault(raw_bid, []).append((staged_key, meta))
+        else:
+            untagged_receipts.append((staged_key, meta))
+
+    hint_by_idx: dict[int, RoutedBeatDecision] = {}
+    if candidates:
+        uncapped_policy = catalog.routing_policy.model_copy(
+            update={
+                "max_ai_beats_per_project": max(
+                    catalog.routing_policy.max_ai_beats_per_project,
+                    len(candidates),
+                )
+            }
         )
-        legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
-            cand.request,
-            v2_workflow_hash=cand.workflow_hash,
-        )
-        legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
-            provider=target_id,
-            model_id=model_id,
-            req=cand.request,
-            conditioning_sha256s=cand.conditioning_sha256s,
-            workflow_hash=legacy_wf_hash,
-        )
-        v2_inputs = build_video_cas_input_fingerprint(cand.request)
-        key_lock = container.video_cas.get_key_lock(paid_cas_key)
-        async with key_lock:
-            existing, _ = container.video_cas.lookup_or_migrate_v1(
-                paid_cas_key,
-                legacy_v1_key=legacy_v1_key,
-                expected_v2_inputs=v2_inputs,
+        with contextlib.suppress(ValueError):
+            hint_decisions = route_manifest_beats(
+                candidates,
+                policy=uncapped_policy,
+                providers=catalog.providers,
+                cas=None,
+                adapters=adapters,
             )
-            if existing is not None:
+            for idx, h_dec in enumerate(hint_decisions):
+                hint_by_idx[idx] = h_dec
+
+    valid_modes: dict[str, VideoGenMode] = {
+        "t2v": "t2v",
+        "i2v": "i2v",
+        "v2v": "v2v",
+        "flf2v": "flf2v",
+        "extend": "extend",
+    }
+    attempted_keys: set[str] = set()
+
+    def _append_unique_target(
+        targets_list: list[tuple[str, str, VideoGenMode]],
+        seen_set: set[tuple[str, str, VideoGenMode]],
+        pid: str,
+        mid: str,
+        mode: VideoGenMode,
+    ) -> None:
+        key_t = (pid, mid, mode)
+        if key_t not in seen_set:
+            seen_set.add(key_t)
+            targets_list.append(key_t)
+
+    for idx, cand in enumerate(candidates):
+        targets: list[tuple[str, str, VideoGenMode]] = []
+        seen_targets: set[tuple[str, str, VideoGenMode]] = set()
+
+        # 1. Dynamic / uncapped routed target (handles provider_id="auto" + Keyframe->I2V mode)
+        hint_dec = hint_by_idx.get(idx)
+        if hint_dec is not None:
+            h_cfg = catalog.providers.get(hint_dec.assigned_provider)
+            if h_cfg is not None and h_cfg.billing_mode == "paid_cloud":
+                _append_unique_target(
+                    targets,
+                    seen_targets,
+                    hint_dec.assigned_provider,
+                    hint_dec.model_id,
+                    hint_dec.effective_mode or cand.request.mode,
+                )
+
+        # 2. Explicit provider (or legacy default_cloud_provider when not "auto")
+        raw_req_prov = (cand.requested_provider or "").strip()
+        if raw_req_prov.lower() != "auto":
+            target_id = raw_req_prov or catalog.routing_policy.default_cloud_provider.strip()
+            cfg = catalog.providers.get(target_id)
+            if cfg is not None and cfg.billing_mode == "paid_cloud":
+                _append_unique_target(
+                    targets,
+                    seen_targets,
+                    target_id,
+                    _resolve_config_model_id(cfg, cand.request),
+                    cand.request.mode,
+                )
+
+        # 3. Committed staged `.meta.json` receipts (by beat_id or untagged), verified by CAS key
+        cand_receipts = [*receipts_by_beat.get(cand.beat_id, ()), *untagged_receipts]
+        for staged_key, meta in cand_receipts:
+            r_prov = str(meta.get("provider") or "").strip()
+            r_model = str(meta.get("model_id") or "").strip()
+            r_cfg = catalog.providers.get(r_prov)
+            if r_cfg is None or r_cfg.billing_mode != "paid_cloud" or not r_model:
                 continue
-            await _recover_staged_clip_to_cas(
-                staging_dir=staging_dir,
-                cas_key=paid_cas_key,
-                provider_id=target_id,
-                model_id=model_id,
-                effective_seed=eff_seed,
-                workflow_hash=cand.workflow_hash,
-                container=container,
-                loop=loop,
-                legacy_v1_key=legacy_v1_key,
-                expected_v2_inputs=v2_inputs,
+            raw_eff_mode = str(meta.get("effective_mode") or "").strip().lower()
+            candidate_modes: list[VideoGenMode] = []
+            mapped_mode = valid_modes.get(raw_eff_mode)
+            if mapped_mode is not None:
+                candidate_modes.append(mapped_mode)
+            else:
+                if meta.get("keyframe_provider_id"):
+                    candidate_modes.append("i2v")
+                if cand.request.mode not in candidate_modes:
+                    candidate_modes.append(cand.request.mode)
+                if cand.request.mode == "t2v" and "i2v" not in candidate_modes:
+                    candidate_modes.append("i2v")
+            for c_mode in candidate_modes:
+                c_req = (
+                    cand.request
+                    if c_mode == cand.request.mode
+                    else cand.request.model_copy(update={"mode": c_mode})
+                )
+                c_v2_key, _ = compute_video_cas_key(
+                    provider=r_prov,
+                    model_id=r_model,
+                    req=c_req,
+                    conditioning_sha256s=cand.conditioning_sha256s,
+                    workflow_hash=cand.workflow_hash,
+                )
+                c_legacy_wf = _derive_legacy_shot_workflow_hash_v1(
+                    c_req,
+                    v2_workflow_hash=cand.workflow_hash,
+                )
+                c_v1_key, _ = compute_legacy_video_cas_key_v1(
+                    provider=r_prov,
+                    model_id=r_model,
+                    req=c_req,
+                    conditioning_sha256s=cand.conditioning_sha256s,
+                    workflow_hash=c_legacy_wf,
+                )
+                if staged_key in {c_v2_key, c_v1_key}:
+                    _append_unique_target(targets, seen_targets, r_prov, r_model, c_mode)
+                    break
+
+        for target_id, model_id, eff_mode in targets:
+            eff_req = (
+                cand.request
+                if eff_mode == cand.request.mode
+                else cand.request.model_copy(update={"mode": eff_mode})
             )
+            paid_cas_key, eff_seed = compute_video_cas_key(
+                provider=target_id,
+                model_id=model_id,
+                req=eff_req,
+                conditioning_sha256s=cand.conditioning_sha256s,
+                workflow_hash=cand.workflow_hash,
+            )
+            if paid_cas_key in attempted_keys:
+                continue
+            attempted_keys.add(paid_cas_key)
+            legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
+                eff_req,
+                v2_workflow_hash=cand.workflow_hash,
+            )
+            legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+                provider=target_id,
+                model_id=model_id,
+                req=eff_req,
+                conditioning_sha256s=cand.conditioning_sha256s,
+                workflow_hash=legacy_wf_hash,
+            )
+            v2_inputs = build_video_cas_input_fingerprint(eff_req)
+            key_lock = container.video_cas.get_key_lock(paid_cas_key)
+            async with key_lock:
+                existing, _ = container.video_cas.lookup_or_migrate_v1(
+                    paid_cas_key,
+                    legacy_v1_key=legacy_v1_key,
+                    expected_v2_inputs=v2_inputs,
+                )
+                if existing is not None:
+                    continue
+                await _recover_staged_clip_to_cas(
+                    staging_dir=staging_dir,
+                    cas_key=paid_cas_key,
+                    provider_id=target_id,
+                    model_id=model_id,
+                    effective_seed=eff_seed,
+                    workflow_hash=cand.workflow_hash,
+                    container=container,
+                    loop=loop,
+                    legacy_v1_key=legacy_v1_key,
+                    expected_v2_inputs=v2_inputs,
+                )
+
+
+def _sha256_file_bytes(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _collect_video_adapters(container: StudioContainer) -> dict[str, BaseVideoGenAdapter]:
+    """Return registered `BaseVideoGenAdapter` instances keyed by provider ID."""
+    adapters: dict[str, BaseVideoGenAdapter] = {}
+    for manifest in container.registry.list_manifests(kind=PluginKind.MEDIA, enabled_only=False):
+        plugin = container.registry.get(manifest.id)
+        if isinstance(plugin, BaseVideoGenAdapter):
+            adapters[plugin.config.id] = plugin
+    return adapters
+
+
+def _estimate_keyframe_cost_usd(
+    kf_adapter: BaseVideoGenAdapter,
+    kf_model_id: str | None,
+    dec: RoutedBeatDecision,
+) -> Decimal:
+    """Estimate 1 MP FLUX Schnell keyframe USD cost from decision, rate card, or safe default."""
+    raw_dec_usd = dec.keyframe_cost_usd
+    if isinstance(raw_dec_usd, Decimal) and raw_dec_usd.is_finite() and raw_dec_usd > Decimal("0"):
+        return raw_dec_usd.quantize(Decimal("0.000001"))
+    if kf_model_id:
+        pricing = kf_adapter.config.pricing.get(kf_model_id)
+        if pricing is not None:
+            raw_usd = (pricing.usd_flat + pricing.usd_per_second) * pricing.fx_buffer
+            if raw_usd.is_finite() and raw_usd >= Decimal("0"):
+                return raw_usd.quantize(Decimal("0.000001"))
+    raw_extra = kf_adapter.config.extra.get("keyframe_cost_usd")
+    if raw_extra is not None:
+        try:
+            extra_dec = Decimal(str(raw_extra))
+            if extra_dec.is_finite() and extra_dec >= Decimal("0"):
+                return extra_dec.quantize(Decimal("0.000001"))
+        except InvalidOperation:
+            pass
+    return Decimal("0.003000")
+
+
+def _sanitize_persisted_url(raw_url: str | None) -> str:
+    """Strip userinfo, query parameters, and fragments and redact secrets before persistence."""
+    if not raw_url or not raw_url.strip():
+        return ""
+    parsed = urlparse(raw_url.strip())
+    scheme = (parsed.scheme or "https").lower()
+    host = parsed.hostname or ""
+    if not host:
+        return ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    port_part = ""
+    try:
+        if parsed.port is not None and parsed.port != 443:
+            port_part = f":{parsed.port}"
+    except ValueError:
+        port_part = ""
+    return redact_secrets(f"{scheme}://{host_fmt}{port_part}{parsed.path or ''}")
+
+
+def _parse_keyframe_output(
+    raw_result: Any,
+    *,
+    default_cost_usd: Decimal,
+    resolver: Callable[[str], Iterable[str]] | None = None,
+) -> tuple[str, Decimal]:
+    """Normalize provider `generate_keyframe()` output to `(image_url, keyframe_cost_usd)`."""
+    image_url = ""
+    raw_cost: Any = None
+    if isinstance(raw_result, str):
+        image_url = raw_result.strip()
+    elif isinstance(raw_result, tuple) and len(raw_result) >= 1:
+        image_url = str(raw_result[0] or "").strip()
+        if len(raw_result) >= 2:
+            raw_cost = raw_result[1]
+    elif isinstance(raw_result, Mapping):
+        image_url = str(
+            raw_result.get("image_url")
+            or raw_result.get("url")
+            or raw_result.get("image_path")
+            or ""
+        ).strip()
+        raw_cost = (
+            raw_result.get("actual_cost_usd")
+            if raw_result.get("actual_cost_usd") is not None
+            else raw_result.get("cost_usd")
+        )
+    else:
+        image_url = str(
+            getattr(raw_result, "image_url", None)
+            or getattr(raw_result, "url", None)
+            or getattr(raw_result, "image_path", None)
+            or ""
+        ).strip()
+        raw_cost = getattr(raw_result, "actual_cost_usd", None)
+        if raw_cost is None:
+            raw_cost = getattr(raw_result, "cost_usd", None)
+
+    if not image_url:
+        raise RuntimeError("Keyframe provider generate_keyframe() returned an empty image URL")
+
+    image_url = validate_external_url(
+        image_url,
+        resolver=resolver,
+        allowed_ports=_HTTPS_ONLY_PORTS,
+    )
+
+    cost_usd = default_cost_usd
+    if raw_cost is not None:
+        try:
+            parsed = Decimal(str(raw_cost))
+            if parsed.is_finite() and parsed >= Decimal("0"):
+                cost_usd = parsed.quantize(Decimal("0.000001"))
+        except InvalidOperation:
+            pass
+    return image_url, cost_usd
+
+
+async def _invoke_generate_keyframe(
+    kf_adapter: BaseVideoGenAdapter,
+    req: VideoGenRequest,
+    *,
+    kf_model_id: str | None,
+) -> Any:
+    """Invoke `kf_adapter.generate_keyframe(...)` matching its declared parameter signature."""
+    gen_fn = getattr(kf_adapter, "generate_keyframe", None)
+    if not callable(gen_fn):
+        raise RuntimeError(
+            f"Keyframe provider '{kf_adapter.config.id}' does not implement generate_keyframe()"
+        )
+    sig = inspect.signature(gen_fn)
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    pos_params = [
+        p
+        for p in params.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+
+    if pos_params and pos_params[0].name in {"req", "request"}:
+        kwargs: dict[str, Any] = {}
+        if kf_model_id and ("model_id" in params or has_var_kw):
+            kwargs["model_id"] = kf_model_id
+        res = gen_fn(req, **kwargs)
+    else:
+        candidate_kwargs: dict[str, Any] = {
+            "prompt": req.prompt,
+            "negative_prompt": req.negative_prompt,
+            "width": req.width,
+            "height": req.height,
+            "aspect_ratio": req.aspect_ratio,
+            "seed": req.seed,
+        }
+        if kf_model_id:
+            candidate_kwargs["model_id"] = kf_model_id
+        filtered = (
+            candidate_kwargs
+            if has_var_kw
+            else {k: v for k, v in candidate_kwargs.items() if k in params}
+        )
+        res = gen_fn(**filtered)
+    return await res if inspect.isawaitable(res) else res
+
+
+async def _normalize_and_publish_plate(
+    *,
+    raw_source_path: Path,
+    raw_container_hint: Literal["mp4", "webm", "matroska"] | None,
+    norm_raw_key: str,
+    beat_id: str,
+    subject_id: str,
+    provider_id: str,
+    routing_reason: str,
+    cas_hit: bool,
+    effective_seed: int,
+    fps: int,
+    width: int,
+    height: int,
+    n_frames: int,
+    duration_s: float,
+    out_dir: Path,
+    staging_dir: Path,
+    plate_mp4: Path,
+    anchors_json: Path,
+    qa_json: Path,
+    options: PlateBridgeOptions,
+    container: StudioContainer,
+    bulkheads: VideoGenBulkheads,
+    loop: asyncio.AbstractEventLoop,
+) -> tuple[dict[str, Any] | None, bool, bool, bool, bool]:
+    """Unified parameterized Rec. 709 plate normalizer, normalized CAS lookup & atomic publisher.
+
+    Handles both `run_qa=True` and `run_qa=False` in one path:
+    - Checks normalized Rec. 709 plate CAS BEFORE invoking FFmpeg or ffprobe.
+    - On normalized CAS hit: hardlinks via `cas.materialize_plate()` at ZERO FFmpeg CPU.
+    - On miss: normalizes, runs silent-plate QA when `run_qa=True`, caches into normalized CAS,
+      materializes hardlink, and publishes `(plate, anchors[, qa_receipt])` atomically.
+    """
+    norm_key = compute_normalized_plate_key(
+        norm_raw_key,
+        width=width,
+        height=height,
+        fps=fps,
+        frame_count=n_frames,
+        profile="bt709_tv",
+    )
+    run_qa = bool(options.run_qa)
+    tag = "qa_staged" if run_qa else "noqa_staged"
+    token = uuid.uuid4().hex
+    staged_mp4 = out_dir / f".{beat_id}.{token}.{tag}.mp4"
+    staged_anchors = out_dir / f".{beat_id}.{token}.{tag}_anchors.json"
+    staged_qa = out_dir / f".{beat_id}.{token}.{tag}.json"
+    staged_paths: tuple[Path, ...] = (
+        (staged_mp4, staged_anchors, staged_qa) if run_qa else (staged_mp4, staged_anchors)
+    )
+    norm_fut: asyncio.Future[Any] | None = None
+    qa_fut: asyncio.Future[dict[str, Any]] | None = None
+    qa_receipt: dict[str, Any] | None = None
+    normalized_cas_hit = False
+
+    telemetry_defaults: dict[str, Any] = {
+        "provider_id": provider_id,
+        "routing_reason": routing_reason,
+        "cas_hit": cas_hit,
+        "effective_seed": effective_seed,
+    }
+
+    try:
+        norm_lock = container.video_cas.get_key_lock(norm_key)
+        async with norm_lock:
+            cached_norm = await loop.run_in_executor(
+                None,
+                functools.partial(container.video_cas.lookup_normalized_plate, norm_key),
+            )
+            cached_plate_ok = (
+                cached_norm is not None
+                and cached_norm[0].is_file()
+                and (
+                    (not run_qa)
+                    or (
+                        isinstance(cached_norm[1], dict)
+                        and cached_norm[1].get("verdict") == "PASS"
+                    )
+                )
+            )
+            if cached_plate_ok and cached_norm is not None:
+                cached_plate, cached_receipt = cached_norm
+                normalized_cas_hit = True
+                await loop.run_in_executor(
+                    None,
+                    functools.partial(
+                        container.video_cas.materialize_plate,
+                        cached_plate,
+                        staged_mp4,
+                    ),
+                )
+                if run_qa:
+                    qa_receipt = rebind_receipt_artifact(cached_receipt, plate_mp4)
+            else:
+                norm_fut = loop.run_in_executor(
+                    None,
+                    functools.partial(
+                        normalize_video_plate,
+                        raw_source_path,
+                        staged_mp4,
+                        fps=fps,
+                        width=width,
+                        height=height,
+                        n_frames=n_frames,
+                        profile=options.profile,
+                        container_hint=raw_container_hint,
+                        ffmpeg_bin=options.ffmpeg_bin,
+                        ffprobe_bin=options.ffprobe_bin,
+                    ),
+                )
+                await asyncio.shield(norm_fut)
+
+                if run_qa:
+                    async with bulkheads.ffprobe:
+                        qa_fut = loop.run_in_executor(
+                            None,
+                            functools.partial(
+                                run_silent_plate_qa,
+                                staged_mp4,
+                                width=width,
+                                height=height,
+                                fps=float(fps),
+                                duration_s=duration_s,
+                                ffmpeg_bin=options.ffmpeg_bin,
+                                ffprobe_bin=options.ffprobe_bin,
+                            ),
+                        )
+                        staged_receipt = await asyncio.shield(qa_fut)
+                    if staged_receipt.get("verdict") != "PASS":
+                        raise RuntimeError(
+                            f"Silent-plate QA did not pass for '{beat_id}': "
+                            f"verdict={staged_receipt.get('verdict')} "
+                            f"failed_ids={staged_receipt.get('failed_ids')}"
+                        )
+                    norm_artifact = staged_receipt.get("artifact")
+                    norm_precomputed_sha = (
+                        str(norm_artifact.get("sha256"))
+                        if isinstance(norm_artifact, Mapping)
+                        and isinstance(norm_artifact.get("sha256"), str)
+                        else None
+                    )
+                    stored_plate = await loop.run_in_executor(
+                        None,
+                        functools.partial(
+                            container.video_cas.put_normalized_plate,
+                            norm_key,
+                            staged_mp4,
+                            staged_receipt,
+                            metadata={
+                                "raw_cas_key": norm_raw_key,
+                                "width": width,
+                                "height": height,
+                                "fps": fps,
+                                "frame_count": n_frames,
+                                "profile": "bt709_tv",
+                                "provider_id": provider_id,
+                            },
+                            precomputed_sha256=norm_precomputed_sha,
+                        ),
+                    )
+                    if stored_plate.is_file():
+                        await loop.run_in_executor(
+                            None,
+                            functools.partial(
+                                container.video_cas.materialize_plate,
+                                stored_plate,
+                                staged_mp4,
+                            ),
+                        )
+                    qa_receipt = rebind_receipt_artifact(staged_receipt, plate_mp4)
+
+        write_anchors_envelope(
+            staged_anchors,
+            subject_id=subject_id,
+            shot_id=beat_id,
+            fps=fps,
+            width=width,
+            height=height,
+            n_frames=n_frames,
+            telemetry_defaults=telemetry_defaults,
+        )
+        publish_pairs: list[tuple[Path, Path]] = [
+            (staged_mp4, plate_mp4),
+            (staged_anchors, anchors_json),
+        ]
+        remove_paths: tuple[Path, ...] = ()
+        if run_qa and qa_receipt is not None:
+            write_receipt(qa_receipt, staged_qa)
+            publish_pairs.append((staged_qa, qa_json))
+        else:
+            remove_paths = (qa_json,)
+
+        _publish_artifact_bundle(
+            publish_pairs,
+            lock_path=staging_dir / f"{beat_id}.publish.lock",
+            remove_paths=remove_paths,
+        )
+        return qa_receipt, True, True, bool(run_qa and qa_receipt is not None), normalized_cas_hit
+    finally:
+        pending_futs = [f for f in (norm_fut, qa_fut) if f is not None and not f.done()]
+        if pending_futs:
+            _spawn_retained_cleanup(_cleanup_staged_after_futures(pending_futs, staged_paths))
+        else:
+            for p in staged_paths:
+                p.unlink(missing_ok=True)
 
 
 async def materialize_shot_manifest_plates(
@@ -942,17 +1512,20 @@ async def materialize_shot_manifest_plates(
                 scene_role=str(shot.get("scene_role") or "body"),
                 conditioning_sha256s=cond_digests,
                 workflow_hash=wf_hash,
+                hero_consistency=bool(shot.get("hero_consistency", False)),
             )
         )
 
     loop = asyncio.get_running_loop()
     staging_dir = out_dir / ".videogen_staging"
+    video_adapters = _collect_video_adapters(container)
     await _pre_recover_settled_staged_clips(
         candidates,
         staging_dir=staging_dir,
         catalog=catalog,
         container=container,
         loop=loop,
+        adapters=video_adapters,
     )
 
     decisions = route_manifest_beats(
@@ -960,15 +1533,57 @@ async def materialize_shot_manifest_plates(
         policy=catalog.routing_policy,
         providers=catalog.providers,
         cas=container.video_cas,
+        adapters=video_adapters,
     )
+    dup_to_primary: dict[str, str] = {
+        dec.beat_id: dec.deduplicated_of_beat_id
+        for dec in decisions
+        if dec.deduplicated_of_beat_id
+    }
 
     container_bulkheads: VideoGenBulkheads | None = getattr(container, "video_bulkheads", None)
     bulkheads: VideoGenBulkheads = (
         container_bulkheads if container_bulkheads is not None else VideoGenBulkheads()
     )
-    results: list[dict[str, Any]] = []
 
-    for dec in decisions:
+    primary_ready_events: dict[str, asyncio.Event] = {
+        primary_id: asyncio.Event() for primary_id in set(dup_to_primary.values())
+    }
+    primary_outcomes: dict[str, BaseException | bool] = {}
+    ordered_results: list[dict[str, Any] | None] = [None] * len(decisions)
+    outer_task = asyncio.current_task()
+    any_beat_failed = False
+
+    async def _execute_beat(idx: int, dec: RoutedBeatDecision) -> None:
+        nonlocal any_beat_failed
+        is_primary = dec.beat_id in primary_ready_events
+        try:
+            await _execute_beat_inner(idx, dec, is_primary=is_primary)
+        except asyncio.CancelledError as cancel_exc:
+            if is_primary and dec.beat_id not in primary_outcomes:
+                primary_outcomes[dec.beat_id] = cancel_exc
+            if (outer_task is None or outer_task.cancelling() == 0) and not any_beat_failed:
+                any_beat_failed = True
+                raise _UnexpectedBeatCancellationError(
+                    f"Video plate beat '{dec.beat_id}' was unexpectedly cancelled"
+                ) from cancel_exc
+            raise
+        except BaseException as beat_exc:
+            if is_primary and dec.beat_id not in primary_outcomes:
+                primary_outcomes[dec.beat_id] = beat_exc
+            any_beat_failed = True
+            raise
+        finally:
+            if is_primary:
+                if dec.beat_id not in primary_outcomes:
+                    primary_outcomes[dec.beat_id] = RuntimeError(
+                        f"Primary beat '{dec.beat_id}' exited without populating Video CAS"
+                    )
+                primary_ready_events[dec.beat_id].set()
+
+    async def _execute_beat_inner(
+        idx: int, dec: RoutedBeatDecision, *, is_primary: bool
+    ) -> None:
         shot = shot_by_id[dec.beat_id]
         req = shot_requests[dec.beat_id]
         cond_digests = shot_cond_digests[dec.beat_id]
@@ -978,6 +1593,23 @@ async def materialize_shot_manifest_plates(
         plate_mp4 = out_dir / f"{dec.beat_id}.mp4"
         anchors_json = out_dir / f"{dec.beat_id}_anchors.json"
         qa_json = out_dir / f"{dec.beat_id}.qa.json"
+
+        # If this beat duplicates an identical cas_key primary beat, wait for primary acquisition
+        # so we reuse its populated CAS entry at 0 extra cloud calls & 0 extra credits.
+        primary_id = dup_to_primary.get(dec.beat_id)
+        if primary_id is not None:
+            await primary_ready_events[primary_id].wait()
+            primary_outcome = primary_outcomes.get(primary_id)
+            if primary_outcome is not True:
+                if isinstance(primary_outcome, BaseException):
+                    raise _PrimaryBeatDependencyError(
+                        f"Deduplicated beat '{dec.beat_id}' aborted because primary beat "
+                        f"'{primary_id}' failed: {sanitize_exception_message(primary_outcome)}"
+                    ) from primary_outcome
+                raise _PrimaryBeatDependencyError(
+                    f"Deduplicated beat '{dec.beat_id}' aborted because primary beat "
+                    f"'{primary_id}' did not populate Video CAS"
+                )
 
         adapter = container.registry.get(dec.assigned_provider)
         if not isinstance(adapter, BaseVideoGenAdapter):
@@ -991,41 +1623,62 @@ async def materialize_shot_manifest_plates(
             if dec.model_id and dec.model_id != "default"
             else adapter._resolve_model_id(req)
         )
-        effective_cas_key, eff_seed = compute_video_cas_key(
+        eff_mode: VideoGenMode = dec.effective_mode or req.mode
+        cas_req = req if eff_mode == req.mode else req.model_copy(update={"mode": eff_mode})
+        computed_cas_key, eff_seed = compute_video_cas_key(
             provider=adapter.config.id,
             model_id=resolved_model_id,
-            req=req,
+            req=cas_req,
             conditioning_sha256s=cond_digests,
             workflow_hash=wf_hash,
         )
-        submit_req = req.model_copy(
+        effective_cas_key = (
+            dec.cas_key
+            if (
+                dec.model_id
+                and resolved_model_id == dec.model_id
+                and len(dec.cas_key) == 64
+            )
+            else computed_cas_key
+        )
+        submit_req = cas_req.model_copy(
             update={
                 "model_id": resolved_model_id,
                 "seed": eff_seed,
             }
         )
 
+        kf_provider_id = dec.keyframe_provider_id
+        kf_model_id = dec.keyframe_model_id
+        has_existing_image = bool(str(shot.get("image_path") or "").strip()) or any(
+            c.role in {"first_frame", "reference_image"} for c in submit_req.conditioning
+        )
+        use_keyframe_arbitrage = bool(kf_provider_id) and not has_existing_image
+
         raw_source_path: Path | None = None
         raw_container_hint: Literal["mp4", "webm", "matroska"] | None = None
+        raw_source_from_cas = False
         cas_hit = False
         credits_spent = 0
         paid_cloud_used = False
         shot_status = "ready"
         shot_error: str | None = None
+        keyframe_cost_usd_out: Decimal | None = None
+        i2v_cost_usd_out: Decimal | None = None
 
         # 1. Zero-cost Video CAS lookup (bypasses CreditLedger & kill-switch completely)
         legacy_wf_hash = _derive_legacy_shot_workflow_hash_v1(
-            req,
+            cas_req,
             v2_workflow_hash=wf_hash,
         )
         legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
             provider=adapter.config.id,
             model_id=resolved_model_id,
-            req=req,
+            req=cas_req,
             conditioning_sha256s=cond_digests,
             workflow_hash=legacy_wf_hash,
         )
-        v2_inputs = build_video_cas_input_fingerprint(req)
+        v2_inputs = build_video_cas_input_fingerprint(cas_req)
         key_lock = container.video_cas.get_key_lock(effective_cas_key)
         async with key_lock:
             cached, cas_lookup_status = container.video_cas.lookup_or_migrate_v1(
@@ -1067,9 +1720,15 @@ async def materialize_shot_manifest_plates(
                     f"'{dec.beat_id}'; migrate verified metadata or explicitly set "
                     "allow_legacy_cas_regeneration=True before incurring paid generation"
                 )
+            if primary_id is not None and cached is None:
+                raise _PrimaryBeatDependencyError(
+                    f"Deduplicated beat '{dec.beat_id}' expected CAS entry '{effective_cas_key}' "
+                    f"populated by primary beat '{primary_id}', but Video CAS lookup missed"
+                )
             if cached is not None:
                 cas_hit = True
                 raw_source_path = cached
+                raw_source_from_cas = True
                 cached_meta = container.video_cas.read_metadata(effective_cas_key) or {}
                 raw_c = cached_meta.get("container")
                 if raw_c == "mp4":
@@ -1097,9 +1756,52 @@ async def materialize_shot_manifest_plates(
                     )
             else:
                 # 2. Pre-dispatch validation & L2 estimate BEFORE reserving credits (0 cr on reject)
-                adapter.validate_request(submit_req)
-                est = await adapter.estimate_l2(submit_req, live_estimate=False)
-                est_credits = max(1, est.estimated_credits)
+                kf_adapter: BaseVideoGenAdapter | None = None
+                kf_est_usd = Decimal("0")
+                if use_keyframe_arbitrage:
+                    raw_kf_adapter = container.registry.get(str(kf_provider_id))
+                    if not isinstance(raw_kf_adapter, BaseVideoGenAdapter) or not callable(
+                        getattr(raw_kf_adapter, "generate_keyframe", None)
+                    ):
+                        raise RuntimeError(
+                            f"Keyframe provider '{kf_provider_id}' is not a video_gen adapter "
+                            "supporting generate_keyframe()"
+                        )
+                    kf_adapter = raw_kf_adapter
+                    kf_est_usd = _estimate_keyframe_cost_usd(
+                        kf_adapter,
+                        str(kf_model_id) if kf_model_id else None,
+                        dec,
+                    )
+                    preflight_i2v_req = submit_req.model_copy(update={"mode": "i2v"})
+                    validate_fn: Any = adapter.validate_request
+                    val_kwargs: dict[str, Any] = {"has_pending_keyframe": True}
+                    if resolver is not None and "resolver" in inspect.signature(
+                        validate_fn
+                    ).parameters:
+                        val_kwargs["resolver"] = resolver
+                    validate_fn(preflight_i2v_req, **val_kwargs)
+                    est = await adapter.estimate_l2(
+                        preflight_i2v_req,
+                        live_estimate=False,
+                        has_pending_keyframe=True,
+                    )
+                    combined_est_usd = (kf_est_usd + est.estimated_usd).quantize(
+                        Decimal("0.000001")
+                    )
+                    est_credits = max(1, usd_to_canonical_credits(combined_est_usd))
+                else:
+                    validate_fn = adapter.validate_request
+                    if resolver is not None and "resolver" in inspect.signature(
+                        validate_fn
+                    ).parameters:
+                        plain_val_kwargs: dict[str, Any] = {"resolver": resolver}
+                        validate_fn(submit_req, **plain_val_kwargs)
+                    else:
+                        adapter.validate_request(submit_req)
+                    est = await adapter.estimate_l2(submit_req, live_estimate=False)
+                    est_credits = max(1, est.estimated_credits)
+
                 reserve_fut = loop.run_in_executor(
                     container.videogen_db_executor,
                     functools.partial(
@@ -1125,6 +1827,8 @@ async def materialize_shot_manifest_plates(
                 commit_fut: asyncio.Future[None] | None = None
                 dispatch_started = False
                 ledger_finalized = False
+                kf_actual_usd: Decimal | None = None
+                kf_image_url: str | None = None
                 dl_tmp = out_dir / f".{dec.beat_id}_{uuid.uuid4().hex}_raw.mp4"
                 durable_staged: Path | None = None
                 durable_staged_meta: Path | None = None
@@ -1152,26 +1856,78 @@ async def materialize_shot_manifest_plates(
                                 shared_client = container.http_client
                                 if getattr(adapter, "_http_client", None) is None:
                                     adapter.set_http_client(shared_client)
-                            # Run pre-dispatch preparation (e.g. local asset upload / credentials)
-                            # BEFORE dispatch_started so failures release credits cleanly.
-                            prepared_req = await adapter.prepare_submission(submit_req)
-                            # Atomically re-verify & claim RESERVED lease AFTER preparation,
-                            # immediately before starting paid provider work.
-                            claimed = await loop.run_in_executor(
-                                container.videogen_db_executor,
-                                functools.partial(
-                                    container.ledger.claim_reserved_dispatch,
-                                    reservation_id,
-                                ),
-                            )
-                            if not claimed:
-                                ledger_finalized = True
-                                raise RuntimeError(
-                                    f"Reservation '{reservation_id}' is no longer RESERVED after "
-                                    "preparation/bulkhead wait; aborting dispatch"
+                            if kf_adapter is not None:
+                                if getattr(kf_adapter, "_http_client", None) is None:
+                                    shared_client = container.http_client
+                                    if getattr(kf_adapter, "_http_client", None) is None:
+                                        kf_adapter.set_http_client(shared_client)
+                                # Keyframe generation is a paid cloud call: claim & mark
+                                # dispatch_started BEFORE calling generate_keyframe().
+                                claimed = await loop.run_in_executor(
+                                    container.videogen_db_executor,
+                                    functools.partial(
+                                        container.ledger.claim_reserved_dispatch,
+                                        reservation_id,
+                                    ),
                                 )
-                            dispatch_started = True
-                            submitted = await adapter.submit_job(prepared_req)
+                                if not claimed:
+                                    ledger_finalized = True
+                                    raise RuntimeError(
+                                        f"Reservation '{reservation_id}' is no longer RESERVED "
+                                        "before keyframe generation; aborting dispatch"
+                                    )
+                                dispatch_started = True
+                                raw_kf = await _invoke_generate_keyframe(
+                                    kf_adapter,
+                                    submit_req,
+                                    kf_model_id=str(kf_model_id) if kf_model_id else None,
+                                )
+                                kf_image_url, kf_actual_usd = await loop.run_in_executor(
+                                    None,
+                                    functools.partial(
+                                        _parse_keyframe_output,
+                                        raw_kf,
+                                        default_cost_usd=kf_est_usd,
+                                        resolver=resolver,
+                                    ),
+                                )
+                                i2v_req = submit_req.model_copy(
+                                    update={
+                                        "mode": "i2v",
+                                        "conditioning": [
+                                            *submit_req.conditioning,
+                                            ConditioningInput(
+                                                role="first_frame",
+                                                ref=kf_image_url,
+                                                mime_type="image/png",
+                                            ),
+                                        ],
+                                    }
+                                )
+                                prepared_req = await adapter.prepare_submission(i2v_req)
+                                submitted = await adapter.submit_job(prepared_req)
+                            else:
+                                # Run pre-dispatch preparation (e.g. local asset upload/creds)
+                                # BEFORE dispatch_started so failures release credits cleanly.
+                                prepared_req = await adapter.prepare_submission(submit_req)
+                                # Atomically re-verify & claim RESERVED lease AFTER preparation,
+                                # immediately before starting paid provider work.
+                                claimed = await loop.run_in_executor(
+                                    container.videogen_db_executor,
+                                    functools.partial(
+                                        container.ledger.claim_reserved_dispatch,
+                                        reservation_id,
+                                    ),
+                                )
+                                if not claimed:
+                                    ledger_finalized = True
+                                    raise RuntimeError(
+                                        f"Reservation '{reservation_id}' is no longer RESERVED "
+                                        "after preparation/bulkhead wait; aborting dispatch"
+                                    )
+                                dispatch_started = True
+                                submitted = await adapter.submit_job(prepared_req)
+
                         await loop.run_in_executor(
                             container.videogen_db_executor,
                             functools.partial(
@@ -1191,12 +1947,25 @@ async def materialize_shot_manifest_plates(
                             heartbeat_interval_s=options.heartbeat_interval_s,
                         )
 
-                        reported_credits: int | None = (
-                            usd_to_canonical_credits(poll_res.actual_cost_usd)
-                            if poll_res.actual_cost_usd is not None
-                            and poll_res.actual_cost_usd > Decimal("0")
-                            else None
-                        )
+                        def _combined_reported_credits(
+                            p_res: PollResult | None,
+                            kf_usd_val: Decimal | None,
+                        ) -> int | None:
+                            total_rep = Decimal("0")
+                            has_any = False
+                            if kf_usd_val is not None and kf_usd_val > Decimal("0"):
+                                total_rep += kf_usd_val
+                                has_any = True
+                            if (
+                                p_res is not None
+                                and p_res.actual_cost_usd is not None
+                                and p_res.actual_cost_usd > Decimal("0")
+                            ):
+                                total_rep += p_res.actual_cost_usd
+                                has_any = True
+                            return usd_to_canonical_credits(total_rep) if has_any else None
+
+                        reported_credits = _combined_reported_credits(poll_res, kf_actual_usd)
 
                         if poll_res.status != "succeeded":
                             reason_str = (
@@ -1317,16 +2086,32 @@ async def materialize_shot_manifest_plates(
                         ext_map = {"mp4": "mp4", "webm": "webm", "matroska": "mkv"}
                         cas_ext = ext_map.get(dl_container, "mp4")
 
-                        actual_usd: Decimal | None = poll_res.actual_cost_usd
-                        actual_credits = (
-                            usd_to_canonical_credits(actual_usd)
-                            if actual_usd is not None
-                            else est_credits
-                        )
+                        if kf_actual_usd is not None:
+                            i2v_actual_usd = (
+                                poll_res.actual_cost_usd
+                                if poll_res.actual_cost_usd is not None
+                                else est.estimated_usd
+                            )
+                            combined_actual_usd = (kf_actual_usd + i2v_actual_usd).quantize(
+                                Decimal("0.000001")
+                            )
+                            actual_credits = max(1, usd_to_canonical_credits(combined_actual_usd))
+                            keyframe_cost_usd_out = kf_actual_usd
+                            i2v_cost_usd_out = i2v_actual_usd
+                        else:
+                            actual_usd: Decimal | None = poll_res.actual_cost_usd
+                            actual_credits = (
+                                usd_to_canonical_credits(actual_usd)
+                                if actual_usd is not None
+                                else est_credits
+                            )
+
                         cas_metadata: dict[str, Any] = {
                             "cas_key_version": 2,
+                            "beat_id": dec.beat_id,
                             "provider": adapter.config.id,
                             "model_id": resolved_model_id,
+                            "effective_mode": eff_mode,
                             "billing_mode": "paid_cloud",
                             "remote_job_id": submitted.remote_job_id,
                             "reservation_id": reservation_id,
@@ -1336,6 +2121,15 @@ async def materialize_shot_manifest_plates(
                             "container": dl_container,
                             **v2_inputs,
                         }
+                        if kf_actual_usd is not None:
+                            cas_metadata["keyframe_provider_id"] = str(kf_provider_id)
+                            cas_metadata["keyframe_model_id"] = (
+                                str(kf_model_id) if kf_model_id else ""
+                            )
+                            cas_metadata["keyframe_url"] = _sanitize_persisted_url(kf_image_url)
+                            cas_metadata["keyframe_cost_usd"] = str(kf_actual_usd)
+                            cas_metadata["i2v_cost_usd"] = str(i2v_cost_usd_out)
+
                         # Preserve verified download + CAS metadata sidecar in UUID-safe staging
                         # BEFORE commit so CAS publish failures recover provenance at 0 submits.
                         staging_dir.mkdir(parents=True, exist_ok=True)
@@ -1362,12 +2156,15 @@ async def materialize_shot_manifest_plates(
                         await asyncio.shield(commit_fut)
                         ledger_finalized = True
 
+                        dl_sha256 = dl_info.get("sha256")
                         raw_source_path = container.video_cas.put_file(
                             effective_cas_key,
                             durable_staged,
                             ext=cas_ext,
                             metadata=cas_metadata,
+                            precomputed_sha256=dl_sha256 if isinstance(dl_sha256, str) else None,
                         )
+                        raw_source_from_cas = True
                         durable_staged.unlink(missing_ok=True)
                         durable_staged_meta.unlink(missing_ok=True)
                         credits_spent = actual_credits
@@ -1388,13 +2185,19 @@ async def materialize_shot_manifest_plates(
                                 f"{type(exc).__name__}: {sanitize_exception_message(exc)[:160]}"
                             )
                             rem_id = submitted.remote_job_id if submitted else None
-                            rep_cr = (
-                                usd_to_canonical_credits(poll_res.actual_cost_usd)
-                                if poll_res is not None
+                            rep_total = Decimal("0")
+                            has_rep = False
+                            if kf_actual_usd is not None and kf_actual_usd > Decimal("0"):
+                                rep_total += kf_actual_usd
+                                has_rep = True
+                            if (
+                                poll_res is not None
                                 and poll_res.actual_cost_usd is not None
                                 and poll_res.actual_cost_usd > Decimal("0")
-                                else None
-                            )
+                            ):
+                                rep_total += poll_res.actual_cost_usd
+                                has_rep = True
+                            rep_cr = usd_to_canonical_credits(rep_total) if has_rep else None
                             if commit_fut is not None:
                                 # Keep durable_staged on disk (gated on COMMITTED in recovery)
                                 # and let a retained task await commit_fut before UNKNOWN_OUTCOME.
@@ -1424,6 +2227,17 @@ async def materialize_shot_manifest_plates(
                     finally:
                         dl_tmp.unlink(missing_ok=True)
 
+        # Wake any deduplicated sibling beats sharing this primary's CAS key immediately after
+        # raw clip CAS population completes.
+        if is_primary:
+            if raw_source_from_cas:
+                primary_outcomes[dec.beat_id] = True
+            else:
+                primary_outcomes[dec.beat_id] = RuntimeError(
+                    f"Primary beat '{dec.beat_id}' did not populate Video CAS"
+                )
+            primary_ready_events[dec.beat_id].set()
+
         # Persist YouTube synthetic-media disclosure while preserving C2PA / EU AI Act flags
         if paid_cloud_used:
             await loop.run_in_executor(
@@ -1434,183 +2248,127 @@ async def materialize_shot_manifest_plates(
                 ),
             )
 
-        # 3. Rec. 709 silent-plate normalization (staged when run_qa=True so failed QA
-        # never clobbers a previously passing plate on disk).
+        # 3. Unified Rec. 709 silent-plate normalization + Normalized Plate CAS + atomic publish.
         qa_receipt: dict[str, Any] | None = None
         plate_written = False
         anchors_written = False
         qa_written = False
+        normalized_cas_hit = False
         if raw_source_path is not None and raw_source_path.is_file():
-            if options.run_qa:
-                staged_mp4 = out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.qa_staged.mp4"
-                staged_anchors = (
-                    out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.qa_staged_anchors.json"
-                )
-                staged_qa = out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.qa_staged.json"
-                norm_fut: asyncio.Future[Any] | None = None
-                qa_fut: asyncio.Future[dict[str, Any]] | None = None
-                try:
-                    norm_fut = loop.run_in_executor(
-                        None,
-                        functools.partial(
-                            normalize_video_plate,
-                            raw_source_path,
-                            staged_mp4,
-                            fps=fps,
-                            width=width,
-                            height=height,
-                            n_frames=n_frames,
-                            profile=options.profile,
-                            container_hint=raw_container_hint,
-                            ffmpeg_bin=options.ffmpeg_bin,
-                            ffprobe_bin=options.ffprobe_bin,
-                        ),
-                    )
-                    await asyncio.shield(norm_fut)
-                    write_anchors_envelope(
-                        staged_anchors,
-                        subject_id=subject_id,
-                        shot_id=dec.beat_id,
-                        fps=fps,
-                        width=width,
-                        height=height,
-                        n_frames=n_frames,
-                        telemetry_defaults={
-                            "provider_id": dec.assigned_provider,
-                            "routing_reason": dec.reason,
-                            "cas_hit": cas_hit,
-                            "effective_seed": eff_seed,
-                        },
-                    )
-                    async with bulkheads.ffprobe:
-                        qa_fut = loop.run_in_executor(
-                            None,
-                            functools.partial(
-                                run_silent_plate_qa,
-                                staged_mp4,
-                                width=width,
-                                height=height,
-                                fps=float(fps),
-                                duration_s=duration_s,
-                                ffmpeg_bin=options.ffmpeg_bin,
-                                ffprobe_bin=options.ffprobe_bin,
-                            ),
-                        )
-                        staged_receipt = await asyncio.shield(qa_fut)
-                    if staged_receipt.get("verdict") != "PASS":
-                        raise RuntimeError(
-                            f"Silent-plate QA did not pass for '{dec.beat_id}': "
-                            f"verdict={staged_receipt.get('verdict')} "
-                            f"failed_ids={staged_receipt.get('failed_ids')}"
-                        )
-                    # Stage rebound receipt BEFORE touching any final file, then publish
-                    # (plate, anchors, receipt) atomically with backup/rollback protection.
-                    qa_receipt = rebind_receipt_artifact(staged_receipt, plate_mp4)
-                    write_receipt(qa_receipt, staged_qa)
-                    _publish_artifact_bundle(
-                        [
-                            (staged_mp4, plate_mp4),
-                            (staged_anchors, anchors_json),
-                            (staged_qa, qa_json),
-                        ],
-                        lock_path=staging_dir / f"{dec.beat_id}.publish.lock",
-                    )
-                    plate_written = True
-                    anchors_written = True
-                    qa_written = True
-                finally:
-                    pending_futs = [f for f in (norm_fut, qa_fut) if f is not None and not f.done()]
-                    if pending_futs:
-                        _spawn_retained_cleanup(
-                            _cleanup_staged_after_futures(
-                                pending_futs,
-                                (staged_mp4, staged_anchors, staged_qa),
-                            )
-                        )
-                    else:
-                        staged_mp4.unlink(missing_ok=True)
-                        staged_anchors.unlink(missing_ok=True)
-                        staged_qa.unlink(missing_ok=True)
+            if raw_source_from_cas:
+                norm_raw_key = effective_cas_key
             else:
-                staged_mp4 = out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.noqa_staged.mp4"
-                staged_anchors = (
-                    out_dir / f".{dec.beat_id}.{uuid.uuid4().hex}.noqa_staged_anchors.json"
+                local_sha = await loop.run_in_executor(
+                    None, functools.partial(_sha256_file_bytes, raw_source_path)
                 )
-                noqa_norm_fut: asyncio.Future[Any] | None = None
-                try:
-                    noqa_norm_fut = loop.run_in_executor(
-                        None,
-                        functools.partial(
-                            normalize_video_plate,
-                            raw_source_path,
-                            staged_mp4,
-                            fps=fps,
-                            width=width,
-                            height=height,
-                            n_frames=n_frames,
-                            profile=options.profile,
-                            container_hint=raw_container_hint,
-                            ffmpeg_bin=options.ffmpeg_bin,
-                            ffprobe_bin=options.ffprobe_bin,
-                        ),
-                    )
-                    await asyncio.shield(noqa_norm_fut)
-                    write_anchors_envelope(
-                        staged_anchors,
-                        subject_id=subject_id,
-                        shot_id=dec.beat_id,
-                        fps=fps,
-                        width=width,
-                        height=height,
-                        n_frames=n_frames,
-                        telemetry_defaults={
-                            "provider_id": dec.assigned_provider,
-                            "routing_reason": dec.reason,
-                            "cas_hit": cas_hit,
-                            "effective_seed": eff_seed,
-                        },
-                    )
-                    _publish_artifact_bundle(
-                        [
-                            (staged_mp4, plate_mp4),
-                            (staged_anchors, anchors_json),
-                        ],
-                        lock_path=staging_dir / f"{dec.beat_id}.publish.lock",
-                        remove_paths=(qa_json,),
-                    )
-                    plate_written = True
-                    anchors_written = True
-                finally:
-                    if noqa_norm_fut is not None and not noqa_norm_fut.done():
-                        _spawn_retained_cleanup(
-                            _cleanup_staged_after_futures(
-                                [noqa_norm_fut],
-                                (staged_mp4, staged_anchors),
-                            )
-                        )
-                    else:
-                        staged_mp4.unlink(missing_ok=True)
-                        staged_anchors.unlink(missing_ok=True)
+                norm_raw_key = hashlib.sha256(
+                    f"{effective_cas_key}:{local_sha}".encode()
+                ).hexdigest()
+            (
+                qa_receipt,
+                plate_written,
+                anchors_written,
+                qa_written,
+                normalized_cas_hit,
+            ) = await _normalize_and_publish_plate(
+                raw_source_path=raw_source_path,
+                raw_container_hint=raw_container_hint,
+                norm_raw_key=norm_raw_key,
+                beat_id=dec.beat_id,
+                subject_id=subject_id,
+                provider_id=dec.assigned_provider,
+                routing_reason=dec.reason,
+                cas_hit=cas_hit,
+                effective_seed=eff_seed,
+                fps=fps,
+                width=width,
+                height=height,
+                n_frames=n_frames,
+                duration_s=duration_s,
+                out_dir=out_dir,
+                staging_dir=staging_dir,
+                plate_mp4=plate_mp4,
+                anchors_json=anchors_json,
+                qa_json=qa_json,
+                options=options,
+                container=container,
+                bulkheads=bulkheads,
+                loop=loop,
+            )
 
-        results.append(
-            {
-                "shot_id": dec.beat_id,
-                "status": shot_status,
-                **({"error": shot_error} if shot_error else {}),
-                "provider_id": dec.assigned_provider,
-                "model_id": resolved_model_id,
-                "routing_reason": dec.reason,
-                "cas_key": effective_cas_key,
-                "cas_hit": cas_hit,
-                "effective_seed": eff_seed,
-                "credits_spent": credits_spent,
-                "plate_mp4": str(plate_mp4) if plate_written else None,
-                "anchors_json": str(anchors_json) if anchors_written else None,
-                "qa_receipt": str(qa_json) if qa_written else None,
-                "qa_verdict": qa_receipt.get("verdict") if qa_receipt else None,
-            }
+        shot_out: dict[str, Any] = {
+            "shot_id": dec.beat_id,
+            "status": shot_status,
+            **({"error": shot_error} if shot_error else {}),
+            "provider_id": dec.assigned_provider,
+            "model_id": resolved_model_id,
+            "routing_reason": dec.reason,
+            "cas_key": effective_cas_key,
+            "cas_hit": cas_hit,
+            "normalized_cas_hit": normalized_cas_hit,
+            "effective_seed": eff_seed,
+            "credits_spent": credits_spent,
+            "plate_mp4": str(plate_mp4) if plate_written else None,
+            "anchors_json": str(anchors_json) if anchors_written else None,
+            "qa_receipt": str(qa_json) if qa_written else None,
+            "qa_verdict": qa_receipt.get("verdict") if qa_receipt else None,
+        }
+        if keyframe_cost_usd_out is not None:
+            shot_out["keyframe_provider_id"] = str(kf_provider_id)
+            shot_out["keyframe_model_id"] = str(kf_model_id) if kf_model_id else None
+            shot_out["keyframe_cost_usd"] = str(keyframe_cost_usd_out)
+            shot_out["i2v_cost_usd"] = str(i2v_cost_usd_out)
+        ordered_results[idx] = shot_out
+
+    def _on_primary_task_done(task: asyncio.Task[None], *, bid: str) -> None:
+        if bid not in primary_outcomes:
+            if task.cancelled():
+                primary_outcomes[bid] = asyncio.CancelledError(
+                    f"Primary beat '{bid}' was cancelled before populating Video CAS"
+                )
+            else:
+                t_exc = task.exception()
+                primary_outcomes[bid] = (
+                    t_exc
+                    if t_exc is not None
+                    else RuntimeError(
+                        f"Primary beat '{bid}' exited without populating Video CAS"
+                    )
+                )
+        primary_ready_events[bid].set()
+
+    try:
+        async with asyncio.TaskGroup() as tg:
+            for idx, dec in enumerate(decisions):
+                beat_task = tg.create_task(_execute_beat(idx, dec))
+                if dec.beat_id in primary_ready_events:
+                    beat_task.add_done_callback(
+                        functools.partial(_on_primary_task_done, bid=dec.beat_id)
+                    )
+    except ExceptionGroup as eg:
+        flat_excs: list[BaseException] = []
+        stack: list[BaseException] = list(reversed(eg.exceptions))
+        while stack:
+            item = stack.pop()
+            if isinstance(item, BaseExceptionGroup) and item.exceptions:
+                stack.extend(reversed(item.exceptions))
+            else:
+                flat_excs.append(item)
+        primary_excs = [e for e in flat_excs if not isinstance(e, _PrimaryBeatDependencyError)]
+        chosen_exc = primary_excs[0] if primary_excs else flat_excs[0]
+        raise chosen_exc from None
+
+    results: list[dict[str, Any]] = []
+    missing_beats: list[str] = []
+    for dec, res in zip(decisions, ordered_results, strict=True):
+        if res is None:
+            missing_beats.append(dec.beat_id)
+        else:
+            results.append(res)
+    if missing_beats or len(results) != len(decisions):
+        raise RuntimeError(
+            f"Video plate materialization incomplete; dropped or cancelled beats: {missing_beats}"
         )
-
     return {
         "project_id": options.project_id,
         "subject_id": subject_id,

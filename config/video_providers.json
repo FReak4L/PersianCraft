@@ -4,7 +4,10 @@
     "max_ai_beats_per_project": 3,
     "fallback_provider": "blender_local",
     "priority_order": ["is_hook", "hero_or_climax", "explicit"],
-    "default_cloud_provider": "fal"
+    "default_cloud_provider": "wavespeed",
+    "enable_dynamic_cost_routing": true,
+    "enable_keyframe_i2v_arbitrage": true,
+    "runpod_warm_batch_min_beats": 3
   },
   "providers": {
     "blender_local": {
@@ -28,11 +31,12 @@
           "fx_buffer": "1.0",
           "min_duration_sec": 0.5,
           "max_duration_sec": 60.0,
+          "duration_buckets_sec": [],
           "supported_modes": ["t2v", "i2v", "v2v"],
           "supports_native_audio": false
         }
       },
-      "pricing_updated_at": "2026-12-13",
+      "pricing_updated_at": "2026-12-14",
       "retention_ttl_s": null,
       "rate_limit_requests": 120,
       "rate_limit_window_s": 60.0,
@@ -43,43 +47,64 @@
         "blender_bin": "blender"
       }
     },
-    "jenca": {
-      "id": "jenca",
-      "name": "Jenca Cloud Video-Gen",
-      "adapter_module": "persiancraft.providers.video_gen.providers.jenca",
-      "adapter_class": "JencaVideoProvider",
+    "wavespeed": {
+      "id": "wavespeed",
+      "name": "Wavespeed.ai Video-Gen",
+      "adapter_module": "persiancraft.providers.video_gen.providers.wavespeed",
+      "adapter_class": "WavespeedVideoProvider",
       "billing_mode": "paid_cloud",
-      "api_key_env": "JENCA_API_KEY",
+      "api_key_env": "WAVESPEED_API_KEY",
       "default_enabled": false,
       "default_priority": 70,
-      "base_url": "https://api.jenca.ai",
-      "base_url_allowlist": ["api.jenca.ai"],
-      "default_model": "jenca-kling-v2-std",
-      "supported_modes": ["t2v", "i2v", "v2v"],
-      "supports_native_audio": false,
+      "base_url": "https://api.wavespeed.ai",
+      "base_url_allowlist": ["api.wavespeed.ai"],
+      "default_model": "wavespeed-ai/wan-2.2/i2v-720p-ultra-fast",
+      "supported_modes": ["t2v", "i2v"],
+      "supports_native_audio": true,
       "pricing": {
-        "jenca-kling-v2-std": {
-          "usd_per_second": "0.06",
+        "wavespeed-ai/wan-2.2/i2v-720p-ultra-fast": {
+          "usd_per_second": "0.02",
           "usd_flat": "0",
-          "fx_buffer": "1.05",
-          "min_duration_sec": 2.0,
-          "max_duration_sec": 10.0,
-          "supported_modes": ["t2v", "i2v", "v2v"],
+          "fx_buffer": "1.0",
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 8.0,
+          "duration_buckets_sec": [5, 8],
+          "supported_modes": ["i2v"],
           "supports_native_audio": false
+        },
+        "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast": {
+          "usd_per_second": "0.02",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 8.0,
+          "duration_buckets_sec": [5, 8],
+          "supported_modes": ["t2v"],
+          "supports_native_audio": false
+        },
+        "alibaba/wan-2.6/image-to-video-flash": {
+          "usd_per_second": "0.025",
+          "audio_usd_per_second": "0.05",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 2.0,
+          "max_duration_sec": 15.0,
+          "duration_buckets_sec": [],
+          "supported_modes": ["i2v"],
+          "supports_native_audio": true
         }
       },
-      "pricing_updated_at": "2026-12-13",
-      "retention_ttl_s": 3600,
-      "rate_limit_requests": 20,
+      "pricing_updated_at": "2026-12-14",
+      "retention_ttl_s": 86400,
+      "rate_limit_requests": 30,
       "rate_limit_window_s": 60.0,
       "poll_cap_s": 15.0,
       "commercial_safe": true,
       "license": "Commercial-Cloud-API",
       "extra": {
-        "account_probe_path": "/v1/account",
-        "vnd_per_usd": "25500",
-        "contract_status": "unverified_private",
-        "allow_unverified_contract": false
+        "t2v_default_model": "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast",
+        "keyframe_model": "wavespeed-ai/flux-schnell",
+        "keyframe_cost_usd": "0.003"
       }
     },
     "fal": {
@@ -93,30 +118,55 @@
       "default_priority": 75,
       "base_url": "https://api.fal.ai",
       "base_url_allowlist": ["api.fal.ai", "queue.fal.run"],
-      "default_model": "fal-ai/kling-video/v2.1/standard/image-to-video",
+      "default_model": "fal-ai/kling-video/v2.5-turbo/standard/image-to-video",
       "supported_modes": ["t2v", "i2v", "flf2v"],
       "supports_native_audio": true,
       "pricing": {
-        "fal-ai/kling-video/v2.1/standard/image-to-video": {
-          "usd_per_second": "0.07",
+        "fal-ai/kling-video/v2.5-turbo/standard/image-to-video": {
+          "usd_per_second": "0.042",
           "usd_flat": "0",
           "fx_buffer": "1.0",
           "min_duration_sec": 5.0,
           "max_duration_sec": 10.0,
+          "duration_buckets_sec": [5, 10],
+          "supported_modes": ["i2v", "flf2v"],
+          "supports_native_audio": false
+        },
+        "fal-ai/kling-video/v2.6/pro/image-to-video": {
+          "usd_per_second": "0.07",
+          "audio_usd_per_second": "0.14",
+          "usd_flat": "0",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 5.0,
+          "max_duration_sec": 10.0,
+          "duration_buckets_sec": [5, 10],
           "supported_modes": ["i2v", "flf2v"],
           "supports_native_audio": true
         },
-        "fal-ai/kling-video/v2.1/master/text-to-video": {
-          "usd_per_second": "0.28",
+        "fal-ai/kling-video/v2.6/pro/text-to-video": {
+          "usd_per_second": "0.07",
+          "audio_usd_per_second": "0.14",
           "usd_flat": "0",
           "fx_buffer": "1.0",
           "min_duration_sec": 5.0,
           "max_duration_sec": 10.0,
+          "duration_buckets_sec": [5, 10],
           "supported_modes": ["t2v"],
           "supports_native_audio": true
+        },
+        "fal-ai/flux/schnell": {
+          "usd_per_second": "0",
+          "usd_flat": "0.003",
+          "fx_buffer": "1.0",
+          "min_duration_sec": 0.5,
+          "max_duration_sec": 60.0,
+          "duration_buckets_sec": [],
+          "supported_modes": [],
+          "supports_native_audio": false,
+          "is_keyframe_model": true
         }
       },
-      "pricing_updated_at": "2026-12-13",
+      "pricing_updated_at": "2026-12-14",
       "retention_ttl_s": 3600,
       "rate_limit_requests": 30,
       "rate_limit_window_s": 60.0,
@@ -125,52 +175,9 @@
       "license": "Commercial-Cloud-API",
       "extra": {
         "queue_base_url": "https://queue.fal.run",
-        "t2v_default_model": "fal-ai/kling-video/v2.1/master/text-to-video"
-      }
-    },
-    "wavespeed": {
-      "id": "wavespeed",
-      "name": "Wavespeed.ai Video-Gen",
-      "adapter_module": "persiancraft.providers.video_gen.providers.wavespeed",
-      "adapter_class": "WavespeedVideoProvider",
-      "billing_mode": "paid_cloud",
-      "api_key_env": "WAVESPEED_API_KEY",
-      "default_enabled": false,
-      "default_priority": 80,
-      "base_url": "https://api.wavespeed.ai",
-      "base_url_allowlist": ["api.wavespeed.ai"],
-      "default_model": "wavespeed-ai/wan-2.2/i2v-720p",
-      "supported_modes": ["t2v", "i2v"],
-      "supports_native_audio": false,
-      "pricing": {
-        "wavespeed-ai/wan-2.2/i2v-720p": {
-          "usd_per_second": "0.06",
-          "usd_flat": "0",
-          "fx_buffer": "1.0",
-          "min_duration_sec": 5.0,
-          "max_duration_sec": 8.0,
-          "supported_modes": ["i2v"],
-          "supports_native_audio": false
-        },
-        "wavespeed-ai/wan-2.2/t2v-720p": {
-          "usd_per_second": "0.06",
-          "usd_flat": "0",
-          "fx_buffer": "1.0",
-          "min_duration_sec": 5.0,
-          "max_duration_sec": 8.0,
-          "supported_modes": ["t2v"],
-          "supports_native_audio": false
-        }
-      },
-      "pricing_updated_at": "2026-12-13",
-      "retention_ttl_s": 86400,
-      "rate_limit_requests": 30,
-      "rate_limit_window_s": 60.0,
-      "poll_cap_s": 15.0,
-      "commercial_safe": true,
-      "license": "Commercial-Cloud-API",
-      "extra": {
-        "t2v_default_model": "wavespeed-ai/wan-2.2/t2v-720p"
+        "t2v_default_model": "fal-ai/kling-video/v2.6/pro/text-to-video",
+        "keyframe_model": "fal-ai/flux/schnell",
+        "keyframe_cost_usd": "0.003"
       }
     },
     "higgsfield": {
@@ -189,16 +196,17 @@
       "supports_native_audio": false,
       "pricing": {
         "higgsfield-dop-standard": {
-          "usd_per_second": "0.08",
-          "usd_flat": "0",
+          "usd_per_second": "0",
+          "usd_flat": "0.125",
           "fx_buffer": "1.0",
           "min_duration_sec": 3.0,
-          "max_duration_sec": 10.0,
+          "max_duration_sec": 5.5,
+          "duration_buckets_sec": [5],
           "supported_modes": ["t2v", "i2v", "v2v"],
           "supports_native_audio": false
         }
       },
-      "pricing_updated_at": "2026-12-13",
+      "pricing_updated_at": "2026-12-14",
       "retention_ttl_s": 604800,
       "rate_limit_requests": 20,
       "rate_limit_window_s": 60.0,
@@ -223,16 +231,17 @@
       "supports_native_audio": false,
       "pricing": {
         "comfyui-wan22-l40s": {
-          "usd_per_second": "0.025",
-          "usd_flat": "0.02",
+          "usd_per_second": "0.000525",
+          "usd_flat": "0",
           "fx_buffer": "1.0",
           "min_duration_sec": 1.0,
           "max_duration_sec": 20.0,
+          "duration_buckets_sec": [],
           "supported_modes": ["t2v", "i2v", "v2v", "flf2v", "extend"],
           "supports_native_audio": false
         }
       },
-      "pricing_updated_at": "2026-12-13",
+      "pricing_updated_at": "2026-12-14",
       "retention_ttl_s": 900,
       "rate_limit_requests": 20,
       "rate_limit_window_s": 60.0,
@@ -240,7 +249,9 @@
       "commercial_safe": true,
       "license": "Commercial-Cloud-API",
       "extra": {
-        "gpu_usd_per_sec": "0.0005"
+        "gpu_usd_per_sec": "0.000525",
+        "require_warm_or_batch": true,
+        "warm_batch_min_beats": 3
       }
     }
   }

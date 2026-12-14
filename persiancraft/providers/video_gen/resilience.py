@@ -141,15 +141,6 @@ class SlidingWindowCircuitBreaker:
                 return True, self._half_open_probe_token, self._generation
             return True, None, self._generation
 
-    def acquire_request_token(self) -> tuple[bool, int | None]:
-        """Admit a request and return `(allowed, half_open_probe_token)`."""
-        allowed, token, _ = self.acquire_request_context()
-        return allowed, token
-
-    def allow_request(self) -> bool:
-        allowed, _ = self.acquire_request_token()
-        return allowed
-
     def release_half_open_probe(
         self,
         probe_token: int | None = None,

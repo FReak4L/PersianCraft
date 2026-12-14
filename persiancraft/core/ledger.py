@@ -48,7 +48,6 @@ SCRIBE_USD_PER_HOUR: float = 0.20
 
 # Canonical Decimal video-gen pricing & WAI intent constants
 CANONICAL_USD_PER_CREDIT = Decimal("0.00015")  # $0.15 / 1,000 cr
-JENCA_VND_FX_BUFFER = Decimal("1.05")
 VIDEO_GEN_PROVIDER_PREFIX = "video_gen:"
 VIDEO_GEN_INTENT_STAGE = "video_gen_intent"
 VIDEO_GEN_HEARTBEAT_FRESH_SECONDS = 120

@@ -610,7 +610,12 @@ async def test_runner_stitched_body_only_previous_request_ids_with_hook_isolated
 
         res_legacy = await runner.run(
             "proj_v4_legacy_cb",
-            PipelineRunOptions(dry_run=False, expected_max_credits=5000, job_id="job_v4_legacy"),
+            PipelineRunOptions(
+                dry_run=False,
+                expected_max_credits=5000,
+                job_id="job_v4_legacy",
+                stitch_prosody=True,
+            ),
             synthesizer=_legacy_cb,
         )
         assert res_legacy.final_stage == JobStage.EXPORTED
@@ -1265,5 +1270,74 @@ async def test_runner_hybrid_v4_hook_and_v4_turbo_body_stitching_savings(tmp_pat
             estimate_tts_credits(b.combined_tts_text, "eleven_v4") for b in full_v4_blocks
         )
         assert result.credits_spent < full_v4_credits * 0.65
+    finally:
+        await container.aclose()
+
+
+async def test_v7_wave4_default_stitch_prosody_false_prevents_body_cas_cascade(
+    tmp_path: Path,
+) -> None:
+    """Default PipelineRunOptions.stitch_prosody is False so editing 1 Body beat never cascades."""
+    assert PipelineRunOptions().stitch_prosody is False
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        runner = ModularPipelineRunner(container)
+        spec = _seed_multiblock_project(
+            container,
+            project_id="proj_default_nostitch",
+            model_id="eleven_v4_turbo",
+            body_block_count=2,
+        )
+
+        synth_count = 0
+
+        async def _synth(block: AudioBlockSpec) -> dict[str, Any]:
+            nonlocal synth_count
+            synth_count += 1
+            tag = f"ns-{block.block_index}-{synth_count}".encode()
+            return {
+                "audio_bytes": b"fLaC\x00\x00\x00\x22" + tag,
+                "alignment": {
+                    "characters": ["ت", "س", "ت"],
+                    "character_start_times_seconds": [0.0, 0.1, 0.2],
+                    "character_end_times_seconds": [0.1, 0.2, 0.3],
+                },
+                "request_id": f"req_ns_{synth_count}",
+                "ext": "flac",
+            }
+
+        # 1. Default options synthesize Hook 0, Body 1, Body 2 without prosody cascade hashing.
+        r1 = await runner.run(
+            "proj_default_nostitch",
+            PipelineRunOptions(dry_run=False, expected_max_credits=5000, job_id="job_ns_1"),
+            synthesizer=_synth,
+        )
+        assert r1.blocks_synthesized == 3
+        assert r1.blocks_cached == 0
+
+        # 2. Edit Body 1 ONLY -> Hook 0 AND downstream Body 2 BOTH stay 0-credit CAS hits!
+        edited_beats = [
+            b.model_copy(update={"tts_text": b.tts_text + " ویرایش بدنه اول"})
+            if b.id == "b1"
+            else b
+            for b in spec.beats
+        ]
+        updated_spec = spec.model_copy(update={"beats": edited_beats})
+        container.db.upsert_project(
+            project_id=updated_spec.project_meta.id,
+            title=updated_spec.project_meta.title,
+            status=updated_spec.project_meta.status.value,
+            spec_json=updated_spec.model_dump_json(),
+            brand_kit_id=updated_spec.project_meta.brand_kit_id,
+            ad_campaign_id=updated_spec.project_meta.ad_campaign_id,
+        )
+        r2 = await runner.run(
+            "proj_default_nostitch",
+            PipelineRunOptions(dry_run=False, expected_max_credits=5000, job_id="job_ns_2"),
+            synthesizer=_synth,
+        )
+        assert r2.blocks_cached == 2  # Hook 0 + Body 2 untouched!
+        assert r2.blocks_synthesized == 1  # ONLY edited Body 1 re-synthesized!
     finally:
         await container.aclose()

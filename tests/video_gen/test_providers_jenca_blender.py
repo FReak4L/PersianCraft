@@ -1,4 +1,4 @@
-"""BlenderLocal and Jenca provider adapters plus edge branches across guard and config."""
+"""BlenderLocal adapter, BaseVideoGenAdapter hoisted helpers, guard, config, and route edges."""
 
 from __future__ import annotations
 
@@ -25,36 +25,39 @@ from persiancraft.providers.video_gen.guard import (
     download_video_with_expiry_retry,
 )
 from persiancraft.providers.video_gen.models import (
-    ConditioningInput,
     VideoGenRequest,
     is_pricing_stale,
 )
 from persiancraft.providers.video_gen.providers.blender_local import BlenderLocalVideoProvider
-from persiancraft.providers.video_gen.providers.jenca import (
-    JENCA_MAX_IMAGE_UPLOAD_BYTES,
-    JencaVideoProvider,
-    validate_jenca_conditioning,
-)
+from persiancraft.providers.video_gen.providers.wavespeed import WavespeedVideoProvider
 
 from ._helpers import ChunkedStream, isolated_settings, valid_mp4_bytes
 
 
 @pytest.mark.asyncio
-async def test_blender_local_and_jenca_adapters(
+async def test_blender_local_adapter_and_pruned_jenca_contract(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = isolated_settings(tmp_path)
     cat = load_video_providers_catalog(cfg)
+    assert "jenca" not in cat.providers
 
     blender = BlenderLocalVideoProvider(cat.providers["blender_local"], cfg)
     assert isinstance(blender, MediaProvider)
     assert isinstance(blender, VideoGenProvider)
+    assert not hasattr(blender, "parse_webhook")
     assert blender.manifest.kind == PluginKind.MEDIA
     assert blender.manifest.enabled is False
     assert blender.manifest.priority >= 60
     assert blender.healthcheck()["billing_mode"] == "free_local"
     assert blender.validate_asset("logo.png", {"size_bytes": 100})["valid"] is True
     assert blender.probe_l0().ok is True
+
+    fixed_now = datetime(2026, 12, 20, tzinfo=UTC)
+    assert is_pricing_stale("2025-01-01", now=fixed_now) is True
+    assert is_pricing_stale("2026-12-14", now=fixed_now) is False
+    assert is_pricing_stale("", now=fixed_now) is True
+    assert is_pricing_stale("not-a-date", now=fixed_now) is True
 
     # L1 when blender binary absent -> clean ok=False
     monkeypatch.setattr(
@@ -70,104 +73,11 @@ async def test_blender_local_and_jenca_adapters(
     assert est0.estimated_usd == Decimal("0") and est0.estimated_credits == 0
     sub_b = await blender.submit_job(req)
     assert (await blender.poll_job(sub_b)).status == "queued"
-
-    # Jenca adapter L0 / L1 / L2 / conditioning / submit / poll
-    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-" + "00000000")
-    cfg_jenca = isolated_settings(tmp_path)
-    jenca_opted_in = cat.providers["jenca"].model_copy(
-        update={"extra": {**cat.providers["jenca"].extra, "allow_unverified_contract": True}}
-    )
-
-    def _jenca_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            return httpx.Response(200, json={"models": [{"id": "jenca-kling-v2-std"}]})
-        if request.url.path == "/v1/account":
-            return httpx.Response(200, json={"account_id": "acc_1"})
-        if request.url.path == "/v1/jobs/estimate":
-            return httpx.Response(200, json={"estimated_usd": "0.30"})
-        if request.url.path == "/v1/jobs" and request.method == "POST":
-            return httpx.Response(202, json={"job_id": "jc_99"})
-        if request.url.path == "/v1/jobs/jc_99":
-            return httpx.Response(
-                200,
-                json={
-                    "status": "succeeded",
-                    "video_url": "https://cdn.jenca.ai/out.mp4",
-                    "actual_cost_usd": "0.315",
-                },
-            )
-        return httpx.Response(404)
-
-    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_handler))
-    try:
-        jenca = JencaVideoProvider(jenca_opted_in, cfg_jenca, http_client=mock_client)
-        assert isinstance(jenca, MediaProvider)
-        assert isinstance(jenca, VideoGenProvider)
-        fixed_now = datetime(2026, 12, 20, tzinfo=UTC)
-        assert is_pricing_stale("2025-01-01", now=fixed_now) is True
-        assert is_pricing_stale("2026-12-13", now=fixed_now) is False
-
-        l1 = await jenca.probe_l1()
-        assert l1.ok is True and l1.auth_verified is True and l1.credits_spent == 0
-
-        l2 = await jenca.estimate_l2(req, live_estimate=True)
-        assert l2.source == "live_estimate_api"
-        assert l2.estimated_usd == Decimal("0.315000")
-        assert l2.estimated_credits == 2100
-
-        job = await jenca.submit_job(req)
-        assert job.remote_job_id == "jc_99"
-        poll = await jenca.poll_job(job)
-        assert poll.status == "succeeded"
-        assert poll.download_url == "https://cdn.jenca.ai/out.mp4"
-        assert poll.download_url_expires_at is not None
-        assert await jenca.cancel_job(job) is False
-        assert jenca.parse_webhook({}, b"") is None
-    finally:
-        await mock_client.aclose()
-
-    # Jenca conditioning: reject non-image upload, >8MB image, and non-HTTPS V2V
-    with pytest.raises(SecurityViolationError, match="images only"):
-        validate_jenca_conditioning(
-            [
-                ConditioningInput(
-                    role="first_frame",
-                    ref=str(tmp_path / "a.mp4"),
-                    mime_type="video/mp4",
-                )
-            ]
-        )
-    with pytest.raises(SecurityViolationError, match="external HTTPS"):
-        validate_jenca_conditioning(
-            [
-                ConditioningInput(
-                    role="source_video",
-                    ref=str(tmp_path / "local.mp4"),
-                    mime_type="video/mp4",
-                )
-            ]
-        )
-    big_img = tmp_path / "big.png"
-    big_img.write_bytes(b"\x89PNG" + b"\x00" * JENCA_MAX_IMAGE_UPLOAD_BYTES)
-    with pytest.raises(SecurityViolationError, match="8 MB"):
-        validate_jenca_conditioning(
-            [ConditioningInput(role="first_frame", ref=str(big_img), mime_type="image/png")]
-        )
-    good_v2v = validate_jenca_conditioning(
-        [
-            ConditioningInput(
-                role="source_video",
-                ref="https://cdn.example.com/plate.mp4",
-                mime_type="video/mp4",
-            )
-        ],
-        resolver=lambda _h: ["93.184.216.34"],
-    )
-    assert good_v2v["video_urls"] == ["https://cdn.example.com/plate.mp4"]
+    assert await blender.cancel_job(sub_b) is False
 
 
 @pytest.mark.asyncio
-async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
+async def test_goal1_edge_branches_blender_base_guard_and_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = isolated_settings(tmp_path)
@@ -177,6 +87,7 @@ async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
     class _FakeProc:
         def __init__(self, rc: int, out: bytes, err: bytes = b"", hang: bool = False) -> None:
             self.returncode: int | None = rc
+            self.pid = 999999
             self._out = out
             self._err = err
             self._hang = hang
@@ -236,89 +147,52 @@ async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
     poll_b = await blender.poll_job(sub_b)
     assert poll_b.status == "succeeded"
 
-    # --- Jenca L1 error paths, account 404 vs 401, L2 VND + fallback, base.py retries & CB ---
-    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-" + "11111111")
-    cfg_j = isolated_settings(tmp_path)
-    jenca_cfg = cat.providers["jenca"].model_copy(
-        update={
-            "pricing_updated_at": "2020-01-01",
-            "extra": {**cat.providers["jenca"].extra, "allow_unverified_contract": True},
-        }
-    )
-    req = VideoGenRequest(
-        prompt="cutaway piston",
-        mode="flf2v",  # unsupported mode warning in rate card
-        model_id="unknown-model",
-        duration_sec=4.0,
-        seed=42,
+    # --- BaseVideoGenAdapter hoisted L1 retries, stale pricing, CB open, and allowlist L0 ---
+    monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-base-" + "11111111")
+    cfg_ws = isolated_settings(tmp_path)
+    ws_stale_cfg = cat.providers["wavespeed"].model_copy(
+        update={"pricing_updated_at": "2020-01-01"}
     )
 
-    # 1) Account returns 404 -> ok=True, auth_verified=False; VND estimate works; GET retries on 503
-    calls = {"models": 0}
+    calls = {"balance": 0}
 
-    def _jenca_retry_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            calls["models"] += 1
-            if calls["models"] == 1:
+    def _ws_retry_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v3/balance":
+            calls["balance"] += 1
+            if calls["balance"] == 1:
                 return httpx.Response(503, content=b"temp down")
-            return httpx.Response(200, json=[{"id": "m1"}])
-        if request.url.path == "/v1/account":
             return httpx.Response(404)
-        if request.url.path == "/v1/jobs/estimate":
-            return httpx.Response(200, json={"estimated_vnd": 25500})
-        if request.url.path == "/v1/jobs" and request.method == "POST":
+        if request.url.path == "/api/v3/models":
+            return httpx.Response(200, json={"models": []})
+        if request.method == "POST":
             return httpx.Response(400, text="bad prompt")
         return httpx.Response(500)
 
-    c1 = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_retry_handler))
+    c1 = httpx.AsyncClient(transport=httpx.MockTransport(_ws_retry_handler))
     try:
-        j1 = JencaVideoProvider(jenca_cfg, cfg_j, http_client=c1)
-        j1._timeout_profile = j1._timeout_profile.__class__(
+        ws1 = WavespeedVideoProvider(ws_stale_cfg, cfg_ws, http_client=c1)
+        ws1._timeout_profile = ws1._timeout_profile.__class__(
             retry_max_attempts=2, retry_base_s=0.005, retry_cap_s=0.01
         )
-        l1 = await j1.probe_l1()
+        l1 = await ws1.probe_l1()
         assert l1.ok is True and l1.auth_verified is False and l1.pricing_stale is True
-        assert calls["models"] == 2
-
-        l2_vnd = await j1.estimate_l2(req, live_estimate=True)
-        assert l2_vnd.source == "live_estimate_api"
-        assert l2_vnd.estimated_usd == Decimal("1.050000")
+        assert calls["balance"] == 2
 
         with pytest.raises(RuntimeError, match="HTTP 400"):
-            await j1.submit_job(VideoGenRequest(prompt="x", mode="t2v", duration_sec=3.0, seed=7))
+            await ws1.submit_job(VideoGenRequest(prompt="x", mode="t2v", duration_sec=5.0, seed=7))
+
+        # Trip circuit breaker -> hoisted _run_l1_probe reports circuit breaker error
+        for _ in range(5):
+            ws1.circuit_breaker.record_failure()
+        l1_cb = await ws1.probe_l1()
+        assert l1_cb.ok is False and "Circuit breaker" in (l1_cb.error or "")
     finally:
         await c1.aclose()
 
-    # 2) Models 401 & Account 401 & L2 fallback on 500 + circuit breaker open
-    def _jenca_401_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/models":
-            return httpx.Response(200, json={"models": []})
-        if request.url.path == "/v1/account":
-            return httpx.Response(401)
-        return httpx.Response(500)
-
-    c2 = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_401_handler))
-    try:
-        j2 = JencaVideoProvider(jenca_cfg, cfg_j, http_client=c2)
-        l1_401 = await j2.probe_l1()
-        assert l1_401.ok is False and "401" in (l1_401.error or "")
-
-        l2_fb = await j2.estimate_l2(req, live_estimate=True)
-        assert l2_fb.source == "rate_card"
-        assert any("HTTP 500" in w for w in l2_fb.warnings)
-
-        # Trip circuit breaker
-        for _ in range(5):
-            j2.circuit_breaker.record_failure()
-        l1_cb = await j2.probe_l1()
-        assert l1_cb.ok is False and "Circuit breaker" in (l1_cb.error or "")
-    finally:
-        await c2.aclose()
-
-    # 3) Allowlist violation on base_url rejected in L0
-    bad_host_cfg = jenca_cfg.model_copy(update={"base_url": "https://evil.other.example"})
-    j_bad = JencaVideoProvider(bad_host_cfg, cfg_j)
-    assert j_bad.probe_l0().ok is False
+    # Allowlist violation on base_url rejected in L0
+    bad_host_cfg = ws_stale_cfg.model_copy(update={"base_url": "https://evil.other.example"})
+    ws_bad = WavespeedVideoProvider(bad_host_cfg, cfg_ws)
+    assert ws_bad.probe_l0().ok is False
 
     # --- guard.py streaming chunks, Content-Length cap, empty body, missing Location, shutdown ---
     mp4_bytes = valid_mp4_bytes()
@@ -429,14 +303,14 @@ async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
                         {
                             "beat_id": "b1",
                             "provider_id": "missing_prov",
-                            "request": {"prompt": "a", "mode": "t2v", "duration_sec": 3.0},
+                            "request": {"prompt": "a", "mode": "t2v", "duration_sec": 5.0},
                         }
                     ],
                 },
             ).status_code
             == 422
         )
-        # Exceeds job cap + daily cap + expected_max_credits -> 402 with all reasons
+        # Fal Kling 2.6 Pro 5s = $0.35 = 2334 credits -> exceeds job cap, daily cap & expected_max
         r402 = client.post(
             "/api/v1/video-providers/quote-manifest",
             json={
@@ -446,7 +320,7 @@ async def test_goal1_edge_branches_blender_jenca_base_guard_and_config(
                 "beats": [
                     {
                         "beat_id": "b1",
-                        "provider_id": "jenca",
+                        "provider_id": "fal",
                         "request": {"prompt": "expensive shot", "mode": "t2v", "duration_sec": 5.0},
                     }
                 ],

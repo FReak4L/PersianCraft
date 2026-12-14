@@ -73,7 +73,7 @@ async def test_higgsfield_adapter_l1_and_http_200_nsfw_detection(
         assert l1.ok is True and l1.auth_verified is True
 
         req = VideoGenRequest(prompt="kinetic cutaway", mode="t2v", duration_sec=5.0)
-        assert (await hf.estimate_l2(req)).estimated_usd == Decimal("0.400000")
+        assert (await hf.estimate_l2(req)).estimated_usd == Decimal("0.125000")
 
         sub = await hf.submit_job(req)
         poll_nsfw = await hf.poll_job(sub)
@@ -178,7 +178,7 @@ async def test_runpod_comfy_health_deadlines_and_exhaustive_batch_guard(
         poll = await rp.poll_job(sub)
         assert poll.status == "succeeded"
         assert poll.download_url == "https://cdn.runpod.net/out.mp4"
-        assert poll.actual_cost_usd == Decimal("0.060000")
+        assert poll.actual_cost_usd == Decimal("0.063000")
         assert await rp.cancel_job(sub) is True
     finally:
         await client.aclose()
@@ -321,14 +321,14 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
     # Router preserves provider default_model when it supports mode (not first pricing key)
     from persiancraft.providers.video_gen.models import VideoProviderModelPricing
 
-    jenca_two = cat.providers["jenca"].model_copy(
+    hf_two = cat.providers["higgsfield"].model_copy(
         update={
-            "default_model": "jenca-v2-new",
+            "default_model": "hf-v2-new",
             "pricing": {
-                "jenca-v1-old": VideoProviderModelPricing(
+                "hf-v1-old": VideoProviderModelPricing(
                     usd_per_second=Decimal("0.04"), supported_modes=["t2v"]
                 ),
-                "jenca-v2-new": VideoProviderModelPricing(
+                "hf-v2-new": VideoProviderModelPricing(
                     usd_per_second=Decimal("0.06"), supported_modes=["t2v"]
                 ),
             },
@@ -339,13 +339,13 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
             BeatRoutingCandidate(
                 beat_id="b_def",
                 request=VideoGenRequest(prompt="default model test", mode="t2v", duration_sec=5.0),
-                requested_provider="jenca",
+                requested_provider="higgsfield",
             )
         ],
         policy=cat.routing_policy,
-        providers={**cat.providers, "jenca": jenca_two},
+        providers={**cat.providers, "higgsfield": hf_two},
     )
-    assert decs_m[0].model_id == "jenca-v2-new"
+    assert decs_m[0].model_id == "hf-v2-new"
 
     # RunPod quote-manifest derives distinct CAS keys from distinct ComfyUI workflow graphs
     app_wf = create_app(isolated_settings(tmp_path / "wf_hash"))

@@ -441,8 +441,6 @@ def test_settings_cred_precedence_and_dotenv_providers(
 ) -> None:
     for var in (
         "CREDENTIALS_DIRECTORY",
-        "JENCA_API_KEY",
-        "PERSIANCRAFT_JENCA_API_KEY",
         "FAL_KEY",
         "PERSIANCRAFT_FAL_API_KEY",
         "WAVESPEED_API_KEY",
@@ -454,12 +452,11 @@ def test_settings_cred_precedence_and_dotenv_providers(
     ):
         monkeypatch.delenv(var, raising=False)
 
-    # 1. .env populates all 5 video providers without os.environ
+    # 1. .env populates all 4 active cloud video providers without os.environ
     dotenv_path = tmp_path / ".env"
     dotenv_path.write_text(
         "\n".join(
             [
-                "JENCA_API_KEY=dotenv_jenca",
                 "FAL_KEY=dotenv_fal",
                 "WAVESPEED_API_KEY=dotenv_ws",
                 "HIGGSFIELD_API_KEY=dotenv_hf",
@@ -470,7 +467,7 @@ def test_settings_cred_precedence_and_dotenv_providers(
         encoding="utf-8",
     )
     cfg_dotenv = Settings(_env_file=dotenv_path, env="test")  # type: ignore[call-arg]
-    assert cfg_dotenv.get_provider_api_key("jenca") == "dotenv_jenca"
+    assert cfg_dotenv.get_provider_api_key("jenca") is None
     assert cfg_dotenv.get_provider_api_key("fal") == "dotenv_fal"
     assert cfg_dotenv.get_provider_api_key("wavespeed") == "dotenv_ws"
     assert cfg_dotenv.get_provider_api_key("higgsfield") == "dotenv_hf"
@@ -1691,7 +1688,7 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
         PlateBridgeOptions,
         materialize_shot_manifest_plates,
     )
-    from persiancraft.providers.video_gen.providers.jenca import JencaVideoProvider
+    from persiancraft.providers.video_gen.providers.wavespeed import WavespeedVideoProvider
 
     # 1. with_settings() preserves uninitialized lazy fields WITHOUT eager init
     cfg_split = _isolated_settings(tmp_path / "ws_lazy", split_render_worker=True)
@@ -1747,11 +1744,11 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
         assert getattr(voice_plugin, "_http_client", None) is injected_init
 
         # Setter updates plugins wired to previous shared client, but preserves dedicated ones
-        jenca_plugin = c_base.registry.get("jenca")
-        jenca_plugin.set_http_client(dedicated_client)
+        ws_plugin = c_base.registry.get("wavespeed")
+        ws_plugin.set_http_client(dedicated_client)
         c_init.http_client = injected_setter
         assert getattr(voice_plugin, "_http_client", None) is injected_setter
-        assert getattr(jenca_plugin, "_http_client", None) is dedicated_client
+        assert getattr(ws_plugin, "_http_client", None) is dedicated_client
     finally:
         await injected_init.aclose()
         await injected_setter.aclose()
@@ -1843,9 +1840,9 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
     try:
         assert c_pb._http_client is None
         seen_video_client: list[Any] = []
-        jenca_cfg = c_pb.video_providers_catalog.providers["jenca"]  # type: ignore[union-attr]
+        ws_cfg = c_pb.video_providers_catalog.providers["wavespeed"]  # type: ignore[union-attr]
 
-        class _StubCloudAdapter(JencaVideoProvider):
+        class _StubCloudAdapter(WavespeedVideoProvider):
             async def prepare_submission(self, req: VideoGenRequest) -> VideoGenRequest:
                 seen_video_client.append(self._http_client)
                 return req
@@ -1863,7 +1860,7 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
                     error="intentional_stop_after_wiring_check",
                 )
 
-        stub_adapter = _StubCloudAdapter(jenca_cfg, cfg_pb)
+        stub_adapter = _StubCloudAdapter(ws_cfg, cfg_pb)
         c_pb.registry.register(stub_adapter, replace=True)
         manifest = {
             "schema_version": "1.0",
@@ -1873,9 +1870,9 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
             "shots": [
                 {
                     "id": "s01",
-                    "duration_s": 3.0,
+                    "duration_s": 5.0,
                     "prompt": "studio cutaway wiring check",
-                    "provider_id": "jenca",
+                    "provider_id": "wavespeed",
                     "is_hook": True,
                 }
             ],

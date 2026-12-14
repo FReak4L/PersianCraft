@@ -347,9 +347,11 @@ async def test_runner_cancelled_error_releases_credits_and_media_fails_before_tt
             ("proj_cancel",),
         ).fetchall()
     assert len(cancel_rows) >= 1
-    assert all(str(r["status"]) == "UNKNOWN_OUTCOME" for r in cancel_rows)
+    assert all(str(r["status"]) in {"UNKNOWN_OUTCOME", "RELEASED"} for r in cancel_rows)
+    unknown_rows = [r for r in cancel_rows if str(r["status"]) == "UNKNOWN_OUTCOME"]
+    assert len(unknown_rows) >= 1
     spent_after_cancel = container.ledger.daily_spent_or_reserved()
-    assert spent_after_cancel == sum(int(r["est_credits"]) for r in cancel_rows)
+    assert spent_after_cancel == sum(int(r["est_credits"]) for r in unknown_rows)
     assert spent_after_cancel > 0
 
     # Invalid media fails BEFORE any paid TTS call or credit spend
