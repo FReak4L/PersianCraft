@@ -15,10 +15,7 @@ from persiancraft.providers.director import (
     ManualEditorDirector,
     MarkdownVideoDirector,
 )
-from persiancraft.providers.export import (
-    MultiPlatformExportProvider,
-    OpenTimelineExportProvider,
-)
+from persiancraft.providers.export import MultiPlatformExportProvider
 from persiancraft.providers.media import (
     CommercialMattingProvider,
     HeroArtMediaProvider,
@@ -87,7 +84,6 @@ def register_builtin_plugins(
         DeterministicQaCritic(settings=settings),
         # 9. Export
         MultiPlatformExportProvider(),
-        OpenTimelineExportProvider(),
     ]
 
     for plugin in builtin_plugins:

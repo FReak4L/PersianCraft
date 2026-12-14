@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import time
 from collections.abc import Generator
@@ -21,9 +23,154 @@ from persiancraft.core.persian import normalize_persian
 
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _SAFE_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
+_PCM_FORMAT_RE = re.compile(r"^pcm_(\d{4,6})$", re.IGNORECASE)
+_AUTO_FLAC_EXTS: frozenset[str] = frozenset({"wav", "pcm", "flac"})
 _IGNORED_VOICE_SETTINGS: frozenset[str] = frozenset({"dialogue_mode"})
 _STALE_TMP_MAX_AGE_SECONDS: float = 3600.0
 _V3_STABILITY_MAP_VERSION: int = 2
+
+
+_WAVE_SUBTYPE_PCM_GUID: bytes = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_FLAC_SUPPORTED_PCM_BITS: frozenset[int] = frozenset({8, 16, 24})
+
+
+def _is_riff_wave(data: bytes) -> bool:
+    return len(data) >= 44 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+
+
+def _is_integer_pcm_wav(raw: bytes) -> bool:
+    """Return True iff `raw` is a RIFF/WAVE stream with 8/16/24-bit integer PCM."""
+    if not _is_riff_wave(raw):
+        return False
+    offset = 12
+    total = len(raw)
+    while offset + 8 <= total:
+        cid = raw[offset : offset + 4]
+        csize = int.from_bytes(raw[offset + 4 : offset + 8], "little")
+        body_start = offset + 8
+        body_end = body_start + csize
+        if body_end > total:
+            return False
+        if cid == b"fmt ":
+            if csize < 16:
+                return False
+            cbody = raw[body_start:body_end]
+            fmt_tag = int.from_bytes(cbody[0:2], "little")
+            bits_per_sample = int.from_bytes(cbody[14:16], "little")
+            if bits_per_sample not in _FLAC_SUPPORTED_PCM_BITS:
+                return False
+            if fmt_tag == 1:
+                return True
+            if fmt_tag == 0xFFFE:
+                if len(cbody) < 40 or cbody[24:40] != _WAVE_SUBTYPE_PCM_GUID:
+                    return False
+                valid_bits = int.from_bytes(cbody[18:20], "little")
+                return valid_bits == 0 or (
+                    valid_bits <= bits_per_sample and valid_bits in _FLAC_SUPPORTED_PCM_BITS
+                )
+            return False
+        offset = body_end + (csize & 1)
+    return False
+
+
+def encode_audio_to_flac_bytes(
+    audio_bytes: bytes,
+    *,
+    output_format: str = "",
+    channels: int = 1,
+    ffmpeg_bin: str | None = None,
+) -> tuple[bytes, str] | None:
+    """Losslessly compress integer PCM RIFF/WAVE or s16le pcm_* payloads into RFC 9639 FLAC."""
+    if not isinstance(audio_bytes, (bytes, bytearray)) or not audio_bytes:
+        return None
+    if isinstance(channels, bool) or not isinstance(channels, int) or not (1 <= channels <= 8):
+        return None
+    raw = bytes(audio_bytes)
+    fmt_clean = (output_format or "").strip().lower()
+    pcm_match = _PCM_FORMAT_RE.match(fmt_clean)
+    if (
+        raw.startswith(b"fLaC")
+        or raw.startswith(b"ID3")
+        or raw.startswith(b"OggS")
+        or (
+            pcm_match is None
+            and len(raw) >= 2
+            and raw[0] == 0xFF
+            and (raw[1] & 0xE0) == 0xE0
+        )
+    ):
+        return None
+
+    is_wav = _is_riff_wave(raw)
+    input_args: list[str]
+    if is_wav:
+        if not _is_integer_pcm_wav(raw):
+            return None
+        input_args = ["-f", "wav", "-i", "pipe:0"]
+    else:
+        if pcm_match is None:
+            return None
+        sample_rate = int(pcm_match.group(1))
+        frame_bytes = 2 * channels
+        if (
+            not (8000 <= sample_rate <= 192000)
+            or len(raw) < frame_bytes
+            or (len(raw) % frame_bytes) != 0
+        ):
+            return None
+        input_args = [
+            "-f",
+            "s16le",
+            "-ar",
+            str(sample_rate),
+            "-ac",
+            str(channels),
+            "-i",
+            "pipe:0",
+        ]
+
+    exe = ffmpeg_bin or shutil.which("ffmpeg")
+    if not exe:
+        return None
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="pc_flac_") as tmp_dir:
+            out_path = Path(tmp_dir) / "out.flac"
+            cmd = [
+                exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-y",
+                "-max_alloc",
+                "67108864",
+                "-protocol_whitelist",
+                "file,pipe",
+                *input_args,
+                "-c:a",
+                "flac",
+                "-compression_level",
+                "5",
+                "-f",
+                "flac",
+                str(out_path),
+            ]
+            proc = subprocess.run(  # noqa: S603
+                cmd,
+                input=raw,
+                capture_output=True,
+                timeout=30.0,
+                check=False,
+            )
+            if proc.returncode != 0 or not out_path.is_file():
+                return None
+            out = out_path.read_bytes()
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+    if len(out) >= 42 and out.startswith(b"fLaC"):
+        return (out, "flac")
+    return None
 
 
 def clamp_v3_stability(value: float) -> float:
@@ -375,6 +522,7 @@ class ContentAddressableStore:
         ext: str = "flac",
         pinned: bool = True,
         ref_count: int | None = None,
+        auto_flac: bool = True,
     ) -> dict[str, Any]:
         """Atomically write audio + sidecars under LOCK_SH and register in SQLite.
 
@@ -386,8 +534,47 @@ class ContentAddressableStore:
         if not audio_bytes:
             raise ValueError("audio_bytes must be non-empty")
 
+        payload_bytes = bytes(audio_bytes)
+        stored_ext = clean_ext
+        flac_meta: dict[str, Any] = {}
+        output_format = str(meta_dict.get("output_format") or "").strip()
+        is_pcm_format = output_format.lower().startswith("pcm_")
+        raw_channels = meta_dict.get("channels", 1)
+        if raw_channels is None:
+            raw_channels = 1
+        pcm_channels = (
+            raw_channels
+            if isinstance(raw_channels, int)
+            and not isinstance(raw_channels, bool)
+            and 1 <= raw_channels <= 8
+            else None
+        )
+        if (
+            auto_flac
+            and clean_ext in _AUTO_FLAC_EXTS
+            and (
+                _is_integer_pcm_wav(payload_bytes)
+                or (is_pcm_format and pcm_channels is not None)
+            )
+        ):
+            encoded = encode_audio_to_flac_bytes(
+                payload_bytes,
+                output_format=output_format,
+                channels=pcm_channels if pcm_channels is not None else 1,
+            )
+            if encoded is not None:
+                flac_bytes, flac_ext = encoded
+                flac_meta = {
+                    "original_ext": clean_ext,
+                    "flac_compressed": True,
+                }
+                payload_bytes = flac_bytes
+                stored_ext = flac_ext
+        if stored_ext == "flac" and is_pcm_format and not payload_bytes.startswith(b"fLaC"):
+            stored_ext = "pcm"
+
         shard = self._shard_dir(key)
-        audio_path = shard / f"{key}.{clean_ext}"
+        audio_path = shard / f"{key}.{stored_ext}"
         align_path, meta_path = self._sidecar_paths(key)
 
         align_bytes = json.dumps(
@@ -395,9 +582,10 @@ class ContentAddressableStore:
         ).encode("utf-8")
         meta_payload = {
             **meta_dict,
+            **flac_meta,
             "cas_key": key,
-            "ext": clean_ext,
-            "size_bytes": len(audio_bytes),
+            "ext": stored_ext,
+            "size_bytes": len(payload_bytes),
             "stored_at": utc_now_iso(),
         }
         meta_bytes = json.dumps(
@@ -406,7 +594,7 @@ class ContentAddressableStore:
 
         with self._cas_lock(exclusive=False):
             for target_path, payload in (
-                (audio_path, audio_bytes),
+                (audio_path, payload_bytes),
                 (align_path, align_bytes),
                 (meta_path, meta_bytes),
             ):
@@ -417,7 +605,7 @@ class ContentAddressableStore:
                 sha256=key,
                 kind="audio_cas",
                 path=str(audio_path),
-                size_bytes=len(audio_bytes),
+                size_bytes=len(payload_bytes),
                 ref_count=effective_refs,
                 pinned=pinned,
                 last_used_at=utc_now_iso(),
@@ -489,16 +677,32 @@ class ContentAddressableStore:
         max_age_days: int = 7,
         *,
         max_total_bytes: int | None = None,
+        unpin_hook_after_days: int | None = None,
     ) -> int:
         """Garbage-collect unpinned, unreferenced blobs older than `max_age_days` or over cap.
 
         Also sweeps stale `.tmp_*` files older than 1 hour and reconciles promoted shard
-        files that lack a `media_blobs` registration under LOCK_EX. Never deletes pinned blobs.
+        files that lack a `media_blobs` registration under LOCK_EX. Never deletes pinned blobs
+        unless `unpin_hook_after_days` is explicitly provided to expire stale pinned hooks.
         """
-        if max_age_days < 0:
-            raise ValueError("max_age_days must be >= 0")
-        if max_total_bytes is not None and max_total_bytes < 0:
-            raise ValueError("max_total_bytes must be >= 0")
+        if (
+            isinstance(max_age_days, bool)
+            or not isinstance(max_age_days, int)
+            or max_age_days < 0
+        ):
+            raise ValueError("max_age_days must be a non-negative integer")
+        if max_total_bytes is not None and (
+            isinstance(max_total_bytes, bool)
+            or not isinstance(max_total_bytes, int)
+            or max_total_bytes < 0
+        ):
+            raise ValueError("max_total_bytes must be a non-negative integer or None")
+        if unpin_hook_after_days is not None and (
+            isinstance(unpin_hook_after_days, bool)
+            or not isinstance(unpin_hook_after_days, int)
+            or unpin_hook_after_days < 0
+        ):
+            raise ValueError("unpin_hook_after_days must be a non-negative integer or None")
 
         with self._cas_lock(exclusive=True):
             self._sweep_stale_tmp_files()
@@ -507,6 +711,21 @@ class ContentAddressableStore:
             to_unlink: list[tuple[str, Path]] = []
 
             with self.db.transaction(immediate=True) as conn:
+                if unpin_hook_after_days is not None:
+                    hook_cutoff = (
+                        datetime.now(UTC) - timedelta(days=unpin_hook_after_days)
+                    ).isoformat()
+                    conn.execute(
+                        """
+                        UPDATE media_blobs
+                        SET pinned = 0,
+                            ref_count = CASE WHEN ref_count <= 1 THEN 0 ELSE ref_count - 1 END
+                        WHERE pinned = 1
+                          AND last_used_at < ?
+                        """,
+                        (hook_cutoff,),
+                    )
+
                 candidates = conn.execute(
                     """
                     SELECT sha256, path FROM media_blobs

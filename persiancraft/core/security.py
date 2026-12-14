@@ -206,6 +206,11 @@ _SVG_FORBIDDEN_SCHEMES: tuple[str, ...] = (
     "file:",
 )
 
+_SVG_FORBIDDEN_STYLE_RE = re.compile(
+    r"url\s*\(|expression\s*\(|@import|javascript\s*:|\\|/\*",
+    re.IGNORECASE,
+)
+
 
 _PCT_HEX_RE = re.compile(r"%[0-9A-F]{2}")
 
@@ -1331,13 +1336,6 @@ async def ssrf_safe_fetch(
         raise
 
 
-def has_spoofed_line_breaks(text: str) -> bool:
-    """Return True if text contains Unicode UTS #55 line-break spoofing characters."""
-    if not isinstance(text, str):
-        raise SecurityViolationError("Text must be a string")
-    return any(ord(ch) in LINE_BREAK_SPOOF_CODEPOINTS for ch in text)
-
-
 def reject_line_break_spoofing(
     text: str,
     *,
@@ -1498,6 +1496,55 @@ def sanitize_script_text(text: str, max_chars: int = 2500) -> str:
     return result
 
 
+_SVG_XML_DECL_RE = re.compile(rb"^<\?xml[\t\r\n ]", re.IGNORECASE)
+_SVG_ROOT_TAG_RE = re.compile(
+    rb"^<(?:[A-Za-z_][A-Za-z0-9._-]*:)?svg(?=[\s/>])",
+    re.IGNORECASE,
+)
+_SVG_ROOT_TAG_SEARCH_RE = re.compile(
+    rb"<(?:[A-Za-z_][A-Za-z0-9._-]*:)?svg(?=[\s/>])",
+    re.IGNORECASE,
+)
+
+
+def _looks_like_svg_xml(data: bytes) -> bool:
+    """Return True if leading bytes contain an optional XML prolog followed by an <svg> root."""
+    sample = data[:65536]
+    if sample.startswith(b"\xef\xbb\xbf"):
+        sample = sample[3:]
+    pos = 0
+    n = len(sample)
+    while pos < n and sample[pos] in b" \t\r\n":
+        pos += 1
+    if pos < n and _SVG_XML_DECL_RE.match(sample, pos):
+        end = sample.find(b"?>", pos + 5)
+        if end == -1:
+            return False
+        pos = end + 2
+    for _ in range(64):
+        while pos < n and sample[pos] in b" \t\r\n":
+            pos += 1
+        if pos >= n:
+            return False
+        if sample.startswith(b"<!--", pos):
+            end = sample.find(b"-->", pos + 4)
+            if end == -1:
+                return False
+            pos = end + 3
+            continue
+        break
+    while pos < n and sample[pos] in b" \t\r\n":
+        pos += 1
+    if pos >= n:
+        return False
+    tail = sample[pos:]
+    if _SVG_ROOT_TAG_RE.match(tail):
+        return True
+    return tail.lower().startswith(b"<!doctype svg") and (
+        _SVG_ROOT_TAG_SEARCH_RE.search(tail) is not None
+    )
+
+
 def _detect_magic_format(data: bytes) -> tuple[str, str] | None:
     """Inspect leading bytes to identify allowed image/audio/video/SVG formats."""
     if data.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -1510,18 +1557,21 @@ def _detect_magic_format(data: bytes) -> tuple[str, str] | None:
         return ("wav", "audio/wav")
     if data.startswith(b"fLaC"):
         return ("flac", "audio/flac")
-    if data.startswith(b"ID3") or (len(data) >= 2 and data[0] == 0xFF and (data[1] & 0xE0) == 0xE0):
+    if data.startswith(b"ID3") or (
+        len(data) >= 3
+        and data[0] == 0xFF
+        and (data[1] & 0xE0) == 0xE0
+        and (data[1] & 0x18) != 0x08
+        and (data[1] & 0x06) == 0x02
+        and (data[2] & 0xF0) != 0xF0
+        and (data[2] & 0x0C) != 0x0C
+    ):
         return ("mp3", "audio/mpeg")
-    if len(data) >= 12 and data[4:8] == b"ftyp":
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in _ISOBMFF_ALLOWED_BRANDS:
         return ("mp4", "video/mp4")
 
-    # SVG detection: UTF-8 text containing an <svg root element
-    sample = data[:4096].lstrip(b"\xef\xbb\xbf \t\r\n")
-    lower_sample = sample.lower()
-    if lower_sample.startswith(b"<svg") or (
-        (lower_sample.startswith(b"<?xml") or lower_sample.startswith(b"<!doctype svg"))
-        and b"<svg" in lower_sample
-    ):
+    # SVG detection: UTF-8 XML with optional XML declaration/comments and <svg> (or <ns:svg>) root
+    if _looks_like_svg_xml(data):
         return ("svg", "image/svg+xml")
 
     return None
@@ -1575,6 +1625,10 @@ def _validate_svg_payload(data: bytes) -> None:
                         f"Unsafe SVG rejected: attribute '{attr_local}' contains "
                         f"forbidden URI scheme '{scheme}'"
                     )
+            if attr_local == "style" and _SVG_FORBIDDEN_STYLE_RE.search(unescaped):
+                raise SecurityViolationError(
+                    "Unsafe SVG rejected: inline style contains forbidden CSS construct"
+                )
 
 
 def validate_upload_bytes(
@@ -1592,7 +1646,7 @@ def validate_upload_bytes(
         or "/" in filename
         or "\\" in filename
         or "\x00" in filename
-        or filename.startswith(".")
+        or filename.strip().startswith(".")
     ):
         raise SecurityViolationError(f"Unsafe filename rejected: '{filename}'")
 

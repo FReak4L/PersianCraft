@@ -22,7 +22,6 @@ import tempfile
 import time
 import uuid
 from collections.abc import Sequence
-from dataclasses import replace
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -725,7 +724,7 @@ def _make_worker_local_container(container: StudioContainer) -> StudioContainer:
     if not container.settings.split_render_worker:
         return container
     local_settings = container.settings.model_copy(update={"split_render_worker": False})
-    return replace(container, settings=local_settings)
+    return container.with_settings(local_settings)
 
 
 class FileQueuePreviewDispatcher:

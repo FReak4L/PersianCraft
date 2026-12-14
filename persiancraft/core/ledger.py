@@ -192,35 +192,6 @@ class CreditLedger:
             self._last_reconcile_mono = now_mono
         return self.reconcile_stale_reservations() + self.reconcile_unknown_outcomes()
 
-    def estimate_tts_credits(
-        self,
-        text: str,
-        model_id: str,
-        *,
-        promo_mult: float = 1.0,
-    ) -> int:
-        return estimate_tts_credits(text, model_id, promo_mult=promo_mult)
-
-    def estimate_sfx_credits(
-        self,
-        duration_seconds: float | None,
-        *,
-        promo_mult: float = 1.0,
-    ) -> int:
-        return estimate_sfx_credits(duration_seconds, promo_mult=promo_mult)
-
-    def estimate_music_credits(
-        self,
-        duration_seconds: float,
-        *,
-        model_id: str = "music_v2_5",
-        promo_mult: float = 1.0,
-    ) -> int:
-        return estimate_music_credits(duration_seconds, model_id=model_id, promo_mult=promo_mult)
-
-    def estimate_scribe_cost_usd(self, duration_seconds: float) -> float:
-        return estimate_scribe_cost_usd(duration_seconds)
-
     def set_kill_switch(self, enabled: bool) -> None:
         """Persist instant synthesis kill-switch state in system_flags + audit log."""
         flag_val = bool(enabled)
@@ -350,7 +321,7 @@ class CreditLedger:
 
         for block in blocks:
             chars = len(block.combined_tts_text)
-            raw_est = self.estimate_tts_credits(
+            raw_est = estimate_tts_credits(
                 block.combined_tts_text,
                 block.model_id,
                 promo_mult=promo_mult,

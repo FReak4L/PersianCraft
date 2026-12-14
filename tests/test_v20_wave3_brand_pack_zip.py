@@ -425,9 +425,15 @@ def test_decompression_ratio_zip_bomb_rejected_without_oom(tmp_path: Path) -> No
 def test_spoofed_header_and_total_uncompressed_cap_enforced(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    incompressible_a = b"".join(hashlib.sha256(f"a-{i}".encode()).digest() for i in range(600))
-    incompressible_b = b"".join(hashlib.sha256(f"b-{i}".encode()).digest() for i in range(600))
-    incompressible_big = b"".join(hashlib.sha256(f"big-{i}".encode()).digest() for i in range(1500))
+    incompressible_a = b"\x89PNG\r\n\x1a\n" + b"".join(
+        hashlib.sha256(f"a-{i}".encode()).digest() for i in range(600)
+    )
+    incompressible_b = b"\x89PNG\r\n\x1a\n" + b"".join(
+        hashlib.sha256(f"b-{i}".encode()).digest() for i in range(600)
+    )
+    incompressible_big = b"\x89PNG\r\n\x1a\n" + b"".join(
+        hashlib.sha256(f"big-{i}".encode()).digest() for i in range(1500)
+    )
 
     # 1. Spoofed low file_size header on a stream that actually yields > max_member_bytes
     class _SpoofedStreamZip:
@@ -760,3 +766,138 @@ def _corrupt_valid_zip_bytes(offset: int, xor_byte: int) -> bytes:
         if offset % 7 == 0 and len(data) > 30:
             struct.pack_into("<I", data, 18, 0x7FFFFFFF)
     return bytes(data)
+
+
+# ---------------------------------------------------------------------------
+# 4. Wave 2: validate_upload_bytes Magic-Byte & Extension Spoofing Guards
+# ---------------------------------------------------------------------------
+def test_wave2_brand_pack_rejects_spoofed_magic_bytes_and_extension_mismatch(
+    tmp_path: Path,
+) -> None:
+    theme_bytes = json.dumps(_minimal_valid_theme_v1()).encode("utf-8")
+    minimal_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+    minimal_webp = b"RIFF\x18\x00\x00\x00WEBPVP8 \x0c\x00\x00\x00" + b"\x00" * 12
+
+    # 1. HTML disguised as .png rejected with BrandPackSecurityError
+    spoofed_png_zip = _build_raw_zip(
+        tmp_path / "spoof_png.zip",
+        [
+            ("manifest.json", _minimal_manifest_bytes(assets={"badge": "assets/badge.png"}), None),
+            ("theme_pack.json", theme_bytes, None),
+            ("assets/badge.png", b"<html><script>alert(1)</script></html>", None),
+        ],
+    )
+    with pytest.raises(BrandPackSecurityError):
+        import_brand_pack_zip(spoofed_png_zip, tmp_path / "out_spoof_png")
+
+    # 2. JPEG magic disguised as .png rejected due to declared-vs-detected mismatch
+    mismatch_zip = _build_raw_zip(
+        tmp_path / "mismatch.zip",
+        [
+            ("manifest.json", _minimal_manifest_bytes(assets={"badge": "assets/badge.png"}), None),
+            ("theme_pack.json", theme_bytes, None),
+            ("assets/badge.png", minimal_jpeg, None),
+        ],
+    )
+    with pytest.raises(BrandPackSecurityError, match="magic bytes"):
+        import_brand_pack_zip(mismatch_zip, tmp_path / "out_mismatch")
+
+    # 3. Valid .jpeg (mapped to jpg) and .webp accepted cleanly
+    valid_media_zip = _build_raw_zip(
+        tmp_path / "valid_media.zip",
+        [
+            (
+                "manifest.json",
+                _minimal_manifest_bytes(
+                    pack_id="valid_media_pack",
+                    assets={"photo": "assets/photo.jpeg", "sticker": "assets/sticker.webp"},
+                ),
+                None,
+            ),
+            ("theme_pack.json", theme_bytes, None),
+            ("assets/photo.jpeg", minimal_jpeg, None),
+            ("assets/sticker.webp", minimal_webp, None),
+        ],
+    )
+    imp = import_brand_pack_zip(valid_media_zip, tmp_path / "out_valid_media")
+    assert imp["ok"] is True
+    assert imp["asset_count"] == 2
+
+    # 4. Inline CSS url() inside SVG rejected via centralized validate_upload_bytes
+    css_svg = (
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
+        b'<rect width="10" height="10" style="background:url(https://evil.com/x)"/></svg>'
+    )
+    with pytest.raises(BrandPackSecurityError):
+        validate_svg_bytes(css_svg)
+
+    # 5. export_brand_pack_zip also rejects spoofed PNG asset bytes
+    fake_png_file = tmp_path / "fake.png"
+    fake_png_file.write_bytes(b"not-a-real-png-payload")
+    with pytest.raises(BrandPackSecurityError):
+        export_brand_pack_zip(
+            tmp_path / "bad_export.zip",
+            pack_id="bad_exp",
+            name="Bad Export",
+            theme_pack=_minimal_valid_theme_v1(),
+            assets={"fake": fake_png_file},
+        )
+
+
+def test_brand_pack_svg_xml_prolog_comments_and_ns_prefix(tmp_path: Path) -> None:
+    comment_svg = b'<!-- logo --><svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>'
+    ns_svg = b'<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect/></s:svg>'
+    prolog_ns_svg = (
+        b'<?xml version="1.0" encoding="UTF-8"?><!-- brand -->'
+        b'<s:svg xmlns:s="http://www.w3.org/2000/svg"><s:rect width="12" height="12"/></s:svg>'
+    )
+    comment_xss_svg = (
+        b'<!-- ok --><svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    )
+
+    validate_svg_bytes(comment_svg)
+    validate_svg_bytes(ns_svg)
+    validate_svg_bytes(prolog_ns_svg)
+    with pytest.raises(BrandPackSecurityError):
+        validate_svg_bytes(comment_xss_svg)
+
+    theme_bytes = json.dumps(_minimal_valid_theme_v1()).encode("utf-8")
+    valid_zip = _build_raw_zip(
+        tmp_path / "prolog_svg_pack.zip",
+        [
+            (
+                "manifest.json",
+                _minimal_manifest_bytes(
+                    pack_id="prolog_svg_pack",
+                    assets={
+                        "logo": "assets/logo.svg",
+                        "badge": "assets/badge.svg",
+                        "mark": "assets/mark.svg",
+                    },
+                ),
+                None,
+            ),
+            ("theme_pack.json", theme_bytes, None),
+            ("assets/logo.svg", comment_svg, None),
+            ("assets/badge.svg", ns_svg, None),
+            ("assets/mark.svg", prolog_ns_svg, None),
+        ],
+    )
+    imp = import_brand_pack_zip(valid_zip, tmp_path / "out_prolog_svg")
+    assert imp["ok"] is True
+    assert imp["asset_count"] == 3
+
+    evil_zip = _build_raw_zip(
+        tmp_path / "comment_xss_svg.zip",
+        [
+            (
+                "manifest.json",
+                _minimal_manifest_bytes(assets={"logo": "assets/logo.svg"}),
+                None,
+            ),
+            ("theme_pack.json", theme_bytes, None),
+            ("assets/logo.svg", comment_xss_svg, None),
+        ],
+    )
+    with pytest.raises(BrandPackSecurityError):
+        import_brand_pack_zip(evil_zip, tmp_path / "out_comment_xss")

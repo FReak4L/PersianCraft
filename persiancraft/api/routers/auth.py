@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import math
 import threading
@@ -94,7 +95,7 @@ def get_session(
 
 
 @router.post("/login")
-def login(
+async def login(
     request: Request,
     body: LoginRequest,
     response: Response,
@@ -128,15 +129,42 @@ def login(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="Too many concurrent login attempts; retry shortly",
         )
+    state_lock = threading.Lock()
+    state = {"started": False, "aborted": False}
+
+    def _verify_credentials() -> tuple[bool, bool]:
+        with state_lock:
+            if state["aborted"]:
+                return (False, False)
+            state["started"] = True
+        try:
+            return (
+                hmac.compare_digest(body.username, expected_user),
+                verify_password(expected_hash, body.password),
+            )
+        finally:
+            _ARGON2_SEMAPHORE.release()
+
     try:
-        user_ok = hmac.compare_digest(body.username, expected_user)
-        pass_ok = verify_password(expected_hash, body.password)
-    finally:
-        _ARGON2_SEMAPHORE.release()
+        user_ok, pass_ok = await asyncio.to_thread(_verify_credentials)
+    except BaseException:
+        should_release = False
+        with state_lock:
+            if not state["started"]:
+                state["aborted"] = True
+                should_release = True
+        if should_release:
+            _ARGON2_SEMAPHORE.release()
+        raise
 
     if not (user_ok and pass_ok):
         _record_login_failure(rate_key)
-        container.db.append_audit_log(body.username, "login_failed", target=rate_key[1])
+        await asyncio.to_thread(
+            container.db.append_audit_log,
+            body.username,
+            "login_failed",
+            target=rate_key[1],
+        )
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid credentials",
@@ -153,12 +181,12 @@ def login(
         secure=container.settings.env == "production",
         max_age=86400,
     )
-    container.db.append_audit_log(body.username, "login")
+    await asyncio.to_thread(container.db.append_audit_log, body.username, "login")
     return {"authenticated": True, "username": body.username, "csrf_token": csrf_token}
 
 
 @router.post("/logout")
-def logout(
+async def logout(
     request: Request,
     response: Response,
     container: ContainerDep,
@@ -166,12 +194,16 @@ def logout(
 ) -> dict:
     cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
     if cookie_token:
-        revoke_session_token(cookie_token, secret=container.settings.get_session_secret())
+        await asyncio.to_thread(
+            revoke_session_token,
+            cookie_token,
+            secret=container.settings.get_session_secret(),
+        )
     response.delete_cookie(
         key=SESSION_COOKIE_NAME,
         httponly=True,
         samesite="strict",
         secure=container.settings.env == "production",
     )
-    container.db.append_audit_log(operator, "logout")
+    await asyncio.to_thread(container.db.append_audit_log, operator, "logout")
     return {"authenticated": False}

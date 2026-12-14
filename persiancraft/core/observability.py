@@ -452,6 +452,11 @@ def _is_strict_loopback_host(host: str | None, *, allow_testclient: bool) -> boo
     return ip_obj.is_loopback
 
 
+def is_loopback_host(host: str | None) -> bool:
+    """Return True ONLY for strict loopback hosts (127.0.0.0/8, ::1, localhost)."""
+    return _is_strict_loopback_host(host, allow_testclient=False)
+
+
 def is_loopback_client(host: str | None) -> bool:
     """Return True ONLY for 127.0.0.1/loopback IPs, ::1, localhost, or FastAPI testclient."""
     return _is_strict_loopback_host(host, allow_testclient=True)

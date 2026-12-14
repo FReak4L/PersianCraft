@@ -1119,3 +1119,204 @@ async def test_guarded_http_app_startup_lifespan_and_auth_enforcement(tmp_path: 
     finally:
         clear_runtime_secrets()
         await container.aclose()
+
+
+def test_mcp_wave2_error_handling_middleware_and_deduped_helpers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    from persiancraft import mcp_server as mcp_mod
+
+    assert not hasattr(mcp_mod, "_close_container_sync")
+    from persiancraft.core.observability import is_loopback_host as core_is_loopback_host
+
+    assert mcp_mod.is_loopback_host is core_is_loopback_host
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        toolset = PersianCraftMcpToolset(container)
+        captured_mw: list[Any] = []
+
+        class _MwStubFastMCP:
+            def __init__(self, name: str, **_kwargs: Any) -> None:
+                self.name = name
+                self.tools: dict[str, Any] = {}
+
+            def add_middleware(self, mw: Any) -> None:
+                captured_mw.append(mw)
+
+            def tool(self, *, name: str) -> Any:
+                def _dec(fn: Any) -> Any:
+                    self.tools[name] = fn
+                    return fn
+
+                return _dec
+
+        class _FakeErrorHandlingMiddleware:
+            def __init__(
+                self, *, include_traceback: bool = True, transform_errors: bool = False
+            ) -> None:
+                self.include_traceback = include_traceback
+                self.transform_errors = transform_errors
+
+        fake_mod = types.ModuleType("fastmcp.server.middleware.error_handling")
+        fake_mod.ErrorHandlingMiddleware = _FakeErrorHandlingMiddleware  # type: ignore[attr-defined]
+
+        orig_import = mcp_mod.importlib.import_module
+
+        def _patched_import(name: str, package: str | None = None) -> Any:
+            if name == "fastmcp.server.middleware.error_handling":
+                return fake_mod
+            return orig_import(name, package)
+
+        monkeypatch.setattr(mcp_mod.importlib, "import_module", _patched_import)
+        mcp_instance = create_fastmcp_server(toolset, fastmcp_cls=_MwStubFastMCP)
+        assert tuple(mcp_instance.tools.keys()) == TOOL_NAMES
+        assert len(captured_mw) == 1
+        assert isinstance(captured_mw[0], _FakeErrorHandlingMiddleware)
+        assert captured_mw[0].include_traceback is False
+        assert captured_mw[0].transform_errors is True
+
+        # Missing fastmcp extra degrades gracefully without raising
+        captured_mw.clear()
+
+        def _missing_import(name: str, package: str | None = None) -> Any:
+            if name == "fastmcp.server.middleware.error_handling":
+                raise ImportError("fastmcp not installed")
+            return orig_import(name, package)
+
+        monkeypatch.setattr(mcp_mod.importlib, "import_module", _missing_import)
+        mcp_instance2 = create_fastmcp_server(toolset, fastmcp_cls=_MwStubFastMCP)
+        assert tuple(mcp_instance2.tools.keys()) == TOOL_NAMES
+        assert captured_mw == []
+    finally:
+        container.close_sync()
+
+
+async def test_fastmcp_error_handling_middleware_redacts_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    from persiancraft import mcp_server as mcp_mod
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        toolset = PersianCraftMcpToolset(container)
+        captured_mw: list[Any] = []
+
+        class _FakeErrorData:
+            def __init__(self, code: int, message: str, data: Any = None) -> None:
+                self.code = code
+                self.message = message
+                self.data = data
+
+        class _FakeMcpError(Exception):
+            def __init__(self, error: _FakeErrorData) -> None:
+                super().__init__(error.message)
+                self.error = error
+
+        class _FakeErrorHandlingMiddleware:
+            def __init__(
+                self, *, include_traceback: bool = True, transform_errors: bool = False
+            ) -> None:
+                self.include_traceback = include_traceback
+                self.transform_errors = transform_errors
+                self.seen_contexts: list[Any] = []
+
+            def _transform_error(self, error: Exception, context: Any) -> Exception:
+                self.seen_contexts.append(context)
+                return _FakeMcpError(
+                    _FakeErrorData(
+                        code=-32603,
+                        message=f"Internal error: {error}",
+                        data={"detail": str(error), "context": context},
+                    )
+                )
+
+            async def on_message(self, context: Any, call_next: Any) -> Any:
+                try:
+                    return await call_next(context)
+                except Exception as exc:
+                    if self.transform_errors:
+                        raise self._transform_error(exc, context) from exc
+                    raise
+
+        class _MwStubFastMCP:
+            def __init__(self, name: str, **_kwargs: Any) -> None:
+                self.name = name
+
+            def add_middleware(self, mw: Any) -> None:
+                captured_mw.append(mw)
+
+            def tool(self, *, name: str) -> Any:
+                return lambda fn: fn
+
+        fake_mod = types.ModuleType("fastmcp.server.middleware.error_handling")
+        fake_mod.ErrorHandlingMiddleware = _FakeErrorHandlingMiddleware  # type: ignore[attr-defined]
+        orig_import = mcp_mod.importlib.import_module
+
+        def _patched_import(name: str, package: str | None = None) -> Any:
+            if name == "fastmcp.server.middleware.error_handling":
+                return fake_mod
+            return orig_import(name, package)
+
+        monkeypatch.setattr(mcp_mod.importlib, "import_module", _patched_import)
+        create_fastmcp_server(toolset, fastmcp_cls=_MwStubFastMCP)
+        assert len(captured_mw) == 1
+        mw = captured_mw[0]
+        assert isinstance(mw, _FakeErrorHandlingMiddleware)
+
+        secret = "sk_live_" + "secret1234567890"
+        raw_exc = RuntimeError(f"Provider rejected key {secret} during tool call")
+        direct_ctx = {"method": "tools/call", "request_id": "req-1"}
+
+        # 1. Direct _transform_error forwards (error, context) to fastmcp 4.2.9 parent and redacts
+        transformed = mw._transform_error(raw_exc, direct_ctx)
+        assert isinstance(transformed, _FakeMcpError)
+        assert mw.seen_contexts == [direct_ctx]
+        assert secret not in str(transformed)
+        assert secret not in transformed.error.message
+        assert secret not in json.dumps(transformed.error.data)
+        assert "[REDACTED]" in transformed.error.message
+        assert "[REDACTED]" in json.dumps(transformed.error.data)
+
+        # 2. on_message catches & redacts exceptions and forwards context to _transform_error
+        async def _failing_call_next(_ctx: Any) -> Any:
+            raise RuntimeError(f"Downstream auth failed: {secret}")
+
+        msg_ctx = {"method": "tools/call", "request_id": "req-2"}
+        with pytest.raises(_FakeMcpError) as exc_info:
+            await mw.on_message(msg_ctx, _failing_call_next)
+        assert mw.seen_contexts[-1] is msg_ctx
+        assert secret not in str(exc_info.value)
+        assert secret not in exc_info.value.error.message
+        assert "[REDACTED]" in exc_info.value.error.message
+
+        # 3. Graceful compatibility with 1-arg parent _transform_error(self, error) doubles
+        class _Legacy1ArgErrorHandlingMiddleware:
+            def __init__(
+                self, *, include_traceback: bool = True, transform_errors: bool = False
+            ) -> None:
+                self.include_traceback = include_traceback
+                self.transform_errors = transform_errors
+
+            def _transform_error(self, error: Exception) -> Exception:
+                return _FakeMcpError(
+                    _FakeErrorData(code=-32603, message=f"Legacy: {error}", data=None)
+                )
+
+        captured_mw.clear()
+        fake_mod.ErrorHandlingMiddleware = _Legacy1ArgErrorHandlingMiddleware  # type: ignore[attr-defined]
+        create_fastmcp_server(toolset, fastmcp_cls=_MwStubFastMCP)
+        assert len(captured_mw) == 1
+        legacy_mw = captured_mw[0]
+        legacy_err = legacy_mw._transform_error(raw_exc, direct_ctx)
+        assert isinstance(legacy_err, _FakeMcpError)
+        assert secret not in legacy_err.error.message
+        assert "[REDACTED]" in legacy_err.error.message
+    finally:
+        await container.aclose()

@@ -2,18 +2,37 @@
 
 from __future__ import annotations
 
+import argparse
+import asyncio
+import base64
+import os
 import shutil
+import sqlite3
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
-from persiancraft.api.app import create_app
+from persiancraft.api import app as app_module
+from persiancraft.api.app import _run_maintenance_tick, create_app
+from persiancraft.api.routers import auth as auth_router
+from persiancraft.api.routers import health as health_router
+from persiancraft.cli import _cmd_smoke_test_elevenlabs
 from persiancraft.cli import main as cli_main
+from persiancraft.core.container import (
+    MissingProjectReferenceError,
+    ProjectNotFoundError,
+    build_container,
+)
+from persiancraft.core.domain import PluginKind
 from persiancraft.core.hooks import HookEvent
-from persiancraft.core.security import hash_password
+from persiancraft.core.ledger import CreditGovernorError, QuotaCapExceededError
+from persiancraft.core.security import SecurityViolationError, hash_password
 from persiancraft.core.settings import Settings
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -116,11 +135,8 @@ def test_health_plugins_hot_swap_and_hooks(tmp_path: Path) -> None:
         assert patch.json()["plugin"]["priority"] == 5
         assert patch.json()["plugin"]["config"]["promo_verified"] is True
 
-        # Check lifecycle HookBus endpoint
-        hooks_res = client.get("/api/v1/hooks")
-        assert hooks_res.status_code == 200
-        assert "before_compose_layers" in hooks_res.json()["available_events"]
-        assert hooks_res.json()["count"] >= 1
+        # Dead /api/v1/hooks route has been pruned (returns 404)
+        assert client.get("/api/v1/hooks").status_code == 404
 
 
 def test_modular_brand_kit_watermark_ad_campaign_compose_lint_preflight(tmp_path: Path) -> None:
@@ -288,20 +304,6 @@ def test_auth_session_recovery_csrf_and_logout_revocation(tmp_path: Path) -> Non
         assert client.get("/api/v1/plugins").status_code == 401
 
 
-@pytest.mark.parametrize("sfx_sec,expected", [(1.5, 60), (5.0, 200)])
-def test_sfx_credit_estimate_api_break_even(
-    tmp_path: Path, sfx_sec: float, expected: int
-) -> None:
-    app = create_app(_make_settings(tmp_path))
-    with TestClient(app) as client:
-        r = client.post(
-            "/api/v1/credits/estimate",
-            json={"sfx_duration_seconds": sfx_sec, "promo_mult": 1.0},
-        )
-        assert r.status_code == 200
-        assert r.json()["sfx_credits"] == expected
-
-
 def test_root_admin_shell_and_jobs_sse_pipeline_mounted(tmp_path: Path) -> None:
     app = create_app(_make_settings(tmp_path))
     with TestClient(app) as client:
@@ -379,10 +381,14 @@ def test_persian_preview_bounds_and_preflight_query_return_422(tmp_path: Path) -
         )
 
 
-def test_delete_project_and_overlay_template_crud_and_compose_hooks(tmp_path: Path) -> None:
+def test_delete_project_and_compose_hooks_and_pruned_overlay_templates(tmp_path: Path) -> None:
     app = create_app(_make_settings(tmp_path))
     with TestClient(app) as client:
-        # Overlay template PUT -> GET -> DELETE -> 404
+        # Dead /overlay-templates* routes are pruned while /overlay-presets stays active
+        assert client.get("/api/v1/overlay-templates").status_code == 404
+        assert client.get("/api/v1/overlay-templates/tpl_qr_01").status_code == 404
+        assert client.get("/api/v1/overlay-presets").status_code == 200
+
         tpl_payload = {
             "id": "tpl_qr_01",
             "layer_type": "qr_promo",
@@ -394,17 +400,6 @@ def test_delete_project_and_overlay_template_crud_and_compose_hooks(tmp_path: Pa
             "safe_zone_policy": "strict",
             "props": {"qr_target_url": "https://example.com"},
         }
-        r_put_tpl = client.put("/api/v1/overlay-templates/tpl_qr_01", json=tpl_payload)
-        assert r_put_tpl.status_code == 200
-        r_get_tpl = client.get("/api/v1/overlay-templates/tpl_qr_01")
-        assert r_get_tpl.status_code == 200
-        assert r_get_tpl.json()["overlay_template"]["id"] == "tpl_qr_01"
-
-        r_del_tpl = client.delete("/api/v1/overlay-templates/tpl_qr_01")
-        assert r_del_tpl.status_code == 200
-        assert r_del_tpl.json() == {"deleted": True, "id": "tpl_qr_01"}
-        assert client.get("/api/v1/overlay-templates/tpl_qr_01").status_code == 404
-        assert client.delete("/api/v1/overlay-templates/tpl_qr_01").status_code == 404
 
         # Project PUT -> compose with BEFORE_COMPOSE_LAYERS extra_overlays -> DELETE -> 404
         client.put(
@@ -459,91 +454,617 @@ def test_cli_smoke_test_rejects_oversized_text_and_ruff_b008_zero(
         assert proc.returncode == 0, f"Ruff B008 failed:\n{proc.stdout}\n{proc.stderr}"
 
 
-def test_persian_tones_prepare_and_music_scribe_estimate_api(tmp_path: Path) -> None:
+def test_pruned_dead_routes_return_404(tmp_path: Path) -> None:
     app = create_app(_make_settings(tmp_path))
     with TestClient(app) as client:
-        r_tones = client.get("/api/v1/persian/tones")
-        assert r_tones.status_code == 200
-        tones_data = r_tones.json()
-        assert tones_data["count"] == 5
-        tone_ids = {t["id"] for t in tones_data["tones"]}
-        assert tone_ids == {
-            "conversational_tehrani",
-            "fast_viral_explainer",
-            "suspense_dramatic",
-            "sarcastic_genz",
-            "newsreader_doc",
-        }
-
-        r_prep = client.post(
-            "/api/v1/persian/prepare",
-            json={
-                "display_text": "برمی‌گردم خونه‌مون، قیمتش $50 بود!",
-                "tone_id": "conversational_tehrani",
-            },
-        )
-        assert r_prep.status_code == 200
-        prep = r_prep.json()
-        assert "$50" in prep["display_text"]
-        assert "برمی\u200cگردم" in prep["display_text"]
-        assert "برمی\u200cگردم" in prep["tts_text"]
-        assert "پنجاه" in prep["tts_text"] and "دلار" in prep["tts_text"]
-
-        # Unknown tone_id -> 422
+        assert client.get("/api/v1/hooks").status_code == 404
+        assert client.get("/api/v1/overlay-templates").status_code == 404
+        assert client.get("/api/v1/persian/tones").status_code == 404
         assert (
-            client.post(
-                "/api/v1/persian/prepare",
-                json={"display_text": "سلام", "tone_id": "nonexistent_tone"},
-            ).status_code
-            == 422
+            client.post("/api/v1/persian/prepare", json={"display_text": "سلام"}).status_code == 404
         )
-
-        # Music + Scribe estimation endpoint
-        r_est = client.post(
-            "/api/v1/credits/estimate",
-            json={
-                "music_duration_seconds": 30.0,
-                "music_model_id": "music_v2_5",
-                "scribe_duration_seconds": 1800.0,
-                "promo_mult": 1.0,
-            },
-        )
-        assert r_est.status_code == 200
-        est = r_est.json()
-        assert est["music_credits"] > 0
-        assert est["music_model_id"] == "music_v2_5"
-        assert est["scribe_cost_usd"] == pytest.approx(0.10, abs=1e-4)
-
-        # Deprecated music_v1 -> 422
         assert (
-            client.post(
-                "/api/v1/credits/estimate",
-                json={"music_duration_seconds": 30.0, "music_model_id": "music_v1"},
-            ).status_code
-            == 422
+            client.post("/api/v1/credits/estimate", json={"sfx_duration_seconds": 2.0}).status_code
+            == 404
         )
 
 
-def test_cli_tones_estimate_and_legacy_voice_guard(
+def test_cli_estimate_skips_container_pruned_subcommands_and_legacy_voice_guard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("PERSIANCRAFT_DATA_DIR", str(tmp_path / "data"))
+    data_dir = tmp_path / "data"
+    monkeypatch.setenv("PERSIANCRAFT_DATA_DIR", str(data_dir))
     monkeypatch.setenv("PERSIANCRAFT_ASSETS_DIR", str(tmp_path / "assets"))
     monkeypatch.setenv("PERSIANCRAFT_BACKUPS_DIR", str(tmp_path / "backups"))
 
-    assert cli_main(["tones"]) == 0
-    tones_out = capsys.readouterr().out
-    assert "conversational_tehrani" in tones_out
+    # Pruned CLI subcommands fail argparse validation cleanly
+    for removed_cmd in ("tones", "backup-db"):
+        with pytest.raises(SystemExit) as exc_info:
+            cli_main([removed_cmd])
+        assert exc_info.value.code == 2
+        capsys.readouterr()
 
+    # estimate runs without initializing SQLite DB or StudioContainer
     assert cli_main(["estimate", "--music-sec", "30", "--scribe-sec", "3600"]) == 0
     est_out = capsys.readouterr().out
     assert '"music_credits"' in est_out
     assert '"scribe_cost_usd": 0.2' in est_out
+    assert not (data_dir / "persiancraft.db").exists()
 
     # Legacy Rachel voice blocked BEFORE API key check / ledger reservation
     rc_legacy = cli_main(["smoke-test-elevenlabs", "--voice-id", "21m00Tcm4TlvDq8ikWAM"])
     assert rc_legacy == 2
     err_out = capsys.readouterr().err
     assert "2026-12-31" in err_out or "legacy" in err_out.lower()
+
+
+def test_factory_app_and_centralized_domain_exception_handlers(tmp_path: Path) -> None:
+    # Module-level `app = create_app()` is removed (factory-only ASGI entrypoint)
+    assert not hasattr(app_module, "app")
+
+    app = create_app(_make_settings(tmp_path))
+
+    @app.get("/_test/raise-sec")
+    def _raise_sec() -> dict[str, Any]:
+        raise SecurityViolationError("blocked traversal")
+
+    @app.get("/_test/raise-missing-project")
+    def _raise_missing_project() -> dict[str, Any]:
+        raise ProjectNotFoundError("Project 'nope' not found")
+
+    @app.get("/_test/raise-missing-ref")
+    def _raise_missing_ref() -> dict[str, Any]:
+        raise MissingProjectReferenceError("brand_kit", "bk_missing")
+
+    @app.get("/_test/raise-credit")
+    def _raise_credit() -> dict[str, Any]:
+        raise CreditGovernorError("kill switch active")
+
+    @app.get("/_test/raise-quota")
+    def _raise_quota() -> dict[str, Any]:
+        raise QuotaCapExceededError("daily cap exceeded")
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        cases = [
+            ("/_test/raise-sec", 400),
+            ("/_test/raise-missing-project", 404),
+            ("/_test/raise-missing-ref", 422),
+            ("/_test/raise-credit", 402),
+            ("/_test/raise-quota", 429),
+        ]
+        for path, expected_status in cases:
+            resp = client.get(path)
+            assert resp.status_code == expected_status, f"{path} -> {resp.status_code}"
+            body = resp.json()
+            assert isinstance(body["detail"], str) and body["detail"]
+            assert isinstance(body["request_id"], str) and body["request_id"]
+            assert resp.headers.get("x-request-id") == body["request_id"]
+            assert resp.headers.get("x-content-type-options") == "nosniff"
+
+
+def test_health_ready_is_strictly_read_only_and_ignores_unauth_force(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        container = app.state.container
+        container.binary_locator = lambda name: f"/usr/bin/{name}"
+
+        probe_calls = 0
+        orig_probe = health_router._check_sqlite_read_only
+
+        def _counting_probe(c: Any) -> dict[str, Any]:
+            nonlocal probe_calls
+            probe_calls += 1
+            return orig_probe(c)
+
+        monkeypatch.setattr(health_router, "_check_sqlite_read_only", _counting_probe)
+
+        # Hold an active BEGIN IMMEDIATE write lock on a separate connection;
+        # read-only /health/ready MUST still return 200 without blocking on the write lock.
+        writer = sqlite3.connect(str(container.db.db_path), isolation_level=None, timeout=0.1)
+        try:
+            writer.execute("BEGIN IMMEDIATE")
+            r1 = client.get("/api/v1/health/ready")
+            assert r1.status_code == 200
+            body = r1.json()
+            assert body["status"] == "ready"
+            sq = body["checks"]["sqlite_wal_write"]
+            assert sq["ok"] is True
+            assert sq["journal_mode"] == "wal"
+            assert sq["readable"] is True
+            assert sq["read_only_probe"] is True
+
+            # Unauthenticated ?force=true MUST NOT bypass the TTL cache
+            r2 = client.get("/api/v1/health/ready?force=true")
+            assert r2.status_code == 200
+            assert probe_calls == 1
+        finally:
+            writer.execute("ROLLBACK")
+            writer.close()
+
+        # Simulated DB error returns 503 not_ready
+        def _broken_connect() -> sqlite3.Connection:
+            raise sqlite3.OperationalError("simulated db offline")
+
+        monkeypatch.setattr(container.db, "connect", _broken_connect)
+        r_err = client.get("/api/v1/health/ready")
+        assert r_err.status_code == 503
+        assert r_err.json()["status"] == "not_ready"
+        assert r_err.json()["checks"]["sqlite_wal_write"]["ok"] is False
+
+
+def test_project_asset_upload_validation_and_atomic_write(tmp_path: Path) -> None:
+    app = create_app(_make_settings(tmp_path))
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    with TestClient(app) as client:
+        # Missing project -> 404
+        r_missing = client.post(
+            "/api/v1/projects/missing_proj/assets/upload",
+            json={
+                "filename": "hero.png",
+                "content_b64": base64.b64encode(png_bytes).decode("ascii"),
+            },
+        )
+        assert r_missing.status_code == 404
+
+        # Create project
+        assert (
+            client.put(
+                "/api/v1/projects/proj_short_001",
+                json=_sample_project_payload(
+                    brand_kit_id=None, ad_campaign_id=None, paid_declared=False
+                ),
+            ).status_code
+            == 200
+        )
+
+        # Valid PNG upload writes atomically under resolved_uploads_dir()/<project_id>/<uuid>.png
+        r_ok = client.post(
+            "/api/v1/projects/proj_short_001/assets/upload",
+            json={
+                "filename": "hero.png",
+                "content_b64": base64.b64encode(png_bytes).decode("ascii"),
+            },
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        body = r_ok.json()
+        assert body["mime_type"] == "image/png"
+        assert body["bytes"] == len(png_bytes)
+        assert body["filename"].endswith(".png")
+        assert body["asset_ref"] == f"uploads/proj_short_001/{body['filename']}"
+        uploads_dir = app.state.container.settings.resolved_uploads_dir()
+        written = uploads_dir / "proj_short_001" / body["filename"]
+        assert written.is_file()
+        assert written.read_bytes() == png_bytes
+        assert not (tmp_path / "data" / "uploads" / "proj_short_001" / body["filename"]).exists()
+
+        # Valid safe SVG upload writes under resolved_uploads_dir()
+        safe_svg = b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="10" height="10"/></svg>'
+        r_svg_ok = client.post(
+            "/api/v1/projects/proj_short_001/assets/upload",
+            json={
+                "filename": "badge.svg",
+                "content_b64": base64.b64encode(safe_svg).decode("ascii"),
+            },
+        )
+        assert r_svg_ok.status_code == 200, r_svg_ok.text
+        svg_body = r_svg_ok.json()
+        assert svg_body["mime_type"] == "image/svg+xml"
+        assert svg_body["filename"].endswith(".svg")
+        svg_written = uploads_dir / "proj_short_001" / svg_body["filename"]
+        assert svg_written.is_file()
+        assert svg_written.read_bytes() == safe_svg
+
+        # Valid .jpeg extension normalizes cleanly to .jpg for JPEG magic bytes
+        jpg_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+        r_jpeg_ok = client.post(
+            "/api/v1/projects/proj_short_001/assets/upload",
+            json={
+                "filename": "cover.JPEG",
+                "content_b64": base64.b64encode(jpg_bytes).decode("ascii"),
+            },
+        )
+        assert r_jpeg_ok.status_code == 200, r_jpeg_ok.text
+        assert r_jpeg_ok.json()["mime_type"] == "image/jpeg"
+        assert (uploads_dir / "proj_short_001" / r_jpeg_ok.json()["filename"]).is_file()
+
+        # Extension mismatch: .png filename with safe <svg> bytes -> rejected (400)
+        r_svg_as_png = client.post(
+            "/api/v1/projects/proj_short_001/assets/upload",
+            json={
+                "filename": "photo.png",
+                "content_b64": base64.b64encode(safe_svg).decode("ascii"),
+            },
+        )
+        assert r_svg_as_png.status_code == 400
+        assert "does not match" in r_svg_as_png.json()["detail"]
+
+        # Extension mismatch: .exe filename with PNG bytes -> rejected (400)
+        r_png_as_exe = client.post(
+            "/api/v1/projects/proj_short_001/assets/upload",
+            json={
+                "filename": "malware.exe",
+                "content_b64": base64.b64encode(png_bytes).decode("ascii"),
+            },
+        )
+        assert r_png_as_exe.status_code == 400
+        assert "does not match" in r_png_as_exe.json()["detail"]
+
+        # Missing declared extension with PNG bytes -> rejected
+        r_no_ext = client.post(
+            "/api/v1/projects/proj_short_001/assets/upload",
+            json={
+                "filename": "noext",
+                "content_b64": base64.b64encode(png_bytes).decode("ascii"),
+            },
+        )
+        assert r_no_ext.status_code == 400
+        assert "<none>" in r_no_ext.json()["detail"]
+
+        # Spoofed magic bytes -> 400 (SecurityViolationError)
+        r_spoof = client.post(
+            "/api/v1/projects/proj_short_001/assets/upload",
+            json={
+                "filename": "fake.png",
+                "content_b64": base64.b64encode(b"NOT_A_PNG_PAYLOAD").decode("ascii"),
+            },
+        )
+        assert r_spoof.status_code == 400
+
+        # XSS SVG -> 400 (SecurityViolationError)
+        xss_svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        r_xss = client.post(
+            "/api/v1/projects/proj_short_001/assets/upload",
+            json={
+                "filename": "icon.svg",
+                "content_b64": base64.b64encode(xss_svg).decode("ascii"),
+            },
+        )
+        assert r_xss.status_code == 400
+
+        # Invalid base64 -> 400
+        r_b64 = client.post(
+            "/api/v1/projects/proj_short_001/assets/upload",
+            json={"filename": "hero.png", "content_b64": "!!!not-base64!!!"},
+        )
+        assert r_b64.status_code == 400
+
+
+def test_maintenance_tick_runs_full_gc_and_shutdown_truncates_wal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = create_app(_make_settings(tmp_path))
+    events: list[tuple[str, Any]] = []
+
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+        container = app.state.container
+
+        monkeypatch.setattr(
+            container.cas,
+            "gc_unreferenced",
+            lambda **kwargs: events.append(("cas_gc", kwargs)) or 0,
+        )
+        monkeypatch.setattr(
+            container.db,
+            "prune_old_logs",
+            lambda: events.append(("prune_logs", True)) or 0,
+        )
+        monkeypatch.setattr(
+            container.db,
+            "wal_checkpoint",
+            lambda mode="PASSIVE": events.append(("wal", mode)) or (0, 0, 0),
+        )
+
+        # Idle tick before video_cas is ever accessed MUST NOT instantiate video_cas
+        assert container.has_video_cas is False
+        asyncio.run(_run_maintenance_tick(container))
+        assert container.has_video_cas is False
+        assert ("cas_gc", {"unpin_hook_after_days": 30}) in events
+        assert ("prune_logs", True) in events
+        assert ("wal", "PASSIVE") in events
+        assert ("video_cas_gc", True) not in events
+
+        # Once video_cas is instantiated (has_video_cas is True), gc_lru_ttl runs off-loop
+        events.clear()
+        video_cas = container.video_cas
+        assert container.has_video_cas is True
+        monkeypatch.setattr(
+            video_cas,
+            "gc_lru_ttl",
+            lambda: events.append(("video_cas_gc", True)) or 0,
+            raising=False,
+        )
+        asyncio.run(_run_maintenance_tick(container))
+        assert ("video_cas_gc", True) in events
+        assert ("wal", "PASSIVE") in events
+
+        events.clear()
+
+    # Lifespan shutdown runs wal_checkpoint("TRUNCATE")
+    assert ("wal", "TRUNCATE") in events
+
+
+def test_auth_login_cancelled_error_never_leaks_argon2_semaphore(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = create_app(_make_settings(tmp_path, auth_enabled=True))
+    with TestClient(app) as client:
+        container = app.state.container
+        deferred_workers: list[Any] = []
+
+        orig_to_thread = asyncio.to_thread
+
+        async def _cancelling_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+            if getattr(func, "__name__", "") == "_verify_credentials":
+                deferred_workers.append((func, args, kwargs))
+                raise asyncio.CancelledError("client disconnected before worker started")
+            return await orig_to_thread(func, *args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(auth_router.asyncio, "to_thread", _cancelling_to_thread)
+
+            class _FakeClient:
+                host = "127.0.0.1"
+
+            class _FakeRequest:
+                headers: dict[str, str] = {}
+                client = _FakeClient()
+
+            class _FakeResponse:
+                def set_cookie(self, **_kwargs: Any) -> None:
+                    return None
+
+            async def _run_cancellations() -> None:
+                for _ in range(10):
+                    with pytest.raises(asyncio.CancelledError):
+                        await auth_router.login(
+                            request=_FakeRequest(),  # type: ignore[arg-type]
+                            body=auth_router.LoginRequest(
+                                username="admin", password="TestPass!2026"
+                            ),
+                            response=_FakeResponse(),  # type: ignore[arg-type]
+                            container=container,
+                        )
+
+            asyncio.run(_run_cancellations())
+        assert len(deferred_workers) == 10
+
+        # Late worker execution after abort MUST return (False, False) and NEVER double-release
+        for fn, fn_args, fn_kwargs in deferred_workers:
+            assert fn(*fn_args, **fn_kwargs) == (False, False)
+
+        # All 3 semaphore slots MUST still be free (no permanent leak, no 429 lockout)
+        acquired = 0
+        try:
+            for _ in range(3):
+                assert auth_router._ARGON2_SEMAPHORE.acquire(blocking=False) is True
+                acquired += 1
+        finally:
+            for _ in range(acquired):
+                auth_router._ARGON2_SEMAPHORE.release()
+
+        # Cancel while worker is mid-verification: slot released ONCE by worker's finally
+        import threading
+
+        entered = threading.Event()
+        release_worker = threading.Event()
+
+        def _blocking_verify(_expected_hash: str, _password: str) -> bool:
+            entered.set()
+            release_worker.wait(timeout=5.0)
+            return True
+
+        async def _run_mid_flight_cancel() -> None:
+            task = asyncio.create_task(
+                auth_router.login(
+                    request=_FakeRequest(),  # type: ignore[arg-type]
+                    body=auth_router.LoginRequest(username="admin", password="TestPass!2026"),
+                    response=_FakeResponse(),  # type: ignore[arg-type]
+                    container=container,
+                )
+            )
+            while not entered.is_set():
+                await asyncio.sleep(0.005)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            release_worker.set()
+            # Give worker thread a moment to finish its finally release
+            for _ in range(50):
+                slots = 0
+                try:
+                    for _ in range(3):
+                        if auth_router._ARGON2_SEMAPHORE.acquire(blocking=False):
+                            slots += 1
+                finally:
+                    for _ in range(slots):
+                        auth_router._ARGON2_SEMAPHORE.release()
+                if slots == 3:
+                    break
+                await asyncio.sleep(0.01)
+            assert slots == 3
+
+        with monkeypatch.context() as mp:
+            mp.setattr(auth_router, "verify_password", _blocking_verify)
+            asyncio.run(_run_mid_flight_cancel())
+
+        r_login = client.post(
+            "/api/v1/auth/login",
+            json={"username": "admin", "password": "TestPass!2026"},
+        )
+        assert r_login.status_code == 200
+        assert r_login.json()["authenticated"] is True
+
+
+def test_maintenance_tick_idle_keeps_videogen_executor_none_and_sweeps_disk_video_cas(
+    tmp_path: Path,
+) -> None:
+    app = create_app(_make_settings(tmp_path))
+    with TestClient(app) as client:
+        assert client.get("/api/v1/health").status_code == 200
+        container = app.state.container
+
+        # Pre-populate resolved_video_cas_dir() on disk (simulating CLI/MCP/prior restart)
+        # while container.has_video_cas is still False and _videogen_db_executor is None.
+        assert container.has_video_cas is False
+        assert container._videogen_db_executor is None
+
+        vcas_dir = container.settings.resolved_video_cas_dir()
+        stale_key = "a" * 64
+        shard = vcas_dir / stale_key[:2]
+        shard.mkdir(parents=True, exist_ok=True)
+        stale_tmp = shard / ".orphan.tmp"
+        stale_mp4 = shard / f"{stale_key}.mp4"
+        stale_meta = shard / f"{stale_key}.meta.json"
+        stale_tmp.write_bytes(b"tmp")
+        stale_mp4.write_bytes(b"ftyp_stale_video")
+        stale_meta.write_text(f'{{"filename": "{stale_key}.mp4", "ext": "mp4"}}', encoding="utf-8")
+
+        old_tmp_ts = time.time() - 7200
+        old_clip_ts = time.time() - (20 * 86400)
+        os.utime(stale_tmp, (old_tmp_ts, old_tmp_ts))
+        os.utime(stale_mp4, (old_clip_ts, old_clip_ts))
+        os.utime(stale_meta, (old_clip_ts, old_clip_ts))
+
+        asyncio.run(_run_maintenance_tick(container))
+
+        # Idle maintenance tick MUST NOT eagerly spawn _videogen_db_executor
+        assert container._videogen_db_executor is None
+        # Pre-existing stale files on disk under resolved_video_cas_dir() MUST be swept
+        assert not stale_tmp.exists()
+        assert not stale_meta.exists()
+        assert not stale_mp4.exists()
+
+
+def test_cli_and_video_providers_wire_shared_http_client_before_live_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. CLI _cmd_smoke_test_elevenlabs wires container.http_client to elevenlabs_rest
+    cfg = _make_settings(tmp_path / "cli_smoke").model_copy(
+        update={"elevenlabs_api_key": SecretStr("el_" + "dummy_wire_test")}
+    )
+    container = build_container(cfg)
+    try:
+        voice_plugin: Any = container.registry.resolve(
+            PluginKind.VOICE, "elevenlabs_rest", strict=True
+        )
+        assert container._http_client is None
+        assert voice_plugin._http_client is None
+        seen_client: list[Any] = []
+
+        async def _fake_smoke_live(**_kwargs: Any) -> dict[str, Any]:
+            seen_client.append(voice_plugin._http_client)
+            return {"ok": True, "character_cost": 0, "provider": "elevenlabs_rest"}
+
+        monkeypatch.setattr(voice_plugin, "smoke_test_live", _fake_smoke_live)
+        rc = _cmd_smoke_test_elevenlabs(
+            container,
+            argparse.Namespace(
+                voice_id="custom_voice_wire_01",
+                text="سلام تست",
+                allow_legacy=False,
+            ),
+        )
+        assert rc == 0
+        assert len(seen_client) == 1
+        assert isinstance(seen_client[0], httpx.AsyncClient)
+        assert seen_client[0] is container.http_client
+    finally:
+        container.close_sync()
+
+    # 2. Video providers router wires container.http_client before live cloud L1/L2/live_estimate
+    app = create_app(_make_settings(tmp_path / "video_api"))
+    with TestClient(app) as client:
+        api_container = app.state.container
+        fal_adapter: Any = api_container.registry.get("fal")
+        assert api_container._http_client is None
+        assert fal_adapter._http_client is None
+
+        # Offline L0 probe and offline quote (live_estimate=False) keep http_client lazy (None)
+        assert (
+            client.post(
+                "/api/v1/video-providers/probe",
+                json={"provider_id": "fal", "level": "L0"},
+            ).status_code
+            == 200
+        )
+        assert api_container._http_client is None
+        assert (
+            client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "fal",
+                    "request": {"prompt": "turbine cutaway", "mode": "t2v", "duration_sec": 5.0},
+                    "live_estimate": False,
+                },
+            ).status_code
+            == 200
+        )
+        assert api_container._http_client is None
+
+        # Live L1 probe wires shared container.http_client to the cloud adapter BEFORE probe_l1()
+        seen_probe_clients: list[Any] = []
+        orig_probe_l1 = fal_adapter.probe_l1
+
+        async def _spy_probe_l1() -> Any:
+            seen_probe_clients.append(fal_adapter._http_client)
+            return await orig_probe_l1()
+
+        monkeypatch.setattr(fal_adapter, "probe_l1", _spy_probe_l1)
+        r_l1 = client.post(
+            "/api/v1/video-providers/probe",
+            json={"provider_id": "fal", "level": "L1"},
+        )
+        assert r_l1.status_code == 200, r_l1.text
+        assert len(seen_probe_clients) == 1
+        assert isinstance(seen_probe_clients[0], httpx.AsyncClient)
+        assert seen_probe_clients[0] is api_container.http_client
+        assert fal_adapter._http_client is api_container.http_client
+
+        # Reset and verify live quote (live_estimate=True) also wires shared container.http_client
+        api_container._http_client = None
+        fal_adapter._http_client = None
+        seen_quote_clients: list[Any] = []
+        orig_estimate_l2 = fal_adapter.estimate_l2
+
+        async def _spy_estimate_l2(req: Any, *, live_estimate: bool = False) -> Any:
+            seen_quote_clients.append((live_estimate, fal_adapter._http_client))
+            return await orig_estimate_l2(req, live_estimate=False)
+
+        monkeypatch.setattr(fal_adapter, "estimate_l2", _spy_estimate_l2)
+        r_q_live = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "fal",
+                "request": {"prompt": "turbine cutaway", "mode": "t2v", "duration_sec": 5.0},
+                "live_estimate": True,
+                "check_cas": False,
+            },
+        )
+        assert r_q_live.status_code == 200, r_q_live.text
+        assert len(seen_quote_clients) == 1
+        assert seen_quote_clients[0][0] is True
+        assert isinstance(seen_quote_clients[0][1], httpx.AsyncClient)
+        assert seen_quote_clients[0][1] is api_container.http_client
+
+        # Reset and verify L2 probe also wires shared container.http_client
+        api_container._http_client = None
+        fal_adapter._http_client = None
+        seen_quote_clients.clear()
+        r_l2 = client.post(
+            "/api/v1/video-providers/probe",
+            json={"provider_id": "fal", "level": "L2"},
+        )
+        assert r_l2.status_code == 200, r_l2.text
+        assert len(seen_quote_clients) == 1
+        assert seen_quote_clients[0][0] is True
+        assert isinstance(seen_quote_clients[0][1], httpx.AsyncClient)
+        assert seen_quote_clients[0][1] is api_container.http_client

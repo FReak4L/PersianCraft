@@ -124,6 +124,17 @@ def _get_video_adapter(container: ContainerDep, provider_id: str) -> BaseVideoGe
     return plugin
 
 
+def _ensure_cloud_http_client(
+    container: ContainerDep,
+    adapter: BaseVideoGenAdapter,
+) -> None:
+    """Lazily wire the shared pooled httpx.AsyncClient before live cloud provider dispatch."""
+    if adapter.config.billing_mode == "paid_cloud":
+        shared_http = container.http_client
+        if getattr(adapter, "_http_client", None) is None:
+            adapter.set_http_client(shared_http)
+
+
 def _get_video_catalog(container: ContainerDep) -> VideoProvidersCatalog:
     """Reuse the startup-validated provider catalog snapshot (zero per-request DNS/disk reload)."""
     if container.video_providers_catalog is not None:
@@ -238,6 +249,7 @@ async def probe_video_provider(
             return redact_value(result.model_dump(mode="json"))
 
         if body.level == "L1":
+            _ensure_cloud_http_client(container, adapter)
             result = await adapter.probe_l1()
             return redact_value(result.model_dump(mode="json"))
 
@@ -247,6 +259,7 @@ async def probe_video_provider(
             mode="t2v",
             duration_sec=5.0,
         )
+        _ensure_cloud_http_client(container, adapter)
         estimate = await adapter.estimate_l2(req, live_estimate=True)
         probe_res = ProbeResult(
             provider_id=adapter.config.id,
@@ -335,6 +348,8 @@ async def quote_video_request(
                 }
             )
 
+        if body.live_estimate:
+            _ensure_cloud_http_client(container, adapter)
         estimate = await adapter.estimate_l2(body.request, live_estimate=body.live_estimate)
         if legacy_cas_unverified and legacy_v1_key is not None:
             estimate = estimate.model_copy(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import hmac
 import importlib
 import importlib.util
@@ -46,6 +45,7 @@ from persiancraft.core.ledger import (
     KillSwitchActiveError,
     QuotaCapExceededError,
 )
+from persiancraft.core.observability import is_loopback_host
 from persiancraft.core.persian_tones import list_tone_presets
 from persiancraft.core.plugins import PluginNotFoundError
 from persiancraft.core.security import (
@@ -122,30 +122,6 @@ expected_max_credits above what the user approved.
 # ---------------------------------------------------------------------------
 # Zero-Trust Loopback, Bearer Token, Host (DNS-Rebinding) & Origin (CSRF) Guards
 # ---------------------------------------------------------------------------
-
-
-def is_loopback_host(host: str) -> bool:
-    """Return True strictly for loopback hosts ('localhost', 127.0.0.0/8, ::1)."""
-    if not isinstance(host, str):
-        return False
-    cleaned = host.strip()
-    if not cleaned:
-        return False
-    if cleaned.startswith("[") and cleaned.endswith("]"):
-        cleaned = cleaned[1:-1].strip()
-        if not cleaned:
-            return False
-    if cleaned.lower() == "localhost":
-        return True
-    try:
-        ip_obj = ipaddress.ip_address(cleaned)
-    except ValueError:
-        return False
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        ip_obj = ip_obj.ipv4_mapped
-    if ip_obj.is_unspecified:
-        return False
-    return bool(ip_obj.is_loopback)
 
 
 def _parse_host_header(host_header: str | None) -> str | None:
@@ -916,7 +892,9 @@ class PersianCraftMcpToolset:
         try:
             validated_aspect = _validate_optional_aspect_ratio(aspect_ratio)
             if approve_hero:
-                resolved_sheet = self._resolve_contact_sheet_path(contact_sheet_path)
+                resolved_sheet = await asyncio.to_thread(
+                    self._resolve_contact_sheet_path, contact_sheet_path
+                )
                 await asyncio.to_thread(
                     self.runner.approve_hero,
                     project_id,
@@ -947,10 +925,10 @@ class PersianCraftMcpToolset:
         raw_video_path = output_paths.get("video_mp4")
         if isinstance(raw_video_path, str) and raw_video_path:
             candidate_bundle = Path(raw_video_path).parent / "render_bundle.json"
-            if candidate_bundle.is_file():
+            if await asyncio.to_thread(candidate_bundle.is_file):
                 render_bundle_path = str(candidate_bundle)
 
-        video_ready = _video_ready(render_manifest, res.qa_passed)
+        video_ready = await asyncio.to_thread(_video_ready, render_manifest, res.qa_passed)
         return redact_value(
             {
                 "ok": True,
@@ -1081,6 +1059,7 @@ class PersianCraftMcpToolset:
             total_blocks_cached += res.blocks_cached
             total_blocks_synthesized += res.blocks_synthesized
             render_manifest = dict(res.render_bundle.get("render_manifest") or {})
+            run_video_ready = await asyncio.to_thread(_video_ready, render_manifest, res.qa_passed)
             runs.append(
                 {
                     "aspect_ratio": ratio,
@@ -1095,7 +1074,7 @@ class PersianCraftMcpToolset:
                     "credits_estimated": res.credits_estimated,
                     "credits_spent": res.credits_spent,
                     "rendered_mp4_path": render_manifest.get("output_mp4"),
-                    "video_ready": _video_ready(render_manifest, res.qa_passed),
+                    "video_ready": run_video_ready,
                     "qa_receipt_path": render_manifest.get("qa_receipt_path"),
                     "media_qa_verdict": render_manifest.get("media_qa_verdict"),
                 }
@@ -1126,7 +1105,8 @@ class PersianCraftMcpToolset:
         *,
         aspect_ratio: AspectRatio | None = None,
     ) -> dict[str, Any]:
-        """Build the publish sheet (titles, tags, platform specs) and NLE timeline summary.
+        """Build multi-platform publish sheets (YouTube, Aparat, Telegram, disclosure checklists)
+        and a structured timeline summary.
 
         Args:
             project_id: Id of a saved project.
@@ -1252,11 +1232,17 @@ class PersianCraftMcpToolset:
                     "receipt_path must be a non-empty path.",
                     status_code=400,
                 )
+            def _resolve_receipt_target(raw_receipt: str) -> tuple[tuple[Path, ...], Path]:
+                roots = self._allowed_studio_roots()
+                data_root = roots[0]
+                raw = Path(raw_receipt.strip()).expanduser()
+                resolved = (raw if raw.is_absolute() else (data_root / raw)).resolve()
+                return roots, resolved
+
             try:
-                allowed_roots = self._allowed_studio_roots()
-                data_root = allowed_roots[0]
-                raw = Path(receipt_path.strip()).expanduser()
-                candidate = (raw if raw.is_absolute() else (data_root / raw)).resolve()
+                allowed_roots, candidate = await asyncio.to_thread(
+                    _resolve_receipt_target, receipt_path
+                )
             except (OSError, RuntimeError, ValueError) as exc:
                 return self._error_response(
                     "invalid_argument",
@@ -1300,7 +1286,8 @@ class PersianCraftMcpToolset:
             resources = await asyncio.to_thread(
                 lambda: probe_resources(self.container.settings.resolved_data_dir()).to_dict()
             )
-            fastmcp_installed = importlib.util.find_spec("fastmcp") is not None
+            fastmcp_spec = await asyncio.to_thread(importlib.util.find_spec, "fastmcp")
+            fastmcp_installed = fastmcp_spec is not None
         except Exception as exc:
             return self._exception_to_error(exc)
 
@@ -1322,6 +1309,55 @@ class PersianCraftMcpToolset:
 # ---------------------------------------------------------------------------
 # Lazy FastMCP Wiring, Guarded Streamable HTTP App & CLI Entrypoint
 # ---------------------------------------------------------------------------
+
+
+def _redact_mcp_error(exc: Exception) -> Exception:
+    """Scrub secrets from an exception or FastMCP McpError before wire emission."""
+    err_data = getattr(exc, "error", None)
+    if err_data is not None and isinstance(getattr(err_data, "message", None), str):
+        redacted_msg = redact_secrets(err_data.message)
+        has_data = hasattr(err_data, "data") and getattr(err_data, "data", None) is not None
+        redacted_data = redact_value(err_data.data) if has_data else None
+        try:
+            err_data.message = redacted_msg
+            if has_data:
+                err_data.data = redacted_data
+        except (AttributeError, TypeError, ValueError):
+            model_copy = getattr(err_data, "model_copy", None)
+            if callable(model_copy):
+                update: dict[str, Any] = {"message": redacted_msg}
+                if has_data:
+                    update["data"] = redacted_data
+                new_err_data = model_copy(update=update)
+                try:
+                    return type(exc)(new_err_data)
+                except Exception:
+                    return RuntimeError(redacted_msg)
+            return RuntimeError(redacted_msg)
+        if exc.args:
+            exc.args = tuple(
+                redact_secrets(arg) if isinstance(arg, str) else arg for arg in exc.args
+            )
+        return exc
+
+    if exc.args:
+        redacted_args = tuple(
+            redact_secrets(arg)
+            if isinstance(arg, str)
+            else redact_value(arg)
+            if isinstance(arg, (bytes, bytearray, dict, list))
+            else arg
+            for arg in exc.args
+        )
+        try:
+            exc.args = redacted_args
+        except (AttributeError, TypeError):
+            return RuntimeError(redact_secrets(str(exc)))
+    raw_str = str(exc)
+    redacted_str = redact_secrets(raw_str)
+    if redacted_str != raw_str:
+        return RuntimeError(redacted_str)
+    return exc
 
 
 def create_fastmcp_server(
@@ -1350,6 +1386,50 @@ def create_fastmcp_server(
     mcp = resolved_cls(
         name, **_supported_kwargs(resolved_cls, instructions=AGENT_WORKFLOW_INSTRUCTIONS)
     )
+    add_middleware = getattr(mcp, "add_middleware", None)
+    if callable(add_middleware):
+        try:
+            eh_mod = importlib.import_module("fastmcp.server.middleware.error_handling")
+            eh_cls = getattr(eh_mod, "ErrorHandlingMiddleware", None)
+            if isinstance(eh_cls, type):
+
+                class _RedactingErrorHandlingMiddleware(eh_cls):
+                    def _transform_error(
+                        self, error: Exception, *args: Any, **kwargs: Any
+                    ) -> Exception:
+                        parent_transform = getattr(super(), "_transform_error", None)
+                        transformed = (
+                            _invoke_parent_transform_error(
+                                parent_transform, error, *args, **kwargs
+                            )
+                            if callable(parent_transform)
+                            else error
+                        )
+                        return _redact_mcp_error(transformed)
+
+                    async def on_message(self, context: Any, call_next: Any) -> Any:
+                        parent_on_message = getattr(super(), "on_message", None)
+                        if not callable(parent_on_message):
+                            try:
+                                return await call_next(context)
+                            except Exception as exc:
+                                raise _redact_mcp_error(exc) from None
+                        try:
+                            return await parent_on_message(context, call_next)
+                        except Exception as exc:
+                            raise _redact_mcp_error(exc) from None
+
+                add_middleware(
+                    _RedactingErrorHandlingMiddleware(
+                        **_supported_kwargs(
+                            eh_cls,
+                            include_traceback=False,
+                            transform_errors=True,
+                        )
+                    )
+                )
+        except ImportError:
+            pass
     for tool_name in TOOL_NAMES:
         method = getattr(toolset, tool_name)
         mcp.tool(name=tool_name)(method)
@@ -1365,6 +1445,31 @@ AGENT_DOC_RESOURCES: dict[str, str] = {
     "persiancraft://docs/video-md": "video_md.md",
     "persiancraft://docs/tiers": "tiers.md",
 }
+
+
+def _invoke_parent_transform_error(
+    parent_transform: Any,
+    error: Exception,
+    *args: Any,
+    **kwargs: Any,
+) -> Exception:
+    """Forward `(error, *args, **kwargs)` to fastmcp 4.2.9+ parents, or 1-arg doubles."""
+    try:
+        sig = inspect.signature(parent_transform)
+    except (TypeError, ValueError):
+        return parent_transform(error, *args, **kwargs)
+    try:
+        sig.bind(error, *args, **kwargs)
+    except TypeError:
+        if args or kwargs:
+            try:
+                sig.bind(error)
+            except TypeError:
+                pass
+            else:
+                return parent_transform(error)
+        return parent_transform(error, *args, **kwargs)
+    return parent_transform(error, *args, **kwargs)
 
 
 def _supported_kwargs(target: Any, **candidates: Any) -> dict[str, Any]:
@@ -1434,19 +1539,6 @@ def build_guarded_http_app(
             )
 
     return LoopbackAuthOriginASGIMiddleware(asgi_app, expected_token=token)
-
-
-def _close_container_sync(container: StudioContainer) -> None:
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        with contextlib.suppress(Exception):
-            asyncio.run(container.aclose())
-        return
-    close_all = getattr(container.db, "close_all", None)
-    if callable(close_all):
-        with contextlib.suppress(Exception):
-            close_all()
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
@@ -1528,7 +1620,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             mcp_server.run(transport="stdio")
         return 0
     finally:
-        _close_container_sync(container)
+        container.close_sync()
 
 
 if __name__ == "__main__":

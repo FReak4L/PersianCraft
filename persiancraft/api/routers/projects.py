@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
+import os
+import re
+import tempfile
+from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query, status
@@ -12,7 +18,6 @@ from pydantic import BaseModel, Field, ValidationError
 from persiancraft.api.deps import ContainerDep, OperatorDep
 from persiancraft.core.cas import build_semantic_audio_blocks
 from persiancraft.core.container import (
-    MissingProjectReferenceError,
     ProjectNotFoundError,
     StudioContainer,
     normalize_project_references,
@@ -32,10 +37,18 @@ from persiancraft.core.persian import (
     strip_audio_tags,
     wrap_rtl_caption_lines,
 )
-from persiancraft.core.security import redact_secrets
+from persiancraft.core.security import (
+    SecurityViolationError,
+    redact_secrets,
+    validate_upload_bytes,
+)
 from persiancraft.providers.export.adapters import resolve_publish_sheet_exporter
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
+
+_SAFE_PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_ASSET_UPLOAD_BYTES = 10_000_000
+_MAX_ASSET_UPLOAD_B64_CHARS = 14_000_000
 
 
 class PersianPreviewRequest(BaseModel):
@@ -45,23 +58,41 @@ class PersianPreviewRequest(BaseModel):
     max_lines: int = Field(default=2, ge=1, le=10)
 
 
+class AssetUploadRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    content_b64: str = Field(min_length=1, max_length=_MAX_ASSET_UPLOAD_B64_CHARS)
+
+
+def _atomic_write_upload_bytes(target_path: Path, raw_bytes: bytes) -> None:
+    """Atomically write validated upload bytes via temp sibling + fsync + os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=target_path.parent,
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(raw_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except BaseException:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _load_project_context(
     container: StudioContainer,
     project_id: str,
     *,
     require_references: bool = True,
 ) -> tuple[ProjectSpecV1, BrandKitSpec | None, AdCampaignSpec | None]:
-    try:
-        return container.load_project_context(project_id, require_references=require_references)
-    except ProjectNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND, detail="Project not found"
-        ) from exc
-    except (MissingProjectReferenceError, ValidationError) as exc:
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
-            detail=redact_secrets(str(exc)),
-        ) from exc
+    return container.load_project_context(project_id, require_references=require_references)
 
 
 @router.get("")
@@ -270,4 +301,67 @@ def persian_preview(
         "lines": lines,
         "bidi_html_lines": html_lines,
         "token_crosswalk": crosswalk,
+    }
+
+
+@router.post("/{project_id}/assets/upload")
+async def upload_project_asset(
+    project_id: str,
+    body: AssetUploadRequest,
+    container: ContainerDep,
+    operator: OperatorDep,
+) -> dict:
+    """Validate uploaded asset bytes (magic bytes + SVG XSS scan) and write atomically."""
+    if not _SAFE_PROJECT_ID_RE.fullmatch(project_id):
+        raise SecurityViolationError(f"Unsafe project_id rejected: '{project_id}'")
+
+    row = await asyncio.to_thread(container.db.get_project, project_id)
+    if row is None:
+        raise ProjectNotFoundError(f"Project '{project_id}' not found")
+
+    try:
+        raw_bytes = base64.b64decode(body.content_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise SecurityViolationError("Invalid base64 upload payload") from exc
+
+    uuid_filename, mime = await asyncio.to_thread(
+        validate_upload_bytes,
+        body.filename,
+        raw_bytes,
+        max_bytes=_MAX_ASSET_UPLOAD_BYTES,
+    )
+
+    declared_ext = Path(body.filename.strip()).suffix.lower()
+    norm_declared = ".jpg" if declared_ext == ".jpeg" else declared_ext
+    detected_ext = Path(uuid_filename).suffix.lower()
+    norm_detected = ".jpg" if detected_ext == ".jpeg" else detected_ext
+    if not norm_declared or norm_declared != norm_detected:
+        raise SecurityViolationError(
+            f"Declared extension '{declared_ext or '<none>'}' does not match "
+            f"detected content type '{mime}'"
+        )
+
+    uploads_root = container.settings.resolved_uploads_dir().resolve()
+    project_dir = (uploads_root / project_id).resolve()
+    if project_dir.parent != uploads_root:
+        raise SecurityViolationError("Upload directory escapes studio uploads root")
+    target_path = (project_dir / uuid_filename).resolve()
+    if target_path.parent != project_dir:
+        raise SecurityViolationError("Upload target path escapes project uploads directory")
+
+    await asyncio.to_thread(_atomic_write_upload_bytes, target_path, raw_bytes)
+
+    asset_ref = f"uploads/{project_id}/{uuid_filename}"
+    await asyncio.to_thread(
+        container.db.append_audit_log,
+        operator,
+        "upload_project_asset",
+        target=asset_ref,
+        detail={"mime_type": mime, "bytes": len(raw_bytes)},
+    )
+    return {
+        "asset_ref": asset_ref,
+        "filename": uuid_filename,
+        "mime_type": mime,
+        "bytes": len(raw_bytes),
     }

@@ -7,6 +7,7 @@ import re
 import sqlite3
 import threading
 import time
+import urllib.parse
 import weakref
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager, suppress
@@ -353,11 +354,18 @@ class _ThreadConnHolder:
                 _safe_close_conn(self.conn)
 
 
+_SQLITE_PROFILE_PRAGMAS: dict[str, tuple[int, int]] = {
+    "4gb_safe": (-4000, 16_777_216),
+    "6gb_studio": (-8000, 33_554_432),
+}
+
+
 class Database:
     """WAL-enabled SQLite 3 persistence layer with forward-only migrations and online backups."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, runtime_profile: str = "6gb_studio") -> None:
         self.db_path = Path(db_path)
+        self.runtime_profile = runtime_profile
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._conns_lock = threading.Lock()
@@ -371,8 +379,32 @@ class Database:
         with self.read_connection() as conn:
             conn.execute("PRAGMA journal_mode=WAL;")
 
-    def connect(self) -> sqlite3.Connection:
+    def connect(self, *, read_only: bool = False) -> sqlite3.Connection:
         """Open a fresh configured SQLite connection in Python 3.12+ autocommit=True mode."""
+        if read_only:
+            uri = f"file:{urllib.parse.quote(str(self.db_path))}?mode=ro"
+            conn = sqlite3.connect(
+                uri,
+                uri=True,
+                timeout=5.0,
+                autocommit=True,
+                check_same_thread=False,
+            )
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA query_only = ON;")
+                conn.execute("PRAGMA busy_timeout = 5000;")
+                conn.execute("PRAGMA cache_size = -1000;")
+                conn.execute("PRAGMA mmap_size = 0;")
+            except BaseException:
+                with suppress(sqlite3.Error):
+                    conn.close()
+                raise
+            return conn
+        cache_size, mmap_size = _SQLITE_PROFILE_PRAGMAS.get(
+            self.runtime_profile,
+            _SQLITE_PROFILE_PRAGMAS["6gb_studio"],
+        )
         conn = sqlite3.connect(
             str(self.db_path),
             timeout=5.0,
@@ -384,9 +416,9 @@ class Database:
         conn.execute("PRAGMA busy_timeout=5000;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA journal_size_limit=67108864;")
-        conn.execute("PRAGMA cache_size=-16000;")
+        conn.execute(f"PRAGMA cache_size={cache_size};")
         conn.execute("PRAGMA temp_store=MEMORY;")
-        conn.execute("PRAGMA mmap_size=67108864;")
+        conn.execute(f"PRAGMA mmap_size={mmap_size};")
         return conn
 
     def _get_thread_holder(self) -> _ThreadConnHolder:
@@ -415,10 +447,6 @@ class Database:
             self._live_holders.add(new_holder)
         self._local.holder = new_holder
         return new_holder
-
-    def _get_thread_conn(self) -> sqlite3.Connection:
-        """Return this thread's persistent SQLite connection, reopening transparently if closed."""
-        return self._get_thread_holder().conn
 
     @contextmanager
     def _locked_thread_holder(self) -> Generator[_ThreadConnHolder]:
@@ -1168,9 +1196,6 @@ class Database:
                 (utc_now_iso(), sha256),
             )
 
-    def delete_media_blob(self, sha256: str) -> bool:
-        return self._delete_rows("DELETE FROM media_blobs WHERE sha256 = ?", (sha256,))
-
     # ------------------------------------------------------------------
     # Job Steps CRUD
     # ------------------------------------------------------------------
@@ -1213,59 +1238,6 @@ class Database:
             "SELECT * FROM job_steps WHERE stage = ? "
             "ORDER BY updated_at ASC, job_id ASC, step_key ASC",
             (stage,),
-        )
-
-    # ------------------------------------------------------------------
-    # Analytics Snapshots CRUD
-    # ------------------------------------------------------------------
-    def add_analytics_snapshot(
-        self,
-        project_id: str,
-        platform: str,
-        *,
-        external_id: str | None = None,
-        viewed_vs_swiped_pct: float | None = None,
-        avg_pct_viewed: float | None = None,
-        retention_curve: list[dict[str, Any]] | dict[str, Any] | None = None,
-        captured_at: str | None = None,
-    ) -> dict[str, Any]:
-        ts = captured_at or utc_now_iso()
-        curve_json = json.dumps(retention_curve, ensure_ascii=False) if retention_curve else None
-        with self.transaction(immediate=True) as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO analytics_snapshots(
-                    project_id, platform, external_id, viewed_vs_swiped_pct,
-                    avg_pct_viewed, retention_curve_json, captured_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    project_id,
-                    platform,
-                    external_id,
-                    viewed_vs_swiped_pct,
-                    avg_pct_viewed,
-                    curve_json,
-                    ts,
-                ),
-            )
-            return dict(
-                conn.execute(
-                    "SELECT * FROM analytics_snapshots WHERE id = ?", (cur.lastrowid,)
-                ).fetchone()
-            )
-
-    def list_analytics_snapshots(
-        self, project_id: str, *, limit: int = 50
-    ) -> list[dict[str, Any]]:
-        return self._fetch_all(
-            """
-            SELECT * FROM analytics_snapshots
-            WHERE project_id = ?
-            ORDER BY captured_at DESC
-            LIMIT ?
-            """,
-            (project_id, limit),
         )
 
     # ------------------------------------------------------------------
@@ -1320,18 +1292,31 @@ class Database:
             "SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (limit,)
         )
 
-    def prune_old_logs(self, retention_days: int = 30) -> int:
-        """Delete audit_log rows older than `retention_days` and return deleted row count."""
+    def prune_old_logs(self, retention_days: int = 30, *, batch_size: int = 500) -> int:
+        """Delete audit_log rows older than `retention_days` in bounded chunks."""
         if (
             isinstance(retention_days, bool)
             or not isinstance(retention_days, int)
             or retention_days < 0
         ):
             raise ValueError("retention_days must be a non-negative integer")
+        if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+            raise ValueError("batch_size must be a positive integer >= 1")
         cutoff_iso = (datetime.now(UTC) - timedelta(days=retention_days)).isoformat()
-        with self.transaction(immediate=True) as conn:
-            cur = conn.execute("DELETE FROM audit_log WHERE created_at < ?", (cutoff_iso,))
-            return int(cur.rowcount)
+        total_deleted = 0
+        while True:
+            with self.transaction(immediate=True) as conn:
+                cur = conn.execute(
+                    "DELETE FROM audit_log WHERE id IN ("
+                    "SELECT id FROM audit_log WHERE created_at < ? LIMIT ?"
+                    ")",
+                    (cutoff_iso, batch_size),
+                )
+                deleted = max(0, int(cur.rowcount))
+            total_deleted += deleted
+            if deleted < batch_size:
+                break
+        return total_deleted
 
     # ------------------------------------------------------------------
     # Durable Session Token Revocation
@@ -1393,17 +1378,35 @@ class Database:
                 return (0, 0, 0)
             return (int(row[0]), int(row[1]), int(row[2]))
 
+    def _open_backup_source_conn(self) -> sqlite3.Connection:
+        """Open a minimal ephemeral source connection with bounded cache and disabled mmap."""
+        conn = sqlite3.connect(
+            str(self.db_path),
+            timeout=5.0,
+            autocommit=True,
+            check_same_thread=False,
+        )
+        try:
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA cache_size=-1000;")
+            conn.execute("PRAGMA mmap_size=0;")
+        except BaseException:
+            with suppress(sqlite3.Error):
+                conn.close()
+            raise
+        return conn
+
     def backup_to(
         self,
         backup_path: Path,
         *,
-        pages: int = 100,
-        sleep: float = 0.05,
+        pages: int = 250,
+        sleep: float = 0.01,
     ) -> Path:
         """Create a chunked non-blocking online SQLite backup at `backup_path`."""
         target = Path(backup_path)
         target.parent.mkdir(parents=True, exist_ok=True)
-        src_conn = self.connect()
+        src_conn = self._open_backup_source_conn()
         dst_conn: sqlite3.Connection | None = None
         try:
             dst_conn = sqlite3.connect(str(target))
@@ -1411,7 +1414,7 @@ class Database:
             dst_conn.close()
             dst_conn = None
             return target
-        except Exception:
+        except BaseException:
             if dst_conn is not None:
                 with suppress(sqlite3.Error):
                     dst_conn.close()

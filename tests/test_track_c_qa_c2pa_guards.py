@@ -835,7 +835,6 @@ def test_matting_untrusted_metadata_cannot_override_allow_unrestricted_licenses(
 
 def test_c2pa_21_eu_art50_and_youtube_read_modify_write(tmp_path: Path) -> None:
     from persiancraft.compositor.graph import CompositionGraphBuilder
-    from persiancraft.providers.export.adapters import build_youtube_status_update_payload
 
     # DisclosureProfile C2PA >= 2.1 validation
     with pytest.raises(ValidationError):
@@ -862,7 +861,7 @@ def test_c2pa_21_eu_art50_and_youtube_read_modify_write(tmp_path: Path) -> None:
     )
     assert assertion["eu_ai_act_art50"]["enforceable_since"] == "2026-08-02"
 
-    # Export manifest surfaces C2PA >= 2.1 actions assertion
+    # Export manifest surfaces C2PA >= 2.1 actions assertion & YouTube RMW policy
     spec = ProjectSpecV1(
         project_meta=ProjectMeta(id="proj_c2pa_21", title="آزمون C2PA"),
         beats=[BeatSpec(id="b0", index=0, is_hook=True, display_text="سلام", tts_text="سلام")],
@@ -876,25 +875,31 @@ def test_c2pa_21_eu_art50_and_youtube_read_modify_write(tmp_path: Path) -> None:
         manifest["c2pa_policy"]["actions_assertion"]["data"]["actions"][0]["digitalSourceType"]
         == "http://cv.iptc.org/newscodes/digitalsourcetype/trainedAlgorithmicMedia"
     )
+    yt = manifest["youtube_shorts"]
+    assert yt["api_v3_status_patch"]["containsSyntheticMedia"] is True
+    assert yt["api_v3_status_update_strategy"] == "read_modify_write"
+    assert set(yt["api_v3_preserved_status_fields"]) >= {
+        "privacyStatus",
+        "embeddable",
+        "publicStatsViewable",
+        "license",
+    }
+    assert yt["persist_disclosure_in_sqlite_required"] is True
 
-    # YouTube read-modify-write helper preserves existing status fields without clobbering
+    # Database.mark_youtube_synthetic_media preserves flags + supports non-mutating RMW payload
     existing = {
         "privacyStatus": "unlisted",
         "embeddable": True,
         "publicStatsViewable": False,
         "license": "creativeCommon",
     }
-    merged = build_youtube_status_update_payload(existing, contains_synthetic_media=True)
-    assert merged == {
+    expected_merged = {
         "privacyStatus": "unlisted",
         "embeddable": True,
         "publicStatsViewable": False,
         "license": "creativeCommon",
         "containsSyntheticMedia": True,
     }
-    assert "containsSyntheticMedia" not in existing  # input never mutated
-
-    # Database.mark_youtube_synthetic_media preserves flags + supports RMW status payload
     db = Database(tmp_path / "disc.db")
     try:
         db.upsert_disclosure_record(
@@ -909,12 +914,13 @@ def test_c2pa_21_eu_art50_and_youtube_read_modify_write(tmp_path: Path) -> None:
             "proj_rmw",
             existing_youtube_status=existing,
         )
+        assert "containsSyntheticMedia" not in existing  # input never mutated
         assert updated["youtube_contains_synthetic_media"] == 1
         assert updated["c2pa_applied"] == 1
         assert updated["eu_ai_act_art50"] == 1
         assert updated["external_video_id"] == "vid_123"
         assert updated["submitted_at"] == "2026-08-10T00:00:00+00:00"
-        assert updated["youtube_status_update_payload"] == merged
+        assert updated["youtube_status_update_payload"] == expected_merged
     finally:
         db.close_all()
 
@@ -1566,7 +1572,6 @@ async def test_minors_crosswalk_deleted_entries_ascii_c2pa_rmw_and_builtin_matti
 ) -> None:
     from persiancraft.core.plugins import PluginRegistry
     from persiancraft.providers.builtin import register_builtin_plugins
-    from persiancraft.providers.export.adapters import build_youtube_status_update_payload
 
     # M5: strict ASCII c2pa_spec_version rejects Persian digits and leading zeros
     for bad_ver in ("۲.۱", "02.01", "2.01", "02.1"):
@@ -1574,20 +1579,17 @@ async def test_minors_crosswalk_deleted_entries_ascii_c2pa_rmw_and_builtin_matti
             DisclosureProfile(c2pa_spec_version=bad_ver)
     assert DisclosureProfile(c2pa_spec_version="2.1.0").c2pa_spec_version == "2.1.0"
 
-    # M6: YouTube RMW validates Mapping and replaces empty/None privacyStatus with "private"
-    with pytest.raises(TypeError):
-        build_youtube_status_update_payload("bad", contains_synthetic_media=True)  # type: ignore[arg-type]
-    merged_empty = build_youtube_status_update_payload(
-        {"privacyStatus": "", "embeddable": True}, contains_synthetic_media=True
-    )
-    assert merged_empty["privacyStatus"] == "private"
-    assert merged_empty["embeddable"] is True
-    assert merged_empty["containsSyntheticMedia"] is True
-
+    # M6: Database YouTube RMW validates Mapping and replaces empty/None privacyStatus -> private
     db = Database(tmp_path / "m6.sqlite3")
     try:
         with pytest.raises(TypeError):
             db.mark_youtube_synthetic_media("p1", existing_youtube_status=["bad"])  # type: ignore[arg-type]
+        rec_empty = db.mark_youtube_synthetic_media(
+            "p0", existing_youtube_status={"privacyStatus": "", "embeddable": True}
+        )
+        assert rec_empty["youtube_status_update_payload"]["privacyStatus"] == "private"
+        assert rec_empty["youtube_status_update_payload"]["embeddable"] is True
+        assert rec_empty["youtube_status_update_payload"]["containsSyntheticMedia"] is True
         rec = db.mark_youtube_synthetic_media(
             "p1", existing_youtube_status={"privacyStatus": None, "license": "youtube"}
         )

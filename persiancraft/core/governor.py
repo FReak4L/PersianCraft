@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import shutil
 from collections.abc import AsyncGenerator, Callable
@@ -271,9 +270,6 @@ class ResourceGovernor:
             raise ValueError("Cache name must be non-empty")
         self._evictable_caches[name] = callback
 
-    def unregister_evictable_cache(self, name: str) -> bool:
-        return self._evictable_caches.pop(name, None) is not None
-
     def evict_warm_caches(self) -> list[str]:
         """Invoke all registered warm-cache eviction callbacks and return evicted names."""
         evicted: list[str] = []
@@ -326,43 +322,3 @@ class ResourceGovernor:
         finally:
             self._active_stage = None
             self._heavy_semaphore.release()
-
-    def record_job_step(
-        self,
-        job_id: str,
-        step_key: str,
-        stage: str,
-        idempotency_key: str,
-        payload: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Persist a write-ahead job step to SQLite for crash-proof resume."""
-        row = self.db.upsert_job_step(
-            job_id=job_id,
-            step_key=step_key,
-            stage=stage,
-            idempotency_key=idempotency_key,
-            payload=payload,
-        )
-        return {
-            "job_id": row["job_id"],
-            "step_key": row["step_key"],
-            "stage": row["stage"],
-            "idempotency_key": row["idempotency_key"],
-            "payload": json.loads(row["payload_json"]) if row["payload_json"] else None,
-            "updated_at": row["updated_at"],
-        }
-
-    def get_completed_steps(self, job_id: str) -> dict[str, dict[str, Any]]:
-        """Return all persisted steps for `job_id` keyed by `step_key`."""
-        rows = self.db.get_job_steps(job_id)
-        out: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            out[str(row["step_key"])] = {
-                "job_id": row["job_id"],
-                "step_key": row["step_key"],
-                "stage": row["stage"],
-                "idempotency_key": row["idempotency_key"],
-                "payload": json.loads(row["payload_json"]) if row["payload_json"] else None,
-                "updated_at": row["updated_at"],
-            }
-        return out

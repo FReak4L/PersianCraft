@@ -70,8 +70,8 @@ Every dependency or external tool paired with PersianCraft must be commercially 
 | :--- | :--- | :--- | :--- |
 | **Transparent Hero / Subject Cutout** *(Recommended)* | **`.png`** — RGBA 8-bit, **Straight Alpha**, sRGB / Rec. 709 (`bt709`) | `<= 4096x4096`, `<= 25 MiB` (`<= 10 MiB` in Brand Pack `.zip`) | `assets/uploads/` (`UserUploadMediaProvider` / `HeroArtMediaProvider`) -> `depth_cutout`, `product_showcase`, `comic_drama`, `photo_kenburns` via bundle `assets` allowlist. |
 | **Compact Still Cutout / Backdrop** | **`.webp`** — RGBA 8-bit, **Straight Alpha**, sRGB / Rec. 709 (`bt709`) | `<= 4096x4096`, `<= 25 MiB` (`<= 10 MiB` in Brand Pack `.zip`) | `assets/uploads/` or Brand Pack `.zip` -> same still-plate scenes (`depth_cutout`, `product_showcase`, `comic_drama`, `photo_kenburns`). |
-| **Motion / Turntable Plate** | **`.mp4`** — H.264 (`yuv420p`), Rec. 709 (`bt709`), 30 or 60 fps | `<= 3840x2160`, `<= 50 MiB` | `assets/uploads/` (`UserUploadMediaProvider`) or external timeline clip in `.otio` / `.fcpxml`. |
-| **Alpha Motion Archive / NLE Plate** | **`.webm`** — VP9 + Alpha, Rec. 709 (`bt709`) | Workstation / NLE only | **Offline NLE handoff only** (DaVinci Resolve / Premiere / Kdenlive via `.otio`/`.fcpxml`). Transcode to RGBA `.png` stills or `.mp4` before `UserUploadMediaProvider` upload. |
+| **Motion / Turntable Plate** | **`.mp4`** — H.264 (`yuv420p`), Rec. 709 (`bt709`), 30 or 60 fps | `<= 3840x2160`, `<= 50 MiB` | `assets/uploads/` (`UserUploadMediaProvider`) or offline workstation NLE assembly. |
+| **Alpha Motion Archive / NLE Plate** | **`.webm`** — VP9 + Alpha, Rec. 709 (`bt709`) | Workstation / NLE only | **Offline workstation NLE handoff only** (DaVinci Resolve / Premiere / Kdenlive). Transcode to RGBA `.png` stills or `.mp4` before `UserUploadMediaProvider` upload. |
 
 > **Allowlist Wiring Note:** In `persiancraft/pipeline/runner.py`, declared `scene_props` media keys (`image_url`, `media_ref`, `asset_ref`) are rewritten to `/assets/<key>` only when present in the project's declared `assets` map, and `renderer/engine/cdp_pipe.mjs` serves them exclusively from `assetAllowlist` confined inside `PERSIANCRAFT_ASSETS_ROOT`. Undeclared or traversal paths are dropped or rejected.
 
@@ -174,7 +174,7 @@ require_hero_approval: true
 2. **Deterministic QA Lint (`0` credits):** Call `project_lint(project_id="watch_3d_launch_fa")` to confirm RTL hygiene, TASL license compliance, and `4:5` safe-zone bounds.
 3. **Hero Contact Sheet (`0` ElevenLabs credits):** Call `preview_contact_sheet(project_id="watch_3d_launch_fa", cols=3, rows=2)` to inspect the 3D plate alpha edges, drop-shadow contrast, and `depth_cutout` layering before spending a single TTS credit.
 4. **Approve & Render:** Once the contact sheet passes visual review, call `approve_and_render(project_id="watch_3d_launch_fa", approve_hero=True, execute_render=True, expected_max_credits=500)` — optionally followed by `render_multi_aspect(project_id="watch_3d_launch_fa", aspect_ratios=["4:5", "9:16", "16:9", "1:1"])` which reuses Block-Level Audio CAS at **0 extra TTS credits** for aspects 2–4.
-5. **Agency & Iranian Platform Export:** Call `export_nle_and_platforms(project_id="watch_3d_launch_fa")` to emit zero-dep `.otio` (v0.16 JSON) + `.fcpxml` (1.10) agency timelines alongside YouTube, Instagram, TikTok, **Aparat**, and **Telegram Channel** publish sheets.
+5. **Multi-Platform & Iranian Export:** Call `export_nle_and_platforms(project_id="watch_3d_launch_fa")` to return YouTube, Instagram, TikTok, **Aparat**, and **Telegram Channel** publish sheets, disclosure checklists, and a structured timeline summary.
 
 
 ---

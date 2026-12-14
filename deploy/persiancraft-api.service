@@ -23,7 +23,8 @@
 # Dual-unit Zero-Trust installation (split API + persiancraft-render@.service worker):
 #   1. If upgrading from a legacy single-unit host, stop and disable it BEFORE copying state so
 #      SQLite WAL/assets are quiescent and 127.0.0.1:8765 is released:
-#        if systemctl cat persiancraft.service >/dev/null 2>&1; then
+#        load_state="$(systemctl show -p LoadState --value persiancraft.service)"
+#        if [ "$load_state" != "not-found" ]; then
 #          sudo systemctl disable --now persiancraft.service
 #          rc=0; state="$(systemctl is-active persiancraft.service)" || rc=$?
 #          test "$rc" -eq 3 && test "$state" = "inactive"
@@ -84,7 +85,7 @@ Environment=PERSIANCRAFT_DISABLE_DOTENV=true
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONDONTWRITEBYTECODE=1
 
-ExecStart=/opt/persiancraft/.venv/bin/uvicorn persiancraft.api.app:app \
+ExecStart=/opt/persiancraft/.venv/bin/uvicorn persiancraft.api.app:create_app --factory \
     --host 127.0.0.1 \
     --port 8765 \
     --workers 1 \

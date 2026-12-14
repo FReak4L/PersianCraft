@@ -13,7 +13,6 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from persiancraft.api.deps import ContainerDep, OperatorDep
-from persiancraft.core.db import utc_now_iso
 from persiancraft.core.governor import probe_resources
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
@@ -39,61 +38,50 @@ def health(container: ContainerDep) -> dict:
     }
 
 
-def _check_sqlite_wal_write(container: ContainerDep) -> dict[str, Any]:
+def _check_sqlite_read_only(container: ContainerDep) -> dict[str, Any]:
+    """Verify SQLite readability and WAL journal mode without acquiring any write lock."""
     conn: sqlite3.Connection | None = None
     try:
-        conn = container.db.connect()
+        try:
+            conn = container.db.connect(read_only=True)
+        except TypeError as exc:
+            if "read_only" not in str(exc):
+                raise
+            conn = container.db.connect()
+        ping_row = conn.execute("SELECT 1;").fetchone()
+        read_ok = ping_row is not None and int(ping_row[0]) == 1
         mode_row = conn.execute("PRAGMA journal_mode;").fetchone()
         journal_mode = str(mode_row[0]).lower() if mode_row else ""
-        conn.execute("BEGIN IMMEDIATE")
-        conn.execute(
-            """
-            INSERT INTO system_flags(key, value_json, updated_at)
-            VALUES (?, ?, ?)
-            ON CONFLICT(key) DO UPDATE SET
-                value_json = excluded.value_json,
-                updated_at = excluded.updated_at
-            """,
-            ("_readiness_probe", '{"ok":true}', utc_now_iso()),
-        )
-        conn.execute("ROLLBACK")
         wal_ok = journal_mode == "wal"
         return {
-            "ok": wal_ok,
+            "ok": bool(read_ok and wal_ok),
             "journal_mode": journal_mode,
-            "writable": True,
+            "readable": bool(read_ok),
+            "read_only_probe": True,
         }
     except (sqlite3.Error, OSError) as exc:
         return {
             "ok": False,
             "journal_mode": None,
-            "writable": False,
+            "readable": False,
+            "read_only_probe": True,
             "error": type(exc).__name__,
         }
     finally:
         if conn is not None:
-            try:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
             conn.close()
 
 
-def _check_sqlite_wal_write_cached(
-    container: ContainerDep,
-    *,
-    force: bool = False,
-) -> dict[str, Any]:
+def _check_sqlite_wal_write_cached(container: ContainerDep) -> dict[str, Any]:
+    """Return TTL-cached read-only SQLite WAL readiness probe (immune to unauth cache-bust)."""
     connect_target = getattr(container.db.connect, "__func__", container.db.connect)
     cache_key = (id(container.db), id(connect_target), str(container.db.db_path))
     now = time.monotonic()
     with _SQLITE_PROBE_LOCK:
-        if not force:
-            cached = _SQLITE_PROBE_CACHE.get(cache_key)
-            if cached is not None and (now - cached[0]) < _SQLITE_PROBE_TTL_SECONDS:
-                return dict(cached[1])
-        result = _check_sqlite_wal_write(container)
+        cached = _SQLITE_PROBE_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _SQLITE_PROBE_TTL_SECONDS:
+            return dict(cached[1])
+        result = _check_sqlite_read_only(container)
         if len(_SQLITE_PROBE_CACHE) >= 64:
             _SQLITE_PROBE_CACHE.clear()
         _SQLITE_PROBE_CACHE[cache_key] = (time.monotonic(), dict(result))
@@ -103,10 +91,9 @@ def _check_sqlite_wal_write_cached(
 @router.get("/health/ready")
 def health_ready(
     container: ContainerDep,
-    force: bool = False,
 ) -> JSONResponse:
-    """Deep readiness probe: SQLite WAL write, ffmpeg+node binaries, and free disk space."""
-    sqlite_check = _check_sqlite_wal_write_cached(container, force=force)
+    """Deep readiness probe: read-only SQLite WAL check, ffmpeg+node binaries, and free disk."""
+    sqlite_check = _check_sqlite_wal_write_cached(container)
 
     if container.settings.split_render_worker:
         binaries_check: dict[str, Any] = {

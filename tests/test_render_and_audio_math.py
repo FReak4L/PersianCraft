@@ -568,3 +568,50 @@ def test_elevenlabs_native_aligner_uses_token_crosswalk_and_mms_healthcheck() ->
     # MmsOnnxQ8Aligner honestly reports worker_available=False in Phase 1a
     mms_health = MmsOnnxQ8Aligner().healthcheck()
     assert mms_health["worker_available"] is False
+
+
+def test_wave2_user_upload_provider_validates_raw_bytes_and_rejects_spoofed_or_xss() -> None:
+    provider = UserUploadMediaProvider()
+    valid_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    valid_jpeg = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + b"\x00" * 16
+
+    # Valid PNG via raw_bytes
+    res_png = provider.validate_asset("uploads/logo.png", {"raw_bytes": valid_png})
+    assert res_png["valid"] is True
+    assert res_png["errors"] == []
+    assert res_png["detected_mime"] == "image/png"
+
+    # Valid JPEG via file_bytes with .jpeg extension
+    res_jpg = provider.validate_asset("uploads/photo.jpeg", {"file_bytes": valid_jpeg})
+    assert res_jpg["valid"] is True
+    assert res_jpg["detected_mime"] == "image/jpeg"
+
+    # Spoofed PNG magic rejected
+    res_spoof = provider.validate_asset("fake.png", {"raw_bytes": b"<html>not a png</html>"})
+    assert res_spoof["valid"] is False
+    assert any(err.startswith("invalid_upload_bytes:") for err in res_spoof["errors"])
+
+    # JPEG bytes disguised as .png rejected
+    res_mismatch = provider.validate_asset("spoof.png", {"raw_bytes": valid_jpeg})
+    assert res_mismatch["valid"] is False
+    assert any(err.startswith("invalid_upload_bytes:") for err in res_mismatch["errors"])
+
+    # XSS SVG & inline CSS SVG rejected
+    xss_svg = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+    res_xss = provider.validate_asset("icon.svg", {"raw_bytes": xss_svg})
+    assert res_xss["valid"] is False
+    assert any(err.startswith("invalid_upload_bytes:") for err in res_xss["errors"])
+
+    css_svg = (
+        b'<svg xmlns="http://www.w3.org/2000/svg">'
+        b'<rect style="background:url(https://evil.com/p)"/></svg>'
+    )
+    res_css = provider.validate_asset("icon.svg", {"raw_bytes": css_svg})
+    assert res_css["valid"] is False
+    assert any(err.startswith("invalid_upload_bytes:") for err in res_css["errors"])
+
+    # HeroArt & VectorMotion preserve metadata contract via unified validator
+    hero_ok = HeroArtMediaProvider().validate_asset("hero/card.png", {"role": "hero"})
+    assert hero_ok["valid"] is True and hero_ok["metadata"] == {"role": "hero"}
+    vec_ok = VectorMotionProvider().validate_asset("motion/anim.json", {"fps": 30})
+    assert vec_ok["valid"] is True and vec_ok["metadata"] == {"fps": 30}

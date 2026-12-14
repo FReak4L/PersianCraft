@@ -584,3 +584,394 @@ async def test_goal1_coderabbit_hardening_regressions(
             },
         )
         assert r_fs.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_wave2_video_cas_weak_loop_aware_locks_gc_and_lru_ttl(tmp_path: Path) -> None:
+    import gc
+    import time
+    import weakref
+
+    cas = VideoContentAddressableStore(tmp_path / "video_cas_w2")
+    assert isinstance(cas._key_locks, weakref.WeakValueDictionary)
+
+    # 1. Same running loop + same key returns identical lock while strongly referenced
+    k_lock = "a" * 64
+    held_lock = cas.get_key_lock(k_lock)
+    assert cas.get_key_lock(k_lock) is held_lock
+    loop_id = id(asyncio.get_running_loop())
+    assert (loop_id, k_lock) in cas._key_locks
+
+    # 2. Separate event loop gets a distinct lock keyed by (id(loop), key)
+    other_loop_lock_id: list[int] = []
+    held_lock_id = id(held_lock)
+
+    def _other_loop() -> None:
+        async def _inner() -> None:
+            lk = cas.get_key_lock(k_lock)
+            other_loop_lock_id.append(id(lk))
+            assert id(lk) != held_lock_id
+
+        asyncio.run(_inner())
+
+    await asyncio.to_thread(_other_loop)
+    assert len(other_loop_lock_id) == 1 and other_loop_lock_id[0] != held_lock_id
+
+    # 3. Dropping strong reference lets WeakValueDictionary entry GC cleanly (no leak)
+    del held_lock
+    gc.collect()
+    assert len(cas._key_locks) == 0
+
+    # 4. gc_lru_ttl sweeps expired entries, skips active-locked & recent entries, enforces byte cap
+    k_expired = "1" * 64
+    k_active_expired = "2" * 64
+    k_lru_older = "3" * 64
+    k_lru_newer = "4" * 64
+
+    payload_1k = valid_mp4_bytes() + b"\x00" * 900
+    src = tmp_path / "clip.mp4"
+    src.write_bytes(payload_1k)
+
+    p_exp = cas.put_file(k_expired, src, metadata={"tag": "expired"})
+    p_act = cas.put_file(k_active_expired, src, metadata={"tag": "active"})
+    p_old = cas.put_file(k_lru_older, src, metadata={"tag": "lru_older"})
+    p_new = cas.put_file(k_lru_newer, src, metadata={"tag": "lru_newer"})
+
+    now = time.time()
+    age_20d = now - (20 * 86400)
+    age_5d = now - (5 * 86400)
+    age_1d = now - (1 * 86400)
+    for p, meta_p, ts in (
+        (p_exp, cas.meta_path(k_expired), age_20d),
+        (p_act, cas.meta_path(k_active_expired), age_20d),
+        (p_old, cas.meta_path(k_lru_older), age_5d),
+        (p_new, cas.meta_path(k_lru_newer), age_1d),
+    ):
+        os.utime(p, (ts, ts))
+        os.utime(meta_p, (ts, ts))
+
+    # Hold strong ref to k_active_expired lock while GC runs -> protected from TTL eviction
+    active_lock = cas.get_key_lock(k_active_expired)
+    async with active_lock:
+        evicted_ttl = cas.gc_lru_ttl(max_age_days=14)
+    assert evicted_ttl == 1
+    assert cas.lookup(k_expired) is None
+    assert cas.lookup(k_active_expired) is not None
+    assert cas.lookup(k_lru_older) is not None
+    assert cas.lookup(k_lru_newer) is not None
+
+    # Release active lock, re-age entries (lookup touched them), and test max_total_bytes LRU
+    del active_lock
+    gc.collect()
+    os.utime(p_act, (age_20d, age_20d))
+    os.utime(cas.meta_path(k_active_expired), (age_20d, age_20d))
+    os.utime(p_old, (age_5d, age_5d))
+    os.utime(cas.meta_path(k_lru_older), (age_5d, age_5d))
+    os.utime(p_new, (age_1d, age_1d))
+    os.utime(cas.meta_path(k_lru_newer), (age_1d, age_1d))
+
+    # Budget allows only 1 clip (~1000 bytes): k_active_expired (TTL) + k_lru_older (LRU) evicted;
+    # newest k_lru_newer survives!
+    evicted_budget = cas.gc_lru_ttl(max_age_days=14, max_total_bytes=len(payload_1k) + 10)
+    assert evicted_budget == 2
+    assert cas.lookup(k_active_expired) is None
+    assert cas.lookup(k_lru_older) is None
+    assert cas.lookup(k_lru_newer) is not None
+
+    with pytest.raises(ValueError, match="max_age_days"):
+        cas.gc_lru_ttl(max_age_days=-1)
+    with pytest.raises(ValueError, match="max_total_bytes"):
+        cas.gc_lru_ttl(max_age_days=14, max_total_bytes=-5)
+
+
+@pytest.mark.asyncio
+async def test_wave2_r2a_video_cas_lock_normalization_fresh_mtime_and_orphan_gc(
+    tmp_path: Path,
+) -> None:
+    import gc
+    import time
+
+    cas = VideoContentAddressableStore(tmp_path / "video_cas_r2a")
+    now = time.time()
+    age_30d = now - (30 * 86400)
+
+    # 1. Uppercase/padded get_key_lock() normalizes to lowercase and protects GC
+    k_upper_prot = "a" * 64
+    src_fresh = tmp_path / "fresh.mp4"
+    src_fresh.write_bytes(valid_mp4_bytes())
+    p_prot = cas.put_file(k_upper_prot, src_fresh, metadata={"tag": "prot"})
+    os.utime(p_prot, (age_30d, age_30d))
+    os.utime(cas.meta_path(k_upper_prot), (age_30d, age_30d))
+
+    padded_lock = cas.get_key_lock(f"  {k_upper_prot.upper()}  ")
+    assert padded_lock is cas.get_key_lock(k_upper_prot)
+    async with padded_lock:
+        assert cas.gc_lru_ttl(max_age_days=14) == 0
+    assert cas.lookup(k_upper_prot) is not None
+    del padded_lock
+    gc.collect()
+
+    # 2. Stale-mtime src_path MUST NOT inherit stale mtime in put_file() -> survives GC
+    k_stale_src = "b" * 64
+    stale_src = tmp_path / "stale_src.mp4"
+    stale_src.write_bytes(valid_mp4_bytes())
+    os.utime(stale_src, (age_30d, age_30d))
+    stored_stale = cas.put_file(k_stale_src, stale_src, metadata={"tag": "stale_src"})
+    assert stored_stale.stat().st_mtime > now - 60.0
+    assert cas.gc_lru_ttl(max_age_days=14) == 0
+    assert cas.lookup(k_stale_src) is not None
+
+    # 3. max(meta_mtime, blob_mtime): old blob with fresh meta survives GC
+    os.utime(stored_stale, (age_30d, age_30d))
+    os.utime(cas.meta_path(k_stale_src), (now, now))
+    assert cas.gc_lru_ttl(max_age_days=14) == 0
+    assert cas.lookup(k_stale_src) is not None
+
+    # 4. Aged orphan video blobs without .meta.json are reclaimed (unless actively locked or fresh)
+    k_orphan_old = "c" * 64
+    k_orphan_active = "d" * 64
+    k_orphan_fresh = "e" * 64
+
+    orphan_old = cas.target_path(k_orphan_old, ext="mp4")
+    orphan_old.parent.mkdir(parents=True, exist_ok=True)
+    orphan_old.write_bytes(valid_mp4_bytes())
+    os.chmod(orphan_old, 0o444)
+    os.utime(orphan_old, (age_30d, age_30d))
+
+    orphan_active = cas.target_path(k_orphan_active, ext="webm")
+    orphan_active.parent.mkdir(parents=True, exist_ok=True)
+    orphan_active.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 32)
+    os.utime(orphan_active, (age_30d, age_30d))
+
+    orphan_fresh = cas.target_path(k_orphan_fresh, ext="mkv")
+    orphan_fresh.parent.mkdir(parents=True, exist_ok=True)
+    orphan_fresh.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 32)
+
+    active_orphan_lock = cas.get_key_lock(f" {k_orphan_active.upper()} ")
+    async with active_orphan_lock:
+        reclaimed = cas.gc_lru_ttl(max_age_days=14)
+    assert reclaimed >= 1
+    assert not orphan_old.exists()
+    assert orphan_active.exists()
+    assert orphan_fresh.exists()
+
+    # 5. lookup(), put_file(), and materialize_plate() each acquire LOCK_SH (exclusive=False)
+    lock_modes: list[bool] = []
+    real_lock = cas._video_cas_lock
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _spy_lock(*, exclusive: bool):  # type: ignore[no-untyped-def]
+        lock_modes.append(exclusive)
+        with real_lock(exclusive=exclusive):
+            yield
+
+    cas._video_cas_lock = _spy_lock  # type: ignore[method-assign]
+    k_lock_chk = "f" * 64
+    cas.put_file(k_lock_chk, src_fresh, metadata={"tag": "lock_chk"})
+    assert lock_modes == [False]
+    lock_modes.clear()
+    assert cas.lookup(k_lock_chk) is not None
+    assert lock_modes == [False]
+    lock_modes.clear()
+    cas.materialize_plate(k_lock_chk, tmp_path / "mat" / "out.mp4")
+    assert lock_modes == [False]
+
+
+def test_wave2_coderabbit_r1_video_cas_gc_hardening(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regressions for CR R1 IDs 4906880058, 4906880064, 4906880066, 4906880073."""
+    import time
+
+    now = time.time()
+    age_30d = now - (30 * 86400)
+    age_5d = now - (5 * 86400)
+    age_1d = now - (1 * 86400)
+
+    payload_1k = valid_mp4_bytes() + b"\x00" * 900
+    src1 = tmp_path / "clip1.mp4"
+    src1.write_bytes(payload_1k)
+    src2 = tmp_path / "clip2.mp4"
+    src2.write_bytes(payload_1k + b"\x11" * 100)
+
+    # 1. ID 4906880058: failed meta unlink MUST NOT inflate evicted/freed counts or unlink blob
+    cas_fail = VideoContentAddressableStore(tmp_path / "cas_fail_unlink")
+    k_fail = "11" + "a" * 62
+    blob_fail = cas_fail.put_file(k_fail, src1, metadata={"tag": "fail"})
+    meta_fail = cas_fail.meta_path(k_fail)
+    os.utime(blob_fail, (age_30d, age_30d))
+    os.utime(meta_fail, (age_30d, age_30d))
+
+    attempted_unlinks: list[Path] = []
+
+    def _deny_all(path: Path) -> bool:
+        attempted_unlinks.append(path)
+        return False
+
+    monkeypatch.setattr(cas_fail, "_unlink_readonly_safe", _deny_all)
+    assert cas_fail.gc_lru_ttl(max_age_days=14, max_total_bytes=0) == 0
+    assert meta_fail in attempted_unlinks
+    assert blob_fail not in attempted_unlinks
+    assert meta_fail.exists() and blob_fail.exists()
+
+    # Partial failure: meta unlinks OK, blob unlink fails -> freed bytes is 0 so sibling LRU
+    # entry is STILL evicted to satisfy max_total_bytes.
+    cas_partial = VideoContentAddressableStore(tmp_path / "cas_partial_unlink")
+    k_stuck = "12" + "a" * 62
+    k_evictable = "13" + "b" * 62
+    blob_stuck = cas_partial.put_file(k_stuck, src1, metadata={"tag": "stuck"})
+    blob_evictable = cas_partial.put_file(k_evictable, src1, metadata={"tag": "evictable"})
+    os.utime(blob_stuck, (age_5d, age_5d))
+    os.utime(cas_partial.meta_path(k_stuck), (age_5d, age_5d))
+    os.utime(blob_evictable, (age_1d, age_1d))
+    os.utime(cas_partial.meta_path(k_evictable), (age_1d, age_1d))
+
+    real_unlink = VideoContentAddressableStore._unlink_readonly_safe
+
+    def _deny_stuck_blob(path: Path) -> bool:
+        if path == blob_stuck:
+            return False
+        return real_unlink(path)
+
+    monkeypatch.setattr(cas_partial, "_unlink_readonly_safe", _deny_stuck_blob)
+    evicted_partial = cas_partial.gc_lru_ttl(
+        max_age_days=14,
+        max_total_bytes=len(payload_1k) + 10,
+    )
+    assert evicted_partial == 2
+    assert blob_stuck.exists()
+    assert not blob_evictable.exists()
+
+    # 2. ID 4906880064: cross-key damaged sidecar MUST NOT delete sibling key's blob
+    cas_xkey = VideoContentAddressableStore(tmp_path / "cas_xkey")
+    k_victim = "aa" + "1" * 62
+    k_damaged = "aa" + "2" * 62
+    victim_blob = cas_xkey.put_file(k_victim, src1, metadata={"tag": "victim"})
+    damaged_meta = cas_xkey.meta_path(k_damaged)
+    damaged_meta.parent.mkdir(parents=True, exist_ok=True)
+    damaged_meta.write_text(
+        json.dumps(
+            {
+                "cache_key": k_damaged,
+                "ext": "mp4",
+                "filename": victim_blob.name,
+                "bytes": victim_blob.stat().st_size,
+            }
+        ),
+        encoding="utf-8",
+    )
+    os.utime(damaged_meta, (age_30d, age_30d))
+
+    assert cas_xkey.lookup(k_damaged) is None
+    assert cas_xkey.gc_lru_ttl(max_age_days=14) == 1
+    assert not damaged_meta.exists()
+    assert victim_blob.exists()
+    assert cas_xkey.lookup(k_victim) == victim_blob
+
+    # 3. ID 4906880066: superseded blob after corrupt-sidecar repair is reclaimed as aged orphan
+    cas_rep = VideoContentAddressableStore(tmp_path / "cas_superseded")
+    k_rep = "bb" + "3" * 62
+    old_blob = cas_rep.put_file(k_rep, src1, metadata={"tag": "v1"})
+    rep_meta = cas_rep.meta_path(k_rep)
+    os.chmod(rep_meta, 0o644)
+    rep_meta.write_text("{corrupt-json", encoding="utf-8")
+    assert cas_rep.lookup(k_rep) is None
+    new_blob = cas_rep.put_file(k_rep, src2, metadata={"tag": "v2"})
+    assert old_blob != new_blob and old_blob.exists() and new_blob.exists()
+
+    os.utime(old_blob, (age_30d, age_30d))
+    assert cas_rep.gc_lru_ttl(max_age_days=14) == 1
+    assert not old_blob.exists()
+    assert new_blob.exists()
+    assert cas_rep.lookup(k_rep) == new_blob
+
+    # 4. ID 4906880073: fresh inactive orphan retained without byte cap, reclaimed under byte cap
+    cas_orp = VideoContentAddressableStore(tmp_path / "cas_orphan_budget")
+    k_orp = "cc" + "4" * 62
+    fresh_orphan = cas_orp.target_path(k_orp, ext="mp4")
+    fresh_orphan.parent.mkdir(parents=True, exist_ok=True)
+    fresh_orphan.write_bytes(payload_1k)
+    os.chmod(fresh_orphan, 0o444)
+
+    # Without max_total_bytes, age-based retention keeps the fresh orphan
+    assert cas_orp.gc_lru_ttl(max_age_days=14) == 0
+    assert fresh_orphan.exists()
+
+    # With max_total_bytes=0, retained inactive orphan is counted and evicted
+    assert cas_orp.gc_lru_ttl(max_age_days=14, max_total_bytes=0) == 1
+    assert not fresh_orphan.exists()
+
+    # Mixed budget: older fresh orphan + newer valid entry -> orphan evicted first, entry survives
+    k_orp_mix = "cc" + "5" * 62
+    k_entry_mix = "cc" + "6" * 62
+    mix_orphan = cas_orp.target_path(k_orp_mix, ext="mp4")
+    mix_orphan.write_bytes(payload_1k)
+    os.utime(mix_orphan, (age_5d, age_5d))
+    mix_entry = cas_orp.put_file(k_entry_mix, src1, metadata={"tag": "keep"})
+    os.utime(mix_entry, (age_1d, age_1d))
+    os.utime(cas_orp.meta_path(k_entry_mix), (age_1d, age_1d))
+
+    assert cas_orp.gc_lru_ttl(max_age_days=14, max_total_bytes=len(payload_1k) + 10) == 1
+    assert not mix_orphan.exists()
+    assert mix_entry.exists()
+    assert cas_orp.lookup(k_entry_mix) == mix_entry
+
+
+@pytest.mark.asyncio
+async def test_wave2_coderabbit_r2_gc_retains_failed_ttl_and_active_orphan_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """TTL failed-unlink blobs and active-key orphans both count toward max_total_bytes."""
+    import time
+
+    now = time.time()
+    age_30d = now - 30 * 86400
+    age_1d = now - 1 * 86400
+    payload = valid_mp4_bytes() + b"\x00" * 1000
+    src = tmp_path / "r2_src.mp4"
+    src.write_bytes(payload)
+
+    # 1. Expired entry: metadata unlinks, blob unlink fails -> retained bytes force fresh eviction
+    cas1 = VideoContentAddressableStore(tmp_path / "cas_r2_ttl_fail")
+    k_old = "dd" + "1" * 62
+    k_fresh = "dd" + "2" * 62
+    old_blob = cas1.put_file(k_old, src, metadata={"tag": "old"})
+    fresh_blob = cas1.put_file(k_fresh, src, metadata={"tag": "fresh"})
+    os.utime(old_blob, (age_30d, age_30d))
+    os.utime(cas1.meta_path(k_old), (age_30d, age_30d))
+    os.utime(fresh_blob, (age_1d, age_1d))
+    os.utime(cas1.meta_path(k_fresh), (age_1d, age_1d))
+
+    real_unlink = cas1._unlink_readonly_safe
+
+    def fail_old_blob_only(path: Path) -> bool:
+        if path == old_blob:
+            return False
+        return real_unlink(path)
+
+    monkeypatch.setattr(cas1, "_unlink_readonly_safe", fail_old_blob_only)
+    evicted1 = cas1.gc_lru_ttl(max_age_days=14, max_total_bytes=len(payload) + 10)
+    assert evicted1 == 2
+    assert old_blob.exists()  # blob unlink failed, counted in protected_bytes
+    assert not fresh_blob.exists()  # fresh entry evicted to respect max_total_bytes
+
+    # 2. Active orphan bytes count toward max_total_bytes without making active orphan evictable
+    cas2 = VideoContentAddressableStore(tmp_path / "cas_r2_active_orphan")
+    k_active = "ee" + "1" * 62
+    k_inactive = "ee" + "2" * 62
+    active_orphan = cas2.target_path(k_active, ext="mp4")
+    active_orphan.parent.mkdir(parents=True, exist_ok=True)
+    active_orphan.write_bytes(payload)
+    inactive_orphan = cas2.target_path(k_inactive, ext="mp4")
+    inactive_orphan.parent.mkdir(parents=True, exist_ok=True)
+    inactive_orphan.write_bytes(payload)
+
+    active_lock = cas2.get_key_lock(k_active)
+    async with active_lock:
+        evicted2 = cas2.gc_lru_ttl(max_age_days=14, max_total_bytes=len(payload) + 10)
+    assert evicted2 == 1
+    assert active_orphan.exists()  # protected because key is active
+    assert not inactive_orphan.exists()  # evicted because active_orphan counted toward budget

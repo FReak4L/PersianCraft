@@ -38,7 +38,7 @@ from persiancraft.core.domain import (
     ProjectSpecV1,
     RectPx,
 )
-from persiancraft.core.ledger import CreditLedger
+from persiancraft.core.ledger import CreditLedger, estimate_tts_credits
 from persiancraft.core.security import (
     SecretRedactingFilter,
     SecurityViolationError,
@@ -760,22 +760,22 @@ def test_health_ready_caches_sqlite_probe_for_5s_and_supports_force(
     with TestClient(app) as client:
         app.state.container.binary_locator = lambda name: f"/usr/bin/{name}"
         probe_calls = 0
-        orig_probe = health_router._check_sqlite_wal_write
+        orig_probe = health_router._check_sqlite_read_only
 
         def _counting_probe(container: Any) -> dict[str, Any]:
             nonlocal probe_calls
             probe_calls += 1
             return orig_probe(container)
 
-        monkeypatch.setattr(health_router, "_check_sqlite_wal_write", _counting_probe)
+        monkeypatch.setattr(health_router, "_check_sqlite_read_only", _counting_probe)
 
         assert client.get("/api/v1/health/ready").status_code == 200
         assert client.get("/api/v1/health/ready").status_code == 200
         assert probe_calls == 1
 
-        # ?force=true forces a fresh SQLite probe
+        # Unauthenticated ?force=true cannot bypass TTL cache
         assert client.get("/api/v1/health/ready?force=true").status_code == 200
-        assert probe_calls == 2
+        assert probe_calls == 1
 
 
 def test_plugin_commercial_safe_guard_rules_file_traversal_and_prod_docs_disabled(
@@ -1145,7 +1145,7 @@ async def test_ledger_active_job_protection_atomic_audit_dedup_cached_zero_spend
 
     # 1. Cold cache keys are deduplicated in preflight (counted once, not twice)
     pf = container.ledger.estimate_project_preflight(blocks, set(), project_id="proj_dup")
-    single_est = container.ledger.estimate_tts_credits(blocks[0].combined_tts_text, "eleven_v4")
+    single_est = estimate_tts_credits(blocks[0].combined_tts_text, "eleven_v4")
     assert pf["total_estimated_credits"] == single_est
     assert pf["saved_credits"] == single_est
     assert pf["uncached_count"] == 1
