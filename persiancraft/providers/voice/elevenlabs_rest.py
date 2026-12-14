@@ -1115,7 +1115,8 @@ class ElevenLabsRestVoiceProvider:
                         continue
                     entry_req_id = str(entry.get("request_id") or "").strip()
                     if entry_req_id == cleaned_req:
-                        hist_id = str(entry.get("history_item_id") or "").strip()
+                        raw_hid = entry.get("history_item_id")
+                        hist_id = raw_hid.strip() if isinstance(raw_hid, str) else ""
                         if hist_id:
                             return hist_id
                         saw_matching_unresolved_row = True
@@ -1175,7 +1176,12 @@ class ElevenLabsRestVoiceProvider:
                 )
             payload["output_format"] = fmt
 
-        auth_headers = await self._build_auth_headers(api_key, client=client)
+        try:
+            auth_headers = await self._build_auth_headers(api_key, client=client)
+        except Exception as exc:
+            raise HistoryLookupIncompleteError(
+                f"ElevenLabs /v1/history/download authentication failed: {exc}"
+            ) from exc
         base_url = validate_elevenlabs_base_url(self._settings.elevenlabs_base_url)
         url = f"{base_url}/v1/history/download"
         headers = {

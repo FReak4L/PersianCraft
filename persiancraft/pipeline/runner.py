@@ -3687,7 +3687,15 @@ class ModularPipelineRunner:
                     except Exception as rec_exc:
                         resp_obj = getattr(rec_exc, "response", None)
                         status_code = getattr(resp_obj, "status_code", None)
-                        is_confirmed_absent = status_code in {404, 410}
+                        req_obj = getattr(rec_exc, "request", None) or getattr(
+                            resp_obj, "request", None
+                        )
+                        req_url = str(getattr(req_obj, "url", "") or "")
+                        is_confirmed_absent = (
+                            not isinstance(rec_exc, HistoryLookupIncompleteError)
+                            and status_code in {404, 410}
+                            and "/v1/history" in req_url
+                        )
                         logger.warning(
                             "History recovery failed for block %s (%s, confirmed_absent=%s): %s",
                             block.block_index,
@@ -3803,6 +3811,14 @@ class ModularPipelineRunner:
 
                 if incomplete_download_err is not None:
                     inc_hid, inc_err = incomplete_download_err
+                    # Persist known candidate attempts before updating the step checkpoint so a
+                    # retry never loses reservation/request metadata from an interrupted prior run.
+                    for rec_cand in candidate_attempts:
+                        await _run_in_thread_held_until_settled(
+                            self._persist_recovery_record,
+                            block.cache_key,
+                            {"cache_key": block.cache_key, **rec_cand},
+                        )
                     await self._checkpoint_stage(
                         ctx,
                         step_key,

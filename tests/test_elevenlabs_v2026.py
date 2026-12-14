@@ -2328,31 +2328,39 @@ async def test_pr46_r3_resolve_history_item_id_fails_closed_on_http_error_or_mis
                     "req_missing", voice_id="voice_fa_01", api_key="test-key", client=client
                 )
 
-    # 4. Matching request_id row without usable history_item_id fails closed (never returns None)
-    def _unresolved_row(_request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "history": [{"request_id": "req_empty_hid", "history_item_id": ""}],
-                "has_more": False,
-            },
-        )
+    # 4. Matching request_id row without usable string history_item_id fails closed
+    for bad_hid in ("", 123, None):
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(_unresolved_row)) as client:
-        with pytest.raises(HistoryLookupIncompleteError, match="usable history_item_id"):
-            await provider.resolve_history_item_id(
-                "req_empty_hid", voice_id="voice_fa_01", api_key="test-key", client=client
+        def _unresolved_row(
+            _request: httpx.Request, bad_val: Any = bad_hid
+        ) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "history": [{"request_id": "req_empty_hid", "history_item_id": bad_val}],
+                    "has_more": False,
+                },
             )
 
-    # 5. Auth header / OAuth failure classifies as HistoryLookupIncompleteError
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_unresolved_row)) as client:
+            with pytest.raises(HistoryLookupIncompleteError, match="usable history_item_id"):
+                await provider.resolve_history_item_id(
+                    "req_empty_hid", voice_id="voice_fa_01", api_key="test-key", client=client
+                )
+
+    # 5. Auth header / OAuth failure (even HTTP 404) classifies as HistoryLookupIncompleteError
     async def _broken_auth(*_a: Any, **_kw: Any) -> dict[str, str]:
-        raise RuntimeError("OAuth token refresh returned 503")
+        req = httpx.Request("POST", "https://api.elevenlabs.io/oauth/token")
+        resp = httpx.Response(404, request=req, text="OAuth endpoint not found")
+        raise httpx.HTTPStatusError("404 Not Found", request=req, response=resp)
 
     orig_build_auth = provider._build_auth_headers
     provider._build_auth_headers = _broken_auth  # type: ignore[method-assign]
     try:
         with pytest.raises(HistoryLookupIncompleteError, match="authentication failed"):
             await provider.resolve_history_item_id("req_auth_503", voice_id="voice_fa_01")
+        with pytest.raises(HistoryLookupIncompleteError, match="authentication failed"):
+            await provider.recover_history_audio(["hist_auth_404"])
     finally:
         provider._build_auth_headers = orig_build_auth  # type: ignore[method-assign]
 
