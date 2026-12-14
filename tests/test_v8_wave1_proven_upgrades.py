@@ -312,9 +312,17 @@ def test_ctc_viterbi_2bit_banded_star_lis_and_sentinel() -> None:
     assert 400 <= aligned[0]["start_ms"] <= 700
     assert 2400 <= aligned[1]["start_ms"] <= 2700
 
-    # Wildcard <star> token absorbs untranscribed noise between words cleanly
+    # Wildcard <star> token absorbs untranscribed noise between words cleanly and follows logits
+    # (sharply separated peaks: "a" near frames 4..10, "b" near frames 68..75 != proportional split)
+    star_frames = [[-6.0] * vocab_size for _ in range(t_len)]
+    for t in range(t_len):
+        star_frames[t][0] = 0.0
+    for t in range(4, 10):
+        star_frames[t][4] = 6.0
+    for t in range(68, 75):
+        star_frames[t][16] = 6.0
     aligned_star = ctc_viterbi_align(
-        frames,
+        star_frames,
         ["آ", "*", "ب"],
         romanized_words=["a", "*", "b"],
         audio_duration_ms=4000,
@@ -322,7 +330,37 @@ def test_ctc_viterbi_2bit_banded_star_lis_and_sentinel() -> None:
         star_token_id=99,
     )
     assert len(aligned_star) == 3
+    assert aligned_star[0]["end_ms"] <= 700
+    assert aligned_star[2]["start_ms"] >= 3200
     assert aligned_star[0]["end_ms"] <= aligned_star[1]["start_ms"] <= aligned_star[2]["start_ms"]
+
+    # Passing star_token_id equal to an ordinary vocab ID never scores ordinary tokens as stars
+    ord_frames = [[-6.0] * vocab_size for _ in range(3)]
+    ord_frames[0][0] = 6.0
+    ord_frames[1][4] = 6.0
+    ord_frames[2][0] = 6.0
+    ord_aligned = ctc_viterbi_align(
+        ord_frames,
+        ["آ"],
+        romanized_words=["a"],
+        audio_duration_ms=300,
+        vocab=vocab,
+        star_token_id=4,
+    )
+    assert ord_aligned == [{"word": "آ", "start_ms": 100, "end_ms": 200}]
+
+    # Over-budget check runs BEFORE repeat-shortage fallback to preserve fallback provenance
+    from persiancraft.workers.mms_align import MmsCtcBudgetExceededError
+
+    with pytest.raises(MmsCtcBudgetExceededError):
+        ctc_viterbi_align(
+            [[0.0] * vocab_size for _ in range(2)],
+            ["آ", "آ"],
+            romanized_words=["a", "a"],
+            audio_duration_ms=1000,
+            vocab=vocab,
+            max_dp_cells=9,
+        )
 
     # Adjacent repeated tokens require T >= L + R; shorter T triggers proportional fallback
     short_frames = [[0.0] * vocab_size for _ in range(2)]
@@ -431,7 +469,10 @@ def test_detect_tts_stutter_ncc_clean_vs_stuttered_and_wav(tmp_path: Path) -> No
     assert len(hits_wav) >= 1
 
 
-@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+@pytest.mark.skipif(
+    shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None,
+    reason="ffmpeg/ffprobe not installed",
+)
 def test_media_qa_motion_yavg_poster_luma_and_wiring(tmp_path: Path) -> None:
     moving_mp4 = tmp_path / "moving.mp4"
     dead_black_mp4 = tmp_path / "dead_black.mp4"
@@ -1071,3 +1112,215 @@ console.log(JSON.stringify({{ ok: true, ordered: ordered.map((p) => p.id) }}));
     payload = json.loads(proc.stdout.strip())
     assert payload["ok"] is True
     assert payload["ordered"] == ["top_right", "top_left", "bottom_right", "bottom_left"]
+
+
+def test_coderabbit_round1_edge_case_regressions(tmp_path: Path) -> None:
+    # 1. Viseme speech cues preserved at idle boundaries (سلام 200..400ms inside 0..600ms)
+    salam_cues = build_viseme_timeline_from_words(
+        [{"word": "سلام", "start_ms": 200, "end_ms": 400}],
+        total_duration_ms=600,
+        min_shape_ms=70,
+        idle_gap_ms=120,
+    )
+    assert any(c["viseme"] != "X" for c in salam_cues)
+    assert salam_cues[0]["viseme"] == "X" and salam_cues[-1]["viseme"] == "X"
+    short_leading = optimize_viseme_cues([(0, 50, "D"), (50, 300, "X")], min_shape_ms=70)
+    assert short_leading[0]["viseme"] == "D"
+
+    # 2. Acoustic viseme timestamps derived from sample offset (no drift at 11025 Hz)
+    sr_11k = 11025
+    ac_11k = extract_visemes_from_pcm16([0.0] * (sr_11k * 10), sample_rate=sr_11k, frame_ms=20)
+    assert ac_11k and ac_11k[-1]["end_ms"] <= 10000
+
+    # 3. Exact integer LIS interpolation for large timestamps (2**53 + 1)
+    big_m = (1 << 53) + 1
+    assert fix_monotonic_timestamps_lis([big_m, big_m, 0]) == [big_m, big_m, big_m]
+
+    # 4. Sentinel distinct-interval coverage & max_pileup > 1 guard
+    distinct_ok = evaluate_alignment_sentinel(
+        [(0, 500), (520, 1100), (1150, 1800), (1850, 2500)],
+        audio_duration_ms=2600,
+        max_pileup_ratio=0.20,
+    )
+    assert distinct_ok["ok"] is True
+    overlap_low_cov = evaluate_alignment_sentinel(
+        [(100, 300), (110, 310), (120, 320), (130, 330)],
+        audio_duration_ms=4000,
+    )
+    assert any("coverage_collapse" in f for f in overlap_low_cov["flags"])
+    oob_cov = evaluate_alignment_sentinel([(1000, 1250)], audio_duration_ms=1000)
+    assert any("coverage_collapse" in f for f in oob_cov["flags"])
+
+    # 5. Truncated WAV + 0-Hz WAV safely fail as unmeasurable without crashing
+    trunc_wav = tmp_path / "trunc.wav"
+    trunc_wav.write_bytes(b"RIFF\x10\x00\x00\x00WAVE")
+    with pytest.raises((EOFError, wave.Error, ValueError)):
+        detect_tts_stutter_ncc(trunc_wav)
+    # Minimal 44-byte WAV header with 0 sample rate raises ValueError (not ZeroDivisionError)
+    zero_sr_wav = tmp_path / "zero_sr.wav"
+    zero_sr_wav.write_bytes(
+        b"RIFF\x64\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00"
+        + struct.pack("<I", 0)
+        + struct.pack("<I", 0)
+        + struct.pack("<HH", 2, 16)
+        + b"data"
+        + struct.pack("<I", 64)
+        + b"\x00" * 64
+    )
+    with pytest.raises(ValueError, match="sample_rate"):
+        detect_tts_stutter_ncc(zero_sr_wav)
+
+    # 6. Tiny Ava normalized هٔ Ezafe & ASCII punctuation preserved outside repr1
+    _, khane_a_toks, khane_a_stress, _ = map_persian_to_tiny_ava_ipa_tokens("خانۀ")
+    _, khane_b_toks, khane_b_stress, _ = map_persian_to_tiny_ava_ipa_tokens("خانهٔ")
+    assert 2 in khane_a_stress and 2 in khane_b_stress
+    assert khane_a_toks == khane_b_toks
+    _, punct_toks, _, _ = _tokenize_for_tiny_ava("hello?;", vocab=_TINY_AVA_IPA_VOCAB)
+    assert _TINY_AVA_IPA_VOCAB["?"] in punct_toks
+    assert _TINY_AVA_IPA_VOCAB[";"] in punct_toks
+
+    # 7. VAD max_speech_duration_s preserves active tail >= min_speech_ms
+    sr = 16000
+    tail_samples = [0.25] * int(sr * 0.63) + [0.02] * int(sr * 0.03)
+    vad = SileroVadSegmenter()
+    tail_segs = vad.detect_speech_segments(
+        _floats_to_pcm16(tail_samples),
+        sample_rate=sr,
+        max_speech_duration_s=0.65,
+        min_speech_ms=90,
+    )
+    assert sum(s["end_ms"] - s["start_ms"] for s in tail_segs) >= 650
+
+    # 8. Spectral carve distributes probes across entire 5.98s clip (silent first 3s + 500Hz tail)
+    long_clip = [0.0] * (sr * 3) + [
+        0.4 * math.sin(2 * math.pi * 500 * i / sr) for i in range(int(sr * 2.98))
+    ]
+    bands_tail = compute_voice_spectral_carve_bands(long_clip, sample_rate=sr)
+    assert any(f == 500 for f, _ in bands_tail)
+
+    # 9. SFX onset sample-based timing at 22050Hz + multi-transient & time-zero safety
+    sr_22k = 22050
+    buf_22k = [0.0] * (sr_22k * 2)
+    hit_sample = round(1.5 * sr_22k)
+    for i in range(int(sr_22k * 0.03)):
+        buf_22k[hit_sample + i] = 0.8 * math.exp(-i / (sr_22k * 0.008)) * math.sin(
+            2 * math.pi * 90 * i / sr_22k
+        )
+    onsets_22k = detect_drum_onsets_pcm16(buf_22k, sample_rate=sr_22k)
+    assert onsets_22k and abs(onsets_22k[0] - 1500) <= 20
+    # Neighboring transients [11, 23] with cue at 20 -> must NOT land on 11; +15ms -> 35 clears both
+    multi_tr = pocket_lock_sfx_cues(
+        [{"id": "m", "beat_start_ms": 20.0, "offset_ms": 0.0}],
+        voice_transients_ms=[11, 23],
+    )
+    eff_m = multi_tr[0]["beat_start_ms"] + multi_tr[0]["offset_ms"]
+    assert min(abs(eff_m - 11), abs(eff_m - 23)) >= 12.0
+    # Time-zero fallback must NOT reduce clearance (start=1, transient=11 -> stay at 1 or >=10 dist)
+    tz = pocket_lock_sfx_cues(
+        [{"id": "z", "beat_start_ms": 1.0, "offset_ms": 0.0}],
+        voice_transients_ms=[11],
+    )
+    eff_z = tz[0]["beat_start_ms"] + tz[0]["offset_ms"]
+    assert eff_z >= 0.0 and abs(eff_z - 11.0) >= 10.0
+
+    # 10. Persian trap complete-word boundary (موسیقی != موسی) & unrounded threshold comparisons
+    music_res = lint_persian_tts_delivery("موسیقی ایرانی زیباست")
+    assert music_res["traps"] == []
+    dens_res = lint_persian_tts_delivery(
+        "[calm] سلام. سلام. سلام.", error_tags_per_sentence=0.333
+    )
+    assert dens_res["ok"] is False
+    cps_res = lint_persian_tts_delivery("سلام", duration_s=4.0 / 5.499)
+    assert any("persian_cps_out_of_range" in w for w in cps_res["warnings"])
+
+    # 11. JSON salvage preserves ",]" inside quoted strings
+    sal = salvage_json_payload('Here is output: [{"id":"b1","display_text":"Use ,] here"}]')
+    assert sal == [{"id": "b1", "display_text": "Use ,] here"}]
+
+    # 12. Iterative semantic split handles 1,100 unbalanced words without RecursionError
+    unbalanced: list[dict[str, Any]] = []
+    cur_t = 0
+    for k in range(1100):
+        unbalanced.append({"word": f"w{k}", "start_ms": cur_t, "end_ms": cur_t + 100})
+        cur_t += 100 + 26 * (k + 1)
+    big_chunks = split_caption_chunks_semantic(
+        unbalanced, max_words=1, max_chars=20, max_duration_ms=500
+    )
+    assert len(big_chunks) == 1100
+
+    # 13. NBSP phrase token boundary preserved in pictex_pill karaoke highlight
+    seen_texts: list[str] = []
+
+    class _MinStyle:
+        def setFontSize(self, _s: float) -> None:
+            pass
+
+        def setColor(self, _c: Any) -> None:
+            pass
+
+    class _MinBuilder:
+        def pushStyle(self, _s: Any) -> None:
+            pass
+
+        def pop(self) -> None:
+            pass
+
+        def addText(self, txt: str) -> None:
+            seen_texts.append(txt)
+
+        def Build(self) -> Any:
+            return types.SimpleNamespace(Height=40.0, layout=lambda _w: None, paint=lambda *_: None)
+
+    min_paint = type("MinPaint", (), {"kStroke_Style": 1, "__init__": lambda self, **kw: None})
+    min_canvas = types.SimpleNamespace(clear=lambda *_: None, drawRRect=lambda *_: None)
+    min_snap = types.SimpleNamespace(encodeToData=lambda: b"\x89PNG\r\n\x1a\n1")
+    min_skia = types.SimpleNamespace(
+        Surface=lambda _w, _h: types.SimpleNamespace(
+            getCanvas=lambda: min_canvas,
+            makeImageSnapshot=lambda: min_snap,
+        ),
+        Color=lambda *a: a,
+        Color4f=lambda *a: a,
+        Rect=types.SimpleNamespace(MakeXYWH=lambda *a: a),
+        RRect=types.SimpleNamespace(MakeRectXY=lambda *a: a),
+        Paint=min_paint,
+        Unicodes=types.SimpleNamespace(ICU=types.SimpleNamespace(Make=lambda: object())),
+        textlayout=types.SimpleNamespace(
+            ParagraphStyle=lambda: types.SimpleNamespace(
+                setTextDirection=lambda *_: None, setTextAlign=lambda *_: None
+            ),
+            TextDirection=types.SimpleNamespace(kRtl="kRtl"),
+            TextAlign=types.SimpleNamespace(kCenter="kCenter"),
+            TextStyle=_MinStyle,
+            FontCollection=lambda: types.SimpleNamespace(),
+            ParagraphBuilder=types.SimpleNamespace(make=lambda *_: _MinBuilder()),
+        ),
+    )
+    render_rtl_pill_caption_png(
+        "در\u00a0خانه سلام دنیا",
+        width=600,
+        height=120,
+        active_word_index=1,
+        skia_module=min_skia,
+    )
+    assert seen_texts == ["در\u00a0خانه ", "سلام", " دنیا"]
+
+    # 14. Cubic-bezier degenerate slope accuracy: evaluateCubicBezier(1e-6, 0, 1, 0, 1) ~= 0.029701
+    node_bin = shutil.which("node")
+    if node_bin:
+        spring_uri = (REPO_ROOT / "renderer/engine/spring.mjs").as_uri()
+        bez_proc = subprocess.run(  # noqa: S603 - fixed local node verification
+            [
+                node_bin,
+                "--input-type=module",
+                "-e",
+                f'import {{ evaluateCubicBezier }} from "{spring_uri}"; '
+                "console.log(evaluateCubicBezier(1e-6, 0, 1, 0, 1));",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        )
+        val = float(bez_proc.stdout.strip())
+        assert abs(val - 0.029701) < 1e-4, val

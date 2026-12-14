@@ -2538,11 +2538,22 @@ def lint_persian_tts_delivery(
     warnings: list[str] = []
     traps: list[dict[str, str]] = []
 
-    # Normalize ZWNJ variants when matching multi-part Arabic-article traps.
+    # Match complete Persian lexical tokens (never substring matches like موسی inside موسیقی),
+    # while accepting both ZWNJ and space variants for multi-part Arabic-article traps.
     norm_space = text.replace("\u200c", " ")
     for word, meta in PERSIAN_TTS_DELIVERY_TRAPS.items():
         alt = word.replace("\u200c", " ")
-        if word in text or (alt != word and alt in norm_space):
+        word_pat = re.compile(
+            rf"(?<![\u0600-\u06FF\u200c\w]){re.escape(word)}(?![\u0600-\u06FF\u200c\w])"
+        )
+        alt_pat = (
+            re.compile(
+                rf"(?<![\u0600-\u06FF\u200c\w]){re.escape(alt)}(?![\u0600-\u06FF\u200c\w])"
+            )
+            if alt != word
+            else None
+        )
+        if word_pat.search(text) or (alt_pat is not None and alt_pat.search(norm_space)):
             traps.append(
                 {
                     "word": word,
@@ -2588,12 +2599,13 @@ def lint_persian_tts_delivery(
     spoken_only = _TTS_AUDIO_TAG_RE.sub("", text).strip()
     sentences = [s.strip() for s in _TTS_SENTENCE_SPLIT_RE.split(spoken_only) if s.strip()]
     sentence_count = max(1, len(sentences))
-    tag_density = round(len(raw_tags) / float(sentence_count), 3)
-    if raw_tags and tag_density > error_tags_per_sentence:
+    raw_tag_density = len(raw_tags) / float(sentence_count)
+    tag_density = round(raw_tag_density, 3)
+    if raw_tags and raw_tag_density > error_tags_per_sentence:
         errors.append(
             f"audio_tag_density_exceeded:{tag_density} tags/sentence (> {error_tags_per_sentence})"
         )
-    elif raw_tags and tag_density > max_tags_per_sentence:
+    elif raw_tags and raw_tag_density > max_tags_per_sentence:
         warnings.append(
             f"audio_tag_density_high:{tag_density} tags/sentence (> {max_tags_per_sentence})"
         )
@@ -2607,8 +2619,9 @@ def lint_persian_tts_delivery(
     est_dur_s = round(spoken_chars / max(1.0, float(target_cps)), 3)
     measured_cps: float | None = None
     if duration_s is not None and math.isfinite(float(duration_s)) and float(duration_s) > 0.0:
-        measured_cps = round(spoken_chars / float(duration_s), 2)
-        if measured_cps < 5.5 or measured_cps > 14.0:
+        raw_measured_cps = spoken_chars / float(duration_s)
+        measured_cps = round(raw_measured_cps, 2)
+        if raw_measured_cps < 5.5 or raw_measured_cps > 14.0:
             warnings.append(
                 f"persian_cps_out_of_range:{measured_cps} chars/s "
                 f"(expected 5.5..14.0, baseline {target_cps})"

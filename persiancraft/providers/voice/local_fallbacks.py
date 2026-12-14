@@ -559,13 +559,18 @@ class SileroVadSegmenter:
             )
         if isinstance(speech_pad_ms, bool) or speech_pad_ms < 0:
             raise ValueError("speech_pad_ms must be non-negative")
-        if max_speech_duration_s is not None and (
-            isinstance(max_speech_duration_s, bool)
-            or not isinstance(max_speech_duration_s, (int, float))
-            or not math.isfinite(float(max_speech_duration_s))
-            or float(max_speech_duration_s) <= 0.0
-        ):
-            raise ValueError("max_speech_duration_s must be a positive finite float")
+        if max_speech_duration_s is not None:
+            if (
+                isinstance(max_speech_duration_s, bool)
+                or not isinstance(max_speech_duration_s, (int, float))
+                or not math.isfinite(float(max_speech_duration_s))
+                or float(max_speech_duration_s) <= 0.0
+            ):
+                raise ValueError("max_speech_duration_s must be a positive finite float")
+            if round(float(max_speech_duration_s) * 1000.0) < min_speech_ms:
+                raise ValueError(
+                    "max_speech_duration_s must be >= min_speech_ms when both are set"
+                )
         if isinstance(min_speech_ms, bool) or min_speech_ms < 0:
             raise ValueError("min_speech_ms must be non-negative")
         if isinstance(min_silence_ms, bool) or min_silence_ms < 0:
@@ -628,35 +633,39 @@ class SileroVadSegmenter:
 
         # Optional longest-silence splitting when a speech segment exceeds max_speech_duration_s.
         if max_speech_duration_s is not None:
-            max_dur_ms = max(frame_ms * 2, round(float(max_speech_duration_s) * 1000.0))
+            min_piece_ms = max(frame_ms, min_speech_ms)
+            max_dur_ms = max(min_piece_ms, round(float(max_speech_duration_s) * 1000.0))
             split_merged: list[list[int]] = []
             split_frame_len = max(1, round(sample_rate * frame_ms / 1000.0))
             for seg_start, seg_end in merged:
                 cur_s = seg_start
-                while (seg_end - cur_s) > max_dur_ms:
-                    win_lo = cur_s + max(frame_ms, max_dur_ms // 2)
-                    win_hi = min(seg_end - frame_ms, cur_s + max_dur_ms)
-                    if win_hi <= win_lo:
-                        split_at = min(seg_end, cur_s + max_dur_ms)
+                while (seg_end - cur_s) > max_dur_ms and (seg_end - cur_s) >= 2 * min_piece_ms:
+                    win_lo = cur_s + max(min_piece_ms, max_dur_ms // 2)
+                    win_hi = min(seg_end - min_piece_ms, cur_s + max_dur_ms)
+                    if win_hi < win_lo:
+                        # Keep both halves >= min_piece_ms so splitting preserves speech.
+                        split_at = seg_end - min_piece_ms
+                    elif win_hi == win_lo:
+                        split_at = win_lo
                     else:
                         best_ms = win_hi
                         best_rms = float("inf")
-                        f_lo = max(0, round(win_lo * sample_rate / 1000.0) // split_frame_len)
+                        f_lo = max(0, math.ceil(win_lo * sample_rate / 1000.0 / split_frame_len))
                         f_hi = max(
-                            f_lo + 1, round(win_hi * sample_rate / 1000.0) // split_frame_len
+                            f_lo, math.floor(win_hi * sample_rate / 1000.0 / split_frame_len)
                         )
                         for f_idx in range(f_lo, f_hi + 1):
                             s_off = f_idx * split_frame_len
                             e_off = min(total_samples, s_off + split_frame_len)
                             if e_off <= s_off:
                                 break
+                            cand_ms = round(s_off * 1000.0 / sample_rate)
+                            if cand_ms < win_lo or cand_ms > win_hi:
+                                continue
                             val = _frame_rms(floats[s_off:e_off])
                             if val < best_rms:
                                 best_rms = val
-                                best_ms = min(
-                                    seg_end - 1,
-                                    max(cur_s + 1, round(s_off * 1000.0 / sample_rate)),
-                                )
+                                best_ms = cand_ms
                         split_at = best_ms
                     if split_at <= cur_s or split_at >= seg_end:
                         break
@@ -1051,9 +1060,14 @@ def _word_to_tiny_ava_ipa_phonemes(
         else:
             ezafe_phones = ()
     else:
-        if stem.endswith("ۀ") and len(stem) > 1:
+        # Handle both pre-normalization 'ۀ' (U+06C0) and normalized 'هٔ' (ه + U+0654).
+        if stem.endswith("ه\u0654") and len(stem) > 2:
             has_ezafe = True
-            stem = stem[:-1]
+            stem = stem[:-2] + "ه"
+            ezafe_phones = ("j", "e")
+        elif stem.endswith("ۀ") and len(stem) > 1:
+            has_ezafe = True
+            stem = stem[:-1] + "ه"
             ezafe_phones = ("j", "e")
         elif stem.endswith("\u0650") and len(stem) > 1:
             has_ezafe = True
@@ -1065,10 +1079,13 @@ def _word_to_tiny_ava_ipa_phonemes(
     phones: list[str] = []
     if not is_repr1 and _TINY_AVA_FA_SCRIPT_RE.search(stem):
         for idx, ch in enumerate(stem):
-            if ch in ("\u200c", "\u0651", "\u0652"):
+            if ch in ("\u200c", "\u0651", "\u0652", "\u0654"):
                 continue
             if ch in _TINY_AVA_PUNCT_FOLD:
                 phones.append(_TINY_AVA_PUNCT_FOLD[ch])
+            elif ch == "ه" and idx == len(stem) - 1 and has_ezafe:
+                # Word-final silent 'ه' before Ezafe (خانهٔ / خانۀ) is realized as vowel /e/.
+                phones.append("e")
             elif ch in _TINY_AVA_FA_CHAR_TO_IPA:
                 mapped = _TINY_AVA_FA_CHAR_TO_IPA[ch]
                 # Word-initial bare Alif followed by consonant defaults to short /a/ when unmarked.
@@ -1105,10 +1122,12 @@ def _word_to_tiny_ava_ipa_phonemes(
             ch = stem[i]
             if ch in _TINY_AVA_PUNCT_FOLD:
                 phones.append(_TINY_AVA_PUNCT_FOLD[ch])
-            elif ch in _TINY_AVA_REPR1_CHARS:
+            elif is_repr1 and ch in _TINY_AVA_REPR1_CHARS:
                 phones.append(_TINY_AVA_REPR1_CHARS[ch])
             elif ch in _TINY_AVA_IPA_VOCAB:
                 phones.append(ch)
+            elif ch in _TINY_AVA_REPR1_CHARS:
+                phones.append(_TINY_AVA_REPR1_CHARS[ch])
             elif ch.lower() in _TINY_AVA_REPR1_CHARS:
                 phones.append(_TINY_AVA_REPR1_CHARS[ch.lower()])
             i += 1

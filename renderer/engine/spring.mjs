@@ -242,40 +242,41 @@ export function evaluateCubicBezier(t, x1 = 0.25, y1 = 0.1, x2 = 0.25, y2 = 1.0)
   const sampleDX = (u) => (3 * ax * u + 2 * bx) * u + cx;
   const sampleY = (u) => ((ay * u + by) * u + cy) * u;
 
-  // Newton-Raphson solver bounded in [0, 1]
+  // Newton-Raphson solver bounded in [0, 1]; require non-degenerate derivative so small
+  // x-residual near flat regions (e.g. x1=x2=0, B_x(u)=u^3) never exits with huge y-error.
   let u = t;
   for (let i = 0; i < 8; i += 1) {
     const err = sampleX(u) - t;
-    if (Math.abs(err) < 1e-6) {
-      return sampleY(u);
-    }
     const dx = sampleDX(u);
-    if (Math.abs(dx) < 1e-6) {
+    if (Math.abs(dx) < 1e-3) {
       break;
     }
-    u -= err / dx;
+    const step = err / dx;
+    if (Math.abs(err) < 1e-7 && Math.abs(step) < 1e-6) {
+      return sampleY(u);
+    }
+    u -= step;
     if (u < 0 || u > 1) {
       break;
     }
   }
 
-  // Monotone bisection fallback (always converges since x1, x2 in [0, 1])
+  // Monotone bisection fallback bounded on parameter bracket width (converges to <1e-9 in 32 steps).
   let lo = 0;
   let hi = 1;
-  u = t;
-  for (let i = 0; i < 24; i += 1) {
+  for (let i = 0; i < 32; i += 1) {
+    u = 0.5 * (lo + hi);
     const x = sampleX(u);
-    if (Math.abs(x - t) < 1e-6) {
-      break;
-    }
     if (x < t) {
       lo = u;
     } else {
       hi = u;
     }
-    u = 0.5 * (lo + hi);
+    if (hi - lo < 1e-7) {
+      break;
+    }
   }
-  return sampleY(u);
+  return sampleY(0.5 * (lo + hi));
 }
 
 /**

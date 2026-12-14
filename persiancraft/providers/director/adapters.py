@@ -253,7 +253,42 @@ def _repair_beat_text(beat: BeatSpec, where: str, notes: list[str]) -> BeatSpec:
 
 
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
-_JSON_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+
+
+def _strip_trailing_commas_outside_strings(text: str) -> str:
+    """Remove trailing commas before ``}`` or ``]`` ONLY outside quoted JSON strings."""
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def salvage_json_payload(raw_text: str) -> Any:
@@ -288,7 +323,7 @@ def salvage_json_payload(raw_text: str) -> Any:
     close_ch = "}" if candidate[0] == "{" else "]"
     last_close = candidate.rfind(close_ch)
     if last_close > 0:
-        sliced = _JSON_TRAILING_COMMA_RE.sub(r"\1", candidate[: last_close + 1])
+        sliced = _strip_trailing_commas_outside_strings(candidate[: last_close + 1])
         try:
             return json.loads(sliced)
         except json.JSONDecodeError:
@@ -317,7 +352,7 @@ def salvage_json_payload(raw_text: str) -> Any:
             if len(stack) == 1 and candidate[0] == "[":
                 last_complete_item_end = idx
             elif not stack:
-                attempt = _JSON_TRAILING_COMMA_RE.sub(r"\1", candidate[: idx + 1])
+                attempt = _strip_trailing_commas_outside_strings(candidate[: idx + 1])
                 try:
                     return json.loads(attempt)
                 except json.JSONDecodeError:
@@ -325,8 +360,8 @@ def salvage_json_payload(raw_text: str) -> Any:
 
     # If top-level is an array with at least one full element before truncation, recover it.
     if candidate[0] == "[" and last_complete_item_end > 0:
-        recovered_arr = _JSON_TRAILING_COMMA_RE.sub(
-            r"\1", candidate[: last_complete_item_end + 1] + "]"
+        recovered_arr = _strip_trailing_commas_outside_strings(
+            candidate[: last_complete_item_end + 1] + "]"
         )
         try:
             return json.loads(recovered_arr)
@@ -341,10 +376,10 @@ def salvage_json_payload(raw_text: str) -> Any:
         repaired += '"'
     repaired = re.sub(r",\s*$", "", repaired.rstrip())
     repaired = re.sub(r':\s*$', ": null", repaired)
-    repaired = _JSON_TRAILING_COMMA_RE.sub(r"\1", repaired)
+    repaired = _strip_trailing_commas_outside_strings(repaired)
     if stack:
         repaired += "".join(reversed(stack))
-    repaired = _JSON_TRAILING_COMMA_RE.sub(r"\1", repaired)
+    repaired = _strip_trailing_commas_outside_strings(repaired)
     try:
         return json.loads(repaired)
     except json.JSONDecodeError as exc:

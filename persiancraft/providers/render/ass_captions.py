@@ -827,17 +827,24 @@ def split_caption_chunks_semantic(
     if not items:
         return []
 
-    def _split(segment: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
+    # Iterative explicit work stack (LIFO pushing right then left -> left-to-right output,
+    # immune to RecursionError on arbitrarily long unbalanced transcripts).
+    chunks: list[list[dict[str, Any]]] = []
+    work_stack: list[list[dict[str, Any]]] = [items]
+    while work_stack:
+        segment = work_stack.pop()
         n = len(segment)
         if n <= 1:
-            return [segment]
+            chunks.append(segment)
+            continue
         dur_ms = int(segment[-1].get("end_ms", 0)) - int(segment[0].get("start_ms", 0))
         if (
             n <= max_words
             and _semantic_chunk_chars(segment) <= max_chars
             and dur_ms <= max_duration_ms
         ):
-            return [segment]
+            chunks.append(segment)
+            continue
 
         mid = n / 2.0
         best_cut = 1
@@ -862,9 +869,8 @@ def split_caption_chunks_semantic(
                 best_score = score
                 best_cut = cut
 
-        return [*_split(segment[:best_cut]), *_split(segment[best_cut:])]
-
-    chunks = _split(items)
+        work_stack.append(segment[best_cut:])
+        work_stack.append(segment[:best_cut])
     # charsOnly zero-mutation invariant: flattened words must match input 1-to-1 verbatim.
     flattened = [w for ch in chunks for w in ch]
     if len(flattened) != len(items) or any(

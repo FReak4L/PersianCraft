@@ -571,17 +571,19 @@ def compute_voice_spectral_carve_bands(
     if not floats:
         return []
 
-    # Probe up to ~200 ms chunks across the voice clip (capped for O(1) fast runtime).
+    # Probe up to 150 evenly spaced 20 ms hops across the ENTIRE clip (no tail truncation).
     hop = max(64, round(sample_rate * 0.02))
-    max_frames = min(150, len(floats) // hop)
-    if max_frames == 0:
+    total_hops = len(floats) // hop
+    max_probes = 150
+    if total_hops == 0:
         segments = [floats]
+    elif total_hops <= max_probes:
+        segments = [floats[idx * hop : (idx + 1) * hop] for idx in range(total_hops)]
     else:
-        stride = max(1, (len(floats) // hop) // max_frames)
-        segments = [
-            floats[idx * hop : (idx + 1) * hop]
-            for idx in range(0, len(floats) // hop, stride)
-        ][:max_frames]
+        probe_indices = [
+            round(k * (total_hops - 1) / float(max_probes - 1)) for k in range(max_probes)
+        ]
+        segments = [floats[idx * hop : (idx + 1) * hop] for idx in probe_indices]
 
     nyquist = sample_rate * 0.5
     eligible_freqs = [f for f in _THIRD_OCTAVE_VOCAL_BANDS_HZ if f < nyquist * 0.92]

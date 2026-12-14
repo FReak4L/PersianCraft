@@ -776,7 +776,7 @@ def detect_drum_onsets_pcm16(
     for f_idx in range(1, n_frames - 1):
         val = flux[f_idx]
         if val >= threshold and val >= flux[f_idx - 1] and val >= flux[f_idx + 1]:
-            ts_ms = f_idx * frame_ms
+            ts_ms = round(f_idx * hop * 1000.0 / float(sample_rate))
             if ts_ms - last_onset >= min_gap_ms:
                 onsets_ms.append(ts_ms)
                 last_onset = ts_ms
@@ -826,16 +826,44 @@ def pocket_lock_sfx_cues(
 
         nudged_ms = 0.0
         if sorted_transients and clearance_ms > 0.0 and max_nudge_ms > 0.0:
-            nearest_tr = min(sorted_transients, key=lambda t: abs(t - eff_ms))
-            diff = eff_ms - nearest_tr
-            if abs(diff) < clearance_ms:
-                direction = 1.0 if diff >= 0.0 else -1.0
-                needed = clearance_ms - abs(diff)
-                shift = direction * min(max_nudge_ms, needed)
-                if beat_start + offset + shift < 0.0:
-                    shift = min(max_nudge_ms, clearance_ms + abs(diff))
-                offset += shift
-                nudged_ms = round(shift, 3)
+            cur_min_dist = min(abs(eff_ms - tr) for tr in sorted_transients)
+            if cur_min_dist < clearance_ms:
+                lo_pos = max(0.0, eff_ms - max_nudge_ms)
+                hi_pos = eff_ms + max_nudge_ms
+                candidates: list[float] = [lo_pos, hi_pos]
+                for tr in sorted_transients:
+                    if tr + clearance_ms < lo_pos or tr - clearance_ms > hi_pos:
+                        continue
+                    for edge in (tr - clearance_ms, tr + clearance_ms):
+                        if lo_pos <= edge <= hi_pos:
+                            candidates.append(float(edge))
+
+                # 1. Prefer a candidate clearing ALL transients (>= clearance_ms) with min |shift|.
+                clear_cands = [
+                    pos
+                    for pos in candidates
+                    if min(abs(pos - tr) for tr in sorted_transients) >= clearance_ms - 1e-9
+                ]
+                best_pos: float | None = None
+                if clear_cands:
+                    best_pos = min(
+                        clear_cands, key=lambda pos: (abs(pos - eff_ms), pos < eff_ms)
+                    )
+                else:
+                    # 2. Otherwise pick the nonnegative candidate that strictly increases clearance
+                    #    over the original position; never move closer to a transient.
+                    improved = [
+                        (min(abs(pos - tr) for tr in sorted_transients), -abs(pos - eff_ms), pos)
+                        for pos in candidates
+                    ]
+                    best_dist, _neg_shift, cand_pos = max(improved)
+                    if best_dist > cur_min_dist + 1e-9:
+                        best_pos = cand_pos
+
+                if best_pos is not None:
+                    shift = best_pos - eff_ms
+                    offset += shift
+                    nudged_ms = round(shift, 3)
 
         out["offset_ms"] = round(offset, 3)
         out["pocket_locked"] = pocket_locked

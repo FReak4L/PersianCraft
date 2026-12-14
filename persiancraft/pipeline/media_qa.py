@@ -682,6 +682,8 @@ def detect_tts_stutter_ncc(
         raise ValueError("threshold must be in (0.0, 1.0]")
 
     floats, eff_sr = _load_audio_samples_for_stutter(samples, sample_rate)
+    if isinstance(eff_sr, bool) or eff_sr <= 0:
+        raise ValueError(f"Audio sample_rate must be a positive integer (got {eff_sr!r})")
     hop = max(1, eff_sr // 100)  # 10 ms frames
     n_frames = len(floats) // hop
     win_f = max(8, window_ms // 10)
@@ -770,12 +772,11 @@ def measure_plate_motion_yavg(
         return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     vals = [float(m.group(1)) for m in _SIGNALSTATS_YAVG_RE.finditer(combined)]
-    if len(vals) <= 1:
-        return {"mean_yavg": 0.0, "max_yavg": 0.0, "frames": len(vals)}
-    diffs = vals[1:]
+    if not vals:
+        return {"mean_yavg": 0.0, "max_yavg": 0.0, "frames": 0}
     return {
-        "mean_yavg": round(sum(diffs) / len(diffs), 4),
-        "max_yavg": round(max(diffs), 4),
+        "mean_yavg": round(sum(vals) / len(vals), 4),
+        "max_yavg": round(max(vals), 4),
         "frames": len(vals),
     }
 
@@ -1379,7 +1380,7 @@ def _measure_checks(
     if expect.check_tts_stutter and expect.tts_stutter_audio_path is not None:
         try:
             stutter_hits = detect_tts_stutter_ncc(Path(expect.tts_stutter_audio_path))
-        except (OSError, ValueError, wave.Error) as exc:
+        except (OSError, ValueError, wave.Error, EOFError) as exc:
             checks.append(
                 _check("tts_stutter_hits", str(exc)[:200], "measurable", "==", False)
             )

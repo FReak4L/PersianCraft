@@ -147,22 +147,41 @@ def optimize_viseme_cues(
         else:
             pre_merged.append((s, e, sh))
 
-    # 2. Absorb interior and leading micro-cues shorter than min_shape_ms.
-    out: list[tuple[int, int, str]] = []
-    for s, e, sh in pre_merged:
-        if (e - s) < min_shape_ms and out:
-            ps, _pe, psh = out[-1]
-            out[-1] = (ps, e, psh)
+    # 2. Partition into contiguous idle ('X') vs speech (!= 'X') runs so short speech cues are
+    #    consolidated ONLY within their own speech run and NEVER swallowed into idle silence.
+    runs: list[tuple[bool, list[tuple[int, int, str]]]] = []
+    for item in pre_merged:
+        is_idle = item[2] == "X"
+        if runs and runs[-1][0] == is_idle:
+            runs[-1][1].append(item)
         else:
-            out.append((s, e, sh))
+            runs.append((is_idle, [item]))
 
-    if len(out) >= 2 and (out[0][1] - out[0][0]) < min_shape_ms:
-        out[1] = (out[0][0], out[1][1], out[1][2])
-        out.pop(0)
+    optimized: list[tuple[int, int, str]] = []
+    for is_idle, run_cues in runs:
+        if is_idle or len(run_cues) <= 1:
+            optimized.extend(run_cues)
+            continue
+
+        # Absorb interior micro-cues within this speech run into predecessor.
+        run_out: list[tuple[int, int, str]] = []
+        for s, e, sh in run_cues:
+            if (e - s) < min_shape_ms and run_out:
+                ps, _pe, psh = run_out[-1]
+                run_out[-1] = (ps, e, psh)
+            else:
+                run_out.append((s, e, sh))
+
+        # Absorb leading micro-cue within this speech run into successor (never into idle).
+        if len(run_out) >= 2 and (run_out[0][1] - run_out[0][0]) < min_shape_ms:
+            run_out[1] = (run_out[0][0], run_out[1][1], run_out[1][2])
+            run_out.pop(0)
+
+        optimized.extend(run_out)
 
     # 3. Post-absorption coalesce for any adjacent identical shapes created in step 2.
     coalesced: list[tuple[int, int, str]] = []
-    for s, e, sh in out:
+    for s, e, sh in optimized:
         if coalesced and coalesced[-1][2] == sh and (s - coalesced[-1][1]) <= coalesce_gap_ms:
             coalesced[-1] = (coalesced[-1][0], max(coalesced[-1][1], e), sh)
         else:
@@ -300,8 +319,10 @@ def extract_visemes_from_pcm16(
     for f_idx in range(n_frames):
         seg = floats[f_idx * hop : (f_idx + 1) * hop]
         rms = math.sqrt(sum(x * x for x in seg) / len(seg))
-        s_ms = f_idx * frame_ms
-        e_ms = (f_idx + 1) * frame_ms
+        s_ms = round(f_idx * hop * 1000.0 / float(sample_rate))
+        e_ms = round((f_idx + 1) * hop * 1000.0 / float(sample_rate))
+        if e_ms <= s_ms:
+            continue
         if rms < silence_rms:
             raw_cues.append((s_ms, e_ms, "X"))
             continue

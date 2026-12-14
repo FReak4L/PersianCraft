@@ -31,6 +31,7 @@ import sys
 import uuid
 import wave
 from collections.abc import Mapping, Sequence
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -761,28 +762,31 @@ def ctc_viterbi_align(
         return _proportional_fallback_words(clean_words, rom_list, duration_ms)
 
     tokens: list[int] = []
+    token_is_star: list[bool] = []
     word_spans: list[tuple[int, int]] = []
     for raw_word, rom in zip(clean_words, rom_list, strict=True):
         tok_start = len(tokens)
         if star_token_id is not None and raw_word.strip() in {"*", "<star>"}:
             tokens.append(star_token_id)
+            token_is_star.append(True)
         else:
             for ch in rom:
                 if star_token_id is not None and ch == "*":
                     tokens.append(star_token_id)
+                    token_is_star.append(True)
                     continue
                 tid = vocab_map.get(ch, unk_id)
                 if 0 <= tid < vocab_size and tid != blank_id:
                     tokens.append(tid)
+                    token_is_star.append(False)
             if len(tokens) == tok_start:
                 fallback_tid = unk_id if (0 <= unk_id < vocab_size and unk_id != blank_id) else 1
                 tokens.append(min(fallback_tid, vocab_size - 1))
+                token_is_star.append(False)
         word_spans.append((tok_start, len(tokens)))
 
     num_tokens = len(tokens)
-    adjacent_repeats = sum(1 for i in range(1, num_tokens) if tokens[i] == tokens[i - 1])
-    min_frames_needed = num_tokens + adjacent_repeats
-    if num_frames < min_frames_needed or num_tokens == 0:
+    if num_frames < num_tokens or num_tokens == 0:
         return _proportional_fallback_words(clean_words, rom_list, duration_ms)
 
     # Expanded CTC state sequence: [blank, t_0, blank, t_1, ..., t_{L-1}, blank]
@@ -794,25 +798,36 @@ def ctc_viterbi_align(
             f"({total_cells} cells > max {max_dp_cells} cells); split into smaller segments."
         )
 
+    # Check adjacent-repeat feasibility AFTER budget guard to preserve over-budget provenance.
+    adjacent_repeats = sum(
+        1
+        for i in range(1, num_tokens)
+        if not token_is_star[i] and not token_is_star[i - 1] and tokens[i] == tokens[i - 1]
+    )
+    if num_frames < num_tokens + adjacent_repeats:
+        return _proportional_fallback_words(clean_words, rom_list, duration_ms)
+
     states: list[int] = [blank_id] * num_states
+    star_states: list[bool] = [False] * num_states
     for k, tid in enumerate(tokens):
         states[2 * k + 1] = tid
+        star_states[2 * k + 1] = token_is_star[k]
 
     # Two-row O(S) diagonal-banded Viterbi DP + 2-bit packed backpointer (4x smaller RAM).
     neg_inf = float("-inf")
     prev_dp: list[float] = [neg_inf] * num_states
     backptr = bytearray((total_cells + 3) >> 2)
 
-    def _emit_lp(frame_lp: list[float], state_id: int) -> float:
-        if star_token_id is not None and state_id == star_token_id:
-            # Wildcard <star> absorbs untranscribed noise/interjections with neutral 0.0 log-prob.
+    def _emit_lp(frame_lp: list[float], state_idx: int) -> float:
+        if star_states[state_idx]:
+            # Explicit wildcard <star> absorbs untranscribed noise with neutral 0.0 log-prob.
             return 0.0
-        return frame_lp[state_id]
+        return frame_lp[states[state_idx]]
 
     lp0 = _log_softmax_row(frames[0])
-    prev_dp[0] = _emit_lp(lp0, states[0])
+    prev_dp[0] = _emit_lp(lp0, 0)
     if num_states > 1:
-        prev_dp[1] = _emit_lp(lp0, states[1])
+        prev_dp[1] = _emit_lp(lp0, 1)
 
     for t in range(1, num_frames):
         cur_dp: list[float] = [neg_inf] * num_states
@@ -830,14 +845,14 @@ def ctc_viterbi_align(
                 best_delta = 1
             if (
                 s >= 2
-                and states[s] != blank_id
-                and states[s] != states[s - 2]
+                and (star_states[s] or states[s] != blank_id)
+                and (star_states[s] or star_states[s - 2] or states[s] != states[s - 2])
                 and prev_dp[s - 2] > best_score
             ):
                 best_score = prev_dp[s - 2]
                 best_delta = 2
             if best_score > neg_inf:
-                cur_dp[s] = best_score + _emit_lp(frame_lp, states[s])
+                cur_dp[s] = best_score + _emit_lp(frame_lp, s)
                 if best_delta:
                     cell = row_off + s
                     backptr[cell >> 2] |= best_delta << ((cell & 3) << 1)
@@ -935,8 +950,9 @@ def fix_monotonic_timestamps_lis(timestamps_ms: Sequence[int]) -> list[int]:
         left = out[i - 1] if i > 0 else out[j]
         right = out[j] if j < n else out[i - 1]
         span = j - i + 1
+        delta = right - left
         for k in range(i, j):
-            out[k] = round(left + (right - left) * (k - i + 1) / span)
+            out[k] = left + round(Fraction(delta * (k - i + 1), span))
         i = j
     return out
 
@@ -1002,8 +1018,25 @@ def evaluate_alignment_sentinel(
     if zero_dur / n > max_zero_dur_ratio:
         flags.append(f"zero_dur_collapse:{zero_dur}/{n}")
 
-    # 2. Coverage collapse
-    covered_ms = sum(max(0, e - s) for s, e in spans)
+    # 2. Distinct-interval coverage collapse (clipped to [0, total_ms] union)
+    if total_ms > 0:
+        clipped = sorted(
+            (max(0, min(total_ms, s)), max(0, min(total_ms, e)))
+            for s, e in spans
+            if min(total_ms, e) > max(0, s)
+        )
+    else:
+        clipped = sorted((s, e) for s, e in spans if e > s)
+    covered_ms = 0
+    if clipped:
+        cur_s, cur_e = clipped[0]
+        for s, e in clipped[1:]:
+            if s <= cur_e:
+                cur_e = max(cur_e, e)
+            else:
+                covered_ms += cur_e - cur_s
+                cur_s, cur_e = s, e
+        covered_ms += cur_e - cur_s
     coverage_ratio = (covered_ms / total_ms) if total_ms > 0 else 1.0
     if total_ms > 0 and coverage_ratio < min_coverage_ratio:
         flags.append(f"coverage_collapse:{covered_ms}/{total_ms}")
@@ -1012,12 +1045,12 @@ def evaluate_alignment_sentinel(
     if any(spans[i][0] < spans[i - 1][0] for i in range(1, n)):
         flags.append("non_monotonic_start")
 
-    # 4. Single-frame / identical-timestamp pileup
+    # 4. Single-frame / identical-timestamp pileup (requires actual duplicate starts > 1)
     start_counts: dict[int, int] = {}
     for s, _ in spans:
         start_counts[s] = start_counts.get(s, 0) + 1
     max_pileup = max(start_counts.values())
-    if n >= 4 and (max_pileup / n) > max_pileup_ratio:
+    if n >= 4 and max_pileup > 1 and (max_pileup / n) > max_pileup_ratio:
         flags.append(f"single_frame_pileup:{max_pileup}/{n}")
 
     # 5. Edge-clamp collapse (words jammed into first/last 5% of audio)

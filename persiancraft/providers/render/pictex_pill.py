@@ -129,6 +129,7 @@ def render_rtl_pill_caption_png(
     theme_pack: Mapping[str, Any] | None = None,
     font_path: Path | None = None,
     active_word_index: int | None = None,
+    tokens: Sequence[str] | None = None,
     skia_module: Any = None,
 ) -> bytes:
     """Render a single tight-cropped RTL Persian pill caption as RGBA PNG via lazy skia-python.
@@ -230,19 +231,31 @@ def render_rtl_pill_caption_png(
         # skia-python>=144.1 ParagraphBuilder.make takes 3 args: (style, fontCollection, unicode).
         builder = textlayout.ParagraphBuilder.make(p_style, fc, skia_unicode)
         builder.pushStyle(t_style)
-        tokens = cleaned.split()
+        # Preserve timeline token boundaries (including U+00A0 NBSP phrases like "در\u00a0خانه").
+        token_list = (
+            [str(t) for t in tokens if str(t)]
+            if tokens is not None
+            else [
+                t
+                for t in cleaned.replace("\t", " ")
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .split(" ")
+                if t
+            ]
+        )
         if (
             active_word_index is not None
             and not isinstance(active_word_index, bool)
-            and 0 <= int(active_word_index) < len(tokens)
+            and 0 <= int(active_word_index) < len(token_list)
         ):
             idx_act = int(active_word_index)
             active_style = textlayout.TextStyle()
             active_style.setFontSize(font_size)
             active_style.setColor(skia.Color(ac_r, ac_g, ac_b, ac_a))
-            prefix = " ".join(tokens[:idx_act])
-            active_tok = tokens[idx_act]
-            suffix = " ".join(tokens[idx_act + 1 :])
+            prefix = " ".join(token_list[:idx_act])
+            active_tok = token_list[idx_act]
+            suffix = " ".join(token_list[idx_act + 1 :])
             if prefix:
                 builder.addText(f"{prefix} ")
             builder.pushStyle(active_style)
@@ -320,10 +333,11 @@ def build_pictex_pill_stream_plan(
         total_frames = max(total_frames, int(min_total_frames))
 
     empty_png = encode_transparent_rgba_png(band_rect["width"], band_rect["height"])
-    png_cache: dict[tuple[str, int | None], bytes] = {}
+    png_cache: dict[tuple[tuple[str, ...], int | None], bytes] = {}
     frame_spans: list[tuple[int, int, bytes]] = []
     for chunk in chunks:
-        chunk_text = " ".join(item["raw_token"] for item in chunk).strip()
+        chunk_tokens = tuple(item["raw_token"] for item in chunk if item["raw_token"])
+        chunk_text = " ".join(chunk_tokens).strip()
         if not chunk_text:
             continue
         if highlight_active_word:
@@ -335,7 +349,7 @@ def build_pictex_pill_stream_plan(
             step_specs = [(None, int(chunk[0]["start_ms"]), int(chunk[-1]["end_ms"]))]
 
         for active_idx, span_start_ms, span_end_ms in step_specs:
-            cache_key = (chunk_text, active_idx)
+            cache_key = (chunk_tokens, active_idx)
             png_bytes = png_cache.get(cache_key)
             if png_bytes is None:
                 png_bytes = render_rtl_pill_caption_png(
@@ -345,6 +359,7 @@ def build_pictex_pill_stream_plan(
                     theme_pack=theme_pack,
                     font_path=font_path,
                     active_word_index=active_idx,
+                    tokens=chunk_tokens,
                     skia_module=skia_module,
                 )
                 png_cache[cache_key] = png_bytes
