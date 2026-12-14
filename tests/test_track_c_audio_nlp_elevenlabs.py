@@ -559,7 +559,7 @@ def test_sfx_bus_numpy_and_pure_python_parity_and_nan_inf_scrubbing(
 
 def test_sfx_bus_rejects_odd_samples_and_misaligned_stereo_wav(tmp_path: Path) -> None:
     from persiancraft.providers.audio.sfx_bus import (
-        decode_audio_to_stereo_f32,
+        _decode_audio_interleaved_f32,
         write_float32_stereo_wav,
     )
 
@@ -593,7 +593,7 @@ def test_sfx_bus_rejects_odd_samples_and_misaligned_stereo_wav(tmp_path: Path) -
     )
     bad_pcm16.write_bytes(header16 + bad_data)
     with pytest.raises(ValueError, match="misaligned|truncated|frame"):
-        decode_audio_to_stereo_f32(bad_pcm16, sample_rate=48000)
+        _decode_audio_interleaved_f32(bad_pcm16, sample_rate=48000)
 
     # Truncated/misaligned stereo IEEE float32 WAV (12 bytes = 1.5 stereo frames; frame size = 8)
     bad_f32 = tmp_path / "misaligned_f32.wav"
@@ -616,7 +616,7 @@ def test_sfx_bus_rejects_odd_samples_and_misaligned_stereo_wav(tmp_path: Path) -
     )
     bad_f32.write_bytes(header32 + bad_f32_data)
     with pytest.raises(ValueError, match="misaligned|truncated|frame"):
-        decode_audio_to_stereo_f32(bad_f32, sample_rate=48000)
+        _decode_audio_interleaved_f32(bad_f32, sample_rate=48000)
 
 
 def test_sfx_bus_64mib_lru_decode_cache_keying_eviction_and_oversized_skip(
@@ -774,9 +774,6 @@ async def test_all_elevenlabs_authenticated_http_calls_disable_redirects(
     tmp_path: Path,
 ) -> None:
     from persiancraft.core.domain import AudioBlockSpec, AudioConfigSpec
-    from persiancraft.providers.voice.elevenlabs_dubbing import ElevenLabsDubbingV2Client
-    from persiancraft.providers.voice.elevenlabs_music import ElevenLabsMusicProvider
-    from persiancraft.providers.voice.elevenlabs_qa_scribe import ElevenLabsScribeV3Client
     from persiancraft.providers.voice.elevenlabs_rest import (
         ElevenLabsRestVoiceProvider,
         _effects_catalog_cache,
@@ -819,27 +816,6 @@ async def test_all_elevenlabs_authenticated_http_calls_disable_redirects(
                 [{"term": "AI", "rule_type": "alias", "replacement": "ای آی"}],
                 api_key="k",
                 client=redirecting_client,
-            ),
-            lambda: ElevenLabsDubbingV2Client().create_dubbing_job(
-                b"MP4", "fa", "en", api_key="k", client=redirecting_client
-            ),
-            lambda: ElevenLabsDubbingV2Client().add_target_language(
-                "proj_1", "en", api_key="k", client=redirecting_client
-            ),
-            lambda: ElevenLabsDubbingV2Client().get_dubbing_status(
-                "proj_1", api_key="k", client=redirecting_client
-            ),
-            lambda: ElevenLabsDubbingV2Client().download_dubbed_audio(
-                "proj_1", "en", api_key="k", client=redirecting_client
-            ),
-            lambda: ElevenLabsMusicProvider().compose_music(
-                "ambient bed", api_key="k", client=redirecting_client
-            ),
-            lambda: ElevenLabsScribeV3Client().transcribe(
-                b"WAV", "a.wav", api_key="k", client=redirecting_client
-            ),
-            lambda: ElevenLabsScribeV3Client().verify_content_provenance(
-                b"MP3", "a.mp3", api_key="k", client=redirecting_client
             ),
         ]
 
@@ -979,9 +955,6 @@ async def test_elevenlabs_oauth_readonly_fallback_finite_expires_in_and_v4_case_
     # 5. Case-insensitive eleven_v4* (and eleven_v3*) matching
     for v4_name in ("ELEVEN_V4_TURBO", "Eleven_V4", "  ELEVEN_V4_Turbo  "):
         assert supports_request_stitching(v4_name) is True
-        ws_url = provider.build_websocket_url("voice_fa_01", model_id=v4_name)
-        assert "/v1/text-to-dialogue/stream-input" in ws_url
-        assert "/text-to-speech/" not in ws_url
 
         payload = provider.build_tts_payload(
             "[excited] سلام دنیا",
@@ -1003,57 +976,8 @@ async def test_elevenlabs_oauth_readonly_fallback_finite_expires_in_and_v4_case_
 
 
 # ---------------------------------------------------------------------------
-# 4. PLS Lexicon & Optimum ONNX Persian G2P (persian_nlp/adapters.py)
+# 4. Optimum ONNX Persian G2P (persian_nlp/adapters.py)
 # ---------------------------------------------------------------------------
-
-
-def test_parse_pls_lexicon_iso8859_str_no_mojibake_and_unified_prefer_ranking() -> None:
-    from persiancraft.providers.persian_nlp.adapters import parse_pls_lexicon
-
-    # Passing str directly with encoding="ISO-8859-1" declaration MUST NOT produce mojibake!
-    iso_pls = """<?xml version="1.0" encoding="ISO-8859-1"?>
-<lexicon version="1.0" xmlns="http://www.w3.org/2005/01/pronunciation-lexicon" alphabet="ipa">
-  <lexeme>
-    <grapheme>تهران</grapheme>
-    <alias>تِهران</alias>
-  </lexeme>
-  <lexeme>
-    <grapheme>café</grapheme>
-    <alias>kafe</alias>
-  </lexeme>
-</lexicon>"""
-    iso_entries = parse_pls_lexicon(iso_pls)
-    assert iso_entries[0] == {"term": "تهران", "rule_type": "alias", "replacement": "تِهران"}
-    assert iso_entries[1] == {"term": "café", "rule_type": "alias", "replacement": "kafe"}
-
-    # Unified prefer="true"-first ranking across <alias> AND <phoneme>
-    mixed_pls = """<?xml version="1.0" encoding="UTF-8"?>
-<lexicon version="1.0" xmlns="http://www.w3.org/2005/01/pronunciation-lexicon" alphabet="ipa">
-  <lexeme>
-    <grapheme>Alpha</grapheme>
-    <alias>آلفا-عادی</alias>
-    <phoneme prefer="true">ˈælfə</phoneme>
-  </lexeme>
-  <lexeme>
-    <grapheme>Beta</grapheme>
-    <phoneme>ˈbeɪtə</phoneme>
-    <alias prefer="true">بِتا</alias>
-  </lexeme>
-</lexicon>"""
-    mixed = parse_pls_lexicon(mixed_pls)
-    alpha_rules = [e for e in mixed if e["term"] == "Alpha"]
-    beta_rules = [e for e in mixed if e["term"] == "Beta"]
-    assert [r["rule_type"] for r in alpha_rules] == ["phoneme", "alias"]
-    assert alpha_rules[0]["replacement"] == "ˈælfə"
-    assert [r["rule_type"] for r in beta_rules] == ["alias", "phoneme"]
-    assert beta_rules[0]["replacement"] == "بِتا"
-
-    # XXE/DTD still blocked on str input
-    xxe_str = """<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE lexicon [<!ENTITY x SYSTEM "file:///etc/passwd">]>
-<lexicon version="1.0"><lexeme><grapheme>&x;</grapheme><alias>a</alias></lexeme></lexicon>"""
-    with pytest.raises(ValueError, match="Unsafe or malformed"):
-        parse_pls_lexicon(xxe_str)
 
 
 def test_g2p_onnx_session_options_mem_pattern_fallback_and_optimum_kv_cache(
@@ -1099,7 +1023,6 @@ def test_g2p_onnx_session_options_mem_pattern_fallback_and_optimum_kv_cache(
     assert broken.backend == "pure_python"
     assert broken.encoder_session is None
     assert broken.decoder_session is None
-    assert broken.session is None
     assert broken.predict_phonemes_onnx("سلام") is None
 
     # 3. Optimum merged ByT5 use_cache_branch KV-cache decoding:

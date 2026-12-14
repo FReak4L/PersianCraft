@@ -315,24 +315,20 @@ def test_elevenlabs_format_selection_and_model_payload_rules() -> None:
         assert payload_v3["voice_settings"]["stability"] == expected_stab
         assert "previous_request_ids" not in payload_v3
 
-    # Dialogue & SFX v3 payloads
-    dialogue = provider.build_dialogue_payload([{"text": "سلام", "voice_id": "v1"}])
-    assert dialogue["model_id"] == "eleven_v4"
-    assert dialogue["language_code"] == "fa"
-
+    # SFX v3 payload
     sfx = provider.build_sfx_payload("subtle whoosh transition", duration_seconds=1.2)
     assert sfx["model_id"] == "eleven_text_to_sound_v3"
     assert sfx["duration_seconds"] == pytest.approx(1.2)
 
 
-def test_alignment_bracket_stripping_and_sanity_check() -> None:
-    provider = ElevenLabsRestVoiceProvider()
+def test_alignment_bracket_stripping_and_drift_guard() -> None:
+    aligner = ElevenLabsNativeAligner()
     raw_text = "سلام [excited] دنیا"
     chars = list(raw_text)
     starts = [i * 0.1 for i in range(len(chars))]
     ends = [(i + 1) * 0.1 for i in range(len(chars))]
 
-    words = provider.parse_character_alignment_to_words(
+    words = aligner.parse_character_alignment_to_words(
         {
             "characters": chars,
             "character_start_times_seconds": starts,
@@ -347,17 +343,30 @@ def test_alignment_bracket_stripping_and_sanity_check() -> None:
     assert words[1]["end_ms"] == 1900
 
     # Valid within 8% tolerance (1900 vs 2000 = 5% drift)
-    assert provider.sanity_check_alignment(words, audio_duration_ms=2000, tolerance=0.08) is True
+    tl_ok = aligner.align(
+        Path("clip.wav"),
+        "سلام دنیا",
+        raw_alignment={
+            "characters": chars,
+            "character_start_times_seconds": starts,
+            "character_end_times_seconds": ends,
+            "audio_duration_ms": 2000,
+        },
+    )
+    assert tl_ok.source_aligner == "elevenlabs_native_ts"
 
-    # Fails when duration drifts beyond tolerance (1900 vs 2500 = 24% drift)
-    assert provider.sanity_check_alignment(words, audio_duration_ms=2500, tolerance=0.08) is False
-
-    # Fails on non-monotonic / overlapping words
-    bad_order = [
-        {"word": "اول", "start_ms": 500, "end_ms": 900},
-        {"word": "دوم", "start_ms": 400, "end_ms": 1000},
-    ]
-    assert provider.sanity_check_alignment(bad_order, audio_duration_ms=1000) is False
+    # Triggers drift fallback when duration drifts beyond tolerance (1900 vs 2500 = 24% drift)
+    tl_drift = aligner.align(
+        Path("clip.wav"),
+        "سلام دنیا",
+        raw_alignment={
+            "characters": chars,
+            "character_start_times_seconds": starts,
+            "character_end_times_seconds": ends,
+            "audio_duration_ms": 2500,
+        },
+    )
+    assert tl_drift.source_aligner == "elevenlabs_native_ts:drift_fallback"
 
 
 def test_wcag_contrast_ratio_math() -> None:
@@ -565,9 +574,10 @@ def test_elevenlabs_native_aligner_uses_token_crosswalk_and_mms_healthcheck() ->
         for entry in timeline.token_crosswalk
     )
 
-    # MmsOnnxQ8Aligner honestly reports worker_available=False in Phase 1a
+    # MmsOnnxQ8Aligner reports unlocked worker_available=True with isolated subprocess worker
     mms_health = MmsOnnxQ8Aligner().healthcheck()
-    assert mms_health["worker_available"] is False
+    assert mms_health["worker_available"] is True
+    assert mms_health["requires_subprocess"] is True
 
 
 def test_wave2_user_upload_provider_validates_raw_bytes_and_rejects_spoofed_or_xss() -> None:

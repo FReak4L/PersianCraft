@@ -133,8 +133,6 @@ class Settings(BaseSettings):
     elevenlabs_api_key: SecretStr | None = None
     elevenlabs_oauth_token_path: Path | None = None
     elevenlabs_base_url: str = "https://api.elevenlabs.io"
-    elevenlabs_mcp_url: str = "https://api.elevenlabs.io/v1/mcp"
-    elevenlabs_mcp_promo_active: bool = False
 
     # Video-Gen provider API keys (systemd cred > init > PERSIANCRAFT_* env > native env > .env)
     jenca_api_key: SecretStr | None = Field(
@@ -208,8 +206,8 @@ class Settings(BaseSettings):
     birefnet_min_free_ram_gib: float = 2.6
     bria_min_free_ram_gib: float = Field(default=3.5, ge=1.0, le=64.0, allow_inf_nan=False)
 
-    # License policy (strictly commercial-safe by default; opt-in unlocks non-commercial engines)
-    unrestricted_licenses: bool = False
+    # License policy (unrestricted by default; execution gated solely on technical safety)
+    unrestricted_licenses: bool = True
 
     def resolved_config_dir(self) -> Path:
         return self.config_dir or (self.base_dir / "config")

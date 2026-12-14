@@ -32,7 +32,12 @@ from pydantic import BaseModel, Field, ValidationError
 from persiancraft import __version__
 from persiancraft.compositor.graph import resolve_effective_spec
 from persiancraft.compositor.scene_content import fill_scene_text_defaults
-from persiancraft.core.cas import build_semantic_audio_blocks
+from persiancraft.core.cas import (
+    _is_valid_mpeg_frame_sync,
+    build_semantic_audio_blocks,
+    model_supports_audio_tags,
+    sanitize_tts_text_for_model,
+)
 from persiancraft.core.container import (
     MissingProjectReferenceError,
     ProjectNotFoundError,
@@ -68,6 +73,7 @@ from persiancraft.core.ledger import (
     estimate_tts_credits,
 )
 from persiancraft.core.persian import normalize_persian, strip_audio_tags
+from persiancraft.core.plugins import PluginNotFoundError
 from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.pipeline.media_qa import (
     MediaExpectations,
@@ -134,6 +140,7 @@ _SCENE_MEDIA_PROP_KEYS: tuple[str, ...] = (
     "asset_ref",
     "video_plate_url",
     "hud_png_ref",
+    "cutout_png_ref",
 )
 _HUD_ANCHOR_PROP_KEY = "hud_anchors_json"
 
@@ -1195,6 +1202,7 @@ class PipelineRunOptions(BaseModel):
     include_clean_plate: bool = False
     include_hook_ab: bool = False
     stitch_prosody: bool = True
+    hybrid_hook_body: bool = True
     require_hero_approval: bool = False
     hero_approved: bool = False
 
@@ -1227,6 +1235,44 @@ def _sanitize_cas_ext(raw_ext: str) -> str:
         if cleaned.startswith(prefix):
             return prefix
     return "flac"
+
+
+def _sniff_recovered_audio_format(
+    rec_bytes: bytes,
+    content_type: str,
+    recoverable: dict[str, Any],
+    default_ext: str,
+) -> tuple[str, str]:
+    """Derive (ext, output_format) for history-recovered audio via magic sniffing first."""
+    sniffed: str | None = None
+    if rec_bytes.startswith(b"fLaC"):
+        sniffed = "flac"
+    elif len(rec_bytes) >= 12 and rec_bytes[:4] == b"RIFF" and rec_bytes[8:12] == b"WAVE":
+        sniffed = "wav"
+    elif rec_bytes.startswith(b"OggS"):
+        sniffed = "opus"
+    elif rec_bytes.startswith(b"ID3") or _is_valid_mpeg_frame_sync(rec_bytes):
+        sniffed = "mp3"
+
+    if sniffed is not None:
+        return sniffed, sniffed
+
+    ct = str(content_type or "").split(";", 1)[0].strip().lower()
+    if ct and ct not in {"application/octet-stream", "binary/octet-stream"}:
+        if "wav" in ct:
+            return "wav", "wav"
+        if "mpeg" in ct or "mp3" in ct:
+            return "mp3", "mp3"
+        if "opus" in ct or "ogg" in ct:
+            return "opus", "opus"
+        if "flac" in ct:
+            return "flac", "flac"
+
+    rec_ext = _sanitize_cas_ext(
+        recoverable.get("ext") or recoverable.get("output_format") or default_ext
+    )
+    rec_out_fmt = str(recoverable.get("output_format") or "").strip() or rec_ext
+    return rec_ext, rec_out_fmt
 
 
 async def _await_uninterruptibly[T](task: asyncio.Future[T]) -> T:
@@ -1327,6 +1373,9 @@ def _normalize_synthesis_output(
         raw_req_id = raw.get("request_id")
         if isinstance(raw_req_id, str) and raw_req_id.strip():
             meta_dict.setdefault("request_id", raw_req_id.strip())
+        raw_hist_id = raw.get("history_item_id")
+        if isinstance(raw_hist_id, str) and raw_hist_id.strip():
+            meta_dict.setdefault("history_item_id", raw_hist_id.strip())
         for passthrough_key in ("sample_rate_hz", "channels"):
             if passthrough_key in raw and raw[passthrough_key] is not None:
                 meta_dict.setdefault(passthrough_key, raw[passthrough_key])
@@ -1420,6 +1469,8 @@ class _RunContext:
     hook_errors: list[dict[str, Any]] = field(default_factory=list)
     budget_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     reserved_or_committed_credits: int = 0
+    deepfilter_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    deepfilter_cache: dict[tuple[str, Path], Path] = field(default_factory=dict)
 
 
 @dataclass
@@ -1455,10 +1506,12 @@ class ModularPipelineRunner:
         *,
         max_jobs: int = 200,
         preview_dispatcher: Callable[..., Any] | None = None,
+        matting_worker: Any | None = None,
     ) -> None:
         self.container = container
         self._max_jobs = max(1, max_jobs)
         self._preview_dispatcher = preview_dispatcher
+        self._matting_worker = matting_worker
         self._job_events: OrderedDict[str, deque[dict[str, Any]]] = OrderedDict()
         self._cache_key_locks: OrderedDict[str, asyncio.Lock] = OrderedDict()
         self._active_job_ids: set[str] = set()
@@ -1782,15 +1835,6 @@ class ModularPipelineRunner:
         for beat in all_beats:
             target_id = mode_to_plugin.get(beat.visual_mode)
             plugin = by_id.get(target_id) if target_id else None
-            if beat.visual_mode == "real_photo" and plugin is None:
-                raise PolicyViolationError(
-                    f"Beat '{beat.id}' requires visual_mode='real_photo', but compliance "
-                    "plugin 'real_photo_tasl' is disabled or unavailable; refusing fallback "
-                    "to hero_art",
-                    status_code=403,
-                    code="real_photo_tasl_disabled",
-                    details={"beat_id": beat.id, "required_plugin": "real_photo_tasl"},
-                )
             if plugin is None and media_chain:
                 plugin = media_chain[0]
             if plugin is None:
@@ -2341,20 +2385,344 @@ class ModularPipelineRunner:
                 shared_client = self.container.http_client
                 if getattr(voice_provider, "_http_client", None) is None:
                     set_http_client(shared_client)
-            return await _call_guarded(
-                synth_fn,
-                block,
-                audio_config=spec.audio_config,
-                lang=spec.project_meta.lang,
-                api_key=self.container.settings.get_elevenlabs_api_key(),
-                previous_request_ids=previous_request_ids,
+            raw_ext_effects = spec.extensions.get("effects_spec")
+            effects_spec_arg = dict(raw_ext_effects) if isinstance(raw_ext_effects, dict) else None
+            prefer_mp3_stereo_arg = bool(spec.extensions.get("prefer_mp3_stereo"))
+            raw_ext_format = spec.extensions.get("output_format")
+            explicit_output_format_arg = (
+                str(raw_ext_format).strip() or None if raw_ext_format is not None else None
             )
+            synth_kwargs: dict[str, Any] = {
+                "audio_config": spec.audio_config,
+                "lang": spec.project_meta.lang,
+                "api_key": self.container.settings.get_elevenlabs_api_key(),
+                "previous_request_ids": previous_request_ids,
+                "effects_spec": effects_spec_arg,
+                "prefer_mp3_stereo": prefer_mp3_stereo_arg,
+            }
+            if explicit_output_format_arg is not None:
+                synth_kwargs["output_format"] = explicit_output_format_arg
+            return await _call_guarded(synth_fn, block, **synth_kwargs)
         raise PipelineExecutionError(
             f"Active voice plugin '{voice_provider.manifest.id}' does not expose live synthesis "
             "and no synthesizer callable was provided",
             status_code=400,
             code="voice_synthesis_unavailable",
         )
+
+    def _find_recoverable_history_step(self, cache_key: str) -> dict[str, Any] | None:
+        """Find a prior uncommitted job_steps checkpoint recording a history/request ID."""
+        if not cache_key:
+            return None
+        with self.container.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT stage, payload_json FROM job_steps "
+                "WHERE step_key LIKE 'audio_block_%' "
+                "  AND stage != ? "
+                "  AND payload_json IS NOT NULL "
+                "  AND payload_json LIKE ? "
+                "ORDER BY updated_at DESC LIMIT 20",
+                (JobStage.CAS_COMMITTED.value, f"%{cache_key}%"),
+            ).fetchall()
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(payload, dict) or payload.get("cache_key") != cache_key:
+                continue
+            hist_id = str(
+                payload.get("history_item_id") or payload.get("request_id") or ""
+            ).strip()
+            if not hist_id:
+                continue
+            raw_align = payload.get("alignment")
+            return {
+                "history_item_id": hist_id,
+                "request_id": str(payload.get("request_id") or hist_id).strip(),
+                "output_format": str(payload.get("output_format") or "").strip(),
+                "ext": str(payload.get("ext") or "").strip(),
+                "alignment": dict(raw_align) if isinstance(raw_align, dict) else {},
+            }
+        return None
+
+    def _resolve_human_mic_path(self, spec: ProjectSpecV1) -> Path | None:
+        """Resolve an optional human_mic_path under assets_root with strict path containment."""
+        raw_ref = spec.extensions.get("human_mic_path")
+        if raw_ref is None:
+            raw_ref = getattr(spec.audio_config, "human_mic_path", None)
+        if raw_ref is None:
+            return None
+        if not isinstance(raw_ref, str) or not _is_safe_asset_ref(raw_ref):
+            raise PipelineExecutionError(
+                f"Unsafe or invalid human_mic_path rejected: {raw_ref!r}",
+                status_code=422,
+                code="invalid_human_mic_path",
+            )
+        assets_root = self.container.settings.resolved_assets_dir().resolve()
+        candidate = (assets_root / raw_ref.lstrip("/")).resolve()
+        if not candidate.is_relative_to(assets_root):
+            raise PipelineExecutionError(
+                f"human_mic_path escapes assets root: {raw_ref!r}",
+                status_code=422,
+                code="invalid_human_mic_path",
+            )
+        if not candidate.is_file():
+            raise PipelineExecutionError(
+                f"human_mic_path file not found under assets root: {raw_ref!r}",
+                status_code=422,
+                code="invalid_human_mic_path",
+            )
+        return candidate
+
+    async def _denoise_human_mic_once(
+        self,
+        ctx: _RunContext,
+        df_provider: Any,
+        human_mic_path: Path,
+    ) -> Path:
+        """Deduplicate HumanDeepFilterProvider.denoise_wav across concurrent blocks in a run."""
+        provider_id = str(
+            getattr(getattr(df_provider, "manifest", None), "id", "human_deepfilter")
+        )
+        cache_key = (provider_id, human_mic_path.resolve())
+        async with ctx.deepfilter_lock:
+            cached = ctx.deepfilter_cache.get(cache_key)
+            if cached is not None and cached.is_file():
+                return cached
+            assets_root = self.container.settings.resolved_assets_dir().resolve()
+            df_out_dir = ctx.render_dir / "deepfilter"
+            denoised_wav = await asyncio.to_thread(
+                df_provider.denoise_wav,
+                human_mic_path,
+                df_out_dir,
+                allowed_input_root=assets_root,
+                allowed_output_root=ctx.render_dir,
+            )
+            resolved_out = Path(denoised_wav).resolve()
+            ctx.deepfilter_cache[cache_key] = resolved_out
+            return resolved_out
+
+    async def _validate_human_mic_preflight(
+        self,
+        ctx: _RunContext,
+        spec: ProjectSpecV1,
+    ) -> None:
+        """Validate human_mic_path and deep-filter CLI availability BEFORE any paid TTS spend."""
+        if ctx.opts.dry_run:
+            return
+        raw_ref = spec.extensions.get("human_mic_path")
+        if raw_ref is None:
+            raw_ref = getattr(spec.audio_config, "human_mic_path", None)
+        if raw_ref is None:
+            return
+
+        try:
+            df_plugin = self.container.registry.get("human_deepfilter")
+        except PluginNotFoundError:
+            df_plugin = None
+        df_enabled = bool(
+            df_plugin is not None
+            and getattr(getattr(df_plugin, "manifest", None), "enabled", False)
+        )
+        needs_mic_denoise = (
+            spec.audio_config.voice_provider == "human_deepfilter" or df_enabled
+        )
+        if not needs_mic_denoise:
+            return
+
+        try:
+            self._resolve_human_mic_path(spec)
+        except PipelineExecutionError as exc:
+            await self._checkpoint_stage(
+                ctx,
+                "audio_preflight",
+                JobStage.FAILED,
+                "audio_preflight_rejected",
+                {"reason": exc.code, "human_mic_path": str(raw_ref)},
+            )
+            await self._checkpoint_stage(
+                ctx,
+                "finalize",
+                JobStage.FAILED,
+                "pipeline_failed",
+                {
+                    "dry_run": ctx.opts.dry_run,
+                    "qa_passed": False,
+                    "disclosure_persisted": False,
+                    "code": exc.code,
+                },
+            )
+            raise
+
+        # Check deep-filter CLI availability unless denoise_wav was explicitly overridden.
+        if (
+            df_plugin is not None
+            and callable(getattr(df_plugin, "denoise_wav", None))
+            and "denoise_wav" not in getattr(df_plugin, "__dict__", {})
+        ):
+            resolve_bin_fn = getattr(df_plugin, "resolve_deepfilter_bin", None)
+            try:
+                if callable(resolve_bin_fn):
+                    await asyncio.to_thread(resolve_bin_fn)
+                elif not shutil.which("deep-filter"):
+                    raise FileNotFoundError(
+                        "DeepFilterNet3 CLI executable 'deep-filter' not found on PATH"
+                    )
+            except (FileNotFoundError, ValueError) as exc:
+                await self._checkpoint_stage(
+                    ctx,
+                    "audio_preflight",
+                    JobStage.FAILED,
+                    "audio_preflight_rejected",
+                    {"reason": "deepfilter_unavailable", "error": str(exc)},
+                )
+                await self._checkpoint_stage(
+                    ctx,
+                    "finalize",
+                    JobStage.FAILED,
+                    "pipeline_failed",
+                    {
+                        "dry_run": ctx.opts.dry_run,
+                        "qa_passed": False,
+                        "disclosure_persisted": False,
+                        "code": "deepfilter_unavailable",
+                    },
+                )
+                raise PipelineExecutionError(
+                    f"DeepFilterNet3 preflight failed before TTS: {exc}",
+                    status_code=422,
+                    code="deepfilter_unavailable",
+                    details={"human_mic_path": str(raw_ref)},
+                ) from exc
+
+    async def _resolve_beat_still_matting(
+        self,
+        ctx: _RunContext,
+        spec: ProjectSpecV1,
+    ) -> tuple[ProjectSpecV1, list[dict[str, Any]]]:
+        """Run StillOnnxMattingWorker for beats declaring matte_subject or needs_matting=True."""
+        assets_root = self.container.settings.resolved_assets_dir().resolve()
+        matting_results: list[dict[str, Any]] = []
+        updated_beats: list[BeatSpec] = []
+        changed = False
+        worker: Any | None = self._matting_worker
+
+        for beat in spec.beats:
+            props = beat.scene_props if isinstance(beat.scene_props, dict) else {}
+            matte_prop = props.get("matte_subject")
+            needs_matting = bool(props.get("needs_matting")) or bool(matte_prop)
+            if not needs_matting:
+                updated_beats.append(beat)
+                continue
+
+            raw_ref: Any = (
+                matte_prop if isinstance(matte_prop, str) and matte_prop.strip() else None
+            )
+            if raw_ref is None:
+                for key in ("image_url", "media_ref", "asset_ref"):
+                    cand = props.get(key)
+                    if isinstance(cand, str) and cand.strip():
+                        raw_ref = cand
+                        break
+            if raw_ref is None and beat.asset_refs:
+                raw_ref = beat.asset_refs[0]
+
+            norm_ref = _normalize_scene_asset_key(raw_ref) if isinstance(raw_ref, str) else None
+            if norm_ref is None:
+                updated_beats.append(beat)
+                continue
+            candidate_path = (assets_root / norm_ref).resolve()
+            if not candidate_path.is_relative_to(assets_root) or not candidate_path.is_file():
+                updated_beats.append(beat)
+                continue
+
+            from persiancraft.workers.onnx_matting import (
+                MattingRuntimeUnavailableError,
+                MattingValidationError,
+                StillOnnxMattingWorker,
+            )
+
+            if worker is None:
+                worker = StillOnnxMattingWorker(
+                    cache_dir=assets_root / "matting_cas",
+                    runtime_profile=self.container.settings.runtime_profile,
+                    allow_unrestricted_licenses=bool(
+                        getattr(self.container.settings, "unrestricted_licenses", True)
+                    ),
+                )
+
+            requested_model = props.get("matting_model")
+            req_model_str = (
+                requested_model.strip()
+                if isinstance(requested_model, str) and requested_model.strip()
+                else None
+            )
+            try:
+                matte_res = await worker.matte_still_governed(
+                    candidate_path,
+                    governor=self.container.governor,
+                    requested_model=req_model_str,
+                    allowed_root=assets_root,
+                )
+            except InsufficientResourcesError as exc:
+                raise PipelineExecutionError(
+                    str(exc),
+                    status_code=503,
+                    code="insufficient_resources",
+                ) from exc
+            except MattingValidationError as exc:
+                raise PipelineExecutionError(
+                    f"Still matting validation failed on beat '{beat.id}': {exc}",
+                    status_code=422,
+                    code="still_matting_failed",
+                    details={"beat_id": beat.id, "asset_ref": norm_ref},
+                ) from exc
+            except MattingRuntimeUnavailableError as exc:
+                if ctx.opts.dry_run:
+                    matting_results.append(
+                        {
+                            "beat_id": beat.id,
+                            "asset_ref": norm_ref,
+                            "ok": False,
+                            "skipped_dry_run": True,
+                            "reason": str(exc),
+                        }
+                    )
+                    updated_beats.append(beat)
+                    continue
+                raise PipelineExecutionError(
+                    f"Still matting runtime unavailable on beat '{beat.id}': {exc}",
+                    status_code=422,
+                    code="still_matting_unavailable",
+                    details={"beat_id": beat.id, "asset_ref": norm_ref},
+                ) from exc
+
+            cutout_path = Path(str(matte_res["cutout_path"])).resolve()
+            new_props = dict(props)
+            new_props["matte_cutout_path"] = str(cutout_path)
+            rel_cutout: str | None = None
+            if cutout_path.is_relative_to(assets_root):
+                rel_cutout = cutout_path.relative_to(assets_root).as_posix()
+                new_props["cutout_png_ref"] = rel_cutout
+            updated_beats.append(beat.model_copy(update={"scene_props": new_props}))
+            changed = True
+            matting_results.append(
+                {
+                    "beat_id": beat.id,
+                    "asset_ref": norm_ref,
+                    "ok": True,
+                    "model_id": matte_res.get("model_id"),
+                    "cache_hit": bool(matte_res.get("cache_hit", False)),
+                    "cache_key": matte_res.get("cache_key"),
+                    "cutout_path": str(cutout_path),
+                    "cutout_png_ref": rel_cutout,
+                }
+            )
+
+        if not changed:
+            return spec, matting_results
+        return spec.model_copy(update={"beats": updated_beats}), matting_results
 
     async def _process_audio_block(
         self,
@@ -2421,9 +2789,39 @@ class ModularPipelineRunner:
                     for passthrough_key in ("sample_rate_hz", "channels"):
                         if cached_meta.get(passthrough_key) is not None:
                             hit_artifact[passthrough_key] = cached_meta[passthrough_key]
+                    cached_df_path = cached_meta.get("human_mic_denoised_path")
+                    if isinstance(cached_df_path, str) and Path(cached_df_path).is_file():
+                        hit_artifact["human_mic_denoised_path"] = cached_df_path
                 return hit_artifact, True, 0
 
             if ctx.opts.dry_run:
+                preview_alignment: dict[str, Any] = {}
+                preview_meta: dict[str, Any] = {}
+                try:
+                    preview_provider = self.container.registry.get("tiny_ava_v2")
+                except PluginNotFoundError:
+                    preview_provider = None
+                preview_synth = (
+                    getattr(preview_provider, "synthesize", None)
+                    if preview_provider is not None
+                    else None
+                )
+                if (
+                    preview_provider is not None
+                    and getattr(preview_provider, "manifest", None) is not None
+                    and preview_provider.manifest.enabled
+                    and callable(preview_synth)
+                ):
+                    preview_out = await asyncio.to_thread(preview_synth, block)
+                    if isinstance(preview_out, dict):
+                        raw_preview_align = preview_out.get("alignment")
+                        if isinstance(raw_preview_align, dict):
+                            preview_alignment = dict(raw_preview_align)
+                        preview_meta = {
+                            "preview_provider": preview_provider.manifest.id,
+                            "preview_mode": str(preview_out.get("mode") or "offline_fallback"),
+                            "sample_rate_hz": int(preview_out.get("sample_rate_hz") or 24000),
+                        }
                 await self._checkpoint_stage(
                     ctx,
                     step_key,
@@ -2434,6 +2832,7 @@ class ModularPipelineRunner:
                         "is_hook_block": block.is_hook_block,
                         "dry_run": True,
                         "credits_spent": 0,
+                        **preview_meta,
                     },
                 )
                 return (
@@ -2442,11 +2841,167 @@ class ModularPipelineRunner:
                         "status": JobStage.PREVIEW_LOCAL.value,
                         "credits_spent": 0,
                         "audio_path": None,
-                        "alignment": {},
+                        "alignment": preview_alignment,
+                        **preview_meta,
                     },
                     False,
                     0,
                 )
+
+            # 0-credit local HumanDeepFilterProvider path when human_mic_path is configured.
+            if (
+                synthesizer is None
+                and getattr(getattr(voice_provider, "manifest", None), "id", None)
+                == "human_deepfilter"
+                and callable(getattr(voice_provider, "denoise_wav", None))
+            ):
+                human_mic_path = self._resolve_human_mic_path(spec)
+                if human_mic_path is not None:
+                    denoised_wav = await self._denoise_human_mic_once(
+                        ctx, voice_provider, human_mic_path
+                    )
+                    denoised_bytes = await asyncio.to_thread(denoised_wav.read_bytes)
+                    cas_entry = await asyncio.to_thread(
+                        self.container.cas.put_atomic,
+                        key=block.cache_key,
+                        audio_bytes=denoised_bytes,
+                        alignment_dict={},
+                        meta_dict={
+                            "project_id": ctx.project_id,
+                            "job_id": ctx.job_id,
+                            "block_index": block.block_index,
+                            "is_hook_block": block.is_hook_block,
+                            "beat_ids": block.beat_ids,
+                            "provider": voice_provider.manifest.id,
+                            "model_id": block.model_id,
+                            "voice_id": block.voice_id,
+                            "output_format": "wav",
+                            "human_mic_denoised_path": str(denoised_wav),
+                        },
+                        ext="wav",
+                        pinned=block.is_hook_block,
+                    )
+                    audio_path_str = str(cas_entry["audio_path"])
+                    await self._checkpoint_stage(
+                        ctx,
+                        step_key,
+                        JobStage.CAS_COMMITTED,
+                        "audio_block_cas_committed",
+                        {
+                            **block_ref,
+                            "is_hook_block": block.is_hook_block,
+                            "actual_credits": 0,
+                            "provider": voice_provider.manifest.id,
+                            "audio_path": audio_path_str,
+                            "human_mic_denoised_path": str(denoised_wav),
+                        },
+                    )
+                    return (
+                        {
+                            **base_artifact,
+                            "status": JobStage.CAS_COMMITTED.value,
+                            "credits_spent": 0,
+                            "audio_path": audio_path_str,
+                            "alignment": {},
+                            "output_format": "wav",
+                            "human_mic_denoised_path": str(denoised_wav),
+                        },
+                        False,
+                        0,
+                    )
+
+            # 0-credit crash recovery via persisted job_steps history_item_id/request_id.
+            recover_fn = getattr(voice_provider, "recover_history_audio", None)
+            if callable(recover_fn):
+                recoverable = await asyncio.to_thread(
+                    self._find_recoverable_history_step, block.cache_key
+                )
+                if recoverable is not None:
+                    hist_id = recoverable["history_item_id"]
+                    set_http_client = getattr(voice_provider, "set_http_client", None)
+                    if (
+                        callable(set_http_client)
+                        and getattr(voice_provider, "_http_client", None) is None
+                    ):
+                        set_http_client(self.container.http_client)
+                    try:
+                        rec_out = await _call_with_supported_kwargs(
+                            recover_fn,
+                            [hist_id],
+                            api_key=self.container.settings.get_elevenlabs_api_key(),
+                        )
+                    except Exception as rec_exc:
+                        logger.warning(
+                            "History recovery failed for block %s (%s): %s; falling back to TTS",
+                            block.block_index,
+                            hist_id,
+                            rec_exc,
+                        )
+                        rec_out = None
+                    if (
+                        isinstance(rec_out, dict)
+                        and isinstance(rec_out.get("audio_bytes"), (bytes, bytearray))
+                        and len(rec_out["audio_bytes"]) > 0
+                    ):
+                        rec_bytes = bytes(rec_out["audio_bytes"])
+                        rec_ext, rec_out_fmt = _sniff_recovered_audio_format(
+                            rec_bytes,
+                            str(rec_out.get("content_type") or ""),
+                            recoverable,
+                            default_ext,
+                        )
+                        rec_align = recoverable.get("alignment") or {}
+                        cas_meta_rec: dict[str, Any] = {
+                            "project_id": ctx.project_id,
+                            "job_id": ctx.job_id,
+                            "block_index": block.block_index,
+                            "is_hook_block": block.is_hook_block,
+                            "beat_ids": block.beat_ids,
+                            "provider": voice_provider.manifest.id,
+                            "model_id": block.model_id,
+                            "voice_id": block.voice_id,
+                            "request_id": recoverable["request_id"],
+                            "history_item_id": hist_id,
+                            "output_format": rec_out_fmt,
+                            "recovered_from_history": True,
+                        }
+                        cas_entry = await asyncio.to_thread(
+                            self.container.cas.put_atomic,
+                            key=block.cache_key,
+                            audio_bytes=rec_bytes,
+                            alignment_dict=rec_align,
+                            meta_dict=cas_meta_rec,
+                            ext=rec_ext,
+                            pinned=block.is_hook_block,
+                        )
+                        audio_path_str = str(cas_entry["audio_path"])
+                        await self._checkpoint_stage(
+                            ctx,
+                            step_key,
+                            JobStage.CAS_COMMITTED,
+                            "audio_block_history_recovered",
+                            {
+                                **block_ref,
+                                "is_hook_block": block.is_hook_block,
+                                "credits_spent": 0,
+                                "recovered_from_history": True,
+                                "history_item_id": hist_id,
+                                "request_id": recoverable["request_id"],
+                                "audio_path": audio_path_str,
+                            },
+                        )
+                        rec_artifact: dict[str, Any] = {
+                            **base_artifact,
+                            "status": JobStage.CAS_COMMITTED.value,
+                            "credits_spent": 0,
+                            "audio_path": audio_path_str,
+                            "alignment": rec_align,
+                            "request_id": recoverable["request_id"],
+                            "history_item_id": hist_id,
+                            "output_format": rec_out_fmt,
+                            "recovered_from_history": True,
+                        }
+                        return rec_artifact, True, 0
 
             # Enforce kill-switch and synthesizer availability BEFORE reserving any credits.
             if await asyncio.to_thread(self.container.ledger.is_kill_switch_active):
@@ -2477,9 +3032,13 @@ class ModularPipelineRunner:
                     code="voice_synthesis_unavailable",
                 )
 
-            # Live synthesis with 2-phase reserve -> synthesize -> CAS put_atomic -> commit/release.
-            block_est = estimate_tts_credits(
+            # Live 2-phase reserve -> synthesize -> pre-CAS checkpoint -> CAS -> commit.
+            sanitized_block_text = sanitize_tts_text_for_model(
                 block.combined_tts_text,
+                supports_audio_tags=model_supports_audio_tags(block.model_id),
+            )
+            block_est = estimate_tts_credits(
+                sanitized_block_text,
                 block.model_id,
                 promo_mult=ctx.opts.promo_mult,
             )
@@ -2535,6 +3094,7 @@ class ModularPipelineRunner:
             marked_unknown = False
             actual_credits = block_est
             reported_credits: int | None = None
+            persisted_recovery_fields: dict[str, Any] = {}
 
             try:
                 if cancel_event is not None and cancel_event.is_set():
@@ -2550,7 +3110,7 @@ class ModularPipelineRunner:
                                 provider=voice_provider.manifest.id,
                                 model_id=block.model_id,
                                 est_credits=block_est,
-                                char_count=len(block.combined_tts_text),
+                                char_count=len(sanitized_block_text),
                             )
                         )
                         try:
@@ -2660,6 +3220,30 @@ class ModularPipelineRunner:
                         if resolved_out_fmt:
                             cas_meta_payload.setdefault("output_format", resolved_out_fmt)
 
+                        synth_req_id = str(extra_meta.get("request_id") or "").strip()
+                        synth_hist_id = str(
+                            extra_meta.get("history_item_id") or synth_req_id
+                        ).strip()
+                        if synth_hist_id or synth_req_id:
+                            persisted_recovery_fields = {
+                                "request_id": synth_req_id or synth_hist_id,
+                                "history_item_id": synth_hist_id or synth_req_id,
+                                "output_format": resolved_out_fmt or block_ext,
+                                "ext": block_ext,
+                                "alignment": alignment_dict,
+                            }
+                            await self._persist_step_async(
+                                ctx.job_id,
+                                step_key,
+                                JobStage.CALLING_CLOUD,
+                                {
+                                    **block_ref,
+                                    "reservation_id": reservation_id,
+                                    "provider": voice_provider.manifest.id,
+                                    **persisted_recovery_fields,
+                                },
+                            )
+
                         put_task = asyncio.create_task(
                             asyncio.to_thread(
                                 self.container.cas.put_atomic,
@@ -2760,6 +3344,7 @@ class ModularPipelineRunner:
                                 "reservation_id": reservation_id,
                                 "error_type": type(exc).__name__,
                                 "error": str(exc),
+                                **persisted_recovery_fields,
                             },
                         )
                         if isinstance(exc, (PipelineExecutionError, CreditGovernorError)):
@@ -3030,15 +3615,51 @@ class ModularPipelineRunner:
             ctx.opts.stitch_prosody and supports_request_stitching(run_model_id)
         )
         blocks = await asyncio.to_thread(
-            build_semantic_audio_blocks, spec, stitch_body_context=stitching_eligible
+            build_semantic_audio_blocks,
+            spec,
+            stitch_body_context=stitching_eligible,
+            hybrid_hook_body=ctx.opts.hybrid_hook_body,
         )
         cached_keys = await asyncio.to_thread(
             lambda: {b.cache_key for b in blocks if self.container.cas.has(b.cache_key)}
         )
+        preflight_zero_cost_keys = set(cached_keys)
+        try:
+            registered_voice = self.container.registry.get(spec.audio_config.voice_provider)
+        except PluginNotFoundError:
+            registered_voice = None
+        if registered_voice is not None and callable(
+            getattr(registered_voice, "recover_history_audio", None)
+        ):
+            recoverable_keys = await asyncio.to_thread(
+                lambda: {
+                    b.cache_key
+                    for b in blocks
+                    if b.cache_key not in cached_keys
+                    and self._find_recoverable_history_step(b.cache_key) is not None
+                }
+            )
+            preflight_zero_cost_keys.update(recoverable_keys)
+        if (
+            spec.audio_config.voice_provider == "human_deepfilter"
+            and spec.extensions.get("human_mic_path")
+        ):
+            preflight_zero_cost_keys.update(b.cache_key for b in blocks)
+        sanitized_blocks = [
+            b.model_copy(
+                update={
+                    "combined_tts_text": sanitize_tts_text_for_model(
+                        b.combined_tts_text,
+                        supports_audio_tags=model_supports_audio_tags(b.model_id),
+                    )
+                }
+            )
+            for b in blocks
+        ]
         preflight = await asyncio.to_thread(
             self.container.ledger.estimate_project_preflight,
-            blocks,
-            cached_keys,
+            sanitized_blocks,
+            preflight_zero_cost_keys,
             promo_mult=ctx.opts.promo_mult,
             project_id=ctx.project_id,
         )
@@ -3101,6 +3722,7 @@ class ModularPipelineRunner:
             spec,
             require_files=bool((not ctx.opts.dry_run) and ctx.opts.execute_render),
         )
+        await self._validate_human_mic_preflight(ctx, spec)
 
         # Contract 4 (pre-TTS): Validate media assets BEFORE paid cloud TTS.
         try:
@@ -3404,6 +4026,42 @@ class ModularPipelineRunner:
         director_plugin: Any = self.container.registry.resolve(PluginKind.DIRECTOR)
         director_handoff = await asyncio.to_thread(director_plugin.prepare_handoff, effective_spec)
 
+        # Resolve per-beat still foreground matting (acquires ResourceGovernor heavy lock itself).
+        effective_spec, matting_results = await self._resolve_beat_still_matting(
+            ctx, effective_spec
+        )
+
+        # Optional human mic / IVC DeepFilterNet3 denoising when configured alongside other voices.
+        human_mic_denoised_path: str | None = None
+        for art in tts_state.block_artifacts:
+            if isinstance(art, dict) and art.get("human_mic_denoised_path"):
+                human_mic_denoised_path = str(art["human_mic_denoised_path"])
+                break
+        if (
+            human_mic_denoised_path is None
+            and not ctx.opts.dry_run
+            and (
+                effective_spec.extensions.get("human_mic_path") is not None
+                or getattr(effective_spec.audio_config, "human_mic_path", None) is not None
+            )
+        ):
+            try:
+                df_plugin = self.container.registry.get("human_deepfilter")
+            except PluginNotFoundError:
+                df_plugin = None
+            df_enabled = bool(
+                df_plugin is not None
+                and getattr(getattr(df_plugin, "manifest", None), "enabled", False)
+            )
+            denoise_fn = getattr(df_plugin, "denoise_wav", None) if df_enabled else None
+            if callable(denoise_fn):
+                resolved_mic = self._resolve_human_mic_path(effective_spec)
+                if resolved_mic is not None:
+                    denoised_out = await self._denoise_human_mic_once(
+                        ctx, df_plugin, resolved_mic
+                    )
+                    human_mic_denoised_path = str(denoised_out)
+
         # Heavy alignment, audio mastering & render preparation serialized under heavy lock.
         async with self._maybe_heavy_lock(dry_run=ctx.opts.dry_run):
             aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
@@ -3543,6 +4201,8 @@ class ModularPipelineRunner:
                 "render_manifest": render_manifest,
                 "hook_ab_plan": hook_ab_plan,
                 "media_validations": preflight.media_validations,
+                "matting_results": matting_results,
+                "human_mic_denoised_path": human_mic_denoised_path,
                 "director_handoff": director_handoff,
                 "qa": {
                     "linter": preflight.linter_report.model_dump(),

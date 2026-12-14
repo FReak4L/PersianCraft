@@ -28,12 +28,9 @@ from persiancraft.providers.qa import DeterministicQaCritic
 from persiancraft.providers.render import Chrome158CdpFfmpegBackend
 from persiancraft.providers.video_gen.registry import load_video_gen_plugins
 from persiancraft.providers.voice import (
-    Ava82mFallbackProvider,
-    ElevenLabsMcpVoiceProvider,
     ElevenLabsRestVoiceProvider,
     GeminiFlashTtsProvider,
     HumanDeepFilterProvider,
-    Kokoro82mEnglishProvider,
     TinyAvaPreviewProvider,
 )
 
@@ -57,12 +54,9 @@ def register_builtin_plugins(
         MarkdownVideoDirector(),
         # 2. Voice
         ElevenLabsRestVoiceProvider(settings=settings),
-        ElevenLabsMcpVoiceProvider(settings=settings),
         GeminiFlashTtsProvider(settings=settings),
         HumanDeepFilterProvider(),
-        Ava82mFallbackProvider(),
         TinyAvaPreviewProvider(),
-        Kokoro82mEnglishProvider(),
         # 3. Aligner
         ElevenLabsNativeAligner(),
         FasterWhisperStableTsAligner(allow_unrestricted_licenses=effective_unrestricted),

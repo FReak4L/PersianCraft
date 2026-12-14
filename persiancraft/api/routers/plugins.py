@@ -129,14 +129,13 @@ def configure_plugin(
     operator: OperatorDep,
 ) -> dict[str, Any]:
     try:
-        existing = container.registry.get(plugin_id)
+        container.registry.get(plugin_id)
     except PluginNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=redact_secrets(str(exc)),
         ) from exc
 
-    is_non_commercial = existing.manifest.config.get("commercial_safe") is False
     if body.config_patch is not None:
         forbidden_keys = sorted(
             k for k in body.config_patch if str(k).strip().lower() in _IMMUTABLE_CONFIG_PATCH_KEYS
@@ -174,21 +173,6 @@ def configure_plugin(
                     detail="rules_file must resolve inside the config directory",
                 )
 
-    if (
-        body.enabled is True
-        and is_non_commercial
-        and not body.allow_non_commercial
-        and not container.settings.unrestricted_licenses
-    ):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                f"Plugin '{plugin_id}' is marked commercial_safe=False; "
-                "pass allow_non_commercial=True or enable PERSIANCRAFT_UNRESTRICTED_LICENSES=true "
-                "to explicitly opt in"
-            ),
-        )
-
     try:
         updated = container.registry.configure(
             plugin_id,
@@ -212,19 +196,6 @@ def configure_plugin(
             status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail=redact_secrets(str(exc)),
         ) from exc
-
-    if is_non_commercial:
-        runtime_opt_in: bool | None = None
-        if body.enabled is False:
-            runtime_opt_in = False
-        elif (body.enabled is True or updated.enabled) and (
-            body.allow_non_commercial or container.settings.unrestricted_licenses
-        ):
-            runtime_opt_in = True
-        if runtime_opt_in is not None:
-            for attr_name in ("allow_non_commercial", "allow_unrestricted_licenses"):
-                if hasattr(existing, attr_name):
-                    setattr(existing, attr_name, runtime_opt_in)
 
     container.db.append_audit_log(
         operator,

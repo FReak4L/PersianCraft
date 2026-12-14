@@ -172,14 +172,19 @@ def test_persian_g2p_homorich_detection_kasra_and_ezafe() -> None:
 def test_persian_g2p_onnx_enforces_disable_cpu_mem_arena(tmp_path: Path) -> None:
     opts = create_onnx_session_options(_FakeOrtModule)
     assert opts.enable_cpu_mem_arena is False
+    assert opts.enable_mem_pattern is False
 
-    dummy_model = tmp_path / "persian-g2p-tiny.onnx"
-    dummy_model.write_bytes(b"fake-onnx")
-    adapter = PersianG2pTinyAdapter(model_path=dummy_model, ort_module=_FakeOrtModule)
-    assert adapter.backend == "onnx"
-    assert adapter.session is not None
+    enc_model = tmp_path / "g2p_encoder.onnx"
+    dec_model = tmp_path / "g2p_decoder.onnx"
+    enc_model.write_bytes(b"fake-enc-onnx")
+    dec_model.write_bytes(b"fake-dec-onnx")
+    adapter = PersianG2pTinyAdapter(model_path=tmp_path, ort_module=_FakeOrtModule)
+    assert adapter.backend == "onnx_2graph"
+    assert adapter.encoder_session is not None
+    assert adapter.decoder_session is not None
     assert adapter.session_options.enable_cpu_mem_arena is False
-    assert adapter.session.sess_options.enable_cpu_mem_arena is False
+    assert adapter.encoder_session.sess_options.enable_cpu_mem_arena is False
+    assert adapter.decoder_session.sess_options.enable_cpu_mem_arena is False
 
 
 def test_parsinorm_verbalizer_formats_all_entities_and_preserves_zwnj_and_tags() -> None:
@@ -264,3 +269,24 @@ def test_shekar_normalizer_convert_digits_preserves_protected_colloquial_words()
     assert "۴۵۶" in normalized
     assert "\ue100" not in normalized
     assert "\ue102" not in normalized
+
+
+def test_persian_text_pipeline_prepare_normalizes_once_on_default_path() -> None:
+    class _CountingNormalizer(ShekarNormalizerAdapter):
+        def __init__(self) -> None:
+            super().__init__(use_shekar=False)
+            self.normalize_calls = 0
+
+        def normalize(self, text: str, *, convert_digits_to_persian: bool = False) -> str:
+            self.normalize_calls += 1
+            return super().normalize(text, convert_digits_to_persian=convert_digits_to_persian)
+
+    counting = _CountingNormalizer()
+    pipeline = PersianTextPipeline(normalizer=counting, g2p=PersianG2pTinyAdapter(use_onnx=False))
+    disp, tts, report = pipeline.prepare(
+        f"در تاریخ 1405/09/21 قیمت $50 بود و می{ZWNJ}خوام برمی{ZWNJ}گردم"
+    )
+    assert counting.normalize_calls == 1
+    assert "$50" in disp
+    assert "پنجاه دلار" in tts
+    assert report["zwnj_preserved"] is True

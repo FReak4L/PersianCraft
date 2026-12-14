@@ -39,7 +39,6 @@ from persiancraft.providers.media import (
     CommercialMattingProvider,
 )
 from persiancraft.providers.voice import (
-    Ava82mFallbackProvider,
     GeminiFlashTtsProvider,
     HumanDeepFilterProvider,
     SileroVadSegmenter,
@@ -125,6 +124,7 @@ def test_create_onnx_session_options_enforces_no_arena_and_single_thread() -> No
     fallback = create_onnx_session_options(ort_module=types.SimpleNamespace())
     assert fallback == {
         "enable_cpu_mem_arena": False,
+        "enable_mem_pattern": False,
         "intra_op_num_threads": 1,
         "inter_op_num_threads": 1,
     }
@@ -193,6 +193,7 @@ def test_deepfilter_cmd_binary_search_trim_and_silero_vad(tmp_path: Path) -> Non
         "18",
         "-o",
         str(tmp_path / "out"),
+        "--",
         str(tmp_path / "in.wav"),
     ]
     cmd_nodelay = deep.build_deepfilter_cmd(
@@ -272,35 +273,6 @@ def test_deepfilter_cmd_binary_search_trim_and_silero_vad(tmp_path: Path) -> Non
     assert vad.detect_speech_segments(b"", sample_rate=sr) == []
     vad.close()
     assert vad.session is None
-
-
-def test_ava82m_isolated_venv_cmd_and_env(tmp_path: Path) -> None:
-    provider = Ava82mFallbackProvider()
-    assert provider.manifest.config["license"] == "Apache-2.0"
-    assert provider.manifest.config["commercial_safe"] is True
-    assert provider.manifest.config["isolated_venv"] is True
-    assert provider.manifest.config["ava_tts_version"] == "0.2.0"
-
-    venv_py = tmp_path / "ava-venv" / "bin" / "python"
-    out_wav = tmp_path / "ava_out.wav"
-    cmd = provider.build_isolated_subprocess_cmd(venv_py, "سلام دنیا", out_wav, speaker="narrator")
-    assert cmd == [
-        str(venv_py),
-        "-m",
-        "persiancraft.workers.ava82m_tts",
-        "--text",
-        "سلام دنیا",
-        "--speaker",
-        "narrator",
-        "--output",
-        str(out_wav),
-    ]
-    with pytest.raises(ValueError, match="non-empty"):
-        provider.build_isolated_subprocess_cmd(venv_py, "   ", out_wav)
-
-    env = provider.build_isolated_env()
-    assert env["PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA"] == "1"
-    assert env["OMP_NUM_THREADS"] == "1"
 
 
 @pytest.mark.asyncio
@@ -466,63 +438,151 @@ def test_faster_whisper_aligner_and_mms_non_commercial_block(tmp_path: Path) -> 
     assert [w.word for w in flat.words] == ["سلام", "دنیا"]
     assert flat.total_duration_ms == 700
 
-    # MmsOnnxQ8Aligner is disabled and blocks commercial use by default
+    # MmsOnnxQ8Aligner is unlocked & enabled by default (Tier 1 isolated subprocess worker)
     mms = MmsOnnxQ8Aligner()
-    assert mms.manifest.enabled is False
+    assert mms.manifest.enabled is True
+    assert mms.manifest.priority == 20
+    assert mms.manifest.requires_subprocess is True
     assert mms.manifest.config["license"] == "CC-BY-NC-4.0"
-    assert mms.manifest.config["commercial_safe"] is False
     health = mms.healthcheck()
-    assert health["commercial_safe"] is False
-    assert health["license"] == "CC-BY-NC-4.0"
+    assert health["ok"] is True
+    assert health["worker_available"] is True
+    assert health["requires_subprocess"] is True
+    assert health["onnx_cpu_mem_arena"] is False
 
-    with pytest.raises(PermissionError, match="CC-BY-NC-4.0"):
-        mms.align(tmp_path / "a.wav", "سلام")
+    mms_tl = mms.align(tmp_path / "a.wav", "سلام دنیا")
+    assert mms_tl.source_aligner == "mms_q8_onnx"
+    assert len(mms_tl.words) == 2
 
-    research_tl = mms.align(tmp_path / "a.wav", "سلام", allow_non_commercial=True)
-    assert len(research_tl.words) == 1
+    # Tier 2 FasterWhisperStableTsAligner.transcribe_words offline mock test
+    class _FakeWord:
+        def __init__(self, word: str, start: float, end: float) -> None:
+            self.word = word
+            self.start = start
+            self.end = end
+
+    class _FakeSeg:
+        def __init__(self, words: list[_FakeWord]) -> None:
+            self.words = words
+
+    captured_fw: dict[str, Any] = {}
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, **kwargs: Any) -> None:
+            captured_fw["init"] = (model_size, kwargs)
+
+        def transcribe(self, audio_path: str, **kwargs: Any) -> tuple[list[_FakeSeg], Any]:
+            captured_fw["transcribe"] = (audio_path, kwargs)
+            return (
+                [_FakeSeg([_FakeWord("سلام", 0.0, 0.3), _FakeWord("دنیا", 0.35, 0.7)])],
+                types.SimpleNamespace(duration=0.75),
+            )
+
+    fake_fw_mod = types.SimpleNamespace(WhisperModel=_FakeWhisperModel)
+    transcribed = fw.transcribe_words(
+        tmp_path / "a.wav",
+        model_size_or_path="small",
+        language="fa",
+        whisper_module=fake_fw_mod,
+    )
+    assert captured_fw["init"] == (
+        "small",
+        {"device": "cpu", "compute_type": "int8", "cpu_threads": 2},
+    )
+    assert captured_fw["transcribe"][1] == {
+        "language": "fa",
+        "vad_filter": True,
+        "word_timestamps": True,
+    }
+    assert transcribed["words"] == [
+        {"word": "سلام", "start_ms": 0, "end_ms": 300},
+        {"word": "دنیا", "start_ms": 350, "end_ms": 700},
+    ]
 
 
-def test_commercial_matting_provider_profiles_and_bria_block() -> None:
+def test_commercial_matting_provider_profiles_and_ram_tiered_selection() -> None:
     provider = CommercialMattingProvider()
     assert isinstance(provider, MediaProvider)
     assert provider.manifest.id == "commercial_matting"
     assert provider.manifest.kind == PluginKind.MEDIA
     assert provider.manifest.priority == 25
-    assert set(ALLOWED_MATTING_MODELS) == {"modnet", "birefnet-general-lite"}
-    assert "bria-rmbg-2.0" in BLOCKED_MATTING_MODELS
+    assert set(ALLOWED_MATTING_MODELS) == {
+        "modnet",
+        "birefnet-general-lite",
+        "ben2",
+        "rmbg-2.0",
+    }
+    assert BLOCKED_MATTING_MODELS == {}
 
-    # Defaults per profile
-    m_4gb = provider.select_model("4gb_safe")
+    # RAM-tiered auto-selection
+    m_4gb = provider.select_model("4gb_safe", available_ram_gib=2.0)
     assert m_4gb["model_id"] == "modnet"
     assert m_4gb["license"] == "Apache-2.0"
-    assert m_4gb["commercial_safe"] is True
+    assert m_4gb["onnx_cpu_mem_arena"] is False
 
-    m_6gb = provider.select_model("6gb_studio")
-    assert m_6gb["model_id"] == "birefnet-general-lite"
-    assert m_6gb["license"] == "MIT"
-    assert m_6gb["commercial_safe"] is True
+    m_6gb_high = provider.select_model("6gb_studio", available_ram_gib=4.0)
+    assert m_6gb_high["model_id"] == "rmbg-2.0"
 
-    # Rejects birefnet-general-lite on 4gb_safe unless explicit override
-    with pytest.raises(ValueError, match="allow_4gb_override"):
-        provider.select_model("4gb_safe", requested_model="birefnet-general-lite")
-    m_override = provider.select_model(
-        "4gb_safe", requested_model="birefnet-general-lite", allow_4gb_override=True
+    m_6gb_mid = provider.select_model("6gb_studio", available_ram_gib=3.0)
+    assert m_6gb_mid["model_id"] == "birefnet-general-lite"
+    assert m_6gb_mid["license"] == "MIT"
+
+    m_6gb_low = provider.select_model("6gb_studio", available_ram_gib=1.8)
+    assert m_6gb_low["model_id"] == "modnet"
+
+    # Rejects birefnet-general-lite & ben2 on 4gb_safe unless explicit override AND RAM >= 2.5 GiB
+    for mid_model in ("birefnet-general-lite", "ben2"):
+        with pytest.raises(ValueError, match="allow_4gb_override"):
+            provider.select_model("4gb_safe", requested_model=mid_model, available_ram_gib=3.0)
+        with pytest.raises(ValueError, match="ram_insufficient"):
+            provider.select_model(
+                "4gb_safe",
+                requested_model=mid_model,
+                allow_4gb_override=True,
+                available_ram_gib=2.0,
+            )
+        m_override = provider.select_model(
+            "4gb_safe",
+            requested_model=mid_model,
+            allow_4gb_override=True,
+            available_ram_gib=2.6,
+        )
+        assert m_override["model_id"] == mid_model
+
+    # rmbg-2.0 & bria-rmbg-2.0 alias gated strictly on >= 3.5 GiB free RAM (zero license blocks)
+    with pytest.raises(ValueError, match="ram_insufficient"):
+        provider.select_model("6gb_studio", requested_model="rmbg-2.0", available_ram_gib=3.0)
+    assert (
+        provider.select_model(
+            "6gb_studio", requested_model="bria-rmbg-2.0", available_ram_gib=3.6
+        )["model_id"]
+        == "rmbg-2.0"
     )
-    assert m_override["model_id"] == "birefnet-general-lite"
 
-    # Blocks bria-rmbg-2.0, any bria*, and unknown models
-    for bad_model in ("bria-rmbg-2.0", "BRIA-RMBG-1.4", "unknown-nc-model"):
-        with pytest.raises(ValueError):
-            provider.select_model("6gb_studio", requested_model=bad_model)
+    # Unknown models rejected clearly
+    for bad_model in ("BRIA-RMBG-1.4", "unknown-model"):
+        with pytest.raises(ValueError, match="Unknown matting model"):
+            provider.select_model("6gb_studio", requested_model=bad_model, available_ram_gib=6.0)
 
     # ONNX session options enforce enable_cpu_mem_arena=False
     opts = provider.build_onnx_session_options(ort_module=_make_fake_ort_module())
     assert opts.enable_cpu_mem_arena is False
 
-    # validate_asset rejects unsafe path and blocked model
+    # validate_asset rejects unsafe path & low RAM, accepts unlocked rmbg-2.0 at >=3.5 GiB
     assert provider.validate_asset("cutouts/person.png", {"model": "modnet"})["valid"] is True
     assert (
-        provider.validate_asset("cutouts/person.png", {"model": "bria-rmbg-2.0"})["valid"] is False
+        provider.validate_asset(
+            "cutouts/person.png",
+            {"model": "rmbg-2.0", "runtime_profile": "6gb_studio", "available_ram_gib": 2.0},
+        )["valid"]
+        is False
+    )
+    assert (
+        provider.validate_asset(
+            "cutouts/person.png",
+            {"model": "bria-rmbg-2.0", "runtime_profile": "6gb_studio", "available_ram_gib": 4.0},
+        )["valid"]
+        is True
     )
     assert provider.validate_asset("../evil.png", {})["valid"] is False
 
@@ -750,11 +810,11 @@ def test_taste_profiler_cielab_rhythm_variance_and_determinism() -> None:
     assert pack_a["motion_mask"]["recommended_caption_band"] == "bottom"
 
 
-def test_registry_and_plugins_json_have_zero_enabled_non_commercial_plugins() -> None:
+def test_registry_and_plugins_json_unlock_local_cpu_stack_and_prune_dead_voice() -> None:
     settings = Settings()
     registry = register_builtin_plugins(PluginRegistry(), settings)
 
-    # New Phase 3 plugins are registered with expected enabled states & priorities
+    # Phase 3 / V7 plugins are registered with expected enabled states & priorities
     fw = registry.get("faster_whisper_stable_ts")
     assert fw.manifest.enabled is True
     assert fw.manifest.priority == 15
@@ -768,22 +828,17 @@ def test_registry_and_plugins_json_have_zero_enabled_non_commercial_plugins() ->
     assert gemini.manifest.priority == 25
 
     mms = registry.get("mms_q8_onnx")
-    assert mms.manifest.enabled is False
+    assert mms.manifest.enabled is True
+    assert mms.manifest.priority == 20
+    assert mms.healthcheck()["worker_available"] is True
 
-    # Audit config/plugins.json: NO enabled plugin may carry an NC or commercial_safe=False flag
+    # Audit config/plugins.json: deleted voice entries pruned and mms_q8_onnx unlocked cleanly
     plugins_json_path = settings.resolved_config_dir() / "plugins.json"
     raw_cfg = json.loads(plugins_json_path.read_text(encoding="utf-8"))["plugins"]
-    assert raw_cfg["mms_q8_onnx"]["enabled"] is False
-
-    for pid, entry in raw_cfg.items():
-        if not entry.get("enabled", False):
-            continue
-        cfg = entry.get("config", {})
-        assert cfg.get("commercial_safe", True) is not False, f"{pid} is non-commercial!"
-        lic = str(cfg.get("license", "")).upper()
-        assert "NC" not in lic.split("-"), f"{pid} has non-commercial license: {lic}"
-        manifest = registry.get(pid).manifest
-        assert manifest.config.get("commercial_safe", True) is not False
+    assert raw_cfg["mms_q8_onnx"]["enabled"] is True
+    assert "blocked_reason" not in raw_cfg["mms_q8_onnx"]["config"]
+    for deleted_id in ("elevenlabs_mcp", "ava_82m", "kokoro_82m"):
+        assert deleted_id not in raw_cfg
 
 
 @pytest.mark.asyncio
@@ -791,12 +846,8 @@ async def test_pr7_coderabbit_review_regressions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import sys
-
     from persiancraft.core.domain import AudioBlockSpec
     from persiancraft.pipeline.runner import _call_with_supported_kwargs
-    from persiancraft.workers.ava82m_tts import main as ava_worker_main
-    from persiancraft.workers.ava82m_tts import synthesize_ava82m_to_wav
 
     # 1. master.py respects manifest.config["two_pass_lra"] in BOTH Pass 1 and Pass 2
     master = FfmpegTwoPassAudioMaster()
@@ -821,10 +872,10 @@ async def test_pr7_coderabbit_review_regressions(
     # 2. matting.py honors manifest.config default_6gb_model / default_4gb_model overrides
     matting = CommercialMattingProvider()
     matting.manifest.config["default_6gb_model"] = "modnet"
-    assert matting.select_model("6gb_studio")["model_id"] == "modnet"
-    matting.manifest.config["default_6gb_model"] = "bria-rmbg-2.0"
-    with pytest.raises(ValueError, match="blocked"):
-        matting.select_model("6gb_studio")
+    assert matting.select_model("6gb_studio", available_ram_gib=4.0)["model_id"] == "modnet"
+    matting.manifest.config["default_6gb_model"] = "unknown-matting-model"
+    with pytest.raises(ValueError, match="Unknown matting model"):
+        matting.select_model("6gb_studio", available_ram_gib=4.0)
 
     # 3. TinyAvaPreviewProvider.load(missing) preserves prior active session & loaded state
     tiny = TinyAvaPreviewProvider()
@@ -839,29 +890,7 @@ async def test_pr7_coderabbit_review_regressions(
     assert tiny.is_loaded is True
     assert tiny.session is prev_session
 
-    # 4. persiancraft.workers.ava82m_tts exists, runs via python -m, and publishes WAV atomically
-    help_proc = subprocess.run(  # noqa: S603
-        [sys.executable, "-m", "persiancraft.workers.ava82m_tts", "--help"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert help_proc.returncode == 0
-    assert "--text" in help_proc.stdout and "--output" in help_proc.stdout
-
-    class _FakeAvaMod:
-        @staticmethod
-        def synthesize(*, text: str, speaker: str) -> bytes:
-            assert text == "سلام" and speaker == "narrator"
-            return b"RIFF_FAKE_AVA_WAV"
-
-    ava_wav = tmp_path / "ava.wav"
-    ava_res = synthesize_ava82m_to_wav("سلام", ava_wav, speaker="narrator", ava_module=_FakeAvaMod)
-    assert ava_res["ok"] is True
-    assert ava_wav.read_bytes() == b"RIFF_FAKE_AVA_WAV"
-    assert ava_worker_main(["--text", "   ", "--output", str(ava_wav)]) == 2
-
-    # 5. GeminiFlashTtsProvider.synthesize() integrates with PipelineRunner without leaking EL key
+    # 4. GeminiFlashTtsProvider.synthesize() integrates with PipelineRunner without leaking EL key
     monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
     monkeypatch.setenv("PERSIANCRAFT_GEMINI_API_KEY", "gemini_own_key_only")
     gemini = GeminiFlashTtsProvider()

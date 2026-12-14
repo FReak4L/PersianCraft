@@ -46,7 +46,6 @@ from persiancraft.core.security import (
 from persiancraft.core.settings import Settings
 from persiancraft.providers.voice import local_fallbacks as voice_fallbacks
 from persiancraft.providers.voice.local_fallbacks import (
-    Ava82mFallbackProvider,
     TinyAvaPreviewProvider,
     create_onnx_session_options,
     trim_silence_edges_binary_search,
@@ -588,10 +587,9 @@ def test_onnx_mem_pattern_pcm_trim_parity_and_evict_trim(
     res_ok = tiny.evict()
     assert res_ok["evicted"] is True and res_ok["was_loaded"] is True
 
-    ava = Ava82mFallbackProvider()
-    ava._loaded = True
+    tiny.load()
     monkeypatch.setattr(ctypes, "CDLL", lambda _name: (_ for _ in ()).throw(OSError("no libc")))
-    res_fallback = ava.evict()
+    res_fallback = tiny.evict()
     assert res_fallback["evicted"] is True and res_fallback["was_loaded"] is True
 
 

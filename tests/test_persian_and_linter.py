@@ -612,3 +612,57 @@ def test_deterministic_qa_critic_delegates_to_unified_project_linter() -> None:
     assert [(i.rule_id, i.severity, i.beat_id) for i in critic_report.issues] == [
         (i.rule_id, i.severity, i.beat_id) for i in expected.issues
     ]
+
+
+def test_m2_r14_flags_ssml_break_and_phoneme_for_hybrid_v4() -> None:
+    spec_bad = _make_clean_project(
+        audio_config=AudioConfigSpec(
+            voice_provider="elevenlabs_rest",
+            voice_id="custom_fa_clone_01",
+            model_id="hybrid_v4",
+        ),
+        beats=[
+            BeatSpec(
+                id="b_break",
+                index=0,
+                is_hook=True,
+                display_text="سلام دوستان عزیز",
+                tts_text='سلام <break time="0.5s"/> دوستان عزیز',
+                target_duration_ms=2500,
+            ),
+            BeatSpec(
+                id="b_phoneme",
+                index=1,
+                display_text="این مرد خوب است",
+                tts_text='این <phoneme alphabet="ipa" ph="mærd">مرد</phoneme> خوب است',
+                target_duration_ms=2500,
+            ),
+        ],
+    )
+    report = ProjectLinter().lint(spec_bad)
+    r14_beats = {
+        i.beat_id
+        for i in report.issues
+        if i.rule_id == "R14_PERSIAN_MODEL_SUPPORT" and i.severity == "ERROR"
+    }
+    assert r14_beats == {"b_break", "b_phoneme"}
+    assert report.passed is False
+
+    # Clean hybrid_v4 project without SSML tags passes cleanly without R14
+    spec_ok = _make_clean_project(
+        audio_config=AudioConfigSpec(
+            voice_provider="elevenlabs_rest",
+            voice_id="custom_fa_clone_01",
+            model_id="hybrid_v4",
+        ),
+    )
+    ok_report = ProjectLinter().lint(spec_ok)
+    assert not any(i.rule_id == "R14_PERSIAN_MODEL_SUPPORT" for i in ok_report.issues)
+
+
+def test_m5_dead_broll_caption_removed_from_image_dependent_scene_types() -> None:
+    from persiancraft.compositor.linter import _IMAGE_DEPENDENT_SCENE_TYPES
+    from persiancraft.core.capsules import REGISTERED_SCENE_TYPES
+
+    assert "broll_caption" not in _IMAGE_DEPENDENT_SCENE_TYPES
+    assert _IMAGE_DEPENDENT_SCENE_TYPES.issubset(REGISTERED_SCENE_TYPES)

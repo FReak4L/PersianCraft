@@ -252,27 +252,41 @@ def test_still_onnx_worker_license_profiles_and_bria_block(tmp_path: Path) -> No
     with pytest.raises(MattingValidationError, match="allow_4gb_override"):
         worker_4gb.matte_still(src_img, requested_model="birefnet-general-lite")
 
-    # birefnet-general-lite allowed on 4gb_safe WITH explicit override
+    # birefnet-general-lite allowed on 4gb_safe WITH explicit override + >= 2.5 GiB free RAM
     res_override = worker_4gb.matte_still(
         src_img,
         requested_model="birefnet-general-lite",
         allow_4gb_override=True,
+        available_ram_gib=3.0,
     )
     assert res_override["model_id"] == "birefnet-general-lite"
     assert res_override["license"] == "MIT"
     assert res_override["cache_key"] != res_modnet["cache_key"]
 
-    # bria-rmbg-2.0 ALWAYS blocked on both profiles (even with allow_4gb_override=True)
+    # rmbg-2.0 / bria-rmbg-2.0 gated solely on >= 3.5 GiB RAM (no artificial license block)
     worker_6gb = StillOnnxMattingWorker(
         cache_dir=tmp_path / "cache",
         runtime_profile="6gb_studio",
         inference_fn=_fake_infer,
     )
-    for bad_model in ("bria-rmbg-2.0", "BRIA-RMBG-1.4"):
-        with pytest.raises(MattingValidationError, match="blocked"):
-            worker_4gb.matte_still(src_img, requested_model=bad_model, allow_4gb_override=True)
-        with pytest.raises(MattingValidationError, match="blocked"):
-            worker_6gb.matte_still(src_img, requested_model=bad_model, allow_4gb_override=True)
+    with pytest.raises(MattingValidationError, match="ram_insufficient"):
+        worker_6gb.matte_still(
+            src_img, requested_model="bria-rmbg-2.0", available_ram_gib=2.0
+        )
+    res_rmbg = worker_6gb.matte_still(
+        src_img, requested_model="bria-rmbg-2.0", available_ram_gib=4.0
+    )
+    assert res_rmbg["model_id"] == "rmbg-2.0"
+
+    # Unknown model names still rejected cleanly on both profiles
+    with pytest.raises(MattingValidationError, match="Unknown matting model"):
+        worker_4gb.matte_still(
+            src_img, requested_model="unknown-matting-xyz", allow_4gb_override=True
+        )
+    with pytest.raises(MattingValidationError, match="Unknown matting model"):
+        worker_6gb.matte_still(
+            src_img, requested_model="unknown-matting-xyz", allow_4gb_override=True
+        )
 
 
 def test_still_onnx_worker_rejects_video_symlink_traversal_oversize_and_decompression_bomb(
@@ -437,12 +451,12 @@ def test_still_onnx_worker_cas_hit_atomic_0600_and_runtime_fallback(
     with pytest.raises(MattingRuntimeUnavailableError, match="pre-cut alpha PNG.*depth_cutout"):
         real_worker.matte_still(src_img)
 
-    # CLI exit codes: 0 on CAS hit, 2 on validation/license error, 3 on missing runtime
+    # CLI exit codes: 0 on CAS hit, 2 on validation/unknown-model error, 3 on missing runtime
     rc_ok = main(["--input", str(src_img), "--cache-dir", str(cache_dir)])
     assert rc_ok == 0
 
     rc_val = main(
-        ["--input", str(src_img), "--cache-dir", str(cache_dir), "--model", "bria-rmbg-2.0"]
+        ["--input", str(src_img), "--cache-dir", str(cache_dir), "--model", "unknown-matting-xyz"]
     )
     assert rc_val == 2
 
@@ -1009,3 +1023,188 @@ try {{
     frames = [Path(p).read_bytes() for p in report["output_paths"]]
     assert all(len(f) > 2_000 for f in frames)
     assert frames[0] != frames[1], "Rendered depth_cutout frames at 0ms and 1200ms should differ"
+
+
+def test_m4_4gb_safe_consistently_gates_all_over_150mb_models_including_rmbg(
+    tmp_path: Path,
+) -> None:
+    from persiancraft.providers.media.matting import CommercialMattingProvider
+
+    provider = CommercialMattingProvider()
+    src_img = tmp_path / "portrait_m4.png"
+    src_img.write_bytes(_make_png_bytes(16, 16))
+    worker_4gb = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "m4_cas",
+        runtime_profile="4gb_safe",
+        inference_fn=lambda _raw, _info: _make_png_bytes(16, 16, rgba=(1, 2, 3, 255)),
+    )
+
+    # Even with ample RAM (6.0 GiB), ALL >150 MB models require allow_4gb_override=True on 4gb_safe
+    for heavy_model in ("rmbg-2.0", "bria-rmbg-2.0", "ben2", "birefnet-general-lite"):
+        with pytest.raises(ValueError, match="allow_4gb_override"):
+            provider.select_model(
+                "4gb_safe",
+                requested_model=heavy_model,
+                allow_4gb_override=False,
+                available_ram_gib=6.0,
+            )
+        with pytest.raises(MattingValidationError, match="allow_4gb_override"):
+            worker_4gb.matte_still(
+                src_img,
+                requested_model=heavy_model,
+                allow_4gb_override=False,
+                available_ram_gib=6.0,
+            )
+
+    # modnet (26 MB) remains allowed on 4gb_safe without override
+    assert provider.select_model("4gb_safe", requested_model="modnet")["model_id"] == "modnet"
+    assert worker_4gb.matte_still(src_img, requested_model="modnet")["model_id"] == "modnet"
+
+    # With allow_4gb_override=True, rmbg-2.0 still enforces >= 3.5 GiB RAM and succeeds at 4.0 GiB
+    with pytest.raises(ValueError, match="ram_insufficient"):
+        provider.select_model(
+            "4gb_safe",
+            requested_model="rmbg-2.0",
+            allow_4gb_override=True,
+            available_ram_gib=2.0,
+        )
+    ok_rmbg = worker_4gb.matte_still(
+        src_img,
+        requested_model="rmbg-2.0",
+        allow_4gb_override=True,
+        available_ram_gib=4.0,
+    )
+    assert ok_rmbg["model_id"] == "rmbg-2.0"
+
+
+@pytest.mark.asyncio
+async def test_m5_heavy_matting_models_spawn_isolated_subprocess_with_ort_env_and_cas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_bytes = _make_png_bytes(16, 16, rgba=(90, 120, 150, 255))
+    src_img = tmp_path / "hero_m5.png"
+    src_img.write_bytes(src_bytes)
+    cutout_bytes = _make_png_bytes(16, 16, rgba=(12, 34, 56, 200))
+
+    spawned_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def _fake_subprocess_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        spawned_calls.append((list(cmd), dict(kwargs)))
+        cache_dir_val = Path(cmd[cmd.index("--cache-dir") + 1])
+        model_val = cmd[cmd.index("--model") + 1]
+        cache_key = compute_matting_cache_key(src_bytes, model_val)
+        cache_dir_val.mkdir(parents=True, exist_ok=True)
+        cas_png = cache_dir_val / f"{cache_key}.png"
+        cas_png.write_bytes(cutout_bytes)
+        os.chmod(cas_png, 0o600)
+        final_path = cas_png
+        if "--output" in cmd:
+            out_p = Path(cmd[cmd.index("--output") + 1])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            os.link(cas_png, out_p)
+            final_path = out_p
+        payload = {
+            "ok": True,
+            "cache_hit": False,
+            "cache_key": cache_key,
+            "model_id": model_val,
+            "license": "MIT" if model_val != "rmbg-2.0" else "BRIA-RMBG-2.0-NonCommercial",
+            "onnx_cpu_mem_arena": False,
+            "onnx_mem_pattern": False,
+            "cutout_path": str(final_path),
+            "bytes": len(cutout_bytes),
+        }
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+
+    cache_dir = tmp_path / "m5_cas"
+    worker = StillOnnxMattingWorker(
+        cache_dir=cache_dir,
+        runtime_profile="6gb_studio",
+        available_ram_gib=4.5,
+    )
+
+    for heavy_model in ("rmbg-2.0", "ben2", "birefnet-general-lite"):
+        out_file = tmp_path / "exports" / f"{heavy_model}.png"
+        res = worker.matte_still(
+            src_img,
+            requested_model=heavy_model,
+            output_path=out_file,
+        )
+        assert res["ok"] is True
+        assert res["model_id"] == heavy_model
+        assert res["cache_hit"] is False
+        cas_png = cache_dir / f"{res['cache_key']}.png"
+        assert os.path.samefile(out_file, cas_png)
+
+    assert len(spawned_calls) == 3
+    for cmd, kw in spawned_calls:
+        assert cmd[:3] == [sys.executable, "-m", "persiancraft.workers.onnx_matting"]
+        assert kw.get("shell") is False
+        sub_env = kw["env"]
+        assert sub_env["OMP_NUM_THREADS"] == "2"
+        assert sub_env["OPENBLAS_NUM_THREADS"] == "1"
+        assert sub_env["MKL_NUM_THREADS"] == "1"
+        assert sub_env["PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA"] == "1"
+
+    # CAS hit bypasses subprocess entirely (0 new spawns) and keeps os.link hardlink CAS
+    out_hit = tmp_path / "exports" / "rmbg_hit.png"
+    hit_res = worker.matte_still(src_img, requested_model="rmbg-2.0", output_path=out_hit)
+    assert hit_res["cache_hit"] is True
+    assert len(spawned_calls) == 3
+    assert os.path.samefile(out_hit, cache_dir / f"{hit_res['cache_key']}.png")
+
+    # Governed miss spawns isolated subprocess under ResourceGovernor with single disk read
+    gov, db = _make_governor(tmp_path / "m5_gov", free_ram_mib=4608.0, free_disk_gib=20.0)
+    try:
+        gov_worker = StillOnnxMattingWorker(
+            cache_dir=tmp_path / "m5_gov_cas",
+            runtime_profile="6gb_studio",
+        )
+        read_count = 0
+        orig_validate = gov_worker.validate_still_input
+
+        def _count_validate(
+            image_path: Path, *, allowed_root: Path | None = None
+        ) -> tuple[Path, bytes]:
+            nonlocal read_count
+            read_count += 1
+            return orig_validate(image_path, allowed_root=allowed_root)
+
+        monkeypatch.setattr(gov_worker, "validate_still_input", _count_validate)
+        gov_res = await gov_worker.matte_still_governed(
+            src_img,
+            governor=gov,
+            requested_model="rmbg-2.0",
+        )
+        assert gov_res["ok"] is True
+        assert gov_res["model_id"] == "rmbg-2.0"
+        assert read_count == 1
+        assert len(spawned_calls) == 4
+    finally:
+        db.close_all()
+
+    # Injected session_factory keeps in-process path (0 subprocess spawns)
+    sf_calls = 0
+
+    def _dummy_session_factory(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal sf_calls
+        sf_calls += 1
+        return object()
+
+    inproc_worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "m5_inproc_cas",
+        runtime_profile="6gb_studio",
+        available_ram_gib=4.5,
+        session_factory=_dummy_session_factory,
+    )
+    with pytest.raises(MattingRuntimeUnavailableError):
+        inproc_worker.matte_still(src_img, requested_model="rmbg-2.0")
+    assert len(spawned_calls) == 4
+    assert sf_calls == 0  # PIL/numpy absent in core venv -> raised before session init, 0 spawns

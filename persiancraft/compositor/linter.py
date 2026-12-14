@@ -84,7 +84,6 @@ _FORBIDDEN_LICENSE_RE = re.compile(
 _UNSUPPORTED_V3_V4_SSML_RE = re.compile(r"<\s*(?:break|phoneme)\b", re.IGNORECASE)
 _IMAGE_DEPENDENT_SCENE_TYPES: frozenset[str] = frozenset(
     {
-        "broll_caption",
         "depth_cutout",
         "comic_drama",
         "product_showcase",
@@ -315,8 +314,9 @@ class ProjectLinter:
             )
         )
         self.unsupported_persian_models: frozenset[str] = frozenset(
-            cfg.get("unsupported_persian_models", UNSUPPORTED_PERSIAN_MODELS)
-        )
+            str(m).strip().lower()
+            for m in cfg.get("unsupported_persian_models", UNSUPPORTED_PERSIAN_MODELS)
+        ) | {"eleven_flash_v2_5"}
         raw_legacy_voice_ids = cfg.get("legacy_voice_ids")
         self.legacy_voice_ids: frozenset[str] = (
             frozenset(raw_legacy_voice_ids)
@@ -938,9 +938,10 @@ class ProjectLinter:
             )
 
         # R14: Persian TTS model support guard & ElevenLabs v3/v4 SSML trap guard
+        norm_model_id = spec.audio_config.model_id.strip().lower()
         if (
-            spec.project_meta.lang == "fa"
-            and spec.audio_config.model_id in self.unsupported_persian_models
+            spec.project_meta.lang.strip().lower() == "fa"
+            and norm_model_id in self.unsupported_persian_models
         ):
             issues.append(
                 LinterIssue(
@@ -948,11 +949,11 @@ class ProjectLinter:
                     severity="ERROR",
                     message=(
                         f"TTS model '{spec.audio_config.model_id}' does not support Persian (fa); "
-                        "use eleven_v4_turbo or eleven_v3."
+                        "use eleven_v4, eleven_v4_turbo, or eleven_v3."
                     ),
                 )
             )
-        if spec.audio_config.model_id.strip().lower().startswith(("eleven_v3", "eleven_v4")):
+        if norm_model_id.startswith(("eleven_v3", "eleven_v4")) or norm_model_id == "hybrid_v4":
             for beat_label, beat in _iter_all_beats(spec):
                 if _UNSUPPORTED_V3_V4_SSML_RE.search(beat.tts_text):
                     issues.append(

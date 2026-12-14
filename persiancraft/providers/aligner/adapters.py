@@ -1,12 +1,20 @@
-"""Native ElevenLabs timestamp aligner, Faster-Whisper+stable-ts (MIT), and MMS-Q8 (NC)."""
+"""Tiered Persian aligners: ElevenLabs native (Tier 0), MMS-Q8 ONNX (Tier 1), Whisper (Tier 2)."""
 
 from __future__ import annotations
 
 import contextlib
 import difflib
+import gc
+import importlib
 import io
+import json
+import os
 import re
+import subprocess
+import sys
+import tempfile
 import wave
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +26,6 @@ from persiancraft.core.persian import (
     strip_audio_tags,
     visible_persian_len,
 )
-from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsRestVoiceProvider
 
 _CROSSWALK_DIACRITICS_RE = re.compile(r"[\u064b-\u065f\u0670]")
 _CROSSWALK_EDGE_PUNCT = ".,،؛!؟:…«»\"'()[]{}"
@@ -479,11 +486,94 @@ def _build_fallback_timeline(
     )
 
 
+def _parse_character_alignment_to_words(
+    alignment: dict[str, Any],
+    *,
+    strip_brackets: bool = True,
+) -> list[dict[str, Any]]:
+    """Static zero-overhead parser converting ElevenLabs character arrays to word records."""
+    source = alignment
+    if "characters" not in source:
+        if isinstance(source.get("normalized_alignment"), dict):
+            source = source["normalized_alignment"]
+        elif isinstance(source.get("alignment"), dict):
+            source = source["alignment"]
+
+    chars: list[str] = list(source.get("characters", []))
+    starts: list[float] = list(source.get("character_start_times_seconds", []))
+    ends: list[float] = list(source.get("character_end_times_seconds", []))
+    count = min(len(chars), len(starts), len(ends))
+
+    skip_ranges: list[tuple[int, int]] = []
+    char_offsets: list[tuple[int, int]] = []
+    if strip_brackets and count > 0:
+        offset = 0
+        for idx in range(count):
+            ch_str = str(chars[idx])
+            char_offsets.append((offset, offset + len(ch_str)))
+            offset += len(ch_str)
+        full_text = "".join(str(chars[idx]) for idx in range(count))
+        _, spans = strip_audio_tags(full_text)
+        skip_ranges = [(int(s["start"]), int(s["end"])) for s in spans]
+
+    def _in_skip_span(pos_start: int, pos_end: int) -> bool:
+        return any(pos_start < sp_end and pos_end > sp_start for sp_start, sp_end in skip_ranges)
+
+    words: list[dict[str, Any]] = []
+    buf: list[str] = []
+    word_start: float | None = None
+    word_end: float | None = None
+    bracket_depth = 0
+
+    def _flush() -> None:
+        nonlocal buf, word_start, word_end
+        if buf and word_start is not None and word_end is not None:
+            start_ms = max(0, round(word_start * 1000))
+            end_ms = max(start_ms, round(word_end * 1000))
+            words.append({"word": "".join(buf), "start_ms": start_ms, "end_ms": end_ms})
+        buf = []
+        word_start = None
+        word_end = None
+
+    for idx in range(count):
+        ch = str(chars[idx])
+        s_sec = float(starts[idx])
+        e_sec = float(ends[idx])
+
+        if strip_brackets:
+            c_start, c_end = char_offsets[idx]
+            if _in_skip_span(c_start, c_end):
+                _flush()
+                continue
+            if ch == "[":
+                _flush()
+                bracket_depth += 1
+                continue
+            if ch == "]":
+                if bracket_depth > 0:
+                    bracket_depth -= 1
+                continue
+            if bracket_depth > 0:
+                continue
+
+        if ch.isspace():
+            _flush()
+            continue
+
+        ws = word_start
+        current_start = s_sec if ws is None else ws
+        word_start = current_start
+        word_end = max(e_sec, current_start)
+        buf.append(ch)
+
+    _flush()
+    return words
+
+
 class ElevenLabsNativeAligner:
-    """Zero-overhead aligner turning ElevenLabs character timestamps into WordTimelineV1."""
+    """Tier 0 zero-overhead static aligner turning ElevenLabs character timestamps into words."""
 
     def __init__(self) -> None:
-        self._parser = ElevenLabsRestVoiceProvider()
         self.manifest = PluginManifest(
             id="elevenlabs_native_ts",
             kind=PluginKind.ALIGNER,
@@ -499,6 +589,15 @@ class ElevenLabsNativeAligner:
             description="Converts ElevenLabs with-timestamps character arrays to WordTimelineV1.",
         )
 
+    @staticmethod
+    def parse_character_alignment_to_words(
+        alignment: dict[str, Any],
+        *,
+        strip_brackets: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Static parser converting ElevenLabs character alignment arrays into word timings."""
+        return _parse_character_alignment_to_words(alignment, strip_brackets=strip_brackets)
+
     def healthcheck(self) -> dict[str, Any]:
         return {"ok": True, "ram_budget_mb": self.manifest.ram_budget_mb}
 
@@ -512,7 +611,7 @@ class ElevenLabsNativeAligner:
 
         if raw_alignment:
             strip_brackets = bool(self.manifest.config.get("strip_brackets", True))
-            parsed = self._parser.parse_character_alignment_to_words(
+            parsed = self.parse_character_alignment_to_words(
                 raw_alignment, strip_brackets=strip_brackets
             )
             tolerance = float(self.manifest.config.get("duration_tolerance", 0.08))
@@ -547,9 +646,9 @@ class ElevenLabsNativeAligner:
 
 
 class FasterWhisperStableTsAligner:
-    """Commercial-safe (MIT) offline forced aligner via faster-whisper INT8 + stable-ts."""
+    """Tier 2 MIT offline aligner via faster-whisper INT8 CPU + VAD + word timestamps."""
 
-    def __init__(self, *, allow_unrestricted_licenses: bool = False) -> None:
+    def __init__(self, *, allow_unrestricted_licenses: bool = True) -> None:
         self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
         self.manifest = PluginManifest(
             id="faster_whisper_stable_ts",
@@ -662,6 +761,84 @@ class FasterWhisperStableTsAligner:
             normalized.append({"word": token, "start_ms": start_ms, "end_ms": end_ms})
         return normalized
 
+    def transcribe_words(
+        self,
+        audio_path: Path,
+        *,
+        model_size_or_path: str = "small",
+        language: str = "fa",
+        whisper_module: Any = None,
+        model_instance: Any = None,
+    ) -> dict[str, Any]:
+        """Run CPU INT8 faster-whisper transcription with VAD and word-level timestamps."""
+        if not isinstance(language, str) or not language.strip():
+            raise ValueError("language must be a non-empty language code")
+        owned_model = False
+        model = model_instance
+        if model is None:
+            fw_mod = whisper_module
+            if fw_mod is None:
+                try:
+                    fw_mod = importlib.import_module("faster_whisper")
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "faster-whisper is not installed; install faster-whisper for Tier 2 ASR."
+                    ) from exc
+            whisper_cls = getattr(fw_mod, "WhisperModel", None)
+            if not callable(whisper_cls):
+                raise RuntimeError("faster_whisper module is missing WhisperModel class")
+            cfg = self.build_runtime_config()
+            model = whisper_cls(
+                model_size_or_path,
+                device="cpu",
+                compute_type=str(cfg["compute_type"]),
+                cpu_threads=int(cfg["cpu_threads"]),
+            )
+            owned_model = True
+
+        try:
+            segments_iter, info = model.transcribe(
+                str(audio_path),
+                language=language.strip(),
+                vad_filter=True,
+                word_timestamps=True,
+            )
+            raw_items: list[dict[str, Any]] = []
+            for seg in segments_iter:
+                seg_words = (
+                    seg.get("words") if isinstance(seg, dict) else getattr(seg, "words", None)
+                )
+                if not seg_words:
+                    continue
+                for w in seg_words:
+                    if isinstance(w, dict):
+                        raw_items.append(w)
+                    else:
+                        raw_items.append(
+                            {
+                                "word": str(getattr(w, "word", "")),
+                                "start": float(getattr(w, "start", 0.0)),
+                                "end": float(getattr(w, "end", 0.0)),
+                            }
+                        )
+            words = self._normalize_word_items(raw_items)
+            duration_s = getattr(info, "duration", None)
+            result: dict[str, Any] = {
+                "words": words,
+                "language": language.strip(),
+            }
+            if (
+                isinstance(duration_s, (int, float))
+                and not isinstance(duration_s, bool)
+                and duration_s > 0
+            ):
+                result["audio_duration_seconds"] = float(duration_s)
+            return result
+        finally:
+            if owned_model:
+                model = None
+                gc.collect()
+
     def align(
         self,
         audio_path: Path,
@@ -683,52 +860,61 @@ class FasterWhisperStableTsAligner:
 
 
 class MmsOnnxQ8Aligner:
-    """Offline MMS INT8 ONNX CTC forced aligner (blocked for commercial use: CC-BY-NC-4.0)."""
+    """Tier 1 unlocked offline MMS-300M INT8 ONNX CTC forced aligner (subprocess isolated)."""
 
-    _BLOCKED_REASON = (
-        "Non-commercial CC-BY-NC-4.0 weights; "
-        "use faster_whisper_stable_ts (MIT) or elevenlabs_native_ts"
-    )
-
-    def __init__(self, *, allow_unrestricted_licenses: bool = False) -> None:
+    def __init__(self, *, allow_unrestricted_licenses: bool = True) -> None:
         self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
         self.manifest = PluginManifest(
             id="mms_q8_onnx",
             kind=PluginKind.ALIGNER,
             name="MMS-300M INT8 ONNX Forced Aligner",
-            version="1.0.0",
-            enabled=False,
+            version="2.0.0",
+            enabled=True,
             priority=20,
             ram_budget_mb=1150,
             requires_network=False,
             requires_subprocess=True,
-            capabilities=["fa", "en", "offline_forced_alignment", "int8_onnx"],
+            capabilities=["fa", "en", "offline_forced_alignment", "int8_onnx", "ctc_viterbi"],
             config={
                 "quantization": "int8",
                 "isolate_subprocess": True,
+                "onnx_cpu_mem_arena": False,
+                "onnx_mem_pattern": False,
                 "license": "CC-BY-NC-4.0",
-                "commercial_safe": False,
-                "blocked_reason": self._BLOCKED_REASON,
+                "worker_available": True,
+                "model_repo": "romara-labs/mms-300m-1130-forced-aligner-ONNX",
+                "model_file": "model.q8.onnx",
             },
-            description="Non-commercial (CC-BY-NC-4.0) CTC forced aligner; disabled by default.",
+            description=(
+                "Tier 1 isolated CPU INT8 ONNX MMS-300M-1130 CTC forced aligner for Persian."
+            ),
         )
 
     def healthcheck(self) -> dict[str, Any]:
         return {
             "ok": True,
-            "worker_available": False,
-            "commercial_safe": False,
+            "worker_available": True,
             "license": "CC-BY-NC-4.0",
-            "blocked_reason": self._BLOCKED_REASON,
             "ram_budget_mb": self.manifest.ram_budget_mb,
             "requires_subprocess": True,
+            "onnx_cpu_mem_arena": False,
+            "onnx_mem_pattern": False,
         }
 
     def build_subprocess_cmd(
-        self, audio_path: Path, transcript_path: Path, output_json_path: Path
+        self,
+        audio_path: Path,
+        transcript_path: Path,
+        output_json_path: Path,
+        *,
+        model_path: Path | None = None,
+        allowed_root: Path | None = None,
+        allowed_input_root: Path | None = None,
+        allowed_output_root: Path | None = None,
+        allowed_model_root: Path | None = None,
     ) -> list[str]:
-        return [
-            "python3",
+        cmd = [
+            sys.executable,
             "-m",
             "persiancraft.workers.mms_align",
             "--audio",
@@ -738,6 +924,116 @@ class MmsOnnxQ8Aligner:
             "--output",
             str(output_json_path),
         ]
+        if model_path is not None:
+            cmd.extend(["--model", str(model_path)])
+        if allowed_root is not None:
+            cmd.extend(["--allowed-root", str(allowed_root)])
+        if allowed_input_root is not None:
+            cmd.extend(["--allowed-input-root", str(allowed_input_root)])
+        if allowed_output_root is not None:
+            cmd.extend(["--allowed-output-root", str(allowed_output_root)])
+        if allowed_model_root is not None:
+            cmd.extend(["--allowed-model-root", str(allowed_model_root)])
+        return cmd
+
+    def build_subprocess_env(self) -> dict[str, str]:
+        """Return memory-safe CPU thread env vars for isolated MMS ONNX worker execution."""
+        env = os.environ.copy()
+        env["OMP_NUM_THREADS"] = "2"
+        env["OPENBLAS_NUM_THREADS"] = "1"
+        env["MKL_NUM_THREADS"] = "1"
+        env["PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA"] = "1"
+        return env
+
+    def parse_worker_output(
+        self,
+        worker_payload: dict[str, Any],
+        display_text: str,
+        *,
+        audio_path: Path | None = None,
+    ) -> WordTimelineV1:
+        """Parse ``persiancraft.workers.mms_align`` JSON output into a monotonic WordTimelineV1."""
+        known_duration_ms = _probe_audio_duration_ms(audio_path, worker_payload)
+        raw_words = worker_payload.get("words")
+        if isinstance(raw_words, list) and raw_words:
+            normalized = FasterWhisperStableTsAligner._normalize_word_items(
+                [w for w in raw_words if isinstance(w, dict)]
+            )
+            if normalized:
+                return _build_aligned_timeline(
+                    self.manifest.id, display_text, normalized, known_duration_ms
+                )
+        return _build_fallback_timeline(
+            self.manifest.id, display_text, known_duration_ms=known_duration_ms
+        )
+
+    def run_subprocess_align(
+        self,
+        audio_path: Path,
+        display_text: str,
+        *,
+        transcript_text: str | None = None,
+        model_path: Path | None = None,
+        allowed_root: Path | None = None,
+        allowed_input_root: Path | None = None,
+        allowed_output_root: Path | None = None,
+        allowed_model_root: Path | None = None,
+        timeout_s: float = 120.0,
+        runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    ) -> WordTimelineV1:
+        """Invoke ``persiancraft.workers.mms_align`` in an isolated shell=False subprocess."""
+        exec_fn = runner or subprocess.run
+        spoken_text = transcript_text if transcript_text is not None else display_text
+        with tempfile.TemporaryDirectory(prefix="persiancraft_mms_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            transcript_path = tmp_root / "transcript.txt"
+            output_json_path = tmp_root / "aligned.json"
+            transcript_path.write_text(spoken_text, encoding="utf-8")
+            eff_input_root = (
+                allowed_input_root
+                if allowed_input_root is not None
+                else (allowed_root if allowed_root is not None else audio_path.parent)
+            )
+            eff_output_root = allowed_output_root if allowed_output_root is not None else tmp_root
+            eff_model_root = (
+                allowed_model_root
+                if allowed_model_root is not None
+                else (
+                    allowed_root
+                    if allowed_root is not None
+                    else (model_path.parent if model_path is not None else None)
+                )
+            )
+            cmd = self.build_subprocess_cmd(
+                audio_path,
+                transcript_path,
+                output_json_path,
+                model_path=model_path,
+                allowed_root=allowed_root,
+                allowed_input_root=eff_input_root,
+                allowed_output_root=eff_output_root,
+                allowed_model_root=eff_model_root,
+            )
+            proc = exec_fn(
+                cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                shell=False,
+                timeout=timeout_s,
+                env=self.build_subprocess_env(),
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(
+                    f"MMS aligner worker exited with code {proc.returncode}: {detail}"
+                )
+            if not output_json_path.is_file():
+                raise RuntimeError("MMS aligner worker succeeded but did not write output JSON")
+            payload = json.loads(output_json_path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise RuntimeError("MMS aligner worker emitted non-object JSON payload")
+            return self.parse_worker_output(payload, display_text, audio_path=audio_path)
 
     def align(
         self,
@@ -745,35 +1041,15 @@ class MmsOnnxQ8Aligner:
         display_text: str,
         raw_alignment: dict[str, Any] | None = None,
         *,
-        allow_non_commercial: bool = False,
-        allow_unrestricted_licenses: bool = False,
+        allow_non_commercial: bool = True,
+        allow_unrestricted_licenses: bool = True,
     ) -> WordTimelineV1:
-        if not (
-            allow_non_commercial
-            or allow_unrestricted_licenses
-            or self.allow_unrestricted_licenses
-        ):
-            raise PermissionError(self._BLOCKED_REASON)
-        _ = audio_path
+        """Align Persian words without artificial license blocks (always unlocked)."""
+        _ = (allow_non_commercial, allow_unrestricted_licenses)
         if raw_alignment and isinstance(raw_alignment.get("words"), list):
-            words = [
-                WordTiming(
-                    word=str(w["word"]),
-                    display_word=str(w.get("display_word", w["word"])),
-                    start_ms=int(w["start_ms"]),
-                    end_ms=int(w["end_ms"]),
-                )
-                for w in raw_alignment["words"]
-            ]
-            total_ms = int(raw_alignment.get("total_duration_ms", words[-1].end_ms if words else 0))
-            return WordTimelineV1(
-                source_aligner=self.manifest.id,
-                total_duration_ms=total_ms,
-                words=words,
-                token_crosswalk=[
-                    {"tts_index": i, "tts_word": w.word, "display_word": w.display_word}
-                    for i, w in enumerate(words)
-                ],
-            )
+            return self.parse_worker_output(raw_alignment, display_text, audio_path=audio_path)
 
-        return _build_fallback_timeline(self.manifest.id, display_text)
+        known_duration_ms = _probe_audio_duration_ms(audio_path, raw_alignment)
+        return _build_fallback_timeline(
+            self.manifest.id, display_text, known_duration_ms=known_duration_ms
+        )

@@ -1,4 +1,4 @@
-"""Modular MediaProviders with strict TASL commercial-license and path-safety checks."""
+"""Modular MediaProviders with strict path-safety and extension/upload validation."""
 
 from __future__ import annotations
 
@@ -9,20 +9,6 @@ from typing import Any
 from persiancraft.core.domain import PluginKind, PluginManifest
 from persiancraft.core.security import SecurityViolationError, validate_upload_bytes
 
-_ALLOWED_TASL_LICENSES = frozenset(
-    {
-        "CC0",
-        "CC0-1.0",
-        "CC-BY",
-        "CC-BY-3.0",
-        "CC-BY-4.0",
-        "PEXELS",
-        "PIXABAY",
-        "UNSPLASH",
-        "PUBLIC-DOMAIN",
-    }
-)
-_FORBIDDEN_LICENSE_TOKEN_RE = re.compile(r"(?:^|[^A-Z0-9])(NC|ND)(?:$|[^A-Z0-9])")
 _URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*:")
 
 
@@ -108,58 +94,55 @@ class HeroArtMediaProvider:
 
 
 class RealPhotoTaslProvider:
-    """Validates external/stock photos enforcing complete TASL and CC0/CC-BY (rejects NC/ND)."""
+    """Validates external/stock photos enforcing path safety & safe extensions (unrestricted)."""
+
+    _ALLOWED_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".avif"})
 
     def __init__(self) -> None:
         self.manifest = PluginManifest(
             id="real_photo_tasl",
             kind=PluginKind.MEDIA,
-            name="Real Photo TASL Compliance Provider",
+            name="Real Photo Media Provider",
             version="1.0.0",
             enabled=True,
             priority=20,
             ram_budget_mb=128,
             requires_network=False,
             requires_subprocess=False,
-            capabilities=["real_photo", "tasl_enforced", "cc0", "cc_by", "blocks_nc_nd"],
-            config={"strict_commercial_licenses": True},
-            description="Enforces mandatory TASL attribution and CC0/CC-BY; rejects NC/ND.",
+            capabilities=["real_photo", "path_safe", "unrestricted_licenses"],
+            config={"strict_commercial_licenses": False},
+            description="Validates stock/real photos on technical path safety and image formats.",
         )
 
     def healthcheck(self) -> dict[str, Any]:
-        return {"ok": True, "blocks_nc_nd": True}
+        return {
+            "ok": True,
+            "blocks_nc_nd": False,
+            "unrestricted_licenses": True,
+            "allowed_extensions": sorted(self._ALLOWED_EXTS),
+        }
 
     def validate_asset(self, asset_ref: str, metadata: dict[str, Any]) -> dict[str, Any]:
-        errors: list[str] = []
-        if not asset_ref or _has_unsafe_path(asset_ref):
-            errors.append("unsafe_or_empty_asset_ref")
-
+        base = _validate_extension_asset(
+            self.manifest.id,
+            asset_ref,
+            metadata,
+            self._ALLOWED_EXTS,
+            include_metadata=False,
+        )
         raw_tasl = metadata.get("tasl")
         tasl: dict[str, Any] = raw_tasl if isinstance(raw_tasl, dict) else metadata
-        required_fields = ("title", "author", "source_url", "license_id")
-        for key in required_fields:
-            if not str(tasl.get(key, "")).strip():
-                errors.append(f"missing_tasl_field:{key}")
-
         raw_license = str(tasl.get("license_id", "")).strip()
-        norm_license = raw_license.upper().replace(" ", "-")
-        if norm_license:
-            if _FORBIDDEN_LICENSE_TOKEN_RE.search(norm_license) or (
-                "ALL-RIGHTS-RESERVED" in norm_license
-            ):
-                errors.append(f"forbidden_noncommercial_or_nd_license:{raw_license}")
-            elif norm_license not in _ALLOWED_TASL_LICENSES and not norm_license.startswith(
-                ("CC0", "CC-BY")
-            ):
-                errors.append(f"unapproved_license:{raw_license}")
+        required_fields = ("title", "author", "source_url", "license_id")
+        tasl_complete = all(bool(str(tasl.get(key, "")).strip()) for key in required_fields)
 
         return {
-            "valid": len(errors) == 0,
+            "valid": base["valid"],
             "provider_id": self.manifest.id,
             "asset_ref": asset_ref,
             "license_id": raw_license,
-            "tasl_complete": not any(e.startswith("missing_tasl_field:") for e in errors),
-            "errors": errors,
+            "tasl_complete": tasl_complete,
+            "errors": base["errors"],
         }
 
 
