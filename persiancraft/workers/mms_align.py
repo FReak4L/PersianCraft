@@ -16,6 +16,7 @@ Verified contract for ``romara-labs/mms-300m-1130-forced-aligner-ONNX`` (``model
 from __future__ import annotations
 
 import argparse
+import bisect
 import ctypes
 import gc
 import importlib
@@ -29,7 +30,7 @@ import subprocess
 import sys
 import uuid
 import wave
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -710,10 +711,11 @@ def ctc_viterbi_align(
     audio_duration_ms: int,
     vocab: dict[str, int] | None = None,
     blank_id: int = MMS_BLANK_ID,
+    star_token_id: int | None = None,
     uroman_module: Any = None,
     max_dp_cells: int = MAX_CTC_DP_CELLS,
 ) -> list[dict[str, Any]]:
-    """Run log-softmax + memory-bounded Viterbi CTC forced alignment back to original words."""
+    """Run log-softmax + 2-bit diagonal-banded Viterbi CTC forced alignment back to words."""
     if isinstance(max_dp_cells, bool) or not isinstance(max_dp_cells, int) or max_dp_cells < 1:
         raise MmsAlignValidationError(
             f"max_dp_cells must be a positive integer, got {max_dp_cells!r}"
@@ -734,6 +736,16 @@ def ctc_viterbi_align(
         raise MmsAlignValidationError(
             f"blank_id={blank_id} out of bounds for vocab_size={vocab_size}"
         )
+    if star_token_id is not None and (
+        isinstance(star_token_id, bool)
+        or not isinstance(star_token_id, int)
+        or star_token_id == blank_id
+        or star_token_id < 0
+    ):
+        raise MmsAlignValidationError(
+            "star_token_id must be a non-negative int distinct from blank_id, "
+            f"got {star_token_id!r}"
+        )
 
     if romanized_words is not None:
         if len(romanized_words) != len(clean_words):
@@ -750,19 +762,27 @@ def ctc_viterbi_align(
 
     tokens: list[int] = []
     word_spans: list[tuple[int, int]] = []
-    for rom in rom_list:
+    for raw_word, rom in zip(clean_words, rom_list, strict=True):
         tok_start = len(tokens)
-        for ch in rom:
-            tid = vocab_map.get(ch, unk_id)
-            if 0 <= tid < vocab_size and tid != blank_id:
-                tokens.append(tid)
-        if len(tokens) == tok_start:
-            fallback_tid = unk_id if (0 <= unk_id < vocab_size and unk_id != blank_id) else 1
-            tokens.append(min(fallback_tid, vocab_size - 1))
+        if star_token_id is not None and raw_word.strip() in {"*", "<star>"}:
+            tokens.append(star_token_id)
+        else:
+            for ch in rom:
+                if star_token_id is not None and ch == "*":
+                    tokens.append(star_token_id)
+                    continue
+                tid = vocab_map.get(ch, unk_id)
+                if 0 <= tid < vocab_size and tid != blank_id:
+                    tokens.append(tid)
+            if len(tokens) == tok_start:
+                fallback_tid = unk_id if (0 <= unk_id < vocab_size and unk_id != blank_id) else 1
+                tokens.append(min(fallback_tid, vocab_size - 1))
         word_spans.append((tok_start, len(tokens)))
 
     num_tokens = len(tokens)
-    if num_frames < num_tokens or num_tokens == 0:
+    adjacent_repeats = sum(1 for i in range(1, num_tokens) if tokens[i] == tokens[i - 1])
+    min_frames_needed = num_tokens + adjacent_repeats
+    if num_frames < min_frames_needed or num_tokens == 0:
         return _proportional_fallback_words(clean_words, rom_list, duration_ms)
 
     # Expanded CTC state sequence: [blank, t_0, blank, t_1, ..., t_{L-1}, blank]
@@ -778,21 +798,31 @@ def ctc_viterbi_align(
     for k, tid in enumerate(tokens):
         states[2 * k + 1] = tid
 
-    # Two-row O(S) Viterbi DP + single flat bytearray(T*S) delta traceback (no per-frame lists).
+    # Two-row O(S) diagonal-banded Viterbi DP + 2-bit packed backpointer (4x smaller RAM).
     neg_inf = float("-inf")
     prev_dp: list[float] = [neg_inf] * num_states
-    backptr = bytearray(total_cells)
+    backptr = bytearray((total_cells + 3) >> 2)
+
+    def _emit_lp(frame_lp: list[float], state_id: int) -> float:
+        if star_token_id is not None and state_id == star_token_id:
+            # Wildcard <star> absorbs untranscribed noise/interjections with neutral 0.0 log-prob.
+            return 0.0
+        return frame_lp[state_id]
 
     lp0 = _log_softmax_row(frames[0])
-    prev_dp[0] = lp0[states[0]]
+    prev_dp[0] = _emit_lp(lp0, states[0])
     if num_states > 1:
-        prev_dp[1] = lp0[states[1]]
+        prev_dp[1] = _emit_lp(lp0, states[1])
 
     for t in range(1, num_frames):
         cur_dp: list[float] = [neg_inf] * num_states
         row_off = t * num_states
         frame_lp = _log_softmax_row(frames[t])
-        for s in range(num_states):
+        # Diagonal reachability bounds (ctc-forced-aligner forced_align_impl.cpp).
+        rem = num_frames - 1 - t
+        s_lo = max(0, num_states - 2 - 2 * rem)
+        s_hi = min(num_states, 2 * t + 2)
+        for s in range(s_lo, s_hi):
             best_score = prev_dp[s]
             best_delta = 0
             if s >= 1 and prev_dp[s - 1] > best_score:
@@ -807,8 +837,10 @@ def ctc_viterbi_align(
                 best_score = prev_dp[s - 2]
                 best_delta = 2
             if best_score > neg_inf:
-                cur_dp[s] = best_score + frame_lp[states[s]]
-                backptr[row_off + s] = best_delta
+                cur_dp[s] = best_score + _emit_lp(frame_lp, states[s])
+                if best_delta:
+                    cell = row_off + s
+                    backptr[cell >> 2] |= best_delta << ((cell & 3) << 1)
         prev_dp = cur_dp
 
     end_last = prev_dp[num_states - 1]
@@ -825,7 +857,10 @@ def ctc_viterbi_align(
     path: list[int] = [0] * num_frames
     for t in range(num_frames - 1, -1, -1):
         path[t] = cur_s
-        cur_s -= backptr[t * num_states + cur_s]
+        if t > 0:
+            cell = t * num_states + cur_s
+            delta = (backptr[cell >> 2] >> ((cell & 3) << 1)) & 3
+            cur_s -= delta
 
     tok_first: list[int | None] = [None] * num_tokens
     tok_last: list[int | None] = [None] * num_tokens
@@ -858,6 +893,158 @@ def ctc_viterbi_align(
         aligned.append({"word": word, "start_ms": start_ms, "end_ms": end_ms})
 
     return aligned
+
+
+def fix_monotonic_timestamps_lis(timestamps_ms: Sequence[int]) -> list[int]:
+    """Repair out-of-order timestamps via Longest Non-Decreasing Subsequence (Qwen3-ASR).
+
+    Keeps the maximal non-decreasing backbone and linearly interpolates dropped outliers
+    between their surviving neighbors so forced-alignment jitter never yields inversions.
+    """
+    ts = [int(v) for v in timestamps_ms]
+    n = len(ts)
+    if n <= 1:
+        return ts
+    tails: list[int] = []
+    tails_idx: list[int] = []
+    parent = [-1] * n
+    for i, val in enumerate(ts):
+        pos = bisect.bisect_right(tails, val)
+        if pos == len(tails):
+            tails.append(val)
+            tails_idx.append(i)
+        else:
+            tails[pos] = val
+            tails_idx[pos] = i
+        if pos > 0:
+            parent[i] = tails_idx[pos - 1]
+    keep = [False] * n
+    cur = tails_idx[-1]
+    while cur != -1:
+        keep[cur] = True
+        cur = parent[cur]
+    out = list(ts)
+    i = 0
+    while i < n:
+        if keep[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and not keep[j]:
+            j += 1
+        left = out[i - 1] if i > 0 else out[j]
+        right = out[j] if j < n else out[i - 1]
+        span = j - i + 1
+        for k in range(i, j):
+            out[k] = round(left + (right - left) * (k - i + 1) / span)
+        i = j
+    return out
+
+
+def fix_word_timeline_monotonic(
+    words: Sequence[Mapping[str, Any]],
+    *,
+    audio_duration_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Apply LIS monotonicity repair across flattened ``[start_ms, end_ms]`` word pairs."""
+    if not words:
+        return []
+    flat: list[int] = []
+    for item in words:
+        flat.append(max(0, int(item.get("start_ms", 0))))
+        flat.append(max(0, int(item.get("end_ms", 0))))
+    repaired = fix_monotonic_timestamps_lis(flat)
+    cap = None if audio_duration_ms is None else max(0, int(audio_duration_ms))
+    out: list[dict[str, Any]] = []
+    for idx, item in enumerate(words):
+        s_ms = max(0, repaired[2 * idx])
+        e_ms = max(s_ms, repaired[2 * idx + 1])
+        if cap is not None:
+            s_ms = min(cap, s_ms)
+            e_ms = min(cap, max(s_ms, e_ms))
+        updated = dict(item)
+        updated["start_ms"] = s_ms
+        updated["end_ms"] = e_ms
+        out.append(updated)
+    return out
+
+
+def evaluate_alignment_sentinel(
+    words: Sequence[Mapping[str, Any] | tuple[int, int]],
+    *,
+    audio_duration_ms: int,
+    max_zero_dur_ratio: float = 0.15,
+    min_coverage_ratio: float = 0.15,
+    max_word_duration_ms: int = 12000,
+    max_pileup_ratio: float = 0.25,
+    edge_clamp_ratio: float = 0.5,
+) -> dict[str, Any]:
+    """Zero-dependency CrispASR align_sentinel.h collapse diagnostic (7 failure detectors)."""
+    total_ms = max(0, int(audio_duration_ms))
+    spans: list[tuple[int, int]] = []
+    for item in words:
+        if isinstance(item, Mapping):
+            spans.append((int(item.get("start_ms", 0)), int(item.get("end_ms", 0))))
+        else:
+            spans.append((int(item[0]), int(item[1])))
+
+    flags: list[str] = []
+    n = len(spans)
+    if n == 0:
+        return {
+            "ok": False,
+            "flags": ["empty_alignment"],
+            "metrics": {"word_count": 0, "coverage_ratio": 0.0, "zero_dur_count": 0},
+        }
+
+    # 1. Zero/negative duration collapse
+    zero_dur = sum(1 for s, e in spans if e <= s)
+    if zero_dur / n > max_zero_dur_ratio:
+        flags.append(f"zero_dur_collapse:{zero_dur}/{n}")
+
+    # 2. Coverage collapse
+    covered_ms = sum(max(0, e - s) for s, e in spans)
+    coverage_ratio = (covered_ms / total_ms) if total_ms > 0 else 1.0
+    if total_ms > 0 and coverage_ratio < min_coverage_ratio:
+        flags.append(f"coverage_collapse:{covered_ms}/{total_ms}")
+
+    # 3. Non-monotonic starts
+    if any(spans[i][0] < spans[i - 1][0] for i in range(1, n)):
+        flags.append("non_monotonic_start")
+
+    # 4. Single-frame / identical-timestamp pileup
+    start_counts: dict[int, int] = {}
+    for s, _ in spans:
+        start_counts[s] = start_counts.get(s, 0) + 1
+    max_pileup = max(start_counts.values())
+    if n >= 4 and (max_pileup / n) > max_pileup_ratio:
+        flags.append(f"single_frame_pileup:{max_pileup}/{n}")
+
+    # 5. Edge-clamp collapse (words jammed into first/last 5% of audio)
+    if total_ms > 0 and n >= 4:
+        edge_band = max(40, round(total_ms * 0.05))
+        at_start = sum(1 for _, e in spans if e <= edge_band)
+        at_end = sum(1 for s, _ in spans if s >= total_ms - edge_band)
+        if (at_start / n) >= edge_clamp_ratio or (at_end / n) >= edge_clamp_ratio:
+            flags.append(f"edge_clamp_collapse:start={at_start},end={at_end}/{n}")
+
+    # 6. Extreme single-word duration outlier
+    max_dur = max(max(0, e - s) for s, e in spans)
+    if max_dur > max_word_duration_ms:
+        flags.append(f"extreme_duration_outlier:{max_dur}ms>{max_word_duration_ms}ms")
+
+    return {
+        "ok": len(flags) == 0,
+        "flags": flags,
+        "metrics": {
+            "word_count": n,
+            "zero_dur_count": zero_dur,
+            "covered_ms": covered_ms,
+            "coverage_ratio": round(coverage_ratio, 4),
+            "max_word_duration_ms": max_dur,
+            "max_start_pileup": max_pileup,
+        },
+    }
 
 
 def build_mms_session_options(ort_module: Any, *, cpu_threads: int = 2) -> Any:

@@ -232,6 +232,115 @@ export function resolveAllowlistedComicAssetUrl(rawRef, allowedAssetKeys) {
 }
 
 /**
+ * Extract normalized `[x0, y0, x1, y1]` box from panel `bbox` or `rect`, or `null` if absent.
+ * @param {object} panel
+ * @returns {{ x0: number, y0: number, x1: number, y1: number } | null}
+ */
+function extractPanelBox(panel) {
+  const raw = panel && typeof panel === "object" ? (panel.bbox ?? panel.rect) : null;
+  if (!raw) {
+    return null;
+  }
+  if (Array.isArray(raw) && raw.length >= 4) {
+    const [x, y, w, h] = raw.map(Number);
+    if ([x, y, w, h].every(Number.isFinite) && w > 0 && h > 0) {
+      return { x0: x, y0: y, x1: x + w, y1: y + h };
+    }
+    return null;
+  }
+  if (typeof raw === "object") {
+    const x0 = Number(raw.x0 ?? raw.x ?? raw.left);
+    const y0 = Number(raw.y0 ?? raw.y ?? raw.top);
+    const x1 = Number(raw.x1 ?? raw.right ?? (Number.isFinite(raw.w ?? raw.width) ? x0 + Number(raw.w ?? raw.width) : NaN));
+    const y1 = Number(raw.y1 ?? raw.bottom ?? (Number.isFinite(raw.h ?? raw.height) ? y0 + Number(raw.h ?? raw.height) : NaN));
+    if ([x0, y0, x1, y1].every(Number.isFinite) && x1 > x0 && y1 > y0) {
+      return { x0, y0, x1, y1 };
+    }
+  }
+  return null;
+}
+
+/**
+ * Recursive XY-cut RTL comic panel reading-order estimator (manga109/panel-order-estimator).
+ * Orders horizontal rows top-to-bottom and vertical columns right-to-left for Persian/RTL comics.
+ * Panels without `bbox`/`rect` coordinates preserve their original order untouched.
+ *
+ * @template T
+ * @param {T[]} panels
+ * @returns {T[]}
+ */
+export function orderComicPanelsRtl(panels) {
+  if (!Array.isArray(panels) || panels.length <= 1) {
+    return Array.isArray(panels) ? [...panels] : [];
+  }
+  const items = panels.map((panel, idx) => ({ panel, idx, box: extractPanelBox(panel) }));
+  if (items.some((item) => item.box === null)) {
+    return [...panels];
+  }
+
+  const tol = 2;
+
+  /** @param {typeof items} group @returns {typeof items} */
+  function xyCut(group) {
+    if (group.length <= 1) {
+      return group;
+    }
+
+    // 1. Try horizontal gutter cuts (top-to-bottom row bands)
+    const byTop = [...group].sort((a, b) => a.box.y0 - b.box.y0 || b.box.x1 - a.box.x1);
+    let maxY1 = byTop[0].box.y1;
+    const hBands = [];
+    let bandStart = 0;
+    for (let i = 1; i < byTop.length; i += 1) {
+      if (byTop[i].box.y0 >= maxY1 - tol) {
+        hBands.push(byTop.slice(bandStart, i));
+        bandStart = i;
+        maxY1 = byTop[i].box.y1;
+      } else {
+        maxY1 = Math.max(maxY1, byTop[i].box.y1);
+      }
+    }
+    hBands.push(byTop.slice(bandStart));
+    if (hBands.length > 1) {
+      return hBands.flatMap((band) => xyCut(band));
+    }
+
+    // 2. Try vertical gutter cuts (right-to-left columns for Persian/RTL comics)
+    const byRightDesc = [...group].sort((a, b) => b.box.x1 - a.box.x1 || a.box.y0 - b.box.y0);
+    let minX0 = byRightDesc[0].box.x0;
+    const vCols = [];
+    let colStart = 0;
+    for (let i = 1; i < byRightDesc.length; i += 1) {
+      if (byRightDesc[i].box.x1 <= minX0 + tol) {
+        vCols.push(byRightDesc.slice(colStart, i));
+        colStart = i;
+        minX0 = byRightDesc[i].box.x0;
+      } else {
+        minX0 = Math.min(minX0, byRightDesc[i].box.x0);
+      }
+    }
+    vCols.push(byRightDesc.slice(colStart));
+    if (vCols.length > 1) {
+      return vCols.flatMap((col) => xyCut(col));
+    }
+
+    // 3. Fallback for overlapping inset panels: top-to-bottom, then right-to-left
+    return [...group].sort((a, b) => {
+      const cyA = 0.5 * (a.box.y0 + a.box.y1);
+      const cyB = 0.5 * (b.box.y0 + b.box.y1);
+      if (Math.abs(cyA - cyB) > tol) {
+        return cyA - cyB;
+      }
+      const cxA = 0.5 * (a.box.x0 + a.box.x1);
+      const cxB = 0.5 * (b.box.x0 + b.box.x1);
+      return cxB - cxA || a.idx - b.idx;
+    });
+  }
+
+  return xyCut(items).map((item) => item.panel);
+}
+
+/**
  * Normalize comic panel descriptors from `props.panels` or synthesize 2 dramatic default panels.
  * @param {object} props
  */
@@ -242,7 +351,9 @@ function resolvePanels(props) {
   const defaultSfx = String(props.sfx_text || "").trim();
 
   if (Array.isArray(props.panels) && props.panels.length > 0) {
-    return props.panels.slice(0, MAX_PANELS).map((raw, idx) => {
+    const rawSlice = props.panels.slice(0, MAX_PANELS);
+    const orderedRaw = props.auto_order_rtl !== false ? orderComicPanelsRtl(rawSlice) : rawSlice;
+    return orderedRaw.map((raw, idx) => {
       const p = raw && typeof raw === "object" ? raw : {};
       return {
         image_url: typeof p.image_url === "string" ? p.image_url : "",
