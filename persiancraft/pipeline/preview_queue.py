@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import errno
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ import stat
 import tempfile
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -34,9 +35,11 @@ from persiancraft.core.container import (
 )
 from persiancraft.core.domain import (
     AspectRatio,
+    PluginKind,
     ProjectSpecV1,
     validate_stored_project_json,
 )
+from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernorError
 from persiancraft.core.security import redact_secrets, redact_value
 from persiancraft.pipeline.runner import ModularPipelineRunner, PipelineExecutionError
 from persiancraft.providers.render.cdp_ffmpeg import compute_beat_midpoint_timestamps
@@ -101,24 +104,27 @@ class PreviewQueueSecurityError(PreviewQueueError):
         super().__init__(message, status_code=status_code, code=code, details=details)
 
 
-def validate_job_id(job_id: Any) -> str:
-    """Validate preview queue job_id against strict ``^[A-Za-z0-9_-]{8,64}$``."""
-    if not isinstance(job_id, str) or not JOB_ID_RE.fullmatch(job_id):
-        raise PreviewQueueSecurityError(
-            "Invalid preview queue job_id; expected 8-64 ASCII [A-Za-z0-9_-] characters.",
-            code="invalid_job_id",
-        )
-    return job_id
+def _require_regex_id(
+    value: Any,
+    pattern: re.Pattern[str],
+    *,
+    code: str,
+    message: str,
+) -> str:
+    if not isinstance(value, str) or not pattern.fullmatch(value):
+        raise PreviewQueueSecurityError(message, code=code)
+    return value
 
 
-def validate_project_id(project_id: Any) -> str:
-    """Validate project_id against strict ``^[A-Za-z0-9_-]{1,64}$``."""
-    if not isinstance(project_id, str) or not PROJECT_ID_RE.fullmatch(project_id):
-        raise PreviewQueueSecurityError(
-            "Invalid project_id for preview queue request.",
-            code="invalid_project_id",
-        )
-    return project_id
+def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(*args, **kwargs)
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+        return fn(*args, **kwargs)
+    filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+    return fn(*args, **filtered)
 
 
 def _safe_child(base: Path, name: str) -> Path:
@@ -719,14 +725,6 @@ def purge_stale_files(
     return counts
 
 
-def _make_worker_local_container(container: StudioContainer) -> StudioContainer:
-    """Create a shallow container copy with ``split_render_worker=False`` without mutating input."""
-    if not container.settings.split_render_worker:
-        return container
-    local_settings = container.settings.model_copy(update={"split_render_worker": False})
-    return container.with_settings(local_settings)
-
-
 class FileQueuePreviewDispatcher:
     """Atomic file-queue dispatcher for ``ModularPipelineRunner``'s ``preview_dispatcher`` seam."""
 
@@ -770,9 +768,23 @@ class FileQueuePreviewDispatcher:
                 status_code=400,
                 code="invalid_preview_options",
             )
-        project_id = validate_project_id(bundle_payload.get("project_id"))
+        project_id = _require_regex_id(
+            bundle_payload.get("project_id"),
+            PROJECT_ID_RE,
+            code="invalid_project_id",
+            message="Invalid project_id for preview queue request.",
+        )
         resolved_job_id = (
-            validate_job_id(job_id) if job_id is not None else f"pq_{uuid.uuid4().hex[:20]}"
+            _require_regex_id(
+                job_id,
+                JOB_ID_RE,
+                code="invalid_job_id",
+                message=(
+                    "Invalid preview queue job_id; expected 8-64 ASCII [A-Za-z0-9_-] characters."
+                ),
+            )
+            if job_id is not None
+            else f"pq_{uuid.uuid4().hex[:20]}"
         )
         attempt_id = secrets.token_hex(12)
         kind = "contact_sheet" if contact_sheet is not None else "frame"
@@ -821,11 +833,6 @@ class FileQueuePreviewDispatcher:
             "params": {
                 "preview_frames": list(preview_frames) if preview_frames is not None else None,
                 "contact_sheet": serialized_sheet,
-                "planned_timestamps_ms": (
-                    plan_contact_sheet_timestamps(bundle_payload, serialized_sheet)
-                    if serialized_sheet is not None
-                    else None
-                ),
                 "frame_format": frame_format,
                 "jpeg_quality": int(jpeg_quality),
                 "aspect_ratio": aspect_ratio,
@@ -982,7 +989,14 @@ class PreviewQueueWorker:
             if queue_dir is not None
             else (container.settings.resolved_data_dir() / "preview_queue")
         )
-        self._local_container = _make_worker_local_container(container)
+        self._local_container = (
+            container.with_settings(
+                container.settings.model_copy(update={"split_render_worker": False})
+            )
+            if container.settings.split_render_worker
+            else container
+        )
+        self._uses_default_runner = runner is None
         self._runner = runner or ModularPipelineRunner(self._local_container)
         roots = allowed_output_roots or (container.settings.resolved_data_dir(),)
         self._allowed_output_roots: tuple[Path, ...] = tuple(Path(r) for r in roots)
@@ -1036,7 +1050,12 @@ class PreviewQueueWorker:
         claimed_job_id: str,
         req_data: dict[str, Any],
     ) -> tuple[dict[str, Any], str | None]:
-        payload_job_id = validate_job_id(req_data.get("job_id"))
+        payload_job_id = _require_regex_id(
+            req_data.get("job_id"),
+            JOB_ID_RE,
+            code="invalid_job_id",
+            message="Invalid preview queue job_id; expected 8-64 ASCII [A-Za-z0-9_-] characters.",
+        )
         if payload_job_id != claimed_job_id:
             raise PreviewQueueSecurityError(
                 "Preview request job_id does not match queue filename.",
@@ -1049,7 +1068,12 @@ class PreviewQueueWorker:
                 status_code=400,
                 code="invalid_preview_options",
             )
-        project_id = validate_project_id(req_data.get("project_id"))
+        project_id = _require_regex_id(
+            req_data.get("project_id"),
+            PROJECT_ID_RE,
+            code="invalid_project_id",
+            message="Invalid project_id for preview queue request.",
+        )
 
         raw_params = req_data.get("params")
         if not isinstance(raw_params, dict):
@@ -1154,6 +1178,46 @@ class PreviewQueueWorker:
                     },
                 )
 
+        # Reuse the pre-built preview_bundle.json written by the API dispatcher so split-preview
+        # never compiles the composition graph and builds the render bundle twice.
+        raw_bundle_path = req_data.get("bundle_path")
+        if (
+            self._uses_default_runner
+            and isinstance(raw_bundle_path, str)
+            and raw_bundle_path.strip()
+        ):
+            validated_bundle_path = _validate_contained_path(
+                raw_bundle_path, self._allowed_output_roots
+            )
+            if validated_bundle_path.is_file():
+                prebuilt_bundle = await asyncio.to_thread(
+                    _read_json_nofollow, validated_bundle_path
+                )
+                bundle_digest = compute_bundle_revision_digest(prebuilt_bundle)
+                raw_canvas = prebuilt_bundle.get("canvas")
+                canvas_obj: dict[str, Any] = raw_canvas if isinstance(raw_canvas, dict) else {}
+                bundle_ar = canvas_obj.get("aspect_ratio")
+                digest_ok = current_spec_digest is None or (
+                    bundle_digest is not None and bundle_digest == current_spec_digest
+                )
+                ar_ok = aspect_ratio is None or (
+                    bundle_ar is not None and bundle_ar == aspect_ratio
+                )
+                if prebuilt_bundle.get("project_id") == project_id and digest_ok and ar_ok:
+                    result = await self._execute_prebuilt_bundle(
+                        project_id,
+                        prebuilt_bundle,
+                        bundle_path=validated_bundle_path,
+                        preview_frames=preview_frames,
+                        contact_sheet=contact_sheet,
+                        aspect_ratio=aspect_ratio,
+                        output_path=validated_output,
+                        frame_format=frame_format,
+                        jpeg_quality=raw_quality,
+                        timeout_seconds=timeout_seconds,
+                    )
+                    return result, current_spec_digest
+
         result = await self._runner.generate_preview_frames(
             project_id,
             preview_frames=preview_frames,
@@ -1165,6 +1229,109 @@ class PreviewQueueWorker:
             timeout_seconds=timeout_seconds,
         )
         return result, current_spec_digest
+
+    async def _execute_prebuilt_bundle(
+        self,
+        project_id: str,
+        bundle_payload: dict[str, Any],
+        *,
+        bundle_path: Path,
+        preview_frames: Sequence[int] | None,
+        contact_sheet: str | tuple[int, int] | None,
+        aspect_ratio: AspectRatio | None,
+        output_path: Path | None,
+        frame_format: str,
+        jpeg_quality: int,
+        timeout_seconds: float,
+    ) -> dict[str, Any]:
+        """Render a pre-built preview bundle directly under ResourceGovernor without rebuilding."""
+        render_plugin: Any = self._local_container.registry.resolve(PluginKind.RENDER)
+        exec_preview_fn = getattr(render_plugin, "execute_preview_frames", None)
+        if not callable(exec_preview_fn):
+            raise PipelineExecutionError(
+                f"Active render plugin '{render_plugin.manifest.id}' does not expose "
+                "execute_preview_frames()",
+                status_code=400,
+                code="preview_render_unavailable",
+            )
+
+        if output_path is None:
+            default_ext = ".png" if frame_format == "png" else ".jpg"
+            default_name = (
+                f"contact_sheet{default_ext}"
+                if contact_sheet is not None
+                else f"preview{default_ext}"
+            )
+            target_output = bundle_path.parent / default_name
+        else:
+            target_output = output_path
+
+        try:
+            async with self._local_container.governor.acquire_heavy_lock("preview_render"):
+                preview_res = await asyncio.to_thread(
+                    _call_with_supported_kwargs,
+                    exec_preview_fn,
+                    bundle_payload,
+                    target_output,
+                    preview_frames=preview_frames,
+                    contact_sheet=contact_sheet,
+                    bundle_path=bundle_path,
+                    assets_root=self._local_container.settings.resolved_assets_dir(),
+                    frame_format=frame_format,
+                    jpeg_quality=jpeg_quality,
+                    timeout_seconds=timeout_seconds,
+                )
+        except InsufficientResourcesError as exc:
+            raise PipelineExecutionError(
+                str(exc),
+                status_code=503,
+                code="insufficient_resources",
+            ) from exc
+        except ResourceGovernorError as exc:
+            raise PipelineExecutionError(
+                str(exc),
+                status_code=503,
+                code="resource_admission_denied",
+            ) from exc
+        except ValueError as exc:
+            raise PipelineExecutionError(
+                f"Invalid preview render options: {exc}",
+                status_code=400,
+                code="invalid_preview_options",
+            ) from exc
+        except RuntimeError as exc:
+            raise PipelineExecutionError(
+                f"Preview frame rendering failed: {exc}",
+                status_code=422,
+                code="preview_render_failed",
+            ) from exc
+
+        res_dict = preview_res if isinstance(preview_res, dict) else {}
+        images = [str(p) for p in (res_dict.get("images") or [])]
+        resolved_contact_sheet_path = None
+        if contact_sheet is not None:
+            raw_sheet_path = res_dict.get("contact_sheet_path") or res_dict.get("output_path")
+            if isinstance(raw_sheet_path, str) and raw_sheet_path.strip():
+                resolved_contact_sheet_path = raw_sheet_path
+            elif images:
+                resolved_contact_sheet_path = images[-1]
+
+        raw_canvas_out = bundle_payload.get("canvas")
+        canvas_obj: dict[str, Any] = raw_canvas_out if isinstance(raw_canvas_out, dict) else {}
+        return redact_value(
+            {
+                "ok": True,
+                "mode": "rendered",
+                "project_id": project_id,
+                "aspect_ratio": aspect_ratio or canvas_obj.get("aspect_ratio"),
+                "width": canvas_obj.get("width"),
+                "height": canvas_obj.get("height"),
+                "images": images,
+                "contact_sheet_path": resolved_contact_sheet_path,
+                "elapsed_ms": res_dict.get("elapsed_ms"),
+                "credits_spent": 0,
+            }
+        )
 
     @staticmethod
     def _exception_to_error_payload(exc: Exception) -> dict[str, Any]:

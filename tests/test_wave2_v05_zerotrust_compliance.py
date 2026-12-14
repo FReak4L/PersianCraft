@@ -39,9 +39,10 @@ from persiancraft.core.security import (
 )
 from persiancraft.core.settings import Settings
 from persiancraft.providers.export.adapters import MultiPlatformExportProvider
-from persiancraft.providers.render.cdp_ffmpeg import (
-    Chrome158CdpFfmpegBackend,
-    _infer_audio_demuxer,
+from persiancraft.providers.render.cdp_ffmpeg import Chrome158CdpFfmpegBackend
+from persiancraft.providers.render.ffmpeg_spec import (
+    build_chrome_sandbox_flags,
+    infer_audio_demuxer,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -293,7 +294,7 @@ async def test_ssrf_safe_fetch_dns_pinning_ipv4_ipv6_rebinding_redirects_and_siz
     ],
 )
 def test_infer_audio_demuxer_mappings(filename: str, expected_demuxer: str | None) -> None:
-    assert _infer_audio_demuxer(Path(filename)) == expected_demuxer
+    assert infer_audio_demuxer(Path(filename)) == expected_demuxer
 
 
 def test_cdp_ffmpeg_protocol_whitelist_explicit_demuxer_and_no_disable_sandbox(
@@ -336,7 +337,7 @@ def test_cdp_ffmpeg_protocol_whitelist_explicit_demuxer_and_no_disable_sandbox(
     assert splice[f_concat + 1] == "concat"
 
     # Chrome sandbox flags NEVER emit --no-sandbox
-    chrome_flags = backend.build_chrome_sandbox_flags(render_port=18900)
+    chrome_flags = build_chrome_sandbox_flags(render_port=18900)
     assert "--no-sandbox" not in chrome_flags
 
     # Live FFmpeg sanity check: confirm real ffmpeg accepts -protocol_whitelist file,pipe + -f wav

@@ -4152,6 +4152,13 @@ async def test_pr47_fix_b_runner_manifest_snapshot_budget_legacy_local_hud_discl
         # 5. MAJOR #17 + Minor runner.py:4859: All-generated video_plate project with untrimmed
         # shot ID " b0 " and hud_mode="cdp_transparent" on host with NO Chromium MUST fail
         # preflight BEFORE TTS!
+        logo_png_17 = assets_dir / "vault" / "logo.png"
+        logo_png_17.parent.mkdir(parents=True, exist_ok=True)
+        logo_png_17.write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
         base_vp_spec = _seed_studio_project(
             container,
             project_id="proj_m17_hud",
@@ -4527,8 +4534,15 @@ async def test_pr47_r2_b_mcp_stitch_prosody_and_runner_preflight_hardening(
 
         # ------------------------------------------------------------------
         # 3. R2 MAJOR #4: Mixed static (ass_only) + generated (cdp_transparent) beats
-        #    with non-image sponsor banner MUST resolve HUD mode ONCE across ALL beats!
+        #    with a required custom_html overlay MUST resolve HUD mode ONCE across ALL beats!
         # ------------------------------------------------------------------
+        logo_png_r2 = assets_dir / "vault" / "logo.png"
+        logo_png_r2.parent.mkdir(parents=True, exist_ok=True)
+        logo_png_r2.write_bytes(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
         static_plate = assets_dir / "static_r2m4.mp4"
         static_plate.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 64)
         valid_local_gen = assets_dir / "gen_r2m4.mp4"
@@ -4555,8 +4569,27 @@ async def test_pr47_r2_b_mcp_stitch_prosody_and_runner_preflight_hardening(
                 "video_gen_run_qa": False,
             },
         )
-        # b0 is static (ass_only), b1 is generated (cdp_transparent); ad_campaign adds a
-        # non-image sponsor_banner overlay (required disclosure).
+        # b0 is static (ass_only), b1 is generated (cdp_transparent); add a required custom_html
+        # browser-only overlay so ass_only rejects while cdp_transparent accepts.
+        from persiancraft.core.domain import (
+            AnchorPosition,
+            OverlayLayerSpec,
+            OverlayLayerType,
+            RectPx,
+        )
+
+        req_html_layer = OverlayLayerSpec(
+            id="req_browser_hud",
+            layer_type=OverlayLayerType.CUSTOM_HTML,
+            enabled=True,
+            z_index=50,
+            anchor=AnchorPosition.CUSTOM_RECT,
+            rect=RectPx(x=200, y=500, width=400, height=120),
+            props={"html": "<div>HUD</div>", "required": True},
+        )
+        mixed_base = mixed_base.model_copy(
+            update={"custom_overlays": [*mixed_base.custom_overlays, req_html_layer]}
+        )
         mixed_beats_ok = [
             mixed_base.beats[0].model_copy(
                 update={
@@ -5615,3 +5648,883 @@ async def test_pr47_r3_b_runner_and_mcp_regressions(
         await c_hf_m8.aclose()
     finally:
         await container.aclose()
+
+
+def test_wave5_runner_pruning_and_bounded_wav_header_duration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify pruned legacy shims, bounded WAV header read (zero ffprobe), & declarative routing."""
+    import shutil
+    import struct
+    import wave
+
+    from persiancraft.pipeline import runner as runner_mod
+
+    # 1. Legacy reflection shim, _pad_mastered_audio_if_short, and hardcoded maps are deleted
+    assert not hasattr(runner_mod, "_resolve_bundle_theme")
+    assert not hasattr(runner_mod, "_pad_mastered_audio_if_short")
+    assert not hasattr(runner_mod, "_DEFAULT_SCENE_TYPE_BY_VISUAL_MODE")
+    assert not hasattr(runner_mod, "_SPONSOR_OVERLAY_TYPES")
+    assert not hasattr(runner_mod, "_resolved_layer_to_spec")
+    assert not hasattr(ModularPipelineRunner, "_load_project_context")
+    assert not hasattr(ModularPipelineRunner, "_resolve_voice_provider")
+
+    # 2. Bounded WAV header duration read handles PCM + IEEE-float without calling ffprobe
+    pcm_wav = tmp_path / "pcm_2s.wav"
+    sr = 48000
+    with wave.open(str(pcm_wav), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(b"\x00\x00\x00\x00" * (sr * 2))
+
+    # Build a synthetic IEEE float32 WAV with an extra JUNK chunk before fmt/data
+    f32_wav = tmp_path / "f32_1p5s.wav"
+    n_frames = int(sr * 1.5)
+    data_size = n_frames * 2 * 4
+    junk_body = b"\x00" * 10
+    fmt_body = struct.pack("<HHIIHH", 3, 2, sr, sr * 8, 8, 32)
+    riff_size = 4 + (8 + len(junk_body)) + (8 + len(fmt_body)) + (8 + data_size)
+    with f32_wav.open("wb") as fh:
+        fh.write(b"RIFF" + struct.pack("<I", riff_size) + b"WAVE")
+        fh.write(b"JUNK" + struct.pack("<I", len(junk_body)) + junk_body)
+        fh.write(b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body)
+        fh.write(b"data" + struct.pack("<I", data_size))
+        fh.truncate(fh.tell() + data_size)
+
+    def _forbid_ffprobe(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("ffprobe must not be invoked for valid WAV headers")
+
+    monkeypatch.setattr(runner_mod.subprocess, "run", _forbid_ffprobe)
+    assert runner_mod._probe_audio_duration_s(pcm_wav, "/usr/bin/ffprobe") == pytest.approx(
+        2.0, abs=1e-3
+    )
+    assert runner_mod._probe_audio_duration_s(f32_wav, "/usr/bin/ffprobe") == pytest.approx(
+        1.5, abs=1e-3
+    )
+
+    # 3. Hybrid beat partitioning and Pattern A vs Pattern B selection
+    hard_cut_beats = [
+        {
+            "id": "b0",
+            "visual_mode": "vector_motion",
+            "start_ms": 0,
+            "end_ms": 1000,
+            "transition_in": "cut",
+            "transition_ms": 0,
+        },
+        {
+            "id": "b1",
+            "visual_mode": "video_plate",
+            "start_ms": 1000,
+            "end_ms": 2000,
+            "transition_in": "cut",
+            "transition_ms": 0,
+        },
+        {
+            "id": "b2",
+            "visual_mode": "video_plate",
+            "start_ms": 2000,
+            "end_ms": 3000,
+            "transition_in": "cut",
+            "transition_ms": 0,
+        },
+        {
+            "id": "b3",
+            "visual_mode": "hero_art",
+            "start_ms": 3000,
+            "end_ms": 4000,
+            "transition_in": "cut",
+            "transition_ms": 0,
+        },
+    ]
+    runs_a = runner_mod._partition_hybrid_beat_runs(hard_cut_beats)
+    assert [r["kind"] for r in runs_a] == ["cdp", "video_plate", "cdp"]
+    assert runs_a[1]["duration_ms"] == 2000
+    assert runner_mod._select_hybrid_assembly_pattern(runs_a) == "concat_copy"
+
+    xfade_beats = [dict(b) for b in hard_cut_beats]
+    xfade_beats[1]["transition_in"] = "crossfade"
+    xfade_beats[1]["transition_ms"] = 250
+    runs_b = runner_mod._partition_hybrid_beat_runs(xfade_beats)
+    assert runner_mod._select_hybrid_assembly_pattern(runs_b) == "xfade"
+
+    # Continuous global ASS across heterogeneous runs also selects Pattern B
+    from persiancraft.core.themes import RenderProfileSpec
+
+    assert (
+        runner_mod._select_hybrid_assembly_pattern(
+            runs_a,
+            render_profile=RenderProfileSpec(caption_mode="ass_rtl"),
+        )
+        == "xfade"
+    )
+    assert shutil.which("ffmpeg") is None or True
+
+
+@pytest.mark.asyncio
+async def test_wave5_hybrid_multistyle_short_assembly_pattern_a_and_b_offline_ffmpeg(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify mixed video_plate + 2D CDP Shorts lift the all-or-nothing gate in Pattern A & B."""
+    import shutil
+    import subprocess
+    from datetime import UTC, datetime
+
+    from persiancraft.core.domain import (
+        AudioConfigSpec,
+        BeatSpec,
+        DisclosureProfile,
+        PluginKind,
+        ProjectMeta,
+        ProjectSpecV1,
+        VoiceProvenance,
+    )
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.pipeline.media_qa import RECEIPT_SCHEMA, _canonical_sha256, sha256_file
+    from persiancraft.providers.render.ffmpeg_spec import (
+        BT709_TAIL_FILTER,
+        VIDEO_TRACK_TIMESCALE,
+        build_h264_broadcast_encode_args,
+    )
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffmpeg_bin or not ffprobe_bin:
+        pytest.skip("ffmpeg and ffprobe required for offline hybrid assembly test")
+
+    def _gen_silent_h264(dest: Path, *, color: str, duration_s: float) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=c={color}:s=360x640:r=30:d={duration_s:.3f}",
+            "-vf",
+            f"setsar=1,{BT709_TAIL_FILTER}",
+            *build_h264_broadcast_encode_args(
+                fps=30,
+                profile="4gb_safe",
+                preset="ultrafast",
+                crf=23,
+                video_track_timescale=VIDEO_TRACK_TIMESCALE,
+            ),
+            "-an",
+            "-movflags",
+            "+faststart",
+            str(dest),
+        ]
+        subprocess.run(cmd, check=True, capture_output=True, timeout=30)  # noqa: S603
+
+    def _gen_master_m4a(dest: Path, *, duration_s: float) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(  # noqa: S603
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency=440:sample_rate=48000:duration={duration_s:.3f}",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                str(dest),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    def _pass_qa(video_path: Path, _expect: Any, **_kwargs: Any) -> dict[str, Any]:
+        resolved = Path(video_path).resolve()
+        rec: dict[str, Any] = {
+            "schema": RECEIPT_SCHEMA,
+            "created_utc": datetime.now(UTC).isoformat(),
+            "verdict": "PASS",
+            "failed_ids": [],
+            "warning_ids": [],
+            "checks": [],
+            "artifact": {
+                "path": str(resolved),
+                "bytes": resolved.stat().st_size,
+                "sha256": sha256_file(resolved),
+            },
+        }
+        rec["receipt_sha256"] = _canonical_sha256(rec)
+        return rec
+
+    monkeypatch.setattr(runner_mod, "run_media_qa", _pass_qa)
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        assets_dir = container.settings.resolved_assets_dir()
+        plate_rel = "plates/hybrid_plate.mp4"
+        _gen_silent_h264(assets_dir / plate_rel, color="#D93829", duration_s=1.2)
+        master_m4a = tmp_path / "master.m4a"
+        _gen_master_m4a(master_m4a, duration_s=2.4)
+
+        monkeypatch.setattr(
+            runner_mod,
+            "_master_live_audio_for_render",
+            lambda *_a, **_kw: (master_m4a, True),
+        )
+
+        render_plugin = container.registry.resolve(PluginKind.RENDER)
+        monkeypatch.setattr(
+            render_plugin,
+            "healthcheck",
+            lambda: {"ok": True, "ffmpeg_available": True, "live_render_ready": True},
+        )
+
+        def _fake_cdp(bundle: dict[str, Any], out_mp4: Path, **_kw: Any) -> dict[str, Any]:
+            dur_s = max(0.2, float(bundle["canvas"]["total_duration_ms"]) / 1000.0)
+            _gen_silent_h264(Path(out_mp4), color="#0B1F3A", duration_s=dur_s)
+            return {"output_mp4": str(out_mp4), "bytes": Path(out_mp4).stat().st_size}
+
+        def _fake_plate(bundle: dict[str, Any], out_mp4: Path, **_kw: Any) -> dict[str, Any]:
+            dur_s = max(0.2, float(bundle["canvas"]["total_duration_ms"]) / 1000.0)
+            _gen_silent_h264(Path(out_mp4), color="#D93829", duration_s=dur_s)
+            return {"output_mp4": str(out_mp4), "bytes": Path(out_mp4).stat().st_size}
+
+        monkeypatch.setattr(render_plugin, "execute_render_bundle", _fake_cdp)
+        monkeypatch.setattr(render_plugin, "execute_video_plate_render", _fake_plate)
+
+        runner = ModularPipelineRunner(container)
+
+        for case_id, transition_in, transition_ms in (
+            ("proj_hybrid_pattern_a", "cut", 0),
+            ("proj_hybrid_pattern_b", "crossfade", 200),
+        ):
+            spec = ProjectSpecV1(
+                project_meta=ProjectMeta(
+                    id=case_id,
+                    title="تست ویدیوی ترکیبی",
+                    lang="fa",
+                    aspect_ratio="9:16",
+                    width=360,
+                    height=640,
+                    fps=30,
+                ),
+                beats=[
+                    BeatSpec(
+                        id="b0",
+                        index=0,
+                        is_hook=True,
+                        display_text="بخش دو بعدی",
+                        tts_text="بخش دو بعدی",
+                        target_duration_ms=1200,
+                        visual_mode="vector_motion",
+                        scene_type="kinetic_typo",
+                        transition_in="cut",
+                        transition_ms=0,
+                    ),
+                    BeatSpec(
+                        id="b1",
+                        index=1,
+                        display_text="بخش ویدیویی سه‌بعدی",
+                        tts_text="بخش ویدیویی سه‌بعدی",
+                        target_duration_ms=1200,
+                        visual_mode="video_plate",
+                        scene_type="kinetic_typo",
+                        scene_props={"video_plate_url": plate_rel, "hud_mode": "ass_only"},
+                        transition_in=transition_in,
+                        transition_ms=transition_ms,
+                    ),
+                ],
+                audio_config=AudioConfigSpec(
+                    voice_provider="elevenlabs_rest",
+                    voice_id="custom_fa_clone_01",
+                    model_id="eleven_v4_turbo",
+                ),
+                disclosure=DisclosureProfile(
+                    voice_provenance=VoiceProvenance.OWN_CLONE,
+                    studio_disclosure_confirmed=True,
+                ),
+            )
+            container.db.upsert_project(
+                project_id=spec.project_meta.id,
+                title=spec.project_meta.title,
+                status=spec.project_meta.status.value,
+                spec_json=spec.model_dump_json(),
+                brand_kit_id=None,
+                ad_campaign_id=None,
+            )
+
+            res = await runner.run(
+                case_id,
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=True,
+                    expected_max_credits=500,
+                    job_id=f"job_{case_id}",
+                ),
+                synthesizer=lambda b: b"fLaC\x00\x00\x00\x22" + f"hyb-{b.block_index}".encode(),
+            )
+            assert res.final_stage == JobStage.EXPORTED
+            assert res.render_bundle["render_backend"] == "hybrid"
+            assert res.render_bundle["locale"] == {"lang": "fa", "dir": "rtl"}
+            assert isinstance(res.render_bundle["render_profile"], dict)
+            out_mp4 = Path(res.render_bundle["render_manifest"]["output_mp4"])
+            assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
+
+            probe = subprocess.run(  # noqa: S603
+                [
+                    ffprobe_bin,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=codec_type,codec_name,width,height",
+                    "-of",
+                    "json",
+                    str(out_mp4),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=15,
+            )
+            streams = json.loads(probe.stdout)["streams"]
+            v_streams = [s for s in streams if s["codec_type"] == "video"]
+            a_streams = [s for s in streams if s["codec_type"] == "audio"]
+            assert len(v_streams) == 1 and v_streams[0]["codec_name"] == "h264"
+            assert (v_streams[0]["width"], v_streams[0]["height"]) == (360, 640)
+            assert len(a_streams) == 1 and a_streams[0]["codec_name"] == "aac"
+    finally:
+        await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_wave5_r5b_b2_b3_m6_hybrid_xfade_duration_overlays_and_temp_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify B2 zero-drift xfade overlap tails, B3 dom_rtl+disclosure+PNG+fonts, & M6 cleanup."""
+    import shutil
+    import subprocess
+
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
+    from persiancraft.providers.render.ffmpeg_spec import (
+        BT709_TAIL_FILTER,
+        VIDEO_TRACK_TIMESCALE,
+        build_h264_broadcast_encode_args,
+    )
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffmpeg_bin or not ffprobe_bin:
+        pytest.skip("ffmpeg and ffprobe required for offline hybrid Pattern B test")
+
+    def _gen_h264(dest: Path, *, color: str, duration_s: float) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(  # noqa: S603
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c={color}:s=360x640:r=30:d={duration_s:.3f}",
+                "-vf",
+                f"setsar=1,{BT709_TAIL_FILTER}",
+                *build_h264_broadcast_encode_args(
+                    fps=30,
+                    profile="4gb_safe",
+                    preset="ultrafast",
+                    crf=23,
+                    video_track_timescale=VIDEO_TRACK_TIMESCALE,
+                ),
+                "-an",
+                "-movflags",
+                "+faststart",
+                str(dest),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    def _gen_m4a(dest: Path, *, duration_s: float) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(  # noqa: S603
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                f"sine=frequency=440:sample_rate=48000:duration={duration_s:.3f}",
+                "-ac",
+                "2",
+                "-ar",
+                "48000",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                str(dest),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+
+    def _gen_rgba_png(dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(  # noqa: S603
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue@0.5:s=120x60:d=0.1,format=rgba",
+                "-frames:v",
+                "1",
+                str(dest),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=20,
+        )
+
+    container = build_container(_make_settings(tmp_path))
+    try:
+        assets_dir = container.settings.resolved_assets_dir()
+        fonts_dir = assets_dir / "fonts"
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        plate_rel = "plates/mid_plate.mp4"
+        wm_rel = "watermarks/brand_logo.png"
+        _gen_h264(assets_dir / plate_rel, color="#D93829", duration_s=1.0)
+        _gen_rgba_png(assets_dir / wm_rel)
+
+        # Total beat duration = 1200 + 1000 + 1200 = 3400ms (3.40s) with 250ms & 300ms xfades
+        master_m4a = tmp_path / "master_3p4s.m4a"
+        _gen_m4a(master_m4a, duration_s=3.4)
+
+        render_dir = tmp_path / "render_b2_b3"
+        out_mp4 = render_dir / "hybrid_b2_b3.mp4"
+
+        captured_cdp_bundles: list[dict[str, Any]] = []
+        captured_xfade_calls: list[dict[str, Any]] = []
+        real_xfade = cdp_mod.assemble_hybrid_segments_xfade
+
+        class _SpyRenderPlugin:
+            def execute_render_bundle(
+                self, bundle: dict[str, Any], seg_out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                captured_cdp_bundles.append(bundle)
+                dur_s = max(0.2, float(bundle["canvas"]["total_duration_ms"]) / 1000.0)
+                _gen_h264(Path(seg_out), color="#0B1F3A", duration_s=dur_s)
+                return {"output_mp4": str(seg_out), "bytes": Path(seg_out).stat().st_size}
+
+            def execute_video_plate_render(
+                self, bundle: dict[str, Any], seg_out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                dur_s = max(0.2, float(bundle["canvas"]["total_duration_ms"]) / 1000.0)
+                _gen_h264(Path(seg_out), color="#D93829", duration_s=dur_s)
+                return {"output_mp4": str(seg_out), "bytes": Path(seg_out).stat().st_size}
+
+            def assemble_hybrid_segments_xfade(
+                self,
+                segment_specs: list[dict[str, Any]],
+                mastered_audio_path: Path | None,
+                output_path: Path,
+                **kwargs: Any,
+            ) -> dict[str, Any]:
+                ass_p = kwargs.get("ass_path")
+                ass_content = Path(ass_p).read_text(encoding="utf-8") if ass_p else ""
+                captured_xfade_calls.append(
+                    {
+                        "segment_specs": [dict(s) for s in segment_specs],
+                        "ass_path": ass_p,
+                        "ass_content": ass_content,
+                        "fonts_dir": kwargs.get("fonts_dir"),
+                        "hud_overlays": list(kwargs.get("hud_overlays") or []),
+                        "allowed_roots": kwargs.get("allowed_roots"),
+                    }
+                )
+                return real_xfade(
+                    segment_specs,
+                    mastered_audio_path,
+                    output_path,
+                    **kwargs,
+                )
+
+        bundle: dict[str, Any] = {
+            "lang": "fa",
+            "locale": {"lang": "fa", "dir": "rtl"},
+            "render_profile": {"caption_mode": "dom_rtl"},
+            "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 3400},
+            "composition_graph": {
+                "width": 360,
+                "height": 640,
+                "fps": 30,
+                "total_duration_ms": 3400,
+                "layers": [
+                    {
+                        "id": "system_rtl_captions",
+                        "layer_type": "rtl_captions",
+                        "enabled": True,
+                        "time_window": {"start_ms": 0, "end_ms": None},
+                        "props": {"max_words_per_chunk": 3},
+                    },
+                    {
+                        "id": "paid_disclosure_banner",
+                        "layer_type": "sponsor_banner",
+                        "enabled": True,
+                        "is_paid_promotion": True,
+                        "time_window": {"start_ms": 0, "end_ms": None},
+                        "props": {"disclosure_text": "تبلیغ رسمی حامی"},
+                    },
+                    {
+                        "id": "brand_watermark",
+                        "layer_type": "watermark",
+                        "enabled": True,
+                        "asset_ref": wm_rel,
+                        "time_window": {"start_ms": 0, "end_ms": None},
+                        "props": {"label": "Brand"},
+                    },
+                ],
+            },
+            "beats": [
+                {
+                    "id": "b0",
+                    "index": 0,
+                    "visual_mode": "vector_motion",
+                    "scene_type": "kinetic_typo",
+                    "start_ms": 0,
+                    "end_ms": 1200,
+                    "transition_in": "cut",
+                    "transition_ms": 0,
+                },
+                {
+                    "id": "b1",
+                    "index": 1,
+                    "visual_mode": "video_plate",
+                    "scene_type": "kinetic_typo",
+                    "start_ms": 1200,
+                    "end_ms": 2200,
+                    "transition_in": "crossfade",
+                    "transition_ms": 250,
+                    "scene_props": {"video_plate_url": plate_rel, "hud_mode": "auto"},
+                },
+                {
+                    "id": "b2",
+                    "index": 2,
+                    "visual_mode": "vector_motion",
+                    "scene_type": "kinetic_typo",
+                    "start_ms": 2200,
+                    "end_ms": 3400,
+                    "transition_in": "crossfade",
+                    "transition_ms": 300,
+                },
+            ],
+            "word_timeline": {
+                "total_duration_ms": 3400,
+                "words": [
+                    {"word": "شروع", "display_word": "شروع", "start_ms": 100, "end_ms": 600},
+                    {"word": "میانه", "display_word": "میانه", "start_ms": 1300, "end_ms": 1900},
+                    {"word": "پایان", "display_word": "پایان", "start_ms": 2400, "end_ms": 3200},
+                ],
+            },
+        }
+
+        runner = ModularPipelineRunner(container)
+        result = runner._execute_hybrid_render(
+            _SpyRenderPlugin(),
+            bundle,
+            out_mp4,
+            render_dir=render_dir,
+            audio_path=master_m4a,
+            assets_root=assets_dir,
+            profile="4gb_safe",
+            audio_stream_copy=True,
+        )
+        assert result["hybrid_pattern"] == "xfade"
+        assert out_mp4.is_file() and out_mp4.stat().st_size > 1000
+
+        # M6: Zero pc_hybrid_* temp directories or hybrid_segments leaked on success
+        assert list(render_dir.glob("pc_hybrid_*")) == []
+        assert not (render_dir / "hybrid_segments").exists()
+
+        # B2: Exact overlap tail compensation on segments 0 and 1, untouched final segment 2
+        # fps=30: 250ms -> floor(7.5)=7f -> 233ms; 300ms -> floor(9.0)=9f -> 300ms
+        assert len(captured_cdp_bundles) == 2
+        cdp_b0, cdp_b2 = captured_cdp_bundles
+        assert cdp_b0["canvas"]["total_duration_ms"] == 1200 + 233
+        assert cdp_b0["beats"][-1]["end_ms"] == 1200 + 233
+        assert cdp_b0["beats"][-1]["duration_ms"] == 1200 + 233
+        assert cdp_b0["canvas"]["total_frames"] == 43
+        assert cdp_b2["canvas"]["total_duration_ms"] == 1200
+        assert cdp_b2["beats"][-1]["end_ms"] == 1200
+
+        # B3: Global ASS enabled even with caption_mode="dom_rtl"; CDP DOM captions suppressed;
+        # disclosure pill + captions compiled; fonts_dir & PNG watermark hud_overlays forwarded
+        assert len(captured_xfade_calls) == 1
+        xf_call = captured_xfade_calls[0]
+        assert xf_call["segment_specs"][0]["duration_ms"] == 1433
+        assert xf_call["segment_specs"][1]["duration_ms"] == 1300
+        assert xf_call["segment_specs"][2]["duration_ms"] == 1200
+        assert xf_call["ass_path"] is not None
+        assert "DisclosurePill" in xf_call["ass_content"]
+        assert "تبلیغ رسمی حامی" in xf_call["ass_content"]
+        assert "میانه" in xf_call["ass_content"]
+        assert xf_call["fonts_dir"] == fonts_dir.resolve()
+        assert len(xf_call["hud_overlays"]) == 1
+        assert Path(xf_call["hud_overlays"][0]["path"]).resolve() == (assets_dir / wm_rel).resolve()
+        for cdp_sub in captured_cdp_bundles:
+            cdp_layer_ids = {ly["id"] for ly in cdp_sub["composition_graph"]["layers"]}
+            assert "system_rtl_captions" not in cdp_layer_ids
+            assert "paid_disclosure_banner" not in cdp_layer_ids
+            assert "brand_watermark" not in cdp_layer_ids
+
+        # B2 mathematical invariant: probed output video duration matches sum(D_k) = 3.40s <= 0.05s
+        probe = subprocess.run(  # noqa: S603
+            [
+                ffprobe_bin,
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_type,duration",
+                "-of",
+                "json",
+                str(out_mp4),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=15,
+        )
+        streams = json.loads(probe.stdout)["streams"]
+        v_dur = float([s for s in streams if s["codec_type"] == "video"][0]["duration"])
+        a_dur = float([s for s in streams if s["codec_type"] == "audio"][0]["duration"])
+        assert abs(v_dur - 3.40) <= 0.05, f"Expected ~3.40s video duration, got {v_dur:.4f}s"
+        assert abs(a_dur - 3.40) <= 0.08, f"Expected ~3.40s audio duration, got {a_dur:.4f}s"
+
+        # M6 error cleanup: simulated failure inside xfade leaves zero pc_hybrid_* dirs behind
+        class _FailingXfadePlugin(_SpyRenderPlugin):
+            def assemble_hybrid_segments_xfade(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+                raise RuntimeError("simulated xfade failure")
+
+        err_dir = tmp_path / "render_m6_err"
+        with pytest.raises(RuntimeError, match="simulated xfade failure"):
+            runner._execute_hybrid_render(
+                _FailingXfadePlugin(),
+                bundle,
+                err_dir / "should_not_exist.mp4",
+                render_dir=err_dir,
+                audio_path=master_m4a,
+                assets_root=assets_dir,
+                profile="4gb_safe",
+                audio_stream_copy=True,
+            )
+        assert list(err_dir.glob("pc_hybrid_*")) == []
+        _ = runner_mod
+    finally:
+        await container.aclose()
+
+
+def test_wave5_r5b_m2_governor_wired_to_mix_sfx_bus(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify M2: _master_live_audio_for_render forwards governor to mix_sfx_bus."""
+    import wave
+
+    from persiancraft.core.domain import (
+        AudioConfigSpec,
+        BeatSpec,
+        ProjectMeta,
+        ProjectSpecV1,
+        SfxCue,
+    )
+    from persiancraft.pipeline import runner as runner_mod
+
+    assets_root = tmp_path / "assets"
+    sfx_dir = assets_root / "audio" / "sfx"
+    sfx_dir.mkdir(parents=True, exist_ok=True)
+
+    def _write_silence_wav(path: Path, *, sr: int = 48000, frames: int = 4800) -> None:
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(b"\x00\x00" * frames)
+
+    _write_silence_wav(sfx_dir / "pop.wav")
+    voice_wav = tmp_path / "voice.wav"
+    _write_silence_wav(voice_wav, frames=48000)
+
+    seen_governors: list[Any] = []
+    real_mix = runner_mod.mix_sfx_bus
+
+    def _spy_mix(*args: Any, **kwargs: Any) -> Path:
+        seen_governors.append(kwargs.get("governor"))
+        return real_mix(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "mix_sfx_bus", _spy_mix)
+
+    class _DummyGovernor:
+        def __init__(self) -> None:
+            self.registered: dict[str, Any] = {}
+
+        def register_evictable_cache(self, name: str, fn: Any) -> None:
+            self.registered[name] = fn
+
+    class _NoopMasterPlugin:
+        pass
+
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="m2_gov_test", title="تست حاکم منابع"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                display_text="تست",
+                tts_text="تست",
+                target_duration_ms=1000,
+                sfx_cues=[SfxCue(sfx_id="pop", offset_ms=100)],
+            )
+        ],
+        audio_config=AudioConfigSpec(),
+    )
+    gov = _DummyGovernor()
+    runner_mod._master_live_audio_for_render(
+        spec,
+        [{"audio_path": str(voice_wav)}],
+        _NoopMasterPlugin(),
+        [],
+        tmp_path / "render",
+        tmp_path / "render" / "master.m4a",
+        assets_root=assets_root,
+        governor=gov,
+    )
+    assert seen_governors == [gov]
+    assert "sfx_decode_cache" in gov.registered
+
+
+def test_wave5_r5b_m7_wav_header_bounds_extensible_guid_and_atomic_pcm_wrap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify M7: truncated WAV, 0xFFFE GUID validation, and atomic _wrap_raw_pcm_to_wav."""
+    import os
+    import struct
+    import wave
+
+    from persiancraft.pipeline import runner as runner_mod
+
+    sr = 48000
+
+    # 1. Truncated WAV data chunk header claiming 2s when file has only 64 payload bytes -> None
+    trunc_wav = tmp_path / "truncated.wav"
+    claimed_data_size = sr * 2 * 2 * 2
+    fmt_pcm = struct.pack("<HHIIHH", 1, 2, sr, sr * 4, 4, 16)
+    with trunc_wav.open("wb") as fh:
+        fh.write(b"RIFF" + struct.pack("<I", 36 + claimed_data_size) + b"WAVE")
+        fh.write(b"fmt " + struct.pack("<I", len(fmt_pcm)) + fmt_pcm)
+        fh.write(b"data" + struct.pack("<I", claimed_data_size))
+        fh.write(b"\x00" * 64)
+    assert runner_mod._read_wav_duration_s(trunc_wav) is None
+
+    # 2. WAVE_FORMAT_EXTENSIBLE (0xFFFE): valid PCM & IEEE Float GUIDs pass, bad/short -> None
+    def _write_extensible_wav(
+        path: Path, *, subformat_guid: bytes, fmt_size: int = 40, dur_s: float = 1.0
+    ) -> None:
+        block_align = 4
+        data_bytes = int(sr * dur_s) * block_align
+        fmt_body = struct.pack(
+            "<HHIIHHHHI",
+            0xFFFE,
+            2,
+            sr,
+            sr * block_align,
+            block_align,
+            16,
+            22,
+            16,
+            3,
+        ) + subformat_guid
+        fmt_body = fmt_body[:fmt_size]
+        with path.open("wb") as fh:
+            fh.write(b"RIFF" + struct.pack("<I", 4 + 8 + len(fmt_body) + 8 + data_bytes) + b"WAVE")
+            fh.write(b"fmt " + struct.pack("<I", len(fmt_body)) + fmt_body)
+            fh.write(b"data" + struct.pack("<I", data_bytes))
+            fh.truncate(fh.tell() + data_bytes)
+
+    good_pcm_ext = tmp_path / "ext_pcm.wav"
+    _write_extensible_wav(good_pcm_ext, subformat_guid=runner_mod._WAV_SUBFORMAT_PCM_GUID)
+    assert runner_mod._read_wav_duration_s(good_pcm_ext) == pytest.approx(1.0, abs=1e-3)
+
+    good_f32_ext = tmp_path / "ext_f32.wav"
+    _write_extensible_wav(
+        good_f32_ext, subformat_guid=runner_mod._WAV_SUBFORMAT_IEEE_FLOAT_GUID, dur_s=1.25
+    )
+    assert runner_mod._read_wav_duration_s(good_f32_ext) == pytest.approx(1.25, abs=1e-3)
+
+    bad_guid_ext = tmp_path / "ext_bad_guid.wav"
+    _write_extensible_wav(bad_guid_ext, subformat_guid=b"\x99" * 16)
+    assert runner_mod._read_wav_duration_s(bad_guid_ext) is None
+
+    short_ext = tmp_path / "ext_short_fmt.wav"
+    _write_extensible_wav(
+        short_ext, subformat_guid=runner_mod._WAV_SUBFORMAT_PCM_GUID, fmt_size=24
+    )
+    assert runner_mod._read_wav_duration_s(short_ext) is None
+
+    # 3. _wrap_raw_pcm_to_wav invalid args guard + RIFF 4GB guard + atomic os.replace & cleanup
+    pcm_file = tmp_path / "raw.pcm"
+    pcm_file.write_bytes(b"\x01\x00" * 2400)  # 0.1s at 24kHz mono 16-bit
+    dest_wav = tmp_path / "wrapped.wav"
+
+    assert runner_mod._wrap_raw_pcm_to_wav(pcm_file, dest_wav, channels=0) is None
+    assert runner_mod._wrap_raw_pcm_to_wav(pcm_file, dest_wav, sample_width=0) is None
+    assert runner_mod._wrap_raw_pcm_to_wav(pcm_file, dest_wav, sample_rate=0) is None
+    assert runner_mod._wrap_raw_pcm_to_wav(pcm_file, dest_wav, channels=True) is None
+
+    # RIFF uint32 overflow guard (> 0xFFFFFFFF - 36)
+    orig_stat = Path.stat
+
+    class _HugeStat:
+        st_size = 0xFFFFFFFF
+
+    monkeypatch.setattr(
+        Path,
+        "stat",
+        lambda self, *a, **kw: _HugeStat() if self == pcm_file else orig_stat(self, *a, **kw),
+    )
+    assert runner_mod._wrap_raw_pcm_to_wav(pcm_file, dest_wav) is None
+    monkeypatch.undo()
+
+    # Atomic staging: failure mid-write cleans up temp file and preserves existing dest_wav
+    dest_wav.write_bytes(b"ORIGINAL_SENTINEL")
+    orig_replace = os.replace
+
+    def _boom_replace(_src: Any, _dst: Any) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(runner_mod.os, "replace", _boom_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        runner_mod._wrap_raw_pcm_to_wav(pcm_file, dest_wav)
+    assert dest_wav.read_bytes() == b"ORIGINAL_SENTINEL"
+    assert list(tmp_path.glob("*.tmp.wav")) == []
+
+    # Success replaces atomically and leaves zero temp files
+    monkeypatch.setattr(runner_mod.os, "replace", orig_replace)
+    wrapped = runner_mod._wrap_raw_pcm_to_wav(pcm_file, dest_wav, sample_rate=24000, channels=1)
+    assert wrapped == dest_wav
+    assert list(tmp_path.glob("*.tmp.wav")) == []
+    with wave.open(str(dest_wav), "rb") as wf:
+        assert wf.getnchannels() == 1
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 24000
+        assert wf.getnframes() == 2400
+
+

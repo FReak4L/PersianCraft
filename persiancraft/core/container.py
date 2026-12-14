@@ -40,6 +40,7 @@ from persiancraft.core.security import (
     set_revocation_store,
 )
 from persiancraft.core.settings import Settings
+from persiancraft.providers.audio.sfx_bus import register_sfx_cache_with_governor
 from persiancraft.providers.builtin import register_builtin_plugins
 from persiancraft.providers.video_gen.cas import VideoContentAddressableStore
 from persiancraft.providers.video_gen.models import VideoProvidersCatalog
@@ -500,11 +501,12 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     cas = ContentAddressableStore(cfg.resolved_cas_dir(), db)
     governor = ResourceGovernor(cfg, db)
 
-    # Wire warm tiny-ava-v2 auto-eviction into ResourceGovernor before any heavy lock.
+    # Wire warm tiny-ava-v2 and SFX decode cache eviction into ResourceGovernor.
     for plugin in registry.resolve_chain(PluginKind.VOICE):
         evict_fn = getattr(plugin, "evict", None)
         if callable(evict_fn):
             governor.register_evictable_cache(plugin.manifest.id, evict_fn)
+    register_sfx_cache_with_governor(governor)
 
     # Subscribe built-in non-intrusive audit hook on audio commit & composition.
     async def _audit_compose(payload: dict[str, Any]) -> dict[str, Any]:

@@ -1,24 +1,62 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "id": "cutaway",
   "name": "Cutaway Collage",
   "description": "High-energy paper-cutout editorial style with bold borders and snappy pop transitions",
-  "palette": {
-    "background": "#12131A",
-    "surface": "#1E2230",
-    "primary": "#FACC15",
-    "accent": "#F43F5E",
-    "text_primary": "#F8FAFC",
-    "text_muted": "#CBD5E1"
+  "family": "editorial_collage",
+  "primitives": {
+    "color": {
+      "slate_950": { "$value": "#0A0B12", "$type": "color" },
+      "slate_900": { "$value": "#12131A", "$type": "color" },
+      "slate_800": { "$value": "#1E2230", "$type": "color" },
+      "slate_700": { "$value": "#2C303E", "$type": "color" },
+      "slate_600": { "$value": "#383C4A", "$type": "color" },
+      "yellow_400": { "$value": "#FACC15", "$type": "color" },
+      "rose_500": { "$value": "#F43F5E", "$type": "color" },
+      "slate_50": { "$value": "#F8FAFC", "$type": "color" },
+      "slate_300": { "$value": "#CBD5E1", "$type": "color" },
+      "ink_950": { "$value": "#090D16", "$type": "color" }
+    }
+  },
+  "semantic": {
+    "bg": { "$value": "{primitives.color.slate_900}", "$type": "color" },
+    "bg_end": { "$value": "{primitives.color.slate_950}", "$type": "color" },
+    "surface": { "$value": "{primitives.color.slate_800}", "$type": "color" },
+    "elevated": { "$value": "{primitives.color.slate_700}", "$type": "color" },
+    "primary": { "$value": "{primitives.color.yellow_400}", "$type": "color" },
+    "accent": { "$value": "{primitives.color.rose_500}", "$type": "color" },
+    "text_primary": { "$value": "{primitives.color.slate_50}", "$type": "color" },
+    "text_muted": { "$value": "{primitives.color.slate_300}", "$type": "color" },
+    "active_word": { "$value": "{primitives.color.yellow_400}", "$type": "color" },
+    "active_ink": { "$value": "{primitives.color.ink_950}", "$type": "color" },
+    "border": { "$value": "{primitives.color.slate_600}", "$type": "color" },
+    "radius_md": { "$value": 14, "$type": "dimension" }
   },
   "canvas_effects": {
-    "paper_grain_opacity": 0.14,
-    "vignette_strength": 0.25,
+    "grain_opacity": 0.14,
+    "vignette": 0.25,
     "drop_shadow": "0 14px 32px rgba(0, 0, 0, 0.45)"
   },
   "motion": {
     "default_transition": "paper_snap",
     "easing": "cubic-bezier(0.22, 1, 0.36, 1)",
+    "spring_stiffness": 220,
+    "spring_damping": 24,
+    "duration_ms": 360,
     "camera_presets": ["static", "punch_in_108", "tilt_left_3deg", "tilt_right_3deg"]
+  },
+  "captions": {
+    "font_headline": "Lalezar, Vazirmatn, sans-serif",
+    "font_caption": "Vazirmatn, sans-serif",
+    "style": "bold_outline"
+  },
+  "render_profile": {
+    "default_visual_mode": "video_plate",
+    "default_scene_type": "kinetic_typo",
+    "prop_scene_routes": {},
+    "caption_mode": "ass_rtl",
+    "parity_check": true,
+    "character_continuity": false,
+    "default_overlay_ids": ["system_rtl_captions"]
   }
 }

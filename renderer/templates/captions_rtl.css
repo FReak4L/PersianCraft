@@ -140,7 +140,7 @@ bdi[dir="ltr"] {
   position: absolute;
   box-sizing: border-box;
   overflow: hidden;
-  direction: rtl;
+  direction: inherit;
   font-family: var(--sc-font-caption);
 }
 

@@ -4,14 +4,13 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import importlib
-import importlib.metadata
 import json
 import math
 import os
 import re
 import shutil
 import signal
+import stat as stat_mod
 import struct
 import subprocess
 import tempfile
@@ -35,39 +34,41 @@ from persiancraft.providers.media.adapters import UserUploadMediaProvider
 from persiancraft.providers.render.ass_captions import (
     build_ass_subtitles,
     escape_ffmpeg_ass_path,
+    format_ass_timestamp,
     sanitize_ass_overlay_text,
+    wrap_rtl_bidi_line,
     write_ass_subtitles,
 )
-from persiancraft.providers.render.plate_mux import (
+from persiancraft.providers.render.ffmpeg_spec import (
+    ALLOWED_FRAME_FORMATS as _ALLOWED_FRAME_FORMATS,
+)
+from persiancraft.providers.render.ffmpeg_spec import (
+    BT709_TAIL_FILTER,
     HARDENED_FFMPEG_GLOBAL_ARGS,
+    STATIC_IMAGE_INPUT_ARGS,
+    VIDEO_TRACK_TIMESCALE,
+    build_bt709_vf,
+    build_direct_seek_contact_sheet_cmd,
+    build_h264_broadcast_encode_args,
+    build_hybrid_concat_copy_cmd,
+    build_hybrid_xfade_cmd,
+    format_concat_manifest,
+    hardened_audio_input_args,
     hardened_video_input_args,
 )
-
-_DEFAULT_PROFILES: dict[str, dict[str, Any]] = {
-    "4gb_safe": {
-        "x264_threads": 2,
-        "x264_rc_lookahead": 20,
-        "x264_preset": "veryfast",
-    },
-    "6gb_studio": {
-        "x264_threads": 3,
-        "x264_rc_lookahead": 30,
-        "x264_preset": "faster",
-    },
-}
-
-_ALLOWED_FRAME_FORMATS: frozenset[str] = frozenset({"jpeg", "png"})
-_FRAME_FORMAT_TO_VCODEC: dict[str, str] = {
-    "jpeg": "mjpeg",
-    "png": "png",
-}
-_ALLOWED_X264_PRESETS: frozenset[str] = frozenset(
-    {"ultrafast", "superfast", "veryfast", "faster", "fast", "medium"}
+from persiancraft.providers.render.ffmpeg_spec import (
+    DEFAULT_ENCODE_PROFILES as _DEFAULT_PROFILES,
 )
-_DEFAULT_PRESET_BY_PROFILE: dict[str, str] = {
-    "4gb_safe": "veryfast",
-    "6gb_studio": "faster",
-}
+from persiancraft.providers.render.ffmpeg_spec import (
+    FRAME_FORMAT_TO_VCODEC as _FRAME_FORMAT_TO_VCODEC,
+)
+from persiancraft.providers.render.ffmpeg_spec import (
+    IMAGE_EXTS as _PREVIEW_IMAGE_EXTS,
+)
+from persiancraft.providers.render.ffmpeg_spec import (
+    resolve_x264_preset as _resolve_x264_preset,
+)
+
 _DEFAULT_JPEG_QUALITY = 92
 _MIN_JPEG_QUALITY = 60
 _MAX_JPEG_QUALITY = 100
@@ -87,14 +88,13 @@ _MAX_CONTACT_SHEET_CELLS = 24
 _CONTACT_SHEET_RE = re.compile(r"^\s*([1-9]\d?)\s*[xX]\s*([1-9]\d?)\s*$")
 _PLAYWRIGHT_REVISION_RE = re.compile(r"chromium[^0-9]*(\d+)")
 _PLAYWRIGHT_SYSTEM_CACHE_ROOT = Path("/root/.cache/ms-playwright")
-_PREVIEW_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
-_SKIA_VERSION_RE = re.compile(r"^\s*(\d+)(?:\.(\d+))?")
-HudMode = Literal["ass_only", "pictex_png", "skia_pipe", "cdp_transparent"]
+HudMode = Literal["ass_only", "pictex_png", "cdp_transparent"]
 _ALLOWED_HUD_MODES: frozenset[str] = frozenset(
-    {"auto", "ass_only", "pictex_png", "skia_pipe", "cdp_transparent"}
+    {"auto", "ass_only", "pictex_png", "cdp_transparent"}
 )
 _PLATE_ALLOWED_EXTS: frozenset[str] = frozenset({".mp4", ".png", ".jpg", ".jpeg", ".webp"})
 _HUD_PNG_ALLOWED_EXTS: frozenset[str] = frozenset({".png", ".webp"})
+_RTL_SCRIPT_RE = re.compile(r"[\u0590-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 
 
 class VideoPlateRenderError(ValueError):
@@ -105,49 +105,22 @@ class VideoPlateRenderError(ValueError):
         self.code = code
 
 
-def is_skia_version_supported(version_str: str | None) -> bool:
-    """Return True only for skia-python >= 144.1 (reject <=138.0 and 144.0)."""
-    if not version_str or not isinstance(version_str, str):
-        return False
-    match = _SKIA_VERSION_RE.match(version_str)
-    if match is None:
-        return False
-    major = int(match.group(1))
-    minor = int(match.group(2) or 0)
-    return (major, minor) >= (144, 1)
-
-
-def _installed_package_version(pkg_name: str) -> str | None:
-    try:
-        return importlib.metadata.version(pkg_name)
-    except importlib.metadata.PackageNotFoundError:
-        return None
-
-
 def resolve_hud_mode(
     requested: str = "auto",
     *,
-    skia_available: bool = False,
-    skia_version: str | None = None,
     pictex_available: bool = False,
     chrome_available: bool = False,
-    has_hud_overlays: bool = True,
+    has_hud_overlays: bool = False,
+    has_browser_only_overlays: bool = False,
 ) -> HudMode:
-    """Resolve effective 2D HUD compositor mode without silent invalid-version fallback."""
+    """Resolve effective 2D HUD compositor mode without escalating video_plate to Chrome."""
+    _ = has_hud_overlays  # Text/disclosure/callout layers render natively via libass/PNG.
     mode = str(requested or "auto").strip().lower()
     if mode not in _ALLOWED_HUD_MODES:
         raise VideoPlateRenderError(
             f"Unsupported hud_mode {requested!r}; expected one of: {sorted(_ALLOWED_HUD_MODES)}",
             code="video_plate_invalid",
         )
-    skia_ok = skia_available and (skia_version is None or is_skia_version_supported(skia_version))
-    if mode == "skia_pipe":
-        if not skia_ok:
-            raise VideoPlateRenderError(
-                f"hud_mode='skia_pipe' requires skia-python >= 144.1 (got {skia_version!r})",
-                code="video_plate_invalid",
-            )
-        return "skia_pipe"
     if mode == "pictex_png":
         return "pictex_png"
     if mode == "cdp_transparent":
@@ -160,12 +133,10 @@ def resolve_hud_mode(
     if mode == "ass_only":
         return "ass_only"
 
-    if skia_ok:
-        return "skia_pipe"
+    if has_browser_only_overlays and chrome_available:
+        return "cdp_transparent"
     if pictex_available:
         return "pictex_png"
-    if chrome_available and has_hud_overlays:
-        return "cdp_transparent"
     return "ass_only"
 
 
@@ -239,31 +210,30 @@ def build_video_plate_ffmpeg_args(
     fps: int = 60,
     audio_path: Path | None = None,
     audio_stream_copy: bool = False,
+    no_audio: bool = False,
     ass_path: Path | None = None,
     fonts_dir: Path | None = None,
     hud_overlays: list[dict[str, Any]] | None = None,
     hud_pipe_input: bool = False,
-    hud_pipe_pix_fmt: Literal["rgba", "png"] = "rgba",
+    hud_pipe_pix_fmt: Literal["rgba", "png"] = "png",
     profile: str = "6gb_studio",
     preset: str | None = None,
     bottom_scrim_path: Path | None = None,
     enable_bottom_scrim: bool = False,
     scrim_cache_dir: Path | None = None,
 ) -> list[str]:
-    """Build single-pass Rec. 709 FFmpeg args for video-plate compositing + ASS/HUD."""
+    """Build single-pass Rec. 709 FFmpeg args for video-plate compositing + ASS/PNG overlays."""
     if not plate_segments:
         raise VideoPlateRenderError("At least one video_plate segment is required")
     if width <= 0 or height <= 0 or fps <= 0:
         raise VideoPlateRenderError(f"Invalid canvas geometry {width}x{height}@{fps}")
 
-    prof = _DEFAULT_PROFILES.get(profile, _DEFAULT_PROFILES["6gb_studio"])
-    effective_preset = _resolve_x264_preset(profile, prof, preset)
-    threads = int(prof.get("x264_threads", 3))
-    rc_lookahead = int(prof.get("x264_rc_lookahead", 30))
-    keyint = 30 if fps == 60 else (15 if fps == 30 else max(1, fps // 2))
-    x264_params = (
-        f"threads={threads}:lookahead_threads=1:rc-lookahead={rc_lookahead}:"
-        f"keyint={keyint}:min-keyint={keyint}:scenecut=0:ref=3:bframes=2:open-gop=0"
+    encode_args = build_h264_broadcast_encode_args(
+        fps=fps,
+        profile=profile,
+        preset=preset,
+        crf=20,
+        video_track_timescale=VIDEO_TRACK_TIMESCALE,
     )
 
     args: list[str] = ["ffmpeg", "-y", "-xerror", *HARDENED_FFMPEG_GLOBAL_ARGS]
@@ -296,28 +266,13 @@ def build_video_plate_ffmpeg_args(
         is_image = seg_path.suffix.lower() in _PREVIEW_IMAGE_EXTS
 
         if is_image:
-            args.extend(
-                [
-                    "-protocol_whitelist",
-                    "file,pipe",
-                    "-probesize",
-                    "2000000",
-                    "-analyzeduration",
-                    "2000000",
-                    "-f",
-                    "image2",
-                    "-pattern_type",
-                    "none",
-                    "-framerate",
-                    str(fps),
-                ]
-            )
+            args.extend([*STATIC_IMAGE_INPUT_ARGS, "-framerate", str(fps)])
         else:
             args.extend(hardened_video_input_args(seg_path, default_container="mp4"))
         if in_ms > 0 and not is_image:
             args.extend(["-ss", f"{in_ms / 1000.0:.3f}"])
         if is_image:
-            # Always loop still images so loop=False never produces a single 1-frame clip.
+            # Still image base plates repeat cleanly across the beat duration.
             args.extend(["-loop", "1", "-t", f"{min_feed_s:.3f}"])
             needs_pad = False
         elif out_ms is not None:
@@ -350,6 +305,7 @@ def build_video_plate_ffmpeg_args(
     else:
         cur_v = seg_labels[0]
 
+    # Single-frame static RGBA PNG scrim via eof_action=repeat (NEVER -loop 1).
     eff_scrim_path = bottom_scrim_path
     if eff_scrim_path is None and enable_bottom_scrim:
         eff_scrim_path = ensure_bottom_gradient_scrim_png(
@@ -358,62 +314,25 @@ def build_video_plate_ffmpeg_args(
             scrim_cache_dir or (Path(output_mp4).parent / ".scrim_cache"),
         )
     if eff_scrim_path is not None:
-        args.extend(
-            [
-                "-protocol_whitelist",
-                "file,pipe",
-                "-probesize",
-                "2000000",
-                "-analyzeduration",
-                "2000000",
-                "-f",
-                "image2",
-                "-pattern_type",
-                "none",
-                "-framerate",
-                "1",
-                "-loop",
-                "1",
-                "-i",
-                str(eff_scrim_path),
-            ]
-        )
+        args.extend([*STATIC_IMAGE_INPUT_ARGS, "-i", str(eff_scrim_path)])
         filter_parts.append(
-            f"{cur_v}[{input_idx}:v]overlay=0:H-h:format=auto:shortest=1[vscrim]"
+            f"{cur_v}[{input_idx}:v]overlay=0:H-h:format=auto:eof_action=repeat[vscrim]"
         )
         cur_v = "[vscrim]"
         input_idx += 1
 
+    # Single-frame static RGBA PNG HUD overlays via eof_action=repeat (NEVER -loop 1).
     for idx, overlay in enumerate(hud_overlays or ()):
         png_path = Path(overlay["path"])
         start_s = max(0.0, float(overlay.get("start_ms", 0)) / 1000.0)
         end_s = max(start_s + 0.01, float(overlay.get("end_ms", total_dur_ms)) / 1000.0)
-        args.extend(
-            [
-                "-protocol_whitelist",
-                "file,pipe",
-                "-probesize",
-                "2000000",
-                "-analyzeduration",
-                "2000000",
-                "-f",
-                "image2",
-                "-pattern_type",
-                "none",
-                "-framerate",
-                "1",
-                "-loop",
-                "1",
-                "-i",
-                str(png_path),
-            ]
-        )
+        args.extend([*STATIC_IMAGE_INPUT_ARGS, "-i", str(png_path)])
         scaled_hud = f"[vhud_s{idx}]"
         next_v = f"[vhud{idx}]"
         filter_parts.append(f"[{input_idx}:v]scale={width}:{height}{scaled_hud}")
         filter_parts.append(
-            f"{cur_v}{scaled_hud}overlay=0:0:enable='between(t,{start_s:.3f},{end_s:.3f})':"
-            f"shortest=1{next_v}"
+            f"{cur_v}{scaled_hud}overlay=0:0:format=auto:eof_action=repeat:"
+            f"enable='between(t,{start_s:.3f},{end_s:.3f})'{next_v}"
         )
         cur_v = next_v
         input_idx += 1
@@ -459,29 +378,17 @@ def build_video_plate_ffmpeg_args(
         filter_parts.append(f"{cur_v}{ass_opt}[vass]")
         cur_v = "[vass]"
 
-    filter_parts.append(
-        f"{cur_v}scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
-        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709[vout]"
-    )
+    filter_parts.append(f"{cur_v}setsar=1,{BT709_TAIL_FILTER}[vout]")
+
+    if no_audio:
+        args.extend(["-filter_complex", ";".join(filter_parts), "-map", "[vout]"])
+        args.extend(encode_args)
+        args.extend(["-an", "-movflags", "+faststart", str(output_mp4)])
+        return args
 
     audio_idx = input_idx
     if audio_path is not None:
-        args.extend(
-            [
-                "-protocol_whitelist",
-                "file,pipe",
-                "-probesize",
-                "2000000",
-                "-analyzeduration",
-                "2000000",
-            ]
-        )
-        audio_demuxer = _infer_audio_demuxer(audio_path)
-        if audio_demuxer is not None:
-            args.extend(["-f", audio_demuxer])
-            if audio_demuxer == "mov,mp4,m4a,3gp,3g2,mj2":
-                args.extend(["-enable_drefs", "0"])
-        args.extend(["-i", str(audio_path)])
+        args.extend([*hardened_audio_input_args(audio_path), "-i", str(audio_path)])
     else:
         args.extend(
             [
@@ -502,40 +409,7 @@ def build_video_plate_ffmpeg_args(
     args.extend(
         ["-filter_complex", ";".join(filter_parts), "-map", "[vout]", "-map", f"{audio_idx}:a"]
     )
-    args.extend(
-        [
-            "-r",
-            str(fps),
-            "-c:v",
-            "libx264",
-            "-preset",
-            effective_preset,
-            "-crf",
-            "20",
-            "-g",
-            str(keyint),
-            "-keyint_min",
-            str(keyint),
-            "-sc_threshold",
-            "0",
-            "-pix_fmt",
-            "yuv420p",
-            "-colorspace",
-            "bt709",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-color_range",
-            "tv",
-            "-x264-params",
-            x264_params,
-            "-maxrate",
-            "8M",
-            "-bufsize",
-            "8M",
-        ]
-    )
+    args.extend(encode_args)
     if copy_audio:
         args.extend(["-c:a", "copy"])
     else:
@@ -674,80 +548,255 @@ def _probe_media_duration_ms(
     return int(round(dur_s * 1000.0))
 
 
-def _skia_snapshot_to_unpremul_rgba(skia: Any, img: Any, width: int, height: int) -> bytes:
-    """Convert a Skia image snapshot to unpremultiplied RGBA_8888 bytes when supported."""
-    image_info_cls = getattr(skia, "ImageInfo", None)
-    color_type = getattr(getattr(skia, "ColorType", None), "kRGBA_8888_ColorType", None)
-    alpha_type = getattr(getattr(skia, "AlphaType", None), "kUnpremul_AlphaType", None)
-    if (
-        image_info_cls is not None
-        and color_type is not None
-        and alpha_type is not None
-        and hasattr(img, "readPixels")
-    ):
-        make_info = getattr(image_info_cls, "Make", None)
-        info = make_info(width, height, color_type, alpha_type) if callable(make_info) else None
-        if info is not None:
-            buf = bytearray(width * height * 4)
-            if img.readPixels(info, buf, width * 4, 0, 0):
-                return bytes(buf)
-    if hasattr(img, "makeRasterImage"):
-        raster = img.makeRasterImage()
-        if raster is not None and hasattr(raster, "tobytes"):
-            return bytes(raster.tobytes())
-    return bytes(img.tobytes())
+def _extract_ass_pill_events(
+    composition_layers: Sequence[Any] | None,
+    *,
+    total_dur_ms: int,
+    lang: str = "fa",
+) -> tuple[list[tuple[int, int, str]], list[tuple[int, int, str]]]:
+    """Extract disclosure/sponsor & overlay badge pill events for zero-Chrome libass rendering."""
+    disclosures: list[tuple[int, int, str]] = []
+    badges: list[tuple[int, int, str]] = []
+    safe_total = max(100, int(total_dur_ms))
+    for layer in composition_layers or ():
+        if not isinstance(layer, Mapping) or not bool(layer.get("enabled", True)):
+            continue
+        layer_id = str(layer.get("id") or "")
+        layer_type = str(layer.get("layer_type") or layer.get("type") or "")
+        layer_type_norm = layer_type.strip().lower()
+        if layer_id == "system_rtl_captions" or layer_type_norm in {
+            "system_rtl_captions",
+            OverlayLayerType.RTL_CAPTIONS.value,
+            OverlayLayerType.PROGRESS_BAR.value,
+            OverlayLayerType.SAFE_ZONE_MASK.value,
+        }:
+            continue
+        raw_img = (
+            layer.get("image_path")
+            or layer.get("asset_path")
+            or layer.get("asset_ref")
+            or layer.get("png_path")
+            or layer.get("src")
+        )
+        if isinstance(raw_img, str) and raw_img.strip():
+            continue
+        if layer_type_norm == OverlayLayerType.CUSTOM_HTML.value or bool(layer.get("html")):
+            continue
+        tw = layer.get("time_window")
+        l_start = max(0, int(tw.get("start_ms", 0))) if isinstance(tw, Mapping) else 0
+        raw_end = tw.get("end_ms") if isinstance(tw, Mapping) else None
+        l_end = (
+            max(l_start + 50, int(raw_end))
+            if isinstance(raw_end, (int, float)) and not isinstance(raw_end, bool)
+            else max(safe_total, l_start + 50)
+        )
+        raw_props = layer.get("props") if isinstance(layer.get("props"), Mapping) else {}
+        raw_text = (
+            layer.get("text")
+            or layer.get("label")
+            or layer.get("title")
+            or layer.get("content")
+            or layer.get("disclosure_label")
+            or layer.get("sponsor_name")
+            or layer.get("headline")
+            or layer.get("cta_text")
+            or raw_props.get("text")
+            or raw_props.get("disclosure_text")
+            or raw_props.get("disclosure_label")
+            or raw_props.get("sponsor_name")
+            or raw_props.get("headline")
+            or raw_props.get("cta_text")
+            or raw_props.get("label")
+            or raw_props.get("title")
+        )
+        is_disclosure = (
+            "disclosure" in layer_id.lower()
+            or "disclosure" in layer_type_norm
+            or layer_type_norm == OverlayLayerType.SPONSOR_BANNER.value
+            or bool(layer.get("required"))
+            or bool(layer.get("is_paid_promotion"))
+        )
+        cleaned = sanitize_ass_overlay_text(raw_text)
+        if cleaned is None:
+            if is_disclosure:
+                is_fa = str(lang).lower().startswith("fa")
+                cleaned = "محتوای حمایتی" if is_fa else "Paid Promotion"
+            else:
+                cleaned = sanitize_ass_overlay_text(layer_id.replace("_", " "))
+        if not cleaned:
+            continue
+        formatted = wrap_rtl_bidi_line(cleaned) if _RTL_SCRIPT_RE.search(cleaned) else cleaned
+        if is_disclosure:
+            disclosures.append((l_start, l_end, formatted))
+        else:
+            badges.append((l_start, l_end, formatted))
+    return disclosures, badges
 
 
-def _stream_skia_hud_frames(
-    stdin_pipe: Any,
+def _append_ass_pill_overlays(
+    ass_text: str,
+    *,
+    width: int,
+    height: int,
+    font_name: str,
+    disclosures: Sequence[tuple[int, int, str]],
+    badges: Sequence[tuple[int, int, str]],
+) -> str:
+    """Inject libass BorderStyle=3 pill-box styles and timed events into an ASS script."""
+    if not disclosures and not badges:
+        return ass_text
+    pill_size = max(24, min(42, round(min(width, height) * 0.032)))
+    margin_x = max(24, min(width // 6, 48))
+    margin_top = max(32, min(height // 6, 96))
+    style_lines: list[str] = []
+    event_lines: list[str] = []
+    if disclosures:
+        # BorderStyle=3 renders a clean rounded-edge opaque pill box behind text (zero Chrome!).
+        style_lines.append(
+            f"Style: DisclosurePill,{font_name},{pill_size},&H00F8FAFC,&H003CA9E5,"
+            f"&H640F172A,&H640F172A,-1,0,0,0,100,100,0,0,3,10,0,9,{margin_x},{margin_x},"
+            f"{margin_top},1"
+        )
+        for s_ms, e_ms, txt in disclosures:
+            event_lines.append(
+                f"Dialogue: 3,{format_ass_timestamp(s_ms)},{format_ass_timestamp(e_ms)},"
+                f"DisclosurePill,,0,0,0,,{txt}"
+            )
+    if badges:
+        badge_top = margin_top + (pill_size + 24 if disclosures else 0)
+        style_lines.append(
+            f"Style: OverlayPill,{font_name},{pill_size},&H00E2E8F0,&H003CA9E5,"
+            f"&H781E293B,&H781E293B,-1,0,0,0,100,100,0,0,3,9,0,7,{margin_x},{margin_x},"
+            f"{badge_top},1"
+        )
+        for s_ms, e_ms, txt in badges:
+            event_lines.append(
+                f"Dialogue: 3,{format_ass_timestamp(s_ms)},{format_ass_timestamp(e_ms)},"
+                f"OverlayPill,,0,0,0,,{txt}"
+            )
+
+    lines = ass_text.splitlines()
+    out: list[str] = []
+    inserted_styles = False
+    for line in lines:
+        if not inserted_styles and line.strip() == "[Events]":
+            out.extend(style_lines)
+            out.append("")
+            inserted_styles = True
+        out.append(line)
+    if not inserted_styles:
+        out.extend(style_lines)
+    out.extend(event_lines)
+    return "\n".join(out) + "\n"
+
+
+def _build_video_plate_ass_file(
+    bundle_payload: Mapping[str, Any],
+    plate_segments: Sequence[Mapping[str, Any]],
     *,
     width: int,
     height: int,
     fps: int,
-    total_duration_ms: int,
-    beats: Sequence[dict[str, Any]],
-    hud_anchors: list[dict[str, Any]] | None = None,
-    skia_mod: Any | None = None,
-) -> int:
-    """Render deterministic unpremultiplied RGBA HUD frames with skia-python to FFmpeg stdin."""
-    skia = skia_mod if skia_mod is not None else importlib.import_module("skia")
-    frame_count = max(1, math.ceil((max(1, total_duration_ms) / 1000.0) * max(1, fps)))
-    surface = skia.Surface(width, height)
-    canvas = surface.getCanvas()
-    paint = skia.Paint(AntiAlias=True)
-    paint.setColor(0xE6D93829)
-    paint.setStrokeWidth(3.0)
-    expected_bytes = width * height * 4
+    hud_mode: HudMode,
+    fonts_dir: Path | None,
+    ass_out_path: Path,
+    force_ass_overlays: bool = False,
+) -> Path | None:
+    """Compile ASS captions, beat callouts/badges, and zero-Chrome disclosure/overlay pills."""
+    beats = bundle_payload.get("beats") or []
+    canvas = bundle_payload.get("canvas") or {}
+    comp_graph = bundle_payload.get("composition_graph") or {}
+    comp_layers = (
+        comp_graph.get("layers")
+        if isinstance(comp_graph, Mapping) and comp_graph.get("layers") is not None
+        else bundle_payload.get("layers")
+    )
 
-    for frame_idx in range(frame_count):
-        time_ms = (frame_idx / float(max(1, fps))) * 1000.0
-        canvas.clear(0x00000000)
-        for anchor in hud_anchors or ():
-            a_start = float(anchor.get("start_ms", 0))
-            a_end = float(anchor.get("end_ms", total_duration_ms))
-            if a_start <= time_ms <= a_end:
-                x = float(anchor.get("x_px", width * 0.5))
-                y = float(anchor.get("y_px", height * 0.4))
-                canvas.drawRect(skia.Rect.MakeXYWH(x - 40.0, y - 16.0, 80.0, 32.0), paint)
-        for beat in beats:
-            b_start = float(beat.get("start_ms", 0))
-            b_end = float(beat.get("end_ms", total_duration_ms))
-            if b_start <= time_ms <= b_end:
-                props = beat.get("scene_props") or {}
-                if isinstance(props, dict) and props.get("highlight_part"):
-                    canvas.drawRect(skia.Rect.MakeXYWH(48.0, 140.0, 12.0, 48.0), paint)
-                break
-        img = surface.makeImageSnapshot()
-        raw = _skia_snapshot_to_unpremul_rgba(skia, img, width, height)
-        if len(raw) > expected_bytes:
-            raw = raw[:expected_bytes]
-        elif len(raw) < expected_bytes:
-            raw = raw + b"\x00" * (expected_bytes - len(raw))
-        stdin_pipe.write(raw)
+    def _beat_has_callout_or_badge(beat_obj: Any) -> bool:
+        if not isinstance(beat_obj, Mapping):
+            return False
+        raw_p = beat_obj.get("scene_props") or beat_obj.get("props")
+        props_m = raw_p if isinstance(raw_p, Mapping) else {}
+        for key in ("callout_title", "badge"):
+            val = props_m.get(key) or beat_obj.get(key)
+            if sanitize_ass_overlay_text(val) is not None:
+                return True
+        return False
 
-    stdin_pipe.flush()
-    stdin_pipe.close()
-    return frame_count
+    timeline = bundle_payload.get("word_timeline") or bundle_payload.get("timeline") or {}
+    has_words = isinstance(timeline, Mapping) and bool(timeline.get("words"))
+    use_ass_overlays = force_ass_overlays or hud_mode != "cdp_transparent"
+    has_ass_callouts = use_ass_overlays and any(_beat_has_callout_or_badge(b) for b in beats)
+    total_dur_ms = sum(int(seg["duration_ms"]) for seg in plate_segments) or 1000
+    disclosures, pill_badges = (
+        _extract_ass_pill_events(
+            comp_layers if isinstance(comp_layers, Sequence) else None,
+            total_dur_ms=total_dur_ms,
+            lang=str(bundle_payload.get("lang") or "fa"),
+        )
+        if use_ass_overlays
+        else ([], [])
+    )
+    if not (has_words or has_ass_callouts or disclosures or pill_badges):
+        return None
+
+    raw_graph = bundle_payload.get("composition_graph") or bundle_payload.get("graph")
+    if isinstance(raw_graph, Mapping):
+        graph_dict: dict[str, Any] = {
+            **dict(raw_graph),
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }
+    else:
+        graph_dict = {
+            **(dict(canvas) if isinstance(canvas, Mapping) else {}),
+            "width": width,
+            "height": height,
+            "fps": fps,
+        }
+    ass_beats: list[Any] | None = None
+    if use_ass_overlays and isinstance(beats, Sequence):
+        ass_beats = []
+        seg_cursor = 0
+        for b_idx, beat_obj in enumerate(beats):
+            seg_dur = (
+                int(plate_segments[b_idx]["duration_ms"])
+                if b_idx < len(plate_segments)
+                else 2500
+            )
+            seg_start = seg_cursor
+            seg_end = seg_cursor + seg_dur
+            seg_cursor = seg_end
+            if isinstance(beat_obj, Mapping):
+                ass_beats.append({**dict(beat_obj), "start_ms": seg_start, "end_ms": seg_end})
+            else:
+                ass_beats.append(beat_obj)
+
+    ass_text = build_ass_subtitles(
+        dict(timeline) if isinstance(timeline, Mapping) else {"words": []},
+        graph_dict,
+        bundle_payload.get("theme_pack"),
+        fonts_dir=fonts_dir,
+        beats=ass_beats,
+    )
+    raw_theme = bundle_payload.get("theme_pack")
+    theme_caps = raw_theme.get("captions") if isinstance(raw_theme, Mapping) else None
+    raw_font = (
+        str(theme_caps.get("font_caption") or "Vazirmatn").split(",")[0].strip().strip("'\"")
+        if isinstance(theme_caps, Mapping)
+        else "Vazirmatn"
+    )
+    font_name = sanitize_ass_overlay_text(raw_font) or "Vazirmatn"
+    ass_text = _append_ass_pill_overlays(
+        ass_text,
+        width=width,
+        height=height,
+        font_name=font_name,
+        disclosures=disclosures,
+        badges=pill_badges,
+    )
+    return write_ass_subtitles(ass_text, ass_out_path)
 
 
 def _finite_ms_value(val: Any) -> float | None:
@@ -946,8 +995,8 @@ def validate_video_plate_beats(
             )
             hud_overlays.append({"path": hud_path, "start_ms": start_ms, "end_ms": end_ms})
 
-    has_non_image_overlay = False
-    has_required_disclosure = False
+    has_browser_only_overlay = False
+    has_required_browser_overlay = False
     for layer in composition_layers or ():
         if not isinstance(layer, dict) or not bool(layer.get("enabled", True)):
             continue
@@ -958,6 +1007,7 @@ def validate_video_plate_beats(
         raw_img = (
             layer.get("image_path")
             or layer.get("asset_path")
+            or layer.get("asset_ref")
             or layer.get("png_path")
             or layer.get("src")
         )
@@ -978,54 +1028,46 @@ def validate_video_plate_beats(
             )
             hud_overlays.append({"path": ov_path, "start_ms": l_start, "end_ms": l_end})
         else:
-            has_non_image_overlay = True
             layer_type_norm = layer_type.strip().lower()
+            raw_layer_props = layer.get("props")
+            layer_props: Mapping[str, Any] = (
+                raw_layer_props if isinstance(raw_layer_props, Mapping) else {}
+            )
+            # Disclosures, sponsor banners, watermarks, lower thirds, and callouts render via
+            # zero-Chrome libass BorderStyle=1/3 pill boxes; only custom HTML needs browser DOM.
             if (
-                "disclosure" in layer_id.lower()
-                or "disclosure" in layer_type_norm
-                or layer_type_norm == OverlayLayerType.SPONSOR_BANNER.value
-                or bool(layer.get("required"))
-                or bool(layer.get("is_paid_promotion"))
+                layer_type_norm == OverlayLayerType.CUSTOM_HTML.value
+                or bool(layer.get("html"))
+                or bool(layer_props.get("html"))
             ):
-                has_required_disclosure = True
+                has_browser_only_overlay = True
+                if bool(layer.get("required")) or bool(layer_props.get("required")):
+                    has_required_browser_overlay = True
 
     req_norm = str(requested_hud_mode or "auto").strip().lower()
-    skia_ver = _installed_package_version("skia-python")
     chrome_ok = resolve_chrome_binary() is not None
     if require_local_hud_runtime:
-        if has_non_image_overlay and req_norm == "auto" and chrome_ok:
-            hud_mode: HudMode = "cdp_transparent"
-        else:
-            hud_mode = resolve_hud_mode(
-                req_norm,
-                skia_available=skia_ver is not None,
-                skia_version=skia_ver,
-                pictex_available=bool(hud_overlays),
-                chrome_available=chrome_ok,
-                has_hud_overlays=bool(hud_overlays) or has_non_image_overlay,
-            )
-        if has_required_disclosure and hud_mode != "cdp_transparent":
+        hud_mode = resolve_hud_mode(
+            req_norm,
+            pictex_available=bool(hud_overlays),
+            chrome_available=chrome_ok,
+            has_browser_only_overlays=has_browser_only_overlay,
+        )
+        if has_required_browser_overlay and hud_mode != "cdp_transparent":
             raise VideoPlateRenderError(
-                "Required non-image ad_disclosure overlay layer requires cdp_transparent "
-                "(Chromium/Chrome) or an image asset",
+                "Required custom_html overlay layer requires cdp_transparent (Chromium/Chrome)",
                 code="video_plate_invalid",
             )
     else:
-        if has_non_image_overlay and req_norm == "auto":
-            hud_mode = "cdp_transparent"
-        else:
-            hud_mode = resolve_hud_mode(
-                req_norm,
-                skia_available=req_norm == "skia_pipe",
-                skia_version=None,
-                pictex_available=bool(hud_overlays),
-                chrome_available=(req_norm == "cdp_transparent") or has_non_image_overlay,
-                has_hud_overlays=bool(hud_overlays) or has_non_image_overlay,
-            )
-        if has_required_disclosure and hud_mode != "cdp_transparent":
+        hud_mode = resolve_hud_mode(
+            req_norm,
+            pictex_available=bool(hud_overlays),
+            chrome_available=(req_norm == "cdp_transparent") or has_browser_only_overlay,
+            has_browser_only_overlays=has_browser_only_overlay,
+        )
+        if has_required_browser_overlay and hud_mode != "cdp_transparent":
             raise VideoPlateRenderError(
-                "Required non-image ad_disclosure overlay layer requires cdp_transparent "
-                "(Chromium/Chrome) or an image asset",
+                "Required custom_html overlay layer requires cdp_transparent (Chromium/Chrome)",
                 code="video_plate_invalid",
             )
     return plate_segments, hud_overlays, hud_mode
@@ -1620,37 +1662,376 @@ def _validate_jpeg_quality(jpeg_quality: int) -> int:
     return jpeg_quality
 
 
-def _resolve_x264_preset(profile: str, prof: dict[str, Any], preset: str | None) -> str:
-    candidate = (
-        preset
-        if preset is not None
-        else prof.get("x264_preset", _DEFAULT_PRESET_BY_PROFILE.get(profile, "faster"))
-    )
-    if not isinstance(candidate, str) or candidate not in _ALLOWED_X264_PRESETS:
-        raise ValueError(
-            f"Unsupported x264 preset {candidate!r}; expected one of: "
-            "ultrafast, superfast, veryfast, faster, fast, medium"
+def _canonicalize_hybrid_allowed_roots(
+    allowed_roots: Sequence[Path] | None,
+) -> tuple[Path, ...] | None:
+    if allowed_roots is None:
+        return None
+    roots = tuple(Path(r).resolve() for r in allowed_roots)
+    if not roots:
+        raise VideoPlateRenderError(
+            "allowed_roots must not be empty when specified",
+            code="video_plate_invalid",
         )
-    return candidate
+    return roots
 
 
-_AUDIO_DEMUXER_BY_EXT: dict[str, str] = {
-    ".wav": "wav",
-    ".mp3": "mp3",
-    ".ogg": "ogg",
-    ".opus": "ogg",
-    ".aac": "aac",
-    ".flac": "flac",
-    ".m4a": "mov,mp4,m4a,3gp,3g2,mj2",
-    ".mp4": "mov,mp4,m4a,3gp,3g2,mj2",
-    ".webm": "matroska,webm",
-    ".mkv": "matroska,webm",
-}
+def _validate_hybrid_input_file(
+    raw_path: Path | str,
+    *,
+    label: str,
+    canonical_roots: tuple[Path, ...] | None = None,
+) -> Path:
+    raw_str = os.fspath(raw_path)
+    if not raw_str or "\x00" in raw_str:
+        raise VideoPlateRenderError(
+            f"{label} path is invalid: {raw_path!r}",
+            code="video_plate_invalid",
+        )
+    candidate = Path(raw_str)
+    if candidate.is_symlink():
+        raise VideoPlateRenderError(
+            f"{label} symlink is not allowed: {candidate}",
+            code="video_plate_invalid",
+        )
+    try:
+        st = os.lstat(candidate)
+    except OSError:
+        raise VideoPlateRenderError(
+            f"{label} missing or empty: {candidate}",
+            code="video_plate_invalid",
+        ) from None
+    if stat_mod.S_ISLNK(st.st_mode):
+        raise VideoPlateRenderError(
+            f"{label} symlink is not allowed: {candidate}",
+            code="video_plate_invalid",
+        )
+    if not stat_mod.S_ISREG(st.st_mode) or st.st_size <= 0:
+        raise VideoPlateRenderError(
+            f"{label} missing, non-regular, or empty: {candidate}",
+            code="video_plate_invalid",
+        )
+    resolved = candidate.resolve()
+    if canonical_roots is not None and not any(
+        resolved.is_relative_to(root) for root in canonical_roots
+    ):
+        raise VideoPlateRenderError(
+            f"{label} resides outside allowed roots: {resolved}",
+            code="video_plate_invalid",
+        )
+    return resolved
 
 
-def _infer_audio_demuxer(audio_path: Path) -> str | None:
-    """Infer an explicit FFmpeg demuxer name from an audio file suffix."""
-    return _AUDIO_DEMUXER_BY_EXT.get(Path(audio_path).suffix.lower())
+def _validate_hybrid_output_path(
+    raw_path: Path | str,
+    *,
+    canonical_roots: tuple[Path, ...] | None = None,
+) -> Path:
+    raw_str = os.fspath(raw_path)
+    if not raw_str or "\x00" in raw_str:
+        raise VideoPlateRenderError(
+            f"Output path is invalid: {raw_path!r}",
+            code="video_plate_invalid",
+        )
+    candidate = Path(raw_str)
+    if candidate.is_symlink():
+        raise VideoPlateRenderError(
+            f"Output path symlink is not allowed: {candidate}",
+            code="video_plate_invalid",
+        )
+    if candidate.exists() and not candidate.is_file():
+        raise VideoPlateRenderError(
+            f"Output path is not a regular file: {candidate}",
+            code="video_plate_invalid",
+        )
+    resolved = candidate.resolve()
+    if canonical_roots is not None and not any(
+        resolved.is_relative_to(root) for root in canonical_roots
+    ):
+        raise VideoPlateRenderError(
+            f"Output path resides outside allowed roots: {resolved}",
+            code="video_plate_invalid",
+        )
+    return resolved
+
+
+def _validate_hybrid_optional_dir(
+    raw_path: Path | str,
+    *,
+    label: str,
+    canonical_roots: tuple[Path, ...] | None = None,
+) -> Path:
+    raw_str = os.fspath(raw_path)
+    if not raw_str or "\x00" in raw_str:
+        raise VideoPlateRenderError(
+            f"{label} path is invalid: {raw_path!r}",
+            code="video_plate_invalid",
+        )
+    candidate = Path(raw_str)
+    if candidate.is_symlink():
+        raise VideoPlateRenderError(
+            f"{label} symlink is not allowed: {candidate}",
+            code="video_plate_invalid",
+        )
+    resolved = candidate.resolve()
+    if not resolved.is_dir():
+        raise VideoPlateRenderError(
+            f"{label} directory missing: {resolved}",
+            code="video_plate_invalid",
+        )
+    if canonical_roots is not None and not any(
+        resolved.is_relative_to(root) for root in canonical_roots
+    ):
+        raise VideoPlateRenderError(
+            f"{label} resides outside allowed roots: {resolved}",
+            code="video_plate_invalid",
+        )
+    return resolved
+
+
+def assemble_hybrid_segments_concat_copy(
+    segment_paths: Sequence[Path | str],
+    mastered_audio_path: Path | str | None,
+    output_path: Path | str,
+    *,
+    audio_stream_copy: bool = True,
+    ffmpeg_bin: str | None = None,
+    timeout_seconds: float = _DEFAULT_RENDER_TIMEOUT_SECONDS,
+    allowed_roots: Sequence[Path] | None = None,
+) -> dict[str, Any]:
+    """Pattern A: lossless concat-copy of identical silent BT.709/90k/0.5s-GOP segments + audio."""
+    if not segment_paths:
+        raise VideoPlateRenderError(
+            "At least one rendered segment is required for hybrid concat copy",
+            code="video_plate_invalid",
+        )
+    resolved_ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not resolved_ffmpeg:
+        raise VideoPlateRenderError(
+            "FFmpeg binary ('ffmpeg') is required for hybrid concat assembly",
+            code="video_plate_render_failed",
+        )
+    canonical_roots = _canonicalize_hybrid_allowed_roots(allowed_roots)
+    resolved_segments: list[Path] = [
+        _validate_hybrid_input_file(
+            raw_seg,
+            label=f"Hybrid concat segment[{idx}]",
+            canonical_roots=canonical_roots,
+        )
+        for idx, raw_seg in enumerate(segment_paths)
+    ]
+
+    resolved_audio: Path | None = None
+    if mastered_audio_path is not None:
+        resolved_audio = _validate_hybrid_input_file(
+            mastered_audio_path,
+            label="Mastered audio file",
+            canonical_roots=canonical_roots,
+        )
+
+    resolved_output = _validate_hybrid_output_path(
+        output_path,
+        canonical_roots=canonical_roots,
+    )
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    staged = resolved_output.parent / f".{resolved_output.stem}.{uuid.uuid4().hex}.tmp.mp4"
+    t0 = time.monotonic()
+    try:
+        with tempfile.TemporaryDirectory(prefix="pc_hybrid_concat_") as tmp_dir:
+            manifest_path = Path(tmp_dir) / "segments.concat.txt"
+            manifest_path.write_text(
+                format_concat_manifest(resolved_segments),
+                encoding="utf-8",
+            )
+            cmd = build_hybrid_concat_copy_cmd(
+                manifest_path,
+                staged,
+                audio_path=resolved_audio,
+                audio_stream_copy=audio_stream_copy,
+                ffmpeg_bin=resolved_ffmpeg,
+            )
+            rc, stdout_s, stderr_s = _run_ffmpeg_subprocess(
+                cmd,
+                timeout_seconds=timeout_seconds,
+                label="FFmpeg hybrid concat copy",
+            )
+            if rc != 0 or not staged.is_file() or staged.stat().st_size <= 0:
+                detail = redact_secrets((stderr_s or stdout_s or "").strip()[-1500:])
+                raise VideoPlateRenderError(
+                    f"FFmpeg hybrid concat copy failed (rc={rc}): {detail}",
+                    code="video_plate_render_failed",
+                )
+        os.replace(staged, resolved_output)
+    finally:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
+
+    elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+    return {
+        "output_mp4": str(resolved_output),
+        "mode": "hybrid_concat_copy",
+        "segment_count": len(resolved_segments),
+        "audio_stream_copy": bool(
+            resolved_audio is not None
+            and audio_stream_copy
+            and resolved_audio.suffix.lower() in {".m4a", ".aac"}
+        ),
+        "bytes": resolved_output.stat().st_size,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+def assemble_hybrid_segments_xfade(
+    segment_specs: Sequence[Mapping[str, Any]],
+    mastered_audio_path: Path | str | None,
+    output_path: Path | str,
+    *,
+    ass_path: Path | str | None = None,
+    scrim_png_path: Path | str | None = None,
+    fonts_dir: Path | str | None = None,
+    hud_overlays: Sequence[Mapping[str, Any]] | None = None,
+    width: int = 1080,
+    height: int = 1920,
+    fps: int = 60,
+    default_transition: str = "fade",
+    default_transition_duration_ms: int = 250,
+    audio_stream_copy: bool = True,
+    profile: str = "6gb_studio",
+    preset: str | None = None,
+    ffmpeg_bin: str | None = None,
+    timeout_seconds: float = _DEFAULT_RENDER_TIMEOUT_SECONDS,
+    allowed_roots: Sequence[Path] | None = None,
+) -> dict[str, Any]:
+    """Pattern B: single-pass xfade + static PNG scrim + global ASS -> single libx264 + copy."""
+    if not segment_specs:
+        raise VideoPlateRenderError(
+            "At least one segment_spec is required for hybrid xfade assembly",
+            code="video_plate_invalid",
+        )
+    resolved_ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not resolved_ffmpeg:
+        raise VideoPlateRenderError(
+            "FFmpeg binary ('ffmpeg') is required for hybrid xfade assembly",
+            code="video_plate_render_failed",
+        )
+    canonical_roots = _canonicalize_hybrid_allowed_roots(allowed_roots)
+    normalized_specs: list[dict[str, Any]] = []
+    for idx, seg in enumerate(segment_specs):
+        if not isinstance(seg, Mapping) or "path" not in seg:
+            raise VideoPlateRenderError(
+                f"Hybrid xfade segment[{idx}] must be a mapping with 'path'",
+                code="video_plate_invalid",
+            )
+        seg_p = _validate_hybrid_input_file(
+            seg["path"],
+            label=f"Hybrid xfade segment[{idx}]",
+            canonical_roots=canonical_roots,
+        )
+        normalized_specs.append({**dict(seg), "path": seg_p})
+
+    resolved_audio: Path | None = None
+    if mastered_audio_path is not None:
+        resolved_audio = _validate_hybrid_input_file(
+            mastered_audio_path,
+            label="Mastered audio file",
+            canonical_roots=canonical_roots,
+        )
+
+    resolved_ass: Path | None = None
+    if ass_path is not None:
+        resolved_ass = _validate_hybrid_input_file(
+            ass_path,
+            label="ASS subtitle file",
+            canonical_roots=canonical_roots,
+        )
+
+    resolved_scrim: Path | None = None
+    if scrim_png_path is not None:
+        resolved_scrim = _validate_hybrid_input_file(
+            scrim_png_path,
+            label="Scrim PNG file",
+            canonical_roots=canonical_roots,
+        )
+
+    resolved_fonts_dir: Path | None = None
+    if fonts_dir is not None:
+        resolved_fonts_dir = _validate_hybrid_optional_dir(
+            fonts_dir,
+            label="Fonts directory",
+            canonical_roots=canonical_roots,
+        )
+
+    normalized_hud_overlays: list[dict[str, Any]] = []
+    for idx, raw_ov in enumerate(hud_overlays or ()):
+        if not isinstance(raw_ov, Mapping) or "path" not in raw_ov:
+            raise VideoPlateRenderError(
+                f"Hybrid xfade hud_overlays[{idx}] must be a mapping with 'path'",
+                code="video_plate_invalid",
+            )
+        ov_path = _validate_hybrid_input_file(
+            raw_ov["path"],
+            label=f"Hybrid xfade hud_overlays[{idx}]",
+            canonical_roots=canonical_roots,
+        )
+        normalized_hud_overlays.append({**dict(raw_ov), "path": ov_path})
+
+    resolved_output = _validate_hybrid_output_path(
+        output_path,
+        canonical_roots=canonical_roots,
+    )
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    staged = resolved_output.parent / f".{resolved_output.stem}.{uuid.uuid4().hex}.tmp.mp4"
+    t0 = time.monotonic()
+    try:
+        cmd = build_hybrid_xfade_cmd(
+            normalized_specs,
+            staged,
+            width=width,
+            height=height,
+            fps=fps,
+            audio_path=resolved_audio,
+            audio_stream_copy=audio_stream_copy,
+            ass_path=resolved_ass,
+            fonts_dir=resolved_fonts_dir,
+            scrim_png_path=resolved_scrim,
+            hud_overlays=normalized_hud_overlays or None,
+            default_transition=default_transition,
+            default_transition_duration_ms=default_transition_duration_ms,
+            profile=profile,
+            preset=preset,
+            ffmpeg_bin=resolved_ffmpeg,
+        )
+        rc, stdout_s, stderr_s = _run_ffmpeg_subprocess(
+            cmd,
+            timeout_seconds=timeout_seconds,
+            label="FFmpeg hybrid xfade assembly",
+        )
+        if rc != 0 or not staged.is_file() or staged.stat().st_size <= 0:
+            detail = redact_secrets((stderr_s or stdout_s or "").strip()[-1500:])
+            raise VideoPlateRenderError(
+                f"FFmpeg hybrid xfade assembly failed (rc={rc}): {detail}",
+                code="video_plate_render_failed",
+            )
+        os.replace(staged, resolved_output)
+    finally:
+        with contextlib.suppress(OSError):
+            staged.unlink(missing_ok=True)
+
+    elapsed_ms = int(round((time.monotonic() - t0) * 1000.0))
+    return {
+        "output_mp4": str(resolved_output),
+        "mode": "hybrid_xfade",
+        "segment_count": len(normalized_specs),
+        "audio_stream_copy": bool(
+            resolved_audio is not None
+            and audio_stream_copy
+            and resolved_audio.suffix.lower() in {".m4a", ".aac"}
+        ),
+        "ass_path": str(resolved_ass) if resolved_ass is not None else None,
+        "scrim_png_path": str(resolved_scrim) if resolved_scrim is not None else None,
+        "bytes": resolved_output.stat().st_size,
+        "elapsed_ms": elapsed_ms,
+    }
 
 
 class Chrome158CdpFfmpegBackend:
@@ -1744,35 +2125,27 @@ class Chrome158CdpFfmpegBackend:
         validated_format = _validate_frame_format(frame_format)
         vcodec = _FRAME_FORMAT_TO_VCODEC[validated_format]
         prof = self._load_profile(profile)
-        effective_preset = _resolve_x264_preset(profile, prof, preset)
-        threads = int(prof.get("x264_threads", 3))
-        rc_lookahead = int(prof.get("x264_rc_lookahead", 30))
-
-        # 0.5-second closed GOP: 30 frames @60fps, 15 frames @30fps
-        keyint = 30 if graph.fps == 60 else (15 if graph.fps == 30 else max(1, graph.fps // 2))
-        x264_params = (
-            f"threads={threads}:lookahead_threads=1:rc-lookahead={rc_lookahead}:"
-            f"keyint={keyint}:min-keyint={keyint}:scenecut=0:ref=3:bframes=2:open-gop=0"
+        vf_filter = build_bt709_vf(
+            width=graph.width,
+            height=graph.height,
+            source_width=source_width,
+            source_height=source_height,
+            scale_mode="lanczos",
+            include_setsar=False,
         )
-
-        # Skip redundant Lanczos resize when CDP viewport matches output dimensions.
-        eff_src_w = source_width if source_width is not None else graph.width
-        eff_src_h = source_height if source_height is not None else graph.height
-        if eff_src_w != graph.width or eff_src_h != graph.height:
-            vf_filter = (
-                f"scale={graph.width}:{graph.height}:flags=lanczos:"
-                "out_color_matrix=bt709:out_range=tv,format=yuv420p,"
-                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
-            )
-        else:
-            vf_filter = (
-                "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,"
-                "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
-            )
+        encode_args = build_h264_broadcast_encode_args(
+            fps=graph.fps,
+            profile=profile,
+            profile_overrides=prof,
+            preset=preset,
+            crf=20,
+            video_track_timescale=None,
+            emit_r=False,
+            emit_gop_flags=False,
+        )
 
         # IMPORTANT: STRICTLY NO "-use_editlist 0" so AAC priming delay stays in sync!
         # Stdin video format matches renderer/engine/cdp_pipe.mjs (`image2pipe` + `mjpeg`|`png`).
-        # Lock protocol_whitelist to file,pipe before each input and pin audio demuxer.
         args: list[str] = [
             "ffmpeg",
             "-y",
@@ -1787,45 +2160,15 @@ class Chrome158CdpFfmpegBackend:
             str(graph.fps),
             "-i",
             "pipe:0",
-            "-protocol_whitelist",
-            "file,pipe",
+            *hardened_audio_input_args(audio_path, include_probe_caps=False),
+            "-i",
+            str(audio_path),
+            "-vf",
+            vf_filter,
+            *encode_args,
         ]
-        audio_demuxer = _infer_audio_demuxer(audio_path)
-        if audio_demuxer is not None:
-            args.extend(["-f", audio_demuxer])
-
         copy_audio = (
             audio_stream_copy and Path(audio_path).suffix.lower() in {".m4a", ".aac"}
-        )
-        args.extend(
-            [
-                "-i",
-                str(audio_path),
-                "-vf",
-                vf_filter,
-                "-c:v",
-                "libx264",
-                "-preset",
-                effective_preset,
-                "-crf",
-                "20",
-                "-pix_fmt",
-                "yuv420p",
-                "-colorspace",
-                "bt709",
-                "-color_primaries",
-                "bt709",
-                "-color_trc",
-                "bt709",
-                "-color_range",
-                "tv",
-                "-x264-params",
-                x264_params,
-                "-maxrate",
-                "8M",
-                "-bufsize",
-                "8M",
-            ]
         )
         if copy_audio:
             args.extend(["-c:a", "copy"])
@@ -1844,14 +2187,7 @@ class Chrome158CdpFfmpegBackend:
                     "aresample=async=1:first_pts=0,apad",
                 ]
             )
-        args.extend(
-            [
-                "-movflags",
-                "+faststart",
-                "-shortest",
-                str(output_path),
-            ]
-        )
+        args.extend(["-movflags", "+faststart", "-shortest", str(output_path)])
         return args
 
     def build_cdp_pipe_cli_args(
@@ -2015,21 +2351,6 @@ class Chrome158CdpFfmpegBackend:
         if isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
             raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds!r}")
 
-        node_bin = shutil.which("node")
-        if not node_bin:
-            raise RuntimeError("Node.js binary ('node') is required for preview frame rendering")
-
-        cdp_pipe_path = self._resolve_cdp_pipe_script()
-        if not cdp_pipe_path.is_file():
-            raise RuntimeError(f"CDP render script not found: {cdp_pipe_path}")
-
-        chrome_path = resolve_chrome_binary(chrome_bin)
-        if chrome_path is None:
-            raise RuntimeError(
-                "No executable Chromium/Chrome binary found. Install Chromium or set "
-                "PERSIANCRAFT_CHROME_BIN / CHROME_PATH."
-            )
-
         resolved_output = Path(output_path).resolve()
         if resolved_output.is_dir():
             default_ext = ".png" if validated_format == "png" else ".jpg"
@@ -2049,6 +2370,54 @@ class Chrome158CdpFfmpegBackend:
             else (target_file.parent / "preview_bundle.json")
         )
         _write_json_atomic(resolved_bundle, bundle_payload)
+
+        # Direct Python dispatch for video_plate contact sheets (no Python -> Node -> Python hop).
+        if (
+            bundle_payload.get("render_backend") == "video_plate"
+            and validated_sheet is not None
+            and not validated_timestamps
+        ):
+            try:
+                sheet_res = self.execute_video_plate_contact_sheet(
+                    bundle_payload,
+                    target_file,
+                    contact_sheet=validated_sheet,
+                    bundle_path=resolved_bundle,
+                    assets_root=assets_root,
+                    frame_format=validated_format,
+                    timeout_seconds=float(timeout_seconds),
+                )
+            except VideoPlateRenderError as exc:
+                if exc.code == "video_plate_render_failed":
+                    raise RuntimeError(str(exc)) from exc
+                raise
+            return {
+                "output_path": str(target_file),
+                "bundle_path": str(resolved_bundle),
+                "images": [str(target_file)],
+                "bytes": int(sheet_res["bytes"]),
+                "preview_frames": [],
+                "contact_sheet": validated_sheet,
+                "contact_sheet_timestamps_ms": sheet_res["timestamps_ms"],
+                "elapsed_ms": int(sheet_res["elapsed_ms"]),
+                "chrome_path": None,
+                "render_backend": "video_plate",
+            }
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            raise RuntimeError("Node.js binary ('node') is required for preview frame rendering")
+
+        cdp_pipe_path = self._resolve_cdp_pipe_script()
+        if not cdp_pipe_path.is_file():
+            raise RuntimeError(f"CDP render script not found: {cdp_pipe_path}")
+
+        chrome_path = resolve_chrome_binary(chrome_bin)
+        if chrome_path is None:
+            raise RuntimeError(
+                "No executable Chromium/Chrome binary found. Install Chromium or set "
+                "PERSIANCRAFT_CHROME_BIN / CHROME_PATH."
+            )
 
         # cdp_pipe.mjs keeps --preview-frames and --contact-sheet separate per invocation.
         invocations: list[tuple[list[str], Path]] = []
@@ -2133,16 +2502,7 @@ class Chrome158CdpFfmpegBackend:
                 raise RuntimeError(
                     f"Preview render for {inv_output} timed out after {float(timeout_seconds):.1f}s"
                 )
-            is_delegated_video_plate = (
-                bundle_payload.get("render_backend") == "video_plate"
-                and "--contact-sheet" in cli_args
-            )
-            inv_args = (
-                [*cli_args, "--timeout-seconds", f"{inv_timeout:.3f}"]
-                if is_delegated_video_plate
-                else list(cli_args)
-            )
-            cmd = [node_bin, str(cdp_pipe_path), *inv_args]
+            cmd = [node_bin, str(cdp_pipe_path), *cli_args]
             proc = _run_cdp_subprocess(
                 cmd,
                 env=env,
@@ -2222,6 +2582,7 @@ class Chrome158CdpFfmpegBackend:
         assets_root: Path | None = None,
         profile: str | None = None,
         audio_stream_copy: bool = False,
+        no_audio: bool = False,
         fonts_dir: Path | None = None,
         preset: str | None = None,
         timeout_seconds: float | None = None,
@@ -2249,7 +2610,6 @@ class Chrome158CdpFfmpegBackend:
         _write_json_atomic(resolved_bundle, bundle_payload)
 
         width, height, fps = _resolve_bundle_canvas(bundle_payload)
-        canvas = bundle_payload.get("canvas") or {}
         beats = bundle_payload.get("beats") or []
         if not isinstance(beats, list):
             raise VideoPlateRenderError(
@@ -2267,72 +2627,22 @@ class Chrome158CdpFfmpegBackend:
             composition_layers=comp_layers if isinstance(comp_layers, list) else None,
         )
 
-        def _beat_has_callout_or_badge(beat_obj: Any) -> bool:
-            if not isinstance(beat_obj, Mapping):
-                return False
-            raw_p = beat_obj.get("scene_props") or beat_obj.get("props")
-            props_m = raw_p if isinstance(raw_p, Mapping) else {}
-            for key in ("callout_title", "badge"):
-                val = props_m.get(key) or beat_obj.get(key)
-                if sanitize_ass_overlay_text(val) is not None:
-                    return True
-            return False
-
-        ass_path: Path | None = None
-        timeline = bundle_payload.get("word_timeline") or bundle_payload.get("timeline") or {}
-        has_words = isinstance(timeline, dict) and bool(timeline.get("words"))
-        has_ass_callouts = hud_mode == "ass_only" and any(
-            _beat_has_callout_or_badge(b) for b in beats
-        )
-        if has_words or has_ass_callouts:
-            raw_graph = bundle_payload.get("composition_graph") or bundle_payload.get("graph")
-            if isinstance(raw_graph, Mapping):
-                graph_dict: dict[str, Any] = {
-                    **dict(raw_graph),
-                    "width": width,
-                    "height": height,
-                    "fps": fps,
-                }
-            else:
-                graph_dict = {
-                    **(dict(canvas) if isinstance(canvas, Mapping) else {}),
-                    "width": width,
-                    "height": height,
-                    "fps": fps,
-                }
-            ass_beats: list[Any] | None = None
-            if hud_mode == "ass_only":
-                ass_beats = []
-                seg_cursor = 0
-                for b_idx, beat_obj in enumerate(beats):
-                    seg_dur = (
-                        int(plate_segments[b_idx]["duration_ms"])
-                        if b_idx < len(plate_segments)
-                        else 2500
-                    )
-                    seg_start = seg_cursor
-                    seg_end = seg_cursor + seg_dur
-                    seg_cursor = seg_end
-                    if isinstance(beat_obj, Mapping):
-                        ass_beats.append(
-                            {**dict(beat_obj), "start_ms": seg_start, "end_ms": seg_end}
-                        )
-                    else:
-                        ass_beats.append(beat_obj)
-            ass_text = build_ass_subtitles(
-                timeline if isinstance(timeline, dict) else {"words": []},
-                graph_dict,
-                bundle_payload.get("theme_pack"),
-                fonts_dir=fonts_dir,
-                beats=ass_beats,
-            )
-            ass_path = write_ass_subtitles(ass_text, resolved_output.parent / "captions.ass")
-
         eff_fonts_dir = fonts_dir
         if eff_fonts_dir is None:
             candidate_fonts = resolved_assets / "fonts"
             if candidate_fonts.is_dir():
                 eff_fonts_dir = candidate_fonts
+
+        ass_path = _build_video_plate_ass_file(
+            bundle_payload,
+            plate_segments,
+            width=width,
+            height=height,
+            fps=fps,
+            hud_mode=hud_mode,
+            fonts_dir=eff_fonts_dir,
+            ass_out_path=resolved_output.parent / "captions.ass",
+        )
 
         raw_theme = bundle_payload.get("theme_pack")
         theme_captions = raw_theme.get("captions") if isinstance(raw_theme, dict) else None
@@ -2352,21 +2662,22 @@ class Chrome158CdpFfmpegBackend:
             else None
         )
 
-        use_pipe = hud_mode in ("skia_pipe", "cdp_transparent")
-        pipe_pix_fmt: Literal["rgba", "png"] = "rgba" if hud_mode == "skia_pipe" else "png"
+        effective_no_audio = bool(no_audio or bundle_payload.get("no_audio") is True)
+        use_pipe = hud_mode == "cdp_transparent"
         cmd = build_video_plate_ffmpeg_args(
             plate_segments,
             resolved_output,
             width=width,
             height=height,
             fps=fps,
-            audio_path=audio_path,
-            audio_stream_copy=audio_stream_copy,
+            audio_path=None if effective_no_audio else audio_path,
+            audio_stream_copy=False if effective_no_audio else audio_stream_copy,
+            no_audio=effective_no_audio,
             ass_path=ass_path,
             fonts_dir=eff_fonts_dir,
             hud_overlays=hud_overlays or None,
             hud_pipe_input=use_pipe,
-            hud_pipe_pix_fmt=pipe_pix_fmt,
+            hud_pipe_pix_fmt="png",
             profile=profile or self._settings.runtime_profile,
             preset=preset,
             bottom_scrim_path=bottom_scrim_path,
@@ -2498,118 +2809,6 @@ class Chrome158CdpFfmpegBackend:
                 )
             returncode = int(ff_proc.returncode or 0)
             stderr_raw = b"".join(ff_err_chunks).decode("utf-8", errors="replace")
-        elif hud_mode == "skia_pipe":
-            total_ms = sum(int(seg["duration_ms"]) for seg in plate_segments)
-            collected_anchors: list[dict[str, Any]] = []
-            raw_top_anchors = bundle_payload.get("hud_anchors")
-            if isinstance(raw_top_anchors, list):
-                collected_anchors.extend(a for a in raw_top_anchors if isinstance(a, dict))
-            cur_beat_ms = 0
-            for idx, beat in enumerate(beats):
-                seg_dur = (
-                    int(plate_segments[idx]["duration_ms"])
-                    if idx < len(plate_segments)
-                    else int(beat.get("target_duration_ms", 2500))
-                )
-                b_start_ms = (
-                    int(beat["start_ms"]) if beat.get("start_ms") is not None else cur_beat_ms
-                )
-                b_end_ms = (
-                    int(beat["end_ms"])
-                    if beat.get("end_ms") is not None
-                    else (b_start_ms + seg_dur)
-                )
-                cur_beat_ms = max(cur_beat_ms + seg_dur, b_end_ms)
-                props = beat.get("scene_props") or {}
-                if not isinstance(props, dict):
-                    continue
-                if isinstance(props.get("hud_anchors"), list):
-                    for a in props["hud_anchors"]:
-                        if isinstance(a, dict):
-                            item = dict(a)
-                            if item.get("start_ms") is None:
-                                item["start_ms"] = b_start_ms
-                            if item.get("end_ms") is None:
-                                item["end_ms"] = b_end_ms
-                            collected_anchors.append(item)
-                raw_anchor_ref = props.get("hud_anchors_json")
-                if isinstance(raw_anchor_ref, str) and raw_anchor_ref.strip():
-                    cleaned_a = raw_anchor_ref.strip().removeprefix("/assets/")
-                    a_path = (resolved_assets / cleaned_a).resolve()
-                    if a_path.is_relative_to(resolved_assets) and a_path.is_file():
-                        with contextlib.suppress(Exception):
-                            parsed_a = json.loads(a_path.read_text(encoding="utf-8"))
-                            if isinstance(parsed_a, list):
-                                collected_anchors.extend(
-                                    a for a in parsed_a if isinstance(a, dict)
-                                )
-                            elif isinstance(parsed_a, dict) and isinstance(
-                                parsed_a.get("frames"), list
-                            ):
-                                b_start = float(b_start_ms)
-                                for fr in parsed_a["frames"]:
-                                    if isinstance(fr, dict) and isinstance(fr.get("anchors"), list):
-                                        t_off = b_start + float(fr.get("time_s", 0.0)) * 1000.0
-                                        for a in fr["anchors"]:
-                                            if isinstance(a, dict):
-                                                collected_anchors.append(
-                                                    {**a, "start_ms": t_off, "end_ms": t_off + 35.0}
-                                                )
-
-            ff_proc_s: subprocess.Popen[bytes] | None = None
-            ff_err_chunks_s: list[bytes] = []
-            feed_errors: list[Exception] = []
-            try:
-                ff_proc_s = subprocess.Popen(  # noqa: S603
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
-                ff_err_t_s = threading.Thread(
-                    target=_drain_stream, args=(ff_proc_s.stderr, ff_err_chunks_s), daemon=True
-                )
-                ff_err_t_s.start()
-
-                def _feed_skia() -> None:
-                    try:
-                        _stream_skia_hud_frames(
-                            ff_proc_s.stdin,
-                            width=width,
-                            height=height,
-                            fps=fps,
-                            total_duration_ms=total_ms,
-                            beats=beats,
-                            hud_anchors=collected_anchors or None,
-                        )
-                    except Exception as exc:  # pragma: no cover - defensive cleanup
-                        feed_errors.append(exc)
-                        with contextlib.suppress(Exception):
-                            if ff_proc_s.stdin is not None:
-                                ff_proc_s.stdin.close()
-
-                feeder = threading.Thread(target=_feed_skia, daemon=True)
-                feeder.start()
-                feeder.join(timeout=effective_timeout)
-                if feeder.is_alive():
-                    raise TimeoutError("skia_pipe feeder thread timed out")
-                ff_proc_s.wait(timeout=effective_timeout)
-                ff_err_t_s.join(timeout=5.0)
-            except BaseException as exc:
-                _reap_proc(ff_proc_s)
-                if isinstance(exc, Exception):
-                    raise VideoPlateRenderError(
-                        f"skia_pipe HUD streaming failed: {exc}",
-                        code="video_plate_render_failed",
-                    ) from exc
-                raise
-            if feed_errors:
-                raise VideoPlateRenderError(
-                    f"skia_pipe HUD streaming failed: {feed_errors[0]}",
-                    code="video_plate_render_failed",
-                ) from feed_errors[0]
-            returncode = int(ff_proc_s.returncode or 0)
-            stderr_raw = b"".join(ff_err_chunks_s).decode("utf-8", errors="replace")
         else:
             returncode, ff_stdout, ff_stderr = _run_ffmpeg_subprocess(
                 cmd,
@@ -2655,7 +2854,8 @@ class Chrome158CdpFfmpegBackend:
         preset: str | None = None,
         timeout_seconds: float | None = None,
     ) -> dict[str, Any]:
-        """Render a beat-midpoint tiled contact sheet from a video_plate render bundle."""
+        """Direct-seek contact sheet (-ss BEFORE -i, PTS-shifted ASS, tile, 0 temp MP4)."""
+        _ = (profile, preset)
         validated_sheet = _validate_contact_sheet(contact_sheet)
         assert validated_sheet is not None
         validated_format = _validate_frame_format(frame_format)
@@ -2669,17 +2869,6 @@ class Chrome158CdpFfmpegBackend:
                 "FFmpeg binary ('ffmpeg') is required for video_plate contact sheets",
                 code="video_plate_render_failed",
             )
-
-        width, height, fps = _resolve_bundle_canvas(bundle_payload)
-        comp_graph = bundle_payload.get("composition_graph")
-        graph_obj = bundle_payload.get("graph")
-        canvas = bundle_payload.get("canvas")
-        raw_tot = (
-            (comp_graph.get("total_duration_ms") if isinstance(comp_graph, Mapping) else None)
-            or (graph_obj.get("total_duration_ms") if isinstance(graph_obj, Mapping) else None)
-            or (canvas.get("total_duration_ms") if isinstance(canvas, Mapping) else None)
-        )
-        beats = bundle_payload.get("beats") or []
 
         resolved_output = Path(output_path).resolve()
         out_ext = resolved_output.suffix.lower()
@@ -2703,64 +2892,59 @@ class Chrome158CdpFfmpegBackend:
         effective_timeout = _compute_render_timeout(bundle_payload, timeout_seconds)
         deadline = t0 + effective_timeout
 
-        resolved_canvas = {
-            **(dict(canvas) if isinstance(canvas, Mapping) else {}),
-            "width": width,
-            "height": height,
-            "fps": fps,
-        }
-        render_bundle = dict(bundle_payload)
-        render_bundle["canvas"] = resolved_canvas
+        resolved_assets = (
+            Path(assets_root).resolve()
+            if assets_root is not None
+            else self._settings.resolved_assets_dir().resolve()
+        )
+        width, height, fps = _resolve_bundle_canvas(bundle_payload)
+        comp_graph = bundle_payload.get("composition_graph")
+        graph_obj = bundle_payload.get("graph")
+        canvas = bundle_payload.get("canvas")
+        raw_tot = (
+            (comp_graph.get("total_duration_ms") if isinstance(comp_graph, Mapping) else None)
+            or (graph_obj.get("total_duration_ms") if isinstance(graph_obj, Mapping) else None)
+            or (canvas.get("total_duration_ms") if isinstance(canvas, Mapping) else None)
+        )
+        beats = bundle_payload.get("beats") or []
+        if not isinstance(beats, list):
+            raise VideoPlateRenderError(
+                "Render bundle 'beats' must be a list", code="video_plate_invalid"
+            )
+        comp_layers = (
+            comp_graph.get("layers")
+            if isinstance(comp_graph, Mapping) and comp_graph.get("layers") is not None
+            else bundle_payload.get("layers")
+        )
+        plate_segments, hud_overlays, hud_mode = validate_video_plate_beats(
+            beats,
+            assets_root=resolved_assets,
+            composition_layers=comp_layers if isinstance(comp_layers, list) else None,
+        )
 
-        with tempfile.TemporaryDirectory(prefix="pc_vp_sheet_") as tmp_dir:
-            tmp_mp4 = Path(tmp_dir) / "sheet_source.mp4"
-            tmp_bundle = Path(tmp_dir) / "sheet_bundle.json"
-            render_res = self.execute_video_plate_render(
-                render_bundle,
-                tmp_mp4,
-                bundle_path=tmp_bundle,
-                audio_path=None,
-                assets_root=assets_root,
-                profile=profile,
-                fonts_dir=fonts_dir,
-                preset=preset or "ultrafast",
-                timeout_seconds=effective_timeout,
-            )
-            raw_seg_durs = render_res.get("segment_durations_ms")
-            if (
-                isinstance(raw_seg_durs, list)
-                and raw_seg_durs
-                and all(
-                    isinstance(v, int) and not isinstance(v, bool) and v > 0
-                    for v in raw_seg_durs
-                )
-            ):
-                seg_durs: list[int] = list(raw_seg_durs)
-            else:
-                seg_durs = _compute_video_plate_segment_durations(
-                    beats if isinstance(beats, list) else None
-                )
-            planned_timestamps_ms = _plan_video_plate_contact_sheet_timestamps(
-                seg_durs,
-                tile_count,
-                fps=fps,
-                fallback_total_ms=raw_tot,
-            )
-            fallback_dur_ms = (
-                sum(seg_durs)
-                if seg_durs
-                else (int(raw_tot) if isinstance(raw_tot, (int, float)) and raw_tot > 0 else 5000)
-            )
+        seg_durs = [int(seg["duration_ms"]) for seg in plate_segments]
+        seek_timestamps_ms = _plan_video_plate_contact_sheet_timestamps(
+            seg_durs,
+            tile_count,
+            fps=fps,
+            fallback_total_ms=raw_tot,
+        )
+
+        # Probe each unique video plate duration once within the remaining sheet deadline.
+        probed_dur_by_path: dict[Path, int | None] = {}
+        for seg in plate_segments:
+            seg_path = Path(seg["path"])
+            if seg_path in probed_dur_by_path or seg_path.suffix.lower() in _PREVIEW_IMAGE_EXTS:
+                continue
             probe_remaining = deadline - time.monotonic()
             if probe_remaining <= 0:
                 raise VideoPlateRenderError(
                     f"FFmpeg video_plate contact-sheet timed out after {effective_timeout:.1f}s",
                     code="video_plate_render_failed",
                 )
-            probed_dur_ms: int | None = None
             try:
-                probed_dur_ms = _probe_media_duration_ms(
-                    tmp_mp4, timeout_seconds=min(15.0, probe_remaining)
+                probed_dur_by_path[seg_path] = _probe_media_duration_ms(
+                    seg_path, timeout_seconds=min(15.0, probe_remaining)
                 )
             except VideoPlateRenderError:
                 if deadline - time.monotonic() <= 0:
@@ -2769,56 +2953,119 @@ class Chrome158CdpFfmpegBackend:
                         f"after {effective_timeout:.1f}s",
                         code="video_plate_render_failed",
                     ) from None
-                probed_dur_ms = None
-            actual_dur_ms = probed_dur_ms or fallback_dur_ms
-            max_seek_s = max(0.0, (actual_dur_ms / 1000.0) - (1.5 / max(1, fps)))
-            raw_tile_w = min(360, max(64, width))
-            tile_w = max(64, raw_tile_w - (raw_tile_w % 2))
+                probed_dur_by_path[seg_path] = None
 
-            cmd: list[str] = [ffmpeg_bin, "-y", "-xerror", *HARDENED_FFMPEG_GLOBAL_ARGS]
-            filter_parts: list[str] = []
-            tile_labels: list[str] = []
-            effective_timestamps_ms: list[int] = []
-            for idx, ts_ms in enumerate(planned_timestamps_ms):
-                seek_s = max(0.0, min(ts_ms / 1000.0, max_seek_s))
-                eff_ms = int(round(seek_s * 1000.0))
-                effective_timestamps_ms.append(eff_ms)
-                cmd.extend(
-                    [
-                        *hardened_video_input_args(tmp_mp4, container_hint="mp4"),
-                        "-ss",
-                        f"{eff_ms / 1000.0:.3f}",
-                        "-i",
-                        str(tmp_mp4),
-                    ]
-                )
-                lbl = f"[t{idx}]"
-                filter_parts.append(
-                    f"[{idx}:v]trim=end_frame=1,setpts=PTS-STARTPTS,"
-                    f"scale={tile_w}:-2:flags=lanczos{lbl}"
-                )
-                tile_labels.append(lbl)
+        # Map each global timestamp to its owning plate segment and exact local seek offset.
+        seg_windows: list[tuple[int, int, dict[str, Any]]] = []
+        cursor_ms = 0
+        for seg in plate_segments:
+            seg_dur = max(1, int(seg["duration_ms"]))
+            seg_windows.append((cursor_ms, cursor_ms + seg_dur, seg))
+            cursor_ms += seg_dur
 
-            if tile_count > 1:
-                filter_parts.append(
-                    f"{''.join(tile_labels)}concat=n={tile_count}:v=1:a=0,"
-                    f"tile={cols}x{rows}:padding=8:margin=8:color=0x0f172a[sheet]"
-                )
+        frame_guard_ms = int(round(1500.0 / max(1, fps)))
+        tile_specs: list[dict[str, Any]] = []
+        effective_timestamps_ms: list[int] = []
+        for ts_ms in seek_timestamps_ms:
+            owner_start, _owner_end, owner_seg = seg_windows[-1]
+            for w_start, w_end, candidate_seg in seg_windows:
+                if ts_ms < w_end:
+                    owner_start, _owner_end, owner_seg = w_start, w_end, candidate_seg
+                    break
+            seg_path = Path(owner_seg["path"])
+            offset_ms = max(0, int(ts_ms) - owner_start)
+            in_ms = max(0, int(owner_seg.get("in_ms", 0) or 0))
+            out_ms = owner_seg.get("out_ms")
+            loop_flag = bool(owner_seg.get("loop", True))
+            is_image = seg_path.suffix.lower() in _PREVIEW_IMAGE_EXTS
+            src_dur_ms = probed_dur_by_path.get(seg_path)
+
+            eff_global_ms = int(ts_ms)
+            if is_image:
+                local_seek_ms = 0
+            elif out_ms is not None:
+                bound_end = min(int(out_ms), src_dur_ms) if src_dur_ms else int(out_ms)
+                max_local = max(in_ms, bound_end - frame_guard_ms)
+                local_seek_ms = min(in_ms + offset_ms, max_local)
+            elif loop_flag and src_dur_ms and src_dur_ms > 0:
+                if in_ms > 0 and src_dur_ms > in_ms:
+                    wrapped = in_ms + (offset_ms % (src_dur_ms - in_ms))
+                else:
+                    wrapped = offset_ms % src_dur_ms
+                max_local = max(0, src_dur_ms - frame_guard_ms)
+                local_seek_ms = min(wrapped, max_local)
             else:
-                filter_parts.append(
-                    f"{tile_labels[0]}tile=1x1:padding=8:margin=8:color=0x0f172a[sheet]"
-                )
+                raw_local = in_ms + offset_ms
+                if src_dur_ms and src_dur_ms > 0:
+                    max_local = max(0, src_dur_ms - frame_guard_ms)
+                    local_seek_ms = min(raw_local, max_local)
+                else:
+                    local_seek_ms = raw_local
 
-            cmd.extend(
-                ["-filter_complex", ";".join(filter_parts), "-map", "[sheet]", "-frames:v", "1"]
+            active_huds = [
+                ov
+                for ov in hud_overlays
+                if int(ov.get("start_ms", 0)) <= eff_global_ms <= int(ov.get("end_ms", cursor_ms))
+            ]
+            effective_timestamps_ms.append(eff_global_ms)
+            tile_specs.append(
+                {
+                    "path": seg_path,
+                    "local_seek_s": local_seek_ms / 1000.0,
+                    "global_ts_s": eff_global_ms / 1000.0,
+                    "hud_overlays": active_huds,
+                }
             )
-            if actual_format == "jpeg":
-                cmd.extend(["-q:v", "3"])
+
+        eff_fonts_dir = fonts_dir
+        if eff_fonts_dir is None:
+            candidate_fonts = resolved_assets / "fonts"
+            if candidate_fonts.is_dir():
+                eff_fonts_dir = candidate_fonts
+
+        raw_theme = bundle_payload.get("theme_pack")
+        theme_captions = raw_theme.get("captions") if isinstance(raw_theme, Mapping) else None
+        theme_caption_style = (
+            str(theme_captions.get("style") or "").strip().lower()
+            if isinstance(theme_captions, Mapping)
+            else ""
+        )
+
+        with tempfile.TemporaryDirectory(prefix="pc_vp_sheet_") as tmp_dir:
+            ass_path = _build_video_plate_ass_file(
+                bundle_payload,
+                plate_segments,
+                width=width,
+                height=height,
+                fps=fps,
+                hud_mode=hud_mode,
+                fonts_dir=eff_fonts_dir,
+                ass_out_path=Path(tmp_dir) / "sheet_captions.ass",
+                force_ass_overlays=True,
+            )
+            scrim_path = (
+                ensure_bottom_gradient_scrim_png(
+                    width, height, resolved_output.parent / ".scrim_cache"
+                )
+                if (ass_path is not None and theme_caption_style == "bold_outline")
+                else None
+            )
             staged_sheet = (
                 resolved_output.parent / f".{resolved_output.name}.{uuid.uuid4().hex}{stage_ext}"
             )
-            cmd.append(str(staged_sheet))
-
+            cmd = build_direct_seek_contact_sheet_cmd(
+                tile_specs,
+                staged_sheet,
+                cols=cols,
+                rows=rows,
+                width=width,
+                height=height,
+                ass_path=ass_path,
+                fonts_dir=eff_fonts_dir,
+                scrim_png_path=scrim_path,
+                frame_format=actual_format,
+                ffmpeg_bin=ffmpeg_bin,
+            )
             remaining_timeout = deadline - time.monotonic()
             try:
                 sheet_rc, sheet_stdout, sheet_stderr = _run_ffmpeg_subprocess(
@@ -2855,31 +3102,15 @@ class Chrome158CdpFfmpegBackend:
             "frame_format": actual_format,
             "bytes": resolved_output.stat().st_size,
             "elapsed_ms": elapsed_ms,
-            "hud_mode": render_res.get("hud_mode"),
+            "hud_mode": hud_mode,
         }
 
-    def build_chrome_sandbox_flags(self, render_port: int) -> list[str]:
-        """Build hardened headless Chrome 158 flags pinned to localhost render server only."""
-        return [
-            "--headless=new",
-            "--enable-begin-frame-control",
-            "--disable-dev-shm-usage",
-            "--renderer-process-limit=1",
-            "--disable-gpu",
-            "--disable-background-networking",
-            "--disable-extensions",
-            "--mute-audio",
-            "--hide-scrollbars",
-            "--proxy-server=http://127.0.0.1:0",
-            f"--proxy-bypass-list=127.0.0.1:{render_port}",
-        ]
+    assemble_hybrid_segments_concat_copy = staticmethod(assemble_hybrid_segments_concat_copy)
+    assemble_hybrid_segments_xfade = staticmethod(assemble_hybrid_segments_xfade)
 
     def format_concat_manifest(self, hook_path: Path, body_path: Path) -> str:
         """Format FFmpeg concat demuxer manifest lines for GOP-aligned Hook A/B splicing."""
-        def _escape(p: Path) -> str:
-            return str(p).replace("'", "'\\''")
-
-        return f"file '{_escape(hook_path)}'\nfile '{_escape(body_path)}'\n"
+        return format_concat_manifest([hook_path, body_path])
 
     def build_hook_ab_splice_args(
         self,

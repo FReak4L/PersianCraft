@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -35,6 +37,9 @@ from persiancraft.core.domain import (
 )
 from persiancraft.core.themes import (
     REQUIRED_CSS_VARS,
+    RenderProfileSpec,
+    ThemePackV2,
+    distill_style_pack_from_video,
     list_theme_packs,
     load_theme_pack,
     resolve_theme_tokens,
@@ -352,18 +357,36 @@ def test_list_and_load_all_9_starter_theme_packs() -> None:
         direct = load_theme_pack(pack["id"], CONFIG_DIR)
         assert direct == pack
 
-    # Check source_schema_version preservation (3 v1.0 upcasted + 5 v2.0 DTCG)
+    # All 9 starter style packs are now native W3C DTCG 2025.10 schema_version 2.0
     v1_ids = {p["id"] for p in packs if p["source_schema_version"] == "1.0"}
     v2_ids = {p["id"] for p in packs if p["source_schema_version"] == "2.0"}
-    assert v1_ids == {"blueprint_puppet", "cutaway", "retro_desk"}
-    assert v2_ids == {
-        "cutaway_studio",
-        "editorial_noir_gold",
-        "fintech_terminal",
-        "manhwa_ink_comic",
-        "swiss_minimal_paper",
-        "terminal_obsidian",
+    assert v1_ids == set()
+    assert v2_ids == set(EXPECTED_9_THEMES)
+    for pack in packs:
+        assert isinstance(pack.get("render_profile"), dict)
+        rp = RenderProfileSpec.model_validate(pack["render_profile"])
+        assert rp.default_scene_type
+
+    # Legacy user-uploaded v1.0 style-pack JSON still upcasts cleanly to schema_version 2.0
+    legacy_v1_raw = {
+        "schema_version": "1.0",
+        "id": "legacy_user_upload",
+        "name": "Legacy User Upload",
+        "palette": {
+            "background": "#101828",
+            "surface": "#1D2939",
+            "primary": "#38BDF8",
+            "accent": "#F97316",
+            "text_primary": "#F8FAFC",
+            "text_muted": "#94A3B8",
+        },
     }
+    upcasted = validate_theme_pack(legacy_v1_raw)
+    assert upcasted["schema_version"] == "2.0"
+    assert upcasted["source_schema_version"] == "1.0"
+    assert isinstance(upcasted["render_profile"], dict)
+    for required_var in REQUIRED_CSS_VARS:
+        assert required_var in upcasted["css_vars"]
 
     # Unknown valid slug: load_theme_pack raises FileNotFoundError; resolve_theme_tokens falls back
     with pytest.raises(FileNotFoundError):
@@ -585,3 +608,254 @@ def test_runtime_profiles_matting_defaults_pass_commercial_matting_validation() 
             },
         )
         assert asset_check["valid"] is True
+
+
+# ---------------------------------------------------------------------------
+# 6. Wave 5: Zero-ML Automated Style Distillation & Declarative render_profile Linter
+# ---------------------------------------------------------------------------
+
+
+def test_distill_style_pack_from_synthetic_color_coded_mp4(tmp_path: Path) -> None:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is None:
+        pytest.skip("ffmpeg binary not installed")
+
+    # Build a tiny 3-shot synthetic 9:16 MP4 (cuts at 1.2s and 2.4s -> median shot ~1200ms)
+    # with bright neon magenta UI chrome in top/bottom/right margins and dark navy center +
+    # amber/emerald accent blocks inside the safe center zone.
+    synth_mp4 = tmp_path / "synthetic_ref.mp4"
+    filter_complex = (
+        "color=c=#0D1B2A:s=180x320:r=15:d=1.2,"
+        "drawbox=x=0:y=0:w=180:h=42:color=#FF00FF:t=fill,"
+        "drawbox=x=0:y=232:w=180:h=88:color=#FF00FF:t=fill,"
+        "drawbox=x=152:y=0:w=28:h=320:color=#FF00FF:t=fill,"
+        "drawbox=x=24:y=90:w=56:h=48:color=#F59E0B:t=fill,"
+        "drawbox=x=86:y=146:w=44:h=42:color=#10B981:t=fill[s0];"
+        "color=c=#E2E8F0:s=180x320:r=15:d=1.2,"
+        "drawbox=x=0:y=0:w=180:h=42:color=#FF00FF:t=fill,"
+        "drawbox=x=0:y=232:w=180:h=88:color=#FF00FF:t=fill,"
+        "drawbox=x=152:y=0:w=28:h=320:color=#FF00FF:t=fill,"
+        "drawbox=x=26:y=100:w=52:h=46:color=#F59E0B:t=fill[s1];"
+        "color=c=#0D1B2A:s=180x320:r=15:d=1.2,"
+        "drawbox=x=0:y=0:w=180:h=42:color=#FF00FF:t=fill,"
+        "drawbox=x=0:y=232:w=180:h=88:color=#FF00FF:t=fill,"
+        "drawbox=x=152:y=0:w=28:h=320:color=#FF00FF:t=fill,"
+        "drawbox=x=30:y=110:w=54:h=44:color=#10B981:t=fill[s2];"
+        "[s0][s1][s2]concat=n=3:v=1:a=0,format=yuv420p[v]"
+    )
+    subprocess.run(  # noqa: S603
+        [
+            ffmpeg_bin,
+            "-y",
+            "-nostdin",
+            "-filter_complex",
+            filter_complex,
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            str(synth_mp4),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+    pack = distill_style_pack_from_video(
+        synth_mp4,
+        pack_id="distilled_demo_v2",
+        title="Distilled Synthetic Demo",
+        ffmpeg_bin=ffmpeg_bin,
+    )
+    assert isinstance(pack, ThemePackV2)
+    assert pack.schema_version == "2.0"
+    assert pack.id == "distilled_demo_v2"
+    assert pack.name == "Distilled Synthetic Demo"
+    assert 900 <= pack.default_beat_duration_ms <= 1600
+
+    # Verify W3C DTCG 2025.10 primitives/semantic structure and all 17 CSS vars
+    for key in ("bg_base", "surface", "text_primary", "accent_primary", "accent_secondary"):
+        tok = pack.primitives["color"][key]
+        assert tok["$type"] == "color"
+        assert tok["$value"].startswith("#")
+    assert pack.semantic["bg"] == {"$type": "color", "$value": "{primitives.color.bg_base}"}
+    for required_var in REQUIRED_CSS_VARS:
+        assert required_var in pack.css_vars
+
+    # UI magenta chrome (#FF00FF) MUST be masked out so bg_base stays dark navy (not magenta!)
+    bg_hex = pack.palette["background"]
+    bg_r, _bg_g, bg_b = int(bg_hex[1:3], 16), int(bg_hex[3:5], 16), int(bg_hex[5:7], 16)
+    assert bg_r < 80 and bg_b > bg_r, f"Expected dark navy bg_base, got {bg_hex}"
+    assert pack.palette["primary"] != "#FF00FF"
+
+    # Round-trip through validate_theme_pack() and load_theme_pack() preserving pacing ms
+    dtcg_dict = pack.to_dtcg_dict()
+    revalidated = validate_theme_pack(dtcg_dict)
+    assert revalidated["schema_version"] == "2.0"
+    assert revalidated["source_schema_version"] == "2.0"
+    assert revalidated["id"] == "distilled_demo_v2"
+    assert revalidated["default_beat_duration_ms"] == pack.default_beat_duration_ms
+
+    custom_cfg = tmp_path / "cfg"
+    (custom_cfg / "style_packs").mkdir(parents=True)
+    (custom_cfg / "style_packs" / "distilled_demo_v2.json").write_text(
+        json.dumps(dtcg_dict), encoding="utf-8"
+    )
+    reloaded = load_theme_pack("distilled_demo_v2", config_dir=custom_cfg)
+    assert reloaded["default_beat_duration_ms"] == pack.default_beat_duration_ms
+
+    bad_beat_dur = dict(dtcg_dict, default_beat_duration_ms=50)
+    with pytest.raises(ValueError, match="default_beat_duration_ms"):
+        validate_theme_pack(bad_beat_dur)
+
+
+def test_wave5_r5b_m5_video_distiller_hardened_ffmpeg_args_and_empty_samples(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify M5: hardened_video_input_args, -an/-t/scale=320:-2,scdet, symlink guard, empty lab."""
+    from persiancraft.core import themes as themes_mod
+
+    # 1. Empty Lab sample list returns safe dark neutral 5-color palette (no StatisticsError)
+    empty_pal = themes_mod._distill_palette_from_lab_samples([])
+    assert set(empty_pal.keys()) == {
+        "bg_base",
+        "surface",
+        "text_primary",
+        "accent_primary",
+        "accent_secondary",
+    }
+    for hex_val in empty_pal.values():
+        assert isinstance(hex_val, str) and hex_val.startswith("#") and len(hex_val) == 7
+
+    # 2. Build a minimal MP4 magic-header file (even with ':' in filename) and capture FFmpeg cmds
+    colon_mp4 = tmp_path / "clip:demo.mp4"
+    colon_mp4.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41" + b"\x00" * 64)
+
+    # Symlink to video must be rejected
+    sym_mp4 = tmp_path / "symlink_ref.mp4"
+    sym_mp4.symlink_to(colon_mp4)
+    with pytest.raises(ValueError, match="Symlink"):
+        distill_style_pack_from_video(sym_mp4, pack_id="sym_pack", ffmpeg_bin="/usr/bin/ffmpeg")
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw: object) -> subprocess.CompletedProcess[object]:
+        seen_cmds.append(list(cmd))
+        if "-vf" in cmd and "scdet=" in cmd[cmd.index("-vf") + 1]:
+            return subprocess.CompletedProcess(
+                args=cmd,
+                returncode=0,
+                stdout="",
+                stderr="Duration: 00:00:03.60\nlavfi.scd.time: 1.2\nlavfi.scd.time: 2.4\n",
+            )
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=bytes([16, 24, 48] * (64 * 64)),
+            stderr=b"",
+        )
+
+    monkeypatch.setattr(themes_mod.subprocess, "run", _fake_run)
+    monkeypatch.chdir(tmp_path)
+    pack = distill_style_pack_from_video(
+        Path("clip:demo.mp4"),
+        pack_id="hardened_colon_pack",
+        ffmpeg_bin="/usr/bin/ffmpeg",
+    )
+    assert pack.id == "hardened_colon_pack"
+    assert len(seen_cmds) == 2
+
+    scdet_cmd, sample_cmd = seen_cmds
+    resolved_abs = str(colon_mp4.resolve())
+    for cmd in (scdet_cmd, sample_cmd):
+        assert "-probesize" in cmd
+        assert "-analyzeduration" in cmd
+        assert "-enable_drefs" in cmd and cmd[cmd.index("-enable_drefs") + 1] == "0"
+        assert "-f" in cmd and cmd[cmd.index("-f") + 1] == "mov,mp4,m4a,3gp,3g2,mj2"
+        assert cmd[cmd.index("-i") + 1] == resolved_abs
+        assert "-an" in cmd
+
+    assert "-t" in scdet_cmd and scdet_cmd[scdet_cmd.index("-t") + 1] == "180"
+    assert scdet_cmd[scdet_cmd.index("-vf") + 1] == "scale=320:-2,scdet=t=14:s=1"
+
+
+def test_declarative_render_profile_drives_r24_and_r19_without_hardcoded_branches() -> None:
+    linter = ProjectLinter()
+
+    # 1. R24 runs on non-video_plate beats when render_profile.parity_check=True
+    spec_parity_on = ProjectSpecV1(
+        project_meta=ProjectMeta(id="rp_parity_on", title="تست همگامی"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                visual_mode="vector_motion",
+                display_text="تیتر کوتاه",
+                tts_text="این یک جمله طولانی‌تر است که با تیتر کوتاه اختلاف تعداد کلمه دارد",
+            )
+        ],
+        extensions={"render_profile": {"parity_check": True}},
+    )
+    rep_on = linter.lint(spec_parity_on)
+    assert any(
+        i.rule_id == "R24_DISPLAY_TTS_PARITY" and i.severity == "WARN" for i in rep_on.issues
+    )
+
+    # 2. R24 is declaratively disabled even on video_plate beats when parity_check=False
+    spec_parity_off = ProjectSpecV1(
+        project_meta=ProjectMeta(id="rp_parity_off", title="تست خاموش"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                visual_mode="video_plate",
+                display_text="تیتر کوتاه",
+                tts_text="این یک جمله طولانی‌تر است که با تیتر کوتاه اختلاف تعداد کلمه دارد",
+            )
+        ],
+        extensions={"render_profile": {"parity_check": False}},
+    )
+    rep_off = linter.lint(spec_parity_off)
+    assert not any(i.rule_id == "R24_DISPLAY_TTS_PARITY" for i in rep_off.issues)
+
+    # 3. R19 character continuity runs on non-comic_drama scenes when character_continuity=True
+    spec_char_on = ProjectSpecV1(
+        project_meta=ProjectMeta(id="rp_char_on", title="تست شخصیت"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                scene_type="photo_kenburns",
+                speaker_id="علی\u200cرضا",
+                display_text="صحنه اول",
+                tts_text="صحنه اول",
+            ),
+            BeatSpec(
+                id="b1",
+                index=1,
+                scene_type="kinetic_typo",
+                speaker_id="علی رضا",
+                display_text="صحنه دوم",
+                tts_text="صحنه دوم",
+            ),
+        ],
+        extensions={"render_profile": {"character_continuity": True}},
+    )
+    rep_char = linter.lint(spec_char_on)
+    assert any(
+        i.rule_id == "R19_CONTINUITY_BIBLE" and i.severity == "WARN" for i in rep_char.issues
+    )
+
+    # 4. R19 character continuity is suppressed when character_continuity=False explicitly
+    spec_char_off = spec_char_on.model_copy(
+        update={"extensions": {"render_profile": {"character_continuity": False}}}
+    )
+    rep_char_off = linter.lint(spec_char_off)
+    assert not any(i.rule_id == "R19_CONTINUITY_BIBLE" for i in rep_char_off.issues)

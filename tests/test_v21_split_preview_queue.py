@@ -44,17 +44,18 @@ from persiancraft.core.settings import Settings
 from persiancraft.mcp_server import PersianCraftMcpToolset
 from persiancraft.pipeline import preview_queue as preview_queue_mod
 from persiancraft.pipeline.preview_queue import (
+    JOB_ID_RE,
+    PROJECT_ID_RE,
     FileQueuePreviewDispatcher,
     PreviewQueueError,
     PreviewQueueSecurityError,
     PreviewQueueTimeoutError,
     PreviewQueueWorker,
     _read_json_nofollow,
+    _require_regex_id,
     _safe_child,
     compute_project_revision_digest,
     purge_stale_files,
-    validate_job_id,
-    validate_project_id,
 )
 from persiancraft.pipeline.runner import (
     ModularPipelineRunner,
@@ -194,7 +195,7 @@ def _install_mock_preview(
 )
 def test_validate_job_id_rejects_malicious_and_invalid_ids(bad_id: str) -> None:
     with pytest.raises(PreviewQueueSecurityError):
-        validate_job_id(bad_id)
+        _require_regex_id(bad_id, JOB_ID_RE, code="invalid_job_id", message="bad job_id")
 
 
 @pytest.mark.parametrize(
@@ -203,7 +204,9 @@ def test_validate_job_id_rejects_malicious_and_invalid_ids(bad_id: str) -> None:
 )
 def test_validate_project_id_rejects_invalid_ids(bad_proj: str) -> None:
     with pytest.raises(PreviewQueueSecurityError):
-        validate_project_id(bad_proj)
+        _require_regex_id(
+            bad_proj, PROJECT_ID_RE, code="invalid_project_id", message="bad project_id"
+        )
 
 
 def test_safe_child_rejects_traversal_and_symlinks(tmp_path: Path) -> None:
@@ -257,6 +260,16 @@ async def test_dispatcher_worker_roundtrip_frame_and_contact_sheet_with_split_mo
         # Verify container.settings.split_render_worker stays True (never mutated globally)
         assert container.settings.split_render_worker is True
 
+        # Spy compositor.compile to verify split preview builds the bundle ONCE (not 2x!)
+        compile_calls = {"n": 0}
+        orig_compile = container.compositor.compile
+
+        def _spy_compile(*args: Any, **kwargs: Any) -> Any:
+            compile_calls["n"] += 1
+            return orig_compile(*args, **kwargs)
+
+        monkeypatch.setattr(container.compositor, "compile", _spy_compile)
+
         # Start worker task handling 2 jobs (frame + contact_sheet)
         worker_task = asyncio.create_task(worker.run_forever(poll_ms=20, max_jobs=2))
 
@@ -293,6 +306,8 @@ async def test_dispatcher_worker_roundtrip_frame_and_contact_sheet_with_split_mo
         processed_count = await worker_task
         assert processed_count == 2
         assert len(calls) == 2
+        # 2 dispatched jobs -> exactly 2 compiles total (1 per job, never rebuilt 2x in worker!)
+        assert compile_calls["n"] == 2
         assert container.settings.split_render_worker is True
 
         # Queue subdirectories must be completely clean after completion
@@ -1378,5 +1393,124 @@ async def test_worker_publish_retry_claim_preservation_and_run_forever_resilienc
         assert injected_fault is True
         assert processed == 1
         assert (queue_dir / "responses" / "pq_resilient_0001.json").is_file()
+    finally:
+        await container.aclose()
+
+
+async def test_wave5_m1_prebuilt_bundle_reuse_fails_closed_on_missing_digest_or_aspect_ratio(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M1: Missing bundle_digest or canvas.aspect_ratio MUST rebuild instead of reusing bundle."""
+    from persiancraft.pipeline.preview_queue import compute_project_revision_digest
+
+    container = build_container(_make_settings(tmp_path, split_render_worker=True))
+    try:
+        spec = _seed_project(container, "proj_m1_fail_closed")
+        current_digest = compute_project_revision_digest(spec)
+        queue_dir = container.settings.resolved_data_dir() / "preview_queue"
+        worker = PreviewQueueWorker(container, queue_dir=queue_dir)
+
+        prebuilt_calls: list[dict[str, Any]] = []
+        runner_calls: list[dict[str, Any]] = []
+
+        async def _spy_prebuilt(
+            project_id: str,
+            bundle_payload: dict[str, Any],
+            **kwargs: Any,
+        ) -> dict[str, Any]:
+            prebuilt_calls.append({"project_id": project_id, "bundle": bundle_payload, **kwargs})
+            return {"dry_run": False, "mode": "preview_frames", "output_paths": []}
+
+        async def _spy_runner(project_id: str, **kwargs: Any) -> dict[str, Any]:
+            runner_calls.append({"project_id": project_id, **kwargs})
+            return {"dry_run": False, "mode": "preview_frames", "output_paths": []}
+
+        monkeypatch.setattr(worker, "_execute_prebuilt_bundle", _spy_prebuilt)
+        monkeypatch.setattr(worker._runner, "generate_preview_frames", _spy_runner)
+
+        bundles_dir = container.settings.resolved_data_dir() / "previews"
+        bundles_dir.mkdir(parents=True, exist_ok=True)
+
+        def _drop_bundle_request(
+            job_id: str,
+            bundle_path: Path,
+            *,
+            aspect_ratio: str | None = "9:16",
+        ) -> None:
+            payload = {
+                "schema_version": 1,
+                "job_id": job_id,
+                "kind": "frame",
+                "project_id": "proj_m1_fail_closed",
+                "bundle_path": str(bundle_path),
+                "output_path": None,
+                "params": {
+                    "preview_frames": [0],
+                    "contact_sheet": None,
+                    "frame_format": "jpeg",
+                    "jpeg_quality": 85,
+                    "aspect_ratio": aspect_ratio,
+                    "timeout_seconds": 10.0,
+                },
+                "created_at_utc": "2026-12-14T00:00:00+00:00",
+            }
+            (queue_dir / "requests" / f"{job_id}.json").write_text(
+                json.dumps(payload), encoding="utf-8"
+            )
+
+        # 1. Valid prebuilt bundle with matching digest AND matching aspect_ratio IS reused
+        valid_bundle = bundles_dir / "valid_bundle.json"
+        valid_bundle.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_m1_fail_closed",
+                    "project_spec_digest": current_digest,
+                    "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        _drop_bundle_request("pq_m1_valid_00001", valid_bundle, aspect_ratio="9:16")
+        assert await worker.process_once() is True
+        assert len(prebuilt_calls) == 1
+        assert len(runner_calls) == 0
+
+        # 2. Missing bundle_digest (when current_spec_digest is present) MUST rebuild, NOT reuse!
+        prebuilt_calls.clear()
+        runner_calls.clear()
+        no_digest_bundle = bundles_dir / "no_digest_bundle.json"
+        no_digest_bundle.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_m1_fail_closed",
+                    "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        _drop_bundle_request("pq_m1_nodigest_01", no_digest_bundle, aspect_ratio="9:16")
+        assert await worker.process_once() is True
+        assert len(prebuilt_calls) == 0
+        assert len(runner_calls) == 1
+
+        # 3. Missing canvas.aspect_ratio (when aspect_ratio is requested) MUST rebuild, NOT reuse!
+        prebuilt_calls.clear()
+        runner_calls.clear()
+        no_ar_bundle = bundles_dir / "no_ar_bundle.json"
+        no_ar_bundle.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_m1_fail_closed",
+                    "project_spec_digest": current_digest,
+                    "canvas": {"width": 1080, "height": 1920, "fps": 60},
+                }
+            ),
+            encoding="utf-8",
+        )
+        _drop_bundle_request("pq_m1_noar_000001", no_ar_bundle, aspect_ratio="16:9")
+        assert await worker.process_once() is True
+        assert len(prebuilt_calls) == 0
+        assert len(runner_calls) == 1
     finally:
         await container.aclose()

@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="fa" dir="rtl">
+<html>
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="./captions_rtl.css" />
   </head>
   <body>
-    <!-- Hidden SVG filter pipeline for seamless Persian cursive caption outlines -->
+    <!-- Hidden SVG filter pipeline for seamless cursive caption outlines driven by --sc-stroke-color -->
     <svg
       width="0"
       height="0"
@@ -18,7 +18,7 @@
       <defs>
         <filter id="fa-outline" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
           <feMorphology operator="dilate" radius="4" in="SourceAlpha" result="DILATED" />
-          <feFlood flood-color="#0F172A" flood-opacity="1" result="STROKE_COLOR" />
+          <feFlood id="sc-outline-flood" flood-color="var(--sc-stroke-color, #0F172A)" flood-opacity="1" result="STROKE_COLOR" />
           <feComposite in="STROKE_COLOR" in2="DILATED" operator="in" result="OUTLINE" />
           <feMerge>
             <feMergeNode in="OUTLINE" />
@@ -28,25 +28,23 @@
       </defs>
     </svg>
 
-    <main id="sc-stage" dir="rtl">
+    <main id="sc-stage">
       <div
         id="sc-scene-outgoing"
         class="sc-scene-slot sc-scene-layer sc-scene-layer--outgoing"
-        dir="rtl"
         hidden
       >
         <canvas id="sc-canvas-outgoing" class="sc-scene-canvas" width="1080" height="1920"></canvas>
-        <div id="sc-scene-dom-outgoing" class="sc-scene-dom" dir="rtl"></div>
+        <div id="sc-scene-dom-outgoing" class="sc-scene-dom"></div>
       </div>
       <div
         id="sc-scene-incoming"
         class="sc-scene-slot sc-scene-layer sc-scene-layer--incoming"
-        dir="rtl"
       >
         <canvas id="sc-canvas" class="sc-scene-canvas" width="1080" height="1920"></canvas>
-        <div id="sc-scene-root" class="sc-scene-root sc-scene-dom" dir="rtl"></div>
+        <div id="sc-scene-root" class="sc-scene-root sc-scene-dom"></div>
       </div>
-      <div id="sc-overlay-root" dir="rtl"></div>
+      <div id="sc-overlay-root"></div>
     </main>
 
     <script type="module">
@@ -55,13 +53,20 @@
         getSceneRenderer,
         normalizeTheme,
         resolveActiveBeat,
+        resolveDefaultSceneType,
       } from "../scenes/registry.mjs";
-      import { renderCompositionLayers } from "./overlays.js";
+      import {
+        invalidateOverlayRenderCache,
+        renderCompositionLayers,
+      } from "./overlays.js";
 
       const SAFE_CSS_VAR_NAME_RE = /^--sc-[a-z0-9-]+$/;
+      const SAFE_LANG_RE = /^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/;
+      const RTL_LANG_PREFIXES = new Set(["fa", "ar", "he", "ur", "ps", "ku"]);
       const UNSAFE_CSS_VALUE_RE =
         /[;{}<>\\]|url\s*\(|expression\s*\(|@import|javascript:|\/\*|\*\/|[\r\n\0]/i;
 
+      const stageEl = document.getElementById("sc-stage");
       const outSlot = document.getElementById("sc-scene-outgoing");
       const outCanvas = document.getElementById("sc-canvas-outgoing");
       const outCtx = outCanvas.getContext("2d");
@@ -71,6 +76,7 @@
       const ctx = canvas.getContext("2d");
       const sceneRoot = document.getElementById("sc-scene-root");
       const overlayRoot = document.getElementById("sc-overlay-root");
+      const outlineFloodEl = document.getElementById("sc-outline-flood");
 
       const stageState = {
         bundle: null,
@@ -78,6 +84,8 @@
         timeline: null,
         beats: [],
         theme: normalizeTheme(null, null),
+        defaultSceneType: resolveDefaultSceneType(null),
+        locale: { lang: "fa", dir: "rtl" },
         seed: 42,
         appliedCssVarKeys: [],
       };
@@ -120,12 +128,101 @@
       }
 
       /**
-       * Apply validated `--sc-width`, `--sc-height`, and ThemePackV2 CSS custom properties.
+       * Compute proportional fallback safe_area for arbitrary canvas dimensions.
+       * @param {number} width
+       * @param {number} height
+       * @returns {{ x: number, y: number, width: number, height: number }}
+       */
+      function computeProportionalSafeArea(width, height) {
+        const w = Math.max(64, Number(width || 1080));
+        const h = Math.max(64, Number(height || 1920));
+        if (h > w) {
+          const x = Math.round(w * (60 / 1080));
+          const y = Math.round(h * (250 / 1920));
+          const safeW = Math.max(1, Math.round(w * (840 / 1080)));
+          const safeH = Math.max(1, Math.round(h * (1120 / 1920)));
+          return { x, y, width: Math.min(safeW, w - x), height: Math.min(safeH, h - y) };
+        }
+        const x = Math.round(w * 0.05);
+        const y = Math.round(h * 0.06);
+        return {
+          x,
+          y,
+          width: Math.max(1, w - 2 * x),
+          height: Math.max(1, h - Math.round(h * 0.14)),
+        };
+      }
+
+      /**
+       * Resolve locale metadata (`lang`, `dir`, optional font overrides) exclusively from `bundle.locale` / `bundle.lang`.
+       * @param {Record<string, unknown>} safeBundle
+       * @returns {{ lang: string, dir: "rtl" | "ltr", fontHeadline: string | null, fontCaption: string | null }}
+       */
+      function resolveBundleLocale(safeBundle) {
+        const rawLocale = safeBundle.locale;
+        const localeObj =
+          rawLocale && typeof rawLocale === "object" && !Array.isArray(rawLocale)
+            ? rawLocale
+            : null;
+        const rawLang =
+          (localeObj && typeof localeObj.lang === "string" && localeObj.lang) ||
+          (typeof rawLocale === "string" && rawLocale) ||
+          (typeof safeBundle.lang === "string" && safeBundle.lang) ||
+          "fa";
+        const trimmedLang = String(rawLang).trim();
+        const lang = SAFE_LANG_RE.test(trimmedLang) ? trimmedLang : "fa";
+        const baseLang = lang.toLowerCase().split("-")[0];
+        const rawDir =
+          localeObj && typeof localeObj.dir === "string"
+            ? localeObj.dir.trim().toLowerCase()
+            : "";
+        const dir =
+          rawDir === "ltr" || rawDir === "rtl"
+            ? rawDir
+            : RTL_LANG_PREFIXES.has(baseLang)
+              ? "rtl"
+              : "ltr";
+        const fontHeadline =
+          localeObj && typeof localeObj.font_headline === "string"
+            ? localeObj.font_headline.trim()
+            : null;
+        const fontCaption =
+          localeObj && typeof localeObj.font_caption === "string"
+            ? localeObj.font_caption.trim()
+            : null;
+        return { lang, dir, fontHeadline, fontCaption };
+      }
+
+      /**
+       * Apply resolved `lang` and `dir` attributes and CSS direction across stage containers.
+       * @param {{ lang: string, dir: "rtl" | "ltr" }} locale
+       */
+      function applyStageLocale(locale) {
+        document.documentElement.setAttribute("lang", locale.lang);
+        document.documentElement.setAttribute("dir", locale.dir);
+        document.documentElement.style.direction = locale.dir;
+        if (document.body) {
+          document.body.setAttribute("dir", locale.dir);
+          document.body.style.direction = locale.dir;
+        }
+        for (const el of [stageEl, outSlot, outDom, inSlot, sceneRoot, overlayRoot]) {
+          if (el) {
+            el.setAttribute("dir", locale.dir);
+            el.style.direction = locale.dir;
+          }
+        }
+      }
+
+      /**
+       * Apply validated `--sc-width`, `--sc-height`, ThemePackV2 CSS custom properties,
+       * locale font stacks, and synchronized SVG feFlood outline stroke color.
        * @param {number} width
        * @param {number} height
        * @param {Record<string, unknown>} rawVars
+       * @param {{ fontHeadline?: string | null, fontCaption?: string | null }} [locale]
+       * @param {Record<string, unknown> | null} [palette]
        */
-      function applyStageCssVars(width, height, rawVars) {
+      function applyStageCssVars(width, height, rawVars, locale = {}, palette = null) {
         const rootStyle = document.documentElement.style;
         for (const prevKey of stageState.appliedCssVarKeys) {
           rootStyle.removeProperty(prevKey);
@@ -135,10 +232,25 @@
         rootStyle.setProperty("--sc-width", `${width}px`);
         rootStyle.setProperty("--sc-height", `${height}px`);
 
-        if (!rawVars || typeof rawVars !== "object") {
-          return;
+        const mergedVars = {
+          ...(rawVars && typeof rawVars === "object" ? rawVars : {}),
+        };
+        if (locale.fontHeadline) {
+          mergedVars["--sc-font-headline"] = locale.fontHeadline;
         }
-        for (const [key, rawVal] of Object.entries(rawVars)) {
+        if (locale.fontCaption) {
+          mergedVars["--sc-font-caption"] = locale.fontCaption;
+        }
+        if (!mergedVars["--sc-stroke-color"]) {
+          const derivedStroke =
+            mergedVars["--sc-active-ink"] ||
+            (palette && typeof palette.active_ink === "string" ? palette.active_ink : null);
+          if (derivedStroke) {
+            mergedVars["--sc-stroke-color"] = derivedStroke;
+          }
+        }
+
+        for (const [key, rawVal] of Object.entries(mergedVars)) {
           if (key === "--sc-width" || key === "--sc-height") {
             continue;
           }
@@ -147,6 +259,16 @@
             rootStyle.setProperty(key, safeVal);
             stageState.appliedCssVarKeys.push(key);
           }
+        }
+
+        if (outlineFloodEl) {
+          const safeStroke =
+            sanitizeCssCustomProperty("--sc-stroke-color", mergedVars["--sc-stroke-color"]) ||
+            getComputedStyle(document.documentElement)
+              .getPropertyValue("--sc-stroke-color")
+              .trim() ||
+            "#0F172A";
+          outlineFloodEl.setAttribute("flood-color", safeStroke);
         }
       }
 
@@ -168,7 +290,12 @@
         const fps = Number(graph.fps || 60);
         const totalDurationMs = Number(graph.total_duration_ms || 5000);
 
-        const resolved = resolveActiveBeat(stageState.beats, timeMs, totalDurationMs);
+        const resolved = resolveActiveBeat(
+          stageState.beats,
+          timeMs,
+          totalDurationMs,
+          stageState.defaultSceneType,
+        );
         clearElement(outDom);
         clearElement(sceneRoot);
 
@@ -225,8 +352,14 @@
           inSlot.style.transform = tr.incomingTransform;
           inSlot.style.clipPath = tr.incomingClipPath;
 
-          const outRenderer = getSceneRenderer(resolved.previousBeat.scene_type);
-          const inRenderer = getSceneRenderer(resolved.beat.scene_type);
+          const outRenderer = getSceneRenderer(
+            resolved.previousBeat.scene_type,
+            stageState.defaultSceneType,
+          );
+          const inRenderer = getSceneRenderer(
+            resolved.beat.scene_type,
+            stageState.defaultSceneType,
+          );
 
           if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.previousBeat.scene_type)) {
             outRenderer(outCtx, outDom, {
@@ -261,7 +394,7 @@
         inSlot.style.clipPath = "none";
 
         if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.beat.scene_type)) {
-          const renderer = getSceneRenderer(resolved.beat.scene_type);
+          const renderer = getSceneRenderer(resolved.beat.scene_type, stageState.defaultSceneType);
           renderer(ctx, sceneRoot, {
             ...baseState,
             beat: resolved.beat,
@@ -282,21 +415,32 @@
       window.__PERSIANCRAFT_LOAD__ = function persiancraftLoad(bundle) {
         const safeBundle = bundle && typeof bundle === "object" ? bundle : {};
         stageState.bundle = safeBundle;
+        invalidateOverlayRenderCache(overlayRoot);
+
+        const rawWidth = Number(
+          safeBundle.composition_graph?.width ??
+            safeBundle.graph?.width ??
+            safeBundle.canvas?.width ??
+            1080,
+        );
+        const rawHeight = Number(
+          safeBundle.composition_graph?.height ??
+            safeBundle.graph?.height ??
+            safeBundle.canvas?.height ??
+            1920,
+        );
+        const fallbackSafeArea = computeProportionalSafeArea(rawWidth, rawHeight);
+
         const canvasFallback =
           safeBundle.canvas && typeof safeBundle.canvas === "object"
             ? {
-                width: safeBundle.canvas.width ?? 1080,
-                height: safeBundle.canvas.height ?? 1920,
+                width: safeBundle.canvas.width ?? rawWidth,
+                height: safeBundle.canvas.height ?? rawHeight,
                 fps: safeBundle.canvas.fps ?? 60,
                 total_duration_ms:
                   safeBundle.canvas.total_duration_ms ?? safeBundle.total_duration_ms ?? 5000,
                 safe_zone_profile: safeBundle.canvas.safe_zone_profile ?? "universal",
-                safe_area: safeBundle.canvas.safe_area ?? {
-                  x: 60,
-                  y: 250,
-                  width: 840,
-                  height: 1120,
-                },
+                safe_area: safeBundle.canvas.safe_area ?? fallbackSafeArea,
                 layers: Array.isArray(safeBundle.layers)
                   ? safeBundle.layers
                   : Array.isArray(safeBundle.overlay_descriptors)
@@ -304,15 +448,19 @@
                     : [],
               }
             : null;
-        stageState.graph = safeBundle.composition_graph || safeBundle.graph || canvasFallback || {
-          width: 1080,
-          height: 1920,
+        const resolvedGraph = safeBundle.composition_graph || safeBundle.graph || canvasFallback || {
+          width: rawWidth,
+          height: rawHeight,
           fps: 60,
           total_duration_ms: 5000,
           safe_zone_profile: "universal",
-          safe_area: { x: 60, y: 250, width: 840, height: 1120 },
+          safe_area: fallbackSafeArea,
           layers: [],
         };
+        if (!resolvedGraph.safe_area || typeof resolvedGraph.safe_area !== "object") {
+          resolvedGraph.safe_area = fallbackSafeArea;
+        }
+        stageState.graph = resolvedGraph;
         stageState.timeline = safeBundle.word_timeline || safeBundle.timeline || null;
         stageState.seed = Number.isFinite(safeBundle.seed) ? Number(safeBundle.seed) : 42;
 
@@ -328,6 +476,16 @@
         const rawThemePack = safeBundle.theme_pack ?? safeBundle.theme ?? null;
         const normalizedTheme = normalizeTheme(rawThemePack, safeBundle.theme_tokens);
         stageState.theme = normalizedTheme;
+        stageState.defaultSceneType = resolveDefaultSceneType({
+          default_scene_type: safeBundle.default_scene_type,
+          render_profile: safeBundle.render_profile || normalizedTheme.render_profile,
+          theme_pack: rawThemePack,
+          theme: normalizedTheme,
+        });
+
+        const locale = resolveBundleLocale(safeBundle);
+        stageState.locale = locale;
+        applyStageLocale(locale);
 
         const w = Number(stageState.graph.width || 1080);
         const h = Number(stageState.graph.height || 1920);
@@ -339,7 +497,7 @@
           outCanvas.width = w;
           outCanvas.height = h;
         }
-        applyStageCssVars(w, h, normalizedTheme.css_vars);
+        applyStageCssVars(w, h, normalizedTheme.css_vars, locale, normalizedTheme.palette);
         if (
           window.__SC_TRANSPARENT_HUD__ === true ||
           new URLSearchParams(window.location.search).get("transparent") === "1"

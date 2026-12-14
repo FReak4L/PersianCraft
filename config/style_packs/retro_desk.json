@@ -1,25 +1,63 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "2.0",
   "id": "retro_desk",
   "name": "Retro Creator Desk",
   "description": "Warm analog documentary desk aesthetic with subtle film grain and amber highlights",
-  "palette": {
-    "background": "#1A1410",
-    "surface": "#2A2018",
-    "primary": "#F59E0B",
-    "accent": "#10B981",
-    "text_primary": "#FEF3C7",
-    "text_muted": "#D6C5B3"
+  "family": "analog_documentary",
+  "primitives": {
+    "color": {
+      "umber_950": { "$value": "#120C08", "$type": "color" },
+      "umber_900": { "$value": "#1A1410", "$type": "color" },
+      "umber_800": { "$value": "#2A2018", "$type": "color" },
+      "umber_700": { "$value": "#382E26", "$type": "color" },
+      "umber_600": { "$value": "#443A32", "$type": "color" },
+      "amber_500": { "$value": "#F59E0B", "$type": "color" },
+      "emerald_500": { "$value": "#10B981", "$type": "color" },
+      "cream_100": { "$value": "#FEF3C7", "$type": "color" },
+      "sand_300": { "$value": "#D6C5B3", "$type": "color" },
+      "ink_950": { "$value": "#090D16", "$type": "color" }
+    }
+  },
+  "semantic": {
+    "bg": { "$value": "{primitives.color.umber_900}", "$type": "color" },
+    "bg_end": { "$value": "{primitives.color.umber_950}", "$type": "color" },
+    "surface": { "$value": "{primitives.color.umber_800}", "$type": "color" },
+    "elevated": { "$value": "{primitives.color.umber_700}", "$type": "color" },
+    "primary": { "$value": "{primitives.color.amber_500}", "$type": "color" },
+    "accent": { "$value": "{primitives.color.emerald_500}", "$type": "color" },
+    "text_primary": { "$value": "{primitives.color.cream_100}", "$type": "color" },
+    "text_muted": { "$value": "{primitives.color.sand_300}", "$type": "color" },
+    "active_word": { "$value": "{primitives.color.amber_500}", "$type": "color" },
+    "active_ink": { "$value": "{primitives.color.ink_950}", "$type": "color" },
+    "border": { "$value": "{primitives.color.umber_600}", "$type": "color" },
+    "radius_md": { "$value": 14, "$type": "dimension" }
   },
   "canvas_effects": {
-    "paper_grain_opacity": 0.18,
-    "vignette_strength": 0.35,
+    "grain_opacity": 0.18,
+    "vignette": 0.35,
     "scanline_opacity": 0.06,
     "drop_shadow": "0 12px 28px rgba(0, 0, 0, 0.55)"
   },
   "motion": {
     "default_transition": "warm_dissolve",
     "easing": "cubic-bezier(0.4, 0, 0.2, 1)",
+    "spring_stiffness": 220,
+    "spring_damping": 24,
+    "duration_ms": 360,
     "camera_presets": ["static", "slow_push_105", "desk_pan_lr", "focus_rack"]
+  },
+  "captions": {
+    "font_headline": "Lalezar, Vazirmatn, sans-serif",
+    "font_caption": "Vazirmatn, sans-serif",
+    "style": "pill_highlight"
+  },
+  "render_profile": {
+    "default_visual_mode": "vector_motion",
+    "default_scene_type": "photo_kenburns",
+    "prop_scene_routes": {},
+    "caption_mode": "dom_rtl",
+    "parity_check": false,
+    "character_continuity": false,
+    "default_overlay_ids": ["system_rtl_captions"]
   }
 }

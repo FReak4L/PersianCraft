@@ -231,20 +231,12 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
     from persiancraft.providers.render.cdp_ffmpeg import (
         VideoPlateRenderError,
         build_video_plate_ffmpeg_args,
-        is_skia_version_supported,
         resolve_hud_mode,
     )
-
-    assert is_skia_version_supported("138.0") is False
-    assert is_skia_version_supported("144.0") is False
-    assert is_skia_version_supported("144.1") is True
-    assert is_skia_version_supported("145.0.2") is True
 
     assert (
         resolve_hud_mode(
             "auto",
-            skia_available=True,
-            skia_version="144.0",
             pictex_available=True,
             chrome_available=True,
         )
@@ -253,35 +245,24 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
     assert (
         resolve_hud_mode(
             "auto",
-            skia_available=True,
-            skia_version="144.1",
-            pictex_available=True,
-            chrome_available=True,
-        )
-        == "skia_pipe"
-    )
-    assert (
-        resolve_hud_mode(
-            "auto",
-            skia_available=False,
             pictex_available=False,
             chrome_available=True,
-            has_hud_overlays=True,
+            has_browser_only_overlays=True,
         )
         == "cdp_transparent"
     )
+    # Zero-Chrome default: text/callout/disclosure layers stay ass_only (no Chrome escalation)
     assert (
         resolve_hud_mode(
             "auto",
-            skia_available=False,
             pictex_available=False,
             chrome_available=True,
-            has_hud_overlays=False,
+            has_browser_only_overlays=False,
         )
         == "ass_only"
     )
     with pytest.raises(VideoPlateRenderError):
-        resolve_hud_mode("skia_pipe", skia_available=True, skia_version="144.0")
+        resolve_hud_mode("skia_pipe")
     with pytest.raises(VideoPlateRenderError):
         resolve_hud_mode("cdp_transparent", chrome_available=False)
 
@@ -294,7 +275,6 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
     for mode, extra in (
         ("ass_only", {}),
         ("pictex_png", {"hud_overlays": [{"path": hud_png, "start_ms": 500, "end_ms": 1800}]}),
-        ("skia_pipe", {"hud_pipe_input": True, "hud_pipe_pix_fmt": "rgba"}),
         ("cdp_transparent", {"hud_pipe_input": True, "hud_pipe_pix_fmt": "png"}),
     ):
         args = build_video_plate_ffmpeg_args(
@@ -314,14 +294,17 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
         assert "-protocol_whitelist" in args, mode
         assert "bt709" in args, mode
         assert "yuv420p" in args, mode
+        assert "-video_track_timescale" in args and "90000" in args, mode
         assert "+faststart" in args, mode
         assert "subtitles=" not in joined, mode
         assert "ass=filename=" in joined and ":shaping=complex" in joined, mode
         assert ":fontsdir=" in joined, mode
         if mode == "pictex_png":
-            assert "overlay=0:0:enable='between(t,0.500,1.800)'" in joined
-        if mode == "skia_pipe":
-            assert "rawvideo" in args and "rgba" in args and "pipe:0" in args
+            assert (
+                "overlay=0:0:format=auto:eof_action=repeat:enable='between(t,0.500,1.800)'"
+                in joined
+            )
+            assert "-loop" not in args
         if mode == "cdp_transparent":
             assert "image2pipe" in args and "png" in args and "pipe:0" in args
 
@@ -332,14 +315,11 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
 def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import io
-
     from persiancraft.pipeline.media_qa import MediaExpectations, run_media_qa
     from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
     from persiancraft.providers.render.cdp_ffmpeg import (
         Chrome158CdpFfmpegBackend,
         VideoPlateRenderError,
-        _stream_skia_hud_frames,
         build_video_plate_ffmpeg_args,
         validate_video_plate_beats,
     )
@@ -633,7 +613,7 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
         validate_video_plate_beats(b_past_eof["beats"], assets_root=assets_root)
     assert err_eof.value.code == "video_plate_invalid"
 
-    # Non-image ad_disclosure cannot be silently dropped in ass_only without Chrome
+    # Zero-Chrome video_plate layering: disclosures & watermarks stay libass/PNG (no Chrome!)
     with monkeypatch.context() as mp:
         mp.setattr(cdp_mod, "resolve_chrome_binary", lambda: None)
         for bad_props in (
@@ -650,118 +630,85 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
                 )
             assert err_i.value.code == "video_plate_invalid", bad_props
 
-        # Even with hud_png_ref, non-image ad_disclosure cannot fall back to pictex_png
+        # Required ad_disclosure renders via libass BorderStyle=3 pill even WITHOUT Chrome!
         b_auto_ov = json.loads(json.dumps(bundle["beats"]))
         b_auto_ov[0]["scene_props"] = {"video_plate_url": "/assets/plates/shot_01.mp4"}
         b_disc_with_png = json.loads(json.dumps(b_auto_ov))
         b_disc_with_png[0]["scene_props"]["hud_png_ref"] = "hud/callout.png"
-        with pytest.raises(VideoPlateRenderError) as err_disc:
+        _s_disc, ov_disc, mode_disc = validate_video_plate_beats(
+            b_disc_with_png,
+            assets_root=assets_root,
+            composition_layers=[
+                {"id": "ad_disclosure", "layer_type": "ad_disclosure", "enabled": True}
+            ],
+        )
+        assert mode_disc == "pictex_png"
+        assert len(ov_disc) == 1
+
+        # Required custom_html overlay still requires Chrome (cdp_transparent)
+        with pytest.raises(VideoPlateRenderError) as err_html:
             validate_video_plate_beats(
-                b_disc_with_png,
+                b_auto_ov,
                 assets_root=assets_root,
                 composition_layers=[
-                    {"id": "ad_disclosure", "layer_type": "ad_disclosure", "enabled": True}
+                    {
+                        "id": "custom_widget",
+                        "layer_type": "custom_html",
+                        "enabled": True,
+                        "required": True,
+                    }
                 ],
             )
-        assert err_disc.value.code == "video_plate_invalid"
+        assert err_html.value.code == "video_plate_invalid"
 
-    # With Chrome available + non-image overlay, hud_mode="auto" upgrades to cdp_transparent
+    # Even with Chrome available, brand_watermark + hud_png stays Zero-Chrome pictex_png!
     with monkeypatch.context() as mp:
         mp.setattr(cdp_mod, "resolve_chrome_binary", lambda: Path("/usr/bin/true"))
-        _segs, ov_both, upgraded_mode = validate_video_plate_beats(
+        _segs, ov_both, zero_chrome_mode = validate_video_plate_beats(
             b_disc_with_png,
             assets_root=assets_root,
             composition_layers=[
                 {"id": "brand_watermark", "layer_type": "brand_watermark", "enabled": True}
             ],
         )
-        assert upgraded_mode == "cdp_transparent"
+        assert zero_chrome_mode == "pictex_png"
         assert len(ov_both) == 1
 
-    # Mock skia_pipe RGBA streaming writes exact width*height*4*frames bytes
-    class _FakeCanvas:
-        def clear(self, _c: int) -> None:
-            pass
-
-        def drawRect(self, _r: Any, _p: Any) -> None:
-            pass
-
-    class _FakeSurface:
-        def __init__(self, w: int, h: int) -> None:
-            self._len = w * h * 4
-
-        def getCanvas(self) -> _FakeCanvas:
-            return _FakeCanvas()
-
-        def makeImageSnapshot(self) -> Any:
-            return type("_Img", (), {"tobytes": lambda s: b"\x01" * self._len})()
-
-    fake_skia = type(
-        "_Skia",
-        (),
-        {
-            "Surface": _FakeSurface,
-            "Paint": staticmethod(
-                lambda **_kw: type(
-                    "_P",
-                    (),
-                    {"setColor": lambda *_a: None, "setStrokeWidth": lambda *_a: None},
-                )()
-            ),
-            "Rect": type("_R", (), {"MakeXYWH": staticmethod(lambda *a: a)}),
-        },
-    )()
-    sink = io.BytesIO()
-    orig_close = sink.close
-    written_data = {"bytes": b""}
-
-    def _capture_close() -> None:
-        written_data["bytes"] = sink.getvalue()
-        orig_close()
-
-    sink.close = _capture_close  # type: ignore[method-assign]
-    frames_written = _stream_skia_hud_frames(
-        sink,
-        width=8,
-        height=8,
-        fps=30,
-        total_duration_ms=100,
-        beats=bundle["beats"],
-        hud_anchors=[{"x_px": 4, "y_px": 4, "start_ms": 0, "end_ms": 100}],
-        skia_mod=fake_skia,
-    )
-    assert frames_written == 3
-    assert len(written_data["bytes"]) == 3 * 8 * 8 * 4
-
-    # Real-FFmpeg execute_video_plate_render under hud_mode="skia_pipe" (stdin stays open)
-    import sys
-
-    b_skia = json.loads(json.dumps(bundle))
-    b_skia["canvas"]["width"] = 160
-    b_skia["canvas"]["height"] = 240
-    b_skia["canvas"]["fps"] = 10
-    b_skia["canvas"]["total_duration_ms"] = 400
-    b_skia["beats"][0]["end_ms"] = 400
-    b_skia["beats"][0]["target_duration_ms"] = 400
-    b_skia["beats"][0]["scene_props"] = {
-        "video_plate_url": "plates/shot_01.mp4",
-        "hud_mode": "skia_pipe",
-        "highlight_part": "valve",
+    # Real-FFmpeg render with disclosure + watermark emits BorderStyle=3 DisclosurePill in ASS
+    b_zero_chrome = json.loads(json.dumps(bundle))
+    b_zero_chrome["beats"][0]["scene_props"] = {"video_plate_url": "/assets/plates/shot_01.mp4"}
+    b_zero_chrome["composition_graph"] = {
+        "width": 540,
+        "height": 960,
+        "fps": 30,
+        "layers": [
+            {
+                "id": "ad_disclosure",
+                "layer_type": "sponsor_banner",
+                "enabled": True,
+                "text": "محتوای حمایتی",
+                "time_window": {"start_ms": 0, "end_ms": 1500},
+            },
+            {
+                "id": "brand_watermark",
+                "layer_type": "watermark",
+                "enabled": True,
+                "text": "@persiancraft",
+                "time_window": {"start_ms": 0, "end_ms": 1500},
+            },
+        ],
     }
-    b_skia.pop("word_timeline", None)
-    skia_mp4 = tmp_path / "render" / "skia_pipe_out.mp4"
-    with monkeypatch.context() as mp:
-        mp.setitem(sys.modules, "skia", fake_skia)
-        mp.setattr(
-            cdp_mod,
-            "_installed_package_version",
-            lambda pkg: "144.1" if pkg == "skia-python" else None,
-        )
-        res_skia = backend.execute_video_plate_render(
-            b_skia, skia_mp4, audio_path=audio_path, assets_root=assets_root
-        )
-    assert res_skia["hud_mode"] == "skia_pipe"
-    assert skia_mp4.is_file() and skia_mp4.stat().st_size > 0
+    zc_mp4 = tmp_path / "render" / "zero_chrome_disc.mp4"
+    res_zc = backend.execute_video_plate_render(
+        b_zero_chrome, zc_mp4, audio_path=audio_path, assets_root=assets_root, fonts_dir=fonts_dir
+    )
+    assert res_zc["hud_mode"] == "ass_only"
+    assert res_zc["ass_path"] is not None
+    ass_written = Path(res_zc["ass_path"]).read_text(encoding="utf-8")
+    assert "Style: DisclosurePill," in ass_written and ",3,10,0," in ass_written
+    assert "Style: OverlayPill," in ass_written
+    assert "محتوای حمایتی" in ass_written
+    assert zc_mp4.is_file() and zc_mp4.stat().st_size > 0
 
     # Offline worker CLI entrypoint (_main_cli) succeeds without Settings() secrets
     cli_bundle = tmp_path / "cli_bundle.json"
@@ -846,7 +793,6 @@ assert.throws(
     assert "Emulation.setDefaultBackgroundColorOverride" in src
     assert "Page.addScriptToEvaluateOnNewDocument" in src
     assert "__SC_TRANSPARENT_HUD__" in src
-    assert "render_backend" in src and "persiancraft.providers.render.cdp_ffmpeg" in src
     assert "a: 0" in src
 
     stage_html = (REPO_ROOT / "renderer" / "templates" / "stage.html").read_text(encoding="utf-8")
@@ -1136,11 +1082,6 @@ def test_cdp_transparent_filters_system_rtl_captions_when_ass_present(
     out_mp4 = tmp_path / "render" / "final.mp4"
 
     monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(
-        cdp_ffmpeg,
-        "_installed_package_version",
-        lambda name: "144.1" if name == "skia-python" else None,
-    )
     monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: Path("/usr/bin/chrome"))
     monkeypatch.setattr(
         cdp_ffmpeg.Chrome158CdpFfmpegBackend,
@@ -1215,63 +1156,17 @@ def test_cdp_transparent_filters_system_rtl_captions_when_ass_present(
     ]
 
 
-def test_skia_pipe_inline_hud_anchors_default_to_beat_window(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_skia_pipe_placeholder_removed_and_rejected(
+    tmp_path: Path,
 ) -> None:
-    """Inline beat scene_props.hud_anchors inherit beat start_ms/end_ms when missing."""
+    """Placeholder red-rectangle _stream_skia_hud_frames is removed; skia_pipe rejected."""
     from persiancraft.core.settings import Settings
     from persiancraft.providers.render import cdp_ffmpeg
 
+    assert not hasattr(cdp_ffmpeg, "_stream_skia_hud_frames")
     assets = tmp_path / "assets"
     (assets / "plates").mkdir(parents=True)
     (assets / "plates" / "b1.mp4").write_bytes(b"MP4")
-    out_mp4 = tmp_path / "render" / "skia.mp4"
-
-    monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(
-        cdp_ffmpeg,
-        "_installed_package_version",
-        lambda name: "144.1" if name == "skia-python" else None,
-    )
-
-    captured_anchors: list[dict[str, Any]] = []
-
-    def _fake_stream(
-        _stdin: Any,
-        *,
-        hud_anchors: list[dict[str, Any]] | None = None,
-        **_kwargs: Any,
-    ) -> int:
-        if hud_anchors:
-            captured_anchors.extend(hud_anchors)
-        return 1
-
-    monkeypatch.setattr(cdp_ffmpeg, "_stream_skia_hud_frames", _fake_stream)
-
-    class _FakeProc:
-        returncode = 0
-        stdin = None
-        stderr = None
-
-        def poll(self) -> int:
-            return 0
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-    def _fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeProc:
-        if str(out_mp4) in cmd:
-            out_mp4.parent.mkdir(parents=True, exist_ok=True)
-            out_mp4.write_bytes(b"FAKE_MP4")
-        return _FakeProc()
-
-    monkeypatch.setattr(cdp_ffmpeg.subprocess, "Popen", _fake_popen)
-    monkeypatch.setattr(
-        cdp_ffmpeg.subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="2.500\n", stderr=""),
-    )
-
     client = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
         Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
     )
@@ -1286,31 +1181,16 @@ def test_skia_pipe_inline_hud_anchors_default_to_beat_window(
                 "scene_props": {
                     "video_plate_url": "plates/b1.mp4",
                     "hud_mode": "skia_pipe",
-                    "hud_anchors": [{"x_px": 100, "y_px": 200}],
                 },
-            },
-            {
-                "id": "b2",
-                "start_ms": 1000,
-                "end_ms": 2500,
-                "visual_mode": "video_plate",
-                "scene_props": {
-                    "video_plate_url": "plates/b1.mp4",
-                    "hud_mode": "skia_pipe",
-                    "hud_anchors": [
-                        {"x_px": 300, "y_px": 400},
-                        {"x_px": 350, "y_px": 450, "start_ms": 1200, "end_ms": 1800},
-                    ],
-                },
-            },
+            }
         ],
     }
-    client.execute_video_plate_render(bundle, out_mp4, assets_root=assets)
-    assert captured_anchors == [
-        {"x_px": 100, "y_px": 200, "start_ms": 0, "end_ms": 1000},
-        {"x_px": 300, "y_px": 400, "start_ms": 1000, "end_ms": 2500},
-        {"x_px": 350, "y_px": 450, "start_ms": 1200, "end_ms": 1800},
-    ]
+    with pytest.raises(cdp_ffmpeg.VideoPlateRenderError, match="Unsupported hud_mode"):
+        client.execute_video_plate_render(
+            bundle,
+            tmp_path / "render" / "skia.mp4",
+            assets_root=assets,
+        )
 
 
 @pytest.mark.asyncio

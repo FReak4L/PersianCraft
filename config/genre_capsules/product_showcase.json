@@ -27,6 +27,26 @@
     "cta_close"
   ],
   "default_beat_duration_ms": 2600,
+  "render_profile": {
+    "default_visual_mode": "vector_motion",
+    "default_scene_type": "product_showcase",
+    "prop_scene_routes": {
+      "split_compare": [
+        "slot_a",
+        "slot_b",
+        "left",
+        "right",
+        "before",
+        "after",
+        "left_title",
+        "right_title"
+      ]
+    },
+    "caption_mode": "dom_rtl",
+    "parity_check": false,
+    "character_continuity": false,
+    "default_overlay_ids": ["system_rtl_captions"]
+  },
   "extensions": {
     "target_platforms": ["instagram_feed_4x5"]
   }

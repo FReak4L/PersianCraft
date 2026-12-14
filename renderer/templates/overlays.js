@@ -1292,7 +1292,7 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
         const { activeIdx, anchorIdx } = getActiveCaptionAnchorIdx(words, timeMs, timeline);
 
         if (anchorIdx >= 0) {
-          const chunks = computeCaptionChunks(words, chunkSize);
+          const chunks = getCachedCaptionChunks(words, chunkSize);
           const activeChunk =
             chunks.find((c) => anchorIdx >= c.start && anchorIdx < c.end) ||
             chunks[chunks.length - 1];
@@ -1493,7 +1493,7 @@ export function getActiveCaptionChunkText(timeline, timeMs, chunkSize = 3) {
   if (anchorIdx < 0) {
     return "";
   }
-  const chunks = computeCaptionChunks(words, Math.max(1, Number(chunkSize || 3)));
+  const chunks = getCachedCaptionChunks(words, Math.max(1, Number(chunkSize || 3)));
   const activeChunk =
     chunks.find((c) => anchorIdx >= c.start && anchorIdx < c.end) ||
     chunks[chunks.length - 1];
@@ -1517,8 +1517,123 @@ function normalizeCaptionCompareText(text) {
     .trim();
 }
 
+const _overlayRenderCache = new WeakMap();
+const _captionChunksCache = new WeakMap();
+
+/**
+ * Explicitly invalidate cached overlay DOM state for `rootEl` (e.g. on bundle reload).
+ * @param {Element | null | undefined} rootEl
+ */
+export function invalidateOverlayRenderCache(rootEl) {
+  if (rootEl && typeof rootEl === "object") {
+    _overlayRenderCache.delete(rootEl);
+  }
+}
+
+function getCachedCaptionChunks(words, chunkSize) {
+  let bySize = _captionChunksCache.get(words);
+  if (!bySize) {
+    bySize = new Map();
+    _captionChunksCache.set(words, bySize);
+  }
+  const len = words.length;
+  const first = len > 0 ? words[0] : null;
+  const mid = len > 2 ? words[Math.floor(len / 2)] : null;
+  const last = len > 1 ? words[len - 1] : first;
+  const wordSig = (w) =>
+    w
+      ? `${String(w.display_word ?? w.word ?? "")}@${Number(w.start_ms ?? 0)}-${Number(w.end_ms ?? 0)}`
+      : "";
+  const key = `${len}:${chunkSize}:${wordSig(first)}|${wordSig(mid)}|${wordSig(last)}`;
+  let chunks = bySize.get(key);
+  if (!chunks) {
+    if (bySize.size >= 8) {
+      bySize.clear();
+    }
+    chunks = computeCaptionChunks(words, chunkSize);
+    bySize.set(key, chunks);
+  }
+  return chunks;
+}
+
+function getRootChildCount(rootEl) {
+  if (Array.isArray(rootEl.children)) {
+    return rootEl.children.length;
+  }
+  if (rootEl.children && typeof rootEl.children.length === "number") {
+    return rootEl.children.length;
+  }
+  if (rootEl.childNodes && typeof rootEl.childNodes.length === "number") {
+    return rootEl.childNodes.length;
+  }
+  return -1;
+}
+
+function computeRtlCaptionStateKey(layer, timeMs, timeline) {
+  const props = layer.props && typeof layer.props === "object" ? layer.props : {};
+  const words = Array.isArray(timeline?.words) ? timeline.words : [];
+  if (words.length === 0) {
+    return `static:${String(props.lang || "")}:${String(props.max_chars_per_line || 28)}:${String(props.max_lines || 2)}:${String(props.text || "")}`;
+  }
+  const chunkSize = Math.max(1, Number(props.max_words_per_chunk || 3));
+  const { activeIdx, anchorIdx } = getActiveCaptionAnchorIdx(words, timeMs, timeline);
+  if (anchorIdx < 0) {
+    return `empty:${words.length}:${chunkSize}:${String(props.lang || "")}`;
+  }
+  const chunks = getCachedCaptionChunks(words, chunkSize);
+  const activeChunk =
+    chunks.find((c) => anchorIdx >= c.start && anchorIdx < c.end) ||
+    chunks[chunks.length - 1];
+  let spokenBits = "";
+  let chunkTextSig = "";
+  for (let wi = activeChunk.start; wi < activeChunk.end; wi += 1) {
+    const w = words[wi];
+    const isActive = wi === activeIdx;
+    const isSpoken = !isActive && Number(w?.end_ms ?? 0) <= timeMs;
+    spokenBits += isActive ? "2" : isSpoken ? "1" : "0";
+    chunkTextSig += `${String(w?.display_word || w?.word || "")}\u001f`;
+  }
+  return `w:${activeChunk.start}-${activeChunk.end}:${activeIdx}:${spokenBits}:${String(props.lang || "")}:${String(props.max_chars_per_line || 28)}:${String(props.max_lines || 2)}:${chunkTextSig}`;
+}
+
+function computeLayerStructuralKey(layer, graph) {
+  const rect = layer.rect && typeof layer.rect === "object" ? layer.rect : null;
+  const rectSig = rect
+    ? `${Number(rect.x ?? 0)},${Number(rect.y ?? 0)},${Number(rect.width ?? 0)},${Number(rect.height ?? 0)}`
+    : "";
+  const safeArea =
+    layer.layer_type === "safe_zone_mask"
+      ? `${String(graph?.safe_zone_profile || "")}:${JSON.stringify(graph?.safe_area || null)}`
+      : "";
+  let propsSig = "";
+  try {
+    propsSig = JSON.stringify(layer.props || null);
+  } catch {
+    propsSig = String(layer.props || "");
+  }
+  return [
+    String(layer.id || ""),
+    String(layer.layer_type || "unknown"),
+    String(layer.source || ""),
+    String(Number(layer.z_index ?? 50)),
+    String(clamp(Number(layer.opacity ?? 1), 0, 1)),
+    String(layer.asset_ref || ""),
+    layer.is_paid_promotion ? "1" : "0",
+    rectSig,
+    safeArea,
+    propsSig,
+  ].join("|");
+}
+
+function computeProgressBarRatio(graph, timeMs) {
+  const totalMs = Math.max(1, Number(graph?.total_duration_ms || 1));
+  return clamp(Number(timeMs) / totalMs, 0, 1);
+}
+
 /**
  * Render all active layers of `CompositionGraphV1` into `rootEl` at `timeMs`.
+ * Caches active overlay & caption render keys per `rootEl` so identical consecutive
+ * 60fps frames skip full DOM rebuilds.
  *
  * @param {Element} rootEl
  * @param {object} graph
@@ -1527,13 +1642,12 @@ function normalizeCaptionCompareText(text) {
  * @param {object} [options]
  * @param {boolean} [options.suppressSystemCaptions=false]
  * @param {string} [options.suppressCaptionText=""]
- * @returns {{ renderedIds: string[], count: number }}
+ * @returns {{ renderedIds: string[], count: number, cacheHit: boolean }}
  */
 export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, options = {}) {
   if (!rootEl) {
     throw new TypeError("rootEl is required");
   }
-  clearChildren(rootEl);
 
   const suppressSystemCaptions = Boolean(options?.suppressSystemCaptions);
 
@@ -1556,7 +1670,12 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
     return String(a.id || "").localeCompare(String(b.id || ""));
   });
 
+  const visibleLayers = [];
   const renderedIds = [];
+  const nonProgressKeyParts = [];
+  const fullKeyParts = [];
+  /** @type {Array<{ idx: number, ratio: number }>} */
+  const progressUpdates = [];
 
   for (const layer of ordered) {
     if (!isLayerVisibleAt(layer, timeMs)) {
@@ -1589,6 +1708,67 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
     }
 
     const layerType = String(layer.layer_type || "unknown");
+    const structKey = computeLayerStructuralKey(layer, graph);
+    let dynKey = "";
+    if (layerType === "rtl_captions") {
+      dynKey = computeRtlCaptionStateKey(layer, timeMs, timeline);
+      nonProgressKeyParts.push(`${structKey}#${dynKey}`);
+      fullKeyParts.push(`${structKey}#${dynKey}`);
+    } else if (layerType === "progress_bar") {
+      const ratio = computeProgressBarRatio(graph, timeMs);
+      dynKey = `${(ratio * 100).toFixed(3)}%`;
+      nonProgressKeyParts.push(structKey);
+      fullKeyParts.push(`${structKey}#${dynKey}`);
+      progressUpdates.push({ idx: visibleLayers.length, ratio });
+    } else {
+      nonProgressKeyParts.push(structKey);
+      fullKeyParts.push(structKey);
+    }
+    visibleLayers.push(layer);
+    renderedIds.push(String(layer.id || ""));
+  }
+
+  const fullRenderKey = fullKeyParts.join("\u001e");
+  const nonProgressRenderKey = nonProgressKeyParts.join("\u001e");
+  const cached = _overlayRenderCache.get(rootEl);
+  const liveChildCount = getRootChildCount(rootEl);
+
+  if (cached && liveChildCount === cached.renderedIds.length) {
+    if (cached.fullRenderKey === fullRenderKey) {
+      return {
+        renderedIds: [...cached.renderedIds],
+        count: cached.renderedIds.length,
+        cacheHit: true,
+      };
+    }
+    if (
+      progressUpdates.length > 0 &&
+      cached.nonProgressRenderKey === nonProgressRenderKey &&
+      Array.isArray(cached.progressFills) &&
+      cached.progressFills.length === progressUpdates.length
+    ) {
+      for (let pi = 0; pi < progressUpdates.length; pi += 1) {
+        const fillEl = cached.progressFills[pi];
+        const { ratio } = progressUpdates[pi];
+        if (fillEl) {
+          fillEl.style.width = `${(ratio * 100).toFixed(3)}%`;
+          fillEl.setAttribute("data-progress-ratio", ratio.toFixed(4));
+        }
+      }
+      cached.fullRenderKey = fullRenderKey;
+      return {
+        renderedIds: [...cached.renderedIds],
+        count: cached.renderedIds.length,
+        cacheHit: true,
+      };
+    }
+  }
+
+  clearChildren(rootEl);
+
+  const progressFills = [];
+  for (const layer of visibleLayers) {
+    const layerType = String(layer.layer_type || "unknown");
     const layerEl = createEl(doc, "div", `sc-layer sc-layer-${layerType}`);
     layerEl.setAttribute("data-layer-id", String(layer.id || ""));
     layerEl.setAttribute("data-layer-type", layerType);
@@ -1608,9 +1788,20 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
     layerEl.style.opacity = String(clamp(Number(layer.opacity ?? 1), 0, 1));
 
     populateLayerContent(doc, layerEl, layer, graph, timeMs, timeline);
+    if (layerType === "progress_bar") {
+      const trackEl = layerEl.firstChild;
+      const fillEl = trackEl ? trackEl.firstChild : null;
+      progressFills.push(fillEl || null);
+    }
     rootEl.appendChild(layerEl);
-    renderedIds.push(String(layer.id || ""));
   }
 
-  return { renderedIds, count: renderedIds.length };
+  _overlayRenderCache.set(rootEl, {
+    fullRenderKey,
+    nonProgressRenderKey,
+    renderedIds: [...renderedIds],
+    progressFills,
+  });
+
+  return { renderedIds, count: renderedIds.length, cacheHit: false };
 }

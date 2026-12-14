@@ -297,20 +297,7 @@ def measure_video(
     }
 
 
-def measure_loudness(
-    path: Path,
-    ffmpeg_bin: str,
-    *,
-    timeout_s: int = _TIMEOUT_S,
-) -> dict[str, Any]:
-    cmd = [
-        ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
-        "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-",
-    ]  # fmt: skip
-    proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
-    if proc.returncode != 0:
-        return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
-    text = proc.stderr or ""
+def _parse_loudness_stderr(text: str) -> dict[str, Any]:
     summary = text[text.rfind("Summary:") :] if "Summary:" in text else ""
 
     def _num(regex: re.Pattern[str]) -> float | None:
@@ -326,27 +313,14 @@ def measure_loudness(
     return {"lufs_i": _num(_I_RE), "lra": _num(_LRA_RE), "true_peak_dbtp": _num(_PEAK_RE)}
 
 
-def measure_audio_silence(
-    path: Path,
-    ffmpeg_bin: str,
+def _parse_silence_stderr(
+    text: str,
     *,
-    noise_db: float = SILENCE_NOISE_DB,
     min_duration_s: float = MAX_SILENCE_SEGMENT_S,
     duration_s: float | None = None,
     start_s: float = 0.0,
     ignore_tail_after_s: float | None = None,
-    timeout_s: int = _TIMEOUT_S,
 ) -> dict[str, Any]:
-    """Detect dead-air silence segments >= min_duration_s below noise_db via silencedetect."""
-    filter_arg = f"silencedetect=n={noise_db:g}dB:d={min_duration_s:.12g}"
-    cmd = [
-        ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
-        "-map", "0:a:0", "-af", filter_arg, "-f", "null", "-",
-    ]  # fmt: skip
-    proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
-    if proc.returncode != 0:
-        return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
-    text = proc.stderr or ""
     raw_durs = [float(d) for d in _SILENCE_DUR_RE.findall(text)]
     starts = [float(s) for s in _SILENCE_START_RE.findall(text)]
     segments: list[tuple[float | None, float, bool]] = []
@@ -391,6 +365,87 @@ def measure_audio_silence(
     }
 
 
+def measure_loudness(
+    path: Path,
+    ffmpeg_bin: str,
+    *,
+    timeout_s: int = _TIMEOUT_S,
+) -> dict[str, Any]:
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
+        "-map", "0:a:0", "-af", "ebur128=peak=true", "-f", "null", "-",
+    ]  # fmt: skip
+    proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
+    if proc.returncode != 0:
+        return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
+    return _parse_loudness_stderr(proc.stderr or "")
+
+
+def measure_audio_silence(
+    path: Path,
+    ffmpeg_bin: str,
+    *,
+    noise_db: float = SILENCE_NOISE_DB,
+    min_duration_s: float = MAX_SILENCE_SEGMENT_S,
+    duration_s: float | None = None,
+    start_s: float = 0.0,
+    ignore_tail_after_s: float | None = None,
+    timeout_s: int = _TIMEOUT_S,
+) -> dict[str, Any]:
+    """Detect dead-air silence segments >= min_duration_s below noise_db via silencedetect."""
+    filter_arg = f"silencedetect=n={noise_db:g}dB:d={min_duration_s:.12g}"
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
+        "-map", "0:a:0", "-af", filter_arg, "-f", "null", "-",
+    ]  # fmt: skip
+    proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
+    if proc.returncode != 0:
+        return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
+    return _parse_silence_stderr(
+        proc.stderr or "",
+        min_duration_s=min_duration_s,
+        duration_s=duration_s,
+        start_s=start_s,
+        ignore_tail_after_s=ignore_tail_after_s,
+    )
+
+
+def measure_audio_qa(
+    path: Path,
+    ffmpeg_bin: str,
+    *,
+    noise_db: float = SILENCE_NOISE_DB,
+    min_duration_s: float = MAX_SILENCE_SEGMENT_S,
+    duration_s: float | None = None,
+    start_s: float = 0.0,
+    ignore_tail_after_s: float | None = None,
+    timeout_s: int = _TIMEOUT_S,
+) -> dict[str, Any]:
+    """Single-pass audio QA chaining silencedetect BEFORE ebur128=peak=true."""
+    filter_arg = f"silencedetect=n={noise_db:g}dB:d={min_duration_s:.12g},ebur128=peak=true"
+    cmd = [
+        ffmpeg_bin, "-hide_banner", "-nostats", "-xerror", "-i", str(path), "-vn",
+        "-map", "0:a:0", "-af", filter_arg, "-f", "null", "-",
+    ]  # fmt: skip
+    proc = _run(cmd) if timeout_s == _TIMEOUT_S else _run(cmd, timeout_s=timeout_s)
+    if proc.returncode != 0:
+        return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
+    text = proc.stderr or ""
+    silence_res = _parse_silence_stderr(
+        text,
+        min_duration_s=min_duration_s,
+        duration_s=duration_s,
+        start_s=start_s,
+        ignore_tail_after_s=ignore_tail_after_s,
+    )
+    loudness_res = _parse_loudness_stderr(text)
+    return {**silence_res, **loudness_res}
+
+
+_DEFAULT_MEASURE_LOUDNESS = measure_loudness
+_DEFAULT_MEASURE_AUDIO_SILENCE = measure_audio_silence
+
+
 def _check(
     check_id: str, value: Any, threshold: Any, op: str, passed: bool, severity: str = "error"
 ) -> dict[str, Any]:
@@ -412,8 +467,14 @@ def run_media_qa(
     tool_version: str = "",
     ffmpeg_bin: str | None = None,
     ffprobe_bin: str | None = None,
+    precomputed_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Measure the rendered file and return a signed receipt (verdict PASS/FAIL/UNVERIFIED)."""
+    if precomputed_sha256 is not None and (
+        not isinstance(precomputed_sha256, str)
+        or _SHA256_HEX_RE.fullmatch(precomputed_sha256) is None
+    ):
+        raise ValueError("precomputed_sha256 must be a 64-character lowercase ASCII hex digest")
     ffmpeg_bin = ffmpeg_bin or shutil.which("ffmpeg")
     ffprobe_bin = ffprobe_bin or shutil.which("ffprobe")
     path = Path(video_path)
@@ -428,7 +489,7 @@ def run_media_qa(
         if path.is_file():
             stat = path.stat()
             artifact.update(
-                sha256=sha256_file(path),
+                sha256=precomputed_sha256 if precomputed_sha256 is not None else sha256_file(path),
                 bytes=stat.st_size,
                 mtime_utc=datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(),
             )
@@ -494,6 +555,7 @@ def run_silent_plate_qa(
     tool_version: str = "plate_bridge",
     ffmpeg_bin: str | None = None,
     ffprobe_bin: str | None = None,
+    precomputed_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Run calibrated post-normalization silent-plate QA returning a signed receipt."""
     expect = build_silent_plate_expectations(
@@ -509,6 +571,7 @@ def run_silent_plate_qa(
         tool_version=tool_version,
         ffmpeg_bin=ffmpeg_bin,
         ffprobe_bin=ffprobe_bin,
+        precomputed_sha256=precomputed_sha256,
     )
 
 
@@ -744,6 +807,7 @@ def _measure_checks(
                         av_ok,
                     )
                 )
+        fused_loud: dict[str, Any] | None = None
         if expect.max_silence_s is not None:
             sil_dur = (
                 float(raw_audio_dur)  # type: ignore[arg-type]
@@ -759,7 +823,17 @@ def _measure_checks(
                 sil_kwargs["ignore_tail_after_s"] = expect.allowed_tail_silence_from_s
             if expect.timeout_s != _TIMEOUT_S:
                 sil_kwargs["timeout_s"] = expect.timeout_s
-            sil = measure_audio_silence(path, ffmpeg_bin, **sil_kwargs)
+            use_fused_audio = (
+                expect.target_lufs is not None
+                and measure_audio_silence is _DEFAULT_MEASURE_AUDIO_SILENCE
+                and measure_loudness is _DEFAULT_MEASURE_LOUDNESS
+            )
+            if use_fused_audio:
+                audio_res = measure_audio_qa(path, ffmpeg_bin, **sil_kwargs)
+                sil = audio_res
+                fused_loud = audio_res
+            else:
+                sil = measure_audio_silence(path, ffmpeg_bin, **sil_kwargs)
             if "error" in sil:
                 checks.append(
                     _check("audio_silence_decode", sil["error"], "decodable", "==", False)
@@ -778,12 +852,17 @@ def _measure_checks(
                         sil_ok,
                     )
                 )
+    else:
+        fused_loud = None
     if has_audio and expect.target_lufs is not None:
-        loud = (
-            measure_loudness(path, ffmpeg_bin)
-            if expect.timeout_s == _TIMEOUT_S
-            else measure_loudness(path, ffmpeg_bin, timeout_s=expect.timeout_s)
-        )
+        if fused_loud is not None:
+            loud = fused_loud
+        else:
+            loud = (
+                measure_loudness(path, ffmpeg_bin)
+                if expect.timeout_s == _TIMEOUT_S
+                else measure_loudness(path, ffmpeg_bin, timeout_s=expect.timeout_s)
+            )
         if "error" in loud:
             checks.append(_check("audio_decode", loud["error"], "decodable", "==", False))
         else:
@@ -840,7 +919,11 @@ def verify_receipt(
     expected_artifact: Path | None = None,
     allowed_artifact_roots: Sequence[Path] | None = None,
 ) -> tuple[bool, list[str]]:
-    """Re-check a receipt: verdict==PASS, its canonical hash, and matching artifact on disk."""
+    """Re-check a receipt: verdict==PASS, its canonical hash, and matching artifact on disk.
+
+    ALWAYS re-hashes the open ``O_NOFOLLOW`` artifact descriptor from disk unconditionally so
+    same-size/mtime-restored in-place tampering cannot bypass verification.
+    """
     problems: list[str] = []
     open_flags = (
         os.O_RDONLY

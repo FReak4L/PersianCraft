@@ -528,15 +528,18 @@ async def test_preview_frames_contact_sheet_aspect_overrides_and_split_worker_mo
     _seed_project(split_container, project_id="proj_split_preview")
     split_runner = ModularPipelineRunner(split_container)
 
-    # Without an active preview_dispatcher, BOTH queue_if_split=False and True MUST reject with 409
-    for q_flag in (False, True):
-        with pytest.raises(PipelineExecutionError) as exc_split:
-            await split_runner.generate_hero_contact_sheet(
-                "proj_split_preview",
-                queue_if_split=q_flag,
-            )
-        assert exc_split.value.status_code == 409
-        assert exc_split.value.code == "split_render_worker_blocked"
+    # Without an active preview_dispatcher, split mode MUST reject with 409
+    with pytest.raises(PipelineExecutionError) as exc_split:
+        await split_runner.generate_hero_contact_sheet("proj_split_preview")
+    assert exc_split.value.status_code == 409
+    assert exc_split.value.code == "split_render_worker_blocked"
+
+    # Deprecated queue_if_split kwarg has been pruned cleanly from both preview methods
+    with pytest.raises(TypeError):
+        await split_runner.generate_hero_contact_sheet(  # type: ignore[call-arg]
+            "proj_split_preview",
+            queue_if_split=True,
+        )
 
     # With an active preview_dispatcher, bundle is written atomically and options are forwarded
     dispatched_calls: list[dict[str, Any]] = []

@@ -10,7 +10,11 @@ from typing import Any
 
 from persiancraft.compositor.graph import CompositionGraphBuilder, resolve_effective_spec
 from persiancraft.compositor.scene_content import SCENE_CONTENT_HINTS, missing_scene_content
-from persiancraft.core.capsules import REGISTERED_SCENE_TYPES
+from persiancraft.core.capsules import (
+    REGISTERED_SCENE_TYPES,
+    RenderProfileSpec,
+    resolve_project_render_profile,
+)
 from persiancraft.core.domain import (
     AdCampaignSpec,
     BrandKitSpec,
@@ -420,9 +424,16 @@ class ProjectLinter:
         issues: list[LinterIssue],
         *,
         enforce_commercial_licenses: bool = True,
+        render_profile: RenderProfileSpec | None = None,
+        explicit_rp_overrides: dict[str, Any] | None = None,
     ) -> float:
-        """Evaluate per-beat rules: R02, R04, R05, R06, R07, R09, R16, R17, R18."""
+        """Evaluate per-beat rules: R02, R04, R05, R06, R07, R09, R16, R17, R18, R24."""
         max_caption_cps = 0.0
+        eff_profile = render_profile or RenderProfileSpec()
+        overrides = explicit_rp_overrides or {}
+        explicit_parity: bool | None = (
+            bool(overrides["parity_check"]) if "parity_check" in overrides else None
+        )
         project_tone_id = _extract_project_tone_id(spec)
         if project_tone_id and project_tone_id not in PERSIAN_TONE_PRESETS:
             close = difflib.get_close_matches(
@@ -536,10 +547,17 @@ class ProjectLinter:
                     )
                 )
 
-            # R24: Display/TTS spoken word parity on video_plate beats (non-blocking WARN)
+            # R24: Display/TTS spoken word parity driven by render_profile.parity_check
             # Treat Persian ZWNJ (\u200c) consistently with whitespace so ZWNJ vs space
             # differences (e.g. "می‌خواند" vs "می خواند") never cause false positives.
-            if beat.visual_mode == "video_plate" and stripped_display and stripped_tts:
+            if (
+                eff_profile.should_check_parity(
+                    visual_mode=beat.visual_mode,
+                    explicit_override=explicit_parity,
+                )
+                and stripped_display
+                and stripped_tts
+            ):
                 d_words = [
                     t
                     for t in re.split(r"[\s\u200c]+", stripped_display)
@@ -1013,9 +1031,19 @@ class ProjectLinter:
         self,
         spec: ProjectSpecV1,
         issues: list[LinterIssue],
+        *,
+        render_profile: RenderProfileSpec | None = None,
+        explicit_rp_overrides: dict[str, Any] | None = None,
     ) -> None:
         """Evaluate v2.1 pre-TTS continuity & pacing warnings: R19 and R20."""
         has_declared_assets, declared_assets = _extract_declared_project_assets(spec)
+        eff_profile = render_profile or RenderProfileSpec()
+        overrides = explicit_rp_overrides or {}
+        explicit_char_cont: bool | None = (
+            bool(overrides["character_continuity"])
+            if "character_continuity" in overrides
+            else None
+        )
 
         # R19 (a): Image-dependent scene asset reference & asset bible continuity
         for beat_label, beat in _iter_all_beats(spec):
@@ -1089,12 +1117,9 @@ class ProjectLinter:
                             )
                         )
 
-        # R19 (b): comic_drama speaker name continuity (blank, whitespace, Kaf/Yeh & ZWNJ drift)
+        # R19 (b): Character speaker name continuity driven by render_profile.character_continuity
         canonical_speakers: dict[str, dict[str, list[str]]] = {}
         for beat_label, beat in _iter_all_beats(spec):
-            if beat.scene_type != "comic_drama":
-                continue
-
             speaker_entries: list[tuple[str, Any]] = []
             for key in ("speaker", "speaker_name"):
                 if key in beat.scene_props:
@@ -1104,6 +1129,13 @@ class ProjectLinter:
                 for panel_idx, panel in enumerate(raw_panels):
                     if isinstance(panel, dict) and "speaker" in panel:
                         speaker_entries.append((f"panels[{panel_idx}].speaker", panel["speaker"]))
+
+            if not eff_profile.should_check_character_continuity(
+                has_speaker_props=bool(speaker_entries),
+                explicit_override=explicit_char_cont,
+            ):
+                continue
+
             if not speaker_entries and beat.speaker_id != "narrator":
                 speaker_entries.append(("speaker_id", beat.speaker_id))
 
@@ -1115,8 +1147,8 @@ class ProjectLinter:
                             severity="WARN",
                             beat_id=beat_label,
                             message=(
-                                f"Comic scene '{beat_label}' has a blank speaker label at "
-                                f"{label_path}; specify a consistent character name."
+                                f"Scene '{beat_label}' ({beat.scene_type}) has a blank speaker "
+                                f"label at {label_path}; specify a consistent character name."
                             ),
                         )
                     )
@@ -1129,8 +1161,8 @@ class ProjectLinter:
                             severity="WARN",
                             beat_id=beat_label,
                             message=(
-                                f"Comic scene '{beat_label}' has untrimmed whitespace in speaker "
-                                f"label {raw_speaker!r} at {label_path}."
+                                f"Scene '{beat_label}' ({beat.scene_type}) has untrimmed "
+                                f"whitespace in speaker label {raw_speaker!r} at {label_path}."
                             ),
                         )
                     )
@@ -1155,7 +1187,7 @@ class ProjectLinter:
                     severity="WARN",
                     beat_id=affected_scene_ids[0],
                     message=(
-                        f"Inconsistent comic_drama speaker spelling across scenes "
+                        f"Inconsistent character speaker spelling across scenes "
                         f"{', '.join(affected_scene_ids)}: {spellings} "
                         "(normalize Persian Kaf/Yeh, ZWNJ, and naming across scenes)."
                     ),
@@ -1251,18 +1283,26 @@ class ProjectLinter:
         issues: list[LinterIssue] = []
         total_duration_ms = effective_spec.total_target_duration_ms()
         total_tts_chars = sum(len(beat.tts_text) for beat in effective_spec.beats)
+        render_profile, explicit_rp_overrides = resolve_project_render_profile(effective_spec)
 
         self._check_hook_durations(effective_spec, issues)
         max_caption_cps = self._check_beat_rules(
             effective_spec,
             issues,
             enforce_commercial_licenses=enforce_commercial_licenses,
+            render_profile=render_profile,
+            explicit_rp_overrides=explicit_rp_overrides,
         )
         self._check_graph_rules(effective_spec, compiled_graph, issues)
         self._check_project_and_audio_rules(
             effective_spec, total_duration_ms, total_tts_chars, issues, live_run=live_run
         )
-        self._check_continuity_and_pacing_rules(effective_spec, issues)
+        self._check_continuity_and_pacing_rules(
+            effective_spec,
+            issues,
+            render_profile=render_profile,
+            explicit_rp_overrides=explicit_rp_overrides,
+        )
         self._check_scene_content(effective_spec, issues, live_run=live_run)
 
         error_count = sum(1 for issue in issues if issue.severity == "ERROR")

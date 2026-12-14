@@ -1,12 +1,19 @@
-"""W3C DTCG ThemePackV2 loader, v1.0 style-pack upcaster, and strict CSS token validator."""
+"""W3C DTCG 2025.10 ThemePackV2 loader, RenderProfileSpec, video distiller & CSS validator."""
 
 from __future__ import annotations
 
 import json
 import math
 import re
+import shutil
+import stat
+import statistics
+import subprocess
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field, field_validator
 
 DEFAULT_STYLE_PACK_ID = "blueprint_puppet"
 
@@ -56,6 +63,11 @@ ALLOWED_FONT_FAMILIES: frozenset[str] = frozenset(
 _SAFE_THEME_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SAFE_FAMILY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 _SAFE_TRANSITION_RE = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
+_SAFE_SCENE_TYPE_RE = re.compile(r"^[a-z][a-z0-9_]{1,47}$")
+_SAFE_OVERLAY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_SCDET_TIME_RE = re.compile(r"lavfi\.scd\.time:\s*([0-9]+(?:\.[0-9]+)?)")
+_FFMPEG_DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
+_FFMPEG_TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
 _FORBIDDEN_CSS_RE = re.compile(
     r"[<>;{}\r\n\x00]|url\s*\(|expression\s*\(|javascript\s*:|@import|/\*|\*/",
     re.IGNORECASE,
@@ -91,30 +103,253 @@ _V1_FAMILY_DEFAULTS: dict[str, str] = {
 }
 
 _BUILTIN_FALLBACK_RAW: dict[str, Any] = {
-    "schema_version": "1.0",
+    "schema_version": "2.0",
     "id": "blueprint_puppet",
     "name": "Blueprint Puppet Studio",
     "description": (
         "Clean technical blueprint grid with cyan callouts and 2D lip-synced narrator puppet rig"
     ),
-    "palette": {
-        "background": "#0B1F3A",
-        "surface": "#122C50",
-        "primary": "#38BDF8",
-        "accent": "#F97316",
-        "text_primary": "#F8FAFC",
-        "text_muted": "#94A3B8",
+    "family": "blueprint_technical",
+    "primitives": {
+        "color": {
+            "blueprint_950": {"$value": "#031732", "$type": "color"},
+            "blueprint_900": {"$value": "#0B1F3A", "$type": "color"},
+            "blueprint_800": {"$value": "#122C50", "$type": "color"},
+            "blueprint_700": {"$value": "#203A5E", "$type": "color"},
+            "blueprint_600": {"$value": "#2C466A", "$type": "color"},
+            "cyan_400": {"$value": "#38BDF8", "$type": "color"},
+            "orange_500": {"$value": "#F97316", "$type": "color"},
+            "slate_50": {"$value": "#F8FAFC", "$type": "color"},
+            "slate_400": {"$value": "#94A3B8", "$type": "color"},
+            "ink_950": {"$value": "#090D16", "$type": "color"},
+        }
+    },
+    "semantic": {
+        "bg": {"$value": "{primitives.color.blueprint_900}", "$type": "color"},
+        "bg_end": {"$value": "{primitives.color.blueprint_950}", "$type": "color"},
+        "surface": {"$value": "{primitives.color.blueprint_800}", "$type": "color"},
+        "elevated": {"$value": "{primitives.color.blueprint_700}", "$type": "color"},
+        "primary": {"$value": "{primitives.color.cyan_400}", "$type": "color"},
+        "accent": {"$value": "{primitives.color.orange_500}", "$type": "color"},
+        "text_primary": {"$value": "{primitives.color.slate_50}", "$type": "color"},
+        "text_muted": {"$value": "{primitives.color.slate_400}", "$type": "color"},
+        "active_word": {"$value": "{primitives.color.cyan_400}", "$type": "color"},
+        "active_ink": {"$value": "{primitives.color.ink_950}", "$type": "color"},
+        "border": {"$value": "{primitives.color.blueprint_600}", "$type": "color"},
+        "radius_md": {"$value": 14, "$type": "dimension"},
     },
     "canvas_effects": {
-        "paper_grain_opacity": 0.06,
-        "vignette_strength": 0.2,
+        "grain_opacity": 0.08,
+        "vignette": 0.2,
     },
     "motion": {
         "default_transition": "blueprint_wipe",
         "easing": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "spring_stiffness": 220,
+        "spring_damping": 24,
+        "duration_ms": 360,
         "camera_presets": ["static", "zoom_callout", "pan_schematic", "puppet_closeup"],
     },
+    "captions": {
+        "font_headline": "Lalezar, Vazirmatn, sans-serif",
+        "font_caption": "Vazirmatn, sans-serif",
+        "style": "pill_highlight",
+    },
+    "render_profile": {
+        "default_visual_mode": "vector_motion",
+        "default_scene_type": "blueprint_puppet",
+        "prop_scene_routes": {},
+        "caption_mode": "dom_rtl",
+        "parity_check": False,
+        "character_continuity": False,
+        "default_overlay_ids": ["system_rtl_captions"],
+    },
 }
+
+
+class RenderProfileSpec(BaseModel):
+    """Declarative rendering contract unifying all visual styles without hardcoded branches."""
+
+    default_visual_mode: Literal[
+        "hero_art",
+        "real_photo",
+        "vector_motion",
+        "user_upload",
+        "video_plate",
+    ] = "vector_motion"
+    default_scene_type: str = Field(default="kinetic_typo", min_length=2, max_length=48)
+    prop_scene_routes: dict[str, list[str]] = Field(default_factory=dict)
+    caption_mode: Literal["dom_rtl", "ass_rtl", "none"] = "dom_rtl"
+    parity_check: bool = False
+    character_continuity: bool = False
+    default_overlay_ids: list[str] = Field(
+        default_factory=lambda: ["system_rtl_captions"]
+    )
+
+    @field_validator("default_scene_type")
+    @classmethod
+    def _validate_default_scene(cls, value: str) -> str:
+        cleaned = value.strip().lower()
+        if not _SAFE_SCENE_TYPE_RE.match(cleaned):
+            raise ValueError(f"Invalid render_profile.default_scene_type: {value!r}")
+        return cleaned
+
+    @field_validator("prop_scene_routes", mode="before")
+    @classmethod
+    def _normalize_prop_scene_routes(cls, value: Any) -> dict[str, list[str]]:
+        if value is None:
+            return {}
+        if not isinstance(value, Mapping):
+            raise ValueError("render_profile.prop_scene_routes must be a mapping")
+        normalized: dict[str, list[str]] = {}
+        for raw_key, raw_val in value.items():
+            key_s = str(raw_key).strip()
+            if not key_s:
+                continue
+            if isinstance(raw_val, str):
+                target_scene = raw_val.strip().lower()
+                if not _SAFE_SCENE_TYPE_RE.match(target_scene):
+                    raise ValueError(
+                        f"Invalid target scene_type {raw_val!r} in prop_scene_routes"
+                    )
+                bucket = normalized.setdefault(target_scene, [])
+                if key_s not in bucket:
+                    bucket.append(key_s)
+            elif isinstance(raw_val, (list, tuple)):
+                target_scene = key_s.lower()
+                if not _SAFE_SCENE_TYPE_RE.match(target_scene):
+                    raise ValueError(
+                        f"Invalid target scene_type {key_s!r} in prop_scene_routes"
+                    )
+                bucket = normalized.setdefault(target_scene, [])
+                for item in raw_val:
+                    prop_k = str(item).strip()
+                    if prop_k and prop_k not in bucket:
+                        bucket.append(prop_k)
+            else:
+                raise ValueError(
+                    f"Invalid prop_scene_routes value for {raw_key!r}: expected list[str] or str"
+                )
+        return normalized
+
+    @field_validator("default_overlay_ids")
+    @classmethod
+    def _validate_overlay_ids(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            oid = str(item).strip()
+            if not oid or not _SAFE_OVERLAY_ID_RE.match(oid):
+                raise ValueError(f"Invalid render_profile overlay id: {item!r}")
+            if oid not in seen:
+                seen.add(oid)
+                cleaned.append(oid)
+        return cleaned
+
+    def resolve_scene_for_props(
+        self,
+        scene_props: Mapping[str, Any] | None,
+        *,
+        fallback: str | None = None,
+    ) -> str:
+        """Select a declarative scene_type when beat scene_props match prop_scene_routes."""
+        if isinstance(scene_props, Mapping) and scene_props:
+            for target_scene, prop_keys in self.prop_scene_routes.items():
+                if any(prop_key in scene_props for prop_key in prop_keys):
+                    return target_scene
+        return fallback or self.default_scene_type
+
+    def should_check_parity(
+        self,
+        *,
+        visual_mode: str,
+        explicit_override: bool | None = None,
+    ) -> bool:
+        """Return whether R24 display/TTS word parity should run for this beat."""
+        if explicit_override is not None:
+            return bool(explicit_override)
+        return self.parity_check or visual_mode == "video_plate"
+
+    def should_check_character_continuity(
+        self,
+        *,
+        has_speaker_props: bool,
+        explicit_override: bool | None = None,
+    ) -> bool:
+        """Return whether R19 character speaker continuity should run for this beat."""
+        if explicit_override is not None:
+            return bool(explicit_override)
+        return self.character_continuity or has_speaker_props
+
+    def merged_with(
+        self,
+        override: RenderProfileSpec | Mapping[str, Any] | None,
+    ) -> RenderProfileSpec:
+        """Return a new RenderProfileSpec merging non-empty/explicit override fields."""
+        if override is None:
+            return self
+        base = self.model_dump()
+        if isinstance(override, RenderProfileSpec):
+            override_dict = override.model_dump(exclude_unset=True)
+            if not override_dict:
+                override_dict = override.model_dump()
+        elif isinstance(override, Mapping):
+            override_dict = dict(override)
+        else:
+            return self
+        merged_routes: dict[str, list[str]] = {
+            k: list(v) for k, v in self.prop_scene_routes.items()
+        }
+        if "prop_scene_routes" in override_dict and override_dict["prop_scene_routes"] is not None:
+            parsed_routes = RenderProfileSpec._normalize_prop_scene_routes(
+                override_dict["prop_scene_routes"]
+            )
+            for scene_k, prop_list in parsed_routes.items():
+                existing = merged_routes.setdefault(scene_k, [])
+                for pk in prop_list:
+                    if pk not in existing:
+                        existing.append(pk)
+            override_dict = {k: v for k, v in override_dict.items() if k != "prop_scene_routes"}
+        base.update(override_dict)
+        base["prop_scene_routes"] = merged_routes
+        return RenderProfileSpec.model_validate(base)
+
+
+class ThemePackV2(BaseModel):
+    """W3C DTCG 2025.10 ThemePackV2 model with primitives, semantic tokens, and render_profile."""
+
+    schema_version: Literal["2.0"] = "2.0"
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    description: str = ""
+    family: str = "custom_v2"
+    primitives: dict[str, Any] = Field(default_factory=dict)
+    semantic: dict[str, Any] = Field(default_factory=dict)
+    canvas_effects: dict[str, Any] = Field(default_factory=dict)
+    motion: dict[str, Any] = Field(default_factory=dict)
+    captions: dict[str, Any] = Field(default_factory=dict)
+    render_profile: RenderProfileSpec = Field(default_factory=RenderProfileSpec)
+    default_beat_duration_ms: int = Field(default=2500, ge=400, le=30000)
+    palette: dict[str, str] = Field(default_factory=dict)
+    css_vars: dict[str, str] = Field(default_factory=dict)
+    source_schema_version: Literal["1.0", "2.0"] = "2.0"
+
+    def to_dtcg_dict(self) -> dict[str, Any]:
+        """Serialize as a clean W3C DTCG 2025.10 JSON document loadable by validate_theme_pack."""
+        return {
+            "schema_version": "2.0",
+            "id": self.id,
+            "name": self.name,
+            "description": self.description,
+            "family": self.family,
+            "primitives": self.primitives,
+            "semantic": self.semantic,
+            "canvas_effects": self.canvas_effects,
+            "motion": self.motion,
+            "captions": self.captions,
+            "render_profile": self.render_profile.model_dump(),
+            "default_beat_duration_ms": self.default_beat_duration_ms,
+        }
 
 
 def _resolve_style_packs_dir(config_dir: Path | None) -> Path:
@@ -444,6 +679,13 @@ def _upcast_v1_pack(raw: dict[str, Any]) -> dict[str, Any]:
         "--sc-vignette": f"{vignette:g}",
     }
 
+    raw_rp = raw.get("render_profile")
+    render_profile = (
+        RenderProfileSpec.model_validate(raw_rp)
+        if isinstance(raw_rp, Mapping)
+        else RenderProfileSpec()
+    )
+
     return {
         "id": theme_id,
         "name": name,
@@ -455,6 +697,7 @@ def _upcast_v1_pack(raw: dict[str, Any]) -> dict[str, Any]:
         "motion": motion,
         "captions": captions,
         "css_vars": css_vars,
+        "render_profile": render_profile.model_dump(),
     }
 
 
@@ -647,7 +890,14 @@ def _normalize_v2_dtcg_pack(raw: dict[str, Any]) -> dict[str, Any]:
         "--sc-vignette": f"{vignette:g}",
     }
 
-    return {
+    raw_rp = raw.get("render_profile")
+    render_profile = (
+        RenderProfileSpec.model_validate(raw_rp)
+        if isinstance(raw_rp, Mapping)
+        else RenderProfileSpec()
+    )
+
+    normalized_pack: dict[str, Any] = {
         "id": theme_id,
         "name": name,
         "description": description,
@@ -658,7 +908,23 @@ def _normalize_v2_dtcg_pack(raw: dict[str, Any]) -> dict[str, Any]:
         "motion": motion,
         "captions": captions,
         "css_vars": css_vars,
+        "render_profile": render_profile.model_dump(),
     }
+    raw_beat_dur = _extract_token(raw, "default_beat_duration_ms", raw, None)
+    if raw_beat_dur is not None:
+        beat_dur_val = _validate_unit_float(
+            raw_beat_dur,
+            "default_beat_duration_ms",
+            lo=400.0,
+            hi=30000.0,
+        )
+        if not float(beat_dur_val).is_integer():
+            raise ValueError(
+                "Invalid default_beat_duration_ms: expected integer in [400, 30000], "
+                f"got {raw_beat_dur!r}"
+            )
+        normalized_pack["default_beat_duration_ms"] = int(beat_dur_val)
+    return normalized_pack
 
 
 def validate_theme_pack(raw: dict[str, Any]) -> dict[str, Any]:
@@ -736,3 +1002,580 @@ def list_theme_packs(config_dir: Path | None = None) -> list[dict[str, Any]]:
         packs.append(validate_theme_pack(raw))
     packs.sort(key=lambda item: str(item["id"]))
     return packs
+
+
+# ---------------------------------------------------------------------------
+# Zero-ML Automated Style Distillation (Pure-Stdlib CIELAB + FFmpeg scdet)
+# ---------------------------------------------------------------------------
+
+_LAB_EPSILON = 216.0 / 24389.0
+_LAB_KAPPA = 24389.0 / 27.0
+_D65_XN = 0.95047
+_D65_YN = 1.00000
+_D65_ZN = 1.08883
+
+
+def _srgb_channel_to_linear(c_u8: int) -> float:
+    c = max(0.0, min(1.0, c_u8 / 255.0))
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _linear_to_srgb_u8(val: float) -> int:
+    clamped = max(0.0, min(1.0, val))
+    srgb = (
+        12.92 * clamped
+        if clamped <= 0.0031308
+        else 1.055 * (clamped ** (1.0 / 2.4)) - 0.055
+    )
+    return max(0, min(255, int(round(srgb * 255.0))))
+
+
+def _rgb_to_lab(r: int, g: int, b: int) -> tuple[float, float, float]:
+    """Convert 8-bit sRGB tuple to CIE L*a*b* (D65 illuminant) in pure Python."""
+    rl = _srgb_channel_to_linear(r)
+    gl = _srgb_channel_to_linear(g)
+    bl = _srgb_channel_to_linear(b)
+
+    x = (0.4124564 * rl + 0.3575761 * gl + 0.1804375 * bl) / _D65_XN
+    y = (0.2126729 * rl + 0.7151522 * gl + 0.0721750 * bl) / _D65_YN
+    z = (0.0193339 * rl + 0.1191920 * gl + 0.9503041 * bl) / _D65_ZN
+
+    def _f(t: float) -> float:
+        return t ** (1.0 / 3.0) if t > _LAB_EPSILON else (_LAB_KAPPA * t + 16.0) / 116.0
+
+    fx, fy, fz = _f(x), _f(y), _f(z)
+    l_star = 116.0 * fy - 16.0
+    a_star = 500.0 * (fx - fy)
+    b_star = 200.0 * (fy - fz)
+    return (l_star, a_star, b_star)
+
+
+def _lab_to_rgb(l_star: float, a_star: float, b_star: float) -> tuple[int, int, int]:
+    """Convert CIE L*a*b* (D65) back to 8-bit sRGB tuple in pure Python."""
+    fy = (l_star + 16.0) / 116.0
+    fx = a_star / 500.0 + fy
+    fz = fy - b_star / 200.0
+
+    def _finv(t: float) -> float:
+        t3 = t * t * t
+        return t3 if t3 > _LAB_EPSILON else (116.0 * t - 16.0) / _LAB_KAPPA
+
+    x = _finv(fx) * _D65_XN
+    y = _finv(fy) * _D65_YN
+    z = _finv(fz) * _D65_ZN
+
+    rl = 3.2404542 * x - 1.5371385 * y - 0.4985314 * z
+    gl = -0.9692660 * x + 1.8760108 * y + 0.0415560 * z
+    bl = 0.0556434 * x - 0.2040259 * y + 1.0572252 * z
+    return (_linear_to_srgb_u8(rl), _linear_to_srgb_u8(gl), _linear_to_srgb_u8(bl))
+
+
+def _lab_to_hex(lab: tuple[float, float, float]) -> str:
+    r, g, b = _lab_to_rgb(lab[0], lab[1], lab[2])
+    return _rgb_to_hex(r, g, b)
+
+
+def _lab_distance(p1: tuple[float, float, float], p2: tuple[float, float, float]) -> float:
+    return math.sqrt(
+        (p1[0] - p2[0]) ** 2 + (p1[1] - p2[1]) ** 2 + (p1[2] - p2[2]) ** 2
+    )
+
+
+def _wcag_contrast_ratio(hex_a: str, hex_b: str) -> float:
+    def _lin_lum(hex_c: str) -> float:
+        r, g, b = _hex_to_rgb(hex_c)
+        return (
+            0.2126 * _srgb_channel_to_linear(r)
+            + 0.7152 * _srgb_channel_to_linear(g)
+            + 0.0722 * _srgb_channel_to_linear(b)
+        )
+
+    l1, l2 = _lin_lum(hex_a), _lin_lum(hex_b)
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _robust_lab_median_mad(
+    points: list[tuple[float, float, float]],
+) -> tuple[tuple[float, float, float], float]:
+    """Compute outlier-trimmed CIELAB median center and scalar MAD radius."""
+    if not points:
+        return (12.0, 0.0, 0.0), 0.0
+    med_l = statistics.median(p[0] for p in points)
+    med_a = statistics.median(p[1] for p in points)
+    med_b = statistics.median(p[2] for p in points)
+    center = (med_l, med_a, med_b)
+    dists = [_lab_distance(p, center) for p in points]
+    mad = 1.4826 * statistics.median(dists)
+    if mad > 1e-6:
+        cutoff = 2.5 * mad
+        inliers = [p for p, d in zip(points, dists, strict=True) if d <= cutoff]
+        if inliers:
+            center = (
+                statistics.median(p[0] for p in inliers),
+                statistics.median(p[1] for p in inliers),
+                statistics.median(p[2] for p in inliers),
+            )
+    return center, mad
+
+
+def _parse_hms_seconds(h_s: str, m_s: str, s_s: str) -> float:
+    return int(h_s) * 3600.0 + int(m_s) * 60.0 + float(s_s)
+
+
+def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
+    """Measure median shot duration in ms via FFmpeg scdet=t=14:s=1."""
+    from persiancraft.providers.render.ffmpeg_spec import (
+        HARDENED_FFMPEG_GLOBAL_ARGS,
+        hardened_video_input_args,
+    )
+
+    resolved_video = Path(video_path).resolve()
+    cmd = [
+        ffmpeg_bin,
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "info",
+        *HARDENED_FFMPEG_GLOBAL_ARGS,
+        *hardened_video_input_args(resolved_video),
+        "-i",
+        str(resolved_video),
+        "-an",
+        "-t",
+        "180",
+        "-vf",
+        "scale=320:-2,scdet=t=14:s=1",
+        "-f",
+        "null",
+        "-",
+    ]
+    res = subprocess.run(  # noqa: S603
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    if res.returncode != 0:
+        err_tail = (res.stderr or "").strip()[-400:]
+        raise RuntimeError(
+            f"FFmpeg scdet shot-pacing analysis failed (rc={res.returncode}): {err_tail}"
+        )
+    stderr = res.stderr or ""
+    raw_cuts: list[float] = []
+    for match in _SCDET_TIME_RE.finditer(stderr):
+        t = float(match.group(1))
+        if math.isfinite(t) and t > 0.05:
+            raw_cuts.append(t)
+    cut_times = sorted(set(round(t, 4) for t in raw_cuts))
+
+    total_dur_s: float | None = None
+    dur_match = _FFMPEG_DURATION_RE.search(stderr)
+    if dur_match is not None:
+        cand = _parse_hms_seconds(dur_match.group(1), dur_match.group(2), dur_match.group(3))
+        if math.isfinite(cand) and cand > 0.0:
+            total_dur_s = cand
+    if total_dur_s is None:
+        time_matches = list(_FFMPEG_TIME_RE.finditer(stderr))
+        if time_matches:
+            last_t = time_matches[-1]
+            cand = _parse_hms_seconds(last_t.group(1), last_t.group(2), last_t.group(3))
+            if math.isfinite(cand) and cand > 0.0:
+                total_dur_s = cand
+
+    boundaries = [0.0, *cut_times]
+    if total_dur_s is not None and total_dur_s > boundaries[-1] + 0.1:
+        boundaries.append(total_dur_s)
+
+    shot_durations = [
+        b - a for a, b in zip(boundaries, boundaries[1:], strict=False) if (b - a) >= 0.15
+    ]
+    if shot_durations:
+        median_s = float(statistics.median(shot_durations))
+        return max(600, min(10_000, int(round(median_s * 1000.0))))
+    if total_dur_s is not None:
+        return max(1200, min(4000, int(round(total_dur_s * 1000.0))))
+    return 2500
+
+
+def _sample_ui_masked_lab_pixels(
+    video_path: Path,
+    ffmpeg_bin: str,
+    *,
+    grid_size: int = 64,
+    max_frames: int = 24,
+) -> list[tuple[float, float, float]]:
+    """Sample downscaled RGB24 frames via FFmpeg pipe and drop Reels/Shorts UI chrome margins."""
+    from persiancraft.providers.render.ffmpeg_spec import (
+        HARDENED_FFMPEG_GLOBAL_ARGS,
+        hardened_video_input_args,
+    )
+
+    resolved_video = Path(video_path).resolve()
+    frame_bytes = grid_size * grid_size * 3
+    raw_bytes = b""
+    for vf_expr, frame_cap in (
+        (f"fps=2,scale={grid_size}:{grid_size}:flags=area", max_frames),
+        (f"scale={grid_size}:{grid_size}:flags=area", 4),
+    ):
+        cmd = [
+            ffmpeg_bin,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            *HARDENED_FFMPEG_GLOBAL_ARGS,
+            *hardened_video_input_args(resolved_video),
+            "-i",
+            str(resolved_video),
+            "-an",
+            "-vf",
+            vf_expr,
+            "-frames:v",
+            str(frame_cap),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        ]
+        res = subprocess.run(  # noqa: S603
+            cmd,
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+        if res.returncode != 0:
+            err_tail = (res.stderr or b"").decode("utf-8", errors="replace").strip()[-400:]
+            raise RuntimeError(
+                f"FFmpeg RGB24 frame sampling failed (rc={res.returncode}): {err_tail}"
+            )
+        raw_bytes = res.stdout or b""
+        if len(raw_bytes) >= frame_bytes:
+            break
+
+    n_frames = len(raw_bytes) // frame_bytes
+    if n_frames <= 0:
+        raise RuntimeError(f"FFmpeg produced zero video frames for {video_path}")
+
+    # Mask Reels/Shorts/TikTok UI chrome: top 14%, bottom 28%, right 17%, left 5%.
+    x0 = max(0, int(grid_size * 0.05))
+    x1 = min(grid_size, int(grid_size * 0.83))
+    y0 = max(0, int(grid_size * 0.14))
+    y1 = min(grid_size, int(grid_size * 0.72))
+
+    # Quantize to 6-bit RGB cache so repeated solid/gradient pixels convert once.
+    rgb_cache: dict[tuple[int, int, int], tuple[float, float, float]] = {}
+    samples: list[tuple[float, float, float]] = []
+    mv = memoryview(raw_bytes)
+    for f_idx in range(n_frames):
+        f_off = f_idx * frame_bytes
+        for y in range(y0, y1, 2):
+            row_off = f_off + y * grid_size * 3
+            for x in range(x0, x1, 2):
+                p_off = row_off + x * 3
+                rgb = (mv[p_off], mv[p_off + 1], mv[p_off + 2])
+                lab = rgb_cache.get(rgb)
+                if lab is None:
+                    lab = _rgb_to_lab(rgb[0], rgb[1], rgb[2])
+                    rgb_cache[rgb] = lab
+                samples.append(lab)
+    return samples
+
+
+def _distill_palette_from_lab_samples(
+    samples: list[tuple[float, float, float]],
+) -> dict[str, str]:
+    """Cluster UI-masked CIELAB samples via median/MAD into 5 core semantic colors."""
+    if not samples:
+        return {
+            "bg_base": "#0F172A",
+            "surface": "#1E293B",
+            "text_primary": "#F8FAFC",
+            "accent_primary": "#38BDF8",
+            "accent_secondary": "#F59E0B",
+        }
+    chromas = [math.hypot(p[1], p[2]) for p in samples]
+    med_c = statistics.median(chromas)
+    mad_c = 1.4826 * statistics.median(abs(c - med_c) for c in chromas)
+
+    # Background candidates: lower-chroma pixels (or all pixels if frame is uniformly colorful).
+    chroma_cut = max(20.0, med_c + 1.25 * mad_c)
+    canvas_pts = [p for p, c in zip(samples, chromas, strict=True) if c <= chroma_cut]
+    if len(canvas_pts) < max(16, len(samples) // 5):
+        canvas_pts = samples
+
+    # Separate dominant background lightness half so bright text/overlays don't drag bg_base.
+    l_bins: dict[int, list[tuple[float, float, float]]] = {}
+    for p in canvas_pts:
+        b_idx = min(9, max(0, int(p[0] // 10.0)))
+        l_bins.setdefault(b_idx, []).append(p)
+    modal_bin = max(l_bins, key=lambda idx: len(l_bins[idx]))
+    bg_cluster = [
+        p
+        for b_idx in (modal_bin - 1, modal_bin, modal_bin + 1)
+        for p in l_bins.get(b_idx, [])
+    ]
+    bg_lab, bg_mad = _robust_lab_median_mad(bg_cluster)
+    bg_base = _lab_to_hex(bg_lab)
+    is_dark = bg_lab[0] < 55.0
+
+    # Surface: secondary canvas cluster offset from bg_base, else controlled tonal step.
+    surface_pts = [
+        p
+        for p in canvas_pts
+        if max(6.0, bg_mad) <= _lab_distance(p, bg_lab) <= max(28.0, 4.0 * bg_mad)
+    ]
+    if len(surface_pts) >= max(8, len(canvas_pts) // 12):
+        surf_lab, _ = _robust_lab_median_mad(surface_pts)
+        # Keep surface visually distinct yet close to bg polarity.
+        if _lab_distance(surf_lab, bg_lab) < 5.0:
+            surf_lab = (
+                min(98.0, bg_lab[0] + 8.0) if is_dark else max(4.0, bg_lab[0] - 6.0),
+                bg_lab[1] * 0.9,
+                bg_lab[2] * 0.9,
+            )
+    else:
+        surf_lab = (
+            min(98.0, bg_lab[0] + 8.0) if is_dark else max(4.0, bg_lab[0] - 6.0),
+            bg_lab[1] * 0.9,
+            bg_lab[2] * 0.9,
+        )
+    surface = _lab_to_hex(surf_lab)
+
+    # Text primary: opposite-polarity low-chroma pixels with guaranteed WCAG >= 7.0 contrast.
+    if is_dark:
+        text_pts = [p for p, c in zip(samples, chromas, strict=True) if p[0] >= 78.0 and c <= 22.0]
+        fallback_text = "#F8FAFC"
+    else:
+        text_pts = [p for p, c in zip(samples, chromas, strict=True) if p[0] <= 24.0 and c <= 22.0]
+        fallback_text = "#111318"
+    text_primary = (
+        _lab_to_hex(_robust_lab_median_mad(text_pts)[0]) if len(text_pts) >= 6 else fallback_text
+    )
+    if _wcag_contrast_ratio(bg_base, text_primary) < 7.0:
+        text_primary = fallback_text
+
+    # Chromatic accent clusters via 12-sector CIELAB hue histogram + median/MAD.
+    sorted_c = sorted(chromas)
+    p75_c = sorted_c[int(0.75 * (len(sorted_c) - 1))]
+    accent_thresh = max(18.0, min(32.0, p75_c))
+    chromatic_pts = [
+        p
+        for p, c in zip(samples, chromas, strict=True)
+        if c >= accent_thresh and _lab_distance(p, bg_lab) >= 14.0
+    ]
+    if not chromatic_pts:
+        chromatic_pts = [
+            p
+            for p, c in zip(samples, chromas, strict=True)
+            if c >= 12.0 and _lab_distance(p, bg_lab) >= 12.0
+        ]
+
+    def _hue_deg(p: tuple[float, float, float]) -> float:
+        return math.degrees(math.atan2(p[2], p[1])) % 360.0
+
+    def _hue_diff(h1: float, h2: float) -> float:
+        d = abs(h1 - h2) % 360.0
+        return min(d, 360.0 - d)
+
+    accent_primary_lab: tuple[float, float, float]
+    accent_secondary_lab: tuple[float, float, float]
+    if chromatic_pts:
+        hue_bins: dict[int, list[tuple[float, float, float]]] = {}
+        for p in chromatic_pts:
+            h_bin = int(_hue_deg(p) // 30.0) % 12
+            hue_bins.setdefault(h_bin, []).append(p)
+        # Weight bins by count * median chroma so vivid accents beat faint tinted grays.
+        best_bin = max(
+            hue_bins,
+            key=lambda b: len(hue_bins[b])
+            * statistics.median(math.hypot(pt[1], pt[2]) for pt in hue_bins[b]),
+        )
+        accent_primary_lab, _ = _robust_lab_median_mad(hue_bins[best_bin])
+        p1_hue = _hue_deg(accent_primary_lab)
+
+        secondary_candidates = [
+            p
+            for p in chromatic_pts
+            if _hue_diff(_hue_deg(p), p1_hue) >= 40.0
+            and _lab_distance(p, accent_primary_lab) >= 20.0
+        ]
+        if secondary_candidates:
+            sec_bins: dict[int, list[tuple[float, float, float]]] = {}
+            for p in secondary_candidates:
+                h_bin = int(_hue_deg(p) // 30.0) % 12
+                sec_bins.setdefault(h_bin, []).append(p)
+            sec_best = max(
+                sec_bins,
+                key=lambda b: len(sec_bins[b])
+                * statistics.median(math.hypot(pt[1], pt[2]) for pt in sec_bins[b]),
+            )
+            accent_secondary_lab, _ = _robust_lab_median_mad(sec_bins[sec_best])
+        else:
+            # Analogous Lab rotation (+75 deg) when reference clip has a single accent hue.
+            rad = math.radians(75.0)
+            ca, sa = math.cos(rad), math.sin(rad)
+            accent_secondary_lab = (
+                max(35.0, min(80.0, accent_primary_lab[0])),
+                accent_primary_lab[1] * ca - accent_primary_lab[2] * sa,
+                accent_primary_lab[1] * sa + accent_primary_lab[2] * ca,
+            )
+    else:
+        # Monochrome video fallback: neutral high-contrast accents derived from bg lightness.
+        accent_primary_lab = (72.0, 12.0, 58.0) if is_dark else (48.0, 52.0, 32.0)
+        accent_secondary_lab = (68.0, -28.0, 18.0) if is_dark else (46.0, -18.0, -38.0)
+
+    return {
+        "bg_base": bg_base,
+        "surface": surface,
+        "text_primary": text_primary,
+        "accent_primary": _lab_to_hex(accent_primary_lab),
+        "accent_secondary": _lab_to_hex(accent_secondary_lab),
+    }
+
+
+def distill_style_pack_from_video(
+    video_path: Path,
+    *,
+    pack_id: str,
+    title: str | None = None,
+    ffmpeg_bin: str | None = None,
+) -> ThemePackV2:
+    """Distill a W3C DTCG 2025.10 ThemePackV2 from a reference video using pure stdlib + FFmpeg.
+
+    Zero ML/PyTorch/Pillow dependencies:
+      - Shot pacing via FFmpeg `scdet=t=14:s=1` (`lavfi.scd.time` -> `default_beat_duration_ms`).
+      - UI-masked CIELAB median/MAD clustering on sampled `rawvideo rgb24` frames.
+    """
+    clean_id = str(pack_id).strip()
+    if not _SAFE_THEME_ID_RE.match(clean_id):
+        raise ValueError(f"Invalid pack_id for distilled theme pack: {pack_id!r}")
+
+    raw_video_path = Path(video_path)
+    if raw_video_path.is_symlink():
+        raise ValueError(f"Symlink reference video is not allowed: {raw_video_path}")
+    src_path = raw_video_path.resolve()
+    try:
+        st = src_path.stat()
+    except OSError as exc:
+        raise FileNotFoundError(f"Reference video not found: {src_path}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise FileNotFoundError(f"Reference video must be a regular file: {src_path}")
+
+    resolved_ffmpeg = ffmpeg_bin or shutil.which("ffmpeg")
+    if not resolved_ffmpeg:
+        raise FileNotFoundError("ffmpeg executable is required for distill_style_pack_from_video")
+
+    default_beat_duration_ms = _probe_scdet_pacing_ms(src_path, resolved_ffmpeg)
+    samples = _sample_ui_masked_lab_pixels(src_path, resolved_ffmpeg)
+    distilled = _distill_palette_from_lab_samples(samples)
+
+    bg_base = distilled["bg_base"]
+    surface = distilled["surface"]
+    text_primary = distilled["text_primary"]
+    accent_primary = distilled["accent_primary"]
+    accent_secondary = distilled["accent_secondary"]
+
+    is_dark = _relative_luminance(bg_base) < 0.5
+    bg_end = _shift_hex(bg_base, -8 if is_dark else -10)
+    elevated = _shift_hex(surface, 14 if is_dark else -10)
+    text_muted = _shift_hex(text_primary, -72 if is_dark else 72)
+    border = _shift_hex(surface, 24 if is_dark else -24)
+    active_ink = _contrasting_ink(accent_primary)
+
+    pack_title = (title or clean_id.replace("_", " ").replace("-", " ").title()).strip() or clean_id
+    default_transition = "cut" if default_beat_duration_ms <= 2200 else "crossfade"
+    motion_duration_ms = max(180, min(480, default_beat_duration_ms // 8))
+
+    primitives: dict[str, Any] = {
+        "color": {
+            "bg_base": {"$type": "color", "$value": bg_base},
+            "bg_end": {"$type": "color", "$value": bg_end},
+            "surface": {"$type": "color", "$value": surface},
+            "elevated": {"$type": "color", "$value": elevated},
+            "text_primary": {"$type": "color", "$value": text_primary},
+            "text_muted": {"$type": "color", "$value": text_muted},
+            "accent_primary": {"$type": "color", "$value": accent_primary},
+            "accent_secondary": {"$type": "color", "$value": accent_secondary},
+            "active_ink": {"$type": "color", "$value": active_ink},
+            "border": {"$type": "color", "$value": border},
+        }
+    }
+    semantic: dict[str, Any] = {
+        "bg": {"$type": "color", "$value": "{primitives.color.bg_base}"},
+        "bg_end": {"$type": "color", "$value": "{primitives.color.bg_end}"},
+        "surface": {"$type": "color", "$value": "{primitives.color.surface}"},
+        "elevated": {"$type": "color", "$value": "{primitives.color.elevated}"},
+        "primary": {"$type": "color", "$value": "{primitives.color.accent_primary}"},
+        "accent": {"$type": "color", "$value": "{primitives.color.accent_secondary}"},
+        "text_primary": {"$type": "color", "$value": "{primitives.color.text_primary}"},
+        "text_muted": {"$type": "color", "$value": "{primitives.color.text_muted}"},
+        "active_word": {"$type": "color", "$value": "{primitives.color.accent_primary}"},
+        "active_ink": {"$type": "color", "$value": "{primitives.color.active_ink}"},
+        "border": {"$type": "color", "$value": "{primitives.color.border}"},
+        "radius_md": {"$type": "dimension", "$value": 12},
+    }
+    canvas_effects: dict[str, Any] = {
+        "grain_opacity": 0.08,
+        "vignette": 0.22 if is_dark else 0.1,
+    }
+    motion: dict[str, Any] = {
+        "default_transition": default_transition,
+        "easing": "cubic-bezier(0.22, 1, 0.36, 1)",
+        "spring_stiffness": 260,
+        "spring_damping": 26,
+        "duration_ms": motion_duration_ms,
+        "camera_presets": ["static", "slow_push_105"],
+    }
+    captions: dict[str, Any] = {
+        "font_headline": "Lalezar, Vazirmatn, sans-serif",
+        "font_caption": "Vazirmatn, sans-serif",
+        "style": "bold_outline" if is_dark else "pill_highlight",
+    }
+    render_profile = RenderProfileSpec(
+        default_visual_mode="vector_motion",
+        default_scene_type="kinetic_typo",
+        prop_scene_routes={},
+        caption_mode="dom_rtl",
+        parity_check=False,
+        character_continuity=False,
+        default_overlay_ids=["system_rtl_captions"],
+    )
+
+    raw_doc: dict[str, Any] = {
+        "schema_version": "2.0",
+        "id": clean_id,
+        "name": pack_title,
+        "description": (
+            f"Auto-distilled W3C DTCG 2025.10 style pack from {src_path.name} "
+            f"(median pacing {default_beat_duration_ms}ms)"
+        ),
+        "family": "distilled_v2",
+        "primitives": primitives,
+        "semantic": semantic,
+        "canvas_effects": canvas_effects,
+        "motion": motion,
+        "captions": captions,
+        "render_profile": render_profile.model_dump(),
+        "default_beat_duration_ms": default_beat_duration_ms,
+    }
+    normalized = validate_theme_pack(raw_doc)
+    return ThemePackV2(
+        schema_version="2.0",
+        id=clean_id,
+        name=pack_title,
+        description=normalized["description"],
+        family=normalized["family"],
+        primitives=primitives,
+        semantic=semantic,
+        canvas_effects=canvas_effects,
+        motion=normalized["motion"],
+        captions=normalized["captions"],
+        render_profile=render_profile,
+        default_beat_duration_ms=default_beat_duration_ms,
+        palette=normalized["palette"],
+        css_vars=normalized["css_vars"],
+        source_schema_version="2.0",
+    )

@@ -1677,7 +1677,7 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
     tmp_path: Path,
 ) -> None:
     from persiancraft.core.domain import AudioBlockSpec, ProjectMeta, ProjectSpecV1
-    from persiancraft.pipeline.preview_queue import _make_worker_local_container
+    from persiancraft.pipeline.preview_queue import PreviewQueueWorker
     from persiancraft.pipeline.runner import ModularPipelineRunner
     from persiancraft.providers.video_gen.models import (
         PollResult,
@@ -1694,7 +1694,7 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
     cfg_split = _isolated_settings(tmp_path / "ws_lazy", split_render_worker=True)
     c_lazy = build_container(cfg_split)
     try:
-        c_lazy_copy = _make_worker_local_container(c_lazy)
+        c_lazy_copy = PreviewQueueWorker(c_lazy)._local_container
         assert c_lazy_copy.settings.split_render_worker is False
         assert c_lazy.settings.split_render_worker is True
         assert c_lazy_copy._http_client is None
@@ -1708,7 +1708,7 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
         client = c_lazy.http_client
         vcas = c_lazy.video_cas
         db_exec = c_lazy.videogen_db_executor
-        c_warm_copy = _make_worker_local_container(c_lazy)
+        c_warm_copy = PreviewQueueWorker(c_lazy)._local_container
         assert c_warm_copy._http_client is client
         assert c_warm_copy._video_cas is vcas
         assert c_warm_copy._videogen_db_executor is db_exec
@@ -1892,5 +1892,30 @@ async def test_wave2_r2a_container_with_settings_http_wiring_and_close_sync(
         assert seen_video_client[0] is c_pb._http_client
     finally:
         await c_pb.aclose()
+
+
+def test_wave5_m2_container_registers_sfx_decode_cache_with_governor(tmp_path: Path) -> None:
+    """M2: build_container wires sfx_decode_cache eviction into ResourceGovernor."""
+    from persiancraft.providers.audio import sfx_bus
+
+    cfg = _isolated_settings(tmp_path / "sfx_gov")
+    container = build_container(cfg)
+    try:
+        sfx_bus.clear_sfx_decode_cache()
+        cue_wav = tmp_path / "sfx_cue.wav"
+        sfx_bus.write_float32_stereo_wav(cue_wav, [(0.2, -0.2)] * 480, sample_rate=48000)
+        sfx_bus.mix_sfx_bus(
+            [{"path": cue_wav, "beat_start_ms": 0.0}],
+            total_duration_ms=20.0,
+            output_wav=tmp_path / "sfx_bus_out.wav",
+        )
+        assert len(sfx_bus._SFX_DECODE_CACHE) == 1
+
+        evicted = container.governor.evict_warm_caches()
+        assert "sfx_decode_cache" in evicted
+        assert len(sfx_bus._SFX_DECODE_CACHE) == 0
+    finally:
+        container.close_sync()
+
 
 

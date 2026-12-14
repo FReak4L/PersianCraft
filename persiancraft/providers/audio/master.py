@@ -113,6 +113,7 @@ class FfmpegTwoPassAudioMaster:
                 "lra": 7.0,
                 "two_pass_lra": 11.0,
                 "sample_rate_hz": 48000,
+                "output_container": "m4a",
             },
             description="Builds highpass, EQ, compressor, sidechain/ad ducking, and loudnorm.",
         )
@@ -261,34 +262,44 @@ class FfmpegTwoPassAudioMaster:
             print_format_json=print_format_json,
         )
 
-        voice_pad = (
+        pad_filter = (
             [f"apad=whole_dur={float(min_duration_s):.3f}"]
-            if min_duration_s is not None and float(min_duration_s) > 0.0
+            if (
+                min_duration_s is not None
+                and not isinstance(min_duration_s, bool)
+                and math.isfinite(float(min_duration_s))
+                and float(min_duration_s) > 0.0
+            )
             else []
         )
         stem_norm = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
         limiter_filter = "alimiter=limit=0.841395:attack=5:release=50:level=disabled:latency=1"
+        # Stay in native fltp (48 kHz stereo) for AAC — zero redundant fltp->s32->fltp round-trip.
+        # Place apad=whole_dur AFTER Pass-2 loudnorm so mastered .m4a hits min_duration_s in 1 pass.
         output_tail = (
             []
             if print_format_json
             else [
                 "aresample=48000",
                 limiter_filter,
-                "aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo",
+                stem_norm,
+                *pad_filter,
             ]
         )
 
         if not has_bgm and not has_sfx:
+            solo_tail = [] if print_format_json else output_tail
             return [
                 *voice_chain,
-                *voice_pad,
                 stem_norm,
                 *ad_duck_filters,
                 loudnorm_filter,
-                *output_tail,
+                *solo_tail,
             ]
 
-        voice_pre_mix = f"{','.join([*voice_chain, *voice_pad])},{stem_norm}"
+        # Multi-stem mixes still pad the voice bed before amix(duration=first) so BGM/SFX play
+        # across the full min_duration_s, while output_tail ensures post-loudnorm length parity.
+        voice_pre_mix = f"{','.join([*voice_chain, *pad_filter])},{stem_norm}"
         if not has_bgm and has_sfx:
             voice_seg = f"[0:a]{voice_pre_mix}[v_mix]"
             sfx_seg = f"[1:a]{stem_norm}[sfx]"
@@ -303,8 +314,8 @@ class FfmpegTwoPassAudioMaster:
 
         # Multi-input -filter_complex graph with explicit pads:
         # split processed voice into sidechain trigger [v_sc] and mix bus [v_mix],
-        # normalize BGM [1:a] to 48 kHz stereo fltp BEFORE sidechaincompress & 3 kHz pocket,
-        # apply -14 dB bed, then mix -> loudnorm -> aresample=48000 -> alimiter -> s32 stereo [out].
+        # normalize BGM [1:a] once to 48 kHz stereo fltp BEFORE sidechaincompress & 3 kHz pocket,
+        # apply -14 dB bed, then mix -> loudnorm -> aresample=48000 -> alimiter -> fltp -> apad.
         ratio = max(2.0, min(12.0, abs(ac.duck_db) / 3.0))
         voice_seg = f"[0:a]{voice_pre_mix},asplit=2[v_sc][v_mix]"
         bgm_in_seg = f"[1:a]{stem_norm}[bgm_in]"
@@ -312,7 +323,6 @@ class FfmpegTwoPassAudioMaster:
             f"[bgm_in][v_sc]sidechaincompress=detection=rms:threshold=0.04:ratio={ratio:.1f}"
             ":knee=4:attack=20:release=300:makeup=1,"
             "equalizer=f=3000:t=q:w=1.0:g=-3.0,"
-            f"{stem_norm},"
             "volume=-14dB[bgm]"
         )
         if not has_sfx:
@@ -461,7 +471,9 @@ class FfmpegTwoPassAudioMaster:
                 "aac",
                 "-b:a",
                 "192k",
-                str(output_path),
             ]
         )
+        if Path(output_path).suffix.lower() in {".m4a", ".mp4"}:
+            args.extend(["-movflags", "+faststart"])
+        args.append(str(output_path))
         return args

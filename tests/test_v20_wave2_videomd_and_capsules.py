@@ -825,3 +825,114 @@ def test_product_showcase_capsule_preserves_split_compare_for_comparison_props()
     assert spec.beats[0].scene_type == "split_compare"
     assert spec.beats[1].scene_type == "product_showcase"
     assert spec.beats[2].scene_type == "product_showcase"
+
+
+def test_custom_capsule_declarative_prop_scene_routes_without_hardcoded_id(tmp_path: Path) -> None:
+    """Wave 5: ANY capsule routes props -> scene_type via render_profile.prop_scene_routes."""
+    custom_dir = tmp_path / "capsules"
+    custom_dir.mkdir()
+    custom_capsule = {
+        "id": "custom_hybrid_explainer",
+        "name": "Custom Hybrid Explainer",
+        "description": "Custom capsule verifying declarative prop_scene_routes.",
+        "default_style_pack_id": "blueprint_puppet",
+        "default_tone_id": "conversational_tehrani",
+        "default_scene_type": "kinetic_typo",
+        "recommended_scene_types": ["kinetic_typo", "split_compare", "data_kpi_chart"],
+        "render_profile": {
+            "default_visual_mode": "vector_motion",
+            "default_scene_type": "kinetic_typo",
+            "prop_scene_routes": {
+                "data_kpi_chart": ["kpi_value", "series"],
+                "split_compare": ["before", "after"],
+            },
+            "caption_mode": "dom_rtl",
+            "parity_check": False,
+            "character_continuity": False,
+            "default_overlay_ids": ["system_rtl_captions"],
+        },
+    }
+    (custom_dir / "custom_hybrid_explainer.json").write_text(
+        json.dumps(custom_capsule), encoding="utf-8"
+    )
+    director = MarkdownVideoDirector()
+    md = (
+        "---\n"
+        "id: custom_prop_routes_demo\n"
+        "title: تست مسیر‌یابی اعلانی\n"
+        "capsule: custom_hybrid_explainer\n"
+        "---\n\n"
+        "## Beat b1 [hook]\n"
+        '- scene_props: {"kpi_value": "+۴۲٪", "series": [10, 20, 42]}\n'
+        "- display: رشد سریع شاخص\n\n"
+        "## Beat b2\n"
+        '- scene_props: {"before": "قدیم", "after": "جدید"}\n'
+        "- display: مقایسه قبل و بعد\n\n"
+        "## Beat b3\n"
+        "- display: جمع‌بندی ساده\n"
+    )
+    spec = director.parse_video_md(md, config_dir=custom_dir)
+    assert [b.scene_type for b in spec.beats] == [
+        "data_kpi_chart",
+        "split_compare",
+        "kinetic_typo",
+    ]
+
+
+def test_wave5_r5b_m4_no_capsule_derives_scene_type_from_active_theme_pack() -> None:
+    """Verify m4: capsule=None derives default scene_type from active theme render_profile."""
+    director = MarkdownVideoDirector()
+
+    # 1. Default style_pack_id ('blueprint_puppet') keeps 'blueprint_puppet' via theme profile
+    md_default = (
+        "---\n"
+        "id: no_capsule_default\n"
+        "title: تست پیش‌فرض\n"
+        "lang: fa\n"
+        "---\n\n"
+        "## Beat b1 [hook]\n"
+        "- display: تیتر اول\n"
+    )
+    spec_default = director.parse_video_md(md_default)
+    assert spec_default.project_meta.style_pack_id == "blueprint_puppet"
+    assert spec_default.beats[0].scene_type == "blueprint_puppet"
+
+    # 2. retro_desk theme pack (no capsule) derives 'photo_kenburns'
+    md_retro = (
+        "---\n"
+        "id: no_capsule_retro\n"
+        "title: تست رترو\n"
+        "lang: fa\n"
+        "style_pack_id: retro_desk\n"
+        "---\n\n"
+        "## Beat b1 [hook]\n"
+        "- display: عکس تاریخی\n"
+    )
+    spec_retro = director.parse_video_md(md_retro)
+    assert spec_retro.beats[0].scene_type == "photo_kenburns"
+
+    # 3. cutaway theme pack (no capsule) derives 'kinetic_typo'
+    md_cutaway = (
+        "---\n"
+        "id: no_capsule_cutaway\n"
+        "title: تست کات‌اوی\n"
+        "lang: fa\n"
+        "style_pack_id: cutaway\n"
+        "---\n\n"
+        "## Beat b1 [hook]\n"
+        "- display: تیتر سریع\n"
+    )
+    spec_cutaway = director.parse_video_md(md_cutaway)
+    assert spec_cutaway.beats[0].scene_type == "kinetic_typo"
+
+    # 4. Direct _build_beat_spec without capsule or theme_render_profile falls back to kinetic_typo
+    raw_beat = {
+        "id": "b1",
+        "is_hook": True,
+        "fields": {"display": "fallback check"},
+        "prose": [],
+    }
+    direct_beat = MarkdownVideoDirector._build_beat_spec(raw_beat, idx=0, capsule=None)
+    assert direct_beat.scene_type == "kinetic_typo"
+
+

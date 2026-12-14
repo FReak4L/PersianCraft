@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,11 @@ from persiancraft.core.domain import (
 from persiancraft.core.persian_tones import PERSIAN_TONE_PRESETS, apply_tone_to_audio_config
 from persiancraft.core.security import SecurityViolationError, reject_line_break_spoofing
 from persiancraft.core.strict_input import repair_persian_text, suggest
+from persiancraft.core.themes import (
+    DEFAULT_STYLE_PACK_ID,
+    RenderProfileSpec,
+    resolve_theme_tokens,
+)
 
 MAX_VIDEO_MD_BYTES = 256_000
 MAX_VIDEO_MD_BEATS = 120
@@ -760,7 +766,7 @@ class MarkdownVideoDirector:
         style_pack_id = (
             str(style_pack_raw).strip()
             if isinstance(style_pack_raw, str) and style_pack_raw.strip()
-            else (capsule.default_style_pack_id if capsule else "blueprint_puppet")
+            else (capsule.default_style_pack_id if capsule else DEFAULT_STYLE_PACK_ID)
         )
 
         meta_data: dict[str, Any] = {
@@ -878,10 +884,22 @@ class MarkdownVideoDirector:
                         f"hook_variants[{v_idx}][{b_idx}] (beat '{variant_beat.id}')",
                     )
 
+        theme_render_profile: RenderProfileSpec | None = None
+        if capsule is None:
+            theme_tokens = resolve_theme_tokens(style_pack_id, config_dir=config_dir)
+            raw_theme_rp = theme_tokens.get("render_profile")
+            if isinstance(raw_theme_rp, Mapping):
+                theme_render_profile = RenderProfileSpec.model_validate(raw_theme_rp)
+
         beats: list[BeatSpec] = []
         seen_ids: set[str] = set()
         for idx, raw_beat in enumerate(raw_beats):
-            beat = self._build_beat_spec(raw_beat, idx=idx, capsule=capsule)
+            beat = self._build_beat_spec(
+                raw_beat,
+                idx=idx,
+                capsule=capsule,
+                theme_render_profile=theme_render_profile,
+            )
             if beat.id in seen_ids:
                 raise ValueError(f"Duplicate beat IDs are not allowed: {beat.id!r}")
             _validate_registered_scene_type(beat, f"Beat '{beat.id}'")
@@ -1208,6 +1226,7 @@ class MarkdownVideoDirector:
         *,
         idx: int,
         capsule: GenreCapsuleV1 | None,
+        theme_render_profile: RenderProfileSpec | None = None,
     ) -> BeatSpec:
         beat_id = str(raw_beat["id"])
         fields: dict[str, str] = raw_beat["fields"]
@@ -1247,25 +1266,17 @@ class MarkdownVideoDirector:
         if scene_type_raw is not None and scene_type_raw.strip():
             scene_type = _parse_text_field(scene_type_raw)
         elif capsule is not None:
-            has_comparison_props = isinstance(parsed_scene_props, dict) and any(
-                k in parsed_scene_props
-                for k in (
-                    "slot_a",
-                    "slot_b",
-                    "left",
-                    "right",
-                    "before",
-                    "after",
-                    "left_title",
-                    "right_title",
-                )
+            scene_type = capsule.render_profile.resolve_scene_for_props(
+                parsed_scene_props,
+                fallback=capsule.default_scene_type,
             )
-            if capsule.id == "product_showcase" and has_comparison_props:
-                scene_type = "split_compare"
-            else:
-                scene_type = capsule.default_scene_type
+        elif theme_render_profile is not None:
+            scene_type = theme_render_profile.resolve_scene_for_props(
+                parsed_scene_props,
+                fallback=theme_render_profile.default_scene_type or "kinetic_typo",
+            )
         else:
-            scene_type = "blueprint_puppet"
+            scene_type = "kinetic_typo"
 
         duration_raw = fields.get("duration_ms")
         if duration_raw is None:
@@ -1280,7 +1291,11 @@ class MarkdownVideoDirector:
         visual_mode = (
             _parse_text_field(visual_mode_raw)
             if visual_mode_raw is not None and visual_mode_raw.strip()
-            else "vector_motion"
+            else (
+                capsule.render_profile.default_visual_mode
+                if capsule is not None
+                else "vector_motion"
+            )
         )
 
         transition_in_raw = fields.get("transition_in")

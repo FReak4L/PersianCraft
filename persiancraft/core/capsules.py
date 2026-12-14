@@ -5,18 +5,21 @@ from __future__ import annotations
 import difflib
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from persiancraft.core.domain import (
     AspectRatio,
     FormatProfile,
+    ProjectSpecV1,
     SafeZoneProfileName,
     TransitionInKind,
 )
 from persiancraft.core.persian_tones import PERSIAN_TONE_PRESETS
+from persiancraft.core.themes import RenderProfileSpec, resolve_theme_tokens
 
 DEFAULT_CAPSULES_DIR = Path(__file__).resolve().parents[2] / "config" / "genre_capsules"
 
@@ -62,6 +65,7 @@ class GenreCapsuleV1(BaseModel):
     require_hero_approval: bool = True
     beat_structure_hints: list[str] = Field(default_factory=list)
     default_beat_duration_ms: int = Field(default=2600, ge=400, le=30000)
+    render_profile: RenderProfileSpec = Field(default_factory=RenderProfileSpec)
     extensions: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("default_tone_id")
@@ -110,6 +114,27 @@ class GenreCapsuleV1(BaseModel):
                 normalized.append(cleaned)
         return normalized
 
+    @model_validator(mode="after")
+    def _sync_and_validate_render_profile(self) -> GenreCapsuleV1:
+        if "render_profile" not in self.model_fields_set:
+            self.render_profile = self.render_profile.model_copy(
+                update={"default_scene_type": self.default_scene_type}
+            )
+        if self.render_profile.default_scene_type not in REGISTERED_SCENE_TYPES:
+            valid = ", ".join(sorted(REGISTERED_SCENE_TYPES))
+            raise ValueError(
+                f"Unknown render_profile.default_scene_type "
+                f"{self.render_profile.default_scene_type!r}; must be one of: {valid}"
+            )
+        for route_scene in self.render_profile.prop_scene_routes:
+            if route_scene not in REGISTERED_SCENE_TYPES:
+                valid = ", ".join(sorted(REGISTERED_SCENE_TYPES))
+                raise ValueError(
+                    f"Unknown scene_type {route_scene!r} in render_profile.prop_scene_routes; "
+                    f"must be one of: {valid}"
+                )
+        return self
+
     def to_summary(self) -> dict[str, Any]:
         """Return compact catalog summary dict for UI/CLI/MCP listing."""
         return {
@@ -122,6 +147,7 @@ class GenreCapsuleV1(BaseModel):
             "recommended_scene_types": list(self.recommended_scene_types),
             "default_tone_id": self.default_tone_id,
             "require_hero_approval": self.require_hero_approval,
+            "render_profile": self.render_profile.model_dump(),
         }
 
 
@@ -201,3 +227,48 @@ def list_genre_capsules(config_dir: Path | None = None) -> list[dict[str, Any]]:
         summaries.append(capsule.to_summary())
     summaries.sort(key=lambda item: str(item["id"]))
     return summaries
+
+
+def resolve_project_render_profile(
+    spec: ProjectSpecV1,
+    *,
+    theme_pack: Mapping[str, Any] | None = None,
+    config_dir: Path | None = None,
+) -> tuple[RenderProfileSpec, dict[str, Any]]:
+    """Resolve effective RenderProfileSpec by merging theme -> capsule -> project extensions.
+
+    Also returns explicit project extension override flags (`spec.extensions['render_profile']`)
+    so callers can distinguish explicit overrides (e.g. `parity_check: false`) from defaults.
+    """
+    profile = RenderProfileSpec()
+
+    resolved_theme = theme_pack
+    if resolved_theme is None:
+        style_pack_id = spec.project_meta.style_pack_id
+        try:
+            resolved_theme = resolve_theme_tokens(style_pack_id, config_dir=config_dir)
+        except Exception:
+            resolved_theme = None
+    if isinstance(resolved_theme, Mapping):
+        theme_rp = resolved_theme.get("render_profile")
+        if isinstance(theme_rp, Mapping):
+            profile = profile.merged_with(theme_rp)
+
+    raw_capsule_id = spec.extensions.get("genre_capsule_id")
+    if isinstance(raw_capsule_id, str) and raw_capsule_id.strip():
+        try:
+            capsule = load_genre_capsule(raw_capsule_id.strip(), config_dir=config_dir)
+            profile = profile.merged_with(capsule.render_profile)
+        except (FileNotFoundError, ValueError):
+            pass
+
+    explicit_overrides: dict[str, Any] = {}
+    raw_ext_rp = spec.extensions.get("render_profile")
+    if isinstance(raw_ext_rp, RenderProfileSpec):
+        explicit_overrides = raw_ext_rp.model_dump(exclude_unset=True)
+        profile = profile.merged_with(raw_ext_rp)
+    elif isinstance(raw_ext_rp, Mapping):
+        explicit_overrides = dict(raw_ext_rp)
+        profile = profile.merged_with(raw_ext_rp)
+
+    return profile, explicit_overrides

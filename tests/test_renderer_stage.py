@@ -553,7 +553,7 @@ def test_stage_html_and_rtl_css_contracts() -> None:
     stage_html = (TEMPLATES_DIR / "stage.html").read_text(encoding="utf-8")
     assert "feMorphology" in stage_html
     assert 'operator="dilate"' in stage_html
-    assert 'dir="rtl"' in stage_html
+    assert "locale" in stage_html and '"rtl"' in stage_html
     assert "window.__PERSIANCRAFT_LOAD__" in stage_html
     assert "window.__PERSIANCRAFT_SEEK__" in stage_html
     assert 'id="sc-canvas"' in stage_html
@@ -588,8 +588,9 @@ def test_stage_html_and_rtl_css_contracts() -> None:
     safe_zones = json.loads((REPO_ROOT / "config" / "safe_zones.json").read_text(encoding="utf-8"))
     univ = safe_zones["profiles"]["universal"]["safe_area"]
     assert univ == {"x": 60, "y": 250, "width": 840, "height": 1120}
-    assert "y: 250" in stage_html
-    assert "height: 1120" in stage_html
+    assert "computeProportionalSafeArea" in stage_html
+    assert "250 / 1920" in stage_html
+    assert "1120 / 1920" in stage_html
 
 
 def test_overlays_bidi_multiword_ltr_asset_ref_and_universal_safe_area() -> None:

@@ -7,177 +7,55 @@ Runs strictly in render worker / offline CLI contexts (never imported by API rou
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
+try:
+    from persiancraft.providers.render.ffmpeg_spec import (
+        DEFAULT_ENCODE_PROFILES as _PLATE_ENCODE_PROFILES,
+    )
+    from persiancraft.providers.render.ffmpeg_spec import (
+        HARDENED_FFMPEG_GLOBAL_ARGS,
+        VIDEO_SUFFIX_TO_CONTAINER,
+        VIDEO_TRACK_TIMESCALE,
+        VideoContainerKind,
+        build_bt709_vf,
+        build_h264_broadcast_encode_args,
+        detect_video_container,
+        hardened_video_input_args,
+    )
+except ImportError:  # pragma: no cover - standalone Blender python -S loader
+    _fs_spec = importlib.util.spec_from_file_location(
+        "_persiancraft_ffmpeg_spec",
+        Path(__file__).with_name("ffmpeg_spec.py"),
+    )
+    if _fs_spec is None or _fs_spec.loader is None:
+        raise
+    _fs_mod = importlib.util.module_from_spec(_fs_spec)
+    sys.modules[_fs_spec.name] = _fs_mod
+    _fs_spec.loader.exec_module(_fs_mod)
+    HARDENED_FFMPEG_GLOBAL_ARGS = _fs_mod.HARDENED_FFMPEG_GLOBAL_ARGS
+    VIDEO_SUFFIX_TO_CONTAINER = _fs_mod.VIDEO_SUFFIX_TO_CONTAINER
+    VIDEO_TRACK_TIMESCALE = _fs_mod.VIDEO_TRACK_TIMESCALE
+    VideoContainerKind = _fs_mod.VideoContainerKind
+    _PLATE_ENCODE_PROFILES = _fs_mod.DEFAULT_ENCODE_PROFILES
+    build_bt709_vf = _fs_mod.build_bt709_vf
+    build_h264_broadcast_encode_args = _fs_mod.build_h264_broadcast_encode_args
+    detect_video_container = _fs_mod.detect_video_container
+    hardened_video_input_args = _fs_mod.hardened_video_input_args
+
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _ALLOWED_FPS = frozenset({24, 25, 30, 50, 60})
-_ISOBMFF_BRANDS: frozenset[bytes] = frozenset(
-    {
-        b"isom",
-        b"iso2",
-        b"iso5",
-        b"iso6",
-        b"mp41",
-        b"mp42",
-        b"avc1",
-        b"M4V ",
-        b"qt  ",
-        b"3gp4",
-        b"3gp5",
-        b"3gp6",
-        b"3g2a",
-    }
-)
-_EBML_MAGIC = b"\x1a\x45\xdf\xa3"
-_ASF_MAGIC = b"\x30\x26\xb2\x75\x8e\x66\xcf\x11\xa6\xd9\x00\xaa\x00\x62\xce\x6c"
-_MXF_PARTITION_PACK_PREFIX = b"\x06\x0e\x2b\x34\x02\x05\x01\x01\x0d\x01\x02\x01\x01"
-VideoContainerKind = Literal[
-    "mp4", "webm", "matroska", "avi", "ogg", "flv", "mpegts", "mpeg", "asf", "mxf"
-]
-HARDENED_FFMPEG_GLOBAL_ARGS: tuple[str, ...] = ("-max_alloc", "67108864")
-_CONTAINER_TO_DEMUXER: dict[str, str] = {
-    "mp4": "mov,mp4,m4a,3gp,3g2,mj2",
-    "webm": "matroska,webm",
-    "matroska": "matroska,webm",
-    "avi": "avi",
-    "ogg": "ogg",
-    "flv": "flv",
-    "mpegts": "mpegts",
-    "mpeg": "mpeg",
-    "asf": "asf",
-    "mxf": "mxf",
-}
-_SUFFIX_TO_CONTAINER: dict[str, VideoContainerKind] = {
-    ".mp4": "mp4",
-    ".mov": "mp4",
-    ".m4v": "mp4",
-    ".3gp": "mp4",
-    ".3g2": "mp4",
-    ".webm": "webm",
-    ".mkv": "matroska",
-    ".avi": "avi",
-    ".ogv": "ogg",
-    ".ogg": "ogg",
-    ".flv": "flv",
-    ".ts": "mpegts",
-    ".m2ts": "mpegts",
-    ".mts": "mpegts",
-    ".mpg": "mpeg",
-    ".mpeg": "mpeg",
-    ".wmv": "asf",
-    ".asf": "asf",
-    ".mxf": "mxf",
-}
-
-
-def _sniff_container_kind(media_path: Path) -> VideoContainerKind | None:
-    """Pure-stdlib container sniff so Blender's bundled Python needs zero app dependencies."""
-    try:
-        with Path(media_path).open("rb") as fh:
-            head = fh.read(4112)
-    except OSError:
-        return None
-    if len(head) >= 16 and head[4:8] == b"ftyp":
-        box_size = int.from_bytes(head[0:4], "big")
-        if 16 <= box_size <= 4096 and len(head) >= box_size:
-            if head[8:12] in _ISOBMFF_BRANDS:
-                return "mp4"
-            for off in range(16, box_size - 3, 4):
-                if head[off : off + 4] in _ISOBMFF_BRANDS:
-                    return "mp4"
-    if head.startswith(_EBML_MAGIC):
-        if b"webm" in head[:128]:
-            return "webm"
-        if b"matroska" in head[:128]:
-            return "matroska"
-    if len(head) >= 12 and head[0:4] == b"RIFF" and head[8:12] == b"AVI ":
-        return "avi"
-    if head.startswith(b"OggS"):
-        return "ogg"
-    if len(head) >= 4 and head[0:4] == b"FLV\x01":
-        return "flv"
-    if head.startswith(_ASF_MAGIC):
-        return "asf"
-    if (len(head) >= 377 and head[0] == 0x47 and head[188] == 0x47 and head[376] == 0x47) or (
-        len(head) >= 389 and head[4] == 0x47 and head[196] == 0x47 and head[388] == 0x47
-    ):
-        return "mpegts"
-    if head.startswith(b"\x00\x00\x01\xba"):
-        return "mpeg"
-    if _MXF_PARTITION_PACK_PREFIX in head:
-        return "mxf"
-    return None
-
-
-def detect_video_container(
-    media_path: Path | str,
-    *,
-    container_hint: VideoContainerKind | None = None,
-) -> VideoContainerKind | None:
-    """Detect container via magic bytes when the file exists, falling back to container_hint."""
-    path = Path(media_path)
-    if path.is_file():
-        sniffed = _sniff_container_kind(path)
-        if sniffed is not None:
-            return sniffed
-    return container_hint
-
-
-def hardened_video_input_args(
-    path: Path | str,
-    *,
-    container_hint: VideoContainerKind | None = None,
-    default_container: VideoContainerKind | None = None,
-) -> list[str]:
-    """Build hardened per-input FFmpeg/ffprobe args with magic-byte-pinned demuxer.
-
-    - Locks ``-protocol_whitelist file,pipe`` and caps ``-probesize`` / ``-analyzeduration``.
-    - Pins ``-f <demuxer>`` from magic bytes first (never overridden by extension/hint), falling
-      back to ``container_hint``, allowed video suffix, or ``default_container`` so spoofed
-      ``ffconcat`` payloads fail closed instead of auto-selecting FFmpeg's ``concat`` demuxer.
-    - Emits ``-enable_drefs 0`` ONLY for MP4/ISOBMFF containers (never WebM/Matroska).
-    """
-    detected = detect_video_container(path, container_hint=container_hint)
-    if detected is None:
-        detected = _SUFFIX_TO_CONTAINER.get(Path(path).suffix.lower()) or default_container
-    args: list[str] = [
-        "-protocol_whitelist",
-        "file,pipe",
-        "-probesize",
-        "2000000",
-        "-analyzeduration",
-        "2000000",
-    ]
-    if detected is not None:
-        demuxer = _CONTAINER_TO_DEMUXER.get(detected)
-        if demuxer is not None:
-            args.extend(["-f", demuxer])
-        if detected == "mp4":
-            args.extend(["-enable_drefs", "0"])
-    return args
-
-# Profile-aware libx264 caps matching persiancraft/providers/render/cdp_ffmpeg.py:32-43
-_PLATE_ENCODE_PROFILES: dict[str, dict[str, Any]] = {
-    "4gb_safe": {
-        "x264_threads": 2,
-        "x264_rc_lookahead": 20,
-        "x264_preset": "veryfast",
-    },
-    "6gb_studio": {
-        "x264_threads": 3,
-        "x264_rc_lookahead": 30,
-        "x264_preset": "faster",
-    },
-}
 
 __all__ = [
     "HARDENED_FFMPEG_GLOBAL_ARGS",
@@ -397,12 +275,31 @@ def build_plate_mux_ffmpeg_args(
     """Build Rec. 709 FFmpeg command muxing rendered PNG sequences to silent plate MP4.
 
     Keeps ``-framerate`` strictly before ``-i`` for image2 PNG sequences only.
-    Enforces ``bt709``, ``yuv420p``, closed 0.5s GOP, ``+faststart``, no ``-use_editlist 0``.
+    Enforces ``bt709``, ``yuv420p``, ``setsar=1``, 90k timescale, closed 0.5s GOP, ``+faststart``,
+    no ``-use_editlist 0``.
     """
-    gop_frames = max(1, int(fps) // 2)
     eff_in_fps = float(fps) if input_fps is None else float(input_fps)
     in_fps_str = str(int(eff_in_fps)) if eff_in_fps.is_integer() else f"{eff_in_fps:.6g}"
     frame_limit_args = ["-frames:v", str(int(n_frames))] if n_frames is not None else []
+    vf = build_bt709_vf(
+        width=int(width),
+        height=int(height),
+        source_width=0,
+        source_height=0,
+        scale_mode="lanczos",
+        include_setsar=True,
+    )
+    encode_args = build_h264_broadcast_encode_args(
+        fps=int(fps),
+        preset="medium",
+        crf=16,
+        maxrate=None,
+        bufsize=None,
+        video_track_timescale=VIDEO_TRACK_TIMESCALE,
+        emit_r=True,
+        emit_gop_flags=True,
+        x264_params_override="open-gop=0:scenecut=0",
+    )
     return [
         "ffmpeg",
         "-y",
@@ -416,35 +313,8 @@ def build_plate_mux_ffmpeg_args(
         *frame_limit_args,
         "-an",
         "-vf",
-        f"scale={int(width)}:{int(height)}:flags=lanczos:"
-        "out_color_matrix=bt709:out_range=tv,format=yuv420p,"
-        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
-        "-r",
-        str(int(fps)),
-        "-c:v",
-        "libx264",
-        "-preset",
-        "medium",
-        "-crf",
-        "16",
-        "-g",
-        str(gop_frames),
-        "-keyint_min",
-        str(gop_frames),
-        "-sc_threshold",
-        "0",
-        "-x264-params",
-        "open-gop=0",
-        "-pix_fmt",
-        "yuv420p",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_range",
-        "tv",
+        vf,
+        *encode_args,
         "-movflags",
         "+faststart",
         str(output_mp4),
@@ -467,25 +337,47 @@ def build_video_plate_normalize_ffmpeg_args(
 
     - Strictly NEVER passes ``-framerate`` on video inputs (fixes frame-rate corruption bug).
     - Passes explicit ``-an`` to guarantee a silent plate.
-    - Applies profile-aware ``threads`` and ``rc-lookahead`` matching ``cdp_ffmpeg.py:32-43``.
+    - Applies profile-aware ``threads`` and ``rc-lookahead`` via ``ffmpeg_spec``.
     - Passes ``-enable_drefs 0`` ONLY for ``mp4`` containers; NEVER ``-allowed_extensions NONE``.
-    - Enforces ``bt709``, ``yuv420p``, closed 0.5s GOP (``open-gop=0``), ``+faststart``,
+    - Enforces ``bt709``, ``yuv420p``, ``setsar=1``, 90k timescale, closed 0.5s GOP, ``+faststart``,
       and strictly avoids ``-use_editlist 0``.
     """
     if profile not in _PLATE_ENCODE_PROFILES:
         raise ValueError(f"Unsupported plate encode profile: {profile!r}")
     if fps <= 0:
         raise ValueError("fps must be > 0")
-    if width <= 0 or height <= 0 or width % 2 != 0 or height % 2 != 0:
-        raise ValueError(f"width and height must be positive even integers, got {width}x{height}")
 
     prof = _PLATE_ENCODE_PROFILES[profile]
-    threads = int(prof["x264_threads"])
     rc_lookahead = int(prof["x264_rc_lookahead"])
-    preset = str(prof["x264_preset"])
-    gop_frames = max(1, int(fps) // 2)
+    vf = build_bt709_vf(
+        width=int(width),
+        height=int(height),
+        fps=int(fps),
+        scale_mode="cover",
+        include_setsar=True,
+    )
+    clamped_pad = min(0.6, max(0.0, float(tail_pad_sec))) if tail_pad_sec > 0.0 else 0.0
+    if clamped_pad > 0.0:
+        vf = vf.replace(
+            f"fps={int(fps)},",
+            f"fps={int(fps)},tpad=stop_mode=clone:stop_duration={clamped_pad:.3f},",
+            1,
+        )
+    encode_args = build_h264_broadcast_encode_args(
+        fps=int(fps),
+        profile=profile,
+        crf=18,
+        maxrate=None,
+        bufsize=None,
+        video_track_timescale=VIDEO_TRACK_TIMESCALE,
+        emit_r=True,
+        emit_gop_flags=True,
+        emit_threads_flag=True,
+        x264_params_override=f"open-gop=0:rc-lookahead={rc_lookahead}",
+    )
 
-    pre_input: list[str] = [
+    frame_limit_args = ["-frames:v", str(int(n_frames))] if n_frames is not None else []
+    return [
         "ffmpeg",
         "-y",
         *HARDENED_FFMPEG_GLOBAL_ARGS,
@@ -494,56 +386,13 @@ def build_video_plate_normalize_ffmpeg_args(
             container_hint=container_hint,
             default_container="mp4",
         ),
-    ]
-
-    frame_limit_args = ["-frames:v", str(int(n_frames))] if n_frames is not None else []
-    clamped_pad = min(0.6, max(0.0, float(tail_pad_sec))) if tail_pad_sec > 0.0 else 0.0
-    pad_filter = (
-        f",tpad=stop_mode=clone:stop_duration={clamped_pad:.3f}" if clamped_pad > 0.0 else ""
-    )
-    vf = (
-        f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase,"
-        f"crop={int(width)}:{int(height)},"
-        f"fps={int(fps)}{pad_filter},"
-        "setsar=1,"
-        "scale=out_color_matrix=bt709:out_range=tv,"
-        "format=yuv420p,"
-        "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"
-    )
-    return [
-        *pre_input,
         "-i",
         str(input_video),
         *frame_limit_args,
         "-an",
         "-vf",
         vf,
-        "-c:v",
-        "libx264",
-        "-preset",
-        preset,
-        "-crf",
-        "18",
-        "-threads",
-        str(threads),
-        "-g",
-        str(gop_frames),
-        "-keyint_min",
-        str(gop_frames),
-        "-sc_threshold",
-        "0",
-        "-x264-params",
-        f"open-gop=0:rc-lookahead={rc_lookahead}",
-        "-pix_fmt",
-        "yuv420p",
-        "-colorspace",
-        "bt709",
-        "-color_primaries",
-        "bt709",
-        "-color_trc",
-        "bt709",
-        "-color_range",
-        "tv",
+        *encode_args,
         "-movflags",
         "+faststart",
         str(output_mp4),
@@ -759,6 +608,96 @@ def mux_frames_to_mp4(
     )
 
 
+def _parse_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        s = value.strip()
+        if s.isdigit():
+            parsed = int(s)
+            return parsed if parsed > 0 else None
+    return None
+
+
+def _parse_positive_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed > 0.0 else None
+
+
+def _parse_ratio_fps(value: Any) -> float | None:
+    if not isinstance(value, str):
+        return _parse_positive_float(value)
+    s = value.strip()
+    if not s or s in {"0/0", "N/A"}:
+        return None
+    num_s, sep, den_s = s.partition("/")
+    try:
+        val = float(num_s) / float(den_s) if sep else float(num_s)
+    except (ValueError, ZeroDivisionError):
+        return None
+    return val if math.isfinite(val) and 0.0 < val <= 240.0 else None
+
+
+def _verify_deferred_plate_sufficiency(
+    raw_src: Path,
+    *,
+    video_stream: Mapping[str, Any],
+    probed: Mapping[str, Any],
+    fps: int,
+    n_frames: int,
+    ffprobe_bin: str | None,
+    timeout_s: int,
+) -> None:
+    raw_fmt = probed.get("format")
+    fmt: Mapping[str, Any] = raw_fmt if isinstance(raw_fmt, Mapping) else {}
+    src_dur_s = _parse_positive_float(video_stream.get("duration")) or _parse_positive_float(
+        fmt.get("duration")
+    )
+    src_nb_frames = _parse_positive_int(video_stream.get("nb_frames")) or _parse_positive_int(
+        video_stream.get("nb_read_frames")
+    )
+    src_fps = _parse_ratio_fps(video_stream.get("avg_frame_rate")) or _parse_ratio_fps(
+        video_stream.get("r_frame_rate")
+    )
+    if src_dur_s is None and src_nb_frames is not None and src_fps is not None:
+        src_dur_s = src_nb_frames / src_fps
+    if src_dur_s is None and src_nb_frames is None:
+        src_nb_frames = _count_staged_video_frames(
+            raw_src,
+            ffprobe_bin=ffprobe_bin,
+            timeout_s=timeout_s,
+        )
+        if src_nb_frames is not None and src_fps is not None:
+            src_dur_s = src_nb_frames / src_fps
+    if src_dur_s is None and src_nb_frames is None:
+        raise RuntimeError(
+            f"Unable to verify frame/duration sufficiency for deferred plate "
+            f"(expected {n_frames} frames @ {fps}fps): {raw_src}"
+        )
+    required_dur_s = n_frames / float(fps)
+    if src_dur_s is not None and src_dur_s + (0.5 / float(fps)) < required_dur_s:
+        raise ValueError(
+            f"Deferred plate is shorter than requested ({src_dur_s:.3f}s < "
+            f"{required_dur_s:.3f}s for {n_frames} frames @ {fps}fps)"
+        )
+    if (
+        src_nb_frames is not None
+        and (src_dur_s is None or (src_fps is not None and abs(src_fps - float(fps)) <= 0.5))
+        and src_nb_frames < n_frames
+    ):
+        raise ValueError(
+            f"Deferred plate is shorter than requested "
+            f"({src_nb_frames} frames < {n_frames} required)"
+        )
+
+
 def normalize_video_plate(
     input_video: Path,
     output_mp4: Path,
@@ -773,8 +712,84 @@ def normalize_video_plate(
     ffmpeg_bin: str | None = None,
     ffprobe_bin: str | None = None,
     timeout_s: int = 300,
+    defer_encode: bool = False,
 ) -> Path:
-    """Atomically normalize an input video clip into a Rec. 709 silent plate MP4."""
+    """Atomically normalize an input video clip into a Rec. 709 silent plate MP4.
+
+    When ``defer_encode=True`` (single-pass final render target rather than ``-c copy`` concat),
+    validates the clip via hardened ``ffprobe`` and materializes the source atomically without
+    running an intermediate ``libx264 -crf 18`` encode.
+    """
+    if defer_encode:
+        raw_src = Path(input_video)
+        dest = Path(output_mp4)
+        if raw_src.is_symlink():
+            raise ValueError(f"Deferred plate input_video symlink is not allowed: {raw_src}")
+        if dest.is_symlink():
+            raise ValueError(f"Deferred plate output_mp4 symlink is not allowed: {dest}")
+        if isinstance(fps, bool) or not isinstance(fps, int) or fps <= 0:
+            raise ValueError(f"fps must be a positive integer, got {fps!r}")
+        probed = probe_video_plate(
+            raw_src,
+            ffprobe_bin=ffprobe_bin,
+            container_hint=container_hint,
+            timeout_s=min(30, timeout_s),
+        )
+        streams = probed.get("streams")
+        video_stream = (
+            next(
+                (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"),
+                None,
+            )
+            if isinstance(streams, list)
+            else None
+        )
+        if video_stream is None:
+            raise RuntimeError(
+                f"Deferred plate source has no decodable video stream: {input_video}"
+            )
+        v_w = _parse_positive_int(video_stream.get("width"))
+        v_h = _parse_positive_int(video_stream.get("height"))
+        if v_w is None or v_h is None:
+            raise RuntimeError(
+                f"Deferred plate source has invalid video dimensions "
+                f"({video_stream.get('width')!r}x{video_stream.get('height')!r}): {input_video}"
+            )
+        dest_container = VIDEO_SUFFIX_TO_CONTAINER.get(dest.suffix.lower())
+        if dest_container is None:
+            raise ValueError(
+                f"Unsupported deferred plate destination extension: {dest.suffix!r}"
+            )
+        src_container = detect_video_container(raw_src, container_hint=container_hint)
+        if src_container is None:
+            src_container = VIDEO_SUFFIX_TO_CONTAINER.get(raw_src.suffix.lower())
+        if src_container != dest_container:
+            raise ValueError(
+                f"Incompatible container for defer_encode=True: source container "
+                f"{src_container!r} cannot be copied to {dest.suffix!r} ({dest_container!r})"
+            )
+        if n_frames is not None and n_frames > 0:
+            _verify_deferred_plate_sufficiency(
+                raw_src,
+                video_stream=video_stream,
+                probed=probed,
+                fps=fps,
+                n_frames=n_frames,
+                ffprobe_bin=ffprobe_bin,
+                timeout_s=min(30, timeout_s),
+            )
+        src = raw_src.resolve()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if src == dest.resolve():
+            return dest
+        staged = dest.parent / f".{dest.stem}.{uuid.uuid4().hex}.tmp{dest.suffix}"
+        try:
+            shutil.copy2(src, staged)
+            os.replace(staged, dest)
+            return dest
+        finally:
+            staged.unlink(missing_ok=True)
+
     cmd = build_video_plate_normalize_ffmpeg_args(
         input_video,
         output_mp4,
