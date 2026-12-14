@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.2.0](https://github.com/FReak4L/PersianCraft/compare/persiancraft-studio-v2.1.0...persiancraft-studio-v2.2.0) (2026-12-14)
+
+
+### Features
+
+* **ci-tests:** v6 Track D post-release uv.lock sync, dual branch CI gates, Schemathesis auth/CSRF, modular video_gen tests & evals 19-22 ([#41](https://github.com/FReak4L/PersianCraft/issues/41)) ([80d766d](https://github.com/FReak4L/PersianCraft/commit/80d766d1bd25b35df61177aa2aa04b6cab4864ce))
+* **core-api-cli:** v7 Wave 2 DB WAL profiles, lossless FLAC CAS, lazy container/CLI, upload/auth/health hardening & dead-code pruning ([#44](https://github.com/FReak4L/PersianCraft/issues/44)) ([07942f6](https://github.com/FReak4L/PersianCraft/commit/07942f6ee98af4faf445e3dd007b77df603e8175))
+* **nlp,captions,local-qa:** v7.2 Phase 2 Persian NLP, RTL captions, local TTS/SFX, rework_beat, characters & QA gates ([#51](https://github.com/FReak4L/PersianCraft/issues/51)) ([48de200](https://github.com/FReak4L/PersianCraft/commit/48de20013fc7852d037d740d867fc7a1d4318800))
+* **render-hybrid-dtcg:** v7 Wave 5 pure-stdlib ffmpeg_spec, zero-Chrome video_plate, direct-seek contact sheets, Hybrid Pattern A/B assembly, single-pass audio master/QA & W3C DTCG v2.0 style engine ([#48](https://github.com/FReak4L/PersianCraft/issues/48)) ([dfe1c99](https://github.com/FReak4L/PersianCraft/commit/dfe1c994c1114c4162ccb5417cb6515249f540b1))
+* **tests,ci:** v7 Wave 6 VideoGen pytest consolidation, slow markers, session fixtures & vulture/importtime CI gates ([#49](https://github.com/FReak4L/PersianCraft/issues/49)) ([4fdd71d](https://github.com/FReak4L/PersianCraft/commit/4fdd71d080e2eb191003df3194093d59802ca741))
+* **tier2:** v7.2 Phase 3 opt-in pictex_pill renderer and Tier-2 Option [#5](https://github.com/FReak4L/PersianCraft/issues/5) micro-upgrades bundle ([#52](https://github.com/FReak4L/PersianCraft/issues/52)) ([068fd3c](https://github.com/FReak4L/PersianCraft/commit/068fd3c77f46dc38a0ccba0d3a9e867cfa1df51a))
+* **videogen:** v7 Wave 4 Dec-2026 cost-per-second router, FLUX Schnell I2V arbitrage, normalized plate CAS, TaskGroup beats, Phase 1 preflight & Jenca pruning ([#47](https://github.com/FReak4L/PersianCraft/issues/47)) ([56fbee8](https://github.com/FReak4L/PersianCraft/commit/56fbee8887331b251a87e4884971f0a7dbbebd8d))
+* **voice-local-cpu:** v7 Wave 3 ElevenLabs hybrid v4/v4_turbo savings, unrestricted local CPU DSP/Demucs/MMS/Matting & Persian NLP speedups ([#46](https://github.com/FReak4L/PersianCraft/issues/46)) ([18f81d1](https://github.com/FReak4L/PersianCraft/commit/18f81d196f7f1d2d58185178cb7d37c2b58c89f5))
+
+
+### Bug Fixes
+
+* **hardening,governor:** v7.2 Phase 1 security hardening, CAS/WAL locks & live resource governance ([#50](https://github.com/FReak4L/PersianCraft/issues/50)) ([73ec872](https://github.com/FReak4L/PersianCraft/commit/73ec8723428e3399498abcacb7d7bf1edf90d560))
+
 ## [2.1.0](https://github.com/FReak4L/PersianCraft/compare/persiancraft-studio-v2.0.0...persiancraft-studio-v2.1.0) (2026-12-13)
 
 
