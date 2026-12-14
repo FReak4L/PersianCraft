@@ -714,6 +714,7 @@ class PersianCraftMcpToolset:
             scene_props: Optional partial dict merged into the target beat's scene_props.
             visual_mode: Optional replacement visual mode.
             transition_in: Optional replacement incoming transition kind.
+            stitch_prosody: Compute Audio CAS impact for stitched body prosody mode.
             expected_updated_at: Optional optimistic-concurrency timestamp guard.
 
         Returns:
