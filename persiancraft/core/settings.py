@@ -21,7 +21,6 @@ from pydantic_settings.sources import ENV_FILE_SENTINEL
 _CREDENTIAL_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 
 _PROVIDER_API_KEY_FIELDS: dict[str, str] = {
-    "jenca": "jenca_api_key",
     "fal": "fal_api_key",
     "wavespeed": "wavespeed_api_key",
     "higgsfield": "higgsfield_api_key",
@@ -29,7 +28,6 @@ _PROVIDER_API_KEY_FIELDS: dict[str, str] = {
 }
 
 _PROVIDER_DEFAULT_ENV_ALIASES: dict[str, frozenset[str]] = {
-    "jenca": frozenset({"PERSIANCRAFT_JENCA_API_KEY", "jenca_api_key", "JENCA_API_KEY"}),
     "fal": frozenset({"PERSIANCRAFT_FAL_API_KEY", "fal_api_key", "FAL_KEY"}),
     "wavespeed": frozenset(
         {"PERSIANCRAFT_WAVESPEED_API_KEY", "wavespeed_api_key", "WAVESPEED_API_KEY"}
@@ -135,12 +133,6 @@ class Settings(BaseSettings):
     elevenlabs_base_url: str = "https://api.elevenlabs.io"
 
     # Video-Gen provider API keys (systemd cred > init > PERSIANCRAFT_* env > native env > .env)
-    jenca_api_key: SecretStr | None = Field(
-        default=None,
-        validation_alias=AliasChoices(
-            "PERSIANCRAFT_JENCA_API_KEY", "jenca_api_key", "JENCA_API_KEY"
-        ),
-    )
     fal_api_key: SecretStr | None = Field(
         default=None,
         validation_alias=AliasChoices("PERSIANCRAFT_FAL_API_KEY", "fal_api_key", "FAL_KEY"),

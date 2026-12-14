@@ -19,7 +19,6 @@ from persiancraft.core.container import build_container
 from persiancraft.core.db import SCHEMA_VERSION, Database
 from persiancraft.core.ledger import (
     CANONICAL_USD_PER_CREDIT,
-    JENCA_VND_FX_BUFFER,
     CreditGovernorError,
     CreditLedger,
     KillSwitchActiveError,
@@ -195,19 +194,19 @@ def test_systemd_credential_validation_and_httpcore_logger_filter(
 ) -> None:
     cred_dir = tmp_path / "creds"
     cred_dir.mkdir()
-    (cred_dir / "jenca_api_key").write_text("cred_jenca_super_secret\n", encoding="utf-8")
-    (tmp_path / "jenca_api_key").write_text("traversal_secret\n", encoding="utf-8")
+    (cred_dir / "wavespeed_api_key").write_text("cred_ws_super_secret\n", encoding="utf-8")
+    (tmp_path / "wavespeed_api_key").write_text("traversal_secret\n", encoding="utf-8")
     (cred_dir / "Bad-Name").write_text("invalid_name_secret\n", encoding="utf-8")
     monkeypatch.setenv("CREDENTIALS_DIRECTORY", str(cred_dir))
-    monkeypatch.setenv("JENCA_API_KEY", "env_fallback_secret")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "env_fallback_secret")
 
-    assert _read_systemd_credential("jenca_api_key") == "cred_jenca_super_secret"
+    assert _read_systemd_credential("wavespeed_api_key") == "cred_ws_super_secret"
     # Reject traversal or invalid chars even when target files exist on disk
-    assert _read_systemd_credential("../jenca_api_key") is None
+    assert _read_systemd_credential("../wavespeed_api_key") is None
     assert _read_systemd_credential("Bad-Name") is None
 
     cfg = isolated_settings(tmp_path)
-    assert cfg.get_provider_api_key("jenca", "JENCA_API_KEY") == "cred_jenca_super_secret"
+    assert cfg.get_provider_api_key("wavespeed", "WAVESPEED_API_KEY") == "cred_ws_super_secret"
 
     httpcore_logger = logging.getLogger("httpcore")
     orig_filters = list(httpcore_logger.filters)
@@ -218,7 +217,7 @@ def test_systemd_credential_validation_and_httpcore_logger_filter(
         container = build_container(cfg)
         assert any(isinstance(f, SecretRedactingFilter) for f in httpcore_logger.filters)
         # Startup registered video provider secret
-        assert "cred_jenca_super_secret" not in redact_secrets("msg cred_jenca_super_secret")
+        assert "cred_ws_super_secret" not in redact_secrets("msg cred_ws_super_secret")
     finally:
         httpcore_logger.filters[:] = orig_filters
         if container is not None:
@@ -227,12 +226,11 @@ def test_systemd_credential_validation_and_httpcore_logger_filter(
 
 def test_canonical_decimal_credits_and_spend_partitioning(tmp_path: Path) -> None:
     assert Decimal("0.00015") == CANONICAL_USD_PER_CREDIT
-    assert Decimal("1.05") == JENCA_VND_FX_BUFFER
     assert usd_to_canonical_credits(Decimal("0")) == 0
     assert usd_to_canonical_credits(Decimal("-1")) == 0
     assert usd_to_canonical_credits(Decimal("0.00001")) == 1
     assert usd_to_canonical_credits(Decimal("0.15")) == 1000
-    assert usd_to_canonical_credits(Decimal("0.30") * JENCA_VND_FX_BUFFER) == 2100
+    assert usd_to_canonical_credits(Decimal("0.30")) == 2000
 
     cfg = isolated_settings(
         tmp_path,
@@ -250,8 +248,8 @@ def test_canonical_decimal_credits_and_spend_partitioning(tmp_path: Path) -> Non
     vg_res = ledger.reserve_with_intent(
         "proj-1",
         "hash-v1",
-        "jenca",
-        "jenca-kling-v2-std",
+        "wavespeed",
+        "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast",
         12000,
     )
     assert ledger.daily_spent_or_reserved(spend_category="video_gen") == 12000
@@ -273,12 +271,12 @@ def test_canonical_decimal_credits_and_spend_partitioning(tmp_path: Path) -> Non
     cfg_disabled = isolated_settings(tmp_path, video_budget_enabled=False)
     ledger_disabled = CreditLedger(db, cfg_disabled)
     with pytest.raises(QuotaCapExceededError, match="video_budget_enabled=False"):
-        ledger_disabled.reserve_with_intent("proj-2", "h2", "jenca", "m1", 100)
+        ledger_disabled.reserve_with_intent("proj-2", "h2", "wavespeed", "m1", 100)
 
     # Kill switch blocks paid cloud video_gen
     ledger.set_kill_switch(True)
     with pytest.raises(KillSwitchActiveError):
-        ledger.reserve_with_intent("proj-2", "h3", "jenca", "m1", 100)
+        ledger.reserve_with_intent("proj-2", "h3", "wavespeed", "m1", 100)
     ledger.set_kill_switch(False)
 
     # Cleanup
@@ -291,7 +289,7 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
     db = Database(cfg.resolved_db_path())
     ledger = CreditLedger(db, cfg)
 
-    res_id = ledger.reserve_with_intent("proj-wai", "hash-w1", "jenca", "m1", 3000)
+    res_id = ledger.reserve_with_intent("proj-wai", "hash-w1", "wavespeed", "m1", 3000)
     steps = db.list_job_steps_by_stage("video_gen_intent")
     assert len(steps) == 1
     payload = json.loads(steps[0]["payload_json"])
@@ -308,7 +306,7 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
     ledger.refresh_intent_heartbeat(
         res_id,
         remote_job_id="rem-42",
-        poll_cursor={"status_url": "https://api.jenca.ai/v1/jobs/rem-42"},
+        poll_cursor={"status_url": "https://api.wavespeed.ai/api/v3/predictions/rem-42/result"},
     )
     assert ledger.reconcile_stale_reservations(ttl_seconds=300) == 0
     assert ledger.get_reservation(res_id)["status"] == "RESERVED"
@@ -338,14 +336,14 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
     op_res = ledger.reconcile_operator_unknown(
         f"vg:{res_id}",
         "release",
-        evidence_ref="jenca-dashboard-ticket-991",
+        evidence_ref="wavespeed-dashboard-ticket-991",
         operator_id="admin",
     )
     assert op_res["status"] == "RELEASED"
     assert ledger.project_spent_or_reserved("proj-wai", spend_category="video_gen") == 0
 
     # Second UNKNOWN_OUTCOME aged > 1800s -> auto-reconciles fail-closed to COMMITTED
-    res_id2 = ledger.reserve_with_intent("proj-wai", "hash-w2", "jenca", "m1", 2100)
+    res_id2 = ledger.reserve_with_intent("proj-wai", "hash-w2", "wavespeed", "m1", 2100)
     ledger.mark_unknown_outcome(res_id2, reason="network_drop_after_post")
     old_2000 = (datetime.now(UTC) - timedelta(seconds=2000)).isoformat()
     with db.transaction(immediate=True) as conn:
@@ -369,7 +367,7 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
     op_fix = ledger.reconcile_operator_unknown(
         res_id2,
         "release",
-        evidence_ref="jenca-billing-confirmed-unbilled-42",
+        evidence_ref="wavespeed-billing-confirmed-unbilled-42",
         operator_id="admin",
     )
     assert op_fix["status"] == "RELEASED"
@@ -380,7 +378,7 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
 
     # Custom step_key="dispatch" provisional COMMITTED_FAIL_CLOSED is still found by stage
     res_disp = ledger.reserve_with_intent(
-        "proj-wai", "hash-disp", "jenca", "m1", 900, step_key="dispatch"
+        "proj-wai", "hash-disp", "wavespeed", "m1", 900, step_key="dispatch"
     )
     ledger.mark_unknown_outcome(res_disp, reason="net_drop", reported_credits=1200)
     assert ledger.get_reservation(res_disp)["est_credits"] == 1200
@@ -405,10 +403,10 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
 
     # After confirmed RELEASED, retrying the SAME project/provider/block_hash succeeds cleanly
     # while preserving prior audit rows, and an active RESERVED intent blocks duplicate dispatch.
-    res_retry = ledger.reserve_with_intent("proj-wai", "hash-w2", "jenca", "m1", 2100)
+    res_retry = ledger.reserve_with_intent("proj-wai", "hash-w2", "wavespeed", "m1", 2100)
     assert res_retry != res_id2
     with pytest.raises(CreditGovernorError, match="prevents duplicate dispatch"):
-        ledger.reserve_with_intent("proj-wai", "hash-w2", "jenca", "m1", 2100)
+        ledger.reserve_with_intent("proj-wai", "hash-w2", "wavespeed", "m1", 2100)
     ledger.commit(res_retry, 2100)
     with pytest.raises(CreditGovernorError):
         ledger.reconcile_operator_unknown(res_retry, "release", "ev-1", "admin")

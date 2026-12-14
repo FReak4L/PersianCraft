@@ -12,13 +12,14 @@ from pydantic import BaseModel, Field
 
 from persiancraft.api.deps import ContainerDep, OperatorDep, require_operator
 from persiancraft.core.domain import PluginKind
-from persiancraft.core.ledger import CreditGovernorError
+from persiancraft.core.ledger import CreditGovernorError, usd_to_canonical_credits
 from persiancraft.core.plugins import PluginNotFoundError
 from persiancraft.core.security import SecurityViolationError, redact_secrets, redact_value
-from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
+from persiancraft.providers.video_gen.base import BaseVideoGenAdapter, resolve_keyframe_cost_usd
 from persiancraft.providers.video_gen.cas import (
     build_video_cas_input_fingerprint,
     compute_legacy_video_cas_key_v1,
+    compute_legacy_video_cas_key_v2,
     compute_video_cas_key,
 )
 from persiancraft.providers.video_gen.config import load_video_providers_catalog
@@ -28,6 +29,7 @@ from persiancraft.providers.video_gen.models import (
     ProbeResult,
     VideoGenRequest,
     VideoProvidersCatalog,
+    clamp_billed_duration_sec,
     is_pricing_stale,
 )
 from persiancraft.providers.video_gen.providers.runpod_comfy import (
@@ -69,6 +71,7 @@ class ManifestBeatQuoteItem(BaseModel):
     scene_role: str = Field(default="body", max_length=32)
     conditioning_sha256s: list[str] = Field(default_factory=list, max_length=16)
     workflow_hash: str = Field(default="", max_length=128)
+    hero_consistency: bool = False
 
 
 class QuoteManifestRequest(BaseModel):
@@ -142,6 +145,16 @@ def _get_video_catalog(container: ContainerDep) -> VideoProvidersCatalog:
     return load_video_providers_catalog(container.settings)
 
 
+def _collect_video_adapters(container: ContainerDep) -> dict[str, BaseVideoGenAdapter]:
+    """Return registered `BaseVideoGenAdapter` instances keyed by provider ID."""
+    adapters: dict[str, BaseVideoGenAdapter] = {}
+    for manifest in container.registry.list_manifests(kind=PluginKind.MEDIA, enabled_only=False):
+        plugin = container.registry.get(manifest.id)
+        if isinstance(plugin, BaseVideoGenAdapter):
+            adapters[plugin.config.id] = plugin
+    return adapters
+
+
 def _validate_http_quote_conditioning(
     req: VideoGenRequest,
     conditioning_sha256s: list[str],
@@ -174,6 +187,56 @@ def _derive_effective_workflow_hash(req: VideoGenRequest, explicit_hash: str) ->
             )
         return derived
     return cleaned
+
+
+def _resolve_billed_duration_sec(
+    adapter: BaseVideoGenAdapter,
+    model_id: str,
+    req: VideoGenRequest,
+) -> float | None:
+    """Resolve billed duration from the adapter's rate card to match provider submission."""
+    try:
+        norm_mid = BaseVideoGenAdapter._validate_url_path_model_id(model_id)
+    except SecurityViolationError:
+        norm_mid = model_id.strip().lstrip("/")
+    pricing = adapter.config.pricing.get(norm_mid) or adapter.config.pricing.get(model_id)
+    if adapter.config.billing_mode == "free_local":
+        try:
+            billed_dur, _ = clamp_billed_duration_sec(
+                req.duration_sec,
+                pricing,
+                model_id=norm_mid or model_id,
+            )
+            return billed_dur
+        except ValueError:
+            return float(req.duration_sec)
+    billed_dur, _ = clamp_billed_duration_sec(
+        req.duration_sec,
+        pricing,
+        model_id=norm_mid or model_id,
+    )
+    return billed_dur
+
+
+def _is_legacy_duration_compatible(
+    requested_duration_sec: float,
+    billed_duration_sec: float | None,
+) -> bool:
+    """Return True iff legacy unquantized duration agrees with current billed duration."""
+    if billed_duration_sec is None:
+        return True
+    return abs(float(requested_duration_sec) - float(billed_duration_sec)) <= 1e-3
+
+
+def _extract_meta_seed(meta: Mapping[str, Any] | None) -> int | None:
+    """Return recorded integer seed (`effective_seed` or `seed`) from CAS metadata if present."""
+    if not isinstance(meta, Mapping):
+        return None
+    for field_name in ("effective_seed", "seed"):
+        raw = meta.get(field_name)
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+    return None
 
 
 @router.get("/catalog")
@@ -299,12 +362,14 @@ async def quote_video_request(
     try:
         _validate_http_quote_conditioning(body.request, body.conditioning_sha256s)
         eff_wf_hash = _derive_effective_workflow_hash(body.request, body.workflow_hash)
+        billed_dur = _resolve_billed_duration_sec(adapter, model_id, body.request)
         cache_key, effective_seed = compute_video_cas_key(
             provider=adapter.config.id,
             model_id=model_id,
             req=body.request,
             conditioning_sha256s=body.conditioning_sha256s,
             workflow_hash=eff_wf_hash,
+            billed_duration_sec=billed_dur,
         )
         cas_path = (
             await asyncio.to_thread(container.video_cas.lookup, cache_key)
@@ -314,20 +379,60 @@ async def quote_video_request(
         legacy_cas_unverified = False
         legacy_v1_key: str | None = None
         if cas_path is None and body.check_cas:
-            legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
+            v2_inputs = build_video_cas_input_fingerprint(body.request)
+            legacy_v1_candidate_key, _ = compute_legacy_video_cas_key_v1(
                 provider=adapter.config.id,
                 model_id=model_id,
                 req=body.request,
                 conditioning_sha256s=body.conditioning_sha256s,
                 workflow_hash=eff_wf_hash,
             )
-            cas_path, cas_status = await asyncio.to_thread(
-                container.video_cas.lookup_or_migrate_v1,
-                cache_key,
-                legacy_v1_key=legacy_v1_key,
-                expected_v2_inputs=build_video_cas_input_fingerprint(body.request),
-            )
-            legacy_cas_unverified = cas_status == "legacy_v1_unverified"
+            if _is_legacy_duration_compatible(body.request.duration_sec, billed_dur):
+                legacy_v1_key = legacy_v1_candidate_key
+                legacy_v2_key, legacy_v2_seed = compute_legacy_video_cas_key_v2(
+                    provider=adapter.config.id,
+                    model_id=model_id,
+                    req=body.request,
+                    conditioning_sha256s=body.conditioning_sha256s,
+                    workflow_hash=eff_wf_hash,
+                )
+                cas_path, cas_status = await asyncio.to_thread(
+                    container.video_cas.lookup_or_migrate_v1,
+                    cache_key,
+                    legacy_v1_key=legacy_v1_key,
+                    legacy_v2_key=legacy_v2_key,
+                    expected_v2_inputs=v2_inputs,
+                    expected_billed_duration_sec=billed_dur,
+                    legacy_v2_duration_sec=body.request.duration_sec,
+                    expected_seed=effective_seed,
+                    legacy_v2_seed=legacy_v2_seed,
+                )
+                if cas_path is not None and cas_status == "legacy_v2_hit":
+                    cache_key = legacy_v2_key
+                    legacy_meta = await asyncio.to_thread(
+                        container.video_cas.read_metadata, legacy_v2_key
+                    )
+                    meta_seed = _extract_meta_seed(legacy_meta)
+                    effective_seed = meta_seed if meta_seed is not None else legacy_v2_seed
+                legacy_cas_unverified = cas_status == "legacy_v1_unverified"
+            if (
+                cas_path is None
+                and not legacy_cas_unverified
+                and adapter.config.billing_mode == "paid_cloud"
+                and legacy_v1_candidate_key != cache_key
+            ):
+                v1_stored = await asyncio.to_thread(
+                    container.video_cas.lookup, legacy_v1_candidate_key
+                )
+                if v1_stored is not None:
+                    v1_meta = await asyncio.to_thread(
+                        container.video_cas.read_metadata, legacy_v1_candidate_key
+                    )
+                    if not container.video_cas._legacy_meta_matches_v2_inputs(
+                        v1_meta or {}, v2_inputs
+                    ):
+                        legacy_cas_unverified = True
+                        legacy_v1_key = legacy_v1_candidate_key
         if cas_path is not None:
             estimate = CostEstimate(
                 provider_id=adapter.config.id,
@@ -425,9 +530,11 @@ async def quote_manifest_preflight(
                 scene_role=item.scene_role,
                 conditioning_sha256s=tuple(item.conditioning_sha256s),
                 workflow_hash=beat_wf_hashes[idx],
+                hero_consistency=item.hero_consistency,
             )
             for idx, item in enumerate(body.beats)
         ]
+        adapters = _collect_video_adapters(container)
         try:
             decisions = await asyncio.to_thread(
                 route_manifest_beats,
@@ -435,6 +542,7 @@ async def quote_manifest_preflight(
                 policy=catalog.routing_policy,
                 providers=catalog.providers,
                 cas=container.video_cas if body.check_cas else None,
+                adapters=adapters,
             )
         except ValueError as exc:
             raise HTTPException(
@@ -444,6 +552,19 @@ async def quote_manifest_preflight(
         for idx, dec in enumerate(decisions):
             routed_decisions[idx] = dec
 
+    resolved_beats: list[
+        tuple[
+            int,
+            ManifestBeatQuoteItem,
+            RoutedBeatDecision | None,
+            BaseVideoGenAdapter,
+            str,
+            str | None,
+            str,
+            int,
+            float | None,
+        ]
+    ] = []
     for idx, item in enumerate(body.beats):
         routed_dec = routed_decisions.get(idx)
         effective_provider_id = routed_dec.assigned_provider if routed_dec else item.provider_id
@@ -457,93 +578,320 @@ async def quote_manifest_preflight(
 
         model_id = routed_dec.model_id if routed_dec else adapter._resolve_model_id(item.request)
         routing_reason = routed_dec.reason if routed_dec else None
+        eff_mode = (
+            routed_dec.effective_mode
+            if routed_dec is not None and routed_dec.effective_mode is not None
+            else item.request.mode
+        )
+        cas_req = (
+            item.request
+            if eff_mode == item.request.mode
+            else item.request.model_copy(update={"mode": eff_mode})
+        )
+        eff_kf_provider = routed_dec.keyframe_provider_id if routed_dec is not None else None
+        eff_kf_model = routed_dec.keyframe_model_id if routed_dec is not None else None
         try:
-            if routed_dec is not None:
-                cache_key = routed_dec.cas_key
-                _, effective_seed = compute_video_cas_key(
-                    provider=adapter.config.id,
-                    model_id=model_id,
-                    req=item.request,
-                    conditioning_sha256s=item.conditioning_sha256s,
-                    workflow_hash=beat_wf_hashes[idx],
+            validated_billed_dur = _resolve_billed_duration_sec(adapter, model_id, cas_req)
+            billed_dur = (
+                routed_dec.billed_duration_sec
+                if (
+                    routed_dec is not None
+                    and routed_dec.billed_duration_sec is not None
+                    and adapter.config.billing_mode == "free_local"
                 )
-            else:
-                cache_key, effective_seed = compute_video_cas_key(
-                    provider=adapter.config.id,
-                    model_id=model_id,
-                    req=item.request,
-                    conditioning_sha256s=item.conditioning_sha256s,
-                    workflow_hash=beat_wf_hashes[idx],
-                )
-            cas_path = (
-                await asyncio.to_thread(container.video_cas.lookup, cache_key)
-                if body.check_cas
-                else None
+                else validated_billed_dur
             )
-            beat_legacy_unverified = False
-            beat_legacy_key: str | None = None
-            if cas_path is None and body.check_cas:
-                beat_legacy_key, _ = compute_legacy_video_cas_key_v1(
-                    provider=adapter.config.id,
-                    model_id=model_id,
-                    req=item.request,
-                    conditioning_sha256s=item.conditioning_sha256s,
-                    workflow_hash=beat_wf_hashes[idx],
-                )
-                cas_path, beat_cas_status = await asyncio.to_thread(
-                    container.video_cas.lookup_or_migrate_v1,
-                    cache_key,
-                    legacy_v1_key=beat_legacy_key,
-                    expected_v2_inputs=build_video_cas_input_fingerprint(item.request),
-                )
-                beat_legacy_unverified = beat_cas_status == "legacy_v1_unverified"
-            if cas_path is not None:
-                cas_hits += 1
-                beat_quotes.append(
-                    {
-                        "beat_id": item.beat_id,
-                        "provider_id": adapter.config.id,
-                        "model_id": model_id,
-                        "billing_mode": adapter.config.billing_mode,
-                        "cas_hit": True,
-                        "cas_key": cache_key,
-                        "effective_seed": effective_seed,
-                        "estimated_usd": "0",
-                        "estimated_credits": 0,
-                        **({"routing_reason": routing_reason} if routing_reason else {}),
-                    }
-                )
-                continue
-
-            if adapter.config.billing_mode == "free_local":
-                beat_quotes.append(
-                    {
-                        "beat_id": item.beat_id,
-                        "provider_id": adapter.config.id,
-                        "model_id": model_id,
-                        "billing_mode": "free_local",
-                        "cas_hit": False,
-                        "cas_key": cache_key,
-                        "effective_seed": effective_seed,
-                        "estimated_usd": "0",
-                        "estimated_credits": 0,
-                        **({"routing_reason": routing_reason} if routing_reason else {}),
-                    }
-                )
-                continue
-
-            req_for_est = item.request.model_copy(update={"model_id": model_id})
-            est = await adapter.estimate_l2(req_for_est, live_estimate=False)
+            computed_cache_key, effective_seed = compute_video_cas_key(
+                provider=adapter.config.id,
+                model_id=model_id,
+                req=cas_req,
+                conditioning_sha256s=item.conditioning_sha256s,
+                workflow_hash=beat_wf_hashes[idx],
+                billed_duration_sec=billed_dur,
+                keyframe_provider=eff_kf_provider,
+                keyframe_model=eff_kf_model,
+            )
+            if routed_dec is not None and (
+                routed_dec.billed_duration_sec is None
+                or billed_dur is None
+                or abs(float(routed_dec.billed_duration_sec) - float(billed_dur)) <= 1e-9
+            ):
+                cache_key = routed_dec.cas_key
+            else:
+                cache_key = computed_cache_key
         except (SecurityViolationError, ValueError) as exc:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
                 detail=f"Beat '{item.beat_id}': {redact_secrets(str(exc))}",
             ) from exc
+        resolved_beats.append(
+            (
+                idx,
+                item,
+                routed_dec,
+                adapter,
+                model_id,
+                routing_reason,
+                cache_key,
+                effective_seed,
+                billed_dur,
+            )
+        )
+
+    # Batch ALL per-beat CAS lookups into ONE thread-pool hop (never N sequential hops).
+    cas_outcomes: list[tuple[bool, bool, str | None, str, int]] = [
+        (False, False, None, rb[6], rb[7]) for rb in resolved_beats
+    ]
+    if body.check_cas and resolved_beats:
+
+        def lookup() -> list[tuple[bool, bool, str | None, str, int]]:
+            seen_cache: dict[
+                tuple[str, str | None, str | None, str | None, float | None, int, int | None],
+                tuple[bool, bool, str | None, str, int],
+            ] = {}
+            out: list[tuple[bool, bool, str | None, str, int]] = []
+            for (
+                idx,
+                item,
+                r_dec,
+                adapter,
+                model_id,
+                _routing_reason,
+                cache_key,
+                b_effective_seed,
+                b_billed_dur,
+            ) in resolved_beats:
+                b_mode = (
+                    r_dec.effective_mode
+                    if r_dec is not None and r_dec.effective_mode is not None
+                    else item.request.mode
+                )
+                b_req = (
+                    item.request
+                    if b_mode == item.request.mode
+                    else item.request.model_copy(update={"mode": b_mode})
+                )
+                b_kf_prov = r_dec.keyframe_provider_id if r_dec is not None else None
+                b_kf_model = r_dec.keyframe_model_id if r_dec is not None else None
+                has_generated_kf = bool(b_kf_prov or b_kf_model)
+                dur_compat = _is_legacy_duration_compatible(b_req.duration_sec, b_billed_dur)
+                legacy_key: str | None = None
+                legacy_v1_candidate: str | None = None
+                legacy_v2_key: str | None = None
+                legacy_v2_seed: int | None = None
+                if not has_generated_kf:
+                    legacy_v1_candidate, _ = compute_legacy_video_cas_key_v1(
+                        provider=adapter.config.id,
+                        model_id=model_id,
+                        req=b_req,
+                        conditioning_sha256s=item.conditioning_sha256s,
+                        workflow_hash=beat_wf_hashes[idx],
+                    )
+                    if dur_compat:
+                        legacy_key = legacy_v1_candidate
+                        legacy_v2_key, legacy_v2_seed = compute_legacy_video_cas_key_v2(
+                            provider=adapter.config.id,
+                            model_id=model_id,
+                            req=b_req,
+                            conditioning_sha256s=item.conditioning_sha256s,
+                            workflow_hash=beat_wf_hashes[idx],
+                        )
+                memo_key = (
+                    cache_key,
+                    legacy_v2_key,
+                    legacy_key,
+                    legacy_v1_candidate,
+                    b_billed_dur,
+                    b_effective_seed,
+                    legacy_v2_seed,
+                )
+                cached_outcome = seen_cache.get(memo_key)
+                if cached_outcome is not None:
+                    out.append(cached_outcome)
+                    continue
+                cas_path = container.video_cas.lookup(cache_key)
+                beat_legacy_unverified = False
+                beat_legacy_key: str | None = None
+                resolved_cas_key = cache_key
+                resolved_seed = b_effective_seed
+                v2_inputs = build_video_cas_input_fingerprint(b_req)
+                if cas_path is None and (legacy_key is not None or legacy_v2_key is not None):
+                    beat_legacy_key = legacy_key
+                    cas_path, beat_cas_status = container.video_cas.lookup_or_migrate_v1(
+                        cache_key,
+                        legacy_v1_key=beat_legacy_key,
+                        legacy_v2_key=legacy_v2_key,
+                        expected_v2_inputs=v2_inputs,
+                        expected_billed_duration_sec=b_billed_dur,
+                        legacy_v2_duration_sec=b_req.duration_sec,
+                        expected_seed=b_effective_seed,
+                        legacy_v2_seed=legacy_v2_seed,
+                    )
+                    if (
+                        cas_path is not None
+                        and beat_cas_status == "legacy_v2_hit"
+                        and legacy_v2_key is not None
+                    ):
+                        resolved_cas_key = legacy_v2_key
+                        legacy_meta = container.video_cas.read_metadata(legacy_v2_key)
+                        meta_seed = _extract_meta_seed(legacy_meta)
+                        if meta_seed is not None:
+                            resolved_seed = meta_seed
+                        elif legacy_v2_seed is not None:
+                            resolved_seed = legacy_v2_seed
+                    beat_legacy_unverified = beat_cas_status == "legacy_v1_unverified"
+                if (
+                    cas_path is None
+                    and not beat_legacy_unverified
+                    and adapter.config.billing_mode == "paid_cloud"
+                    and legacy_v1_candidate is not None
+                    and legacy_v1_candidate != cache_key
+                ):
+                    v1_stored = container.video_cas.lookup(legacy_v1_candidate)
+                    if v1_stored is not None:
+                        v1_meta = container.video_cas.read_metadata(legacy_v1_candidate) or {}
+                        if not container.video_cas._legacy_meta_matches_v2_inputs(
+                            v1_meta, v2_inputs
+                        ):
+                            beat_legacy_unverified = True
+                            beat_legacy_key = legacy_v1_candidate
+                result_tuple = (
+                    cas_path is not None,
+                    beat_legacy_unverified,
+                    beat_legacy_key,
+                    resolved_cas_key,
+                    resolved_seed,
+                )
+                seen_cache[memo_key] = result_tuple
+                out.append(result_tuple)
+            return out
+
+        cas_outcomes = await asyncio.to_thread(lookup)
+
+    for (
+        _idx,
+        item,
+        routed_dec,
+        adapter,
+        model_id,
+        routing_reason,
+        _orig_cache_key,
+        _orig_effective_seed,
+        _billed_dur,
+    ), (
+        is_cas_hit,
+        beat_legacy_unverified,
+        beat_legacy_key,
+        cache_key,
+        effective_seed,
+    ) in zip(resolved_beats, cas_outcomes, strict=True):
+        if is_cas_hit:
+            cas_hits += 1
+            beat_quotes.append(
+                {
+                    "beat_id": item.beat_id,
+                    "provider_id": adapter.config.id,
+                    "model_id": model_id,
+                    "billing_mode": adapter.config.billing_mode,
+                    "cas_hit": True,
+                    "cas_key": cache_key,
+                    "effective_seed": effective_seed,
+                    "estimated_usd": "0",
+                    "estimated_credits": 0,
+                    **({"routing_reason": routing_reason} if routing_reason else {}),
+                }
+            )
+            continue
+
+        if routed_dec is not None and routed_dec.deduplicated_of_beat_id is not None:
+            beat_quotes.append(
+                {
+                    "beat_id": item.beat_id,
+                    "provider_id": adapter.config.id,
+                    "model_id": model_id,
+                    "billing_mode": adapter.config.billing_mode,
+                    "cas_hit": False,
+                    "cas_key": cache_key,
+                    "effective_seed": effective_seed,
+                    "estimated_usd": "0",
+                    "estimated_credits": 0,
+                    "deduplicated_of_beat_id": routed_dec.deduplicated_of_beat_id,
+                    **({"routing_reason": routing_reason} if routing_reason else {}),
+                }
+            )
+            continue
+
+        if adapter.config.billing_mode == "free_local":
+            beat_quotes.append(
+                {
+                    "beat_id": item.beat_id,
+                    "provider_id": adapter.config.id,
+                    "model_id": model_id,
+                    "billing_mode": "free_local",
+                    "cas_hit": False,
+                    "cas_key": cache_key,
+                    "effective_seed": effective_seed,
+                    "estimated_usd": "0",
+                    "estimated_credits": 0,
+                    **({"routing_reason": routing_reason} if routing_reason else {}),
+                }
+            )
+            continue
+
+        kf_provider_id = routed_dec.keyframe_provider_id if routed_dec else None
+        kf_model_id = routed_dec.keyframe_model_id if routed_dec else None
+        has_image_cond = any(
+            cond.role in {"first_frame", "reference_image"} for cond in item.request.conditioning
+        )
+        use_kf_arbitrage = bool(kf_provider_id) and not has_image_cond
+        routed_mode = (
+            routed_dec.effective_mode
+            if routed_dec is not None and routed_dec.effective_mode is not None
+            else ("i2v" if use_kf_arbitrage else item.request.mode)
+        )
+
+        try:
+            req_updates: dict[str, Any] = {"model_id": model_id, "mode": routed_mode}
+            req_for_est = item.request.model_copy(update=req_updates)
+            est = await adapter.estimate_l2(
+                req_for_est,
+                live_estimate=False,
+                has_pending_keyframe=use_kf_arbitrage,
+            )
+        except (SecurityViolationError, ValueError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_CONTENT,
+                detail=f"Beat '{item.beat_id}': {redact_secrets(str(exc))}",
+            ) from exc
+
+        kf_usd = Decimal("0")
+        if use_kf_arbitrage and isinstance(kf_provider_id, str):
+            raw_kf_usd = routed_dec.keyframe_cost_usd if routed_dec is not None else Decimal("0")
+            if isinstance(raw_kf_usd, Decimal) and raw_kf_usd > Decimal("0"):
+                kf_usd = raw_kf_usd.quantize(Decimal("0.000001"))
+            else:
+                try:
+                    kf_adapter = _get_video_adapter(container, kf_provider_id)
+                except HTTPException:
+                    kf_adapter = None
+                if kf_adapter is not None:
+                    kf_usd = resolve_keyframe_cost_usd(
+                        kf_adapter.config, kf_model_id
+                    ).quantize(Decimal("0.000001"))
+                else:
+                    kf_usd = Decimal("0.003000")
+
+        combined_usd = (est.estimated_usd + kf_usd).quantize(Decimal("0.000001"))
+        combined_credits = (
+            usd_to_canonical_credits(combined_usd)
+            if kf_usd > Decimal("0")
+            else est.estimated_credits
+        )
         # Every uncached paid_cloud beat reserves at least 1 credit at execution time.
-        reserved_credits = max(1, est.estimated_credits)
+        reserved_credits = max(1, combined_credits)
         uncached_paid_beats += 1
         total_video_credits += reserved_credits
-        total_video_usd += est.estimated_usd
+        total_video_usd += combined_usd
         beat_quotes.append(
             {
                 "beat_id": item.beat_id,
@@ -553,9 +901,18 @@ async def quote_manifest_preflight(
                 "cas_hit": False,
                 "cas_key": cache_key,
                 "effective_seed": effective_seed,
-                "estimated_usd": str(est.estimated_usd),
+                "estimated_usd": str(combined_usd),
                 "estimated_credits": reserved_credits,
                 **({"routing_reason": routing_reason} if routing_reason else {}),
+                **(
+                    {
+                        "keyframe_provider_id": kf_provider_id,
+                        "keyframe_model_id": kf_model_id,
+                        "keyframe_estimated_usd": str(kf_usd),
+                    }
+                    if use_kf_arbitrage
+                    else {}
+                ),
                 **(
                     {
                         "legacy_cas_invalidation_required": True,

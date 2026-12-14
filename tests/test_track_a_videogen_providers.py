@@ -42,7 +42,6 @@ from persiancraft.providers.video_gen.plate_bridge import (
 )
 from persiancraft.providers.video_gen.providers.fal import FalVideoProvider
 from persiancraft.providers.video_gen.providers.higgsfield import HiggsfieldVideoProvider
-from persiancraft.providers.video_gen.providers.jenca import JencaVideoProvider
 from persiancraft.providers.video_gen.providers.runpod_comfy import (
     RunpodComfyVideoProvider,
     validate_comfyui_workflow_single_batch,
@@ -298,7 +297,7 @@ async def test_circuit_breaker_ignores_stale_epoch_and_open_failures(
     cb.record_failure(probe_token=None)
     cb.record_failure(probe_token=probe_tok + 1)
     assert cb.state == "half_open"
-    assert cb.allow_request() is False  # probe slot still held by probe_tok!
+    assert cb.acquire_request_context()[0] is False  # probe slot still held by probe_tok!
 
     # Valid probe success -> half_open -> closed (generation 3)
     cb.record_success(probe_token=probe_tok, generation=gen_ho)
@@ -542,15 +541,16 @@ async def test_container_bulkheads_singleton_and_catalog_modes_valid(
     cfg = _settings(tmp_path)
     cat = load_video_providers_catalog(cfg)
 
-    assert cat.routing_policy.default_cloud_provider == "fal"
-    assert RoutingPolicyConfig().default_cloud_provider == "fal"
+    assert cat.routing_policy.default_cloud_provider == "wavespeed"
+    assert RoutingPolicyConfig().default_cloud_provider == "wavespeed"
+    assert cat.routing_policy.enable_dynamic_cost_routing is True
+    assert cat.routing_policy.enable_keyframe_i2v_arbitrage is True
     assert "v2v" not in cat.providers["fal"].supported_modes
     assert "v2v" not in cat.providers["wavespeed"].supported_modes
     assert cat.providers["runpod_comfy"].base_url is None
     assert cat.providers["higgsfield"].base_url == "https://api.higgsfield.ai"
     assert cat.providers["higgsfield"].base_url_allowlist == ["api.higgsfield.ai"]
-    assert cat.providers["jenca"].extra.get("contract_status") == "unverified_private"
-    assert cat.providers["jenca"].extra.get("allow_unverified_contract") is False
+    assert "jenca" not in cat.providers
 
     # Unconfigured RunPod base_url fails clearly without falling back to placeholder URL
     rp = RunpodComfyVideoProvider(cat.providers["runpod_comfy"], cfg)
@@ -593,7 +593,7 @@ async def test_fal_poll_202_pricing_auth_kling_and_first_frame(
                 json={
                     "prices": [
                         {
-                            "endpoint_id": "fal-ai/kling-video/v2.1/standard/image-to-video",
+                            "endpoint_id": "fal-ai/kling-video/v2.6/pro/image-to-video",
                             "unit_price": "0.07",
                             "unit_price_with_audio": "0.14",
                             "unit": "second",
@@ -623,17 +623,27 @@ async def test_fal_poll_202_pricing_auth_kling_and_first_frame(
     try:
         fal = FalVideoProvider(cat.providers["fal"], cfg, http_client=client)
 
-        # Kling v2.1 rejects durations outside {"5", "10"}
-        for bad_dur in (3.0, 6.0, 8.0, 12.0):
-            with pytest.raises(ValueError, match="5 or 10"):
-                fal.validate_request(
-                    VideoGenRequest(prompt="cutaway", mode="t2v", duration_sec=bad_dur)
-                )
+        # Kling v2.6 clamps <=5.5s to 5s & <=10s to 10s, and rejects durations > 10s
+        est_clamp_5 = await fal.estimate_l2(
+            VideoGenRequest(prompt="cutaway", mode="t2v", duration_sec=5.3),
+            live_estimate=False,
+        )
+        assert est_clamp_5.details["billed_duration_sec"] == 5.0
+        est_clamp_10 = await fal.estimate_l2(
+            VideoGenRequest(prompt="cutaway", mode="t2v", duration_sec=7.0),
+            live_estimate=False,
+        )
+        assert est_clamp_10.details["billed_duration_sec"] == 10.0
+        with pytest.raises(ValueError, match="5 or 10"):
+            fal.validate_request(
+                VideoGenRequest(prompt="cutaway", mode="t2v", duration_sec=12.0)
+            )
 
         # first_frame MUST outrank reference_image even when reference_image appears first
         req = VideoGenRequest(
             prompt="cutaway gearbox",
             mode="i2v",
+            model_id="fal-ai/kling-video/v2.6/pro/image-to-video",
             duration_sec=10.0,
             generate_audio=True,
             conditioning=[
@@ -744,7 +754,7 @@ async def test_wavespeed_v3_states_wan720_outputs_and_precedence(
         await ws.submit_job(
             VideoGenRequest(prompt="portrait", mode="t2v", width=1080, height=1920, duration_sec=5)
         )
-        assert sent_payloads[-1][0].endswith("/wavespeed-ai/wan-2.2/t2v-720p")
+        assert sent_payloads[-1][0].endswith("/wavespeed-ai/wan-2.2/t2v-720p-ultra-fast")
         assert sent_payloads[-1][1]["size"] == "720*1280"
 
         # T2V landscape (1920x1080) -> "1280*720"
@@ -780,7 +790,7 @@ async def test_wavespeed_v3_states_wan720_outputs_and_precedence(
                 ],
             )
         )
-        assert sent_payloads[-1][0].endswith("/wavespeed-ai/wan-2.2/i2v-720p")
+        assert sent_payloads[-1][0].endswith("/wavespeed-ai/wan-2.2/i2v-720p-ultra-fast")
         assert "size" not in sent_payloads[-1][1]
         assert sent_payloads[-1][1]["image"] == "https://cdn.example.com/first.png"
         assert sent_payloads[-1][1]["last_image"] == "https://cdn.example.com/last.png"
@@ -1137,62 +1147,34 @@ async def test_runpod_comfy_batch_empty_ssrf_and_deadline(
 
 
 # ---------------------------------------------------------------------------
-# Domain 5.5 — Jenca gated by default + pre-dispatch upload error releases credits
+# Domain 5.5 — Pre-dispatch prepare_submission error releases credits cleanly
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_jenca_gated_and_upload_error_releases(
+async def test_pre_dispatch_prepare_error_releases_credits(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-gate-0000")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-prep-0000")
     cfg = _settings(tmp_path)
-    cat = load_video_providers_catalog(cfg)
-
-    net_calls = [0]
-
-    def _block_net(_r: httpx.Request) -> httpx.Response:
-        net_calls[0] += 1
-        return httpx.Response(200, json={})
-
-    c_block = httpx.AsyncClient(transport=httpx.MockTransport(_block_net))
-    try:
-        jenca_default = JencaVideoProvider(cat.providers["jenca"], cfg, http_client=c_block)
-        l1_gated = await jenca_default.probe_l1()
-        assert l1_gated.ok is False and l1_gated.auth_verified is False
-        assert net_calls[0] == 0
-
-        req = VideoGenRequest(prompt="test", mode="t2v", duration_sec=5.0)
-        with pytest.raises(RuntimeError, match="unverified_private|allow_unverified_contract"):
-            await jenca_default.prepare_submission(req)
-        with pytest.raises(RuntimeError, match="unverified_private|allow_unverified_contract"):
-            await jenca_default.submit_job(req)
-        assert net_calls[0] == 0
-    finally:
-        await c_block.aclose()
-
-    # When opted in, a /v1/media/upload failure in plate_bridge.py MUST release reservation!
     container = build_container(cfg)
     try:
-        jenca = container.registry.get("jenca")
-        assert isinstance(jenca, JencaVideoProvider)
-        jenca.config.extra["allow_unverified_contract"] = True
+        ws = container.registry.get("wavespeed")
+        assert isinstance(ws, WavespeedVideoProvider)
 
-        upload_attempts = [0]
+        prep_attempts = [0]
         job_posts = [0]
 
-        def _upload_500_handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path == "/v1/media/upload":
-                upload_attempts[0] += 1
-                return httpx.Response(500, text="upload service down")
-            if request.url.path == "/v1/jobs":
-                job_posts[0] += 1
-                return httpx.Response(202, json={"job_id": "should-never-happen"})
-            return httpx.Response(404)
+        async def _fail_prepare(req: VideoGenRequest) -> VideoGenRequest:
+            prep_attempts[0] += 1
+            raise RuntimeError("pre-dispatch media upload service down")
 
-        c_up = httpx.AsyncClient(transport=httpx.MockTransport(_upload_500_handler))
-        jenca.set_http_client(c_up, allow_in_test=True)
+        def _never_post(_request: httpx.Request) -> httpx.Response:
+            job_posts[0] += 1
+            return httpx.Response(200, json={"data": {"id": "should-never-happen"}})
+
+        c_up = httpx.AsyncClient(transport=httpx.MockTransport(_never_post))
+        ws.set_http_client(c_up, allow_in_test=True)
+        monkeypatch.setattr(ws, "prepare_submission", _fail_prepare)
         try:
-            ref_img = tmp_path / "start.png"
-            ref_img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
             with pytest.raises(RuntimeError, match="upload"):
                 await materialize_shot_manifest_plates(
                     {
@@ -1202,17 +1184,10 @@ async def test_jenca_gated_and_upload_error_releases(
                         "shots": [
                             {
                                 "id": "s_up",
-                                "duration_s": 2.0,
-                                "mode": "i2v",
-                                "provider_id": "jenca",
+                                "duration_s": 5.0,
+                                "mode": "t2v",
+                                "provider_id": "wavespeed",
                                 "prompt": "upload fail test",
-                                "conditioning": [
-                                    {
-                                        "role": "first_frame",
-                                        "ref": str(ref_img),
-                                        "mime_type": "image/png",
-                                    }
-                                ],
                             }
                         ],
                     },
@@ -1223,7 +1198,7 @@ async def test_jenca_gated_and_upload_error_releases(
                         run_qa=False,
                     ),
                 )
-            assert upload_attempts[0] == 1
+            assert prep_attempts[0] == 1
             assert job_posts[0] == 0
             # Credits MUST be RELEASED (NOT UNKNOWN_OUTCOME!)
             with container.db.read_connection() as conn:
@@ -1504,7 +1479,7 @@ async def test_plate_bridge_heartbeat_atomic_no_qa_uuid_cas_bulkheads(
 
 
 # ---------------------------------------------------------------------------
-# Edge-case branch coverage across JCS, guard, Fal, Higgsfield, RunPod, Jenca & poller
+# Edge-case branch coverage across JCS, guard, Fal, Higgsfield, RunPod & poller
 # ---------------------------------------------------------------------------
 @pytest.mark.asyncio
 async def test_track_a_videogen_edge_branches_and_error_handling(
@@ -1558,18 +1533,23 @@ async def test_track_a_videogen_edge_branches_and_error_handling(
     monkeypatch.setenv("FAL_KEY", "fal_id:fal_secret")
     monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf_id:hf_sec")
     monkeypatch.setenv("RUNPOD_API_KEY", "rp_key")
-    monkeypatch.setenv("JENCA_API_KEY", "jenca_key")
     cfg = _settings(tmp_path)
     cat = load_video_providers_catalog(cfg)
 
+    t2v_mid = "fal-ai/kling-video/v2.6/pro/text-to-video"
+    no_inline_audio_pricing = {
+        **cat.providers["fal"].pricing,
+        t2v_mid: cat.providers["fal"].pricing[t2v_mid].model_copy(
+            update={"audio_usd_per_second": None, "usd_per_second": Decimal("0.28")}
+        ),
+    }
     fal_aud_rate_cfg = cat.providers["fal"].model_copy(
         update={
+            "pricing": no_inline_audio_pricing,
             "extra": {
                 **cat.providers["fal"].extra,
-                "audio_usd_per_second": {
-                    "fal-ai/kling-video/v2.1/master/text-to-video": "0.35"
-                },
-            }
+                "audio_usd_per_second": {t2v_mid: "0.35"},
+            },
         }
     )
     fal_r = FalVideoProvider(fal_aud_rate_cfg, cfg)
@@ -1581,12 +1561,11 @@ async def test_track_a_videogen_edge_branches_and_error_handling(
 
     fal_mult_cfg = cat.providers["fal"].model_copy(
         update={
+            "pricing": no_inline_audio_pricing,
             "extra": {
                 **cat.providers["fal"].extra,
-                "audio_price_multipliers": {
-                    "fal-ai/kling-video/v2.1/master/text-to-video": "1.5"
-                },
-            }
+                "audio_price_multipliers": {t2v_mid: "1.5"},
+            },
         }
     )
     fal_m = FalVideoProvider(fal_mult_cfg, cfg)
@@ -1720,19 +1699,7 @@ async def test_track_a_videogen_edge_branches_and_error_handling(
     finally:
         await c_rp.aclose()
 
-    # 6. Jenca probe_l0 unverified warning, gated live estimate fallback, prepare_submission edges
-    jenca_default = JencaVideoProvider(cat.providers["jenca"], cfg)
-    l0 = jenca_default.probe_l0()
-    assert l0.details["contract_status"] == "unverified_private"
-    assert any("unverified_private" in w for w in l0.warnings)
-    est_gated = await jenca_default.estimate_l2(
-        VideoGenRequest(prompt="test", mode="t2v", duration_sec=5.0),
-        live_estimate=True,
-    )
-    assert est_gated.source == "rate_card"
-    assert any("unverified_private" in w for w in est_gated.warnings)
-
-    # 7. _poll_until_terminal permanent HTTP 401 fails fast without retrying
+    # 6. _poll_until_terminal permanent HTTP 401 fails fast without retrying
     container = build_container(cfg)
     try:
         poll_401_calls = [0]
@@ -1771,7 +1738,7 @@ async def test_track_a_videogen_edge_branches_and_error_handling(
 
 
 @pytest.mark.asyncio
-async def test_stage4_jenca_ssrf_token_higgsfield_mixed_jobs_and_allowlist_brackets(
+async def test_stage4_higgsfield_mixed_jobs_allowlist_brackets_and_transient_poll(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Stage-4 blockers #3 & #4 + minors #2 & #3 regressions."""
@@ -1791,34 +1758,8 @@ async def test_stage4_jenca_ssrf_token_higgsfield_mixed_jobs_and_allowlist_brack
         == "completed"
     )
 
-    # 2. Jenca direct submit_job() ignores caller-injected _jenca_prepared_image_refs SSRF bypass
-    monkeypatch.setenv("JENCA_API_KEY", "test-jenca-stage4-key")
-    cfg = _settings(tmp_path / "s4_jenca")
-    cat = load_video_providers_catalog(cfg)
-    j_cfg = cat.providers["jenca"].model_copy(
-        update={"extra": {**cat.providers["jenca"].extra, "allow_unverified_contract": True}}
-    )
-    jenca = JencaVideoProvider(j_cfg, cfg)
-    bad_req = VideoGenRequest(
-        prompt="ssrf bypass attempt",
-        mode="i2v",
-        duration_sec=3.0,
-        conditioning=[
-            ConditioningInput(
-                role="first_frame",
-                ref="http://169.254.169.254/latest/meta-data/",
-                mime_type="image/png",
-            )
-        ],
-        provider_params={
-            "_jenca_prepared_image_refs": ["http://169.254.169.254/latest/meta-data/"],
-            "_jenca_prepared_token": "forged_token",
-        },
-    )
-    with pytest.raises((SecurityViolationError, ValueError)):
-        await jenca.submit_job(bad_req)
-
-    # 3. Malformed bracketed IPv4 allowlist entry raises SecurityViolationError (not raw ValueError)
+    # 2. Malformed bracketed IPv4 allowlist entry raises SecurityViolationError (not raw ValueError)
+    cfg = _settings(tmp_path / "s4_allowlist")
     with pytest.raises(SecurityViolationError):
         load_video_providers_catalog(
             cfg,
@@ -1827,7 +1768,7 @@ async def test_stage4_jenca_ssrf_token_higgsfield_mixed_jobs_and_allowlist_brack
             ),
         )
 
-    # 4. Explicit transient poll error allowlist rejects permanent HTTP 405 immediately
+    # 3. Explicit transient poll error allowlist rejects permanent HTTP 405 immediately
     assert pb._is_transient_poll_error(RuntimeError("HTTP 405 Method Not Allowed")) is False
     assert pb._is_transient_poll_error(RuntimeError("HTTP 503 Service Unavailable")) is True
 
@@ -1938,13 +1879,19 @@ async def test_pr38_routing_eligibility_cas_idempotency_and_v1_cutover(
     cat = load_video_providers_catalog(cfg)
     cas = VideoContentAddressableStore(tmp_path / "rt_cas" / "assets" / "video_cas")
 
-    # #15: Implicit incompatible shots (2s t2v, v2v, imageless i2v) route to fallback without
-    # consuming AI quota; compatible 5s t2v uses Fal; explicit provider is NEVER rerouted.
+    # #15: Implicit incompatible shots (>max_duration, unsupported v2v) route to fallback without
+    # consuming AI quota; compatible 5s t2v uses default cloud; explicit provider is NEVER rerouted.
+    static_fal_policy = cat.routing_policy.model_copy(
+        update={
+            "default_cloud_provider": "fal",
+            "enable_dynamic_cost_routing": False,
+        }
+    )
     decs = route_manifest_beats(
         [
             BeatRoutingCandidate(
-                beat_id="imp_2s",
-                request=VideoGenRequest(prompt="short", mode="t2v", duration_sec=2.0),
+                beat_id="imp_over_max",
+                request=VideoGenRequest(prompt="too long", mode="t2v", duration_sec=12.0),
                 requested_provider=None,
             ),
             BeatRoutingCandidate(
@@ -1958,22 +1905,22 @@ async def test_pr38_routing_eligibility_cas_idempotency_and_v1_cutover(
                 requested_provider=None,
             ),
             BeatRoutingCandidate(
-                beat_id="exp_2s_fal",
-                request=VideoGenRequest(prompt="explicit", mode="t2v", duration_sec=2.0),
+                beat_id="exp_12s_fal",
+                request=VideoGenRequest(prompt="explicit", mode="t2v", duration_sec=12.0),
                 requested_provider="fal",
             ),
         ],
-        policy=cat.routing_policy,
+        policy=static_fal_policy,
         providers=cat.providers,
         cas=cas,
     )
     by_id = {d.beat_id: d for d in decs}
-    assert by_id["imp_2s"].assigned_provider == "blender_local"
-    assert by_id["imp_2s"].consumes_ai_quota is False
+    assert by_id["imp_over_max"].assigned_provider == "blender_local"
+    assert by_id["imp_over_max"].consumes_ai_quota is False
     assert by_id["imp_v2v"].assigned_provider == "blender_local"
     assert by_id["imp_5s_ok"].assigned_provider == "fal"
     assert by_id["imp_5s_ok"].consumes_ai_quota is True
-    assert by_id["exp_2s_fal"].assigned_provider == "fal"  # explicit NOT silently rerouted
+    assert by_id["exp_12s_fal"].assigned_provider == "fal"  # explicit NOT silently rerouted
 
     # #17: provider_params.idempotency_key excluded from render identity
     req_idem_1 = VideoGenRequest(
@@ -1994,10 +1941,10 @@ async def test_pr38_routing_eligibility_cas_idempotency_and_v1_cutover(
 
     req_ver = VideoGenRequest(prompt="verifiable legacy", mode="t2v", duration_sec=5.0, seed=11)
     v1_ver, _ = compute_legacy_video_cas_key_v1(
-        provider="fal", model_id="fal-ai/kling-video/v2.1/master/text-to-video", req=req_ver
+        provider="fal", model_id="fal-ai/kling-video/v2.6/pro/text-to-video", req=req_ver
     )
     v2_ver, _ = compute_video_cas_key(
-        provider="fal", model_id="fal-ai/kling-video/v2.1/master/text-to-video", req=req_ver
+        provider="fal", model_id="fal-ai/kling-video/v2.6/pro/text-to-video", req=req_ver
     )
     assert v1_ver != v2_ver
     cas.put_file(
@@ -2020,7 +1967,7 @@ async def test_pr38_routing_eligibility_cas_idempotency_and_v1_cutover(
     with TestClient(app) as client:
         req_unv = VideoGenRequest(prompt="unverified legacy", mode="t2v", duration_sec=5.0, seed=12)
         v1_unv, _ = compute_legacy_video_cas_key_v1(
-            provider="fal", model_id="fal-ai/kling-video/v2.1/master/text-to-video", req=req_unv
+            provider="fal", model_id="fal-ai/kling-video/v2.6/pro/text-to-video", req=req_unv
         )
         app.state.container.video_cas.put_file(v1_unv, clip_file, metadata={"provider": "fal"})
         q_resp = client.post(
@@ -2070,11 +2017,10 @@ async def test_pr38_routing_eligibility_cas_idempotency_and_v1_cutover(
 
 
 @pytest.mark.asyncio
-async def test_pr38_fal_unconfigured_release_jenca_bool_optin_and_no_eviction(
+async def test_pr38_fal_unconfigured_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """PR #38 #16, #24, #25: unconfigured Fal releases, Jenca strict bool True, >64 prep safe."""
-    # #16: Unconfigured implicit Fal shot releases credits cleanly (NOT UNKNOWN_OUTCOME)
+    """PR #38 #16: unconfigured explicit Fal shot releases credits cleanly (NOT UNKNOWN_OUTCOME)."""
     for var in ("FAL_KEY", "PERSIANCRAFT_FAL_API_KEY", "CREDENTIALS_DIRECTORY"):
         monkeypatch.delenv(var, raising=False)
     cfg = _settings(tmp_path / "fal_unconf")
@@ -2086,7 +2032,14 @@ async def test_pr38_fal_unconfigured_release_jenca_bool_optin_and_no_eviction(
                     "subject_id": "fal_no_key",
                     "fps": 30,
                     "resolution": [1080, 1920],
-                    "shots": [{"id": "s1", "duration_s": 5.0, "prompt": "implicit fal no key"}],
+                    "shots": [
+                        {
+                            "id": "s1",
+                            "duration_s": 5.0,
+                            "provider_id": "fal",
+                            "prompt": "explicit fal no key",
+                        }
+                    ],
                 },
                 container,
                 PlateBridgeOptions(
@@ -2103,65 +2056,6 @@ async def test_pr38_fal_unconfigured_release_jenca_bool_optin_and_no_eviction(
         assert len(rows) == 1 and rows[0]["status"] == "RELEASED"
     finally:
         await container.aclose()
-
-    # #24: Jenca requires Boolean True (string "false" MUST stay disabled!)
-    monkeypatch.setenv("JENCA_API_KEY", "jenca_test_bool_key")
-    cfg_j = _settings(tmp_path / "jenca_bool")
-    cat_j = load_video_providers_catalog(cfg_j)
-    j_str_false_cfg = cat_j.providers["jenca"].model_copy(
-        update={"extra": {**cat_j.providers["jenca"].extra, "allow_unverified_contract": "false"}}
-    )
-    j_false = JencaVideoProvider(j_str_false_cfg, cfg_j)
-    assert j_false._contract_verified_or_opted_in() is False
-    l0_bad = j_false.probe_l0()
-    assert l0_bad.details["allow_unverified_contract"] is False
-    assert any("non-boolean" in w for w in l0_bad.warnings)
-    with pytest.raises(RuntimeError, match="allow_unverified_contract"):
-        await j_false.prepare_submission(VideoGenRequest(prompt="x", mode="t2v", duration_sec=3.0))
-
-    # #25: Opted-in Jenca prepared upload survives >64 concurrent preparations without re-upload
-    upload_calls = [0]
-    submitted_refs: list[list[str]] = []
-
-    def _jenca_many_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path == "/v1/media/upload":
-            upload_calls[0] += 1
-            return httpx.Response(200, json={"url": f"https://cdn.jenca.ai/u{upload_calls[0]}.png"})
-        if request.url.path == "/v1/jobs":
-            body = json.loads(request.content.decode("utf-8"))
-            submitted_refs.append(list(body.get("image_refs") or []))
-            return httpx.Response(202, json={"job_id": "jc-many-1"})
-        return httpx.Response(404)
-
-    j_true_cfg = cat_j.providers["jenca"].model_copy(
-        update={"extra": {**cat_j.providers["jenca"].extra, "allow_unverified_contract": True}}
-    )
-    img_path = tmp_path / "frame.png"
-    img_path.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 16)
-    c_j = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_many_handler))
-    try:
-        j_ok = JencaVideoProvider(j_true_cfg, cfg_j, http_client=c_j)
-        req_first = VideoGenRequest(
-            prompt="first",
-            mode="i2v",
-            duration_sec=3.0,
-            conditioning=[
-                ConditioningInput(role="first_frame", ref=str(img_path), mime_type="image/png")
-            ],
-        )
-        prepared_first = await j_ok.prepare_submission(req_first)
-        assert upload_calls[0] == 1
-        # Prepare 70 other requests (> old 64-entry store limit)
-        for i in range(70):
-            await j_ok.prepare_submission(
-                VideoGenRequest(prompt=f"other {i}", mode="t2v", duration_sec=3.0)
-            )
-        # First prepared request MUST submit with its original uploaded ref & ZERO re-upload!
-        await j_ok.submit_job(prepared_first)
-        assert upload_calls[0] == 1
-        assert submitted_refs == [["https://cdn.jenca.ai/u1.png"]]
-    finally:
-        await c_j.aclose()
 
 
 @pytest.mark.asyncio
@@ -2359,7 +2253,7 @@ async def test_pr38_plate_bridge_cancel_unknown_claim_race_exec_deadline_and_com
 async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_hardening(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """PR #38 Round 2: guard staging, bool generate_audio, v1 staged block, router, fal/jenca."""
+    """PR #38 Round 2: guard staging, bool generate_audio, v1 staged block, router, fal."""
     from persiancraft.providers.render.plate_mux import validate_shot_manifest
     from persiancraft.providers.video_gen.cas import (
         VideoContentAddressableStore,
@@ -2378,7 +2272,6 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
         materialize_shot_manifest_plates,
     )
     from persiancraft.providers.video_gen.providers.fal import FalVideoProvider
-    from persiancraft.providers.video_gen.providers.jenca import JencaVideoProvider
     from persiancraft.providers.video_gen.router_policy import (
         BeatRoutingCandidate,
         _is_implicit_provider_eligible,
@@ -2386,7 +2279,6 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
     )
 
     monkeypatch.setenv("FAL_KEY", "fal-test")
-    monkeypatch.setenv("JENCA_API_KEY", "jenca-test")
     cfg = _settings(tmp_path)
     cat = load_video_providers_catalog(cfg)
     mp4_bytes = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x00" * 64
@@ -2467,12 +2359,12 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
     assert path_mig is None and status_mig == "legacy_v1_unverified"
 
     # 4. Inline #14 & Outside-diff #1 & Addl #7: router CAS-first, fallback v1, slash model_id
-    jenca_req = VideoGenRequest(prompt="cached jenca beat", mode="t2v", duration_sec=5.0)
-    jenca_model = cat.providers["jenca"].default_model or "jenca-video-v1"
-    jenca_key, _ = compute_video_cas_key(
-        provider="jenca", model_id=jenca_model, req=jenca_req
+    hf_req = VideoGenRequest(prompt="cached higgsfield beat", mode="t2v", duration_sec=5.0)
+    hf_model = cat.providers["higgsfield"].default_model or "higgsfield-dop-standard"
+    hf_key, _ = compute_video_cas_key(
+        provider="higgsfield", model_id=hf_model, req=hf_req
     )
-    cas.put_file(jenca_key, src_mp4, ext="mp4", metadata={"provider": "jenca"})
+    cas.put_file(hf_key, src_mp4, ext="mp4", metadata={"provider": "higgsfield"})
 
     # Also store verified legacy v1 clip for blender_local fallback on beat 2
     overflow_req = VideoGenRequest(prompt="overflow beat", mode="t2v", duration_sec=5.0)
@@ -2487,22 +2379,26 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
         metadata=build_video_cas_input_fingerprint(overflow_req),
     )
 
-    policy_jenca_default = cat.routing_policy.model_copy(
-        update={"default_cloud_provider": "jenca", "max_ai_beats_per_project": 0}
+    policy_hf_default = cat.routing_policy.model_copy(
+        update={
+            "default_cloud_provider": "higgsfield",
+            "max_ai_beats_per_project": 0,
+            "enable_dynamic_cost_routing": False,
+        }
     )
     routed = route_manifest_beats(
         [
-            BeatRoutingCandidate(beat_id="b_cached_jenca", request=jenca_req),
+            BeatRoutingCandidate(beat_id="b_cached_hf", request=hf_req),
             BeatRoutingCandidate(
                 beat_id="b_overflow", request=overflow_req, requested_provider="fal"
             ),
         ],
-        policy=policy_jenca_default,
+        policy=policy_hf_default,
         providers=cat.providers,
         cas=cas,
     )
-    # Cached Jenca clip is reused at 0 credits even with allow_unverified_contract=False!
-    assert routed[0].assigned_provider == "jenca"
+    # Cached Higgsfield clip is reused at 0 credits even with max_ai_beats_per_project=0!
+    assert routed[0].assigned_provider == "higgsfield"
     assert routed[0].cas_hit is True
     assert routed[0].consumes_ai_quota is False
     # Quota-overflow fallback beat finds & migrates verified v1 blender_local CAS clip!
@@ -2526,7 +2422,7 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
     # 5s + first_frame passes Kling duration & image checks -> ONLY pricing row's mode fails!
     assert (
         _is_implicit_provider_eligible(
-            fal_cfg, "/fal-ai/kling-video/v2.1/standard/image-to-video", req_5s_t2v_with_img
+            fal_cfg, "/fal-ai/kling-video/v2.5-turbo/standard/image-to-video", req_5s_t2v_with_img
         )
         is False
     )
@@ -2535,27 +2431,27 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
         _is_implicit_provider_eligible(fal_cfg, "org/model?variant=x", req_audio_false) is False
     )
 
-    # Round 3 Inline #10: Fal estimate_l2 prices leading-slash master model identically ($1.40)
+    # Round 3 Inline #10: Fal estimate_l2 prices leading-slash model identically ($0.35)
     fal_est_provider = FalVideoProvider(fal_cfg, cfg)
     est_plain = await fal_est_provider.estimate_l2(
         VideoGenRequest(
-            prompt="master rate check",
+            prompt="pro rate check",
             mode="t2v",
-            model_id="fal-ai/kling-video/v2.1/master/text-to-video",
+            model_id="fal-ai/kling-video/v2.6/pro/text-to-video",
             duration_sec=5.0,
         ),
         live_estimate=False,
     )
     est_slash = await fal_est_provider.estimate_l2(
         VideoGenRequest(
-            prompt="master rate check",
+            prompt="pro rate check",
             mode="t2v",
-            model_id="/fal-ai/kling-video/v2.1/master/text-to-video",
+            model_id="/fal-ai/kling-video/v2.6/pro/text-to-video",
             duration_sec=5.0,
         ),
         live_estimate=False,
     )
-    assert est_slash.estimated_usd == est_plain.estimated_usd == Decimal("1.400000")
+    assert est_slash.estimated_usd == est_plain.estimated_usd == Decimal("0.350000")
     assert est_slash.estimated_credits == est_plain.estimated_credits
 
     # 5. Additional #5 & Round 3: Fal prepare_submission works with queue-only base_url_allowlist
@@ -2567,58 +2463,13 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
     )
     fal_q = FalVideoProvider(fal_queue_only_cfg, cfg)
     with pytest.raises(SecurityViolationError, match="base_url_allowlist"):
-        fal_q._api_base()
+        fal_q._base_url()
     prepped_fal = await fal_q.prepare_submission(
         VideoGenRequest(prompt="queue only", mode="t2v", duration_sec=5.0)
     )
     assert prepped_fal.prompt == "queue only"
 
-    # 6. Additional #8: Jenca submit_job ignores stale _prepared_context after conditioning mutation
-    img_a = tmp_path / "img_a.png"
-    img_b = tmp_path / "img_b.png"
-    img_a.write_bytes(b"\x89PNG\r\n\x1a\nAAAA")
-    img_b.write_bytes(b"\x89PNG\r\n\x1a\nBBBB")
-    jenca_uploads: list[str] = []
-    submitted_payloads: list[dict[str, Any]] = []
-
-    def _jenca_handler(request: httpx.Request) -> httpx.Response:
-        if request.url.path.endswith("/v1/media/upload"):
-            body_text = request.content.decode("latin1")
-            tag = "img_b" if "BBBB" in body_text else "img_a"
-            jenca_uploads.append(tag)
-            return httpx.Response(200, json={"url": f"https://cdn.jenca.ai/{tag}.png"})
-        if request.url.path.endswith("/v1/jobs"):
-            submitted_payloads.append(json.loads(request.content.decode("utf-8")))
-            return httpx.Response(201, json={"job_id": "jc-r2-1"})
-        return httpx.Response(404)
-
-    jenca_cfg = cat.providers["jenca"].model_copy(
-        update={"extra": {**cat.providers["jenca"].extra, "allow_unverified_contract": True}}
-    )
-    c_jenca = httpx.AsyncClient(transport=httpx.MockTransport(_jenca_handler))
-    try:
-        jenca_p = JencaVideoProvider(jenca_cfg, cfg, http_client=c_jenca)
-        j_req = VideoGenRequest(
-            prompt="mutated cond",
-            mode="i2v",
-            duration_sec=5.0,
-            conditioning=[
-                ConditioningInput(role="first_frame", ref=str(img_a), mime_type="image/png")
-            ],
-        )
-        prepared_j = await jenca_p.prepare_submission(j_req)
-        assert jenca_uploads == ["img_a"]
-        # Mutate conditioning AFTER prepare_submission -> submit_job MUST re-upload img_b!
-        prepared_j.conditioning = [
-            ConditioningInput(role="first_frame", ref=str(img_b), mime_type="image/png")
-        ]
-        await jenca_p.submit_job(prepared_j)
-        assert jenca_uploads == ["img_a", "img_b"]
-        assert submitted_payloads[-1]["image_refs"] == ["https://cdn.jenca.ai/img_b.png"]
-    finally:
-        await c_jenca.aclose()
-
-    # 7. Arch-R2-#2 & Round 3: event-driven download-slot heartbeat + Arch-R3-#4 no double release
+    # 6. Arch-R2-#2 & Round 3: event-driven download-slot heartbeat + Arch-R3-#4 no double release
     sem = asyncio.Semaphore(1)
     await sem.acquire()
     hb_ticks = [0]
@@ -2743,7 +2594,7 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
     assert guard_target.read_bytes() == b"original-untouched"
 
     # 8. Inline #13 & Arch-R2-#1 + Arch-R2-#3: sidecar-free v1 staged clip blocks regeneration;
-    #    lost reservation before prepare_submission blocks Jenca local upload inside bulkheads.jobs
+    #    lost reservation before prepare_submission blocks pre-dispatch prep inside bulkheads.jobs
     container = build_container(cfg)
     try:
         out_staged = tmp_path / "out_v1_staged"
@@ -2758,9 +2609,9 @@ async def test_round2_videogen_guard_cas_router_providers_and_plate_bridge_harde
             height=1920,
             fps=30,
         )
-        fal_model = (
-            cat.providers["fal"].default_model
-            or "fal-ai/kling-video/v2.1/standard/text-to-video"
+        fal_model = str(
+            cat.providers["fal"].extra.get("t2v_default_model")
+            or "fal-ai/kling-video/v2.6/pro/text-to-video"
         )
         v1_staged_key, _ = compute_legacy_video_cas_key_v1(
             provider="fal", model_id=fal_model, req=shot_req

@@ -142,7 +142,7 @@ def test_plate_mux_ffmpeg_args_safe_ffprobe_anchors_and_wrapper_exports(tmp_path
         width=1080,
         height=1920,
         n_frames=3,
-        telemetry_defaults={"provider_id": "jenca"},
+        telemetry_defaults={"provider_id": "wavespeed"},
     )
     anc = json.loads(anc_path.read_text(encoding="utf-8"))
     assert "anchors" not in anc
@@ -152,7 +152,7 @@ def test_plate_mux_ffmpeg_args_safe_ffprobe_anchors_and_wrapper_exports(tmp_path
     assert len(anc["frames"]) == 3
     assert anc["frames"][0]["frame"] == 1
     assert anc["frames"][0]["anchors"] == []
-    assert anc["frames"][0]["telemetry"]["provider_id"] == "jenca"
+    assert anc["frames"][0]["telemetry"]["provider_id"] == "wavespeed"
 
     # validate_shot_manifest preserves PR #36 fields and blocks traversal
     manifest = validate_shot_manifest(
@@ -273,7 +273,7 @@ def test_video_providers_router_auth_rate_limit_manifest_and_plugin_patch_guard(
         assert (
             auth_client.post(
                 "/api/v1/video-providers/probe",
-                json={"provider_id": "jenca", "level": "L0"},
+                json={"provider_id": "wavespeed", "level": "L0"},
             ).status_code
             == 401
         )
@@ -291,7 +291,7 @@ def test_video_providers_router_auth_rate_limit_manifest_and_plugin_patch_guard(
             "api_key_env",
         ):
             patch_resp = client.patch(
-                "/api/v1/plugins/jenca",
+                "/api/v1/plugins/wavespeed",
                 json={"config_patch": {forbidden_key: "https://evil.example"}},
             )
             assert patch_resp.status_code == 422, f"Expected 422 for {forbidden_key}"
@@ -299,13 +299,14 @@ def test_video_providers_router_auth_rate_limit_manifest_and_plugin_patch_guard(
         cat_resp = client.get("/api/v1/video-providers/catalog")
         assert cat_resp.status_code == 200
         ids = {p["id"] for p in cat_resp.json()["providers"]}
-        assert {"blender_local", "jenca"}.issubset(ids)
+        assert {"blender_local", "wavespeed", "fal"}.issubset(ids)
+        assert "jenca" not in ids
 
         # L0 / L1 / L2 probes spend 0 credits and perform 0 outbound network
         for lvl in ("L0", "L1", "L2"):
             pr = client.post(
                 "/api/v1/video-providers/probe",
-                json={"provider_id": "jenca", "level": lvl},
+                json={"provider_id": "wavespeed", "level": lvl},
             )
             assert pr.status_code == 200
             assert pr.json()["credits_spent"] == 0
@@ -321,14 +322,14 @@ def test_video_providers_router_auth_rate_limit_manifest_and_plugin_patch_guard(
 
         # Quote miss -> rate card; populate CAS -> quote hit 0 credits!
         q_payload = {
-            "provider_id": "jenca",
+            "provider_id": "wavespeed",
             "request": {"prompt": "cutaway gearbox", "mode": "t2v", "duration_sec": 5.0},
         }
         q1 = client.post("/api/v1/video-providers/quote", json=q_payload)
         assert q1.status_code == 200
         q1_data = q1.json()
         assert q1_data["cas_hit"] is False
-        assert q1_data["estimate"]["estimated_credits"] == 2100
+        assert q1_data["estimate"]["estimated_credits"] == 667
 
         tmp_mp4 = tmp_path / "cached.mp4"
         tmp_mp4.write_bytes(valid_mp4_bytes())
@@ -354,7 +355,7 @@ def test_video_providers_router_auth_rate_limit_manifest_and_plugin_patch_guard(
                     },
                     {
                         "beat_id": "b2",
-                        "provider_id": "jenca",
+                        "provider_id": "wavespeed",
                         "request": {
                             "prompt": "cutaway gearbox",
                             "mode": "t2v",
@@ -378,7 +379,7 @@ def test_video_providers_router_auth_rate_limit_manifest_and_plugin_patch_guard(
                 "beats": [
                     {
                         "beat_id": "b1",
-                        "provider_id": "jenca",
+                        "provider_id": "wavespeed",
                         "request": {"prompt": "uncached scene", "mode": "t2v", "duration_sec": 5.0},
                     }
                 ],
@@ -393,13 +394,13 @@ def test_video_providers_router_auth_rate_limit_manifest_and_plugin_patch_guard(
         assert (
             client.post(
                 "/api/v1/video-providers/probe",
-                json={"provider_id": "jenca", "level": "L0"},
+                json={"provider_id": "wavespeed", "level": "L0"},
             ).status_code
             == 200
         )
         rl_probe = client.post(
             "/api/v1/video-providers/probe",
-            json={"provider_id": "jenca", "level": "L0"},
+            json={"provider_id": "wavespeed", "level": "L0"},
         )
         assert rl_probe.status_code == 429
         assert int(rl_probe.headers["Retry-After"]) >= 1
@@ -428,8 +429,8 @@ def test_goal1_coderabbit_round3_regressions(
     res_id = ledger.reserve_with_intent(
         "proj-r3-unk",
         "b" * 64,
-        "jenca",
-        "jenca-v1-fast",
+        "wavespeed",
+        "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast",
         2000,
     )
     ledger.mark_unknown_outcome(res_id, reason="maintenance_stale")
@@ -453,11 +454,11 @@ def test_goal1_coderabbit_round3_regressions(
     src = tmp_path / "r3_clip.mp4"
     src.write_bytes(valid_mp4_bytes())
     k1, _ = compute_video_cas_key(
-        provider="jenca",
+        provider="wavespeed",
         model_id="m1",
         req=VideoGenRequest(prompt="r3 cas bytes test", mode="t2v", duration_sec=2.0),
     )
-    stored_a = cas_a.put_file(k1, src, metadata={"provider": "jenca"})
+    stored_a = cas_a.put_file(k1, src, metadata={"provider": "wavespeed"})
     assert cas_a.lookup(k1) == stored_a
     meta_path = cas_a.meta_path(k1)
     for bad_bytes in ([], "not-an-int", True, -1, 999999):
@@ -468,16 +469,16 @@ def test_goal1_coderabbit_round3_regressions(
         )
         assert cas_a.lookup(k1) is None
     # put_file() repairs the corrupt sidecar cleanly
-    repaired = cas_a.put_file(k1, src, metadata={"provider": "jenca"})
+    repaired = cas_a.put_file(k1, src, metadata={"provider": "wavespeed"})
     assert cas_a.lookup(k1) == repaired
 
     # 3. CAS put_file(): unique blob path per attempt keeps Writer A intact on Writer B failure
     k2, _ = compute_video_cas_key(
-        provider="jenca",
+        provider="wavespeed",
         model_id="m1",
         req=VideoGenRequest(prompt="r3 concurrent writers", mode="t2v", duration_sec=2.0),
     )
-    published_a = cas_a.put_file(k2, src, metadata={"provider": "jenca"})
+    published_a = cas_a.put_file(k2, src, metadata={"provider": "wavespeed"})
     assert published_a.is_file()
     real_replace = os.replace
     real_lookup = cas_b.lookup
@@ -491,7 +492,7 @@ def test_goal1_coderabbit_round3_regressions(
     monkeypatch.setattr(os, "replace", _fail_meta_replace)
     try:
         with pytest.raises(OSError, match="simulated Writer B"):
-            cas_b.put_file(k2, src, metadata={"provider": "jenca"})
+            cas_b.put_file(k2, src, metadata={"provider": "wavespeed"})
     finally:
         monkeypatch.setattr(os, "replace", real_replace)
         monkeypatch.setattr(cas_b, "lookup", real_lookup)
@@ -620,3 +621,749 @@ def test_goal1_coderabbit_round3_regressions(
         )
         assert ok_hash_only.status_code == 200, ok_hash_only.text
         assert ok_hash_only.json()["cas_hit"] is True
+
+
+def test_v7_wave4_quote_manifest_batches_cas_lookups_in_single_to_thread_and_dedups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify /quote-manifest batches all N CAS lookups into ONE asyncio.to_thread call."""
+    from persiancraft.api.routers import video_providers as vp_mod
+
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-batch-key-0000")
+    cfg = isolated_settings(tmp_path / "batch_api")
+    app = create_app(cfg)
+
+    to_thread_calls: list[str] = []
+    real_to_thread = vp_mod.asyncio.to_thread
+
+    async def _spy_to_thread(func, /, *args, **kwargs):
+        to_thread_calls.append(getattr(func, "__name__", str(func)))
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(vp_mod.asyncio, "to_thread", _spy_to_thread)
+
+    with TestClient(app) as client:
+        # Pre-seed CAS for beat b_cached
+        cached_req = VideoGenRequest(prompt="already cached turbine", mode="t2v", duration_sec=5.0)
+        ws_adapter = app.state.container.registry.get("wavespeed")
+        ws_model = ws_adapter._resolve_model_id(cached_req)
+        cached_key, _ = compute_video_cas_key(
+            provider="wavespeed", model_id=ws_model, req=cached_req
+        )
+        mp4 = tmp_path / "cached_batch.mp4"
+        mp4.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(cached_key, mp4)
+
+        beats = [
+            {
+                "beat_id": "b1_primary",
+                "provider_id": "wavespeed",
+                "is_hook": True,
+                "request": {
+                    "prompt": "shared jet engine cutaway",
+                    "mode": "t2v",
+                    "duration_sec": 5.0,
+                },
+            },
+            {
+                "beat_id": "b2_dup",
+                "provider_id": "wavespeed",
+                "request": {
+                    "prompt": "shared jet engine cutaway",
+                    "mode": "t2v",
+                    "duration_sec": 5.0,
+                },
+            },
+            {
+                "beat_id": "b3_cached",
+                "provider_id": "wavespeed",
+                "request": {"prompt": "already cached turbine", "mode": "t2v", "duration_sec": 5.0},
+            },
+            {
+                "beat_id": "b4_unique",
+                "provider_id": "wavespeed",
+                "scene_role": "hero",
+                "request": {"prompt": "unique stator blades", "mode": "t2v", "duration_sec": 5.0},
+            },
+            {
+                "beat_id": "b5_local",
+                "provider_id": "blender_local",
+                "request": {"prompt": "local blender pass", "mode": "t2v", "duration_sec": 5.0},
+            },
+            {
+                "beat_id": "b6_extra",
+                "provider_id": "wavespeed",
+                "request": {
+                    "prompt": "extra afterburner flame",
+                    "mode": "t2v",
+                    "duration_sec": 5.0,
+                },
+            },
+        ]
+        resp = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-batch-cas",
+                "audio_credits": 100,
+                "apply_routing_policy": True,
+                "beats": beats,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+
+        # Exactly ONE to_thread hop for all 6 per-beat CAS lookups (NOT 6 hops!)
+        assert to_thread_calls.count("lookup") == 1, to_thread_calls
+        assert "route_manifest_beats" in to_thread_calls
+
+        by_id = {b["beat_id"]: b for b in data["beats"]}
+        assert by_id["b3_cached"]["cas_hit"] is True
+        assert by_id["b3_cached"]["estimated_credits"] == 0
+        # Duplicate beat b2_dup was deduplicated and NOT double-charged!
+        assert by_id["b1_primary"]["estimated_credits"] == 667
+        assert by_id["b2_dup"]["deduplicated_of_beat_id"] == "b1_primary"
+        assert by_id["b2_dup"]["estimated_credits"] == 0
+        # 3 unique uncached paid beats (b1_primary, b4_unique, b6_extra) * 667 = 2001 credits
+        assert data["video_credits"] == 667 * 3
+        assert data["total_credits"] == 100 + 667 * 3
+
+
+def test_v7_wave4_m2_quote_manifest_passes_adapters_for_circuit_breaker_and_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M2: POST /quote-manifest passes adapters= so open breakers & unconfigured are excluded."""
+    # 1. With wavespeed + fal configured, tripping wavespeed circuit breaker routes 'auto' to fal
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-m2-key-0000")
+    monkeypatch.setenv("FAL_KEY", "fal-m2-id:fal-m2-secret")
+    monkeypatch.delenv("HIGGSFIELD_API_KEY", raising=False)
+    monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
+    app = create_app(isolated_settings(tmp_path / "m2_open_cb"))
+    with TestClient(app) as client:
+        ws = app.state.container.registry.get("wavespeed")
+        for _ in range(10):
+            ws.circuit_breaker.record_failure()
+        assert ws.circuit_breaker.state == "open"
+
+        resp = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-m2-cb",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_auto_1",
+                        "provider_id": "auto",
+                        "is_hook": True,
+                        "request": {
+                            "prompt": "3D cutaway turbine",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                        },
+                    }
+                ],
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        beat = resp.json()["beats"][0]
+        assert beat["provider_id"] == "fal"
+
+    # 2. With NO cloud providers configured, 'auto' routes to blender_local identically to bridge
+    monkeypatch.delenv("WAVESPEED_API_KEY", raising=False)
+    monkeypatch.delenv("FAL_KEY", raising=False)
+    app_unconf = create_app(isolated_settings(tmp_path / "m2_unconf"))
+    with TestClient(app_unconf) as client_u:
+        resp_u = client_u.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-m2-unconf",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_auto_u",
+                        "provider_id": "auto",
+                        "request": {
+                            "prompt": "3D cutaway gearbox",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                        },
+                    }
+                ],
+            },
+        )
+        assert resp_u.status_code == 200, resp_u.text
+        beat_u = resp_u.json()["beats"][0]
+        assert beat_u["provider_id"] == "blender_local"
+        assert beat_u["routing_reason"] == "no_healthy_cloud_provider_routed_to_local"
+
+
+def test_v7_wave4_m7_runpod_hero_consistency_no_pending_keyframe_dns_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M7: RunPod + hero_consistency=True never fabricates keyframe.pending DNS lookups."""
+    from persiancraft.providers.video_gen.models import VideoGenRequest
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp-key-m7")
+    monkeypatch.setenv("FAL_KEY", "fal-key-m7")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-key-m7")
+
+    valid_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}
+    beats_payload = [
+        {
+            "beat_id": f"s{i}",
+            "provider_id": "auto",
+            "is_hook": i == 0,
+            "hero_consistency": True,
+            "request": {
+                "prompt": f"3D cutaway watch movement shot {i}",
+                "mode": "t2v",
+                "duration_sec": 5.0,
+                "provider_params": {"workflow": valid_wf},
+            },
+        }
+        for i in range(3)
+    ]
+
+    app = create_app(isolated_settings(tmp_path / "m7_runpod"))
+    with TestClient(app) as client:
+        rp_adapter = app.state.container.registry.get("runpod_comfy")
+        rp_adapter.manifest.enabled = True
+        rp_adapter.config.base_url = "https://api.runpod.ai/v2/ep_m7"
+        resp = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-m7-rp",
+                "apply_routing_policy": True,
+                "beats": beats_payload,
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert len(data["beats"]) == 3
+        for b in data["beats"]:
+            assert b["provider_id"] == "runpod_comfy"
+            assert b["keyframe_provider_id"] == "fal"
+
+        # Ensure Fal still strictly enforces image conditioning when has_pending_keyframe=False
+        fal_adapter = app.state.container.registry.get("fal")
+        req_no_img = VideoGenRequest(
+            prompt="test",
+            mode="i2v",
+            model_id="fal-ai/kling-video/v2.5-turbo/standard/image-to-video",
+            duration_sec=5.0,
+        )
+        with pytest.raises(ValueError, match="first_frame"):
+            fal_adapter.validate_request(req_no_img)
+        fal_adapter.validate_request(req_no_img, has_pending_keyframe=True)
+
+
+def test_pr47_fix_b_api_quote_routed_mode_wave3_v2_billed_dur_and_kf_recipe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR47-Fix-B: MAJOR #1 (routed mode w/ first_frame), #4 (Wave 3 v2), #6 (billed_dur), #8."""
+    from persiancraft.providers.video_gen.cas import (
+        compute_legacy_video_cas_key_v2,
+        compute_video_cas_key,
+    )
+    from persiancraft.providers.video_gen.models import VideoGenRequest
+
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-pr47b-key-0000")
+    monkeypatch.setenv("FAL_KEY", "fal-pr47b-id:fal-pr47b-secret")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf-pr47b-key-0000")
+    monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
+
+    app = create_app(isolated_settings(tmp_path / "pr47b_api"))
+    with TestClient(app) as client:
+        # MAJOR #1: auto T2V + hero_consistency=True + existing first_frame selects Wan 2.2 I2V
+        # and estimates in routed I2V mode with NO keyframe charge (HTTP 200, not 422!).
+        resp_m1 = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-m1-routed",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_with_frame",
+                        "provider_id": "auto",
+                        "hero_consistency": True,
+                        "request": {
+                            "prompt": "3D persian brass turbine",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                            "conditioning": [
+                                {
+                                    "role": "first_frame",
+                                    "ref": "https://cdn.example.com/start.png",
+                                    "mime_type": "image/png",
+                                }
+                            ],
+                        },
+                    },
+                    {
+                        "beat_id": "b_without_frame",
+                        "provider_id": "auto",
+                        "hero_consistency": True,
+                        "request": {
+                            "prompt": "3D persian brass turbine",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                        },
+                    },
+                ],
+            },
+        )
+        assert resp_m1.status_code == 200, resp_m1.text
+        by_id = {b["beat_id"]: b for b in resp_m1.json()["beats"]}
+        assert "i2v" in by_id["b_with_frame"]["model_id"]
+        assert "keyframe_provider_id" not in by_id["b_with_frame"]
+        assert "i2v" in by_id["b_without_frame"]["model_id"]
+        assert by_id["b_without_frame"]["keyframe_provider_id"] == "fal"
+
+        # MAJOR #4: Wave 3 v2 cached Higgsfield clip is discovered as a $0 CAS hit on /quote
+        hf_req = VideoGenRequest(
+            prompt="3D cutaway jet nozzle",
+            mode="t2v",
+            duration_sec=5.0,
+            width=1080,
+            height=1920,
+            fps=60,
+        )
+        hf_model = "higgsfield-dop-standard"
+        w3_key, _ = compute_legacy_video_cas_key_v2(
+            provider="higgsfield",
+            model_id=hf_model,
+            req=hf_req,
+        )
+        raw_mp4 = tmp_path / "hf_w3.mp4"
+        raw_mp4.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(
+            w3_key,
+            raw_mp4,
+            metadata={"provider": "higgsfield", "model_id": hf_model, "billing_mode": "paid_cloud"},
+        )
+        resp_w3 = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "higgsfield",
+                "request": hf_req.model_dump(mode="json"),
+            },
+        )
+        assert resp_w3.status_code == 200, resp_w3.text
+        assert resp_w3.json()["cas_hit"] is True
+        assert resp_w3.json()["estimate"]["estimated_credits"] == 0
+
+        # MAJOR #6 + R2 Minor #1 + R2 Review Minor:
+        # 1) Rate-card override using duration_buckets_sec=[4, 7] actually changes billed
+        #    duration (6.0s -> 7.0s) so this fails if billed_duration_sec is omitted from /quote!
+        ws_adapter = app.state.container.registry.get("wavespeed")
+        wan26_id = "alibaba/wan-2.6/image-to-video-flash"
+        orig_pricing = ws_adapter.config.pricing[wan26_id]
+        ws_adapter.config.pricing[wan26_id] = orig_pricing.model_copy(
+            update={"duration_buckets_sec": [4, 7], "max_duration_sec": 7.0}
+        )
+        try:
+            req_6s = VideoGenRequest(
+                prompt="wan26 override test",
+                mode="i2v",
+                model_id=wan26_id,
+                duration_sec=6.0,
+                conditioning=[
+                    {
+                        "role": "first_frame",
+                        "ref": "https://cdn.example.com/start_w26.png",
+                        "mime_type": "image/png",
+                    }
+                ],
+            )
+            k_7s, _ = compute_video_cas_key(
+                provider="wavespeed",
+                model_id=wan26_id,
+                req=req_6s,
+                billed_duration_sec=7.0,
+            )
+            mp4_7s = tmp_path / "wan26_7s.mp4"
+            mp4_7s.write_bytes(valid_mp4_bytes())
+            app.state.container.video_cas.put_file(k_7s, mp4_7s)
+            resp_6s_bucket = client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "wavespeed",
+                    "request": req_6s.model_dump(mode="json"),
+                },
+            )
+            assert resp_6s_bucket.status_code == 200, resp_6s_bucket.text
+            assert resp_6s_bucket.json()["cas_hit"] is True
+            assert resp_6s_bucket.json()["cas_key"] == k_7s
+            assert resp_6s_bucket.json()["estimate"]["estimated_credits"] == 0
+        finally:
+            ws_adapter.config.pricing[wan26_id] = orig_pricing
+
+        # 2) Separate invalid-duration check (R2 Minor #1): max_duration_sec=6.5 with cached 6.0s
+        #    clip MUST reject BOTH 6.0004s (rounds to 7s > 6.5s) AND 7.0s with HTTP 422 BEFORE
+        #    checking CAS, while valid 6.0s still hits the 6.0s cached clip!
+        ws_adapter.config.pricing[wan26_id] = orig_pricing.model_copy(
+            update={"max_duration_sec": 6.5}
+        )
+        try:
+            req_6s_cont = VideoGenRequest(
+                prompt="wan26 fractional invalid test",
+                mode="i2v",
+                model_id=wan26_id,
+                duration_sec=6.0,
+                conditioning=[
+                    {
+                        "role": "first_frame",
+                        "ref": "https://cdn.example.com/start_w26_cont.png",
+                        "mime_type": "image/png",
+                    }
+                ],
+            )
+            k_6s, _ = compute_video_cas_key(
+                provider="wavespeed",
+                model_id=wan26_id,
+                req=req_6s_cont,
+                billed_duration_sec=6.0,
+            )
+            mp4_6s = tmp_path / "wan26_6s.mp4"
+            mp4_6s.write_bytes(valid_mp4_bytes())
+            app.state.container.video_cas.put_file(k_6s, mp4_6s)
+            # 6.0004s rounds to 7s (> 6.5s max) -> MUST 422 (NOT free 6.0s CAS hit!)
+            resp_60004 = client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "wavespeed",
+                    "request": req_6s_cont.model_copy(update={"duration_sec": 6.0004}).model_dump(
+                        mode="json"
+                    ),
+                },
+            )
+            assert resp_60004.status_code == 422, resp_60004.text
+            # 7.0s also exceeds max_duration_sec=6.5 -> MUST 422
+            resp_7s = client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "wavespeed",
+                    "request": req_6s_cont.model_copy(update={"duration_sec": 7.0}).model_dump(
+                        mode="json"
+                    ),
+                },
+            )
+            assert resp_7s.status_code == 422, resp_7s.text
+            # Valid 6.0s hits the cached key cleanly at 0 credits!
+            resp_6s = client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "wavespeed",
+                    "request": req_6s_cont.model_dump(mode="json"),
+                },
+            )
+            assert resp_6s.status_code == 200, resp_6s.text
+            assert resp_6s.json()["cas_hit"] is True
+            assert resp_6s.json()["cas_key"] == k_6s
+        finally:
+            ws_adapter.config.pricing[wan26_id] = orig_pricing
+
+        # R2 MAJOR #11: A 4.0s Wave 3 Higgsfield clip MUST NOT migrate to or satisfy a 5.0s
+        # billed-duration key on /quote (nor pollute the 5.0s key for a later 5.0s request).
+        hf_4s_req = VideoGenRequest(
+            prompt="higgsfield 4s wave3 mismatch guard",
+            mode="t2v",
+            duration_sec=4.0,
+            width=1080,
+            height=1920,
+            fps=60,
+        )
+        w3_4s_key, _ = compute_legacy_video_cas_key_v2(
+            provider="higgsfield",
+            model_id=hf_model,
+            req=hf_4s_req,
+        )
+        mp4_4s = tmp_path / "hf_w3_4s.mp4"
+        mp4_4s.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(
+            w3_4s_key,
+            mp4_4s,
+            metadata={"provider": "higgsfield", "model_id": hf_model, "billing_mode": "paid_cloud"},
+        )
+        resp_4s_q = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "higgsfield",
+                "request": hf_4s_req.model_dump(mode="json"),
+            },
+        )
+        assert resp_4s_q.status_code == 200, resp_4s_q.text
+        assert resp_4s_q.json()["cas_hit"] is False
+        resp_5s_after = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "higgsfield",
+                "request": hf_4s_req.model_copy(update={"duration_sec": 5.0}).model_dump(
+                    mode="json"
+                ),
+            },
+        )
+        assert resp_5s_after.status_code == 200, resp_5s_after.text
+        assert resp_5s_after.json()["cas_hit"] is False
+
+        # MAJOR #8: Fal-keyframe cached clip MUST NOT hit when Fal is unavailable and router
+        # switches keyframe provider to WaveSpeed!
+        kf_beat_req = VideoGenRequest(
+            prompt="3D keyframe recipe isolation",
+            mode="t2v",
+            duration_sec=5.0,
+        )
+        i2v_model = "wavespeed-ai/wan-2.2/i2v-720p-ultra-fast"
+        fal_kf_key, _ = compute_video_cas_key(
+            provider="wavespeed",
+            model_id=i2v_model,
+            req=kf_beat_req.model_copy(update={"mode": "i2v"}),
+            billed_duration_sec=5.0,
+            keyframe_provider="fal",
+            keyframe_model="fal-ai/flux/schnell",
+        )
+        mp4_kf = tmp_path / "kf_fal.mp4"
+        mp4_kf.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(fal_kf_key, mp4_kf)
+
+        # While Fal is healthy, quote-manifest hits the Fal-keyframe CAS entry!
+        resp_kf_hit = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-m8-hit",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_kf",
+                        "provider_id": "auto",
+                        "hero_consistency": True,
+                        "request": kf_beat_req.model_dump(mode="json"),
+                    }
+                ],
+            },
+        )
+        assert resp_kf_hit.status_code == 200, resp_kf_hit.text
+        assert resp_kf_hit.json()["beats"][0]["cas_hit"] is True
+        assert resp_kf_hit.json()["beats"][0]["cas_key"] == fal_kf_key
+
+        # Open Fal circuit breaker and check keyframe recipe key differs for WaveSpeed keyframe!
+        ws_kf_key, _ = compute_video_cas_key(
+            provider="wavespeed",
+            model_id=i2v_model,
+            req=kf_beat_req.model_copy(update={"mode": "i2v"}),
+            billed_duration_sec=5.0,
+            keyframe_provider="wavespeed",
+            keyframe_model="wavespeed-ai/flux-schnell",
+        )
+        assert ws_kf_key != fal_kf_key
+
+        # R2 MAJOR #12: Verified legacy v1 clip MUST NOT migrate into a generated-keyframe route
+        # on /quote-manifest (current-key-only rule applies to both v1 and v2 legacy keys).
+        from persiancraft.providers.video_gen.cas import (
+            build_video_cas_input_fingerprint,
+            compute_legacy_video_cas_key_v1,
+        )
+
+        kf_v1_req = VideoGenRequest(
+            prompt="legacy v1 must not satisfy fal keyframe route",
+            mode="t2v",
+            duration_sec=5.0,
+        )
+        kf_v1_i2v_req = kf_v1_req.model_copy(update={"mode": "i2v"})
+        v1_blind_key, _ = compute_legacy_video_cas_key_v1(
+            provider="wavespeed",
+            model_id=i2v_model,
+            req=kf_v1_i2v_req,
+        )
+        mp4_v1_blind = tmp_path / "v1_blind_i2v.mp4"
+        mp4_v1_blind.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(
+            v1_blind_key,
+            mp4_v1_blind,
+            metadata={
+                "provider": "wavespeed",
+                "model_id": i2v_model,
+                "billing_mode": "paid_cloud",
+                **build_video_cas_input_fingerprint(kf_v1_i2v_req),
+            },
+        )
+        resp_kf_v1 = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-r2-m12-quote",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_kf_v1",
+                        "provider_id": "auto",
+                        "hero_consistency": True,
+                        "request": kf_v1_req.model_dump(mode="json"),
+                    }
+                ],
+            },
+        )
+        assert resp_kf_v1.status_code == 200, resp_kf_v1.text
+        beat_kf_v1 = resp_kf_v1.json()["beats"][0]
+        assert beat_kf_v1["keyframe_provider_id"] == "fal"
+        assert beat_kf_v1["cas_hit"] is False
+        assert beat_kf_v1["estimated_credits"] > 0
+
+        # R3 Minor #1: /quote-manifest with apply_routing_policy=True MUST validate explicit
+        # paid provider durations BEFORE accepting a routed cache hit (6.0004s -> 422 even when
+        # 6.0s clip is cached, while valid 6.0s hits and auto falls back to free_local!).
+        ws_adapter_r3 = app.state.container.registry.get("wavespeed")
+        orig_w26_r3 = ws_adapter_r3.config.pricing[wan26_id]
+        ws_adapter_r3.config.pricing[wan26_id] = orig_w26_r3.model_copy(
+            update={"max_duration_sec": 6.5}
+        )
+        try:
+            req_r3_6s = VideoGenRequest(
+                prompt="r3 minor1 quote-manifest invalid paid duration",
+                mode="i2v",
+                model_id=wan26_id,
+                duration_sec=6.0,
+                conditioning=[
+                    {
+                        "role": "first_frame",
+                        "ref": "https://cdn.example.com/start_r3_m1.png",
+                        "mime_type": "image/png",
+                    }
+                ],
+            )
+            k_r3_6s, _ = compute_video_cas_key(
+                provider="wavespeed",
+                model_id=wan26_id,
+                req=req_r3_6s,
+                billed_duration_sec=6.0,
+            )
+            mp4_r3_6s = tmp_path / "r3_m1_6s.mp4"
+            mp4_r3_6s.write_bytes(valid_mp4_bytes())
+            app.state.container.video_cas.put_file(k_r3_6s, mp4_r3_6s)
+
+            # 6.0004s rounds to 7s (> 6.5s) -> MUST return HTTP 422 even with 6.0s clip cached!
+            resp_r3_bad = client.post(
+                "/api/v1/video-providers/quote-manifest",
+                json={
+                    "project_id": "proj-r3-m1-bad",
+                    "apply_routing_policy": True,
+                    "beats": [
+                        {
+                            "beat_id": "b_bad_dur",
+                            "provider_id": "wavespeed",
+                            "request": req_r3_6s.model_copy(
+                                update={"duration_sec": 6.0004}
+                            ).model_dump(mode="json"),
+                        }
+                    ],
+                },
+            )
+            assert resp_r3_bad.status_code == 422, resp_r3_bad.text
+
+            # Valid 6.0s STILL hits cached 6.0s clip at 0 credits!
+            resp_r3_good = client.post(
+                "/api/v1/video-providers/quote-manifest",
+                json={
+                    "project_id": "proj-r3-m1-good",
+                    "apply_routing_policy": True,
+                    "beats": [
+                        {
+                            "beat_id": "b_good_dur",
+                            "provider_id": "wavespeed",
+                            "request": req_r3_6s.model_dump(mode="json"),
+                        }
+                    ],
+                },
+            )
+            assert resp_r3_good.status_code == 200, resp_r3_good.text
+            assert resp_r3_good.json()["beats"][0]["cas_hit"] is True
+            assert resp_r3_good.json()["beats"][0]["estimated_credits"] == 0
+
+            # Free-local fallback for explicit blender_local with 6.0004s still succeeds!
+            resp_r3_local = client.post(
+                "/api/v1/video-providers/quote-manifest",
+                json={
+                    "project_id": "proj-r3-m1-local",
+                    "apply_routing_policy": True,
+                    "beats": [
+                        {
+                            "beat_id": "b_local_dur",
+                            "provider_id": "blender_local",
+                            "request": req_r3_6s.model_copy(
+                                update={"duration_sec": 6.0004, "model_id": None}
+                            ).model_dump(mode="json"),
+                        }
+                    ],
+                },
+            )
+            assert resp_r3_local.status_code == 200, resp_r3_local.text
+            assert resp_r3_local.json()["beats"][0]["billing_mode"] == "free_local"
+        finally:
+            ws_adapter_r3.config.pricing[wan26_id] = orig_w26_r3
+
+        # R3 MAJOR #11 (API side): Wave 3 Wan 2.2 T2V clip with omitted seed returns
+        # legacy_v2_hit (cas_hit=True, estimated_credits=0, cas_key=w3_key, effective_seed=w3_seed)
+        # on BOTH /quote and /quote-manifest without writing under Wave 4 key!
+        t2v_mid = "wavespeed-ai/wan-2.2/t2v-720p-ultra-fast"
+        req_w3_api = VideoGenRequest(
+            prompt="r3 major11 api quote legacy v2 seed safety",
+            mode="t2v",
+            model_id=t2v_mid,
+            duration_sec=5.0,
+            width=360,
+            height=640,
+            fps=30,
+        )
+        w3_api_key, w3_api_seed = compute_legacy_video_cas_key_v2(
+            provider="wavespeed", model_id=t2v_mid, req=req_w3_api
+        )
+        w4_api_key, w4_api_seed = compute_video_cas_key(
+            provider="wavespeed", model_id=t2v_mid, req=req_w3_api, billed_duration_sec=5.0
+        )
+        assert w3_api_seed != w4_api_seed
+        mp4_w3_api = tmp_path / "r3_m11_api.mp4"
+        mp4_w3_api.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(
+            w3_api_key,
+            mp4_w3_api,
+            metadata={
+                "cas_key_version": 2,
+                "provider": "wavespeed",
+                "model_id": t2v_mid,
+                "billing_mode": "paid_cloud",
+                "effective_seed": w3_api_seed,
+            },
+        )
+        resp_q_w3 = client.post(
+            "/api/v1/video-providers/quote",
+            json={"provider_id": "wavespeed", "request": req_w3_api.model_dump(mode="json")},
+        )
+        assert resp_q_w3.status_code == 200, resp_q_w3.text
+        q_w3_body = resp_q_w3.json()
+        assert q_w3_body["cas_hit"] is True
+        assert q_w3_body["cas_key"] == w3_api_key
+        assert q_w3_body["effective_seed"] == w3_api_seed
+        assert q_w3_body["estimate"]["estimated_credits"] == 0
+        assert app.state.container.video_cas.lookup(w4_api_key) is None
+
+        resp_qm_w3 = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-r3-m11-api",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_w3_api",
+                        "provider_id": "wavespeed",
+                        "request": req_w3_api.model_dump(mode="json"),
+                    }
+                ],
+            },
+        )
+        assert resp_qm_w3.status_code == 200, resp_qm_w3.text
+        qm_beat = resp_qm_w3.json()["beats"][0]
+        assert qm_beat["cas_hit"] is True
+        assert qm_beat["cas_key"] == w3_api_key
+        assert qm_beat["effective_seed"] == w3_api_seed
+        assert qm_beat["estimated_credits"] == 0
+        assert app.state.container.video_cas.lookup(w4_api_key) is None

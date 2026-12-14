@@ -73,7 +73,7 @@ async def test_higgsfield_adapter_l1_and_http_200_nsfw_detection(
         assert l1.ok is True and l1.auth_verified is True
 
         req = VideoGenRequest(prompt="kinetic cutaway", mode="t2v", duration_sec=5.0)
-        assert (await hf.estimate_l2(req)).estimated_usd == Decimal("0.400000")
+        assert (await hf.estimate_l2(req)).estimated_usd == Decimal("0.125000")
 
         sub = await hf.submit_job(req)
         poll_nsfw = await hf.poll_job(sub)
@@ -178,7 +178,7 @@ async def test_runpod_comfy_health_deadlines_and_exhaustive_batch_guard(
         poll = await rp.poll_job(sub)
         assert poll.status == "succeeded"
         assert poll.download_url == "https://cdn.runpod.net/out.mp4"
-        assert poll.actual_cost_usd == Decimal("0.060000")
+        assert poll.actual_cost_usd == Decimal("0.063000")
         assert await rp.cancel_job(sub) is True
     finally:
         await client.aclose()
@@ -321,14 +321,14 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
     # Router preserves provider default_model when it supports mode (not first pricing key)
     from persiancraft.providers.video_gen.models import VideoProviderModelPricing
 
-    jenca_two = cat.providers["jenca"].model_copy(
+    hf_two = cat.providers["higgsfield"].model_copy(
         update={
-            "default_model": "jenca-v2-new",
+            "default_model": "hf-v2-new",
             "pricing": {
-                "jenca-v1-old": VideoProviderModelPricing(
+                "hf-v1-old": VideoProviderModelPricing(
                     usd_per_second=Decimal("0.04"), supported_modes=["t2v"]
                 ),
-                "jenca-v2-new": VideoProviderModelPricing(
+                "hf-v2-new": VideoProviderModelPricing(
                     usd_per_second=Decimal("0.06"), supported_modes=["t2v"]
                 ),
             },
@@ -339,13 +339,13 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
             BeatRoutingCandidate(
                 beat_id="b_def",
                 request=VideoGenRequest(prompt="default model test", mode="t2v", duration_sec=5.0),
-                requested_provider="jenca",
+                requested_provider="higgsfield",
             )
         ],
         policy=cat.routing_policy,
-        providers={**cat.providers, "jenca": jenca_two},
+        providers={**cat.providers, "higgsfield": hf_two},
     )
-    assert decs_m[0].model_id == "jenca-v2-new"
+    assert decs_m[0].model_id == "hf-v2-new"
 
     # RunPod quote-manifest derives distinct CAS keys from distinct ComfyUI workflow graphs
     app_wf = create_app(isolated_settings(tmp_path / "wf_hash"))
@@ -395,3 +395,411 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
         assert r_wf.status_code == 200
         beats_wf = r_wf.json()["beats"]
         assert beats_wf[0]["cas_key"] != beats_wf[1]["cas_key"]
+
+
+@pytest.mark.asyncio
+async def test_pr47_fix_a_runpod_gpu_cost_cap_and_quantize_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR #13 + Minor 477: RunPod GPU-time cost bounds block 100-cr cap; 1e30 keeps clip."""
+    from persiancraft.core.container import build_container
+    from persiancraft.core.ledger import QuotaCapExceededError
+    from persiancraft.providers.video_gen.models import SubmittedJob
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "test-rp-gpu-cap-00000000")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-gpu-cap-00000000")
+    cfg = isolated_settings(
+        tmp_path / "rp_cap",
+        video_max_credits_per_job=100,
+        video_daily_credit_cap=10000,
+    )
+    cat = load_video_providers_catalog(cfg)
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/comfyui"}
+    )
+    valid_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}
+
+    # 1. RunPod estimate_l2 uses GPU execution time (conservative reservation bound >= 600s)
+    rp = RunpodComfyVideoProvider(rp_cfg, cfg)
+    req_5s = VideoGenRequest(
+        prompt="gpu time bound",
+        mode="t2v",
+        duration_sec=5.0,
+        provider_params={"workflow": valid_wf},
+    )
+    est_5s = await rp.estimate_l2(req_5s)
+    assert est_5s.details["billing_unit"] == "gpu_seconds"
+    assert Decimal(est_5s.details["estimated_gpu_seconds"]) == Decimal("120")
+    assert est_5s.details["estimated_ranking_usd"] == "0.063000"
+    assert est_5s.details["reservation_gpu_seconds"] == "600"
+    assert est_5s.estimated_usd == Decimal("0.315000")
+    assert est_5s.estimated_credits == 2100
+
+    # Custom execution_deadline_s=750 scales conservative reservation bound proportionally
+    est_750 = await rp.estimate_l2(
+        req_5s.model_copy(
+            update={"provider_params": {"workflow": valid_wf, "execution_deadline_s": 750}}
+        )
+    )
+    assert est_750.estimated_usd == Decimal("0.393750")
+    assert est_750.estimated_credits == 2625
+
+    # 100-credit cap MUST reject reserving the 5s RunPod job (blocks 420-credit settlement overrun!)
+    cont = build_container(cfg)
+    try:
+        with pytest.raises(QuotaCapExceededError, match="video_max_credits_per_job"):
+            cont.ledger.reserve_with_intent(
+                "proj-rp-100cap",
+                "d" * 64,
+                "runpod_comfy",
+                est_5s.model_id,
+                est_5s.estimated_credits,
+            )
+    finally:
+        await cont.aclose()
+
+    # 2. Router compares GPU-time estimate ($0.063 for 5s) against output-billed WaveSpeed ($0.10)
+    provs_rp = {**cat.providers, "runpod_comfy": rp_cfg}
+    warm_dec = route_manifest_beats(
+        [BeatRoutingCandidate(beat_id="b_rp", request=req_5s)],
+        policy=cat.routing_policy,
+        providers=provs_rp,
+        runpod_warm=True,
+    )
+    assert warm_dec[0].assigned_provider == "runpod_comfy"
+    assert warm_dec[0].estimated_usd == Decimal("0.063000")
+
+    # Slow GPU profile (50 GPU-s per video-s -> $0.13125 for 5s) loses to WaveSpeed ($0.10)
+    slow_rp_cfg = rp_cfg.model_copy(
+        update={
+            "extra": {
+                **rp_cfg.extra,
+                "estimated_gpu_seconds_per_video_sec": "50.0",
+            }
+        }
+    )
+    slow_dec = route_manifest_beats(
+        [BeatRoutingCandidate(beat_id="b_slow", request=req_5s)],
+        policy=cat.routing_policy,
+        providers={**cat.providers, "runpod_comfy": slow_rp_cfg},
+        runpod_warm=True,
+    )
+    assert slow_dec[0].assigned_provider == "wavespeed"
+    assert slow_dec[0].estimated_usd == Decimal("0.100000")
+
+    # Output-billed providers retain output-duration pricing unchanged
+    ws = WavespeedVideoProvider(cat.providers["wavespeed"], cfg)
+    ws_est = await ws.estimate_l2(VideoGenRequest(prompt="ws 5s", mode="t2v", duration_sec=5.0))
+    assert ws_est.estimated_usd == Decimal("0.100000")
+    assert "billing_unit" not in ws_est.details
+
+    # 3. Minor 477: executionTime="1e30" preserves terminal COMPLETED result with cost=None
+    c_overflow = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "status": "COMPLETED",
+                    "executionTime": "1e30",
+                    "output": {"video_url": "https://cdn.runpod.net/completed_big_time.mp4"},
+                },
+            )
+        )
+    )
+    try:
+        rp_ov = RunpodComfyVideoProvider(rp_cfg, cfg, http_client=c_overflow)
+        poll_ov = await rp_ov.poll_job(
+            SubmittedJob(
+                provider_id="runpod_comfy",
+                remote_job_id="rp-ov-1",
+                poll_cursor={"status_url": "https://api.runpod.ai/v2/comfyui/status/rp-ov-1"},
+            )
+        )
+        assert poll_ov.status == "succeeded"
+        assert poll_ov.download_url == "https://cdn.runpod.net/completed_big_time.mp4"
+        assert poll_ov.actual_cost_usd is None
+    finally:
+        await c_overflow.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr47_r2_a_runpod_shared_gpu_rate_reservation_floor_and_decimal_overflow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 MAJOR #9 (shared GPU rate), MAJOR #14 (deadline floor), Minor 498 (decimal.Overflow)."""
+    from persiancraft.providers.video_gen.models import SubmittedJob
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "test-rp-r2a-00000000")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-r2a-00000000")
+    cfg = isolated_settings(tmp_path / "rp_r2a")
+    cat = load_video_providers_catalog(cfg)
+    rp_base_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/comfyui"}
+    )
+    valid_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}
+    req_5s = VideoGenRequest(
+        prompt="shared gpu rate test",
+        mode="t2v",
+        duration_sec=5.0,
+        provider_params={"workflow": valid_wf},
+    )
+
+    # 1. MAJOR #9: Overriding ONLY extra.gpu_usd_per_sec (leaving pricing.usd_per_second=0.000525)
+    #    updates ranking, reservation, AND settlement consistently!
+    rp_override_cfg = rp_base_cfg.model_copy(
+        update={"extra": {**rp_base_cfg.extra, "gpu_usd_per_sec": "0.00105"}}
+    )
+    assert rp_override_cfg.pricing["comfyui-wan22-l40s"].usd_per_second == Decimal("0.000525")
+
+    c_settle = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "status": "COMPLETED",
+                    "executionTime": 600_000,
+                    "output": {"video_url": "https://cdn.runpod.net/settled_600s.mp4"},
+                },
+            )
+        )
+    )
+    try:
+        rp_ov = RunpodComfyVideoProvider(rp_override_cfg, cfg, http_client=c_settle)
+        est_ov = await rp_ov.estimate_l2(req_5s)
+        # 5s * 24 GPU-s/s * $0.00105 = $0.126000 ranking; 600s * $0.00105 = $0.630000 (4200 cr)
+        assert est_ov.details["estimated_ranking_usd"] == "0.126000"
+        assert est_ov.estimated_usd == Decimal("0.630000")
+        assert est_ov.estimated_credits == 4200
+
+        # Ranking: WaveSpeed ($0.10) now beats doubled RunPod ($0.126) even when warm!
+        ranked_with_ws = route_manifest_beats(
+            [BeatRoutingCandidate(beat_id="b_rank", request=req_5s)],
+            policy=cat.routing_policy,
+            providers={**cat.providers, "runpod_comfy": rp_override_cfg},
+            runpod_warm=True,
+        )
+        assert ranked_with_ws[0].assigned_provider == "wavespeed"
+        assert ranked_with_ws[0].estimated_usd == Decimal("0.100000")
+
+        ranked_rp_only = route_manifest_beats(
+            [BeatRoutingCandidate(beat_id="b_rp_only", request=req_5s)],
+            policy=cat.routing_policy,
+            providers={**cat.providers, "runpod_comfy": rp_override_cfg},
+            configured_providers={"runpod_comfy"},
+            runpod_warm=True,
+        )
+        assert ranked_rp_only[0].assigned_provider == "runpod_comfy"
+        assert ranked_rp_only[0].estimated_usd == Decimal("0.126000")
+
+        # Settlement for 600s matches the 600s reservation ($0.630000) identically!
+        poll_ov = await rp_ov.poll_job(
+            SubmittedJob(
+                provider_id="runpod_comfy",
+                remote_job_id="rp-rate-1",
+                model_id="comfyui-wan22-l40s",
+                poll_cursor={"status_url": "https://api.runpod.ai/v2/comfyui/status/rp-rate-1"},
+            )
+        )
+        assert poll_ov.actual_cost_usd == Decimal("0.630000")
+
+        # When extra.gpu_usd_per_sec is unset, pricing.usd_per_second drives all three paths!
+        extra_no_rate = {k: v for k, v in rp_base_cfg.extra.items() if k != "gpu_usd_per_sec"}
+        rp_card_cfg = rp_base_cfg.model_copy(
+            update={
+                "extra": extra_no_rate,
+                "pricing": {
+                    "comfyui-wan22-l40s": rp_base_cfg.pricing["comfyui-wan22-l40s"].model_copy(
+                        update={"usd_per_second": Decimal("0.000900")}
+                    )
+                },
+            }
+        )
+        rp_card = RunpodComfyVideoProvider(rp_card_cfg, cfg, http_client=c_settle)
+        est_card = await rp_card.estimate_l2(req_5s)
+        assert est_card.details["estimated_ranking_usd"] == "0.108000"
+        assert est_card.estimated_usd == Decimal("0.540000")
+        poll_card = await rp_card.poll_job(
+            SubmittedJob(
+                provider_id="runpod_comfy",
+                remote_job_id="rp-card-1",
+                model_id="comfyui-wan22-l40s",
+                poll_cursor={"status_url": "https://api.runpod.ai/v2/comfyui/status/rp-card-1"},
+            )
+        )
+        assert poll_card.actual_cost_usd == Decimal("0.540000")
+    finally:
+        await c_settle.aclose()
+
+    # 2. MAJOR #14: reservation_gpu_seconds override NEVER undercuts execution_deadline_s,
+    #    but overrides that RAISE the floor ARE honored.
+    rp_low_override = RunpodComfyVideoProvider(
+        rp_base_cfg.model_copy(
+            update={"extra": {**rp_base_cfg.extra, "reservation_gpu_seconds": "120"}}
+        ),
+        cfg,
+    )
+    est_floor_default = await rp_low_override.estimate_l2(req_5s)
+    assert est_floor_default.details["reservation_gpu_seconds"] == "600"
+    assert est_floor_default.estimated_usd == Decimal("0.315000")
+    assert est_floor_default.estimated_credits == 2100
+
+    est_floor_750 = await rp_low_override.estimate_l2(
+        req_5s.model_copy(
+            update={"provider_params": {"workflow": valid_wf, "execution_deadline_s": 750}}
+        )
+    )
+    assert est_floor_750.details["reservation_gpu_seconds"] == "750"
+    assert est_floor_750.estimated_usd == Decimal("0.393750")
+
+    rp_high_override = RunpodComfyVideoProvider(
+        rp_base_cfg.model_copy(
+            update={"extra": {**rp_base_cfg.extra, "reservation_gpu_seconds": "900"}}
+        ),
+        cfg,
+    )
+    est_raised = await rp_high_override.estimate_l2(req_5s)
+    assert est_raised.details["reservation_gpu_seconds"] == "900"
+    assert est_raised.estimated_usd == Decimal("0.472500")
+
+    # 3. Minor 498: executionTime="1e1000004" triggers decimal.Overflow -> preserves completed clip
+    c_dec_ov = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "status": "COMPLETED",
+                    "executionTime": "1e1000004",
+                    "output": {"video_url": "https://cdn.runpod.net/completed_dec_overflow.mp4"},
+                },
+            )
+        )
+    )
+    try:
+        rp_dec_ov = RunpodComfyVideoProvider(rp_base_cfg, cfg, http_client=c_dec_ov)
+        poll_dec_ov = await rp_dec_ov.poll_job(
+            SubmittedJob(
+                provider_id="runpod_comfy",
+                remote_job_id="rp-dec-ov-1",
+                model_id="comfyui-wan22-l40s",
+                poll_cursor={"status_url": "https://api.runpod.ai/v2/comfyui/status/rp-dec-ov-1"},
+            )
+        )
+        assert poll_dec_ov.status == "succeeded"
+        assert poll_dec_ov.download_url == "https://cdn.runpod.net/completed_dec_overflow.mp4"
+        assert poll_dec_ov.actual_cost_usd is None
+    finally:
+        await c_dec_ov.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr47_r3_a_runpod_submit_persists_reserved_gpu_rate_for_settlement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 MAJOR #13: RunPod audio vs silent rate card settles at the exact reserved GPU rate."""
+    from persiancraft.providers.video_gen.models import SubmittedJob
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "rpa_r3a_rate_test_secret")
+    monkeypatch.setenv("RUNPOD_COMFY_BASE_URL", "https://api.runpod.ai/v2/comfyui")
+    cfg = isolated_settings(tmp_path, synthesis_kill_switch=True)
+    cat = load_video_providers_catalog(cfg)
+
+    valid_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}
+    rp_base_cfg = cat.providers["runpod_comfy"]
+    extra_no_override = {k: v for k, v in rp_base_cfg.extra.items() if k != "gpu_usd_per_sec"}
+    rp_dual_rate_cfg = rp_base_cfg.model_copy(
+        update={
+            "base_url": "https://api.runpod.ai/v2/comfyui",
+            "supports_native_audio": True,
+            "extra": extra_no_override,
+            "pricing": {
+                "comfyui-wan22-l40s": rp_base_cfg.pricing["comfyui-wan22-l40s"].model_copy(
+                    update={
+                        "usd_per_second": Decimal("0.000900"),
+                        "audio_usd_per_second": Decimal("0.000525"),
+                        "supports_native_audio": True,
+                    }
+                )
+            },
+        }
+    )
+
+    submit_seq = [0]
+
+    def _runpod_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/run"):
+            submit_seq[0] += 1
+            return httpx.Response(200, json={"id": f"rp-r3a-{submit_seq[0]}"})
+        return httpx.Response(
+            200,
+            json={
+                "status": "COMPLETED",
+                "executionTime": 600_000,  # 600 GPU-seconds
+                "output": {"video_url": "https://cdn.runpod.net/settled_clip.mp4"},
+            },
+        )
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_runpod_handler))
+    try:
+        rp = RunpodComfyVideoProvider(rp_dual_rate_cfg, cfg, http_client=client)
+
+        # 1. Audio job reserves $0.315000 (2,100 cr @ $0.000525/s) -> settles at $0.315000
+        req_audio = VideoGenRequest(
+            prompt="audio runpod rate match",
+            mode="t2v",
+            duration_sec=5.0,
+            generate_audio=True,
+            provider_params={"workflow": valid_wf},
+        )
+        est_audio = await rp.estimate_l2(req_audio)
+        assert est_audio.estimated_usd == Decimal("0.315000")
+        assert est_audio.estimated_credits == 2100
+
+        sub_audio = await rp.submit_job(req_audio)
+        assert sub_audio.poll_cursor["gpu_usd_per_sec"] == "0.000525"
+        assert sub_audio.poll_cursor["generate_audio"] is True
+
+        poll_audio = await rp.poll_job(sub_audio)
+        assert poll_audio.actual_cost_usd == Decimal("0.315000")
+
+        # 2. Silent job reserves $0.540000 (3,600 cr @ $0.000900/s) -> settles at $0.540000
+        req_silent = req_audio.model_copy(update={"generate_audio": False})
+        est_silent = await rp.estimate_l2(req_silent)
+        assert est_silent.estimated_usd == Decimal("0.540000")
+        assert est_silent.estimated_credits == 3600
+
+        sub_silent = await rp.submit_job(req_silent)
+        assert sub_silent.poll_cursor["gpu_usd_per_sec"] == "0.000900"
+        assert sub_silent.poll_cursor["generate_audio"] is False
+
+        poll_silent = await rp.poll_job(sub_silent)
+        assert poll_silent.actual_cost_usd == Decimal("0.540000")
+
+        # 3. Explicit extra.gpu_usd_per_sec override retains precedence over both audio & silent
+        rp_override_cfg = rp_dual_rate_cfg.model_copy(
+            update={"extra": {**extra_no_override, "gpu_usd_per_sec": "0.000700"}}
+        )
+        rp_ov = RunpodComfyVideoProvider(rp_override_cfg, cfg, http_client=client)
+        est_ov = await rp_ov.estimate_l2(req_audio)
+        assert est_ov.estimated_usd == Decimal("0.420000")
+        sub_ov = await rp_ov.submit_job(req_audio)
+        assert sub_ov.poll_cursor["gpu_usd_per_sec"] == "0.000700"
+        poll_ov = await rp_ov.poll_job(sub_ov)
+        assert poll_ov.actual_cost_usd == Decimal("0.420000")
+
+        # 4. Malformed / non-positive cursor rate falls back safely to resolve_gpu_usd_per_sec
+        for bad_cursor_rate in ("NaN", "-0.001", "0", "bad"):
+            poll_fb = await rp.poll_job(
+                SubmittedJob(
+                    provider_id="runpod_comfy",
+                    remote_job_id="rp-bad-cursor",
+                    model_id="comfyui-wan22-l40s",
+                    poll_cursor={
+                        "status_url": "https://api.runpod.ai/v2/comfyui/status/rp-bad-cursor",
+                        "gpu_usd_per_sec": bad_cursor_rate,
+                        "generate_audio": True,
+                    },
+                )
+            )
+            assert poll_fb.actual_cost_usd == Decimal("0.315000")
+    finally:
+        await client.aclose()

@@ -5,9 +5,9 @@
 ## 1. Security & Settings (`persiancraft/core/security.py`, `settings.py`, `container.py`)
 - `ssrf_safe_fetch()` validates ALL resolved IPs, connects IPv4-first with IPv6 fallback using `extensions={"sni_hostname": ascii_sni}` + `Host`, enforces `allowed_ports={443}`, bounds total DNS+connect+stream time with `asyncio.timeout(timeout)`, and coalesces per-host DNS lookups (single-flight + short-TTL cache, `max_workers=8`).
 - `_detect_magic_format()` and `validate_upload_bytes()` in `persiancraft/core/security.py` remain strictly preserved security boundaries.
-- `sanitize_exception_message()` traverses `BaseExceptionGroup.exceptions` recursively; `redact_value()` scrubs `set`, `frozenset`, `httpx.Request`, and all 5 video-gen keys (`jenca`, `fal`, `wavespeed`, `higgsfield`, `runpod_comfy`).
+- `sanitize_exception_message()` traverses `BaseExceptionGroup.exceptions` recursively; `redact_value()` scrubs `set`, `frozenset`, `httpx.Request`, and video-gen keys (`fal`, `wavespeed`, `higgsfield`, `runpod_comfy`, plus defensive redaction of legacy key patterns).
 - `revoke_session_token()` retains full `exp` ONLY when `secret` is provided and HMAC-verified (preserving `_MAX_REVOCATION_TTL_SECONDS` cap when `secret is None` to prevent unverified permanent-pin DoS); `is_token_revoked()` caches persisted DB `expires_at`.
-- `Settings` overrides `settings_customise_sources()` so `$CREDENTIALS_DIRECTORY` (`SecretsSettingsSource`) > `env` > `.env` (`AliasChoices` for all 5 provider keys); no `os.environ.get()` in `get_provider_api_key()`.
+- `Settings` overrides `settings_customise_sources()` so `$CREDENTIALS_DIRECTORY` (`SecretsSettingsSource`) > `env` > `.env` (`AliasChoices` for all 4 active cloud provider keys); no `os.environ.get()` in `get_provider_api_key()`.
 - `StudioContainer.aclose()` drains `videogen_db_executor` off-loop (`asyncio.to_thread`), isolates every step in `try/finally`, closes plugin hooks, and clears `security._REVOCATION_STORE` (`persiancraft/core/security.py`) when bound to `self.db`.
 
 ## 2. SQLite WAL, CreditLedger & POSIX CAS (`persiancraft/core/db.py`, `ledger.py`, `cas.py`)

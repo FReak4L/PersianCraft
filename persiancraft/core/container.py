@@ -444,7 +444,7 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     admin_password_hash = cfg.get_admin_password_hash()
     if admin_password_hash:
         register_runtime_secret(admin_password_hash)
-    for video_pid in ("jenca", "fal", "wavespeed", "higgsfield", "runpod_comfy"):
+    for video_pid in ("fal", "wavespeed", "higgsfield", "runpod_comfy"):
         video_key = cfg.get_provider_api_key(video_pid)
         if video_key:
             register_runtime_secret(video_key)

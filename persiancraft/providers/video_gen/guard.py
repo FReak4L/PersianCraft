@@ -34,6 +34,7 @@ DEFAULT_DOWNLOAD_READ_TIMEOUT_S: float = 30.0
 DEFAULT_DOWNLOAD_CONNECT_TIMEOUT_S: float = 5.0
 _CDN_RETRY_BACKOFFS_S: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)
 _TRANSIENT_CDN_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
+_CONTAINER_SNIFF_HEAD_BYTES: int = 4112  # _MAX_CONTAINER_HEADER_BYTES (4096) + 16
 
 
 class VideoDownloadError(RuntimeError):
@@ -79,12 +80,14 @@ async def download_video_ssrf_safe(
     resolver: Callable[[str], Iterable[str]] | None = None,
     transport: httpx.AsyncBaseTransport | None = None,
     shutdown_event: asyncio.Event | None = None,
+    _client: httpx.AsyncClient | None = None,
 ) -> dict[str, Any]:
     """Stream-download an external video with DNS pinning, redirect re-pinning, and container sniff.
 
     - Strictly enforces HTTPS port 443, <= 3 redirects resolved against original URLs,
       no auth/cookie headers, non-compressed identity transfer, <= 50 MiB cap, 180s deadline.
-    - Runs pure-Python `detect_media_container()` (NEVER spawns ffprobe/ffmpeg).
+    - Computes streaming SHA-256 and sniffs container from in-memory header bytes in one pass
+      (zero disk re-read / re-hash, NEVER spawns ffprobe/ffmpeg).
     """
     if max_bytes < 1:
         raise ValueError("max_bytes must be >= 1")
@@ -101,14 +104,17 @@ async def download_video_ssrf_safe(
     if not current_original_url:
         raise SecurityViolationError("Download URL must be non-empty")
 
+    client_cm = (
+        contextlib.nullcontext(_client)
+        if _client is not None
+        else _build_isolated_cdn_client(
+            transport=transport,
+            read_timeout_s=read_timeout_s,
+        )
+    )
+
     try:
-        async with (
-            asyncio.timeout(total_timeout_s),
-            _build_isolated_cdn_client(
-                transport=transport,
-                read_timeout_s=read_timeout_s,
-            ) as client,
-        ):
+        async with asyncio.timeout(total_timeout_s), client_cm as client:
             loop = asyncio.get_running_loop()
             for hop in range(max_redirects + 1):
                 if shutdown_event is not None and shutdown_event.is_set():
@@ -214,6 +220,7 @@ async def download_video_ssrf_safe(
                                     )
 
                             hasher = hashlib.sha256()
+                            head_buf = bytearray()
                             written = 0
                             with part_path.open("wb") as fh:
                                 if resp.is_stream_consumed:
@@ -224,6 +231,7 @@ async def download_video_ssrf_safe(
                                         )
                                     fh.write(raw_bytes)
                                     hasher.update(raw_bytes)
+                                    head_buf.extend(raw_bytes[:_CONTAINER_SNIFF_HEAD_BYTES])
                                     written = len(raw_bytes)
                                 else:
                                     async for chunk in resp.aiter_raw(65536):
@@ -238,11 +246,16 @@ async def download_video_ssrf_safe(
                                             )
                                         fh.write(chunk)
                                         hasher.update(chunk)
+                                        if len(head_buf) < _CONTAINER_SNIFF_HEAD_BYTES:
+                                            remaining_head = _CONTAINER_SNIFF_HEAD_BYTES - len(
+                                                head_buf
+                                            )
+                                            head_buf.extend(chunk[:remaining_head])
 
                             if written == 0:
                                 raise SecurityViolationError("CDN response body was empty")
 
-                            container_fmt = detect_media_container(part_path)
+                            container_fmt = detect_media_container(bytes(head_buf))
                             os.replace(part_path, dest)
                             return {
                                 "path": dest,
@@ -284,7 +297,7 @@ async def download_video_with_expiry_retry(
     heartbeat_lease: Callable[[], Awaitable[bool]] | None = None,
     heartbeat_interval_s: float = 30.0,
 ) -> dict[str, Any]:
-    """Retry transient CDN GET failures under ONE outer deadline with optional heartbeat lease."""
+    """Retry transient CDN GET failures under ONE outer deadline & ONE isolated AsyncClient."""
     if total_timeout_s <= 0:
         raise ValueError("total_timeout_s must be > 0")
     if heartbeat_interval_s <= 0:
@@ -304,73 +317,75 @@ async def download_video_with_expiry_retry(
 
     async def _download_loop(dest_path: Path) -> dict[str, Any]:
         last_exc: Exception | None = None
-        for attempt in range(len(backoffs_s) + 1):
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"CDN download exceeded total_timeout_s ({total_timeout_s}s)"
-                )
-            if attempt > 0 and expires_dt is not None:
-                safe_deadline = expires_dt - timedelta(seconds=30)
-                if datetime.now(UTC) >= safe_deadline:
-                    break
-            try:
-                return await download_video_ssrf_safe(
-                    url,
-                    dest_path,
-                    max_bytes=max_bytes,
-                    total_timeout_s=remaining,
-                    resolver=resolver,
-                    transport=transport,
-                    shutdown_event=shutdown_event,
-                )
-            except SecurityViolationError:
-                raise
-            except VideoDownloadError as exc:
-                last_exc = exc
-                if (
-                    exc.status_code is not None
-                    and exc.status_code not in _TRANSIENT_CDN_STATUS_CODES
-                ):
+        async with _build_isolated_cdn_client(transport=transport) as shared_cdn_client:
+            for attempt in range(len(backoffs_s) + 1):
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"CDN download exceeded total_timeout_s ({total_timeout_s}s)"
+                    )
+                if attempt > 0 and expires_dt is not None:
+                    safe_deadline = expires_dt - timedelta(seconds=30)
+                    if datetime.now(UTC) >= safe_deadline:
+                        break
+                try:
+                    return await download_video_ssrf_safe(
+                        url,
+                        dest_path,
+                        max_bytes=max_bytes,
+                        total_timeout_s=remaining,
+                        resolver=resolver,
+                        transport=transport,
+                        shutdown_event=shutdown_event,
+                        _client=shared_cdn_client,
+                    )
+                except SecurityViolationError:
                     raise
-                if attempt >= len(backoffs_s):
-                    break
-                remaining_after = deadline - loop.time()
-                if remaining_after <= 0:
-                    raise TimeoutError(
-                        f"CDN download exceeded total_timeout_s ({total_timeout_s}s)"
-                    ) from exc
-                sleep_s = backoffs_s[attempt]
-                if expires_dt is not None:
-                    safe_deadline = expires_dt - timedelta(seconds=30)
-                    if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
+                except VideoDownloadError as exc:
+                    last_exc = exc
+                    if (
+                        exc.status_code is not None
+                        and exc.status_code not in _TRANSIENT_CDN_STATUS_CODES
+                    ):
+                        raise
+                    if attempt >= len(backoffs_s):
                         break
-                interrupted = await interruptible_sleep(
-                    min(sleep_s, remaining_after),
-                    shutdown_event=shutdown_event,
-                )
-                if interrupted:
-                    break
-            except (httpx.HTTPError, TimeoutError, OSError) as exc:
-                last_exc = exc
-                remaining_after = deadline - loop.time()
-                if remaining_after <= 0:
-                    raise TimeoutError(
-                        f"CDN download exceeded total_timeout_s ({total_timeout_s}s)"
-                    ) from exc
-                if attempt >= len(backoffs_s):
-                    break
-                sleep_s = backoffs_s[attempt]
-                if expires_dt is not None:
-                    safe_deadline = expires_dt - timedelta(seconds=30)
-                    if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
+                    remaining_after = deadline - loop.time()
+                    if remaining_after <= 0:
+                        raise TimeoutError(
+                            f"CDN download exceeded total_timeout_s ({total_timeout_s}s)"
+                        ) from exc
+                    sleep_s = backoffs_s[attempt]
+                    if expires_dt is not None:
+                        safe_deadline = expires_dt - timedelta(seconds=30)
+                        if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
+                            break
+                    interrupted = await interruptible_sleep(
+                        min(sleep_s, remaining_after),
+                        shutdown_event=shutdown_event,
+                    )
+                    if interrupted:
                         break
-                interrupted = await interruptible_sleep(
-                    min(sleep_s, remaining_after),
-                    shutdown_event=shutdown_event,
-                )
-                if interrupted:
-                    break
+                except (httpx.HTTPError, TimeoutError, OSError) as exc:
+                    last_exc = exc
+                    remaining_after = deadline - loop.time()
+                    if remaining_after <= 0:
+                        raise TimeoutError(
+                            f"CDN download exceeded total_timeout_s ({total_timeout_s}s)"
+                        ) from exc
+                    if attempt >= len(backoffs_s):
+                        break
+                    sleep_s = backoffs_s[attempt]
+                    if expires_dt is not None:
+                        safe_deadline = expires_dt - timedelta(seconds=30)
+                        if datetime.now(UTC) + timedelta(seconds=sleep_s) >= safe_deadline:
+                            break
+                    interrupted = await interruptible_sleep(
+                        min(sleep_s, remaining_after),
+                        shutdown_event=shutdown_event,
+                    )
+                    if interrupted:
+                        break
 
         assert last_exc is not None
         raise last_exc

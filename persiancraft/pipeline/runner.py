@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -23,9 +24,10 @@ import threading
 import uuid
 import wave
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
 
@@ -76,10 +78,11 @@ from persiancraft.core.ledger import (
     CreditGovernorError,
     KillSwitchActiveError,
     estimate_tts_credits,
+    usd_to_canonical_credits,
 )
 from persiancraft.core.persian import normalize_persian, strip_audio_tags
 from persiancraft.core.plugins import PluginNotFoundError
-from persiancraft.core.security import redact_secrets, redact_value
+from persiancraft.core.security import SecurityViolationError, redact_secrets, redact_value
 from persiancraft.pipeline.media_qa import (
     MediaExpectations,
     run_media_qa,
@@ -1314,7 +1317,7 @@ class PipelineRunOptions(BaseModel):
     job_id: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
     include_clean_plate: bool = False
     include_hook_ab: bool = False
-    stitch_prosody: bool = True
+    stitch_prosody: bool = False
     hybrid_hook_body: bool = True
     require_hero_approval: bool = False
     hero_approved: bool = False
@@ -1672,6 +1675,14 @@ class _PreflightState:
     matting_results: list[dict[str, Any]] = field(default_factory=list)
     human_mic_whole_project: bool = False
     legacy_key_map: dict[str, list[str]] = field(default_factory=dict)
+    video_gen_manifest: dict[str, Any] | None = None
+    video_gen_manifest_path: Path | None = None
+    video_gen_manifest_base_dir: Path | None = None
+    video_gen_manifest_base_dir_stat: tuple[int, int] | None = None
+    video_gen_local_input_stats: dict[Path, tuple[int, int, str]] = field(default_factory=dict)
+    video_gen_credits_estimated: int = 0
+    video_gen_plan_summary: dict[str, Any] | None = None
+    allow_legacy_cas_regeneration: bool = False
 
 
 @dataclass
@@ -2500,12 +2511,14 @@ class ModularPipelineRunner:
         )
 
     @asynccontextmanager
-    async def _maybe_heavy_lock(self, *, dry_run: bool) -> AsyncGenerator[None]:
+    async def _maybe_heavy_lock(
+        self, *, dry_run: bool, operation: str = "render_prepare"
+    ) -> AsyncGenerator[None]:
         if dry_run:
             yield
             return
         try:
-            async with self.container.governor.acquire_heavy_lock("render_prepare"):
+            async with self.container.governor.acquire_heavy_lock(operation):
                 yield
         except InsufficientResourcesError as exc:
             raise PipelineExecutionError(
@@ -2513,6 +2526,846 @@ class ModularPipelineRunner:
                 status_code=503,
                 code="insufficient_resources",
             ) from exc
+
+    def _resolve_video_gen_manifest_input(
+        self, spec: ProjectSpecV1
+    ) -> tuple[dict[str, Any] | None, Path | None]:
+        """Extract an optional `shot_manifest` / `video_gen_manifest` from `spec.extensions`."""
+        raw = spec.extensions.get("shot_manifest")
+        if raw is None:
+            raw = spec.extensions.get("video_gen_manifest")
+        if raw is None:
+            return None, None
+        if isinstance(raw, Mapping):
+            return dict(raw), None
+        if isinstance(raw, (str, Path)):
+            raw_str = str(raw).strip()
+            if not raw_str:
+                return None, None
+            assets_root = self.container.settings.resolved_assets_dir().resolve()
+            candidate = Path(raw_str)
+            if not candidate.is_absolute():
+                candidate = (assets_root / candidate).resolve()
+            else:
+                candidate = candidate.resolve()
+            if not candidate.is_relative_to(assets_root):
+                raise PipelineExecutionError(
+                    "shot_manifest path escapes assets root directory",
+                    status_code=422,
+                    code="invalid_shot_manifest",
+                )
+            if not candidate.is_file():
+                raise PipelineExecutionError(
+                    f"shot_manifest file not found: {raw_str}",
+                    status_code=422,
+                    code="invalid_shot_manifest",
+                )
+            try:
+                loaded = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise PipelineExecutionError(
+                    f"Failed to parse shot_manifest JSON: {exc}",
+                    status_code=422,
+                    code="invalid_shot_manifest",
+                ) from exc
+            if not isinstance(loaded, dict):
+                raise PipelineExecutionError(
+                    "shot_manifest JSON root must be an object",
+                    status_code=422,
+                    code="invalid_shot_manifest",
+                )
+            return loaded, candidate
+        raise PipelineExecutionError(
+            "spec.extensions shot_manifest/video_gen_manifest must be an object or path string",
+            status_code=422,
+            code="invalid_shot_manifest",
+        )
+
+    async def _preflight_video_gen_manifest(
+        self,
+        ctx: _RunContext,
+        raw_manifest: Mapping[str, Any],
+        manifest_path: Path | None,
+        *,
+        manifest_base_dir: Path | None = None,
+        allow_legacy_cas_regeneration: bool = False,
+        video_gen_run_qa: bool = True,
+    ) -> tuple[dict[str, Any], int, dict[str, Any], dict[Path, tuple[int, int, str]]]:
+        """Phase 1 VideoGen validation: validate all beats + check aggregate CreditLedger caps."""
+        from persiancraft.providers.render.plate_mux import validate_shot_manifest
+        from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
+        from persiancraft.providers.video_gen.cas import (
+            build_video_cas_input_fingerprint,
+            compute_conditioning_digests,
+            compute_legacy_video_cas_key_v1,
+            compute_legacy_video_cas_key_v2,
+            compute_normalized_plate_key,
+            compute_video_cas_key,
+        )
+        from persiancraft.providers.video_gen.config import load_video_providers_catalog
+        from persiancraft.providers.video_gen.plate_bridge import (
+            _build_shot_request,
+            _check_recoverable_staged_clip_status,
+            _collect_video_adapters,
+            _derive_legacy_shot_workflow_hash_v1,
+            _derive_shot_workflow_hash,
+            _detect_unverified_legacy_v1,
+            _estimate_keyframe_cost_usd,
+            _is_legacy_duration_compatible,
+            _normalized_receipt_matches_blob,
+            _pre_recover_settled_staged_clips,
+            _resolve_billed_duration_sec,
+            _sha256_file_bytes,
+        )
+        from persiancraft.providers.video_gen.router_policy import (
+            BeatRoutingCandidate,
+            route_manifest_beats,
+        )
+
+        base_dir = (
+            manifest_base_dir
+            if manifest_base_dir is not None
+            else (manifest_path.resolve().parent if manifest_path is not None else None)
+        )
+        try:
+            manifest = await asyncio.to_thread(
+                validate_shot_manifest, raw_manifest, base_dir=base_dir
+            )
+        except (ValueError, SecurityViolationError) as exc:
+            await self._checkpoint_stage(
+                ctx,
+                "videogen_preflight",
+                JobStage.FAILED,
+                "videogen_preflight_rejected",
+                {"reason": "invalid_shot_manifest", "error": redact_secrets(str(exc))},
+            )
+            raise PipelineExecutionError(
+                f"Invalid VideoGen shot_manifest: {redact_secrets(str(exc))}",
+                status_code=422,
+                code="invalid_shot_manifest",
+            ) from exc
+
+        fps = int(manifest["fps"])
+        width, height = int(manifest["resolution"][0]), int(manifest["resolution"][1])
+        catalog = (
+            self.container.video_providers_catalog
+            if self.container.video_providers_catalog is not None
+            else await asyncio.to_thread(load_video_providers_catalog, self.container.settings)
+        )
+
+        candidates: list[BeatRoutingCandidate] = []
+        shot_requests: dict[str, Any] = {}
+        shot_cond_digests: dict[str, tuple[str, ...]] = {}
+        shot_wf_hashes: dict[str, str] = {}
+        shot_by_id: dict[str, dict[str, Any]] = {}
+        local_input_stats: dict[Path, tuple[int, int, str]] = {}
+
+        for shot in manifest["shots"]:
+            sid = str(shot["id"])
+            try:
+                req = _build_shot_request(
+                    shot, width=width, height=height, fps=fps, base_dir=base_dir
+                )
+                cond_digests = await asyncio.to_thread(
+                    compute_conditioning_digests,
+                    req.conditioning,
+                    allow_local_files=True,
+                    require_existing_files=True,
+                )
+                wf_hash = _derive_shot_workflow_hash(shot, req)
+            except (ValueError, SecurityViolationError) as exc:
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "videogen_preflight_invalid",
+                        "beat_id": sid,
+                        "error": redact_secrets(str(exc)),
+                    },
+                )
+                raise PipelineExecutionError(
+                    f"VideoGen beat '{sid}' preflight failed: {redact_secrets(str(exc))}",
+                    status_code=422,
+                    code="videogen_preflight_invalid",
+                    details={"beat_id": sid},
+                ) from exc
+            for cond_idx, cond_item in enumerate(req.conditioning):
+                raw_ref = cond_item.ref.strip()
+                if raw_ref and not raw_ref.lower().startswith(("http://", "https://")):
+                    cond_path = Path(raw_ref)
+                    digest_entry = cond_digests[cond_idx] if cond_idx < len(cond_digests) else ""
+                    cond_sha: str | None = None
+                    if ":file:" in digest_entry:
+                        candidate_sha = digest_entry.split(":file:", 1)[1].split(":", 1)[0]
+                        if len(candidate_sha) == 64:
+                            cond_sha = candidate_sha
+                    with contextlib.suppress(OSError):
+                        st_cond = cond_path.stat()
+                        if stat.S_ISREG(st_cond.st_mode):
+                            if cond_sha is None:
+                                cond_sha = await asyncio.to_thread(_sha256_file_bytes, cond_path)
+                            new_id = (st_cond.st_dev, st_cond.st_ino, cond_sha)
+                            prev_id = local_input_stats.get(cond_path)
+                            if prev_id is not None and prev_id != new_id:
+                                raise PipelineExecutionError(
+                                    f"VideoGen conditioning file '{cond_path.name}' changed "
+                                    "during preflight",
+                                    status_code=409,
+                                    code="videogen_manifest_dir_changed",
+                                    details={"path": str(cond_path)},
+                                )
+                            local_input_stats[cond_path] = new_id
+            shot_requests[sid] = req
+            shot_cond_digests[sid] = cond_digests
+            shot_wf_hashes[sid] = wf_hash
+            shot_by_id[sid] = shot
+            candidates.append(
+                BeatRoutingCandidate(
+                    beat_id=sid,
+                    request=req,
+                    requested_provider=str(shot.get("provider_id") or "").strip() or None,
+                    is_hook=bool(shot.get("is_hook", False)),
+                    scene_role=str(shot.get("scene_role") or "body"),
+                    conditioning_sha256s=cond_digests,
+                    workflow_hash=wf_hash,
+                    hero_consistency=bool(shot.get("hero_consistency", False)),
+                )
+            )
+
+        video_adapters = _collect_video_adapters(self.container)
+        has_configured_cloud = any(
+            a.is_configured()
+            for a in video_adapters.values()
+            if a.config.billing_mode == "paid_cloud"
+        )
+        route_adapters = video_adapters if (not ctx.opts.dry_run or has_configured_cloud) else None
+        assets_root = self.container.settings.resolved_assets_dir().resolve()
+        candidate_plates_dir = (assets_root / "plates" / ctx.project_id / ctx.job_id).resolve()
+        staging_dir: Path | None = (
+            candidate_plates_dir / ".videogen_staging"
+            if candidate_plates_dir.is_relative_to(assets_root)
+            else None
+        )
+        if not ctx.opts.dry_run and staging_dir is not None and staging_dir.is_dir():
+            await _pre_recover_settled_staged_clips(
+                candidates,
+                staging_dir=staging_dir,
+                catalog=catalog,
+                container=self.container,
+                loop=asyncio.get_running_loop(),
+                adapters=route_adapters,
+            )
+        try:
+            decisions = await asyncio.to_thread(
+                route_manifest_beats,
+                candidates,
+                policy=catalog.routing_policy,
+                providers=catalog.providers,
+                cas=self.container.video_cas,
+                adapters=route_adapters,
+            )
+        except (ValueError, SecurityViolationError) as exc:
+            await self._checkpoint_stage(
+                ctx,
+                "videogen_preflight",
+                JobStage.FAILED,
+                "videogen_preflight_rejected",
+                {"reason": "videogen_preflight_invalid", "error": redact_secrets(str(exc))},
+            )
+            raise PipelineExecutionError(
+                f"VideoGen routing preflight failed: {redact_secrets(str(exc))}",
+                status_code=422,
+                code="videogen_preflight_invalid",
+            ) from exc
+
+        total_video_credits = 0
+        uncached_paid_beats = 0
+        seen_uncached_keys: set[tuple[str, str]] = set()
+        planned_shots: list[dict[str, Any]] = []
+        raw_prof_vg = str(self.container.settings.runtime_profile or "6gb_studio")
+        pb_profile_vg = "4gb_safe" if raw_prof_vg == "4gb_safe" else "6gb_studio"
+        norm_profile_vg = f"bt709_tv:{pb_profile_vg}"
+        needs_ffmpeg_normalization = False
+
+        def _shot_hits_normalized_cas_sync(
+            *,
+            shot_cas_key: str,
+            raw_source_path: Path | None,
+            raw_source_from_cas: bool,
+            shot_n_frames: int,
+        ) -> bool:
+            if raw_source_path is None or not raw_source_path.is_file():
+                return False
+            raw_blob_sha: str | None = None
+            if raw_source_from_cas:
+                raw_meta = self.container.video_cas.read_metadata(shot_cas_key)
+                if isinstance(raw_meta, Mapping):
+                    meta_fname = str(raw_meta.get("filename") or "").strip()
+                    meta_sha = raw_meta.get("sha256")
+                    if (
+                        (not meta_fname or meta_fname == raw_source_path.name)
+                        and isinstance(meta_sha, str)
+                        and len(meta_sha.strip()) == 64
+                        and all(c in "0123456789abcdef" for c in meta_sha.strip().lower())
+                    ):
+                        raw_blob_sha = meta_sha.strip().lower()
+            if raw_blob_sha is None:
+                try:
+                    raw_blob_sha = _sha256_file_bytes(raw_source_path)
+                except OSError:
+                    return False
+            norm_raw_key = hashlib.sha256(f"{shot_cas_key}:{raw_blob_sha}".encode()).hexdigest()
+            norm_key = compute_normalized_plate_key(
+                norm_raw_key,
+                width=width,
+                height=height,
+                fps=fps,
+                frame_count=shot_n_frames,
+                profile=norm_profile_vg,
+            )
+            cached_norm = self.container.video_cas.lookup_normalized_plate(norm_key)
+            if cached_norm is None or not cached_norm[0].is_file():
+                return False
+            if not video_gen_run_qa:
+                return True
+            return _normalized_receipt_matches_blob(cached_norm[0], cached_norm[1])
+
+        for dec in decisions:
+            shot = shot_by_id[dec.beat_id]
+            req = shot_requests[dec.beat_id]
+            cond_digests = shot_cond_digests[dec.beat_id]
+            wf_hash = shot_wf_hashes[dec.beat_id]
+            try:
+                adapter = self.container.registry.get(dec.assigned_provider)
+            except PluginNotFoundError as exc:
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "videogen_provider_unavailable",
+                        "beat_id": dec.beat_id,
+                        "provider_id": dec.assigned_provider,
+                    },
+                )
+                raise PipelineExecutionError(
+                    f"VideoGen provider '{dec.assigned_provider}' for beat '{dec.beat_id}' "
+                    "is not registered",
+                    status_code=422,
+                    code="videogen_provider_unavailable",
+                    details={"beat_id": dec.beat_id, "provider_id": dec.assigned_provider},
+                ) from exc
+            if not isinstance(adapter, BaseVideoGenAdapter):
+                raise PipelineExecutionError(
+                    f"Assigned provider '{dec.assigned_provider}' is not a video_gen adapter",
+                    status_code=422,
+                    code="videogen_provider_unavailable",
+                    details={"beat_id": dec.beat_id, "provider_id": dec.assigned_provider},
+                )
+
+            if dec.reason == "explicit_duration_invalid":
+                raise PipelineExecutionError(
+                    f"VideoGen beat '{dec.beat_id}' duration {req.duration_sec:g}s is not "
+                    f"supported by provider '{adapter.config.id}' model '{dec.model_id}'",
+                    status_code=422,
+                    code="videogen_preflight_invalid",
+                    details={"beat_id": dec.beat_id, "provider_id": adapter.config.id},
+                )
+
+            resolved_model_id = (
+                dec.model_id
+                if dec.model_id and dec.model_id != "default"
+                else adapter._resolve_model_id(req)
+            )
+            eff_mode = dec.effective_mode or req.mode
+            cas_req = req if eff_mode == req.mode else req.model_copy(update={"mode": eff_mode})
+            billed_dur = (
+                dec.billed_duration_sec
+                if (
+                    dec.model_id
+                    and resolved_model_id == dec.model_id
+                    and dec.billed_duration_sec is not None
+                )
+                else _resolve_billed_duration_sec(adapter.config, resolved_model_id, cas_req)
+            )
+            computed_key, eff_seed = compute_video_cas_key(
+                provider=adapter.config.id,
+                model_id=resolved_model_id,
+                req=cas_req,
+                conditioning_sha256s=cond_digests,
+                workflow_hash=wf_hash,
+                billed_duration_sec=billed_dur,
+                keyframe_provider=dec.keyframe_provider_id,
+                keyframe_model=dec.keyframe_model_id,
+            )
+            effective_cas_key = (
+                dec.cas_key
+                if (dec.model_id and resolved_model_id == dec.model_id and len(dec.cas_key) == 64)
+                else computed_key
+            )
+            has_kf_recipe = bool(dec.keyframe_provider_id or dec.keyframe_model_id)
+            dur_compat = _is_legacy_duration_compatible(cas_req.duration_sec, billed_dur)
+            legacy_v2_key: str | None = None
+            legacy_v2_seed: int | None = None
+            legacy_v1_key: str | None = None
+            legacy_v1_candidate_key: str | None = None
+            if not has_kf_recipe:
+                legacy_wf = _derive_legacy_shot_workflow_hash_v1(cas_req, v2_workflow_hash=wf_hash)
+                legacy_v1_candidate_key, _ = compute_legacy_video_cas_key_v1(
+                    provider=adapter.config.id,
+                    model_id=resolved_model_id,
+                    req=cas_req,
+                    conditioning_sha256s=cond_digests,
+                    workflow_hash=legacy_wf,
+                )
+                if dur_compat:
+                    legacy_v2_key, legacy_v2_seed = compute_legacy_video_cas_key_v2(
+                        provider=adapter.config.id,
+                        model_id=resolved_model_id,
+                        req=cas_req,
+                        conditioning_sha256s=cond_digests,
+                        workflow_hash=wf_hash,
+                    )
+                    legacy_v1_key = legacy_v1_candidate_key
+            v2_inputs = build_video_cas_input_fingerprint(cas_req)
+            cached_path, cas_lookup_status = await asyncio.to_thread(
+                self.container.video_cas.lookup_or_migrate_v1,
+                effective_cas_key,
+                legacy_v1_key=legacy_v1_key,
+                legacy_v2_key=legacy_v2_key,
+                expected_v2_inputs=v2_inputs,
+                expected_billed_duration_sec=billed_dur,
+                legacy_v2_duration_sec=cas_req.duration_sec,
+                expected_seed=eff_seed,
+                legacy_v2_seed=legacy_v2_seed,
+            )
+            staged_status = "miss"
+            if (
+                cached_path is None
+                and adapter.config.billing_mode == "paid_cloud"
+                and staging_dir is not None
+                and staging_dir.is_dir()
+            ):
+                staged_status = await asyncio.to_thread(
+                    _check_recoverable_staged_clip_status,
+                    staging_dir=staging_dir,
+                    cas_key=effective_cas_key,
+                    container=self.container,
+                    legacy_v2_key=legacy_v2_key,
+                    legacy_v1_key=legacy_v1_key,
+                    expected_v2_inputs=v2_inputs,
+                    expected_billed_duration_sec=billed_dur,
+                    legacy_v2_duration_sec=cas_req.duration_sec,
+                    expected_seed=eff_seed,
+                    legacy_v2_seed=legacy_v2_seed,
+                )
+            has_reusable_clip = (cached_path is not None) or (
+                staged_status
+                in {
+                    "recoverable_v2",
+                    "recoverable_legacy_v2",
+                    "recoverable_legacy_v2_in_place",
+                    "recoverable_v1",
+                }
+            )
+            resolved_cas_key = (
+                legacy_v2_key
+                if (
+                    (
+                        cas_lookup_status == "legacy_v2_hit"
+                        or staged_status == "recoverable_legacy_v2_in_place"
+                    )
+                    and legacy_v2_key is not None
+                )
+                else effective_cas_key
+            )
+            if (
+                not has_reusable_clip
+                and adapter.config.billing_mode == "paid_cloud"
+                and cas_lookup_status != "legacy_v1_unverified"
+                and staged_status != "legacy_v1_staged_unverified"
+                and legacy_v1_candidate_key is not None
+            ):
+                unverified_v1_status = await asyncio.to_thread(
+                    _detect_unverified_legacy_v1,
+                    container=self.container,
+                    legacy_v1_key=legacy_v1_candidate_key,
+                    cas_key=effective_cas_key,
+                    expected_v2_inputs=v2_inputs,
+                    staging_dir=staging_dir,
+                )
+                if unverified_v1_status == "legacy_v1_unverified":
+                    cas_lookup_status = "legacy_v1_unverified"
+                    legacy_v1_key = legacy_v1_candidate_key
+                elif unverified_v1_status == "legacy_v1_staged_unverified":
+                    staged_status = "legacy_v1_staged_unverified"
+                    legacy_v1_key = legacy_v1_candidate_key
+            legacy_unverified = (
+                not has_reusable_clip
+                and (
+                    cas_lookup_status == "legacy_v1_unverified"
+                    or staged_status == "legacy_v1_staged_unverified"
+                )
+                and adapter.config.billing_mode == "paid_cloud"
+                and not allow_legacy_cas_regeneration
+            )
+            if legacy_unverified and not ctx.opts.dry_run:
+                source_label = (
+                    "staged clip"
+                    if staged_status == "legacy_v1_staged_unverified"
+                    else "Video CAS entry"
+                )
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "legacy_video_cas_unverified",
+                        "beat_id": dec.beat_id,
+                        "provider_id": adapter.config.id,
+                        "legacy_cas_key": legacy_v1_key,
+                    },
+                )
+                raise PipelineExecutionError(
+                    f"Unverified pre-v2 {source_label} '{legacy_v1_key}' exists for beat "
+                    f"'{dec.beat_id}'; migrate verified metadata or explicitly enable "
+                    "allow_legacy_cas_regeneration before incurring paid generation",
+                    status_code=409,
+                    code="legacy_video_cas_unverified",
+                    details={
+                        "beat_id": dec.beat_id,
+                        "provider_id": adapter.config.id,
+                        "legacy_cas_key": legacy_v1_key,
+                    },
+                )
+
+            validated_local_path: Path | None = None
+            raw_local = shot.get("source_video") or req.provider_params.get("plate_path")
+            if isinstance(raw_local, str) and raw_local.strip():
+                candidate_local = Path(raw_local.strip())
+                if not candidate_local.is_absolute() and base_dir is not None:
+                    candidate_local = base_dir / candidate_local
+                try:
+                    st_local = candidate_local.stat()
+                except OSError:
+                    st_local = None
+                if (
+                    st_local is not None
+                    and stat.S_ISREG(st_local.st_mode)
+                    and st_local.st_size > 0
+                ):
+                    validated_local_path = candidate_local
+                    if adapter.config.billing_mode == "free_local" and not has_reusable_clip:
+                        local_sha = await asyncio.to_thread(_sha256_file_bytes, candidate_local)
+                        local_input_stats[candidate_local] = (
+                            st_local.st_dev,
+                            st_local.st_ino,
+                            local_sha,
+                        )
+
+            if (
+                adapter.config.billing_mode == "free_local"
+                and not has_reusable_clip
+                and validated_local_path is None
+                and not ctx.opts.dry_run
+            ):
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "videogen_local_source_missing",
+                        "beat_id": dec.beat_id,
+                        "provider_id": adapter.config.id,
+                    },
+                )
+                raise PipelineExecutionError(
+                    f"VideoGen beat '{dec.beat_id}' routed to free_local provider "
+                    f"'{adapter.config.id}' requires an existing non-empty local source_video "
+                    "or plate_path before TTS",
+                    status_code=422,
+                    code="videogen_local_source_missing",
+                    details={"beat_id": dec.beat_id, "provider_id": adapter.config.id},
+                )
+
+            if not ctx.opts.dry_run and not needs_ffmpeg_normalization:
+                shot_n_frames = max(1, round(float(shot["duration_s"]) * fps))
+                if cached_path is not None:
+                    shot_norm_hit = await asyncio.to_thread(
+                        _shot_hits_normalized_cas_sync,
+                        shot_cas_key=resolved_cas_key,
+                        raw_source_path=cached_path,
+                        raw_source_from_cas=True,
+                        shot_n_frames=shot_n_frames,
+                    )
+                elif (
+                    adapter.config.billing_mode == "free_local"
+                    and validated_local_path is not None
+                ):
+                    shot_norm_hit = await asyncio.to_thread(
+                        _shot_hits_normalized_cas_sync,
+                        shot_cas_key=resolved_cas_key,
+                        raw_source_path=validated_local_path,
+                        raw_source_from_cas=False,
+                        shot_n_frames=shot_n_frames,
+                    )
+                else:
+                    shot_norm_hit = False
+                if not shot_norm_hit:
+                    needs_ffmpeg_normalization = True
+
+            if (
+                has_reusable_clip
+                or adapter.config.billing_mode == "free_local"
+                or dec.deduplicated_of_beat_id is not None
+            ):
+                planned_shots.append(
+                    {
+                        "shot_id": dec.beat_id,
+                        "provider_id": adapter.config.id,
+                        "model_id": resolved_model_id,
+                        "cas_key": resolved_cas_key,
+                        "cas_hit": has_reusable_clip,
+                        "estimated_credits": 0,
+                        "routing_reason": dec.reason,
+                    }
+                )
+                continue
+
+            if not ctx.opts.dry_run and not adapter.is_configured():
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "videogen_provider_unconfigured",
+                        "beat_id": dec.beat_id,
+                        "provider_id": adapter.config.id,
+                    },
+                )
+                raise PipelineExecutionError(
+                    f"VideoGen provider '{adapter.config.id}' for beat '{dec.beat_id}' "
+                    "is not configured (missing API key or endpoint base_url)",
+                    status_code=422,
+                    code="videogen_provider_unconfigured",
+                    details={"beat_id": dec.beat_id, "provider_id": adapter.config.id},
+                )
+
+            submit_req = cas_req.model_copy(
+                update={"model_id": resolved_model_id, "seed": eff_seed}
+            )
+            kf_provider_id = dec.keyframe_provider_id
+            kf_model_id = dec.keyframe_model_id
+            has_existing_image = bool(str(shot.get("image_path") or "").strip()) or any(
+                c.role in {"first_frame", "reference_image"} for c in submit_req.conditioning
+            )
+            use_kf_arbitrage = bool(kf_provider_id) and not has_existing_image
+
+            try:
+                kf_est_usd = Decimal("0")
+                if use_kf_arbitrage:
+                    raw_kf = self.container.registry.get(str(kf_provider_id))
+                    if not isinstance(raw_kf, BaseVideoGenAdapter) or not callable(
+                        getattr(raw_kf, "generate_keyframe", None)
+                    ):
+                        raise ValueError(
+                            f"Keyframe provider '{kf_provider_id}' does not support "
+                            "generate_keyframe()"
+                        )
+                    if not ctx.opts.dry_run and not raw_kf.is_configured():
+                        await self._checkpoint_stage(
+                            ctx,
+                            "videogen_preflight",
+                            JobStage.FAILED,
+                            "videogen_preflight_rejected",
+                            {
+                                "reason": "videogen_provider_unconfigured",
+                                "beat_id": dec.beat_id,
+                                "provider_id": raw_kf.config.id,
+                            },
+                        )
+                        raise PipelineExecutionError(
+                            f"VideoGen keyframe provider '{raw_kf.config.id}' for beat "
+                            f"'{dec.beat_id}' is not configured (missing API key or base_url)",
+                            status_code=422,
+                            code="videogen_provider_unconfigured",
+                            details={"beat_id": dec.beat_id, "provider_id": raw_kf.config.id},
+                        )
+                    kf_est_usd = _estimate_keyframe_cost_usd(
+                        raw_kf, str(kf_model_id) if kf_model_id else None, dec
+                    )
+                    val_req = submit_req.model_copy(update={"mode": "i2v"})
+                else:
+                    val_req = submit_req
+                _call_with_supported_kwargs(
+                    adapter.validate_request,
+                    val_req,
+                    require_workflow=True,
+                    has_pending_keyframe=use_kf_arbitrage,
+                )
+                est = await _call_with_supported_kwargs(
+                    adapter.estimate_l2,
+                    val_req,
+                    live_estimate=False,
+                    has_pending_keyframe=use_kf_arbitrage,
+                )
+            except PipelineExecutionError:
+                raise
+            except (ValueError, SecurityViolationError, PluginNotFoundError, RuntimeError) as exc:
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "videogen_preflight_invalid",
+                        "beat_id": dec.beat_id,
+                        "provider_id": adapter.config.id,
+                        "error": redact_secrets(str(exc)),
+                    },
+                )
+                raise PipelineExecutionError(
+                    f"VideoGen beat '{dec.beat_id}' validation failed: "
+                    f"{redact_secrets(str(exc))}",
+                    status_code=422,
+                    code="videogen_preflight_invalid",
+                    details={"beat_id": dec.beat_id, "provider_id": adapter.config.id},
+                ) from exc
+
+            combined_usd = (est.estimated_usd + kf_est_usd).quantize(Decimal("0.000001"))
+            beat_credits = (
+                max(1, usd_to_canonical_credits(combined_usd))
+                if kf_est_usd > Decimal("0")
+                else max(1, est.estimated_credits)
+            )
+            dedup_key = (adapter.config.id, effective_cas_key)
+            if dedup_key not in seen_uncached_keys:
+                seen_uncached_keys.add(dedup_key)
+                total_video_credits += beat_credits
+                uncached_paid_beats += 1
+                counted_credits = beat_credits
+            else:
+                counted_credits = 0
+            planned_shots.append(
+                {
+                    "shot_id": dec.beat_id,
+                    "provider_id": adapter.config.id,
+                    "model_id": resolved_model_id,
+                    "cas_key": effective_cas_key,
+                    "cas_hit": False,
+                    "estimated_credits": counted_credits,
+                    "routing_reason": dec.reason,
+                }
+            )
+
+        if not ctx.opts.dry_run and needs_ffmpeg_normalization:
+            missing_bins: list[str] = []
+            if not shutil.which("ffmpeg"):
+                missing_bins.append("ffmpeg")
+            if video_gen_run_qa and not shutil.which("ffprobe"):
+                missing_bins.append("ffprobe")
+            if missing_bins:
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "render_prerequisites_missing",
+                        "missing_binaries": missing_bins,
+                        "video_gen_manifest": True,
+                    },
+                )
+                raise PipelineExecutionError(
+                    "VideoGen plate normalization prerequisites are missing before TTS "
+                    f"({', '.join(missing_bins)} unavailable in PATH)",
+                    status_code=503,
+                    code="render_prerequisites_missing",
+                    details={
+                        "missing_binaries": missing_bins,
+                        "video_gen_manifest": True,
+                    },
+                )
+
+        if not ctx.opts.dry_run and (uncached_paid_beats > 0 or total_video_credits > 0):
+
+            def _read_video_ledger() -> tuple[int, int, bool]:
+                return (
+                    self.container.ledger.project_spent_or_reserved(
+                        ctx.project_id, spend_category="video_gen"
+                    ),
+                    self.container.ledger.daily_spent_or_reserved(spend_category="video_gen"),
+                    self.container.ledger.is_kill_switch_active(),
+                )
+
+            proj_vid_used, daily_vid_used, vid_kill_switch = await asyncio.to_thread(
+                _read_video_ledger
+            )
+            if vid_kill_switch:
+                exc_ks = KillSwitchActiveError(
+                    "Synthesis kill-switch is active; refusing paid cloud video generation"
+                )
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "credit_governor_rejected",
+                    {"reason": "kill_switch_active", "video_credits": total_video_credits},
+                    error_type=type(exc_ks).__name__,
+                    error=str(exc_ks),
+                )
+                raise exc_ks
+
+            cfg = self.container.settings
+            vid_reasons: list[str] = []
+            if not cfg.video_budget_enabled:
+                vid_reasons.append(
+                    "Paid cloud video budget is disabled (video_budget_enabled=False)"
+                )
+            if proj_vid_used + total_video_credits > cfg.video_max_credits_per_job:
+                vid_reasons.append(
+                    f"Video job credits ({proj_vid_used} + {total_video_credits}) exceed "
+                    f"video_max_credits_per_job ({cfg.video_max_credits_per_job})"
+                )
+            if daily_vid_used + total_video_credits > cfg.video_daily_credit_cap:
+                vid_reasons.append(
+                    f"Rolling 24h video credits ({daily_vid_used} + {total_video_credits}) exceed "
+                    f"video_daily_credit_cap ({cfg.video_daily_credit_cap})"
+                )
+            if vid_reasons:
+                msg = f"VideoGen preflight rejected: {'; '.join(vid_reasons)}"
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "preflight_rejected",
+                    {
+                        "reason": "preflight_rejected",
+                        "reasons": vid_reasons,
+                        "video_credits": total_video_credits,
+                    },
+                )
+                raise PipelineExecutionError(
+                    msg,
+                    status_code=409,
+                    code="preflight_rejected",
+                    details={"reasons": vid_reasons, "video_credits": total_video_credits},
+                )
+
+        plan_summary: dict[str, Any] = {
+            "dry_run": ctx.opts.dry_run,
+            "subject_id": str(manifest["subject_id"]),
+            "video_credits_estimated": total_video_credits,
+            "uncached_paid_beats": uncached_paid_beats,
+            "shots": planned_shots,
+        }
+        return manifest, total_video_credits, plan_summary, local_input_stats
 
     async def _invoke_synthesizer(
         self,
@@ -4357,36 +5210,268 @@ class ModularPipelineRunner:
             expected_max_credits=ctx.opts.expected_max_credits,
         )
 
+        # Resolve optional VideoGen shot_manifest / video_gen_manifest early so we know which
+        # video_plate beats will be materialized during this run (using validated/trimmed IDs).
+        raw_vg_manifest, vg_manifest_path = self._resolve_video_gen_manifest_input(spec)
+        vg_manifest_base_dir: Path | None = (
+            vg_manifest_path.parent if vg_manifest_path is not None else None
+        )
+        vg_manifest_base_dir_stat: tuple[int, int] | None = None
+        if vg_manifest_base_dir is not None:
+            with contextlib.suppress(OSError):
+                st_vg_base = vg_manifest_base_dir.stat()
+                vg_manifest_base_dir_stat = (st_vg_base.st_dev, st_vg_base.st_ino)
+        vg_shot_ids: set[str] = set()
+        vg_shot_planned_dur_ms: dict[str, int] = {}
+        if isinstance(raw_vg_manifest, Mapping):
+            from persiancraft.providers.render.plate_mux import validate_shot_manifest
+
+            try:
+                validated_early_vg = await asyncio.to_thread(
+                    validate_shot_manifest, raw_vg_manifest, base_dir=vg_manifest_base_dir
+                )
+            except (ValueError, SecurityViolationError):
+                validated_early_vg = None
+            if validated_early_vg is not None:
+                vg_fps = int(validated_early_vg["fps"])
+                for s_item in validated_early_vg["shots"]:
+                    sid = str(s_item["id"])
+                    vg_shot_ids.add(sid)
+                    n_frames = max(1, round(float(s_item["duration_s"]) * vg_fps))
+                    vg_shot_planned_dur_ms[sid] = int(round((n_frames / vg_fps) * 1000.0))
+            elif isinstance(raw_vg_manifest.get("shots"), Sequence):
+                raw_fps = raw_vg_manifest.get("fps")
+                parsed_fps = (
+                    int(raw_fps)
+                    if isinstance(raw_fps, int) and not isinstance(raw_fps, bool) and raw_fps > 0
+                    else None
+                )
+                for s_item in raw_vg_manifest["shots"]:
+                    if isinstance(s_item, Mapping) and s_item.get("id"):
+                        trimmed_sid = str(s_item["id"]).strip()
+                        if trimmed_sid:
+                            vg_shot_ids.add(trimmed_sid)
+                            raw_dur = s_item.get("duration_s")
+                            if (
+                                parsed_fps is not None
+                                and isinstance(raw_dur, (int, float))
+                                and not isinstance(raw_dur, bool)
+                                and math.isfinite(float(raw_dur))
+                                and float(raw_dur) > 0
+                            ):
+                                n_frames = max(1, round(float(raw_dur) * parsed_fps))
+                                vg_shot_planned_dur_ms[trimmed_sid] = int(
+                                    round((n_frames / parsed_fps) * 1000.0)
+                                )
+
         # Validate video_plate beats pre-TTS on ALL live runs (execute_render=False or True)
-        # before split-worker or local FFmpeg/Chrome healthchecks.
+        # across the FULL beat list (deferring ONLY file-existence/duration checks for
+        # generated-plate beats), BEFORE split-worker or local FFmpeg/Chrome healthchecks.
         has_video_plate_spec = any(b.visual_mode == "video_plate" for b in spec.beats)
         resolved_plate_hud_mode: str | None = None
         if not ctx.opts.dry_run and has_video_plate_spec:
-            from persiancraft.providers.render.cdp_ffmpeg import (
-                VideoPlateRenderError,
-                validate_video_plate_beats,
-            )
+            from persiancraft.providers.render import cdp_ffmpeg
 
+            all_plate_beats = [b.model_dump() for b in spec.beats]
+            static_plate_beats = [
+                b for b in all_plate_beats if str(b.get("id") or "") not in vg_shot_ids
+            ]
             preflight_layers: list[dict[str, Any]] = []
             with contextlib.suppress(Exception):
-                preflight_graph = await asyncio.to_thread(
+                vp_graph = await asyncio.to_thread(
                     self.container.compositor.compile,
                     spec,
                     brand_kit=brand_kit,
                     ad_campaign=ad_campaign,
                     safe_zones_path=self.container.safe_zones_path(),
                 )
-                preflight_layers = [layer.model_dump() for layer in preflight_graph.layers]
+                preflight_layers = [layer.model_dump() for layer in vp_graph.layers]
+
+            assets_root_vp = self.container.settings.resolved_assets_dir()
+
+            def _validate_all_plate_beats_preflight() -> str:
+                resolved_assets = Path(assets_root_vp).resolve()
+                # 1. Pure-static projects validate 100% of beats in one pass.
+                if static_plate_beats and not vg_shot_ids:
+                    _segs, _ov, hud_m = cdp_ffmpeg.validate_video_plate_beats(
+                        static_plate_beats,
+                        assets_root=resolved_assets,
+                        composition_layers=preflight_layers,
+                        require_local_hud_runtime=ctx.opts.execute_render,
+                    )
+                    return str(hud_m)
+
+                # 2. Mixed or generated-plate projects: validate static plate files & trims on
+                # static beats while resolving shared HUD mode & runtime prerequisites ONCE across
+                # the FULL beat list (matching cdp_ffmpeg renderer precedence).
+                validator = cdp_ffmpeg.UserUploadMediaProvider()
+                ffprobe_bin = shutil.which("ffprobe")
+                requested_hud_mode = "auto"
+                has_hud_png_overlay = False
+                for beat in all_plate_beats:
+                    visual_mode = str(beat.get("visual_mode") or "").strip()
+                    if visual_mode != "video_plate":
+                        raise cdp_ffmpeg.VideoPlateRenderError(
+                            f"beat '{beat.get('id', '?')}' has visual_mode={visual_mode!r}; "
+                            "all beats must use 'video_plate' for video_plate rendering",
+                            code="video_plate_invalid",
+                        )
+                    raw_props = beat.get("scene_props")
+                    props: dict[str, Any] = raw_props if isinstance(raw_props, dict) else {}
+                    if props.get("hud_mode"):
+                        requested_hud_mode = str(props["hud_mode"])
+                    beat_id_str = str(beat.get("id") or "")
+                    in_ms = (
+                        cdp_ffmpeg._coerce_non_neg_ms(props["plate_in_ms"], "plate_in_ms")
+                        if props.get("plate_in_ms") is not None
+                        else 0
+                    )
+                    out_ms: int | None = None
+                    if props.get("plate_out_ms") is not None:
+                        out_ms = cdp_ffmpeg._coerce_non_neg_ms(
+                            props["plate_out_ms"], "plate_out_ms"
+                        )
+                        if out_ms <= in_ms:
+                            beat_id = beat.get("id", "?")
+                            raise cdp_ffmpeg.VideoPlateRenderError(
+                                f"beat '{beat_id}' plate_out_ms ({out_ms}) must be > "
+                                f"plate_in_ms ({in_ms})",
+                                code="video_plate_invalid",
+                            )
+                    loop_flag = bool(props.get("plate_loop", True))
+                    if beat_id_str not in vg_shot_ids:
+                        raw_refs = beat.get("asset_refs")
+                        asset_refs: list[Any] = raw_refs if isinstance(raw_refs, list) else []
+                        raw_plate = props.get("video_plate_url") or (
+                            asset_refs[0] if asset_refs else None
+                        )
+                        plate_path = cdp_ffmpeg._resolve_and_validate_plate_asset(
+                            raw_plate,
+                            assets_root=resolved_assets,
+                            validator=validator,
+                            allowed_exts=cdp_ffmpeg._PLATE_ALLOWED_EXTS,
+                            label=f"beat '{beat.get('id', '?')}' video_plate_url",
+                        )
+                        if (
+                            in_ms > 0
+                            and (not loop_flag or out_ms is not None)
+                            and ffprobe_bin is not None
+                            and plate_path.suffix.lower() not in cdp_ffmpeg._PREVIEW_IMAGE_EXTS
+                        ):
+                            src_dur_ms = cdp_ffmpeg._probe_media_duration_ms(
+                                plate_path, ffprobe_bin
+                            )
+                            if src_dur_ms is not None and in_ms >= src_dur_ms:
+                                raise cdp_ffmpeg.VideoPlateRenderError(
+                                    f"beat '{beat.get('id', '?')}' plate_in_ms ({in_ms}) >= "
+                                    f"source duration ({src_dur_ms}ms)",
+                                    code="video_plate_invalid",
+                                )
+                    else:
+                        planned_dur_ms = vg_shot_planned_dur_ms.get(beat_id_str)
+                        if (
+                            in_ms > 0
+                            and (not loop_flag or out_ms is not None)
+                            and planned_dur_ms is not None
+                            and in_ms >= planned_dur_ms
+                        ):
+                            raise cdp_ffmpeg.VideoPlateRenderError(
+                                f"beat '{beat.get('id', '?')}' plate_in_ms ({in_ms}) >= "
+                                f"planned generated plate duration ({planned_dur_ms}ms)",
+                                code="video_plate_invalid",
+                            )
+                    if props.get("hud_png_ref") is not None:
+                        cdp_ffmpeg._resolve_and_validate_plate_asset(
+                            props["hud_png_ref"],
+                            assets_root=resolved_assets,
+                            validator=validator,
+                            allowed_exts=cdp_ffmpeg._HUD_PNG_ALLOWED_EXTS,
+                            label=f"beat '{beat.get('id', '?')}' hud_png_ref",
+                        )
+                        has_hud_png_overlay = True
+
+                has_non_image_overlay = False
+                has_required_disclosure = False
+                for layer in preflight_layers:
+                    if not isinstance(layer, dict) or not bool(layer.get("enabled", True)):
+                        continue
+                    layer_id = str(layer.get("id") or "")
+                    layer_type = str(layer.get("layer_type") or layer.get("type") or "")
+                    if layer_id == "system_rtl_captions" or layer_type == "system_rtl_captions":
+                        continue
+                    raw_img = (
+                        layer.get("image_path")
+                        or layer.get("asset_path")
+                        or layer.get("png_path")
+                        or layer.get("src")
+                    )
+                    if isinstance(raw_img, str) and raw_img.strip():
+                        cdp_ffmpeg._resolve_and_validate_plate_asset(
+                            raw_img,
+                            assets_root=resolved_assets,
+                            validator=validator,
+                            allowed_exts=cdp_ffmpeg._HUD_PNG_ALLOWED_EXTS,
+                            label=f"overlay layer '{layer_id or layer_type}' image",
+                        )
+                        has_hud_png_overlay = True
+                    else:
+                        has_non_image_overlay = True
+                        layer_type_norm = layer_type.strip().lower()
+                        if (
+                            "disclosure" in layer_id.lower()
+                            or "disclosure" in layer_type_norm
+                            or layer_type_norm == OverlayLayerType.SPONSOR_BANNER.value
+                            or bool(layer.get("required"))
+                            or bool(layer.get("is_paid_promotion"))
+                        ):
+                            has_required_disclosure = True
+
+                req_norm = str(requested_hud_mode or "auto").strip().lower()
+                skia_ver = cdp_ffmpeg._installed_package_version("skia-python")
+                chrome_ok = cdp_ffmpeg.resolve_chrome_binary() is not None
+                if ctx.opts.execute_render:
+                    if has_non_image_overlay and req_norm == "auto" and chrome_ok:
+                        full_hud_mode: str = "cdp_transparent"
+                    else:
+                        full_hud_mode = str(
+                            cdp_ffmpeg.resolve_hud_mode(
+                                req_norm,
+                                skia_available=skia_ver is not None,
+                                skia_version=skia_ver,
+                                pictex_available=has_hud_png_overlay,
+                                chrome_available=chrome_ok,
+                                has_hud_overlays=has_hud_png_overlay or has_non_image_overlay,
+                            )
+                        )
+                else:
+                    if has_non_image_overlay and req_norm == "auto":
+                        full_hud_mode = "cdp_transparent"
+                    else:
+                        full_hud_mode = str(
+                            cdp_ffmpeg.resolve_hud_mode(
+                                req_norm,
+                                skia_available=req_norm == "skia_pipe",
+                                skia_version=None,
+                                pictex_available=has_hud_png_overlay,
+                                chrome_available=(
+                                    (req_norm == "cdp_transparent") or has_non_image_overlay
+                                ),
+                                has_hud_overlays=has_hud_png_overlay or has_non_image_overlay,
+                            )
+                        )
+                if has_required_disclosure and full_hud_mode != "cdp_transparent":
+                    raise cdp_ffmpeg.VideoPlateRenderError(
+                        "Required non-image ad_disclosure overlay layer requires cdp_transparent "
+                        "(Chromium/Chrome) or an image asset",
+                        code="video_plate_invalid",
+                    )
+                return full_hud_mode
 
             try:
-                _segs, _ov, resolved_plate_hud_mode = await asyncio.to_thread(
-                    validate_video_plate_beats,
-                    [b.model_dump() for b in spec.beats],
-                    assets_root=self.container.settings.resolved_assets_dir(),
-                    composition_layers=preflight_layers,
-                    require_local_hud_runtime=ctx.opts.execute_render,
+                resolved_plate_hud_mode = await asyncio.to_thread(
+                    _validate_all_plate_beats_preflight
                 )
-            except VideoPlateRenderError as exc:
+            except cdp_ffmpeg.VideoPlateRenderError as exc:
                 await self._checkpoint_stage(
                     ctx,
                     "render_preflight",
@@ -4400,10 +5485,11 @@ class ModularPipelineRunner:
                     code=exc.code,
                 ) from exc
 
-        # Fail fast BEFORE paid TTS synthesis when live rendering is requested on a split API node
-        # or when render prerequisites (Chromium/Node/FFmpeg/cdp_pipe.mjs) are missing.
-        if not ctx.opts.dry_run and ctx.opts.execute_render:
-            if self.container.settings.split_render_worker:
+        # Fail fast BEFORE paid TTS synthesis when live rendering or in-process VideoGen plate
+        # materialization/normalization is requested on a split API node, or when render
+        # prerequisites (Chromium/Node/FFmpeg/cdp_pipe.mjs) are missing.
+        if not ctx.opts.dry_run and self.container.settings.split_render_worker:
+            if ctx.opts.execute_render:
                 msg = (
                     "In-process live render (execute_render=True) is blocked when "
                     "split_render_worker=True; run live rendering on the dedicated "
@@ -4422,6 +5508,34 @@ class ModularPipelineRunner:
                     code="split_render_worker_required",
                     details={"split_render_worker": True},
                 )
+            if raw_vg_manifest is not None:
+                msg = (
+                    "In-process VideoGen plate materialization/normalization is blocked when "
+                    "split_render_worker=True; materialize plates on a render-capable host via "
+                    "`persiancraft materialize-plates <manifest.json> --project <project_id> "
+                    "--output-dir <assets_dir>/plates/<project_id>`, set each beat's "
+                    "`scene_props.video_plate_url` to `plates/<project_id>/<beat_id>.mp4`, set "
+                    "`disclosure.realistic_synthetic_visuals=true` when attaching cloud-generated "
+                    "plates, and remove `shot_manifest` / `video_gen_manifest` before retrying"
+                )
+                await self._checkpoint_stage(
+                    ctx,
+                    "render_preflight",
+                    JobStage.FAILED,
+                    "render_preflight_rejected",
+                    {
+                        "reason": "split_render_worker_required",
+                        "video_gen_manifest": True,
+                    },
+                )
+                raise PipelineExecutionError(
+                    msg,
+                    status_code=409,
+                    code="split_render_worker_required",
+                    details={"split_render_worker": True, "video_gen_manifest": True},
+                )
+
+        if not ctx.opts.dry_run and ctx.opts.execute_render:
 
             req_render_fn = (
                 "execute_video_plate_render" if has_video_plate_spec else "execute_render_bundle"
@@ -4532,6 +5646,96 @@ class ModularPipelineRunner:
                 "rules_evaluated": linter_report.metrics.get("rules_evaluated", 16),
             },
         )
+
+        # Phase 1 Cost-Gated Contract Preflight (BEFORE reserving credits or calling Beat 0):
+        # 1) Compile preflight composition graph
+        # 2) Validate RenderBackend does not emit forbidden `-use_editlist`
+        # 3) Verify publish-sheet export provider is enabled
+        # 4) Run QA critic contract evaluation (fail fast on live runs at 0 credits)
+        preflight_graph = await asyncio.to_thread(
+            self.container.compositor.compile,
+            spec,
+            brand_kit=brand_kit,
+            ad_campaign=ad_campaign,
+            safe_zones_path=self.container.safe_zones_path(),
+        )
+        preflight_render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
+        preflight_ffmpeg_args: list[str] = await asyncio.to_thread(
+            _call_with_supported_kwargs,
+            preflight_render_plugin.build_ffmpeg_args,
+            preflight_graph,
+            ctx.render_dir / "master_audio.m4a",
+            ctx.render_dir / f"{ctx.project_id}.mp4",
+            profile=self.container.settings.runtime_profile,
+            audio_stream_copy=True,
+        )
+        if "-use_editlist" in preflight_ffmpeg_args:
+            await self._checkpoint_stage(
+                ctx,
+                "render_preflight",
+                JobStage.FAILED,
+                "render_preflight_rejected",
+                {"reason": "forbidden_ffmpeg_flag"},
+            )
+            raise PipelineExecutionError(
+                "RenderBackend emitted forbidden -use_editlist flag",
+                status_code=422,
+                code="forbidden_ffmpeg_flag",
+            )
+
+        preflight_exporter = resolve_publish_sheet_exporter(self.container.registry)
+        if preflight_exporter is None:
+            await self._checkpoint_stage(
+                ctx,
+                "export_preflight",
+                JobStage.FAILED,
+                "export_preflight_rejected",
+                {"reason": "export_provider_unavailable"},
+            )
+            raise PipelineExecutionError(
+                "No publish-sheet export provider is enabled",
+                status_code=400,
+                code="export_provider_unavailable",
+            )
+
+        preflight_qa_plugin: Any = self.container.registry.resolve(PluginKind.QA_CRITIC)
+        enforce_commercial_licenses = not bool(self.container.settings.unrestricted_licenses)
+        preflight_qa_report = await asyncio.to_thread(
+            _call_with_supported_kwargs,
+            preflight_qa_plugin.evaluate,
+            spec,
+            preflight_graph,
+            enforce_commercial_licenses=enforce_commercial_licenses,
+        )
+        if (
+            not enforce_commercial_licenses
+            and getattr(getattr(preflight_qa_plugin, "manifest", None), "id", "")
+            in {"deterministic_qa_critic", "default_qa_critic"}
+            and not _callable_accepts_kwarg(
+                preflight_qa_plugin.evaluate, "enforce_commercial_licenses"
+            )
+        ):
+            preflight_qa_report = _reconcile_unrestricted_qa_critic_report(preflight_qa_report)
+        if not ctx.opts.dry_run and not preflight_qa_report.passed:
+            qa_errors = [
+                i.model_dump() for i in preflight_qa_report.issues if i.severity == "ERROR"
+            ]
+            await self._checkpoint_stage(
+                ctx,
+                "qa_preflight",
+                JobStage.FAILED,
+                "qa_preflight_rejected",
+                {
+                    "reason": "qa_critic_failed",
+                    "error_count": preflight_qa_report.error_count,
+                },
+            )
+            raise PipelineExecutionError(
+                "QA critic failed before paid spend; refusing live execution",
+                status_code=422,
+                code="qa_critic_failed",
+                details={"issues": qa_errors, "error_count": preflight_qa_report.error_count},
+            )
 
         await asyncio.to_thread(self.container.ledger.reconcile_stale_reservations)
         raw_ext_output_format = spec.extensions.get("output_format")
@@ -4765,7 +5969,57 @@ class ModularPipelineRunner:
             promo_mult=ctx.opts.promo_mult,
             project_id=ctx.project_id,
         )
-        uncached_credits = int(preflight["total_estimated_credits"])
+        audio_uncached_credits = int(preflight["total_estimated_credits"])
+
+        # Phase 1 VideoGen Preflight: validate ALL VideoGen beats + check VideoGen caps
+        # BEFORE reserving any credits or dispatching Beat 0 to ElevenLabs or VideoGen.
+        allow_legacy_cas_regeneration = False
+        if "allow_legacy_cas_regeneration" in spec.extensions:
+            raw_allow_legacy = spec.extensions["allow_legacy_cas_regeneration"]
+            if not isinstance(raw_allow_legacy, bool):
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_preflight",
+                    JobStage.FAILED,
+                    "videogen_preflight_rejected",
+                    {
+                        "reason": "invalid_allow_legacy_cas_regeneration",
+                        "extension": "allow_legacy_cas_regeneration",
+                        "value_type": type(raw_allow_legacy).__name__,
+                    },
+                )
+                raise PipelineExecutionError(
+                    "spec.extensions.allow_legacy_cas_regeneration must be a boolean "
+                    "(true or false)",
+                    status_code=422,
+                    code="videogen_preflight_invalid",
+                    details={
+                        "extension": "allow_legacy_cas_regeneration",
+                        "value_type": type(raw_allow_legacy).__name__,
+                    },
+                )
+            allow_legacy_cas_regeneration = raw_allow_legacy
+
+        validated_vg_manifest: dict[str, Any] | None = None
+        vg_credits_estimated = 0
+        vg_plan_summary: dict[str, Any] | None = None
+        vg_local_input_stats: dict[Path, tuple[int, int, str]] = {}
+        if raw_vg_manifest is not None:
+            (
+                validated_vg_manifest,
+                vg_credits_estimated,
+                vg_plan_summary,
+                vg_local_input_stats,
+            ) = await self._preflight_video_gen_manifest(
+                ctx,
+                raw_vg_manifest,
+                vg_manifest_path,
+                manifest_base_dir=vg_manifest_base_dir,
+                allow_legacy_cas_regeneration=allow_legacy_cas_regeneration,
+                video_gen_run_qa=bool(spec.extensions.get("video_gen_run_qa", True)),
+            )
+
+        uncached_credits = audio_uncached_credits + vg_credits_estimated
 
         if not ctx.opts.dry_run and uncached_credits > ctx.opts.expected_max_credits:
             msg = (
@@ -4774,6 +6028,8 @@ class ModularPipelineRunner:
             )
             budget_details = {
                 "credits_estimated": uncached_credits,
+                "audio_credits_estimated": audio_uncached_credits,
+                "video_credits_estimated": vg_credits_estimated,
                 "expected_max_credits": ctx.opts.expected_max_credits,
             }
             await self._checkpoint_stage(
@@ -4919,6 +6175,14 @@ class ModularPipelineRunner:
             matting_results=matting_results,
             human_mic_whole_project=human_mic_whole_project,
             legacy_key_map=legacy_key_map,
+            video_gen_manifest=validated_vg_manifest,
+            video_gen_manifest_path=vg_manifest_path,
+            video_gen_manifest_base_dir=vg_manifest_base_dir,
+            video_gen_manifest_base_dir_stat=vg_manifest_base_dir_stat,
+            video_gen_local_input_stats=vg_local_input_stats,
+            video_gen_credits_estimated=vg_credits_estimated,
+            video_gen_plan_summary=vg_plan_summary,
+            allow_legacy_cas_regeneration=allow_legacy_cas_regeneration,
         )
 
     async def _run_tts_phase(
@@ -5191,9 +6455,384 @@ class ModularPipelineRunner:
                     )
                     human_mic_denoised_path = str(denoised_out)
 
-        # Heavy alignment, audio mastering & render preparation serialized under heavy lock.
-        async with self._maybe_heavy_lock(dry_run=ctx.opts.dry_run):
-            aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
+        # Resolve optional VideoGen shot_manifest / video_gen_manifest plates (outside heavy lock).
+        video_gen_plates: dict[str, Any] | None = preflight.video_gen_plan_summary
+        video_credits_spent = 0
+        video_paid_cloud_used = False
+        if preflight.video_gen_manifest is not None and not ctx.opts.dry_run:
+            if self.container.settings.split_render_worker:
+                msg = (
+                    "In-process VideoGen plate materialization/normalization is blocked when "
+                    "split_render_worker=True; materialize plates on a render-capable host via "
+                    "`persiancraft materialize-plates <manifest.json> --project <project_id> "
+                    "--output-dir <assets_dir>/plates/<project_id>`, set each beat's "
+                    "`scene_props.video_plate_url` to `plates/<project_id>/<beat_id>.mp4`, set "
+                    "`disclosure.realistic_synthetic_visuals=true` when attaching cloud-generated "
+                    "plates, and remove `shot_manifest` / `video_gen_manifest` before retrying"
+                )
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_plates",
+                    JobStage.FAILED,
+                    "videogen_plates_failed",
+                    {
+                        "reason": "split_render_worker_required",
+                        "video_gen_manifest": True,
+                        "run_credits_spent": tts_state.credits_spent,
+                    },
+                )
+                raise PipelineExecutionError(
+                    msg,
+                    status_code=409,
+                    code="split_render_worker_required",
+                    details={
+                        "split_render_worker": True,
+                        "video_gen_manifest": True,
+                        "run_credits_spent": tts_state.credits_spent,
+                    },
+                )
+            from persiancraft.providers.video_gen.plate_bridge import (
+                PlateBridgeOptions,
+                RunCreditBudgetExceededError,
+                _sha256_file_bytes,
+                materialize_shot_manifest_plates,
+            )
+
+            assets_root = self.container.settings.resolved_assets_dir().resolve()
+            plates_dir = (assets_root / "plates" / ctx.project_id / ctx.job_id).resolve()
+            if not plates_dir.is_relative_to(assets_root):
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_plates",
+                    JobStage.FAILED,
+                    "videogen_plates_failed",
+                    {
+                        "reason": "invalid_plates_dir",
+                        "run_credits_spent": tts_state.credits_spent,
+                    },
+                )
+                raise PipelineExecutionError(
+                    "VideoGen plates output directory escapes assets root",
+                    status_code=422,
+                    code="invalid_plates_dir",
+                    details={"run_credits_spent": tts_state.credits_spent},
+                )
+
+            def _verify_videogen_input_identities() -> tuple[str, dict[str, Any]] | None:
+                if (
+                    preflight.video_gen_manifest_base_dir is not None
+                    and preflight.video_gen_manifest_base_dir_stat is not None
+                ):
+                    try:
+                        cur_base = preflight.video_gen_manifest_base_dir.stat()
+                    except OSError:
+                        return (
+                            "VideoGen manifest base directory is no longer accessible after TTS",
+                            {"base_dir": str(preflight.video_gen_manifest_base_dir)},
+                        )
+                    if (
+                        cur_base.st_dev,
+                        cur_base.st_ino,
+                    ) != preflight.video_gen_manifest_base_dir_stat:
+                        return (
+                            "VideoGen manifest base directory changed between preflight and "
+                            "plate materialization; aborting to prevent relative input "
+                            "substitution",
+                            {"base_dir": str(preflight.video_gen_manifest_base_dir)},
+                        )
+                for src_path, expected_id in preflight.video_gen_local_input_stats.items():
+                    try:
+                        cur_st = src_path.stat()
+                        cur_sha = _sha256_file_bytes(src_path)
+                    except OSError:
+                        return (
+                            f"VideoGen local input '{src_path.name}' disappeared between "
+                            "preflight and plate materialization",
+                            {"path": str(src_path)},
+                        )
+                    if (cur_st.st_dev, cur_st.st_ino, cur_sha) != expected_id:
+                        return (
+                            f"VideoGen local input '{src_path.name}' changed identity or content "
+                            "between preflight and plate materialization",
+                            {"path": str(src_path)},
+                        )
+                return None
+
+            vg_identity_err = await asyncio.to_thread(_verify_videogen_input_identities)
+            if vg_identity_err is not None:
+                id_err_msg, id_err_details = vg_identity_err
+                id_details = {
+                    **id_err_details,
+                    "run_credits_spent": tts_state.credits_spent,
+                }
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_plates",
+                    JobStage.FAILED,
+                    "videogen_plates_failed",
+                    {
+                        "reason": "videogen_manifest_dir_changed",
+                        "error": id_err_msg,
+                        **id_details,
+                    },
+                    error_type="PipelineExecutionError",
+                    error=id_err_msg,
+                )
+                raise PipelineExecutionError(
+                    id_err_msg,
+                    status_code=409,
+                    code="videogen_manifest_dir_changed",
+                    details=id_details,
+                )
+
+            raw_prof = str(self.container.settings.runtime_profile or "6gb_studio")
+            pb_profile: Literal["4gb_safe", "6gb_studio"] = (
+                "4gb_safe" if raw_prof == "4gb_safe" else "6gb_studio"
+            )
+            used_before_video = max(ctx.reserved_or_committed_credits, tts_state.credits_spent)
+            remaining_run_credits = max(0, ctx.opts.expected_max_credits - used_before_video)
+            pb_opts = PlateBridgeOptions(
+                project_id=ctx.project_id,
+                output_dir=plates_dir,
+                profile=pb_profile,
+                run_qa=bool(effective_spec.extensions.get("video_gen_run_qa", True)),
+                allow_legacy_cas_regeneration=preflight.allow_legacy_cas_regeneration,
+                max_run_credits=remaining_run_credits,
+            )
+
+            def _extract_video_credits_spent(exc_obj: BaseException) -> int:
+                raw_attr = getattr(exc_obj, "video_credits_spent", 0)
+                if isinstance(raw_attr, int) and not isinstance(raw_attr, bool) and raw_attr > 0:
+                    return raw_attr
+                raw_details = getattr(exc_obj, "details", None)
+                if isinstance(raw_details, Mapping):
+                    raw_det = raw_details.get("video_credits_spent", 0)
+                    if isinstance(raw_det, int) and not isinstance(raw_det, bool) and raw_det > 0:
+                        return raw_det
+                return 0
+
+            try:
+                video_gen_plates = await materialize_shot_manifest_plates(
+                    preflight.video_gen_manifest,
+                    self.container,
+                    pb_opts,
+                    manifest_base_dir=preflight.video_gen_manifest_base_dir,
+                )
+            except RunCreditBudgetExceededError as exc:
+                safe_err = redact_secrets(str(exc))
+                spent_vid = _extract_video_credits_spent(exc)
+                run_spent = tts_state.credits_spent + spent_vid
+                budget_details = {
+                    "expected_max_credits": ctx.opts.expected_max_credits,
+                    "used_before_video_credits": used_before_video,
+                    "remaining_run_credits": remaining_run_credits,
+                    **exc.details,
+                    "video_credits_spent": spent_vid,
+                    "run_credits_spent": run_spent,
+                }
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_plates",
+                    JobStage.FAILED,
+                    "budget_guard_rejected",
+                    {
+                        "reason": "expected_max_credits_exceeded",
+                        "error_type": type(exc).__name__,
+                        "error": safe_err,
+                        **budget_details,
+                    },
+                    error_type=type(exc).__name__,
+                    error=safe_err,
+                )
+                raise PipelineExecutionError(
+                    safe_err,
+                    status_code=409,
+                    code="expected_max_credits_exceeded",
+                    details=budget_details,
+                ) from exc
+            except (PipelineExecutionError, CreditGovernorError) as exc:
+                safe_err = redact_secrets(str(exc))
+                spent_vid = _extract_video_credits_spent(exc)
+                run_spent = tts_state.credits_spent + spent_vid
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_plates",
+                    JobStage.FAILED,
+                    "videogen_plates_failed",
+                    {
+                        "reason": (
+                            "credit_governor_rejected"
+                            if isinstance(exc, CreditGovernorError)
+                            else exc.code
+                        ),
+                        "error_type": type(exc).__name__,
+                        "error": safe_err,
+                        "video_credits_spent": spent_vid,
+                        "run_credits_spent": run_spent,
+                    },
+                    error_type=type(exc).__name__,
+                    error=safe_err,
+                )
+                if isinstance(exc, PipelineExecutionError):
+                    exc.details = {
+                        **exc.details,
+                        "video_credits_spent": spent_vid,
+                        "run_credits_spent": run_spent,
+                    }
+                else:
+                    run_spent_attr = "run_credits_spent"
+                    with contextlib.suppress(AttributeError, TypeError):
+                        setattr(exc, run_spent_attr, run_spent)
+                raise
+            except Exception as exc:
+                safe_err = redact_secrets(str(exc))
+                spent_vid = _extract_video_credits_spent(exc)
+                run_spent = tts_state.credits_spent + spent_vid
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_plates",
+                    JobStage.FAILED,
+                    "videogen_plates_failed",
+                    {
+                        "reason": "videogen_plate_materialization_failed",
+                        "error_type": type(exc).__name__,
+                        "error": safe_err,
+                        "video_credits_spent": spent_vid,
+                        "run_credits_spent": run_spent,
+                    },
+                    error_type=type(exc).__name__,
+                    error=safe_err,
+                )
+                err_status = (
+                    422 if isinstance(exc, (ValueError, SecurityViolationError)) else 500
+                )
+                raise PipelineExecutionError(
+                    f"VideoGen plate materialization failed: {safe_err}",
+                    status_code=err_status,
+                    code="videogen_plate_materialization_failed",
+                    details={
+                        "error_type": type(exc).__name__,
+                        "video_credits_spent": spent_vid,
+                        "run_credits_spent": run_spent,
+                    },
+                ) from exc
+            shots_by_id: dict[str, dict[str, Any]] = {}
+            for s_res in video_gen_plates.get("shots", []):
+                if not isinstance(s_res, dict):
+                    continue
+                sid = str(s_res.get("shot_id") or "")
+                if sid:
+                    shots_by_id[sid] = s_res
+                s_cr = int(s_res.get("credits_spent") or 0)
+                video_credits_spent += s_cr
+                if "cloud_generated" in s_res:
+                    if bool(s_res.get("cloud_generated")):
+                        video_paid_cloud_used = True
+                elif s_cr > 0:
+                    video_paid_cloud_used = True
+                else:
+                    s_pid = str(s_res.get("provider_id") or "")
+                    if s_pid and s_pid != "blender_local" and s_res.get("cas_hit"):
+                        video_paid_cloud_used = True
+            ctx.reserved_or_committed_credits += video_credits_spent
+
+            required_shot_ids = [
+                str(s["id"]).strip()
+                for s in preflight.video_gen_manifest.get("shots", [])
+                if isinstance(s, Mapping) and s.get("id")
+            ]
+            incomplete_shots: list[dict[str, Any]] = []
+            for req_sid in required_shot_ids:
+                s_res = shots_by_id.get(req_sid)
+                if s_res is None:
+                    incomplete_shots.append(
+                        {
+                            "shot_id": req_sid,
+                            "status": "missing",
+                            "error": "Requested shot omitted from materialization result",
+                        }
+                    )
+                    continue
+                raw_plate = s_res.get("plate_mp4")
+                s_status = str(s_res.get("status") or "")
+                if (
+                    s_status == "local_render_required"
+                    or not isinstance(raw_plate, str)
+                    or not raw_plate.strip()
+                    or not Path(raw_plate.strip()).is_file()
+                ):
+                    incomplete_shots.append(
+                        {
+                            "shot_id": req_sid,
+                            "status": s_status or "missing_plate",
+                            "error": s_res.get("error") or "Materialized plate_mp4 is missing",
+                        }
+                    )
+            if incomplete_shots:
+                missing_ids = [item["shot_id"] for item in incomplete_shots]
+                err_msg = (
+                    "VideoGen plate materialization incomplete for required shot(s): "
+                    f"{', '.join(missing_ids)}"
+                )
+                run_spent = tts_state.credits_spent + video_credits_spent
+                await self._checkpoint_stage(
+                    ctx,
+                    "videogen_plates",
+                    JobStage.FAILED,
+                    "videogen_plates_failed",
+                    {
+                        "reason": "videogen_plate_incomplete",
+                        "incomplete_shots": incomplete_shots,
+                        "video_credits_spent": video_credits_spent,
+                        "run_credits_spent": run_spent,
+                    },
+                )
+                raise PipelineExecutionError(
+                    err_msg,
+                    status_code=422,
+                    code="videogen_plate_incomplete",
+                    details={
+                        "incomplete_shots": incomplete_shots,
+                        "video_credits_spent": video_credits_spent,
+                        "run_credits_spent": run_spent,
+                    },
+                )
+
+            if shots_by_id:
+                updated_beats: list[BeatSpec] = []
+                beats_changed = False
+                for beat in effective_spec.beats:
+                    matched_shot = shots_by_id.get(beat.id)
+                    raw_plate = matched_shot.get("plate_mp4") if matched_shot else None
+                    if isinstance(raw_plate, str) and raw_plate.strip():
+                        plate_abs = Path(raw_plate).resolve()
+                        rel_plate = (
+                            plate_abs.relative_to(assets_root).as_posix()
+                            if plate_abs.is_relative_to(assets_root)
+                            else raw_plate
+                        )
+                        new_props = dict(beat.scene_props)
+                        new_props["video_plate_url"] = rel_plate
+                        raw_anc = matched_shot.get("anchors_json") if matched_shot else None
+                        if isinstance(raw_anc, str) and raw_anc.strip():
+                            anc_abs = Path(raw_anc).resolve()
+                            new_props[_HUD_ANCHOR_PROP_KEY] = (
+                                anc_abs.relative_to(assets_root).as_posix()
+                                if anc_abs.is_relative_to(assets_root)
+                                else raw_anc
+                            )
+                        updated_beats.append(beat.model_copy(update={"scene_props": new_props}))
+                        beats_changed = True
+                    else:
+                        updated_beats.append(beat)
+                if beats_changed:
+                    effective_spec = effective_spec.model_copy(update={"beats": updated_beats})
+
+        total_credits_spent = tts_state.credits_spent + video_credits_spent
+
+        # Narrow heavy lock: hold ONLY across CPU-heavy alignment, never across DB/hook I/O.
+        aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
+        async with self._maybe_heavy_lock(dry_run=ctx.opts.dry_run, operation="align"):
             word_timeline = await asyncio.to_thread(
                 self._align_all_blocks,
                 ctx.project_id,
@@ -5201,183 +6840,217 @@ class ModularPipelineRunner:
                 tts_state.block_artifacts,
                 aligner_plugin,
             )
-            await self._checkpoint_stage(
-                ctx,
-                "align",
-                JobStage.ALIGNED,
-                "aligned",
-                {
-                    "aligner_id": aligner_plugin.manifest.id,
-                    "word_count": len(word_timeline.words),
-                    "total_duration_ms": word_timeline.total_duration_ms,
-                },
+        await self._checkpoint_stage(
+            ctx,
+            "align",
+            JobStage.ALIGNED,
+            "aligned",
+            {
+                "aligner_id": aligner_plugin.manifest.id,
+                "word_count": len(word_timeline.words),
+                "total_duration_ms": word_timeline.total_duration_ms,
+            },
+        )
+
+        word_timeline = _rescale_word_timeline_for_atempo(
+            word_timeline, effective_spec.audio_config.post_atempo
+        )
+        master_audio_path = ctx.render_dir / "master_audio.m4a"
+        output_video_path = ctx.render_dir / f"{ctx.project_id}.mp4"
+
+        render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
+        (
+            composition_graph,
+            bundle_base,
+            overlay_descriptors,
+            total_frames,
+        ) = await asyncio.to_thread(
+            self._build_render_bundle_base,
+            job_id=ctx.job_id,
+            effective_spec=effective_spec,
+            composition_graph=composition_graph,
+            word_timeline=word_timeline,
+            render_plugin=render_plugin,
+            dry_run=ctx.opts.dry_run,
+            audio_path=str(master_audio_path),
+        )
+
+        audio_master_plugin: Any = self.container.registry.resolve(PluginKind.AUDIO_MASTER)
+        audio_filtergraph: list[str] = await asyncio.to_thread(
+            _call_with_supported_kwargs,
+            audio_master_plugin.build_master_filtergraph,
+            effective_spec,
+            ad_duck_windows=composition_graph.audio_duck_windows,
+        )
+
+        ffmpeg_args: list[str] = await asyncio.to_thread(
+            _call_with_supported_kwargs,
+            render_plugin.build_ffmpeg_args,
+            composition_graph,
+            master_audio_path,
+            output_video_path,
+            profile=self.container.settings.runtime_profile,
+            audio_stream_copy=True,
+        )
+        if "-use_editlist" in ffmpeg_args:
+            raise PipelineExecutionError(
+                "RenderBackend emitted forbidden -use_editlist flag",
+                status_code=422,
+                code="forbidden_ffmpeg_flag",
             )
 
-            word_timeline = _rescale_word_timeline_for_atempo(
-                word_timeline, effective_spec.audio_config.post_atempo
-            )
-            master_audio_path = ctx.render_dir / "master_audio.m4a"
-            output_video_path = ctx.render_dir / f"{ctx.project_id}.mp4"
+        hook_ab_plan: dict[str, Any] | None = None
+        if ctx.opts.include_hook_ab:
+            hook_mp4 = ctx.render_dir / "hook_variant.mp4"
+            body_mp4 = ctx.render_dir / "body_shared.mp4"
+            spliced_mp4 = ctx.render_dir / f"{ctx.project_id}.hook_ab.mp4"
+            concat_path = ctx.render_dir / "hook_ab.concat.txt"
+            splice_fn = getattr(render_plugin, "build_hook_ab_splice_args", None)
+            manifest_fn = getattr(render_plugin, "format_concat_manifest", None)
+            hook_ab_plan = {
+                "hook_path": str(hook_mp4),
+                "body_path": str(body_mp4),
+                "output_path": str(spliced_mp4),
+                "concat_manifest": (
+                    manifest_fn(hook_mp4, body_mp4) if callable(manifest_fn) else None
+                ),
+                "ffmpeg_splice_args": (
+                    splice_fn(
+                        hook_mp4, body_mp4, spliced_mp4, concat_list_path=concat_path
+                    )
+                    if callable(splice_fn)
+                    else []
+                ),
+            }
 
-            render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
-            (
-                composition_graph,
-                bundle_base,
-                overlay_descriptors,
-                total_frames,
-            ) = await asyncio.to_thread(
-                self._build_render_bundle_base,
-                job_id=ctx.job_id,
-                effective_spec=effective_spec,
-                composition_graph=composition_graph,
-                word_timeline=word_timeline,
-                render_plugin=render_plugin,
-                dry_run=ctx.opts.dry_run,
-                audio_path=str(master_audio_path),
-            )
+        qa_plugin: Any = self.container.registry.resolve(PluginKind.QA_CRITIC)
+        enforce_commercial_licenses = not bool(self.container.settings.unrestricted_licenses)
+        qa_critic_report = await asyncio.to_thread(
+            _call_with_supported_kwargs,
+            qa_plugin.evaluate,
+            effective_spec,
+            composition_graph,
+            enforce_commercial_licenses=enforce_commercial_licenses,
+        )
+        if (
+            not enforce_commercial_licenses
+            and getattr(getattr(qa_plugin, "manifest", None), "id", "")
+            in {"deterministic_qa_critic", "default_qa_critic"}
+            and not _callable_accepts_kwarg(qa_plugin.evaluate, "enforce_commercial_licenses")
+        ):
+            qa_critic_report = _reconcile_unrestricted_qa_critic_report(qa_critic_report)
+        qa_passed = bool(preflight.linter_report.passed and qa_critic_report.passed)
 
-            audio_master_plugin: Any = self.container.registry.resolve(PluginKind.AUDIO_MASTER)
-            audio_filtergraph: list[str] = await asyncio.to_thread(
-                _call_with_supported_kwargs,
-                audio_master_plugin.build_master_filtergraph,
-                effective_spec,
-                ad_duck_windows=composition_graph.audio_duck_windows,
+        export_plugin = resolve_publish_sheet_exporter(self.container.registry)
+        if export_plugin is None:
+            raise PipelineExecutionError(
+                "No publish-sheet export provider is enabled",
+                status_code=400,
+                code="export_provider_unavailable",
             )
+        effective_disclosure = effective_spec.disclosure
+        if video_paid_cloud_used and not effective_disclosure.realistic_synthetic_visuals:
+            effective_disclosure = effective_disclosure.model_copy(
+                update={"realistic_synthetic_visuals": True}
+            )
+        effective_youtube_synthetic_media = effective_disclosure.requires_youtube_synthetic_label()
+        export_spec = (
+            effective_spec.model_copy(update={"disclosure": effective_disclosure})
+            if effective_disclosure is not effective_spec.disclosure
+            else effective_spec
+        )
+        export_manifest = await asyncio.to_thread(
+            export_plugin.build_export_manifest, export_spec, composition_graph
+        )
 
-            ffmpeg_args: list[str] = await asyncio.to_thread(
-                _call_with_supported_kwargs,
-                render_plugin.build_ffmpeg_args,
-                composition_graph,
-                master_audio_path,
-                output_video_path,
-                profile=self.container.settings.runtime_profile,
-                audio_stream_copy=True,
+        render_manifest: dict[str, Any] = {
+            "executed": False,
+            "render_plugin": render_plugin.manifest.id,
+            "output_mp4": None,
+            "output_bytes": 0,
+        }
+        media_qa_unverified = False
+        media_qa_verified = False
+
+        has_video_plate_eff = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
+        render_bundle: dict[str, Any] = {
+            **bundle_base,
+            "render_backend": "video_plate" if has_video_plate_eff else "cdp_pipe",
+            "audio_blocks": tts_state.block_artifacts,
+            "audio_master_filtergraph": audio_filtergraph,
+            "audio_duck_windows": composition_graph.audio_duck_windows,
+            "ffmpeg_args": ffmpeg_args,
+            "output_paths": {
+                "audio_master": str(master_audio_path),
+                "video_mp4": str(output_video_path),
+                "clean_plate_mp4": (
+                    str(ctx.render_dir / f"{ctx.project_id}.clean_plate.mp4")
+                    if effective_spec.project_meta.clean_plate_export
+                    else None
+                ),
+            },
+            "render_manifest": render_manifest,
+            "hook_ab_plan": hook_ab_plan,
+            "media_validations": preflight.media_validations,
+            "matting_results": matting_results,
+            "human_mic_denoised_path": human_mic_denoised_path,
+            "director_handoff": director_handoff,
+            **({"video_gen_plates": video_gen_plates} if video_gen_plates is not None else {}),
+            "qa": {
+                "linter": preflight.linter_report.model_dump(),
+                "critic": qa_critic_report.model_dump(),
+            },
+            "plugins": {
+                "director": director_plugin.manifest.id,
+                "voice": tts_state.voice_provider.manifest.id,
+                "aligner": aligner_plugin.manifest.id,
+                "media": preflight.media_plugins_used,
+                "overlay": sorted({str(d["plugin_id"]) for d in overlay_descriptors}),
+                "audio_master": audio_master_plugin.manifest.id,
+                "render": render_plugin.manifest.id,
+                "qa_critic": qa_plugin.manifest.id,
+                "export": export_plugin.manifest.id,
+            },
+        }
+
+        await self._emit_hook(
+            HookEvent.BEFORE_RENDER,
+            {
+                "dry_run": ctx.opts.dry_run,
+                "execute_render": ctx.opts.execute_render,
+                "total_frames": total_frames,
+                "overlay_count": len(overlay_descriptors),
+            },
+            ctx=ctx,
+            stage=JobStage.MEDIA_READY,
+        )
+
+        render_checkpointed = False
+        master_audio_meta: dict[str, Any] = {}
+        if not ctx.opts.dry_run and ctx.opts.execute_render and qa_passed:
+            await asyncio.to_thread(ctx.render_dir.mkdir, parents=True, exist_ok=True)
+            has_video_plate = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
+            exec_fn_name = (
+                "execute_video_plate_render" if has_video_plate else "execute_render_bundle"
             )
-            if "-use_editlist" in ffmpeg_args:
+            exec_render_fn = getattr(render_plugin, exec_fn_name, None)
+            if not callable(exec_render_fn):
                 raise PipelineExecutionError(
-                    "RenderBackend emitted forbidden -use_editlist flag",
-                    status_code=422,
-                    code="forbidden_ffmpeg_flag",
-                )
-
-            hook_ab_plan: dict[str, Any] | None = None
-            if ctx.opts.include_hook_ab:
-                hook_mp4 = ctx.render_dir / "hook_variant.mp4"
-                body_mp4 = ctx.render_dir / "body_shared.mp4"
-                spliced_mp4 = ctx.render_dir / f"{ctx.project_id}.hook_ab.mp4"
-                concat_path = ctx.render_dir / "hook_ab.concat.txt"
-                splice_fn = getattr(render_plugin, "build_hook_ab_splice_args", None)
-                manifest_fn = getattr(render_plugin, "format_concat_manifest", None)
-                hook_ab_plan = {
-                    "hook_path": str(hook_mp4),
-                    "body_path": str(body_mp4),
-                    "output_path": str(spliced_mp4),
-                    "concat_manifest": (
-                        manifest_fn(hook_mp4, body_mp4) if callable(manifest_fn) else None
-                    ),
-                    "ffmpeg_splice_args": (
-                        splice_fn(
-                            hook_mp4, body_mp4, spliced_mp4, concat_list_path=concat_path
-                        )
-                        if callable(splice_fn)
-                        else []
-                    ),
-                }
-
-            qa_plugin: Any = self.container.registry.resolve(PluginKind.QA_CRITIC)
-            enforce_commercial_licenses = not bool(self.container.settings.unrestricted_licenses)
-            qa_critic_report = await asyncio.to_thread(
-                _call_with_supported_kwargs,
-                qa_plugin.evaluate,
-                effective_spec,
-                composition_graph,
-                enforce_commercial_licenses=enforce_commercial_licenses,
-            )
-            if (
-                not enforce_commercial_licenses
-                and getattr(getattr(qa_plugin, "manifest", None), "id", "")
-                in {"deterministic_qa_critic", "default_qa_critic"}
-                and not _callable_accepts_kwarg(qa_plugin.evaluate, "enforce_commercial_licenses")
-            ):
-                qa_critic_report = _reconcile_unrestricted_qa_critic_report(qa_critic_report)
-            qa_passed = bool(preflight.linter_report.passed and qa_critic_report.passed)
-
-            export_plugin = resolve_publish_sheet_exporter(self.container.registry)
-            if export_plugin is None:
-                raise PipelineExecutionError(
-                    "No publish-sheet export provider is enabled",
+                    f"Active render plugin '{render_plugin.manifest.id}' does not expose "
+                    f"live {exec_fn_name}()",
                     status_code=400,
-                    code="export_provider_unavailable",
+                    code="live_render_unavailable",
                 )
-            export_manifest = await asyncio.to_thread(
-                export_plugin.build_export_manifest, effective_spec, composition_graph
-            )
 
-            render_manifest: dict[str, Any] = {
-                "executed": False,
-                "render_plugin": render_plugin.manifest.id,
-                "output_mp4": None,
-                "output_bytes": 0,
-            }
-            media_qa_unverified = False
-            media_qa_verified = False
-
-            has_video_plate_eff = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
-            render_bundle: dict[str, Any] = {
-                **bundle_base,
-                "render_backend": "video_plate" if has_video_plate_eff else "cdp_pipe",
-                "audio_blocks": tts_state.block_artifacts,
-                "audio_master_filtergraph": audio_filtergraph,
-                "audio_duck_windows": composition_graph.audio_duck_windows,
-                "ffmpeg_args": ffmpeg_args,
-                "output_paths": {
-                    "audio_master": str(master_audio_path),
-                    "video_mp4": str(output_video_path),
-                    "clean_plate_mp4": (
-                        str(ctx.render_dir / f"{ctx.project_id}.clean_plate.mp4")
-                        if effective_spec.project_meta.clean_plate_export
-                        else None
-                    ),
-                },
-                "render_manifest": render_manifest,
-                "hook_ab_plan": hook_ab_plan,
-                "media_validations": preflight.media_validations,
-                "matting_results": matting_results,
-                "human_mic_denoised_path": human_mic_denoised_path,
-                "director_handoff": director_handoff,
-                "qa": {
-                    "linter": preflight.linter_report.model_dump(),
-                    "critic": qa_critic_report.model_dump(),
-                },
-                "plugins": {
-                    "director": director_plugin.manifest.id,
-                    "voice": tts_state.voice_provider.manifest.id,
-                    "aligner": aligner_plugin.manifest.id,
-                    "media": preflight.media_plugins_used,
-                    "overlay": sorted({str(d["plugin_id"]) for d in overlay_descriptors}),
-                    "audio_master": audio_master_plugin.manifest.id,
-                    "render": render_plugin.manifest.id,
-                    "qa_critic": qa_plugin.manifest.id,
-                    "export": export_plugin.manifest.id,
-                },
-            }
-
-            await self._emit_hook(
-                HookEvent.BEFORE_RENDER,
-                {
-                    "dry_run": ctx.opts.dry_run,
-                    "execute_render": ctx.opts.execute_render,
-                    "total_frames": total_frames,
-                    "overlay_count": len(overlay_descriptors),
-                },
-                ctx=ctx,
-                stage=JobStage.MEDIA_READY,
-            )
-
-            render_checkpointed = False
-            master_audio_meta: dict[str, Any] = {}
-            if not ctx.opts.dry_run and ctx.opts.execute_render and qa_passed:
-                await asyncio.to_thread(ctx.render_dir.mkdir, parents=True, exist_ok=True)
+            effective_audio_path: Path | None = None
+            audio_copy_verified = False
+            live_render_result: Any = None
+            master_err: Exception | None = None
+            render_err: Exception | None = None
+            # Narrow heavy lock: hold ONLY during CPU/RAM-heavy audio mastering & live render.
+            async with self._maybe_heavy_lock(
+                dry_run=ctx.opts.dry_run, operation="render_execute"
+            ):
                 try:
                     effective_audio_path, audio_copy_verified = await asyncio.to_thread(
                         _master_live_audio_for_render,
@@ -5393,282 +7066,241 @@ class ModularPipelineRunner:
                         master_meta=master_audio_meta,
                     )
                 except Exception as exc:
-                    await self._checkpoint_stage(
-                        ctx,
-                        "render",
-                        JobStage.FAILED,
-                        "render_failed",
-                        {
-                            "failed_phase": "audio_master",
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                        },
+                    master_err = exc
+                if master_err is None:
+                    render_bundle["audio_path"] = (
+                        str(effective_audio_path) if effective_audio_path is not None else None
                     )
-                    if isinstance(exc, PipelineExecutionError):
-                        raise
-                    raise PipelineExecutionError(
-                        f"Audio mastering failed: {exc}",
-                        status_code=422,
-                        code="audio_master_failed",
-                    ) from exc
-                render_bundle["audio_path"] = (
-                    str(effective_audio_path) if effective_audio_path is not None else None
-                )
-                has_video_plate = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
-                exec_fn_name = (
-                    "execute_video_plate_render" if has_video_plate else "execute_render_bundle"
-                )
-                exec_render_fn = getattr(render_plugin, exec_fn_name, None)
-                if not callable(exec_render_fn):
-                    raise PipelineExecutionError(
-                        f"Active render plugin '{render_plugin.manifest.id}' does not expose "
-                        f"live {exec_fn_name}()",
-                        status_code=400,
-                        code="live_render_unavailable",
-                    )
-                try:
-                    live_render_result = await asyncio.to_thread(
-                        _call_with_supported_kwargs,
-                        exec_render_fn,
-                        render_bundle,
-                        output_video_path,
-                        bundle_path=ctx.render_dir / "render_bundle.json",
-                        audio_path=effective_audio_path,
-                        assets_root=self.container.settings.resolved_assets_dir(),
-                        profile=self.container.settings.runtime_profile,
-                        audio_stream_copy=audio_copy_verified,
-                    )
-                except Exception as exc:
-                    await self._checkpoint_stage(
-                        ctx,
-                        "render",
-                        JobStage.FAILED,
-                        "render_failed",
-                        {
-                            "render_plugin": render_plugin.manifest.id,
-                            "error_type": type(exc).__name__,
-                            "error": str(exc),
-                        },
-                    )
-                    if isinstance(exc, PipelineExecutionError):
-                        raise
-                    exc_code = getattr(exc, "code", None)
-                    if isinstance(exc_code, str) and exc_code.startswith("video_plate_"):
-                        raise PipelineExecutionError(
-                            str(exc),
-                            status_code=422,
-                            code=exc_code,
-                            details={"error_type": type(exc).__name__},
-                        ) from exc
-                    raise PipelineExecutionError(
-                        f"Live render execution failed: {exc}",
-                        status_code=500,
-                        code="live_render_failed",
-                        details={"error_type": type(exc).__name__},
-                    ) from exc
-
-                res_dict = live_render_result if isinstance(live_render_result, dict) else {}
-                rendered_mp4 = str(res_dict.get("output_mp4") or output_video_path)
-                rendered_bytes = int(res_dict.get("bytes") or 0)
-                if rendered_bytes <= 0:
-                    mp4_candidate = Path(rendered_mp4)
-                    if mp4_candidate.is_file():
-                        rendered_bytes = mp4_candidate.stat().st_size
-
-                render_manifest.update(
-                    {
-                        "executed": True,
-                        "output_mp4": rendered_mp4,
-                        "output_bytes": rendered_bytes,
-                        "elapsed_ms": res_dict.get("elapsed_ms"),
-                        "chrome_path": res_dict.get("chrome_path"),
-                        "audio_path": (
-                            str(effective_audio_path) if effective_audio_path is not None else None
-                        ),
-                    }
-                )
-                export_manifest["output_mp4"] = rendered_mp4
-                export_manifest["output_bytes"] = rendered_bytes
-
-                async def _best_effort_checkpoint(
-                    step_key: str,
-                    stage: JobStage,
-                    event_type: str,
-                    payload: dict[str, Any],
-                ) -> None:
                     try:
-                        await self._checkpoint_stage(ctx, step_key, stage, event_type, payload)
-                    except Exception as cp_exc:
-                        logger.warning(
-                            "Best-effort checkpoint '%s' (%s) failed for job '%s': %s",
-                            step_key,
-                            stage.value,
-                            ctx.job_id,
-                            cp_exc,
+                        live_render_result = await asyncio.to_thread(
+                            _call_with_supported_kwargs,
+                            exec_render_fn,
+                            render_bundle,
+                            output_video_path,
+                            bundle_path=ctx.render_dir / "render_bundle.json",
+                            audio_path=effective_audio_path,
+                            assets_root=self.container.settings.resolved_assets_dir(),
+                            profile=self.container.settings.runtime_profile,
+                            audio_stream_copy=audio_copy_verified,
                         )
+                    except Exception as exc:
+                        render_err = exc
 
-                await _best_effort_checkpoint(
+            if master_err is not None:
+                await self._checkpoint_stage(
+                    ctx,
                     "render",
-                    JobStage.RENDERED,
-                    "rendered",
+                    JobStage.FAILED,
+                    "render_failed",
                     {
-                        "render_plugin": render_plugin.manifest.id,
-                        "total_frames": total_frames,
-                        "dry_run": ctx.opts.dry_run,
-                        "executed": render_manifest["executed"],
-                        "output_mp4": render_manifest["output_mp4"],
-                        "output_bytes": render_manifest["output_bytes"],
+                        "failed_phase": "audio_master",
+                        "error_type": type(master_err).__name__,
+                        "error": str(master_err),
                     },
                 )
-                render_checkpointed = True
+                if isinstance(master_err, PipelineExecutionError):
+                    raise master_err
+                raise PipelineExecutionError(
+                    f"Audio mastering failed: {master_err}",
+                    status_code=422,
+                    code="audio_master_failed",
+                ) from master_err
 
-                async def _checkpoint_finalize_media_qa_failed() -> None:
-                    await _best_effort_checkpoint(
-                        "finalize",
-                        JobStage.FAILED,
-                        "pipeline_failed",
-                        {
-                            "dry_run": ctx.opts.dry_run,
-                            "qa_passed": False,
-                            "disclosure_persisted": False,
-                            "blocks_total": len(preflight.blocks),
-                            "blocks_cached": tts_state.blocks_cached,
-                            "blocks_synthesized": tts_state.blocks_synthesized,
-                            "credits_estimated": preflight.uncached_credits,
-                            "credits_spent": tts_state.credits_spent,
-                            "code": "media_qa_failed",
-                        },
-                    )
-
-                # Post-render media QA: measure the actual file and write a signed receipt.
-                try:
-                    media_receipt = await _run_in_thread_held_until_settled(
-                        run_media_qa,
-                        Path(rendered_mp4),
-                        MediaExpectations(
-                            width=composition_graph.width,
-                            height=composition_graph.height,
-                            fps=float(composition_graph.fps),
-                            duration_s=total_frames / float(composition_graph.fps),
-                            target_lufs=effective_spec.audio_config.target_lufs,
-                            require_audio=bool(
-                                effective_audio_path is not None or tts_state.block_artifacts
-                            ),
-                            allowed_tail_silence_from_s=master_audio_meta.get(
-                                "allowed_tail_silence_from_s"
-                            ),
-                        ),
-                        spec_sha256=hashlib.sha256(
-                            effective_spec.model_dump_json().encode("utf-8")
-                        ).hexdigest(),
-                        tool_version=__version__,
-                    )
-                    receipt_path = await _run_in_thread_held_until_settled(
-                        write_receipt, media_receipt, ctx.render_dir / "qa_receipt.json"
-                    )
-                except Exception as exc:
-                    err_details = {
-                        "output_mp4": rendered_mp4,
-                        "error_type": type(exc).__name__,
-                        "error": str(exc),
-                        "run_credits_spent": tts_state.credits_spent,
-                    }
-                    await _best_effort_checkpoint(
-                        "media_qa",
-                        JobStage.FAILED,
-                        "media_qa_failed",
-                        err_details,
-                    )
-                    await _checkpoint_finalize_media_qa_failed()
-                    if isinstance(exc, PipelineExecutionError):
-                        exc.details = {
-                            "run_credits_spent": tts_state.credits_spent,
-                            **exc.details,
-                        }
-                        raise
+            if render_err is not None:
+                await self._checkpoint_stage(
+                    ctx,
+                    "render",
+                    JobStage.FAILED,
+                    "render_failed",
+                    {
+                        "render_plugin": render_plugin.manifest.id,
+                        "error_type": type(render_err).__name__,
+                        "error": str(render_err),
+                    },
+                )
+                if isinstance(render_err, PipelineExecutionError):
+                    raise render_err
+                exc_code = getattr(render_err, "code", None)
+                if isinstance(exc_code, str) and exc_code.startswith("video_plate_"):
                     raise PipelineExecutionError(
-                        f"Post-render media QA failed: {exc}",
-                        status_code=500,
-                        code="media_qa_failed",
-                        details={
-                            "error_type": type(exc).__name__,
-                            "run_credits_spent": tts_state.credits_spent,
-                        },
-                    ) from exc
-                raw_artifact = (
-                    media_receipt.get("artifact") if isinstance(media_receipt, dict) else None
-                )
-                artifact_sha256 = (
-                    raw_artifact.get("sha256") if isinstance(raw_artifact, dict) else None
-                )
-                raw_failed = (
-                    media_receipt.get("failed_ids") if isinstance(media_receipt, dict) else None
-                )
-                raw_warn = (
-                    media_receipt.get("warning_ids") if isinstance(media_receipt, dict) else None
-                )
-                verdict = media_receipt.get("verdict") if isinstance(media_receipt, dict) else None
-                media_summary = {
-                    "qa_receipt_path": str(receipt_path),
-                    "media_qa_verdict": verdict,
-                    "media_qa_failed_ids": list(raw_failed) if isinstance(raw_failed, list) else [],
-                    "media_qa_warning_ids": list(raw_warn) if isinstance(raw_warn, list) else [],
-                    "artifact_sha256": artifact_sha256,
-                    "receipt_sha256": (
-                        media_receipt.get("receipt_sha256")
-                        if isinstance(media_receipt, dict)
-                        else None
+                        str(render_err),
+                        status_code=422,
+                        code=exc_code,
+                        details={"error_type": type(render_err).__name__},
+                    ) from render_err
+                raise PipelineExecutionError(
+                    f"Live render execution failed: {render_err}",
+                    status_code=500,
+                    code="live_render_failed",
+                    details={"error_type": type(render_err).__name__},
+                ) from render_err
+
+            res_dict = live_render_result if isinstance(live_render_result, dict) else {}
+            rendered_mp4 = str(res_dict.get("output_mp4") or output_video_path)
+            rendered_bytes = int(res_dict.get("bytes") or 0)
+            if rendered_bytes <= 0:
+                mp4_candidate = Path(rendered_mp4)
+                if mp4_candidate.is_file():
+                    rendered_bytes = mp4_candidate.stat().st_size
+
+            render_manifest.update(
+                {
+                    "executed": True,
+                    "output_mp4": rendered_mp4,
+                    "output_bytes": rendered_bytes,
+                    "elapsed_ms": res_dict.get("elapsed_ms"),
+                    "chrome_path": res_dict.get("chrome_path"),
+                    "audio_path": (
+                        str(effective_audio_path) if effective_audio_path is not None else None
                     ),
                 }
-                render_manifest.update(media_summary)
-                export_manifest.update(media_summary)
-                if verdict == "PASS":
-                    ok_receipt, receipt_problems = await _run_in_thread_held_until_settled(
-                        verify_receipt,
-                        receipt_path,
-                        expected_artifact=Path(rendered_mp4),
+            )
+            export_manifest["output_mp4"] = rendered_mp4
+            export_manifest["output_bytes"] = rendered_bytes
+
+            async def _best_effort_checkpoint(
+                step_key: str,
+                stage: JobStage,
+                event_type: str,
+                payload: dict[str, Any],
+            ) -> None:
+                try:
+                    await self._checkpoint_stage(ctx, step_key, stage, event_type, payload)
+                except Exception as cp_exc:
+                    logger.warning(
+                        "Best-effort checkpoint '%s' (%s) failed for job '%s': %s",
+                        step_key,
+                        stage.value,
+                        ctx.job_id,
+                        cp_exc,
                     )
-                    if not ok_receipt:
-                        fail_details = {
-                            **media_summary,
-                            "receipt_verification_problems": receipt_problems,
-                            "run_credits_spent": tts_state.credits_spent,
-                        }
-                        await _best_effort_checkpoint(
-                            "media_qa",
-                            JobStage.FAILED,
-                            "media_qa_failed",
-                            fail_details,
-                        )
-                        await _checkpoint_finalize_media_qa_failed()
-                        raise PipelineExecutionError(
-                            "QA receipt verification failed: " + "; ".join(receipt_problems),
-                            status_code=422,
-                            code="media_qa_failed",
-                            details=fail_details,
-                        )
-                    media_qa_verified = True
-                    await self._checkpoint_stage(
-                        ctx,
-                        "media_qa",
-                        JobStage.QA_PASS,
-                        "media_qa_passed",
-                        media_summary,
-                    )
-                elif verdict == "UNVERIFIED":
-                    media_qa_unverified = True
-                    qa_passed = False
-                    await self._checkpoint_stage(
-                        ctx,
-                        "media_qa",
-                        JobStage.RENDERED,
-                        "media_qa_unverified",
-                        media_summary,
-                    )
-                else:
+
+            await _best_effort_checkpoint(
+                "render",
+                JobStage.RENDERED,
+                "rendered",
+                {
+                    "render_plugin": render_plugin.manifest.id,
+                    "total_frames": total_frames,
+                    "dry_run": ctx.opts.dry_run,
+                    "executed": render_manifest["executed"],
+                    "output_mp4": render_manifest["output_mp4"],
+                    "output_bytes": render_manifest["output_bytes"],
+                },
+            )
+            render_checkpointed = True
+
+            async def _checkpoint_finalize_media_qa_failed() -> None:
+                await _best_effort_checkpoint(
+                    "finalize",
+                    JobStage.FAILED,
+                    "pipeline_failed",
+                    {
+                        "dry_run": ctx.opts.dry_run,
+                        "qa_passed": False,
+                        "disclosure_persisted": False,
+                        "blocks_total": len(preflight.blocks),
+                        "blocks_cached": tts_state.blocks_cached,
+                        "blocks_synthesized": tts_state.blocks_synthesized,
+                        "credits_estimated": preflight.uncached_credits,
+                        "credits_spent": total_credits_spent,
+                        "code": "media_qa_failed",
+                    },
+                )
+
+            # Post-render media QA: measure the actual file and write a signed receipt.
+            try:
+                media_receipt = await _run_in_thread_held_until_settled(
+                    run_media_qa,
+                    Path(rendered_mp4),
+                    MediaExpectations(
+                        width=composition_graph.width,
+                        height=composition_graph.height,
+                        fps=float(composition_graph.fps),
+                        duration_s=total_frames / float(composition_graph.fps),
+                        target_lufs=effective_spec.audio_config.target_lufs,
+                        require_audio=bool(
+                            effective_audio_path is not None or tts_state.block_artifacts
+                        ),
+                        allowed_tail_silence_from_s=master_audio_meta.get(
+                            "allowed_tail_silence_from_s"
+                        ),
+                    ),
+                    spec_sha256=hashlib.sha256(
+                        effective_spec.model_dump_json().encode("utf-8")
+                    ).hexdigest(),
+                    tool_version=__version__,
+                )
+                receipt_path = await _run_in_thread_held_until_settled(
+                    write_receipt, media_receipt, ctx.render_dir / "qa_receipt.json"
+                )
+            except Exception as exc:
+                err_details = {
+                    "output_mp4": rendered_mp4,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "run_credits_spent": total_credits_spent,
+                }
+                await _best_effort_checkpoint(
+                    "media_qa",
+                    JobStage.FAILED,
+                    "media_qa_failed",
+                    err_details,
+                )
+                await _checkpoint_finalize_media_qa_failed()
+                if isinstance(exc, PipelineExecutionError):
+                    exc.details = {
+                        "run_credits_spent": total_credits_spent,
+                        **exc.details,
+                    }
+                    raise
+                raise PipelineExecutionError(
+                    f"Post-render media QA failed: {exc}",
+                    status_code=500,
+                    code="media_qa_failed",
+                    details={
+                        "error_type": type(exc).__name__,
+                        "run_credits_spent": total_credits_spent,
+                    },
+                ) from exc
+            raw_artifact = (
+                media_receipt.get("artifact") if isinstance(media_receipt, dict) else None
+            )
+            artifact_sha256 = (
+                raw_artifact.get("sha256") if isinstance(raw_artifact, dict) else None
+            )
+            raw_failed = (
+                media_receipt.get("failed_ids") if isinstance(media_receipt, dict) else None
+            )
+            raw_warn = (
+                media_receipt.get("warning_ids") if isinstance(media_receipt, dict) else None
+            )
+            verdict = media_receipt.get("verdict") if isinstance(media_receipt, dict) else None
+            media_summary = {
+                "qa_receipt_path": str(receipt_path),
+                "media_qa_verdict": verdict,
+                "media_qa_failed_ids": list(raw_failed) if isinstance(raw_failed, list) else [],
+                "media_qa_warning_ids": list(raw_warn) if isinstance(raw_warn, list) else [],
+                "artifact_sha256": artifact_sha256,
+                "receipt_sha256": (
+                    media_receipt.get("receipt_sha256")
+                    if isinstance(media_receipt, dict)
+                    else None
+                ),
+            }
+            render_manifest.update(media_summary)
+            export_manifest.update(media_summary)
+            if verdict == "PASS":
+                ok_receipt, receipt_problems = await _run_in_thread_held_until_settled(
+                    verify_receipt,
+                    receipt_path,
+                    expected_artifact=Path(rendered_mp4),
+                )
+                if not ok_receipt:
                     fail_details = {
                         **media_summary,
-                        "run_credits_spent": tts_state.credits_spent,
+                        "receipt_verification_problems": receipt_problems,
+                        "run_credits_spent": total_credits_spent,
                     }
                     await _best_effort_checkpoint(
                         "media_qa",
@@ -5677,13 +7309,49 @@ class ModularPipelineRunner:
                         fail_details,
                     )
                     await _checkpoint_finalize_media_qa_failed()
-                    failed_list = media_summary["media_qa_failed_ids"] or [str(verdict)]
                     raise PipelineExecutionError(
-                        "Rendered video failed media QA: " + ", ".join(str(x) for x in failed_list),
+                        "QA receipt verification failed: " + "; ".join(receipt_problems),
                         status_code=422,
                         code="media_qa_failed",
                         details=fail_details,
                     )
+                media_qa_verified = True
+                await self._checkpoint_stage(
+                    ctx,
+                    "media_qa",
+                    JobStage.QA_PASS,
+                    "media_qa_passed",
+                    media_summary,
+                )
+            elif verdict == "UNVERIFIED":
+                media_qa_unverified = True
+                qa_passed = False
+                await self._checkpoint_stage(
+                    ctx,
+                    "media_qa",
+                    JobStage.RENDERED,
+                    "media_qa_unverified",
+                    media_summary,
+                )
+            else:
+                fail_details = {
+                    **media_summary,
+                    "run_credits_spent": total_credits_spent,
+                }
+                await _best_effort_checkpoint(
+                    "media_qa",
+                    JobStage.FAILED,
+                    "media_qa_failed",
+                    fail_details,
+                )
+                await _checkpoint_finalize_media_qa_failed()
+                failed_list = media_summary["media_qa_failed_ids"] or [str(verdict)]
+                raise PipelineExecutionError(
+                    "Rendered video failed media QA: " + ", ".join(str(x) for x in failed_list),
+                    status_code=422,
+                    code="media_qa_failed",
+                    details=fail_details,
+                )
 
         if not render_checkpointed:
             await self._checkpoint_stage(
@@ -5755,7 +7423,7 @@ class ModularPipelineRunner:
             "blocks_cached": tts_state.blocks_cached,
             "blocks_synthesized": tts_state.blocks_synthesized,
             "credits_estimated": preflight.uncached_credits,
-            "credits_spent": tts_state.credits_spent,
+            "credits_spent": total_credits_spent,
         }
         if disclosure_persisted:
             safe_finalize_payload = redact_value(finalize_payload)
@@ -5764,9 +7432,7 @@ class ModularPipelineRunner:
                     asyncio.to_thread(
                         self.container.db.finalize_live_export_with_disclosure,
                         project_id=effective_spec.project_meta.id,
-                        youtube_contains_synthetic_media=(
-                            effective_spec.disclosure.requires_youtube_synthetic_label()
-                        ),
+                        youtube_contains_synthetic_media=effective_youtube_synthetic_media,
                         c2pa_applied=c2pa_applied,
                         eu_ai_act_art50=bool(effective_spec.disclosure.eu_ai_act_art50_enabled),
                         job_id=ctx.job_id,
@@ -5807,7 +7473,7 @@ class ModularPipelineRunner:
                 "job_id": ctx.job_id,
                 "final_stage": final_stage.value,
                 "dry_run": ctx.opts.dry_run,
-                "credits_spent": tts_state.credits_spent,
+                "credits_spent": total_credits_spent,
             },
         )
 
@@ -5830,7 +7496,7 @@ class ModularPipelineRunner:
             blocks_cached=tts_state.blocks_cached,
             blocks_synthesized=tts_state.blocks_synthesized,
             credits_estimated=preflight.uncached_credits,
-            credits_spent=tts_state.credits_spent,
+            credits_spent=total_credits_spent,
             composition_graph=composition_graph,
             render_bundle=render_bundle,
             export_manifest=export_manifest,

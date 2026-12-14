@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import re
 from pathlib import Path
 from weakref import WeakKeyDictionary
@@ -12,9 +13,15 @@ from persiancraft.core.security import SecurityViolationError, register_runtime_
 from persiancraft.core.settings import Settings
 from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
 from persiancraft.providers.video_gen.config import load_video_providers_catalog
-from persiancraft.providers.video_gen.models import VideoProvidersCatalog
+from persiancraft.providers.video_gen.models import VideoProviderConfig, VideoProvidersCatalog
+
+logger = logging.getLogger(__name__)
 
 ALLOWED_ADAPTER_MODULE_PREFIX = "persiancraft.providers.video_gen.providers."
+_RETIRED_BUILTIN_PROVIDER_IDS: frozenset[str] = frozenset({"jenca"})
+_RETIRED_BUILTIN_ADAPTER_MODULES: frozenset[str] = frozenset(
+    {"persiancraft.providers.video_gen.providers.jenca"}
+)
 _SAFE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SAFE_MODULE_RE = re.compile(r"^[A-Za-z0-9_.]+$")
 _CATALOG_BY_REGISTRY: WeakKeyDictionary[PluginRegistry, VideoProvidersCatalog] = (
@@ -46,9 +53,26 @@ def load_video_gen_plugins(
     """Load declared video_gen adapters from config/video_providers.json and register them."""
     catalog = load_video_providers_catalog(settings, catalog_path=catalog_path)
     loaded: list[BaseVideoGenAdapter] = []
+    active_providers: dict[str, VideoProviderConfig] = {}
+    skipped_retired_ids: set[str] = set()
 
     for provider_id, cfg in catalog.providers.items():
         _validate_adapter_path(cfg.adapter_module, cfg.adapter_class)
+        if (
+            provider_id.strip().lower() in _RETIRED_BUILTIN_PROVIDER_IDS
+            or cfg.adapter_module in _RETIRED_BUILTIN_ADAPTER_MODULES
+        ):
+            skipped_retired_ids.add(provider_id.strip().lower())
+            logger.warning(
+                "Skipping retired built-in video_gen provider '%s' (module '%s'); "
+                "remove this entry from your video_providers catalog or "
+                "PERSIANCRAFT_VIDEO_PROVIDERS_OVERRIDE and replace any stale "
+                "routing_policy.default_cloud_provider='%s' reference",
+                provider_id,
+                cfg.adapter_module,
+                provider_id,
+            )
+            continue
         try:
             existing_plugin = registry.get(provider_id)
         except KeyError:
@@ -70,8 +94,47 @@ def load_video_gen_plugins(
             register_runtime_secret(api_key)
         registry.register(adapter, replace=True)
         loaded.append(adapter)
+        active_providers[provider_id] = cfg
 
-    _CATALOG_BY_REGISTRY[registry] = catalog
+    routing_policy = catalog.routing_policy
+    default_cloud = routing_policy.default_cloud_provider.strip()
+    if default_cloud not in active_providers and (
+        default_cloud.lower() in _RETIRED_BUILTIN_PROVIDER_IDS
+        or default_cloud.lower() in skipped_retired_ids
+    ):
+        enabled_cloud = [
+            pid
+            for pid, pcfg in active_providers.items()
+            if pcfg.billing_mode == "paid_cloud" and pcfg.default_enabled
+        ]
+        all_cloud = [
+            pid for pid, pcfg in active_providers.items() if pcfg.billing_mode == "paid_cloud"
+        ]
+        if "wavespeed" in enabled_cloud:
+            fallback_cloud = "wavespeed"
+        elif enabled_cloud:
+            fallback_cloud = enabled_cloud[0]
+        elif "wavespeed" in all_cloud:
+            fallback_cloud = "wavespeed"
+        elif all_cloud:
+            fallback_cloud = all_cloud[0]
+        else:
+            fallback_cloud = ""
+        logger.warning(
+            "Catalog routing_policy.default_cloud_provider references retired built-in "
+            "provider '%s'; falling back to '%s'. Replace routing_policy.default_cloud_provider "
+            "in your video_providers catalog or PERSIANCRAFT_VIDEO_PROVIDERS_OVERRIDE "
+            "(required for static routing when enable_dynamic_cost_routing=False)",
+            default_cloud,
+            fallback_cloud,
+        )
+        routing_policy = routing_policy.model_copy(
+            update={"default_cloud_provider": fallback_cloud}
+        )
+
+    _CATALOG_BY_REGISTRY[registry] = catalog.model_copy(
+        update={"providers": active_providers, "routing_policy": routing_policy}
+    )
     return loaded
 
 

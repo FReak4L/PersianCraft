@@ -54,7 +54,6 @@
 #     LoadCredentialEncrypted=wavespeed_api_key:/etc/credstore.encrypted/persiancraft-wavespeed.cred
 #     LoadCredentialEncrypted=higgsfield_api_key:/etc/credstore.encrypted/persiancraft-higgsfield.cred
 #     LoadCredentialEncrypted=runpod_comfy_api_key:/etc/credstore.encrypted/persiancraft-runpod.cred
-#     LoadCredentialEncrypted=jenca_api_key:/etc/credstore.encrypted/persiancraft-jenca.cred
 # ==============================================================================
 
 [Unit]

@@ -1,4 +1,4 @@
-"""Content-Addressed Video Store (assets/video_cas/) with per-key locks & atomic 0444 writes."""
+"""Content-Addressed Video Store (assets/video_cas/) with Raw + Normalized Rec. 709 Plate CAS."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import errno
 import fcntl
 import hashlib
+import hmac
 import json
 import math
 import os
@@ -22,13 +23,26 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from persiancraft.providers.video_gen.models import ConditioningInput, VideoGenRequest
+from persiancraft.providers.video_gen.models import (
+    ConditioningInput,
+    VideoGenRequest,
+    clamp_billed_duration_sec,
+)
 
 _ALLOWED_VIDEO_EXTS: tuple[str, ...] = ("mp4", "webm", "mkv")
 _SAFE_BLOB_TAG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_WS_COLLAPSE_RE = re.compile(r"\s+")
 _CAS_EXCLUDED_PROVIDER_PARAMS: frozenset[str] = frozenset({"workflow", "idempotency_key"})
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 _STALE_VIDEO_TMP_MAX_AGE_SECONDS: float = 3600.0
+_COPY_CHUNK_BYTES: int = 65536
+
+
+def canonicalize_cas_prompt(text: str | None) -> str:
+    """Normalize text to Unicode NFC and collapse runs of whitespace (preserving Persian ZWNJ)."""
+    if not text:
+        return ""
+    return _WS_COLLAPSE_RE.sub(" ", unicodedata.normalize("NFC", text)).strip()
 
 
 def extract_render_provider_params(provider_params: Mapping[str, Any]) -> dict[str, Any]:
@@ -42,13 +56,10 @@ def extract_render_provider_params(provider_params: Mapping[str, Any]) -> dict[s
 
 def build_video_cas_input_fingerprint(req: VideoGenRequest) -> dict[str, Any]:
     """Return the v2 render-identity fields bound beyond legacy v1 Video CAS keys."""
-    audio_prompt_nfc = (
-        unicodedata.normalize("NFC", req.audio_prompt.strip()) if req.audio_prompt else ""
-    )
     return {
         "aspect_ratio": req.aspect_ratio.strip(),
         "generate_audio": bool(req.generate_audio),
-        "audio_prompt_nfc": audio_prompt_nfc,
+        "audio_prompt_nfc": canonicalize_cas_prompt(req.audio_prompt),
         "provider_params": extract_render_provider_params(req.provider_params),
     }
 
@@ -79,12 +90,7 @@ def _format_jcs_float(val: float) -> str:
 
 
 def _jcs_canonicalize(value: Any) -> str:
-    """Serialize JSON value canonically per RFC 8785 (JCS) using stdlib only.
-
-    - Keys sorted lexicographically by UTF-16-BE code units (RFC 8785 §3.2.3).
-    - Rejects non-finite floats/Decimals (`allow_nan=False`).
-    - Normalizes `-0.0 -> 0` and finite integral floats -> `int`.
-    """
+    """Serialize JSON value canonically per RFC 8785 (JCS) using stdlib only."""
     if value is None:
         return "null"
     if isinstance(value, bool):
@@ -148,6 +154,49 @@ def derive_deterministic_seed(
     return int.from_bytes(hashlib.sha256(payload).digest()[:4], "big") & 0x7FFF_FFFF
 
 
+def _effective_cas_duration_and_dims(
+    provider: str,
+    model_id: str,
+    req: VideoGenRequest,
+    *,
+    billed_duration_sec: float | None = None,
+) -> tuple[str, dict[str, Any], int, int, int]:
+    """Quantize billed duration and exclude provider-ignored width/height/fps from raw CAS keys."""
+    pid = provider.strip().lower()
+    low_mid = model_id.strip().lower()
+    if billed_duration_sec is not None:
+        billed_dur = float(billed_duration_sec)
+        if not math.isfinite(billed_dur) or billed_dur <= 0:
+            raise ValueError(f"billed_duration_sec must be finite and > 0 (got {billed_dur!r})")
+    else:
+        try:
+            billed_dur, _ = clamp_billed_duration_sec(req.duration_sec, model_id=model_id)
+        except ValueError:
+            billed_dur = req.duration_sec
+    duration_s_3dp = f"{billed_dur:.3f}"
+
+    if pid in {"fal", "higgsfield"}:
+        return duration_s_3dp, {}, 0, 0, 0
+    if pid == "wavespeed":
+        if ("wan-2.2" in low_mid and "i2v" in low_mid) or (
+            "wan-2.6" in low_mid and ("i2v" in low_mid or "image-to-video" in low_mid)
+        ):
+            return duration_s_3dp, {}, 0, 0, 0
+        if "wan-2.2" in low_mid and "t2v" in low_mid:
+            eff_size = "1280*720" if req.width > req.height else "720*1280"
+            eff_w, eff_h = (1280, 720) if req.width > req.height else (720, 1280)
+            return duration_s_3dp, {"effective_size": eff_size}, eff_w, eff_h, 0
+        eff_size = f"{int(req.width)}*{int(req.height)}"
+        return duration_s_3dp, {"effective_size": eff_size}, int(req.width), int(req.height), 0
+
+    dims = {
+        "width": int(req.width),
+        "height": int(req.height),
+        "fps": int(req.fps),
+    }
+    return duration_s_3dp, dims, int(req.width), int(req.height), int(req.fps)
+
+
 MAX_CONDITIONING_HASH_BYTES: int = 25 * 1024 * 1024  # 25 MiB offline hash bound
 
 
@@ -158,12 +207,7 @@ def compute_conditioning_digests(
     require_existing_files: bool = False,
     max_file_bytes: int = MAX_CONDITIONING_HASH_BYTES,
 ) -> tuple[str, ...]:
-    """Derive deterministic, role- and order-preserving digests for conditioning inputs.
-
-    By default (`allow_local_files=False`), NEVER opens local files on disk so HTTP quote
-    routes cannot be used to read or hash arbitrary server files (CWE-400). Offline render
-    workers opt in via `allow_local_files=True` with an explicit byte size cap.
-    """
+    """Derive deterministic, role- and order-preserving digests for conditioning inputs."""
     digests: list[str] = []
     for idx, item in enumerate(conditioning):
         raw_ref = item.ref.strip()
@@ -192,7 +236,6 @@ def compute_conditioning_digests(
                     f"{idx}:{item.role}:unverified:{path_hash}:{item.mime_type}{weight_part}"
                 )
         else:
-            # Never touch filesystem in HTTP quote context; bind canonical ref string only.
             ref_hash = hashlib.sha256(raw_ref.encode("utf-8")).hexdigest()
             digests.append(f"{idx}:{item.role}:ref:{ref_hash}:{item.mime_type}{weight_part}")
     return tuple(digests)
@@ -205,13 +248,83 @@ def compute_video_cas_key(
     req: VideoGenRequest,
     conditioning_sha256s: Sequence[str] = (),
     workflow_hash: str = "",
+    billed_duration_sec: float | None = None,
+    keyframe_provider: str | None = None,
+    keyframe_model: str | None = None,
 ) -> tuple[str, int]:
-    """Compute canonical SHA-256 Video CAS key and effective deterministic seed.
+    """Compute provider-effective SHA-256 Raw Video CAS key and deterministic seed.
 
-    Intentionally excludes narration, captions, and shot_id so script/subtitle
-    re-renders achieve 0-credit CAS hits. Always binds effective conditioning
-    inputs without touching the local filesystem.
+    - Canonicalizes prompts with Unicode NFC + whitespace collapse.
+    - Quantizes billed duration (`<= 5.5s -> 5s` on discrete buckets, or uses resolved
+      `billed_duration_sec` when provided).
+    - Excludes provider-ignored `width`/`height`/`fps` so minor re-timings or
+      target-plate resolution changes hit the raw cloud clip at 0 credits.
+    - Binds `keyframe_provider`/`keyframe_model` when a generated keyframe recipe is used.
     """
+    prompt_nfc = canonicalize_cas_prompt(req.prompt)
+    neg_prompt_nfc = canonicalize_cas_prompt(req.negative_prompt)
+    audio_prompt_nfc = canonicalize_cas_prompt(req.audio_prompt)
+    duration_s_3dp, eff_dims, eff_w, eff_h, eff_fps = _effective_cas_duration_and_dims(
+        provider,
+        model_id,
+        req,
+        billed_duration_sec=billed_duration_sec,
+    )
+    effective_conditioning = (
+        [str(x) for x in conditioning_sha256s]
+        if conditioning_sha256s
+        else list(compute_conditioning_digests(req.conditioning, allow_local_files=False))
+    )
+    effective_seed = (
+        req.seed
+        if req.seed is not None
+        else derive_deterministic_seed(
+            provider=provider,
+            model_id=model_id,
+            mode=req.mode,
+            prompt_nfc=prompt_nfc,
+            neg_prompt_nfc=neg_prompt_nfc,
+            width=eff_w,
+            height=eff_h,
+            fps=eff_fps,
+            duration_s_3dp=duration_s_3dp,
+        )
+    )
+    non_workflow_params = extract_render_provider_params(req.provider_params)
+    canonical_obj: dict[str, Any] = {
+        "provider": provider,
+        "model_id": model_id,
+        "mode": req.mode,
+        "prompt_nfc": prompt_nfc,
+        "neg_prompt_nfc": neg_prompt_nfc,
+        "aspect_ratio": req.aspect_ratio.strip(),
+        "generate_audio": bool(req.generate_audio),
+        "audio_prompt_nfc": audio_prompt_nfc,
+        "seed": effective_seed,
+        "duration_s_3dp": duration_s_3dp,
+        "conditioning_sha256s": effective_conditioning,
+        "workflow_hash": str(workflow_hash),
+        "provider_params": non_workflow_params,
+        **eff_dims,
+    }
+    kf_prov = str(keyframe_provider).strip() if keyframe_provider is not None else ""
+    kf_mod = str(keyframe_model).strip() if keyframe_model is not None else ""
+    if kf_prov or kf_mod:
+        canonical_obj["keyframe_provider"] = kf_prov
+        canonical_obj["keyframe_model"] = kf_mod
+    raw = _jcs_canonicalize(canonical_obj).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest(), effective_seed
+
+
+def compute_legacy_video_cas_key_v2(
+    *,
+    provider: str,
+    model_id: str,
+    req: VideoGenRequest,
+    conditioning_sha256s: Sequence[str] = (),
+    workflow_hash: str = "",
+) -> tuple[str, int]:
+    """Compute Wave 3 v2 Video CAS key byte-for-byte for verified migration to Wave 4 keys."""
     prompt_nfc = unicodedata.normalize("NFC", req.prompt.strip())
     neg_prompt_nfc = unicodedata.normalize("NFC", req.negative_prompt.strip())
     audio_prompt_nfc = (
@@ -335,16 +448,147 @@ def compute_legacy_video_cas_key_v1(
     return hashlib.sha256(raw).hexdigest(), effective_seed
 
 
+def _validate_sha256_hex(cache_key: str) -> str:
+    cleaned = cache_key.strip().lower()
+    if len(cleaned) != 64 or any(c not in _HEX_CHARS for c in cleaned):
+        raise ValueError("Invalid SHA-256 Video CAS key")
+    return cleaned
+
+
+def compute_normalized_plate_key(
+    raw_cas_key: str,
+    *,
+    width: int,
+    height: int,
+    fps: int,
+    frame_count: int,
+    profile: str = "bt709_tv",
+) -> str:
+    """Compute canonical SHA-256 key for the secondary Normalized Rec. 709 Plate + QA CAS."""
+    norm_raw_key = _validate_sha256_hex(raw_cas_key)
+    clean_profile = profile.strip()
+    if (
+        isinstance(width, bool)
+        or isinstance(height, bool)
+        or isinstance(fps, bool)
+        or isinstance(frame_count, bool)
+        or width < 1
+        or height < 1
+        or fps < 1
+        or frame_count < 1
+    ):
+        raise ValueError("width, height, fps, and frame_count must be positive integers")
+    if not clean_profile:
+        raise ValueError("profile must be a non-empty string")
+    payload = _jcs_canonicalize(
+        {
+            "kind": "normalized_plate_v1",
+            "raw_cas_key": norm_raw_key,
+            "width": int(width),
+            "height": int(height),
+            "fps": int(fps),
+            "frame_count": int(frame_count),
+            "profile": clean_profile,
+        }
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def materialize_plate(src_plate: Path, dest_path: Path) -> Path:
+    """Hardlink (with safe copy fallback on EXDEV/OS errors) `src_plate` atomically to `dest_path`.
+
+    Creates parent directories as needed and is a safe no-op when `src_plate` and `dest_path`
+    already refer to the same inode.
+    """
+    src = Path(src_plate)
+    if not src.is_file():
+        raise FileNotFoundError(f"Source plate not found: {src}")
+    dest = Path(dest_path)
+    if dest.exists() and not dest.is_symlink():
+        with suppress(OSError):
+            if os.path.samefile(src, dest):
+                return dest
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        try:
+            os.link(src, tmp_dest)
+        except OSError as exc:
+            if exc.errno not in {
+                errno.EXDEV,
+                errno.EPERM,
+                errno.EACCES,
+                errno.EMLINK,
+                errno.EOPNOTSUPP,
+                errno.EROFS,
+            }:
+                raise
+            shutil.copy2(src, tmp_dest)
+        os.replace(tmp_dest, dest)
+    except BaseException:
+        tmp_dest.unlink(missing_ok=True)
+        raise
+    return dest
+
+
 def _sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
-        while chunk := fh.read(65536):
+        while chunk := fh.read(_COPY_CHUNK_BYTES):
             h.update(chunk)
     return h.hexdigest()
 
 
+def _copy_and_hash_with_fsync(
+    src_path: Path,
+    dst_path: Path,
+    *,
+    precomputed_sha256: str | None = None,
+) -> tuple[int, str]:
+    """Copy `src_path` -> `dst_path` with `fsync`, hashing in one pass unless sha256 is known."""
+    known_sha: str | None = None
+    if isinstance(precomputed_sha256, str):
+        cand = precomputed_sha256.strip().lower()
+        if len(cand) == 64 and all(c in _HEX_CHARS for c in cand):
+            known_sha = cand
+
+    hasher = None if known_sha is not None else hashlib.sha256()
+    total_bytes = 0
+    with src_path.open("rb") as src_fh, dst_path.open("wb") as dst_fh:
+        while chunk := src_fh.read(_COPY_CHUNK_BYTES):
+            dst_fh.write(chunk)
+            total_bytes += len(chunk)
+            if hasher is not None:
+                hasher.update(chunk)
+        dst_fh.flush()
+        os.fsync(dst_fh.fileno())
+    if known_sha is not None:
+        return total_bytes, known_sha
+    assert hasher is not None
+    return total_bytes, hasher.hexdigest()
+
+
+def _write_json_file_fsync(dst_path: Path, payload: Mapping[str, Any]) -> None:
+    encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, indent=2).encode("utf-8")
+    with dst_path.open("wb") as fh:
+        fh.write(encoded)
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _fsync_directory(dir_path: Path) -> None:
+    with suppress(OSError):
+        dir_fd = os.open(str(dir_path), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
 class VideoContentAddressableStore:
     """Filesystem-backed content-addressed store under assets/video_cas/."""
+
+    compute_normalized_plate_key = staticmethod(compute_normalized_plate_key)
 
     def __init__(self, root_dir: Path) -> None:
         self.root_dir = Path(root_dir)
@@ -404,15 +648,12 @@ class VideoContentAddressableStore:
             return {cas_key for (_loop_id, cas_key) in list(self._key_locks.keys())}
 
     def _validate_key(self, cache_key: str) -> str:
-        cleaned = cache_key.strip().lower()
-        if len(cleaned) != 64 or any(c not in "0123456789abcdef" for c in cleaned):
-            raise ValueError("Invalid SHA-256 Video CAS key")
-        return cleaned
+        return _validate_sha256_hex(cache_key)
 
     def _shard_dir(self, cache_key: str) -> Path:
         return self.root_dir / cache_key[:2]
 
-    def target_path(self, cache_key: str, *, ext: str = "mp4") -> Path:
+    def _blob_path(self, cache_key: str, *, ext: str = "mp4") -> Path:
         key = self._validate_key(cache_key)
         clean_ext = ext.lstrip(".").lower()
         if clean_ext not in _ALLOWED_VIDEO_EXTS:
@@ -422,6 +663,10 @@ class VideoContentAddressableStore:
     def meta_path(self, cache_key: str) -> Path:
         key = self._validate_key(cache_key)
         return self._shard_dir(key) / f"{key}.meta.json"
+
+    def qa_path(self, norm_key: str) -> Path:
+        key = self._validate_key(norm_key)
+        return self._shard_dir(key) / f"{key}.qa.json"
 
     @staticmethod
     def _candidate_matches_meta(candidate: Path, meta: dict[str, Any]) -> bool:
@@ -440,12 +685,14 @@ class VideoContentAddressableStore:
             and actual_size == expected_bytes
         )
 
-    def _lookup_unlocked(self, cache_key: str) -> Path | None:
-        """Return ONLY the exact media file described by valid `.meta.json` (caller holds lock)."""
-        key = self._validate_key(cache_key)
-        meta = self.read_metadata(key)
-        if meta is None:
-            return None
+    def _resolve_blob_from_meta(
+        self,
+        key: str,
+        meta: dict[str, Any],
+        *,
+        touch_mtime: bool = True,
+    ) -> Path | None:
+        """Resolve exact media file described by a loaded `.meta.json` snapshot."""
         shard = self._shard_dir(key)
         meta_file = self.meta_path(key)
         raw_filename = meta.get("filename")
@@ -454,22 +701,34 @@ class VideoContentAddressableStore:
             if self._blob_belongs_to_key(fname, key):
                 candidate = shard / fname
                 if self._candidate_matches_meta(candidate, meta):
-                    with suppress(OSError):
-                        os.utime(meta_file, None)
-                    with suppress(OSError):
-                        os.utime(candidate, None)
+                    if touch_mtime:
+                        with suppress(OSError):
+                            os.utime(meta_file, None)
+                        if meta.get("kind") != "normalized_plate":
+                            with suppress(OSError):
+                                os.utime(candidate, None)
                     return candidate
             return None
         raw_ext = str(meta.get("ext") or "").lstrip(".").lower()
         if raw_ext in _ALLOWED_VIDEO_EXTS:
             candidate = shard / f"{key}.{raw_ext}"
             if self._candidate_matches_meta(candidate, meta):
-                with suppress(OSError):
-                    os.utime(meta_file, None)
-                with suppress(OSError):
-                    os.utime(candidate, None)
+                if touch_mtime:
+                    with suppress(OSError):
+                        os.utime(meta_file, None)
+                    if meta.get("kind") != "normalized_plate":
+                        with suppress(OSError):
+                            os.utime(candidate, None)
                 return candidate
         return None
+
+    def _lookup_unlocked(self, cache_key: str) -> Path | None:
+        """Return ONLY the exact media file described by valid `.meta.json` (caller holds lock)."""
+        key = self._validate_key(cache_key)
+        meta = self.read_metadata(key)
+        if meta is None:
+            return None
+        return self._resolve_blob_from_meta(key, meta, touch_mtime=True)
 
     def _lookup_in_locked_op(self, key: str) -> Path | None:
         if "lookup" in self.__dict__:
@@ -484,13 +743,174 @@ class VideoContentAddressableStore:
 
     def read_metadata(self, cache_key: str) -> dict[str, Any] | None:
         path = self.meta_path(cache_key)
-        if not path.is_file():
+        if not path.is_file() or path.is_symlink():
             return None
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
         return loaded if isinstance(loaded, dict) else None
+
+    def _resolve_qa_path(self, key: str, meta: Mapping[str, Any] | None) -> Path | None:
+        """Resolve owned `.qa.json` path from `meta['qa_filename']` or legacy `{key}.qa.json`."""
+        shard = self._shard_dir(key)
+        if meta is not None:
+            raw_qa = meta.get("qa_filename")
+            if isinstance(raw_qa, str) and raw_qa.strip():
+                qa_name = raw_qa.strip()
+                if self._qa_belongs_to_key(qa_name, key):
+                    return shard / qa_name
+                return None
+        return self.qa_path(key)
+
+    @staticmethod
+    def _normalized_blob_matches_qa_receipt(
+        blob: Path,
+        receipt: Mapping[str, Any],
+    ) -> bool:
+        """Verify normalized blob SHA-256 against a PASS QA receipt's `artifact.sha256`."""
+        if receipt.get("verdict") != "PASS":
+            return True
+        artifact = receipt.get("artifact")
+        if not isinstance(artifact, Mapping):
+            return False
+        raw_sha = artifact.get("sha256")
+        if not isinstance(raw_sha, str):
+            return False
+        expected_sha = raw_sha.strip().lower()
+        if len(expected_sha) != 64 or any(c not in _HEX_CHARS for c in expected_sha):
+            return False
+        try:
+            actual_sha = _sha256_file(blob)
+        except OSError:
+            return False
+        return hmac.compare_digest(expected_sha, actual_sha)
+
+    def _lookup_normalized_plate_unlocked(
+        self,
+        key: str,
+        *,
+        verify_qa_digest: bool = True,
+    ) -> tuple[Path, dict[str, Any]] | None:
+        meta = self.read_metadata(key)
+        if meta is None or meta.get("kind") != "normalized_plate":
+            return None
+        blob = self._resolve_blob_from_meta(key, meta, touch_mtime=False)
+        if blob is None:
+            return None
+        qa_file = self._resolve_qa_path(key, meta)
+        if qa_file is None or not qa_file.is_file() or qa_file.is_symlink():
+            return None
+        try:
+            receipt = json.loads(qa_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(receipt, dict):
+            return None
+        if verify_qa_digest and not self._normalized_blob_matches_qa_receipt(blob, receipt):
+            return None
+        with suppress(OSError):
+            os.utime(self.meta_path(key), None)
+        return blob, receipt
+
+    def lookup_normalized_plate(
+        self,
+        norm_key: str,
+        *,
+        verify_qa_digest: bool = True,
+    ) -> tuple[Path, dict[str, Any]] | None:
+        """Look up a normalized Rec. 709 plate and its QA receipt under shared flock."""
+        validated_norm_key = self._validate_key(norm_key)
+        with self._video_cas_lock(exclusive=False):
+            return self._lookup_normalized_plate_unlocked(
+                validated_norm_key,
+                verify_qa_digest=verify_qa_digest,
+            )
+
+    def put_normalized_plate(
+        self,
+        norm_key: str,
+        src_plate: Path,
+        qa_receipt: dict[str, Any],
+        *,
+        metadata: dict[str, Any] | None = None,
+        precomputed_sha256: str | None = None,
+        overwrite: bool = False,
+    ) -> Path:
+        """Atomically store a normalized Rec. 709 plate + QA receipt under flock + fsync."""
+        key = self._validate_key(norm_key)
+        if not isinstance(qa_receipt, dict):
+            raise ValueError("qa_receipt must be a JSON object dict")
+        src = Path(src_plate)
+        if not src.is_file():
+            raise FileNotFoundError(f"Normalized plate source not found: {src}")
+
+        with self._video_cas_lock(exclusive=False):
+            existing = (
+                None
+                if overwrite
+                else self._lookup_normalized_plate_unlocked(key, verify_qa_digest=True)
+            )
+            if existing is not None and not (
+                qa_receipt.get("verdict") == "PASS" and existing[1].get("verdict") != "PASS"
+            ):
+                return existing[0]
+
+            shard = self._shard_dir(key)
+            shard.mkdir(parents=True, exist_ok=True)
+            attempt_id = uuid.uuid4().hex[:8]
+            tmp_video = shard / f".{key}.{uuid.uuid4().hex}.tmp"
+            tmp_qa = shard / f".{key}.{uuid.uuid4().hex}.qa.tmp"
+            tmp_meta = shard / f".{key}.{uuid.uuid4().hex}.meta.tmp"
+            qa_name = f"{key}.{attempt_id}.qa.json"
+            qa_file = shard / qa_name
+            meta_file = self.meta_path(key)
+            blob_target: Path | None = None
+            qa_published = False
+            meta_published = False
+            try:
+                file_bytes, file_sha256 = _copy_and_hash_with_fsync(
+                    src, tmp_video, precomputed_sha256=precomputed_sha256
+                )
+                if file_bytes <= 0:
+                    raise ValueError(f"Normalized plate source is empty (0 bytes): {src}")
+                os.utime(tmp_video, None)
+                os.chmod(tmp_video, 0o444)
+                blob_name = f"{key}.{file_sha256[:12]}.{attempt_id}.mp4"
+                blob_target = shard / blob_name
+                os.replace(tmp_video, blob_target)
+
+                _write_json_file_fsync(tmp_qa, qa_receipt)
+                os.utime(tmp_qa, None)
+                os.chmod(tmp_qa, 0o444)
+                os.replace(tmp_qa, qa_file)
+                qa_published = True
+
+                meta_payload: dict[str, Any] = dict(metadata or {})
+                meta_payload["kind"] = "normalized_plate"
+                meta_payload["cache_key"] = key
+                meta_payload["ext"] = "mp4"
+                meta_payload["filename"] = blob_name
+                meta_payload["qa_filename"] = qa_name
+                meta_payload["bytes"] = file_bytes
+                meta_payload["sha256"] = file_sha256
+
+                _write_json_file_fsync(tmp_meta, meta_payload)
+                os.chmod(tmp_meta, 0o444)
+                os.replace(tmp_meta, meta_file)
+                meta_published = True
+                _fsync_directory(shard)
+            except BaseException:
+                tmp_meta.unlink(missing_ok=True)
+                tmp_qa.unlink(missing_ok=True)
+                tmp_video.unlink(missing_ok=True)
+                if not meta_published:
+                    if qa_published:
+                        self._unlink_readonly_safe(qa_file)
+                    if blob_target is not None:
+                        self._unlink_readonly_safe(blob_target)
+                raise
+            return blob_target
 
     @staticmethod
     def _legacy_meta_matches_v2_inputs(
@@ -515,7 +935,7 @@ class VideoContentAddressableStore:
         recorded = {
             "aspect_ratio": raw_aspect.strip(),
             "generate_audio": raw_gen_audio,
-            "audio_prompt_nfc": unicodedata.normalize("NFC", raw_audio_prompt.strip()),
+            "audio_prompt_nfc": canonicalize_cas_prompt(raw_audio_prompt),
             "provider_params": extract_render_provider_params(raw_params),
         }
         try:
@@ -523,27 +943,121 @@ class VideoContentAddressableStore:
         except (TypeError, ValueError):
             return False
 
+    @staticmethod
+    def _parse_duration_sec(raw: Any) -> float | None:
+        """Parse a finite positive duration in seconds from metadata/arguments, else None."""
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return val if math.isfinite(val) and val > 0 else None
+
+    @classmethod
+    def _legacy_duration_matches_expected(
+        cls,
+        meta: Mapping[str, Any],
+        *,
+        expected_billed_duration_sec: float | None,
+        legacy_v2_duration_sec: float | None = None,
+    ) -> bool:
+        """Verify legacy entry duration matches `expected_billed_duration_sec` within 1e-3s."""
+        if expected_billed_duration_sec is None:
+            return True
+        expected = cls._parse_duration_sec(expected_billed_duration_sec)
+        if expected is None:
+            return False
+        if legacy_v2_duration_sec is not None:
+            legacy_dur = cls._parse_duration_sec(legacy_v2_duration_sec)
+            if legacy_dur is None or abs(legacy_dur - expected) > 1e-3:
+                return False
+        if "billed_duration_sec" in meta and meta["billed_duration_sec"] is not None:
+            recorded = cls._parse_duration_sec(meta["billed_duration_sec"])
+            return recorded is not None and abs(recorded - expected) <= 1e-3
+        for field_name in ("duration_sec", "duration_s_3dp"):
+            if field_name in meta and meta[field_name] is not None:
+                recorded = cls._parse_duration_sec(meta[field_name])
+                if recorded is None or abs(recorded - expected) > 1e-3:
+                    return False
+        return True
+
+    @staticmethod
+    def _legacy_seed_matches_expected(
+        meta: Mapping[str, Any],
+        *,
+        expected_seed: int | None,
+        legacy_seed: int | None,
+    ) -> bool:
+        """Return True iff the legacy clip's seed agrees with `expected_seed` (or is unsplit)."""
+        if expected_seed is None:
+            return True
+        if legacy_seed is not None and int(legacy_seed) != int(expected_seed):
+            return False
+        raw_meta_seed = meta.get("seed")
+        return not (
+            isinstance(raw_meta_seed, int)
+            and not isinstance(raw_meta_seed, bool)
+            and raw_meta_seed != int(expected_seed)
+        )
+
     def lookup_or_migrate_v1(
         self,
         cache_key: str,
         *,
         legacy_v1_key: str | None = None,
+        legacy_v2_key: str | None = None,
         expected_v2_inputs: Mapping[str, Any] | None = None,
+        expected_billed_duration_sec: float | None = None,
+        legacy_v2_duration_sec: float | None = None,
+        expected_seed: int | None = None,
+        legacy_v2_seed: int | None = None,
     ) -> tuple[Path | None, str]:
-        """Look up v2 CAS key; migrate legacy v1 entry ONLY if its render inputs are verified.
-
-        Returns `(path, status)` where `status` is one of:
-        - `"v2_hit"`: found under canonical v2 key.
-        - `"migrated_v1"`: legacy v1 clip verified against `expected_v2_inputs` and promoted to v2.
-        - `"legacy_v1_unverified"`: legacy v1 clip exists on disk without verifiable v2 inputs;
-          NEVER silently reused so callers can require explicit invalidation/regeneration.
-        - `"miss"`: no matching v2 or v1 clip exists.
-        """
+        """Look up CAS key; migrate exact Wave 3 v2 entry or verified legacy v1 entry."""
         key = self._validate_key(cache_key)
         with self._video_cas_lock(exclusive=False):
             v2_hit = self._lookup_in_locked_op(key)
             if v2_hit is not None:
                 return v2_hit, "v2_hit"
+            if legacy_v2_key:
+                v2_legacy_key = self._validate_key(legacy_v2_key)
+                if v2_legacy_key != key:
+                    legacy_v2_path = self._lookup_in_locked_op(v2_legacy_key)
+                    if legacy_v2_path is not None:
+                        legacy_v2_meta = self.read_metadata(v2_legacy_key) or {}
+                        if self._legacy_duration_matches_expected(
+                            legacy_v2_meta,
+                            expected_billed_duration_sec=expected_billed_duration_sec,
+                            legacy_v2_duration_sec=legacy_v2_duration_sec,
+                        ):
+                            if not self._legacy_seed_matches_expected(
+                                legacy_v2_meta,
+                                expected_seed=expected_seed,
+                                legacy_seed=legacy_v2_seed,
+                            ):
+                                return legacy_v2_path, "legacy_v2_hit"
+                            raw_ext = str(
+                                legacy_v2_meta.get("ext")
+                                or legacy_v2_path.suffix.lstrip(".")
+                                or "mp4"
+                            )
+                            migrated_v2_meta: dict[str, Any] = {
+                                **legacy_v2_meta,
+                                **(dict(expected_v2_inputs) if expected_v2_inputs else {}),
+                                "cas_key_version": 2,
+                                "migrated_from_v2_key": legacy_v2_key,
+                            }
+                            if expected_billed_duration_sec is not None:
+                                migrated_v2_meta["billed_duration_sec"] = float(
+                                    expected_billed_duration_sec
+                                )
+                            migrated_v2_path = self._put_file_unlocked(
+                                key,
+                                legacy_v2_path,
+                                ext=raw_ext,
+                                metadata=migrated_v2_meta,
+                            )
+                            return migrated_v2_path, "migrated_v2"
             if not legacy_v1_key:
                 return None, "miss"
             legacy_key = self._validate_key(legacy_v1_key)
@@ -553,8 +1067,20 @@ class VideoContentAddressableStore:
             if legacy_path is None:
                 return None, "miss"
             legacy_meta = self.read_metadata(legacy_key) or {}
-            if expected_v2_inputs is not None and self._legacy_meta_matches_v2_inputs(
-                legacy_meta, expected_v2_inputs
+            if not self._legacy_duration_matches_expected(
+                legacy_meta,
+                expected_billed_duration_sec=expected_billed_duration_sec,
+                legacy_v2_duration_sec=legacy_v2_duration_sec,
+            ):
+                return None, "miss"
+            if (
+                expected_v2_inputs is not None
+                and self._legacy_meta_matches_v2_inputs(legacy_meta, expected_v2_inputs)
+                and self._legacy_seed_matches_expected(
+                    legacy_meta,
+                    expected_seed=expected_seed,
+                    legacy_seed=legacy_v2_seed,
+                )
             ):
                 raw_ext = str(legacy_meta.get("ext") or legacy_path.suffix.lstrip(".") or "mp4")
                 migrated_meta = {
@@ -563,6 +1089,8 @@ class VideoContentAddressableStore:
                     "cas_key_version": 2,
                     "migrated_from_v1_key": legacy_v1_key,
                 }
+                if expected_billed_duration_sec is not None:
+                    migrated_meta["billed_duration_sec"] = float(expected_billed_duration_sec)
                 migrated_path = self._put_file_unlocked(
                     key,
                     legacy_path,
@@ -579,6 +1107,7 @@ class VideoContentAddressableStore:
         *,
         metadata: dict[str, Any] | None = None,
         ext: str = "mp4",
+        precomputed_sha256: str | None = None,
     ) -> Path:
         clean_ext = ext.lstrip(".").lower()
         if clean_ext not in _ALLOWED_VIDEO_EXTS:
@@ -595,11 +1124,11 @@ class VideoContentAddressableStore:
         tmp_meta = shard / f".{key}.{uuid.uuid4().hex}.meta.tmp"
         blob_target: Path | None = None
         try:
-            shutil.copyfile(src_path, tmp_video)
+            file_bytes, file_sha256 = _copy_and_hash_with_fsync(
+                src_path, tmp_video, precomputed_sha256=precomputed_sha256
+            )
             os.utime(tmp_video, None)
             os.chmod(tmp_video, 0o444)
-            file_bytes = tmp_video.stat().st_size
-            file_sha256 = _sha256_file(tmp_video)
             attempt_id = uuid.uuid4().hex[:8]
             blob_name = f"{key}.{file_sha256[:12]}.{attempt_id}.{clean_ext}"
             blob_target = shard / blob_name
@@ -614,18 +1143,16 @@ class VideoContentAddressableStore:
             meta_payload["bytes"] = file_bytes
             meta_payload["sha256"] = file_sha256
 
-            tmp_meta.write_text(
-                json.dumps(meta_payload, sort_keys=True, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            _write_json_file_fsync(tmp_meta, meta_payload)
             os.chmod(tmp_meta, 0o444)
             # 2. Atomically publish `.meta.json` pointing to the exact completed blob.
             os.replace(tmp_meta, meta_file)
+            _fsync_directory(shard)
         except BaseException:
             tmp_meta.unlink(missing_ok=True)
             tmp_video.unlink(missing_ok=True)
             if blob_target is not None:
-                blob_target.unlink(missing_ok=True)
+                self._unlink_readonly_safe(blob_target)
             raise
 
         return blob_target
@@ -637,6 +1164,7 @@ class VideoContentAddressableStore:
         *,
         metadata: dict[str, Any] | None = None,
         ext: str = "mp4",
+        precomputed_sha256: str | None = None,
     ) -> Path:
         """Atomically store `src_path` into CAS as read-only (0444) alongside `.meta.json`."""
         key = self._validate_key(cache_key)
@@ -644,30 +1172,26 @@ class VideoContentAddressableStore:
         if clean_ext not in _ALLOWED_VIDEO_EXTS:
             raise ValueError(f"Unsupported video CAS extension: {ext!r}")
         with self._video_cas_lock(exclusive=False):
-            return self._put_file_unlocked(key, src_path, metadata=metadata, ext=clean_ext)
+            return self._put_file_unlocked(
+                key,
+                src_path,
+                metadata=metadata,
+                ext=clean_ext,
+                precomputed_sha256=precomputed_sha256,
+            )
 
-    def materialize_plate(self, cache_key: str, dest_path: Path) -> Path:
-        """Hardlink (or copy on EXDEV) a cached video atomically into `dest_path`."""
-        key = self._validate_key(cache_key)
+    def materialize_plate(self, src_plate: Path | str, dest_path: Path) -> Path:
+        """Hardlink (or copy on EXDEV/OS errors) a cached plate Path or CAS key into `dest_path`."""
         with self._video_cas_lock(exclusive=False):
-            cached = self._lookup_in_locked_op(key)
-            if cached is None:
-                raise FileNotFoundError(f"Video CAS entry not found for key '{cache_key}'")
-            dest = Path(dest_path)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            tmp_dest = dest.parent / f".{dest.name}.{uuid.uuid4().hex}.tmp"
-            try:
-                try:
-                    os.link(cached, tmp_dest)
-                except OSError as exc:
-                    if exc.errno not in {errno.EXDEV, errno.EPERM, errno.EACCES, errno.EMLINK}:
-                        raise
-                    shutil.copy2(cached, tmp_dest)
-                os.replace(tmp_dest, dest)
-            except BaseException:
-                tmp_dest.unlink(missing_ok=True)
-                raise
-            return dest
+            if isinstance(src_plate, Path):
+                return materialize_plate(src_plate, dest_path)
+            cleaned = src_plate.strip().lower()
+            if len(cleaned) == 64 and all(c in _HEX_CHARS for c in cleaned):
+                cached = self._lookup_in_locked_op(cleaned)
+                if cached is None:
+                    raise FileNotFoundError(f"Video CAS entry not found for key '{src_plate}'")
+                return materialize_plate(cached, dest_path)
+            return materialize_plate(Path(src_plate), dest_path)
 
     @staticmethod
     def _unlink_readonly_safe(path: Path) -> bool:
@@ -685,11 +1209,7 @@ class VideoContentAddressableStore:
 
     @staticmethod
     def _blob_belongs_to_key(blob_name: str, key: str) -> bool:
-        """Return True iff `blob_name` is an owned video blob filename for `key`.
-
-        Accepts `<key>.<ext>`, `<key>.<tag>.<ext>`, and `<key>.<sha12>.<attempt8>.<ext>`
-        where `<ext>` is in `_ALLOWED_VIDEO_EXTS` and each tag matches `[A-Za-z0-9_-]+`.
-        """
+        """Return True iff `blob_name` is an owned video blob filename for `key`."""
         if (
             not blob_name
             or "/" in blob_name
@@ -709,6 +1229,31 @@ class VideoContentAddressableStore:
             return False
         return all(bool(_SAFE_BLOB_TAG_RE.fullmatch(tag)) for tag in parts[:-1])
 
+    @staticmethod
+    def _qa_belongs_to_key(qa_name: str, key: str) -> bool:
+        """Return True iff `qa_name` is an owned `.qa.json` filename for `key`."""
+        if (
+            not qa_name
+            or "/" in qa_name
+            or "\\" in qa_name
+            or ".." in qa_name
+            or qa_name != qa_name.strip()
+        ):
+            return False
+        if qa_name == f"{key}.qa.json":
+            return True
+        prefix = f"{key}."
+        suffix = ".qa.json"
+        if not qa_name.startswith(prefix) or not qa_name.endswith(suffix):
+            return False
+        mid = qa_name[len(prefix) : -len(suffix)]
+        if not mid:
+            return False
+        parts = mid.split(".")
+        if not (1 <= len(parts) <= 2):
+            return False
+        return all(bool(_SAFE_BLOB_TAG_RE.fullmatch(tag)) for tag in parts)
+
     def _evict_entry(
         self,
         shard: Path,
@@ -716,30 +1261,49 @@ class VideoContentAddressableStore:
         meta_path: Path,
         blob_path: Path | None,
         *,
+        qa_path: Path | None = None,
         expected_blob_bytes: int = 0,
-    ) -> tuple[bool, int]:
-        """Unlink `.meta.json` first so concurrent lookup() immediately misses, then owned blobs.
+        expected_qa_bytes: int = 0,
+    ) -> tuple[bool, int, set[Path]]:
+        """Unlink `.meta.json` first so concurrent lookup() immediately misses, then owned files.
 
-        Returns `(evicted, actually_freed_blob_bytes)`. If `.meta.json` exists and cannot be
-        unlinked, stops immediately and returns `(False, 0)` without unlinking any blob.
+        Returns `(meta_existed, referenced_freed_bytes, unlinked_orphan_siblings)` so orphan
+        sibling cleanups never mask a failed unlink of the entry's own referenced blob/QA files.
         """
         existed = meta_path.exists()
         if existed and not self._unlink_readonly_safe(meta_path):
-            return (False, 0)
+            return (False, 0, set())
 
-        freed_bytes = 0
+        referenced_freed_bytes = 0
+        unlinked_siblings: set[Path] = set()
         handled_paths: set[Path] = set()
+        if (
+            qa_path is not None
+            and self._qa_belongs_to_key(qa_path.name, key)
+            and not qa_path.is_symlink()
+        ):
+            handled_paths.add(qa_path)
+            if not qa_path.exists():
+                referenced_freed_bytes += max(0, expected_qa_bytes)
+            else:
+                try:
+                    qa_size = int(qa_path.stat().st_size)
+                except OSError:
+                    qa_size = max(0, expected_qa_bytes)
+                if self._unlink_readonly_safe(qa_path):
+                    referenced_freed_bytes += qa_size
+
         if blob_path is not None and self._blob_belongs_to_key(blob_path.name, key):
             handled_paths.add(blob_path)
             if not blob_path.exists():
-                freed_bytes += max(0, expected_blob_bytes)
+                referenced_freed_bytes += max(0, expected_blob_bytes)
             else:
                 try:
                     blob_size = int(blob_path.stat().st_size)
                 except OSError:
                     blob_size = max(0, expected_blob_bytes)
                 if self._unlink_readonly_safe(blob_path):
-                    freed_bytes += blob_size
+                    referenced_freed_bytes += blob_size
 
         prefix = f"{key}."
         try:
@@ -752,18 +1316,17 @@ class VideoContentAddressableStore:
                     or not sibling.is_file()
                 ):
                     continue
-                if not self._blob_belongs_to_key(sibling.name, key):
+                if not (
+                    self._blob_belongs_to_key(sibling.name, key)
+                    or self._qa_belongs_to_key(sibling.name, key)
+                ):
                     continue
-                try:
-                    sib_size = int(sibling.stat().st_size)
-                except OSError:
-                    sib_size = 0
                 if self._unlink_readonly_safe(sibling):
-                    freed_bytes += sib_size
+                    unlinked_siblings.add(sibling)
                     handled_paths.add(sibling)
         except OSError:
             pass
-        return (existed, freed_bytes)
+        return (existed, referenced_freed_bytes, unlinked_siblings)
 
     def gc_lru_ttl(
         self,
@@ -771,7 +1334,7 @@ class VideoContentAddressableStore:
         max_age_days: int = 14,
         max_total_bytes: int | None = None,
     ) -> int:
-        """Sweep expired or over-budget unreferenced Video CAS entries under lock."""
+        """Sweep expired or over-budget unreferenced Raw + Normalized Video CAS entries."""
         if (
             isinstance(max_age_days, bool)
             or not isinstance(max_age_days, int)
@@ -791,7 +1354,9 @@ class VideoContentAddressableStore:
             stale_tmp_cutoff = now - _STALE_VIDEO_TMP_MAX_AGE_SECONDS
             active_keys = self._active_lock_keys()
 
-            entries: list[tuple[float, str, int, Path, Path, Path | None, bool]] = []
+            entries: list[
+                tuple[float, str, int, int, int, Path, Path, Path | None, Path | None, bool]
+            ] = []
             orphan_blobs: list[Path] = []
             protected_bytes = 0
             for shard in self.root_dir.iterdir():
@@ -803,7 +1368,9 @@ class VideoContentAddressableStore:
                 ):
                     continue
                 referenced_blob_paths: set[Path] = set()
+                referenced_qa_paths: set[Path] = set()
                 shard_candidates: list[Path] = []
+                qa_candidates: list[Path] = []
                 for child in list(shard.iterdir()):
                     if child.is_symlink() or not child.is_file():
                         continue
@@ -818,6 +1385,9 @@ class VideoContentAddressableStore:
                             continue
                         continue
                     if name.endswith(".lock") or name.startswith("."):
+                        continue
+                    if name.endswith(".qa.json"):
+                        qa_candidates.append(child)
                         continue
                     if not name.endswith(".meta.json"):
                         shard_candidates.append(child)
@@ -853,20 +1423,77 @@ class VideoContentAddressableStore:
                             if cand.is_file() and not cand.is_symlink():
                                 blob_path = cand
 
-                    size_bytes = 0
+                    qa_path: Path | None = None
+                    raw_qa_filename = meta.get("qa_filename")
+                    has_foreign_qa_filename = False
+                    if isinstance(raw_qa_filename, str) and raw_qa_filename.strip():
+                        qname = raw_qa_filename.strip()
+                        if self._qa_belongs_to_key(qname, key):
+                            qcand = shard / qname
+                            if qcand.is_file() and not qcand.is_symlink():
+                                qa_path = qcand
+                        else:
+                            has_foreign_qa_filename = True
+                    if qa_path is None and not has_foreign_qa_filename:
+                        legacy_qa = shard / f"{key}.qa.json"
+                        if legacy_qa.is_file() and not legacy_qa.is_symlink():
+                            qa_path = legacy_qa
+
+                    blob_size_bytes = 0
+                    qa_size_bytes = 0
+                    is_normalized = meta.get("kind") == "normalized_plate"
                     last_used_ts = meta_mtime
                     if blob_path is not None:
                         try:
                             blob_stat = blob_path.stat()
-                            size_bytes = int(blob_stat.st_size)
-                            last_used_ts = max(meta_mtime, blob_stat.st_mtime)
+                            blob_size_bytes = int(blob_stat.st_size)
+                            if not is_normalized:
+                                last_used_ts = max(last_used_ts, blob_stat.st_mtime)
                             referenced_blob_paths.add(blob_path)
                         except OSError:
                             blob_path = None
+                    if qa_path is not None:
+                        try:
+                            qa_stat = qa_path.stat()
+                            qa_size_bytes = int(qa_stat.st_size)
+                            if not is_normalized:
+                                last_used_ts = max(last_used_ts, qa_stat.st_mtime)
+                            referenced_qa_paths.add(qa_path)
+                        except OSError:
+                            qa_path = None
+                    size_bytes = blob_size_bytes + qa_size_bytes
 
                     entries.append(
-                        (last_used_ts, key, size_bytes, shard, child, blob_path, key in active_keys)
+                        (
+                            last_used_ts,
+                            key,
+                            size_bytes,
+                            blob_size_bytes,
+                            qa_size_bytes,
+                            shard,
+                            child,
+                            blob_path,
+                            qa_path,
+                            key in active_keys,
+                        )
                     )
+
+                for qa_cand in qa_candidates:
+                    if qa_cand in referenced_qa_paths:
+                        continue
+                    key_prefix = qa_cand.name.split(".", 1)[0]
+                    if (
+                        len(key_prefix) != 64
+                        or key_prefix[:2] != shard.name
+                        or any(c not in _HEX_CHARS for c in key_prefix)
+                        or not self._qa_belongs_to_key(qa_cand.name, key_prefix)
+                    ):
+                        continue
+                    if key_prefix in active_keys:
+                        with suppress(OSError):
+                            protected_bytes += int(qa_cand.stat().st_size)
+                        continue
+                    orphan_blobs.append(qa_cand)
 
                 for cand_blob in shard_candidates:
                     if cand_blob in referenced_blob_paths:
@@ -909,16 +1536,31 @@ class VideoContentAddressableStore:
                         (orphan_mtime, orphan_path.name, orphan_size, orphan_path)
                     )
 
-            surviving: list[tuple[float, str, int, Path, Path, Path | None, bool]] = []
+            surviving: list[
+                tuple[float, str, int, int, int, Path, Path, Path | None, Path | None, bool]
+            ] = []
             for entry in entries:
-                last_used_ts, key, size_b, shard, meta_path, blob_path, is_active = entry
+                (
+                    last_used_ts,
+                    key,
+                    size_b,
+                    blob_size_b,
+                    qa_size_b,
+                    shard,
+                    meta_path,
+                    blob_path,
+                    qa_path,
+                    is_active,
+                ) = entry
                 if not is_active and last_used_ts < cutoff_ts:
-                    evicted_ok, freed_b = self._evict_entry(
+                    evicted_ok, freed_b, _unlinked_sibs = self._evict_entry(
                         shard,
                         key,
                         meta_path,
                         blob_path,
-                        expected_blob_bytes=size_b,
+                        qa_path=qa_path,
+                        expected_blob_bytes=blob_size_b,
+                        expected_qa_bytes=qa_size_b,
                     )
                     remaining_b = max(0, size_b - freed_b)
                     if evicted_ok:
@@ -931,9 +1573,12 @@ class VideoContentAddressableStore:
                                 last_used_ts,
                                 key,
                                 remaining_b,
+                                0 if remaining_b == 0 else blob_size_b,
+                                0 if remaining_b == 0 else qa_size_b,
                                 shard,
                                 meta_path,
                                 None if remaining_b == 0 else blob_path,
+                                None if remaining_b == 0 else qa_path,
                                 is_active,
                             )
                         )
@@ -942,14 +1587,15 @@ class VideoContentAddressableStore:
 
             if max_total_bytes is not None:
                 live_orphans = [item for item in retained_orphans if item[3].exists()]
+                live_orphan_sizes: dict[Path, int] = {o[3]: o[2] for o in live_orphans}
                 total_bytes = (
                     protected_bytes
                     + sum(e[2] for e in surviving)
-                    + sum(o[2] for o in live_orphans)
+                    + sum(live_orphan_sizes.values())
                 )
                 if total_bytes > max_total_bytes:
                     lru_candidates: list[tuple[float, str, str, Any]] = [
-                        (e[0], e[1], "entry", e) for e in surviving if not e[6]
+                        (e[0], e[1], "entry", e) for e in surviving if not e[9]
                     ]
                     lru_candidates.extend((o[0], o[1], "orphan", o) for o in live_orphans)
                     lru_candidates.sort(key=lambda item: (item[0], item[1]))
@@ -957,23 +1603,41 @@ class VideoContentAddressableStore:
                         if total_bytes <= max_total_bytes:
                             break
                         if kind == "entry":
-                            _e_ts, key, size_b, shard, meta_path, blob_path, _act = payload
-                            evicted_ok, freed_b = self._evict_entry(
+                            (
+                                _e_ts,
+                                key,
+                                _size_b,
+                                blob_size_b,
+                                qa_size_b,
+                                shard,
+                                meta_path,
+                                blob_path,
+                                qa_path,
+                                _act,
+                            ) = payload
+                            evicted_ok, freed_b, unlinked_sibs = self._evict_entry(
                                 shard,
                                 key,
                                 meta_path,
                                 blob_path,
-                                expected_blob_bytes=size_b,
+                                qa_path=qa_path,
+                                expected_blob_bytes=blob_size_b,
+                                expected_qa_bytes=qa_size_b,
                             )
                             if evicted_ok:
                                 evicted += 1
-                            total_bytes = max(0, total_bytes - freed_b)
+                            orphan_freed_b = sum(
+                                live_orphan_sizes.pop(sib, 0) for sib in unlinked_sibs
+                            )
+                            total_bytes = max(0, total_bytes - freed_b - orphan_freed_b)
                         else:
                             _o_ts, _o_name, o_size, orphan_path = payload
-                            if not orphan_path.exists():
+                            if orphan_path not in live_orphan_sizes or not orphan_path.exists():
                                 continue
                             if self._unlink_readonly_safe(orphan_path):
                                 evicted += 1
-                                total_bytes = max(0, total_bytes - o_size)
+                                total_bytes = max(
+                                    0, total_bytes - live_orphan_sizes.pop(orphan_path, o_size)
+                                )
 
             return evicted

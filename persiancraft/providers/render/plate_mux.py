@@ -461,6 +461,7 @@ def build_video_plate_normalize_ffmpeg_args(
     n_frames: int | None = None,
     profile: Literal["4gb_safe", "6gb_studio"] = "6gb_studio",
     container_hint: VideoContainerKind | None = None,
+    tail_pad_sec: float = 0.0,
 ) -> list[str]:
     """Build Rec. 709 FFmpeg command normalizing an existing video file into a silent plate MP4.
 
@@ -496,10 +497,14 @@ def build_video_plate_normalize_ffmpeg_args(
     ]
 
     frame_limit_args = ["-frames:v", str(int(n_frames))] if n_frames is not None else []
+    clamped_pad = min(0.6, max(0.0, float(tail_pad_sec))) if tail_pad_sec > 0.0 else 0.0
+    pad_filter = (
+        f",tpad=stop_mode=clone:stop_duration={clamped_pad:.3f}" if clamped_pad > 0.0 else ""
+    )
     vf = (
         f"scale={int(width)}:{int(height)}:force_original_aspect_ratio=increase,"
         f"crop={int(width)}:{int(height)},"
-        f"fps={int(fps)},"
+        f"fps={int(fps)}{pad_filter},"
         "setsar=1,"
         "scale=out_color_matrix=bt709:out_range=tv,"
         "format=yuv420p,"
@@ -764,6 +769,7 @@ def normalize_video_plate(
     n_frames: int | None = None,
     profile: Literal["4gb_safe", "6gb_studio"] = "6gb_studio",
     container_hint: VideoContainerKind | None = None,
+    tail_pad_sec: float = 0.0,
     ffmpeg_bin: str | None = None,
     ffprobe_bin: str | None = None,
     timeout_s: int = 300,
@@ -778,6 +784,7 @@ def normalize_video_plate(
         n_frames=n_frames,
         profile=profile,
         container_hint=container_hint,
+        tail_pad_sec=tail_pad_sec,
     )
     return _run_ffmpeg_atomic(
         cmd,
