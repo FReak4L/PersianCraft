@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import base64
-import functools
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +20,7 @@ from schemathesis.core.result import Ok
 from persiancraft.api.app import create_app
 from persiancraft.api.deps import SESSION_COOKIE_NAME
 from persiancraft.core import security as security_mod
-from persiancraft.core.security import hash_password, set_revocation_store
+from persiancraft.core.security import set_revocation_store
 from persiancraft.core.settings import Settings
 
 _SKIPPED_STREAM_PATHS: frozenset[str] = frozenset({"/api/v1/jobs/{job_id}/events"})
@@ -57,14 +57,7 @@ _PROJECT_MUTATION_OPERATIONS: frozenset[tuple[str, str]] = frozenset(
 )
 _MUTATING_METHODS: frozenset[str] = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _PATH_PARAM_RE = re.compile(r"\{[^}]+\}")
-_CONTRACT_TEST_PASSWORD = "TrackD-Contract-Operator!2026"
 _CONTRACT_SESSION_SECRET = "test-session-secret-track-d"
-
-
-@functools.lru_cache(maxsize=1)
-def _cached_admin_password_hash() -> str:
-    """Hash the ephemeral test password once per process to avoid Argon2id overhead."""
-    return hash_password(_CONTRACT_TEST_PASSWORD)
 
 
 def _snapshot_revocation_store() -> Any:
@@ -78,7 +71,12 @@ def _isolate_systemd_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("CREDENTIALS_DIRECTORY", raising=False)
 
 
-def _build_isolated_settings(tmp_path: Path, *, auth_enabled: bool = False) -> Settings:
+def _build_isolated_settings(
+    tmp_path: Path,
+    *,
+    auth_enabled: bool = False,
+    admin_credentials: Mapping[str, str] | None = None,
+) -> Settings:
     """Create isolated test settings with kill-switch enabled and zero external spend."""
     kwargs: dict[str, Any] = {
         "env": "test",
@@ -93,8 +91,9 @@ def _build_isolated_settings(tmp_path: Path, *, auth_enabled: bool = False) -> S
         "video_daily_credit_cap": 0,
     }
     if auth_enabled:
-        kwargs["admin_username"] = "admin"
-        kwargs["admin_password_hash"] = _cached_admin_password_hash()
+        assert admin_credentials is not None, "admin_credentials required when auth_enabled=True"
+        kwargs["admin_username"] = admin_credentials["username"]
+        kwargs["admin_password_hash"] = admin_credentials["password_hash"]
         kwargs["session_secret"] = SecretStr(_CONTRACT_SESSION_SECRET)
     else:
         kwargs["admin_password_hash"] = ""
@@ -143,6 +142,7 @@ def test_openapi_schema_loads_via_schemathesis_asgi(tmp_path: Path) -> None:
     )
 
 
+@pytest.mark.slow
 def test_openapi_contract_fuzz_zero_500_and_valid_json(tmp_path: Path) -> None:
     """Fuzz all non-streaming OpenAPI operations over ASGI with zero HTTP 500 errors."""
     app = create_app(_build_isolated_settings(tmp_path))
@@ -193,10 +193,19 @@ def test_openapi_contract_fuzz_zero_500_and_valid_json(tmp_path: Path) -> None:
         )
 
 
-def test_openapi_negative_auth_returns_401_on_protected_routes(tmp_path: Path) -> None:
+def test_openapi_negative_auth_returns_401_on_protected_routes(
+    tmp_path: Path,
+    session_argon2_credentials: Mapping[str, str],
+) -> None:
     """Unauthenticated requests to every protected OpenAPI route fail closed with HTTP 401."""
     prev_store = _snapshot_revocation_store()
-    app = create_app(_build_isolated_settings(tmp_path, auth_enabled=True))
+    app = create_app(
+        _build_isolated_settings(
+            tmp_path,
+            auth_enabled=True,
+            admin_credentials=session_argon2_credentials,
+        )
+    )
     max_examples = min(3, _fuzz_examples_count())
 
     try:
@@ -272,17 +281,27 @@ def test_openapi_negative_auth_returns_401_on_protected_routes(tmp_path: Path) -
 
 def test_openapi_csrf_returns_403_without_valid_token_and_allows_valid_token(
     tmp_path: Path,
+    session_argon2_credentials: Mapping[str, str],
 ) -> None:
     """Cookie-authenticated mutating routes reject missing/bad CSRF (403) and accept valid CSRF."""
     prev_store = _snapshot_revocation_store()
-    app = create_app(_build_isolated_settings(tmp_path, auth_enabled=True))
+    app = create_app(
+        _build_isolated_settings(
+            tmp_path,
+            auth_enabled=True,
+            admin_credentials=session_argon2_credentials,
+        )
+    )
     max_examples = min(3, _fuzz_examples_count())
 
     try:
         with TestClient(app, raise_server_exceptions=False) as client:
             login_resp = client.post(
                 "/api/v1/auth/login",
-                json={"username": "admin", "password": _CONTRACT_TEST_PASSWORD},
+                json={
+                    "username": session_argon2_credentials["username"],
+                    "password": session_argon2_credentials["password"],
+                },
             )
             assert login_resp.status_code == 200
             csrf_token = str(login_resp.json()["csrf_token"])

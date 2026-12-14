@@ -67,6 +67,19 @@ jobs:
       - name: Run Zizmor workflow security audit
         run: uvx zizmor==1.33.1 .github/workflows/
 
+      - name: Verify TIERS.md & agent_docs/tiers.md byte parity
+        run: cmp -s TIERS.md persiancraft/agent_docs/tiers.md
+
+      - name: Run Vulture dead-code audit (100% confidence)
+        run: uvx vulture==2.16 persiancraft scripts tests --min-confidence 100 --sort-by-size
+
+      - name: Verify CLI cold-start lazy imports (-X importtime)
+        shell: bash
+        run: |
+          set -euo pipefail
+          import_log="$(.venv/bin/python -X importtime -c "import persiancraft.cli, sys; forbidden = {'fastapi', 'pydantic', 'httpx', 'uvicorn', 'argon2', 'sqlite3', 'persiancraft.pipeline.runner'}; leaked = sorted(m for m in sys.modules if m in forbidden or any(m.startswith(f + '.') for f in forbidden)); assert not leaked, f'Eagerly imported: {leaked}'" 2>&1)"
+          printf '%s\n' "${import_log}" | tail -n 15
+
       - name: Run scoped VideoGen & plate-mux branch coverage gate (>= 85%)
         run: |
           .venv/bin/pytest -v \
@@ -75,7 +88,7 @@ jobs:
             --cov=persiancraft.providers.render.plate_mux \
             --cov-branch --cov-fail-under=85 --cov-report=term-missing \
             tests/video_gen \
-            tests/test_track_a_videogen_providers.py \
+            tests/test_track_b_render_cdp_ffmpeg.py \
             tests/test_track_b_render_ass_cdp.py \
             tests/test_cutaway_plate_and_ass.py
 
@@ -83,7 +96,7 @@ jobs:
         env:
           # Ubuntu 26.04 GitHub runners enforce AppArmor unprivileged userns restrictions on Chrome
           PERSIANCRAFT_CHROME_NO_SANDBOX: "1"
-        run: .venv/bin/pytest -v --cov=persiancraft --cov-branch --cov-fail-under=80
+        run: .venv/bin/pytest -m "not slow" -v --cov=persiancraft --cov-branch --cov-fail-under=80
 
       - name: Run golden Persian evals harness
         run: .venv/bin/python -m evals.harness --trials 1

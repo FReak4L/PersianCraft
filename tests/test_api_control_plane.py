@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -32,13 +33,25 @@ from persiancraft.core.container import (
 from persiancraft.core.domain import PluginKind
 from persiancraft.core.hooks import HookEvent
 from persiancraft.core.ledger import CreditGovernorError, QuotaCapExceededError
-from persiancraft.core.security import SecurityViolationError, hash_password
+from persiancraft.core.security import SecurityViolationError
 from persiancraft.core.settings import Settings
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
-def _make_settings(tmp_path: Path, *, auth_enabled: bool = False) -> Settings:
+def _make_settings(
+    tmp_path: Path,
+    *,
+    auth_enabled: bool = False,
+    admin_credentials: Mapping[str, str] | None = None,
+) -> Settings:
+    if auth_enabled:
+        assert admin_credentials is not None, "admin_credentials required when auth_enabled=True"
+        admin_username = admin_credentials["username"]
+        admin_password_hash = admin_credentials["password_hash"]
+    else:
+        admin_username = "admin"
+        admin_password_hash = ""
     return Settings(
         env="test",
         data_dir=tmp_path / "data",
@@ -46,8 +59,8 @@ def _make_settings(tmp_path: Path, *, auth_enabled: bool = False) -> Settings:
         backups_dir=tmp_path / "backups",
         runtime_profile="6gb_studio",
         auth_disabled_in_tests=not auth_enabled,
-        admin_username="admin",
-        admin_password_hash=hash_password("TestPass!2026"),
+        admin_username=admin_username,
+        admin_password_hash=admin_password_hash,
         session_secret="test-session-secret-0123456789abcdef",
         min_free_disk_gib=0.01,
         min_free_ram_mib=1,
@@ -247,8 +260,17 @@ def test_persian_preview_pron_dict_kill_switch_and_backup(tmp_path: Path) -> Non
         assert r_bak.json()["size_bytes"] > 0
 
 
-def test_auth_session_recovery_csrf_and_logout_revocation(tmp_path: Path) -> None:
-    app = create_app(_make_settings(tmp_path, auth_enabled=True))
+def test_auth_session_recovery_csrf_and_logout_revocation(
+    tmp_path: Path,
+    session_argon2_credentials: Mapping[str, str],
+) -> None:
+    app = create_app(
+        _make_settings(
+            tmp_path,
+            auth_enabled=True,
+            admin_credentials=session_argon2_credentials,
+        )
+    )
     with TestClient(app) as client:
         # Public health works; protected endpoints & /auth/session return 401 unauthenticated
         assert client.get("/api/v1/health").status_code == 200
@@ -258,7 +280,10 @@ def test_auth_session_recovery_csrf_and_logout_revocation(tmp_path: Path) -> Non
         # Login succeeds with Argon2id password and returns CSRF token + HttpOnly cookie
         r_login = client.post(
             "/api/v1/auth/login",
-            json={"username": "admin", "password": "TestPass!2026"},
+            json={
+                "username": session_argon2_credentials["username"],
+                "password": session_argon2_credentials["password"],
+            },
         )
         assert r_login.status_code == 200
         csrf = r_login.json()["csrf_token"]
@@ -271,7 +296,7 @@ def test_auth_session_recovery_csrf_and_logout_revocation(tmp_path: Path) -> Non
         assert r_sess.status_code == 200
         sess_body = r_sess.json()
         assert sess_body["authenticated"] is True
-        assert sess_body["username"] == "admin"
+        assert sess_body["username"] == session_argon2_credentials["username"]
         recovered_csrf = sess_body["csrf_token"]
         assert recovered_csrf
 
@@ -795,8 +820,17 @@ def test_maintenance_tick_runs_full_gc_and_shutdown_truncates_wal(
 def test_auth_login_cancelled_error_never_leaks_argon2_semaphore(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    session_argon2_credentials: Mapping[str, str],
 ) -> None:
-    app = create_app(_make_settings(tmp_path, auth_enabled=True))
+    app = create_app(
+        _make_settings(
+            tmp_path,
+            auth_enabled=True,
+            admin_credentials=session_argon2_credentials,
+        )
+    )
+    admin_user = session_argon2_credentials["username"]
+    admin_pass = session_argon2_credentials["password"]
     with TestClient(app) as client:
         container = app.state.container
         deferred_workers: list[Any] = []
@@ -829,7 +863,7 @@ def test_auth_login_cancelled_error_never_leaks_argon2_semaphore(
                         await auth_router.login(
                             request=_FakeRequest(),  # type: ignore[arg-type]
                             body=auth_router.LoginRequest(
-                                username="admin", password="TestPass!2026"
+                                username=admin_user, password=admin_pass
                             ),
                             response=_FakeResponse(),  # type: ignore[arg-type]
                             container=container,
@@ -867,7 +901,7 @@ def test_auth_login_cancelled_error_never_leaks_argon2_semaphore(
             task = asyncio.create_task(
                 auth_router.login(
                     request=_FakeRequest(),  # type: ignore[arg-type]
-                    body=auth_router.LoginRequest(username="admin", password="TestPass!2026"),
+                    body=auth_router.LoginRequest(username=admin_user, password=admin_pass),
                     response=_FakeResponse(),  # type: ignore[arg-type]
                     container=container,
                 )
@@ -899,7 +933,7 @@ def test_auth_login_cancelled_error_never_leaks_argon2_semaphore(
 
         r_login = client.post(
             "/api/v1/auth/login",
-            json={"username": "admin", "password": "TestPass!2026"},
+            json={"username": admin_user, "password": admin_pass},
         )
         assert r_login.status_code == 200
         assert r_login.json()["authenticated"] is True

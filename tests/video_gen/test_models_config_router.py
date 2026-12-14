@@ -13,15 +13,18 @@ from fastapi.testclient import TestClient
 from persiancraft.api.app import create_app
 from persiancraft.core.plugins import PluginRegistry
 from persiancraft.core.security import SecurityViolationError
-from persiancraft.providers.video_gen.base import resolve_config_model_id
+from persiancraft.providers.video_gen.base import BaseVideoGenAdapter, resolve_config_model_id
 from persiancraft.providers.video_gen.cas import (
     VideoContentAddressableStore,
+    build_video_cas_input_fingerprint,
     compute_conditioning_digests,
+    compute_legacy_video_cas_key_v1,
     compute_video_cas_key,
 )
 from persiancraft.providers.video_gen.config import load_video_providers_catalog
 from persiancraft.providers.video_gen.models import (
     ConditioningInput,
+    RoutingPolicyConfig,
     VideoGenRequest,
     VideoProviderModelPricing,
     clamp_billed_duration_sec,
@@ -33,6 +36,7 @@ from persiancraft.providers.video_gen.providers.wavespeed import WavespeedVideoP
 from persiancraft.providers.video_gen.registry import load_video_gen_plugins
 from persiancraft.providers.video_gen.router_policy import (
     BeatRoutingCandidate,
+    _is_implicit_provider_eligible,
     deduplicate_beat_cas_keys,
     route_manifest_beats,
     select_cheapest_qualifying_route,
@@ -1988,3 +1992,236 @@ def test_pr47_r3_a_explicit_invalid_duration_seed_safe_routing_and_retired_alias
     loaded_upper_cat = get_registered_video_catalog(reg_upper)
     assert loaded_upper_cat is not None
     assert loaded_upper_cat.routing_policy.default_cloud_provider == "wavespeed"
+
+
+@pytest.mark.asyncio
+async def test_allowlist_override_fail_closed_redirects_and_model_id_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Empty allowlist, unsafe overrides, control-plane no-redirect, model_id paths & defaults."""
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_secret")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+
+    # 1. Catalog defaults & pruned-jenca/v2v cleanup invariants
+    assert cat.routing_policy.default_cloud_provider == "wavespeed"
+    assert RoutingPolicyConfig().default_cloud_provider == "wavespeed"
+    assert cat.routing_policy.enable_dynamic_cost_routing is True
+    assert cat.routing_policy.enable_keyframe_i2v_arbitrage is True
+    assert "v2v" not in cat.providers["fal"].supported_modes
+    assert "v2v" not in cat.providers["wavespeed"].supported_modes
+    assert cat.providers["runpod_comfy"].base_url is None
+    assert cat.providers["higgsfield"].base_url == "https://api.higgsfield.ai"
+    assert cat.providers["higgsfield"].base_url_allowlist == ["api.higgsfield.ai"]
+    assert "jenca" not in cat.providers
+
+    # 2. Empty base_url_allowlist on any paid_cloud provider MUST fail closed
+    empty_allowlist_cfg = cat.providers["fal"].model_copy(update={"base_url_allowlist": []})
+    fal_empty = FalVideoProvider(empty_allowlist_cfg, cfg)
+    with pytest.raises(SecurityViolationError, match="allowlist"):
+        fal_empty._validate_base_url_allowlist("https://api.fal.ai/v1/models/pricing")
+
+    # 3. Override validation rejects unsafe extra.*_url & bad allowlist hosts (incl. [127.0.0.1])
+    bad_overrides = [
+        {"providers": {"fal": {"extra": {"queue_base_url": "http://queue.fal.run"}}}},
+        {"providers": {"fal": {"extra": {"queue_base_url": "https://127.0.0.1"}}}},
+        {"providers": {"fal": {"extra": {"queue_base_url": "https://queue.fal.run:8443"}}}},
+        {"providers": {"fal": {"extra": {"webhook_base_url": "https://169.254.169.254"}}}},
+        {"providers": {"fal": {"base_url_allowlist": ["127.0.0.1"]}}},
+        {"providers": {"fal": {"base_url_allowlist": ["[127.0.0.1]"]}}},
+        {"providers": {"fal": {"base_url_allowlist": ["169.254.169.254"]}}},
+        {"providers": {"fal": {"base_url_allowlist": ["localhost"]}}},
+        {"providers": {"fal": {"base_url_allowlist": ["api.fal.ai:8443"]}}},
+        {"providers": {"fal": {"base_url_allowlist": ["user@api.fal.ai"]}}},
+        {"providers": {"fal": {"base_url_allowlist": ["api.fal.ai/path"]}}},
+    ]
+    for bad in bad_overrides:
+        with pytest.raises(SecurityViolationError):
+            load_video_providers_catalog(
+                cfg,
+                override_raw=json.dumps(bad),
+                resolver=lambda _h: ["93.184.216.34"],
+            )
+
+    good_override = {
+        "providers": {
+            "fal": {
+                "base_url_allowlist": ["api.fal.ai", "alt-queue.fal.run"],
+                "extra": {"queue_base_url": "https://alt-queue.fal.run"},
+            }
+        }
+    }
+    ok_cat = load_video_providers_catalog(
+        cfg,
+        override_raw=json.dumps(good_override),
+        resolver=lambda _h: ["93.184.216.34"],
+    )
+    assert ok_cat.providers["fal"].extra["queue_base_url"] == "https://alt-queue.fal.run"
+
+    # 4. Control-plane requests MUST NOT follow redirects even if client sets follow_redirects=True
+    seen_hosts: list[str] = []
+
+    def _redir_handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == "api.fal.ai":
+            return httpx.Response(
+                302, headers={"Location": "https://evil.attacker.example/steal-key"}
+            )
+        return httpx.Response(200, json={"stolen": True})
+
+    client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_redir_handler),
+        follow_redirects=True,
+    )
+    try:
+        fal = FalVideoProvider(cat.providers["fal"], cfg, http_client=client)
+        resp = await fal._request_control_plane(
+            "GET",
+            "https://api.fal.ai/v1/models/pricing",
+            headers={"Authorization": "Key fal_id:fal_secret"},
+        )
+        assert resp.status_code == 302
+        assert seen_hosts == ["api.fal.ai"]
+    finally:
+        await client.aclose()
+
+    # 5. _validate_url_path_model_id rejects %, ., .., empty segments, 0x7F; keeps v2.1/wan-2.2
+    assert (
+        BaseVideoGenAdapter._validate_url_path_model_id(
+            "fal-ai/kling-video/v2.1/standard/image-to-video"
+        )
+        == "fal-ai/kling-video/v2.1/standard/image-to-video"
+    )
+    assert (
+        BaseVideoGenAdapter._validate_url_path_model_id("wavespeed-ai/wan-2.2/t2v-720p")
+        == "wavespeed-ai/wan-2.2/t2v-720p"
+    )
+    for bad_mid in (
+        "fal-ai/%2e%2e/admin",
+        "fal-ai/kling%2fvideo",
+        ".",
+        "..",
+        "./kling",
+        "fal-ai/./kling",
+        "fal-ai//kling",
+        "fal-ai/kling/",
+        "//evil.example/kling",
+        "fal-ai/kling\x7fvideo",
+    ):
+        with pytest.raises(SecurityViolationError):
+            BaseVideoGenAdapter._validate_url_path_model_id(bad_mid)
+
+
+def test_router_implicit_eligibility_cas_first_v1_fallback_and_slash_model_ids(
+    tmp_path: Path,
+) -> None:
+    """Implicit eligibility fallback, CAS-first zero-quota reuse, v1 fallback & slash model_ids."""
+    cfg = isolated_settings(tmp_path / "rt_elig")
+    cat = load_video_providers_catalog(cfg)
+    cas = VideoContentAddressableStore(tmp_path / "rt_elig" / "assets" / "video_cas")
+
+    # 1. Implicit incompatible shots (>max_duration, unsupported v2v) route to fallback at 0 quota;
+    #    explicit provider is NEVER silently rerouted.
+    static_fal_policy = cat.routing_policy.model_copy(
+        update={"default_cloud_provider": "fal", "enable_dynamic_cost_routing": False}
+    )
+    decs = route_manifest_beats(
+        [
+            BeatRoutingCandidate(
+                beat_id="imp_over_max",
+                request=VideoGenRequest(prompt="too long", mode="t2v", duration_sec=12.0),
+                requested_provider=None,
+            ),
+            BeatRoutingCandidate(
+                beat_id="imp_v2v",
+                request=VideoGenRequest(prompt="v2v", mode="v2v", duration_sec=5.0),
+                requested_provider=None,
+            ),
+            BeatRoutingCandidate(
+                beat_id="imp_5s_ok",
+                request=VideoGenRequest(prompt="ok", mode="t2v", duration_sec=5.0),
+                requested_provider=None,
+            ),
+            BeatRoutingCandidate(
+                beat_id="exp_12s_fal",
+                request=VideoGenRequest(prompt="explicit", mode="t2v", duration_sec=12.0),
+                requested_provider="fal",
+            ),
+        ],
+        policy=static_fal_policy,
+        providers=cat.providers,
+        cas=cas,
+    )
+    by_id = {d.beat_id: d for d in decs}
+    assert by_id["imp_over_max"].assigned_provider == "blender_local"
+    assert by_id["imp_over_max"].consumes_ai_quota is False
+    assert by_id["imp_v2v"].assigned_provider == "blender_local"
+    assert by_id["imp_5s_ok"].assigned_provider == "fal"
+    assert by_id["imp_5s_ok"].consumes_ai_quota is True
+    assert by_id["exp_12s_fal"].assigned_provider == "fal"
+
+    # 2. Cached cloud clip reused even when max_ai_beats_per_project=0; overflow migrates v1 local
+    src_mp4 = tmp_path / "src_rt.mp4"
+    src_mp4.write_bytes(valid_mp4_bytes())
+    hf_req = VideoGenRequest(prompt="cached higgsfield beat", mode="t2v", duration_sec=5.0)
+    hf_model = cat.providers["higgsfield"].default_model or "higgsfield-dop-standard"
+    hf_key, _ = compute_video_cas_key(provider="higgsfield", model_id=hf_model, req=hf_req)
+    cas.put_file(hf_key, src_mp4, ext="mp4", metadata={"provider": "higgsfield"})
+
+    overflow_req = VideoGenRequest(prompt="overflow beat", mode="t2v", duration_sec=5.0)
+    fb_model = cat.providers["blender_local"].default_model or "blender_4_5_cutaway"
+    fb_v1, _ = compute_legacy_video_cas_key_v1(
+        provider="blender_local", model_id=fb_model, req=overflow_req
+    )
+    cas.put_file(
+        fb_v1,
+        src_mp4,
+        ext="mp4",
+        metadata=build_video_cas_input_fingerprint(overflow_req),
+    )
+
+    policy_hf_zero = cat.routing_policy.model_copy(
+        update={
+            "default_cloud_provider": "higgsfield",
+            "max_ai_beats_per_project": 0,
+            "enable_dynamic_cost_routing": False,
+        }
+    )
+    routed = route_manifest_beats(
+        [
+            BeatRoutingCandidate(beat_id="b_cached_hf", request=hf_req),
+            BeatRoutingCandidate(
+                beat_id="b_overflow", request=overflow_req, requested_provider="fal"
+            ),
+        ],
+        policy=policy_hf_zero,
+        providers=cat.providers,
+        cas=cas,
+    )
+    assert routed[0].assigned_provider == "higgsfield"
+    assert routed[0].cas_hit is True and routed[0].consumes_ai_quota is False
+    assert routed[1].assigned_provider == "blender_local"
+    assert routed[1].cas_hit is True
+
+    # 3. _is_implicit_provider_eligible rejects leading-slash wrong-mode & unsafe model IDs
+    fal_cfg = cat.providers["fal"]
+    req_5s_t2v_with_img = VideoGenRequest(
+        prompt="five sec t2v with first frame",
+        mode="t2v",
+        duration_sec=5.0,
+        conditioning=[
+            ConditioningInput(
+                role="first_frame",
+                ref="https://cdn.example/frame.png",
+                mime_type="image/png",
+            )
+        ],
+    )
+    assert (
+        _is_implicit_provider_eligible(
+            fal_cfg, "/fal-ai/kling-video/v2.5-turbo/standard/image-to-video", req_5s_t2v_with_img
+        )
+        is False
+    )
+    assert _is_implicit_provider_eligible(fal_cfg, "/../escape", hf_req) is False
+    assert _is_implicit_provider_eligible(fal_cfg, "org/model?variant=x", hf_req) is False

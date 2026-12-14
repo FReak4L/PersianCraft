@@ -38,7 +38,57 @@ jobs:
         run: .venv/bin/pytest -v tests/contract/test_openapi_fuzz.py
 
       - name: Run Hypothesis Property & Stateful Tests
+        if: ${{ !cancelled() }}
         run: .venv/bin/pytest -v tests/property/test_persian_and_graph_props.py
+
+  slow-pytest:
+    name: Slow Pytest Suite (FFmpeg, Blender, Contract & Property)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 22 for slow renderer tests
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12 & sync locked dev dependencies
+        run: |
+          uv python install 3.12
+          uv sync --locked --python 3.12 --extra dev
+
+      - name: Ensure FFmpeg & Vazirmatn font are installed for slow media tests
+        shell: bash
+        run: |
+          pkgs=()
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            pkgs+=(ffmpeg)
+          fi
+          if ! dpkg -s fonts-vazirmatn >/dev/null 2>&1 && ! (command -v fc-list >/dev/null 2>&1 && fc-list : family | grep -i vazirmatn >/dev/null); then
+            pkgs+=(fonts-vazirmatn)
+          fi
+          if [ "${#pkgs[@]}" -gt 0 ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq "${pkgs[@]}"
+          fi
+          ffmpeg -version | head -n 1
+
+      - name: Run slow Pytest suite (excluding deep-fuzzing suites already run above)
+        env:
+          # Ubuntu 26.04 GitHub runners enforce AppArmor unprivileged userns restrictions on Chrome
+          PERSIANCRAFT_CHROME_NO_SANDBOX: "1"
+        run: >-
+          .venv/bin/pytest -m slow -v
+          --ignore=tests/contract/test_openapi_fuzz.py
+          --ignore=tests/property/test_persian_and_graph_props.py
 
   osv-dependency-audit:
     name: OSV-Scanner Lockfile Vulnerability Audit

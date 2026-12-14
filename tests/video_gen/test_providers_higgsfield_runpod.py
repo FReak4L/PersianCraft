@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import json
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -12,12 +15,16 @@ from fastapi.testclient import TestClient
 from persiancraft.api.app import create_app
 from persiancraft.core.security import SecurityViolationError
 from persiancraft.providers.video_gen.config import load_video_providers_catalog
-from persiancraft.providers.video_gen.models import ConditioningInput, VideoGenRequest
-from persiancraft.providers.video_gen.providers.higgsfield import HiggsfieldVideoProvider
+from persiancraft.providers.video_gen.models import ConditioningInput, SubmittedJob, VideoGenRequest
+from persiancraft.providers.video_gen.providers.higgsfield import (
+    HiggsfieldVideoProvider,
+    _extract_higgsfield_raw_status,
+)
 from persiancraft.providers.video_gen.providers.runpod_comfy import (
     RUNPOD_POLL_CAP_S,
     RUNPOD_QUEUE_DEADLINE_S,
     RunpodComfyVideoProvider,
+    compute_legacy_comfyui_workflow_hash_v1,
     validate_comfyui_workflow_single_batch,
 )
 from persiancraft.providers.video_gen.providers.wavespeed import WavespeedVideoProvider
@@ -801,5 +808,446 @@ async def test_pr47_r3_a_runpod_submit_persists_reserved_gpu_rate_for_settlement
                 )
             )
             assert poll_fb.actual_cost_usd == Decimal("0.315000")
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_higgsfield_migrated_api_jobs_conditioning_legacy_poll_and_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Higgsfield api.higgsfield.ai auth, jobs[] aggregation, conditioning, cancel & legacy poll."""
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf_id_123:hf_secret_456")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+
+    # 1. Mixed & missing-child jobs[] status aggregation stays nonterminal until all complete
+    assert (
+        _extract_higgsfield_raw_status(
+            {"jobs": [{"status": "completed"}, {"status": "in_progress"}]}
+        )
+        == "in_progress"
+    )
+    assert (
+        _extract_higgsfield_raw_status({"jobs": [{"status": "completed"}, {"status": "succeeded"}]})
+        == "completed"
+    )
+    assert (
+        _extract_higgsfield_raw_status({"jobs": [{"status": "completed"}, {"id": "child-2"}]})
+        == "running"
+    )
+    assert (
+        _extract_higgsfield_raw_status({"jobs": [{"status": "completed"}, {"status": ""}]})
+        == "running"
+    )
+    assert (
+        _extract_higgsfield_raw_status({"jobs": [{"status": "completed"}, {"status": "completed"}]})
+        == "completed"
+    )
+
+    # 2. Submit, Key auth, Idempotency-Key, conditioning, poll shapes, Decimal sanitation & cancel
+    seen_reqs: list[tuple[str, str, dict[str, str], dict[str, Any]]] = []
+    poll_payloads = iter(
+        [
+            {"status": "completed", "video": {"url": "https://cdn.higgsfield.ai/v1.mp4"}},
+            {
+                "status": "completed",
+                "payload": {"video": {"url": "https://cdn.higgsfield.ai/v2.mp4"}},
+                "actual_cost_usd": "NaN",
+            },
+            {
+                "jobs": [
+                    {
+                        "status": "completed",
+                        "results": {"raw": {"url": "https://cdn.higgsfield.ai/v3.mp4"}},
+                    }
+                ],
+                "actual_cost_usd": "-0.50",
+            },
+            {"status": "canceled"},
+            {"status": "nsfw", "actual_cost_usd": "0.50"},
+            {"jobs": [{"status": "failed"}], "error": "bad frame"},
+            {"jobs": [{"status": "canceled"}]},
+            {"status": "completed", "payload": {"video_url": "https://cdn.higgsfield.ai/p.mp4"}},
+            {"status": "completed", "video_url": "https://cdn.higgsfield.ai/top.mp4"},
+        ]
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        seen_reqs.append(
+            (request.method, f"{request.url.host}{request.url.path}", dict(request.headers), body)
+        )
+        if request.method == "POST" and request.url.path == "/higgsfield-dop-standard":
+            return httpx.Response(
+                201,
+                json={
+                    "request_id": "hf-req-1",
+                    "status_url": "https://api.higgsfield.ai/requests/hf-req-1/status",
+                    "cancel_url": "https://api.higgsfield.ai/requests/hf-req-1/cancel",
+                },
+            )
+        if request.method == "POST" and request.url.path.endswith("/cancel"):
+            return httpx.Response(200, json={"status": "canceled"})
+        if request.method == "GET" and request.url.path.endswith("/status"):
+            return httpx.Response(200, json=next(poll_payloads))
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    try:
+        hf = HiggsfieldVideoProvider(cat.providers["higgsfield"], cfg, http_client=client)
+
+        with pytest.raises(SecurityViolationError):
+            await hf.submit_job(
+                VideoGenRequest(prompt="x", mode="t2v", model_id="../evil", duration_sec=5.0)
+            )
+
+        sub = await hf.submit_job(
+            VideoGenRequest(
+                prompt="kinetic",
+                mode="i2v",
+                duration_sec=5.5,
+                negative_prompt="blur",
+                seed=7,
+                conditioning=[
+                    ConditioningInput(
+                        role="reference_image",
+                        ref="https://cdn.example.com/r.png",
+                        mime_type="image/png",
+                    ),
+                    ConditioningInput(
+                        role="first_frame",
+                        ref="https://cdn.example.com/f.png",
+                        mime_type="image/png",
+                    ),
+                    ConditioningInput(
+                        role="last_frame",
+                        ref="https://cdn.example.com/l.png",
+                        mime_type="image/png",
+                    ),
+                    ConditioningInput(
+                        role="source_video",
+                        ref="https://cdn.example.com/v.mp4",
+                        mime_type="video/mp4",
+                    ),
+                ],
+                provider_params={"idempotency_key": "idem-key-123"},
+            )
+        )
+        method, host_path, hdrs, body = seen_reqs[0]
+        assert (method, host_path) == ("POST", "api.higgsfield.ai/higgsfield-dop-standard")
+        assert hdrs["authorization"] == "Key hf_id_123:hf_secret_456"
+        assert "x-higgsfield-key" not in {k.lower() for k in hdrs}
+        assert hdrs["idempotency-key"] == "idem-key-123"
+        assert body["image_url"] == "https://cdn.example.com/f.png"
+        assert body["last_image_url"] == "https://cdn.example.com/l.png"
+        assert body["video_url"] == "https://cdn.example.com/v.mp4"
+        assert sub.poll_cursor["status_url"] == "https://api.higgsfield.ai/requests/hf-req-1/status"
+        assert sub.poll_cursor["cancel_url"] == "https://api.higgsfield.ai/requests/hf-req-1/cancel"
+
+        p1 = await hf.poll_job(sub)
+        assert p1.status == "succeeded" and p1.download_url == "https://cdn.higgsfield.ai/v1.mp4"
+        p2 = await hf.poll_job(sub)
+        assert (
+            p2.status == "succeeded"
+            and p2.download_url == "https://cdn.higgsfield.ai/v2.mp4"
+            and p2.actual_cost_usd is None
+        )
+        p3 = await hf.poll_job(sub)
+        assert (
+            p3.status == "succeeded"
+            and p3.download_url == "https://cdn.higgsfield.ai/v3.mp4"
+            and p3.actual_cost_usd is None
+        )
+        assert (await hf.poll_job(sub)).status == "cancelled"
+        p5 = await hf.poll_job(sub)
+        assert p5.status == "nsfw_blocked" and p5.actual_cost_usd is None
+        assert (await hf.poll_job(sub)).status == "failed"
+        assert (await hf.poll_job(sub)).status == "cancelled"
+        assert (await hf.poll_job(sub)).download_url == "https://cdn.higgsfield.ai/p.mp4"
+        assert (await hf.poll_job(sub)).download_url == "https://cdn.higgsfield.ai/top.mp4"
+        assert await hf.cancel_job(sub) is True
+    finally:
+        await client.aclose()
+
+    # 3. Evil status_url rejected by allowlist
+    c_evil = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                201,
+                json={
+                    "request_id": "hf-evil",
+                    "status_url": "https://evil.example/requests/hf-evil/status",
+                },
+            )
+        )
+    )
+    try:
+        hf_evil = HiggsfieldVideoProvider(cat.providers["higgsfield"], cfg, http_client=c_evil)
+        with pytest.raises(SecurityViolationError):
+            await hf_evil.submit_job(VideoGenRequest(prompt="x", mode="t2v", duration_sec=5.0))
+    finally:
+        await c_evil.aclose()
+
+    # 4. Scoped legacy polling for pre-cutover platform.higgsfield.ai/v1/jobs/{id}
+    polled_urls: list[str] = []
+
+    def _legacy_hf_handler(request: httpx.Request) -> httpx.Response:
+        polled_urls.append(str(request.url))
+        return httpx.Response(
+            200, json={"status": "completed", "video": {"url": "https://cdn.higgsfield.ai/ok.mp4"}}
+        )
+
+    c_leg = httpx.AsyncClient(transport=httpx.MockTransport(_legacy_hf_handler))
+    try:
+        hf_leg = HiggsfieldVideoProvider(cat.providers["higgsfield"], cfg, http_client=c_leg)
+        leg_job = SubmittedJob(
+            provider_id="higgsfield",
+            remote_job_id="legacy-42",
+            poll_cursor={"status_url": "https://platform.higgsfield.ai/v1/jobs/legacy-42"},
+        )
+        assert (await hf_leg.poll_job(leg_job)).status == "succeeded"
+        assert polled_urls == ["https://platform.higgsfield.ai/v1/jobs/legacy-42"]
+
+        for bad_cursor in (
+            "https://platform.higgsfield.ai/v1/jobs/other-id",
+            "https://platform.higgsfield.ai/v1/admin",
+            "https://platform.higgsfield.ai/v1/jobs/legacy-42?x=1",
+        ):
+            with pytest.raises(SecurityViolationError):
+                await hf_leg.poll_job(
+                    SubmittedJob(
+                        provider_id="higgsfield",
+                        remote_job_id="legacy-42",
+                        poll_cursor={"status_url": bad_cursor},
+                    )
+                )
+    finally:
+        await c_leg.aclose()
+
+
+@pytest.mark.asyncio
+async def test_runpod_comfy_unconfigured_batch_guard_ssrf_v5_images_and_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RunPod null base_url, expanded batch guard, SSRF, v5 input/output images & cancel edges."""
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp_secret_123")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+
+    # 1. Unconfigured base_url fails cleanly without placeholder fallback
+    rp_unconf = RunpodComfyVideoProvider(cat.providers["runpod_comfy"], cfg)
+    assert rp_unconf.effective_base_url() is None
+    assert rp_unconf.is_configured() is False
+    l1_unconf = await rp_unconf.probe_l1()
+    assert l1_unconf.ok is False and l1_unconf.configured is False
+    with pytest.raises(RuntimeError, match="base_url"):
+        await rp_unconf.submit_job(
+            VideoGenRequest(
+                prompt="test",
+                mode="t2v",
+                duration_sec=5.0,
+                provider_params={"workflow": {"1": {"class_type": "KSampler", "inputs": {}}}},
+            )
+        )
+    assert (
+        await rp_unconf.cancel_job(
+            SubmittedJob(provider_id="runpod_comfy", remote_job_id="rp-unconf", poll_cursor={})
+        )
+        is False
+    )
+
+    # 2. Expanded batch guard blocks multi-batch keys/nodes & NaN; allows utility nodes
+    blocked_workflows: list[dict[str, Any]] = [
+        {},
+        {"1": {"class_type": "CustomNode", "inputs": {"batch_size": 2}}},
+        {"1": {"class_type": "CustomNode", "inputs": {"num_samples": 3}}},
+        {"1": {"class_type": "CustomNode", "inputs": {"num_videos": 2}}},
+        {"1": {"class_type": "CustomNode", "inputs": {"batch_count": True}}},
+        {"1": {"class_type": "WanImageToVideo", "inputs": {"batch_size": 2}}},
+        {"1": {"class_type": "WanFirstLastFrameToVideo", "inputs": {"batch": 2}}},
+        {"1": {"class_type": "WanAnimateToVideo", "inputs": {"count": 2}}},
+        {"1": {"class_type": "WanVaceToVideo", "inputs": {"amount": 2}}},
+        {"1": {"class_type": "HunyuanImageToVideo", "inputs": {"repeat": 2}}},
+        {"1": {"class_type": "HunyuanVideo15ImageToVideo", "inputs": {"batch_size": ["5", 0]}}},
+        {"1": {"class_type": "LTXVImgToVideo", "inputs": {"amount": 2}}},
+        {"1": {"class_type": "Kandinsky5ImageToVideo", "inputs": {"batch": 2}}},
+        {"1": {"class_type": "RepeatImageBatch", "inputs": {"amount": 4}}},
+        {"1": {"class_type": "RebatchImages", "inputs": {"batch_size": 2}}},
+        {"1": {"class_type": "CustomOp", "inputs": {"samples": ["2", 0], "repeat": 2}}},
+        {"1": {"class_type": "CustomOp", "inputs": {"images": ["2", 0], "count": 3}}},
+        {"1": {"class_type": "CustomOp", "inputs": {"latent": ["2", 0], "amount": 2}}},
+        {"1": {"class_type": "KSampler", "inputs": {"denoise": float("nan")}}},
+    ]
+    for bad_wf in blocked_workflows:
+        with pytest.raises(SecurityViolationError):
+            validate_comfyui_workflow_single_batch(bad_wf)
+
+    valid_wf = {
+        "1": {"class_type": "WanImageToVideo", "inputs": {"batch_size": 1, "amount": 1}},
+        "2": {"class_type": "MathMultiplier", "inputs": {"amount": 4, "count": 3}},
+    }
+    assert len(validate_comfyui_workflow_single_batch(valid_wf)) == 64
+
+    # Legacy v1 workflow hash diverges from JCS v2 hash on integral float (cfg: 7.0 vs 7)
+    wf_float = {"1": {"class_type": "KSampler", "inputs": {"cfg": 7.0, "batch_size": 1}}}
+    assert validate_comfyui_workflow_single_batch(
+        wf_float
+    ) != compute_legacy_comfyui_workflow_hash_v1(wf_float)
+
+    # 3. Omitted/empty workflow rejection, SSRF across conditioning/params, v5 images & cancel
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/ep-test"}
+    )
+    sent_bodies: list[dict[str, Any]] = []
+    poll_returns = iter(
+        [
+            {
+                "status": "COMPLETED",
+                "output": {
+                    "images": [
+                        {
+                            "filename": "clip_0001.mp4",
+                            "type": "s3_url",
+                            "data": "https://s3.runpod.net/clip_0001.mp4",
+                        }
+                    ]
+                },
+            },
+            {
+                "status": "COMPLETED",
+                "output": {
+                    "images": [{"filename": "clip_b64.mp4", "type": "base64", "data": "AAAA"}]
+                },
+            },
+            {
+                "status": "COMPLETED",
+                "output": {
+                    "images": [
+                        {"filename": "thumb.png", "type": "s3_url", "data": "https://s3/t.png"},
+                        {"filename": "final.mp4", "type": "s3_url", "data": "https://s3/f.mp4"},
+                    ]
+                },
+            },
+            {
+                "status": "COMPLETED",
+                "output": {"images": ["https://s3.runpod.net/plain.mp4"]},
+            },
+            {"status": "COMPLETED", "output": "non-dict-output"},
+        ]
+    )
+
+    def _rp_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/run"):
+            sent_bodies.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(200, json={"id": "rp-v5-1"})
+        if request.method == "POST" and "/cancel/" in request.url.path:
+            return httpx.Response(200, json={"status": "CANCELLED"})
+        if request.method == "GET" and request.url.path == "/v2/ep-test/status/rp-v5-1":
+            return httpx.Response(200, json=next(poll_returns))
+        return httpx.Response(404)
+
+    start_png = b"\x89PNG\r\n\x1a\nSTART_FRAME_BYTES"
+    end_png = b"\x89PNG\r\n\x1a\nEND_FRAME_BYTES"
+
+    def _img_fetch_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/start.png":
+            return httpx.Response(200, content=start_png)
+        if request.url.path == "/end.png":
+            return httpx.Response(200, content=end_png)
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_rp_handler))
+    try:
+        rp = RunpodComfyVideoProvider(
+            rp_cfg,
+            cfg,
+            http_client=client,
+            resolver=lambda h: ["10.0.0.5"] if "private" in h else ["93.184.216.34"],
+            image_transport=httpx.MockTransport(_img_fetch_handler),
+        )
+        est = await rp.estimate_l2(VideoGenRequest(prompt="quote only", mode="t2v", duration_sec=5))
+        assert est.estimated_credits > 0
+
+        with pytest.raises(SecurityViolationError, match="workflow"):
+            await rp.submit_job(VideoGenRequest(prompt="no wf", mode="t2v", duration_sec=5))
+        with pytest.raises(SecurityViolationError, match="workflow"):
+            await rp.submit_job(
+                VideoGenRequest(
+                    prompt="empty wf", mode="t2v", duration_sec=5, provider_params={"workflow": {}}
+                )
+            )
+
+        for role in ("first_frame", "reference_image", "last_frame", "source_video"):
+            with pytest.raises(SecurityViolationError):
+                rp.validate_request(
+                    VideoGenRequest(
+                        prompt="ssrf",
+                        mode="i2v" if role != "source_video" else "v2v",
+                        duration_sec=5,
+                        conditioning=[
+                            ConditioningInput(
+                                role=role,  # type: ignore[arg-type]
+                                ref="https://private.internal.example/a.png",
+                                mime_type="image/png",
+                            )
+                        ],
+                        provider_params={"workflow": valid_wf},
+                    )
+                )
+        with pytest.raises(SecurityViolationError):
+            rp.validate_request(
+                VideoGenRequest(
+                    prompt="bad param url",
+                    mode="t2v",
+                    duration_sec=5.0,
+                    provider_params={"image_url": "http://127.0.0.1/a.png"},
+                )
+            )
+
+        sub = await rp.submit_job(
+            VideoGenRequest(
+                prompt="runpod v5",
+                mode="i2v",
+                duration_sec=5,
+                conditioning=[
+                    ConditioningInput(
+                        role="first_frame",
+                        ref="https://cdn.example.com/start.png",
+                        mime_type="image/png",
+                    ),
+                    ConditioningInput(
+                        role="last_frame",
+                        ref="https://cdn.example.com/end.png",
+                        mime_type="image/png",
+                    ),
+                ],
+                provider_params={"workflow": valid_wf},
+            )
+        )
+        sent_input = sent_bodies[0]["input"]
+        assert sent_input["mode"] == "i2v"
+        assert isinstance(sent_input["images"], list) and len(sent_input["images"]) == 2
+        assert base64.b64decode(sent_input["images"][0]["image"], validate=True) == start_png
+        assert base64.b64decode(sent_input["images"][1]["image"], validate=True) == end_png
+        assert sent_input["image_url"] == "https://cdn.example.com/start.png"
+        assert sent_input["tail_image_url"] == "https://cdn.example.com/end.png"
+
+        p_s3 = await rp.poll_job(sub)
+        assert p_s3.status == "succeeded" and p_s3.download_url == "https://s3.runpod.net/clip_0001.mp4"
+        p_b64 = await rp.poll_job(sub)
+        assert p_b64.status == "succeeded" and p_b64.download_url is None
+        assert p_b64.raw_metadata["output_images"][0]["type"] == "base64"
+        assert (await rp.poll_job(sub)).download_url == "https://s3/f.mp4"
+        assert (await rp.poll_job(sub)).download_url == "https://s3.runpod.net/plain.mp4"
+        assert (await rp.poll_job(sub)).download_url is None
+
+        # Cancel fallback URL when poll_cursor omits cancel_url
+        assert (
+            await rp.cancel_job(
+                SubmittedJob(provider_id="runpod_comfy", remote_job_id="rp-e1", poll_cursor={})
+            )
+            is True
+        )
     finally:
         await client.aclose()

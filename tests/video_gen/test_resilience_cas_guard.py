@@ -7,7 +7,9 @@ import errno
 import gzip
 import json
 import os
+import time
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,9 @@ from persiancraft.core.security import (
 )
 from persiancraft.providers.video_gen.cas import (
     VideoContentAddressableStore,
+    _jcs_canonicalize,
+    build_video_cas_input_fingerprint,
+    compute_legacy_video_cas_key_v1,
     compute_normalized_plate_key,
     compute_video_cas_key,
     materialize_plate,
@@ -37,10 +42,12 @@ from persiancraft.providers.video_gen.guard import (
 )
 from persiancraft.providers.video_gen.models import VideoGenRequest
 from persiancraft.providers.video_gen.providers.blender_local import BlenderLocalVideoProvider
+from persiancraft.providers.video_gen.providers.fal import FalVideoProvider
 from persiancraft.providers.video_gen.providers.wavespeed import WavespeedVideoProvider
 from persiancraft.providers.video_gen.registry import load_video_gen_plugins
 from persiancraft.providers.video_gen.resilience import (
     AsyncTokenBucket,
+    CircuitBreakerOpenError,
     SlidingWindowCircuitBreaker,
     SlidingWindowRateLimiter,
     VideoGenBulkheads,
@@ -48,7 +55,7 @@ from persiancraft.providers.video_gen.resilience import (
     interruptible_sleep,
 )
 
-from ._helpers import isolated_settings, valid_mp4_bytes
+from ._helpers import SlowChunkStream, isolated_settings, valid_mp4_bytes
 
 
 @pytest.mark.asyncio
@@ -1918,3 +1925,415 @@ def test_pr47_r3_a_overflow_duration_and_seed_safe_v2_reuse(tmp_path: Path) -> N
     )
     assert mig_status == "migrated_v2"
     assert mig_path is not None and cas.lookup(same_w4_key) == mig_path
+
+
+def test_rate_limiter_lru_ttl_memory_bound() -> None:
+    """SlidingWindowRateLimiter bounds buckets via OrderedDict LRU + amortized TTL eviction."""
+    now = [100.0]
+    limiter = SlidingWindowRateLimiter(
+        max_requests=2,
+        window_s=10.0,
+        max_keys=4,
+        clock=lambda: now[0],
+    )
+    assert limiter.max_keys == 4
+    for k in ("k1", "k2", "k3", "k4"):
+        assert limiter.check(k) == (True, 0)
+    assert len(limiter._buckets) == 4
+
+    # Touch k1 -> moves to MRU tail, so k2 becomes LRU head
+    assert limiter.check("k1") == (True, 0)
+    assert limiter.check("k1")[0] is False
+
+    # Insert k5 -> evicts LRU head k2 while keeping k1 intact
+    assert limiter.check("k5") == (True, 0)
+    assert len(limiter._buckets) == 4
+    assert "k2" not in limiter._buckets and "k1" in limiter._buckets
+
+    # Advance past window_s -> amortized O(1) LRU-head TTL eviction reclaims expired keys
+    now[0] += 15.0
+    assert limiter.check("fresh") == (True, 0)
+    assert list(limiter._buckets.keys()) == ["fresh"]
+
+
+@pytest.mark.asyncio
+async def test_circuit_breaker_ignores_stale_epoch_and_open_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Epoch-safe circuit breaker ignores stale generations, OPEN noise, and exposes retry_after."""
+    now = [100.0]
+    cb = SlidingWindowCircuitBreaker(
+        window_s=180.0,
+        min_samples=2,
+        failure_threshold=0.5,
+        open_cooldown_s=30.0,
+        half_open_successes=1,
+        clock=lambda: now[0],
+    )
+    assert cb.generation == 0
+    assert cb.remaining_cooldown_s() == 0.0
+
+    ok0, tok0, gen0 = cb.acquire_request_context()
+    assert ok0 is True and tok0 is None and gen0 == 0
+
+    cb.record_failure()
+    cb.record_failure()
+    assert cb.state == "open" and cb.generation == 1
+    assert cb.remaining_cooldown_s() == pytest.approx(30.0)
+
+    # Failures/successes while OPEN MUST NOT extend _opened_at
+    now[0] += 20.0
+    cb.record_failure()
+    cb.record_success()
+    assert cb.remaining_cooldown_s() == pytest.approx(10.0)
+
+    # Cooldown elapses -> open -> half_open (generation 2); fail-closed on missing/wrong token
+    now[0] += 11.0
+    allowed, probe_tok, gen_ho = cb.acquire_request_context()
+    assert allowed is True and isinstance(probe_tok, int) and gen_ho == 2
+    assert cb.state == "half_open"
+    cb.release_half_open_probe(None)
+    cb.record_success(probe_token=None)
+    cb.record_failure(probe_token=None)
+    cb.record_failure(probe_token=probe_tok + 1)
+    assert cb.state == "half_open"
+    assert cb.acquire_request_context()[0] is False
+
+    # Valid probe closes breaker (generation 3); stale gen-0 failures are ignored
+    cb.record_success(probe_token=probe_tok, generation=gen_ho)
+    assert cb.state == "closed" and cb.generation == 3
+    cb.record_failure(probe_token=tok0, generation=gen0)
+    cb.record_failure(probe_token=tok0, generation=gen0)
+    assert cb.state == "closed" and cb.generation == 3
+
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_secret")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+    client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _r: httpx.Response(200)))
+    try:
+        fal = FalVideoProvider(cat.providers["fal"], cfg, http_client=client)
+        for _ in range(5):
+            fal.circuit_breaker.record_failure()
+        with pytest.raises(CircuitBreakerOpenError) as exc_info:
+            await fal._request_control_plane("GET", "https://api.fal.ai/v1/models/pricing")
+        assert exc_info.value.retry_after_s is not None and exc_info.value.retry_after_s > 0
+    finally:
+        await client.aclose()
+
+
+def test_cas_key_jcs_audio_aspect_params_idempotency_and_v1_cutover(tmp_path: Path) -> None:
+    """RFC 8785 JCS edge cases, CAS key separation, idempotency_key exclusion & v1 migration."""
+    # 1. RFC 8785 UTF-16-BE key sort, float/Decimal canonicalization & error rejection
+    assert _jcs_canonicalize({"\uFB33": 1, "\U0001F600": 2}) == '{"\U0001F600":2,"\uFB33":1}'
+    assert _jcs_canonicalize({"neg_zero": -0.0, "whole": 5.0, "frac": 1.5}) == (
+        '{"frac":1.5,"neg_zero":0,"whole":5}'
+    )
+    assert _jcs_canonicalize(1e-6) == "0.000001"
+    assert _jcs_canonicalize(1e-7) == "1e-7"
+    assert _jcs_canonicalize(1e21) == "1e+21"
+    assert _jcs_canonicalize(-1e-7) == "-1e-7"
+    assert _jcs_canonicalize(Decimal("2.50")) == "2.5"
+    assert _jcs_canonicalize([None, True, False, (1, 2)]) == "[null,true,false,[1,2]]"
+    for non_finite in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="[Ff]inite|NaN|JCS"):
+            _jcs_canonicalize({"bad": non_finite})
+    with pytest.raises(ValueError, match="Non-finite Decimal"):
+        _jcs_canonicalize(Decimal("NaN"))
+    with pytest.raises(TypeError, match="strings"):
+        _jcs_canonicalize({1: "bad_key"})
+    with pytest.raises(TypeError, match="JSON-serializable"):
+        _jcs_canonicalize(object())
+
+    # 2. CAS key binds aspect_ratio, generate_audio, NFC audio_prompt & params; excludes workflow
+    base_req = VideoGenRequest(prompt="gearbox cutaway", mode="t2v", duration_sec=5.0, seed=42)
+    k_base, _ = compute_video_cas_key(provider="fal", model_id="m1", req=base_req)
+    k_aspect, _ = compute_video_cas_key(
+        provider="fal", model_id="m1", req=base_req.model_copy(update={"aspect_ratio": "16:9"})
+    )
+    k_audio, _ = compute_video_cas_key(
+        provider="fal", model_id="m1", req=base_req.model_copy(update={"generate_audio": True})
+    )
+    assert k_aspect != k_base and k_audio != k_base
+
+    k_ap_nfc, _ = compute_video_cas_key(
+        provider="fal",
+        model_id="m1",
+        req=base_req.model_copy(update={"generate_audio": True, "audio_prompt": "caf\u00e9 hum"}),
+    )
+    k_ap_nfd, _ = compute_video_cas_key(
+        provider="fal",
+        model_id="m1",
+        req=base_req.model_copy(update={"generate_audio": True, "audio_prompt": "cafe\u0301 hum"}),
+    )
+    assert k_ap_nfc == k_ap_nfd and k_ap_nfc != k_audio
+
+    k_p1, _ = compute_video_cas_key(
+        provider="fal",
+        model_id="m1",
+        req=base_req.model_copy(update={"provider_params": {"cfg_scale": 1.0, "shift": -0.0}}),
+    )
+    k_p2, _ = compute_video_cas_key(
+        provider="fal",
+        model_id="m1",
+        req=base_req.model_copy(update={"provider_params": {"cfg_scale": 1, "shift": 0}}),
+    )
+    k_p3, _ = compute_video_cas_key(
+        provider="fal",
+        model_id="m1",
+        req=base_req.model_copy(update={"provider_params": {"cfg_scale": 2}}),
+    )
+    assert k_p1 == k_p2 and k_p1 != k_p3 and k_p1 != k_base
+
+    k_wf_full, _ = compute_video_cas_key(
+        provider="runpod_comfy",
+        model_id="m1",
+        req=base_req.model_copy(update={"provider_params": {"workflow": {"1": {"a": 1}}}}),
+        workflow_hash="deadbeef",
+    )
+    k_wf_hash_only, _ = compute_video_cas_key(
+        provider="runpod_comfy", model_id="m1", req=base_req, workflow_hash="deadbeef"
+    )
+    assert k_wf_full == k_wf_hash_only
+
+    # provider_params.idempotency_key is excluded from render identity
+    k_id1, _ = compute_video_cas_key(
+        provider="higgsfield",
+        model_id="m1",
+        req=base_req.model_copy(
+            update={"provider_params": {"idempotency_key": "req-1", "cfg_scale": 5}}
+        ),
+    )
+    k_id2, _ = compute_video_cas_key(
+        provider="higgsfield",
+        model_id="m1",
+        req=base_req.model_copy(
+            update={"provider_params": {"idempotency_key": "req-2", "cfg_scale": 5}}
+        ),
+    )
+    assert k_id1 == k_id2
+
+    # 3. Verifiable v1 entry migrates cleanly; non-bool generate_audio stays legacy_v1_unverified
+    cas = VideoContentAddressableStore(tmp_path / "cas_v1_mig")
+    clip_file = tmp_path / "legacy_clip.mp4"
+    clip_file.write_bytes(valid_mp4_bytes())
+    model_id = "fal-ai/kling-video/v2.6/pro/text-to-video"
+
+    req_ver = VideoGenRequest(prompt="verifiable legacy", mode="t2v", duration_sec=5.0, seed=11)
+    v1_ver, _ = compute_legacy_video_cas_key_v1(provider="fal", model_id=model_id, req=req_ver)
+    v2_ver, _ = compute_video_cas_key(provider="fal", model_id=model_id, req=req_ver)
+    assert v1_ver != v2_ver
+    cas.put_file(
+        v1_ver,
+        clip_file,
+        metadata={"provider": "fal", **build_video_cas_input_fingerprint(req_ver)},
+    )
+    mig_path, mig_status = cas.lookup_or_migrate_v1(
+        v2_ver,
+        legacy_v1_key=v1_ver,
+        expected_v2_inputs=build_video_cas_input_fingerprint(req_ver),
+    )
+    assert mig_path is not None and mig_status == "migrated_v1"
+    assert cas.lookup(v2_ver) is not None
+
+    req_bad = VideoGenRequest(
+        prompt="brass gear", mode="t2v", duration_sec=5.0, aspect_ratio="9:16", generate_audio=False
+    )
+    v2_bad, _ = compute_video_cas_key(provider="fal", model_id="kling", req=req_bad)
+    v1_bad, _ = compute_legacy_video_cas_key_v1(provider="fal", model_id="kling", req=req_bad)
+    cas.put_file(
+        v1_bad,
+        clip_file,
+        ext="mp4",
+        metadata={
+            "aspect_ratio": "9:16",
+            "generate_audio": "false",
+            "audio_prompt_nfc": "",
+            "provider_params": {},
+        },
+    )
+    path_bad, status_bad = cas.lookup_or_migrate_v1(
+        v2_bad,
+        legacy_v1_key=v1_bad,
+        expected_v2_inputs=build_video_cas_input_fingerprint(req_bad),
+    )
+    assert path_bad is None and status_bad == "legacy_v1_unverified"
+
+
+@pytest.mark.asyncio
+async def test_guard_outer_deadline_heartbeat_lease_dual_stack_and_cancel_safety(
+    tmp_path: Path,
+) -> None:
+    """Guard parameter checks, IPv6 fallback, ConnectError retry, outer deadline & lease cancel."""
+    mp4 = valid_mp4_bytes()
+    resolver = lambda _h: ["93.184.216.34"]  # noqa: E731
+
+    # 1. Invalid timeout/heartbeat arguments rejected immediately
+    with pytest.raises(ValueError, match="total_timeout_s"):
+        await download_video_with_expiry_retry(
+            "https://cdn.example.com/v.mp4", tmp_path / "x.mp4", total_timeout_s=0
+        )
+    with pytest.raises(ValueError, match="heartbeat_interval_s"):
+        await download_video_with_expiry_retry(
+            "https://cdn.example.com/v.mp4", tmp_path / "x.mp4", heartbeat_interval_s=0
+        )
+
+    # 2. Dual-stack IPv4->IPv6 candidate fallback on ConnectError
+    attempted_hosts: list[str] = []
+
+    def _v4_fail_v6_ok(request: httpx.Request) -> httpx.Response:
+        attempted_hosts.append(str(request.url.host))
+        if request.url.host == "93.184.216.34":
+            raise httpx.ConnectError("ipv4 blackholed", request=request)
+        return httpx.Response(200, content=mp4)
+
+    dl_dual = await download_video_ssrf_safe(
+        "https://dual-cdn.example.com/clip.mp4",
+        tmp_path / "dual_ok.mp4",
+        resolver=lambda _h: ["2606:2800:220:1:248:1893:25c8:1946", "93.184.216.34"],
+        transport=httpx.MockTransport(_v4_fail_v6_ok),
+    )
+    assert dl_dual["container"] == "mp4"
+    assert attempted_hosts == ["93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"]
+
+    # 3. Transient ConnectError retried in download_video_with_expiry_retry -> succeeds
+    conn_attempts = [0]
+
+    def _conn_then_ok(_r: httpx.Request) -> httpx.Response:
+        conn_attempts[0] += 1
+        if conn_attempts[0] == 1:
+            raise httpx.ConnectError("transient dns/tcp reset")
+        return httpx.Response(200, content=mp4)
+
+    dl_conn = await download_video_with_expiry_retry(
+        "https://cdn.example.com/retry.mp4",
+        tmp_path / "conn_ok.mp4",
+        resolver=resolver,
+        transport=httpx.MockTransport(_conn_then_ok),
+        backoffs_s=(0.005, 0.005),
+    )
+    assert conn_attempts[0] == 2 and dl_conn["container"] == "mp4"
+
+    # 4. Single outer deadline bounds retries strictly
+    class _Slow503Transport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await asyncio.sleep(0.08)
+            return httpx.Response(503, content=b"busy")
+
+    t0 = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await download_video_with_expiry_retry(
+            "https://cdn.example.com/slow.mp4",
+            tmp_path / "timeout.mp4",
+            total_timeout_s=0.15,
+            resolver=resolver,
+            transport=_Slow503Transport(),
+            backoffs_s=(0.05, 0.05, 0.05, 0.05),
+        )
+    assert (time.monotonic() - t0) < 0.45
+
+    # 5. Heartbeat lease ticks during download & background task cancels cleanly in finally
+    hb_ticks = [0]
+
+    async def _healthy_lease() -> bool:
+        hb_ticks[0] += 1
+        return True
+
+    class _SlowOkTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=SlowChunkStream([mp4[:12], mp4[12:]], delay_s=0.04))
+
+    dl_leased = await download_video_with_expiry_retry(
+        "https://cdn.example.com/ok.mp4",
+        tmp_path / "leased_ok.mp4",
+        total_timeout_s=5.0,
+        resolver=resolver,
+        transport=_SlowOkTransport(),
+        heartbeat_lease=_healthy_lease,
+        heartbeat_interval_s=0.025,
+    )
+    assert dl_leased["container"] == "mp4"
+    ticks_at_finish = hb_ticks[0]
+    assert ticks_at_finish >= 1
+    await asyncio.sleep(0.06)
+    assert hb_ticks[0] == ticks_at_finish
+
+    # 6. Lease returning False or raising aborts promptly, cleans .part & preserves target_path
+    class _VerySlowTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(200, stream=SlowChunkStream([mp4[:12], mp4[12:]], delay_s=2.0))
+
+    async def _lost_lease() -> bool:
+        return False
+
+    async def _error_lease() -> bool:
+        raise RuntimeError("db unavailable")
+
+    lease_dir = tmp_path / "lease_loss_dir"
+    lease_dir.mkdir(parents=True, exist_ok=True)
+    existing_target = lease_dir / "existing_plate.mp4"
+    existing_target.write_bytes(b"precious-existing-content")
+    t1 = time.monotonic()
+    with pytest.raises(VideoDownloadError, match="lease"):
+        await download_video_with_expiry_retry(
+            "https://cdn.example.com/slow2.mp4",
+            existing_target,
+            total_timeout_s=10.0,
+            resolver=resolver,
+            transport=_VerySlowTransport(),
+            heartbeat_lease=_lost_lease,
+            heartbeat_interval_s=0.02,
+        )
+    assert (time.monotonic() - t1) < 1.0
+    assert existing_target.read_bytes() == b"precious-existing-content"
+    assert list(lease_dir.iterdir()) == [existing_target]
+
+    err_out = tmp_path / "err_lease.mp4"
+    with pytest.raises(VideoDownloadError, match="lease"):
+        await download_video_with_expiry_retry(
+            "https://cdn.example.com/slow3.mp4",
+            err_out,
+            total_timeout_s=10.0,
+            resolver=resolver,
+            transport=_VerySlowTransport(),
+            heartbeat_lease=_error_lease,
+            heartbeat_interval_s=0.02,
+        )
+    assert not err_out.exists()
+
+    # 7. Parent cancellation during heartbeat teardown propagates without overwriting target
+    guard_target = tmp_path / "guard_cancel_target.mp4"
+    guard_target.write_bytes(b"original-untouched")
+    ghb_ready = asyncio.Event()
+    ghb_in_cleanup = asyncio.Event()
+    ghb_allow_exit = asyncio.Event()
+
+    async def _guard_slow_hb() -> bool:
+        ghb_ready.set()
+        try:
+            await asyncio.sleep(10.0)
+        finally:
+            ghb_in_cleanup.set()
+            await ghb_allow_exit.wait()
+        return True
+
+    class _SyncCdnTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            await ghb_ready.wait()
+            return httpx.Response(200, content=mp4, headers={"Content-Type": "video/mp4"})
+
+    guard_cancel_task = asyncio.create_task(
+        download_video_with_expiry_retry(
+            "https://cdn.example/clip.mp4",
+            guard_target,
+            resolver=resolver,
+            transport=_SyncCdnTransport(),
+            heartbeat_lease=_guard_slow_hb,
+            heartbeat_interval_s=0.001,
+        )
+    )
+    await asyncio.wait_for(ghb_in_cleanup.wait(), timeout=2.0)
+    guard_cancel_task.cancel()
+    ghb_allow_exit.set()
+    with pytest.raises(asyncio.CancelledError):
+        await guard_cancel_task
+    assert guard_target.read_bytes() == b"original-untouched"

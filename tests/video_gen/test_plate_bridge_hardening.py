@@ -15,12 +15,21 @@ import pytest
 from persiancraft.core.container import build_container
 from persiancraft.pipeline.media_qa import run_silent_plate_qa
 from persiancraft.providers.render.plate_mux import normalize_video_plate
+from persiancraft.providers.video_gen.cas import compute_legacy_video_cas_key_v1
+from persiancraft.providers.video_gen.config import load_video_providers_catalog
+from persiancraft.providers.video_gen.models import VideoGenRequest
 from persiancraft.providers.video_gen.plate_bridge import (
     PlateBridgeOptions,
+    _build_shot_request,
     materialize_shot_manifest_plates,
 )
+from persiancraft.providers.video_gen.providers.fal import FalVideoProvider
+from persiancraft.providers.video_gen.providers.runpod_comfy import (
+    compute_legacy_comfyui_workflow_hash_v1,
+    validate_comfyui_workflow_single_batch,
+)
 
-from ._helpers import FFMPEG, FFPROBE, REPO_ROOT, gen_moving_mp4, isolated_settings
+from ._helpers import FFMPEG, FFPROBE, REPO_ROOT, gen_moving_mp4, isolated_settings, valid_mp4_bytes
 
 
 @pytest.mark.asyncio
@@ -999,5 +1008,221 @@ async def test_pr47_r3_major9_tampered_normalized_blob_same_size_triggers_renorm
             expected_artifact=Path(res_3["shots"][0]["plate_mp4"]),
         )
         assert ok_3, probs_3
+    finally:
+        await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_plate_bridge_strict_bool_audio_legacy_v1_guards_and_pre_prep_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Audio forwarding/bool validation, legacy v1 CAS/staging/RunPod guards & pre-prep claim."""
+    # 1. _build_shot_request forwards generate_audio/audio_prompt & rejects non-bool generate_audio
+    req_audio = _build_shot_request(
+        {
+            "id": "s_aud",
+            "duration_s": 5.0,
+            "prompt": "turbine spool",
+            "generate_audio": True,
+            "audio_prompt": "deep jet turbine hum",
+        },
+        width=1080,
+        height=1920,
+        fps=30,
+    )
+    assert req_audio.generate_audio is True
+    assert req_audio.audio_prompt == "deep jet turbine hum"
+    with pytest.raises(ValueError, match="generate_audio must be a boolean"):
+        _build_shot_request(
+            {"id": "s1", "duration_s": 5.0, "generate_audio": "false"},
+            width=1080,
+            height=1920,
+            fps=30,
+        )
+
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_sec")
+    cfg = isolated_settings(tmp_path / "v1_guards")
+    cat = load_video_providers_catalog(cfg)
+    src_mp4 = tmp_path / "src_v1.mp4"
+    src_mp4.write_bytes(valid_mp4_bytes())
+    container = build_container(cfg)
+    try:
+        fal_model = str(
+            cat.providers["fal"].extra.get("t2v_default_model")
+            or "fal-ai/kling-video/v2.6/pro/text-to-video"
+        )
+
+        # 2. Unverified pre-v2 CAS entry blocks silent regeneration (0 credits spent)
+        req_unv = VideoGenRequest(
+            prompt="unverified legacy", mode="t2v", duration_sec=5.0, seed=12
+        )
+        v1_unv, _ = compute_legacy_video_cas_key_v1(
+            provider="fal", model_id=fal_model, req=req_unv
+        )
+        container.video_cas.put_file(v1_unv, src_mp4, metadata={"provider": "fal"})
+        with pytest.raises(RuntimeError, match="allow_legacy_cas_regeneration"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "v1_block",
+                    "fps": 30,
+                    "resolution": [1080, 1920],
+                    "shots": [
+                        {
+                            "id": "s1",
+                            "duration_s": 5.0,
+                            "provider_id": "fal",
+                            "prompt": "unverified legacy",
+                            "seed": 12,
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-v1-block",
+                    output_dir=tmp_path / "out_v1_block",
+                    run_qa=False,
+                ),
+            )
+        assert (
+            container.ledger.project_spent_or_reserved("proj-v1-block", spend_category="video_gen")
+            == 0
+        )
+
+        # 3. Sidecar-free committed v1 staged clip blocks regeneration
+        out_staged = tmp_path / "out_v1_staged"
+        staging_dir = out_staged / ".videogen_staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        shot_req = VideoGenRequest(
+            prompt="pre-cutover staged",
+            mode="t2v",
+            duration_sec=5.0,
+            aspect_ratio="9:16",
+            width=1080,
+            height=1920,
+            fps=30,
+        )
+        v1_staged_key, _ = compute_legacy_video_cas_key_v1(
+            provider="fal", model_id=fal_model, req=shot_req
+        )
+        res_old = container.ledger.reserve_with_intent(
+            "proj-v1-staged", v1_staged_key, "fal", fal_model, 100
+        )
+        container.ledger.commit(res_old, 100)
+        (staging_dir / f"{v1_staged_key}.{res_old}.mp4").write_bytes(valid_mp4_bytes())
+        with pytest.raises(RuntimeError, match="Unverified pre-v2 staged clip"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "v1_staged_guard",
+                    "fps": 30,
+                    "resolution": [1080, 1920],
+                    "shots": [
+                        {
+                            "id": "s_v1",
+                            "duration_s": 5.0,
+                            "provider_id": "fal",
+                            "model_id": fal_model,
+                            "prompt": "pre-cutover staged",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-v1-staged-run",
+                    output_dir=out_staged,
+                    run_qa=False,
+                    allow_legacy_cas_regeneration=False,
+                ),
+            )
+
+        # 4. Pre-v2 RunPod workflow hash (cfg: 7.0) finds pre-v2 CAS clip & blocks regeneration
+        wf_float = {"1": {"class_type": "KSampler", "inputs": {"cfg": 7.0, "batch_size": 1}}}
+        v2_wf_hash = validate_comfyui_workflow_single_batch(wf_float)
+        v1_wf_hash = compute_legacy_comfyui_workflow_hash_v1(wf_float)
+        assert v2_wf_hash != v1_wf_hash
+        rp_model = cat.providers["runpod_comfy"].default_model or "comfyui-wan22-l40s"
+        rp_req_float = VideoGenRequest(
+            prompt="runpod pre-v2 float cfg",
+            mode="t2v",
+            model_id=rp_model,
+            duration_sec=5.0,
+            aspect_ratio="9:16",
+            width=1080,
+            height=1920,
+            fps=30,
+            provider_params={"workflow": wf_float},
+        )
+        v1_rp_key, _ = compute_legacy_video_cas_key_v1(
+            provider="runpod_comfy",
+            model_id=rp_model,
+            req=rp_req_float,
+            workflow_hash=v1_wf_hash,
+        )
+        container.video_cas.put_file(
+            v1_rp_key, src_mp4, ext="mp4", metadata={"provider": "runpod_comfy"}
+        )
+        with pytest.raises(RuntimeError, match="Unverified pre-v2 Video CAS entry"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "rp_pre_v2_float",
+                    "fps": 30,
+                    "resolution": [1080, 1920],
+                    "shots": [
+                        {
+                            "id": "s_rp_float",
+                            "duration_s": 5.0,
+                            "provider_id": "runpod_comfy",
+                            "model_id": rp_model,
+                            "prompt": "runpod pre-v2 float cfg",
+                            "provider_params": {"workflow": wf_float},
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-rp-pre-v2-float",
+                    output_dir=tmp_path / "out_rp_float",
+                    run_qa=False,
+                    allow_legacy_cas_regeneration=False,
+                ),
+            )
+
+        # 5. Failed pre-prep claim_reserved_dispatch aborts before prepare_submission (0 uploads)
+        fal_inst = container.registry.get("fal")
+        assert isinstance(fal_inst, FalVideoProvider)
+        prep_called = [0]
+        orig_claim = container.ledger.claim_reserved_dispatch
+
+        async def _spy_prep(r: VideoGenRequest) -> VideoGenRequest:
+            prep_called[0] += 1
+            return r
+
+        monkeypatch.setattr(container.ledger, "claim_reserved_dispatch", lambda _rid: False)
+        monkeypatch.setattr(fal_inst, "prepare_submission", _spy_prep)
+        try:
+            with pytest.raises(RuntimeError, match="no longer RESERVED before preparation"):
+                await materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "pre_prep_claim",
+                        "fps": 30,
+                        "resolution": [1080, 1920],
+                        "shots": [
+                            {
+                                "id": "s_pre",
+                                "duration_s": 5.0,
+                                "provider_id": "fal",
+                                "prompt": "abort before upload",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-pre-prep-claim",
+                        output_dir=tmp_path / "out_pre_prep",
+                        run_qa=False,
+                    ),
+                )
+            assert prep_called[0] == 0
+        finally:
+            monkeypatch.setattr(container.ledger, "claim_reserved_dispatch", orig_claim)
     finally:
         await container.aclose()
