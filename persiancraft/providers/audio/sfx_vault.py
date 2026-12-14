@@ -160,34 +160,76 @@ class SfxVault:
 
     @staticmethod
     def _validate_normalized_wav(wav_path: Path) -> bool:
-        """Verify FFmpeg produced a valid 48 kHz stereo IEEE float32 WAV with >= 1 audio frame."""
+        """Verify FFmpeg produced a valid 48 kHz stereo f32 WAV via bounded header reads."""
         if not wav_path.is_file():
             return False
-        data = wav_path.read_bytes()
-        if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
-            return False
-        pos = 12
-        fmt_ok = False
-        data_size = 0
-        while pos + 8 <= len(data):
-            cid = data[pos : pos + 4]
-            csize = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
-            cbody = data[pos + 8 : pos + 8 + csize]
-            if cid == b"fmt " and len(cbody) == csize and len(cbody) >= 16:
-                fmt_tag, channels, sr, _br, _ba, bits = struct.unpack("<HHIIHH", cbody[:16])
-                is_ieee_f32 = fmt_tag == 3 or (
-                    fmt_tag == 0xFFFE
-                    and len(cbody) >= 40
-                    and cbody[24:40] == _IEEE_FLOAT_SUBFORMAT_GUID
-                )
-                fmt_ok = is_ieee_f32 and channels == 2 and sr == 48000 and bits == 32
-            elif cid == b"data":
-                if len(cbody) != csize:
+        try:
+            with wav_path.open("rb") as fh:
+                file_size = os.fstat(fh.fileno()).st_size
+                if file_size < 44:
                     return False
-                data_size = csize
-                break
-            pos += 8 + csize + (csize & 1)
-        return fmt_ok and data_size > 0 and (data_size % 8 == 0)
+                head = fh.read(44)
+                if len(head) < 44 or head[:4] != b"RIFF" or head[8:12] != b"WAVE":
+                    return False
+
+                # Fast path for standard 44-byte PCM/IEEE-float WAV header (reads only 44 bytes).
+                if head[12:16] == b"fmt ":
+                    first_csize = struct.unpack("<I", head[16:20])[0]
+                    if first_csize == 16 and head[36:40] == b"data":
+                        fmt_tag, channels, sr, _br, _ba, bits = struct.unpack(
+                            "<HHIIHH", head[20:36]
+                        )
+                        data_size = struct.unpack("<I", head[40:44])[0]
+                        return (
+                            fmt_tag == 3
+                            and channels == 2
+                            and sr == 48000
+                            and bits == 32
+                            and data_size > 0
+                            and (data_size % 8 == 0)
+                            and (44 + data_size <= file_size)
+                        )
+
+                # Bounded RIFF chunk walk for WAVE_FORMAT_EXTENSIBLE / fact / JUNK / LIST headers.
+                fh.seek(12)
+                pos = 12
+                fmt_ok = False
+                data_size = 0
+                for _ in range(64):
+                    if pos + 8 > file_size:
+                        break
+                    chdr = fh.read(8)
+                    if len(chdr) < 8:
+                        break
+                    cid = chdr[:4]
+                    csize = struct.unpack("<I", chdr[4:8])[0]
+                    if pos + 8 + csize > file_size:
+                        return False
+                    pad = csize & 1
+                    if cid == b"fmt ":
+                        if csize < 16 or csize > 1024:
+                            return False
+                        cbody = fh.read(csize)
+                        if len(cbody) != csize:
+                            return False
+                        if pad:
+                            fh.seek(pad, os.SEEK_CUR)
+                        fmt_tag, channels, sr, _br, _ba, bits = struct.unpack("<HHIIHH", cbody[:16])
+                        is_ieee_f32 = fmt_tag == 3 or (
+                            fmt_tag == 0xFFFE
+                            and len(cbody) >= 40
+                            and cbody[24:40] == _IEEE_FLOAT_SUBFORMAT_GUID
+                        )
+                        fmt_ok = is_ieee_f32 and channels == 2 and sr == 48000 and bits == 32
+                    elif cid == b"data":
+                        data_size = csize
+                        break
+                    else:
+                        fh.seek(csize + pad, os.SEEK_CUR)
+                    pos += 8 + csize + pad
+                return fmt_ok and data_size > 0 and (data_size % 8 == 0)
+        except OSError:
+            return False
 
     def ingest_to_48k_stereo_wav(
         self,

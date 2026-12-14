@@ -290,12 +290,17 @@ function makeMockDoc() {{
   return doc;
 }}
 
-// 1. Registry + unknown fallback
-const unknownFallbackSameAsBlueprint =
-  getSceneRenderer("nonexistent_scene_xyz") === getSceneRenderer("blueprint_puppet");
+// 1. Registry + declarative unknown fallback (generic kinetic_typo, or render_profile override)
+const unknownFallbackSameAsGeneric =
+  getSceneRenderer("nonexistent_scene_xyz") === getSceneRenderer("kinetic_typo");
+const photoProfile = {{ render_profile: {{ default_scene_type: "photo_kenburns" }} }};
+const profileFallbackSameAsPhoto =
+  getSceneRenderer("nonexistent_scene_xyz", photoProfile) === getSceneRenderer("photo_kenburns");
 
 // 2. Beat resolution (empty beats fallback + multi-beat transition window + determinism)
 const emptyBeat = resolveActiveBeat([], 500, 3000);
+const kpiProfile = {{ render_profile: {{ default_scene_type: "data_kpi_chart" }} }};
+const profileEmptyBeat = resolveActiveBeat([], 500, 3000, kpiProfile);
 const beats = [
   {{ id: "b1", scene_type: "kinetic_typo", start_ms: 0, end_ms: 1500, transition_in: "cut" }},
   {{
@@ -383,8 +388,10 @@ const landRes = getSceneRenderer("split_compare")(makeMockCtx(), landHost, {{
 console.log(JSON.stringify({{
   sceneTypes: SCENE_TYPES,
   registryKeys: Object.keys(SCENE_REGISTRY),
-  unknownFallbackSameAsBlueprint,
+  unknownFallbackSameAsGeneric,
+  profileFallbackSameAsPhoto,
   emptyBeatSceneType: emptyBeat.beat.scene_type,
+  profileEmptyBeatSceneType: profileEmptyBeat.beat.scene_type,
   atStartId: atStart.beat.id,
   inTrans: inTransA.inTransition,
   inTransPrevId: inTransA.previousBeat?.id,
@@ -410,8 +417,10 @@ console.log(JSON.stringify({{
         "comic_drama",
         "product_showcase",
     }
-    assert res["unknownFallbackSameAsBlueprint"] is True
-    assert res["emptyBeatSceneType"] == "blueprint_puppet"
+    assert res["unknownFallbackSameAsGeneric"] is True
+    assert res["profileFallbackSameAsPhoto"] is True
+    assert res["emptyBeatSceneType"] == "kinetic_typo"
+    assert res["profileEmptyBeatSceneType"] == "data_kpi_chart"
     assert res["atStartId"] == "b1"
     assert res["inTrans"] is True
     assert res["inTransPrevId"] == "b1"
@@ -1475,4 +1484,376 @@ try {{
     assert ga == 255 and gr < 80 and gg < 100 and gb < 120, (
         f"Expected solid #112233-derived canvas pixel, got RGBA({gr}, {gg}, {gb}, {ga})"
     )
+
+
+def test_wave5_overlays_60fps_dom_cache_stage_locale_and_cdp_pipe_no_circular_hop(
+    tmp_path: Path,
+) -> None:
+    overlays_url = (TEMPLATES_DIR / "overlays.js").as_uri()
+    cdp_url = CDP_PIPE_MJS.as_uri()
+
+    # 1. Verify overlays.js 60fps DOM cache skips full rebuild on identical consecutive frames
+    cache_script = f"""
+import {{
+  renderCompositionLayers,
+  invalidateOverlayRenderCache,
+}} from {json.dumps(overlays_url)};
+
+let createCount = 0;
+let replaceChildrenCount = 0;
+
+class MockNode {{
+  constructor(tag) {{
+    this.tagName = tag;
+    this.children = [];
+    this.attributes = {{}};
+    this.style = {{}};
+    this.className = "";
+    this._text = "";
+    this.ownerDocument = doc;
+  }}
+  get firstChild() {{ return this.children[0] || null; }}
+  get childNodes() {{ return this.children; }}
+  set textContent(v) {{ this._text = String(v); this.children = []; }}
+  get textContent() {{
+    return this.children.length === 0
+      ? this._text
+      : this.children.map((c) => c.textContent).join("");
+  }}
+  setAttribute(k, v) {{ this.attributes[k] = String(v); }}
+  getAttribute(k) {{ return this.attributes[k] ?? null; }}
+  appendChild(child) {{ this.children.push(child); return child; }}
+  removeChild(child) {{
+    const i = this.children.indexOf(child);
+    if (i >= 0) this.children.splice(i, 1);
+    return child;
+  }}
+  replaceChildren() {{
+    replaceChildrenCount += 1;
+    this.children = [];
+  }}
+}}
+
+const doc = {{
+  createElement(tag) {{
+    createCount += 1;
+    return new MockNode(tag.toLowerCase());
+  }},
+  createTextNode(text) {{
+    const n = new MockNode("#text");
+    n._text = String(text);
+    return n;
+  }},
+}};
+
+const rootEl = new MockNode("div");
+const graph = {{
+  width: 1080,
+  height: 1920,
+  total_duration_ms: 4000,
+  layers: [
+    {{
+      id: "wm",
+      layer_type: "watermark",
+      z_index: 40,
+      opacity: 0.9,
+      rect: {{ x: 60, y: 260, width: 180, height: 60 }},
+      time_window: {{ start_ms: 0, end_ms: 4000 }},
+      props: {{ label: "PersianCraft" }},
+    }},
+    {{
+      id: "system_rtl_captions",
+      layer_type: "rtl_captions",
+      z_index: 90,
+      opacity: 1,
+      rect: {{ x: 60, y: 1100, width: 840, height: 180 }},
+      time_window: {{ start_ms: 0, end_ms: 4000 }},
+      props: {{ max_words_per_chunk: 3 }},
+    }},
+    {{
+      id: "top_bar",
+      layer_type: "progress_bar",
+      z_index: 95,
+      opacity: 1,
+      rect: {{ x: 0, y: 0, width: 1080, height: 10 }},
+      time_window: {{ start_ms: 0, end_ms: 4000 }},
+      props: {{}},
+    }},
+  ],
+}};
+const timeline = {{
+  words: [
+    {{ word: "سلام", display_word: "سلام", start_ms: 0, end_ms: 500 }},
+    {{ word: "دنیا", display_word: "دنیا", start_ms: 500, end_ms: 1000 }},
+  ],
+}};
+
+// Frame 1 (t=100ms): cold build
+const r1 = renderCompositionLayers(rootEl, graph, 100, timeline);
+const createsAfterF1 = createCount;
+const clearsAfterF1 = replaceChildrenCount;
+
+// Frame 2 (t=100ms exact): full cache hit -> 0 DOM creates, 0 clears
+const r2 = renderCompositionLayers(rootEl, graph, 100, timeline);
+const createsAfterF2 = createCount;
+const clearsAfterF2 = replaceChildrenCount;
+
+// Frame 3 (t=166ms same word, only progress bar advances): in-place update -> 0 DOM creates!
+const r3 = renderCompositionLayers(rootEl, graph, 166, timeline);
+const createsAfterF3 = createCount;
+const clearsAfterF3 = replaceChildrenCount;
+const progLayerEl = rootEl.children.find((c) => c.getAttribute("data-layer-id") === "top_bar");
+const progRatioF3 = progLayerEl?.firstChild?.firstChild?.getAttribute("data-progress-ratio");
+
+// Frame 4 (t=600ms next active word): invalidates cache -> rebuilds DOM
+const r4 = renderCompositionLayers(rootEl, graph, 600, timeline);
+const createsAfterF4 = createCount;
+
+invalidateOverlayRenderCache(rootEl);
+const r5 = renderCompositionLayers(rootEl, graph, 600, timeline);
+
+console.log(JSON.stringify({{
+  r1Hit: r1.cacheHit,
+  r2Hit: r2.cacheHit,
+  r3Hit: r3.cacheHit,
+  r4Hit: r4.cacheHit,
+  r5Hit: r5.cacheHit,
+  createsAfterF1,
+  createsAfterF2,
+  createsAfterF3,
+  createsAfterF4,
+  clearsAfterF1,
+  clearsAfterF2,
+  clearsAfterF3,
+  progRatioF3,
+}}));
+"""
+    cache_res = _run_node_esm_json(cache_script)
+    assert cache_res["r1Hit"] is False
+    assert cache_res["r2Hit"] is True
+    assert cache_res["r3Hit"] is True
+    assert cache_res["r4Hit"] is False
+    assert cache_res["r5Hit"] is False
+    assert cache_res["createsAfterF1"] > 0
+    assert cache_res["createsAfterF2"] == cache_res["createsAfterF1"]
+    assert cache_res["createsAfterF3"] == cache_res["createsAfterF1"]
+    assert cache_res["clearsAfterF2"] == cache_res["clearsAfterF1"]
+    assert cache_res["clearsAfterF3"] == cache_res["clearsAfterF1"]
+    assert cache_res["createsAfterF4"] > cache_res["createsAfterF3"]
+    assert cache_res["progRatioF3"] == "0.0415"
+
+    # 2. Verify stage.html drives lang, dir, feFlood stroke color, and proportional safe_area
+    stage_html = (TEMPLATES_DIR / "stage.html").read_text(encoding="utf-8")
+    assert '<html lang="fa"' not in stage_html
+    assert 'flood-color="var(--sc-stroke-color, #0F172A)"' in stage_html
+    assert "resolveBundleLocale" in stage_html
+    assert "computeProportionalSafeArea" in stage_html
+    assert "invalidateOverlayRenderCache" in stage_html
+
+    # 3. Verify cdp_pipe.mjs removed circular node -> python hop and supports silent --no-audio
+    cdp_src = CDP_PIPE_MJS.read_text(encoding="utf-8")
+    assert "persiancraft.providers.render.cdp_ffmpeg" in cdp_src  # error message only
+    assert 'spawn(pyBin' not in cdp_src
+
+    silent_args_res = _run_node_esm_json(
+        f"""
+import {{ buildFfmpegArgs }} from {json.dumps(cdp_url)};
+const args = buildFfmpegArgs({{
+  width: 1080,
+  height: 1920,
+  fps: 30,
+  outputPath: "seg.mp4",
+  noAudio: true,
+}});
+console.log(JSON.stringify({{ args }}));
+"""
+    )
+    s_args = silent_args_res["args"]
+    assert "-an" in s_args
+    assert "-profile:v" in s_args and s_args[s_args.index("-profile:v") + 1] == "high"
+    assert "-video_track_timescale" in s_args
+    assert s_args[s_args.index("-video_track_timescale") + 1] == "90000"
+    vf_val = s_args[s_args.index("-vf") + 1]
+    assert "setsar=1" in vf_val
+    assert "setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709" in vf_val
+
+    vp_bundle = tmp_path / "vp_bundle.json"
+    vp_bundle.write_text(
+        json.dumps(
+            {
+                "render_backend": "video_plate",
+                "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 1000},
+                "beats": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    vp_proc = _run_node(
+        [str(CDP_PIPE_MJS), "--bundle", str(vp_bundle), "--output", str(tmp_path / "out.mp4")]
+    )
+    assert vp_proc.returncode != 0
+    assert "no longer spawns a circular node -> python subprocess" in vp_proc.stderr
+
+
+def test_wave5_r5b_m5_css_direction_inherit_and_m6_cached_caption_chunks_in_place_mutation() -> (
+    None
+):
+    """Verify m5 (.sc-layer direction: inherit) & m6 (getCachedCaptionChunks + mutation safety)."""
+    css_text = (TEMPLATES_DIR / "captions_rtl.css").read_text(encoding="utf-8")
+    sc_layer_start = css_text.index(".sc-layer {")
+    sc_layer_end = css_text.index("}", sc_layer_start)
+    sc_layer_block = css_text[sc_layer_start:sc_layer_end]
+    assert "direction: inherit;" in sc_layer_block
+    assert "direction: rtl;" not in sc_layer_block
+
+    overlays_src = (TEMPLATES_DIR / "overlays.js").read_text(encoding="utf-8")
+    pop_start = overlays_src.index("function populateLayerContent(")
+    pop_end = overlays_src.index("function getActiveCaptionAnchorIdx(", pop_start)
+    pop_body = overlays_src[pop_start:pop_end]
+    assert "getCachedCaptionChunks(words, chunkSize)" in pop_body
+    assert "computeCaptionChunks(" not in pop_body
+
+    overlays_url = (TEMPLATES_DIR / "overlays.js").as_uri()
+    mut_res = _run_node_esm_json(
+        f"""
+import {{
+  renderCompositionLayers,
+  getActiveCaptionChunkText,
+}} from {json.dumps(overlays_url)};
+
+class MockNode {{
+  constructor(tag) {{
+    this.tagName = tag;
+    this.children = [];
+    this.attributes = {{}};
+    this.style = {{}};
+    this.className = "";
+    this._text = "";
+    this.ownerDocument = doc;
+  }}
+  get firstChild() {{ return this.children[0] || null; }}
+  get childNodes() {{ return this.children; }}
+  set textContent(v) {{ this._text = String(v); this.children = []; }}
+  get textContent() {{
+    return this.children.length === 0
+      ? this._text
+      : this.children.map((c) => c.textContent).join("");
+  }}
+  setAttribute(k, v) {{ this.attributes[k] = String(v); }}
+  getAttribute(k) {{ return this.attributes[k] ?? null; }}
+  appendChild(child) {{ this.children.push(child); return child; }}
+  removeChild(child) {{
+    const i = this.children.indexOf(child);
+    if (i >= 0) this.children.splice(i, 1);
+    return child;
+  }}
+  replaceChildren() {{ this.children = []; }}
+}}
+
+const doc = {{
+  createElement(tag) {{ return new MockNode(tag.toLowerCase()); }},
+  createTextNode(text) {{
+    const n = new MockNode("#text");
+    n._text = String(text);
+    return n;
+  }},
+}};
+
+const rootEl = new MockNode("div");
+const graph = {{
+  width: 1080,
+  height: 1920,
+  total_duration_ms: 4000,
+  layers: [
+    {{
+      id: "system_rtl_captions",
+      layer_type: "rtl_captions",
+      z_index: 90,
+      opacity: 1,
+      rect: {{ x: 60, y: 1100, width: 840, height: 180 }},
+      time_window: {{ start_ms: 0, end_ms: 4000 }},
+      props: {{ max_words_per_chunk: 3, lang: "en" }},
+    }},
+  ],
+}};
+const sharedWords = [
+  {{ word: "سلام", display_word: "سلام", start_ms: 0, end_ms: 300 }},
+  {{ word: "دنیا", display_word: "دنیا", start_ms: 300, end_ms: 600 }},
+  {{ word: "خوب", display_word: "خوب", start_ms: 600, end_ms: 900 }},
+  {{ word: "امروز", display_word: "امروز", start_ms: 900, end_ms: 1200 }},
+];
+const timeline = {{ words: sharedWords }};
+
+renderCompositionLayers(rootEl, graph, 100, timeline);
+const beforeText = getActiveCaptionChunkText(timeline, 100, 3);
+const beforeDom = rootEl.textContent;
+
+// Mutate same-length words array IN PLACE: word[2] becomes forward particle "در",
+// forcing chunk 0 to shrink from [0,3) to [0,2) — fails if stale cache key is used!
+sharedWords[2] = {{ word: "در", display_word: "در", start_ms: 600, end_ms: 900 }};
+sharedWords[3] = {{ word: "تهران", display_word: "تهران", start_ms: 900, end_ms: 1200 }};
+
+renderCompositionLayers(rootEl, graph, 100, timeline);
+const afterText = getActiveCaptionChunkText(timeline, 100, 3);
+const afterDom = rootEl.textContent;
+
+// PR #48 Round 1 #8: Mutating an unsampled index (idx=2 in a 7-word array where 0, 3, 6
+// stay unchanged) MUST still invalidate getCachedCaptionChunks!
+const sevenWords = [
+  {{ word: "یک", display_word: "یک", start_ms: 0, end_ms: 200 }},
+  {{ word: "دو", display_word: "دو", start_ms: 200, end_ms: 400 }},
+  {{ word: "سه", display_word: "سه", start_ms: 400, end_ms: 600 }},
+  {{ word: "چهار", display_word: "چهار", start_ms: 600, end_ms: 800 }},
+  {{ word: "پنج", display_word: "پنج", start_ms: 800, end_ms: 1000 }},
+  {{ word: "شش", display_word: "شش", start_ms: 1000, end_ms: 1200 }},
+  {{ word: "هفت", display_word: "هفت", start_ms: 1200, end_ms: 1400 }},
+];
+const sevenTimeline = {{ words: sevenWords }};
+const sevenBefore = getActiveCaptionChunkText(sevenTimeline, 100, 3);
+sevenWords[2] = {{ word: "در", display_word: "در", start_ms: 400, end_ms: 600 }};
+const sevenAfter = getActiveCaptionChunkText(sevenTimeline, 100, 3);
+
+// PR #48 Round 2: Words containing U+001F must not collide across word boundaries!
+const usWords = [
+  {{ word: "سلام", display_word: "سلام", start_ms: 0, end_ms: 200 }},
+  {{ word: "دنیا\\u001fخوب", display_word: "دنیا\\u001fخوب", start_ms: 200, end_ms: 400 }},
+  {{ word: "در", display_word: "در", start_ms: 400, end_ms: 600 }},
+  {{ word: "تهران", display_word: "تهران", start_ms: 600, end_ms: 800 }},
+];
+const usTimeline = {{ words: usWords }};
+const usBefore = getActiveCaptionChunkText(usTimeline, 100, 3);
+usWords[1] = {{ word: "دنیا", display_word: "دنیا", start_ms: 200, end_ms: 400 }};
+usWords[2] = {{ word: "خوب\\u001fدر", display_word: "خوب\\u001fدر", start_ms: 400, end_ms: 600 }};
+const usAfter = getActiveCaptionChunkText(usTimeline, 100, 3);
+
+console.log(
+  JSON.stringify({{
+    beforeText,
+    beforeDom,
+    afterText,
+    afterDom,
+    sevenBefore,
+    sevenAfter,
+    usBefore,
+    usAfter,
+  }}),
+);
+"""
+    )
+    assert mut_res["beforeText"] == "سلام دنیا خوب"
+    assert "خوب" in mut_res["beforeDom"]
+    # Forward Persian particle "در" at index 2 pulls chunk 0 back to [0, 2) (zero stale cache!)
+    assert mut_res["afterText"] == "سلام دنیا"
+    assert "سلام" in mut_res["afterDom"] and "در" not in mut_res["afterDom"]
+    assert mut_res["sevenBefore"] == "یک دو سه"
+    assert mut_res["sevenAfter"] == "یک دو"
+    assert mut_res["usBefore"] == "سلام دنیا\u001fخوب"
+    assert mut_res["usAfter"] == "سلام دنیا خوب\u001fدر"
+
+    # PR #48 CI flake fix: waitForPageWebSocketUrl defaults to 30000ms for cold CI Chromium launch
+    cdp_src = CDP_PIPE_MJS.read_text(encoding="utf-8")
+    assert "async function waitForPageWebSocketUrl(debugPort, timeoutMs = 30000)" in cdp_src
+    assert "@param {number} [timeoutMs=30000]" in cdp_src
+
+
 

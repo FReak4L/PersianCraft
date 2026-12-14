@@ -25,6 +25,15 @@
     "cliffhanger_outro"
   ],
   "default_beat_duration_ms": 2500,
+  "render_profile": {
+    "default_visual_mode": "vector_motion",
+    "default_scene_type": "comic_drama",
+    "prop_scene_routes": {},
+    "caption_mode": "dom_rtl",
+    "parity_check": false,
+    "character_continuity": true,
+    "default_overlay_ids": ["system_rtl_captions"]
+  },
   "extensions": {
     "target_platforms": ["youtube_shorts", "instagram_reels", "tiktok"]
   }

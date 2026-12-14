@@ -963,7 +963,26 @@ def test_pass1_loudnorm_min_duration_s_parity_and_pcm_metadata_validation() -> N
             min_duration_s=3.5,
         )
     )
-    assert "apad=whole_dur=3.500" in p1
+    # Pass-1 solo null analysis measures voice loudness without generating discarded apad silence;
+    # Pass-2 appends apad=whole_dur=3.500 AFTER loudnorm so mastered LUFS is never skewed.
+    assert "apad=whole_dur=3.500" not in p1
+    p2 = " ".join(
+        master.build_master_ffmpeg_args(
+            Path("voice.wav"),
+            Path("master.m4a"),
+            spec,
+            measured_loudnorm={
+                "input_i": -18.0,
+                "input_tp": -2.0,
+                "input_lra": 6.0,
+                "input_thresh": -28.0,
+                "target_offset": 0.0,
+            },
+            min_duration_s=3.5,
+        )
+    )
+    assert "apad=whole_dur=3.500" in p2
+    assert p2.index("loudnorm=") < p2.index("apad=whole_dur=3.500")
 
     # Non-finite, bool, and non-positive PCM metadata values fall back safely
     spec_pcm = ProjectSpecV1(

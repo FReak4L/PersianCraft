@@ -1367,3 +1367,106 @@ def test_pr47_fix_b_api_quote_routed_mode_wave3_v2_billed_dur_and_kf_recipe(
         assert qm_beat["effective_seed"] == w3_api_seed
         assert qm_beat["estimated_credits"] == 0
         assert app.state.container.video_cas.lookup(w4_api_key) is None
+
+
+def test_pr48_fix_b_plate_mux_attached_pic_and_no_format_duration_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #4: Exclude attached_pic cover art and never fall back to format.duration."""
+    from persiancraft.providers.render import plate_mux
+
+    src_mp4 = tmp_path / "src.mp4"
+    src_mp4.write_bytes(valid_mp4_bytes())
+
+    # 1. Embedded cover art (disposition.attached_pic == 1) MUST NOT satisfy video stream guard
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            plate_mux,
+            "probe_video_plate",
+            lambda *_a, **_kw: {
+                "streams": [
+                    {"index": 0, "codec_type": "audio", "duration": "10.0"},
+                    {
+                        "index": 1,
+                        "codec_type": "video",
+                        "width": 600,
+                        "height": 600,
+                        "disposition": {"attached_pic": 1},
+                    },
+                ],
+                "format": {"duration": "10.0"},
+            },
+        )
+        with pytest.raises(RuntimeError, match="no decodable video stream"):
+            plate_mux.normalize_video_plate(
+                src_mp4,
+                tmp_path / "out_pic.mp4",
+                fps=30,
+                width=360,
+                height=640,
+                defer_encode=True,
+            )
+
+    # 2. Missing video stream duration + frame count MUST NOT fall back to format.duration
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            plate_mux,
+            "probe_video_plate",
+            lambda *_a, **_kw: {
+                "streams": [
+                    {
+                        "index": 0,
+                        "codec_type": "video",
+                        "width": 360,
+                        "height": 640,
+                        "avg_frame_rate": "30/1",
+                        "disposition": {"attached_pic": 0},
+                    }
+                ],
+                "format": {"duration": "10.0"},
+            },
+        )
+        mp.setattr(plate_mux, "_count_staged_video_frames", lambda *_a, **_kw: None)
+        with pytest.raises(RuntimeError, match="Unable to verify frame/duration sufficiency"):
+            plate_mux.normalize_video_plate(
+                src_mp4,
+                tmp_path / "out_unverif.mp4",
+                fps=30,
+                width=360,
+                height=640,
+                n_frames=30,
+                defer_encode=True,
+            )
+
+    # 3. Decoded video frame count shorter than requested fails even when format.duration is long
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            plate_mux,
+            "probe_video_plate",
+            lambda *_a, **_kw: {
+                "streams": [
+                    {
+                        "index": 0,
+                        "codec_type": "video",
+                        "width": 360,
+                        "height": 640,
+                        "avg_frame_rate": "30/1",
+                        "disposition": {"attached_pic": 0},
+                    }
+                ],
+                "format": {"duration": "10.0"},
+            },
+        )
+        mp.setattr(plate_mux, "_count_staged_video_frames", lambda *_a, **_kw: 15)
+        with pytest.raises(ValueError, match="shorter than requested"):
+            plate_mux.normalize_video_plate(
+                src_mp4,
+                tmp_path / "out_short.mp4",
+                fps=30,
+                width=360,
+                height=640,
+                n_frames=60,
+                defer_encode=True,
+            )
+

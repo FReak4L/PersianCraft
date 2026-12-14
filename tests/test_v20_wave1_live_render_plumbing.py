@@ -7,8 +7,6 @@ import os
 import shutil
 import stat
 import subprocess
-import sys
-import types
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -524,15 +522,7 @@ async def test_runner_enriches_beats_theme_tokens_and_wires_opt_in_live_render(
     spec = _seed_project(container, project_id="proj_live_render_01")
     runner = ModularPipelineRunner(container)
 
-    # 1. Theme tokens resolve cleanly via lazy persiancraft.core.themes import
-    fake_themes: Any = types.ModuleType("persiancraft.core.themes")
-    fake_themes.resolve_theme_tokens = lambda pack_id: {
-        "bg": "#0b1930",
-        "accent": "#38bdf8",
-        "pack": pack_id,
-    }
-    monkeypatch.setitem(sys.modules, "persiancraft.core.themes", fake_themes)
-
+    # 1. Theme tokens resolve directly via W3C DTCG v2.0 persiancraft.core.themes (no shim)
     # 2. Default execute_render=False does NOT call execute_render_bundle
     render_plugin: Any = container.registry.resolve(PluginKind.RENDER)
     exec_calls: list[dict[str, Any]] = []
@@ -567,11 +557,12 @@ async def test_runner_enriches_beats_theme_tokens_and_wires_opt_in_live_render(
     assert dry_res.render_bundle["style_pack_id"] == "blueprint_puppet"
     assert isinstance(dry_res.render_bundle["theme_pack"], dict)
     assert dry_res.render_bundle["theme_pack"]["id"] == "blueprint_puppet"
-    assert dry_res.render_bundle["theme_tokens"] == {
-        "bg": "#0b1930",
-        "accent": "#38bdf8",
-        "pack": "blueprint_puppet",
-    }
+    assert dry_res.render_bundle["theme_pack"]["schema_version"] == "2.0"
+    assert dry_res.render_bundle["theme_pack"]["source_schema_version"] == "2.0"
+    assert dry_res.render_bundle["theme_tokens"]["--sc-bg"] == "#0B1F3A"
+    assert dry_res.render_bundle["theme_tokens"]["--sc-primary"] == "#38BDF8"
+    assert dry_res.render_bundle["locale"] == {"lang": "fa", "dir": "rtl"}
+    assert isinstance(dry_res.render_bundle["render_profile"], dict)
     beats = dry_res.render_bundle["beats"]
     assert len(beats) == 2
     for b in beats:

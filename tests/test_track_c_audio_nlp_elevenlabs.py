@@ -124,16 +124,17 @@ def test_master_filtergraph_ordering_tp_minus_1_5_stereo_and_pre_sidechain_bgm_n
     )
     master = FfmpegTwoPassAudioMaster()
 
-    # Solo Pass 1: stereo normalization + TP=-1.5 + print_format=json, NO alimiter/s32/aresample
-    p1_solo = master.build_pass1_analysis_args(tmp_path / "v.wav", spec)
+    # Solo Pass 1: stereo norm + TP=-1.5 + print_format=json; no alimiter/s32/aresample/apad
+    p1_solo = master.build_pass1_analysis_args(tmp_path / "v.wav", spec, min_duration_s=5.0)
     af_p1 = p1_solo[p1_solo.index("-af") + 1]
     assert "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo" in af_p1
     assert "loudnorm=I=-14:TP=-1.5:LRA=11:dual_mono=true:print_format=json" in af_p1
     assert "alimiter=" not in af_p1
     assert "aresample=48000" not in af_p1
     assert "sample_fmts=s32" not in af_p1
+    assert "apad=" not in af_p1
 
-    # Solo Pass 2: exact ordering loudnorm -> aresample=48000 -> alimiter(0.841395) -> s32 stereo
+    # Solo Pass 2: exact ordering loudnorm -> aresample=48000 -> alimiter(0.841395) -> fltp stereo
     measured = {
         "input_i": -18.0,
         "input_tp": -2.0,
@@ -152,12 +153,13 @@ def test_master_filtergraph_ordering_tp_minus_1_5_stereo_and_pre_sidechain_bgm_n
     af_p2 = p2_solo[p2_solo.index("-af") + 1]
     assert "loudnorm=I=-14:TP=-1.5:LRA=11:linear=true:dual_mono=true:" in af_p2
     assert "alimiter=limit=0.841395:attack=5:release=50:level=disabled:latency=1" in af_p2
-    assert "aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo" in af_p2
+    assert "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo" in af_p2
+    assert "sample_fmts=s32" not in af_p2
     assert (
         af_p2.index("loudnorm=")
         < af_p2.index("aresample=48000")
         < af_p2.index("alimiter=limit=0.841395")
-        < af_p2.index("aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo")
+        < af_p2.rindex("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo")
     )
 
     # BGM pre-sidechain normalization before sidechaincompress & 3kHz EQ (both 2-stem and 3-stem)
@@ -171,7 +173,7 @@ def test_master_filtergraph_ordering_tp_minus_1_5_stereo_and_pre_sidechain_bgm_n
             fg.index("loudnorm=")
             < fg.index("aresample=48000")
             < fg.index("alimiter=limit=0.841395")
-            < fg.index("aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo[out]")
+            < fg.index("aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[out]")
         )
 
 

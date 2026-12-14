@@ -25,6 +25,7 @@ from persiancraft.core.container import (
     StudioContainer,
     normalize_project_references,
 )
+from persiancraft.core.db import serialize_project_spec_json
 from persiancraft.core.domain import (
     AdCampaignSpec,
     BrandKitSpec,
@@ -126,7 +127,7 @@ def upsert_project(
         project_id=spec.project_meta.id,
         title=spec.project_meta.title,
         status=spec.project_meta.status.value,
-        spec_json=spec.model_dump_json(),
+        spec_json=serialize_project_spec_json(spec),
         brand_kit_id=spec.project_meta.brand_kit_id,
         ad_campaign_id=spec.project_meta.ad_campaign_id,
     )

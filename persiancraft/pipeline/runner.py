@@ -5,9 +5,9 @@ from __future__ import annotations
 import asyncio
 import binascii
 import contextlib
+import errno
 import functools
 import hashlib
-import importlib
 import inspect
 import io
 import json
@@ -27,6 +27,7 @@ from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -34,8 +35,9 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, ValidationError
 
 from persiancraft import __version__
-from persiancraft.compositor.graph import resolve_effective_spec
+from persiancraft.compositor.graph import resolve_effective_spec, resolve_safe_area_rect
 from persiancraft.compositor.scene_content import fill_scene_text_defaults
+from persiancraft.core.capsules import resolve_project_render_profile
 from persiancraft.core.cas import (
     _is_valid_mpeg_frame_sync,
     build_semantic_audio_blocks,
@@ -49,8 +51,13 @@ from persiancraft.core.container import (
     MissingProjectReferenceError,
     ProjectNotFoundError,
     StudioContainer,
+    normalize_project_references,
 )
-from persiancraft.core.db import ProjectRevisionConflictError, utc_now_iso
+from persiancraft.core.db import (
+    ProjectRevisionConflictError,
+    serialize_project_spec_json,
+    utc_now_iso,
+)
 from persiancraft.core.domain import (
     AdCampaignSpec,
     AnchorPosition,
@@ -60,7 +67,6 @@ from persiancraft.core.domain import (
     CompositionGraphV1,
     JobStage,
     OverlayLayerSpec,
-    OverlayLayerType,
     PluginKind,
     ProjectSpecV1,
     QAReportV1,
@@ -83,6 +89,11 @@ from persiancraft.core.ledger import (
 from persiancraft.core.persian import normalize_persian, strip_audio_tags
 from persiancraft.core.plugins import PluginNotFoundError
 from persiancraft.core.security import SecurityViolationError, redact_secrets, redact_value
+from persiancraft.core.themes import (
+    DEFAULT_STYLE_PACK_ID,
+    RenderProfileSpec,
+    resolve_theme_tokens,
+)
 from persiancraft.pipeline.media_qa import (
     MediaExpectations,
     run_media_qa,
@@ -96,6 +107,13 @@ from persiancraft.providers.audio.master import (
 from persiancraft.providers.audio.sfx_bus import mix_sfx_bus
 from persiancraft.providers.audio.sfx_vault import SfxVault
 from persiancraft.providers.export.adapters import resolve_publish_sheet_exporter
+from persiancraft.providers.render.ffmpeg_spec import (
+    ALLOWED_XFADE_TRANSITIONS,
+    build_chrome_sandbox_flags,
+    build_hybrid_concat_copy_cmd,
+    build_hybrid_xfade_cmd,
+    format_concat_manifest,
+)
 from persiancraft.providers.voice.elevenlabs_rest import (
     HistoryLookupIncompleteError,
     hold_product_semaphore,
@@ -107,14 +125,22 @@ _ASCII_WS_RE = re.compile(r"[ \t\r\n]+")
 _NBSP_SPACE_RE = re.compile(r"[\u00a0\u202f\u2007]")
 logger = logging.getLogger(__name__)
 
-_SPONSOR_OVERLAY_TYPES: frozenset[OverlayLayerType] = frozenset(
-    {
-        OverlayLayerType.SPONSOR_BANNER,
-        OverlayLayerType.MIDROLL_AD,
-        OverlayLayerType.PREROLL_AD,
-        OverlayLayerType.QR_PROMO,
-    }
+_RTL_LANG_PREFIXES: frozenset[str] = frozenset({"fa", "ar", "he", "ur", "ps", "ku"})
+_BEAT_TRANSITION_TO_XFADE: dict[str, str] = {
+    "cut": "none",
+    "none": "none",
+    "crossfade": "fade",
+    "slide_rtl": "slideleft",
+    "zoom_through": "zoomin",
+    "wipe": "wipeleft",
+}
+_WAV_HEADER_MAX_CHUNKS = 128
+_WAV_SUBFORMAT_PCM_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_WAV_SUBFORMAT_IEEE_FLOAT_GUID = (
+    b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 )
+_WAV_MAX_RIFF_DATA_BYTES = 0xFFFFFFFF - 36
+_PCM_STREAM_CHUNK_BYTES = 65_536
 
 _ASPECT_DIMENSIONS: dict[str, tuple[int, int]] = {
     "9:16": (1080, 1920),
@@ -260,14 +286,6 @@ def _validate_real_photo_technical_fallback(
         "metadata": metadata,
     }
 
-_DEFAULT_SCENE_TYPE_BY_VISUAL_MODE: dict[str, str] = {
-    "hero_art": "hero_image",
-    "real_photo": "photo_card",
-    "vector_motion": "puppet_stage",
-    "user_upload": "media_frame",
-    "video_plate": "kinetic_typo",
-}
-
 
 def _apply_aspect_ratio_override(
     spec: ProjectSpecV1,
@@ -358,89 +376,13 @@ def _sanitize_beat_scene_props(
     return cleaned
 
 
-def _resolve_bundle_theme(
-    effective_spec: ProjectSpecV1,
-    *,
-    config_dir: Path | None = None,
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Resolve full normalized theme_pack dict and flat css_vars theme_tokens."""
-    raw_theme_pack = (
-        getattr(effective_spec.project_meta, "theme_pack", None)
-        or getattr(effective_spec.project_meta, "theme_pack_id", None)
-        or effective_spec.extensions.get("theme_pack")
-        or effective_spec.project_meta.style_pack_id
-        or "blueprint_puppet"
-    )
-    theme_pack_id = str(raw_theme_pack).strip() or "blueprint_puppet"
-    fallback_pack: dict[str, Any] = {"id": theme_pack_id, "css_vars": {}}
-
-    try:
-        themes_mod = importlib.import_module("persiancraft.core.themes")
-    except Exception:
-        return fallback_pack, {}
-
-    resolver = getattr(themes_mod, "resolve_theme_tokens", None)
-    loader = getattr(themes_mod, "load_theme_pack", None)
-    resolved: Any = None
-    if callable(resolver):
-        try:
-            sig = inspect.signature(resolver)
-            params = list(sig.parameters.values())
-            if not params:
-                resolved = resolver()
-            elif len(params) == 1 and params[0].kind in (
-                inspect.Parameter.POSITIONAL_ONLY,
-                inspect.Parameter.POSITIONAL_OR_KEYWORD,
-            ):
-                resolved = resolver(theme_pack_id)
-            else:
-                candidate_kwargs: dict[str, Any] = {
-                    "style_pack_id": theme_pack_id,
-                    "theme_pack": theme_pack_id,
-                    "theme_id": theme_pack_id,
-                    "theme_pack_id": theme_pack_id,
-                    "config_dir": config_dir,
-                    "typography_pack_id": effective_spec.project_meta.typography_pack_id,
-                    "lang": effective_spec.project_meta.lang,
-                }
-                if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params):
-                    resolved = resolver(theme_pack_id)
-                else:
-                    matched = {k: v for k, v in candidate_kwargs.items() if k in sig.parameters}
-                    resolved = resolver(**matched) if matched else resolver(theme_pack_id)
-        except Exception:
-            return fallback_pack, {}
-    elif callable(loader):
-        try:
-            resolved = loader(theme_pack_id, config_dir=config_dir, fallback_default=True)
-        except Exception:
-            return fallback_pack, {}
-    else:
-        return fallback_pack, {}
-
-    if isinstance(resolved, BaseModel):
-        resolved_dict = resolved.model_dump()
-    elif isinstance(resolved, dict):
-        resolved_dict = dict(resolved)
-    else:
-        return fallback_pack, {}
-
-    raw_css_vars = resolved_dict.get("css_vars")
-    if isinstance(raw_css_vars, dict):
-        pack_dict = dict(resolved_dict)
-        pack_dict.setdefault("id", theme_pack_id)
-        return pack_dict, dict(raw_css_vars)
-
-    flat_tokens = dict(resolved_dict)
-    return {"id": theme_pack_id, "css_vars": dict(flat_tokens)}, flat_tokens
-
-
 def _build_timed_render_beats(
     effective_spec: ProjectSpecV1,
     word_timeline: WordTimelineV1,
     total_duration_ms: int,
     *,
     assets_map: dict[str, str] | None = None,
+    render_profile: RenderProfileSpec | None = None,
 ) -> list[dict[str, Any]]:
     """Build enriched per-beat timeline descriptors with exact start/end ms and scene metadata."""
     beats = effective_spec.beats
@@ -523,25 +465,37 @@ def _build_timed_render_beats(
         cursor = end_ms
 
         beat_dict = beat.model_dump()
-        raw_scene_type = (
-            beat_dict.get("scene_type")
-            or getattr(beat, "scene_type", None)
-            or (
-                beat.puppet_state.get("scene_type")
-                if isinstance(beat.puppet_state, dict)
-                else None
+        if hasattr(beat, "model_fields_set"):
+            if "scene_type" in beat.model_fields_set:
+                raw_scene_type: Any = beat_dict.get("scene_type") or getattr(
+                    beat, "scene_type", None
+                )
+            else:
+                raw_scene_type = (
+                    beat.puppet_state.get("scene_type")
+                    if isinstance(beat.puppet_state, dict)
+                    else None
+                )
+        else:
+            raw_scene_type = (
+                beat_dict.get("scene_type")
+                or getattr(beat, "scene_type", None)
+                or (
+                    beat.puppet_state.get("scene_type")
+                    if isinstance(beat.puppet_state, dict)
+                    else None
+                )
             )
-        )
-        scene_type = (
-            str(raw_scene_type).strip()
-            if isinstance(raw_scene_type, str) and raw_scene_type.strip()
-            else _DEFAULT_SCENE_TYPE_BY_VISUAL_MODE.get(beat.visual_mode, "puppet_stage")
-        )
-
         raw_scene_props = beat_dict.get("scene_props")
         scene_props = _sanitize_beat_scene_props(
             dict(raw_scene_props) if isinstance(raw_scene_props, dict) else {},
             assets_map,
+        )
+        eff_profile = render_profile or RenderProfileSpec()
+        scene_type = (
+            str(raw_scene_type).strip()
+            if isinstance(raw_scene_type, str) and raw_scene_type.strip()
+            else eff_profile.resolve_scene_for_props(scene_props)
         )
         # Never let a scene fall back to its built-in sample title in a real video.
         scene_props = fill_scene_text_defaults(scene_type, scene_props, beat.display_text)
@@ -662,23 +616,143 @@ def _wrap_raw_pcm_to_wav(
     channels: int = 1,
     sample_width: int = 2,
 ) -> Path | None:
-    """Wrap raw signed 16-bit LE mono PCM (ElevenLabs pcm_24000) into a standard WAV file."""
-    raw = pcm_path.read_bytes()
+    """Wrap raw signed 16-bit LE PCM into a standard WAV via bounded chunk streaming."""
+    if (
+        isinstance(sample_rate, bool)
+        or sample_rate <= 0
+        or isinstance(channels, bool)
+        or channels <= 0
+        or isinstance(sample_width, bool)
+        or sample_width <= 0
+    ):
+        return None
     frame_size = channels * sample_width
-    usable_len = len(raw) - (len(raw) % frame_size)
-    if usable_len <= 0:
+    try:
+        file_size = pcm_path.stat().st_size
+    except OSError:
+        return None
+    usable_len = file_size - (file_size % frame_size)
+    if usable_len <= 0 or usable_len > _WAV_MAX_RIFF_DATA_BYTES:
         return None
     dest_wav.parent.mkdir(parents=True, exist_ok=True)
-    with wave.open(str(dest_wav), "wb") as wf:
-        wf.setnchannels(channels)
-        wf.setsampwidth(sample_width)
-        wf.setframerate(sample_rate)
-        wf.writeframes(raw[:usable_len])
+    read_chunk = max(frame_size, (_PCM_STREAM_CHUNK_BYTES // frame_size) * frame_size)
+    remaining = usable_len
+    fd, staged_str = tempfile.mkstemp(
+        prefix=f".{dest_wav.stem}.",
+        suffix=".tmp.wav",
+        dir=str(dest_wav.parent),
+    )
+    os.close(fd)
+    staged_path = Path(staged_str)
+    try:
+        with pcm_path.open("rb") as src, wave.open(str(staged_path), "wb") as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(sample_width)
+            wf.setframerate(sample_rate)
+            while remaining > 0:
+                chunk = src.read(min(read_chunk, remaining))
+                if not chunk:
+                    break
+                usable_chunk = len(chunk) - (len(chunk) % frame_size)
+                if usable_chunk > 0:
+                    wf.writeframes(chunk[:usable_chunk])
+                    remaining -= usable_chunk
+                else:
+                    break
+        os.replace(staged_path, dest_wav)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            staged_path.unlink(missing_ok=True)
+        raise
     return dest_wav
 
 
+def _read_wav_duration_s(audio_path: Path) -> float | None:
+    """Read RIFF/WAVE header chunks via bounded seek/read without loading audio payload."""
+    try:
+        with audio_path.open("rb") as fh:
+            file_size = os.fstat(fh.fileno()).st_size
+            riff_hdr = fh.read(12)
+            if len(riff_hdr) < 12 or riff_hdr[:4] != b"RIFF" or riff_hdr[8:12] != b"WAVE":
+                return None
+            fmt_tag: int | None = None
+            sample_rate = 0
+            block_align = 0
+            data_size: int | None = None
+            for _ in range(_WAV_HEADER_MAX_CHUNKS):
+                chunk_hdr = fh.read(8)
+                if len(chunk_hdr) < 8:
+                    break
+                chunk_id, chunk_size = struct.unpack("<4sI", chunk_hdr)
+                chunk_start = fh.tell()
+                if chunk_start + chunk_size > file_size:
+                    return None
+                padded_size = chunk_size + (chunk_size & 1)
+                if chunk_id == b"fmt " and chunk_size >= 16:
+                    read_len = min(chunk_size, 40)
+                    fmt_body = fh.read(read_len)
+                    if len(fmt_body) < 16:
+                        return None
+                    raw_tag, _channels, sample_rate, _byte_rate, block_align, _bits = (
+                        struct.unpack("<HHIIHH", fmt_body[:16])
+                    )
+                    if raw_tag == 0xFFFE:
+                        if chunk_size < 40 or len(fmt_body) < 40:
+                            return None
+                        subformat_guid = fmt_body[24:40]
+                        if subformat_guid == _WAV_SUBFORMAT_PCM_GUID:
+                            fmt_tag = 1
+                        elif subformat_guid == _WAV_SUBFORMAT_IEEE_FLOAT_GUID:
+                            fmt_tag = 3
+                        else:
+                            return None
+                    else:
+                        fmt_tag = raw_tag
+                    skip = padded_size - len(fmt_body)
+                    if skip > 0:
+                        if fh.tell() + skip > file_size:
+                            if chunk_start + chunk_size == file_size:
+                                break
+                            return None
+                        fh.seek(skip, os.SEEK_CUR)
+                elif chunk_id == b"data":
+                    if chunk_size == 0xFFFFFFFF:
+                        return None
+                    data_size = chunk_size
+                    if fmt_tag is not None:
+                        break
+                    if chunk_start + padded_size > file_size:
+                        if chunk_start + chunk_size == file_size:
+                            break
+                        return None
+                    fh.seek(padded_size, os.SEEK_CUR)
+                else:
+                    if chunk_start + padded_size > file_size:
+                        if chunk_start + chunk_size == file_size:
+                            break
+                        return None
+                    fh.seek(padded_size, os.SEEK_CUR)
+            if (
+                fmt_tag in (1, 3)
+                and sample_rate > 0
+                and block_align > 0
+                and data_size is not None
+                and data_size > 0
+            ):
+                dur = (data_size // block_align) / float(sample_rate)
+                if math.isfinite(dur) and dur > 0.0:
+                    return dur
+    except OSError:
+        return None
+    return None
+
+
 def _probe_audio_duration_s(audio_path: Path, ffprobe_bin: str | None) -> float | None:
-    """Return finite positive audio duration in seconds via ffprobe, or None on error."""
+    """Return finite positive audio duration in seconds (bounded WAV header read, then ffprobe)."""
+    if audio_path.suffix.lower() == ".wav":
+        wav_dur = _read_wav_duration_s(audio_path)
+        if wav_dur is not None:
+            return wav_dur
     if not ffprobe_bin:
         return None
     try:
@@ -706,73 +780,6 @@ def _probe_audio_duration_s(audio_path: Path, ffprobe_bin: str | None) -> float 
     return probed_dur
 
 
-def _pad_mastered_audio_if_short(
-    master_audio_path: Path,
-    ffmpeg_bin: str,
-    min_duration_s: float | None,
-    *,
-    master_meta: dict[str, Any] | None = None,
-    record_tail_pad: bool = False,
-) -> tuple[Path, bool]:
-    """Pad mastered audio to `min_duration_s` if shorter; fall back to non-stream-copy if unsure."""
-    if min_duration_s is None or min_duration_s <= 0:
-        return master_audio_path, True
-    ffprobe_bin = shutil.which("ffprobe")
-    if ffprobe_bin is None:
-        return master_audio_path, False
-    probed_dur = _probe_audio_duration_s(master_audio_path, ffprobe_bin)
-    if probed_dur is None:
-        return master_audio_path, False
-    if probed_dur >= min_duration_s - 0.05:
-        return master_audio_path, True
-    if record_tail_pad and master_meta is not None:
-        prev_tail = master_meta.get("allowed_tail_silence_from_s")
-        if prev_tail is None or probed_dur < float(prev_tail):
-            master_meta["allowed_tail_silence_from_s"] = round(probed_dur, 3)
-
-    padded_path = master_audio_path.with_suffix(".padded.m4a")
-    try:
-        pad_res = subprocess.run(  # noqa: S603
-            [
-                ffmpeg_bin,
-                "-y",
-                "-i",
-                str(master_audio_path),
-                "-af",
-                f"apad=whole_dur={min_duration_s:.3f}",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                "-ar",
-                "48000",
-                "-ac",
-                "2",
-                str(padded_path),
-            ],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=120,
-        )
-    except (subprocess.TimeoutExpired, OSError):
-        with contextlib.suppress(OSError):
-            padded_path.unlink(missing_ok=True)
-        return master_audio_path, False
-
-    if (
-        pad_res.returncode == 0
-        and padded_path.is_file()
-        and padded_path.stat().st_size > 0
-    ):
-        padded_path.replace(master_audio_path)
-        return master_audio_path, True
-
-    with contextlib.suppress(OSError):
-        padded_path.unlink(missing_ok=True)
-    return master_audio_path, False
-
-
 def _master_live_audio_for_render(
     spec: ProjectSpecV1,
     block_artifacts: list[dict[str, Any]],
@@ -785,6 +792,7 @@ def _master_live_audio_for_render(
     assets_root: Path | None = None,
     timed_beats: Sequence[dict[str, Any]] | None = None,
     master_meta: dict[str, Any] | None = None,
+    governor: Any | None = None,
 ) -> tuple[Path | None, bool]:
     """Master existing on-disk audio blocks for live rendering, or return (None, False) cleanly."""
     raw_audio_entries: list[tuple[Path, dict[str, Any]]] = []
@@ -968,6 +976,7 @@ def _master_live_audio_for_render(
                     total_duration_ms=total_ms,
                     output_wav=render_dir / "sfx_bus.wav",
                     post_atempo=bus_atempo,
+                    governor=governor,
                 )
                 sfx_bus_atempo = max(0.25, float(bus_atempo))
                 sfx_effective_total_ms = max(1.0, float(total_ms) / sfx_bus_atempo)
@@ -1091,13 +1100,20 @@ def _master_live_audio_for_render(
                             active_end_s = max(active_end_s, cue_end_s)
                     if 0.0 < active_end_s < float(min_duration_s) - 0.05:
                         master_meta["allowed_tail_silence_from_s"] = round(active_end_s, 3)
-            return _pad_mastered_audio_if_short(
-                master_audio_path,
-                ffmpeg_bin,
-                min_duration_s,
-                master_meta=master_meta,
-                record_tail_pad=bgm_path is None,
+            if min_duration_s is None or min_duration_s <= 0:
+                return master_audio_path, True
+            master_sig = inspect.signature(build_master)
+            master_supports_pad = "min_duration_s" in master_sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD
+                for p in master_sig.parameters.values()
             )
+            if master_supports_pad:
+                return master_audio_path, True
+            ffprobe_bin = shutil.which("ffprobe")
+            probed_dur = _probe_audio_duration_s(master_audio_path, ffprobe_bin)
+            if probed_dur is not None and probed_dur >= min_duration_s - 0.05:
+                return master_audio_path, True
+            return master_audio_path, False
         if (
             bgm_path is None
             and sfx_path is None
@@ -1419,15 +1435,99 @@ _HERO_APPROVAL_EXTENSION_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _compute_hero_approval_digest(spec: ProjectSpecV1) -> str:
-    """Compute a deterministic SHA-256 digest of a project spec excluding hero approval metadata."""
-    payload = spec.model_dump(mode="json")
+_ORDER_SENSITIVE_DIGEST_KEYS: frozenset[str] = frozenset({"prop_scene_routes"})
+
+
+def _normalize_order_sensitive_for_digest(value: Any) -> Any:
+    """Encode order-sensitive mappings (like ``prop_scene_routes``) as ordered pairs for hashing."""
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if key_str in _ORDER_SENSITIVE_DIGEST_KEYS and isinstance(v, Mapping):
+                out[key_str] = [
+                    [str(rk), _normalize_order_sensitive_for_digest(rv)]
+                    for rk, rv in v.items()
+                ]
+            else:
+                out[key_str] = _normalize_order_sensitive_for_digest(v)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_normalize_order_sensitive_for_digest(item) for item in value]
+    return value
+
+
+def _compute_hero_approval_digest(
+    spec: ProjectSpecV1,
+    *,
+    brand_kit: BrandKitSpec | None = None,
+    ad_campaign: AdCampaignSpec | None = None,
+    ad_campaign_active: bool | None = None,
+    safe_area: Any = None,
+    now: datetime | None = None,
+) -> str:
+    """Compute a deterministic SHA-256 digest of effective approval-bound project inputs."""
+    normalized = normalize_project_references(spec)
+    payload = normalized.model_dump(mode="json")
     extensions = payload.get("extensions")
     if isinstance(extensions, dict):
         payload["extensions"] = {
             k: v for k, v in extensions.items() if k not in _HERO_APPROVAL_EXTENSION_KEYS
         }
-    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+    disclosure = getattr(normalized, "disclosure", None)
+    if (
+        disclosure is not None
+        and hasattr(disclosure, "model_fields_set")
+        and "voice_provenance" not in disclosure.model_fields_set
+        and isinstance(payload.get("disclosure"), dict)
+    ):
+        payload["disclosure"].pop("voice_provenance", None)
+
+    payload_beats = payload.get("beats")
+    if isinstance(payload_beats, list):
+        for beat, beat_payload in zip(normalized.beats, payload_beats, strict=False):
+            if isinstance(beat_payload, dict):
+                scene_type_explicit = "scene_type" in getattr(beat, "model_fields_set", ())
+                beat_payload["scene_type_explicit"] = scene_type_explicit
+                if not scene_type_explicit:
+                    beat_payload.pop("scene_type", None)
+
+    payload_variants = payload.get("hook_variants")
+    if isinstance(payload_variants, list):
+        for variant_beats, variant_payload in zip(
+            normalized.hook_variants, payload_variants, strict=False
+        ):
+            if not (isinstance(variant_beats, list) and isinstance(variant_payload, list)):
+                continue
+            for beat, beat_payload in zip(variant_beats, variant_payload, strict=False):
+                if isinstance(beat_payload, dict):
+                    scene_type_explicit = "scene_type" in getattr(beat, "model_fields_set", ())
+                    beat_payload["scene_type_explicit"] = scene_type_explicit
+                    if not scene_type_explicit:
+                        beat_payload.pop("scene_type", None)
+
+    eff_campaign_active = (
+        bool(ad_campaign_active)
+        if ad_campaign_active is not None
+        else (ad_campaign is not None and ad_campaign.is_active_at(now))
+    )
+    digest_payload: dict[str, Any] = {
+        "spec": payload,
+        "brand_kit": brand_kit.model_dump(mode="json") if brand_kit is not None else None,
+        "ad_campaign": ad_campaign.model_dump(mode="json") if ad_campaign is not None else None,
+        "ad_campaign_active": eff_campaign_active,
+    }
+    if safe_area is not None:
+        digest_payload["safe_area"] = (
+            safe_area.model_dump(mode="json")
+            if hasattr(safe_area, "model_dump")
+            else dict(safe_area)
+        )
+    canonical_payload = _normalize_order_sensitive_for_digest(digest_payload)
+    canonical = json.dumps(
+        canonical_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -1540,25 +1640,6 @@ def _normalize_synthesis_output(
     )
 
 
-def _resolved_layer_to_spec(layer: ResolvedOverlayLayer) -> OverlayLayerSpec:
-    return OverlayLayerSpec(
-        id=layer.id,
-        layer_type=layer.layer_type,
-        plugin_id=layer.plugin_id,
-        enabled=True,
-        z_index=layer.z_index,
-        anchor=AnchorPosition.CUSTOM_RECT,
-        rect=layer.rect,
-        opacity=layer.opacity,
-        time_window=layer.time_window,
-        safe_zone_policy=layer.safe_zone_policy,
-        is_paid_promotion=layer.is_paid_promotion,
-        audio_duck_db=layer.audio_duck_db,
-        asset_ref=layer.asset_ref,
-        props=dict(layer.props),
-    )
-
-
 def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
     """Invoke plugin helper passing only keyword arguments accepted by its signature."""
     sig = inspect.signature(fn)
@@ -1642,6 +1723,495 @@ def _write_json_atomic(target_path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+_CONTACT_SHEET_META_MAX_BYTES = 2 * 1024 * 1024
+
+
+def _contact_sheet_meta_path(sheet_path: Path) -> Path:
+    return sheet_path.with_name(f"{sheet_path.name}.meta.json")
+
+
+def _write_contact_sheet_digest_meta(
+    sheet_path: Path,
+    *,
+    project_id: str,
+    aspect_ratio: str | None,
+    project_spec_digest: str,
+    effective_composition_digest: str,
+    generated_at_utc: str,
+    overwrite: bool = True,
+) -> None:
+    """Atomically write the contact sheet's composition-digest sidecar next to ``sheet_path``."""
+    if sheet_path.is_symlink() or not sheet_path.is_file():
+        return
+    meta_path = _contact_sheet_meta_path(sheet_path)
+    if meta_path.is_symlink():
+        raise PipelineExecutionError(
+            f"Refusing symlink contact-sheet metadata target: {meta_path.name}",
+            status_code=400,
+            code="hero_contact_sheet_invalid",
+        )
+    if not overwrite and meta_path.is_file():
+        return
+    _write_json_atomic(
+        meta_path,
+        {
+            "schema_version": 1,
+            "project_id": project_id,
+            "aspect_ratio": aspect_ratio,
+            "project_spec_digest": project_spec_digest,
+            "effective_composition_digest": effective_composition_digest,
+            "generated_at_utc": generated_at_utc,
+        },
+    )
+
+
+def _read_json_file_nofollow_bounded(path: Path, *, max_bytes: int) -> dict[str, Any]:
+    """Read a regular JSON object file with O_NOFOLLOW and a strict byte limit."""
+    if path.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing symlink JSON metadata file", str(path))
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Metadata target is not a regular file")
+        if st.st_size > max_bytes:
+            raise ValueError("Metadata file exceeds size limit")
+        with os.fdopen(fd, "r", encoding="utf-8") as handle:
+            fd = -1
+            parsed = json.load(handle)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not isinstance(parsed, dict):
+        raise ValueError("Metadata file is not a JSON object")
+    return parsed
+
+
+def _read_contact_sheet_digest_meta(sheet_path: Path) -> dict[str, Any] | None:
+    """Load recorded composition-digest metadata from a sheet's sidecar or sibling bundle.
+
+    Returns ``None`` only when no sidecar or sibling ``preview_bundle.json`` exists (preserving
+    backward compatibility for standalone mock sheet paths in tests). Fails closed with
+    ``hero_contact_sheet_stale`` if a sidecar exists as a symlink or is corrupted.
+    """
+    meta_path = _contact_sheet_meta_path(sheet_path)
+    if meta_path.is_symlink():
+        raise PipelineExecutionError(
+            "Contact sheet metadata sidecar is a symlink; generate a fresh hero contact sheet.",
+            status_code=409,
+            code="hero_contact_sheet_stale",
+        )
+    if meta_path.exists():
+        try:
+            return _read_json_file_nofollow_bounded(
+                meta_path, max_bytes=_CONTACT_SHEET_META_MAX_BYTES
+            )
+        except (OSError, ValueError) as exc:
+            raise PipelineExecutionError(
+                f"Contact sheet metadata sidecar is unreadable ({exc}); "
+                "generate a fresh hero contact sheet before approval.",
+                status_code=409,
+                code="hero_contact_sheet_stale",
+            ) from exc
+
+    bundle_candidates: list[Path] = [sheet_path.parent / "preview_bundle.json"]
+    if sheet_path.parent.name.startswith("attempt_"):
+        bundle_candidates.append(sheet_path.parent.parent / "preview_bundle.json")
+    for bundle_candidate in bundle_candidates:
+        if bundle_candidate.is_symlink() or not bundle_candidate.is_file():
+            continue
+        try:
+            bundle_data = _read_json_file_nofollow_bounded(
+                bundle_candidate, max_bytes=_CONTACT_SHEET_META_MAX_BYTES
+            )
+        except (OSError, ValueError):
+            continue
+        raw_comp = bundle_data.get("effective_composition_digest") or bundle_data.get(
+            "composition_digest"
+        )
+        if isinstance(raw_comp, str) and raw_comp.strip():
+            return bundle_data
+    return None
+
+
+def _partition_hybrid_beat_runs(
+    timed_beats: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Group contiguous beats into homogeneous `video_plate` vs `cdp` segment runs."""
+    runs: list[dict[str, Any]] = []
+    for raw_beat in timed_beats:
+        beat = dict(raw_beat)
+        visual_mode = str(beat.get("visual_mode") or "").strip()
+        kind = "video_plate" if visual_mode == "video_plate" else "cdp"
+        start_ms = max(0, int(beat.get("start_ms", 0) or 0))
+        end_ms = max(start_ms + 1, int(beat.get("end_ms", start_ms + 1) or (start_ms + 1)))
+        if runs and runs[-1]["kind"] == kind:
+            runs[-1]["beats"].append(beat)
+            runs[-1]["end_ms"] = max(runs[-1]["end_ms"], end_ms)
+            runs[-1]["duration_ms"] = max(1, runs[-1]["end_ms"] - runs[-1]["start_ms"])
+        else:
+            raw_tr = str(beat.get("transition_in") or "cut").strip().lower()
+            raw_tr_ms = int(beat.get("transition_ms", 0) or 0)
+            runs.append(
+                {
+                    "index": len(runs),
+                    "kind": kind,
+                    "beats": [beat],
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "duration_ms": max(1, end_ms - start_ms),
+                    "transition_in": raw_tr,
+                    "transition_ms": max(0, raw_tr_ms),
+                }
+            )
+    return runs
+
+
+def _map_beat_transition_to_xfade(raw_transition: str) -> str:
+    """Map BeatSpec transition_in values to FFmpeg xfade transition names."""
+    cleaned = str(raw_transition or "cut").strip().lower()
+    if cleaned in _BEAT_TRANSITION_TO_XFADE:
+        return _BEAT_TRANSITION_TO_XFADE[cleaned]
+    if cleaned in ALLOWED_XFADE_TRANSITIONS:
+        return cleaned
+    return "fade"
+
+
+def _select_hybrid_assembly_pattern(
+    runs: Sequence[Mapping[str, Any]],
+    *,
+    render_profile: RenderProfileSpec | None = None,
+    render_bundle: Mapping[str, Any] | None = None,
+) -> Literal["concat_copy", "xfade"]:
+    """Select Pattern A (`concat_copy`, fastest) vs Pattern B (`xfade` / global ASS)."""
+    for run in runs[1:]:
+        tr_in = str(run.get("transition_in") or "cut").strip().lower()
+        tr_ms = int(run.get("transition_ms", 0) or 0)
+        if tr_in not in {"cut", "none"} and tr_ms > 0:
+            return "xfade"
+    for run in runs:
+        if str(run.get("kind") or "") != "video_plate":
+            continue
+        for beat in (run.get("beats") or ())[1:]:
+            if not isinstance(beat, Mapping):
+                continue
+            b_tr_in = str(beat.get("transition_in") or "cut").strip().lower()
+            b_tr_ms = int(beat.get("transition_ms", 0) or 0)
+            if b_tr_in not in {"cut", "none"} and b_tr_ms > 0:
+                return "xfade"
+    if render_profile is not None and render_profile.caption_mode == "ass_rtl":
+        kinds = {str(r.get("kind") or "") for r in runs}
+        if len(kinds) > 1:
+            return "xfade"
+    if isinstance(render_bundle, Mapping):
+        raw_rp = render_bundle.get("render_profile")
+        if isinstance(raw_rp, Mapping) and raw_rp.get("caption_mode") == "ass_rtl":
+            kinds = {str(r.get("kind") or "") for r in runs}
+            if len(kinds) > 1:
+                return "xfade"
+    return "concat_copy"
+
+
+def _exact_ms_for_frame_count(target_frames: int, fps: int) -> int:
+    """Return integer ms yielding exactly ``target_frames`` under both ceil() and round()."""
+    f = max(1, int(target_frames))
+    rate = max(1, int(fps))
+    dur_ms = (f * 1000) // rate
+    if math.ceil((dur_ms / 1000.0) * rate) > f and dur_ms > 1:
+        dur_ms -= 1
+    return max(1, dur_ms)
+
+
+def _allocate_hybrid_run_frames(
+    runs: Sequence[Mapping[str, Any]],
+    *,
+    fps: int,
+    total_frames: int | None = None,
+) -> list[int]:
+    """Allocate exact integer frames per run on a single cumulative project frame clock."""
+    if not runs:
+        return []
+    rate = max(1, int(fps))
+    last_end_ms = max(1, int(runs[-1]["end_ms"]))
+    project_total = (
+        max(len(runs), int(total_frames))
+        if isinstance(total_frames, int) and not isinstance(total_frames, bool) and total_frames > 0
+        else max(len(runs), math.ceil((last_end_ms / 1000.0) * rate))
+    )
+    allocated: list[int] = []
+    emitted = 0
+    count = len(runs)
+    for idx, run in enumerate(runs):
+        remaining_runs = count - idx - 1
+        if idx == count - 1:
+            frames = max(1, project_total - emitted)
+        else:
+            raw_end_frame = round((int(run["end_ms"]) * rate) / 1000.0)
+            max_end = max(emitted + 1, project_total - remaining_runs)
+            end_frame = min(max_end, max(emitted + 1, raw_end_frame))
+            frames = max(1, end_frame - emitted)
+        allocated.append(frames)
+        emitted += frames
+    return allocated
+
+
+def _layer_overlaps_window(
+    layer: Mapping[str, Any],
+    start_ms: int,
+    end_ms: int,
+    total_dur_ms: int,
+) -> bool:
+    """Return True iff ``layer``'s time_window intersects ``[start_ms, end_ms)``."""
+    tw = layer.get("time_window")
+    raw_start = tw.get("start_ms") if isinstance(tw, Mapping) else None
+    l_start = (
+        max(0, int(raw_start))
+        if isinstance(raw_start, (int, float))
+        and not isinstance(raw_start, bool)
+        and math.isfinite(float(raw_start))
+        else 0
+    )
+    raw_end = tw.get("end_ms") if isinstance(tw, Mapping) else None
+    l_end = (
+        int(raw_end)
+        if isinstance(raw_end, (int, float))
+        and not isinstance(raw_end, bool)
+        and math.isfinite(float(raw_end))
+        else max(1, int(total_dur_ms))
+    )
+    return l_end > start_ms and l_start < end_ms
+
+
+def _build_hybrid_segment_sub_bundle(
+    render_bundle: Mapping[str, Any],
+    run: Mapping[str, Any],
+    *,
+    suppress_captions: bool = False,
+    overlap_tail_ms: int = 0,
+    suppress_layer_ids: frozenset[str] | None = None,
+    target_frames: int | None = None,
+    clear_timeline_words: bool = False,
+) -> dict[str, Any]:
+    """Slice and time-shift a render_bundle into a self-contained silent segment sub-bundle."""
+    run_start = int(run["start_ms"])
+    run_end = int(run["end_ms"])
+    run_dur = max(1, int(run["duration_ms"]))
+    extra_tail_ms = max(0, int(overlap_tail_ms))
+    src_graph = render_bundle.get("composition_graph") or {}
+    src_canvas = dict(render_bundle.get("canvas") or {})
+    fps = int(src_canvas.get("fps") or src_graph.get("fps") or 30)
+
+    has_fixed_frames = (
+        isinstance(target_frames, int)
+        and not isinstance(target_frames, bool)
+        and target_frames > 0
+        and extra_tail_ms == 0
+    )
+    effective_run_dur = (
+        _exact_ms_for_frame_count(int(target_frames), fps)
+        if has_fixed_frames
+        else (run_dur + extra_tail_ms)
+    )
+
+    shifted_beats: list[dict[str, Any]] = []
+    for idx, beat in enumerate(run["beats"]):
+        b_copy = dict(beat)
+        b_start = max(0, int(b_copy.get("start_ms", run_start)) - run_start)
+        b_end = max(b_start + 1, int(b_copy.get("end_ms", run_end)) - run_start)
+        clamped_end = min(run_dur, b_end) if b_end > b_start else b_start + 1
+        b_copy["index"] = idx
+        b_copy["start_ms"] = b_start
+        b_copy["end_ms"] = clamped_end
+        b_copy["duration_ms"] = max(1, clamped_end - b_start)
+        if idx == 0:
+            b_copy["transition_in"] = "cut"
+            b_copy["transition_ms"] = 0
+        shifted_beats.append(b_copy)
+
+    if has_fixed_frames and shifted_beats:
+        fixed_total_frames = int(target_frames)
+        b_count = len(shifted_beats)
+        b_emitted = 0
+        b_ms_cursor = 0
+        for b_idx, b_copy in enumerate(shifted_beats):
+            rem_beats = b_count - b_idx - 1
+            if b_idx == b_count - 1:
+                b_frames = max(1, fixed_total_frames - b_emitted)
+                b_end_ms = max(b_ms_cursor + 1, effective_run_dur)
+            else:
+                raw_end_f = round((int(b_copy["end_ms"]) * fps) / 1000.0)
+                max_end_f = max(b_emitted + 1, fixed_total_frames - rem_beats)
+                end_f = min(max_end_f, max(b_emitted + 1, raw_end_f))
+                b_frames = max(1, end_f - b_emitted)
+                b_end_ms = min(
+                    max(b_ms_cursor + 1, effective_run_dur - rem_beats),
+                    max(b_ms_cursor + 1, int(round(((b_emitted + b_frames) / float(fps)) * 1000))),
+                )
+            b_copy["start_ms"] = b_ms_cursor
+            b_copy["end_ms"] = b_end_ms
+            b_copy["duration_ms"] = max(1, b_end_ms - b_ms_cursor)
+            b_copy["target_frames"] = b_frames
+            b_emitted += b_frames
+            b_ms_cursor = b_end_ms
+    elif extra_tail_ms > 0 and shifted_beats:
+        final_beat = shifted_beats[-1]
+        final_beat["end_ms"] = int(final_beat["end_ms"]) + extra_tail_ms
+        final_beat["duration_ms"] = max(
+            1, int(final_beat["end_ms"]) - int(final_beat["start_ms"])
+        )
+
+    suppressed_ids = suppress_layer_ids or frozenset()
+    shifted_layers: list[dict[str, Any]] = []
+    for raw_layer in src_graph.get("layers") or []:
+        if not isinstance(raw_layer, Mapping):
+            continue
+        layer_id = str(raw_layer.get("id") or "")
+        layer_type = str(raw_layer.get("layer_type") or raw_layer.get("type") or "")
+        if suppress_captions and (
+            layer_id == "system_rtl_captions" or layer_type == "rtl_captions"
+        ):
+            continue
+        if layer_id and layer_id in suppressed_ids:
+            continue
+        tw = raw_layer.get("time_window")
+        l_start = int(tw.get("start_ms", 0) or 0) if isinstance(tw, Mapping) else 0
+        raw_end = tw.get("end_ms") if isinstance(tw, Mapping) else None
+        l_end = int(raw_end) if raw_end is not None else run_end
+        if l_end <= run_start or l_start >= run_end:
+            continue
+        clipped_start = max(0, l_start - run_start)
+        clipped_end = (
+            effective_run_dur
+            if (extra_tail_ms > 0 or has_fixed_frames) and l_end >= run_end
+            else min(effective_run_dur, l_end - run_start)
+        )
+        if clipped_end <= clipped_start:
+            continue
+        layer_copy = dict(raw_layer)
+        layer_copy["time_window"] = {"start_ms": clipped_start, "end_ms": clipped_end}
+        shifted_layers.append(layer_copy)
+
+    sub_graph = dict(src_graph)
+    sub_graph["total_duration_ms"] = effective_run_dur
+    sub_graph["layers"] = shifted_layers
+
+    src_timeline = render_bundle.get("word_timeline") or render_bundle.get("timeline")
+    sub_timeline: dict[str, Any] | None = None
+    if isinstance(src_timeline, Mapping):
+        if clear_timeline_words:
+            shifted_words: list[dict[str, Any]] = []
+        else:
+            shifted_words = []
+            for raw_w in src_timeline.get("words") or []:
+                if not isinstance(raw_w, Mapping):
+                    continue
+                w_start = int(raw_w.get("start_ms", 0) or 0)
+                w_end = int(raw_w.get("end_ms", w_start) or w_start)
+                if w_end <= run_start or w_start >= run_end:
+                    continue
+                w_copy = dict(raw_w)
+                w_copy["start_ms"] = max(0, w_start - run_start)
+                w_copy["end_ms"] = min(
+                    effective_run_dur, max(w_copy["start_ms"] + 1, w_end - run_start)
+                )
+                shifted_words.append(w_copy)
+        sub_timeline = {
+            **dict(src_timeline),
+            "total_duration_ms": effective_run_dur,
+            "words": shifted_words,
+        }
+
+    src_canvas["total_duration_ms"] = effective_run_dur
+    src_canvas["total_frames"] = (
+        int(target_frames)
+        if has_fixed_frames
+        else max(1, math.ceil((effective_run_dur / 1000.0) * fps))
+    )
+
+    return {
+        **dict(render_bundle),
+        "render_backend": "video_plate" if run["kind"] == "video_plate" else "cdp_pipe",
+        "audio_path": None,
+        "no_audio": True,
+        "composition_graph": sub_graph,
+        "canvas": src_canvas,
+        "beats": shifted_beats,
+        "timeline": sub_timeline,
+        "word_timeline": sub_timeline,
+    }
+
+
+def _normalize_hybrid_comp_layers(
+    raw_layers: Any,
+    *,
+    total_dur_ms: int,
+) -> list[dict[str, Any]]:
+    """Normalize composition layers for video_plate validation & global ASS/HUD compilation."""
+    if not isinstance(raw_layers, Sequence) or isinstance(raw_layers, (str, bytes)):
+        return []
+    safe_total = max(1, int(total_dur_ms))
+    normalized: list[dict[str, Any]] = []
+    for raw_layer in raw_layers:
+        if not isinstance(raw_layer, Mapping):
+            continue
+        layer_copy = dict(raw_layer)
+        tw = layer_copy.get("time_window")
+        if isinstance(tw, Mapping):
+            l_start = max(0, int(tw.get("start_ms", 0) or 0))
+            raw_end = tw.get("end_ms")
+            l_end = (
+                max(l_start + 1, int(raw_end))
+                if isinstance(raw_end, (int, float)) and not isinstance(raw_end, bool)
+                else max(safe_total, l_start + 1)
+            )
+            layer_copy["time_window"] = {"start_ms": l_start, "end_ms": l_end}
+        else:
+            layer_copy["time_window"] = {"start_ms": 0, "end_ms": safe_total}
+        has_explicit_img = any(
+            isinstance(layer_copy.get(k), str) and str(layer_copy.get(k)).strip()
+            for k in ("image_path", "asset_path", "png_path", "src")
+        )
+        if not has_explicit_img:
+            raw_ref = layer_copy.get("asset_ref")
+            if isinstance(raw_ref, str) and raw_ref.strip():
+                cleaned_ref = raw_ref.strip()
+                if Path(cleaned_ref).suffix.lower() in {".png", ".webp"}:
+                    layer_copy["asset_path"] = cleaned_ref
+        normalized.append(layer_copy)
+    return normalized
+
+
+def _compute_hybrid_xfade_overlaps(
+    planned_segments: Sequence[Mapping[str, Any]],
+    *,
+    fps: int,
+) -> tuple[list[int], list[tuple[str, int]]]:
+    """Compute clamped, frame-snapped xfade overlaps T_i (ms) to eliminate cumulative drift."""
+    count = len(planned_segments)
+    overlap_tails_ms = [0] * count
+    eff_transitions: list[tuple[str, int]] = [("none", 0)]
+    for idx in range(1, count):
+        trans_name = _map_beat_transition_to_xfade(
+            str(planned_segments[idx].get("transition_in") or "cut")
+        )
+        req_trans_s = max(0.0, float(planned_segments[idx].get("transition_ms", 0) or 0) / 1000.0)
+        if trans_name == "none" or req_trans_s <= 0.0:
+            eff_transitions.append(("none", 0))
+            continue
+        prev_dur_s = max(1, int(planned_segments[idx - 1]["base_duration_ms"])) / 1000.0
+        curr_dur_s = max(1, int(planned_segments[idx]["base_duration_ms"])) / 1000.0
+        clamped_s = min(req_trans_s, 0.45 * min(prev_dur_s, curr_dur_s))
+        overlap_frames = int(math.floor(clamped_s * fps))
+        if overlap_frames <= 0:
+            eff_transitions.append(("none", 0))
+            continue
+        snapped_ms = int(round((overlap_frames / float(fps)) * 1000.0))
+        overlap_tails_ms[idx - 1] = snapped_ms
+        eff_transitions.append((trans_name, snapped_ms))
+    return overlap_tails_ms, eff_transitions
+
+
 @dataclass
 class _RunContext:
     job_id: str
@@ -1683,6 +2253,7 @@ class _PreflightState:
     video_gen_credits_estimated: int = 0
     video_gen_plan_summary: dict[str, Any] | None = None
     allow_legacy_cas_regeneration: bool = False
+    campaign_eval_now: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
 @dataclass
@@ -1860,43 +2431,43 @@ class ModularPipelineRunner:
             ) from exc
         return spec, brand_kit, ad_campaign
 
-    def _load_project_context(
-        self, project_id: str
-    ) -> tuple[ProjectSpecV1, BrandKitSpec | None, AdCampaignSpec | None]:
-        spec, brand_kit, ad_campaign = self._load_raw_project_context(project_id)
-        return resolve_effective_spec(spec, brand_kit), brand_kit, ad_campaign
-
-    def _resolve_voice_provider(self, preferred_id: str | None) -> Any:
-        return self.container.registry.resolve(
-            PluginKind.VOICE,
-            preferred_id=preferred_id or None,
-            strict=True,
-        )
-
-    def _resolve_overlay_provider(self, layer: ResolvedOverlayLayer) -> Any:
+    def _resolve_overlay_provider(
+        self,
+        layer: ResolvedOverlayLayer,
+        *,
+        render_profile: RenderProfileSpec | None = None,
+    ) -> Any:
         overlay_chain = self.container.registry.resolve_chain(PluginKind.OVERLAY)
         by_id = {p.manifest.id: p for p in overlay_chain}
 
-        preferred_ids: list[str] = []
-        if layer.plugin_id in by_id:
-            preferred_ids.append(layer.plugin_id)
-        if layer.plugin_id == "builtin_ad_campaign" or layer.layer_type in _SPONSOR_OVERLAY_TYPES:
-            preferred_ids.append("sponsor_ad_overlay")
-
-        for pid in preferred_ids:
-            plugin = by_id.get(pid)
+        def _supports(plugin: Any) -> bool:
             supported_fn = getattr(plugin, "supported_layer_types", None)
-            if (
+            return bool(
                 plugin is not None
                 and callable(supported_fn)
                 and layer.layer_type.value in supported_fn()
-            ):
-                return plugin
+            )
 
-        for plugin in overlay_chain:
+        if layer.plugin_id in by_id and _supports(by_id[layer.plugin_id]):
+            return by_id[layer.plugin_id]
+
+        if render_profile is not None:
+            for candidate_id in render_profile.default_overlay_ids:
+                plugin = by_id.get(candidate_id)
+                if _supports(plugin):
+                    return plugin
+
+        matching: list[tuple[int, int, Any]] = []
+        for idx, plugin in enumerate(overlay_chain):
             supported_fn = getattr(plugin, "supported_layer_types", None)
-            if callable(supported_fn) and layer.layer_type.value in supported_fn():
-                return plugin
+            if not callable(supported_fn):
+                continue
+            supported = supported_fn()
+            if layer.layer_type.value in supported:
+                matching.append((len(supported), idx, plugin))
+        if matching:
+            matching.sort(key=lambda item: (item[0], item[1]))
+            return matching[0][2]
 
         return self.container.registry.resolve(PluginKind.OVERLAY)
 
@@ -2194,12 +2765,28 @@ class ModularPipelineRunner:
             total_duration_ms=composition_graph.total_duration_ms,
             words=[],
         )
+        config_dir = self.container.settings.resolved_config_dir()
+        raw_theme_pack_id = (
+            effective_spec.extensions.get("theme_pack")
+            or effective_spec.project_meta.style_pack_id
+            or DEFAULT_STYLE_PACK_ID
+        )
+        theme_pack_id = str(raw_theme_pack_id).strip() or DEFAULT_STYLE_PACK_ID
+        theme_pack = resolve_theme_tokens(theme_pack_id, config_dir=config_dir)
+        theme_tokens = dict(theme_pack.get("css_vars") or {})
+        render_profile, _ = resolve_project_render_profile(
+            effective_spec,
+            theme_pack=theme_pack,
+            config_dir=config_dir,
+        )
+
         assets_map = self._build_assets_map(composition_graph, effective_spec)
         timed_beats = _build_timed_render_beats(
             effective_spec,
             timing_timeline,
             max(composition_graph.total_duration_ms, timing_timeline.total_duration_ms),
             assets_map=assets_map,
+            render_profile=render_profile,
         )
         beats_end_ms = int(timed_beats[-1]["end_ms"]) if timed_beats else 0
         stretched_total_ms = max(
@@ -2217,9 +2804,26 @@ class ModularPipelineRunner:
 
         overlay_descriptors: list[dict[str, Any]] = []
         for resolved_layer in composition_graph.layers:
-            overlay_plugin = self._resolve_overlay_provider(resolved_layer)
+            overlay_plugin = self._resolve_overlay_provider(
+                resolved_layer, render_profile=render_profile
+            )
             descriptor = overlay_plugin.build_render_descriptor(
-                _resolved_layer_to_spec(resolved_layer)
+                OverlayLayerSpec(
+                    id=resolved_layer.id,
+                    layer_type=resolved_layer.layer_type,
+                    plugin_id=resolved_layer.plugin_id,
+                    enabled=True,
+                    z_index=resolved_layer.z_index,
+                    anchor=AnchorPosition.CUSTOM_RECT,
+                    rect=resolved_layer.rect,
+                    opacity=resolved_layer.opacity,
+                    time_window=resolved_layer.time_window,
+                    safe_zone_policy=resolved_layer.safe_zone_policy,
+                    is_paid_promotion=resolved_layer.is_paid_promotion,
+                    audio_duck_db=resolved_layer.audio_duck_db,
+                    asset_ref=resolved_layer.asset_ref,
+                    props=dict(resolved_layer.props),
+                )
             )
             descriptor["source"] = resolved_layer.source
             descriptor["safe_zone_ok"] = resolved_layer.safe_zone_ok
@@ -2230,18 +2834,18 @@ class ModularPipelineRunner:
             1,
             math.ceil((composition_graph.total_duration_ms / 1000.0) * composition_graph.fps),
         )
-        theme_pack, theme_tokens = _resolve_bundle_theme(
-            effective_spec,
-            config_dir=self.container.settings.resolved_config_dir(),
-        )
-        build_chrome_flags = getattr(render_plugin, "build_chrome_sandbox_flags", None)
+        custom_chrome_flags = getattr(render_plugin, "build_chrome_sandbox_flags", None)
         chrome_sandbox_flags = (
-            list(build_chrome_flags(render_port=self.container.settings.port))
-            if callable(build_chrome_flags)
-            else []
+            list(custom_chrome_flags(render_port=self.container.settings.port))
+            if callable(custom_chrome_flags)
+            else list(build_chrome_sandbox_flags(render_port=self.container.settings.port))
         )
         timeline_dump = word_timeline.model_dump() if word_timeline is not None else None
         comp_graph_dump = composition_graph.model_dump()
+        lang_code = effective_spec.project_meta.lang
+        lang_dir = (
+            "rtl" if lang_code.strip().lower().split("-")[0] in _RTL_LANG_PREFIXES else "ltr"
+        )
 
         bundle_base: dict[str, Any] = {
             "schema_version": "1.0",
@@ -2263,11 +2867,13 @@ class ModularPipelineRunner:
                 "safe_zone_profile": composition_graph.safe_zone_profile,
                 "safe_area": composition_graph.safe_area.model_dump(),
             },
-            "lang": effective_spec.project_meta.lang,
+            "lang": lang_code,
+            "locale": {"lang": lang_code, "dir": lang_dir},
             "style_pack_id": effective_spec.project_meta.style_pack_id,
             "typography_pack_id": effective_spec.project_meta.typography_pack_id,
             "theme_pack": theme_pack,
             "theme_tokens": theme_tokens,
+            "render_profile": render_profile.model_dump(),
             "beats": timed_beats,
             "overlay_descriptors": overlay_descriptors,
             "chrome_sandbox_flags": chrome_sandbox_flags,
@@ -5197,9 +5803,19 @@ class ModularPipelineRunner:
         raw_spec, brand_kit, ad_campaign = await asyncio.to_thread(
             self._load_raw_project_context, ctx.project_id
         )
-        raw_spec_digest = _compute_hero_approval_digest(raw_spec)
-        spec = resolve_effective_spec(raw_spec, brand_kit)
-        spec = _apply_aspect_ratio_override(spec, ctx.opts.aspect_ratio)
+        campaign_eval_now = datetime.now(UTC)
+        spec_base = resolve_effective_spec(raw_spec, brand_kit)
+        approval_safe_area = resolve_safe_area_rect(
+            spec_base, safe_zones_path=self.container.safe_zones_path()
+        )
+        raw_spec_digest = _compute_hero_approval_digest(
+            raw_spec,
+            brand_kit=brand_kit,
+            ad_campaign=ad_campaign,
+            safe_area=approval_safe_area,
+            now=campaign_eval_now,
+        )
+        spec = _apply_aspect_ratio_override(spec_base, ctx.opts.aspect_ratio)
         self._record_event(
             ctx.job_id,
             "pipeline_started",
@@ -5265,14 +5881,19 @@ class ModularPipelineRunner:
                                 )
 
         # Validate video_plate beats pre-TTS on ALL live runs (execute_render=False or True)
-        # across the FULL beat list (deferring ONLY file-existence/duration checks for
+        # across ALL video_plate beats (deferring ONLY file-existence/duration checks for
         # generated-plate beats), BEFORE split-worker or local FFmpeg/Chrome healthchecks.
-        has_video_plate_spec = any(b.visual_mode == "video_plate" for b in spec.beats)
+        # Hybrid specs validate ONLY their video_plate beats so a Short can mix AI VideoGen
+        # plates, 2D CDP & 3D cutaways.
+        plate_beats_spec = [b for b in spec.beats if b.visual_mode == "video_plate"]
+        cdp_beats_spec = [b for b in spec.beats if b.visual_mode != "video_plate"]
+        has_video_plate_spec = bool(plate_beats_spec)
+        is_hybrid_spec = bool(plate_beats_spec and cdp_beats_spec)
         resolved_plate_hud_mode: str | None = None
         if not ctx.opts.dry_run and has_video_plate_spec:
             from persiancraft.providers.render import cdp_ffmpeg
 
-            all_plate_beats = [b.model_dump() for b in spec.beats]
+            all_plate_beats = [b.model_dump() for b in plate_beats_spec]
             static_plate_beats = [
                 b for b in all_plate_beats if str(b.get("id") or "") not in vg_shot_ids
             ]
@@ -5284,8 +5905,28 @@ class ModularPipelineRunner:
                     brand_kit=brand_kit,
                     ad_campaign=ad_campaign,
                     safe_zones_path=self.container.safe_zones_path(),
+                    now=campaign_eval_now,
                 )
-                preflight_layers = [layer.model_dump() for layer in vp_graph.layers]
+                raw_pf_layers = [layer.model_dump() for layer in vp_graph.layers]
+                if is_hybrid_spec:
+                    pf_plate_windows: list[tuple[int, int]] = []
+                    pf_cursor = 0
+                    for b_item in spec.beats:
+                        b_dur_pf = max(1, int(b_item.target_duration_ms))
+                        if b_item.visual_mode == "video_plate":
+                            pf_plate_windows.append((pf_cursor, pf_cursor + b_dur_pf))
+                        pf_cursor += b_dur_pf
+                    pf_total_ms = max(1, pf_cursor)
+                    for ly in raw_pf_layers:
+                        is_br_ly, _is_req_ly = cdp_ffmpeg._inspect_browser_only_overlays([ly])
+                        if is_br_ly and not any(
+                            _layer_overlaps_window(ly, pw_s, pw_e, pf_total_ms)
+                            for pw_s, pw_e in pf_plate_windows
+                        ):
+                            continue
+                        preflight_layers.append(ly)
+                else:
+                    preflight_layers = raw_pf_layers
 
             assets_root_vp = self.container.settings.resolved_assets_dir()
 
@@ -5390,8 +6031,8 @@ class ModularPipelineRunner:
                         )
                         has_hud_png_overlay = True
 
-                has_non_image_overlay = False
-                has_required_disclosure = False
+                has_browser_only_overlay = False
+                has_required_custom_html = False
                 for layer in preflight_layers:
                     if not isinstance(layer, dict) or not bool(layer.get("enabled", True)):
                         continue
@@ -5402,6 +6043,7 @@ class ModularPipelineRunner:
                     raw_img = (
                         layer.get("image_path")
                         or layer.get("asset_path")
+                        or layer.get("asset_ref")
                         or layer.get("png_path")
                         or layer.get("src")
                     )
@@ -5415,54 +6057,51 @@ class ModularPipelineRunner:
                         )
                         has_hud_png_overlay = True
                     else:
-                        has_non_image_overlay = True
-                        layer_type_norm = layer_type.strip().lower()
-                        if (
-                            "disclosure" in layer_id.lower()
-                            or "disclosure" in layer_type_norm
-                            or layer_type_norm == OverlayLayerType.SPONSOR_BANNER.value
-                            or bool(layer.get("required"))
-                            or bool(layer.get("is_paid_promotion"))
-                        ):
-                            has_required_disclosure = True
+                        if cdp_ffmpeg._is_assetless_qr_promo_layer(layer):
+                            raise cdp_ffmpeg.VideoPlateRenderError(
+                                "Assetless qr_promo layer requires a pre-rendered QR PNG image "
+                                "asset (browser HUD does not encode scannable QR codes)",
+                                code="video_plate_invalid",
+                            )
+                        is_br_ly, is_req_ly = cdp_ffmpeg._inspect_browser_only_overlays([layer])
+                        if is_br_ly:
+                            has_browser_only_overlay = True
+                            if is_req_ly:
+                                has_required_custom_html = True
 
                 req_norm = str(requested_hud_mode or "auto").strip().lower()
-                skia_ver = cdp_ffmpeg._installed_package_version("skia-python")
-                chrome_ok = cdp_ffmpeg.resolve_chrome_binary() is not None
                 if ctx.opts.execute_render:
-                    if has_non_image_overlay and req_norm == "auto" and chrome_ok:
-                        full_hud_mode: str = "cdp_transparent"
-                    else:
-                        full_hud_mode = str(
-                            cdp_ffmpeg.resolve_hud_mode(
-                                req_norm,
-                                skia_available=skia_ver is not None,
-                                skia_version=skia_ver,
-                                pictex_available=has_hud_png_overlay,
-                                chrome_available=chrome_ok,
-                                has_hud_overlays=has_hud_png_overlay or has_non_image_overlay,
-                            )
+                    needs_chrome_probe = req_norm == "cdp_transparent" or (
+                        req_norm == "auto" and has_browser_only_overlay
+                    )
+                    chrome_ok = (
+                        cdp_ffmpeg.resolve_chrome_binary() is not None
+                        if needs_chrome_probe
+                        else False
+                    )
+                    full_hud_mode = str(
+                        cdp_ffmpeg.resolve_hud_mode(
+                            req_norm,
+                            pictex_available=has_hud_png_overlay,
+                            chrome_available=chrome_ok,
+                            has_browser_only_overlays=has_browser_only_overlay,
                         )
+                    )
                 else:
-                    if has_non_image_overlay and req_norm == "auto":
-                        full_hud_mode = "cdp_transparent"
-                    else:
-                        full_hud_mode = str(
-                            cdp_ffmpeg.resolve_hud_mode(
-                                req_norm,
-                                skia_available=req_norm == "skia_pipe",
-                                skia_version=None,
-                                pictex_available=has_hud_png_overlay,
-                                chrome_available=(
-                                    (req_norm == "cdp_transparent") or has_non_image_overlay
-                                ),
-                                has_hud_overlays=has_hud_png_overlay or has_non_image_overlay,
-                            )
+                    full_hud_mode = str(
+                        cdp_ffmpeg.resolve_hud_mode(
+                            req_norm,
+                            pictex_available=has_hud_png_overlay,
+                            chrome_available=(
+                                (req_norm == "cdp_transparent") or has_browser_only_overlay
+                            ),
+                            has_browser_only_overlays=has_browser_only_overlay,
                         )
-                if has_required_disclosure and full_hud_mode != "cdp_transparent":
+                    )
+                if has_required_custom_html and full_hud_mode != "cdp_transparent":
                     raise cdp_ffmpeg.VideoPlateRenderError(
-                        "Required non-image ad_disclosure overlay layer requires cdp_transparent "
-                        "(Chromium/Chrome) or an image asset",
+                        "Required custom_html overlay layer requires cdp_transparent "
+                        "(Chromium/Chrome)",
                         code="video_plate_invalid",
                     )
                 return full_hud_mode
@@ -5537,33 +6176,42 @@ class ModularPipelineRunner:
 
         if not ctx.opts.dry_run and ctx.opts.execute_render:
 
-            req_render_fn = (
-                "execute_video_plate_render" if has_video_plate_spec else "execute_render_bundle"
+            required_render_fns: tuple[str, ...] = (
+                ("execute_render_bundle", "execute_video_plate_render")
+                if is_hybrid_spec
+                else (
+                    ("execute_video_plate_render",)
+                    if has_video_plate_spec
+                    else ("execute_render_bundle",)
+                )
             )
             render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
-            if not callable(getattr(render_plugin, req_render_fn, None)):
-                await self._checkpoint_stage(
-                    ctx,
-                    "render_preflight",
-                    JobStage.FAILED,
-                    "render_preflight_rejected",
-                    {
-                        "reason": "live_render_unavailable",
-                        "render_plugin": render_plugin.manifest.id,
-                    },
-                )
-                raise PipelineExecutionError(
-                    f"Active render plugin '{render_plugin.manifest.id}' does not expose "
-                    f"live {req_render_fn}()",
-                    status_code=400,
-                    code="live_render_unavailable",
-                )
+            for req_render_fn in required_render_fns:
+                if not callable(getattr(render_plugin, req_render_fn, None)):
+                    await self._checkpoint_stage(
+                        ctx,
+                        "render_preflight",
+                        JobStage.FAILED,
+                        "render_preflight_rejected",
+                        {
+                            "reason": "live_render_unavailable",
+                            "render_plugin": render_plugin.manifest.id,
+                        },
+                    )
+                    raise PipelineExecutionError(
+                        f"Active render plugin '{render_plugin.manifest.id}' does not expose "
+                        f"live {req_render_fn}()",
+                        status_code=400,
+                        code="live_render_unavailable",
+                    )
 
             health_fn = getattr(render_plugin, "healthcheck", None)
             if callable(health_fn):
                 health = await asyncio.to_thread(health_fn)
-                needs_full_cdp = (not has_video_plate_spec) or (
-                    resolved_plate_hud_mode == "cdp_transparent"
+                needs_full_cdp = (
+                    (not has_video_plate_spec)
+                    or is_hybrid_spec
+                    or (resolved_plate_hud_mode == "cdp_transparent")
                 )
                 ready_key = "live_render_ready" if needs_full_cdp else "ffmpeg_available"
                 if isinstance(health, dict) and not bool(
@@ -5608,6 +6256,8 @@ class ModularPipelineRunner:
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
+            config_dir=self.container.settings.resolved_config_dir(),
+            now=campaign_eval_now,
             live_run=not ctx.opts.dry_run,
             enforce_commercial_licenses=not bool(self.container.settings.unrestricted_licenses),
         )
@@ -5658,6 +6308,7 @@ class ModularPipelineRunner:
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
+            now=campaign_eval_now,
         )
         preflight_render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
         preflight_ffmpeg_args: list[str] = await asyncio.to_thread(
@@ -6183,6 +6834,7 @@ class ModularPipelineRunner:
             video_gen_credits_estimated=vg_credits_estimated,
             video_gen_plan_summary=vg_plan_summary,
             allow_legacy_cas_regeneration=allow_legacy_cas_regeneration,
+            campaign_eval_now=campaign_eval_now,
         )
 
     async def _run_tts_phase(
@@ -6257,7 +6909,11 @@ class ModularPipelineRunner:
                 details=gate_details,
             )
 
-        voice_provider = self._resolve_voice_provider(preflight.spec.audio_config.voice_provider)
+        voice_provider = self.container.registry.resolve(
+            PluginKind.VOICE,
+            preferred_id=preflight.spec.audio_config.voice_provider or None,
+            strict=True,
+        )
         default_ext = _sanitize_cas_ext(
             str(preflight.spec.extensions.get("output_format", "flac"))
         )
@@ -6355,6 +7011,615 @@ class ModularPipelineRunner:
             credits_spent=credits_spent,
         )
 
+    def _execute_hybrid_render(
+        self,
+        render_plugin: Any,
+        render_bundle: dict[str, Any],
+        output_video_path: Path,
+        *,
+        render_dir: Path,
+        audio_path: Path | None,
+        assets_root: Path,
+        profile: str,
+        audio_stream_copy: bool,
+    ) -> dict[str, Any]:
+        """Assemble mixed video_plate + 2D CDP Shorts via Pattern A or Pattern B."""
+        from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
+
+        timed_beats = list(render_bundle.get("beats") or [])
+        runs = _partition_hybrid_beat_runs(timed_beats)
+        if not runs:
+            raise RuntimeError("Hybrid render bundle contains no beats")
+
+        raw_rp = render_bundle.get("render_profile")
+        render_profile = (
+            RenderProfileSpec.model_validate(raw_rp)
+            if isinstance(raw_rp, Mapping)
+            else RenderProfileSpec()
+        )
+        pattern = _select_hybrid_assembly_pattern(
+            runs,
+            render_profile=render_profile,
+            render_bundle=render_bundle,
+        )
+
+        canvas = render_bundle.get("canvas") or render_bundle.get("composition_graph") or {}
+        width = int(canvas.get("width") or 1080)
+        height = int(canvas.get("height") or 1920)
+        fps = int(canvas.get("fps") or 30)
+        render_dir.mkdir(parents=True, exist_ok=True)
+        resolved_assets = Path(assets_root).resolve()
+        hybrid_allowed_roots: list[Path] = [
+            render_dir.resolve(),
+            resolved_assets,
+            output_video_path.resolve().parent,
+        ]
+        if audio_path is not None:
+            hybrid_allowed_roots.append(Path(audio_path).resolve().parent)
+
+        with tempfile.TemporaryDirectory(prefix="pc_hybrid_", dir=render_dir) as tmp:
+            hybrid_dir = Path(tmp)
+            captions_disabled = render_profile.caption_mode == "none"
+
+            def _render_cdp_run(
+                run: dict[str, Any],
+                *,
+                suppress_captions: bool,
+                overlap_tail_ms: int = 0,
+                suppress_layer_ids: frozenset[str] | None = None,
+                target_frames: int | None = None,
+                clear_timeline_words: bool = False,
+            ) -> Path:
+                seg_bundle = _build_hybrid_segment_sub_bundle(
+                    render_bundle,
+                    run,
+                    suppress_captions=suppress_captions,
+                    overlap_tail_ms=overlap_tail_ms,
+                    suppress_layer_ids=suppress_layer_ids,
+                    target_frames=target_frames,
+                    clear_timeline_words=clear_timeline_words,
+                )
+                seg_mp4 = hybrid_dir / f"seg_{run['index']:02d}_cdp.mp4"
+                seg_json = hybrid_dir / f"seg_{run['index']:02d}_cdp.bundle.json"
+                _call_with_supported_kwargs(
+                    render_plugin.execute_render_bundle,
+                    seg_bundle,
+                    seg_mp4,
+                    bundle_path=seg_json,
+                    audio_path=None,
+                    assets_root=resolved_assets,
+                    profile=profile,
+                    audio_stream_copy=False,
+                    no_audio=True,
+                )
+                if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
+                    raise RuntimeError(
+                        f"Hybrid CDP segment {run['index']} produced no output MP4"
+                    )
+                return seg_mp4
+
+            def _render_plate_run(
+                run: dict[str, Any],
+                *,
+                target_frames: int | None = None,
+            ) -> Path:
+                seg_bundle = _build_hybrid_segment_sub_bundle(
+                    render_bundle,
+                    run,
+                    suppress_captions=captions_disabled,
+                    target_frames=target_frames,
+                    clear_timeline_words=captions_disabled,
+                )
+                seg_mp4 = hybrid_dir / f"seg_{run['index']:02d}_plate.mp4"
+                seg_json = hybrid_dir / f"seg_{run['index']:02d}_plate.bundle.json"
+                _call_with_supported_kwargs(
+                    render_plugin.execute_video_plate_render,
+                    seg_bundle,
+                    seg_mp4,
+                    bundle_path=seg_json,
+                    audio_path=None,
+                    assets_root=resolved_assets,
+                    profile=profile,
+                    audio_stream_copy=False,
+                    no_audio=True,
+                )
+                if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
+                    raise RuntimeError(
+                        f"Hybrid plate segment {run['index']} produced no output MP4"
+                    )
+                return seg_mp4
+
+            def _render_plate_hud_segment(
+                beat: Mapping[str, Any],
+                *,
+                seg_idx: int,
+                b_start: int,
+                b_end: int,
+                overlap_tail_ms: int,
+                suppress_captions: bool,
+                suppress_layer_ids: frozenset[str],
+                strip_beat_ass_overlays: bool = False,
+                clear_timeline_words: bool = False,
+            ) -> Path:
+                beat_copy = dict(beat)
+                raw_sp = beat_copy.get("scene_props")
+                sp_copy: dict[str, Any] = dict(raw_sp) if isinstance(raw_sp, Mapping) else {}
+                sp_copy["hud_mode"] = "cdp_transparent"
+                # Beat-local hud_png_ref is already collected in global hud_overlays for final
+                # xfade assembly; strip it here so it is composited exactly once in exact z-order.
+                sp_copy.pop("hud_png_ref", None)
+                if strip_beat_ass_overlays:
+                    sp_copy.pop("callout_title", None)
+                    sp_copy.pop("badge", None)
+                beat_copy["scene_props"] = sp_copy
+                single_run: dict[str, Any] = {
+                    "index": seg_idx,
+                    "kind": "video_plate",
+                    "beats": [beat_copy],
+                    "start_ms": b_start,
+                    "end_ms": b_end,
+                    "duration_ms": max(1, b_end - b_start),
+                    "transition_in": "cut",
+                    "transition_ms": 0,
+                }
+                seg_bundle = _build_hybrid_segment_sub_bundle(
+                    render_bundle,
+                    single_run,
+                    suppress_captions=suppress_captions,
+                    overlap_tail_ms=overlap_tail_ms,
+                    suppress_layer_ids=suppress_layer_ids,
+                    clear_timeline_words=clear_timeline_words or suppress_captions,
+                )
+                seg_mp4 = hybrid_dir / f"seg_{seg_idx:02d}_plate_hud.mp4"
+                seg_json = hybrid_dir / f"seg_{seg_idx:02d}_plate_hud.bundle.json"
+                _call_with_supported_kwargs(
+                    render_plugin.execute_video_plate_render,
+                    seg_bundle,
+                    seg_mp4,
+                    bundle_path=seg_json,
+                    audio_path=None,
+                    assets_root=resolved_assets,
+                    profile=profile,
+                    audio_stream_copy=False,
+                    no_audio=True,
+                )
+                if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
+                    raise RuntimeError(
+                        f"Hybrid plate HUD segment {seg_idx} produced no output MP4"
+                    )
+                return seg_mp4
+
+            if pattern == "concat_copy":
+                raw_canvas_tf = canvas.get("total_frames") if isinstance(canvas, Mapping) else None
+                project_total_frames = (
+                    int(raw_canvas_tf)
+                    if isinstance(raw_canvas_tf, int)
+                    and not isinstance(raw_canvas_tf, bool)
+                    and raw_canvas_tf > 0
+                    else None
+                )
+                run_frame_budgets = _allocate_hybrid_run_frames(
+                    runs, fps=fps, total_frames=project_total_frames
+                )
+                seg_paths: list[Path] = []
+                for run, run_frames in zip(runs, run_frame_budgets, strict=True):
+                    if run["kind"] == "video_plate":
+                        seg_paths.append(_render_plate_run(run, target_frames=run_frames))
+                    else:
+                        seg_paths.append(
+                            _render_cdp_run(
+                                run,
+                                suppress_captions=captions_disabled,
+                                target_frames=run_frames,
+                                clear_timeline_words=captions_disabled,
+                            )
+                        )
+
+                concat_fn = getattr(
+                    render_plugin, "assemble_hybrid_segments_concat_copy", None
+                ) or getattr(cdp_mod, "assemble_hybrid_segments_concat_copy", None)
+                if callable(concat_fn):
+                    res = _call_with_supported_kwargs(
+                        concat_fn,
+                        seg_paths,
+                        audio_path,
+                        output_video_path,
+                        audio_stream_copy=audio_stream_copy,
+                        allowed_roots=hybrid_allowed_roots,
+                    )
+                    if not output_video_path.is_file() or output_video_path.stat().st_size <= 0:
+                        raise RuntimeError(
+                            "Hybrid concat-copy assembly produced missing or empty MP4: "
+                            f"{output_video_path}"
+                        )
+                    return {
+                        **(res if isinstance(res, dict) else {}),
+                        "output_mp4": str(output_video_path),
+                        "bytes": output_video_path.stat().st_size,
+                        "hybrid_pattern": "concat_copy",
+                        "segment_count": len(seg_paths),
+                    }
+
+                ffmpeg_bin = shutil.which("ffmpeg")
+                if not ffmpeg_bin:
+                    raise RuntimeError(
+                        "ffmpeg binary is required for hybrid concat-copy assembly"
+                    )
+                manifest_path = hybrid_dir / "hybrid_segments.concat.txt"
+                manifest_path.write_text(format_concat_manifest(seg_paths), encoding="utf-8")
+                cmd = build_hybrid_concat_copy_cmd(
+                    manifest_path,
+                    output_video_path,
+                    audio_path=audio_path,
+                    audio_stream_copy=audio_stream_copy,
+                    ffmpeg_bin=ffmpeg_bin,
+                )
+                proc = subprocess.run(  # noqa: S603
+                    cmd, capture_output=True, text=True, check=False, timeout=300
+                )
+                if (
+                    proc.returncode != 0
+                    or not output_video_path.is_file()
+                    or output_video_path.stat().st_size <= 0
+                ):
+                    err_tail = redact_secrets((proc.stderr or "").strip()[-400:])
+                    raise RuntimeError(
+                        f"Hybrid concat-copy assembly failed (rc={proc.returncode}): {err_tail}"
+                    )
+                return {
+                    "output_mp4": str(output_video_path),
+                    "bytes": output_video_path.stat().st_size,
+                    "hybrid_pattern": "concat_copy",
+                    "segment_count": len(seg_paths),
+                }
+
+            # Pattern B: xfade + global ASS/disclosures/HUD overlays in ONE filter_complex
+            candidate_fonts = resolved_assets / "fonts"
+            eff_fonts_dir: Path | None = candidate_fonts if candidate_fonts.is_dir() else None
+
+            plate_beats = [
+                dict(beat)
+                for beat in timed_beats
+                if str(beat.get("visual_mode") or "").strip() == "video_plate"
+            ]
+            has_video_plate_beats = bool(plate_beats)
+            total_hybrid_dur_ms = max(
+                1,
+                sum(
+                    max(1, int(b.get("end_ms", 0) or 0) - int(b.get("start_ms", 0) or 0))
+                    for b in timed_beats
+                ),
+            )
+            raw_comp_graph = render_bundle.get("composition_graph")
+            raw_comp_layers = (
+                raw_comp_graph.get("layers")
+                if isinstance(raw_comp_graph, Mapping)
+                and raw_comp_graph.get("layers") is not None
+                else render_bundle.get("layers")
+            )
+            normalized_comp_layers = _normalize_hybrid_comp_layers(
+                raw_comp_layers, total_dur_ms=total_hybrid_dur_ms
+            )
+
+            plate_windows = [
+                (
+                    max(0, int(b.get("start_ms", 0) or 0)),
+                    max(1, int(b.get("end_ms", 0) or 0)),
+                )
+                for b in plate_beats
+            ]
+            plate_validation_layers: list[dict[str, Any]] = []
+            for ly in normalized_comp_layers:
+                is_br_ly, _is_req_ly = cdp_mod._inspect_browser_only_overlays([ly])
+                if is_br_ly:
+                    if any(
+                        _layer_overlaps_window(ly, pw_s, pw_e, total_hybrid_dur_ms)
+                        for pw_s, pw_e in plate_windows
+                    ):
+                        plate_validation_layers.append(ly)
+                else:
+                    plate_validation_layers.append(ly)
+
+            validated_plate_segments: list[dict[str, Any]] = []
+            hud_overlays: list[dict[str, Any]] = []
+            plate_hud_mode = "ass_only"
+            if has_video_plate_beats:
+                validated_plate_segments, hud_overlays, plate_hud_mode = (
+                    cdp_mod.validate_video_plate_beats(
+                        plate_beats,
+                        assets_root=resolved_assets,
+                        composition_layers=plate_validation_layers or None,
+                        require_local_hud_runtime=True,
+                    )
+                )
+
+            timeline_obj = render_bundle.get("word_timeline") or render_bundle.get("timeline")
+            has_timeline_words = isinstance(timeline_obj, Mapping) and bool(
+                timeline_obj.get("words")
+            )
+            want_global_ass = bool(
+                has_video_plate_beats
+                or (render_profile.caption_mode == "ass_rtl" and has_timeline_words)
+            )
+            ass_path: Path | None = None
+            scrim_png_path: Path | None = None
+            ass_lifted_ids: set[str] = set()
+            if want_global_ass:
+                ass_bundle: dict[str, Any] = dict(render_bundle)
+                locale_obj = render_bundle.get("locale")
+                if not ass_bundle.get("lang") and isinstance(locale_obj, Mapping):
+                    ass_bundle["lang"] = str(locale_obj.get("lang") or "fa")
+                if isinstance(raw_comp_graph, Mapping):
+                    ass_bundle["composition_graph"] = {
+                        **dict(raw_comp_graph),
+                        "layers": normalized_comp_layers,
+                    }
+                elif normalized_comp_layers:
+                    ass_bundle["layers"] = normalized_comp_layers
+                if render_profile.caption_mode == "none":
+                    ass_bundle["word_timeline"] = {"words": []}
+                    ass_bundle["timeline"] = {"words": []}
+                all_beat_segments = [
+                    {
+                        "duration_ms": max(
+                            1,
+                            int(b.get("end_ms", 0) or 0) - int(b.get("start_ms", 0) or 0),
+                        )
+                    }
+                    for b in timed_beats
+                ]
+                ass_fn = cdp_mod._build_video_plate_ass_file
+                ass_accepts_lifted = _callable_accepts_kwarg(ass_fn, "lifted_layer_ids_out")
+                ass_path = _call_with_supported_kwargs(
+                    ass_fn,
+                    ass_bundle,
+                    all_beat_segments,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    hud_mode="ass_only",
+                    fonts_dir=eff_fonts_dir,
+                    ass_out_path=hybrid_dir / "hybrid_global.ass",
+                    lifted_layer_ids_out=ass_lifted_ids,
+                )
+                if ass_path is not None and not ass_accepts_lifted:
+                    cdp_mod._extract_ass_pill_events(
+                        normalized_comp_layers,
+                        total_dur_ms=total_hybrid_dur_ms,
+                        lang=str(ass_bundle.get("lang") or "fa"),
+                        lifted_ids_out=ass_lifted_ids,
+                    )
+                if ass_path is not None:
+                    raw_theme_pack = render_bundle.get("theme_pack")
+                    raw_theme = (
+                        raw_theme_pack
+                        if isinstance(raw_theme_pack, Mapping)
+                        else render_bundle.get("theme")
+                    )
+                    theme_caps = (
+                        raw_theme.get("captions") if isinstance(raw_theme, Mapping) else None
+                    )
+                    theme_caption_style = (
+                        str(theme_caps.get("style") or "").strip().lower()
+                        if isinstance(theme_caps, Mapping)
+                        else ""
+                    )
+                    if theme_caption_style == "bold_outline":
+                        scrim_fn = getattr(cdp_mod, "ensure_bottom_gradient_scrim_png", None)
+                        if callable(scrim_fn):
+                            scrim_png_path = scrim_fn(width, height, hybrid_dir)
+
+            use_global_ass = ass_path is not None
+            lifted_ids: set[str] = set()
+            if use_global_ass:
+                lifted_ids.add("system_rtl_captions")
+                lifted_ids.update(ass_lifted_ids)
+            for ov in hud_overlays:
+                if isinstance(ov, Mapping):
+                    ov_layer_id = str(ov.get("layer_id") or "")
+                    if ov_layer_id:
+                        lifted_ids.add(ov_layer_id)
+            suppressed_layer_ids = frozenset(lifted_ids)
+
+            planned_segments: list[dict[str, Any]] = []
+            plate_seg_idx = 0
+            for run in runs:
+                if run["kind"] == "cdp":
+                    planned_segments.append(
+                        {
+                            "kind": "cdp",
+                            "run": run,
+                            "base_duration_ms": max(1, int(run["duration_ms"])),
+                            "transition_in": str(run["transition_in"]),
+                            "transition_ms": max(0, int(run["transition_ms"])),
+                        }
+                    )
+                else:
+                    for b_idx, beat in enumerate(run["beats"]):
+                        validated_seg = validated_plate_segments[plate_seg_idx]
+                        plate_seg_idx += 1
+                        b_start = max(0, int(beat.get("start_ms", 0) or 0))
+                        b_end = max(b_start + 1, int(beat.get("end_ms", b_start + 1) or 0))
+                        b_dur = max(1, b_end - b_start)
+                        b_tr_in = (
+                            run["transition_in"]
+                            if b_idx == 0
+                            else str(beat.get("transition_in") or "cut")
+                        )
+                        b_tr_ms = (
+                            int(run["transition_ms"])
+                            if b_idx == 0
+                            else int(beat.get("transition_ms", 0) or 0)
+                        )
+                        beat_browser_layers = [
+                            ly
+                            for ly in normalized_comp_layers
+                            if cdp_mod._inspect_browser_only_overlays([ly])[0]
+                            and _layer_overlaps_window(ly, b_start, b_end, total_hybrid_dur_ms)
+                        ]
+                        beat_has_req_html = any(
+                            cdp_mod._inspect_browser_only_overlays([ly])[1]
+                            for ly in beat_browser_layers
+                        )
+                        raw_sp = beat.get("scene_props")
+                        beat_hud_req = (
+                            str(raw_sp.get("hud_mode") or "").strip().lower()
+                            if isinstance(raw_sp, Mapping)
+                            else ""
+                        )
+                        needs_cdp_hud = bool(
+                            beat_browser_layers
+                            and (
+                                plate_hud_mode == "cdp_transparent"
+                                or beat_has_req_html
+                                or beat_hud_req == "cdp_transparent"
+                            )
+                        )
+                        planned_segments.append(
+                            {
+                                "kind": "video_plate",
+                                "beat": beat,
+                                "b_start": b_start,
+                                "b_end": b_end,
+                                "needs_cdp_hud": needs_cdp_hud,
+                                "validated_seg": validated_seg,
+                                "base_duration_ms": b_dur,
+                                "transition_in": str(b_tr_in),
+                                "transition_ms": max(0, b_tr_ms),
+                            }
+                        )
+
+            overlap_tails_ms, eff_transitions = _compute_hybrid_xfade_overlaps(
+                planned_segments, fps=fps
+            )
+            segment_specs: list[dict[str, Any]] = []
+            for seg_idx, plan in enumerate(planned_segments):
+                tail_ms = overlap_tails_ms[seg_idx]
+                eff_dur_ms = int(plan["base_duration_ms"]) + tail_ms
+                tr_name, tr_ms = eff_transitions[seg_idx]
+                if plan["kind"] == "cdp":
+                    cdp_mp4 = _render_cdp_run(
+                        plan["run"],
+                        suppress_captions=(captions_disabled or use_global_ass),
+                        overlap_tail_ms=tail_ms,
+                        suppress_layer_ids=suppressed_layer_ids,
+                        clear_timeline_words=captions_disabled,
+                    )
+                    segment_specs.append(
+                        {
+                            "path": str(cdp_mp4),
+                            "duration_ms": eff_dur_ms,
+                            "loop": False,
+                            "transition": tr_name,
+                            "transition_duration_ms": tr_ms,
+                        }
+                    )
+                elif plan.get("needs_cdp_hud"):
+                    plate_hud_mp4 = _render_plate_hud_segment(
+                        plan["beat"],
+                        seg_idx=seg_idx,
+                        b_start=int(plan["b_start"]),
+                        b_end=int(plan["b_end"]),
+                        overlap_tail_ms=tail_ms,
+                        suppress_captions=(captions_disabled or use_global_ass),
+                        suppress_layer_ids=suppressed_layer_ids,
+                        strip_beat_ass_overlays=use_global_ass,
+                        clear_timeline_words=(captions_disabled or use_global_ass),
+                    )
+                    segment_specs.append(
+                        {
+                            "path": str(plate_hud_mp4),
+                            "duration_ms": eff_dur_ms,
+                            "in_ms": 0,
+                            "loop": False,
+                            "transition": tr_name,
+                            "transition_duration_ms": tr_ms,
+                        }
+                    )
+                else:
+                    validated_seg = plan["validated_seg"]
+                    seg_entry: dict[str, Any] = {
+                        "path": str(validated_seg["path"]),
+                        "duration_ms": eff_dur_ms,
+                        "in_ms": int(validated_seg.get("in_ms", 0) or 0),
+                        "loop": bool(validated_seg.get("loop", True)),
+                        "transition": tr_name,
+                        "transition_duration_ms": tr_ms,
+                    }
+                    if validated_seg.get("out_ms") is not None:
+                        seg_entry["out_ms"] = int(validated_seg["out_ms"])
+                    segment_specs.append(seg_entry)
+
+            xfade_fn = getattr(
+                render_plugin, "assemble_hybrid_segments_xfade", None
+            ) or getattr(cdp_mod, "assemble_hybrid_segments_xfade", None)
+            if callable(xfade_fn):
+                res = _call_with_supported_kwargs(
+                    xfade_fn,
+                    segment_specs,
+                    audio_path,
+                    output_video_path,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    audio_stream_copy=audio_stream_copy,
+                    ass_path=ass_path,
+                    fonts_dir=eff_fonts_dir,
+                    scrim_png_path=scrim_png_path,
+                    hud_overlays=hud_overlays or None,
+                    profile=profile,
+                    allowed_roots=hybrid_allowed_roots,
+                )
+                if not output_video_path.is_file() or output_video_path.stat().st_size <= 0:
+                    raise RuntimeError(
+                        "Hybrid xfade assembly produced missing or empty MP4: "
+                        f"{output_video_path}"
+                    )
+                return {
+                    **(res if isinstance(res, dict) else {}),
+                    "output_mp4": str(output_video_path),
+                    "bytes": output_video_path.stat().st_size,
+                    "hybrid_pattern": "xfade",
+                    "segment_count": len(segment_specs),
+                }
+
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if not ffmpeg_bin:
+                raise RuntimeError("ffmpeg binary is required for hybrid xfade assembly")
+            cmd = build_hybrid_xfade_cmd(
+                segment_specs,
+                output_video_path,
+                width=width,
+                height=height,
+                fps=fps,
+                audio_path=audio_path,
+                audio_stream_copy=audio_stream_copy,
+                ass_path=ass_path,
+                fonts_dir=eff_fonts_dir,
+                scrim_png_path=scrim_png_path,
+                hud_overlays=hud_overlays or None,
+                profile=profile,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            proc = subprocess.run(  # noqa: S603
+                cmd, capture_output=True, text=True, check=False, timeout=600
+            )
+            if (
+                proc.returncode != 0
+                or not output_video_path.is_file()
+                or output_video_path.stat().st_size <= 0
+            ):
+                err_tail = redact_secrets((proc.stderr or "").strip()[-400:])
+                raise RuntimeError(
+                    f"Hybrid xfade assembly failed (rc={proc.returncode}): {err_tail}"
+                )
+            return {
+                "output_mp4": str(output_video_path),
+                "bytes": output_video_path.stat().st_size,
+                "hybrid_pattern": "xfade",
+                "segment_count": len(segment_specs),
+            }
+
     async def _run_compose_render_qa_export_phase(
         self,
         ctx: _RunContext,
@@ -6402,6 +7667,7 @@ class ModularPipelineRunner:
             brand_kit=preflight.brand_kit,
             ad_campaign=preflight.ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
+            now=preflight.campaign_eval_now,
         )
         await self._emit_hook(
             HookEvent.AFTER_COMPOSE_LAYERS,
@@ -6931,6 +8197,7 @@ class ModularPipelineRunner:
             effective_spec,
             composition_graph,
             enforce_commercial_licenses=enforce_commercial_licenses,
+            config_dir=self.container.settings.resolved_config_dir(),
         )
         if (
             not enforce_commercial_licenses
@@ -6972,10 +8239,16 @@ class ModularPipelineRunner:
         media_qa_unverified = False
         media_qa_verified = False
 
-        has_video_plate_eff = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
+        has_plate_eff = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
+        has_cdp_eff = any(b.visual_mode != "video_plate" for b in effective_spec.beats)
+        render_backend = (
+            "hybrid"
+            if (has_plate_eff and has_cdp_eff)
+            else ("video_plate" if has_plate_eff else "cdp_pipe")
+        )
         render_bundle: dict[str, Any] = {
             **bundle_base,
-            "render_backend": "video_plate" if has_video_plate_eff else "cdp_pipe",
+            "render_backend": render_backend,
             "audio_blocks": tts_state.block_artifacts,
             "audio_master_filtergraph": audio_filtergraph,
             "audio_duck_windows": composition_graph.audio_duck_windows,
@@ -7029,18 +8302,25 @@ class ModularPipelineRunner:
         master_audio_meta: dict[str, Any] = {}
         if not ctx.opts.dry_run and ctx.opts.execute_render and qa_passed:
             await asyncio.to_thread(ctx.render_dir.mkdir, parents=True, exist_ok=True)
-            has_video_plate = any(b.visual_mode == "video_plate" for b in effective_spec.beats)
-            exec_fn_name = (
-                "execute_video_plate_render" if has_video_plate else "execute_render_bundle"
-            )
-            exec_render_fn = getattr(render_plugin, exec_fn_name, None)
-            if not callable(exec_render_fn):
-                raise PipelineExecutionError(
-                    f"Active render plugin '{render_plugin.manifest.id}' does not expose "
-                    f"live {exec_fn_name}()",
-                    status_code=400,
-                    code="live_render_unavailable",
+            is_hybrid_render = render_backend == "hybrid"
+            req_exec_fns: tuple[str, ...] = (
+                ("execute_render_bundle", "execute_video_plate_render")
+                if is_hybrid_render
+                else (
+                    ("execute_video_plate_render",)
+                    if render_backend == "video_plate"
+                    else ("execute_render_bundle",)
                 )
+            )
+            for fn_name in req_exec_fns:
+                if not callable(getattr(render_plugin, fn_name, None)):
+                    raise PipelineExecutionError(
+                        f"Active render plugin '{render_plugin.manifest.id}' does not expose "
+                        f"live {fn_name}()",
+                        status_code=400,
+                        code="live_render_unavailable",
+                    )
+            exec_render_fn = getattr(render_plugin, req_exec_fns[0])
 
             effective_audio_path: Path | None = None
             audio_copy_verified = False
@@ -7052,18 +8332,21 @@ class ModularPipelineRunner:
                 dry_run=ctx.opts.dry_run, operation="render_execute"
             ):
                 try:
-                    effective_audio_path, audio_copy_verified = await asyncio.to_thread(
-                        _master_live_audio_for_render,
-                        effective_spec,
-                        tts_state.block_artifacts,
-                        audio_master_plugin,
-                        composition_graph.audio_duck_windows,
-                        ctx.render_dir,
-                        master_audio_path,
-                        min_duration_s=total_frames / float(composition_graph.fps),
-                        assets_root=self.container.settings.resolved_assets_dir(),
-                        timed_beats=render_bundle.get("beats"),
-                        master_meta=master_audio_meta,
+                    effective_audio_path, audio_copy_verified = (
+                        await _run_in_thread_held_until_settled(
+                            _master_live_audio_for_render,
+                            effective_spec,
+                            tts_state.block_artifacts,
+                            audio_master_plugin,
+                            composition_graph.audio_duck_windows,
+                            ctx.render_dir,
+                            master_audio_path,
+                            min_duration_s=total_frames / float(composition_graph.fps),
+                            assets_root=self.container.settings.resolved_assets_dir(),
+                            timed_beats=render_bundle.get("beats"),
+                            master_meta=master_audio_meta,
+                            governor=self.container.governor,
+                        )
                     )
                 except Exception as exc:
                     master_err = exc
@@ -7072,17 +8355,30 @@ class ModularPipelineRunner:
                         str(effective_audio_path) if effective_audio_path is not None else None
                     )
                     try:
-                        live_render_result = await asyncio.to_thread(
-                            _call_with_supported_kwargs,
-                            exec_render_fn,
-                            render_bundle,
-                            output_video_path,
-                            bundle_path=ctx.render_dir / "render_bundle.json",
-                            audio_path=effective_audio_path,
-                            assets_root=self.container.settings.resolved_assets_dir(),
-                            profile=self.container.settings.runtime_profile,
-                            audio_stream_copy=audio_copy_verified,
-                        )
+                        if is_hybrid_render:
+                            live_render_result = await _run_in_thread_held_until_settled(
+                                self._execute_hybrid_render,
+                                render_plugin,
+                                render_bundle,
+                                output_video_path,
+                                render_dir=ctx.render_dir,
+                                audio_path=effective_audio_path,
+                                assets_root=self.container.settings.resolved_assets_dir(),
+                                profile=self.container.settings.runtime_profile,
+                                audio_stream_copy=audio_copy_verified,
+                            )
+                        else:
+                            live_render_result = await _run_in_thread_held_until_settled(
+                                _call_with_supported_kwargs,
+                                exec_render_fn,
+                                render_bundle,
+                                output_video_path,
+                                bundle_path=ctx.render_dir / "render_bundle.json",
+                                audio_path=effective_audio_path,
+                                assets_root=self.container.settings.resolved_assets_dir(),
+                                profile=self.container.settings.runtime_profile,
+                                audio_stream_copy=audio_copy_verified,
+                            )
                     except Exception as exc:
                         render_err = exc
 
@@ -7574,8 +8870,113 @@ class ModularPipelineRunner:
                     code="invalid_project_spec",
                 ) from exc
 
+            normalized_live_spec = normalize_project_references(live_spec)
+            live_brand_kit: BrandKitSpec | None = None
+            if normalized_live_spec.project_meta.brand_kit_id is not None:
+                bk_row = self.container.db.get_brand_kit(
+                    normalized_live_spec.project_meta.brand_kit_id
+                )
+                if bk_row is not None:
+                    live_brand_kit = BrandKitSpec.model_validate_json(bk_row["spec_json"])
+            live_ad_campaign: AdCampaignSpec | None = None
+            if normalized_live_spec.project_meta.ad_campaign_id is not None:
+                ad_row = self.container.db.get_ad_campaign(
+                    normalized_live_spec.project_meta.ad_campaign_id
+                )
+                if ad_row is not None:
+                    live_ad_campaign = AdCampaignSpec.model_validate_json(ad_row["spec_json"])
+
             approved_at = now_iso
-            approval_digest = _compute_hero_approval_digest(live_spec)
+            approval_now = datetime.now(UTC)
+            if contact_sheet_path is not None:
+                sheet_meta = _read_contact_sheet_digest_meta(Path(contact_sheet_path))
+                if sheet_meta is not None:
+                    recorded_pid = sheet_meta.get("project_id")
+                    if (
+                        isinstance(recorded_pid, str)
+                        and recorded_pid.strip()
+                        and recorded_pid.strip() != project_id
+                    ):
+                        raise PipelineExecutionError(
+                            f"Contact sheet belongs to project '{recorded_pid}', not "
+                            f"'{project_id}'; generate a fresh hero contact sheet before approval.",
+                            status_code=409,
+                            code="hero_contact_sheet_stale",
+                            details={
+                                "project_id": project_id,
+                                "sheet_project_id": recorded_pid,
+                            },
+                        )
+                    from persiancraft.pipeline.preview_queue import (
+                        compute_live_effective_composition_digest,
+                        compute_project_revision_digest,
+                    )
+
+                    raw_sheet_ar = sheet_meta.get("aspect_ratio")
+                    if raw_sheet_ar is None and isinstance(sheet_meta.get("canvas"), Mapping):
+                        raw_sheet_ar = sheet_meta["canvas"].get("aspect_ratio")
+                    recorded_ar: Literal["9:16", "16:9", "1:1", "4:5"] | None = None
+                    if raw_sheet_ar == "9:16":
+                        recorded_ar = "9:16"
+                    elif raw_sheet_ar == "16:9":
+                        recorded_ar = "16:9"
+                    elif raw_sheet_ar == "1:1":
+                        recorded_ar = "1:1"
+                    elif raw_sheet_ar == "4:5":
+                        recorded_ar = "4:5"
+                    live_comp_digest = compute_live_effective_composition_digest(
+                        self.container,
+                        normalized_live_spec,
+                        brand_kit=live_brand_kit,
+                        ad_campaign=live_ad_campaign,
+                        aspect_ratio=recorded_ar,
+                        now=approval_now,
+                    )
+                    live_spec_digest = compute_project_revision_digest(normalized_live_spec)
+                    raw_recorded_comp = sheet_meta.get(
+                        "effective_composition_digest"
+                    ) or sheet_meta.get("composition_digest")
+                    raw_recorded_spec = sheet_meta.get("project_spec_digest") or sheet_meta.get(
+                        "spec_digest"
+                    )
+                    comp_matches = (
+                        isinstance(raw_recorded_comp, str)
+                        and raw_recorded_comp.strip() == live_comp_digest
+                    )
+                    spec_matches = (
+                        not isinstance(raw_recorded_spec, str)
+                        or not raw_recorded_spec.strip()
+                        or raw_recorded_spec.strip() == live_spec_digest
+                    )
+                    if not (comp_matches and spec_matches):
+                        raise PipelineExecutionError(
+                            "Hero contact sheet is stale for the current project, brand kit, "
+                            "ad campaign schedule, or render configuration; generate a fresh "
+                            "hero contact sheet before approval.",
+                            status_code=409,
+                            code="hero_contact_sheet_stale",
+                            details={
+                                "project_id": project_id,
+                                "expected_composition_digest": live_comp_digest,
+                                "sheet_composition_digest": (
+                                    raw_recorded_comp.strip()
+                                    if isinstance(raw_recorded_comp, str)
+                                    else None
+                                ),
+                            },
+                        )
+
+            approval_safe_area = resolve_safe_area_rect(
+                resolve_effective_spec(normalized_live_spec, live_brand_kit),
+                safe_zones_path=self.container.safe_zones_path(),
+            )
+            approval_digest = _compute_hero_approval_digest(
+                normalized_live_spec,
+                brand_kit=live_brand_kit,
+                ad_campaign=live_ad_campaign,
+                safe_area=approval_safe_area,
+                now=approval_now,
+            )
             updated_extensions = dict(live_spec.extensions)
             updated_extensions["hero_approved"] = True
             updated_extensions["hero_approved_at"] = approved_at
@@ -7590,14 +8991,14 @@ class ModularPipelineRunner:
             try:
                 raw_payload = json.loads(live_row["spec_json"])
             except json.JSONDecodeError:
-                raw_payload = live_spec.model_dump(mode="json")
+                raw_payload = None
             if isinstance(raw_payload, dict):
                 raw_payload["extensions"] = updated_extensions
                 updated_spec = validate_stored_project_dict(raw_payload)
                 serialized_spec_json = json.dumps(raw_payload, ensure_ascii=False)
             else:
                 updated_spec = live_spec.model_copy(update={"extensions": updated_extensions})
-                serialized_spec_json = updated_spec.model_dump_json()
+                serialized_spec_json = serialize_project_spec_json(updated_spec)
 
             return (
                 updated_spec.project_meta.title,
@@ -7675,22 +9076,57 @@ class ModularPipelineRunner:
         output_path: Path | None = None,
         frame_format: str = "jpeg",
         jpeg_quality: int = 85,
-        queue_if_split: bool = False,
         preview_dispatcher: Callable[..., Any] | None = None,
         timeout_seconds: float = 90.0,
+        expected_spec_digest: str | None = None,
+        expected_legacy_spec_digest: str | None = None,
     ) -> dict[str, Any]:
         """Render or dispatch zero-credit preview frames / contact sheet without invoking TTS."""
-        _ = queue_if_split  # Deprecated; split mode requires an active preview_dispatcher.
-        spec, brand_kit, ad_campaign = await asyncio.to_thread(
-            self._load_project_context, project_id
+        raw_spec, brand_kit, ad_campaign = await asyncio.to_thread(
+            self._load_raw_project_context, project_id
         )
+        from persiancraft.pipeline.preview_queue import (
+            compute_effective_composition_digest,
+            compute_legacy_project_revision_digest,
+            compute_project_revision_digest,
+        )
+
+        project_spec_digest = compute_project_revision_digest(raw_spec)
+        if expected_spec_digest is not None and project_spec_digest != expected_spec_digest:
+            raise PipelineExecutionError(
+                f"Project '{project_id}' spec revision changed before preview render executed.",
+                status_code=409,
+                code="preview_project_revision_mismatch",
+                details={
+                    "project_id": project_id,
+                    "expected_spec_digest": expected_spec_digest,
+                    "actual_spec_digest": project_spec_digest,
+                },
+            )
+        if expected_legacy_spec_digest is not None:
+            actual_legacy_digest = compute_legacy_project_revision_digest(raw_spec)
+            if actual_legacy_digest != expected_legacy_spec_digest:
+                raise PipelineExecutionError(
+                    f"Project '{project_id}' spec revision changed before preview render executed.",
+                    status_code=409,
+                    code="preview_project_revision_mismatch",
+                    details={
+                        "project_id": project_id,
+                        "expected_legacy_spec_digest": expected_legacy_spec_digest,
+                        "actual_legacy_spec_digest": actual_legacy_digest,
+                        "actual_spec_digest": project_spec_digest,
+                    },
+                )
+        spec = resolve_effective_spec(raw_spec, brand_kit)
         effective_spec = _apply_aspect_ratio_override(spec, aspect_ratio)
+        compile_now = datetime.now(UTC)
         composition_graph = await asyncio.to_thread(
             self.container.compositor.compile,
             effective_spec,
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
+            now=compile_now,
         )
         render_plugin: Any = self.container.registry.resolve(PluginKind.RENDER)
         preview_job_id = f"preview_{project_id}_{uuid.uuid4().hex[:8]}"
@@ -7709,8 +9145,19 @@ class ModularPipelineRunner:
             dry_run=True,
             audio_path=None,
         )
+        effective_composition_digest = compute_effective_composition_digest(
+            raw_spec,
+            brand_kit=brand_kit,
+            ad_campaign=ad_campaign,
+            campaign_active=(ad_campaign is not None and ad_campaign.is_active_at(compile_now)),
+            theme_pack=bundle_base.get("theme_pack"),
+            render_profile=bundle_base.get("render_profile"),
+            safe_area=composition_graph.safe_area,
+        )
         bundle_payload: dict[str, Any] = {
             **bundle_base,
+            "project_spec_digest": project_spec_digest,
+            "effective_composition_digest": effective_composition_digest,
             "credits_spent": 0,
             "audio_blocks": [],
             "audio_duck_windows": composition_graph.audio_duck_windows,
@@ -7759,6 +9206,8 @@ class ModularPipelineRunner:
                     jpeg_quality=jpeg_quality,
                     aspect_ratio=effective_spec.project_meta.aspect_ratio,
                     timeout_seconds=timeout_seconds,
+                    expected_spec_digest=project_spec_digest,
+                    expected_composition_digest=effective_composition_digest,
                 )
             except PipelineExecutionError:
                 raise
@@ -7795,6 +9244,19 @@ class ModularPipelineRunner:
                     details={"project_id": project_id, "delegated_to": "persiancraft-render"},
                 )
 
+            dispatched_comp_digest = (
+                str(dispatch_res["effective_composition_digest"]).strip()
+                if isinstance(dispatch_res.get("effective_composition_digest"), str)
+                and str(dispatch_res["effective_composition_digest"]).strip()
+                else effective_composition_digest
+            )
+            dispatched_spec_digest = (
+                str(dispatch_res["project_spec_digest"]).strip()
+                if isinstance(dispatch_res.get("project_spec_digest"), str)
+                and str(dispatch_res["project_spec_digest"]).strip()
+                else project_spec_digest
+            )
+
             resolved_contact_sheet_path: str | None = None
             if contact_sheet is not None:
                 raw_sheet_path = dispatch_res.get("contact_sheet_path") or dispatch_res.get(
@@ -7804,6 +9266,16 @@ class ModularPipelineRunner:
                     resolved_contact_sheet_path = str(raw_sheet_path)
                 else:
                     resolved_contact_sheet_path = images[-1]
+                await asyncio.to_thread(
+                    _write_contact_sheet_digest_meta,
+                    Path(resolved_contact_sheet_path),
+                    project_id=project_id,
+                    aspect_ratio=effective_spec.project_meta.aspect_ratio,
+                    project_spec_digest=dispatched_spec_digest,
+                    effective_composition_digest=dispatched_comp_digest,
+                    generated_at_utc=compile_now.isoformat(),
+                    overwrite=False,
+                )
 
             sheet_label = (
                 f"{contact_sheet[0]}x{contact_sheet[1]}"
@@ -7840,6 +9312,8 @@ class ModularPipelineRunner:
                     "width": effective_spec.project_meta.width,
                     "height": effective_spec.project_meta.height,
                     "bundle_path": str(bundle_path),
+                    "project_spec_digest": dispatched_spec_digest,
+                    "effective_composition_digest": dispatched_comp_digest,
                     "images": images,
                     "contact_sheet_path": resolved_contact_sheet_path,
                     "elapsed_ms": dispatch_res.get("elapsed_ms"),
@@ -7904,6 +9378,17 @@ class ModularPipelineRunner:
                 resolved_contact_sheet_path = raw_sheet_path
             elif images:
                 resolved_contact_sheet_path = images[-1]
+            if resolved_contact_sheet_path is not None:
+                await asyncio.to_thread(
+                    _write_contact_sheet_digest_meta,
+                    Path(resolved_contact_sheet_path),
+                    project_id=project_id,
+                    aspect_ratio=effective_spec.project_meta.aspect_ratio,
+                    project_spec_digest=project_spec_digest,
+                    effective_composition_digest=effective_composition_digest,
+                    generated_at_utc=compile_now.isoformat(),
+                    overwrite=True,
+                )
 
         return redact_value(
             {
@@ -7913,6 +9398,8 @@ class ModularPipelineRunner:
                 "aspect_ratio": effective_spec.project_meta.aspect_ratio,
                 "width": effective_spec.project_meta.width,
                 "height": effective_spec.project_meta.height,
+                "project_spec_digest": project_spec_digest,
+                "effective_composition_digest": effective_composition_digest,
                 "images": images,
                 "contact_sheet_path": resolved_contact_sheet_path,
                 "elapsed_ms": res_dict.get("elapsed_ms"),
@@ -7930,7 +9417,6 @@ class ModularPipelineRunner:
         output_path: Path | None = None,
         frame_format: str = "jpeg",
         jpeg_quality: int = 85,
-        queue_if_split: bool = False,
         preview_dispatcher: Callable[..., Any] | None = None,
         timeout_seconds: float = 90.0,
     ) -> dict[str, Any]:
@@ -7942,7 +9428,6 @@ class ModularPipelineRunner:
             output_path=output_path,
             frame_format=frame_format,
             jpeg_quality=jpeg_quality,
-            queue_if_split=queue_if_split,
             preview_dispatcher=preview_dispatcher,
             timeout_seconds=timeout_seconds,
         )

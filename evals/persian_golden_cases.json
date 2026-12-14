@@ -439,7 +439,7 @@
           "loudnorm=",
           "aresample=48000",
           "alimiter=limit=0.841395",
-          "aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo"
+          "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
         ],
         "bgm_pre_sidechain_norm": "[1:a]aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[bgm_in]",
         "sidechain_token": "[bgm_in][v_sc]sidechaincompress="

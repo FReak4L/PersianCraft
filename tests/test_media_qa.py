@@ -1378,3 +1378,90 @@ assert.equal(noAudio[noAudio.indexOf("-af") + 1], "aresample=async=1:first_pts=0
             timeout=30,
         )
         assert proc.returncode == 0, proc.stderr
+
+
+@requires_ffmpeg
+def test_wave5_single_pass_audio_qa_and_precomputed_sha256_tamper_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Wave 5: single-pass silencedetect->ebur128 + precomputed_sha256 without weakening Gate 4."""
+    from persiancraft.pipeline.media_qa import measure_audio_qa, sha256_file
+
+    video = _make_video(tmp_path / "single_pass.mp4", seconds=2.0, audio_filter="volume=+8dB")
+
+    # 1. Verify run_media_qa invokes ONLY ONE audio FFmpeg command with silencedetect BEFORE ebur128
+    audio_cmds: list[list[str]] = []
+    orig_run = media_qa._run
+
+    def _spy_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "-vn" in cmd and "-af" in cmd:
+            audio_cmds.append(list(cmd))
+        return orig_run(cmd, **kwargs)
+
+    monkeypatch.setattr(media_qa, "_run", _spy_run)
+    receipt = run_media_qa(video, _expect(duration_s=2.0, target_lufs=-14.0))
+    assert receipt["verdict"] == "PASS", receipt["checks"]
+    assert len(audio_cmds) == 1, f"Expected 1 fused audio pass, got {len(audio_cmds)}"
+    af_val = audio_cmds[0][audio_cmds[0].index("-af") + 1]
+    assert "silencedetect=" in af_val and "ebur128=peak=true" in af_val
+    assert af_val.index("silencedetect=") < af_val.index("ebur128=peak=true")
+
+    # Direct measure_audio_qa returns both silence and loudness fields
+    direct_res = measure_audio_qa(video, shutil.which("ffmpeg") or "ffmpeg")
+    assert "silence_longest_s" in direct_res and "lufs_i" in direct_res
+    assert direct_res["true_peak_dbtp"] is not None
+
+    # 2. precomputed_sha256 skips redundant disk hash ONLY in run_media_qa; verify_receipt ALWAYS
+    #    recomputes _sha256_fd over the O_NOFOLLOW descriptor from disk (zero bypass!).
+    expected_sha = sha256_file(video)
+    sha_calls = {"file": 0, "fd": 0}
+    orig_sha_file = media_qa.sha256_file
+    orig_sha_fd = media_qa._sha256_fd
+
+    def _spy_sha_file(p: Path) -> str:
+        sha_calls["file"] += 1
+        return orig_sha_file(p)
+
+    def _spy_sha_fd(fd: int) -> str:
+        sha_calls["fd"] += 1
+        return orig_sha_fd(fd)
+
+    monkeypatch.setattr(media_qa, "sha256_file", _spy_sha_file)
+    monkeypatch.setattr(media_qa, "_sha256_fd", _spy_sha_fd)
+
+    rec_pre = run_media_qa(video, _expect(duration_s=2.0), precomputed_sha256=expected_sha)
+    assert sha_calls["file"] == 0
+    assert rec_pre["artifact"]["sha256"] == expected_sha
+    rpath = write_receipt(rec_pre, tmp_path / "pre_receipt.json")
+
+    # verify_receipt MUST NOT accept precomputed_sha256 at all (B4)
+    with pytest.raises(TypeError):
+        verify_receipt(  # type: ignore[call-arg]
+            rpath, expected_artifact=video, precomputed_sha256=expected_sha
+        )
+
+    # verify_receipt unconditionally re-hashes the O_NOFOLLOW descriptor from disk!
+    ok_valid, probs_valid = verify_receipt(rpath, expected_artifact=video)
+    assert (ok_valid, probs_valid) == (True, [])
+    assert sha_calls["fd"] == 1
+
+    # In-place tamper keeping EXACT same byte size AND restoring original mtime via os.utime()
+    # MUST still be caught unconditionally by verify_receipt!
+    orig_stat = video.stat()
+    raw = bytearray(video.read_bytes())
+    raw[-1] ^= 0xFF
+    video.write_bytes(bytes(raw))
+    os.utime(video, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    tampered_stat = video.stat()
+    assert tampered_stat.st_size == orig_stat.st_size
+    assert tampered_stat.st_mtime_ns == orig_stat.st_mtime_ns
+
+    ok_tamper, probs_tamper = verify_receipt(rpath, expected_artifact=video)
+    assert ok_tamper is False
+    assert any("sha256 mismatch" in p for p in probs_tamper), probs_tamper
+    assert sha_calls["fd"] == 2
+
+    # Invalid precomputed_sha256 rejected fail-closed in run_media_qa
+    with pytest.raises(ValueError, match="precomputed_sha256"):
+        run_media_qa(video, _expect(duration_s=2.0), precomputed_sha256="not-a-hex-digest")
+

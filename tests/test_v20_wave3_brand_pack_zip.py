@@ -901,3 +901,134 @@ def test_brand_pack_svg_xml_prolog_comments_and_ns_prefix(tmp_path: Path) -> Non
     )
     with pytest.raises(BrandPackSecurityError):
         import_brand_pack_zip(evil_zip, tmp_path / "out_comment_xss")
+
+
+def test_export_normalized_theme_dict_preserves_render_profile_and_optional_beat_duration(
+    tmp_path: Path,
+) -> None:
+    """PR #48 Round 1 #6: normalized dict export keeps render_profile & optional beat duration."""
+    norm_cutaway = load_theme_pack("cutaway", config_dir=CONFIG_DIR)
+    assert "default_beat_duration_ms" not in norm_cutaway
+
+    zip_no_dur = tmp_path / "norm_cutaway.zip"
+    export_brand_pack_zip(
+        zip_no_dur,
+        pack_id="norm_cutaway_pack",
+        name="Normalized Cutaway",
+        theme_pack=norm_cutaway,
+    )
+    with zipfile.ZipFile(zip_no_dur, "r") as zf:
+        exported_no_dur = json.loads(zf.read("theme_pack.json").decode("utf-8"))
+    assert exported_no_dur["render_profile"]["caption_mode"] == "ass_rtl"
+    assert exported_no_dur["render_profile"]["parity_check"] is True
+    assert "default_beat_duration_ms" not in exported_no_dur
+    assert exported_no_dur["semantic"]["bg"]["$value"]["colorSpace"] == "srgb"
+    assert exported_no_dur["semantic"]["radius_md"]["$value"]["unit"] == "px"
+
+    norm_with_dur = dict(norm_cutaway, default_beat_duration_ms=1800)
+    zip_with_dur = tmp_path / "norm_cutaway_dur.zip"
+    export_brand_pack_zip(
+        zip_with_dur,
+        pack_id="norm_cutaway_dur_pack",
+        name="Normalized Cutaway With Pacing",
+        theme_pack=norm_with_dur,
+    )
+    with zipfile.ZipFile(zip_with_dur, "r") as zf:
+        exported_with_dur = json.loads(zf.read("theme_pack.json").decode("utf-8"))
+    assert exported_with_dur["default_beat_duration_ms"] == 1800
+    assert exported_with_dur["render_profile"]["caption_mode"] == "ass_rtl"
+    reloaded = validate_theme_pack(exported_with_dur)
+    assert reloaded["default_beat_duration_ms"] == 1800
+    assert reloaded["render_profile"]["parity_check"] is True
+
+
+def test_pr48_r2_brand_pack_zip_preserves_prop_scene_routes_priority_order(
+    tmp_path: Path,
+) -> None:
+    """PR #48 Round 2: ZIP export+import preserves prop_scene_routes evaluation priority order."""
+    from persiancraft.core.capsules import GenreCapsuleV1
+    from persiancraft.core.themes import RenderProfileSpec
+
+    theme = _minimal_valid_theme_v1()
+    theme["id"] = "priority_routes_theme"
+    # 'split_compare' precedes 'kinetic_typo' alphabetically AFTER 'kinetic_typo' ->
+    # sort_keys=True would flip priority and make kinetic_typo win on 'headline'!
+    theme["render_profile"] = {
+        "default_visual_mode": "vector_motion",
+        "default_scene_type": "kinetic_typo",
+        "prop_scene_routes": {
+            "split_compare": ["headline", "slot_a"],
+            "kinetic_typo": ["headline"],
+        },
+        "caption_mode": "dom_rtl",
+        "parity_check": False,
+        "character_continuity": False,
+        "default_overlay_ids": ["system_rtl_captions"],
+    }
+    capsule = GenreCapsuleV1(
+        id="priority_routes_cap",
+        name="Priority Routes Capsule",
+        description="Tests prop_scene_routes insertion order preservation in ZIP roundtrip.",
+        default_style_pack_id="priority_routes_theme",
+        default_tone_id="conversational_tehrani",
+        default_scene_type="kinetic_typo",
+        recommended_scene_types=["split_compare", "kinetic_typo"],
+        render_profile=RenderProfileSpec(
+            default_visual_mode="vector_motion",
+            default_scene_type="kinetic_typo",
+            prop_scene_routes={
+                "split_compare": ["headline"],
+                "kinetic_typo": ["headline"],
+            },
+        ),
+    )
+
+    out_zip = tmp_path / "priority_routes.zip"
+    exp = export_brand_pack_zip(
+        out_zip,
+        pack_id="priority_routes_pack",
+        name="Priority Routes Pack",
+        theme_pack=theme,
+        genre_capsule=capsule,
+    )
+    assert exp["ok"] is True
+
+    # Non-route keys stay deterministically sorted while prop_scene_routes preserves priority
+    with zipfile.ZipFile(out_zip, "r") as zf:
+        raw_theme_json = json.loads(zf.read("theme_pack.json").decode("utf-8"))
+        raw_cap_json = json.loads(zf.read("genre_capsule.json").decode("utf-8"))
+    assert list(raw_theme_json.keys()) == sorted(raw_theme_json.keys())
+    assert list(raw_theme_json["render_profile"]["prop_scene_routes"].keys()) == [
+        "split_compare",
+        "kinetic_typo",
+    ]
+    assert list(raw_cap_json["render_profile"]["prop_scene_routes"].keys()) == [
+        "split_compare",
+        "kinetic_typo",
+    ]
+
+    # Full import + validation + route resolution keeps split_compare winning on 'headline'
+    installed_dir = tmp_path / "installed_priority"
+    imp = import_brand_pack_zip(out_zip, installed_dir)
+    assert imp["ok"] is True
+    pack_dir = Path(imp["pack_dir"])
+    imported_theme = validate_theme_pack(
+        json.loads((pack_dir / "theme_pack.json").read_text(encoding="utf-8"))
+    )
+    imported_rp = RenderProfileSpec.model_validate(imported_theme["render_profile"])
+    assert list(imported_rp.prop_scene_routes.keys()) == ["split_compare", "kinetic_typo"]
+    assert imported_rp.resolve_scene_for_props({"headline": "تیتر مقایسه"}) == "split_compare"
+
+    imported_cap = GenreCapsuleV1.model_validate(
+        json.loads((pack_dir / "genre_capsule.json").read_text(encoding="utf-8"))
+    )
+    assert list(imported_cap.render_profile.prop_scene_routes.keys()) == [
+        "split_compare",
+        "kinetic_typo",
+    ]
+    assert (
+        imported_cap.render_profile.resolve_scene_for_props({"headline": "تیتر مقایسه"})
+        == "split_compare"
+    )
+
+

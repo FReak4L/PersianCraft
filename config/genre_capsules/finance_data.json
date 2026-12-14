@@ -25,6 +25,17 @@
     "actionable_summary"
   ],
   "default_beat_duration_ms": 3200,
+  "render_profile": {
+    "default_visual_mode": "vector_motion",
+    "default_scene_type": "data_kpi_chart",
+    "prop_scene_routes": {
+      "split_compare": ["slot_a", "slot_b", "left", "right"]
+    },
+    "caption_mode": "dom_rtl",
+    "parity_check": false,
+    "character_continuity": false,
+    "default_overlay_ids": ["system_rtl_captions"]
+  },
   "extensions": {
     "target_platforms": ["youtube_16x9", "aparat_16x9"]
   }

@@ -28,6 +28,15 @@
     "reset_loop"
   ],
   "default_beat_duration_ms": 2500,
+  "render_profile": {
+    "default_visual_mode": "vector_motion",
+    "default_scene_type": "kinetic_typo",
+    "prop_scene_routes": {},
+    "caption_mode": "ass_rtl",
+    "parity_check": true,
+    "character_continuity": false,
+    "default_overlay_ids": ["system_rtl_captions"]
+  },
   "extensions": {
     "target_platforms": ["youtube_shorts", "instagram_reels", "tiktok"],
     "archetype_library": {

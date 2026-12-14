@@ -231,20 +231,12 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
     from persiancraft.providers.render.cdp_ffmpeg import (
         VideoPlateRenderError,
         build_video_plate_ffmpeg_args,
-        is_skia_version_supported,
         resolve_hud_mode,
     )
-
-    assert is_skia_version_supported("138.0") is False
-    assert is_skia_version_supported("144.0") is False
-    assert is_skia_version_supported("144.1") is True
-    assert is_skia_version_supported("145.0.2") is True
 
     assert (
         resolve_hud_mode(
             "auto",
-            skia_available=True,
-            skia_version="144.0",
             pictex_available=True,
             chrome_available=True,
         )
@@ -253,35 +245,24 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
     assert (
         resolve_hud_mode(
             "auto",
-            skia_available=True,
-            skia_version="144.1",
-            pictex_available=True,
-            chrome_available=True,
-        )
-        == "skia_pipe"
-    )
-    assert (
-        resolve_hud_mode(
-            "auto",
-            skia_available=False,
             pictex_available=False,
             chrome_available=True,
-            has_hud_overlays=True,
+            has_browser_only_overlays=True,
         )
         == "cdp_transparent"
     )
+    # Zero-Chrome default: text/callout/disclosure layers stay ass_only (no Chrome escalation)
     assert (
         resolve_hud_mode(
             "auto",
-            skia_available=False,
             pictex_available=False,
             chrome_available=True,
-            has_hud_overlays=False,
+            has_browser_only_overlays=False,
         )
         == "ass_only"
     )
     with pytest.raises(VideoPlateRenderError):
-        resolve_hud_mode("skia_pipe", skia_available=True, skia_version="144.0")
+        resolve_hud_mode("skia_pipe")
     with pytest.raises(VideoPlateRenderError):
         resolve_hud_mode("cdp_transparent", chrome_available=False)
 
@@ -294,7 +275,6 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
     for mode, extra in (
         ("ass_only", {}),
         ("pictex_png", {"hud_overlays": [{"path": hud_png, "start_ms": 500, "end_ms": 1800}]}),
-        ("skia_pipe", {"hud_pipe_input": True, "hud_pipe_pix_fmt": "rgba"}),
         ("cdp_transparent", {"hud_pipe_input": True, "hud_pipe_pix_fmt": "png"}),
     ):
         args = build_video_plate_ffmpeg_args(
@@ -314,14 +294,17 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
         assert "-protocol_whitelist" in args, mode
         assert "bt709" in args, mode
         assert "yuv420p" in args, mode
+        assert "-video_track_timescale" in args and "90000" in args, mode
         assert "+faststart" in args, mode
         assert "subtitles=" not in joined, mode
         assert "ass=filename=" in joined and ":shaping=complex" in joined, mode
         assert ":fontsdir=" in joined, mode
         if mode == "pictex_png":
-            assert "overlay=0:0:enable='between(t,0.500,1.800)'" in joined
-        if mode == "skia_pipe":
-            assert "rawvideo" in args and "rgba" in args and "pipe:0" in args
+            assert (
+                "overlay=0:0:format=auto:eof_action=repeat:enable='between(t,0.500,1.800)'"
+                in joined
+            )
+            assert "-loop" not in args
         if mode == "cdp_transparent":
             assert "image2pipe" in args and "png" in args and "pipe:0" in args
 
@@ -332,14 +315,11 @@ def test_video_plate_ffmpeg_args_bt709_no_editlist_and_ass_shaping_complex(
 def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import io
-
     from persiancraft.pipeline.media_qa import MediaExpectations, run_media_qa
     from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
     from persiancraft.providers.render.cdp_ffmpeg import (
         Chrome158CdpFfmpegBackend,
         VideoPlateRenderError,
-        _stream_skia_hud_frames,
         build_video_plate_ffmpeg_args,
         validate_video_plate_beats,
     )
@@ -633,7 +613,7 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
         validate_video_plate_beats(b_past_eof["beats"], assets_root=assets_root)
     assert err_eof.value.code == "video_plate_invalid"
 
-    # Non-image ad_disclosure cannot be silently dropped in ass_only without Chrome
+    # Zero-Chrome video_plate layering: disclosures & watermarks stay libass/PNG (no Chrome!)
     with monkeypatch.context() as mp:
         mp.setattr(cdp_mod, "resolve_chrome_binary", lambda: None)
         for bad_props in (
@@ -650,118 +630,85 @@ def test_execute_video_plate_render_real_ffmpeg_passes_media_qa(
                 )
             assert err_i.value.code == "video_plate_invalid", bad_props
 
-        # Even with hud_png_ref, non-image ad_disclosure cannot fall back to pictex_png
+        # Required ad_disclosure renders via libass BorderStyle=3 pill even WITHOUT Chrome!
         b_auto_ov = json.loads(json.dumps(bundle["beats"]))
         b_auto_ov[0]["scene_props"] = {"video_plate_url": "/assets/plates/shot_01.mp4"}
         b_disc_with_png = json.loads(json.dumps(b_auto_ov))
         b_disc_with_png[0]["scene_props"]["hud_png_ref"] = "hud/callout.png"
-        with pytest.raises(VideoPlateRenderError) as err_disc:
+        _s_disc, ov_disc, mode_disc = validate_video_plate_beats(
+            b_disc_with_png,
+            assets_root=assets_root,
+            composition_layers=[
+                {"id": "ad_disclosure", "layer_type": "ad_disclosure", "enabled": True}
+            ],
+        )
+        assert mode_disc == "pictex_png"
+        assert len(ov_disc) == 1
+
+        # Required custom_html overlay still requires Chrome (cdp_transparent)
+        with pytest.raises(VideoPlateRenderError) as err_html:
             validate_video_plate_beats(
-                b_disc_with_png,
+                b_auto_ov,
                 assets_root=assets_root,
                 composition_layers=[
-                    {"id": "ad_disclosure", "layer_type": "ad_disclosure", "enabled": True}
+                    {
+                        "id": "custom_widget",
+                        "layer_type": "custom_html",
+                        "enabled": True,
+                        "required": True,
+                    }
                 ],
             )
-        assert err_disc.value.code == "video_plate_invalid"
+        assert err_html.value.code == "video_plate_invalid"
 
-    # With Chrome available + non-image overlay, hud_mode="auto" upgrades to cdp_transparent
+    # Even with Chrome available, brand_watermark + hud_png stays Zero-Chrome pictex_png!
     with monkeypatch.context() as mp:
         mp.setattr(cdp_mod, "resolve_chrome_binary", lambda: Path("/usr/bin/true"))
-        _segs, ov_both, upgraded_mode = validate_video_plate_beats(
+        _segs, ov_both, zero_chrome_mode = validate_video_plate_beats(
             b_disc_with_png,
             assets_root=assets_root,
             composition_layers=[
                 {"id": "brand_watermark", "layer_type": "brand_watermark", "enabled": True}
             ],
         )
-        assert upgraded_mode == "cdp_transparent"
+        assert zero_chrome_mode == "pictex_png"
         assert len(ov_both) == 1
 
-    # Mock skia_pipe RGBA streaming writes exact width*height*4*frames bytes
-    class _FakeCanvas:
-        def clear(self, _c: int) -> None:
-            pass
-
-        def drawRect(self, _r: Any, _p: Any) -> None:
-            pass
-
-    class _FakeSurface:
-        def __init__(self, w: int, h: int) -> None:
-            self._len = w * h * 4
-
-        def getCanvas(self) -> _FakeCanvas:
-            return _FakeCanvas()
-
-        def makeImageSnapshot(self) -> Any:
-            return type("_Img", (), {"tobytes": lambda s: b"\x01" * self._len})()
-
-    fake_skia = type(
-        "_Skia",
-        (),
-        {
-            "Surface": _FakeSurface,
-            "Paint": staticmethod(
-                lambda **_kw: type(
-                    "_P",
-                    (),
-                    {"setColor": lambda *_a: None, "setStrokeWidth": lambda *_a: None},
-                )()
-            ),
-            "Rect": type("_R", (), {"MakeXYWH": staticmethod(lambda *a: a)}),
-        },
-    )()
-    sink = io.BytesIO()
-    orig_close = sink.close
-    written_data = {"bytes": b""}
-
-    def _capture_close() -> None:
-        written_data["bytes"] = sink.getvalue()
-        orig_close()
-
-    sink.close = _capture_close  # type: ignore[method-assign]
-    frames_written = _stream_skia_hud_frames(
-        sink,
-        width=8,
-        height=8,
-        fps=30,
-        total_duration_ms=100,
-        beats=bundle["beats"],
-        hud_anchors=[{"x_px": 4, "y_px": 4, "start_ms": 0, "end_ms": 100}],
-        skia_mod=fake_skia,
-    )
-    assert frames_written == 3
-    assert len(written_data["bytes"]) == 3 * 8 * 8 * 4
-
-    # Real-FFmpeg execute_video_plate_render under hud_mode="skia_pipe" (stdin stays open)
-    import sys
-
-    b_skia = json.loads(json.dumps(bundle))
-    b_skia["canvas"]["width"] = 160
-    b_skia["canvas"]["height"] = 240
-    b_skia["canvas"]["fps"] = 10
-    b_skia["canvas"]["total_duration_ms"] = 400
-    b_skia["beats"][0]["end_ms"] = 400
-    b_skia["beats"][0]["target_duration_ms"] = 400
-    b_skia["beats"][0]["scene_props"] = {
-        "video_plate_url": "plates/shot_01.mp4",
-        "hud_mode": "skia_pipe",
-        "highlight_part": "valve",
+    # Real-FFmpeg render with disclosure + watermark emits BorderStyle=3 DisclosurePill in ASS
+    b_zero_chrome = json.loads(json.dumps(bundle))
+    b_zero_chrome["beats"][0]["scene_props"] = {"video_plate_url": "/assets/plates/shot_01.mp4"}
+    b_zero_chrome["composition_graph"] = {
+        "width": 540,
+        "height": 960,
+        "fps": 30,
+        "layers": [
+            {
+                "id": "ad_disclosure",
+                "layer_type": "sponsor_banner",
+                "enabled": True,
+                "text": "محتوای حمایتی",
+                "time_window": {"start_ms": 0, "end_ms": 1500},
+            },
+            {
+                "id": "brand_watermark",
+                "layer_type": "watermark",
+                "enabled": True,
+                "text": "@persiancraft",
+                "time_window": {"start_ms": 0, "end_ms": 1500},
+            },
+        ],
     }
-    b_skia.pop("word_timeline", None)
-    skia_mp4 = tmp_path / "render" / "skia_pipe_out.mp4"
-    with monkeypatch.context() as mp:
-        mp.setitem(sys.modules, "skia", fake_skia)
-        mp.setattr(
-            cdp_mod,
-            "_installed_package_version",
-            lambda pkg: "144.1" if pkg == "skia-python" else None,
-        )
-        res_skia = backend.execute_video_plate_render(
-            b_skia, skia_mp4, audio_path=audio_path, assets_root=assets_root
-        )
-    assert res_skia["hud_mode"] == "skia_pipe"
-    assert skia_mp4.is_file() and skia_mp4.stat().st_size > 0
+    zc_mp4 = tmp_path / "render" / "zero_chrome_disc.mp4"
+    res_zc = backend.execute_video_plate_render(
+        b_zero_chrome, zc_mp4, audio_path=audio_path, assets_root=assets_root, fonts_dir=fonts_dir
+    )
+    assert res_zc["hud_mode"] == "ass_only"
+    assert res_zc["ass_path"] is not None
+    ass_written = Path(res_zc["ass_path"]).read_text(encoding="utf-8")
+    assert "Style: DisclosurePill," in ass_written and ",3,10,0," in ass_written
+    assert "Style: OverlayPill," in ass_written
+    assert "محتوای حمایتی" in ass_written
+    assert zc_mp4.is_file() and zc_mp4.stat().st_size > 0
 
     # Offline worker CLI entrypoint (_main_cli) succeeds without Settings() secrets
     cli_bundle = tmp_path / "cli_bundle.json"
@@ -846,7 +793,6 @@ assert.throws(
     assert "Emulation.setDefaultBackgroundColorOverride" in src
     assert "Page.addScriptToEvaluateOnNewDocument" in src
     assert "__SC_TRANSPARENT_HUD__" in src
-    assert "render_backend" in src and "persiancraft.providers.render.cdp_ffmpeg" in src
     assert "a: 0" in src
 
     stage_html = (REPO_ROOT / "renderer" / "templates" / "stage.html").read_text(encoding="utf-8")
@@ -1136,11 +1082,6 @@ def test_cdp_transparent_filters_system_rtl_captions_when_ass_present(
     out_mp4 = tmp_path / "render" / "final.mp4"
 
     monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(
-        cdp_ffmpeg,
-        "_installed_package_version",
-        lambda name: "144.1" if name == "skia-python" else None,
-    )
     monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: Path("/usr/bin/chrome"))
     monkeypatch.setattr(
         cdp_ffmpeg.Chrome158CdpFfmpegBackend,
@@ -1215,102 +1156,33 @@ def test_cdp_transparent_filters_system_rtl_captions_when_ass_present(
     ]
 
 
-def test_skia_pipe_inline_hud_anchors_default_to_beat_window(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_skia_pipe_placeholder_removed_and_rejected(
+    tmp_path: Path,
 ) -> None:
-    """Inline beat scene_props.hud_anchors inherit beat start_ms/end_ms when missing."""
-    from persiancraft.core.settings import Settings
+    """Placeholder red-rectangle _stream_skia_hud_frames is removed; skia_pipe rejected."""
     from persiancraft.providers.render import cdp_ffmpeg
 
+    assert not hasattr(cdp_ffmpeg, "_stream_skia_hud_frames")
     assets = tmp_path / "assets"
     (assets / "plates").mkdir(parents=True)
     (assets / "plates" / "b1.mp4").write_bytes(b"MP4")
-    out_mp4 = tmp_path / "render" / "skia.mp4"
-
-    monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
-    monkeypatch.setattr(
-        cdp_ffmpeg,
-        "_installed_package_version",
-        lambda name: "144.1" if name == "skia-python" else None,
-    )
-
-    captured_anchors: list[dict[str, Any]] = []
-
-    def _fake_stream(
-        _stdin: Any,
-        *,
-        hud_anchors: list[dict[str, Any]] | None = None,
-        **_kwargs: Any,
-    ) -> int:
-        if hud_anchors:
-            captured_anchors.extend(hud_anchors)
-        return 1
-
-    monkeypatch.setattr(cdp_ffmpeg, "_stream_skia_hud_frames", _fake_stream)
-
-    class _FakeProc:
-        returncode = 0
-        stdin = None
-        stderr = None
-
-        def poll(self) -> int:
-            return 0
-
-        def wait(self, timeout: float | None = None) -> int:
-            return 0
-
-    def _fake_popen(cmd: list[str], **_kwargs: Any) -> _FakeProc:
-        if str(out_mp4) in cmd:
-            out_mp4.parent.mkdir(parents=True, exist_ok=True)
-            out_mp4.write_bytes(b"FAKE_MP4")
-        return _FakeProc()
-
-    monkeypatch.setattr(cdp_ffmpeg.subprocess, "Popen", _fake_popen)
-    monkeypatch.setattr(
-        cdp_ffmpeg.subprocess,
-        "run",
-        lambda *_a, **_kw: subprocess.CompletedProcess([], 0, stdout="2.500\n", stderr=""),
-    )
-
-    client = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
-        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
-    )
-    bundle = {
-        "canvas": {"width": 540, "height": 960, "fps": 30},
-        "beats": [
-            {
-                "id": "b1",
-                "start_ms": 0,
-                "end_ms": 1000,
-                "visual_mode": "video_plate",
-                "scene_props": {
-                    "video_plate_url": "plates/b1.mp4",
-                    "hud_mode": "skia_pipe",
-                    "hud_anchors": [{"x_px": 100, "y_px": 200}],
-                },
+    beats = [
+        {
+            "id": "b1",
+            "start_ms": 0,
+            "end_ms": 1000,
+            "visual_mode": "video_plate",
+            "scene_props": {
+                "video_plate_url": "plates/b1.mp4",
+                "hud_mode": "skia_pipe",
             },
-            {
-                "id": "b2",
-                "start_ms": 1000,
-                "end_ms": 2500,
-                "visual_mode": "video_plate",
-                "scene_props": {
-                    "video_plate_url": "plates/b1.mp4",
-                    "hud_mode": "skia_pipe",
-                    "hud_anchors": [
-                        {"x_px": 300, "y_px": 400},
-                        {"x_px": 350, "y_px": 450, "start_ms": 1200, "end_ms": 1800},
-                    ],
-                },
-            },
-        ],
-    }
-    client.execute_video_plate_render(bundle, out_mp4, assets_root=assets)
-    assert captured_anchors == [
-        {"x_px": 100, "y_px": 200, "start_ms": 0, "end_ms": 1000},
-        {"x_px": 300, "y_px": 400, "start_ms": 1000, "end_ms": 2500},
-        {"x_px": 350, "y_px": 450, "start_ms": 1200, "end_ms": 1800},
+        }
     ]
+    with pytest.raises(cdp_ffmpeg.VideoPlateRenderError, match="Unsupported hud_mode"):
+        cdp_ffmpeg.validate_video_plate_beats(
+            beats,
+            assets_root=assets,
+        )
 
 
 @pytest.mark.asyncio
@@ -1408,3 +1280,604 @@ async def test_align_all_blocks_assigns_per_word_beat_id_across_multibeat_block(
         ]
     finally:
         await container.aclose()
+
+
+def test_pr48_r2_video_plate_render_preserves_caller_bundle_and_excludes_ffmpeg_image_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2: execute_video_plate_render preserves caller bundle inode/mode & strips FFmpeg PNGs."""
+    import stat
+
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    (assets / "hud").mkdir(parents=True)
+    (assets / "plates" / "b1.mp4").write_bytes(b"MP4")
+    (assets / "hud" / "wm.png").write_bytes(
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+        b"\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    out_mp4 = tmp_path / "render" / "final.mp4"
+    caller_bundle = tmp_path / "ipc" / "bundle.json"
+    caller_bundle.parent.mkdir(parents=True)
+
+    bundle = {
+        "render_backend": "video_plate",
+        "canvas": {"width": 540, "height": 960, "fps": 30, "total_duration_ms": 1000},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/b1.mp4",
+                    "hud_mode": "cdp_transparent",
+                },
+            }
+        ],
+        "composition_graph": {
+            "layers": [
+                {"id": "wm_logo", "layer_type": "watermark", "asset_ref": "hud/wm.png"},
+                {
+                    "id": "html_hud",
+                    "layer_type": "custom_html",
+                    "required": True,
+                    "html": "<p>H</p>",
+                },
+            ]
+        },
+    }
+    raw_bytes = json.dumps(bundle).encode("utf-8")
+    caller_bundle.write_bytes(raw_bytes)
+    caller_bundle.chmod(0o444)
+    st_before = caller_bundle.stat()
+
+    seen_hud_bundles: list[dict[str, Any]] = []
+    seen_bundle_args: list[Path] = []
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str]) -> None:
+            self.returncode = 0
+            self.stdout = None
+            self.stderr = None
+            self.stdin = None
+            if "--transparent" in cmd:
+                b_path = Path(cmd[cmd.index("--bundle") + 1])
+                seen_bundle_args.append(b_path)
+                seen_hud_bundles.append(json.loads(b_path.read_text(encoding="utf-8")))
+            else:
+                out_mp4.parent.mkdir(parents=True, exist_ok=True)
+                out_mp4.write_bytes(b"FAKE_MP4_DATA")
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            return 0
+
+        def poll(self) -> int:
+            return 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: Path("/usr/bin/chrome"))
+        mp.setattr(
+            cdp_ffmpeg.Chrome158CdpFfmpegBackend,
+            "_resolve_cdp_pipe_script",
+            staticmethod(lambda: CDP_PIPE_MJS),
+        )
+        mp.setattr(cdp_ffmpeg.subprocess, "Popen", lambda cmd, **_kw: _FakeProc(cmd))
+
+        client = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+            Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+        )
+        res = client.execute_video_plate_render(
+            bundle, out_mp4, bundle_path=caller_bundle, assets_root=assets
+        )
+
+    assert res["bundle_path"] == str(caller_bundle.resolve())
+    assert len(seen_hud_bundles) == 1
+    assert [ly["id"] for ly in seen_hud_bundles[0]["composition_graph"]["layers"]] == ["html_hud"]
+    # Temporary HUD bundle cleaned up; read-only caller bundle untouched!
+    assert seen_bundle_args and all(not p.exists() for p in seen_bundle_args)
+    st_after = caller_bundle.stat()
+    assert st_after.st_ino == st_before.st_ino
+    assert stat.S_IMODE(st_after.st_mode) == 0o444
+    assert caller_bundle.read_bytes() == raw_bytes
+
+
+def test_pr48_r3_assetless_qr_promo_browser_hud_and_contact_sheet_seek_clamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #48 R3/R4 (#6, #9, #10): Assetless qr_promo is explicitly rejected with
+    video_plate_invalid (browser HUD does not encode scannable QR codes) while supplied QR PNG
+    and ASS stay zero-Chrome; contact-sheet seek probes actual frame timestamps."""
+    from persiancraft.core.domain import OverlayLayerType
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    (assets / "hud").mkdir(parents=True)
+    png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+        b"\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    (assets / "plates" / "bg.png").write_bytes(png_1x1)
+    (assets / "hud" / "qr.png").write_bytes(png_1x1)
+
+    qr_assetless = {
+        "id": "qr_ad",
+        "layer_type": OverlayLayerType.QR_PROMO.value,
+        "enabled": True,
+        "props": {"qr_target_url": "https://example.com/promo", "caption": "اسکن کن"},
+        "time_window": {"start_ms": 0, "end_ms": 2000},
+    }
+    qr_with_png = {
+        "id": "qr_png",
+        "layer_type": OverlayLayerType.QR_PROMO.value,
+        "enabled": True,
+        "asset_ref": "hud/qr.png",
+        "props": {"qr_target_url": "https://example.com/promo"},
+        "time_window": {"start_ms": 0, "end_ms": 2000},
+    }
+    sponsor_pill = {
+        "id": "sp_top",
+        "layer_type": OverlayLayerType.SPONSOR_BANNER.value,
+        "enabled": True,
+        "props": {"disclosure_text": "حمایتی"},
+        "time_window": {"start_ms": 0, "end_ms": 2000},
+    }
+
+    # #9a: Assetless qr_promo stays excluded from ASS pills & is NOT treated as valid browser HUD
+    lifted: set[str] = set()
+    discs, badges = cdp_ffmpeg._extract_ass_pill_events(
+        [qr_assetless, sponsor_pill], total_dur_ms=2000, lang="fa", lifted_ids_out=lifted
+    )
+    assert "qr_ad" not in lifted and "sp_top" in lifted
+    assert len(discs) == 1 and len(badges) == 0
+    assert cdp_ffmpeg._is_assetless_qr_promo_layer(qr_assetless) is True
+    assert cdp_ffmpeg._is_assetless_qr_promo_layer(qr_with_png) is False
+    assert cdp_ffmpeg._inspect_browser_only_overlays([qr_assetless]) == (False, False)
+    assert cdp_ffmpeg._inspect_browser_only_overlays([qr_with_png, sponsor_pill]) == (False, False)
+
+    beats = [
+        {
+            "id": "b1",
+            "start_ms": 0,
+            "end_ms": 2000,
+            "visual_mode": "video_plate",
+            "scene_props": {"video_plate_url": "plates/bg.png"},
+        }
+    ]
+    # #9b: Chrome available -> assetless qr_promo is STILL explicitly rejected;
+    #      supplied QR PNG stays fast native pictex_png and sponsor_pill stays ass_only.
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: Path("/usr/bin/chrome"))
+        with pytest.raises(cdp_ffmpeg.VideoPlateRenderError) as err_with_chrome:
+            cdp_ffmpeg.validate_video_plate_beats(
+                beats, assets_root=assets, composition_layers=[qr_assetless]
+            )
+        assert err_with_chrome.value.code == "video_plate_invalid"
+        _s2, _o2, png_mode = cdp_ffmpeg.validate_video_plate_beats(
+            beats, assets_root=assets, composition_layers=[qr_with_png, sponsor_pill]
+        )
+        assert png_mode == "pictex_png"
+        _s3, _o3, ass_mode = cdp_ffmpeg.validate_video_plate_beats(
+            beats, assets_root=assets, composition_layers=[sponsor_pill]
+        )
+        assert ass_mode == "ass_only"
+
+    # #9c: Chrome unavailable -> assetless qr_promo still rejects with video_plate_invalid;
+    #      supplied QR PNG still succeeds on fast native pictex_png path.
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: None)
+        with pytest.raises(cdp_ffmpeg.VideoPlateRenderError) as err_no_chrome:
+            cdp_ffmpeg.validate_video_plate_beats(
+                beats, assets_root=assets, composition_layers=[qr_assetless]
+            )
+        assert err_no_chrome.value.code == "video_plate_invalid"
+        _s4, _o4, png_mode_no_chrome = cdp_ffmpeg.validate_video_plate_beats(
+            beats, assets_root=assets, composition_layers=[qr_with_png]
+        )
+        assert png_mode_no_chrome == "pictex_png"
+
+    # #9d: Contact sheet rejects assetless qr_promo even with Chrome+Node available,
+    #      and renders supplied QR PNG cleanly via zero-Chrome native FFmpeg.
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+    qr_bundle_assetless = {
+        "render_backend": "video_plate",
+        "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2000},
+        "beats": beats,
+        "composition_graph": {
+            "width": 360,
+            "height": 640,
+            "fps": 30,
+            "layers": [qr_assetless],
+        },
+    }
+    qr_bundle_png = {
+        "render_backend": "video_plate",
+        "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2000},
+        "beats": beats,
+        "composition_graph": {
+            "width": 360,
+            "height": 640,
+            "fps": 30,
+            "layers": [qr_with_png],
+        },
+    }
+
+    def _fake_ff_run(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        out_file = Path(cmd[-1])
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+        out_file.write_bytes(b"\xff\xd8\xff\xe0FAKEJPEG")
+        return 0, "", ""
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_ffmpeg.shutil, "which", lambda name: f"/usr/bin/{name}")
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: Path("/usr/bin/chrome"))
+        with pytest.raises(cdp_ffmpeg.VideoPlateRenderError) as err_sheet_qr:
+            backend.execute_video_plate_contact_sheet(
+                qr_bundle_assetless,
+                tmp_path / "qr_assetless.jpg",
+                contact_sheet="2x1",
+                assets_root=assets,
+            )
+        assert err_sheet_qr.value.code == "video_plate_invalid"
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cdp_ffmpeg.shutil,
+            "which",
+            lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+        )
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: None)
+        mp.setattr(cdp_ffmpeg, "_run_ffmpeg_subprocess", _fake_ff_run)
+        qr_sheet_ok = tmp_path / "qr_png_ok.jpg"
+        backend.execute_video_plate_contact_sheet(
+            qr_bundle_png, qr_sheet_ok, contact_sheet="2x1", assets_root=assets
+        )
+        assert qr_sheet_ok.is_file()
+
+    # #10: Contact-sheet tile seek uses verified frame timestamps & NEVER clamps < in_ms
+    (assets / "plates" / "src60.mp4").write_bytes(b"FAKE60")
+    (assets / "plates" / "src30.mp4").write_bytes(b"FAKE30")
+    seen_tile_specs: list[list[dict[str, Any]]] = []
+    real_sheet_args = cdp_ffmpeg.build_direct_seek_contact_sheet_cmd
+
+    def _spy_sheet_args(tile_specs: list[dict[str, Any]], *args: Any, **kwargs: Any) -> list[str]:
+        seen_tile_specs.append([dict(t) for t in tile_specs])
+        return real_sheet_args(tile_specs, *args, **kwargs)
+
+    def _fake_probe_frames(
+        p: Path, *, start_ms: int, end_ms: int | None = None, **_kw: Any
+    ) -> list[int]:
+        if Path(p).name == "src60.mp4":
+            return [t for t in (966, 983) if t >= start_ms and (end_ms is None or t < end_ms)]
+        return [t for t in (933, 966) if t >= start_ms and (end_ms is None or t < end_ms)]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cdp_ffmpeg.shutil,
+            "which",
+            lambda name: f"/usr/bin/{name}" if name in {"ffmpeg", "ffprobe"} else None,
+        )
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: None)
+        mp.setattr(cdp_ffmpeg, "_probe_media_duration_ms", lambda *_a, **_kw: 1000)
+        mp.setattr(
+            cdp_ffmpeg,
+            "_probe_media_video_fps",
+            lambda p, *_a, **_kw: 60.0 if Path(p).name == "src60.mp4" else 30.0,
+        )
+        mp.setattr(cdp_ffmpeg, "_probe_video_frame_timestamps_ms", _fake_probe_frames)
+        mp.setattr(cdp_ffmpeg, "build_direct_seek_contact_sheet_cmd", _spy_sheet_args)
+        mp.setattr(cdp_ffmpeg, "_run_ffmpeg_subprocess", _fake_ff_run)
+
+        # 60fps 1.0s source on 30fps canvas with [970ms, 1000ms] trim -> decodable at ~983ms!
+        bundle_60 = {
+            "render_backend": "video_plate",
+            "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2000},
+            "beats": [
+                {
+                    "id": "b60",
+                    "start_ms": 0,
+                    "end_ms": 2000,
+                    "visual_mode": "video_plate",
+                    "scene_props": {
+                        "video_plate_url": "plates/src60.mp4",
+                        "plate_in_ms": 970,
+                        "plate_out_ms": 1000,
+                        "plate_loop": False,
+                    },
+                }
+            ],
+        }
+        sheet_60 = tmp_path / "sheet_60.jpg"
+        backend.execute_video_plate_contact_sheet(
+            bundle_60, sheet_60, contact_sheet="2x1", assets_root=assets
+        )
+        assert sheet_60.is_file()
+        assert len(seen_tile_specs) == 1
+        for tile in seen_tile_specs[0]:
+            assert 0.970 <= float(tile["local_seek_s"]) <= 1.000
+            assert float(tile["local_seek_s"]) <= 0.983 + 1e-6
+
+        # 30fps 1.0s source with [980ms, 1000ms] trim (last frame at 966ms < 980ms) -> REJECT!
+        bundle_30_bad = {
+            "render_backend": "video_plate",
+            "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2000},
+            "beats": [
+                {
+                    "id": "b30",
+                    "start_ms": 0,
+                    "end_ms": 2000,
+                    "visual_mode": "video_plate",
+                    "scene_props": {
+                        "video_plate_url": "plates/src30.mp4",
+                        "plate_in_ms": 980,
+                        "plate_out_ms": 1000,
+                        "plate_loop": False,
+                    },
+                }
+            ],
+        }
+        with pytest.raises(cdp_ffmpeg.VideoPlateRenderError) as err_unseekable:
+            backend.execute_video_plate_contact_sheet(
+                bundle_30_bad,
+                tmp_path / "sheet_30_bad.jpg",
+                contact_sheet="2x1",
+                assets_root=assets,
+            )
+        assert err_unseekable.value.code == "video_plate_invalid"
+
+
+def test_resolve_chrome_binary_ignores_inaccessible_playwright_cache_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-root users (CI runner / persiancraft-render) must survive PermissionError on /root."""
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    monkeypatch.delenv("PERSIANCRAFT_CHROME_BIN", raising=False)
+    monkeypatch.delenv("CHROME_PATH", raising=False)
+    monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda _name: None)
+    # Empty temporary home ensures home Playwright cache cannot short-circuit before system cache.
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    orig_is_dir = Path.is_dir
+    checked_system_cache: list[str] = []
+
+    def _deny_root_cache(self: Path) -> bool:
+        if str(self) == str(cdp_ffmpeg._PLAYWRIGHT_SYSTEM_CACHE_ROOT):
+            checked_system_cache.append(str(self))
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", _deny_root_cache)
+    res = cdp_ffmpeg.resolve_chrome_binary()
+    assert checked_system_cache == [str(cdp_ffmpeg._PLAYWRIGHT_SYSTEM_CACHE_ROOT)]
+    assert res is None
+
+
+def test_pr48_r5_packet_probe_handles_late_video_stream_start_offset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 #4: MP4 with a 5-second video stream start_time offset still decodes [70, 110) trim."""
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("ffmpeg/ffprobe required")
+
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    plates_dir = assets / "plates"
+    plates_dir.mkdir(parents=True, exist_ok=True)
+    plate_offset = plates_dir / "offset_5s_30fps.mp4"
+    proc = subprocess.run(  # noqa: S603
+        [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1E40AF:s=320x180:r=30:d=1.0",
+            "-output_ts_offset",
+            "5.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(plate_offset),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    probed = cdp_ffmpeg._probe_video_frame_timestamps_ms(
+        plate_offset, start_ms=70, end_ms=110, ffprobe_bin=ffprobe
+    )
+    assert probed is not None and any(70 <= ms < 110 for ms in probed), probed
+
+    monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda *_a, **_kw: None)
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        settings=Settings.model_construct(base_dir=tmp_path, assets_dir=assets)
+    )
+    bundle = {
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "total_duration_ms": 1000,
+        "beats": [
+            {
+                "id": "b_off",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/offset_5s_30fps.mp4",
+                    "plate_in_ms": 70,
+                    "plate_out_ms": 110,
+                    "plate_loop": False,
+                },
+            }
+        ],
+    }
+    sheet = tmp_path / "sheet_offset.jpg"
+    res = backend.execute_video_plate_contact_sheet(
+        bundle, sheet, contact_sheet="2x1", assets_root=assets
+    )
+    assert Path(res["output_path"]) == sheet
+    assert sheet.is_file() and sheet.stat().st_size > 200
+
+
+def test_pr48_r4_contact_sheet_real_ffmpeg_frame_timestamp_trim_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #48 R4 (#7 & #8): Real FFmpeg/FFprobe regression tests for frame-existence trims:
+    1. 31-frame 30fps CFR clip [1000, 1033) -> SUCCEEDS (no false duration-minus-period reject).
+    2. 30fps CFR clip [70, 90) -> REJECTED with video_plate_invalid (no frame inside interval).
+    3. 30fps CFR clip [70, 110) -> SUCCEEDS (decodes verified 100ms frame inside interval).
+    4. 60fps 1.0s clip [970, 1000) -> SUCCEEDS with 0.970 <= seek < 1.000 (983ms frame).
+    5. 30fps 1.0s clip [980, 1000) -> REJECTED with video_plate_invalid (last frame at 966.7ms).
+    """
+    import shutil
+
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffmpeg_bin or not ffprobe_bin:
+        pytest.skip("ffmpeg/ffprobe unavailable")
+
+    assets = tmp_path / "assets"
+    plates_dir = assets / "plates"
+    plates_dir.mkdir(parents=True)
+
+    for fname, fps_val, n_frames in (
+        ("c31_30fps.mp4", 30, 31),
+        ("c30_30fps.mp4", 30, 30),
+        ("c60_60fps.mp4", 60, 60),
+    ):
+        subprocess.run(  # noqa: S603
+            [
+                ffmpeg_bin,
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                f"color=c=steelblue:s=64x64:r={fps_val}",
+                "-frames:v",
+                str(n_frames),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                str(plates_dir / fname),
+            ],
+            check=True,
+        )
+
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+    monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: None)
+
+    seen_seeks: list[list[float]] = []
+    real_build_cmd = cdp_ffmpeg.build_direct_seek_contact_sheet_cmd
+
+    def _spy_build_cmd(tile_specs: list[dict[str, Any]], *args: Any, **kwargs: Any) -> list[str]:
+        seen_seeks.append([float(t["local_seek_s"]) for t in tile_specs])
+        return real_build_cmd(tile_specs, *args, **kwargs)
+
+    monkeypatch.setattr(cdp_ffmpeg, "build_direct_seek_contact_sheet_cmd", _spy_build_cmd)
+
+    def _make_bundle(plate_name: str, in_ms: int, out_ms: int) -> dict[str, Any]:
+        return {
+            "render_backend": "video_plate",
+            "canvas": {"width": 160, "height": 280, "fps": 30, "total_duration_ms": 2000},
+            "beats": [
+                {
+                    "id": "b_trim",
+                    "start_ms": 0,
+                    "end_ms": 2000,
+                    "visual_mode": "video_plate",
+                    "scene_props": {
+                        "video_plate_url": f"plates/{plate_name}",
+                        "plate_in_ms": in_ms,
+                        "plate_out_ms": out_ms,
+                        "plate_loop": False,
+                    },
+                }
+            ],
+        }
+
+    # 1. 31-frame 30fps CFR clip [1000, 1033) -> SUCCEEDS (frame exists at PTS 1000ms)
+    out_31 = tmp_path / "sheet_31f.jpg"
+    backend.execute_video_plate_contact_sheet(
+        _make_bundle("c31_30fps.mp4", 1000, 1033),
+        out_31,
+        contact_sheet="2x1",
+        assets_root=assets,
+    )
+    assert out_31.is_file() and out_31.stat().st_size > 200
+    assert seen_seeks[-1] == pytest.approx([1.000, 1.000], abs=1e-3)
+
+    # 2. 30fps CFR clip [70, 90) -> REJECTED (no frame in [70ms, 90ms))
+    with pytest.raises(cdp_ffmpeg.VideoPlateRenderError) as err_gap:
+        backend.execute_video_plate_contact_sheet(
+            _make_bundle("c30_30fps.mp4", 70, 90),
+            tmp_path / "sheet_gap.jpg",
+            contact_sheet="2x1",
+            assets_root=assets,
+        )
+    assert err_gap.value.code == "video_plate_invalid"
+
+    # 3. 30fps CFR clip [70, 110) -> SUCCEEDS (frame exists at 100ms)
+    out_70_110 = tmp_path / "sheet_70_110.jpg"
+    backend.execute_video_plate_contact_sheet(
+        _make_bundle("c30_30fps.mp4", 70, 110),
+        out_70_110,
+        contact_sheet="2x1",
+        assets_root=assets,
+    )
+    assert out_70_110.is_file() and out_70_110.stat().st_size > 200
+    assert all(0.070 <= s < 0.110 for s in seen_seeks[-1]), seen_seeks[-1]
+    assert seen_seeks[-1] == pytest.approx([0.100, 0.100], abs=1e-3)
+
+    # 4. 60fps 1.0s clip [970, 1000) -> SUCCEEDS with 0.970 <= seek < 1.000 (983ms frame)
+    out_60 = tmp_path / "sheet_60f.jpg"
+    backend.execute_video_plate_contact_sheet(
+        _make_bundle("c60_60fps.mp4", 970, 1000),
+        out_60,
+        contact_sheet="2x1",
+        assets_root=assets,
+    )
+    assert out_60.is_file() and out_60.stat().st_size > 200
+    assert all(0.970 <= s < 1.000 for s in seen_seeks[-1]), seen_seeks[-1]
+    assert seen_seeks[-1] == pytest.approx([0.983, 0.983], abs=1e-3)
+
+    # 5. 30fps 1.0s clip [980, 1000) -> REJECTED (last frame is at 966.7ms < 980ms)
+    with pytest.raises(cdp_ffmpeg.VideoPlateRenderError) as err_tail:
+        backend.execute_video_plate_contact_sheet(
+            _make_bundle("c30_30fps.mp4", 980, 1000),
+            tmp_path / "sheet_tail.jpg",
+            contact_sheet="2x1",
+            assets_root=assets,
+        )
+    assert err_tail.value.code == "video_plate_invalid"
+
+

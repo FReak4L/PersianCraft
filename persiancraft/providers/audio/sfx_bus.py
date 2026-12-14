@@ -40,6 +40,7 @@ __all__ = [
     "clear_sfx_decode_cache",
     "compute_stereo_pan_gains",
     "mix_sfx_bus",
+    "register_sfx_cache_with_governor",
     "write_float32_stereo_wav",
 ]
 
@@ -50,6 +51,19 @@ def clear_sfx_decode_cache() -> None:
     with _SFX_DECODE_CACHE_LOCK:
         _SFX_DECODE_CACHE.clear()
         _SFX_DECODE_CACHE_BYTES = 0
+
+
+def register_sfx_cache_with_governor(
+    governor: Any,
+    *,
+    name: str = "sfx_decode_cache",
+) -> bool:
+    """Register ``clear_sfx_decode_cache`` with a ``ResourceGovernor`` eviction registry."""
+    register_fn = getattr(governor, "register_evictable_cache", None)
+    if callable(register_fn):
+        register_fn(name, clear_sfx_decode_cache)
+        return True
+    return False
 
 
 def compute_stereo_pan_gains(pan: float) -> tuple[float, float]:
@@ -482,12 +496,19 @@ def _accumulate_sfx_cue_numpy(
 
 
 def _finalize_sfx_bus_numpy(np_mod: Any, bus: Any, ceiling: float) -> Any:
-    """Scrub non-finite samples and apply float64-intermediate tanh soft-limiting to float32."""
-    bus = np_mod.nan_to_num(bus, nan=0.0, posinf=0.0, neginf=0.0)
-    wide_dtype = getattr(np_mod, "float64", np_mod.float32)
-    bus_wide = bus.astype(wide_dtype, copy=False)
+    """Scrub non-finite samples and apply in-place float32 tanh soft-limiting (0 extra f64)."""
     inv_ceiling = 1.0 / ceiling
-    limited = (ceiling * np_mod.tanh(bus_wide * inv_ceiling)).astype(np_mod.float32, copy=False)
+    ndarray_cls = getattr(np_mod, "ndarray", None)
+    if ndarray_cls is not None and isinstance(bus, ndarray_cls):
+        np_mod.nan_to_num(bus, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        bus *= np_mod.float32(inv_ceiling)
+        np_mod.tanh(bus, out=bus)
+        bus *= np_mod.float32(ceiling)
+        np_mod.nan_to_num(bus, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        return bus
+    # Lightweight stub NumPy fallback (e.g. unit-test _MiniNdArray without out= ufuncs).
+    cleaned = np_mod.nan_to_num(bus, nan=0.0, posinf=0.0, neginf=0.0)
+    limited = ceiling * np_mod.tanh(cleaned * inv_ceiling)
     return np_mod.nan_to_num(limited, nan=0.0, posinf=0.0, neginf=0.0)
 
 
@@ -555,8 +576,11 @@ def mix_sfx_bus(
     sample_rate: int = 48000,
     fade_ms: float = 3.0,
     limiter_ceiling: float = 0.95,
+    governor: Any | None = None,
 ) -> Path:
     """Mix SFX cues onto a 48 kHz float32 bus with atempo timing, de-click, pan, and limiter."""
+    if governor is not None:
+        register_sfx_cache_with_governor(governor)
     if isinstance(sample_rate, bool) or int(sample_rate) <= 0:
         raise ValueError(f"sample_rate must be positive, got {sample_rate!r}")
     sr = int(sample_rate)

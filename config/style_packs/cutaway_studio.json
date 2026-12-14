@@ -6,30 +6,168 @@
   "family": "technical_cutaway",
   "primitives": {
     "color": {
-      "cream_50": { "$value": "#F5EFE4", "$type": "color" },
-      "cream_100": { "$value": "#EAE1D1", "$type": "color" },
-      "paper_white": { "$value": "#FFFDF8", "$type": "color" },
-      "cream_200": { "$value": "#DDD1BE", "$type": "color" },
-      "ink_950": { "$value": "#141210", "$type": "color" },
-      "ink_600": { "$value": "#4E473E", "$type": "color" },
-      "callout_crimson": { "$value": "#D93829", "$type": "color" },
-      "callout_amber": { "$value": "#E5A93C", "$type": "color" },
-      "white": { "$value": "#FFFFFF", "$type": "color" }
+      "cream_50": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.960784,
+            0.937255,
+            0.894118
+          ],
+          "hex": "#F5EFE4"
+        },
+        "$type": "color"
+      },
+      "cream_100": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.917647,
+            0.882353,
+            0.819608
+          ],
+          "hex": "#EAE1D1"
+        },
+        "$type": "color"
+      },
+      "paper_white": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            1.0,
+            0.992157,
+            0.972549
+          ],
+          "hex": "#FFFDF8"
+        },
+        "$type": "color"
+      },
+      "cream_200": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.866667,
+            0.819608,
+            0.745098
+          ],
+          "hex": "#DDD1BE"
+        },
+        "$type": "color"
+      },
+      "ink_950": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.078431,
+            0.070588,
+            0.062745
+          ],
+          "hex": "#141210"
+        },
+        "$type": "color"
+      },
+      "ink_600": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.305882,
+            0.278431,
+            0.243137
+          ],
+          "hex": "#4E473E"
+        },
+        "$type": "color"
+      },
+      "callout_crimson": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.85098,
+            0.219608,
+            0.160784
+          ],
+          "hex": "#D93829"
+        },
+        "$type": "color"
+      },
+      "callout_amber": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.898039,
+            0.662745,
+            0.235294
+          ],
+          "hex": "#E5A93C"
+        },
+        "$type": "color"
+      },
+      "white": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            1.0,
+            1.0,
+            1.0
+          ],
+          "hex": "#FFFFFF"
+        },
+        "$type": "color"
+      }
     }
   },
   "semantic": {
-    "bg": { "$value": "{primitives.color.cream_50}", "$type": "color" },
-    "bg_end": { "$value": "{primitives.color.cream_100}", "$type": "color" },
-    "surface": { "$value": "{primitives.color.paper_white}", "$type": "color" },
-    "elevated": { "$value": "{primitives.color.cream_200}", "$type": "color" },
-    "primary": { "$value": "{primitives.color.callout_crimson}", "$type": "color" },
-    "accent": { "$value": "{primitives.color.callout_amber}", "$type": "color" },
-    "text_primary": { "$value": "{primitives.color.ink_950}", "$type": "color" },
-    "text_muted": { "$value": "{primitives.color.ink_600}", "$type": "color" },
-    "active_word": { "$value": "{primitives.color.callout_amber}", "$type": "color" },
-    "active_ink": { "$value": "{primitives.color.white}", "$type": "color" },
-    "border": { "$value": "{primitives.color.ink_950}", "$type": "color" },
-    "radius_md": { "$value": 10, "$type": "dimension" }
+    "bg": {
+      "$value": "{primitives.color.cream_50}",
+      "$type": "color"
+    },
+    "bg_end": {
+      "$value": "{primitives.color.cream_100}",
+      "$type": "color"
+    },
+    "surface": {
+      "$value": "{primitives.color.paper_white}",
+      "$type": "color"
+    },
+    "elevated": {
+      "$value": "{primitives.color.cream_200}",
+      "$type": "color"
+    },
+    "primary": {
+      "$value": "{primitives.color.callout_crimson}",
+      "$type": "color"
+    },
+    "accent": {
+      "$value": "{primitives.color.callout_amber}",
+      "$type": "color"
+    },
+    "text_primary": {
+      "$value": "{primitives.color.ink_950}",
+      "$type": "color"
+    },
+    "text_muted": {
+      "$value": "{primitives.color.ink_600}",
+      "$type": "color"
+    },
+    "active_word": {
+      "$value": "{primitives.color.callout_amber}",
+      "$type": "color"
+    },
+    "active_ink": {
+      "$value": "{primitives.color.white}",
+      "$type": "color"
+    },
+    "border": {
+      "$value": "{primitives.color.ink_950}",
+      "$type": "color"
+    },
+    "radius_md": {
+      "$value": {
+        "value": 10,
+        "unit": "px"
+      },
+      "$type": "dimension"
+    }
   },
   "canvas_effects": {
     "grain_opacity": 0.08,
@@ -41,7 +179,12 @@
     "spring_stiffness": 310,
     "spring_damping": 26,
     "duration_ms": 240,
-    "camera_presets": ["static", "cutaway_orbit", "macro_push_in", "exploded_pullback"]
+    "camera_presets": [
+      "static",
+      "cutaway_orbit",
+      "macro_push_in",
+      "exploded_pullback"
+    ]
   },
   "captions": {
     "font_headline": "Lalezar, Vazirmatn, sans-serif",

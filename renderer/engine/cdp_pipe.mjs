@@ -913,6 +913,7 @@ export function buildFfmpegArgs({
   preset = null,
   sourceWidth = null,
   sourceHeight = null,
+  noAudio = false,
 }) {
   if (!outputPath || typeof outputPath !== "string") {
     throw new Error("outputPath is required");
@@ -937,9 +938,11 @@ export function buildFfmpegArgs({
   const effSrcW = sourceWidth ?? width;
   const effSrcH = sourceHeight ?? height;
   const needsResize = effSrcW !== width || effSrcH !== height;
+  const silentMode = Boolean(noAudio);
+  const sarPrefix = silentMode ? "setsar=1," : "";
   const vfFilter = needsResize
-    ? `scale=${width}:${height}:flags=lanczos:out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709`
-    : "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709";
+    ? `scale=${width}:${height}:flags=lanczos:out_color_matrix=bt709:out_range=tv,${sarPrefix}format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709`
+    : `scale=out_color_matrix=bt709:out_range=tv,${sarPrefix}format=yuv420p,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709`;
 
   const args = [
     "-y",
@@ -957,15 +960,17 @@ export function buildFfmpegArgs({
     "pipe:0",
   ];
 
-  if (audioPath) {
-    args.push("-protocol_whitelist", "file,pipe");
-    const demuxer = inferAudioDemuxer(audioPath);
-    if (demuxer) {
-      args.push("-f", demuxer);
+  if (!silentMode) {
+    if (audioPath) {
+      args.push("-protocol_whitelist", "file,pipe");
+      const demuxer = inferAudioDemuxer(audioPath);
+      if (demuxer) {
+        args.push("-f", demuxer);
+      }
+      args.push("-i", String(audioPath));
+    } else {
+      args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
     }
-    args.push("-i", String(audioPath));
-  } else {
-    args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000");
   }
 
   const audioExt = audioPath ? path.extname(String(audioPath)).toLowerCase() : "";
@@ -976,6 +981,8 @@ export function buildFfmpegArgs({
     vfFilter,
     "-c:v",
     "libx264",
+    "-profile:v",
+    "high",
     "-preset",
     effectivePreset,
     "-crf",
@@ -997,6 +1004,11 @@ export function buildFfmpegArgs({
     "-bufsize",
     "8M",
   );
+
+  if (silentMode) {
+    args.push("-an", "-video_track_timescale", "90000", "-movflags", "+faststart", String(outputPath));
+    return args;
+  }
 
   if (copyAudio) {
     args.push("-c:a", "copy");
@@ -1349,10 +1361,10 @@ async function captureStageFrame(
 /**
  * Poll Chrome DevTools `/json/list` until a page WebSocket URL is available.
  * @param {number} debugPort
- * @param {number} [timeoutMs=15000]
+ * @param {number} [timeoutMs=30000]
  * @returns {Promise<string>}
  */
-async function waitForPageWebSocketUrl(debugPort, timeoutMs = 15000) {
+async function waitForPageWebSocketUrl(debugPort, timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   const endpoint = `http://127.0.0.1:${debugPort}/json/list`;
 
@@ -1548,7 +1560,7 @@ export function parseCliArgs(argv) {
   let rawPreset = null;
   let rawPreviewFrames = null;
   let rawContactSheet = null;
-  let rawTimeoutSeconds = null;
+  let noAudio = false;
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -1581,8 +1593,8 @@ export function parseCliArgs(argv) {
       rawPreviewFrames = argv[++i];
     } else if (arg === "--contact-sheet" && i + 1 < argv.length) {
       rawContactSheet = argv[++i];
-    } else if (arg === "--timeout-seconds" && i + 1 < argv.length) {
-      rawTimeoutSeconds = argv[++i];
+    } else if (arg === "--no-audio") {
+      noAudio = true;
     } else {
       throw new Error(`Unknown or incomplete CLI argument: ${arg}`);
     }
@@ -1622,20 +1634,13 @@ export function parseCliArgs(argv) {
   const preset = resolveX264Preset(profile, rawPreset);
   const previewFrames = rawPreviewFrames !== null ? parsePreviewFramesSpec(rawPreviewFrames) : null;
   const contactSheet = rawContactSheet !== null ? parseContactSheetSpec(rawContactSheet) : null;
-  let timeoutSeconds = null;
-  if (rawTimeoutSeconds !== null) {
-    const parsedTimeout = Number(rawTimeoutSeconds);
-    if (!Number.isFinite(parsedTimeout) || parsedTimeout <= 0) {
-      throw new Error(`Invalid --timeout-seconds value: ${rawTimeoutSeconds}`);
-    }
-    timeoutSeconds = parsedTimeout;
-  }
 
   return {
     bundlePath,
     outputPath,
     dryRun,
     transparent,
+    noAudio,
     port,
     profile,
     audioOverride,
@@ -1646,7 +1651,6 @@ export function parseCliArgs(argv) {
     preset,
     previewFrames,
     contactSheet,
-    timeoutSeconds,
   };
 }
 
@@ -1782,123 +1786,25 @@ export async function runCli(argv = process.argv.slice(2)) {
     );
   }
 
-  const isDelegatedVideoPlate =
+  if (
     !cli.transparent &&
+    !cli.dryRun &&
     (mode === "video" || mode === "contact_sheet") &&
-    rawJson?.render_backend === "video_plate";
-
-  if (cli.timeoutSeconds !== null && !isDelegatedVideoPlate) {
+    rawJson?.render_backend === "video_plate"
+  ) {
     throw new Error(
-      "--timeout-seconds is only supported for delegated video_plate video/contact-sheet renders",
+      "video_plate rendering is executed directly in Python (persiancraft.providers.render.cdp_ffmpeg); " +
+        "cdp_pipe.mjs no longer spawns a circular node -> python subprocess",
     );
   }
 
-  if (isDelegatedVideoPlate && !cli.dryRun) {
-    const venvPy = path.resolve(RENDERER_ROOT, "..", ".venv", "bin", "python");
-    const pyBin = process.env.PERSIANCRAFT_PYTHON || (fs.existsSync(venvPy) ? venvPy : "python3");
-    const pyArgs = [
-      "-m",
-      "persiancraft.providers.render.cdp_ffmpeg",
-      "--bundle",
-      absBundlePath,
-      "--output",
-      absOutputPath,
-      "--profile",
-      cli.profile,
-    ];
-    if (mode === "contact_sheet" && cli.contactSheet) {
-      pyArgs.push(
-        "--contact-sheet",
-        `${cli.contactSheet.cols}x${cli.contactSheet.rows}`,
-        "--frame-format",
-        cli.frameFormat,
-      );
-    } else if (absAudioOverride) {
-      pyArgs.push("--audio", absAudioOverride);
-    }
-    if (absAssetsRoot) {
-      pyArgs.push("--assets-root", absAssetsRoot);
-    }
-    if (cli.audioCopyVerified && mode === "video") {
-      pyArgs.push("--audio-copy-verified");
-    }
-    if (cli.preset) {
-      pyArgs.push("--preset", cli.preset);
-    }
-    if (cli.timeoutSeconds !== null) {
-      pyArgs.push("--timeout-seconds", String(cli.timeoutSeconds));
-    }
-    let pyProc = null;
-    let shuttingDown = false;
-    const handleDelegatedSignal = (signalName) => {
-      if (shuttingDown) {
-        return;
-      }
-      shuttingDown = true;
-      terminateChildProcess(pyProc, { processGroup: true, graceMs: 2000 })
-        .catch(() => {})
-        .finally(() => {
-          process.exit(signalName === "SIGINT" ? 130 : 143);
-        });
-    };
-    process.on("SIGTERM", handleDelegatedSignal);
-    process.on("SIGINT", handleDelegatedSignal);
-    try {
-      pyProc = spawn(pyBin, pyArgs, {
-        shell: false,
-        cwd: path.resolve(RENDERER_ROOT, ".."),
-        detached: true,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      if (pyProc.stdout) {
-        pyProc.stdout.on("data", (chunk) => {
-          process.stdout.write(chunk);
-        });
-      }
-      if (pyProc.stderr) {
-        pyProc.stderr.on("data", (chunk) => {
-          process.stderr.write(chunk);
-        });
-      }
-      const { code, signal } = await new Promise((resolve, reject) => {
-        pyProc.once("error", reject);
-        pyProc.once("close", (exitCode, exitSignal) => {
-          resolve({ code: exitCode, signal: exitSignal });
-        });
-      });
-      if (shuttingDown) {
-        await new Promise(() => {});
-      }
-      if (signal) {
-        throw new Error(`python video_plate renderer terminated by signal ${signal}`);
-      }
-      if (code !== 0) {
-        throw new Error(`python video_plate renderer exited with code ${code}`);
-      }
-    } finally {
-      process.off("SIGTERM", handleDelegatedSignal);
-      process.off("SIGINT", handleDelegatedSignal);
-      await terminateChildProcess(pyProc, { processGroup: true, graceMs: 2000 });
-    }
-    return {
-      dry_run: false,
-      diskless: true,
-      mode: mode === "contact_sheet" ? "contact_sheet" : "video_plate",
-      output_path: absOutputPath,
-      ...(mode === "contact_sheet" && cli.contactSheet
-        ? {
-            cols: cli.contactSheet.cols,
-            rows: cli.contactSheet.rows,
-            tile_count: cli.contactSheet.tileCount,
-          }
-        : {}),
-    };
-  }
-
+  const effectiveNoAudio = Boolean(cli.noAudio || rawJson?.no_audio === true);
   const effectiveAudio =
-    absAudioOverride !== null && absAudioOverride !== undefined
-      ? absAudioOverride
-      : validated.audioPath;
+    effectiveNoAudio
+      ? null
+      : absAudioOverride !== null && absAudioOverride !== undefined
+        ? absAudioOverride
+        : validated.audioPath;
 
   const chromeBin = resolveChromeExecutable();
   const effectivePort = cli.port > 0 ? cli.port : 18765;
@@ -1927,6 +1833,7 @@ export async function runCli(argv = process.argv.slice(2)) {
             audioCopyVerified: cli.audioCopyVerified,
             frameFormat: cli.frameFormat,
             preset: cli.preset,
+            noAudio: effectiveNoAudio,
           });
 
   if (cli.dryRun) {

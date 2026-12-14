@@ -37,6 +37,7 @@ from persiancraft.providers.media.adapters import (
 )
 from persiancraft.providers.qa.adapters import check_thumbnail_contrast, wcag_contrast_ratio
 from persiancraft.providers.render.cdp_ffmpeg import Chrome158CdpFfmpegBackend
+from persiancraft.providers.render.ffmpeg_spec import build_chrome_sandbox_flags
 from persiancraft.providers.voice.elevenlabs_rest import (
     ELEVENLABS_MODEL_RATES as VOICE_MODEL_RATES,
 )
@@ -125,7 +126,7 @@ def test_ffmpeg_render_args_60fps_and_30fps_and_no_editlist_zero() -> None:
 
 def test_chrome_sandbox_flags_and_hook_ab_splice_args() -> None:
     backend = Chrome158CdpFfmpegBackend()
-    flags = backend.build_chrome_sandbox_flags(render_port=9123)
+    flags = build_chrome_sandbox_flags(render_port=9123)
     assert "--enable-begin-frame-control" in flags
     assert "--disable-dev-shm-usage" in flags
     assert "--renderer-process-limit=1" in flags
@@ -196,7 +197,10 @@ def test_audio_master_filtergraph_with_bgm_and_ad_ducking() -> None:
     assert "between(t,4.000,9.000)" in bgm_joined
     assert "loudnorm=I=-14:TP=-1.5:LRA=7" in bgm_joined
     assert "aresample=48000" in bgm_joined
-    assert "aformat=sample_fmts=s32:sample_rates=48000:channel_layouts=stereo[out]" in bgm_joined
+    assert "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo[out]" in bgm_joined
+    assert "sample_fmts=s32" not in bgm_joined
+    # Duplicate BGM stem_norm after equalizer removed (only pre-sidechain [bgm_in] normalizes BGM)
+    assert "equalizer=f=3000:t=q:w=1.0:g=-3.0,volume=-14dB[bgm]" in bgm_joined
 
     ff_with_bgm = master.build_master_ffmpeg_args(
         Path("v.wav"), Path("m.m4a"), spec, bgm_path=Path("bgm.wav")

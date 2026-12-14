@@ -825,3 +825,312 @@ def test_product_showcase_capsule_preserves_split_compare_for_comparison_props()
     assert spec.beats[0].scene_type == "split_compare"
     assert spec.beats[1].scene_type == "product_showcase"
     assert spec.beats[2].scene_type == "product_showcase"
+
+
+def test_custom_capsule_declarative_prop_scene_routes_without_hardcoded_id(tmp_path: Path) -> None:
+    """Wave 5: ANY capsule routes props -> scene_type via render_profile.prop_scene_routes."""
+    custom_dir = tmp_path / "capsules"
+    custom_dir.mkdir()
+    custom_capsule = {
+        "id": "custom_hybrid_explainer",
+        "name": "Custom Hybrid Explainer",
+        "description": "Custom capsule verifying declarative prop_scene_routes.",
+        "default_style_pack_id": "blueprint_puppet",
+        "default_tone_id": "conversational_tehrani",
+        "default_scene_type": "kinetic_typo",
+        "recommended_scene_types": ["kinetic_typo", "split_compare", "data_kpi_chart"],
+        "render_profile": {
+            "default_visual_mode": "vector_motion",
+            "default_scene_type": "kinetic_typo",
+            "prop_scene_routes": {
+                "data_kpi_chart": ["kpi_value", "series"],
+                "split_compare": ["before", "after"],
+            },
+            "caption_mode": "dom_rtl",
+            "parity_check": False,
+            "character_continuity": False,
+            "default_overlay_ids": ["system_rtl_captions"],
+        },
+    }
+    (custom_dir / "custom_hybrid_explainer.json").write_text(
+        json.dumps(custom_capsule), encoding="utf-8"
+    )
+    director = MarkdownVideoDirector()
+    md = (
+        "---\n"
+        "id: custom_prop_routes_demo\n"
+        "title: تست مسیر‌یابی اعلانی\n"
+        "capsule: custom_hybrid_explainer\n"
+        "---\n\n"
+        "## Beat b1 [hook]\n"
+        '- scene_props: {"kpi_value": "+۴۲٪", "series": [10, 20, 42]}\n'
+        "- display: رشد سریع شاخص\n\n"
+        "## Beat b2\n"
+        '- scene_props: {"before": "قدیم", "after": "جدید"}\n'
+        "- display: مقایسه قبل و بعد\n\n"
+        "## Beat b3\n"
+        "- display: جمع‌بندی ساده\n"
+    )
+    spec = director.parse_video_md(md, config_dir=custom_dir)
+    assert [b.scene_type for b in spec.beats] == [
+        "data_kpi_chart",
+        "split_compare",
+        "kinetic_typo",
+    ]
+
+
+def test_wave5_r5b_m4_no_capsule_derives_scene_type_from_active_theme_pack() -> None:
+    """Verify m4: capsule=None derives default scene_type from active theme render_profile."""
+    director = MarkdownVideoDirector()
+
+    # 1. Default style_pack_id ('blueprint_puppet') keeps 'blueprint_puppet' via theme profile
+    md_default = (
+        "---\n"
+        "id: no_capsule_default\n"
+        "title: تست پیش‌فرض\n"
+        "lang: fa\n"
+        "---\n\n"
+        "## Beat b1 [hook]\n"
+        "- display: تیتر اول\n"
+    )
+    spec_default = director.parse_video_md(md_default)
+    assert spec_default.project_meta.style_pack_id == "blueprint_puppet"
+    assert spec_default.beats[0].scene_type == "blueprint_puppet"
+
+    # 2. retro_desk theme pack (no capsule) derives 'photo_kenburns'
+    md_retro = (
+        "---\n"
+        "id: no_capsule_retro\n"
+        "title: تست رترو\n"
+        "lang: fa\n"
+        "style_pack_id: retro_desk\n"
+        "---\n\n"
+        "## Beat b1 [hook]\n"
+        "- display: عکس تاریخی\n"
+    )
+    spec_retro = director.parse_video_md(md_retro)
+    assert spec_retro.beats[0].scene_type == "photo_kenburns"
+
+    # 3. cutaway theme pack (no capsule) derives 'kinetic_typo'
+    md_cutaway = (
+        "---\n"
+        "id: no_capsule_cutaway\n"
+        "title: تست کات‌اوی\n"
+        "lang: fa\n"
+        "style_pack_id: cutaway\n"
+        "---\n\n"
+        "## Beat b1 [hook]\n"
+        "- display: تیتر سریع\n"
+    )
+    spec_cutaway = director.parse_video_md(md_cutaway)
+    assert spec_cutaway.beats[0].scene_type == "kinetic_typo"
+
+    # 4. Direct _build_beat_spec without capsule or theme_render_profile falls back to kinetic_typo
+    raw_beat = {
+        "id": "b1",
+        "is_hook": True,
+        "fields": {"display": "fallback check"},
+        "prose": [],
+    }
+    direct_beat = MarkdownVideoDirector._build_beat_spec(raw_beat, idx=0, capsule=None)
+    assert direct_beat.scene_type == "kinetic_typo"
+
+
+def test_pr48_r1_cutaway_explainer_plate_fallback_and_profile_scene_visual_defaults(
+    tmp_path: Path,
+) -> None:
+    """PR #48 Round 1 #1 & #11: cutaway_explainer fallback, theme visual_mode, rp default_scene."""
+    director = MarkdownVideoDirector()
+
+    # 1. cutaway_explainer capsule defaults to vector_motion so plate-less steam-valve beats render
+    cap = load_genre_capsule("cutaway_explainer", CONFIG_DIR)
+    assert cap.render_profile.default_visual_mode == "vector_motion"
+
+    steam_valve_md = (
+        "---\n"
+        "id: steam_valve_cutaway\n"
+        "title: سوپاپ بخار چطور کار می‌کند؟\n"
+        "capsule: cutaway_explainer\n"
+        "aspect_ratio: 9:16\n"
+        "---\n"
+        "## Beat b1 [hook]\n"
+        "- display: این فقط یک قطعه فلزی ساده نیست\n"
+        "- tts: خیلی‌ها فکر می‌کنند این فقط یک قطعه فلزی ساده است.\n\n"
+        "## Beat b2\n"
+        '- scene_props: {"video_plate_url": "plates/valve.mp4"}\n'
+        "- display: فشار دیگ به ۲۵۰ بار می‌رسد\n\n"
+        "## Beat b3\n"
+        "- visual_mode: video_plate\n"
+        "- display: درخواست صریح پلیت بدون منبع حفظ می‌شود\n"
+    )
+    valve_spec = director.parse_video_md(steam_valve_md, config_dir=CONFIG_DIR)
+    assert valve_spec.beats[0].visual_mode == "vector_motion"
+    assert valve_spec.beats[1].visual_mode == "video_plate"
+    # Explicit visual_mode: video_plate without a plate source MUST stay video_plate for preflight!
+    assert valve_spec.beats[2].visual_mode == "video_plate"
+
+    # 2. No capsule + cutaway theme (default_visual_mode='video_plate'):
+    #    falls back to vector_motion without plate source, selects video_plate when source exists
+    md_cutaway_theme = (
+        "---\n"
+        "id: cutaway_theme_visual_modes\n"
+        "title: تست تم کات‌اوی\n"
+        "style_pack_id: cutaway\n"
+        'extensions: {"shot_manifest": {"shots": [{"id": "b3", "duration_s": 2.5}]}}\n'
+        "---\n"
+        "## Beat b1 [hook]\n"
+        "- display: بدون پلیت\n\n"
+        "## Beat b2\n"
+        '- asset_refs: ["plates/shot_02.mp4"]\n'
+        "- display: با ارجاع فایل\n\n"
+        "## Beat b3\n"
+        "- display: با مانیفست تولید ویدیو\n"
+    )
+    cutaway_spec = director.parse_video_md(md_cutaway_theme, config_dir=CONFIG_DIR)
+    assert [b.visual_mode for b in cutaway_spec.beats] == [
+        "vector_motion",
+        "video_plate",
+        "video_plate",
+    ]
+
+    # 3. No capsule + custom theme with default_visual_mode='real_photo' honors theme visual_mode
+    custom_cfg = tmp_path / "cfg_custom_theme"
+    (custom_cfg / "style_packs").mkdir(parents=True)
+    (custom_cfg / "genre_capsules").mkdir(parents=True)
+    base_theme = json.loads(
+        (CONFIG_DIR / "style_packs" / "retro_desk.json").read_text(encoding="utf-8")
+    )
+    base_theme["id"] = "photo_first_theme"
+    base_theme["render_profile"]["default_visual_mode"] = "real_photo"
+    (custom_cfg / "style_packs" / "photo_first_theme.json").write_text(
+        json.dumps(base_theme), encoding="utf-8"
+    )
+    md_photo_theme = (
+        "---\n"
+        "id: photo_theme_mode\n"
+        "title: تست عکس\n"
+        "style_pack_id: photo_first_theme\n"
+        "---\n"
+        "## Beat b1 [hook]\n"
+        "- display: عکس واقعی\n"
+    )
+    photo_spec = director.parse_video_md(md_photo_theme, config_dir=custom_cfg)
+    assert photo_spec.beats[0].visual_mode == "real_photo"
+
+    # 4. Explicit capsule.render_profile.default_scene_type overrides legacy default_scene_type
+    cap_override = {
+        "id": "rp_scene_override_cap",
+        "name": "RP Scene Override",
+        "description": "Capsule testing render_profile.default_scene_type precedence.",
+        "default_style_pack_id": "blueprint_puppet",
+        "default_tone_id": "conversational_tehrani",
+        "default_scene_type": "whiteboard_stroke",
+        "recommended_scene_types": ["whiteboard_stroke", "data_kpi_chart"],
+        "render_profile": {
+            "default_visual_mode": "vector_motion",
+            "default_scene_type": "data_kpi_chart",
+        },
+    }
+    (custom_cfg / "genre_capsules" / "rp_scene_override_cap.json").write_text(
+        json.dumps(cap_override), encoding="utf-8"
+    )
+    cap_legacy_fb = {
+        "id": "rp_scene_legacy_fb_cap",
+        "name": "RP Scene Legacy Fallback",
+        "description": "Capsule omitting render_profile.default_scene_type.",
+        "default_style_pack_id": "blueprint_puppet",
+        "default_tone_id": "conversational_tehrani",
+        "default_scene_type": "whiteboard_stroke",
+        "recommended_scene_types": ["whiteboard_stroke", "kinetic_typo"],
+        "render_profile": {
+            "parity_check": True,
+        },
+    }
+    (custom_cfg / "genre_capsules" / "rp_scene_legacy_fb_cap.json").write_text(
+        json.dumps(cap_legacy_fb), encoding="utf-8"
+    )
+    spec_rp_win = director.parse_video_md(
+        "---\nid: rp_win\ntitle: تست\ncapsule: rp_scene_override_cap\n---\n"
+        "## Beat b1\n- display: تست\n",
+        config_dir=custom_cfg,
+    )
+    assert spec_rp_win.beats[0].scene_type == "data_kpi_chart"
+
+    spec_legacy_win = director.parse_video_md(
+        "---\nid: leg_win\ntitle: تست\ncapsule: rp_scene_legacy_fb_cap\n---\n"
+        "## Beat b1\n- display: تست\n",
+        config_dir=custom_cfg,
+    )
+    assert spec_legacy_win.beats[0].scene_type == "whiteboard_stroke"
+
+
+def test_pr48_r2_videomd_honors_project_extensions_render_profile_overrides() -> None:
+    """PR #48 Round 2: _build_beat_spec uses full theme -> capsule -> extensions.render_profile."""
+    director = MarkdownVideoDirector()
+
+    # 1. cutaway style pack (default_visual_mode='video_plate') overridden by project
+    #    extensions.render_profile.default_visual_mode='vector_motion' + default_scene_type
+    #    keeps asset_refs plate beats on 'vector_motion' while honoring explicit beat overrides.
+    md_cutaway_override = (
+        "---\n"
+        "id: cutaway_ext_rp_override\n"
+        "title: تست بازنویسی پروفایل رندر پروژه\n"
+        "style_pack_id: cutaway\n"
+        'extensions: {"render_profile": {"default_visual_mode": "vector_motion", '
+        '"default_scene_type": "data_kpi_chart", '
+        '"prop_scene_routes": {"split_compare": ["left", "right"]}}}\n'
+        "---\n"
+        "## Beat b1 [hook]\n"
+        '- asset_refs: ["plates/shot_01.mp4"]\n'
+        "- display: پلیت در asset_refs اما پیش‌فرض پروژه vector_motion است\n\n"
+        "## Beat b2\n"
+        '- scene_props: {"left": "قدیم", "right": "جدید"}\n'
+        "- display: مسیر‌یابی از prop_scene_routes پروژه\n\n"
+        "## Beat b3\n"
+        "- visual_mode: video_plate\n"
+        "- scene_type: photo_kenburns\n"
+        "- display: مقادیر صریح بیت همیشه بر پروفایل غلبه دارند\n"
+    )
+    spec_override = director.parse_video_md(md_cutaway_override, config_dir=CONFIG_DIR)
+    assert spec_override.beats[0].visual_mode == "vector_motion"
+    assert spec_override.beats[0].scene_type == "data_kpi_chart"
+    assert spec_override.beats[1].visual_mode == "vector_motion"
+    assert spec_override.beats[1].scene_type == "split_compare"
+    assert spec_override.beats[2].visual_mode == "video_plate"
+    assert spec_override.beats[2].scene_type == "photo_kenburns"
+
+    # 2. Capsule + extensions.render_profile.default_visual_mode='video_plate':
+    #    overrides capsule defaults AND keeps plate-source guard for plate-less beats.
+    md_cap_override = (
+        "---\n"
+        "id: cap_ext_rp_override\n"
+        "title: تست بازنویسی کپسول با پروفایل پروژه\n"
+        "capsule: persian_explainer\n"
+        'extensions: {"render_profile": {"default_visual_mode": "video_plate", '
+        '"default_scene_type": "data_kpi_chart"}}\n'
+        "---\n"
+        "## Beat b1 [hook]\n"
+        "- display: بدون منبع پلیت باید به vector_motion برگردد\n\n"
+        "## Beat b2\n"
+        '- asset_refs: ["plates/shot_02.mp4"]\n'
+        "- display: با منبع پلیت باید video_plate شود\n\n"
+        "## Beat b3\n"
+        "- visual_mode: vector_motion\n"
+        '- asset_refs: ["plates/shot_03.mp4"]\n'
+        "- display: حالت صریح بیت حفظ می‌شود\n"
+    )
+    spec_cap = director.parse_video_md(md_cap_override, config_dir=CONFIG_DIR)
+    assert [b.visual_mode for b in spec_cap.beats] == [
+        "vector_motion",
+        "video_plate",
+        "vector_motion",
+    ]
+    assert [b.scene_type for b in spec_cap.beats] == [
+        "data_kpi_chart",
+        "data_kpi_chart",
+        "data_kpi_chart",
+    ]
+
+
+
+

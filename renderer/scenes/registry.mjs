@@ -89,26 +89,75 @@ function clamp(v, min, max) {
   return Math.min(Math.max(v, min), max);
 }
 
+const GENERIC_DEFAULT_SCENE_TYPE = "kinetic_typo";
+
 /**
- * Resolve a scene module by `scene_type`, falling back cleanly to `blueprint_puppet`.
+ * Derive a declarative default scene_type from a render_profile, theme, bundle, or scene string.
+ * Never hardcodes a single niche scene like `blueprint_puppet`.
+ * @param {object | string | null | undefined} context
+ * @returns {string}
+ */
+export function resolveDefaultSceneType(context) {
+  if (typeof context === "string") {
+    const key = context.trim().toLowerCase();
+    if (key && Object.hasOwn(SCENE_REGISTRY, key)) {
+      return key;
+    }
+  } else if (context && typeof context === "object" && !Array.isArray(context)) {
+    const candidates = [
+      context.default_scene_type,
+      context.render_profile && typeof context.render_profile === "object"
+        ? context.render_profile.default_scene_type
+        : null,
+      context.theme_pack &&
+      typeof context.theme_pack === "object" &&
+      context.theme_pack.render_profile &&
+      typeof context.theme_pack.render_profile === "object"
+        ? context.theme_pack.render_profile.default_scene_type
+        : null,
+      context.theme &&
+      typeof context.theme === "object" &&
+      context.theme.render_profile &&
+      typeof context.theme.render_profile === "object"
+        ? context.theme.render_profile.default_scene_type
+        : null,
+    ];
+    for (const candidate of candidates) {
+      if (typeof candidate === "string") {
+        const key = candidate.trim().toLowerCase();
+        if (key && Object.hasOwn(SCENE_REGISTRY, key)) {
+          return key;
+        }
+      }
+    }
+  }
+  return GENERIC_DEFAULT_SCENE_TYPE;
+}
+
+/**
+ * Resolve a scene module by `scene_type`, falling back declaratively to the active
+ * `render_profile` / bundle default scene (or generic `kinetic_typo`).
  * @param {string | null | undefined} sceneType
+ * @param {object | string | null | undefined} [fallbackContext=null]
  * @returns {{ renderScene: Function }}
  */
-export function resolveSceneModule(sceneType) {
+export function resolveSceneModule(sceneType, fallbackContext = null) {
   const key = typeof sceneType === "string" ? sceneType.trim().toLowerCase() : "";
   if (key && Object.hasOwn(SCENE_REGISTRY, key)) {
     return SCENE_REGISTRY[key];
   }
-  return SCENE_REGISTRY.blueprint_puppet;
+  const fallbackKey = resolveDefaultSceneType(fallbackContext);
+  return SCENE_REGISTRY[fallbackKey];
 }
 
 /**
- * Resolve a scene's `renderScene(ctx, sceneHostEl, state)` function with `blueprint_puppet` fallback.
+ * Resolve a scene's `renderScene(ctx, sceneHostEl, state)` function with declarative fallback.
  * @param {string | null | undefined} sceneType
+ * @param {object | string | null | undefined} [fallbackContext=null]
  * @returns {Function}
  */
-export function getSceneRenderer(sceneType) {
-  return resolveSceneModule(sceneType).renderScene;
+export function getSceneRenderer(sceneType, fallbackContext = null) {
+  return resolveSceneModule(sceneType, fallbackContext).renderScene;
 }
 
 const PALETTE_KEY_ALIASES = Object.freeze({
@@ -335,6 +384,14 @@ export function normalizeTheme(rawTheme, rawTokens) {
     ...(themePackObj && isPlainObject(themePackObj.captions) ? themePackObj.captions : {}),
     ...(tokensPackObj && isPlainObject(tokensPackObj.captions) ? tokensPackObj.captions : {}),
   };
+  const renderProfile = {
+    ...(themePackObj && isPlainObject(themePackObj.render_profile)
+      ? themePackObj.render_profile
+      : {}),
+    ...(tokensPackObj && isPlainObject(tokensPackObj.render_profile)
+      ? tokensPackObj.render_profile
+      : {}),
+  };
 
   const id = String(
     tokensPackObj?.id ||
@@ -342,7 +399,7 @@ export function normalizeTheme(rawTheme, rawTokens) {
       themeIdHint ||
       tokensPackObj?.name ||
       themePackObj?.name ||
-      "default_blueprint",
+      "default",
   );
 
   return {
@@ -352,6 +409,7 @@ export function normalizeTheme(rawTheme, rawTokens) {
     css_vars: cssVars,
     motion,
     captions,
+    render_profile: renderProfile,
   };
 }
 
@@ -359,14 +417,16 @@ export function normalizeTheme(rawTheme, rawTokens) {
  * Normalize a beat descriptor array into sorted, non-empty contiguous beat records.
  * @param {unknown} beats
  * @param {number} totalDurationMs
+ * @param {object | string | null | undefined} [defaultSceneContext=null]
  */
-function normalizeBeats(beats, totalDurationMs) {
+function normalizeBeats(beats, totalDurationMs, defaultSceneContext = null) {
   const safeTotalMs = Math.max(1, Number(totalDurationMs || 5000));
+  const fallbackSceneType = resolveDefaultSceneType(defaultSceneContext);
   if (!Array.isArray(beats) || beats.length === 0) {
     return [
       {
         id: "beat_default",
-        scene_type: "blueprint_puppet",
+        scene_type: fallbackSceneType,
         start_ms: 0,
         end_ms: safeTotalMs,
         transition_in: "cut",
@@ -403,7 +463,7 @@ function normalizeBeats(beats, totalDurationMs) {
           ? rawTransitionMs
           : defaultTransitionMs;
 
-    const sceneTypeRaw = String(obj.scene_type || obj.type || "blueprint_puppet").trim().toLowerCase();
+    const sceneTypeRaw = String(obj.scene_type || obj.type || "").trim().toLowerCase();
     const props =
       obj.props && typeof obj.props === "object"
         ? obj.props
@@ -414,7 +474,7 @@ function normalizeBeats(beats, totalDurationMs) {
     return {
       ...obj,
       id: String(obj.id || `beat_${idx}`),
-      scene_type: sceneTypeRaw || "blueprint_puppet",
+      scene_type: sceneTypeRaw || fallbackSceneType,
       start_ms: startMs,
       end_ms: endMs,
       transition_in: transitionIn,
@@ -434,6 +494,7 @@ function normalizeBeats(beats, totalDurationMs) {
  * @param {Array<object> | null | undefined} beats
  * @param {number} timeMs
  * @param {number} [totalDurationMs=5000]
+ * @param {object | string | null | undefined} [defaultSceneContext=null]
  * @returns {{
  *   beat: object,
  *   previousBeat: object | null,
@@ -449,8 +510,13 @@ function normalizeBeats(beats, totalDurationMs) {
  *   inTransition: boolean,
  * }}
  */
-export function resolveActiveBeat(beats, timeMs, totalDurationMs = 5000) {
-  const list = normalizeBeats(beats, totalDurationMs);
+export function resolveActiveBeat(
+  beats,
+  timeMs,
+  totalDurationMs = 5000,
+  defaultSceneContext = null,
+) {
+  const list = normalizeBeats(beats, totalDurationMs, defaultSceneContext);
   const t = Math.max(0, Number.isFinite(Number(timeMs)) ? Number(timeMs) : 0);
 
   let activeIdx = list.length - 1;

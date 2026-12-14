@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,11 @@ from persiancraft.core.domain import (
 from persiancraft.core.persian_tones import PERSIAN_TONE_PRESETS, apply_tone_to_audio_config
 from persiancraft.core.security import SecurityViolationError, reject_line_break_spoofing
 from persiancraft.core.strict_input import repair_persian_text, suggest
+from persiancraft.core.themes import (
+    DEFAULT_STYLE_PACK_ID,
+    RenderProfileSpec,
+    resolve_theme_tokens,
+)
 
 MAX_VIDEO_MD_BYTES = 256_000
 MAX_VIDEO_MD_BEATS = 120
@@ -760,7 +766,7 @@ class MarkdownVideoDirector:
         style_pack_id = (
             str(style_pack_raw).strip()
             if isinstance(style_pack_raw, str) and style_pack_raw.strip()
-            else (capsule.default_style_pack_id if capsule else "blueprint_puppet")
+            else (capsule.default_style_pack_id if capsule else DEFAULT_STYLE_PACK_ID)
         )
 
         meta_data: dict[str, Any] = {
@@ -878,10 +884,60 @@ class MarkdownVideoDirector:
                         f"hook_variants[{v_idx}][{b_idx}] (beat '{variant_beat.id}')",
                     )
 
+        effective_theme_id = style_pack_id
+        raw_ext_theme = extensions.get("theme_pack")
+        if isinstance(raw_ext_theme, str) and raw_ext_theme.strip():
+            effective_theme_id = raw_ext_theme.strip()
+        theme_tokens = resolve_theme_tokens(effective_theme_id, config_dir=config_dir)
+        raw_theme_rp = theme_tokens.get("render_profile")
+        theme_render_profile: RenderProfileSpec | None = (
+            RenderProfileSpec.model_validate(raw_theme_rp)
+            if isinstance(raw_theme_rp, Mapping)
+            else None
+        )
+
+        # Effective render profile cascade: theme -> capsule -> project extensions.render_profile
+        effective_render_profile = RenderProfileSpec()
+        if theme_render_profile is not None:
+            effective_render_profile = effective_render_profile.merged_with(theme_render_profile)
+        if capsule is not None:
+            if "default_scene_type" not in capsule.render_profile.model_fields_set:
+                effective_render_profile = effective_render_profile.merged_with(
+                    {"default_scene_type": capsule.default_scene_type}
+                )
+            effective_render_profile = effective_render_profile.merged_with(capsule.render_profile)
+        raw_ext_rp = extensions.get("render_profile")
+        if isinstance(raw_ext_rp, (RenderProfileSpec, Mapping)):
+            try:
+                effective_render_profile = effective_render_profile.merged_with(raw_ext_rp)
+            except (ValidationError, ValueError) as exc:
+                raise ValueError(f"Invalid VIDEO.md extensions.render_profile: {exc}") from exc
+
+        vg_shot_ids_set: set[str] = set()
+        raw_vg_manifest = extensions.get("shot_manifest")
+        if raw_vg_manifest is None:
+            raw_vg_manifest = extensions.get("video_gen_manifest")
+        if isinstance(raw_vg_manifest, Mapping):
+            raw_shots = raw_vg_manifest.get("shots")
+            if isinstance(raw_shots, list):
+                for s_item in raw_shots:
+                    if isinstance(s_item, Mapping) and s_item.get("id"):
+                        trimmed_sid = str(s_item["id"]).strip()
+                        if trimmed_sid:
+                            vg_shot_ids_set.add(trimmed_sid)
+        vg_shot_ids = frozenset(vg_shot_ids_set)
+
         beats: list[BeatSpec] = []
         seen_ids: set[str] = set()
         for idx, raw_beat in enumerate(raw_beats):
-            beat = self._build_beat_spec(raw_beat, idx=idx, capsule=capsule)
+            beat = self._build_beat_spec(
+                raw_beat,
+                idx=idx,
+                capsule=capsule,
+                theme_render_profile=theme_render_profile,
+                effective_render_profile=effective_render_profile,
+                vg_shot_ids=vg_shot_ids,
+            )
             if beat.id in seen_ids:
                 raise ValueError(f"Duplicate beat IDs are not allowed: {beat.id!r}")
             _validate_registered_scene_type(beat, f"Beat '{beat.id}'")
@@ -1208,6 +1264,9 @@ class MarkdownVideoDirector:
         *,
         idx: int,
         capsule: GenreCapsuleV1 | None,
+        theme_render_profile: RenderProfileSpec | None = None,
+        effective_render_profile: RenderProfileSpec | None = None,
+        vg_shot_ids: frozenset[str] = frozenset(),
     ) -> BeatSpec:
         beat_id = str(raw_beat["id"])
         fields: dict[str, str] = raw_beat["fields"]
@@ -1243,29 +1302,37 @@ class MarkdownVideoDirector:
                 fields["scene_props"], f"beat[{beat_id}].scene_props"
             )
 
+        parsed_asset_refs: list[str] | None = None
+        if "asset_refs" in fields and fields["asset_refs"].strip():
+            parsed_asset_refs = _parse_json_str_list(
+                fields["asset_refs"], f"beat[{beat_id}].asset_refs"
+            )
+
         scene_type_raw = fields.get("scene_type")
         if scene_type_raw is not None and scene_type_raw.strip():
             scene_type = _parse_text_field(scene_type_raw)
-        elif capsule is not None:
-            has_comparison_props = isinstance(parsed_scene_props, dict) and any(
-                k in parsed_scene_props
-                for k in (
-                    "slot_a",
-                    "slot_b",
-                    "left",
-                    "right",
-                    "before",
-                    "after",
-                    "left_title",
-                    "right_title",
-                )
+        elif effective_render_profile is not None:
+            scene_type = effective_render_profile.resolve_scene_for_props(
+                parsed_scene_props,
+                fallback=effective_render_profile.default_scene_type or "kinetic_typo",
             )
-            if capsule.id == "product_showcase" and has_comparison_props:
-                scene_type = "split_compare"
-            else:
-                scene_type = capsule.default_scene_type
+        elif capsule is not None:
+            rp_default_scene = (
+                capsule.render_profile.default_scene_type
+                if "default_scene_type" in capsule.render_profile.model_fields_set
+                else None
+            )
+            scene_type = capsule.render_profile.resolve_scene_for_props(
+                parsed_scene_props,
+                fallback=rp_default_scene or capsule.default_scene_type,
+            )
+        elif theme_render_profile is not None:
+            scene_type = theme_render_profile.resolve_scene_for_props(
+                parsed_scene_props,
+                fallback=theme_render_profile.default_scene_type or "kinetic_typo",
+            )
         else:
-            scene_type = "blueprint_puppet"
+            scene_type = "kinetic_typo"
 
         duration_raw = fields.get("duration_ms")
         if duration_raw is None:
@@ -1277,11 +1344,38 @@ class MarkdownVideoDirector:
         )
 
         visual_mode_raw = fields.get("visual_mode")
-        visual_mode = (
-            _parse_text_field(visual_mode_raw)
-            if visual_mode_raw is not None and visual_mode_raw.strip()
-            else "vector_motion"
-        )
+        if visual_mode_raw is not None and visual_mode_raw.strip():
+            visual_mode = _parse_text_field(visual_mode_raw)
+        else:
+            if effective_render_profile is not None:
+                implicit_mode = effective_render_profile.default_visual_mode
+            elif capsule is not None:
+                implicit_mode = capsule.render_profile.default_visual_mode
+            elif theme_render_profile is not None:
+                implicit_mode = theme_render_profile.default_visual_mode
+            else:
+                implicit_mode = "vector_motion"
+
+            has_explicit_plate_url = (
+                isinstance(parsed_scene_props, Mapping)
+                and isinstance(parsed_scene_props.get("video_plate_url"), str)
+                and bool(parsed_scene_props["video_plate_url"].strip())
+            )
+            has_plate_source = (
+                has_explicit_plate_url
+                or (
+                    bool(parsed_asset_refs)
+                    and isinstance(parsed_asset_refs[0], str)
+                    and bool(parsed_asset_refs[0].strip())
+                )
+                or (beat_id in vg_shot_ids)
+            )
+            if implicit_mode == "video_plate":
+                visual_mode = "video_plate" if has_plate_source else "vector_motion"
+            elif has_explicit_plate_url:
+                visual_mode = "video_plate"
+            else:
+                visual_mode = implicit_mode
 
         transition_in_raw = fields.get("transition_in")
         transition_in = (
@@ -1329,10 +1423,8 @@ class MarkdownVideoDirector:
             beat_data["puppet_state"] = _parse_json_dict(
                 fields["puppet_state"], f"beat[{beat_id}].puppet_state"
             )
-        if "asset_refs" in fields and fields["asset_refs"].strip():
-            beat_data["asset_refs"] = _parse_json_str_list(
-                fields["asset_refs"], f"beat[{beat_id}].asset_refs"
-            )
+        if parsed_asset_refs is not None:
+            beat_data["asset_refs"] = parsed_asset_refs
         if "tasl_attributions" in fields and fields["tasl_attributions"].strip():
             raw_tasl = _parse_json_dict_list(
                 fields["tasl_attributions"], f"beat[{beat_id}].tasl_attributions"

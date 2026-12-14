@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import inspect
 import json
 import logging
@@ -40,6 +41,7 @@ from persiancraft.core.security import (
     set_revocation_store,
 )
 from persiancraft.core.settings import Settings
+from persiancraft.providers.audio.sfx_bus import register_sfx_cache_with_governor
 from persiancraft.providers.builtin import register_builtin_plugins
 from persiancraft.providers.video_gen.cas import VideoContentAddressableStore
 from persiancraft.providers.video_gen.models import VideoProvidersCatalog
@@ -187,6 +189,14 @@ class StudioContainer:
             http_client = self._http_client
             video_cas = self._video_cas
             videogen_db_executor = self._videogen_db_executor
+        linter = self.linter
+        new_config_dir = settings.resolved_config_dir()
+        if (
+            new_config_dir != self.settings.resolved_config_dir()
+            and isinstance(self.linter, ProjectLinter)
+        ):
+            linter = copy.copy(self.linter)
+            linter.config_dir = new_config_dir
         cloned = StudioContainer(
             settings=settings,
             db=self.db,
@@ -196,7 +206,7 @@ class StudioContainer:
             cas=self.cas,
             governor=self.governor,
             compositor=self.compositor,
-            linter=self.linter,
+            linter=linter,
             shutdown_event=self.shutdown_event,
             video_rate_limiter=self.video_rate_limiter,
             video_bulkheads=self.video_bulkheads,
@@ -500,11 +510,12 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
     cas = ContentAddressableStore(cfg.resolved_cas_dir(), db)
     governor = ResourceGovernor(cfg, db)
 
-    # Wire warm tiny-ava-v2 auto-eviction into ResourceGovernor before any heavy lock.
+    # Wire warm tiny-ava-v2 and SFX decode cache eviction into ResourceGovernor.
     for plugin in registry.resolve_chain(PluginKind.VOICE):
         evict_fn = getattr(plugin, "evict", None)
         if callable(evict_fn):
             governor.register_evictable_cache(plugin.manifest.id, evict_fn)
+    register_sfx_cache_with_governor(governor)
 
     # Subscribe built-in non-intrusive audit hook on audio commit & composition.
     async def _audit_compose(payload: dict[str, Any]) -> dict[str, Any]:
@@ -531,7 +542,8 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         description="Records deterministic layer composition audit metadata.",
     )
 
-    linter_rules_path = cfg.resolved_config_dir() / "linter_rules.json"
+    config_dir = cfg.resolved_config_dir()
+    linter_rules_path = config_dir / "linter_rules.json"
     linter_rules = (
         json.loads(linter_rules_path.read_text(encoding="utf-8"))
         if linter_rules_path.is_file()
@@ -547,7 +559,7 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         cas=cas,
         governor=governor,
         compositor=CompositionGraphBuilder(),
-        linter=ProjectLinter(rules=linter_rules),
+        linter=ProjectLinter(rules=linter_rules, config_dir=config_dir),
         shutdown_event=shutdown_event,
         video_providers_catalog=get_registered_video_catalog(registry),
     )
