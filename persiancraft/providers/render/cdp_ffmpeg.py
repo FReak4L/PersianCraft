@@ -3576,21 +3576,22 @@ class Chrome158CdpFfmpegBackend:
                             tempfile.TemporaryDirectory(prefix="pc_vp_hud_")
                         )
                         cdp_bundle = dict(bundle_payload)
-                        raw_graph = cdp_bundle.get("composition_graph")
-                        if isinstance(raw_graph, dict) and isinstance(
-                            raw_graph.get("layers"), list
-                        ):
-                            cdp_graph = dict(raw_graph)
-                            cdp_graph["layers"] = [
-                                ly
-                                for ly in raw_graph["layers"]
-                                if not _should_strip_browser_hud_layer(
-                                    ly,
-                                    strip_sys_captions=ass_path is not None,
-                                    ffmpeg_owned_layer_ids=ffmpeg_owned_layer_ids,
-                                )
-                            ]
-                            cdp_bundle["composition_graph"] = cdp_graph
+                        for graph_key in ("composition_graph", "graph"):
+                            raw_graph = cdp_bundle.get(graph_key)
+                            if isinstance(raw_graph, dict) and isinstance(
+                                raw_graph.get("layers"), list
+                            ):
+                                cdp_graph = dict(raw_graph)
+                                cdp_graph["layers"] = [
+                                    ly
+                                    for ly in raw_graph["layers"]
+                                    if not _should_strip_browser_hud_layer(
+                                        ly,
+                                        strip_sys_captions=ass_path is not None,
+                                        ffmpeg_owned_layer_ids=ffmpeg_owned_layer_ids,
+                                    )
+                                ]
+                                cdp_bundle[graph_key] = cdp_graph
                         if isinstance(cdp_bundle.get("layers"), list):
                             cdp_bundle["layers"] = [
                                 ly

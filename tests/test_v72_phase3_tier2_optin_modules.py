@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
+from persiancraft.core import security as security_mod
 from persiancraft.core.domain import (
     BeatSpec,
     CompositionGraphV1,
@@ -34,10 +35,12 @@ from persiancraft.pipeline.media_qa import (
 )
 from persiancraft.providers.audio import master as master_mod
 from persiancraft.providers.director.adapters import proofread_draft_beats_batched
+from persiancraft.providers.media import adapters as media_adapters_mod
 from persiancraft.providers.media.adapters import (
     ArchivalCc0MediaSource,
     ThorVgLottieSidecar,
     pre_tighten_talking_head_video,
+    shutdown_archival_dns_executor,
 )
 from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
 from persiancraft.providers.render import pictex_pill as pictex_mod
@@ -968,27 +971,119 @@ def test_pictex_pill_pipe_enforces_deadline_and_stop_event(
 
 
 @pytest.mark.asyncio
-async def test_archival_dns_validation_avoids_default_executor(
+async def test_archival_dns_validation_uses_isolated_bounded_pool(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """ArchivalCc0MediaSource._is_safe_public_url must not use asyncio.to_thread default pool."""
+    """ArchivalCc0MediaSource._is_safe_public_url must use an isolated pool, never shared pools."""
 
     async def _forbid_to_thread(*_a: Any, **_kw: Any) -> Any:
         raise AssertionError("asyncio.to_thread (shared default executor) must not be used")
 
     monkeypatch.setattr(asyncio, "to_thread", _forbid_to_thread)
-    ok = await ArchivalCc0MediaSource._is_safe_public_url(
-        "https://upload.wikimedia.org/sample.png",
-        resolver=lambda _h: ["93.184.216.34"],
+    try:
+        ok = await ArchivalCc0MediaSource._is_safe_public_url(
+            "https://upload.wikimedia.org/sample.png",
+            resolver=lambda _h: ["93.184.216.34"],
+        )
+        bad = await ArchivalCc0MediaSource._is_safe_public_url(
+            "https://internal.test/secret.png",
+            resolver=lambda _h: ["127.0.0.1"],
+        )
+        malformed = await ArchivalCc0MediaSource._is_safe_public_url(
+            "https://[broken-ipv6/img.png",
+            resolver=lambda _h: ["93.184.216.34"],
+        )
+        assert ok is True
+        assert bad is False
+        assert malformed is False
+        archival_pool = media_adapters_mod._get_archival_dns_executor()
+        assert archival_pool is not security_mod._get_dns_executor()
+    finally:
+        shutdown_archival_dns_executor(wait=True)
+        assert media_adapters_mod._ARCHIVAL_DNS_EXECUTOR is None
+
+
+def test_cdp_transparent_filters_graph_layers_to_prevent_double_watermark(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a bundle supplies `graph.layers` in cdp_transparent mode, FFmpeg-owned image layers
+    must be stripped from `graph.layers` in the filtered CDP bundle while keeping browser layers.
+    """
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    (assets_dir / "plate.png").write_bytes(encode_transparent_rgba_png(360, 360))
+    (assets_dir / "wm.png").write_bytes(encode_transparent_rgba_png(64, 64))
+    out_mp4 = tmp_path / "cdp_graph.mp4"
+    fake_cdp_script = tmp_path / "cdp_pipe.mjs"
+    fake_cdp_script.write_text("// stub\n", encoding="utf-8")
+
+    captured_cdp_bundles: list[dict[str, Any]] = []
+
+    class _FakeProc:
+        def __init__(self, cmd: list[str], **_kw: Any) -> None:
+            if "--bundle" in cmd:
+                bpath = Path(cmd[cmd.index("--bundle") + 1])
+                captured_cdp_bundles.append(json.loads(bpath.read_text(encoding="utf-8")))
+            self.stdout = io.BytesIO(b"")
+            self.stderr = io.BytesIO(b"")
+            self.returncode = 0
+            self.pid = 999998
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            _ = timeout
+            out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+            return 0
+
+    provider = Chrome158CdpFfmpegBackend(Settings())
+    monkeypatch.setattr(provider, "_resolve_cdp_pipe_script", lambda: fake_cdp_script)
+    monkeypatch.setattr(
+        cdp_mod, "_resolve_chrome_binary_compat", lambda _c=None: Path("/usr/bin/ch")
     )
-    bad = await ArchivalCc0MediaSource._is_safe_public_url(
-        "https://internal.test/secret.png",
-        resolver=lambda _h: ["127.0.0.1"],
+    monkeypatch.setattr(cdp_mod.shutil, "which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr(cdp_mod.subprocess, "Popen", _FakeProc)
+
+    bundle: dict[str, Any] = {
+        "no_audio": True,
+        "canvas": {"width": 360, "height": 360, "fps": 30},
+        "graph": {
+            "layers": [
+                {
+                    "id": "brand_wm",
+                    "type": "watermark",
+                    "enabled": True,
+                    "asset_path": "wm.png",
+                },
+                {
+                    "id": "live_widget",
+                    "type": "custom_html",
+                    "enabled": True,
+                    "html": "<div>HUD</div>",
+                },
+            ]
+        },
+        "beats": [
+            {
+                "id": "b1",
+                "visual_mode": "video_plate",
+                "duration_ms": 1000,
+                "asset_refs": ["plate.png"],
+                "scene_props": {"hud_mode": "cdp_transparent"},
+            }
+        ],
+    }
+
+    res = provider.execute_video_plate_render(
+        bundle,
+        out_mp4,
+        assets_root=assets_dir,
+        no_audio=True,
     )
-    malformed = await ArchivalCc0MediaSource._is_safe_public_url(
-        "https://[broken-ipv6/img.png",
-        resolver=lambda _h: ["93.184.216.34"],
-    )
-    assert ok is True
-    assert bad is False
-    assert malformed is False
+    assert res["hud_mode"] == "cdp_transparent"
+    assert len(captured_cdp_bundles) == 1
+    filtered_ids = [ly["id"] for ly in captured_cdp_bundles[0]["graph"]["layers"]]
+    assert "brand_wm" not in filtered_ids
+    assert "live_widget" in filtered_ids

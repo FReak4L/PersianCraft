@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import math
 import os
@@ -10,16 +11,18 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
-import persiancraft.core.security as security_mod
 from persiancraft.core.domain import PluginKind, PluginManifest, TaslAttribution
 from persiancraft.core.security import (
     SecurityViolationError,
     ssrf_safe_fetch,
+    validate_external_url,
     validate_svg_payload,
     validate_upload_bytes,
 )
@@ -451,6 +454,34 @@ _CC0_LICENSE_RE = re.compile(
 )
 _MAX_LOTTIE_JSON_BYTES = 5 * 1024 * 1024
 _LOTTIE_REQUIRED_KEYS: frozenset[str] = frozenset({"v", "fr", "ip", "op", "layers"})
+_ARCHIVAL_DNS_MAX_WORKERS = 2
+_ARCHIVAL_DNS_EXECUTOR: ThreadPoolExecutor | None = None
+_ARCHIVAL_DNS_EXECUTOR_LOCK = threading.Lock()
+
+
+def _get_archival_dns_executor() -> ThreadPoolExecutor:
+    """Lazily create an isolated bounded DNS pool for archival search URL validation."""
+    global _ARCHIVAL_DNS_EXECUTOR
+    executor = _ARCHIVAL_DNS_EXECUTOR
+    if executor is not None:
+        return executor
+    with _ARCHIVAL_DNS_EXECUTOR_LOCK:
+        if _ARCHIVAL_DNS_EXECUTOR is None:
+            _ARCHIVAL_DNS_EXECUTOR = ThreadPoolExecutor(
+                max_workers=_ARCHIVAL_DNS_MAX_WORKERS,
+                thread_name_prefix="pc-archival-dns",
+            )
+        return _ARCHIVAL_DNS_EXECUTOR
+
+
+def shutdown_archival_dns_executor(*, wait: bool = False) -> None:
+    """Shut down the isolated archival DNS validation executor cleanly."""
+    global _ARCHIVAL_DNS_EXECUTOR
+    with _ARCHIVAL_DNS_EXECUTOR_LOCK:
+        executor = _ARCHIVAL_DNS_EXECUTOR
+        _ARCHIVAL_DNS_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=wait, cancel_futures=True)
 
 
 def pre_tighten_talking_head_video(
@@ -564,15 +595,14 @@ class ArchivalCc0MediaSource:
         resolver: Callable[[str], Iterable[str]] | None = None,
         timeout_s: float = 5.0,
     ) -> bool:
-        """Validate external URL off-loop using the dedicated bounded DNS pool."""
+        """Validate external URL off-loop on a dedicated isolated archival DNS pool."""
         try:
+            loop = asyncio.get_running_loop()
+            dns_call = functools.partial(validate_external_url, url, resolver=resolver)
             async with asyncio.timeout(timeout_s):
-                await security_mod._resolve_and_pin_external_url_async(
-                    url,
-                    resolver=resolver,
-                )
+                await loop.run_in_executor(_get_archival_dns_executor(), dns_call)
             return True
-        except (SecurityViolationError, ValueError, TimeoutError):
+        except (SecurityViolationError, ValueError, TimeoutError, RuntimeError):
             return False
 
     async def search_cc0_stills(

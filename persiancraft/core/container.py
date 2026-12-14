@@ -43,6 +43,7 @@ from persiancraft.core.security import (
 from persiancraft.core.settings import Settings
 from persiancraft.providers.audio.sfx_bus import register_sfx_cache_with_governor
 from persiancraft.providers.builtin import register_builtin_plugins
+from persiancraft.providers.media import adapters as media_adapters_mod
 from persiancraft.providers.video_gen.cas import VideoContentAddressableStore
 from persiancraft.providers.video_gen.models import VideoProvidersCatalog
 from persiancraft.providers.video_gen.registry import get_registered_video_catalog
@@ -425,6 +426,14 @@ class StudioContainer:
                     sanitize_exception_message(exc),
                 )
 
+            try:
+                media_adapters_mod.shutdown_archival_dns_executor()
+            except Exception as exc:
+                logger.warning(
+                    "container.aclose(): shutdown_archival_dns_executor() failed: %s",
+                    sanitize_exception_message(exc),
+                )
+
     def close_sync(self) -> None:
         """Close StudioContainer resources cleanly from synchronous CLI/MCP exit paths."""
         try:
@@ -452,6 +461,8 @@ class StudioContainer:
         if callable(shutdown_dns):
             with contextlib.suppress(Exception):
                 shutdown_dns()
+        with contextlib.suppress(Exception):
+            media_adapters_mod.shutdown_archival_dns_executor()
 
 
 def build_container(settings: Settings | None = None) -> StudioContainer:
