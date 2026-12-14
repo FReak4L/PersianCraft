@@ -12,6 +12,8 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import hmac
+import importlib
+import importlib.util
 import json
 import math
 import os
@@ -90,6 +92,9 @@ class MediaExpectations:
     caption_bboxes: Sequence[dict[str, Any]] | None = None
     hud_bboxes: Sequence[dict[str, Any]] | None = None
     safe_zone_rect: dict[str, int] | None = None
+    check_scene_pacing: bool = False
+    max_static_shot_s: float = 4.0
+    min_cuts_per_minute: float | None = None
 
 
 def build_silent_plate_expectations(
@@ -543,6 +548,72 @@ def evaluate_caption_hud_layout(
         "safe_zone_violations": safe_violations,
         "overlap_ok": len(overlaps) == 0,
         "overlaps": overlaps,
+    }
+
+
+def measure_scene_pacing(
+    video_path: Path,
+    *,
+    threshold: float = 27.0,
+    duration_s: float | None = None,
+    scenedetect_module: Any = None,
+) -> dict[str, Any]:
+    """Opt-in PySceneDetect shot-pacing audit; skips gracefully when scenedetect is absent."""
+    sd = scenedetect_module
+    if sd is None:
+        if importlib.util.find_spec("scenedetect") is None:
+            return {"skipped": True, "reason": "scenedetect_not_installed"}
+        try:
+            sd = importlib.import_module("scenedetect")
+        except ImportError:
+            return {"skipped": True, "reason": "scenedetect_not_installed"}
+
+    try:
+        detect_fn = getattr(sd, "detect", None)
+        detector_cls = getattr(sd, "ContentDetector", None)
+        if not callable(detect_fn) or detector_cls is None:
+            return {"skipped": True, "reason": "scenedetect_api_unavailable"}
+        scenes = list(detect_fn(str(video_path), detector_cls(threshold=float(threshold))))
+    except Exception as exc:
+        return {"error": f"scenedetect_failed:{type(exc).__name__}:{exc}"}
+
+    spans_s: list[float] = []
+    for item in scenes:
+        if isinstance(item, (tuple, list)) and len(item) >= 2:
+            start_tc, end_tc = item[0], item[1]
+            s_val = (
+                float(start_tc.get_seconds())
+                if hasattr(start_tc, "get_seconds")
+                else float(start_tc)
+            )
+            e_val = (
+                float(end_tc.get_seconds())
+                if hasattr(end_tc, "get_seconds")
+                else float(end_tc)
+            )
+            if math.isfinite(s_val) and math.isfinite(e_val) and e_val > s_val:
+                spans_s.append(e_val - s_val)
+
+    total_dur = (
+        float(duration_s)
+        if (duration_s is not None and math.isfinite(float(duration_s)) and float(duration_s) > 0)
+        else sum(spans_s)
+    )
+    if not spans_s:
+        longest_shot = round(max(0.0, total_dur), 4)
+        cut_count = 0
+        scene_count = 1 if total_dur > 0 else 0
+    else:
+        longest_shot = round(max(spans_s), 4)
+        scene_count = len(spans_s)
+        cut_count = max(0, scene_count - 1)
+    cpm = round((cut_count / total_dur) * 60.0, 2) if total_dur > 0 else 0.0
+    return {
+        "skipped": False,
+        "scene_count": scene_count,
+        "cut_count": cut_count,
+        "longest_shot_s": longest_shot,
+        "cuts_per_minute": cpm,
     }
 
 
@@ -1025,6 +1096,45 @@ def _measure_checks(
                     layout["overlap_ok"],
                 )
             )
+    if expect.check_scene_pacing:
+        pacing = measure_scene_pacing(path, duration_s=video_dur)
+        if pacing.get("skipped"):
+            checks.append(
+                _check(
+                    "scene_pacing",
+                    f"skipped:{pacing.get('reason', 'unavailable')}",
+                    "optional",
+                    "==",
+                    True,
+                    severity="warn",
+                )
+            )
+        elif "error" in pacing:
+            checks.append(
+                _check("scene_pacing", pacing["error"], "measurable", "==", False, severity="warn")
+            )
+        else:
+            longest_s = float(pacing["longest_shot_s"])
+            checks.append(
+                _check(
+                    "scene_pacing_max_shot_s",
+                    longest_s,
+                    float(expect.max_static_shot_s),
+                    "<=",
+                    longest_s <= float(expect.max_static_shot_s),
+                )
+            )
+            if expect.min_cuts_per_minute is not None:
+                cpm = float(pacing["cuts_per_minute"])
+                checks.append(
+                    _check(
+                        "scene_pacing_min_cpm",
+                        cpm,
+                        float(expect.min_cuts_per_minute),
+                        ">=",
+                        cpm >= float(expect.min_cuts_per_minute),
+                    )
+                )
     return checks
 
 

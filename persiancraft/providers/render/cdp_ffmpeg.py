@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import math
 import os
@@ -20,7 +21,7 @@ import uuid
 import zlib
 from collections.abc import Generator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal
+from typing import IO, Any, Literal
 
 from persiancraft.core.domain import (
     CompositionGraphV1,
@@ -202,6 +203,36 @@ def ensure_bottom_gradient_scrim_png(
     return out_path
 
 
+def _compute_plate_segment_frames(
+    plate_segments: Sequence[Mapping[str, Any]],
+    *,
+    fps: int,
+) -> tuple[list[int], int]:
+    """Compute per-segment frame counts (honoring explicit n_frames) and total duration."""
+    seg_frames_list: list[int] = []
+    total_dur_ms = 0
+    cum_ms = 0
+    dur_cum_frames = 0
+    for seg in plate_segments:
+        seg_dur_ms = max(1, int(seg["duration_ms"]))
+        total_dur_ms += seg_dur_ms
+        cum_ms += seg_dur_ms
+        target_end = round(cum_ms * fps / 1000.0)
+        dur_seg_frames = max(1, target_end - dur_cum_frames)
+        dur_cum_frames += dur_seg_frames
+        raw_n_frames = seg.get("n_frames")
+        if (
+            isinstance(raw_n_frames, int)
+            and not isinstance(raw_n_frames, bool)
+            and raw_n_frames > 0
+        ):
+            seg_frames = raw_n_frames
+        else:
+            seg_frames = dur_seg_frames
+        seg_frames_list.append(seg_frames)
+    return seg_frames_list, total_dur_ms
+
+
 def build_video_plate_ffmpeg_args(
     plate_segments: list[dict[str, Any]],
     output_mp4: Path,
@@ -217,6 +248,8 @@ def build_video_plate_ffmpeg_args(
     hud_overlays: list[dict[str, Any]] | None = None,
     hud_pipe_input: bool = False,
     hud_pipe_pix_fmt: Literal["rgba", "png"] = "png",
+    hud_pipe_x: int = 0,
+    hud_pipe_y: int = 0,
     profile: str = "6gb_studio",
     preset: str | None = None,
     bottom_scrim_path: Path | None = None,
@@ -240,28 +273,12 @@ def build_video_plate_ffmpeg_args(
     args: list[str] = ["ffmpeg", "-y", "-xerror", *HARDENED_FFMPEG_GLOBAL_ARGS]
     filter_parts: list[str] = []
     input_idx = 0
-    total_dur_ms = 0
-    cum_ms = 0
-    dur_cum_frames = 0
+    seg_frames_list, total_dur_ms = _compute_plate_segment_frames(plate_segments, fps=fps)
 
     seg_labels: list[str] = []
-    for idx, seg in enumerate(plate_segments):
+    for idx, (seg, seg_frames) in enumerate(zip(plate_segments, seg_frames_list, strict=True)):
         seg_path = Path(seg["path"])
         seg_dur_ms = max(1, int(seg["duration_ms"]))
-        total_dur_ms += seg_dur_ms
-        cum_ms += seg_dur_ms
-        target_end = round(cum_ms * fps / 1000.0)
-        dur_seg_frames = max(1, target_end - dur_cum_frames)
-        dur_cum_frames += dur_seg_frames
-        raw_n_frames = seg.get("n_frames")
-        if (
-            isinstance(raw_n_frames, int)
-            and not isinstance(raw_n_frames, bool)
-            and raw_n_frames > 0
-        ):
-            seg_frames = raw_n_frames
-        else:
-            seg_frames = dur_seg_frames
         seg_dur_s = seg_dur_ms / 1000.0
         min_feed_s = max(seg_dur_s, (seg_frames + 1) / fps)
         in_ms = max(0, int(seg.get("in_ms", 0) or 0))
@@ -377,7 +394,9 @@ def build_video_plate_ffmpeg_args(
                     "pipe:0",
                 ]
             )
-        filter_parts.append(f"{cur_v}[{input_idx}:v]overlay=0:0:shortest=1[vpipe]")
+        filter_parts.append(
+            f"{cur_v}[{input_idx}:v]overlay={int(hud_pipe_x)}:{int(hud_pipe_y)}:shortest=1[vpipe]"
+        )
         cur_v = "[vpipe]"
         input_idx += 1
 
@@ -1101,11 +1120,12 @@ def _build_video_plate_ass_file(
     ass_out_path: Path,
     force_ass_overlays: bool = False,
     lifted_layer_ids_out: set[str] | None = None,
+    include_captions: bool = True,
 ) -> Path | None:
     """Compile ASS captions, beat callouts/badges, and zero-Chrome disclosure/overlay pills."""
     beats = bundle_payload.get("beats") or []
     canvas = bundle_payload.get("canvas") or {}
-    comp_graph = bundle_payload.get("composition_graph") or {}
+    comp_graph = bundle_payload.get("composition_graph") or bundle_payload.get("graph") or {}
     comp_layers = (
         comp_graph.get("layers")
         if isinstance(comp_graph, Mapping) and comp_graph.get("layers") is not None
@@ -1123,7 +1143,11 @@ def _build_video_plate_ass_file(
                 return True
         return False
 
-    timeline = bundle_payload.get("word_timeline") or bundle_payload.get("timeline") or {}
+    timeline = (
+        bundle_payload.get("word_timeline") or bundle_payload.get("timeline") or {}
+        if include_captions
+        else {}
+    )
     has_words = isinstance(timeline, Mapping) and bool(timeline.get("words"))
     use_ass_overlays = force_ass_overlays or hud_mode != "cdp_transparent"
     has_ass_callouts = use_ass_overlays and any(_beat_has_callout_or_badge(b) for b in beats)
@@ -2649,6 +2673,66 @@ def build_static_icon_overlay_filter(
     return input_args, ";".join(filter_parts), cur_label
 
 
+def resolve_caption_renderer(
+    requested: str | None = None,
+    *,
+    skia_available: bool | None = None,
+) -> Literal["ass", "pictex_pill"]:
+    """Resolve opt-in caption renderer (default 'ass' with 0 MiB / 0 ms Tier-2 overhead)."""
+    mode = str(requested or "ass").strip().lower()
+    if mode == "ass":
+        return "ass"
+    if mode != "pictex_pill":
+        raise VideoPlateRenderError(
+            f"Unsupported caption_renderer {requested!r}; expected 'ass' or 'pictex_pill'",
+            code="video_plate_invalid",
+        )
+    if skia_available is None:
+        skia_available = importlib.util.find_spec("skia") is not None
+    if not skia_available:
+        raise VideoPlateRenderError(
+            "caption_renderer='pictex_pill' requires optional extra 'cutaway' (skia-python>=144.1)",
+            code="video_plate_invalid",
+        )
+    return "pictex_pill"
+
+
+def build_pictex_pill_ffmpeg_args(
+    plate_segments: list[dict[str, Any]],
+    output_mp4: Path,
+    *,
+    band_rect: Mapping[str, int],
+    width: int = 1080,
+    height: int = 1920,
+    fps: int = 60,
+    audio_path: Path | None = None,
+    audio_stream_copy: bool = False,
+    no_audio: bool = False,
+    profile: str = "6gb_studio",
+    preset: str | None = None,
+) -> list[str]:
+    """Build single-pipe image2pipe FFmpeg args for tight-cropped pictex_pill captions."""
+    band_x = max(0, int(band_rect.get("x", 0)))
+    band_y = max(0, int(band_rect.get("y", 0)))
+    return build_video_plate_ffmpeg_args(
+        plate_segments,
+        output_mp4,
+        width=width,
+        height=height,
+        fps=fps,
+        audio_path=audio_path,
+        audio_stream_copy=audio_stream_copy,
+        no_audio=no_audio,
+        ass_path=None,
+        hud_pipe_input=True,
+        hud_pipe_pix_fmt="png",
+        hud_pipe_x=band_x,
+        hud_pipe_y=band_y,
+        profile=profile,
+        preset=preset,
+    )
+
+
 class Chrome158CdpFfmpegBackend:
     """Deterministic BeginFrame Chrome 158 CDP + FFmpeg libx264 BT.709 render backend."""
 
@@ -3293,7 +3377,9 @@ class Chrome158CdpFfmpegBackend:
                 raise VideoPlateRenderError(
                     "Render bundle 'beats' must be a list", code="video_plate_invalid"
                 )
-            comp_graph = bundle_payload.get("composition_graph") or {}
+            comp_graph = (
+                bundle_payload.get("composition_graph") or bundle_payload.get("graph") or {}
+            )
             comp_layers = (
                 comp_graph.get("layers")
                 if isinstance(comp_graph, dict) and comp_graph.get("layers") is not None
@@ -3314,18 +3400,79 @@ class Chrome158CdpFfmpegBackend:
                 if candidate_fonts.is_dir():
                     eff_fonts_dir = candidate_fonts
 
-            ass_path = _build_video_plate_ass_file(
-                bundle_payload,
-                plate_segments,
-                width=width,
-                height=height,
-                fps=fps,
-                hud_mode=hud_mode,
-                fonts_dir=eff_fonts_dir,
-                ass_out_path=resolved_output.parent / "captions.ass",
-            )
-
             raw_theme = bundle_payload.get("theme_pack")
+            req_caption_renderer = bundle_payload.get("caption_renderer")
+            caption_renderer = resolve_caption_renderer(
+                str(req_caption_renderer) if req_caption_renderer is not None else "ass"
+            )
+            pill_plan: dict[str, Any] | None = None
+            ass_path: Path | None = None
+            if caption_renderer == "pictex_pill" and hud_mode != "cdp_transparent":
+                from persiancraft.providers.render.pictex_pill import (
+                    build_pictex_pill_stream_plan,
+                    stream_pictex_pill_png_pipe,
+                )
+
+                raw_graph = bundle_payload.get("composition_graph") or bundle_payload.get("graph")
+                raw_canvas = bundle_payload.get("canvas")
+                pill_graph: dict[str, Any] = (
+                    {**dict(raw_graph), "width": width, "height": height, "fps": fps}
+                    if isinstance(raw_graph, Mapping)
+                    else {
+                        **(dict(raw_canvas) if isinstance(raw_canvas, Mapping) else {}),
+                        "width": width,
+                        "height": height,
+                        "fps": fps,
+                    }
+                )
+                if (
+                    "safe_area" not in pill_graph
+                    and isinstance(raw_canvas, Mapping)
+                    and isinstance(raw_canvas.get("safe_area"), Mapping)
+                ):
+                    pill_graph["safe_area"] = raw_canvas["safe_area"]
+                seg_frames_list, plate_total_ms = _compute_plate_segment_frames(
+                    plate_segments, fps=fps
+                )
+                plate_total_frames = sum(seg_frames_list)
+                pill_graph["total_duration_ms"] = max(
+                    int(pill_graph.get("total_duration_ms") or 0), plate_total_ms
+                )
+                raw_tl = bundle_payload.get("word_timeline") or bundle_payload.get("timeline")
+                pill_tl = raw_tl if isinstance(raw_tl, Mapping) else {"words": []}
+                pill_plan = build_pictex_pill_stream_plan(
+                    pill_tl,
+                    pill_graph,
+                    fps=fps,
+                    theme_pack=raw_theme if isinstance(raw_theme, Mapping) else None,
+                    min_total_frames=plate_total_frames,
+                )
+                hud_mode = "pictex_png"
+                # Keep non-caption ASS overlays (disclosures, watermarks, badges, beat callouts)
+                # while suppressing ASS captions so pill captions are not duplicated.
+                ass_path = _build_video_plate_ass_file(
+                    bundle_payload,
+                    plate_segments,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    hud_mode=hud_mode,
+                    fonts_dir=eff_fonts_dir,
+                    ass_out_path=resolved_output.parent / "captions.ass",
+                    include_captions=False,
+                )
+            else:
+                ass_path = _build_video_plate_ass_file(
+                    bundle_payload,
+                    plate_segments,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    hud_mode=hud_mode,
+                    fonts_dir=eff_fonts_dir,
+                    ass_out_path=resolved_output.parent / "captions.ass",
+                )
+
             theme_captions = raw_theme.get("captions") if isinstance(raw_theme, dict) else None
             theme_caption_style = (
                 str(theme_captions.get("style") or "").strip().lower()
@@ -3335,7 +3482,11 @@ class Chrome158CdpFfmpegBackend:
             use_bottom_scrim = (
                 bool(enable_bottom_scrim)
                 if enable_bottom_scrim is not None
-                else (ass_path is not None and theme_caption_style == "bold_outline")
+                else (
+                    pill_plan is None
+                    and ass_path is not None
+                    and theme_caption_style == "bold_outline"
+                )
             )
             bottom_scrim_path = (
                 ensure_bottom_gradient_scrim_png(
@@ -3346,7 +3497,9 @@ class Chrome158CdpFfmpegBackend:
             )
 
             effective_no_audio = bool(no_audio or bundle_payload.get("no_audio") is True)
-            use_pipe = hud_mode == "cdp_transparent"
+            use_pipe = (hud_mode == "cdp_transparent") or (pill_plan is not None)
+            pipe_x = int(pill_plan["band_rect"]["x"]) if pill_plan is not None else 0
+            pipe_y = int(pill_plan["band_rect"]["y"]) if pill_plan is not None else 0
             cmd = build_video_plate_ffmpeg_args(
                 plate_segments,
                 resolved_output,
@@ -3361,6 +3514,8 @@ class Chrome158CdpFfmpegBackend:
                 hud_overlays=hud_overlays or None,
                 hud_pipe_input=use_pipe,
                 hud_pipe_pix_fmt="png",
+                hud_pipe_x=pipe_x,
+                hud_pipe_y=pipe_y,
                 profile=profile or self._settings.runtime_profile,
                 preset=preset,
                 bottom_scrim_path=bottom_scrim_path,
@@ -3421,21 +3576,22 @@ class Chrome158CdpFfmpegBackend:
                             tempfile.TemporaryDirectory(prefix="pc_vp_hud_")
                         )
                         cdp_bundle = dict(bundle_payload)
-                        raw_graph = cdp_bundle.get("composition_graph")
-                        if isinstance(raw_graph, dict) and isinstance(
-                            raw_graph.get("layers"), list
-                        ):
-                            cdp_graph = dict(raw_graph)
-                            cdp_graph["layers"] = [
-                                ly
-                                for ly in raw_graph["layers"]
-                                if not _should_strip_browser_hud_layer(
-                                    ly,
-                                    strip_sys_captions=ass_path is not None,
-                                    ffmpeg_owned_layer_ids=ffmpeg_owned_layer_ids,
-                                )
-                            ]
-                            cdp_bundle["composition_graph"] = cdp_graph
+                        for graph_key in ("composition_graph", "graph"):
+                            raw_graph = cdp_bundle.get(graph_key)
+                            if isinstance(raw_graph, dict) and isinstance(
+                                raw_graph.get("layers"), list
+                            ):
+                                cdp_graph = dict(raw_graph)
+                                cdp_graph["layers"] = [
+                                    ly
+                                    for ly in raw_graph["layers"]
+                                    if not _should_strip_browser_hud_layer(
+                                        ly,
+                                        strip_sys_captions=ass_path is not None,
+                                        ffmpeg_owned_layer_ids=ffmpeg_owned_layer_ids,
+                                    )
+                                ]
+                                cdp_bundle[graph_key] = cdp_graph
                         if isinstance(cdp_bundle.get("layers"), list):
                             cdp_bundle["layers"] = [
                                 ly
@@ -3531,6 +3687,81 @@ class Chrome158CdpFfmpegBackend:
                         )
                     returncode = int(ff_proc.returncode or 0)
                     stderr_raw = b"".join(ff_err_chunks).decode("utf-8", errors="replace")
+            elif pill_plan is not None:
+                ff_proc = None
+                ff_err_chunks = []
+                writer_stop = threading.Event()
+                writer_error: list[BaseException] = []
+                writer_t: threading.Thread | None = None
+                ff_err_t: threading.Thread | None = None
+
+                def _feed_pill_stdin(proc_stdin: IO[bytes], plan: Mapping[str, Any]) -> None:
+                    try:
+                        stream_pictex_pill_png_pipe(
+                            plan["frame_spans"],
+                            total_frames=int(plan["total_frames"]),
+                            empty_png=plan["empty_png"],
+                            stream=proc_stdin,
+                            stop_event=writer_stop,
+                        )
+                    except (BrokenPipeError, OSError):
+                        pass
+                    except BaseException as exc:
+                        writer_error.append(exc)
+                    finally:
+                        with contextlib.suppress(Exception):
+                            proc_stdin.close()
+
+                try:
+                    ff_proc = subprocess.Popen(  # noqa: S603
+                        cmd,
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                    ff_err_t = threading.Thread(
+                        target=_drain_stream,
+                        args=(ff_proc.stderr, ff_err_chunks),
+                        daemon=True,
+                    )
+                    ff_err_t.start()
+                    if ff_proc.stdin is not None:
+                        writer_t = threading.Thread(
+                            target=_feed_pill_stdin,
+                            args=(ff_proc.stdin, pill_plan),
+                            daemon=True,
+                        )
+                        writer_t.start()
+                        write_remaining = deadline - time.monotonic()
+                        if write_remaining <= 0:
+                            raise subprocess.TimeoutExpired(cmd, effective_timeout)
+                        writer_t.join(timeout=write_remaining)
+                        if writer_t.is_alive():
+                            writer_stop.set()
+                            raise subprocess.TimeoutExpired(cmd, effective_timeout)
+                    if writer_error:
+                        raise writer_error[0]
+                    if ff_proc.poll() is None:
+                        wait_remaining = deadline - time.monotonic()
+                        if wait_remaining <= 0:
+                            raise subprocess.TimeoutExpired(cmd, effective_timeout)
+                        ff_proc.wait(timeout=wait_remaining)
+                    ff_err_t.join(timeout=5.0)
+                except BaseException as exc:
+                    writer_stop.set()
+                    _reap_proc(ff_proc)
+                    if writer_t is not None and writer_t.is_alive():
+                        writer_t.join(timeout=2.0)
+                    if ff_err_t is not None and ff_err_t.is_alive():
+                        ff_err_t.join(timeout=2.0)
+                    if isinstance(exc, Exception):
+                        raise VideoPlateRenderError(
+                            f"pictex_pill pipe render failed: {exc}",
+                            code="video_plate_render_failed",
+                        ) from exc
+                    raise
+                returncode = int(ff_proc.returncode or 0)
+                stderr_raw = b"".join(ff_err_chunks).decode("utf-8", errors="replace")
             else:
                 returncode, ff_stdout, ff_stderr = _run_ffmpeg_subprocess(
                     cmd,
