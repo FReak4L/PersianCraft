@@ -94,11 +94,11 @@ def test_offline_3d_guide_exists_and_enforces_zero_trust_and_license_quarantine(
     ):
         assert quarantined in guide_text, f"Guide must quarantine {quarantined!r}"
 
-    # Zero-Trust systemd invariants aligned with live deploy/persiancraft-render.service
+    # Zero-Trust systemd invariants aligned with deploy/persiancraft-render@.service (4gb_safe)
     assert "PrivateNetwork=yes" in render_unit_text
-    assert "MemoryMax=3.2G" in render_unit_text
+    assert "MemoryMax=2.3G" in render_unit_text
     assert "PrivateNetwork=yes" in guide_text
-    assert "MemoryMax=3.2G" in guide_text
+    assert "MemoryMax=2.3G" in guide_text
 
     # Color space & dimension ceilings aligned with live code
     assert "Rec. 709" in guide_text
@@ -196,10 +196,11 @@ def test_readme_documents_all_scene_types_and_valid_doc_links() -> None:
     for rel_target in rel_links:
         assert (REPO_ROOT / rel_target).is_file(), f"Broken README link: {rel_target}"
 
-    # PR #22 CR #4 & #5: README states when hero approval applies & 4 GiB systemd overrides
+    # README states hero approval, 4gb_safe defaults, and 6gb_studio drop-ins
     assert "require_hero_approval=True" in readme_text
     assert "systemctl edit persiancraft-render@.service" in readme_text
-    assert "MemoryMax=2.2G" in readme_text
+    assert "MemoryMax=2.3G" in readme_text
+    assert "MemoryMax=3.2G" in readme_text
 
 
 def test_docs_do_not_advertise_removed_opentimeline_export() -> None:

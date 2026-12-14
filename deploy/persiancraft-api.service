@@ -75,7 +75,7 @@ WorkingDirectory=/opt/persiancraft
 Environment=PERSIANCRAFT_ENV=production
 Environment=PERSIANCRAFT_HOST=127.0.0.1
 Environment=PERSIANCRAFT_PORT=8765
-Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
+Environment=PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe
 Environment=PERSIANCRAFT_SPLIT_RENDER_WORKER=true
 Environment=PERSIANCRAFT_DATA_DIR=/var/lib/persiancraft/data
 Environment=PERSIANCRAFT_ASSETS_DIR=/var/lib/persiancraft/assets
@@ -101,10 +101,15 @@ LoadCredentialEncrypted=elevenlabs_api_key:/etc/credstore.encrypted/persiancraft
 LoadCredentialEncrypted=session_secret:/etc/credstore.encrypted/persiancraft-session.cred
 LoadCredentialEncrypted=admin_password_hash:/etc/credstore.encrypted/persiancraft-admin-hash.cred
 
-# --- cgroup v2 Resource Budget ------------------------------------------------
+# --- cgroup v2 Resource Budget (4 GiB Host Safe Default; API + Render <= 3.25G) -
+# For 6 GiB VPS (`6gb_studio`), install a systemd drop-in (`systemctl edit persiancraft-api.service`):
+#   [Service]
+#   Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
+#   MemoryHigh=1.2G
+#   MemoryMax=1.6G
 MemoryAccounting=yes
-MemoryHigh=1.2G
-MemoryMax=1.6G
+MemoryHigh=700M
+MemoryMax=950M
 MemorySwapMax=256M
 CPUAccounting=yes
 CPUQuota=150%

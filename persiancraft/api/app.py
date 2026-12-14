@@ -102,7 +102,24 @@ async def _run_maintenance_tick(container: StudioContainer) -> None:
         if should_gc_video_cas:
             gc_video_cas = getattr(container.video_cas, "gc_lru_ttl", None)
             if callable(gc_video_cas):
-                await asyncio.to_thread(gc_video_cas)
+                vcas_cap = int(
+                    getattr(
+                        container.settings,
+                        "video_cas_max_total_bytes",
+                        2 * 1024 * 1024 * 1024,
+                    )
+                )
+                try:
+                    sig = inspect.signature(gc_video_cas)
+                    accepts_cap = "max_total_bytes" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_cap = False
+                if accepts_cap:
+                    await asyncio.to_thread(gc_video_cas, max_total_bytes=vcas_cap)
+                else:
+                    await asyncio.to_thread(gc_video_cas)
 
         prune_old_logs = getattr(container.db, "prune_old_logs", None)
         if callable(prune_old_logs):
@@ -128,7 +145,7 @@ async def _run_maintenance_tick(container: StudioContainer) -> None:
 
     wal_checkpoint = getattr(container.db, "wal_checkpoint", None)
     if callable(wal_checkpoint):
-        await asyncio.to_thread(wal_checkpoint, "PASSIVE")
+        await asyncio.to_thread(wal_checkpoint, "TRUNCATE")
 
 
 _DEFAULT_SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
@@ -178,8 +195,12 @@ def _error_response_headers(
     return req_id, headers
 
 
+class _RequestBodyTooLargeError(Exception):
+    """Raised when a streaming/chunked HTTP request body exceeds max_http_body_bytes."""
+
+
 class _ObservabilityASGIMiddleware:
-    """Pure ASGI middleware for request-ID correlation, security headers, and end-of-body metrics.
+    """Pure ASGI middleware for request-ID, global body-size cap, security headers, and metrics.
 
     Unlike ``BaseHTTPMiddleware``, a pure ASGI wrapper remains active across the
     entire lifetime of a ``StreamingResponse`` (e.g. SSE job-event streams), so
@@ -187,9 +208,36 @@ class _ObservabilityASGIMiddleware:
     completion or stream failure/cancellation.
     """
 
-    def __init__(self, app: ASGIApp, metrics: MetricsRegistry) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        metrics: MetricsRegistry,
+        *,
+        max_body_bytes: int = 16 * 1024 * 1024,
+    ) -> None:
         self.app = app
         self.metrics = metrics
+        self.max_body_bytes = max(1024, int(max_body_bytes))
+
+    @staticmethod
+    async def _emit_json_error(
+        send_fn: Send,
+        *,
+        status_code: int,
+        payload: dict[str, Any],
+    ) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        await send_fn(
+            {
+                "type": "http.response.start",
+                "status": status_code,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(body)).encode("ascii")),
+                ],
+            }
+        )
+        await send_fn({"type": "http.response.body", "body": body, "more_body": False})
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope.get("type") != "http":
@@ -197,10 +245,22 @@ class _ObservabilityASGIMiddleware:
             return
 
         raw_req_id: str | None = None
+        content_lengths: list[int] = []
+        invalid_content_length = False
         for raw_key, raw_val in scope.get("headers") or ():
-            if raw_key.lower() == b"x-request-id":
+            low_key = raw_key.lower()
+            if low_key == b"x-request-id" and raw_req_id is None:
                 raw_req_id = raw_val.decode("latin-1", errors="ignore")
-                break
+            elif low_key == b"content-length":
+                text_val = raw_val.decode("latin-1", errors="ignore").strip()
+                try:
+                    parsed = int(text_val)
+                except ValueError:
+                    parsed = -1
+                if parsed < 0:
+                    invalid_content_length = True
+                else:
+                    content_lengths.append(parsed)
 
         request_id = validate_or_generate_request_id(raw_req_id)
         state = scope.setdefault("state", {})
@@ -214,16 +274,26 @@ class _ObservabilityASGIMiddleware:
         response_started = False
         response_completed = False
         client_disconnected = False
+        received_bytes = 0
+        body_limit_exceeded = False
 
         async def receive_wrapper() -> Message:
-            nonlocal client_disconnected
+            nonlocal client_disconnected, received_bytes, body_limit_exceeded
             message = await receive()
-            if message.get("type") == "http.disconnect":
+            msg_type = message.get("type")
+            if msg_type == "http.disconnect":
                 client_disconnected = True
+            elif msg_type == "http.request":
+                received_bytes += len(message.get("body") or b"")
+                if received_bytes > self.max_body_bytes:
+                    body_limit_exceeded = True
+                    raise _RequestBodyTooLargeError
             return message
 
         async def send_wrapper(message: Message) -> None:
             nonlocal status_code, response_started, response_completed
+            if body_limit_exceeded:
+                return
             msg_type = message.get("type")
             if msg_type == "http.response.start":
                 response_started = True
@@ -243,7 +313,47 @@ class _ObservabilityASGIMiddleware:
             await send(message)
 
         try:
-            await self.app(scope, receive_wrapper, send_wrapper)
+            if invalid_content_length or len(set(content_lengths)) > 1:
+                detail = (
+                    "Conflicting Content-Length headers"
+                    if len(set(content_lengths)) > 1
+                    else "Invalid Content-Length header"
+                )
+                await self._emit_json_error(
+                    send_wrapper,
+                    status_code=400,
+                    payload={"detail": detail, "request_id": request_id},
+                )
+                return
+
+            if content_lengths and content_lengths[0] > self.max_body_bytes:
+                await self._emit_json_error(
+                    send_wrapper,
+                    status_code=413,
+                    payload={
+                        "detail": f"Request body exceeds limit of {self.max_body_bytes} bytes",
+                        "max_bytes": self.max_body_bytes,
+                        "request_id": request_id,
+                    },
+                )
+                return
+
+            try:
+                await self.app(scope, receive_wrapper, send_wrapper)
+            except _RequestBodyTooLargeError:
+                body_limit_exceeded = True
+
+            if body_limit_exceeded and not response_started:
+                body_limit_exceeded = False
+                await self._emit_json_error(
+                    send_wrapper,
+                    status_code=413,
+                    payload={
+                        "detail": f"Request body exceeds limit of {self.max_body_bytes} bytes",
+                        "max_bytes": self.max_body_bytes,
+                        "request_id": request_id,
+                    },
+                )
         except BaseException as exc:
             if isinstance(exc, ClientDisconnect):
                 client_disconnected = True
@@ -422,7 +532,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers=headers,
         )
 
-    app.add_middleware(_ObservabilityASGIMiddleware, metrics=app.state.metrics)
+    app.add_middleware(
+        _ObservabilityASGIMiddleware,
+        metrics=app.state.metrics,
+        max_body_bytes=cfg.max_http_body_bytes,
+    )
 
     static_dir = _resolve_static_dir()
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")

@@ -606,21 +606,43 @@ async def _poll_until_terminal(
         else None
     )
 
+    def _refresh_poll_lease_sync() -> bool:
+        refresh_reserved = getattr(container.ledger, "refresh_reserved_heartbeat", None)
+        if callable(refresh_reserved):
+            return bool(
+                refresh_reserved(
+                    reservation_id,
+                    remote_job_id=job.remote_job_id,
+                    poll_cursor=job.poll_cursor,
+                )
+            )
+        get_reservation = getattr(container.ledger, "get_reservation", None)
+        if callable(get_reservation):
+            row = get_reservation(reservation_id)
+            if row is None or row.get("status") != "RESERVED":
+                return False
+        container.ledger.refresh_intent_heartbeat(
+            reservation_id,
+            remote_job_id=job.remote_job_id,
+            poll_cursor=job.poll_cursor,
+        )
+        return True
+
     async def _maybe_refresh_heartbeat(now_mono: float) -> None:
         nonlocal last_hb
         if (now_mono - last_hb) >= heartbeat_interval_s:
             hb_remaining = max(0.05, deadline - time.monotonic())
-            await asyncio.wait_for(
+            lease_ok = await asyncio.wait_for(
                 loop.run_in_executor(
                     container.videogen_db_executor,
-                    lambda: container.ledger.refresh_intent_heartbeat(
-                        reservation_id,
-                        remote_job_id=job.remote_job_id,
-                        poll_cursor=job.poll_cursor,
-                    ),
+                    _refresh_poll_lease_sync,
                 ),
                 timeout=hb_remaining,
             )
+            if not lease_ok:
+                raise RuntimeError(
+                    f"Polling aborted: reservation '{reservation_id}' heartbeat lease lost"
+                )
             last_hb = time.monotonic()
 
     async def _cancel_best_effort() -> None:
@@ -634,6 +656,7 @@ async def _poll_until_terminal(
         now_pre = time.monotonic()
         remaining = deadline - now_pre
         if remaining <= 0:
+            await _cancel_best_effort()
             raise TimeoutError(
                 f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
                 f"exceeded poll timeout ({poll_timeout_s}s)"
@@ -667,6 +690,7 @@ async def _poll_until_terminal(
                 ) from exc
             remaining_after = deadline - now
             if remaining_after <= 0:
+                await _cancel_best_effort()
                 raise TimeoutError(
                     f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
                     f"exceeded poll timeout ({poll_timeout_s}s); "
@@ -708,6 +732,7 @@ async def _poll_until_terminal(
                 f"exceeded execution_deadline_s ({execution_deadline_s}s)"
             )
         if now > deadline:
+            await _cancel_best_effort()
             raise TimeoutError(
                 f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
                 f"exceeded poll timeout ({poll_timeout_s}s)"
@@ -745,6 +770,7 @@ async def _poll_until_terminal(
         sleep_s = decorrelated_jitter_sleep(sleep_s, base_s=poll_base_s, cap_s=poll_cap)
         remaining_after = deadline - time.monotonic()
         if remaining_after <= 0:
+            await _cancel_best_effort()
             raise TimeoutError(
                 f"Video job '{job.remote_job_id}' on '{adapter.config.id}' "
                 f"exceeded poll timeout ({poll_timeout_s}s)"

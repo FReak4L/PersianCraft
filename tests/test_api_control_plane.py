@@ -794,7 +794,7 @@ def test_maintenance_tick_runs_full_gc_and_shutdown_truncates_wal(
         assert container.has_video_cas is False
         assert ("cas_gc", {"unpin_hook_after_days": 30}) in events
         assert ("prune_logs", True) in events
-        assert ("wal", "PASSIVE") in events
+        assert ("wal", "TRUNCATE") in events
         assert ("video_cas_gc", True) not in events
 
         # Once video_cas is instantiated (has_video_cas is True), gc_lru_ttl runs off-loop
@@ -809,7 +809,7 @@ def test_maintenance_tick_runs_full_gc_and_shutdown_truncates_wal(
         )
         asyncio.run(_run_maintenance_tick(container))
         assert ("video_cas_gc", True) in events
-        assert ("wal", "PASSIVE") in events
+        assert ("wal", "TRUNCATE") in events
 
         events.clear()
 

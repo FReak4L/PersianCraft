@@ -1328,11 +1328,13 @@ class VideoContentAddressableStore:
             pass
         return (existed, referenced_freed_bytes, unlinked_siblings)
 
+    DEFAULT_MAX_TOTAL_BYTES: int = 2 * 1024 * 1024 * 1024
+
     def gc_lru_ttl(
         self,
         *,
         max_age_days: int = 14,
-        max_total_bytes: int | None = None,
+        max_total_bytes: int | None = DEFAULT_MAX_TOTAL_BYTES,
     ) -> int:
         """Sweep expired or over-budget unreferenced Raw + Normalized Video CAS entries."""
         if (

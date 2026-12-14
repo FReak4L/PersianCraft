@@ -1000,8 +1000,10 @@ class PersianCraftMcpToolset:
             project_id: Id of a saved project.
             aspect_ratios: Subset of ["9:16", "16:9", "1:1", "4:5"] (default: all four).
             dry_run: true = plan only. execute_render: true = render MP4s in this process.
-            hero_approved: Operator override that skips the hero gate. Leave false; approve
-                through approve_and_render(approve_hero=true, contact_sheet_path=...) instead.
+            hero_approved: Retained for signature compatibility only; callers cannot bypass
+                persisted hero approval. Passing true without persisted approval fails closed
+                with HTTP 412 (`contact_sheet_required`). Approve via
+                `approve_and_render(approve_hero=true, contact_sheet_path=...)` first.
             expected_max_credits: Max uncached credits per run (0 = none).
             promo_mult: Credit multiplier, >0 and <=2.
             stitch_prosody: Opt in to sequential ElevenLabs prosody stitching across
@@ -1048,6 +1050,25 @@ class PersianCraftMcpToolset:
                 seen.add(coerced)
                 deduped.append(coerced)
 
+        if hero_approved:
+            try:
+                persisted_ok = await asyncio.to_thread(
+                    self.runner.has_persisted_hero_approval, project_id
+                )
+            except Exception as exc:
+                return self._exception_to_error(exc)
+            if not persisted_ok:
+                return self._error_response(
+                    "contact_sheet_required",
+                    (
+                        "hero_approved=True cannot bypass persisted hero approval. "
+                        "Inspect the contact sheet and call "
+                        "approve_and_render(approve_hero=true, contact_sheet_path=...) first."
+                    ),
+                    status_code=412,
+                    details={"project_id": project_id, "credits_spent": 0},
+                )
+
         runs: list[dict[str, Any]] = []
         total_credits_spent = 0
         total_blocks_cached = 0
@@ -1064,7 +1085,7 @@ class PersianCraftMcpToolset:
                         expected_max_credits=expected_max_credits,
                         promo_mult=promo_mult,
                         stitch_prosody=stitch_prosody,
-                        hero_approved=hero_approved,
+                        hero_approved=False,
                     ),
                     synthesizer=self._synthesizer,
                 )

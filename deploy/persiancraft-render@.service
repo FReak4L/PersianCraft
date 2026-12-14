@@ -34,7 +34,7 @@ WorkingDirectory=/opt/persiancraft
 
 # Strictly non-secret offline render runtime configuration
 Environment=PERSIANCRAFT_ENV=production
-Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
+Environment=PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe
 Environment=PERSIANCRAFT_CHROME_NO_SANDBOX=0
 Environment=PERSIANCRAFT_DISABLE_DOTENV=true
 Environment=PERSIANCRAFT_QUEUE_DIR=/var/lib/persiancraft/queue/%i
@@ -55,10 +55,15 @@ ExecStart=/opt/persiancraft/.venv/bin/python -m persiancraft.providers.render.cd
 TimeoutStartSec=900s
 TimeoutStopSec=45s
 
-# --- cgroup v2 Resource Budget (Isolated Render Ceiling) ----------------------
+# --- cgroup v2 Resource Budget (4 GiB Host Safe Default; API + Render <= 3.25G) -
+# For 6 GiB VPS (`6gb_studio`), install a systemd drop-in (`systemctl edit persiancraft-render@.service`):
+#   [Service]
+#   Environment=PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio
+#   MemoryHigh=2.6G
+#   MemoryMax=3.2G
 MemoryAccounting=yes
-MemoryHigh=2.6G
-MemoryMax=3.2G
+MemoryHigh=1.9G
+MemoryMax=2.3G
 MemorySwapMax=256M
 CPUAccounting=yes
 CPUQuota=250%

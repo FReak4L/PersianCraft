@@ -275,12 +275,12 @@ Set `PERSIANCRAFT_RUNTIME_PROFILE` in `.env` or your systemd unit (`config/runti
    openssl rand -hex 32 | tr -d '\n' | sudo systemd-creds encrypt \
      --name=session_secret - /etc/credstore.encrypted/persiancraft-session.cred
    ```
-2. **Install Dual-Unit Zero-Trust `systemd` Services:** Copy [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (`InaccessiblePaths` blocks `.env` and Chrome/FFmpeg) and [deploy/persiancraft-render@.service](deploy/persiancraft-render@.service) (`PrivateNetwork=yes`, static `persiancraft-render` user + shared `persiancraft-ipc` group, shipped default `PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio` and `MemoryMax=3.2G`) to `/etc/systemd/system/`, verify directory ownership/permissions (`data/` `0700`, `assets/` `0750`, `queue/` `2770`, `backups/` `0700`), then run:
+2. **Install Dual-Unit Zero-Trust `systemd` Services:** Copy [deploy/persiancraft-api.service](deploy/persiancraft-api.service) (`InaccessiblePaths` blocks `.env` and Chrome/FFmpeg; shipped 4 GiB default `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe`, `MemoryHigh=700M`, `MemoryMax=950M`) and [deploy/persiancraft-render@.service](deploy/persiancraft-render@.service) (`PrivateNetwork=yes`, static `persiancraft-render` user + shared `persiancraft-ipc` group, shipped 4 GiB default `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe`, `MemoryHigh=1.9G`, `MemoryMax=2.3G`, combined `3.25G`) to `/etc/systemd/system/`, verify directory ownership/permissions (`data/` `0700`, `assets/` `0750`, `queue/` `2770`, `backups/` `0700`), then run:
    ```bash
    sudo systemctl daemon-reload
    sudo systemctl enable --now persiancraft-api.service
    ```
-   > **4 GiB VPS Override Required:** Setting `PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe` alone does **not** override the shipped `6gb_studio` / `MemoryMax=3.2G` settings in `deploy/persiancraft-render@.service`. On a 4 GiB host, install a systemd drop-in (`sudo systemctl edit persiancraft-render@.service`) setting both `Environment=PERSIANCRAFT_RUNTIME_PROFILE=4gb_safe` and `MemoryMax=2.2G`, then reload and restart.
+   > **6 GiB VPS Drop-In Override (`6gb_studio`):** Shipped units default safely to `4gb_safe` (`API: 700M/950M`, `Render: 1.9G/2.3G`). On a 6+ GiB host, install systemd override drop-ins (`sudo systemctl edit persiancraft-api.service` with `PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio`, `MemoryHigh=1.2G`, `MemoryMax=1.6G`; and `sudo systemctl edit persiancraft-render@.service` with `PERSIANCRAFT_RUNTIME_PROFILE=6gb_studio`, `MemoryHigh=2.6G`, `MemoryMax=3.2G`), then reload and restart.
 3. **Configure Caddy HTTPS:** Import [deploy/Caddyfile.snippet](deploy/Caddyfile.snippet) with your domain (TLS 1.3, `50MB` max upload, strict CSP/HSTS/`nosniff`, forwarding `X-Real-IP` to `127.0.0.1:8765`; `/metrics` stays blocked to non-loopback callers).
 4. **Verify Readiness & Smoke Test (0 Credits):**
    ```bash

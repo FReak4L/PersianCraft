@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import ipaddress
 import math
 import threading
 import time
 from collections import deque
 
 from fastapi import APIRouter, HTTPException, Request, Response, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from persiancraft.api.deps import SESSION_COOKIE_NAME, ContainerDep, OperatorDep
 from persiancraft.core.security import (
@@ -33,9 +34,45 @@ _LOGIN_FAIL_LOCK = threading.Lock()
 _LOGIN_FAILURES: dict[tuple[int, str], deque[float]] = {}
 
 
+def _parse_ip(raw: str | None) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if not raw:
+        return None
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        return None
+
+
+def _resolve_client_ip(container: ContainerDep, request: Request) -> str:
+    """Resolve client IP for login rate-limiting, honoring proxy headers only from trusted CIDRs."""
+    peer_raw = request.client.host if request.client and request.client.host else ""
+    peer_ip = _parse_ip(peer_raw)
+    trusted_nets = container.settings.parsed_trusted_proxy_networks()
+    if not trusted_nets or peer_ip is None or not any(peer_ip in net for net in trusted_nets):
+        return str(peer_ip) if peer_ip is not None else (peer_raw or "unknown")
+
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        hops = [part.strip() for part in xff.split(",") if part.strip()]
+        for hop in reversed(hops):
+            hop_ip = _parse_ip(hop)
+            if hop_ip is None:
+                return str(peer_ip)
+            if not any(hop_ip in net for net in trusted_nets):
+                return str(hop_ip)
+        return str(peer_ip)
+
+    x_real_ip = _parse_ip(request.headers.get("x-real-ip"))
+    if x_real_ip is not None and not any(x_real_ip in net for net in trusted_nets):
+        return str(x_real_ip)
+    return str(peer_ip)
+
+
 def _login_rate_key(container: ContainerDep, request: Request) -> tuple[int, str]:
-    client_ip = request.client.host if request.client and request.client.host else "unknown"
-    return (id(container.db), client_ip)
+    return (id(container.db), _resolve_client_ip(container, request))
 
 
 def _check_login_rate_limit(key: tuple[int, str]) -> int | None:
@@ -77,8 +114,8 @@ def _clear_login_failures(key: tuple[int, str]) -> None:
 
 
 class LoginRequest(BaseModel):
-    username: str
-    password: str
+    username: str = Field(min_length=1, max_length=128)
+    password: str = Field(min_length=1, max_length=1024)
 
 
 @router.get("/session")

@@ -8845,6 +8845,28 @@ class ModularPipelineRunner:
         finally:
             self._active_job_ids.discard(job_id)
 
+    def has_persisted_hero_approval(self, project_id: str) -> bool:
+        """Return True iff the stored project carries a non-stale persisted hero approval."""
+        raw_spec, brand_kit, ad_campaign = self._load_raw_project_context(project_id)
+        spec_base = resolve_effective_spec(raw_spec, brand_kit)
+        if not bool(spec_base.extensions.get("hero_approved")):
+            return False
+        stored_digest = spec_base.extensions.get("hero_approved_digest")
+        if isinstance(stored_digest, str) and stored_digest.strip():
+            approval_safe_area = resolve_safe_area_rect(
+                spec_base, safe_zones_path=self.container.safe_zones_path()
+            )
+            current_digest = _compute_hero_approval_digest(
+                raw_spec,
+                brand_kit=brand_kit,
+                ad_campaign=ad_campaign,
+                safe_area=approval_safe_area,
+                now=datetime.now(UTC),
+            )
+            if stored_digest.strip() != current_digest:
+                return False
+        return True
+
     def approve_hero(
         self,
         project_id: str,

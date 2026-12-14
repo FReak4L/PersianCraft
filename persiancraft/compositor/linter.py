@@ -15,6 +15,7 @@ from persiancraft.core.capsules import (
     RenderProfileSpec,
     resolve_project_render_profile,
 )
+from persiancraft.core.cas import compute_tts_block_char_budgets
 from persiancraft.core.domain import (
     AdCampaignSpec,
     BrandKitSpec,
@@ -201,11 +202,16 @@ def _resolve_rule_value(
     return default
 
 
+def _sorted_beats(beats: list[Any]) -> list[Any]:
+    """Return beats ordered deterministically by `beat.index`."""
+    return sorted(beats, key=lambda b: b.index)
+
+
 def _iter_all_beats(spec: ProjectSpecV1) -> list[tuple[str, Any]]:
-    """Return (beat_label, beat) pairs for main beats and hook_variants."""
-    items: list[tuple[str, Any]] = [(beat.id, beat) for beat in spec.beats]
+    """Return (beat_label, beat) pairs for main beats and hook_variants sorted by beat.index."""
+    items: list[tuple[str, Any]] = [(beat.id, beat) for beat in _sorted_beats(spec.beats)]
     for v_idx, variant in enumerate(spec.hook_variants):
-        for beat in variant:
+        for beat in _sorted_beats(variant):
             items.append((f"hook_variant[{v_idx}].{beat.id}", beat))
     return items
 
@@ -402,13 +408,16 @@ class ProjectLinter:
 
     def _check_hook_durations(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> None:
         """R01: First beat / hook duration <= max_hook_duration_ms."""
+        ordered_main = _sorted_beats(spec.beats)
         hook_beats: list[tuple[str, Any]] = [
-            (beat.id, beat) for beat in ([spec.beats[0]] + [b for b in spec.beats[1:] if b.is_hook])
+            (beat.id, beat)
+            for beat in ([ordered_main[0]] + [b for b in ordered_main[1:] if b.is_hook])
         ]
         for v_idx, variant in enumerate(spec.hook_variants):
             if not variant:
                 continue
-            for beat in [variant[0]] + [b for b in variant[1:] if b.is_hook]:
+            ordered_variant = _sorted_beats(variant)
+            for beat in [ordered_variant[0]] + [b for b in ordered_variant[1:] if b.is_hook]:
                 hook_beats.append((f"hook_variant[{v_idx}].{beat.id}", beat))
         for beat_label, beat in hook_beats:
             if beat.target_duration_ms > self.max_hook_duration_ms:
@@ -963,7 +972,23 @@ class ProjectLinter:
                 )
             )
 
-        # R12: Total TTS character budget cap
+        # R12: Per-block TTS character budget parity with ledger.reserve() + total budget cap
+        block_char_budgets = compute_tts_block_char_budgets(spec)
+        per_block_cap = self.max_chars_per_request
+        for block_label, block_chars in block_char_budgets:
+            if block_chars > per_block_cap:
+                issues.append(
+                    LinterIssue(
+                        rule_id="R12_CHAR_BUDGET_CAP",
+                        severity="ERROR",
+                        beat_id=block_label,
+                        message=(
+                            f"TTS audio {block_label} billable character count {block_chars} "
+                            f"exceeds per-request max_chars_per_request={per_block_cap}."
+                        ),
+                    )
+                )
+
         if total_tts_chars > effective_max_chars_per_request:
             issues.append(
                 LinterIssue(
@@ -1220,11 +1245,13 @@ class ProjectLinter:
                     )
                 )
 
-        non_hook_beats = [b for b in spec.beats if not b.is_hook]
+        ordered_beats = _sorted_beats(spec.beats)
+        non_hook_beats = [b for b in ordered_beats if not b.is_hook]
         for v_idx, variant in enumerate(spec.hook_variants):
             if not variant:
                 continue
-            candidate_beats = [*variant, *non_hook_beats]
+            ordered_variant = _sorted_beats(variant)
+            candidate_beats = [*ordered_variant, *non_hook_beats]
             if len(candidate_beats) >= 4:
                 variant_types = {beat.scene_type for beat in candidate_beats}
                 if len(variant_types) == 1:
@@ -1234,7 +1261,7 @@ class ProjectLinter:
                             LinterIssue(
                                 rule_id="R20_SCENE_VARIETY_PACING",
                                 severity="WARN",
-                                beat_id=f"hook_variant[{v_idx}].{variant[0].id}",
+                                beat_id=f"hook_variant[{v_idx}].{ordered_variant[0].id}",
                                 message=(
                                     f"Hook variant {v_idx} produces {len(candidate_beats)} scenes "
                                     f"all using the exact same scene_type '{only_type}'; mix at "
@@ -1290,7 +1317,8 @@ class ProjectLinter:
 
         issues: list[LinterIssue] = []
         total_duration_ms = effective_spec.total_target_duration_ms()
-        total_tts_chars = sum(len(beat.tts_text) for beat in effective_spec.beats)
+        ordered_effective_beats = _sorted_beats(effective_spec.beats)
+        total_tts_chars = sum(len(beat.tts_text) for beat in ordered_effective_beats)
         effective_config_dir = Path(config_dir) if config_dir is not None else self.config_dir
         raw_theme_pack_id = (
             effective_spec.extensions.get("theme_pack")

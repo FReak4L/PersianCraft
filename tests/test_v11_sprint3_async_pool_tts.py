@@ -165,7 +165,7 @@ async def test_container_http_pool_wiring_aclose_and_lifespan(
     await container.aclose()
     assert container.http_client.is_closed is True
 
-    # Maintenance tick runs PASSIVE wal_checkpoint off the event loop.
+    # Maintenance tick runs TRUNCATE wal_checkpoint off the event loop.
     ckpt_modes: list[str] = []
     monkeypatch.setattr(
         container.db,
@@ -173,7 +173,7 @@ async def test_container_http_pool_wiring_aclose_and_lifespan(
         lambda mode="TRUNCATE": ckpt_modes.append(mode) or (0, 0, 0),
     )
     await _run_maintenance_tick(container)
-    assert ckpt_modes == ["PASSIVE"]
+    assert ckpt_modes == ["TRUNCATE"]
 
     # FastAPI lifespan creates pooled client and closes it cleanly on shutdown.
     app = create_app(_make_settings(tmp_path / "c2"))
