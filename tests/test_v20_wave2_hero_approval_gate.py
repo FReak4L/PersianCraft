@@ -1242,7 +1242,8 @@ async def test_pr48_r4_campaign_eval_now_consistency_and_stale_contact_sheet_rej
             )
             assert t0_approval["hero_approved"] is True
 
-            base_synth = _fake_synth([])
+            synth_calls: list[int] = []
+            base_synth = _fake_synth(synth_calls)
 
             def _mid_tts_clock_advancing_synth(block: AudioBlockSpec) -> Any:
                 # Advance wall clock into the active campaign window during TTS synthesis!
@@ -1260,10 +1261,41 @@ async def test_pr48_r4_campaign_eval_now_consistency_and_stale_contact_sheet_rej
                 synthesizer=_mid_tts_clock_advancing_synth,
             )
             assert run_res.final_stage == JobStage.EXPORTED
+            assert synth_calls, "synthesizer must run so the clock advances mid-TTS"
+            assert clock[0] > ad_future.starts_at
             assert run_res.composition_graph is not None
             assert not any(
                 ly.source == "ad_campaign" for ly in run_res.composition_graph.layers
             )
             assert run_res.composition_graph.auto_paid_placement_triggered is False
+
+            # R5 #1: Editing safe_zones.json rectangle after approval MUST stop the live run
+            # before TTS with hero_approval_required (copy to tmp_path so repo config is untouched).
+            orig_sz_path = container.safe_zones_path()
+            tmp_sz_path = tmp_path / "safe_zones_r5.json"
+            sz_data = json.loads(orig_sz_path.read_text(encoding="utf-8"))
+            prof_name = spec_linked.project_meta.safe_zone_profile
+            sz_data["profiles"][prof_name]["safe_area"]["x"] = (
+                int(sz_data["profiles"][prof_name]["safe_area"]["x"]) + 24
+            )
+            tmp_sz_path.write_text(json.dumps(sz_data), encoding="utf-8")
+            mp.setattr(container, "safe_zones_path", lambda: tmp_sz_path)
+            # Re-pin clock to T0 so campaign state matches approval and ONLY safe_area differs!
+            clock[0] = t0
+
+            blocked_synth_calls: list[int] = []
+            with pytest.raises(PipelineExecutionError) as err_sz:
+                await runner.run(
+                    spec_linked.project_meta.id,
+                    PipelineRunOptions(
+                        dry_run=False,
+                        expected_max_credits=500,
+                        job_id="job_r5_safe_zone_edit_blocks",
+                        require_hero_approval=True,
+                    ),
+                    synthesizer=_fake_synth(blocked_synth_calls),
+                )
+            assert err_sz.value.code == "hero_approval_required"
+            assert blocked_synth_calls == []
     finally:
         await container.aclose()

@@ -1463,6 +1463,7 @@ def _compute_hero_approval_digest(
     brand_kit: BrandKitSpec | None = None,
     ad_campaign: AdCampaignSpec | None = None,
     ad_campaign_active: bool | None = None,
+    safe_area: Any = None,
     now: datetime | None = None,
 ) -> str:
     """Compute a deterministic SHA-256 digest of effective approval-bound project inputs."""
@@ -1517,6 +1518,12 @@ def _compute_hero_approval_digest(
         "ad_campaign": ad_campaign.model_dump(mode="json") if ad_campaign is not None else None,
         "ad_campaign_active": eff_campaign_active,
     }
+    if safe_area is not None:
+        digest_payload["safe_area"] = (
+            safe_area.model_dump(mode="json")
+            if hasattr(safe_area, "model_dump")
+            else dict(safe_area)
+        )
     canonical_payload = _normalize_order_sensitive_for_digest(digest_payload)
     canonical = json.dumps(
         canonical_payload, sort_keys=True, ensure_ascii=False, separators=(",", ":")
@@ -5797,14 +5804,18 @@ class ModularPipelineRunner:
             self._load_raw_project_context, ctx.project_id
         )
         campaign_eval_now = datetime.now(UTC)
+        spec_base = resolve_effective_spec(raw_spec, brand_kit)
+        approval_safe_area = resolve_safe_area_rect(
+            spec_base, safe_zones_path=self.container.safe_zones_path()
+        )
         raw_spec_digest = _compute_hero_approval_digest(
             raw_spec,
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
+            safe_area=approval_safe_area,
             now=campaign_eval_now,
         )
-        spec = resolve_effective_spec(raw_spec, brand_kit)
-        spec = _apply_aspect_ratio_override(spec, ctx.opts.aspect_ratio)
+        spec = _apply_aspect_ratio_override(spec_base, ctx.opts.aspect_ratio)
         self._record_event(
             ctx.job_id,
             "pipeline_started",
@@ -8955,10 +8966,15 @@ class ModularPipelineRunner:
                             },
                         )
 
+            approval_safe_area = resolve_safe_area_rect(
+                resolve_effective_spec(normalized_live_spec, live_brand_kit),
+                safe_zones_path=self.container.safe_zones_path(),
+            )
             approval_digest = _compute_hero_approval_digest(
                 normalized_live_spec,
                 brand_kit=live_brand_kit,
                 ad_campaign=live_ad_campaign,
+                safe_area=approval_safe_area,
                 now=approval_now,
             )
             updated_extensions = dict(live_spec.extensions)
@@ -9129,9 +9145,6 @@ class ModularPipelineRunner:
             dry_run=True,
             audio_path=None,
         )
-        resolved_safe_area = resolve_safe_area_rect(
-            effective_spec, safe_zones_path=self.container.safe_zones_path()
-        )
         effective_composition_digest = compute_effective_composition_digest(
             raw_spec,
             brand_kit=brand_kit,
@@ -9139,7 +9152,7 @@ class ModularPipelineRunner:
             campaign_active=(ad_campaign is not None and ad_campaign.is_active_at(compile_now)),
             theme_pack=bundle_base.get("theme_pack"),
             render_profile=bundle_base.get("render_profile"),
-            safe_area=resolved_safe_area,
+            safe_area=composition_graph.safe_area,
         )
         bundle_payload: dict[str, Any] = {
             **bundle_base,
@@ -9231,6 +9244,19 @@ class ModularPipelineRunner:
                     details={"project_id": project_id, "delegated_to": "persiancraft-render"},
                 )
 
+            dispatched_comp_digest = (
+                str(dispatch_res["effective_composition_digest"]).strip()
+                if isinstance(dispatch_res.get("effective_composition_digest"), str)
+                and str(dispatch_res["effective_composition_digest"]).strip()
+                else effective_composition_digest
+            )
+            dispatched_spec_digest = (
+                str(dispatch_res["project_spec_digest"]).strip()
+                if isinstance(dispatch_res.get("project_spec_digest"), str)
+                and str(dispatch_res["project_spec_digest"]).strip()
+                else project_spec_digest
+            )
+
             resolved_contact_sheet_path: str | None = None
             if contact_sheet is not None:
                 raw_sheet_path = dispatch_res.get("contact_sheet_path") or dispatch_res.get(
@@ -9240,18 +9266,6 @@ class ModularPipelineRunner:
                     resolved_contact_sheet_path = str(raw_sheet_path)
                 else:
                     resolved_contact_sheet_path = images[-1]
-                dispatched_comp_digest = (
-                    str(dispatch_res["effective_composition_digest"]).strip()
-                    if isinstance(dispatch_res.get("effective_composition_digest"), str)
-                    and str(dispatch_res["effective_composition_digest"]).strip()
-                    else effective_composition_digest
-                )
-                dispatched_spec_digest = (
-                    str(dispatch_res["project_spec_digest"]).strip()
-                    if isinstance(dispatch_res.get("project_spec_digest"), str)
-                    and str(dispatch_res["project_spec_digest"]).strip()
-                    else project_spec_digest
-                )
                 await asyncio.to_thread(
                     _write_contact_sheet_digest_meta,
                     Path(resolved_contact_sheet_path),
@@ -9298,8 +9312,8 @@ class ModularPipelineRunner:
                     "width": effective_spec.project_meta.width,
                     "height": effective_spec.project_meta.height,
                     "bundle_path": str(bundle_path),
-                    "project_spec_digest": project_spec_digest,
-                    "effective_composition_digest": effective_composition_digest,
+                    "project_spec_digest": dispatched_spec_digest,
+                    "effective_composition_digest": dispatched_comp_digest,
                     "images": images,
                     "contact_sheet_path": resolved_contact_sheet_path,
                     "elapsed_ms": dispatch_res.get("elapsed_ms"),

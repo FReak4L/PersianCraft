@@ -1638,6 +1638,7 @@ def test_pr48_r3_assetless_qr_promo_browser_hud_and_contact_sheet_seek_clamp(
 
 
 def test_resolve_chrome_binary_ignores_inaccessible_playwright_cache_dir(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Non-root users (CI runner / persiancraft-render) must survive PermissionError on /root."""
@@ -1646,18 +1647,98 @@ def test_resolve_chrome_binary_ignores_inaccessible_playwright_cache_dir(
     monkeypatch.delenv("PERSIANCRAFT_CHROME_BIN", raising=False)
     monkeypatch.delenv("CHROME_PATH", raising=False)
     monkeypatch.setattr(cdp_ffmpeg.shutil, "which", lambda _name: None)
+    # Empty temporary home ensures home Playwright cache cannot short-circuit before system cache.
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
 
     orig_is_dir = Path.is_dir
+    checked_system_cache: list[str] = []
 
     def _deny_root_cache(self: Path) -> bool:
         if str(self) == str(cdp_ffmpeg._PLAYWRIGHT_SYSTEM_CACHE_ROOT):
+            checked_system_cache.append(str(self))
             raise PermissionError(13, "Permission denied", str(self))
         return orig_is_dir(self)
 
     monkeypatch.setattr(Path, "is_dir", _deny_root_cache)
-    # Must not raise PermissionError even if system /root/.cache/ms-playwright is unreadable.
     res = cdp_ffmpeg.resolve_chrome_binary()
-    assert res is None or res.is_file()
+    assert checked_system_cache == [str(cdp_ffmpeg._PLAYWRIGHT_SYSTEM_CACHE_ROOT)]
+    assert res is None
+
+
+def test_pr48_r5_packet_probe_handles_late_video_stream_start_offset(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R5 #4: MP4 with a 5-second video stream start_time offset still decodes [70, 110) trim."""
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("ffmpeg/ffprobe required")
+
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    plates_dir = assets / "plates"
+    plates_dir.mkdir(parents=True, exist_ok=True)
+    plate_offset = plates_dir / "offset_5s_30fps.mp4"
+    proc = subprocess.run(  # noqa: S603
+        [
+            ffmpeg,
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1E40AF:s=320x180:r=30:d=1.0",
+            "-output_ts_offset",
+            "5.0",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            str(plate_offset),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+
+    probed = cdp_ffmpeg._probe_video_frame_timestamps_ms(
+        plate_offset, start_ms=70, end_ms=110, ffprobe_bin=ffprobe
+    )
+    assert probed is not None and any(70 <= ms < 110 for ms in probed), probed
+
+    monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda *_a, **_kw: None)
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        settings=Settings.model_construct(base_dir=tmp_path, assets_dir=assets)
+    )
+    bundle = {
+        "canvas": {"width": 320, "height": 180, "fps": 30},
+        "total_duration_ms": 1000,
+        "beats": [
+            {
+                "id": "b_off",
+                "start_ms": 0,
+                "end_ms": 1000,
+                "visual_mode": "video_plate",
+                "scene_props": {
+                    "video_plate_url": "plates/offset_5s_30fps.mp4",
+                    "plate_in_ms": 70,
+                    "plate_out_ms": 110,
+                    "plate_loop": False,
+                },
+            }
+        ],
+    }
+    sheet = tmp_path / "sheet_offset.jpg"
+    res = backend.execute_video_plate_contact_sheet(
+        bundle, sheet, contact_sheet="2x1", assets_root=assets
+    )
+    assert Path(res["output_path"]) == sheet
+    assert sheet.is_file() and sheet.stat().st_size > 200
 
 
 def test_pr48_r4_contact_sheet_real_ffmpeg_frame_timestamp_trim_bounds(

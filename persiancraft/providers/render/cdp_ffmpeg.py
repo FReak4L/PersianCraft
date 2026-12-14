@@ -751,16 +751,53 @@ def _probe_video_frame_timestamps_ms(
     ffprobe_bin: str | None = None,
     timeout_seconds: float = 5.0,
 ) -> list[int] | None:
-    """Probe sorted packet timestamps (in ms) inside ``[start_ms, end_ms)`` without decoding."""
+    """Probe sorted packet timestamps (rel ms) inside ``[start_ms, end_ms)`` without decoding."""
     ffprobe = ffprobe_bin or shutil.which("ffprobe")
     if not ffprobe or timeout_seconds <= 0:
         return None
+    deadline = time.monotonic() + float(timeout_seconds)
+    # Determine the video stream's start_time so late-start timecode offsets (e.g. +5.0s)
+    # align with FFmpeg's relative input seek / trim coordinates.
+    stream_start_s = 0.0
+    try:
+        start_proc = subprocess.run(  # noqa: S603
+            [
+                ffprobe,
+                "-v",
+                "error",
+                *HARDENED_FFMPEG_GLOBAL_ARGS,
+                *hardened_video_input_args(media_path, default_container="mp4"),
+                "-select_streams",
+                "V:0",
+                "-show_entries",
+                "stream=start_time",
+                "-of",
+                "default=nw=1:nk=1",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=max(0.1, min(float(timeout_seconds), deadline - time.monotonic())),
+        )
+        if start_proc.returncode == 0:
+            raw_start = (start_proc.stdout or "").strip().splitlines()
+            if raw_start and raw_start[0].strip() not in ("", "N/A"):
+                parsed_start = float(raw_start[0].strip())
+                if math.isfinite(parsed_start) and parsed_start > 0.0:
+                    stream_start_s = parsed_start
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        stream_start_s = 0.0
+
+    rem = deadline - time.monotonic()
+    if rem <= 0:
+        return None
     safe_start = max(0, int(start_ms))
-    read_start_s = max(0.0, (safe_start / 1000.0) - 0.5)
+    read_start_s = max(0.0, stream_start_s + (safe_start / 1000.0) - 0.5)
     safe_end: int | None
     if end_ms is not None:
         safe_end = max(safe_start + 1, int(end_ms))
-        read_end_s = (safe_end / 1000.0) + 0.5
+        read_end_s = stream_start_s + (safe_end / 1000.0) + 0.5
         read_interval = f"{read_start_s:.3f}%{read_end_s:.3f}"
     else:
         safe_end = None
@@ -786,7 +823,7 @@ def _probe_video_frame_timestamps_ms(
             capture_output=True,
             text=True,
             check=False,
-            timeout=float(timeout_seconds),
+            timeout=max(0.1, rem),
         )
     except (subprocess.TimeoutExpired, OSError):
         return None
@@ -811,7 +848,7 @@ def _probe_video_frame_timestamps_ms(
                 break
         if ts_s is None:
             continue
-        ts_ms_f = ts_s * 1000.0
+        ts_ms_f = (ts_s - stream_start_s) * 1000.0
         if ts_ms_f < float(safe_start) - 1e-6:
             continue
         if safe_end is not None and ts_ms_f >= float(safe_end) - 1e-6:
