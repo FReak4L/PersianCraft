@@ -2268,7 +2268,9 @@ async def test_guard_outer_deadline_heartbeat_lease_dual_stack_and_cancel_safety
     async def _error_lease() -> bool:
         raise RuntimeError("db unavailable")
 
-    existing_target = tmp_path / "existing_plate.mp4"
+    lease_dir = tmp_path / "lease_loss_dir"
+    lease_dir.mkdir(parents=True, exist_ok=True)
+    existing_target = lease_dir / "existing_plate.mp4"
     existing_target.write_bytes(b"precious-existing-content")
     t1 = time.monotonic()
     with pytest.raises(VideoDownloadError, match="lease"):
@@ -2283,7 +2285,7 @@ async def test_guard_outer_deadline_heartbeat_lease_dual_stack_and_cancel_safety
         )
     assert (time.monotonic() - t1) < 1.0
     assert existing_target.read_bytes() == b"precious-existing-content"
-    assert not list(tmp_path.glob(f".{existing_target.name}.*.part"))
+    assert list(lease_dir.iterdir()) == [existing_target]
 
     err_out = tmp_path / "err_lease.mp4"
     with pytest.raises(VideoDownloadError, match="lease"):

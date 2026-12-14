@@ -38,6 +38,7 @@ jobs:
         run: .venv/bin/pytest -v tests/contract/test_openapi_fuzz.py
 
       - name: Run Hypothesis Property & Stateful Tests
+        if: ${{ !cancelled() }}
         run: .venv/bin/pytest -v tests/property/test_persian_and_graph_props.py
 
   slow-pytest:

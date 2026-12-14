@@ -1143,7 +1143,7 @@ async def test_runpod_comfy_unconfigured_batch_guard_ssrf_v5_images_and_cancel(
             return httpx.Response(200, json={"id": "rp-v5-1"})
         if request.method == "POST" and "/cancel/" in request.url.path:
             return httpx.Response(200, json={"status": "CANCELLED"})
-        if "/status/" in request.url.path:
+        if request.method == "GET" and request.url.path == "/v2/ep-test/status/rp-v5-1":
             return httpx.Response(200, json=next(poll_returns))
         return httpx.Response(404)
 

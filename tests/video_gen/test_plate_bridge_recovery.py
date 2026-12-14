@@ -1666,10 +1666,12 @@ async def test_plate_bridge_transient_poll_no_qa_rollback_bulkheads_and_download
         )
         assert res_rec["shots"][0]["cas_hit"] is True
         assert res_rec["shots"][0]["qa_verdict"] == "PASS"
+        assert (out_dir / "s_v6.qa.json").is_file()
         assert seen_hints[-1] == "mp4"
         cas_meta = container.video_cas.read_metadata(res_rec["shots"][0]["cas_key"])
         assert cas_meta is not None and cas_meta["remote_job_id"] == "fal-transient-1"
         assert cas_meta["settled_credits"] == sc_data["settled_credits"]
+        assert cas_meta["container"] == sc_data["container"]
         assert not list((out_dir / ".videogen_staging").glob("*.meta.json"))
 
         # 3. run_qa=False unlinks stale qa_json & rolls back cleanly on anchors replace failure
@@ -1703,28 +1705,42 @@ async def test_plate_bridge_transient_poll_no_qa_rollback_bulkheads_and_download
         assert (out_dir / "s_v6.qa.json").read_text(encoding="utf-8") == '{"verdict":"PASS"}'
 
         # 4. Download heartbeat lease aborts when reservation loses RESERVED -> UNKNOWN_OUTCOME
+        stream_started = [False]
+
+        class _SignalingSlowStream(SlowChunkStream):
+            async def __aiter__(self):  # type: ignore[override]
+                stream_started[0] = True
+                async for chunk in super().__aiter__():
+                    yield chunk
+
         class _SlowDownloadTransport(httpx.AsyncBaseTransport):
             async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
                 return httpx.Response(
                     200,
-                    stream=SlowChunkStream([moving_bytes[:16], moving_bytes[16:]], delay_s=0.2),
+                    stream=_SignalingSlowStream(
+                        [moving_bytes[:16], moving_bytes[16:]], delay_s=0.25
+                    ),
                 )
 
-        lease_checked = [0]
         orig_get_res = container.ledger.get_reservation
 
         def _revoke_on_download(rid: str) -> dict[str, Any] | None:
             row = orig_get_res(rid)
-            if row is not None and poll_hits[0] >= 4:
-                lease_checked[0] += 1
-                if lease_checked[0] >= 1:
-                    return {**row, "status": "UNKNOWN_OUTCOME"}
+            if row is not None and stream_started[0]:
+                return {**row, "status": "UNKNOWN_OUTCOME"}
             return row
 
         monkeypatch.setattr(container.ledger, "get_reservation", _revoke_on_download)
         if hasattr(container.ledger, "refresh_reserved_heartbeat"):
+            orig_refresh = container.ledger.refresh_reserved_heartbeat
+
+            def _refresh_until_stream_starts(*args: Any, **kwargs: Any) -> bool:
+                if stream_started[0]:
+                    return False
+                return bool(orig_refresh(*args, **kwargs))
+
             monkeypatch.setattr(
-                container.ledger, "refresh_reserved_heartbeat", lambda *_a, **_kw: False
+                container.ledger, "refresh_reserved_heartbeat", _refresh_until_stream_starts
             )
 
         with pytest.raises(VideoDownloadError, match="lease"):
@@ -1754,6 +1770,7 @@ async def test_plate_bridge_transient_poll_no_qa_rollback_bulkheads_and_download
                 resolver=resolver,
                 cdn_transport=_SlowDownloadTransport(),
             )
+        assert stream_started[0] is True
         with container.db.read_connection() as conn:
             dl_rows = conn.execute(
                 "SELECT status FROM credit_ledger WHERE project_id = ?", ("proj-dl-hb",)

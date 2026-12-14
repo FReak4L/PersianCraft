@@ -1875,7 +1875,7 @@ async def test_poll_until_terminal_exec_deadline_mid_poll_cancel_and_permanent_4
                     return httpx.Response(200, json={"status": "IN_PROGRESS"})
                 second_poll_started[0] = True
                 try:
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(2.0)
                 except asyncio.CancelledError:
                     second_poll_cancelled[0] = True
                     raise
@@ -1899,16 +1899,16 @@ async def test_poll_until_terminal_exec_deadline_mid_poll_cancel_and_permanent_4
                         poll_cursor={
                             "status_url": "https://api.runpod.ai/v2/ep-dl/status/late-1",
                             "cancel_url": "https://api.runpod.ai/v2/ep-dl/cancel/late-1",
-                            "execution_deadline_s": 0.05,
+                            "execution_deadline_s": 0.25,
                         },
                     ),
                     container=container,
                     reservation_id=res_late,
                     poll_timeout_s=5.0,
-                    poll_base_s=0.005,
+                    poll_base_s=0.001,
                     heartbeat_interval_s=10.0,
                 )
-            assert (time.monotonic() - t0) < 0.22
+            assert (time.monotonic() - t0) < 1.5
             assert second_poll_started[0] is True and second_poll_cancelled[0] is True
             assert cancelled_late == ["late-1"]
         finally:
