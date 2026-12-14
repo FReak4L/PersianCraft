@@ -2112,6 +2112,12 @@ async def materialize_shot_manifest_plates(
             if dec.model_id and dec.model_id != "default"
             else adapter._resolve_model_id(req)
         )
+        if dec.reason == "explicit_duration_invalid":
+            raise ValueError(
+                f"VideoGen beat '{dec.beat_id}' duration {req.duration_sec:g}s is not supported "
+                f"by provider '{adapter.config.id}' model '{dec.model_id}'"
+            )
+
         eff_mode: VideoGenMode = dec.effective_mode or req.mode
         cas_req = req if eff_mode == req.mode else req.model_copy(update={"mode": eff_mode})
         billed_dur = (
@@ -3032,18 +3038,34 @@ async def materialize_shot_manifest_plates(
                         functools.partial(_on_primary_task_done, bid=dec.beat_id)
                     )
     except ExceptionGroup as eg:
+        pending_cancel: asyncio.CancelledError | None = None
         for pending_fut, pending_res_id, pending_cr in list(in_flight_commits):
             if pending_res_id in counted_commit_res_ids:
                 continue
-            try:
-                await asyncio.shield(pending_fut)
-            except BaseException as commit_err:
-                # Failed/cancelled commits remain handled by _reconcile_pending_commit.
-                _ = commit_err
-                continue
-            if pending_res_id not in counted_commit_res_ids:
+            commit_ok = False
+            while True:
+                try:
+                    await asyncio.shield(pending_fut)
+                    commit_ok = True
+                    break
+                except asyncio.CancelledError as cancel_err:
+                    pending_cancel = cancel_err
+                    if pending_fut.done():
+                        commit_ok = not pending_fut.cancelled() and pending_fut.exception() is None
+                        break
+                except Exception as commit_err:
+                    # Failed commits remain handled by _reconcile_pending_commit.
+                    _ = commit_err
+                    break
+            if commit_ok and pending_res_id not in counted_commit_res_ids:
                 counted_commit_res_ids.add(pending_res_id)
                 committed_video_credits += pending_cr
+        if pending_cancel is not None:
+            if committed_video_credits > 0:
+                video_spent_attr = "video_credits_spent"
+                with contextlib.suppress(AttributeError, TypeError):
+                    setattr(pending_cancel, video_spent_attr, committed_video_credits)
+            raise pending_cancel from None
         flat_excs: list[BaseException] = []
         stack: list[BaseException] = list(reversed(eg.exceptions))
         while stack:

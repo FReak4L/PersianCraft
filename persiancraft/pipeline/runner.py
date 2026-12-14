@@ -2691,19 +2691,32 @@ class ModularPipelineRunner:
                     code="videogen_preflight_invalid",
                     details={"beat_id": sid},
                 ) from exc
-            for cond_item in req.conditioning:
+            for cond_idx, cond_item in enumerate(req.conditioning):
                 raw_ref = cond_item.ref.strip()
                 if raw_ref and not raw_ref.lower().startswith(("http://", "https://")):
                     cond_path = Path(raw_ref)
+                    digest_entry = cond_digests[cond_idx] if cond_idx < len(cond_digests) else ""
+                    cond_sha: str | None = None
+                    if ":file:" in digest_entry:
+                        candidate_sha = digest_entry.split(":file:", 1)[1].split(":", 1)[0]
+                        if len(candidate_sha) == 64:
+                            cond_sha = candidate_sha
                     with contextlib.suppress(OSError):
                         st_cond = cond_path.stat()
                         if stat.S_ISREG(st_cond.st_mode):
-                            cond_sha = await asyncio.to_thread(_sha256_file_bytes, cond_path)
-                            local_input_stats[cond_path] = (
-                                st_cond.st_dev,
-                                st_cond.st_ino,
-                                cond_sha,
-                            )
+                            if cond_sha is None:
+                                cond_sha = await asyncio.to_thread(_sha256_file_bytes, cond_path)
+                            new_id = (st_cond.st_dev, st_cond.st_ino, cond_sha)
+                            prev_id = local_input_stats.get(cond_path)
+                            if prev_id is not None and prev_id != new_id:
+                                raise PipelineExecutionError(
+                                    f"VideoGen conditioning file '{cond_path.name}' changed "
+                                    "during preflight",
+                                    status_code=409,
+                                    code="videogen_manifest_dir_changed",
+                                    details={"path": str(cond_path)},
+                                )
+                            local_input_stats[cond_path] = new_id
             shot_requests[sid] = req
             shot_cond_digests[sid] = cond_digests
             shot_wf_hashes[sid] = wf_hash
@@ -2851,6 +2864,15 @@ class ModularPipelineRunner:
                     status_code=422,
                     code="videogen_provider_unavailable",
                     details={"beat_id": dec.beat_id, "provider_id": dec.assigned_provider},
+                )
+
+            if dec.reason == "explicit_duration_invalid":
+                raise PipelineExecutionError(
+                    f"VideoGen beat '{dec.beat_id}' duration {req.duration_sec:g}s is not "
+                    f"supported by provider '{adapter.config.id}' model '{dec.model_id}'",
+                    status_code=422,
+                    code="videogen_preflight_invalid",
+                    details={"beat_id": dec.beat_id, "provider_id": adapter.config.id},
                 )
 
             resolved_model_id = (
@@ -5491,8 +5513,8 @@ class ModularPipelineRunner:
                     "In-process VideoGen plate materialization/normalization is blocked when "
                     "split_render_worker=True; materialize plates on a render-capable host via "
                     "`persiancraft materialize-plates <manifest.json> --project <project_id> "
-                    "--output-dir <assets_dir>/plates`, set each beat's "
-                    "`scene_props.video_plate_url` to the asset-relative MP4 path, set "
+                    "--output-dir <assets_dir>/plates/<project_id>`, set each beat's "
+                    "`scene_props.video_plate_url` to `plates/<project_id>/<beat_id>.mp4`, set "
                     "`disclosure.realistic_synthetic_visuals=true` when attaching cloud-generated "
                     "plates, and remove `shot_manifest` / `video_gen_manifest` before retrying"
                 )
@@ -6443,8 +6465,8 @@ class ModularPipelineRunner:
                     "In-process VideoGen plate materialization/normalization is blocked when "
                     "split_render_worker=True; materialize plates on a render-capable host via "
                     "`persiancraft materialize-plates <manifest.json> --project <project_id> "
-                    "--output-dir <assets_dir>/plates`, set each beat's "
-                    "`scene_props.video_plate_url` to the asset-relative MP4 path, set "
+                    "--output-dir <assets_dir>/plates/<project_id>`, set each beat's "
+                    "`scene_props.video_plate_url` to `plates/<project_id>/<beat_id>.mp4`, set "
                     "`disclosure.realistic_synthetic_visuals=true` when attaching cloud-generated "
                     "plates, and remove `shot_manifest` / `video_gen_manifest` before retrying"
                 )
