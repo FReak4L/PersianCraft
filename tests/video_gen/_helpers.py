@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import subprocess
 from collections.abc import AsyncIterator
@@ -56,6 +57,19 @@ class ChunkedStream(httpx.AsyncByteStream):
 
     async def __aiter__(self) -> AsyncIterator[bytes]:
         for chunk in self._chunks:
+            yield chunk
+
+
+class SlowChunkStream(httpx.AsyncByteStream):
+    """Async byte stream introducing a per-chunk delay for deadline and heartbeat-lease tests."""
+
+    def __init__(self, chunks: list[bytes], delay_s: float) -> None:
+        self._chunks = chunks
+        self._delay_s = delay_s
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for chunk in self._chunks:
+            await asyncio.sleep(self._delay_s)
             yield chunk
 
 

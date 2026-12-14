@@ -68,7 +68,7 @@ def test_ci_workflow_locked_sync_dual_coverage_and_full_esm_sweep() -> None:
     scoped_run = scoped_cov_steps[0]
     for expected_test_target in (
         "tests/video_gen",
-        "tests/test_track_a_videogen_providers.py",
+        "tests/test_track_b_render_cdp_ffmpeg.py",
         "tests/test_track_b_render_ass_cdp.py",
         "tests/test_cutaway_plate_and_ass.py",
     ):
@@ -82,6 +82,20 @@ def test_ci_workflow_locked_sync_dual_coverage_and_full_esm_sweep() -> None:
         and "--cov-fail-under=80" in run
     ]
     assert len(global_cov_steps) == 1, "ci.yml missing global >=80% branch coverage gate"
+    assert '-m "not slow"' in global_cov_steps[0], (
+        "ci.yml global coverage gate must filter out @pytest.mark.slow tests"
+    )
+    all_py_runs = "\n".join(step_runs)
+    assert "cmp -s TIERS.md persiancraft/agent_docs/tiers.md" in all_py_runs
+    assert "uvx vulture==2.16 persiancraft scripts tests --min-confidence 100" in all_py_runs
+    assert "-X importtime" in all_py_runs
+    assert "persiancraft.pipeline.runner" in all_py_runs
+
+    pyproject = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
+    pytest_opts = pyproject["tool"]["pytest"]["ini_options"]
+    assert pytest_opts.get("strict_markers") is True
+    assert pytest_opts.get("asyncio_default_fixture_loop_scope") == "function"
+    assert any(str(m).startswith("slow:") for m in pytest_opts.get("markers", []))
 
     renderer_steps = workflow["jobs"]["renderer-check"]["steps"]
     esm_runs = [
@@ -131,6 +145,11 @@ def test_nightly_deep_qa_workflow_uses_locked_sync_and_sbom_export() -> None:
     fuzz_runs = "\n".join(str(step.get("run") or "") for step in fuzz_steps)
     assert "uv sync --locked --python 3.12 --extra dev" in fuzz_runs
     assert "tests/contract/test_openapi_fuzz.py" in fuzz_runs
+
+    slow_steps = workflow["jobs"]["slow-pytest"]["steps"]
+    slow_runs = "\n".join(str(step.get("run") or "") for step in slow_steps)
+    assert "uv sync --locked --python 3.12 --extra dev" in slow_runs
+    assert ".venv/bin/pytest -m slow" in slow_runs
 
     sbom_steps = workflow["jobs"]["cyclonedx-sbom"]["steps"]
     sbom_runs = "\n".join(str(step.get("run") or "") for step in sbom_steps)

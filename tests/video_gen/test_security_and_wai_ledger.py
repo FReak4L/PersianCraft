@@ -415,3 +415,20 @@ def test_wai_heartbeat_stale_fail_closed_and_operator_reconciliation(tmp_path: P
     future_iso = (datetime.now(UTC) + timedelta(seconds=60)).isoformat()
     assert len(db.list_job_steps_by_stage("video_gen_intent", older_than_iso=future_iso)) == 4
     db.close_all()
+
+
+def test_ledger_commit_reserved_requires_live_reserved_lease(tmp_path: Path) -> None:
+    """commit_reserved enforces live RESERVED lease; UNKNOWN_OUTCOME uses commit() reconcile."""
+    cfg = isolated_settings(tmp_path / "commit_res_lease")
+    db = Database(cfg.resolved_db_path())
+    try:
+        ledger = CreditLedger(db, cfg)
+        res_id = ledger.reserve_with_intent("proj-settle-lease", "e" * 64, "fal", "kling", 150)
+        ledger.mark_unknown_outcome(res_id, reason="lease_lost_before_commit")
+        with pytest.raises(CreditGovernorError, match="RESERVED"):
+            ledger.commit_reserved(res_id, 150)
+        ledger.commit(res_id, 150)
+        row = ledger.get_reservation(res_id)
+        assert row is not None and row["status"] == "COMMITTED"
+    finally:
+        db.close_all()

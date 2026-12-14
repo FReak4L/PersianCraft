@@ -1829,3 +1829,217 @@ async def test_pr47_r3_a_wavespeed_keyframe_price_router_and_settlement_agree(
         update={"extra": {**ws_zero_row.extra, "keyframe_cost_usd": "-1"}}
     )
     assert resolve_keyframe_cost_usd(ws_bad_extra, "wavespeed-ai/flux-schnell") == Decimal("0.003")
+
+
+@pytest.mark.asyncio
+async def test_fal_poll_202_base_fallback_first_frame_leading_slash_and_queue_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Fal HTTP 202 polling, base {owner}/{app} fallback, first_frame, audio guard & queue-only."""
+    from persiancraft.providers.video_gen.models import VideoProviderModelPricing
+
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_secret")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+
+    assert "_resolve_model_id" not in FalVideoProvider.__dict__
+    assert "_resolve_model_id" not in WavespeedVideoProvider.__dict__
+
+    sent_payloads: list[dict[str, Any]] = []
+    poll_calls = [0]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.host == "queue.fal.run":
+            sent_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(202, json={"request_id": "fal-202-id"})
+        if request.url.path == "/fal-ai/kling-video/requests/fal-202-id/status":
+            poll_calls[0] += 1
+            if poll_calls[0] == 1:
+                return httpx.Response(202, json={"status": "IN_QUEUE"})
+            if poll_calls[0] == 2:
+                return httpx.Response(202, json={"status": "IN_PROGRESS"})
+            return httpx.Response(200, json={"status": "COMPLETED"})
+        if request.url.path == "/fal-ai/kling-video/requests/fal-202-id":
+            return httpx.Response(
+                200, json={"video": {"url": "https://v3.fal.media/files/kling.mp4"}}
+            )
+        return httpx.Response(404)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    try:
+        fal = FalVideoProvider(cat.providers["fal"], cfg, http_client=client)
+
+        # Kling clamps 7.0s -> 10.0s & prices leading-slash model_id identically
+        est_10 = await fal.estimate_l2(
+            VideoGenRequest(prompt="cutaway", mode="t2v", duration_sec=7.0), live_estimate=False
+        )
+        assert est_10.details["billed_duration_sec"] == 10.0
+
+        est_plain = await fal.estimate_l2(
+            VideoGenRequest(
+                prompt="pro rate check",
+                mode="t2v",
+                model_id="fal-ai/kling-video/v2.6/pro/text-to-video",
+                duration_sec=5.0,
+            ),
+            live_estimate=False,
+        )
+        est_slash = await fal.estimate_l2(
+            VideoGenRequest(
+                prompt="pro rate check",
+                mode="t2v",
+                model_id="/fal-ai/kling-video/v2.6/pro/text-to-video",
+                duration_sec=5.0,
+            ),
+            live_estimate=False,
+        )
+        assert est_slash.estimated_usd == est_plain.estimated_usd == Decimal("0.350000")
+        assert est_slash.estimated_credits == est_plain.estimated_credits
+
+        # first_frame outranks reference_image + base {owner}/{app} fallback URLs + HTTP 202 polls
+        req = VideoGenRequest(
+            prompt="cutaway gearbox",
+            mode="i2v",
+            model_id="fal-ai/kling-video/v2.6/pro/image-to-video",
+            duration_sec=10.0,
+            generate_audio=True,
+            conditioning=[
+                ConditioningInput(
+                    role="reference_image",
+                    ref="https://cdn.example.com/ref.png",
+                    mime_type="image/png",
+                ),
+                ConditioningInput(
+                    role="first_frame",
+                    ref="https://cdn.example.com/first.png",
+                    mime_type="image/png",
+                ),
+            ],
+        )
+        sub = await fal.submit_job(req)
+        assert sent_payloads[0]["image_url"] == "https://cdn.example.com/first.png"
+        assert sent_payloads[0]["duration"] == "10"
+        assert sub.poll_cursor["status_url"] == (
+            "https://queue.fal.run/fal-ai/kling-video/requests/fal-202-id/status"
+        )
+        assert sub.poll_cursor["response_url"] == (
+            "https://queue.fal.run/fal-ai/kling-video/requests/fal-202-id"
+        )
+        assert sub.poll_cursor["cancel_url"] == (
+            "https://queue.fal.run/fal-ai/kling-video/requests/fal-202-id/cancel"
+        )
+
+        assert (await fal.poll_job(sub)).status == "queued"
+        assert (await fal.poll_job(sub)).status == "running"
+        p3 = await fal.poll_job(sub)
+        assert p3.status == "succeeded" and p3.download_url == "https://v3.fal.media/files/kling.mp4"
+
+        # Audio-incapable model rejects generate_audio=True
+        no_audio_cfg = cat.providers["fal"].model_copy(
+            update={
+                "pricing": {
+                    "fal-ai/silent-model": VideoProviderModelPricing(
+                        usd_per_second=Decimal("0.05"),
+                        supported_modes=["t2v"],
+                        supports_native_audio=False,
+                    )
+                }
+            }
+        )
+        fal_silent = FalVideoProvider(no_audio_cfg, cfg, http_client=client)
+        with pytest.raises(ValueError, match="audio"):
+            fal_silent.validate_request(
+                VideoGenRequest(
+                    prompt="test",
+                    mode="t2v",
+                    model_id="fal-ai/silent-model",
+                    duration_sec=5.0,
+                    generate_audio=True,
+                )
+            )
+    finally:
+        await client.aclose()
+
+    # prepare_submission works with queue-only base_url_allowlist even when api.fal.ai is blocked
+    fal_q = FalVideoProvider(
+        cat.providers["fal"].model_copy(
+            update={"base_url_allowlist": ["queue.fal.run"], "base_url": "https://api.fal.ai"}
+        ),
+        cfg,
+    )
+    with pytest.raises(SecurityViolationError, match="base_url_allowlist"):
+        fal_q._base_url()
+    prepped = await fal_q.prepare_submission(
+        VideoGenRequest(prompt="queue only", mode="t2v", duration_sec=5.0)
+    )
+    assert prepped.prompt == "queue only"
+
+
+@pytest.mark.asyncio
+async def test_wavespeed_landscape_size_first_frame_precedence_and_dict_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WaveSpeed landscape 1280*720 sizing, first_frame/last_frame precedence & dict outputs."""
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws_secret_test")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+
+    sent_payloads: list[dict[str, Any]] = []
+    poll_queue = iter(
+        [
+            {"data": {"status": "completed", "outputs": [{"url": "https://cdn.ws.ai/dict.mp4"}]}},
+            {"data": {"status": "failed", "error": "oom"}},
+            {"data": {"status": "cancelled"}},
+        ]
+    )
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            sent_payloads.append(json.loads(request.content.decode("utf-8")))
+            return httpx.Response(201, json={"data": {"id": f"ws-{len(sent_payloads)}"}})
+        return httpx.Response(200, json=next(poll_queue))
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    try:
+        ws = WavespeedVideoProvider(cat.providers["wavespeed"], cfg, http_client=client)
+        await ws.submit_job(
+            VideoGenRequest(
+                prompt="landscape", mode="t2v", width=1920, height=1080, duration_sec=8
+            )
+        )
+        assert sent_payloads[-1]["size"] == "1280*720"
+
+        sub = await ws.submit_job(
+            VideoGenRequest(
+                prompt="i2v",
+                mode="i2v",
+                duration_sec=5,
+                conditioning=[
+                    ConditioningInput(
+                        role="reference_image",
+                        ref="https://cdn.example.com/ref.png",
+                        mime_type="image/png",
+                    ),
+                    ConditioningInput(
+                        role="first_frame",
+                        ref="https://cdn.example.com/first.png",
+                        mime_type="image/png",
+                    ),
+                    ConditioningInput(
+                        role="last_frame",
+                        ref="https://cdn.example.com/last.png",
+                        mime_type="image/png",
+                    ),
+                ],
+            )
+        )
+        assert "size" not in sent_payloads[-1]
+        assert sent_payloads[-1]["image"] == "https://cdn.example.com/first.png"
+        assert sent_payloads[-1]["last_image"] == "https://cdn.example.com/last.png"
+
+        p_dict = await ws.poll_job(sub)
+        assert p_dict.status == "succeeded" and p_dict.download_url == "https://cdn.ws.ai/dict.mp4"
+        assert (await ws.poll_job(sub)).status == "failed"
+        assert (await ws.poll_job(sub)).status == "cancelled"
+    finally:
+        await client.aclose()

@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -10,12 +13,18 @@ import httpx
 import pytest
 
 from persiancraft.core.container import build_container
+from persiancraft.providers.video_gen import plate_bridge as pb
+from persiancraft.providers.video_gen.guard import VideoDownloadError
+from persiancraft.providers.video_gen.models import VideoProviderModelPricing
 from persiancraft.providers.video_gen.plate_bridge import (
     PlateBridgeOptions,
+    _acquire_download_slot_with_heartbeat,
     materialize_shot_manifest_plates,
 )
+from persiancraft.providers.video_gen.providers.fal import FalVideoProvider
+from persiancraft.providers.video_gen.resilience import VideoGenBulkheads
 
-from ._helpers import FFMPEG, FFPROBE, gen_moving_mp4, isolated_settings
+from ._helpers import FFMPEG, FFPROBE, SlowChunkStream, gen_moving_mp4, isolated_settings
 
 
 @pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for Round-3 tests")
@@ -1527,3 +1536,318 @@ async def test_pr47_r3_major11_and_major12_seed_safety_and_v1_optin(
         await c_ws.aclose()
     finally:
         await container.aclose()
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required")
+@pytest.mark.asyncio
+async def test_plate_bridge_transient_poll_no_qa_rollback_bulkheads_and_download_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient 503 poll recovery, container_hint, no-QA rollback, bulkheads & download lease."""
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_secret")
+    container = build_container(isolated_settings(tmp_path))
+    moving_src = gen_moving_mp4(tmp_path / "moving.mp4", duration_s=2.0)
+    moving_bytes = moving_src.read_bytes()
+    resolver = lambda _h: ["93.184.216.34"]  # noqa: E731
+
+    try:
+        # 1. container.video_bulkheads singleton is reused (no ad-hoc VideoGenBulkheads created)
+        custom_bh = VideoGenBulkheads(
+            max_concurrent_jobs=1, max_concurrent_downloads=1, max_concurrent_ffprobe=1
+        )
+        monkeypatch.setattr(container, "video_bulkheads", custom_bh, raising=False)
+        captured_bh: list[VideoGenBulkheads] = []
+        orig_vgb = pb.VideoGenBulkheads
+
+        def _spy_vgb(*a: Any, **kw: Any) -> VideoGenBulkheads:
+            inst = orig_vgb(*a, **kw)
+            captured_bh.append(inst)
+            return inst
+
+        monkeypatch.setattr(pb, "VideoGenBulkheads", _spy_vgb)
+
+        # 2. Transient 503 poll retries + container_hint + UUID-safe staging sidecar recovery
+        fal = container.registry.get("fal")
+        assert isinstance(fal, FalVideoProvider)
+        fal.config.pricing["fal-ai/test-fast"] = VideoProviderModelPricing(
+            usd_per_second=Decimal("0.05"),
+            supported_modes=["t2v"],
+            supports_native_audio=True,
+        )
+        fal._timeout_profile = fal._timeout_profile.__class__(
+            retry_max_attempts=0, retry_base_s=0.001, retry_cap_s=0.001
+        )
+        poll_hits = [0]
+
+        def _fal_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                return httpx.Response(
+                    202,
+                    json={
+                        "request_id": "fal-transient-1",
+                        "status_url": (
+                            "https://queue.fal.run/fal-ai/test-fast/requests/fal-transient-1/status"
+                        ),
+                        "response_url": (
+                            "https://queue.fal.run/fal-ai/test-fast/requests/fal-transient-1"
+                        ),
+                    },
+                )
+            if request.url.path.endswith("/status"):
+                poll_hits[0] += 1
+                if poll_hits[0] <= 2:
+                    return httpx.Response(503, text="temporary gateway error")
+                return httpx.Response(200, json={"status": "COMPLETED"})
+            return httpx.Response(
+                200, json={"video": {"url": "https://v3.fal.media/files/out.mp4"}}
+            )
+
+        c_fal = httpx.AsyncClient(transport=httpx.MockTransport(_fal_handler))
+        fal.set_http_client(c_fal, allow_in_test=True)
+
+        seen_hints: list[str | None] = []
+        real_norm = pb.normalize_video_plate
+
+        def _spy_norm(*args: Any, **kwargs: Any) -> Path:
+            seen_hints.append(kwargs.get("container_hint"))
+            return real_norm(*args, **kwargs)
+
+        monkeypatch.setattr(pb, "normalize_video_plate", _spy_norm)
+
+        real_put = container.video_cas.put_file
+        fail_put_once = [True]
+
+        def _flaky_put(*args: Any, **kwargs: Any) -> Path:
+            if fail_put_once[0]:
+                fail_put_once[0] = False
+                raise OSError("simulated CAS outage")
+            return real_put(*args, **kwargs)
+
+        monkeypatch.setattr(container.video_cas, "put_file", _flaky_put)
+
+        out_dir = tmp_path / "out_pb"
+        manifest = {
+            "subject_id": "pb_v6",
+            "fps": 30,
+            "resolution": [360, 640],
+            "shots": [
+                {
+                    "id": "s_v6",
+                    "duration_s": 2.0,
+                    "provider_id": "fal",
+                    "model_id": "fal-ai/test-fast",
+                    "prompt": "v6 bridge test",
+                }
+            ],
+        }
+        opts = PlateBridgeOptions(
+            project_id="proj-v6",
+            output_dir=out_dir,
+            run_qa=True,
+            poll_base_s=0.005,
+            heartbeat_interval_s=0.05,
+        )
+        cdn_ok = httpx.MockTransport(lambda _r: httpx.Response(200, content=moving_bytes))
+
+        with pytest.raises(OSError, match="simulated CAS outage"):
+            await materialize_shot_manifest_plates(
+                manifest, container, opts, resolver=resolver, cdn_transport=cdn_ok
+            )
+        assert poll_hits[0] == 3 and captured_bh == []
+
+        sidecars = list((out_dir / ".videogen_staging").glob("*.meta.json"))
+        assert len(sidecars) == 1
+        sc_data = json.loads(sidecars[0].read_text(encoding="utf-8"))
+        assert sc_data["remote_job_id"] == "fal-transient-1"
+        assert sc_data["container"] == "mp4" and sc_data["settled_credits"] > 0
+
+        res_rec = await materialize_shot_manifest_plates(
+            manifest, container, opts, resolver=resolver, cdn_transport=cdn_ok
+        )
+        assert res_rec["shots"][0]["cas_hit"] is True
+        assert res_rec["shots"][0]["qa_verdict"] == "PASS"
+        assert seen_hints[-1] == "mp4"
+        cas_meta = container.video_cas.read_metadata(res_rec["shots"][0]["cas_key"])
+        assert cas_meta is not None and cas_meta["remote_job_id"] == "fal-transient-1"
+        assert cas_meta["settled_credits"] == sc_data["settled_credits"]
+        assert not list((out_dir / ".videogen_staging").glob("*.meta.json"))
+
+        # 3. run_qa=False unlinks stale qa_json & rolls back cleanly on anchors replace failure
+        opts_noqa = PlateBridgeOptions(
+            project_id="proj-v6", output_dir=out_dir, run_qa=False, poll_base_s=0.005
+        )
+        res_noqa = await materialize_shot_manifest_plates(
+            manifest, container, opts_noqa, resolver=resolver, cdn_transport=cdn_ok
+        )
+        assert res_noqa["shots"][0]["qa_receipt"] is None
+        assert not (out_dir / "s_v6.qa.json").exists()
+
+        (out_dir / "s_v6.qa.json").write_text('{"verdict":"PASS"}', encoding="utf-8")
+        orig_plate = (out_dir / "s_v6.mp4").read_bytes()
+        real_replace = os.replace
+
+        def _fail_anchors(src_p: Any, dst_p: Any) -> None:
+            if Path(dst_p).name == "s_v6_anchors.json":
+                raise OSError("boom anchors")
+            real_replace(src_p, dst_p)
+
+        monkeypatch.setattr(os, "replace", _fail_anchors)
+        try:
+            with pytest.raises(OSError, match="boom anchors"):
+                await materialize_shot_manifest_plates(
+                    manifest, container, opts_noqa, resolver=resolver, cdn_transport=cdn_ok
+                )
+        finally:
+            monkeypatch.setattr(os, "replace", real_replace)
+        assert (out_dir / "s_v6.mp4").read_bytes() == orig_plate
+        assert (out_dir / "s_v6.qa.json").read_text(encoding="utf-8") == '{"verdict":"PASS"}'
+
+        # 4. Download heartbeat lease aborts when reservation loses RESERVED -> UNKNOWN_OUTCOME
+        class _SlowDownloadTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                return httpx.Response(
+                    200,
+                    stream=SlowChunkStream([moving_bytes[:16], moving_bytes[16:]], delay_s=0.2),
+                )
+
+        lease_checked = [0]
+        orig_get_res = container.ledger.get_reservation
+
+        def _revoke_on_download(rid: str) -> dict[str, Any] | None:
+            row = orig_get_res(rid)
+            if row is not None and poll_hits[0] >= 4:
+                lease_checked[0] += 1
+                if lease_checked[0] >= 1:
+                    return {**row, "status": "UNKNOWN_OUTCOME"}
+            return row
+
+        monkeypatch.setattr(container.ledger, "get_reservation", _revoke_on_download)
+        if hasattr(container.ledger, "refresh_reserved_heartbeat"):
+            monkeypatch.setattr(
+                container.ledger, "refresh_reserved_heartbeat", lambda *_a, **_kw: False
+            )
+
+        with pytest.raises(VideoDownloadError, match="lease"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "pb_dl_hb",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_dl_hb",
+                            "duration_s": 2.0,
+                            "provider_id": "fal",
+                            "model_id": "fal-ai/test-fast",
+                            "prompt": "download lease abort test",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-dl-hb",
+                    output_dir=tmp_path / "out_dl_hb",
+                    run_qa=False,
+                    poll_base_s=0.005,
+                    heartbeat_interval_s=0.02,
+                ),
+                resolver=resolver,
+                cdn_transport=_SlowDownloadTransport(),
+            )
+        with container.db.read_connection() as conn:
+            dl_rows = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?", ("proj-dl-hb",)
+            ).fetchall()
+        assert len(dl_rows) == 1 and dl_rows[0]["status"] == "UNKNOWN_OUTCOME"
+        await c_fal.aclose()
+    finally:
+        await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_acquire_download_slot_heartbeat_race_and_cancel_safety(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Download-slot heartbeat ticks while waiting, never double-releases, and propagates cancel."""
+    # 1. Event-driven heartbeat ticks while waiting for semaphore
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    hb_ticks = [0]
+    second_tick_seen = asyncio.Event()
+
+    async def _tick_lease() -> bool:
+        hb_ticks[0] += 1
+        if hb_ticks[0] >= 2:
+            second_tick_seen.set()
+        return True
+
+    async def _release_after_two_ticks() -> None:
+        await second_tick_seen.wait()
+        sem.release()
+
+    async with asyncio.timeout(2.0):
+        rel_task = asyncio.create_task(_release_after_two_ticks())
+        async with _acquire_download_slot_with_heartbeat(
+            sem, heartbeat_lease=_tick_lease, heartbeat_interval_s=0.005
+        ):
+            assert hb_ticks[0] >= 2
+        await rel_task
+    assert sem.locked() is False
+
+    # 2. Simultaneous slot acquire + heartbeat failure releases permit ONCE (never 2x)
+    sem_race = asyncio.Semaphore(1)
+    await sem_race.acquire()
+    release_calls = [0]
+    orig_release = sem_race.release
+
+    def _counting_release() -> None:
+        release_calls[0] += 1
+        orig_release()
+
+    monkeypatch.setattr(sem_race, "release", _counting_release)
+
+    async def _release_then_fail_hb() -> bool:
+        orig_release()
+        await asyncio.sleep(0)
+        return False
+
+    with pytest.raises(VideoDownloadError, match="lease lost"):
+        async with _acquire_download_slot_with_heartbeat(
+            sem_race, heartbeat_lease=_release_then_fail_hb, heartbeat_interval_s=0.001
+        ):
+            pass
+    assert release_calls[0] <= 1 and sem_race._value == 1
+
+    # 3. Parent cancellation during hb_task teardown propagates without yielding
+    slot_hb_in_cleanup = asyncio.Event()
+    slot_hb_allow_exit = asyncio.Event()
+    slot_hb_ready = asyncio.Event()
+    sem_cancel = asyncio.Semaphore(1)
+    await sem_cancel.acquire()
+
+    async def _slow_cleanup_hb() -> bool:
+        slot_hb_ready.set()
+        try:
+            await asyncio.sleep(10.0)
+        finally:
+            slot_hb_in_cleanup.set()
+            await slot_hb_allow_exit.wait()
+        return True
+
+    yielded_cancelled = [False]
+
+    async def _run_slot_cancel() -> None:
+        async with _acquire_download_slot_with_heartbeat(
+            sem_cancel, heartbeat_lease=_slow_cleanup_hb, heartbeat_interval_s=0.0
+        ):
+            yielded_cancelled[0] = True
+
+    slot_cancel_task = asyncio.create_task(_run_slot_cancel())
+    await asyncio.wait_for(slot_hb_ready.wait(), timeout=2.0)
+    sem_cancel.release()
+    await asyncio.wait_for(slot_hb_in_cleanup.wait(), timeout=2.0)
+    slot_cancel_task.cancel()
+    slot_hb_allow_exit.set()
+    with pytest.raises(asyncio.CancelledError):
+        await slot_cancel_task
+    assert yielded_cancelled[0] is False and sem_cancel._value == 1

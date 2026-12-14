@@ -1292,3 +1292,68 @@ def test_task4_blend_import_isolation_tracks_geonodes_step_midpoint_and_qa(
     assert parsed_render.midpoint_only is True
     assert parsed_render.cleanup_frames is True
     assert parsed_render.qa is True
+
+
+@pytest.mark.slow
+def test_session_synthetic_plates_pass_bt709_probe_and_silent_plate_qa(
+    session_synthetic_plate_mp4: Path,
+    session_synthetic_plate_pair: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    import shutil
+
+    from persiancraft.pipeline.media_qa import build_silent_plate_expectations, run_media_qa
+    from persiancraft.providers.render.cdp_ffmpeg import build_video_plate_ffmpeg_args
+    from persiancraft.providers.render.plate_mux import probe_video_plate
+
+    if not shutil.which("ffprobe"):
+        pytest.skip("ffprobe required")
+
+    probed = probe_video_plate(session_synthetic_plate_mp4)
+    streams = probed.get("streams", [])
+    vstreams = [s for s in streams if s.get("codec_type") == "video"]
+    astreams = [s for s in streams if s.get("codec_type") == "audio"]
+    assert len(vstreams) == 1
+    assert astreams == []
+    vs = vstreams[0]
+    assert vs["codec_name"] == "h264"
+    assert vs["pix_fmt"] == "yuv420p"
+    assert vs["width"] == 320 and vs["height"] == 568
+    assert vs.get("color_space") == "bt709"
+    assert vs.get("color_primaries") == "bt709"
+    assert vs.get("color_transfer") == "bt709"
+
+    receipt = run_media_qa(
+        session_synthetic_plate_mp4,
+        build_silent_plate_expectations(width=320, height=568, fps=30, duration_s=1.0),
+    )
+    assert receipt["verdict"] == "PASS", f"Silent plate QA failed: {receipt}"
+    assert receipt["failed_ids"] == []
+
+    plate_a, plate_b = session_synthetic_plate_pair
+    assert plate_a != plate_b
+    assert plate_a.is_file() and plate_b.is_file()
+    assert plate_a.read_bytes() != plate_b.read_bytes()
+    for pair_plate in (plate_a, plate_b):
+        p_info = probe_video_plate(pair_plate)
+        p_vstreams = [s for s in p_info.get("streams", []) if s.get("codec_type") == "video"]
+        assert len(p_vstreams) == 1
+        assert p_vstreams[0]["codec_name"] == "h264"
+        assert p_vstreams[0].get("color_space") == "bt709"
+
+    dummy_audio = tmp_path / "pair_audio.m4a"
+    dummy_audio.write_bytes(b"M4A")
+    pair_cmd = build_video_plate_ffmpeg_args(
+        plate_segments=[
+            {"path": plate_a, "duration_ms": 1000, "loop": False},
+            {"path": plate_b, "duration_ms": 1000, "loop": False},
+        ],
+        audio_path=dummy_audio,
+        output_mp4=tmp_path / "pair_comp.mp4",
+        width=320,
+        height=568,
+        fps=30,
+    )
+    joined_pair_cmd = " ".join(pair_cmd)
+    assert str(plate_a) in joined_pair_cmd
+    assert str(plate_b) in joined_pair_cmd

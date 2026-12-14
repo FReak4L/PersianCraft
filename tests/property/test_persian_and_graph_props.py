@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Literal
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
@@ -37,6 +38,8 @@ from persiancraft.core.persian import (
     strip_audio_tags,
     wrap_rtl_caption_lines,
 )
+
+pytestmark = pytest.mark.slow
 
 SafeZoneName = Literal[
     "universal",

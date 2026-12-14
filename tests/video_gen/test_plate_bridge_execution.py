@@ -22,10 +22,17 @@ from persiancraft.providers.render.plate_mux import (
     write_anchors_envelope,
 )
 from persiancraft.providers.video_gen import plate_bridge as pb
+from persiancraft.providers.video_gen.config import load_video_providers_catalog
+from persiancraft.providers.video_gen.models import SubmittedJob, VideoGenRequest
 from persiancraft.providers.video_gen.plate_bridge import (
     PlateBridgeOptions,
+    _poll_until_terminal,
     materialize_shot_manifest_plates,
 )
+from persiancraft.providers.video_gen.providers.fal import FalVideoProvider
+from persiancraft.providers.video_gen.providers.higgsfield import HiggsfieldVideoProvider
+from persiancraft.providers.video_gen.providers.runpod_comfy import RunpodComfyVideoProvider
+from persiancraft.providers.video_gen.providers.wavespeed import WavespeedVideoProvider
 
 from ._helpers import FFMPEG, FFPROBE, gen_moving_mp4, isolated_settings
 
@@ -1558,5 +1565,353 @@ async def test_pr47_r3_major6_serialized_paid_overage_enforces_max_run_credits(
         assert exc_info.value.details.get("video_credits_spent") == 2
 
         await c_hf.aclose()
+    finally:
+        await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_plate_bridge_pre_dispatch_failures_unconfigured_claim_race_and_cancel_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pre-dispatch prepare/unconfigured release credits; claim race aborts; cancel->UNKNOWN."""
+    # 1. Unconfigured explicit Fal shot releases credits cleanly (NOT UNKNOWN_OUTCOME)
+    for var in ("FAL_KEY", "PERSIANCRAFT_FAL_API_KEY"):
+        monkeypatch.delenv(var, raising=False)
+    cont_unconf = build_container(isolated_settings(tmp_path / "fal_unconf"))
+    try:
+        with pytest.raises(RuntimeError, match="not configured"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "fal_no_key",
+                    "fps": 30,
+                    "resolution": [1080, 1920],
+                    "shots": [
+                        {
+                            "id": "s1",
+                            "duration_s": 5.0,
+                            "provider_id": "fal",
+                            "prompt": "explicit fal no key",
+                        }
+                    ],
+                },
+                cont_unconf,
+                PlateBridgeOptions(
+                    project_id="proj-fal-unconf",
+                    output_dir=tmp_path / "out_fal_unconf",
+                    run_qa=False,
+                ),
+            )
+        with cont_unconf.db.read_connection() as conn:
+            rows = conn.execute(
+                "SELECT status FROM credit_ledger WHERE project_id = ?",
+                ("proj-fal-unconf",),
+            ).fetchall()
+        assert len(rows) == 1 and rows[0]["status"] == "RELEASED"
+    finally:
+        await cont_unconf.aclose()
+
+    # 2. prepare_submission error releases credits; reservation lost during prep aborts pre-POST;
+    #    Higgsfield "canceled" without billing evidence marks UNKNOWN_OUTCOME.
+    monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-prep-0000")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf_id:hf_sec")
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_sec")
+    container = build_container(isolated_settings(tmp_path / "pre_disp"))
+    try:
+        ws = container.registry.get("wavespeed")
+        assert isinstance(ws, WavespeedVideoProvider)
+        prep_attempts = [0]
+        job_posts = [0]
+
+        async def _fail_prepare(req: VideoGenRequest) -> VideoGenRequest:
+            prep_attempts[0] += 1
+            raise RuntimeError("pre-dispatch media upload service down")
+
+        def _never_post(_request: httpx.Request) -> httpx.Response:
+            job_posts[0] += 1
+            return httpx.Response(200, json={"data": {"id": "should-never-happen"}})
+
+        c_up = httpx.AsyncClient(transport=httpx.MockTransport(_never_post))
+        ws.set_http_client(c_up, allow_in_test=True)
+        monkeypatch.setattr(ws, "prepare_submission", _fail_prepare)
+        try:
+            with pytest.raises(RuntimeError, match="upload"):
+                await materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "up_err",
+                        "fps": 30,
+                        "resolution": [360, 640],
+                        "shots": [
+                            {
+                                "id": "s_up",
+                                "duration_s": 5.0,
+                                "mode": "t2v",
+                                "provider_id": "wavespeed",
+                                "prompt": "upload fail test",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-up-err",
+                        output_dir=tmp_path / "out_up_err",
+                        run_qa=False,
+                    ),
+                )
+            assert prep_attempts[0] == 1 and job_posts[0] == 0
+            with container.db.read_connection() as conn:
+                rows = conn.execute(
+                    "SELECT status FROM credit_ledger WHERE project_id = ?", ("proj-up-err",)
+                ).fetchall()
+            assert len(rows) == 1 and rows[0]["status"] == "RELEASED"
+        finally:
+            await c_up.aclose()
+
+        # Reservation revoked during prepare_submission aborts before submit_job (0 POSTs)
+        fal = container.registry.get("fal")
+        assert isinstance(fal, FalVideoProvider)
+        fal_posts = [0]
+        c_fal_race = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: (
+                    fal_posts.__setitem__(0, fal_posts[0] + 1)
+                    or httpx.Response(202, json={"request_id": "should-never-post"})
+                )
+            )
+        )
+        fal.set_http_client(c_fal_race, allow_in_test=True)
+        orig_prep = fal.prepare_submission
+
+        async def _prep_loses_res(req: VideoGenRequest) -> VideoGenRequest:
+            res = await orig_prep(req)
+            with container.db.read_connection() as conn:
+                rid = conn.execute(
+                    "SELECT reservation_id FROM credit_ledger WHERE project_id = ?",
+                    ("proj-claim-race",),
+                ).fetchone()["reservation_id"]
+            container.ledger.mark_unknown_outcome(rid, reason="reaped_during_prep")
+            return res
+
+        monkeypatch.setattr(fal, "prepare_submission", _prep_loses_res)
+        try:
+            with pytest.raises(RuntimeError, match="no longer RESERVED"):
+                await materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "claim_race",
+                        "fps": 30,
+                        "resolution": [1080, 1920],
+                        "shots": [
+                            {
+                                "id": "s_race",
+                                "duration_s": 5.0,
+                                "provider_id": "fal",
+                                "prompt": "race claim",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-claim-race",
+                        output_dir=tmp_path / "out_claim_race",
+                        run_qa=False,
+                    ),
+                )
+            assert fal_posts[0] == 0
+        finally:
+            monkeypatch.setattr(fal, "prepare_submission", orig_prep)
+            await c_fal_race.aclose()
+
+        # Higgsfield "canceled" without billing evidence marks UNKNOWN_OUTCOME
+        hf = container.registry.get("higgsfield")
+        assert isinstance(hf, HiggsfieldVideoProvider)
+        c_hf_can = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(
+                    201,
+                    json={
+                        "request_id": "hf-can-1",
+                        "status_url": "https://api.higgsfield.ai/requests/hf-can-1/status",
+                    },
+                )
+                if r.method == "POST"
+                else httpx.Response(200, json={"status": "canceled"})
+            )
+        )
+        hf.set_http_client(c_hf_can, allow_in_test=True)
+        try:
+            with pytest.raises(RuntimeError, match="UNKNOWN_OUTCOME"):
+                await materialize_shot_manifest_plates(
+                    {
+                        "subject_id": "hf_can",
+                        "fps": 30,
+                        "resolution": [1080, 1920],
+                        "shots": [
+                            {
+                                "id": "s_can",
+                                "duration_s": 5.0,
+                                "provider_id": "higgsfield",
+                                "prompt": "canceled job",
+                            }
+                        ],
+                    },
+                    container,
+                    PlateBridgeOptions(
+                        project_id="proj-hf-can",
+                        output_dir=tmp_path / "out_hf_can",
+                        run_qa=False,
+                        poll_base_s=0.005,
+                    ),
+                )
+            with container.db.read_connection() as conn:
+                st_can = conn.execute(
+                    "SELECT status FROM credit_ledger WHERE project_id = ?", ("proj-hf-can",)
+                ).fetchone()["status"]
+            assert st_can == "UNKNOWN_OUTCOME"
+        finally:
+            await c_hf_can.aclose()
+    finally:
+        await container.aclose()
+
+
+@pytest.mark.asyncio
+async def test_poll_until_terminal_exec_deadline_mid_poll_cancel_and_permanent_401(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """_poll_until_terminal enforces execution_deadline_s (loop + mid-poll) & fails fast on 401."""
+    assert pb._is_transient_poll_error(RuntimeError("HTTP 405 Method Not Allowed")) is False
+    assert pb._is_transient_poll_error(RuntimeError("HTTP 503 Service Unavailable")) is True
+
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_sec")
+    monkeypatch.setenv("RUNPOD_API_KEY", "rp_key_dl")
+    cfg = isolated_settings(tmp_path / "poll_dl")
+    cat = load_video_providers_catalog(cfg)
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/ep-dl"}
+    )
+    container = build_container(cfg)
+    try:
+        # 1. Permanent HTTP 401 fails fast on 1st call without retrying
+        poll_401_calls = [0]
+
+        def _401_poll(_r: httpx.Request) -> httpx.Response:
+            poll_401_calls[0] += 1
+            return httpx.Response(401)
+
+        c_401 = httpx.AsyncClient(transport=httpx.MockTransport(_401_poll))
+        try:
+            fal_401 = FalVideoProvider(cat.providers["fal"], cfg, http_client=c_401)
+            res_401 = container.ledger.reserve_with_intent("proj-401", "b" * 64, "fal", "m1", 100)
+            with pytest.raises(RuntimeError, match="HTTP 401"):
+                await _poll_until_terminal(
+                    fal_401,
+                    SubmittedJob(
+                        provider_id="fal",
+                        remote_job_id="f-401",
+                        poll_cursor={
+                            "status_url": (
+                                "https://queue.fal.run/fal-ai/kling-video/requests/f-401/status"
+                            )
+                        },
+                    ),
+                    container=container,
+                    reservation_id=res_401,
+                    poll_timeout_s=5.0,
+                    poll_base_s=0.01,
+                    heartbeat_interval_s=10.0,
+                )
+            assert poll_401_calls[0] == 1
+        finally:
+            await c_401.aclose()
+
+        # 2. execution_deadline_s exceeded between polls cancels remote job
+        cancelled_jobs: list[str] = []
+
+        def _exec_hang_handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/cancel/rp-exec-hang"):
+                cancelled_jobs.append("rp-exec-hang")
+                return httpx.Response(200, json={"status": "CANCELLED"})
+            return httpx.Response(200, json={"status": "IN_PROGRESS"})
+
+        c_exec = httpx.AsyncClient(transport=httpx.MockTransport(_exec_hang_handler))
+        try:
+            rp_exec = RunpodComfyVideoProvider(rp_cfg, cfg, http_client=c_exec)
+            res_id = container.ledger.reserve_with_intent(
+                "proj-exec-dl", "a" * 64, "runpod_comfy", "comfyui-wan22-l40s", 100
+            )
+            with pytest.raises(TimeoutError, match="execution_deadline_s"):
+                await _poll_until_terminal(
+                    rp_exec,
+                    SubmittedJob(
+                        provider_id="runpod_comfy",
+                        remote_job_id="rp-exec-hang",
+                        poll_cursor={
+                            "status_url": "https://api.runpod.ai/v2/ep-dl/status/rp-exec-hang",
+                            "cancel_url": "https://api.runpod.ai/v2/ep-dl/cancel/rp-exec-hang",
+                            "execution_deadline_s": 0.04,
+                        },
+                    ),
+                    container=container,
+                    reservation_id=res_id,
+                    poll_timeout_s=5.0,
+                    poll_base_s=0.01,
+                    heartbeat_interval_s=10.0,
+                )
+            assert cancelled_jobs == ["rp-exec-hang"]
+        finally:
+            await c_exec.aclose()
+
+        # 3. execution_deadline_s applied mid-flight to a slow poll_job call cancels it & remote
+        cancelled_late: list[str] = []
+        poll_step = [0]
+        second_poll_started = [False]
+        second_poll_cancelled = [False]
+
+        class _LatePollTransport(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                if request.url.path.endswith("/cancel/late-1"):
+                    cancelled_late.append("late-1")
+                    return httpx.Response(200, json={"status": "CANCELLED"})
+                poll_step[0] += 1
+                if poll_step[0] == 1:
+                    return httpx.Response(200, json={"status": "IN_PROGRESS"})
+                second_poll_started[0] = True
+                try:
+                    await asyncio.sleep(0.25)
+                except asyncio.CancelledError:
+                    second_poll_cancelled[0] = True
+                    raise
+                return httpx.Response(
+                    200, json={"status": "COMPLETED", "output": {"video_url": "https://cdn/v.mp4"}}
+                )
+
+        c_late = httpx.AsyncClient(transport=_LatePollTransport())
+        try:
+            rp_late = RunpodComfyVideoProvider(rp_cfg, cfg, http_client=c_late)
+            res_late = container.ledger.reserve_with_intent(
+                "proj-late-dl", "c" * 64, "runpod_comfy", "comfyui-wan22-l40s", 100
+            )
+            t0 = time.monotonic()
+            with pytest.raises(TimeoutError, match="execution_deadline_s"):
+                await _poll_until_terminal(
+                    rp_late,
+                    SubmittedJob(
+                        provider_id="runpod_comfy",
+                        remote_job_id="late-1",
+                        poll_cursor={
+                            "status_url": "https://api.runpod.ai/v2/ep-dl/status/late-1",
+                            "cancel_url": "https://api.runpod.ai/v2/ep-dl/cancel/late-1",
+                            "execution_deadline_s": 0.05,
+                        },
+                    ),
+                    container=container,
+                    reservation_id=res_late,
+                    poll_timeout_s=5.0,
+                    poll_base_s=0.005,
+                    heartbeat_interval_s=10.0,
+                )
+            assert (time.monotonic() - t0) < 0.22
+            assert second_poll_started[0] is True and second_poll_cancelled[0] is True
+            assert cancelled_late == ["late-1"]
+        finally:
+            await c_late.aclose()
     finally:
         await container.aclose()

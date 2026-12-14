@@ -31,6 +31,7 @@ from persiancraft.providers.render.plate_mux import (
 )
 from persiancraft.providers.video_gen.cas import (
     VideoContentAddressableStore,
+    compute_legacy_video_cas_key_v1,
     compute_video_cas_key,
 )
 from persiancraft.providers.video_gen.models import VideoGenRequest
@@ -1470,3 +1471,40 @@ def test_pr48_fix_b_plate_mux_attached_pic_and_no_format_duration_fallback(
                 defer_encode=True,
             )
 
+
+def test_plate_mux_strict_bool_audio_and_quote_unverified_legacy_v1_cas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """validate_shot_manifest enforces bool generate_audio; /quote flags unverified v1 CAS."""
+    bad_manifest = {
+        "subject_id": "strict_bool",
+        "fps": 30,
+        "resolution": [1080, 1920],
+        "shots": [{"id": "s1", "duration_s": 5.0, "generate_audio": "false"}],
+    }
+    with pytest.raises(ValueError, match="generate_audio must be a boolean"):
+        validate_shot_manifest(bad_manifest)
+
+    monkeypatch.setenv("FAL_KEY", "fal_id:fal_sec")
+    clip_file = tmp_path / "legacy_clip.mp4"
+    clip_file.write_bytes(valid_mp4_bytes())
+    app = create_app(isolated_settings(tmp_path / "v1_unver"))
+    with TestClient(app) as client:
+        req_unv = VideoGenRequest(prompt="unverified legacy", mode="t2v", duration_sec=5.0, seed=12)
+        v1_unv, _ = compute_legacy_video_cas_key_v1(
+            provider="fal", model_id="fal-ai/kling-video/v2.6/pro/text-to-video", req=req_unv
+        )
+        app.state.container.video_cas.put_file(v1_unv, clip_file, metadata={"provider": "fal"})
+        q_resp = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "fal",
+                "check_cas": True,
+                "request": req_unv.model_dump(mode="json"),
+            },
+        )
+        assert q_resp.status_code == 200
+        q_body = q_resp.json()
+        assert q_body["cas_hit"] is False
+        assert q_body["legacy_cas_invalidation_required"] is True
+        assert q_body["legacy_cas_key"] == v1_unv
