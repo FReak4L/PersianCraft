@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +25,7 @@ from persiancraft.core.domain import (
     WordTimelineV1,
 )
 from persiancraft.core.security import SecurityViolationError
+from persiancraft.core.settings import Settings
 from persiancraft.pipeline import media_qa
 from persiancraft.pipeline.media_qa import (
     MediaExpectations,
@@ -35,7 +39,10 @@ from persiancraft.providers.media.adapters import (
     ThorVgLottieSidecar,
     pre_tighten_talking_head_video,
 )
+from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
+from persiancraft.providers.render import pictex_pill as pictex_mod
 from persiancraft.providers.render.cdp_ffmpeg import (
+    Chrome158CdpFfmpegBackend,
     VideoPlateRenderError,
     build_pictex_pill_ffmpeg_args,
     resolve_caption_renderer,
@@ -753,3 +760,235 @@ def test_pyscenedetect_shot_pacing_audit_opt_in_skip_and_thresholds(
     assert fail_receipt["verdict"] == "FAIL"
     assert "scene_pacing_max_shot_s" in fail_receipt["failed_ids"]
     assert "scene_pacing_min_cpm" in fail_receipt["failed_ids"]
+
+
+def test_execute_video_plate_render_pictex_pill_fallbacks_overlays_and_frame_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify live execute_video_plate_render in pictex_pill mode preserves:
+    1. `timeline` fallback (when `word_timeline` is absent),
+    2. `graph` / `canvas` geometry & `safe_area` on 360x360 canvas,
+    3. non-caption ASS overlays (`sponsor_banner` + beat `callout_title`) without dup captions,
+    4. explicit `target_frames` (`n_frames`) plate frame budget so `shortest=1` never truncates.
+    """
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    plate_png = assets_dir / "plate.png"
+    plate_png.write_bytes(encode_transparent_rgba_png(360, 360))
+    out_mp4 = tmp_path / "out.mp4"
+
+    fake_skia, _log = _make_fake_skia()
+    monkeypatch.setattr(pictex_mod, "is_skia_available", lambda **_kw: True)
+    monkeypatch.setattr(cdp_mod, "resolve_caption_renderer", lambda _m, **_kw: "pictex_pill")
+    orig_build_plan = pictex_mod.build_pictex_pill_stream_plan
+    captured_plans: list[dict[str, Any]] = []
+
+    def _wrapped_plan(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        kwargs["skia_module"] = fake_skia
+        plan = orig_build_plan(*args, **kwargs)
+        captured_plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(pictex_mod, "build_pictex_pill_stream_plan", _wrapped_plan)
+
+    captured_cmds: list[list[str]] = []
+    streamed_bytes = bytearray()
+
+    class _CapturingStdin(io.BytesIO):
+        def close(self) -> None:
+            streamed_bytes.extend(self.getvalue())
+            super().close()
+
+    class _FakeFFmpegPopen:
+        def __init__(self, cmd: list[str], **_kw: Any) -> None:
+            captured_cmds.append(list(cmd))
+            self.stdin = _CapturingStdin()
+            self.stderr = io.BytesIO(b"")
+            self.returncode: int | None = None
+            self.pid = 999999
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            assert timeout is not None and timeout > 0
+            out_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 64)
+            self.returncode = 0
+            return 0
+
+    monkeypatch.setattr(cdp_mod.subprocess, "Popen", _FakeFFmpegPopen)
+    monkeypatch.setattr(cdp_mod.shutil, "which", lambda _b: "/usr/bin/ffmpeg")
+
+    bundle: dict[str, Any] = {
+        "caption_renderer": "pictex_pill",
+        "no_audio": True,
+        "canvas": {"width": 360, "height": 360, "fps": 60},
+        "graph": {
+            "safe_area": {"x": 30, "y": 230, "width": 300, "height": 110},
+            "layers": [
+                {
+                    "id": "sponsor_disc",
+                    "type": "sponsor_banner",
+                    "required": True,
+                    "enabled": True,
+                    "text": "تبلیغ اسپانسر",
+                }
+            ],
+        },
+        "timeline": {
+            "source_aligner": "test",
+            "total_duration_ms": 1000,
+            "words": [
+                {"word": "توربین", "display_word": "توربین", "start_ms": 0, "end_ms": 500},
+                {"word": "جت", "display_word": "جت", "start_ms": 500, "end_ms": 900},
+            ],
+        },
+        "beats": [
+            {
+                "id": "b1",
+                "visual_mode": "video_plate",
+                "duration_ms": 1000,
+                "target_frames": 120,
+                "asset_refs": ["plate.png"],
+                "scene_props": {"callout_title": "نکته کلیدی"},
+            }
+        ],
+    }
+
+    provider = Chrome158CdpFfmpegBackend(Settings())
+    res = provider.execute_video_plate_render(
+        bundle,
+        out_mp4,
+        assets_root=assets_dir,
+        no_audio=True,
+    )
+    assert res["hud_mode"] == "pictex_png"
+    assert res["ass_path"] is not None
+    ass_text = Path(res["ass_path"]).read_text(encoding="utf-8")
+    # Non-caption ASS overlays preserved (disclosure + beat callout), captions NOT duplicated.
+    assert "تبلیغ اسپانسر" in ass_text
+    assert "نکته کلیدی" in ass_text
+    assert "توربین" not in ass_text
+    assert "جت" not in ass_text
+
+    # Graph safe_area preserved on 360x360 canvas (band inside [230..340], never off-canvas y=380).
+    assert len(captured_plans) == 1
+    plan = captured_plans[0]
+    assert plan["unique_png_count"] == 1
+    assert plan["band_rect"]["x"] == 30
+    assert 230 <= plan["band_rect"]["y"] < 340
+    assert plan["band_rect"]["y"] + plan["band_rect"]["height"] <= 340
+    # Explicit target_frames=120 respected even though beat duration_ms=1000@60fps -> 60 frames.
+    assert plan["total_frames"] == 120
+    assert bytes(streamed_bytes).count(b"\x89PNG\r\n\x1a\n") == 120
+    assert any("image2pipe" in arg for arg in captured_cmds[0])
+
+
+def test_pictex_pill_pipe_enforces_deadline_and_stop_event(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Writer thread must honor stop_event and terminate a non-reading child at deadline."""
+    stop = threading.Event()
+    stop.set()
+    buf = io.BytesIO()
+    written = stream_pictex_pill_png_pipe(
+        [],
+        total_frames=50,
+        empty_png=encode_transparent_rgba_png(16, 16),
+        stream=buf,
+        stop_event=stop,
+    )
+    assert written == 0
+
+    assets_dir = tmp_path / "assets"
+    assets_dir.mkdir()
+    plate_png = assets_dir / "plate.png"
+    plate_png.write_bytes(encode_transparent_rgba_png(360, 360))
+    out_mp4 = tmp_path / "stalled.mp4"
+
+    # Large non-empty PNG payload (> pipe buffer) ensures synchronous write() would deadlock.
+    big_png = b"\x89PNG\r\n\x1a\n" + (b"\x42" * (256 * 1024))
+    monkeypatch.setattr(cdp_mod, "resolve_caption_renderer", lambda _m, **_kw: "pictex_pill")
+    monkeypatch.setattr(
+        pictex_mod,
+        "build_pictex_pill_stream_plan",
+        lambda *_a, **_kw: {
+            "band_rect": {"x": 20, "y": 240, "width": 320, "height": 96},
+            "total_frames": 64,
+            "fps": 30,
+            "empty_png": big_png,
+            "frame_spans": [],
+            "unique_png_count": 0,
+        },
+    )
+    monkeypatch.setattr(cdp_mod, "_FFMPEG_GRACEFUL_TERMINATE_SECONDS", 0.2)
+    monkeypatch.setattr(cdp_mod, "_FFMPEG_POST_KILL_WAIT_SECONDS", 0.5)
+
+    real_popen = subprocess.Popen
+    spawned: list[subprocess.Popen[bytes]] = []
+
+    def _stalled_child(_cmd: list[str], **kw: Any) -> subprocess.Popen[bytes]:
+        # Real child process that never reads stdin and sleeps 30s unless reaped at deadline.
+        proc = real_popen([sys.executable, "-c", "import time; time.sleep(30)"], **kw)
+        spawned.append(proc)
+        return proc
+
+    monkeypatch.setattr(cdp_mod.subprocess, "Popen", _stalled_child)
+    monkeypatch.setattr(cdp_mod.shutil, "which", lambda _b: "/usr/bin/ffmpeg")
+
+    bundle = {
+        "caption_renderer": "pictex_pill",
+        "no_audio": True,
+        "canvas": {"width": 360, "height": 360, "fps": 30},
+        "beats": [
+            {
+                "id": "b1",
+                "visual_mode": "video_plate",
+                "duration_ms": 1000,
+                "asset_refs": ["plate.png"],
+            }
+        ],
+    }
+    provider = Chrome158CdpFfmpegBackend(Settings())
+    t0 = time.monotonic()
+    with pytest.raises(VideoPlateRenderError, match="pictex_pill pipe render failed"):
+        provider.execute_video_plate_render(
+            bundle,
+            out_mp4,
+            assets_root=assets_dir,
+            no_audio=True,
+            timeout_seconds=0.6,
+        )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 4.0
+    assert len(spawned) == 1
+    assert spawned[0].poll() is not None
+
+
+@pytest.mark.asyncio
+async def test_archival_dns_validation_avoids_default_executor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ArchivalCc0MediaSource._is_safe_public_url must not use asyncio.to_thread default pool."""
+
+    async def _forbid_to_thread(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("asyncio.to_thread (shared default executor) must not be used")
+
+    monkeypatch.setattr(asyncio, "to_thread", _forbid_to_thread)
+    ok = await ArchivalCc0MediaSource._is_safe_public_url(
+        "https://upload.wikimedia.org/sample.png",
+        resolver=lambda _h: ["93.184.216.34"],
+    )
+    bad = await ArchivalCc0MediaSource._is_safe_public_url(
+        "https://internal.test/secret.png",
+        resolver=lambda _h: ["127.0.0.1"],
+    )
+    malformed = await ArchivalCc0MediaSource._is_safe_public_url(
+        "https://[broken-ipv6/img.png",
+        resolver=lambda _h: ["93.184.216.34"],
+    )
+    assert ok is True
+    assert bad is False
+    assert malformed is False

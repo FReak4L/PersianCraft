@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import struct
+import threading
 import zlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -90,10 +91,13 @@ def compute_caption_band_rect(
         safe = raw_safe if isinstance(raw_safe, Mapping) else {}
         canvas_w = int(graph.get("width", 1080))
         canvas_h = int(graph.get("height", 1920))
-        sx = int(safe.get("x", 50))
-        sy = int(safe.get("y", 380))
-        sw = int(safe.get("width", max(120, canvas_w - 100)))
-        sh = int(safe.get("height", max(120, canvas_h - 600)))
+        default_sx = min(50, max(0, canvas_w // 20))
+        default_sy = min(380, max(0, int(canvas_h * 0.20)))
+        default_bottom = min(220, max(0, int(canvas_h * 0.12)))
+        sx = int(safe.get("x", default_sx))
+        sy = int(safe.get("y", default_sy))
+        sw = int(safe.get("width", max(64, canvas_w - 2 * default_sx)))
+        sh = int(safe.get("height", max(48, canvas_h - default_sy - default_bottom)))
     else:
         sx = int(graph.safe_area.x)
         sy = int(graph.safe_area.y)
@@ -254,6 +258,7 @@ def build_pictex_pill_stream_plan(
     font_path: Path | None = None,
     max_words_per_chunk: int = 3,
     max_chunk_duration_ms: int = 2600,
+    min_total_frames: int | None = None,
     skia_module: Any = None,
 ) -> dict[str, Any]:
     """Deduplicate and render tight-cropped pill caption PNGs for single-pipe FFmpeg streaming."""
@@ -282,6 +287,8 @@ def build_pictex_pill_stream_plan(
     if words:
         total_ms = max(total_ms, int(words[-1]["end_ms"]))
     total_frames = max(1, round(total_ms * fps / 1000.0))
+    if min_total_frames is not None:
+        total_frames = max(total_frames, int(min_total_frames))
 
     empty_png = encode_transparent_rgba_png(band_rect["width"], band_rect["height"])
     png_cache: dict[str, bytes] = {}
@@ -326,12 +333,15 @@ def stream_pictex_pill_png_pipe(
     total_frames: int,
     empty_png: bytes,
     stream: IO[bytes],
+    stop_event: threading.Event | None = None,
 ) -> int:
     """Stream tight-cropped PNG bytes frame-by-frame to a single FFmpeg image2pipe stdin."""
     span_idx = 0
     n_spans = len(frame_spans)
     written = 0
     for frame in range(max(0, int(total_frames))):
+        if stop_event is not None and stop_event.is_set():
+            break
         while span_idx < n_spans and frame >= frame_spans[span_idx][1]:
             span_idx += 1
         if span_idx < n_spans and frame_spans[span_idx][0] <= frame < frame_spans[span_idx][1]:
@@ -340,5 +350,6 @@ def stream_pictex_pill_png_pipe(
             payload = empty_png
         stream.write(payload)
         written += 1
-    stream.flush()
+    if stop_event is None or not stop_event.is_set():
+        stream.flush()
     return written

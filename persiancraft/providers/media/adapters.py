@@ -15,11 +15,11 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
+import persiancraft.core.security as security_mod
 from persiancraft.core.domain import PluginKind, PluginManifest, TaslAttribution
 from persiancraft.core.security import (
     SecurityViolationError,
     ssrf_safe_fetch,
-    validate_external_url,
     validate_svg_payload,
     validate_upload_bytes,
 )
@@ -564,10 +564,13 @@ class ArchivalCc0MediaSource:
         resolver: Callable[[str], Iterable[str]] | None = None,
         timeout_s: float = 5.0,
     ) -> bool:
-        """Validate external URL off the event loop with bounded DNS timeout."""
+        """Validate external URL off-loop using the dedicated bounded DNS pool."""
         try:
             async with asyncio.timeout(timeout_s):
-                await asyncio.to_thread(validate_external_url, url, resolver=resolver)
+                await security_mod._resolve_and_pin_external_url_async(
+                    url,
+                    resolver=resolver,
+                )
             return True
         except (SecurityViolationError, ValueError, TimeoutError):
             return False
