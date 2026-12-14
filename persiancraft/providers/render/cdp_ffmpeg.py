@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib.util
 import json
 import math
 import os
@@ -217,6 +218,8 @@ def build_video_plate_ffmpeg_args(
     hud_overlays: list[dict[str, Any]] | None = None,
     hud_pipe_input: bool = False,
     hud_pipe_pix_fmt: Literal["rgba", "png"] = "png",
+    hud_pipe_x: int = 0,
+    hud_pipe_y: int = 0,
     profile: str = "6gb_studio",
     preset: str | None = None,
     bottom_scrim_path: Path | None = None,
@@ -377,7 +380,9 @@ def build_video_plate_ffmpeg_args(
                     "pipe:0",
                 ]
             )
-        filter_parts.append(f"{cur_v}[{input_idx}:v]overlay=0:0:shortest=1[vpipe]")
+        filter_parts.append(
+            f"{cur_v}[{input_idx}:v]overlay={int(hud_pipe_x)}:{int(hud_pipe_y)}:shortest=1[vpipe]"
+        )
         cur_v = "[vpipe]"
         input_idx += 1
 
@@ -2647,6 +2652,66 @@ def build_static_icon_overlay_filter(
         inp_idx += 1
 
     return input_args, ";".join(filter_parts), cur_label
+
+
+def resolve_caption_renderer(
+    requested: str | None = None,
+    *,
+    skia_available: bool | None = None,
+) -> Literal["ass", "pictex_pill"]:
+    """Resolve opt-in caption renderer (default 'ass' with 0 MiB / 0 ms Tier-2 overhead)."""
+    mode = str(requested or "ass").strip().lower()
+    if mode == "ass":
+        return "ass"
+    if mode != "pictex_pill":
+        raise VideoPlateRenderError(
+            f"Unsupported caption_renderer {requested!r}; expected 'ass' or 'pictex_pill'",
+            code="video_plate_invalid",
+        )
+    if skia_available is None:
+        skia_available = importlib.util.find_spec("skia") is not None
+    if not skia_available:
+        raise VideoPlateRenderError(
+            "caption_renderer='pictex_pill' requires optional extra 'cutaway' (skia-python>=144.1)",
+            code="video_plate_invalid",
+        )
+    return "pictex_pill"
+
+
+def build_pictex_pill_ffmpeg_args(
+    plate_segments: list[dict[str, Any]],
+    output_mp4: Path,
+    *,
+    band_rect: Mapping[str, int],
+    width: int = 1080,
+    height: int = 1920,
+    fps: int = 60,
+    audio_path: Path | None = None,
+    audio_stream_copy: bool = False,
+    no_audio: bool = False,
+    profile: str = "6gb_studio",
+    preset: str | None = None,
+) -> list[str]:
+    """Build single-pipe image2pipe FFmpeg args for tight-cropped pictex_pill captions."""
+    band_x = max(0, int(band_rect.get("x", 0)))
+    band_y = max(0, int(band_rect.get("y", 0)))
+    return build_video_plate_ffmpeg_args(
+        plate_segments,
+        output_mp4,
+        width=width,
+        height=height,
+        fps=fps,
+        audio_path=audio_path,
+        audio_stream_copy=audio_stream_copy,
+        no_audio=no_audio,
+        ass_path=None,
+        hud_pipe_input=True,
+        hud_pipe_pix_fmt="png",
+        hud_pipe_x=band_x,
+        hud_pipe_y=band_y,
+        profile=profile,
+        preset=preset,
+    )
 
 
 class Chrome158CdpFfmpegBackend:

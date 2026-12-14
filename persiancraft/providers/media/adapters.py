@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
-from persiancraft.core.domain import PluginKind, PluginManifest
+from persiancraft.core.domain import PluginKind, PluginManifest, TaslAttribution
 from persiancraft.core.security import (
     SecurityViolationError,
+    ssrf_safe_fetch,
+    validate_external_url,
     validate_svg_payload,
     validate_upload_bytes,
 )
@@ -432,3 +436,447 @@ class UserUploadMediaProvider:
 
         result["valid"] = len(errors) == 0
         return result
+
+
+# ---------------------------------------------------------------------------
+# Opt-in Tier-2 Option #5 Micro-Upgrades (0 MiB RAM / 0 ms CPU when disabled)
+# ---------------------------------------------------------------------------
+
+_TALKING_HEAD_ALLOWED_EXTS: frozenset[str] = frozenset({".mp4", ".mov", ".mkv", ".webm"})
+_AUTO_EDITOR_MARGIN_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?(?:sec|s|ms)?$")
+_CC0_LICENSE_RE = re.compile(
+    r"^(?:cc0(?:[- ]1\.0)?|pdm(?:[- ]1\.0)?|public[- ]?domain|cc[- ]?zero)$",
+    re.IGNORECASE,
+)
+_MAX_LOTTIE_JSON_BYTES = 5 * 1024 * 1024
+_LOTTIE_REQUIRED_KEYS: frozenset[str] = frozenset({"v", "fr", "ip", "op", "layers"})
+
+
+def pre_tighten_talking_head_video(
+    input_video: Path,
+    output_video: Path,
+    *,
+    enabled: bool = False,
+    margin: str = "0.15sec",
+    threshold: float = 0.04,
+    silent_speed: float = 99999.0,
+    auto_editor_bin: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess[Any]] | None = None,
+) -> dict[str, Any]:
+    """Opt-in external `auto-editor` CLI pre-tightener for raw user talking-head inputs only.
+
+    Strictly opt-in (`enabled=False` default -> 0 ms no-op), 0 PyPI deps, never touches master.py.
+    """
+    src = Path(input_video)
+    if not enabled:
+        return {"applied": False, "reason": "disabled", "output_path": src}
+    if not src.is_file() or src.suffix.lower() not in _TALKING_HEAD_ALLOWED_EXTS:
+        allowed_list = sorted(_TALKING_HEAD_ALLOWED_EXTS)
+        raise ValueError(
+            f"Talking-head input must be an existing video file ({allowed_list}): {src}"
+        )
+    cleaned_margin = str(margin or "0.15sec").strip()
+    if not _AUTO_EDITOR_MARGIN_RE.fullmatch(cleaned_margin):
+        raise ValueError(f"Invalid auto-editor margin: {margin!r}")
+    if (
+        isinstance(threshold, bool)
+        or not math.isfinite(float(threshold))
+        or not (0.0 <= float(threshold) <= 1.0)
+    ):
+        raise ValueError(f"threshold must be finite in [0.0, 1.0] (got {threshold!r})")
+    if (
+        isinstance(silent_speed, bool)
+        or not math.isfinite(float(silent_speed))
+        or float(silent_speed) <= 0.0
+    ):
+        raise ValueError(f"silent_speed must be finite > 0 (got {silent_speed!r})")
+
+    resolved_bin = auto_editor_bin or shutil.which("auto-editor")
+    if not resolved_bin:
+        return {"applied": False, "reason": "auto_editor_not_installed", "output_path": src}
+
+    dest = Path(output_video).resolve()
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        prefix=".auto_editor_", suffix=dest.suffix or ".mp4", dir=str(dest.parent)
+    )
+    os.close(tmp_fd)
+    tmp_out = Path(tmp_name)
+    exec_fn = runner or subprocess.run
+    cmd = [
+        str(resolved_bin),
+        str(src),
+        "--margin",
+        cleaned_margin,
+        "--edit",
+        f"audio:threshold={float(threshold):g}",
+        "--silent-speed",
+        f"{float(silent_speed):g}",
+        "--no-open",
+        "--output",
+        str(tmp_out),
+    ]
+    try:
+        proc = exec_fn(cmd, check=False, capture_output=True, text=True, timeout=300)
+        if proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+            os.replace(tmp_out, dest)
+            return {"applied": True, "reason": "ok", "output_path": dest, "cmd": cmd}
+        err = str(proc.stderr or "").strip()[:200]
+        return {"applied": False, "reason": f"auto_editor_failed:{err}", "output_path": src}
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "applied": False,
+            "reason": f"auto_editor_error:{type(exc).__name__}",
+            "output_path": src,
+        }
+    finally:
+        tmp_out.unlink(missing_ok=True)
+
+
+class ArchivalCc0MediaSource:
+    """Opt-in Openverse & Wikimedia CC0 archival still search/fetch with strict SSRF guards."""
+
+    OPENVERSE_API = "https://api.openverse.org/v1/images/"
+    WIKIMEDIA_API = "https://commons.wikimedia.org/w/api.php"
+    ALLOWED_SOURCES: frozenset[str] = frozenset({"openverse", "wikimedia"})
+
+    def __init__(self, *, enabled: bool = False, max_image_bytes: int = 10 * 1024 * 1024) -> None:
+        self.enabled = bool(enabled)
+        self.max_image_bytes = max(1024, int(max_image_bytes))
+
+    @staticmethod
+    def _is_cc0_license(raw_license: str) -> bool:
+        cleaned = str(raw_license or "").strip()
+        if not cleaned or _RESTRICTED_PHOTO_LICENSE_RE.search(cleaned):
+            return False
+        return bool(_CC0_LICENSE_RE.fullmatch(cleaned))
+
+    async def search_cc0_stills(
+        self,
+        query: str,
+        *,
+        source: str = "openverse",
+        limit: int = 5,
+        resolver: Callable[[str], Iterable[str]] | None = None,
+        transport: Any = None,
+    ) -> list[dict[str, Any]]:
+        """Search Openverse or Wikimedia Commons for verified CC0/Public-Domain stills."""
+        if not self.enabled:
+            return []
+        clean_q = str(query or "").strip()
+        if not clean_q or limit <= 0:
+            return []
+        src = str(source or "openverse").strip().lower()
+        if src not in self.ALLOWED_SOURCES:
+            allowed_srcs = sorted(self.ALLOWED_SOURCES)
+            raise ValueError(
+                f"Unsupported archival source {source!r}; expected one of {allowed_srcs}"
+            )
+        capped = max(1, min(20, int(limit)))
+
+        if src == "openverse":
+            params = urlencode({"q": clean_q, "license": "cc0,pdm", "page_size": capped})
+            url = f"{self.OPENVERSE_API}?{params}"
+        else:
+            params = urlencode(
+                {
+                    "action": "query",
+                    "format": "json",
+                    "generator": "search",
+                    "gsrsearch": f"{clean_q} filetype:bitmap",
+                    "gsrnamespace": "6",
+                    "gsrlimit": capped,
+                    "prop": "imageinfo",
+                    "iiprop": "url|extmetadata",
+                }
+            )
+            url = f"{self.WIKIMEDIA_API}?{params}"
+
+        resp = await ssrf_safe_fetch(
+            url,
+            method="GET",
+            headers={"User-Agent": "PersianCraftStudio/2.1 (CC0 Archival Client)"},
+            timeout=15.0,
+            max_bytes=2 * 1024 * 1024,
+            resolver=resolver,
+            transport=transport,
+        )
+        if int(resp.get("status_code", 0)) != 200:
+            return []
+        try:
+            payload = json.loads(bytes(resp["content"]).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, KeyError):
+            return []
+        if not isinstance(payload, dict):
+            return []
+
+        items: list[dict[str, Any]] = []
+        if src == "openverse":
+            for raw_item in payload.get("results") or []:
+                if not isinstance(raw_item, dict):
+                    continue
+                lic = str(raw_item.get("license") or "").strip()
+                img_url = str(raw_item.get("url") or "").strip()
+                src_url = str(raw_item.get("foreign_landing_url") or img_url).strip()
+                if not self._is_cc0_license(lic) or not img_url:
+                    continue
+                try:
+                    validate_external_url(img_url, resolver=resolver)
+                except SecurityViolationError:
+                    continue
+                try:
+                    validate_external_url(src_url, resolver=resolver)
+                except SecurityViolationError:
+                    src_url = img_url
+                lic_id = "PDM-1.0" if "pdm" in lic.lower() or "public" in lic.lower() else "CC0-1.0"
+                tasl = TaslAttribution(
+                    title=str(raw_item.get("title") or "Untitled Archival Still").strip(),
+                    author=str(raw_item.get("creator") or "Public Domain Contributor").strip(),
+                    source_url=src_url,
+                    license_id=lic_id,
+                )
+                items.append(
+                    {
+                        "source": "openverse",
+                        "image_url": img_url,
+                        "tasl": tasl.model_dump(mode="json"),
+                    }
+                )
+                if len(items) >= capped:
+                    break
+        else:
+            pages = (payload.get("query") or {}).get("pages")
+            if isinstance(pages, dict):
+                for page in pages.values():
+                    if not isinstance(page, dict):
+                        continue
+                    ii_list = page.get("imageinfo")
+                    if not isinstance(ii_list, list) or not ii_list:
+                        continue
+                    info = ii_list[0] if isinstance(ii_list[0], dict) else {}
+                    raw_extmeta = info.get("extmetadata")
+                    extmeta: dict[str, Any] = raw_extmeta if isinstance(raw_extmeta, dict) else {}
+                    lic_entry = extmeta.get("LicenseShortName")
+                    lic_raw = (
+                        str(lic_entry.get("value") or "").strip()
+                        if isinstance(lic_entry, dict)
+                        else ""
+                    )
+                    img_url = str(info.get("url") or "").strip()
+                    src_url = str(info.get("descriptionurl") or img_url).strip()
+                    if not self._is_cc0_license(lic_raw) or not img_url:
+                        continue
+                    try:
+                        validate_external_url(img_url, resolver=resolver)
+                    except SecurityViolationError:
+                        continue
+                    try:
+                        validate_external_url(src_url, resolver=resolver)
+                    except SecurityViolationError:
+                        src_url = img_url
+                    art_entry = extmeta.get("Artist")
+                    artist_raw = (
+                        str(art_entry.get("value") or "Wikimedia Commons")
+                        if isinstance(art_entry, dict)
+                        else "Wikimedia Commons"
+                    )
+                    artist_clean = re.sub(r"<[^>]+>", "", artist_raw).strip() or "Wikimedia Commons"
+                    raw_title = str(page.get("title") or "Wikimedia Still")
+                    clean_title = raw_title.removeprefix("File:").strip()
+                    lic_id = (
+                        "PDM-1.0"
+                        if "pdm" in lic_raw.lower() or "public" in lic_raw.lower()
+                        else "CC0-1.0"
+                    )
+                    tasl = TaslAttribution(
+                        title=clean_title,
+                        author=artist_clean,
+                        source_url=src_url,
+                        license_id=lic_id,
+                    )
+                    items.append(
+                        {
+                            "source": "wikimedia",
+                            "image_url": img_url,
+                            "tasl": tasl.model_dump(mode="json"),
+                        }
+                    )
+                    if len(items) >= capped:
+                        break
+        return items
+
+    async def download_still(
+        self,
+        image_url: str,
+        dest_dir: Path,
+        *,
+        resolver: Callable[[str], Iterable[str]] | None = None,
+        transport: Any = None,
+    ) -> dict[str, Any]:
+        """Download an archival still via ssrf_safe_fetch (follow_redirects=False) + magic check."""
+        if not self.enabled:
+            raise RuntimeError("ArchivalCc0MediaSource is disabled (opt-in required)")
+        resp = await ssrf_safe_fetch(
+            image_url,
+            method="GET",
+            headers={"User-Agent": "PersianCraftStudio/2.1 (CC0 Archival Client)"},
+            timeout=20.0,
+            max_bytes=self.max_image_bytes,
+            resolver=resolver,
+            transport=transport,
+        )
+        status = int(resp.get("status_code", 0))
+        if status != 200:
+            raise RuntimeError(f"Archival image download failed with HTTP {status}")
+        raw_bytes = bytes(resp["content"])
+        safe_name, detected_mime = validate_upload_bytes(
+            Path(image_url.split("?", 1)[0]).name or "archival.png",
+            raw_bytes,
+            max_bytes=self.max_image_bytes,
+        )
+        out_dir = Path(dest_dir).resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / safe_name
+        tmp_fd, tmp_name = tempfile.mkstemp(prefix=".archival_", suffix=".tmp", dir=str(out_dir))
+        os.close(tmp_fd)
+        tmp_path = Path(tmp_name)
+        try:
+            tmp_path.write_bytes(raw_bytes)
+            os.replace(tmp_path, out_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        return {
+            "path": out_path,
+            "mime_type": detected_mime,
+            "bytes": len(raw_bytes),
+            "source_url": image_url,
+        }
+
+
+class ThorVgLottieSidecar:
+    """Opt-in lightweight `thorvg_pipe` Lottie vector overlay sidecar (0 Chrome, <=48 MiB RSS)."""
+
+    def __init__(self, *, enabled: bool = False, thorvg_bin: str | None = None) -> None:
+        self.enabled = bool(enabled)
+        self.ram_budget_mb = 48
+        self._explicit_bin = thorvg_bin
+
+    def resolve_binary(self) -> str | None:
+        if not self.enabled:
+            return None
+        if self._explicit_bin:
+            return self._explicit_bin
+        return shutil.which("thorvg") or shutil.which("tvg-lottie")
+
+    def healthcheck(self) -> dict[str, Any]:
+        resolved = self.resolve_binary()
+        return {
+            "ok": True,
+            "enabled": self.enabled,
+            "available": resolved is not None,
+            "binary": resolved,
+            "ram_budget_mb": self.ram_budget_mb,
+            "uses_chrome": False,
+        }
+
+    def validate_lottie_json(
+        self, lottie_path: Path, *, base_dir: Path | None = None
+    ) -> dict[str, Any]:
+        """Validate Lottie JSON path containment, size cap, and required animation fields."""
+        resolved = Path(lottie_path).resolve()
+        if base_dir is not None and not resolved.is_relative_to(Path(base_dir).resolve()):
+            raise SecurityViolationError(
+                f"Lottie sidecar path escapes allowed base_dir: {lottie_path!r}"
+            )
+        if resolved.suffix.lower() != ".json" or not resolved.is_file():
+            raise ValueError(f"Lottie asset must be an existing .json file: {lottie_path}")
+        size = resolved.stat().st_size
+        if size <= 0 or size > _MAX_LOTTIE_JSON_BYTES:
+            raise ValueError(f"Lottie JSON exceeds {_MAX_LOTTIE_JSON_BYTES} byte limit ({size})")
+        try:
+            data = json.loads(resolved.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Invalid Lottie JSON: {exc}") from exc
+        if not isinstance(data, dict) or not _LOTTIE_REQUIRED_KEYS.issubset(data.keys()):
+            present = set(data.keys()) if isinstance(data, dict) else set()
+            missing = sorted(_LOTTIE_REQUIRED_KEYS - present)
+            raise ValueError(f"Lottie JSON missing required keys: {missing}")
+        raw_fr = float(data.get("fr") or 30.0)
+        safe_fps = raw_fr if (math.isfinite(raw_fr) and raw_fr > 0.0) else 30.0
+        return {
+            "path": resolved,
+            "width": int(data.get("w") or 512),
+            "height": int(data.get("h") or 512),
+            "fps": max(1.0, safe_fps),
+            "in_point": float(data.get("ip") or 0.0),
+            "out_point": float(data.get("op") or 60.0),
+        }
+
+    def build_thorvg_pipe_overlay_args(
+        self,
+        lottie_path: Path,
+        *,
+        x: int = 0,
+        y: int = 0,
+        width: int = 256,
+        height: int = 256,
+        fps: int = 30,
+        base_label: str = "0:v",
+        pipe_input_index: int = 1,
+        base_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Build zero-Chrome thorvg CLI + FFmpeg single-pipe image2pipe overlay recipe."""
+        if not self.enabled:
+            return {"enabled": False, "available": False, "thorvg_cmd": [], "ffmpeg_input_args": []}
+        meta = self.validate_lottie_json(lottie_path, base_dir=base_dir)
+        binary = self.resolve_binary()
+        if not binary:
+            return {
+                "enabled": True,
+                "available": False,
+                "reason": "thorvg_not_installed",
+                "meta": meta,
+                "thorvg_cmd": [],
+                "ffmpeg_input_args": [],
+            }
+        w = max(16, min(2048, int(width)))
+        h = max(16, min(2048, int(height)))
+        eff_fps = max(1, min(120, int(fps)))
+        thorvg_cmd = [
+            str(binary),
+            "--input",
+            str(meta["path"]),
+            "--width",
+            str(w),
+            "--height",
+            str(h),
+            "--fps",
+            str(eff_fps),
+            "--format",
+            "png-pipe",
+        ]
+        ffmpeg_input_args = [
+            "-protocol_whitelist",
+            "file,pipe",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "png",
+            "-framerate",
+            str(eff_fps),
+            "-i",
+            "pipe:0",
+        ]
+        overlay_filter = (
+            f"[{base_label}][{int(pipe_input_index)}:v]"
+            f"overlay=x={int(x)}:y={int(y)}:shortest=1[vtvg]"
+        )
+        return {
+            "enabled": True,
+            "available": True,
+            "meta": meta,
+            "thorvg_cmd": thorvg_cmd,
+            "ffmpeg_input_args": ffmpeg_input_args,
+            "overlay_filter": overlay_filter,
+            "output_label": "vtvg",
+        }

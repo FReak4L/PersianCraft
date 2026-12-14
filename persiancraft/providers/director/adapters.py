@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -249,6 +250,81 @@ def _repair_beat_text(beat: BeatSpec, where: str, notes: list[str]) -> BeatSpec:
             updates[field] = repaired
             notes.extend(f"{where}.{field}: {kind}" for kind in kinds)
     return beat.model_copy(update=updates) if updates else beat
+
+
+async def proofread_draft_beats_batched(
+    spec: ProjectSpecV1,
+    *,
+    enabled: bool = False,
+    stage: JobStage | str = JobStage.DRAFT,
+    proofreader_fn: Callable[
+        [list[dict[str, str]]],
+        Awaitable[list[dict[str, str]]] | list[dict[str, str]],
+    ]
+    | None = None,
+) -> tuple[ProjectSpecV1, list[str]]:
+    """Opt-in Pre-TTS batched LLM subtitle proofreader restricted strictly to DRAFT stage.
+
+    Disabled by default (`enabled=False` -> 0 ms / 0 calls). Re-validates every suggestion with
+    `reject_line_break_spoofing()` and `_repair_beat_text()` before returning the updated spec.
+    """
+    if not enabled:
+        return spec, []
+
+    norm_stage = stage.value if isinstance(stage, JobStage) else str(stage or "").strip().upper()
+    if norm_stage != JobStage.DRAFT.value:
+        raise ValueError(
+            f"Pre-TTS subtitle proofreader may only run in DRAFT stage (got stage={norm_stage!r})"
+        )
+    if proofreader_fn is None:
+        return spec, ["proofreader_skipped:no_callback"]
+
+    batch_payload = [
+        {"id": b.id, "display_text": b.display_text, "tts_text": b.tts_text}
+        for b in spec.beats
+    ]
+    raw_result = proofreader_fn(batch_payload)
+    edited_items = await raw_result if inspect.isawaitable(raw_result) else raw_result
+    if not isinstance(edited_items, list) or len(edited_items) != len(spec.beats):
+        raise ValueError(
+            "Batched proofreader must return one entry per beat in identical order"
+        )
+
+    notes: list[str] = []
+    updated_beats: list[BeatSpec] = []
+    for beat, candidate in zip(spec.beats, edited_items, strict=True):
+        if not isinstance(candidate, Mapping) or str(candidate.get("id") or "") != beat.id:
+            raise ValueError(
+                f"Batched proofreader beat id mismatch (expected {beat.id!r})"
+            )
+        updates: dict[str, str] = {}
+        for field in ("display_text", "tts_text"):
+            if field in candidate and candidate[field] is not None:
+                val = str(candidate[field]).strip()
+                if not val:
+                    raise ValueError(f"Proofreader returned empty {field} for beat '{beat.id}'")
+                reject_line_break_spoofing(val)
+                if val != getattr(beat, field):
+                    updates[field] = val
+        if updates:
+            # Re-validate via omission-preserving payload so validators run & unset stay unset.
+            beat_payload = {**beat.model_dump(exclude_unset=True), **updates}
+            next_beat = BeatSpec.model_validate(
+                beat_payload,
+                context={"allow_legacy_beat_ids": True},
+            )
+        else:
+            next_beat = beat
+        if spec.project_meta.lang == "fa":
+            next_beat = _repair_beat_text(next_beat, f"proofread.{beat.id}", notes)
+        # Re-check UTS #55 after Persian repairs as defense-in-depth.
+        reject_line_break_spoofing(next_beat.display_text)
+        reject_line_break_spoofing(next_beat.tts_text)
+        if updates:
+            notes.append(f"proofread.{beat.id}: updated {', '.join(sorted(updates))}")
+        updated_beats.append(next_beat)
+
+    return spec.model_copy(update={"beats": updated_beats}), notes
 
 
 def _slugify_project_id(title: str) -> str:
