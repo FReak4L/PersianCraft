@@ -249,13 +249,46 @@ class VectorMotionProvider:
 
         data = json.loads(json_path.read_text(encoding="utf-8"))
         icons = data.get("icons") if isinstance(data, dict) else None
-        icon_entry = icons.get(name) if isinstance(icons, dict) else None
+        aliases = data.get("aliases") if isinstance(data, dict) else None
+        target_name = name
+        alias_overrides: dict[str, Any] = {}
+        if isinstance(aliases, dict) and (not isinstance(icons, dict) or target_name not in icons):
+            visited: set[str] = set()
+            for _ in range(8):
+                if target_name in visited or target_name not in aliases:
+                    break
+                visited.add(target_name)
+                alias_entry = aliases.get(target_name)
+                if not isinstance(alias_entry, dict):
+                    break
+                for k in ("width", "height", "hFlip", "vFlip", "rotate"):
+                    if k in alias_entry and k not in alias_overrides:
+                        alias_overrides[k] = alias_entry[k]
+                parent = alias_entry.get("parent")
+                if not isinstance(parent, str) or not parent.strip():
+                    break
+                target_name = parent.strip()
+        icon_entry = icons.get(target_name) if isinstance(icons, dict) else None
         if not isinstance(icon_entry, dict) or not isinstance(icon_entry.get("body"), str):
             raise KeyError(f"Icon '{prefix}:{name}' not found in '{json_path.name}'")
 
-        vb_w = int(icon_entry.get("width") or data.get("width") or 24)
-        vb_h = int(icon_entry.get("height") or data.get("height") or 24)
+        vb_w = int(
+            alias_overrides.get("width") or icon_entry.get("width") or data.get("width") or 24
+        )
+        vb_h = int(
+            alias_overrides.get("height") or icon_entry.get("height") or data.get("height") or 24
+        )
         body = icon_entry["body"].replace("currentColor", safe_color)
+        transforms: list[str] = []
+        if alias_overrides.get("hFlip"):
+            transforms.append(f"translate({vb_w} 0) scale(-1 1)")
+        if alias_overrides.get("vFlip"):
+            transforms.append(f"translate(0 {vb_h}) scale(1 -1)")
+        rot_steps = int(alias_overrides.get("rotate") or 0) % 4
+        if rot_steps:
+            transforms.append(f"rotate({rot_steps * 90} {vb_w / 2:g} {vb_h / 2:g})")
+        if transforms:
+            body = f'<g transform="{" ".join(transforms)}">{body}</g>'
         svg_text = (
             f'<svg xmlns="http://www.w3.org/2000/svg" width="{px}" height="{px}" '
             f'viewBox="0 0 {vb_w} {vb_h}" fill="none">{body}</svg>'

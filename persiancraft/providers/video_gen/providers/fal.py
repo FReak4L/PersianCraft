@@ -269,7 +269,7 @@ class FalVideoProvider(BaseVideoGenAdapter):
         self._require_api_key()
         self.validate_request(req)
         self._queue_base()
-        return req
+        return self._prepare_local_image_conditioning(req)
 
     async def generate_keyframe(
         self,

@@ -42,7 +42,7 @@ from persiancraft.core.domain import (
     ProjectMeta,
     ProjectSpecV1,
     TransitionInKind,
-    validate_stored_project_json,
+    validate_stored_project_dict,
 )
 from persiancraft.core.governor import probe_resources
 from persiancraft.core.ledger import (
@@ -699,6 +699,7 @@ class PersianCraftMcpToolset:
         ]
         | None = None,
         transition_in: TransitionInKind | None = None,
+        stitch_prosody: bool = False,
         expected_updated_at: str | None = None,
     ) -> dict[str, Any]:
         """Surgically patch a single beat while preserving untouched audio block CAS keys.
@@ -763,19 +764,30 @@ class PersianCraftMcpToolset:
             def _updater(
                 live_row: dict[str, Any], _now_iso: str
             ) -> tuple[str, str, str, str | None, str | None]:
-                before_spec = validate_stored_project_json(str(live_row["spec_json"]))
+                raw_spec = json.loads(str(live_row["spec_json"]))
+                if not isinstance(raw_spec, dict):
+                    raise ValueError("Stored project spec_json must be a JSON object.")
+                before_spec = validate_stored_project_dict(raw_spec)
+                raw_beats = raw_spec.get("beats")
+                if not isinstance(raw_beats, list):
+                    raise ValueError("Stored project beats must be a list.")
                 target_idx: int | None = None
                 for idx, beat in enumerate(before_spec.beats):
                     if beat.id == clean_beat_id:
                         target_idx = idx
                         break
-                if target_idx is None:
+                if target_idx is None or target_idx >= len(raw_beats):
                     raise _BeatNotFoundError(
                         f"Beat '{clean_beat_id}' not found in project '{project_id}'"
                     )
 
                 old_beat = before_spec.beats[target_idx]
-                updated_beat_data = old_beat.model_dump()
+                old_raw_beat = raw_beats[target_idx]
+                updated_beat_data = (
+                    dict(old_raw_beat)
+                    if isinstance(old_raw_beat, dict)
+                    else old_beat.model_dump(exclude_unset=True)
+                )
                 for field_name, field_val in patch_fields.items():
                     if field_name == "scene_props":
                         merged_props = dict(old_beat.scene_props)
@@ -787,22 +799,19 @@ class PersianCraftMcpToolset:
                     updated_beat_data,
                     context={"allow_legacy_beat_ids": True},
                 )
-                new_beats = list(before_spec.beats)
-                new_beats[target_idx] = new_beat
+                new_raw_beats = list(raw_beats)
+                new_raw_beats[target_idx] = updated_beat_data
 
-                new_ext = dict(before_spec.extensions)
+                raw_ext = raw_spec.get("extensions")
+                new_ext = dict(raw_ext) if isinstance(raw_ext, dict) else {}
                 new_ext["hero_approved"] = False
                 new_ext.pop("hero_approved_at", None)
                 new_ext.pop("hero_approved_contact_sheet_path", None)
 
-                after_spec = ProjectSpecV1.model_validate(
-                    {
-                        **before_spec.model_dump(),
-                        "beats": [b.model_dump() for b in new_beats],
-                        "extensions": new_ext,
-                    },
-                    context={"allow_legacy_beat_ids": True},
-                )
+                after_raw_spec = dict(raw_spec)
+                after_raw_spec["beats"] = new_raw_beats
+                after_raw_spec["extensions"] = new_ext
+                after_spec = validate_stored_project_dict(after_raw_spec)
                 after_spec = normalize_project_references(after_spec)
                 captured["before_spec"] = before_spec
                 captured["after_spec"] = after_spec
@@ -840,8 +849,15 @@ class PersianCraftMcpToolset:
             )
             before_eff = resolve_effective_spec(before_spec, brand_kit)
             after_eff = resolve_effective_spec(after_spec, brand_kit)
-            before_blocks = build_semantic_audio_blocks(before_eff)
-            after_blocks = build_semantic_audio_blocks(after_eff)
+            use_stitch = bool(
+                stitch_prosody and after_eff.audio_config.voice_provider == "elevenlabs_rest"
+            )
+            before_blocks = build_semantic_audio_blocks(
+                before_eff, stitch_body_context=use_stitch
+            )
+            after_blocks = build_semantic_audio_blocks(
+                after_eff, stitch_body_context=use_stitch
+            )
             before_by_idx = {blk.block_index: blk.cache_key for blk in before_blocks}
 
             preserved_keys: list[str] = []

@@ -472,7 +472,9 @@ def _resolve_manifest_local_ref(raw_ref: str, *, base_dir: Path | None) -> str:
     return cleaned
 
 
-_CHARACTER_MENTION_RE = re.compile(r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9_-]{1,64})\b")
+_CHARACTER_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])@([A-Za-z0-9_-]{1,64})(?![A-Za-z0-9_-])"
+)
 
 
 def _guess_image_mime(ref: str) -> str:

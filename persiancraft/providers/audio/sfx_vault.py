@@ -22,7 +22,7 @@ __all__ = [
 ]
 
 DEFAULT_FTS5_INDEX_NAME = "sfx_index.sqlite"
-_FTS5_WORD_RE = re.compile(r"[0-9A-Za-z\u0600-\u06ff]+")
+_FTS5_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _FTS5_RESERVED_OPS: frozenset[str] = frozenset({"and", "or", "not", "near"})
 
 _ASSET_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -214,50 +214,48 @@ class SfxVault:
             return []
 
         excluded = {str(x).strip() for x in exclude_ids if str(x).strip()}
-        fetch_cap = max(limit + len(excluded) + 10, 20)
         uri = f"file:{quote(str(db_path), safe='/')}?mode=ro"
         try:
             conn = sqlite3.connect(uri, uri=True, timeout=5.0)
         except sqlite3.Error:
             return []
+        hits: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         try:
-            rows = conn.execute(
+            cur = conn.execute(
                 "SELECT asset_id, kind, tags, description, license, bm25(sfx_fts) AS rank "
                 "FROM sfx_fts WHERE sfx_fts MATCH ? AND kind = ? "
-                "ORDER BY rank ASC LIMIT ?",
-                (safe_query, norm_kind, fetch_cap),
-            ).fetchall()
+                "ORDER BY rank ASC",
+                (safe_query, norm_kind),
+            )
+            for aid, rkind, tags, desc, lic, rank in cur:
+                aid_str = str(aid)
+                if aid_str in excluded or aid_str in seen_ids:
+                    continue
+                try:
+                    resolved = self.resolve(aid_str, kind=norm_kind)
+                except ValueError:
+                    continue
+                if resolved is None:
+                    continue
+                seen_ids.add(aid_str)
+                hits.append(
+                    {
+                        "asset_id": aid_str,
+                        "kind": str(rkind),
+                        "path": resolved,
+                        "tags": str(tags or ""),
+                        "description": str(desc or ""),
+                        "license": str(lic or "CC0-1.0"),
+                        "rank": float(rank) if rank is not None else 0.0,
+                    }
+                )
+                if len(hits) >= limit:
+                    break
         except sqlite3.Error:
             return []
         finally:
             conn.close()
-
-        hits: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        for aid, rkind, tags, desc, lic, rank in rows:
-            aid_str = str(aid)
-            if aid_str in excluded or aid_str in seen_ids:
-                continue
-            try:
-                resolved = self.resolve(aid_str, kind=norm_kind)
-            except ValueError:
-                continue
-            if resolved is None:
-                continue
-            seen_ids.add(aid_str)
-            hits.append(
-                {
-                    "asset_id": aid_str,
-                    "kind": str(rkind),
-                    "path": resolved,
-                    "tags": str(tags or ""),
-                    "description": str(desc or ""),
-                    "license": str(lic or "CC0-1.0"),
-                    "rank": float(rank) if rank is not None else 0.0,
-                }
-            )
-            if len(hits) >= limit:
-                break
         return hits
 
     def resolve_or_match(

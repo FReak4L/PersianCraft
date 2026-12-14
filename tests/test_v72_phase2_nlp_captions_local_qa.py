@@ -303,7 +303,38 @@ def test_ass_script_aware_callout_rtl_and_configurable_backplate() -> None:
     assert ",CalloutRTL,,0,0,0,,\u202bموتور جت\u202c" in ass_text
     assert ",Callout,,0,0,0,,\u202a\u200eCPU Telemetry\u200e\u202c" in ass_text
 
-    # Theme-configurable BackPlate (disabled vs custom color/border at 0 MB extra RAM)
+    # Theme-configurable BackPlate & font_headline_rtl preserved through theme normalizer
+    assert terminal_pack["captions"].get("font_headline_rtl") == "Vazirmatn"
+    from persiancraft.core.themes import validate_theme_pack
+
+    norm_no_bp = validate_theme_pack(
+        {
+            "id": "custom_no_bp",
+            "name": "Custom No BP",
+            "palette": {
+                "background": "#0A0A0F",
+                "surface": "#12121A",
+                "primary": "#00D4FF",
+                "accent": "#FFCC00",
+                "text_primary": "#FFFFFF",
+                "text_muted": "#A0A8B8",
+                "active_word": "#FFCC00",
+                "active_ink": "#0A0A0F",
+            },
+            "captions": {
+                "font_caption": "Vazirmatn",
+                "font_headline_rtl": "Lalezar",
+                "backplate_enabled": False,
+                "backplate_color": "&H99112233",
+                "backplate_border": 18,
+            },
+        }
+    )
+    assert norm_no_bp["captions"]["font_headline_rtl"] == "Lalezar"
+    assert norm_no_bp["captions"]["backplate_enabled"] is False
+    assert norm_no_bp["captions"]["backplate_color"] == "&H99112233"
+    assert norm_no_bp["captions"]["backplate_border"] == 18
+
     no_bp_pack = {
         "captions": {"font_caption": "Vazirmatn", "backplate_enabled": False},
     }
@@ -347,6 +378,12 @@ def test_local_iconify_svg_rasterizer_and_zero_chrome_overlay_filter(tmp_path: P
                         "body": "<script>alert(1)</script><path d='M0 0'/>",
                     },
                 },
+                "aliases": {
+                    "rocket-alias": {
+                        "parent": "rocket-launch",
+                        "hFlip": True,
+                    },
+                },
             }
         ),
         encoding="utf-8",
@@ -360,6 +397,8 @@ def test_local_iconify_svg_rasterizer_and_zero_chrome_overlay_filter(tmp_path: P
     )
     assert b"#FFCC00" in svg_bytes
     assert b'viewBox="0 0 24 24"' in svg_bytes
+    alias_svg = provider.resolve_iconify_svg("mdi:rocket-alias", collections_dir=icons_dir)
+    assert b"scale(-1 1)" in alias_svg
 
     # Path traversal / invalid IDs and unsafe SVG payloads are rejected fail-closed
     with pytest.raises(SecurityViolationError):
@@ -444,15 +483,26 @@ def test_piper_farsi_provider_opt_in_evictable_and_onnx_synthesis(tmp_path: Path
     assert dry_res["mode"] == "offline_fallback"
     assert len(dry_res["word_timeline"].words) == 3
 
-    # Mocked ONNX model + Piper config JSON
+    # Mocked ONNX model + upstream Piper espeak config JSON
     onnx_file = tmp_path / "fa_IR-amir-medium.onnx"
     onnx_file.write_bytes(b"fake-piper-onnx")
     Path(f"{onnx_file}.json").write_text(
         json.dumps(
             {
+                "phoneme_type": "espeak",
+                "espeak": {"voice": "fa"},
                 "audio": {"sample_rate": 22050},
                 "inference": {"noise_scale": 0.667, "length_scale": 1.0, "noise_w": 0.8},
-                "phoneme_id_map": {"^": [1], "$": [2], "_": [0], " ": [3], "س": [10], "ل": [11]},
+                "phoneme_id_map": {
+                    "^": [1],
+                    "$": [2],
+                    "_": [0],
+                    " ": [3],
+                    "s": [10],
+                    "a": [11],
+                    "l": [12],
+                    "m": [13],
+                },
             }
         ),
         encoding="utf-8",
@@ -476,7 +526,13 @@ def test_piper_farsi_provider_opt_in_evictable_and_onnx_synthesis(tmp_path: Path
     try:
         reg_piper = container.registry.get("piper_farsi")
         assert isinstance(reg_piper, PiperFarsiProvider)
-        res = reg_piper.synthesize(block, model_path=onnx_file, ort_module=_FakeOrtModule)
+        assert ModularPipelineRunner._is_zero_credit_local_voice(reg_piper) is True
+        res = reg_piper.synthesize(
+            block,
+            model_path=onnx_file,
+            ort_module=_FakeOrtModule,
+            phonemizer=lambda _txt, _voice: "salam",
+        )
         assert res["mode"] == "onnx"
         assert res["credits_spent"] == 0
         assert res["sample_rate_hz"] == 22050
@@ -485,6 +541,23 @@ def test_piper_farsi_provider_opt_in_evictable_and_onnx_synthesis(tmp_path: Path
         assert reg_piper.is_loaded is True
         assert captured_opts[0].enable_cpu_mem_arena is False
         assert captured_opts[0].intra_op_num_threads == 1
+
+        # Atomic config validation: bad replacement config leaves active 22050 Hz state intact
+        bad_onnx = tmp_path / "bad_model.onnx"
+        bad_onnx.write_bytes(b"fake-bad")
+        Path(f"{bad_onnx}.json").write_text(
+            json.dumps(
+                {
+                    "audio": {"sample_rate": 16000},
+                    "inference": {"noise_scale": "not-a-float"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError):
+            reg_piper.load(bad_onnx, ort_module=_FakeOrtModule)
+        assert reg_piper._sample_rate_hz == 22050
+        assert reg_piper._model_path == onnx_file
 
         # ResourceGovernor warm-cache eviction frees piper_farsi cleanly
         evicted = container.governor.evict_warm_caches()
@@ -550,6 +623,28 @@ def test_sfx_vault_fts5_exact_wins_sanitized_no_repetition_and_missing_noop(
     assert second_match in {whoosh_a, whoosh_b}
     assert second_match != first_match
 
+    # Unicode diacritics (e.g. café) and streaming past >20 dangling index rows
+    cafe_wav = _write_test_wav(sfx_dir / "cafe_ambience.wav")
+    many_entries = [
+        {
+            "asset_id": f"missing_asset_{i}",
+            "kind": "sfx",
+            "tags": ["café", "ambience"],
+            "description": "Missing file entry",
+        }
+        for i in range(25)
+    ]
+    many_entries.append(
+        {
+            "asset_id": "cafe_ambience",
+            "kind": "sfx",
+            "tags": ["café", "ambience"],
+            "description": "Warm café room tone",
+        }
+    )
+    vault.build_fts5_index(many_entries)
+    assert vault.resolve_or_match("café ambience") == cafe_wav
+
 
 @pytest.mark.asyncio
 async def test_rework_beat_mcp_tool_preserves_untouched_audio_cas_keys(tmp_path: Path) -> None:
@@ -589,7 +684,10 @@ async def test_rework_beat_mcp_tool_preserves_untouched_audio_cas_keys(tmp_path:
             ],
             extensions={"hero_approved": True, "hero_approved_at": "2026-12-14T00:00:00Z"},
         )
-        created = await toolset.project_create_or_update(spec_json=spec.model_dump(mode="json"))
+        # Use raw minimal dict so untouched beats explicitly omit scene_type
+        created = await toolset.project_create_or_update(
+            spec_json=spec.model_dump(mode="json", exclude_unset=True)
+        )
         assert created["ok"] is True
 
         # Surgically rework ONLY hook beat b1 -> body block CAS keys stay 100% preserved
@@ -608,6 +706,10 @@ async def test_rework_beat_mcp_tool_preserves_untouched_audio_cas_keys(tmp_path:
         assert len(res["preserved_block_cache_keys"]) >= 1
         assert res["updated_beat"]["display_text"] == "قلاب جدید و سریع"
         assert res["updated_beat"]["scene_props"]["callout_title"] == "نکته کلیدی"
+
+        # Verify untouched beat preserves omitted fields (scene_type not materialized)
+        raw_saved = json.loads(str(container.db.get_project("rework_proj")["spec_json"]))
+        assert "scene_type" not in raw_saved["beats"][1]
 
         # Unknown beat returns 404 beat_not_found
         missing = await toolset.rework_beat("rework_proj", "no_such_beat", display_text="تست")
@@ -706,6 +808,41 @@ def test_character_sheet_spec_at_mention_and_byte_hashed_cas_invalidation(tmp_pa
     assert key_v1 != key_v2
     assert digests_v1 != digests_v2
 
+    # Trailing-hyphen ID boundary: @hero- must NOT falsely match sheet 'hero'
+    hyphen_sheets = {
+        "hero": CharacterSheetSpec(id="hero", name="BaseHero", description="base"),
+        "hero-": CharacterSheetSpec(id="hero-", name="HyphenHero", description="hyphenated"),
+    }
+    req_hyphen = _build_shot_request(
+        {"id": "s_hyph", "duration_s": 5.0, "prompt": "@hero- standing"},
+        width=1080,
+        height=1920,
+        fps=60,
+        base_dir=tmp_path,
+        character_sheets=hyphen_sheets,
+    )
+    assert "HyphenHero" in req_hyphen.prompt
+    assert "BaseHero" not in req_hyphen.prompt
+
+    # Local character reference is inlined as data URI for paid_cloud dispatch without mutating ref
+    from persiancraft.providers.video_gen.models import VideoProviderConfig
+    from persiancraft.providers.video_gen.providers.fal import FalVideoProvider
+
+    fal_cfg = VideoProviderConfig(
+        id="fal",
+        name="Fal",
+        adapter_module="persiancraft.providers.video_gen.providers.fal",
+        adapter_class="FalVideoProvider",
+        billing_mode="paid_cloud",
+        base_url="https://queue.fal.run",
+        default_model="fal-ai/kling-video/v2.1/standard/image-to-video",
+    )
+    fal_adapter = FalVideoProvider(fal_cfg, _make_settings(tmp_path))
+    prepared_req = fal_adapter._prepare_local_image_conditioning(req1)
+    refs_for_payload = fal_adapter._extract_conditioning_refs(prepared_req)
+    assert refs_for_payload["image"].startswith("data:image/png;base64,")
+    assert prepared_req.conditioning[0].ref == str(ref_img.resolve())
+
     # Relative and absolute paths escaping base_dir are both rejected fail-closed
     for bad_ref in ("../../etc/passwd", "/etc/passwd"):
         bad_sheet = CharacterSheetSpec(
@@ -787,6 +924,31 @@ def test_pre_align_silence_tightening_syncs_timeline_and_master_py_stays_clean(
         assert tightened[0]["pre_align_tightened"] is True
         # Original CAS file was not mutated in place
         assert orig_wav.is_file()
+
+        # Without waveform aligner, existing provider alignment is preserved instead of discarded
+        preserved = runner._tighten_block_audio_silence(
+            spec_on,
+            artifacts,
+            tmp_path / "render",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            has_waveform_aligner=False,
+        )
+        assert preserved[0]["audio_path"] == str(orig_wav)
+        assert preserved[0]["alignment"] is not None
+
+        # TimeoutExpired is caught cleanly and retains original artifact
+        def _timeout_run(cmd: list[str], **_kwargs: Any) -> Any:
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=60)
+
+        monkeypatch.setattr(subprocess, "run", _timeout_run)
+        after_timeout = runner._tighten_block_audio_silence(
+            spec_on,
+            artifacts,
+            tmp_path / "render",
+            ffmpeg_bin="/usr/bin/ffmpeg",
+            has_waveform_aligner=True,
+        )
+        assert after_timeout[0]["audio_path"] == str(orig_wav)
     finally:
         container.close_sync()
 
@@ -925,3 +1087,31 @@ def test_media_qa_caption_eof_overrun_and_caption_hud_bbox_gates(
     )
     assert layout["safe_zone_ok"] is True
     assert layout["overlap_ok"] is True
+
+    # NaN / inverted time windows fall back conservatively to overlapping (never bypassed)
+    nan_layout = evaluate_caption_hud_layout(
+        [
+            {
+                "id": "c_nan",
+                "x": 100,
+                "y": 500,
+                "width": 300,
+                "height": 100,
+                "start_s": "nan",
+                "end_s": 2.0,
+            }
+        ],
+        [
+            {
+                "id": "h_ok",
+                "x": 100,
+                "y": 500,
+                "width": 300,
+                "height": 100,
+                "start_s": 0.0,
+                "end_s": 4.0,
+            }
+        ],
+        safe_zone_rect=safe_zone,
+    )
+    assert nan_layout["overlap_ok"] is False

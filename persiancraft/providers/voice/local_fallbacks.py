@@ -19,10 +19,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.parse
 import wave
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -1662,46 +1663,83 @@ def _load_piper_config(
     return {}
 
 
+def _phonemize_espeak_ipa(text: str, *, voice: str = "fa") -> str:
+    """Run offline espeak-ng/espeak CLI to produce IPA phonemes for Piper espeak models."""
+    espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not espeak_bin:
+        raise RuntimeError(
+            "Piper model requires phoneme_type='espeak' but neither 'espeak-ng' nor 'espeak' "
+            "is installed on PATH"
+        )
+    safe_voice = re.sub(r"[^A-Za-z0-9_-]", "", str(voice or "fa")) or "fa"
+    proc = subprocess.run(  # noqa: S603
+        [espeak_bin, "-v", safe_voice, "--ipa", "-q", text],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=10,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"espeak phonemizer exited {proc.returncode}: {(proc.stderr or '').strip()[:160]}"
+        )
+    return " ".join(proc.stdout.split())
+
+
 def _text_to_piper_phoneme_ids(
     text: str,
     phoneme_id_map: dict[str, list[int]] | None,
+    *,
+    phoneme_type: str = "espeak",
+    espeak_voice: str = "fa",
+    phonemizer: Callable[[str, str], str] | None = None,
 ) -> tuple[list[str], list[int]]:
-    """Map normalized Persian text into Piper VITS phoneme IDs with BOS/EOS and pad interleaving."""
+    """Map normalized Persian text into Piper VITS phoneme IDs using the configured frontend."""
     cleaned = _TINY_AVA_INLINE_TAG_RE.sub(" ", text or "")
     normalized = normalize_persian(cleaned)
     words = [tok for tok in normalized.split() if tok]
     if not words:
         return [], []
+    if not phoneme_id_map:
+        return words, []
 
-    bos_ids = (phoneme_id_map or {}).get("^", [1])
-    eos_ids = (phoneme_id_map or {}).get("$", [2])
-    pad_ids = (phoneme_id_map or {}).get("_", [0])
-    space_ids = (phoneme_id_map or {}).get(" ", [3])
+    bos_ids = phoneme_id_map.get("^", [1])
+    eos_ids = phoneme_id_map.get("$", [2])
+    pad_ids = phoneme_id_map.get("_", [0])
+
+    eff_type = str(phoneme_type or "espeak").strip().lower()
+    if eff_type == "espeak":
+        phoneme_str = (
+            phonemizer(" ".join(words), espeak_voice)
+            if phonemizer is not None
+            else _phonemize_espeak_ipa(" ".join(words), voice=espeak_voice)
+        )
+    else:
+        phoneme_str = " ".join(words)
 
     ids: list[int] = list(bos_ids)
-    for w_idx, word in enumerate(words):
-        if w_idx > 0:
-            ids.extend(space_ids)
+    matched_any = False
+    for ch in phoneme_str:
+        mapped = phoneme_id_map.get(ch)
+        if mapped:
+            ids.extend(int(x) for x in mapped)
             ids.extend(pad_ids)
-        for ch in word:
-            mapped = (phoneme_id_map or {}).get(ch)
-            if mapped:
-                ids.extend(int(x) for x in mapped)
-            else:
-                ids.append(int(_TINY_AVA_DEFAULT_VOCAB.get(ch, 1)))
-            ids.extend(pad_ids)
+            matched_any = True
     ids.extend(eos_ids)
-    return words, ids
+    return words, (ids if matched_any else [])
 
 
 class PiperFarsiProvider:
     """Opt-in zero-cost CPU ONNX Persian TTS (<250 MiB RSS, RTF <= 0.25), governor-evictable."""
 
     def __init__(self) -> None:
+        self._lock = threading.RLock()
         self._loaded: bool = False
         self._model_path: Path | None = None
         self._config_path: Path | None = None
         self._phoneme_id_map: dict[str, list[int]] | None = None
+        self._phoneme_type: str = "espeak"
+        self._espeak_voice: str = "fa"
         self._sample_rate_hz: int = _PIPER_DEFAULT_SAMPLE_RATE_HZ
         self._noise_scale: float = _PIPER_DEFAULT_NOISE_SCALE
         self._length_scale: float = _PIPER_DEFAULT_LENGTH_SCALE
@@ -1735,15 +1773,18 @@ class PiperFarsiProvider:
 
     @property
     def is_loaded(self) -> bool:
-        return self._loaded
+        with self._lock:
+            return self._loaded
 
     @property
     def session(self) -> Any:
-        return self._session
+        with self._lock:
+            return self._session
 
     @property
     def session_options(self) -> Any:
-        return self._session_options
+        with self._lock:
+            return self._session_options
 
     def _resolve_configured_model_path(self, model_path: Path | None = None) -> Path | None:
         if model_path is not None:
@@ -1762,9 +1803,50 @@ class PiperFarsiProvider:
         config_path: Path | None = None,
         ort_module: Any = None,
     ) -> dict[str, Any]:
-        """Lazily load Piper Farsi ONNX model with 1-thread/no-arena CPU session options."""
+        """Lazily load Piper Farsi ONNX model atomically with 1-thread/no-arena options."""
         resolved_model = Path(model_path)
         new_options = create_onnx_session_options(ort_module=ort_module)
+        cfg = _load_piper_config(resolved_model, config_path)
+        raw_map = cfg.get("phoneme_id_map")
+        parsed_map: dict[str, list[int]] | None = None
+        if isinstance(raw_map, dict):
+            parsed_map = {
+                str(sym): [int(v) for v in vals if isinstance(v, int) and not isinstance(v, bool)]
+                for sym, vals in raw_map.items()
+                if isinstance(sym, str) and isinstance(vals, list) and vals
+            }
+        # Validate ALL replacement config fields into locals BEFORE instantiating/mutating state.
+        raw_audio_cfg = cfg.get("audio")
+        audio_cfg: dict[str, Any] = raw_audio_cfg if isinstance(raw_audio_cfg, dict) else {}
+        raw_infer_cfg = cfg.get("inference")
+        infer_cfg: dict[str, Any] = raw_infer_cfg if isinstance(raw_infer_cfg, dict) else {}
+        raw_espeak_cfg = cfg.get("espeak")
+        espeak_cfg: dict[str, Any] = raw_espeak_cfg if isinstance(raw_espeak_cfg, dict) else {}
+
+        sr_raw = audio_cfg.get("sample_rate", _PIPER_DEFAULT_SAMPLE_RATE_HZ)
+        if isinstance(sr_raw, bool):
+            raise ValueError("Piper config audio.sample_rate must be an integer")
+        sr = int(sr_raw)
+        next_sample_rate = sr if 8000 <= sr <= 48000 else _PIPER_DEFAULT_SAMPLE_RATE_HZ
+        next_noise_scale = float(infer_cfg.get("noise_scale", _PIPER_DEFAULT_NOISE_SCALE))
+        next_length_scale = float(infer_cfg.get("length_scale", _PIPER_DEFAULT_LENGTH_SCALE))
+        next_noise_w = float(infer_cfg.get("noise_w", _PIPER_DEFAULT_NOISE_W))
+        for label, val in (
+            ("noise_scale", next_noise_scale),
+            ("length_scale", next_length_scale),
+            ("noise_w", next_noise_w),
+        ):
+            if not math.isfinite(val) or val < 0.0:
+                raise ValueError(
+                    f"Piper config inference.{label} must be finite >= 0 (got {val!r})"
+                )
+        num_sp_raw = cfg.get("num_speakers", 1)
+        if isinstance(num_sp_raw, bool):
+            raise ValueError("Piper config num_speakers must be an integer")
+        next_num_speakers = max(1, int(num_sp_raw))
+        next_phoneme_type = str(cfg.get("phoneme_type") or "espeak").strip().lower()
+        next_espeak_voice = str(espeak_cfg.get("voice") or "fa").strip() or "fa"
+
         new_session = _create_onnx_inference_session(
             resolved_model,
             new_options,
@@ -1775,48 +1857,40 @@ class PiperFarsiProvider:
                 f"Failed to load Piper Farsi ONNX model from '{resolved_model}': "
                 "file missing or onnxruntime unavailable"
             )
-        cfg = _load_piper_config(resolved_model, config_path)
-        raw_map = cfg.get("phoneme_id_map")
-        parsed_map: dict[str, list[int]] | None = None
-        if isinstance(raw_map, dict):
-            parsed_map = {
-                str(sym): [int(v) for v in vals if isinstance(v, int) and not isinstance(v, bool)]
-                for sym, vals in raw_map.items()
-                if isinstance(sym, str) and isinstance(vals, list) and vals
-            }
-        raw_audio_cfg = cfg.get("audio")
-        audio_cfg: dict[str, Any] = raw_audio_cfg if isinstance(raw_audio_cfg, dict) else {}
-        raw_infer_cfg = cfg.get("inference")
-        infer_cfg: dict[str, Any] = raw_infer_cfg if isinstance(raw_infer_cfg, dict) else {}
-        sr = int(audio_cfg.get("sample_rate", _PIPER_DEFAULT_SAMPLE_RATE_HZ))
-        self._sample_rate_hz = sr if 8000 <= sr <= 48000 else _PIPER_DEFAULT_SAMPLE_RATE_HZ
-        self._noise_scale = float(infer_cfg.get("noise_scale", _PIPER_DEFAULT_NOISE_SCALE))
-        self._length_scale = float(infer_cfg.get("length_scale", _PIPER_DEFAULT_LENGTH_SCALE))
-        self._noise_w = float(infer_cfg.get("noise_w", _PIPER_DEFAULT_NOISE_W))
-        self._num_speakers = max(1, int(cfg.get("num_speakers", 1)))
-        self._model_path = resolved_model
-        self._config_path = Path(config_path) if config_path is not None else None
-        self._phoneme_id_map = parsed_map
-        self._session_options = new_options
-        self._session = new_session
-        self._loaded = True
+
+        with self._lock:
+            self._sample_rate_hz = next_sample_rate
+            self._noise_scale = next_noise_scale
+            self._length_scale = next_length_scale
+            self._noise_w = next_noise_w
+            self._num_speakers = next_num_speakers
+            self._phoneme_type = next_phoneme_type
+            self._espeak_voice = next_espeak_voice
+            self._model_path = resolved_model
+            self._config_path = Path(config_path) if config_path is not None else None
+            self._phoneme_id_map = parsed_map
+            self._session_options = new_options
+            self._session = new_session
+            self._loaded = True
         return {
             "loaded": True,
             "provider_id": self.manifest.id,
             "model_path": str(resolved_model),
-            "sample_rate_hz": self._sample_rate_hz,
+            "sample_rate_hz": next_sample_rate,
+            "phoneme_type": next_phoneme_type,
             "session_active": True,
         }
 
     def evict(self) -> dict[str, Any]:
         """Evict warm Piper ONNX session from RAM when ResourceGovernor needs headroom."""
-        was_loaded = self._loaded
-        self._loaded = False
-        self._session = None
-        self._model_path = None
-        self._config_path = None
-        self._phoneme_id_map = None
-        self._session_options = None
+        with self._lock:
+            was_loaded = self._loaded
+            self._loaded = False
+            self._session = None
+            self._model_path = None
+            self._config_path = None
+            self._phoneme_id_map = None
+            self._session_options = None
         if was_loaded:
             _trim_process_memory()
         return {
@@ -1827,9 +1901,11 @@ class PiperFarsiProvider:
         }
 
     def healthcheck(self) -> dict[str, Any]:
+        with self._lock:
+            loaded = self._loaded
         return {
             "ok": True,
-            "loaded": self._loaded,
+            "loaded": loaded,
             "ram_budget_mb": self.manifest.ram_budget_mb,
             "credit_cost": 0,
             "license": self.manifest.config.get("license", "MIT"),
@@ -1852,38 +1928,56 @@ class PiperFarsiProvider:
         length_scale: float | None = None,
         noise_w: float | None = None,
         speaker_id: int | None = None,
+        phonemizer: Callable[[str, str], str] | None = None,
         dry_run: bool = False,
     ) -> dict[str, Any]:
         """Run zero-cost Piper Farsi ONNX synthesis or dry-run timing-only preview."""
         eff_model_path = self._resolve_configured_model_path(model_path)
-        if eff_model_path is not None and (
-            self._session is None or self._model_path != eff_model_path
-        ):
-            self.load(
-                eff_model_path,
-                config_path=config_path,
-                ort_module=ort_module,
-            )
+        with self._lock:
+            if eff_model_path is not None and (
+                self._session is None or self._model_path != eff_model_path
+            ):
+                self.load(
+                    eff_model_path,
+                    config_path=config_path,
+                    ort_module=ort_module,
+                )
+            # Capture coherent session + config snapshot atomically against concurrent eviction.
+            session = self._session
+            phoneme_id_map = self._phoneme_id_map
+            phoneme_type = self._phoneme_type
+            espeak_voice = self._espeak_voice
+            sample_rate_hz = self._sample_rate_hz
+            cfg_noise = self._noise_scale
+            cfg_len = self._length_scale
+            cfg_nw = self._noise_w
+            num_speakers = self._num_speakers
 
-        words, phoneme_ids = _text_to_piper_phoneme_ids(
-            block.combined_tts_text,
-            self._phoneme_id_map,
-        )
         max_rtf = float(self.manifest.config.get("max_rtf", 0.25))
-        session = self._session
         audio_bytes: bytes | None = None
         rtf = 0.0
         mode = "offline_fallback"
 
-        if session is not None and callable(getattr(session, "run", None)) and phoneme_ids:
+        if session is not None and callable(getattr(session, "run", None)):
+            words, phoneme_ids = _text_to_piper_phoneme_ids(
+                block.combined_tts_text,
+                phoneme_id_map,
+                phoneme_type=phoneme_type,
+                espeak_voice=espeak_voice,
+                phonemizer=phonemizer,
+            )
+            if not phoneme_ids:
+                raise RuntimeError(
+                    f"Piper Farsi phoneme mapping produced 0 IDs for phoneme_type={phoneme_type!r}"
+                )
             try:
                 np: Any = importlib.import_module("numpy")
             except ImportError:
                 np = None
 
-            eff_noise = self._noise_scale if noise_scale is None else float(noise_scale)
-            eff_len = self._length_scale if length_scale is None else float(length_scale)
-            eff_nw = self._noise_w if noise_w is None else float(noise_w)
+            eff_noise = cfg_noise if noise_scale is None else float(noise_scale)
+            eff_len = cfg_len if length_scale is None else float(length_scale)
+            eff_nw = cfg_nw if noise_w is None else float(noise_w)
 
             if np is not None:
                 feed: dict[str, Any] = {
@@ -1891,7 +1985,7 @@ class PiperFarsiProvider:
                     "input_lengths": np.asarray([len(phoneme_ids)], dtype=np.int64),
                     "scales": np.asarray([eff_noise, eff_len, eff_nw], dtype=np.float32),
                 }
-                if self._num_speakers > 1 or speaker_id is not None:
+                if num_speakers > 1 or speaker_id is not None:
                     feed["sid"] = np.asarray([int(speaker_id or 0)], dtype=np.int64)
             else:
                 feed = {
@@ -1899,7 +1993,7 @@ class PiperFarsiProvider:
                     "input_lengths": [len(phoneme_ids)],
                     "scales": [eff_noise, eff_len, eff_nw],
                 }
-                if self._num_speakers > 1 or speaker_id is not None:
+                if num_speakers > 1 or speaker_id is not None:
                     feed["sid"] = [int(speaker_id or 0)]
 
             t0 = time.perf_counter()
@@ -1915,12 +2009,14 @@ class PiperFarsiProvider:
                 raw_audio = raw_list
                 audio_len = len(raw_list)
 
-            audio_bytes = _encode_mono_pcm16_wav(raw_audio, sample_rate=self._sample_rate_hz)
-            audio_dur_s = audio_len / float(self._sample_rate_hz) if audio_len > 0 else 0.0
+            audio_bytes = _encode_mono_pcm16_wav(raw_audio, sample_rate=sample_rate_hz)
+            audio_dur_s = audio_len / float(sample_rate_hz) if audio_len > 0 else 0.0
             rtf = round(elapsed_s / audio_dur_s, 4) if audio_dur_s > 0.0 else 0.0
             total_ms = max(0, round(audio_dur_s * 1000.0))
             mode = "onnx"
         elif dry_run:
+            cleaned = _TINY_AVA_INLINE_TAG_RE.sub(" ", block.combined_tts_text or "")
+            words = [tok for tok in normalize_persian(cleaned).split() if tok]
             total_ms = sum(max(120, min(650, len(w) * 55)) for w in words)
         else:
             raise RuntimeError(
@@ -1952,7 +2048,7 @@ class PiperFarsiProvider:
             "alignment": _word_timeline_to_char_alignment(timeline),
             "word_timeline": timeline,
             "output_format": "wav",
-            "sample_rate_hz": self._sample_rate_hz,
+            "sample_rate_hz": sample_rate_hz,
             "channels": 1,
             "credits_spent": 0,
             "actual_credits": 0,

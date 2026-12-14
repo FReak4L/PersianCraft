@@ -2916,6 +2916,39 @@ class ModularPipelineRunner:
                     assets_map[norm_ref] = norm_ref
         return assets_map
 
+    @staticmethod
+    def _is_zero_credit_local_voice(voice_provider: Any) -> bool:
+        """Return True for offline zero-credit local voice providers (piper_farsi, tiny_ava)."""
+        if voice_provider is None:
+            return False
+        manifest = getattr(voice_provider, "manifest", None)
+        if manifest is None or bool(getattr(manifest, "requires_network", True)):
+            return False
+        est_fn = getattr(voice_provider, "estimate_credits", None)
+        if not callable(est_fn):
+            return False
+        try:
+            return int(est_fn("probe", str(getattr(manifest, "id", "")))) == 0
+        except Exception:
+            return False
+
+    def _resolve_waveform_aligner(self, current_aligner: Any) -> Any | None:
+        """Return a waveform-capable aligner (not glyph-fallback-only elevenlabs_native_ts)."""
+        if current_aligner is not None and getattr(
+            getattr(current_aligner, "manifest", None), "id", ""
+        ) != "elevenlabs_native_ts":
+            return current_aligner
+        for pref in ("faster_whisper_stable_ts", "mms_q8_onnx"):
+            try:
+                cand = self.container.registry.resolve(
+                    PluginKind.ALIGNER, preferred_id=pref, strict=True
+                )
+            except PluginNotFoundError:
+                continue
+            if cand is not None:
+                return cand
+        return None
+
     def _tighten_block_audio_silence(
         self,
         spec: ProjectSpecV1,
@@ -2923,6 +2956,7 @@ class ModularPipelineRunner:
         render_dir: Path,
         *,
         ffmpeg_bin: str | None = None,
+        has_waveform_aligner: bool = True,
     ) -> list[dict[str, Any]]:
         """Opt-in pre-alignment FFmpeg silenceremove keeping word_timeline synced to TTS."""
         raw_cfg = spec.extensions.get("pre_align_smart_pacing")
@@ -2949,6 +2983,10 @@ class ModularPipelineRunner:
         )
         updated: list[dict[str, Any]] = []
         for idx, artifact in enumerate(block_artifacts):
+            # Never discard valid provider timestamps unless a waveform aligner can re-align.
+            if not has_waveform_aligner and artifact.get("alignment"):
+                updated.append(artifact)
+                continue
             raw_path = artifact.get("audio_path")
             if not isinstance(raw_path, str) or not raw_path.strip():
                 updated.append(artifact)
@@ -2959,32 +2997,37 @@ class ModularPipelineRunner:
                 continue
             block_idx = int(artifact.get("block_index", idx))
             dest = render_dir / f"block_{block_idx}.tightened.wav"
-            proc = subprocess.run(  # noqa: S603
-                [
-                    ffmpeg,
-                    "-y",
-                    "-hide_banner",
-                    "-loglevel",
-                    "error",
-                    "-threads",
-                    "2",
-                    "-i",
-                    str(src),
-                    "-af",
-                    filter_expr,
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "1",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(dest),
-                ],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=60,
-            )
+            try:
+                proc = subprocess.run(  # noqa: S603
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-threads",
+                        "2",
+                        "-i",
+                        str(src),
+                        "-af",
+                        filter_expr,
+                        "-ar",
+                        "48000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(dest),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=60,
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                dest.unlink(missing_ok=True)
+                updated.append(artifact)
+                continue
             if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 44:
                 patched = dict(artifact)
                 patched["audio_path"] = str(dest)
@@ -3223,8 +3266,22 @@ class ModularPipelineRunner:
             raw = spec.extensions.get("video_gen_manifest")
         if raw is None:
             return None, None
+        def _merge_project_character_sheets(manifest_dict: dict[str, Any]) -> dict[str, Any]:
+            if not spec.character_sheets:
+                return manifest_dict
+            merged = dict(manifest_dict)
+            proj_sheets = {
+                cid: sheet.model_dump(mode="json")
+                for cid, sheet in spec.character_sheets.items()
+            }
+            raw_m_sheets = merged.get("character_sheets")
+            manifest_sheets = dict(raw_m_sheets) if isinstance(raw_m_sheets, Mapping) else {}
+            # Manifest-level sheets take precedence over project-level sheets per character id.
+            merged["character_sheets"] = {**proj_sheets, **manifest_sheets}
+            return merged
+
         if isinstance(raw, Mapping):
-            return dict(raw), None
+            return _merge_project_character_sheets(dict(raw)), None
         if isinstance(raw, (str, Path)):
             raw_str = str(raw).strip()
             if not raw_str:
@@ -3261,7 +3318,7 @@ class ModularPipelineRunner:
                     status_code=422,
                     code="invalid_shot_manifest",
                 )
-            return loaded, candidate
+            return _merge_project_character_sheets(loaded), candidate
         raise PipelineExecutionError(
             "spec.extensions shot_manifest/video_gen_manifest must be an object or path string",
             status_code=422,
@@ -3347,11 +3404,21 @@ class ModularPipelineRunner:
         shot_by_id: dict[str, dict[str, Any]] = {}
         local_input_stats: dict[Path, tuple[int, int, str]] = {}
 
+        raw_manifest_chars = manifest.get("character_sheets")
+        manifest_character_sheets = (
+            raw_manifest_chars if isinstance(raw_manifest_chars, Mapping) else None
+        )
+
         for shot in manifest["shots"]:
             sid = str(shot["id"])
             try:
                 req = _build_shot_request(
-                    shot, width=width, height=height, fps=fps, base_dir=base_dir
+                    shot,
+                    width=width,
+                    height=height,
+                    fps=fps,
+                    base_dir=base_dir,
+                    character_sheets=manifest_character_sheets,
                 )
                 cond_digests = await asyncio.to_thread(
                     compute_conditioning_digests,
@@ -5425,10 +5492,14 @@ class ModularPipelineRunner:
                 text_normalizer=text_normalizer,
                 sanitize_for_rest=sanitize_for_rest,
             )
-            block_est = estimate_tts_credits(
-                billable_block_text,
-                block.model_id,
-                promo_mult=ctx.opts.promo_mult,
+            block_est = (
+                0
+                if self._is_zero_credit_local_voice(voice_provider)
+                else estimate_tts_credits(
+                    billable_block_text,
+                    block.model_id,
+                    promo_mult=ctx.opts.promo_mult,
+                )
             )
 
             # Enforce cumulative run expected_max_credits ceiling live (guards mid-run CAS GC).
@@ -6683,9 +6754,13 @@ class ModularPipelineRunner:
                             )
                             preflight_zero_cost_keys.add(blk.cache_key)
                             break
-        if human_mic_whole_project or (
-            spec.audio_config.voice_provider == "human_deepfilter"
-            and raw_human_mic_ref is not None
+        if (
+            human_mic_whole_project
+            or (
+                spec.audio_config.voice_provider == "human_deepfilter"
+                and raw_human_mic_ref is not None
+            )
+            or self._is_zero_credit_local_voice(registered_voice)
         ):
             preflight_zero_cost_keys.update(b.cache_key for b in blocks)
         billable_blocks = prepare_billable_audio_blocks(
@@ -8181,12 +8256,18 @@ class ModularPipelineRunner:
         aligner_plugin: Any = self.container.registry.resolve(PluginKind.ALIGNER)
         async with self._maybe_heavy_lock(dry_run=ctx.opts.dry_run, operation="align"):
             if not ctx.opts.dry_run and effective_spec.extensions.get("pre_align_smart_pacing"):
+                waveform_aligner = self._resolve_waveform_aligner(aligner_plugin)
                 tts_state.block_artifacts = await asyncio.to_thread(
                     self._tighten_block_audio_silence,
                     effective_spec,
                     tts_state.block_artifacts,
                     ctx.render_dir,
+                    has_waveform_aligner=waveform_aligner is not None,
                 )
+                if waveform_aligner is not None and any(
+                    a.get("pre_align_tightened") for a in tts_state.block_artifacts
+                ):
+                    aligner_plugin = waveform_aligner
             word_timeline = await asyncio.to_thread(
                 self._align_all_blocks,
                 ctx.project_id,

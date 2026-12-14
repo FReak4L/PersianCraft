@@ -478,6 +478,8 @@ def _time_windows_overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
         a0, a1, b0, b1 = float(a_start), float(a_end), float(b_start), float(b_end)
     except (TypeError, ValueError):
         return True
+    if not all(math.isfinite(v) for v in (a0, a1, b0, b1)) or a1 <= a0 or b1 <= b0:
+        return True
     return a0 < b1 and b0 < a1
 
 
