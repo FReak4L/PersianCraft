@@ -6397,6 +6397,11 @@ def test_wave5_r5b_m2_governor_wired_to_mix_sfx_bus(
         audio_config=AudioConfigSpec(),
     )
     gov = _DummyGovernor()
+    monkeypatch.setattr(
+        runner_mod.shutil,
+        "which",
+        lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+    )
     runner_mod._master_live_audio_for_render(
         spec,
         [{"audio_path": str(voice_wav)}],
@@ -6526,5 +6531,495 @@ def test_wave5_r5b_m7_wav_header_bounds_extensible_guid_and_atomic_pcm_wrap(
         assert wf.getsampwidth() == 2
         assert wf.getframerate() == 24000
         assert wf.getnframes() == 2400
+
+
+@pytest.mark.asyncio
+async def test_pr48_fix_b_runner_hybrid_scene_clock_lifted_scrim_and_lock_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #5: scene_type, internal xfade, clock, HTML HUD, lifted_ids, scrim, and lock."""
+    import asyncio
+    import math
+    import threading
+
+    from persiancraft.core.container import build_container
+    from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1, WordTimelineV1
+    from persiancraft.core.themes import RenderProfileSpec
+    from persiancraft.pipeline import runner as runner_mod
+    from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
+
+    # 1. Inline #5: distinguish omitted scene_type from explicit "blueprint_puppet"
+    profile = RenderProfileSpec(
+        default_scene_type="blueprint_puppet",
+        prop_scene_routes={"bar_chart": ["bars"]},
+    )
+    b_omitted = BeatSpec.model_validate(
+        {
+            "id": "b_omit",
+            "index": 0,
+            "is_hook": True,
+            "display_text": "تست",
+            "tts_text": "تست",
+            "scene_props": {"bars": [{"label": "A", "value": 10}]},
+        }
+    )
+    b_explicit = BeatSpec.model_validate(
+        {
+            "id": "b_exp",
+            "index": 1,
+            "display_text": "تست دو",
+            "tts_text": "تست دو",
+            "scene_type": "blueprint_puppet",
+            "scene_props": {"bars": [{"label": "B", "value": 20}]},
+        }
+    )
+    b_puppet_fb = BeatSpec.model_validate(
+        {
+            "id": "b_pf",
+            "index": 2,
+            "display_text": "تست سه",
+            "tts_text": "تست سه",
+            "puppet_state": {"scene_type": "kinetic_typo"},
+        }
+    )
+    spec_scene = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_scene_res", title="تست"),
+        beats=[b_omitted, b_explicit, b_puppet_fb],
+    )
+    timed = runner_mod._build_timed_render_beats(
+        spec_scene,
+        WordTimelineV1(source_aligner="none", total_duration_ms=3000, words=[]),
+        3000,
+        render_profile=profile,
+    )
+    assert timed[0]["scene_type"] == "bar_chart"
+    assert timed[1]["scene_type"] == "blueprint_puppet"
+    assert timed[2]["scene_type"] == "kinetic_typo"
+
+    # 2. Inline #6: internal plate transition triggers xfade; all-cut stays concat_copy
+    runs_internal_xfade = runner_mod._partition_hybrid_beat_runs(
+        [
+            {"id": "b0", "visual_mode": "vector_motion", "start_ms": 0, "end_ms": 1000},
+            {
+                "id": "b1",
+                "visual_mode": "video_plate",
+                "start_ms": 1000,
+                "end_ms": 2000,
+                "transition_in": "cut",
+                "transition_ms": 0,
+            },
+            {
+                "id": "b2",
+                "visual_mode": "video_plate",
+                "start_ms": 2000,
+                "end_ms": 3000,
+                "transition_in": "crossfade",
+                "transition_ms": 300,
+            },
+        ]
+    )
+    assert runner_mod._select_hybrid_assembly_pattern(runs_internal_xfade) == "xfade"
+    runs_all_cut = runner_mod._partition_hybrid_beat_runs(
+        [
+            {"id": "b0", "visual_mode": "vector_motion", "start_ms": 0, "end_ms": 1000},
+            {"id": "b1", "visual_mode": "video_plate", "start_ms": 1000, "end_ms": 2000},
+            {"id": "b2", "visual_mode": "video_plate", "start_ms": 2000, "end_ms": 3000},
+        ]
+    )
+    assert runner_mod._select_hybrid_assembly_pattern(runs_all_cut) == "concat_copy"
+
+    # Setup container for hybrid render tests
+    container = build_container(_make_settings(tmp_path))
+    try:
+        runner = runner_mod.ModularPipelineRunner(container)
+        assets_dir = container.settings.resolved_assets_dir()
+        (assets_dir / "plates").mkdir(parents=True, exist_ok=True)
+        (assets_dir / "hud").mkdir(parents=True, exist_ok=True)
+        png_1x1 = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        (assets_dir / "plates" / "p.png").write_bytes(png_1x1)
+        (assets_dir / "hud" / "wm.png").write_bytes(png_1x1)
+
+        # 3. Inline #7: Single project frame clock for Pattern A concat_copy (4 x 440ms @ 30fps)
+        seen_cdp_subs: list[dict[str, Any]] = []
+        seen_plate_subs: list[dict[str, Any]] = []
+
+        class _ClockPlugin:
+            def execute_render_bundle(
+                self, b: dict[str, Any], out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                seen_cdp_subs.append(b)
+                Path(out).write_bytes(b"MP4_CDP")
+                return {"output_mp4": str(out), "bytes": 7}
+
+            def execute_video_plate_render(
+                self, b: dict[str, Any], out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                seen_plate_subs.append(b)
+                Path(out).write_bytes(b"MP4_PLATE")
+                return {"output_mp4": str(out), "bytes": 9}
+
+            def assemble_hybrid_segments_concat_copy(
+                self, _segs: list[Path], _aud: Path | None, out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                Path(out).write_bytes(b"CONCAT_OUT")
+                return {"output_mp4": str(out), "bytes": 10}
+
+        clock_bundle = {
+            "render_profile": {"caption_mode": "dom_rtl"},
+            "canvas": {
+                "width": 360,
+                "height": 640,
+                "fps": 30,
+                "total_duration_ms": 1760,
+                "total_frames": 53,
+            },
+            "composition_graph": {
+                "width": 360,
+                "height": 640,
+                "fps": 30,
+                "total_duration_ms": 1760,
+                "layers": [],
+            },
+            "beats": [
+                {"id": "b0", "visual_mode": "vector_motion", "start_ms": 0, "end_ms": 440},
+                {
+                    "id": "b1",
+                    "visual_mode": "video_plate",
+                    "start_ms": 440,
+                    "end_ms": 880,
+                    "scene_props": {"video_plate_url": "plates/p.png"},
+                },
+                {"id": "b2", "visual_mode": "vector_motion", "start_ms": 880, "end_ms": 1320},
+                {
+                    "id": "b3",
+                    "visual_mode": "video_plate",
+                    "start_ms": 1320,
+                    "end_ms": 1760,
+                    "scene_props": {"video_plate_url": "plates/p.png"},
+                },
+            ],
+        }
+        clock_out = tmp_path / "render_clock" / "out.mp4"
+        clock_res = runner._execute_hybrid_render(
+            _ClockPlugin(),
+            clock_bundle,
+            clock_out,
+            render_dir=tmp_path / "render_clock",
+            audio_path=None,
+            assets_root=assets_dir,
+            profile="4gb_safe",
+            audio_stream_copy=False,
+        )
+        assert clock_res["hybrid_pattern"] == "concat_copy"
+        assert len(seen_cdp_subs) == 2 and len(seen_plate_subs) == 2
+        cdp_f = [s["canvas"]["total_frames"] for s in seen_cdp_subs]
+        plate_f = [s["beats"][0]["target_frames"] for s in seen_plate_subs]
+        assert sum(cdp_f) + sum(plate_f) == 53
+        for sub in seen_cdp_subs:
+            dur = sub["composition_graph"]["total_duration_ms"]
+            assert math.ceil((dur / 1000.0) * 30) == sub["canvas"]["total_frames"]
+
+        # 4. Inline #8 + #9 + Minor 6876 + Minor 6755/7003 in Pattern B xfade
+        # 4a. progress_bar stays in CDP; sponsor_banner + PNG watermark lifted;
+        #     pill_highlight theme_pack gets NO scrim; required HTML over plate pre-renders HUD
+        cdp_b_bundles: list[dict[str, Any]] = []
+        plate_hud_bundles: list[dict[str, Any]] = []
+        xfade_calls: list[dict[str, Any]] = []
+
+        class _PatternBSpyPlugin:
+            def execute_render_bundle(
+                self, b: dict[str, Any], out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                cdp_b_bundles.append(b)
+                Path(out).write_bytes(b"CDP_SEG")
+                return {"output_mp4": str(out), "bytes": 7}
+
+            def execute_video_plate_render(
+                self, b: dict[str, Any], out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                plate_hud_bundles.append(b)
+                Path(out).write_bytes(b"PLATE_HUD_SEG")
+                return {"output_mp4": str(out), "bytes": 13}
+
+            def assemble_hybrid_segments_xfade(
+                self, seg_specs: list[dict[str, Any]], _aud: Path | None, out: Path, **kw: Any
+            ) -> dict[str, Any]:
+                xfade_calls.append({"segment_specs": seg_specs, **kw})
+                Path(out).write_bytes(b"XFADE_OUT")
+                return {"output_mp4": str(out), "bytes": 9}
+
+        pattern_b_bundle = {
+            "lang": "fa",
+            "theme_pack": {"captions": {"style": "pill_highlight"}},
+            "render_profile": {"caption_mode": "ass_rtl"},
+            "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2400},
+            "composition_graph": {
+                "width": 360,
+                "height": 640,
+                "fps": 30,
+                "total_duration_ms": 2400,
+                "layers": [
+                    {
+                        "id": "system_rtl_captions",
+                        "layer_type": "rtl_captions",
+                        "enabled": True,
+                        "time_window": {"start_ms": 0, "end_ms": 2400},
+                    },
+                    {
+                        "id": "progress_bar",
+                        "layer_type": "progress_bar",
+                        "enabled": True,
+                        "time_window": {"start_ms": 0, "end_ms": 2400},
+                    },
+                    {
+                        "id": "sponsor_banner",
+                        "layer_type": "sponsor_banner",
+                        "enabled": True,
+                        "is_paid_promotion": True,
+                        "props": {"disclosure_text": "حمایت‌شده"},
+                        "time_window": {"start_ms": 0, "end_ms": 2400},
+                    },
+                    {
+                        "id": "wm_png",
+                        "layer_type": "watermark",
+                        "enabled": True,
+                        "asset_ref": "hud/wm.png",
+                        "time_window": {"start_ms": 0, "end_ms": 2400},
+                    },
+                    {
+                        "id": "plate_html",
+                        "layer_type": "custom_html",
+                        "enabled": True,
+                        "required": True,
+                        "html": "<div>Plate HUD</div>",
+                        "time_window": {"start_ms": 1200, "end_ms": 2400},
+                    },
+                ],
+            },
+            "beats": [
+                {"id": "b0", "visual_mode": "vector_motion", "start_ms": 0, "end_ms": 1200},
+                {
+                    "id": "b1",
+                    "visual_mode": "video_plate",
+                    "start_ms": 1200,
+                    "end_ms": 2400,
+                    "transition_in": "crossfade",
+                    "transition_ms": 200,
+                    "scene_props": {"video_plate_url": "plates/p.png"},
+                },
+            ],
+            "word_timeline": {
+                "total_duration_ms": 2400,
+                "words": [{"word": "سلام", "display_word": "سلام", "start_ms": 100, "end_ms": 600}],
+            },
+        }
+        with monkeypatch.context() as mp:
+            mp.setattr(cdp_mod, "resolve_chrome_binary", lambda *_a, **_kw: Path("/usr/bin/chrome"))
+            runner._execute_hybrid_render(
+                _PatternBSpyPlugin(),
+                pattern_b_bundle,
+                tmp_path / "render_pb" / "out.mp4",
+                render_dir=tmp_path / "render_pb",
+                audio_path=None,
+                assets_root=assets_dir,
+                profile="4gb_safe",
+                audio_stream_copy=False,
+            )
+
+        assert len(cdp_b_bundles) == 1
+        cdp_ids = {ly["id"] for ly in cdp_b_bundles[0]["composition_graph"]["layers"]}
+        assert "progress_bar" in cdp_ids
+        assert "system_rtl_captions" not in cdp_ids
+        assert "sponsor_banner" not in cdp_ids
+        assert "wm_png" not in cdp_ids
+        # Required HTML overlapping plate beat was pre-rendered via execute_video_plate_render
+        assert len(plate_hud_bundles) == 1
+        assert plate_hud_bundles[0]["beats"][0]["scene_props"]["hud_mode"] == "cdp_transparent"
+        assert plate_hud_bundles[0]["word_timeline"]["words"] == []
+        assert len(xfade_calls) == 1
+        assert "plate_hud.mp4" in xfade_calls[0]["segment_specs"][1]["path"]
+        # Minor 6876: pill_highlight in theme_pack MUST NOT emit a bold_outline scrim
+        assert xfade_calls[0]["scrim_png_path"] is None
+
+        # 4b. HTML strictly inside CDP run does NOT trigger plate HUD pre-render, and bold_outline
+        #     in theme_pack DOES generate a scrim
+        plate_hud_bundles.clear()
+        xfade_calls.clear()
+        cdp_only_html = json.loads(json.dumps(pattern_b_bundle))
+        cdp_only_html["theme_pack"] = {"captions": {"style": "bold_outline"}}
+        cdp_only_html["composition_graph"]["layers"][-1]["time_window"] = {
+            "start_ms": 0,
+            "end_ms": 1000,
+        }
+        with monkeypatch.context() as mp:
+            mp.setattr(cdp_mod, "resolve_chrome_binary", lambda *_a, **_kw: None)
+            runner._execute_hybrid_render(
+                _PatternBSpyPlugin(),
+                cdp_only_html,
+                tmp_path / "render_pb2" / "out.mp4",
+                render_dir=tmp_path / "render_pb2",
+                audio_path=None,
+                assets_root=assets_dir,
+                profile="4gb_safe",
+                audio_stream_copy=False,
+            )
+        assert plate_hud_bundles == []
+        assert xfade_calls[0]["scrim_png_path"] is not None
+
+        # 4c. Minor 6755 & 7003: Missing or 0-byte assembler output raises RuntimeError
+        class _NoWriteConcatPlugin(_ClockPlugin):
+            def assemble_hybrid_segments_concat_copy(
+                self, _segs: list[Path], _aud: Path | None, _out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                return {"ok": True}
+
+        with pytest.raises(RuntimeError, match="missing or empty MP4"):
+            runner._execute_hybrid_render(
+                _NoWriteConcatPlugin(),
+                clock_bundle,
+                tmp_path / "render_empty_a" / "out.mp4",
+                render_dir=tmp_path / "render_empty_a",
+                audio_path=None,
+                assets_root=assets_dir,
+                profile="4gb_safe",
+                audio_stream_copy=False,
+            )
+
+        class _ZeroByteXfadePlugin(_PatternBSpyPlugin):
+            def assemble_hybrid_segments_xfade(
+                self, _segs: list[dict[str, Any]], _aud: Path | None, out: Path, **_kw: Any
+            ) -> dict[str, Any]:
+                Path(out).parent.mkdir(parents=True, exist_ok=True)
+                Path(out).write_bytes(b"")
+                return {"ok": True}
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cdp_mod, "resolve_chrome_binary", lambda *_a, **_kw: None)
+            with pytest.raises(RuntimeError, match="missing or empty MP4"):
+                runner._execute_hybrid_render(
+                    _ZeroByteXfadePlugin(),
+                    cdp_only_html,
+                    tmp_path / "render_empty_b" / "out.mp4",
+                    render_dir=tmp_path / "render_empty_b",
+                    audio_path=None,
+                    assets_root=assets_dir,
+                    profile="4gb_safe",
+                    audio_stream_copy=False,
+                )
+
+        # 5. Inline #10: Cancelling live hybrid runner.run() holds heavy lock & active job ID
+        #    until the _execute_hybrid_render worker thread settles
+        from persiancraft.core.domain import (
+            AudioConfigSpec,
+            DisclosureProfile,
+            VoiceProvenance,
+        )
+
+        entered = threading.Event()
+        release = threading.Event()
+        settled = threading.Event()
+
+        def _blocking_hybrid(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            entered.set()
+            release.wait(timeout=5.0)
+            settled.set()
+            return {"output_mp4": str(tmp_path / "never.mp4"), "bytes": 0}
+
+        cancel_spec = ProjectSpecV1(
+            project_meta=ProjectMeta(
+                id="proj_cancel_hyb",
+                title="تست لغو قفل سنگین",
+                aspect_ratio="9:16",
+                width=360,
+                height=640,
+                fps=30,
+            ),
+            beats=[
+                BeatSpec(
+                    id="b0",
+                    index=0,
+                    is_hook=True,
+                    display_text="شروع",
+                    tts_text="شروع",
+                    target_duration_ms=1000,
+                    visual_mode="vector_motion",
+                ),
+                BeatSpec(
+                    id="b1",
+                    index=1,
+                    display_text="پلیت",
+                    tts_text="پلیت",
+                    target_duration_ms=1000,
+                    visual_mode="video_plate",
+                    scene_props={"video_plate_url": "plates/p.png", "hud_mode": "ass_only"},
+                ),
+            ],
+            audio_config=AudioConfigSpec(
+                voice_provider="elevenlabs_rest",
+                voice_id="custom_fa_clone_01",
+                model_id="eleven_v4_turbo",
+            ),
+            disclosure=DisclosureProfile(
+                voice_provenance=VoiceProvenance.OWN_CLONE,
+                studio_disclosure_confirmed=True,
+            ),
+        )
+        container.db.upsert_project(
+            project_id=cancel_spec.project_meta.id,
+            title=cancel_spec.project_meta.title,
+            status=cancel_spec.project_meta.status.value,
+            spec_json=cancel_spec.model_dump_json(),
+            brand_kit_id=None,
+            ad_campaign_id=None,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(runner, "_execute_hybrid_render", _blocking_hybrid)
+            mp.setattr(
+                runner_mod,
+                "_master_live_audio_for_render",
+                lambda *_a, **_kw: (None, False),
+            )
+            mp.setattr(
+                runner_mod.shutil,
+                "which",
+                lambda name: f"/usr/bin/{name}" if name in {"ffmpeg", "node"} else None,
+            )
+            mp.setattr(cdp_mod, "resolve_chrome_binary", lambda *_a, **_kw: Path("/usr/bin/chrome"))
+            run_task = asyncio.create_task(
+                runner.run(
+                    "proj_cancel_hyb",
+                    runner_mod.PipelineRunOptions(
+                        dry_run=False,
+                        execute_render=True,
+                        expected_max_credits=500,
+                        job_id="job_cancel_hyb_01",
+                    ),
+                    synthesizer=lambda b: b"fLaC\x00\x00\x00\x22" + f"c-{b.block_index}".encode(),
+                )
+            )
+            for _ in range(200):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered.is_set()
+            assert container.governor._heavy_semaphore.locked()
+            run_task.cancel()
+            await asyncio.sleep(0.05)
+            assert not run_task.done()
+            assert not settled.is_set()
+            assert container.governor._heavy_semaphore.locked()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await run_task
+            assert settled.is_set()
+            assert not container.governor._heavy_semaphore.locked()
+    finally:
+        await container.aclose()
+
 
 

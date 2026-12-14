@@ -41,7 +41,12 @@ from persiancraft.core.domain import (
 )
 from persiancraft.core.governor import InsufficientResourcesError, ResourceGovernorError
 from persiancraft.core.security import redact_secrets, redact_value
-from persiancraft.pipeline.runner import ModularPipelineRunner, PipelineExecutionError
+from persiancraft.pipeline.runner import (
+    _HERO_APPROVAL_EXTENSION_KEYS,
+    ModularPipelineRunner,
+    PipelineExecutionError,
+    _run_in_thread_held_until_settled,
+)
 from persiancraft.providers.render.cdp_ffmpeg import compute_beat_midpoint_timestamps
 
 logger = logging.getLogger(__name__)
@@ -460,7 +465,8 @@ def _canonical_sha256(payload: dict[str, Any]) -> str:
 
 
 def compute_project_revision_digest(spec: ProjectSpecV1) -> str:
-    """Compute a deterministic SHA-256 revision digest shared between specs and render bundles."""
+    """Compute a deterministic SHA-256 revision digest covering all render-affecting inputs."""
+    meta = spec.project_meta
     beats_projection = [
         {
             "id": str(beat.id),
@@ -471,84 +477,56 @@ def compute_project_revision_digest(spec: ProjectSpecV1) -> str:
             "target_duration_ms": int(beat.target_duration_ms),
             "visual_mode": _enum_str(beat.visual_mode),
             "scene_type": str(beat.scene_type).strip(),
+            "scene_props": dict(beat.scene_props),
+            "asset_refs": list(beat.asset_refs),
+            "camera_preset": str(beat.camera_preset),
+            "puppet_state": dict(beat.puppet_state),
+            "beat_overlays": [ov.model_dump(mode="json") for ov in beat.beat_overlays],
+            "transition_in": _enum_str(beat.transition_in),
+            "transition_ms": int(beat.transition_ms),
         }
         for beat in spec.beats
     ]
+    filtered_extensions = {
+        k: v
+        for k, v in (spec.extensions or {}).items()
+        if k not in _HERO_APPROVAL_EXTENSION_KEYS
+    }
     return _canonical_sha256(
         {
-            "project_id": str(spec.project_meta.id),
-            "lang": str(spec.project_meta.lang),
-            "style_pack_id": str(spec.project_meta.style_pack_id),
-            "typography_pack_id": str(spec.project_meta.typography_pack_id),
-            "fps": int(spec.project_meta.fps),
+            "project_id": str(meta.id),
+            "lang": str(meta.lang),
+            "brand_kit_id": meta.brand_kit_id,
+            "ad_campaign_id": meta.ad_campaign_id,
+            "style_pack_id": str(meta.style_pack_id),
+            "typography_pack_id": str(meta.typography_pack_id),
+            "safe_zone_profile": str(meta.safe_zone_profile),
+            "aspect_ratio": str(meta.aspect_ratio),
+            "format_profile": str(meta.format_profile),
+            "duration_band": str(meta.duration_band),
+            "fps": int(meta.fps),
+            "width": int(meta.width),
+            "height": int(meta.height),
+            "clean_plate_export": bool(meta.clean_plate_export),
+            "custom_overlays": [ov.model_dump(mode="json") for ov in spec.custom_overlays],
+            "disclosure": spec.disclosure.model_dump(mode="json"),
+            "extensions": filtered_extensions,
             "beats": beats_projection,
         }
     )
 
 
 def compute_bundle_revision_digest(bundle_payload: dict[str, Any]) -> str | None:
-    """Extract or compute the canonical revision digest from a preview bundle payload.
+    """Extract the canonical project revision digest embedded in a preview bundle payload.
 
-    Returns ``None`` for minimal synthetic payloads that omit project revision metadata.
+    Returns ``None`` when the bundle lacks an explicit revision digest so the worker fails closed
+    and rebuilds from the live project spec rather than reusing a potentially stale bundle.
     """
     for key in ("project_spec_digest", "spec_digest"):
         raw = bundle_payload.get(key)
         if isinstance(raw, str) and raw.strip():
             return raw.strip()
-
-    project_id = bundle_payload.get("project_id")
-    raw_beats = bundle_payload.get("beats")
-    raw_canvas = bundle_payload.get("canvas")
-    if (
-        not isinstance(project_id, str)
-        or not isinstance(raw_beats, list)
-        or not isinstance(raw_canvas, dict)
-        or "fps" not in raw_canvas
-    ):
-        return None
-
-    fps_raw = raw_canvas.get("fps")
-    if isinstance(fps_raw, bool) or not isinstance(fps_raw, int):
-        return None
-
-    beats_projection: list[dict[str, Any]] = []
-    for raw_beat in raw_beats:
-        if not isinstance(raw_beat, dict):
-            return None
-        beat_id = raw_beat.get("id")
-        beat_index = raw_beat.get("index")
-        target_ms = raw_beat.get("target_duration_ms")
-        if (
-            not isinstance(beat_id, str)
-            or isinstance(beat_index, bool)
-            or not isinstance(beat_index, int)
-            or isinstance(target_ms, bool)
-            or not isinstance(target_ms, int)
-        ):
-            return None
-        beats_projection.append(
-            {
-                "id": beat_id,
-                "index": beat_index,
-                "is_hook": bool(raw_beat.get("is_hook", False)),
-                "display_text": str(raw_beat.get("display_text", "")),
-                "tts_text": str(raw_beat.get("tts_text", "")),
-                "target_duration_ms": target_ms,
-                "visual_mode": _enum_str(raw_beat.get("visual_mode", "")),
-                "scene_type": str(raw_beat.get("scene_type", "")).strip(),
-            }
-        )
-
-    return _canonical_sha256(
-        {
-            "project_id": project_id,
-            "lang": str(bundle_payload.get("lang", "")),
-            "style_pack_id": str(bundle_payload.get("style_pack_id", "")),
-            "typography_pack_id": str(bundle_payload.get("typography_pack_id", "")),
-            "fps": fps_raw,
-            "beats": beats_projection,
-        }
-    )
+    return None
 
 
 async def _await_uninterruptibly[T](task: asyncio.Task[T]) -> T:
@@ -1157,6 +1135,7 @@ class PreviewQueueWorker:
                 )
             expected_spec_digest = raw_expected_digest.strip()
 
+        current_spec: ProjectSpecV1 | None = None
         current_spec_digest: str | None = None
         project_row = await asyncio.to_thread(self._local_container.db.get_project, project_id)
         if project_row is None:
@@ -1190,33 +1169,50 @@ class PreviewQueueWorker:
                 raw_bundle_path, self._allowed_output_roots
             )
             if validated_bundle_path.is_file():
-                prebuilt_bundle = await asyncio.to_thread(
-                    _read_json_nofollow, validated_bundle_path
-                )
-                bundle_digest = compute_bundle_revision_digest(prebuilt_bundle)
-                raw_canvas = prebuilt_bundle.get("canvas")
-                canvas_obj: dict[str, Any] = raw_canvas if isinstance(raw_canvas, dict) else {}
-                bundle_ar = canvas_obj.get("aspect_ratio")
-                digest_ok = current_spec_digest is None or (
-                    bundle_digest is not None and bundle_digest == current_spec_digest
-                )
-                ar_ok = aspect_ratio is None or (
-                    bundle_ar is not None and bundle_ar == aspect_ratio
-                )
-                if prebuilt_bundle.get("project_id") == project_id and digest_ok and ar_ok:
-                    result = await self._execute_prebuilt_bundle(
-                        project_id,
-                        prebuilt_bundle,
-                        bundle_path=validated_bundle_path,
-                        preview_frames=preview_frames,
-                        contact_sheet=contact_sheet,
-                        aspect_ratio=aspect_ratio,
-                        output_path=validated_output,
-                        frame_format=frame_format,
-                        jpeg_quality=raw_quality,
-                        timeout_seconds=timeout_seconds,
+                prebuilt_bundle: dict[str, Any] | None = None
+                try:
+                    prebuilt_bundle = await asyncio.to_thread(
+                        _read_json_nofollow, validated_bundle_path
                     )
-                    return result, current_spec_digest
+                except PreviewQueueSecurityError as exc:
+                    if exc.code == "queue_payload_too_large":
+                        logger.info(
+                            "Prebuilt preview bundle %s exceeds %d-byte queue cap; "
+                            "rebuilding via runner.",
+                            validated_bundle_path.name,
+                            MAX_QUEUE_PAYLOAD_BYTES,
+                        )
+                        prebuilt_bundle = None
+                    else:
+                        raise
+                if prebuilt_bundle is not None:
+                    bundle_digest = compute_bundle_revision_digest(prebuilt_bundle)
+                    raw_canvas = prebuilt_bundle.get("canvas")
+                    canvas_obj: dict[str, Any] = raw_canvas if isinstance(raw_canvas, dict) else {}
+                    bundle_ar = canvas_obj.get("aspect_ratio")
+                    digest_ok = current_spec_digest is None or (
+                        bundle_digest is not None and bundle_digest == current_spec_digest
+                    )
+                    expected_ar = aspect_ratio or (
+                        current_spec.project_meta.aspect_ratio if current_spec is not None else None
+                    )
+                    ar_ok = expected_ar is None or (
+                        bundle_ar is not None and bundle_ar == expected_ar
+                    )
+                    if prebuilt_bundle.get("project_id") == project_id and digest_ok and ar_ok:
+                        result = await self._execute_prebuilt_bundle(
+                            project_id,
+                            prebuilt_bundle,
+                            bundle_path=validated_bundle_path,
+                            preview_frames=preview_frames,
+                            contact_sheet=contact_sheet,
+                            aspect_ratio=aspect_ratio,
+                            output_path=validated_output,
+                            frame_format=frame_format,
+                            jpeg_quality=raw_quality,
+                            timeout_seconds=timeout_seconds,
+                        )
+                        return result, current_spec_digest
 
         result = await self._runner.generate_preview_frames(
             project_id,
@@ -1262,13 +1258,21 @@ class PreviewQueueWorker:
                 if contact_sheet is not None
                 else f"preview{default_ext}"
             )
-            target_output = bundle_path.parent / default_name
+            derived_kind = "contact_sheet" if contact_sheet is not None else "frame"
+            target_output = _validate_preview_output_target(
+                bundle_path.parent / default_name,
+                self._allowed_output_roots,
+                kind=derived_kind,
+                preview_frames=preview_frames,
+                contact_sheet=contact_sheet,
+                frame_format=frame_format,
+            )
         else:
             target_output = output_path
 
         try:
             async with self._local_container.governor.acquire_heavy_lock("preview_render"):
-                preview_res = await asyncio.to_thread(
+                preview_res = await _run_in_thread_held_until_settled(
                     _call_with_supported_kwargs,
                     exec_preview_fn,
                     bundle_payload,

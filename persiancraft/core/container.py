@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import inspect
 import json
 import logging
@@ -188,6 +189,14 @@ class StudioContainer:
             http_client = self._http_client
             video_cas = self._video_cas
             videogen_db_executor = self._videogen_db_executor
+        linter = self.linter
+        new_config_dir = settings.resolved_config_dir()
+        if (
+            new_config_dir != self.settings.resolved_config_dir()
+            and isinstance(self.linter, ProjectLinter)
+        ):
+            linter = copy.copy(self.linter)
+            linter.config_dir = new_config_dir
         cloned = StudioContainer(
             settings=settings,
             db=self.db,
@@ -197,7 +206,7 @@ class StudioContainer:
             cas=self.cas,
             governor=self.governor,
             compositor=self.compositor,
-            linter=self.linter,
+            linter=linter,
             shutdown_event=self.shutdown_event,
             video_rate_limiter=self.video_rate_limiter,
             video_bulkheads=self.video_bulkheads,
@@ -533,7 +542,8 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         description="Records deterministic layer composition audit metadata.",
     )
 
-    linter_rules_path = cfg.resolved_config_dir() / "linter_rules.json"
+    config_dir = cfg.resolved_config_dir()
+    linter_rules_path = config_dir / "linter_rules.json"
     linter_rules = (
         json.loads(linter_rules_path.read_text(encoding="utf-8"))
         if linter_rules_path.is_file()
@@ -549,7 +559,7 @@ def build_container(settings: Settings | None = None) -> StudioContainer:
         cas=cas,
         governor=governor,
         compositor=CompositionGraphBuilder(),
-        linter=ProjectLinter(rules=linter_rules),
+        linter=ProjectLinter(rules=linter_rules, config_dir=config_dir),
         shutdown_event=shutdown_event,
         video_providers_catalog=get_registered_video_catalog(registry),
     )

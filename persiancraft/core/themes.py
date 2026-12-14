@@ -102,6 +102,8 @@ _V1_FAMILY_DEFAULTS: dict[str, str] = {
     "retro_desk": "analog_documentary",
 }
 
+_PACING_MAX_ANALYSIS_S: float = 180.0
+
 _BUILTIN_FALLBACK_RAW: dict[str, Any] = {
     "schema_version": "2.0",
     "id": "blueprint_puppet",
@@ -112,16 +114,86 @@ _BUILTIN_FALLBACK_RAW: dict[str, Any] = {
     "family": "blueprint_technical",
     "primitives": {
         "color": {
-            "blueprint_950": {"$value": "#031732", "$type": "color"},
-            "blueprint_900": {"$value": "#0B1F3A", "$type": "color"},
-            "blueprint_800": {"$value": "#122C50", "$type": "color"},
-            "blueprint_700": {"$value": "#203A5E", "$type": "color"},
-            "blueprint_600": {"$value": "#2C466A", "$type": "color"},
-            "cyan_400": {"$value": "#38BDF8", "$type": "color"},
-            "orange_500": {"$value": "#F97316", "$type": "color"},
-            "slate_50": {"$value": "#F8FAFC", "$type": "color"},
-            "slate_400": {"$value": "#94A3B8", "$type": "color"},
-            "ink_950": {"$value": "#090D16", "$type": "color"},
+            "blueprint_950": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.011765, 0.090196, 0.196078],
+                    "hex": "#031732",
+                },
+                "$type": "color",
+            },
+            "blueprint_900": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.043137, 0.121569, 0.227451],
+                    "hex": "#0B1F3A",
+                },
+                "$type": "color",
+            },
+            "blueprint_800": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.070588, 0.172549, 0.313725],
+                    "hex": "#122C50",
+                },
+                "$type": "color",
+            },
+            "blueprint_700": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.12549, 0.227451, 0.368627],
+                    "hex": "#203A5E",
+                },
+                "$type": "color",
+            },
+            "blueprint_600": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.172549, 0.27451, 0.415686],
+                    "hex": "#2C466A",
+                },
+                "$type": "color",
+            },
+            "cyan_400": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.219608, 0.741176, 0.972549],
+                    "hex": "#38BDF8",
+                },
+                "$type": "color",
+            },
+            "orange_500": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.976471, 0.45098, 0.086275],
+                    "hex": "#F97316",
+                },
+                "$type": "color",
+            },
+            "slate_50": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.972549, 0.980392, 0.988235],
+                    "hex": "#F8FAFC",
+                },
+                "$type": "color",
+            },
+            "slate_400": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.580392, 0.639216, 0.721569],
+                    "hex": "#94A3B8",
+                },
+                "$type": "color",
+            },
+            "ink_950": {
+                "$value": {
+                    "colorSpace": "srgb",
+                    "components": [0.035294, 0.05098, 0.086275],
+                    "hex": "#090D16",
+                },
+                "$type": "color",
+            },
         }
     },
     "semantic": {
@@ -136,7 +208,7 @@ _BUILTIN_FALLBACK_RAW: dict[str, Any] = {
         "active_word": {"$value": "{primitives.color.cyan_400}", "$type": "color"},
         "active_ink": {"$value": "{primitives.color.ink_950}", "$type": "color"},
         "border": {"$value": "{primitives.color.blueprint_600}", "$type": "color"},
-        "radius_md": {"$value": 14, "$type": "dimension"},
+        "radius_md": {"$value": {"value": 14, "unit": "px"}, "$type": "dimension"},
     },
     "canvas_effects": {
         "grain_opacity": 0.08,
@@ -291,8 +363,6 @@ class RenderProfileSpec(BaseModel):
         base = self.model_dump()
         if isinstance(override, RenderProfileSpec):
             override_dict = override.model_dump(exclude_unset=True)
-            if not override_dict:
-                override_dict = override.model_dump()
         elif isinstance(override, Mapping):
             override_dict = dict(override)
         else:
@@ -342,8 +412,8 @@ class ThemePackV2(BaseModel):
             "name": self.name,
             "description": self.description,
             "family": self.family,
-            "primitives": self.primitives,
-            "semantic": self.semantic,
+            "primitives": _serialize_dtcg_token_tree(self.primitives, "primitives"),
+            "semantic": _serialize_dtcg_token_tree(self.semantic, "semantic"),
             "canvas_effects": self.canvas_effects,
             "motion": self.motion,
             "captions": self.captions,
@@ -475,7 +545,35 @@ def _validate_unit_float(value: Any, field_name: str, *, lo: float = 0.0, hi: fl
 
 
 def _validate_radius_px(value: Any, field_name: str) -> int:
-    if isinstance(value, str):
+    if isinstance(value, Mapping):
+        if "value" not in value or "unit" not in value:
+            raise ValueError(
+                f"DTCG dimension object for '{field_name}' must contain 'value' and 'unit', "
+                f"got {dict(value)!r}"
+            )
+        raw_unit = value["unit"]
+        if not isinstance(raw_unit, str):
+            raise ValueError(
+                f"Invalid DTCG dimension unit for '{field_name}': expected 'px', got {raw_unit!r}"
+            )
+        cleaned_unit = _reject_css_injection(raw_unit.strip(), f"{field_name}.unit")
+        if cleaned_unit != "px":
+            raise ValueError(
+                f"Unsupported DTCG dimension unit for '{field_name}': expected 'px', "
+                f"got {raw_unit!r}"
+            )
+        raw_num = value["value"]
+        if isinstance(raw_num, bool) or not isinstance(raw_num, (int, float)):
+            raise ValueError(
+                f"Invalid DTCG dimension numeric value for '{field_name}': {raw_num!r}"
+            )
+        num_f = float(raw_num)
+        if not math.isfinite(num_f) or not num_f.is_integer():
+            raise ValueError(
+                f"DTCG dimension value for '{field_name}' must be an integer, got {raw_num!r}"
+            )
+        num = int(num_f)
+    elif isinstance(value, str):
         cleaned = _reject_css_injection(value.strip(), field_name)
         if cleaned.endswith("px"):
             cleaned = cleaned[:-2].strip()
@@ -489,6 +587,140 @@ def _validate_radius_px(value: Any, field_name: str) -> int:
     if not (0 <= num <= 64):
         raise ValueError(f"Radius for '{field_name}' must be in [0, 64], got {num}")
     return num
+
+
+def _hex_to_dtcg_color(hex_color: str, field_name: str = "color") -> dict[str, Any]:
+    """Convert a hex color string into a W3C DTCG 2025.10 sRGB color object."""
+    norm = _normalize_hex(hex_color, field_name)
+    r = int(norm[1:3], 16)
+    g = int(norm[3:5], 16)
+    b = int(norm[5:7], 16)
+    color_obj: dict[str, Any] = {
+        "colorSpace": "srgb",
+        "components": [round(r / 255.0, 6), round(g / 255.0, 6), round(b / 255.0, 6)],
+        "hex": f"#{r:02X}{g:02X}{b:02X}",
+    }
+    if len(norm) == 9:
+        alpha_u8 = int(norm[7:9], 16)
+        if alpha_u8 < 255:
+            color_obj["alpha"] = round(alpha_u8 / 255.0, 6)
+    return color_obj
+
+
+def _px_to_dtcg_dimension(px_value: Any, field_name: str = "dimension") -> dict[str, Any]:
+    """Convert a pixel radius value into a W3C DTCG 2025.10 dimension object."""
+    num = _validate_radius_px(px_value, field_name)
+    return {"value": num, "unit": "px"}
+
+
+def _normalize_dtcg_color_hex(value: Any, field_name: str) -> str:
+    """Normalize either a legacy hex string or a W3C DTCG 2025.10 color object to #RRGGBB[AA]."""
+    if isinstance(value, str):
+        return _normalize_hex(value, field_name)
+    if not isinstance(value, Mapping):
+        raise ValueError(f"Invalid color token for '{field_name}': {value!r}")
+
+    raw_cs = value.get("colorSpace")
+    if not isinstance(raw_cs, str) or not raw_cs.strip():
+        raise ValueError(
+            f"DTCG color object missing valid 'colorSpace' for '{field_name}': {dict(value)!r}"
+        )
+    color_space = _reject_css_injection(raw_cs.strip().lower(), f"{field_name}.colorSpace")
+
+    raw_components = value.get("components")
+    raw_hex = value.get("hex")
+
+    comp_hex: str | None = None
+    if raw_components is not None:
+        if not isinstance(raw_components, (list, tuple)) or len(raw_components) != 3:
+            raise ValueError(
+                f"DTCG color object 'components' must be a 3-element list for '{field_name}', "
+                f"got {raw_components!r}"
+            )
+        if color_space == "srgb":
+            channels: list[int] = []
+            for idx, comp in enumerate(raw_components):
+                if isinstance(comp, bool) or not isinstance(comp, (int, float)):
+                    raise ValueError(
+                        f"Invalid sRGB component[{idx}] for '{field_name}': {comp!r}"
+                    )
+                comp_f = float(comp)
+                if not math.isfinite(comp_f) or not (0.0 <= comp_f <= 1.0):
+                    raise ValueError(
+                        f"sRGB component[{idx}] out of [0, 1] for '{field_name}': {comp!r}"
+                    )
+                channels.append(max(0, min(255, int(round(comp_f * 255.0)))))
+            comp_hex = _rgb_to_hex(channels[0], channels[1], channels[2])
+
+    hex_norm: str | None = None
+    if raw_hex is not None:
+        if not isinstance(raw_hex, str):
+            raise ValueError(f"Invalid DTCG color 'hex' for '{field_name}': {raw_hex!r}")
+        hex_norm = _normalize_hex(raw_hex, f"{field_name}.hex")
+
+    if color_space == "srgb":
+        base_hex = hex_norm or comp_hex
+        if base_hex is None:
+            raise ValueError(
+                f"DTCG sRGB color object for '{field_name}' requires 'components' or 'hex'"
+            )
+    else:
+        if hex_norm is None:
+            raise ValueError(
+                f"Unsupported DTCG colorSpace {raw_cs!r} without 'hex' fallback for '{field_name}'"
+            )
+        base_hex = hex_norm
+
+    raw_alpha = value.get("alpha")
+    if raw_alpha is not None:
+        if isinstance(raw_alpha, bool) or not isinstance(raw_alpha, (int, float)):
+            raise ValueError(f"Invalid DTCG color 'alpha' for '{field_name}': {raw_alpha!r}")
+        alpha_f = float(raw_alpha)
+        if not math.isfinite(alpha_f) or not (0.0 <= alpha_f <= 1.0):
+            raise ValueError(
+                f"DTCG color 'alpha' out of [0, 1] for '{field_name}': {raw_alpha!r}"
+            )
+        if alpha_f < 1.0:
+            alpha_u8 = max(0, min(255, int(round(alpha_f * 255.0))))
+            return f"{base_hex[:7]}{alpha_u8:02X}"
+        return base_hex[:7]
+    return base_hex
+
+
+def _normalize_dtcg_css_color_or_gradient(value: Any, field_name: str) -> str:
+    """Normalize a DTCG color object or validated CSS color/gradient string."""
+    if isinstance(value, Mapping):
+        return _normalize_dtcg_color_hex(value, field_name)
+    if isinstance(value, str):
+        return _validate_css_color_or_gradient(value, field_name)
+    raise ValueError(f"Unsupported CSS color/gradient for '{field_name}': {value!r}")
+
+
+def _serialize_dtcg_token_tree(node: Any, path: str = "") -> Any:
+    """Serialize literal color/dimension tokens to W3C DTCG 2025.10 objects, keeping aliases."""
+    if not isinstance(node, Mapping):
+        return node
+    if "$value" in node:
+        out = dict(node)
+        tok_type = out.get("$type")
+        val = out["$value"]
+        if isinstance(val, str) and _ALIAS_RE.match(val.strip()):
+            return out
+        if tok_type == "color":
+            if isinstance(val, Mapping):
+                out["$value"] = _hex_to_dtcg_color(
+                    _normalize_dtcg_color_hex(val, path or "color"),
+                    path or "color",
+                )
+            elif isinstance(val, str) and _HEX_COLOR_RE.match(val.strip()):
+                out["$value"] = _hex_to_dtcg_color(val, path or "color")
+        elif tok_type == "dimension":
+            out["$value"] = _px_to_dtcg_dimension(val, path or "dimension")
+        return out
+    return {
+        k: _serialize_dtcg_token_tree(v, f"{path}.{k}" if path else str(k))
+        for k, v in node.items()
+    }
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
@@ -726,7 +958,7 @@ def _normalize_v2_dtcg_pack(raw: dict[str, Any]) -> dict[str, Any]:
         val = _extract_token(semantic, key, raw, fallback)
         if val is None:
             raise ValueError(f"ThemePackV2 missing semantic color token '{key}'")
-        return _normalize_hex(str(val), f"semantic.{key}")
+        return _normalize_dtcg_color_hex(val, f"semantic.{key}")
 
     bg = _sem_hex("bg")
     bg_end = _sem_hex("bg_end", _shift_hex(bg, -6))
@@ -740,16 +972,16 @@ def _normalize_v2_dtcg_pack(raw: dict[str, Any]) -> dict[str, Any]:
     active_ink = _sem_hex("active_ink", _contrasting_ink(active_word))
 
     raw_border = _extract_token(semantic, "border", raw, _shift_hex(surface, 20))
-    border_css = _validate_css_color_or_gradient(str(raw_border), "semantic.border")
+    border_css = _normalize_dtcg_css_color_or_gradient(raw_border, "semantic.border")
     if _HEX_COLOR_RE.match(border_css):
         border_hex = _normalize_hex(border_css, "semantic.border")
     else:
         raw_border_hex = _extract_token(semantic, "border_hex", raw, _shift_hex(surface, 20))
-        border_hex = _normalize_hex(str(raw_border_hex), "semantic.border_hex")
+        border_hex = _normalize_dtcg_color_hex(raw_border_hex, "semantic.border_hex")
 
     # Optional CSS override for --sc-bg (allows validated safe gradient while keeping palette hex)
     bg_css_raw = _extract_token(semantic, "bg_css", raw, bg)
-    bg_css = _validate_css_color_or_gradient(str(bg_css_raw), "semantic.bg_css")
+    bg_css = _normalize_dtcg_css_color_or_gradient(bg_css_raw, "semantic.bg_css")
 
     radius_raw = _extract_token(
         semantic,
@@ -912,18 +1144,23 @@ def _normalize_v2_dtcg_pack(raw: dict[str, Any]) -> dict[str, Any]:
     }
     raw_beat_dur = _extract_token(raw, "default_beat_duration_ms", raw, None)
     if raw_beat_dur is not None:
-        beat_dur_val = _validate_unit_float(
-            raw_beat_dur,
-            "default_beat_duration_ms",
-            lo=400.0,
-            hi=30000.0,
-        )
-        if not float(beat_dur_val).is_integer():
+        if isinstance(raw_beat_dur, bool) or not isinstance(raw_beat_dur, (int, float)):
             raise ValueError(
                 "Invalid default_beat_duration_ms: expected integer in [400, 30000], "
                 f"got {raw_beat_dur!r}"
             )
-        normalized_pack["default_beat_duration_ms"] = int(beat_dur_val)
+        beat_dur_num = float(raw_beat_dur)
+        if not math.isfinite(beat_dur_num) or not (400.0 <= beat_dur_num <= 30000.0):
+            raise ValueError(
+                "Value for 'default_beat_duration_ms' must be in [400.0, 30000.0], "
+                f"got {raw_beat_dur!r}"
+            )
+        if not beat_dur_num.is_integer():
+            raise ValueError(
+                "Invalid default_beat_duration_ms: expected integer in [400, 30000], "
+                f"got {raw_beat_dur!r}"
+            )
+        normalized_pack["default_beat_duration_ms"] = int(beat_dur_num)
     return normalized_pack
 
 
@@ -1139,11 +1376,11 @@ def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
         "info",
         *HARDENED_FFMPEG_GLOBAL_ARGS,
         *hardened_video_input_args(resolved_video),
+        "-t",
+        str(int(_PACING_MAX_ANALYSIS_S)),
         "-i",
         str(resolved_video),
         "-an",
-        "-t",
-        "180",
         "-vf",
         "scale=320:-2,scdet=t=14:s=1",
         "-f",
@@ -1166,7 +1403,7 @@ def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
     raw_cuts: list[float] = []
     for match in _SCDET_TIME_RE.finditer(stderr):
         t = float(match.group(1))
-        if math.isfinite(t) and t > 0.05:
+        if math.isfinite(t) and 0.05 < t <= _PACING_MAX_ANALYSIS_S:
             raw_cuts.append(t)
     cut_times = sorted(set(round(t, 4) for t in raw_cuts))
 
@@ -1184,9 +1421,17 @@ def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
             if math.isfinite(cand) and cand > 0.0:
                 total_dur_s = cand
 
+    analysis_end_s: float | None = (
+        min(total_dur_s, _PACING_MAX_ANALYSIS_S) if total_dur_s is not None else None
+    )
     boundaries = [0.0, *cut_times]
-    if total_dur_s is not None and total_dur_s > boundaries[-1] + 0.1:
-        boundaries.append(total_dur_s)
+    if (
+        total_dur_s is not None
+        and analysis_end_s is not None
+        and total_dur_s <= analysis_end_s
+        and analysis_end_s > boundaries[-1] + 0.1
+    ):
+        boundaries.append(analysis_end_s)
 
     shot_durations = [
         b - a for a, b in zip(boundaries, boundaries[1:], strict=False) if (b - a) >= 0.15
@@ -1194,8 +1439,8 @@ def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
     if shot_durations:
         median_s = float(statistics.median(shot_durations))
         return max(600, min(10_000, int(round(median_s * 1000.0))))
-    if total_dur_s is not None:
-        return max(1200, min(4000, int(round(total_dur_s * 1000.0))))
+    if analysis_end_s is not None:
+        return max(1200, min(4000, int(round(analysis_end_s * 1000.0))))
     return 2500
 
 
@@ -1321,6 +1566,41 @@ def _distill_palette_from_lab_samples(
     bg_base = _lab_to_hex(bg_lab)
     is_dark = bg_lab[0] < 55.0
 
+    # Text primary: opposite-polarity low-chroma pixels with guaranteed WCAG >= 7.0 contrast.
+    light_text = "#F8FAFC"
+    dark_text = "#111318"
+    if is_dark:
+        text_pts = [p for p, c in zip(samples, chromas, strict=True) if p[0] >= 78.0 and c <= 22.0]
+        fallback_text, alt_text = light_text, dark_text
+    else:
+        text_pts = [p for p, c in zip(samples, chromas, strict=True) if p[0] <= 24.0 and c <= 22.0]
+        fallback_text, alt_text = dark_text, light_text
+    text_primary = (
+        _lab_to_hex(_robust_lab_median_mad(text_pts)[0]) if len(text_pts) >= 6 else fallback_text
+    )
+    if _wcag_contrast_ratio(bg_base, text_primary) < 7.0:
+        if _wcag_contrast_ratio(bg_base, fallback_text) >= 7.0:
+            text_primary = fallback_text
+        elif _wcag_contrast_ratio(bg_base, alt_text) >= 7.0:
+            text_primary = alt_text
+        else:
+            # Mid-tone background (e.g. #808080) cannot achieve 7.0:1 with either polarity;
+            # iteratively darken or lighten bg_lab until the pair genuinely satisfies >= 7.0:1.
+            text_primary = fallback_text
+            step = -2.0 if is_dark else 2.0
+            adj_l, adj_a, adj_b = bg_lab
+            for _ in range(55):
+                adj_l = max(0.0, min(100.0, adj_l + step))
+                cand_lab = (adj_l, adj_a, adj_b)
+                cand_hex = _lab_to_hex(cand_lab)
+                if _wcag_contrast_ratio(cand_hex, text_primary) >= 7.0:
+                    bg_lab = cand_lab
+                    bg_base = cand_hex
+                    break
+            if _wcag_contrast_ratio(bg_base, text_primary) < 7.0:
+                bg_base = "#0F172A" if is_dark else "#F8FAFC"
+                bg_lab = _rgb_to_lab(*_hex_to_rgb(bg_base))
+
     # Surface: secondary canvas cluster offset from bg_base, else controlled tonal step.
     surface_pts = [
         p
@@ -1343,19 +1623,6 @@ def _distill_palette_from_lab_samples(
             bg_lab[2] * 0.9,
         )
     surface = _lab_to_hex(surf_lab)
-
-    # Text primary: opposite-polarity low-chroma pixels with guaranteed WCAG >= 7.0 contrast.
-    if is_dark:
-        text_pts = [p for p, c in zip(samples, chromas, strict=True) if p[0] >= 78.0 and c <= 22.0]
-        fallback_text = "#F8FAFC"
-    else:
-        text_pts = [p for p, c in zip(samples, chromas, strict=True) if p[0] <= 24.0 and c <= 22.0]
-        fallback_text = "#111318"
-    text_primary = (
-        _lab_to_hex(_robust_lab_median_mad(text_pts)[0]) if len(text_pts) >= 6 else fallback_text
-    )
-    if _wcag_contrast_ratio(bg_base, text_primary) < 7.0:
-        text_primary = fallback_text
 
     # Chromatic accent clusters via 12-sector CIELAB hue histogram + median/MAD.
     sorted_c = sorted(chromas)
@@ -1491,16 +1758,31 @@ def distill_style_pack_from_video(
 
     primitives: dict[str, Any] = {
         "color": {
-            "bg_base": {"$type": "color", "$value": bg_base},
-            "bg_end": {"$type": "color", "$value": bg_end},
-            "surface": {"$type": "color", "$value": surface},
-            "elevated": {"$type": "color", "$value": elevated},
-            "text_primary": {"$type": "color", "$value": text_primary},
-            "text_muted": {"$type": "color", "$value": text_muted},
-            "accent_primary": {"$type": "color", "$value": accent_primary},
-            "accent_secondary": {"$type": "color", "$value": accent_secondary},
-            "active_ink": {"$type": "color", "$value": active_ink},
-            "border": {"$type": "color", "$value": border},
+            "bg_base": {"$type": "color", "$value": _hex_to_dtcg_color(bg_base, "bg_base")},
+            "bg_end": {"$type": "color", "$value": _hex_to_dtcg_color(bg_end, "bg_end")},
+            "surface": {"$type": "color", "$value": _hex_to_dtcg_color(surface, "surface")},
+            "elevated": {"$type": "color", "$value": _hex_to_dtcg_color(elevated, "elevated")},
+            "text_primary": {
+                "$type": "color",
+                "$value": _hex_to_dtcg_color(text_primary, "text_primary"),
+            },
+            "text_muted": {
+                "$type": "color",
+                "$value": _hex_to_dtcg_color(text_muted, "text_muted"),
+            },
+            "accent_primary": {
+                "$type": "color",
+                "$value": _hex_to_dtcg_color(accent_primary, "accent_primary"),
+            },
+            "accent_secondary": {
+                "$type": "color",
+                "$value": _hex_to_dtcg_color(accent_secondary, "accent_secondary"),
+            },
+            "active_ink": {
+                "$type": "color",
+                "$value": _hex_to_dtcg_color(active_ink, "active_ink"),
+            },
+            "border": {"$type": "color", "$value": _hex_to_dtcg_color(border, "border")},
         }
     }
     semantic: dict[str, Any] = {
@@ -1515,7 +1797,10 @@ def distill_style_pack_from_video(
         "active_word": {"$type": "color", "$value": "{primitives.color.accent_primary}"},
         "active_ink": {"$type": "color", "$value": "{primitives.color.active_ink}"},
         "border": {"$type": "color", "$value": "{primitives.color.border}"},
-        "radius_md": {"$type": "dimension", "$value": 12},
+        "radius_md": {
+            "$type": "dimension",
+            "$value": _px_to_dtcg_dimension(12, "semantic.radius_md"),
+        },
     }
     canvas_effects: dict[str, Any] = {
         "grain_opacity": 0.08,

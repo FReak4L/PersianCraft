@@ -132,7 +132,12 @@ class DeterministicQaCritic:
     ) -> QAReportV1:
         """Delegate 16 core rules directly to ProjectLinter, plus optional WCAG thumbnail check."""
         raw_rules = self._load_rules()
-        report = ProjectLinter(rules=raw_rules).lint(spec, graph=graph)
+        config_dir = self._settings.resolved_config_dir()
+        report = ProjectLinter(rules=raw_rules, config_dir=config_dir).lint(
+            spec,
+            graph=graph,
+            config_dir=config_dir,
+        )
 
         thumb_colors = spec.extensions.get("thumbnail_colors")
         if not (

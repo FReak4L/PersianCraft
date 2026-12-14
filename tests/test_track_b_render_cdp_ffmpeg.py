@@ -1012,3 +1012,136 @@ def test_wave5_m6_m1_hybrid_assembly_security_and_defer_encode_validation(
     )
     assert ok_def.is_file() and ok_def.stat().st_size == valid_mp4.stat().st_size
 
+
+def test_pr48_fix_b_xfade_concat_timebase_and_contact_sheet_hud_zorder(
+    tmp_path: Path,
+) -> None:
+    """Finding #2: concat->xfade normalizes 1/fps TB (real 30fps FFmpeg) & HUD z-order kept."""
+    import json
+
+    from persiancraft.providers.render.cdp_ffmpeg import assemble_hybrid_segments_xfade
+    from persiancraft.providers.render.ffmpeg_spec import (
+        build_direct_seek_contact_sheet_cmd,
+        build_hybrid_xfade_cmd,
+    )
+
+    # 1. Deduplicated HUD PNG inputs MUST preserve per-tile z-order (tile1: B then A)
+    hud_a = tmp_path / "hud_a.png"
+    hud_b = tmp_path / "hud_b.png"
+    clip_p = tmp_path / "clip.mp4"
+    sheet_cmd = build_direct_seek_contact_sheet_cmd(
+        [
+            {"path": clip_p, "local_seek_s": 0.1, "global_ts_s": 0.1, "hud_overlays": [hud_a]},
+            {
+                "path": clip_p,
+                "local_seek_s": 0.5,
+                "global_ts_s": 0.5,
+                "hud_overlays": [hud_b, hud_a],
+            },
+        ],
+        tmp_path / "sheet.jpg",
+        cols=2,
+        rows=1,
+        width=360,
+        height=640,
+    )
+    assert sheet_cmd.count(str(hud_a)) == 1
+    assert sheet_cmd.count(str(hud_b)) == 1
+    sheet_fc = sheet_cmd[sheet_cmd.index("-filter_complex") + 1]
+    # hud_a is [hs0] (split into [hs0_0],[hs0_1]); hud_b is [hs1]
+    assert "[b1][hs1]overlay=0:0:format=auto:eof_action=repeat[bh1_0]" in sheet_fc
+    assert "[bh1_0][hs0_1]overlay=0:0:format=auto:eof_action=repeat[bh1_1]" in sheet_fc
+
+    # 2. concat=n=2:v=1:a=0 normalizes back to 1/fps timebase before downstream xfade
+    seg_paths = [tmp_path / f"seg_{i}.mp4" for i in range(3)]
+    cmd_specs = [
+        {"path": seg_paths[0], "duration_ms": 1000, "loop": False, "transition": "none"},
+        {
+            "path": seg_paths[1],
+            "duration_ms": 1000,
+            "loop": False,
+            "transition": "none",
+            "transition_duration_ms": 0,
+        },
+        {
+            "path": seg_paths[2],
+            "duration_ms": 1000,
+            "loop": False,
+            "transition": "fade",
+            "transition_duration_ms": 300,
+        },
+    ]
+    xf_cmd = build_hybrid_xfade_cmd(
+        cmd_specs,
+        tmp_path / "hard_cut_then_fade.mp4",
+        width=360,
+        height=640,
+        fps=30,
+    )
+    xf_fc = xf_cmd[xf_cmd.index("-filter_complex") + 1]
+    assert "[xs0][xs1]concat=n=2:v=1:a=0,fps=30,settb=1/30,setpts=PTS-STARTPTS[xf1]" in xf_fc
+    assert "[xf1][xs2]xfade=transition=fade:duration=0.300000:offset=1.700000[xf2]" in xf_fc
+
+    # 3. REAL FFmpeg 30fps execution: 3 segments (hard cut seg0->seg1, fade seg1->seg2)
+    if FFMPEG_BIN is not None and FFPROBE_BIN is not None:
+        colors = ("#1D4ED8", "#15803D", "#B91C1C")
+        for seg_p, col in zip(seg_paths, colors, strict=True):
+            subprocess.run(  # noqa: S603
+                [
+                    FFMPEG_BIN,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color=c={col}:s=360x640:r=30:d=1.0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    str(seg_p),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=30,
+            )
+        out_mp4 = tmp_path / "real_30fps_cut_then_fade.mp4"
+        res = assemble_hybrid_segments_xfade(
+            cmd_specs,
+            None,
+            out_mp4,
+            width=360,
+            height=640,
+            fps=30,
+            profile="4gb_safe",
+            preset="ultrafast",
+            ffmpeg_bin=FFMPEG_BIN,
+            allowed_roots=[tmp_path],
+        )
+        assert out_mp4.is_file() and res["bytes"] > 500
+        probe = subprocess.run(  # noqa: S603
+            [
+                FFPROBE_BIN,
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=avg_frame_rate,pix_fmt,color_space,duration",
+                "-of",
+                "json",
+                str(out_mp4),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        v_stream = json.loads(probe.stdout)["streams"][0]
+        assert v_stream["avg_frame_rate"] == "30/1"
+        assert v_stream["pix_fmt"] == "yuv420p"
+        assert v_stream["color_space"] == "bt709"
+        assert abs(float(v_stream["duration"]) - 2.70) <= 0.08
+
+

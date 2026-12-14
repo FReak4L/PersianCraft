@@ -901,3 +901,43 @@ def test_brand_pack_svg_xml_prolog_comments_and_ns_prefix(tmp_path: Path) -> Non
     )
     with pytest.raises(BrandPackSecurityError):
         import_brand_pack_zip(evil_zip, tmp_path / "out_comment_xss")
+
+
+def test_export_normalized_theme_dict_preserves_render_profile_and_optional_beat_duration(
+    tmp_path: Path,
+) -> None:
+    """PR #48 Round 1 #6: normalized dict export keeps render_profile & optional beat duration."""
+    norm_cutaway = load_theme_pack("cutaway", config_dir=CONFIG_DIR)
+    assert "default_beat_duration_ms" not in norm_cutaway
+
+    zip_no_dur = tmp_path / "norm_cutaway.zip"
+    export_brand_pack_zip(
+        zip_no_dur,
+        pack_id="norm_cutaway_pack",
+        name="Normalized Cutaway",
+        theme_pack=norm_cutaway,
+    )
+    with zipfile.ZipFile(zip_no_dur, "r") as zf:
+        exported_no_dur = json.loads(zf.read("theme_pack.json").decode("utf-8"))
+    assert exported_no_dur["render_profile"]["caption_mode"] == "ass_rtl"
+    assert exported_no_dur["render_profile"]["parity_check"] is True
+    assert "default_beat_duration_ms" not in exported_no_dur
+    assert exported_no_dur["semantic"]["bg"]["$value"]["colorSpace"] == "srgb"
+    assert exported_no_dur["semantic"]["radius_md"]["$value"]["unit"] == "px"
+
+    norm_with_dur = dict(norm_cutaway, default_beat_duration_ms=1800)
+    zip_with_dur = tmp_path / "norm_cutaway_dur.zip"
+    export_brand_pack_zip(
+        zip_with_dur,
+        pack_id="norm_cutaway_dur_pack",
+        name="Normalized Cutaway With Pacing",
+        theme_pack=norm_with_dur,
+    )
+    with zipfile.ZipFile(zip_with_dur, "r") as zf:
+        exported_with_dur = json.loads(zf.read("theme_pack.json").decode("utf-8"))
+    assert exported_with_dur["default_beat_duration_ms"] == 1800
+    assert exported_with_dur["render_profile"]["caption_mode"] == "ass_rtl"
+    reloaded = validate_theme_pack(exported_with_dur)
+    assert reloaded["default_beat_duration_ms"] == 1800
+    assert reloaded["render_profile"]["parity_check"] is True
+

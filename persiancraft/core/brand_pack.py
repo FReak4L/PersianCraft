@@ -26,6 +26,10 @@ from persiancraft.core.security import (
     validate_upload_bytes,
 )
 from persiancraft.core.themes import (
+    _HEX_COLOR_RE,
+    RenderProfileSpec,
+    _hex_to_dtcg_color,
+    _px_to_dtcg_dimension,
     _resolve_style_packs_dir,
     load_theme_pack,
     validate_theme_pack,
@@ -444,28 +448,39 @@ def _normalized_theme_to_dtcg_v2(normalized: dict[str, Any]) -> dict[str, Any]:
     raw_motion = normalized.get("motion")
     motion_in: dict[str, Any] = raw_motion if isinstance(raw_motion, dict) else {}
 
-    def _color_tok(val: Any) -> dict[str, Any]:
-        return {"$value": str(val), "$type": "color"}
+    def _color_tok(val: Any, field_name: str) -> dict[str, Any]:
+        s_val = str(val).strip()
+        if _HEX_COLOR_RE.match(s_val):
+            try:
+                return {"$value": _hex_to_dtcg_color(s_val, field_name), "$type": "color"}
+            except ValueError as exc:
+                raise BrandPackValidationError(str(exc)) from exc
+        return {"$value": s_val, "$type": "color"}
 
     radius_val = captions_in.get("radius_md_px", css_vars.get("--sc-radius-md", 12))
+    try:
+        radius_dtcg = _px_to_dtcg_dimension(radius_val, "semantic.radius_md")
+    except ValueError as exc:
+        raise BrandPackValidationError(str(exc)) from exc
+
     semantic: dict[str, Any] = {
-        "bg": _color_tok(palette["background"]),
-        "bg_end": _color_tok(palette["background_end"]),
-        "surface": _color_tok(palette["surface"]),
-        "elevated": _color_tok(palette["elevated"]),
-        "primary": _color_tok(palette["primary"]),
-        "accent": _color_tok(palette["accent"]),
-        "text_primary": _color_tok(palette["text_primary"]),
-        "text_muted": _color_tok(palette["text_muted"]),
-        "active_word": _color_tok(palette["active_word"]),
-        "active_ink": _color_tok(palette["active_ink"]),
-        "border": _color_tok(css_vars.get("--sc-border", palette["border"])),
-        "border_hex": _color_tok(palette["border"]),
-        "radius_md": {"$value": radius_val, "$type": "dimension"},
+        "bg": _color_tok(palette["background"], "semantic.bg"),
+        "bg_end": _color_tok(palette["background_end"], "semantic.bg_end"),
+        "surface": _color_tok(palette["surface"], "semantic.surface"),
+        "elevated": _color_tok(palette["elevated"], "semantic.elevated"),
+        "primary": _color_tok(palette["primary"], "semantic.primary"),
+        "accent": _color_tok(palette["accent"], "semantic.accent"),
+        "text_primary": _color_tok(palette["text_primary"], "semantic.text_primary"),
+        "text_muted": _color_tok(palette["text_muted"], "semantic.text_muted"),
+        "active_word": _color_tok(palette["active_word"], "semantic.active_word"),
+        "active_ink": _color_tok(palette["active_ink"], "semantic.active_ink"),
+        "border": _color_tok(css_vars.get("--sc-border", palette["border"]), "semantic.border"),
+        "border_hex": _color_tok(palette["border"], "semantic.border_hex"),
+        "radius_md": {"$value": radius_dtcg, "$type": "dimension"},
     }
     bg_css = css_vars.get("--sc-bg")
     if isinstance(bg_css, str) and bg_css and bg_css != palette["background"]:
-        semantic["bg_css"] = {"$value": bg_css, "$type": "color"}
+        semantic["bg_css"] = _color_tok(bg_css, "semantic.bg_css")
 
     try:
         grain_opacity = float(css_vars.get("--sc-grain-opacity", 0.08))
@@ -473,7 +488,7 @@ def _normalized_theme_to_dtcg_v2(normalized: dict[str, Any]) -> dict[str, Any]:
     except (TypeError, ValueError) as exc:
         raise BrandPackValidationError(f"Invalid canvas effect token: {exc}") from exc
 
-    return {
+    payload: dict[str, Any] = {
         "schema_version": "2.0",
         "id": normalized["id"],
         "name": normalized.get("name", normalized["id"]),
@@ -491,6 +506,18 @@ def _normalized_theme_to_dtcg_v2(normalized: dict[str, Any]) -> dict[str, Any]:
             "style": captions_in.get("style", "pill_highlight"),
         },
     }
+    if "render_profile" in normalized and normalized["render_profile"] is not None:
+        try:
+            validated_rp = RenderProfileSpec.model_validate(normalized["render_profile"])
+        except (ValidationError, ValueError) as exc:
+            raise BrandPackValidationError(f"Invalid render_profile: {exc}") from exc
+        payload["render_profile"] = validated_rp.model_dump()
+    if (
+        "default_beat_duration_ms" in normalized
+        and normalized["default_beat_duration_ms"] is not None
+    ):
+        payload["default_beat_duration_ms"] = normalized["default_beat_duration_ms"]
+    return payload
 
 
 def _canonical_json_bytes(payload: dict[str, Any]) -> bytes:

@@ -615,6 +615,12 @@ def test_systemd_units_lint() -> None:
     assert render_svc["User"] == ["persiancraft-render"]
     assert render_svc["Group"] == ["persiancraft-ipc"]
     assert any("%i" in cmd for cmd in render_svc["ExecStart"])
+    assert any(
+        "/opt/persiancraft/.venv/bin/python -m persiancraft.providers.render.cdp_ffmpeg" in cmd
+        and "--bundle /var/lib/persiancraft/queue/%i/bundle.json" in cmd
+        and "--output /var/lib/persiancraft/queue/%i/output.mp4" in cmd
+        for cmd in render_svc["ExecStart"]
+    )
     assert render_svc["TimeoutStartSec"] == ["900s"]
     assert render_svc["TasksMax"] == ["256"]
     assert render_svc["RestrictAddressFamilies"] == ["AF_UNIX AF_INET AF_INET6 AF_NETLINK"]

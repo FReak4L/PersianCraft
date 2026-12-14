@@ -1537,14 +1537,12 @@ function getCachedCaptionChunks(words, chunkSize) {
     _captionChunksCache.set(words, bySize);
   }
   const len = words.length;
-  const first = len > 0 ? words[0] : null;
-  const mid = len > 2 ? words[Math.floor(len / 2)] : null;
-  const last = len > 1 ? words[len - 1] : first;
-  const wordSig = (w) =>
-    w
-      ? `${String(w.display_word ?? w.word ?? "")}@${Number(w.start_ms ?? 0)}-${Number(w.end_ms ?? 0)}`
-      : "";
-  const key = `${len}:${chunkSize}:${wordSig(first)}|${wordSig(mid)}|${wordSig(last)}`;
+  const wordTexts = new Array(len);
+  for (let i = 0; i < len; i += 1) {
+    const w = words[i];
+    wordTexts[i] = w ? String(w.display_word || w.word || "") : "";
+  }
+  const key = `${len}:${chunkSize}:${wordTexts.join("\u001f")}`;
   let chunks = bySize.get(key);
   if (!chunks) {
     if (bySize.size >= 8) {

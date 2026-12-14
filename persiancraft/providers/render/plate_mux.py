@@ -466,11 +466,21 @@ def _count_staged_video_frames(
     *,
     ffprobe_bin: str | None = None,
     timeout_s: int = 30,
+    stream_index: int | None = None,
 ) -> int | None:
     """Count decoded video frames in a staged MP4 via hardened ffprobe."""
     resolved_ffprobe = ffprobe_bin or shutil.which("ffprobe")
     if not resolved_ffprobe:
         return None
+    select_spec = (
+        str(stream_index)
+        if (
+            isinstance(stream_index, int)
+            and not isinstance(stream_index, bool)
+            and stream_index >= 0
+        )
+        else "v:0"
+    )
     cmd = [
         resolved_ffprobe,
         "-v",
@@ -478,7 +488,7 @@ def _count_staged_video_frames(
         *HARDENED_FFMPEG_GLOBAL_ARGS,
         *hardened_video_input_args(staged_mp4, container_hint="mp4"),
         "-select_streams",
-        "v:0",
+        select_spec,
         "-count_frames",
         "-show_entries",
         "stream=nb_frames,nb_read_frames",
@@ -645,6 +655,20 @@ def _parse_ratio_fps(value: Any) -> float | None:
     return val if math.isfinite(val) and 0.0 < val <= 240.0 else None
 
 
+def _is_decodable_video_stream(stream: Any) -> bool:
+    """Return True for genuine video streams, excluding attached-picture cover art."""
+    if not isinstance(stream, Mapping) or stream.get("codec_type") != "video":
+        return False
+    disp = stream.get("disposition")
+    if isinstance(disp, Mapping):
+        try:
+            if int(disp.get("attached_pic") or 0) == 1:
+                return False
+        except (TypeError, ValueError):
+            pass
+    return True
+
+
 def _verify_deferred_plate_sufficiency(
     raw_src: Path,
     *,
@@ -655,11 +679,8 @@ def _verify_deferred_plate_sufficiency(
     ffprobe_bin: str | None,
     timeout_s: int,
 ) -> None:
-    raw_fmt = probed.get("format")
-    fmt: Mapping[str, Any] = raw_fmt if isinstance(raw_fmt, Mapping) else {}
-    src_dur_s = _parse_positive_float(video_stream.get("duration")) or _parse_positive_float(
-        fmt.get("duration")
-    )
+    _ = probed
+    src_dur_s = _parse_positive_float(video_stream.get("duration"))
     src_nb_frames = _parse_positive_int(video_stream.get("nb_frames")) or _parse_positive_int(
         video_stream.get("nb_read_frames")
     )
@@ -669,10 +690,19 @@ def _verify_deferred_plate_sufficiency(
     if src_dur_s is None and src_nb_frames is not None and src_fps is not None:
         src_dur_s = src_nb_frames / src_fps
     if src_dur_s is None and src_nb_frames is None:
+        raw_stream_idx = video_stream.get("index")
+        stream_idx = (
+            raw_stream_idx
+            if isinstance(raw_stream_idx, int)
+            and not isinstance(raw_stream_idx, bool)
+            and raw_stream_idx >= 0
+            else None
+        )
         src_nb_frames = _count_staged_video_frames(
             raw_src,
             ffprobe_bin=ffprobe_bin,
             timeout_s=timeout_s,
+            stream_index=stream_idx,
         )
         if src_nb_frames is not None and src_fps is not None:
             src_dur_s = src_nb_frames / src_fps
@@ -738,7 +768,7 @@ def normalize_video_plate(
         streams = probed.get("streams")
         video_stream = (
             next(
-                (s for s in streams if isinstance(s, dict) and s.get("codec_type") == "video"),
+                (s for s in streams if isinstance(s, dict) and _is_decodable_video_stream(s)),
                 None,
             )
             if isinstance(streams, list)

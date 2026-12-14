@@ -728,7 +728,10 @@ def build_hybrid_xfade_cmd(
         eff_trans_frames = int(round(eff_trans_s * fps))
         if trans_name == "none" or eff_trans_frames <= 0:
             next_v = f"[xf{idx}]"
-            filter_parts.append(f"{cur_v}{seg_labels[idx]}concat=n=2:v=1:a=0{next_v}")
+            filter_parts.append(
+                f"{cur_v}{seg_labels[idx]}concat=n=2:v=1:a=0,"
+                f"fps={fps},settb=1/{fps},setpts=PTS-STARTPTS{next_v}"
+            )
             running_s += seg_durs_s[idx]
             cur_v = next_v
         else:
@@ -899,7 +902,7 @@ def build_direct_seek_contact_sheet_cmd(
             p = Path(raw_hud["path"]) if isinstance(raw_hud, Mapping) else Path(raw_hud)
             hud_path_refs.setdefault(p, []).append((tile_idx, h_ord))
 
-    tile_hud_pads: dict[int, list[str]] = {k: [] for k in range(tile_count)}
+    tile_hud_ordered: dict[int, list[tuple[int, str]]] = {k: [] for k in range(tile_count)}
     for hud_idx, (hud_path, uses) in enumerate(hud_path_refs.items()):
         h_in = input_idx
         args.extend([*STATIC_IMAGE_INPUT_ARGS, "-i", str(hud_path)])
@@ -909,10 +912,16 @@ def build_direct_seek_contact_sheet_cmd(
         if len(uses) > 1:
             split_lbls = [f"[hs{hud_idx}_{u}]" for u in range(len(uses))]
             filter_parts.append(f"{scaled_lbl}split={len(uses)}{''.join(split_lbls)}")
-            for (tile_idx, _h_ord), pad_lbl in zip(uses, split_lbls, strict=True):
-                tile_hud_pads[tile_idx].append(pad_lbl)
+            for (tile_idx, h_ord), pad_lbl in zip(uses, split_lbls, strict=True):
+                tile_hud_ordered[tile_idx].append((h_ord, pad_lbl))
         else:
-            tile_hud_pads[uses[0][0]].append(scaled_lbl)
+            tile_idx, h_ord = uses[0]
+            tile_hud_ordered[tile_idx].append((h_ord, scaled_lbl))
+
+    tile_hud_pads: dict[int, list[str]] = {
+        k: [pad_lbl for _ord, pad_lbl in sorted(items, key=lambda pair: pair[0])]
+        for k, items in tile_hud_ordered.items()
+    }
 
     ass_filter: str | None = None
     if ass_path is not None:

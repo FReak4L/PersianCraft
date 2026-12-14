@@ -6,30 +6,168 @@
   "family": "developer_terminal",
   "primitives": {
     "color": {
-      "obsidian_950": { "$value": "#090D16", "$type": "color" },
-      "obsidian_900": { "$value": "#0F172A", "$type": "color" },
-      "slate_850": { "$value": "#151F33", "$type": "color" },
-      "slate_800": { "$value": "#1E293B", "$type": "color" },
-      "emerald_400": { "$value": "#10B981", "$type": "color" },
-      "cyan_400": { "$value": "#22D3EE", "$type": "color" },
-      "slate_50": { "$value": "#F1F5F9", "$type": "color" },
-      "slate_400": { "$value": "#94A3B8", "$type": "color" },
-      "border_700": { "$value": "#28354D", "$type": "color" }
+      "obsidian_950": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.035294,
+            0.05098,
+            0.086275
+          ],
+          "hex": "#090D16"
+        },
+        "$type": "color"
+      },
+      "obsidian_900": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.058824,
+            0.090196,
+            0.164706
+          ],
+          "hex": "#0F172A"
+        },
+        "$type": "color"
+      },
+      "slate_850": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.082353,
+            0.121569,
+            0.2
+          ],
+          "hex": "#151F33"
+        },
+        "$type": "color"
+      },
+      "slate_800": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.117647,
+            0.160784,
+            0.231373
+          ],
+          "hex": "#1E293B"
+        },
+        "$type": "color"
+      },
+      "emerald_400": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.062745,
+            0.72549,
+            0.505882
+          ],
+          "hex": "#10B981"
+        },
+        "$type": "color"
+      },
+      "cyan_400": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.133333,
+            0.827451,
+            0.933333
+          ],
+          "hex": "#22D3EE"
+        },
+        "$type": "color"
+      },
+      "slate_50": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.945098,
+            0.960784,
+            0.976471
+          ],
+          "hex": "#F1F5F9"
+        },
+        "$type": "color"
+      },
+      "slate_400": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.580392,
+            0.639216,
+            0.721569
+          ],
+          "hex": "#94A3B8"
+        },
+        "$type": "color"
+      },
+      "border_700": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.156863,
+            0.207843,
+            0.301961
+          ],
+          "hex": "#28354D"
+        },
+        "$type": "color"
+      }
     }
   },
   "semantic": {
-    "bg": { "$value": "{primitives.color.obsidian_950}", "$type": "color" },
-    "bg_end": { "$value": "{primitives.color.obsidian_900}", "$type": "color" },
-    "surface": { "$value": "{primitives.color.slate_850}", "$type": "color" },
-    "elevated": { "$value": "{primitives.color.slate_800}", "$type": "color" },
-    "primary": { "$value": "{primitives.color.emerald_400}", "$type": "color" },
-    "accent": { "$value": "{primitives.color.cyan_400}", "$type": "color" },
-    "text_primary": { "$value": "{primitives.color.slate_50}", "$type": "color" },
-    "text_muted": { "$value": "{primitives.color.slate_400}", "$type": "color" },
-    "active_word": { "$value": "{primitives.color.emerald_400}", "$type": "color" },
-    "active_ink": { "$value": "{primitives.color.obsidian_950}", "$type": "color" },
-    "border": { "$value": "{primitives.color.border_700}", "$type": "color" },
-    "radius_md": { "$value": 12, "$type": "dimension" }
+    "bg": {
+      "$value": "{primitives.color.obsidian_950}",
+      "$type": "color"
+    },
+    "bg_end": {
+      "$value": "{primitives.color.obsidian_900}",
+      "$type": "color"
+    },
+    "surface": {
+      "$value": "{primitives.color.slate_850}",
+      "$type": "color"
+    },
+    "elevated": {
+      "$value": "{primitives.color.slate_800}",
+      "$type": "color"
+    },
+    "primary": {
+      "$value": "{primitives.color.emerald_400}",
+      "$type": "color"
+    },
+    "accent": {
+      "$value": "{primitives.color.cyan_400}",
+      "$type": "color"
+    },
+    "text_primary": {
+      "$value": "{primitives.color.slate_50}",
+      "$type": "color"
+    },
+    "text_muted": {
+      "$value": "{primitives.color.slate_400}",
+      "$type": "color"
+    },
+    "active_word": {
+      "$value": "{primitives.color.emerald_400}",
+      "$type": "color"
+    },
+    "active_ink": {
+      "$value": "{primitives.color.obsidian_950}",
+      "$type": "color"
+    },
+    "border": {
+      "$value": "{primitives.color.border_700}",
+      "$type": "color"
+    },
+    "radius_md": {
+      "$value": {
+        "value": 12,
+        "unit": "px"
+      },
+      "$type": "dimension"
+    }
   },
   "canvas_effects": {
     "grain_opacity": 0.05,
@@ -41,7 +179,11 @@
     "spring_stiffness": 310,
     "spring_damping": 28,
     "duration_ms": 280,
-    "camera_presets": ["static", "code_focus_zoom", "terminal_scroll"]
+    "camera_presets": [
+      "static",
+      "code_focus_zoom",
+      "terminal_scroll"
+    ]
   },
   "captions": {
     "font_headline": "JetBrains Mono, Vazirmatn, monospace",

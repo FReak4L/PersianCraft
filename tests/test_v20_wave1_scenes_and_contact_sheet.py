@@ -1797,7 +1797,25 @@ renderCompositionLayers(rootEl, graph, 100, timeline);
 const afterText = getActiveCaptionChunkText(timeline, 100, 3);
 const afterDom = rootEl.textContent;
 
-console.log(JSON.stringify({{ beforeText, beforeDom, afterText, afterDom }}));
+// PR #48 Round 1 #8: Mutating an unsampled index (idx=2 in a 7-word array where 0, 3, 6
+// stay unchanged) MUST still invalidate getCachedCaptionChunks!
+const sevenWords = [
+  {{ word: "یک", display_word: "یک", start_ms: 0, end_ms: 200 }},
+  {{ word: "دو", display_word: "دو", start_ms: 200, end_ms: 400 }},
+  {{ word: "سه", display_word: "سه", start_ms: 400, end_ms: 600 }},
+  {{ word: "چهار", display_word: "چهار", start_ms: 600, end_ms: 800 }},
+  {{ word: "پنج", display_word: "پنج", start_ms: 800, end_ms: 1000 }},
+  {{ word: "شش", display_word: "شش", start_ms: 1000, end_ms: 1200 }},
+  {{ word: "هفت", display_word: "هفت", start_ms: 1200, end_ms: 1400 }},
+];
+const sevenTimeline = {{ words: sevenWords }};
+const sevenBefore = getActiveCaptionChunkText(sevenTimeline, 100, 3);
+sevenWords[2] = {{ word: "در", display_word: "در", start_ms: 400, end_ms: 600 }};
+const sevenAfter = getActiveCaptionChunkText(sevenTimeline, 100, 3);
+
+console.log(
+  JSON.stringify({{ beforeText, beforeDom, afterText, afterDom, sevenBefore, sevenAfter }}),
+);
 """
     )
     assert mut_res["beforeText"] == "سلام دنیا خوب"
@@ -1805,6 +1823,8 @@ console.log(JSON.stringify({{ beforeText, beforeDom, afterText, afterDom }}));
     # Forward Persian particle "در" at index 2 pulls chunk 0 back to [0, 2) (zero stale cache!)
     assert mut_res["afterText"] == "سلام دنیا"
     assert "سلام" in mut_res["afterDom"] and "در" not in mut_res["afterDom"]
+    assert mut_res["sevenBefore"] == "یک دو سه"
+    assert mut_res["sevenAfter"] == "یک دو"
 
 
 

@@ -29,7 +29,7 @@
   ],
   "default_beat_duration_ms": 2500,
   "render_profile": {
-    "default_visual_mode": "video_plate",
+    "default_visual_mode": "vector_motion",
     "default_scene_type": "kinetic_typo",
     "prop_scene_routes": {},
     "caption_mode": "ass_rtl",

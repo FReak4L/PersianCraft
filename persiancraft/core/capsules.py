@@ -265,10 +265,16 @@ def resolve_project_render_profile(
     explicit_overrides: dict[str, Any] = {}
     raw_ext_rp = spec.extensions.get("render_profile")
     if isinstance(raw_ext_rp, RenderProfileSpec):
-        explicit_overrides = raw_ext_rp.model_dump(exclude_unset=True)
+        explicit_keys = {
+            k for k in raw_ext_rp.model_fields_set if k in RenderProfileSpec.model_fields
+        }
         profile = profile.merged_with(raw_ext_rp)
+        merged_dump = profile.model_dump()
+        explicit_overrides = {k: merged_dump[k] for k in explicit_keys}
     elif isinstance(raw_ext_rp, Mapping):
-        explicit_overrides = dict(raw_ext_rp)
+        explicit_keys = {k for k in raw_ext_rp if k in RenderProfileSpec.model_fields}
         profile = profile.merged_with(raw_ext_rp)
+        merged_dump = profile.model_dump()
+        explicit_overrides = {k: merged_dump[k] for k in explicit_keys}
 
     return profile, explicit_overrides

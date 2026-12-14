@@ -6,30 +6,168 @@
   "family": "fintech_data",
   "primitives": {
     "color": {
-      "navy_950": { "$value": "#0A101F", "$type": "color" },
-      "navy_900": { "$value": "#111A30", "$type": "color" },
-      "navy_800": { "$value": "#182442", "$type": "color" },
-      "navy_700": { "$value": "#223259", "$type": "color" },
-      "amber_500": { "$value": "#F59E0B", "$type": "color" },
-      "mint_400": { "$value": "#34D399", "$type": "color" },
-      "ice_50": { "$value": "#F8FAFC", "$type": "color" },
-      "steel_400": { "$value": "#94A3B8", "$type": "color" },
-      "grid_600": { "$value": "#2B3D63", "$type": "color" }
+      "navy_950": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.039216,
+            0.062745,
+            0.121569
+          ],
+          "hex": "#0A101F"
+        },
+        "$type": "color"
+      },
+      "navy_900": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.066667,
+            0.101961,
+            0.188235
+          ],
+          "hex": "#111A30"
+        },
+        "$type": "color"
+      },
+      "navy_800": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.094118,
+            0.141176,
+            0.258824
+          ],
+          "hex": "#182442"
+        },
+        "$type": "color"
+      },
+      "navy_700": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.133333,
+            0.196078,
+            0.34902
+          ],
+          "hex": "#223259"
+        },
+        "$type": "color"
+      },
+      "amber_500": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.960784,
+            0.619608,
+            0.043137
+          ],
+          "hex": "#F59E0B"
+        },
+        "$type": "color"
+      },
+      "mint_400": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.203922,
+            0.827451,
+            0.6
+          ],
+          "hex": "#34D399"
+        },
+        "$type": "color"
+      },
+      "ice_50": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.972549,
+            0.980392,
+            0.988235
+          ],
+          "hex": "#F8FAFC"
+        },
+        "$type": "color"
+      },
+      "steel_400": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.580392,
+            0.639216,
+            0.721569
+          ],
+          "hex": "#94A3B8"
+        },
+        "$type": "color"
+      },
+      "grid_600": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.168627,
+            0.239216,
+            0.388235
+          ],
+          "hex": "#2B3D63"
+        },
+        "$type": "color"
+      }
     }
   },
   "semantic": {
-    "bg": { "$value": "{primitives.color.navy_950}", "$type": "color" },
-    "bg_end": { "$value": "{primitives.color.navy_900}", "$type": "color" },
-    "surface": { "$value": "{primitives.color.navy_800}", "$type": "color" },
-    "elevated": { "$value": "{primitives.color.navy_700}", "$type": "color" },
-    "primary": { "$value": "{primitives.color.amber_500}", "$type": "color" },
-    "accent": { "$value": "{primitives.color.mint_400}", "$type": "color" },
-    "text_primary": { "$value": "{primitives.color.ice_50}", "$type": "color" },
-    "text_muted": { "$value": "{primitives.color.steel_400}", "$type": "color" },
-    "active_word": { "$value": "{primitives.color.amber_500}", "$type": "color" },
-    "active_ink": { "$value": "{primitives.color.navy_950}", "$type": "color" },
-    "border": { "$value": "{primitives.color.grid_600}", "$type": "color" },
-    "radius_md": { "$value": 8, "$type": "dimension" }
+    "bg": {
+      "$value": "{primitives.color.navy_950}",
+      "$type": "color"
+    },
+    "bg_end": {
+      "$value": "{primitives.color.navy_900}",
+      "$type": "color"
+    },
+    "surface": {
+      "$value": "{primitives.color.navy_800}",
+      "$type": "color"
+    },
+    "elevated": {
+      "$value": "{primitives.color.navy_700}",
+      "$type": "color"
+    },
+    "primary": {
+      "$value": "{primitives.color.amber_500}",
+      "$type": "color"
+    },
+    "accent": {
+      "$value": "{primitives.color.mint_400}",
+      "$type": "color"
+    },
+    "text_primary": {
+      "$value": "{primitives.color.ice_50}",
+      "$type": "color"
+    },
+    "text_muted": {
+      "$value": "{primitives.color.steel_400}",
+      "$type": "color"
+    },
+    "active_word": {
+      "$value": "{primitives.color.amber_500}",
+      "$type": "color"
+    },
+    "active_ink": {
+      "$value": "{primitives.color.navy_950}",
+      "$type": "color"
+    },
+    "border": {
+      "$value": "{primitives.color.grid_600}",
+      "$type": "color"
+    },
+    "radius_md": {
+      "$value": {
+        "value": 8,
+        "unit": "px"
+      },
+      "$type": "dimension"
+    }
   },
   "canvas_effects": {
     "grain_opacity": 0.04,
@@ -41,7 +179,11 @@
     "spring_stiffness": 260,
     "spring_damping": 29,
     "duration_ms": 340,
-    "camera_presets": ["static", "kpi_zoom_in", "chart_pan_ltr"]
+    "camera_presets": [
+      "static",
+      "kpi_zoom_in",
+      "chart_pan_ltr"
+    ]
   },
   "captions": {
     "font_headline": "Vazirmatn, JetBrains Mono, sans-serif",

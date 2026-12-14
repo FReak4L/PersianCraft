@@ -1160,35 +1160,27 @@ def test_skia_pipe_placeholder_removed_and_rejected(
     tmp_path: Path,
 ) -> None:
     """Placeholder red-rectangle _stream_skia_hud_frames is removed; skia_pipe rejected."""
-    from persiancraft.core.settings import Settings
     from persiancraft.providers.render import cdp_ffmpeg
 
     assert not hasattr(cdp_ffmpeg, "_stream_skia_hud_frames")
     assets = tmp_path / "assets"
     (assets / "plates").mkdir(parents=True)
     (assets / "plates" / "b1.mp4").write_bytes(b"MP4")
-    client = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
-        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
-    )
-    bundle = {
-        "canvas": {"width": 540, "height": 960, "fps": 30},
-        "beats": [
-            {
-                "id": "b1",
-                "start_ms": 0,
-                "end_ms": 1000,
-                "visual_mode": "video_plate",
-                "scene_props": {
-                    "video_plate_url": "plates/b1.mp4",
-                    "hud_mode": "skia_pipe",
-                },
-            }
-        ],
-    }
+    beats = [
+        {
+            "id": "b1",
+            "start_ms": 0,
+            "end_ms": 1000,
+            "visual_mode": "video_plate",
+            "scene_props": {
+                "video_plate_url": "plates/b1.mp4",
+                "hud_mode": "skia_pipe",
+            },
+        }
+    ]
     with pytest.raises(cdp_ffmpeg.VideoPlateRenderError, match="Unsupported hud_mode"):
-        client.execute_video_plate_render(
-            bundle,
-            tmp_path / "render" / "skia.mp4",
+        cdp_ffmpeg.validate_video_plate_beats(
+            beats,
             assets_root=assets,
         )
 

@@ -681,8 +681,17 @@ def test_distill_style_pack_from_synthetic_color_coded_mp4(tmp_path: Path) -> No
     for key in ("bg_base", "surface", "text_primary", "accent_primary", "accent_secondary"):
         tok = pack.primitives["color"][key]
         assert tok["$type"] == "color"
-        assert tok["$value"].startswith("#")
+        val = tok["$value"]
+        assert isinstance(val, dict)
+        assert val["colorSpace"] == "srgb"
+        assert isinstance(val["components"], list) and len(val["components"]) == 3
+        assert all(isinstance(c, (int, float)) and 0.0 <= c <= 1.0 for c in val["components"])
+        assert isinstance(val["hex"], str) and val["hex"].startswith("#") and len(val["hex"]) == 7
     assert pack.semantic["bg"] == {"$type": "color", "$value": "{primitives.color.bg_base}"}
+    assert pack.semantic["radius_md"] == {
+        "$type": "dimension",
+        "$value": {"value": 12, "unit": "px"},
+    }
     for required_var in REQUIRED_CSS_VARS:
         assert required_var in pack.css_vars
 
@@ -780,6 +789,7 @@ def test_wave5_r5b_m5_video_distiller_hardened_ffmpeg_args_and_empty_samples(
         assert "-an" in cmd
 
     assert "-t" in scdet_cmd and scdet_cmd[scdet_cmd.index("-t") + 1] == "180"
+    assert scdet_cmd.index("-t") < scdet_cmd.index("-i")
     assert scdet_cmd[scdet_cmd.index("-vf") + 1] == "scale=320:-2,scdet=t=14:s=1"
 
 
@@ -859,3 +869,309 @@ def test_declarative_render_profile_drives_r24_and_r19_without_hardcoded_branche
     )
     rep_char_off = linter.lint(spec_char_off)
     assert not any(i.rule_id == "R19_CONTINUITY_BIBLE" for i in rep_char_off.issues)
+
+
+def test_dtcg_2025_10_conformance_and_legacy_compat() -> None:
+    """PR #48 Round 1 #3: W3C DTCG 2025.10 color/dimension serialization, loading, & validation."""
+    # 1. All 9 starter style_packs/*.json emit genuine DTCG 2025.10 color & dimension objects
+    for pack_id in EXPECTED_9_THEMES:
+        raw = json.loads(
+            (CONFIG_DIR / "style_packs" / f"{pack_id}.json").read_text(encoding="utf-8")
+        )
+        for cname, ctok in raw["primitives"]["color"].items():
+            assert ctok["$type"] == "color"
+            cval = ctok["$value"]
+            assert isinstance(cval, dict), f"{pack_id}.{cname} must be DTCG 2025.10 color object"
+            assert cval["colorSpace"] == "srgb"
+            assert len(cval["components"]) == 3
+            assert cval["hex"].startswith("#")
+        rad = raw["semantic"]["radius_md"]
+        assert rad["$type"] == "dimension"
+        assert isinstance(rad["$value"], dict) and rad["$value"]["unit"] == "px"
+
+    # 2. Loader accepts DTCG color objects WITHOUT hex (components only), WITH alpha, AND legacy hex
+    base = json.loads(
+        (CONFIG_DIR / "style_packs" / "editorial_noir_gold.json").read_text(encoding="utf-8")
+    )
+    base["id"] = "dtcg_components_only"
+    base["primitives"]["color"]["noir_950"] = {
+        "$type": "color",
+        "$value": {"colorSpace": "srgb", "components": [0.0, 0.5, 1.0]},
+    }
+    base["semantic"]["border"] = {
+        "$type": "color",
+        "$value": {"colorSpace": "srgb", "components": [1.0, 0.0, 0.0], "alpha": 0.5},
+    }
+    base["semantic"]["radius_md"] = {
+        "$type": "dimension",
+        "$value": {"value": 16, "unit": "px"},
+    }
+    validated = validate_theme_pack(base)
+    assert validated["palette"]["background"] == "#0080FF"
+    assert validated["palette"]["border"] == "#FF000080"
+    assert validated["captions"]["radius_md_px"] == 16
+    assert validated["css_vars"]["--sc-radius-md"] == "16px"
+
+    # Legacy hex string + bare int remain backward-compatible
+    legacy_v2 = json.loads(json.dumps(base))
+    legacy_v2["id"] = "legacy_v2_compat"
+    legacy_v2["primitives"]["color"]["noir_950"] = {"$type": "color", "$value": "#0A0B12"}
+    legacy_v2["semantic"]["border"] = {"$type": "color", "$value": "#3D3429"}
+    legacy_v2["semantic"]["radius_md"] = {"$type": "dimension", "$value": 10}
+    legacy_validated = validate_theme_pack(legacy_v2)
+    assert legacy_validated["palette"]["background"] == "#0A0B12"
+    assert legacy_validated["captions"]["radius_md_px"] == 10
+
+    # to_dtcg_dict() canonicalizes legacy hex/int tokens to DTCG 2025.10 objects, keeping aliases
+    pack_obj = ThemePackV2(
+        id="manual_legacy_tokens",
+        name="Manual Legacy",
+        primitives={"color": {"bg": {"$type": "color", "$value": "#0A0B12"}}},
+        semantic={
+            "bg": {"$type": "color", "$value": "{primitives.color.bg}"},
+            "border": {"$type": "color", "$value": "#3D3429"},
+            "radius_md": {"$type": "dimension", "$value": 14},
+        },
+    )
+    exported = pack_obj.to_dtcg_dict()
+    assert exported["primitives"]["color"]["bg"]["$value"] == {
+        "colorSpace": "srgb",
+        "components": [0.039216, 0.043137, 0.070588],
+        "hex": "#0A0B12",
+    }
+    assert exported["semantic"]["bg"]["$value"] == "{primitives.color.bg}"
+    assert exported["semantic"]["border"]["$value"]["hex"] == "#3D3429"
+    assert exported["semantic"]["radius_md"]["$value"] == {"value": 14, "unit": "px"}
+
+    # Reject invalid DTCG color & dimension objects
+    for bad_color in (
+        {"components": [0.1, 0.2, 0.3]},  # missing colorSpace
+        {"colorSpace": "srgb", "components": [1.5, 0.0, 0.0]},  # out of range
+        {"colorSpace": "srgb", "components": [True, 0.0, 0.0]},  # bool
+        {"colorSpace": "srgb", "components": [0.0, 0.0, 0.0], "alpha": 1.2},  # bad alpha
+        {"colorSpace": "oklch", "components": [0.5, 0.1, 0.2]},  # unsupported space without hex
+    ):
+        bad_doc = json.loads(json.dumps(base))
+        bad_doc["primitives"]["color"]["noir_950"] = {"$type": "color", "$value": bad_color}
+        with pytest.raises(ValueError):
+            validate_theme_pack(bad_doc)
+
+    for bad_dim in (
+        {"value": 14, "unit": "em"},
+        {"value": "14", "unit": "px"},
+        {"value": 14.5, "unit": "px"},
+        {"value": True, "unit": "px"},
+        {"value": 14},
+    ):
+        bad_doc = json.loads(json.dumps(base))
+        bad_doc["semantic"]["radius_md"] = {"$type": "dimension", "$value": bad_dim}
+        with pytest.raises(ValueError):
+            validate_theme_pack(bad_doc)
+
+
+def test_themes_minor_regressions_merged_with_beat_dur_pacing_and_wcag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #48 Round 1 #5: merged_with, beat_dur integrality, 180s pacing cutoff, mid-gray WCAG."""
+    from persiancraft.core import themes as themes_mod
+
+    # 5a. Empty typed RenderProfileSpec() preserves inherited fields; explicit False overrides
+    inherited = RenderProfileSpec(
+        default_visual_mode="video_plate",
+        default_scene_type="photo_kenburns",
+        caption_mode="ass_rtl",
+        parity_check=True,
+        character_continuity=True,
+    )
+    kept = inherited.merged_with(RenderProfileSpec())
+    assert kept == inherited
+    toggled = inherited.merged_with(RenderProfileSpec(parity_check=False))
+    assert toggled.parity_check is False
+    assert toggled.caption_mode == "ass_rtl"
+    assert toggled.character_continuity is True
+
+    # 5b. default_beat_duration_ms checks integrality BEFORE rounding
+    base = json.loads(
+        (CONFIG_DIR / "style_packs" / "editorial_noir_gold.json").read_text(encoding="utf-8")
+    )
+    assert validate_theme_pack(dict(base, default_beat_duration_ms=1200))[
+        "default_beat_duration_ms"
+    ] == 1200
+    assert validate_theme_pack(dict(base, default_beat_duration_ms=1200.0))[
+        "default_beat_duration_ms"
+    ] == 1200
+    for bad_dur in (1200.00001, 1200.5, True, "1200"):
+        with pytest.raises(ValueError, match="default_beat_duration_ms"):
+            validate_theme_pack(dict(base, default_beat_duration_ms=bad_dur))
+
+    # 5d. Long truncated video (> 180s) MUST NOT count unobserved tail as a measured shot
+    dummy_mp4 = tmp_path / "long_clip.mp4"
+    dummy_mp4.write_bytes(b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41" + b"\x00" * 32)
+    monkeypatch.setattr(
+        themes_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout="",
+            stderr="Duration: 00:10:00.00\nlavfi.scd.time: 2.0\nlavfi.scd.time: 4.0\n",
+        ),
+    )
+    assert themes_mod._probe_scdet_pacing_ms(dummy_mp4, "/usr/bin/ffmpeg") == 2000
+
+    # Short non-truncated video (<= 180s) retains total_dur_s as final shot boundary
+    monkeypatch.setattr(
+        themes_mod.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout="",
+            stderr="Duration: 00:00:09.00\nlavfi.scd.time: 3.0\nlavfi.scd.time: 6.0\n",
+        ),
+    )
+    assert themes_mod._probe_scdet_pacing_ms(dummy_mp4, "/usr/bin/ffmpeg") == 3000
+
+    # 5e. Mid-gray (#808080, #909090) guarantees WCAG >= 7.0:1 while dark/light stay intact
+    for rgb in ((128, 128, 128), (144, 144, 144)):
+        gray_samples = [themes_mod._rgb_to_lab(*rgb)] * 64
+        pal = themes_mod._distill_palette_from_lab_samples(gray_samples)
+        assert themes_mod._wcag_contrast_ratio(pal["bg_base"], pal["text_primary"]) >= 7.0
+
+    dark_samples = [themes_mod._rgb_to_lab(15, 23, 42)] * 64
+    dark_pal = themes_mod._distill_palette_from_lab_samples(dark_samples)
+    assert dark_pal["bg_base"] == "#0F172A"
+    assert themes_mod._wcag_contrast_ratio(dark_pal["bg_base"], dark_pal["text_primary"]) >= 7.0
+
+
+def test_linter_custom_config_dir_string_false_override_and_speaker_id_r19(
+    tmp_path: Path,
+) -> None:
+    """PR #48 Round 1 #2 & #7: config_dir threading, coerced string overrides, speaker_id R19."""
+    from persiancraft.core.capsules import resolve_project_render_profile
+    from persiancraft.core.container import build_container
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.qa.adapters import DeterministicQaCritic
+
+    # 1. Custom capsule with parity_check=True under custom config_dir activates R24 everywhere
+    custom_cfg = tmp_path / "custom_cfg"
+    (custom_cfg / "genre_capsules").mkdir(parents=True)
+    (custom_cfg / "genre_capsules" / "strict_parity_cap.json").write_text(
+        json.dumps(
+            {
+                "id": "strict_parity_cap",
+                "name": "Strict Parity Capsule",
+                "description": "Custom capsule enabling R24 parity check.",
+                "default_style_pack_id": "blueprint_puppet",
+                "default_tone_id": "conversational_tehrani",
+                "default_scene_type": "kinetic_typo",
+                "recommended_scene_types": ["kinetic_typo"],
+                "render_profile": {
+                    "default_visual_mode": "vector_motion",
+                    "default_scene_type": "kinetic_typo",
+                    "parity_check": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    parity_spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="custom_cfg_r24", title="تست پیکربندی"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                visual_mode="vector_motion",
+                display_text="تیتر کوتاه",
+                tts_text="این یک جمله بسیار طولانی است که با تیتر کوتاه اختلاف تعداد کلمه دارد",
+            )
+        ],
+        extensions={"genre_capsule_id": "strict_parity_cap"},
+    )
+    assert any(
+        i.rule_id == "R24_DISPLAY_TTS_PARITY"
+        for i in ProjectLinter(config_dir=custom_cfg).lint(parity_spec).issues
+    )
+    assert any(
+        i.rule_id == "R24_DISPLAY_TTS_PARITY"
+        for i in ProjectLinter().lint(parity_spec, config_dir=custom_cfg).issues
+    )
+    cfg = Settings(
+        _env_file=None,  # type: ignore[call-arg]
+        env="test",
+        config_dir=custom_cfg,
+        data_dir=tmp_path / "data",
+        assets_dir=tmp_path / "assets",
+        backups_dir=tmp_path / "backups",
+        auth_disabled_in_tests=True,
+    )
+    container = build_container(cfg)
+    try:
+        assert any(
+            i.rule_id == "R24_DISPLAY_TTS_PARITY"
+            for i in container.linter.lint(parity_spec).issues
+        )
+    finally:
+        container.close_sync()
+    assert any(
+        i.rule_id == "R24_DISPLAY_TTS_PARITY"
+        for i in DeterministicQaCritic(cfg).evaluate(parity_spec).issues
+    )
+
+    # extensions["theme_pack"] overrides style_pack_id matching runner.py theme selection
+    theme_ext_spec = parity_spec.model_copy(update={"extensions": {"theme_pack": "cutaway"}})
+    assert any(
+        i.rule_id == "R24_DISPLAY_TTS_PARITY"
+        for i in ProjectLinter(config_dir=CONFIG_DIR).lint(theme_ext_spec).issues
+    )
+
+    # 2. extensions.render_profile string "false" coerces to False (not bool("false") == True)
+    str_false_spec = parity_spec.model_copy(
+        update={
+            "extensions": {
+                "genre_capsule_id": "strict_parity_cap",
+                "render_profile": {"parity_check": "false", "unknown_flag": "ignored"},
+            }
+        }
+    )
+    prof, explicit = resolve_project_render_profile(str_false_spec, config_dir=custom_cfg)
+    assert prof.parity_check is False
+    assert explicit == {"parity_check": False}
+    assert not any(
+        i.rule_id == "R24_DISPLAY_TTS_PARITY"
+        for i in ProjectLinter(config_dir=custom_cfg).lint(str_false_spec).issues
+    )
+
+    # 3. Non-narrator speaker_id mismatch triggers R19 even without character_continuity=True
+    speaker_only_spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="speaker_only_r19", title="تست گوینده"),
+        beats=[
+            BeatSpec(
+                id="b0",
+                index=0,
+                is_hook=True,
+                scene_type="comic_drama",
+                speaker_id="Ali",
+                display_text="سلام",
+                tts_text="سلام",
+            ),
+            BeatSpec(
+                id="b1",
+                index=1,
+                scene_type="comic_drama",
+                speaker_id="ali",
+                display_text="خداحافظ",
+                tts_text="خداحافظ",
+            ),
+        ],
+    )
+    assert any(
+        i.rule_id == "R19_CONTINUITY_BIBLE" for i in ProjectLinter().lint(speaker_only_spec).issues
+    )
+    suppressed_spec = speaker_only_spec.model_copy(
+        update={"extensions": {"render_profile": {"character_continuity": "false"}}}
+    )
+    assert not any(
+        i.rule_id == "R19_CONTINUITY_BIBLE" for i in ProjectLinter().lint(suppressed_spec).issues
+    )

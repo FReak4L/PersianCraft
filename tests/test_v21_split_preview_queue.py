@@ -1514,3 +1514,197 @@ async def test_wave5_m1_prebuilt_bundle_reuse_fails_closed_on_missing_digest_or_
         assert len(runner_calls) == 1
     finally:
         await container.aclose()
+
+
+async def test_pr48_fix_b_preview_queue_cwe61_large_bundle_digest_and_cancel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding #6: CWE-61 default target, oversized fallback only, full digest, lock hold."""
+    import threading
+
+    from persiancraft.core.domain import OverlayLayerSpec, OverlayLayerType
+    from persiancraft.pipeline import preview_queue as pq_mod
+
+    container = build_container(_make_settings(tmp_path, split_render_worker=True))
+    try:
+        spec = _seed_project(container, "proj_pr48_pq")
+        base_digest = pq_mod.compute_project_revision_digest(spec)
+
+        # 1. Minor 1200-1202: EVERY render-affecting composition edit MUST change digest
+        variants = []
+        m_props = spec.model_copy(deep=True)
+        m_props.beats[0].scene_props["headline"] = "تیتر جدید"
+        variants.append(("scene_props", m_props))
+
+        m_ov = spec.model_copy(deep=True)
+        m_ov.custom_overlays.append(
+            OverlayLayerSpec(
+                id="badge_new",
+                layer_type=OverlayLayerType.SPONSOR_BANNER,
+                props={"text": "حامی"},
+            )
+        )
+        variants.append(("custom_overlays", m_ov))
+
+        for ext_k, ext_v in (
+            ("render_profile", {"caption_mode": "ass_rtl"}),
+            ("theme_pack", "editorial_dark"),
+            ("theme_id", "midnight_blue"),
+            ("capsule_id", "cap_01"),
+        ):
+            m_ext = spec.model_copy(deep=True)
+            m_ext.extensions[ext_k] = ext_v
+            variants.append((ext_k, m_ext))
+
+        m_ar = spec.model_copy(deep=True)
+        m_ar.project_meta.aspect_ratio = "16:9"
+        variants.append(("aspect_ratio", m_ar))
+
+        for label, mutated in variants:
+            assert pq_mod.compute_project_revision_digest(mutated) != base_digest, label
+
+        queue_dir = container.settings.resolved_data_dir() / "preview_queue"
+        worker = PreviewQueueWorker(container, queue_dir=queue_dir)
+        bundles_dir = container.settings.resolved_data_dir() / "previews" / "pr48_b"
+        bundles_dir.mkdir(parents=True, exist_ok=True)
+
+        # 2. Security Major CWE-61 (Line 1265): output_path=None MUST validate derived symlink
+        outside_file = tmp_path / "outside_secret.txt"
+        outside_file.write_text("KEEP_ME", encoding="utf-8")
+        sym_preview = bundles_dir / "preview.jpg"
+        sym_preview.symlink_to(outside_file)
+        valid_bundle = bundles_dir / "preview_bundle.json"
+        valid_bundle.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_pr48_pq",
+                    "project_spec_digest": base_digest,
+                    "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
+                }
+            ),
+            encoding="utf-8",
+        )
+        render_called = False
+
+        def _forbid_render(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            nonlocal render_called
+            render_called = True
+            return {"images": []}
+
+        render_plugin = container.registry.resolve(PluginKind.RENDER)
+        monkeypatch.setattr(render_plugin, "execute_preview_frames", _forbid_render)
+
+        req_sym = {
+            "schema_version": 1,
+            "job_id": "pq_pr48_cwe61_01",
+            "kind": "frame",
+            "project_id": "proj_pr48_pq",
+            "bundle_path": str(valid_bundle),
+            "output_path": None,
+            "params": {
+                "preview_frames": [0],
+                "contact_sheet": None,
+                "frame_format": "jpeg",
+                "jpeg_quality": 85,
+                "aspect_ratio": "9:16",
+                "timeout_seconds": 10.0,
+            },
+        }
+        (queue_dir / "requests" / "pq_pr48_cwe61_01.json").write_text(
+            json.dumps(req_sym), encoding="utf-8"
+        )
+        assert await worker.process_once() is True
+        assert render_called is False
+        resp_sym = json.loads(
+            (queue_dir / "responses" / "pq_pr48_cwe61_01.json").read_text(encoding="utf-8")
+        )
+        assert resp_sym["ok"] is False
+        assert resp_sym["error"]["code"] == "symlink_not_allowed"
+        assert outside_file.read_text(encoding="utf-8") == "KEEP_ME"
+        sym_preview.unlink()
+
+        # 3. Minor 1193-1194: queue_payload_too_large falls back to runner; bad JSON fails
+        runner_fallback_calls: list[str] = []
+
+        async def _spy_fallback(project_id: str, **_kw: Any) -> dict[str, Any]:
+            runner_fallback_calls.append(project_id)
+            return {"ok": True, "images": [str(bundles_dir / "fallback.jpg")]}
+
+        monkeypatch.setattr(worker._runner, "generate_preview_frames", _spy_fallback)
+
+        big_bundle = bundles_dir / "oversized_bundle.json"
+        big_bundle.write_text(
+            "{" + " " * (pq_mod.MAX_QUEUE_PAYLOAD_BYTES + 128) + "}",
+            encoding="utf-8",
+        )
+        req_big = {**req_sym, "job_id": "pq_pr48_big_0001", "bundle_path": str(big_bundle)}
+        (queue_dir / "requests" / "pq_pr48_big_0001.json").write_text(
+            json.dumps(req_big), encoding="utf-8"
+        )
+        assert await worker.process_once() is True
+        assert runner_fallback_calls == ["proj_pr48_pq"]
+
+        bad_json_bundle = bundles_dir / "corrupt_bundle.json"
+        bad_json_bundle.write_text("{not-json", encoding="utf-8")
+        runner_fallback_calls.clear()
+        req_bad = {**req_sym, "job_id": "pq_pr48_bad_0001", "bundle_path": str(bad_json_bundle)}
+        (queue_dir / "requests" / "pq_pr48_bad_0001.json").write_text(
+            json.dumps(req_bad), encoding="utf-8"
+        )
+        assert await worker.process_once() is True
+        assert runner_fallback_calls == []
+        resp_bad = json.loads(
+            (queue_dir / "responses" / "pq_pr48_bad_0001.json").read_text(encoding="utf-8")
+        )
+        assert resp_bad["ok"] is False
+        assert resp_bad["error"]["code"] == "invalid_queue_json"
+
+        # 4. Minor 1271: Cancelling _execute_prebuilt_bundle holds governor lock until settled
+        entered = threading.Event()
+        release = threading.Event()
+        settled = threading.Event()
+
+        def _blocking_preview(*_a: Any, **_kw: Any) -> dict[str, Any]:
+            entered.set()
+            release.wait(timeout=5.0)
+            settled.set()
+            return {"images": [str(bundles_dir / "preview.jpg")]}
+
+        monkeypatch.setattr(render_plugin, "execute_preview_frames", _blocking_preview)
+        prebuilt_task = asyncio.create_task(
+            worker._execute_prebuilt_bundle(
+                "proj_pr48_pq",
+                {
+                    "project_id": "proj_pr48_pq",
+                    "canvas": {"width": 1080, "height": 1920, "fps": 60, "aspect_ratio": "9:16"},
+                },
+                bundle_path=valid_bundle,
+                preview_frames=[0],
+                contact_sheet=None,
+                aspect_ratio="9:16",
+                output_path=None,
+                frame_format="jpeg",
+                jpeg_quality=85,
+                timeout_seconds=10.0,
+            )
+        )
+        for _ in range(100):
+            if entered.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered.is_set()
+        assert container.governor._heavy_semaphore.locked()
+        prebuilt_task.cancel()
+        await asyncio.sleep(0.05)
+        assert not prebuilt_task.done()
+        assert not settled.is_set()
+        assert container.governor._heavy_semaphore.locked()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await prebuilt_task
+        assert settled.is_set()
+        assert not container.governor._heavy_semaphore.locked()
+    finally:
+        await container.aclose()
+

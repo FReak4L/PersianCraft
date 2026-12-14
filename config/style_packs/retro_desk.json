@@ -6,31 +6,180 @@
   "family": "analog_documentary",
   "primitives": {
     "color": {
-      "umber_950": { "$value": "#120C08", "$type": "color" },
-      "umber_900": { "$value": "#1A1410", "$type": "color" },
-      "umber_800": { "$value": "#2A2018", "$type": "color" },
-      "umber_700": { "$value": "#382E26", "$type": "color" },
-      "umber_600": { "$value": "#443A32", "$type": "color" },
-      "amber_500": { "$value": "#F59E0B", "$type": "color" },
-      "emerald_500": { "$value": "#10B981", "$type": "color" },
-      "cream_100": { "$value": "#FEF3C7", "$type": "color" },
-      "sand_300": { "$value": "#D6C5B3", "$type": "color" },
-      "ink_950": { "$value": "#090D16", "$type": "color" }
+      "umber_950": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.070588,
+            0.047059,
+            0.031373
+          ],
+          "hex": "#120C08"
+        },
+        "$type": "color"
+      },
+      "umber_900": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.101961,
+            0.078431,
+            0.062745
+          ],
+          "hex": "#1A1410"
+        },
+        "$type": "color"
+      },
+      "umber_800": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.164706,
+            0.12549,
+            0.094118
+          ],
+          "hex": "#2A2018"
+        },
+        "$type": "color"
+      },
+      "umber_700": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.219608,
+            0.180392,
+            0.14902
+          ],
+          "hex": "#382E26"
+        },
+        "$type": "color"
+      },
+      "umber_600": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.266667,
+            0.227451,
+            0.196078
+          ],
+          "hex": "#443A32"
+        },
+        "$type": "color"
+      },
+      "amber_500": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.960784,
+            0.619608,
+            0.043137
+          ],
+          "hex": "#F59E0B"
+        },
+        "$type": "color"
+      },
+      "emerald_500": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.062745,
+            0.72549,
+            0.505882
+          ],
+          "hex": "#10B981"
+        },
+        "$type": "color"
+      },
+      "cream_100": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.996078,
+            0.952941,
+            0.780392
+          ],
+          "hex": "#FEF3C7"
+        },
+        "$type": "color"
+      },
+      "sand_300": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.839216,
+            0.772549,
+            0.701961
+          ],
+          "hex": "#D6C5B3"
+        },
+        "$type": "color"
+      },
+      "ink_950": {
+        "$value": {
+          "colorSpace": "srgb",
+          "components": [
+            0.035294,
+            0.05098,
+            0.086275
+          ],
+          "hex": "#090D16"
+        },
+        "$type": "color"
+      }
     }
   },
   "semantic": {
-    "bg": { "$value": "{primitives.color.umber_900}", "$type": "color" },
-    "bg_end": { "$value": "{primitives.color.umber_950}", "$type": "color" },
-    "surface": { "$value": "{primitives.color.umber_800}", "$type": "color" },
-    "elevated": { "$value": "{primitives.color.umber_700}", "$type": "color" },
-    "primary": { "$value": "{primitives.color.amber_500}", "$type": "color" },
-    "accent": { "$value": "{primitives.color.emerald_500}", "$type": "color" },
-    "text_primary": { "$value": "{primitives.color.cream_100}", "$type": "color" },
-    "text_muted": { "$value": "{primitives.color.sand_300}", "$type": "color" },
-    "active_word": { "$value": "{primitives.color.amber_500}", "$type": "color" },
-    "active_ink": { "$value": "{primitives.color.ink_950}", "$type": "color" },
-    "border": { "$value": "{primitives.color.umber_600}", "$type": "color" },
-    "radius_md": { "$value": 14, "$type": "dimension" }
+    "bg": {
+      "$value": "{primitives.color.umber_900}",
+      "$type": "color"
+    },
+    "bg_end": {
+      "$value": "{primitives.color.umber_950}",
+      "$type": "color"
+    },
+    "surface": {
+      "$value": "{primitives.color.umber_800}",
+      "$type": "color"
+    },
+    "elevated": {
+      "$value": "{primitives.color.umber_700}",
+      "$type": "color"
+    },
+    "primary": {
+      "$value": "{primitives.color.amber_500}",
+      "$type": "color"
+    },
+    "accent": {
+      "$value": "{primitives.color.emerald_500}",
+      "$type": "color"
+    },
+    "text_primary": {
+      "$value": "{primitives.color.cream_100}",
+      "$type": "color"
+    },
+    "text_muted": {
+      "$value": "{primitives.color.sand_300}",
+      "$type": "color"
+    },
+    "active_word": {
+      "$value": "{primitives.color.amber_500}",
+      "$type": "color"
+    },
+    "active_ink": {
+      "$value": "{primitives.color.ink_950}",
+      "$type": "color"
+    },
+    "border": {
+      "$value": "{primitives.color.umber_600}",
+      "$type": "color"
+    },
+    "radius_md": {
+      "$value": {
+        "value": 14,
+        "unit": "px"
+      },
+      "$type": "dimension"
+    }
   },
   "canvas_effects": {
     "grain_opacity": 0.18,
@@ -44,7 +193,12 @@
     "spring_stiffness": 220,
     "spring_damping": 24,
     "duration_ms": 360,
-    "camera_presets": ["static", "slow_push_105", "desk_pan_lr", "focus_rack"]
+    "camera_presets": [
+      "static",
+      "slow_push_105",
+      "desk_pan_lr",
+      "focus_rack"
+    ]
   },
   "captions": {
     "font_headline": "Lalezar, Vazirmatn, sans-serif",
@@ -58,6 +212,8 @@
     "caption_mode": "dom_rtl",
     "parity_check": false,
     "character_continuity": false,
-    "default_overlay_ids": ["system_rtl_captions"]
+    "default_overlay_ids": [
+      "system_rtl_captions"
+    ]
   }
 }

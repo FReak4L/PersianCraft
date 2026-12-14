@@ -521,7 +521,10 @@ def test_bottom_gradient_scrim_png_caching_and_overlay_wiring(tmp_path: Path) ->
     assert "overlay=0:H-h:format=auto:eof_action=repeat" in fc
     assert "geq" not in fc
     assert str(scrim1) in args_scrim
+    plate_i = args_scrim.index(str(plate))
     scrim_i = args_scrim.index(str(scrim1))
+    assert plate_i < scrim_i
+    scrim_input_tokens = args_scrim[plate_i + 1 : scrim_i]
     assert args_scrim[scrim_i - 5 : scrim_i] == [
         "-f",
         "image2",
@@ -530,7 +533,7 @@ def test_bottom_gradient_scrim_png_caching_and_overlay_wiring(tmp_path: Path) ->
         "-i",
     ]
     assert "-loop" not in args_scrim
-    assert "-t" not in args_scrim[scrim_i - 10 : scrim_i]
+    assert "-t" not in scrim_input_tokens
 
     hud_png = tmp_path / "hud.png"
     args_hud = build_video_plate_ffmpeg_args(
@@ -541,7 +544,10 @@ def test_bottom_gradient_scrim_png_caching_and_overlay_wiring(tmp_path: Path) ->
         fps=30,
         hud_overlays=[{"path": hud_png, "start_ms": 0, "end_ms": 1000}],
     )
+    plate_hud_i = args_hud.index(str(plate))
     hud_i = args_hud.index(str(hud_png))
+    assert plate_hud_i < hud_i
+    hud_input_tokens = args_hud[plate_hud_i + 1 : hud_i]
     assert args_hud[hud_i - 5 : hud_i] == [
         "-f",
         "image2",
@@ -550,7 +556,7 @@ def test_bottom_gradient_scrim_png_caching_and_overlay_wiring(tmp_path: Path) ->
         "-i",
     ]
     assert "-loop" not in args_hud
-    assert "-t" not in args_hud[hud_i - 10 : hud_i]
+    assert "-t" not in hud_input_tokens
     fc_hud = args_hud[args_hud.index("-filter_complex") + 1]
     assert "overlay=0:0:format=auto:eof_action=repeat:enable='between(t,0.000,1.000)'" in fc_hud
 
@@ -2497,6 +2503,429 @@ def test_wave5_m3_m8_ass_pill_extraction_asset_ref_and_contact_sheet_cdp_transpa
     assert len(captured_ass_texts) == 1
     assert "Callout" in captured_ass_texts[0] and "عنوان کال‌اوت" in captured_ass_texts[0]
     assert "DisclosurePill" in captured_ass_texts[0] and "آگهی رسمی" in captured_ass_texts[0]
+
+
+def test_pr48_fix_b_universal_cli_and_plate_preview_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Findings #1 & #3: universal _main_cli, end_ms=None, frames+sheet, HTML HUD, 24fps seek."""
+    from persiancraft.core.settings import Settings
+    from persiancraft.providers.render import cdp_ffmpeg
+
+    assets = tmp_path / "assets"
+    (assets / "plates").mkdir(parents=True)
+    (assets / "hud").mkdir(parents=True)
+    plate_img = assets / "plates" / "bg.png"
+    hud_img = assets / "hud" / "badge.png"
+    _png_1x1 = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+        b"\x00\x02\x00\x01\xe5'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    plate_img.write_bytes(_png_1x1)
+    hud_img.write_bytes(_png_1x1)
+
+    # 1. Finding #1: _main_cli routes pure video_plate vs non-plate CDP cleanly
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    def _stub_plate_render(
+        self: Any, bundle: dict[str, Any], out: Path, **kw: Any
+    ) -> dict[str, Any]:
+        calls.append(("plate_render", {"out": out, **kw}))
+        return {"output_mp4": str(out), "mode": "plate"}
+
+    def _stub_cdp_render(
+        self: Any, bundle: dict[str, Any], out: Path, **kw: Any
+    ) -> dict[str, Any]:
+        calls.append(("cdp_render", {"out": out, **kw}))
+        return {"output_mp4": str(out), "mode": "cdp"}
+
+    def _stub_plate_sheet(
+        self: Any, bundle: dict[str, Any], out: Path, **kw: Any
+    ) -> dict[str, Any]:
+        calls.append(("plate_sheet", {"out": out, **kw}))
+        return {"output_path": str(out), "mode": "plate_sheet"}
+
+    def _stub_cdp_preview(
+        self: Any, bundle: dict[str, Any], out: Path, **kw: Any
+    ) -> dict[str, Any]:
+        calls.append(("cdp_preview", {"out": out, **kw}))
+        return {"output_path": str(out), "mode": "cdp_preview"}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cdp_ffmpeg.Chrome158CdpFfmpegBackend, "execute_video_plate_render", _stub_plate_render
+        )
+        mp.setattr(cdp_ffmpeg.Chrome158CdpFfmpegBackend, "execute_render_bundle", _stub_cdp_render)
+        mp.setattr(
+            cdp_ffmpeg.Chrome158CdpFfmpegBackend,
+            "execute_video_plate_contact_sheet",
+            _stub_plate_sheet,
+        )
+        mp.setattr(
+            cdp_ffmpeg.Chrome158CdpFfmpegBackend, "execute_preview_frames", _stub_cdp_preview
+        )
+
+        audio_file = tmp_path / "voice.m4a"
+        audio_file.write_bytes(b"fake-m4a")
+        vp_bundle_file = tmp_path / "vp_bundle.json"
+        vp_bundle_file.write_text(
+            json.dumps(
+                {
+                    "render_backend": "video_plate",
+                    "beats": [{"id": "b1", "visual_mode": "video_plate"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+        cdp_bundle_file = tmp_path / "cdp_bundle.json"
+        cdp_bundle_file.write_text(
+            json.dumps(
+                {
+                    "render_backend": "cdp_pipe",
+                    "beats": [{"id": "b1", "visual_mode": "vector_motion"}],
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        assert (
+            cdp_ffmpeg._main_cli(
+                [
+                    "--bundle",
+                    str(vp_bundle_file),
+                    "--output",
+                    str(tmp_path / "vp.mp4"),
+                    "--assets-root",
+                    str(assets),
+                ]
+            )
+            == 0
+        )
+        assert (
+            cdp_ffmpeg._main_cli(
+                [
+                    "--bundle",
+                    str(cdp_bundle_file),
+                    "--output",
+                    str(tmp_path / "cdp.mp4"),
+                    "--audio",
+                    str(audio_file),
+                    "--assets-root",
+                    str(assets),
+                    "--profile",
+                    "4gb_safe",
+                    "--preset",
+                    "veryfast",
+                    "--audio-copy-verified",
+                    "--timeout-seconds",
+                    "120",
+                ]
+            )
+            == 0
+        )
+        assert (
+            cdp_ffmpeg._main_cli(
+                [
+                    "--bundle",
+                    str(vp_bundle_file),
+                    "--output",
+                    str(tmp_path / "vp_sheet.jpg"),
+                    "--contact-sheet",
+                    "2x1",
+                    "--assets-root",
+                    str(assets),
+                ]
+            )
+            == 0
+        )
+        assert (
+            cdp_ffmpeg._main_cli(
+                [
+                    "--bundle",
+                    str(cdp_bundle_file),
+                    "--output",
+                    str(tmp_path / "cdp_sheet.jpg"),
+                    "--contact-sheet",
+                    "2x1",
+                    "--assets-root",
+                    str(assets),
+                    "--timeout-seconds",
+                    "45",
+                ]
+            )
+            == 0
+        )
+
+    assert [c[0] for c in calls] == ["plate_render", "cdp_render", "plate_sheet", "cdp_preview"]
+    assert calls[1][1]["out"] == tmp_path / "cdp.mp4"
+    assert calls[1][1]["audio_path"] == audio_file.resolve()
+    assert calls[1][1]["profile"] == "4gb_safe"
+    assert calls[1][1]["preset"] == "veryfast"
+    assert calls[1][1]["audio_stream_copy"] is True
+    assert calls[1][1]["timeout_seconds"] == 120.0
+    assert calls[3][1]["contact_sheet"] == "2x1"
+    assert calls[3][1]["timeout_seconds"] == 45.0
+
+    # 2. Finding #3 (Line 1010): asset_ref overlay with end_ms=None defaults to total_dur_ms
+    beats_basic = [
+        {
+            "id": "b1",
+            "start_ms": 0,
+            "end_ms": 2500,
+            "visual_mode": "video_plate",
+            "scene_props": {"video_plate_url": "plates/bg.png"},
+        }
+    ]
+    _segs, ovs, _hm = cdp_ffmpeg.validate_video_plate_beats(
+        beats_basic,
+        assets_root=assets,
+        composition_layers=[
+            {
+                "id": "open_wm",
+                "layer_type": "watermark",
+                "asset_ref": "hud/badge.png",
+                "time_window": {"start_ms": 0, "end_ms": None},
+            },
+            {
+                "id": "bounded_wm",
+                "layer_type": "watermark",
+                "asset_ref": "hud/badge.png",
+                "time_window": {"start_ms": 200, "end_ms": 900},
+            },
+        ],
+    )
+    assert len(ovs) == 2
+    assert ovs[0]["start_ms"] == 0 and ovs[0]["end_ms"] == 2500 and ovs[0]["layer_id"] == "open_wm"
+    assert (
+        ovs[1]["start_ms"] == 200 and ovs[1]["end_ms"] == 900 and ovs[1]["layer_id"] == "bounded_wm"
+    )
+
+    # 3. Finding #3 (Line 2378): plate bundle requesting BOTH preview_frames AND contact_sheet
+    backend = cdp_ffmpeg.Chrome158CdpFfmpegBackend(
+        Settings(env="test", data_dir=tmp_path / "data", assets_dir=assets)
+    )
+    plate_bundle = {
+        "render_backend": "video_plate",
+        "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2000},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 2000,
+                "visual_mode": "video_plate",
+                "scene_props": {"video_plate_url": "plates/bg.png", "hud_mode": "ass_only"},
+            }
+        ],
+    }
+    cdp_invocations: list[list[str]] = []
+    sheet_timeouts: list[float | None] = []
+    fake_cdp_script = tmp_path / "fake_cdp_pipe.mjs"
+    fake_cdp_script.write_text("// stub", encoding="utf-8")
+
+    def _fake_cdp_sub(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cdp_invocations.append(list(cmd))
+        out_p = Path(cmd[cmd.index("--output") + 1])
+        out_p.write_bytes(b"\xff\xd8\xff\xe0frame")
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"output_path": str(out_p)}), stderr=""
+        )
+
+    def _fake_plate_sheet(
+        _bundle: dict[str, Any], out_p: Path, **kw: Any
+    ) -> dict[str, Any]:
+        sheet_timeouts.append(kw.get("timeout_seconds"))
+        Path(out_p).write_bytes(b"\xff\xd8\xff\xe0sheet")
+        return {
+            "output_path": str(Path(out_p).resolve()),
+            "timestamps_ms": [500, 1500],
+            "bytes": 10,
+            "elapsed_ms": 5,
+        }
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_ffmpeg.shutil, "which", lambda n: f"/usr/bin/{n}")
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda *_a, **_kw: Path("/usr/bin/chrome"))
+        mp.setattr(backend, "_resolve_cdp_pipe_script", lambda: fake_cdp_script)
+        mp.setattr(cdp_ffmpeg, "_run_cdp_subprocess", _fake_cdp_sub)
+        mp.setattr(backend, "execute_video_plate_contact_sheet", _fake_plate_sheet)
+        both_out = tmp_path / "combined_sheet.jpg"
+        both_res = backend.execute_preview_frames(
+            plate_bundle,
+            both_out,
+            preview_frames=[250],
+            contact_sheet="2x1",
+            assets_root=assets,
+            timeout_seconds=10.0,
+        )
+    assert len(cdp_invocations) == 1
+    assert "--preview-frames" in cdp_invocations[0]
+    assert "--contact-sheet" not in cdp_invocations[0]
+    assert len(sheet_timeouts) == 1 and sheet_timeouts[0] is not None
+    assert 0.0 < float(sheet_timeouts[0]) <= 10.0
+    assert both_res["preview_frames"] == [250]
+    assert both_res["contact_sheet"] == "2x1"
+    assert both_res["contact_sheet_timestamps_ms"] == [500, 1500]
+    assert len(both_res["images"]) == 2
+    assert str(both_out.resolve()) in both_res["images"]
+
+    # 4. Finding #3 (Line 3056): required custom_html overlay NOT silently omitted in contact sheet
+    html_bundle = {
+        "render_backend": "video_plate",
+        "canvas": {"width": 360, "height": 640, "fps": 30, "total_duration_ms": 2000},
+        "beats": [
+            {
+                "id": "b1",
+                "start_ms": 0,
+                "end_ms": 2000,
+                "visual_mode": "video_plate",
+                "scene_props": {"video_plate_url": "plates/bg.png"},
+            }
+        ],
+        "composition_graph": {
+            "width": 360,
+            "height": 640,
+            "fps": 30,
+            "layers": [
+                {
+                    "id": "req_html",
+                    "layer_type": "custom_html",
+                    "enabled": True,
+                    "required": True,
+                    "html": "<div>HUD</div>",
+                }
+            ],
+        },
+    }
+    # 4a. Missing Node/cdp_pipe.mjs raises explicit video_plate_unsupported_preview
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            cdp_ffmpeg.shutil,
+            "which",
+            lambda n: "/usr/bin/ffmpeg" if n == "ffmpeg" else None,
+        )
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda *_a, **_kw: Path("/usr/bin/chrome"))
+        with pytest.raises(cdp_ffmpeg.VideoPlateRenderError) as err_unsup:
+            backend.execute_video_plate_contact_sheet(
+                html_bundle,
+                tmp_path / "unsup_html.jpg",
+                contact_sheet="2x1",
+                assets_root=assets,
+            )
+    assert err_unsup.value.code == "video_plate_unsupported_preview"
+
+    # 4b. Browser available -> renders transparent PNG HUDs & overlays them onto contact sheet
+    cdp_hud_cmds: list[list[str]] = []
+    ff_hud_cmds: list[list[str]] = []
+
+    def _fake_cdp_hud(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cdp_hud_cmds.append(list(cmd))
+        out_base = Path(cmd[cmd.index("--output") + 1])
+        ts_list = [int(t) for t in cmd[cmd.index("--preview-frames") + 1].split(",")]
+        written: list[str] = []
+        for ts in ts_list:
+            p = (
+                out_base
+                if len(ts_list) == 1
+                else out_base.with_name(f"{out_base.stem}_f{str(ts).zfill(4)}ms.png")
+            )
+            p.write_bytes(_png_1x1)
+            written.append(str(p))
+        return subprocess.CompletedProcess(
+            cmd, 0, stdout=json.dumps({"output_paths": written}), stderr=""
+        )
+
+    def _fake_ff_hud(cmd: list[str], **_kw: Any) -> tuple[int, str, str]:
+        ff_hud_cmds.append(list(cmd))
+        Path(cmd[-1]).write_bytes(b"\xff\xd8\xff\xe0sheet")
+        return 0, "", ""
+
+    with monkeypatch.context() as mp:
+        mp.setattr(cdp_ffmpeg.shutil, "which", lambda n: f"/usr/bin/{n}")
+        mp.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda *_a, **_kw: Path("/usr/bin/chrome"))
+        mp.setattr(backend, "_resolve_cdp_pipe_script", lambda: fake_cdp_script)
+        mp.setattr(cdp_ffmpeg, "_run_cdp_subprocess", _fake_cdp_hud)
+        mp.setattr(cdp_ffmpeg, "_run_ffmpeg_subprocess", _fake_ff_hud)
+        res_html = backend.execute_video_plate_contact_sheet(
+            html_bundle,
+            tmp_path / "ok_html_sheet.jpg",
+            contact_sheet="2x1",
+            assets_root=assets,
+        )
+    assert res_html["hud_mode"] == "cdp_transparent"
+    assert len(cdp_hud_cmds) == 1
+    assert "--transparent" in cdp_hud_cmds[0]
+    assert "--preview-frames" in cdp_hud_cmds[0]
+    assert len(ff_hud_cmds) == 1
+    assert any("cdp_hud_tile" in tok for tok in ff_hud_cmds[0])
+
+    # 5. Finding #3 (Lines 3000-3001): 24fps 1.0s clip frozen in 60fps beat never overshoots 958ms
+    if FFMPEG_BIN is not None and FFPROBE_BIN is not None:
+        clip_24 = assets / "plates" / "clip_24fps_1s.mp4"
+        subprocess.run(  # noqa: S603
+            [
+                FFMPEG_BIN,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=#0284c7:s=360x640:r=24:d=1.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                str(clip_24),
+            ],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
+        freeze_24_bundle = {
+            "render_backend": "video_plate",
+            "canvas": {"width": 360, "height": 640, "fps": 60, "total_duration_ms": 4000},
+            "beats": [
+                {
+                    "id": "b1",
+                    "start_ms": 0,
+                    "end_ms": 4000,
+                    "visual_mode": "video_plate",
+                    "scene_props": {
+                        "video_plate_url": "plates/clip_24fps_1s.mp4",
+                        "plate_loop": False,
+                        "hud_mode": "ass_only",
+                    },
+                }
+            ],
+        }
+        seen_cmds: list[list[str]] = []
+        real_run_ff = cdp_ffmpeg._run_ffmpeg_subprocess
+
+        def _spy_ff_24(cmd: list[str], **kw: Any) -> tuple[int, str, str]:
+            seen_cmds.append(list(cmd))
+            return real_run_ff(cmd, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(cdp_ffmpeg, "_run_ffmpeg_subprocess", _spy_ff_24)
+            sheet_24 = tmp_path / "sheet_24fps.jpg"
+            res_24 = backend.execute_video_plate_contact_sheet(
+                freeze_24_bundle,
+                sheet_24,
+                contact_sheet="4x1",
+                assets_root=assets,
+            )
+        assert sheet_24.is_file() and sheet_24.stat().st_size > 1000
+        assert res_24["timestamps_ms"][-1] > 1000
+        ss_vals = [
+            float(seen_cmds[0][i + 1])
+            for i, tok in enumerate(seen_cmds[0])
+            if tok == "-ss"
+        ]
+        # 24fps last frame is ~0.958s; clamped local -ss MUST stay strictly < 0.958s (~0.938s)
+        assert all(0.0 <= s < 0.955 for s in ss_vals), ss_vals
+
 
 
 

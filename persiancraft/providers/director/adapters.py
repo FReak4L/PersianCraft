@@ -891,6 +891,20 @@ class MarkdownVideoDirector:
             if isinstance(raw_theme_rp, Mapping):
                 theme_render_profile = RenderProfileSpec.model_validate(raw_theme_rp)
 
+        vg_shot_ids_set: set[str] = set()
+        raw_vg_manifest = extensions.get("shot_manifest")
+        if raw_vg_manifest is None:
+            raw_vg_manifest = extensions.get("video_gen_manifest")
+        if isinstance(raw_vg_manifest, Mapping):
+            raw_shots = raw_vg_manifest.get("shots")
+            if isinstance(raw_shots, list):
+                for s_item in raw_shots:
+                    if isinstance(s_item, Mapping) and s_item.get("id"):
+                        trimmed_sid = str(s_item["id"]).strip()
+                        if trimmed_sid:
+                            vg_shot_ids_set.add(trimmed_sid)
+        vg_shot_ids = frozenset(vg_shot_ids_set)
+
         beats: list[BeatSpec] = []
         seen_ids: set[str] = set()
         for idx, raw_beat in enumerate(raw_beats):
@@ -899,6 +913,7 @@ class MarkdownVideoDirector:
                 idx=idx,
                 capsule=capsule,
                 theme_render_profile=theme_render_profile,
+                vg_shot_ids=vg_shot_ids,
             )
             if beat.id in seen_ids:
                 raise ValueError(f"Duplicate beat IDs are not allowed: {beat.id!r}")
@@ -1227,6 +1242,7 @@ class MarkdownVideoDirector:
         idx: int,
         capsule: GenreCapsuleV1 | None,
         theme_render_profile: RenderProfileSpec | None = None,
+        vg_shot_ids: frozenset[str] = frozenset(),
     ) -> BeatSpec:
         beat_id = str(raw_beat["id"])
         fields: dict[str, str] = raw_beat["fields"]
@@ -1262,13 +1278,24 @@ class MarkdownVideoDirector:
                 fields["scene_props"], f"beat[{beat_id}].scene_props"
             )
 
+        parsed_asset_refs: list[str] | None = None
+        if "asset_refs" in fields and fields["asset_refs"].strip():
+            parsed_asset_refs = _parse_json_str_list(
+                fields["asset_refs"], f"beat[{beat_id}].asset_refs"
+            )
+
         scene_type_raw = fields.get("scene_type")
         if scene_type_raw is not None and scene_type_raw.strip():
             scene_type = _parse_text_field(scene_type_raw)
         elif capsule is not None:
+            rp_default_scene = (
+                capsule.render_profile.default_scene_type
+                if "default_scene_type" in capsule.render_profile.model_fields_set
+                else None
+            )
             scene_type = capsule.render_profile.resolve_scene_for_props(
                 parsed_scene_props,
-                fallback=capsule.default_scene_type,
+                fallback=rp_default_scene or capsule.default_scene_type,
             )
         elif theme_render_profile is not None:
             scene_type = theme_render_profile.resolve_scene_for_props(
@@ -1288,15 +1315,36 @@ class MarkdownVideoDirector:
         )
 
         visual_mode_raw = fields.get("visual_mode")
-        visual_mode = (
-            _parse_text_field(visual_mode_raw)
-            if visual_mode_raw is not None and visual_mode_raw.strip()
-            else (
-                capsule.render_profile.default_visual_mode
-                if capsule is not None
-                else "vector_motion"
+        if visual_mode_raw is not None and visual_mode_raw.strip():
+            visual_mode = _parse_text_field(visual_mode_raw)
+        else:
+            if capsule is not None:
+                implicit_mode = capsule.render_profile.default_visual_mode
+            elif theme_render_profile is not None:
+                implicit_mode = theme_render_profile.default_visual_mode
+            else:
+                implicit_mode = "vector_motion"
+
+            has_explicit_plate_url = (
+                isinstance(parsed_scene_props, Mapping)
+                and isinstance(parsed_scene_props.get("video_plate_url"), str)
+                and bool(parsed_scene_props["video_plate_url"].strip())
             )
-        )
+            has_plate_source = (
+                has_explicit_plate_url
+                or (
+                    bool(parsed_asset_refs)
+                    and isinstance(parsed_asset_refs[0], str)
+                    and bool(parsed_asset_refs[0].strip())
+                )
+                or (beat_id in vg_shot_ids)
+            )
+            if implicit_mode == "video_plate":
+                visual_mode = "video_plate" if has_plate_source else "vector_motion"
+            elif has_explicit_plate_url:
+                visual_mode = "video_plate"
+            else:
+                visual_mode = implicit_mode
 
         transition_in_raw = fields.get("transition_in")
         transition_in = (
@@ -1344,10 +1392,8 @@ class MarkdownVideoDirector:
             beat_data["puppet_state"] = _parse_json_dict(
                 fields["puppet_state"], f"beat[{beat_id}].puppet_state"
             )
-        if "asset_refs" in fields and fields["asset_refs"].strip():
-            beat_data["asset_refs"] = _parse_json_str_list(
-                fields["asset_refs"], f"beat[{beat_id}].asset_refs"
-            )
+        if parsed_asset_refs is not None:
+            beat_data["asset_refs"] = parsed_asset_refs
         if "tasl_attributions" in fields and fields["tasl_attributions"].strip():
             raw_tasl = _parse_json_dict_list(
                 fields["tasl_attributions"], f"beat[{beat_id}].tasl_attributions"

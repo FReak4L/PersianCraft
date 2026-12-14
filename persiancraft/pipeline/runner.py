@@ -458,15 +458,27 @@ def _build_timed_render_beats(
         cursor = end_ms
 
         beat_dict = beat.model_dump()
-        raw_scene_type = (
-            beat_dict.get("scene_type")
-            or getattr(beat, "scene_type", None)
-            or (
-                beat.puppet_state.get("scene_type")
-                if isinstance(beat.puppet_state, dict)
-                else None
+        if hasattr(beat, "model_fields_set"):
+            if "scene_type" in beat.model_fields_set:
+                raw_scene_type: Any = beat_dict.get("scene_type") or getattr(
+                    beat, "scene_type", None
+                )
+            else:
+                raw_scene_type = (
+                    beat.puppet_state.get("scene_type")
+                    if isinstance(beat.puppet_state, dict)
+                    else None
+                )
+        else:
+            raw_scene_type = (
+                beat_dict.get("scene_type")
+                or getattr(beat, "scene_type", None)
+                or (
+                    beat.puppet_state.get("scene_type")
+                    if isinstance(beat.puppet_state, dict)
+                    else None
+                )
             )
-        )
         raw_scene_props = beat_dict.get("scene_props")
         scene_props = _sanitize_beat_scene_props(
             dict(raw_scene_props) if isinstance(raw_scene_props, dict) else {},
@@ -1675,6 +1687,16 @@ def _select_hybrid_assembly_pattern(
         tr_ms = int(run.get("transition_ms", 0) or 0)
         if tr_in not in {"cut", "none"} and tr_ms > 0:
             return "xfade"
+    for run in runs:
+        if str(run.get("kind") or "") != "video_plate":
+            continue
+        for beat in (run.get("beats") or ())[1:]:
+            if not isinstance(beat, Mapping):
+                continue
+            b_tr_in = str(beat.get("transition_in") or "cut").strip().lower()
+            b_tr_ms = int(beat.get("transition_ms", 0) or 0)
+            if b_tr_in not in {"cut", "none"} and b_tr_ms > 0:
+                return "xfade"
     if render_profile is not None and render_profile.caption_mode == "ass_rtl":
         kinds = {str(r.get("kind") or "") for r in runs}
         if len(kinds) > 1:
@@ -1688,6 +1710,76 @@ def _select_hybrid_assembly_pattern(
     return "concat_copy"
 
 
+def _exact_ms_for_frame_count(target_frames: int, fps: int) -> int:
+    """Return integer ms yielding exactly ``target_frames`` under both ceil() and round()."""
+    f = max(1, int(target_frames))
+    rate = max(1, int(fps))
+    dur_ms = (f * 1000) // rate
+    if math.ceil((dur_ms / 1000.0) * rate) > f and dur_ms > 1:
+        dur_ms -= 1
+    return max(1, dur_ms)
+
+
+def _allocate_hybrid_run_frames(
+    runs: Sequence[Mapping[str, Any]],
+    *,
+    fps: int,
+    total_frames: int | None = None,
+) -> list[int]:
+    """Allocate exact integer frames per run on a single cumulative project frame clock."""
+    if not runs:
+        return []
+    rate = max(1, int(fps))
+    last_end_ms = max(1, int(runs[-1]["end_ms"]))
+    project_total = (
+        max(len(runs), int(total_frames))
+        if isinstance(total_frames, int) and not isinstance(total_frames, bool) and total_frames > 0
+        else max(len(runs), math.ceil((last_end_ms / 1000.0) * rate))
+    )
+    allocated: list[int] = []
+    emitted = 0
+    count = len(runs)
+    for idx, run in enumerate(runs):
+        remaining_runs = count - idx - 1
+        if idx == count - 1:
+            frames = max(1, project_total - emitted)
+        else:
+            raw_end_frame = round((int(run["end_ms"]) * rate) / 1000.0)
+            max_end = max(emitted + 1, project_total - remaining_runs)
+            end_frame = min(max_end, max(emitted + 1, raw_end_frame))
+            frames = max(1, end_frame - emitted)
+        allocated.append(frames)
+        emitted += frames
+    return allocated
+
+
+def _layer_overlaps_window(
+    layer: Mapping[str, Any],
+    start_ms: int,
+    end_ms: int,
+    total_dur_ms: int,
+) -> bool:
+    """Return True iff ``layer``'s time_window intersects ``[start_ms, end_ms)``."""
+    tw = layer.get("time_window")
+    raw_start = tw.get("start_ms") if isinstance(tw, Mapping) else None
+    l_start = (
+        max(0, int(raw_start))
+        if isinstance(raw_start, (int, float))
+        and not isinstance(raw_start, bool)
+        and math.isfinite(float(raw_start))
+        else 0
+    )
+    raw_end = tw.get("end_ms") if isinstance(tw, Mapping) else None
+    l_end = (
+        int(raw_end)
+        if isinstance(raw_end, (int, float))
+        and not isinstance(raw_end, bool)
+        and math.isfinite(float(raw_end))
+        else max(1, int(total_dur_ms))
+    )
+    return l_end > start_ms and l_start < end_ms
+
+
 def _build_hybrid_segment_sub_bundle(
     render_bundle: Mapping[str, Any],
     run: Mapping[str, Any],
@@ -1695,13 +1787,29 @@ def _build_hybrid_segment_sub_bundle(
     suppress_captions: bool = False,
     overlap_tail_ms: int = 0,
     suppress_layer_ids: frozenset[str] | None = None,
+    target_frames: int | None = None,
+    clear_timeline_words: bool = False,
 ) -> dict[str, Any]:
     """Slice and time-shift a render_bundle into a self-contained silent segment sub-bundle."""
     run_start = int(run["start_ms"])
     run_end = int(run["end_ms"])
     run_dur = max(1, int(run["duration_ms"]))
     extra_tail_ms = max(0, int(overlap_tail_ms))
-    effective_run_dur = run_dur + extra_tail_ms
+    src_graph = render_bundle.get("composition_graph") or {}
+    src_canvas = dict(render_bundle.get("canvas") or {})
+    fps = int(src_canvas.get("fps") or src_graph.get("fps") or 30)
+
+    has_fixed_frames = (
+        isinstance(target_frames, int)
+        and not isinstance(target_frames, bool)
+        and target_frames > 0
+        and extra_tail_ms == 0
+    )
+    effective_run_dur = (
+        _exact_ms_for_frame_count(int(target_frames), fps)
+        if has_fixed_frames
+        else (run_dur + extra_tail_ms)
+    )
 
     shifted_beats: list[dict[str, Any]] = []
     for idx, beat in enumerate(run["beats"]):
@@ -1718,7 +1826,32 @@ def _build_hybrid_segment_sub_bundle(
             b_copy["transition_ms"] = 0
         shifted_beats.append(b_copy)
 
-    if extra_tail_ms > 0 and shifted_beats:
+    if has_fixed_frames and shifted_beats:
+        fixed_total_frames = int(target_frames)
+        b_count = len(shifted_beats)
+        b_emitted = 0
+        b_ms_cursor = 0
+        for b_idx, b_copy in enumerate(shifted_beats):
+            rem_beats = b_count - b_idx - 1
+            if b_idx == b_count - 1:
+                b_frames = max(1, fixed_total_frames - b_emitted)
+                b_end_ms = max(b_ms_cursor + 1, effective_run_dur)
+            else:
+                raw_end_f = round((int(b_copy["end_ms"]) * fps) / 1000.0)
+                max_end_f = max(b_emitted + 1, fixed_total_frames - rem_beats)
+                end_f = min(max_end_f, max(b_emitted + 1, raw_end_f))
+                b_frames = max(1, end_f - b_emitted)
+                b_end_ms = min(
+                    max(b_ms_cursor + 1, effective_run_dur - rem_beats),
+                    max(b_ms_cursor + 1, int(round(((b_emitted + b_frames) / float(fps)) * 1000))),
+                )
+            b_copy["start_ms"] = b_ms_cursor
+            b_copy["end_ms"] = b_end_ms
+            b_copy["duration_ms"] = max(1, b_end_ms - b_ms_cursor)
+            b_copy["target_frames"] = b_frames
+            b_emitted += b_frames
+            b_ms_cursor = b_end_ms
+    elif extra_tail_ms > 0 and shifted_beats:
         final_beat = shifted_beats[-1]
         final_beat["end_ms"] = int(final_beat["end_ms"]) + extra_tail_ms
         final_beat["duration_ms"] = max(
@@ -1726,7 +1859,6 @@ def _build_hybrid_segment_sub_bundle(
         )
 
     suppressed_ids = suppress_layer_ids or frozenset()
-    src_graph = render_bundle.get("composition_graph") or {}
     shifted_layers: list[dict[str, Any]] = []
     for raw_layer in src_graph.get("layers") or []:
         if not isinstance(raw_layer, Mapping):
@@ -1748,8 +1880,8 @@ def _build_hybrid_segment_sub_bundle(
         clipped_start = max(0, l_start - run_start)
         clipped_end = (
             effective_run_dur
-            if extra_tail_ms > 0 and l_end >= run_end
-            else min(run_dur, l_end - run_start)
+            if (extra_tail_ms > 0 or has_fixed_frames) and l_end >= run_end
+            else min(effective_run_dur, l_end - run_start)
         )
         if clipped_end <= clipped_start:
             continue
@@ -1764,28 +1896,35 @@ def _build_hybrid_segment_sub_bundle(
     src_timeline = render_bundle.get("word_timeline") or render_bundle.get("timeline")
     sub_timeline: dict[str, Any] | None = None
     if isinstance(src_timeline, Mapping):
-        shifted_words: list[dict[str, Any]] = []
-        for raw_w in src_timeline.get("words") or []:
-            if not isinstance(raw_w, Mapping):
-                continue
-            w_start = int(raw_w.get("start_ms", 0) or 0)
-            w_end = int(raw_w.get("end_ms", w_start) or w_start)
-            if w_end <= run_start or w_start >= run_end:
-                continue
-            w_copy = dict(raw_w)
-            w_copy["start_ms"] = max(0, w_start - run_start)
-            w_copy["end_ms"] = min(run_dur, max(w_copy["start_ms"] + 1, w_end - run_start))
-            shifted_words.append(w_copy)
+        if clear_timeline_words:
+            shifted_words: list[dict[str, Any]] = []
+        else:
+            shifted_words = []
+            for raw_w in src_timeline.get("words") or []:
+                if not isinstance(raw_w, Mapping):
+                    continue
+                w_start = int(raw_w.get("start_ms", 0) or 0)
+                w_end = int(raw_w.get("end_ms", w_start) or w_start)
+                if w_end <= run_start or w_start >= run_end:
+                    continue
+                w_copy = dict(raw_w)
+                w_copy["start_ms"] = max(0, w_start - run_start)
+                w_copy["end_ms"] = min(
+                    effective_run_dur, max(w_copy["start_ms"] + 1, w_end - run_start)
+                )
+                shifted_words.append(w_copy)
         sub_timeline = {
             **dict(src_timeline),
             "total_duration_ms": effective_run_dur,
             "words": shifted_words,
         }
 
-    src_canvas = dict(render_bundle.get("canvas") or {})
-    fps = int(src_canvas.get("fps") or sub_graph.get("fps") or 30)
     src_canvas["total_duration_ms"] = effective_run_dur
-    src_canvas["total_frames"] = max(1, math.ceil((effective_run_dur / 1000.0) * fps))
+    src_canvas["total_frames"] = (
+        int(target_frames)
+        if has_fixed_frames
+        else max(1, math.ceil((effective_run_dur / 1000.0) * fps))
+    )
 
     return {
         **dict(render_bundle),
@@ -5553,7 +5692,26 @@ class ModularPipelineRunner:
                     ad_campaign=ad_campaign,
                     safe_zones_path=self.container.safe_zones_path(),
                 )
-                preflight_layers = [layer.model_dump() for layer in vp_graph.layers]
+                raw_pf_layers = [layer.model_dump() for layer in vp_graph.layers]
+                if is_hybrid_spec:
+                    pf_plate_windows: list[tuple[int, int]] = []
+                    pf_cursor = 0
+                    for b_item in spec.beats:
+                        b_dur_pf = max(1, int(b_item.target_duration_ms))
+                        if b_item.visual_mode == "video_plate":
+                            pf_plate_windows.append((pf_cursor, pf_cursor + b_dur_pf))
+                        pf_cursor += b_dur_pf
+                    pf_total_ms = max(1, pf_cursor)
+                    for ly in raw_pf_layers:
+                        is_br_ly, _is_req_ly = cdp_ffmpeg._inspect_browser_only_overlays([ly])
+                        if is_br_ly and not any(
+                            _layer_overlaps_window(ly, pw_s, pw_e, pf_total_ms)
+                            for pw_s, pw_e in pf_plate_windows
+                        ):
+                            continue
+                        preflight_layers.append(ly)
+                else:
+                    preflight_layers = raw_pf_layers
 
             assets_root_vp = self.container.settings.resolved_assets_dir()
 
@@ -5876,6 +6034,7 @@ class ModularPipelineRunner:
             brand_kit=brand_kit,
             ad_campaign=ad_campaign,
             safe_zones_path=self.container.safe_zones_path(),
+            config_dir=self.container.settings.resolved_config_dir(),
             live_run=not ctx.opts.dry_run,
             enforce_commercial_licenses=not bool(self.container.settings.unrestricted_licenses),
         )
@@ -6682,6 +6841,7 @@ class ModularPipelineRunner:
                 suppress_captions: bool,
                 overlap_tail_ms: int = 0,
                 suppress_layer_ids: frozenset[str] | None = None,
+                target_frames: int | None = None,
             ) -> Path:
                 seg_bundle = _build_hybrid_segment_sub_bundle(
                     render_bundle,
@@ -6689,6 +6849,7 @@ class ModularPipelineRunner:
                     suppress_captions=suppress_captions,
                     overlap_tail_ms=overlap_tail_ms,
                     suppress_layer_ids=suppress_layer_ids,
+                    target_frames=target_frames,
                 )
                 seg_mp4 = hybrid_dir / f"seg_{run['index']:02d}_cdp.mp4"
                 seg_json = hybrid_dir / f"seg_{run['index']:02d}_cdp.bundle.json"
@@ -6709,9 +6870,16 @@ class ModularPipelineRunner:
                     )
                 return seg_mp4
 
-            def _render_plate_run(run: dict[str, Any]) -> Path:
+            def _render_plate_run(
+                run: dict[str, Any],
+                *,
+                target_frames: int | None = None,
+            ) -> Path:
                 seg_bundle = _build_hybrid_segment_sub_bundle(
-                    render_bundle, run, suppress_captions=False
+                    render_bundle,
+                    run,
+                    suppress_captions=False,
+                    target_frames=target_frames,
                 )
                 seg_mp4 = hybrid_dir / f"seg_{run['index']:02d}_plate.mp4"
                 seg_json = hybrid_dir / f"seg_{run['index']:02d}_plate.bundle.json"
@@ -6732,13 +6900,83 @@ class ModularPipelineRunner:
                     )
                 return seg_mp4
 
+            def _render_plate_hud_segment(
+                beat: Mapping[str, Any],
+                *,
+                seg_idx: int,
+                b_start: int,
+                b_end: int,
+                overlap_tail_ms: int,
+                suppress_captions: bool,
+                suppress_layer_ids: frozenset[str],
+            ) -> Path:
+                beat_copy = dict(beat)
+                raw_sp = beat_copy.get("scene_props")
+                sp_copy: dict[str, Any] = dict(raw_sp) if isinstance(raw_sp, Mapping) else {}
+                sp_copy["hud_mode"] = "cdp_transparent"
+                if suppress_captions:
+                    sp_copy.pop("callout_title", None)
+                    sp_copy.pop("badge", None)
+                beat_copy["scene_props"] = sp_copy
+                single_run: dict[str, Any] = {
+                    "index": seg_idx,
+                    "kind": "video_plate",
+                    "beats": [beat_copy],
+                    "start_ms": b_start,
+                    "end_ms": b_end,
+                    "duration_ms": max(1, b_end - b_start),
+                    "transition_in": "cut",
+                    "transition_ms": 0,
+                }
+                seg_bundle = _build_hybrid_segment_sub_bundle(
+                    render_bundle,
+                    single_run,
+                    suppress_captions=suppress_captions,
+                    overlap_tail_ms=overlap_tail_ms,
+                    suppress_layer_ids=suppress_layer_ids,
+                    clear_timeline_words=suppress_captions,
+                )
+                seg_mp4 = hybrid_dir / f"seg_{seg_idx:02d}_plate_hud.mp4"
+                seg_json = hybrid_dir / f"seg_{seg_idx:02d}_plate_hud.bundle.json"
+                _call_with_supported_kwargs(
+                    render_plugin.execute_video_plate_render,
+                    seg_bundle,
+                    seg_mp4,
+                    bundle_path=seg_json,
+                    audio_path=None,
+                    assets_root=resolved_assets,
+                    profile=profile,
+                    audio_stream_copy=False,
+                    no_audio=True,
+                )
+                if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
+                    raise RuntimeError(
+                        f"Hybrid plate HUD segment {seg_idx} produced no output MP4"
+                    )
+                return seg_mp4
+
             if pattern == "concat_copy":
+                raw_canvas_tf = canvas.get("total_frames") if isinstance(canvas, Mapping) else None
+                project_total_frames = (
+                    int(raw_canvas_tf)
+                    if isinstance(raw_canvas_tf, int)
+                    and not isinstance(raw_canvas_tf, bool)
+                    and raw_canvas_tf > 0
+                    else None
+                )
+                run_frame_budgets = _allocate_hybrid_run_frames(
+                    runs, fps=fps, total_frames=project_total_frames
+                )
                 seg_paths: list[Path] = []
-                for run in runs:
+                for run, run_frames in zip(runs, run_frame_budgets, strict=True):
                     if run["kind"] == "video_plate":
-                        seg_paths.append(_render_plate_run(run))
+                        seg_paths.append(_render_plate_run(run, target_frames=run_frames))
                     else:
-                        seg_paths.append(_render_cdp_run(run, suppress_captions=False))
+                        seg_paths.append(
+                            _render_cdp_run(
+                                run, suppress_captions=False, target_frames=run_frames
+                            )
+                        )
 
                 concat_fn = getattr(
                     render_plugin, "assemble_hybrid_segments_concat_copy", None
@@ -6752,9 +6990,15 @@ class ModularPipelineRunner:
                         audio_stream_copy=audio_stream_copy,
                         allowed_roots=hybrid_allowed_roots,
                     )
+                    if not output_video_path.is_file() or output_video_path.stat().st_size <= 0:
+                        raise RuntimeError(
+                            "Hybrid concat-copy assembly produced missing or empty MP4: "
+                            f"{output_video_path}"
+                        )
                     return {
                         **(res if isinstance(res, dict) else {}),
                         "output_mp4": str(output_video_path),
+                        "bytes": output_video_path.stat().st_size,
                         "hybrid_pattern": "concat_copy",
                         "segment_count": len(seg_paths),
                     }
@@ -6776,7 +7020,11 @@ class ModularPipelineRunner:
                 proc = subprocess.run(  # noqa: S603
                     cmd, capture_output=True, text=True, check=False, timeout=300
                 )
-                if proc.returncode != 0 or not output_video_path.is_file():
+                if (
+                    proc.returncode != 0
+                    or not output_video_path.is_file()
+                    or output_video_path.stat().st_size <= 0
+                ):
                     err_tail = redact_secrets((proc.stderr or "").strip()[-400:])
                     raise RuntimeError(
                         f"Hybrid concat-copy assembly failed (rc={proc.returncode}): {err_tail}"
@@ -6816,15 +7064,35 @@ class ModularPipelineRunner:
                 raw_comp_layers, total_dur_ms=total_hybrid_dur_ms
             )
 
+            plate_windows = [
+                (
+                    max(0, int(b.get("start_ms", 0) or 0)),
+                    max(1, int(b.get("end_ms", 0) or 0)),
+                )
+                for b in plate_beats
+            ]
+            plate_validation_layers: list[dict[str, Any]] = []
+            for ly in normalized_comp_layers:
+                is_br_ly, _is_req_ly = cdp_mod._inspect_browser_only_overlays([ly])
+                if is_br_ly:
+                    if any(
+                        _layer_overlaps_window(ly, pw_s, pw_e, total_hybrid_dur_ms)
+                        for pw_s, pw_e in plate_windows
+                    ):
+                        plate_validation_layers.append(ly)
+                else:
+                    plate_validation_layers.append(ly)
+
             validated_plate_segments: list[dict[str, Any]] = []
             hud_overlays: list[dict[str, Any]] = []
+            plate_hud_mode = "ass_only"
             if has_video_plate_beats:
-                validated_plate_segments, hud_overlays, _hud_mode = (
+                validated_plate_segments, hud_overlays, plate_hud_mode = (
                     cdp_mod.validate_video_plate_beats(
                         plate_beats,
                         assets_root=resolved_assets,
-                        composition_layers=normalized_comp_layers or None,
-                        require_local_hud_runtime=False,
+                        composition_layers=plate_validation_layers or None,
+                        require_local_hud_runtime=True,
                     )
                 )
 
@@ -6838,6 +7106,7 @@ class ModularPipelineRunner:
             )
             ass_path: Path | None = None
             scrim_png_path: Path | None = None
+            ass_lifted_ids: set[str] = set()
             if want_global_ass:
                 ass_bundle: dict[str, Any] = dict(render_bundle)
                 locale_obj = render_bundle.get("locale")
@@ -6862,7 +7131,10 @@ class ModularPipelineRunner:
                     }
                     for b in timed_beats
                 ]
-                ass_path = cdp_mod._build_video_plate_ass_file(
+                ass_fn = cdp_mod._build_video_plate_ass_file
+                ass_accepts_lifted = _callable_accepts_kwarg(ass_fn, "lifted_layer_ids_out")
+                ass_path = _call_with_supported_kwargs(
+                    ass_fn,
                     ass_bundle,
                     all_beat_segments,
                     width=width,
@@ -6871,11 +7143,29 @@ class ModularPipelineRunner:
                     hud_mode="ass_only",
                     fonts_dir=eff_fonts_dir,
                     ass_out_path=hybrid_dir / "hybrid_global.ass",
+                    lifted_layer_ids_out=ass_lifted_ids,
                 )
+                if ass_path is not None and not ass_accepts_lifted:
+                    cdp_mod._extract_ass_pill_events(
+                        normalized_comp_layers,
+                        total_dur_ms=total_hybrid_dur_ms,
+                        lang=str(ass_bundle.get("lang") or "fa"),
+                        lifted_ids_out=ass_lifted_ids,
+                    )
                 if ass_path is not None:
-                    theme_caps = (render_bundle.get("theme") or {}).get("captions") or {}
+                    raw_theme_pack = render_bundle.get("theme_pack")
+                    raw_theme = (
+                        raw_theme_pack
+                        if isinstance(raw_theme_pack, Mapping)
+                        else render_bundle.get("theme")
+                    )
+                    theme_caps = (
+                        raw_theme.get("captions") if isinstance(raw_theme, Mapping) else None
+                    )
                     theme_caption_style = (
-                        str(theme_caps.get("style") or "bold_outline").strip().lower()
+                        str(theme_caps.get("style") or "").strip().lower()
+                        if isinstance(theme_caps, Mapping)
+                        else ""
                     )
                     if theme_caption_style == "bold_outline":
                         scrim_fn = getattr(cdp_mod, "ensure_bottom_gradient_scrim_png", None)
@@ -6886,19 +7176,12 @@ class ModularPipelineRunner:
             lifted_ids: set[str] = set()
             if use_global_ass:
                 lifted_ids.add("system_rtl_captions")
-            for layer in normalized_comp_layers:
-                if not bool(layer.get("enabled", True)):
-                    continue
-                l_id = str(layer.get("id") or "")
-                l_type = str(layer.get("layer_type") or layer.get("type") or "").strip().lower()
-                if not l_id or l_type == "custom_html" or bool(layer.get("html")):
-                    continue
-                has_img = any(
-                    isinstance(layer.get(k), str) and str(layer.get(k)).strip()
-                    for k in ("image_path", "asset_path", "png_path", "src")
-                )
-                if (has_img and hud_overlays) or use_global_ass:
-                    lifted_ids.add(l_id)
+                lifted_ids.update(ass_lifted_ids)
+            for ov in hud_overlays:
+                if isinstance(ov, Mapping):
+                    ov_layer_id = str(ov.get("layer_id") or "")
+                    if ov_layer_id:
+                        lifted_ids.add(ov_layer_id)
             suppressed_layer_ids = frozenset(lifted_ids)
 
             planned_segments: list[dict[str, Any]] = []
@@ -6918,10 +7201,9 @@ class ModularPipelineRunner:
                     for b_idx, beat in enumerate(run["beats"]):
                         validated_seg = validated_plate_segments[plate_seg_idx]
                         plate_seg_idx += 1
-                        b_dur = max(
-                            1,
-                            int(beat.get("end_ms", 0) or 0) - int(beat.get("start_ms", 0) or 0),
-                        )
+                        b_start = max(0, int(beat.get("start_ms", 0) or 0))
+                        b_end = max(b_start + 1, int(beat.get("end_ms", b_start + 1) or 0))
+                        b_dur = max(1, b_end - b_start)
                         b_tr_in = (
                             run["transition_in"]
                             if b_idx == 0
@@ -6932,9 +7214,37 @@ class ModularPipelineRunner:
                             if b_idx == 0
                             else int(beat.get("transition_ms", 0) or 0)
                         )
+                        beat_browser_layers = [
+                            ly
+                            for ly in normalized_comp_layers
+                            if cdp_mod._inspect_browser_only_overlays([ly])[0]
+                            and _layer_overlaps_window(ly, b_start, b_end, total_hybrid_dur_ms)
+                        ]
+                        beat_has_req_html = any(
+                            cdp_mod._inspect_browser_only_overlays([ly])[1]
+                            for ly in beat_browser_layers
+                        )
+                        raw_sp = beat.get("scene_props")
+                        beat_hud_req = (
+                            str(raw_sp.get("hud_mode") or "").strip().lower()
+                            if isinstance(raw_sp, Mapping)
+                            else ""
+                        )
+                        needs_cdp_hud = bool(
+                            beat_browser_layers
+                            and (
+                                plate_hud_mode == "cdp_transparent"
+                                or beat_has_req_html
+                                or beat_hud_req == "cdp_transparent"
+                            )
+                        )
                         planned_segments.append(
                             {
                                 "kind": "video_plate",
+                                "beat": beat,
+                                "b_start": b_start,
+                                "b_end": b_end,
+                                "needs_cdp_hud": needs_cdp_hud,
                                 "validated_seg": validated_seg,
                                 "base_duration_ms": b_dur,
                                 "transition_in": str(b_tr_in),
@@ -6961,6 +7271,26 @@ class ModularPipelineRunner:
                         {
                             "path": str(cdp_mp4),
                             "duration_ms": eff_dur_ms,
+                            "loop": False,
+                            "transition": tr_name,
+                            "transition_duration_ms": tr_ms,
+                        }
+                    )
+                elif plan.get("needs_cdp_hud"):
+                    plate_hud_mp4 = _render_plate_hud_segment(
+                        plan["beat"],
+                        seg_idx=seg_idx,
+                        b_start=int(plan["b_start"]),
+                        b_end=int(plan["b_end"]),
+                        overlap_tail_ms=tail_ms,
+                        suppress_captions=use_global_ass,
+                        suppress_layer_ids=suppressed_layer_ids,
+                    )
+                    segment_specs.append(
+                        {
+                            "path": str(plate_hud_mp4),
+                            "duration_ms": eff_dur_ms,
+                            "in_ms": 0,
                             "loop": False,
                             "transition": tr_name,
                             "transition_duration_ms": tr_ms,
@@ -7000,9 +7330,15 @@ class ModularPipelineRunner:
                     profile=profile,
                     allowed_roots=hybrid_allowed_roots,
                 )
+                if not output_video_path.is_file() or output_video_path.stat().st_size <= 0:
+                    raise RuntimeError(
+                        "Hybrid xfade assembly produced missing or empty MP4: "
+                        f"{output_video_path}"
+                    )
                 return {
                     **(res if isinstance(res, dict) else {}),
                     "output_mp4": str(output_video_path),
+                    "bytes": output_video_path.stat().st_size,
                     "hybrid_pattern": "xfade",
                     "segment_count": len(segment_specs),
                 }
@@ -7028,7 +7364,11 @@ class ModularPipelineRunner:
             proc = subprocess.run(  # noqa: S603
                 cmd, capture_output=True, text=True, check=False, timeout=600
             )
-            if proc.returncode != 0 or not output_video_path.is_file():
+            if (
+                proc.returncode != 0
+                or not output_video_path.is_file()
+                or output_video_path.stat().st_size <= 0
+            ):
                 err_tail = redact_secrets((proc.stderr or "").strip()[-400:])
                 raise RuntimeError(
                     f"Hybrid xfade assembly failed (rc={proc.returncode}): {err_tail}"
@@ -7616,6 +7956,7 @@ class ModularPipelineRunner:
             effective_spec,
             composition_graph,
             enforce_commercial_licenses=enforce_commercial_licenses,
+            config_dir=self.container.settings.resolved_config_dir(),
         )
         if (
             not enforce_commercial_licenses
@@ -7750,19 +8091,21 @@ class ModularPipelineRunner:
                 dry_run=ctx.opts.dry_run, operation="render_execute"
             ):
                 try:
-                    effective_audio_path, audio_copy_verified = await asyncio.to_thread(
-                        _master_live_audio_for_render,
-                        effective_spec,
-                        tts_state.block_artifacts,
-                        audio_master_plugin,
-                        composition_graph.audio_duck_windows,
-                        ctx.render_dir,
-                        master_audio_path,
-                        min_duration_s=total_frames / float(composition_graph.fps),
-                        assets_root=self.container.settings.resolved_assets_dir(),
-                        timed_beats=render_bundle.get("beats"),
-                        master_meta=master_audio_meta,
-                        governor=self.container.governor,
+                    effective_audio_path, audio_copy_verified = (
+                        await _run_in_thread_held_until_settled(
+                            _master_live_audio_for_render,
+                            effective_spec,
+                            tts_state.block_artifacts,
+                            audio_master_plugin,
+                            composition_graph.audio_duck_windows,
+                            ctx.render_dir,
+                            master_audio_path,
+                            min_duration_s=total_frames / float(composition_graph.fps),
+                            assets_root=self.container.settings.resolved_assets_dir(),
+                            timed_beats=render_bundle.get("beats"),
+                            master_meta=master_audio_meta,
+                            governor=self.container.governor,
+                        )
                     )
                 except Exception as exc:
                     master_err = exc
@@ -7772,7 +8115,7 @@ class ModularPipelineRunner:
                     )
                     try:
                         if is_hybrid_render:
-                            live_render_result = await asyncio.to_thread(
+                            live_render_result = await _run_in_thread_held_until_settled(
                                 self._execute_hybrid_render,
                                 render_plugin,
                                 render_bundle,
@@ -7784,7 +8127,7 @@ class ModularPipelineRunner:
                                 audio_stream_copy=audio_copy_verified,
                             )
                         else:
-                            live_render_result = await asyncio.to_thread(
+                            live_render_result = await _run_in_thread_held_until_settled(
                                 _call_with_supported_kwargs,
                                 exec_render_fn,
                                 render_bundle,
@@ -8420,8 +8763,12 @@ class ModularPipelineRunner:
             dry_run=True,
             audio_path=None,
         )
+        from persiancraft.pipeline.preview_queue import compute_project_revision_digest
+
+        project_spec_digest = compute_project_revision_digest(raw_spec)
         bundle_payload: dict[str, Any] = {
             **bundle_base,
+            "project_spec_digest": project_spec_digest,
             "credits_spent": 0,
             "audio_blocks": [],
             "audio_duck_windows": composition_graph.audio_duck_windows,
@@ -8470,6 +8817,7 @@ class ModularPipelineRunner:
                     jpeg_quality=jpeg_quality,
                     aspect_ratio=effective_spec.project_meta.aspect_ratio,
                     timeout_seconds=timeout_seconds,
+                    expected_spec_digest=project_spec_digest,
                 )
             except PipelineExecutionError:
                 raise
