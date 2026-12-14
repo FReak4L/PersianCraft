@@ -790,9 +790,24 @@ async def test_governor_psi_cgroup_flock_and_cdp_ffmpeg_profile_cap(tmp_path: Pa
     probe_fd2 = os.open(str(lock_file), os.O_RDWR)
     try:
         fcntl.flock(probe_fd2, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Cancelling while another process/fd holds flock must NOT leak a locked fd
+        waiter = asyncio.create_task(gov.acquire_heavy_lock("render_wait").__aenter__())
+        await asyncio.sleep(0.08)
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
         fcntl.flock(probe_fd2, fcntl.LOCK_UN)
     finally:
         os.close(probe_fd2)
+
+    # Immediately re-acquirable after cancelled waiter exits (no leaked flock fd)
+    await asyncio.sleep(0.08)
+    probe_fd3 = os.open(str(lock_file), os.O_RDWR)
+    try:
+        fcntl.flock(probe_fd3, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(probe_fd3, fcntl.LOCK_UN)
+    finally:
+        os.close(probe_fd3)
 
     # High PSI memory blocks acquire_heavy_lock
     high_psi_snap = ResourceSnapshot(

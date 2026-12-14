@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import fcntl
 import logging
 import os
 import re
 import shutil
+import threading
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
@@ -300,16 +302,37 @@ def _read_cgroup_v2_extra(
     return (tightest_high, current_mib, swap_mib, oom_kills)
 
 
-def _acquire_flock(lock_path: Path) -> int:
-    """Acquire blocking exclusive cross-process flock on a permanent never-unlinked lockfile."""
+def _acquire_flock(lock_path: Path, cancel_event: threading.Event | None = None) -> int:
+    """Acquire cancellation-safe exclusive cross-process flock on a permanent lockfile."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("flock acquisition cancelled")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                acquired = True
+            except BlockingIOError:
+                if cancel_event is not None:
+                    cancel_event.wait(0.05)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    acquired = True
+            if acquired:
+                if cancel_event is not None and cancel_event.is_set():
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    acquired = False
+                    raise InterruptedError("flock acquisition cancelled")
+                return fd
     except BaseException:
-        os.close(fd)
+        if acquired:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
         raise
-    return fd
 
 
 def _release_flock(fd: int) -> None:
@@ -439,9 +462,14 @@ class ResourceGovernor:
         """Serialize heavy stages across tasks & processes, evict warm caches, and gate RAM/PSI."""
         await self._heavy_semaphore.acquire()
         lock_fd: int | None = None
+        cancel_ev = threading.Event()
         try:
             lock_path = self.settings.resolved_data_dir() / _HEAVY_LOCK_FILENAME
-            lock_fd = await asyncio.to_thread(_acquire_flock, lock_path)
+            try:
+                lock_fd = await asyncio.to_thread(_acquire_flock, lock_path, cancel_ev)
+            except BaseException:
+                cancel_ev.set()
+                raise
 
             # Auto-evict warm caches (e.g. tiny-ava-v2) BEFORE probing RAM and running heavy stage
             self.evict_warm_caches()
