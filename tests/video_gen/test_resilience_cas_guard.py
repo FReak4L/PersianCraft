@@ -1344,3 +1344,196 @@ def test_r4a_m3_minor_orphan_qa_byte_budget_and_materialize_symlink_replace(
     assert not dest_link.is_symlink()
     assert dest_link.is_file()
     assert os.path.samefile(src_plate, dest_link)
+
+
+def test_pr47_fix_a_cas_legacy_v2_snapshot_zero_byte_and_gc_orphan_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for MAJOR #4/#5/#6/#8 and CAS Minors 735 & 1053-1056."""
+    import time
+
+    from persiancraft.providers.video_gen.cas import (
+        build_video_cas_input_fingerprint,
+        compute_legacy_video_cas_key_v1,
+        compute_legacy_video_cas_key_v2,
+    )
+
+    cas = VideoContentAddressableStore(tmp_path / "cas_pr47")
+    src_mp4 = tmp_path / "clip.mp4"
+    src_mp4.write_bytes(valid_mp4_bytes() + b"\x77" * 256)
+
+    # 1. MAJOR #4: Wave 3 v2 key migrates to Wave 4 key via lookup_or_migrate_v1(legacy_v2_key=...)
+    hf_req = VideoGenRequest(
+        prompt="kinetic  watch   cutaway",
+        mode="t2v",
+        duration_sec=5.0,
+        width=1080,
+        height=1920,
+        fps=30,
+    )
+    w4_key, _ = compute_video_cas_key(
+        provider="higgsfield", model_id="higgsfield-dop-standard", req=hf_req
+    )
+    w3_key, _ = compute_legacy_video_cas_key_v2(
+        provider="higgsfield", model_id="higgsfield-dop-standard", req=hf_req
+    )
+    v1_key, _ = compute_legacy_video_cas_key_v1(
+        provider="higgsfield", model_id="higgsfield-dop-standard", req=hf_req
+    )
+    assert w4_key != w3_key and w3_key != v1_key
+
+    cas.put_file(w3_key, src_mp4, metadata={"provider": "higgsfield", "cas_key_version": 2})
+    migrated_path, status = cas.lookup_or_migrate_v1(
+        w4_key,
+        legacy_v1_key=v1_key,
+        legacy_v2_key=w3_key,
+        expected_v2_inputs=build_video_cas_input_fingerprint(hf_req),
+    )
+    assert status == "migrated_v2"
+    assert migrated_path is not None and migrated_path.read_bytes() == src_mp4.read_bytes()
+    meta_w4 = cas.read_metadata(w4_key) or {}
+    assert meta_w4.get("migrated_from_v2_key") == w3_key
+    assert cas.lookup(w4_key) == migrated_path
+
+    # 2. MAJOR #6 & #8: billed_duration_sec & keyframe_provider/keyframe_model in raw CAS key
+    req_6s = VideoGenRequest(prompt="wan override dur", mode="i2v", duration_sec=6.0)
+    req_7s = VideoGenRequest(prompt="wan override dur", mode="i2v", duration_sec=7.0)
+    k_6_as_7, _ = compute_video_cas_key(
+        provider="wavespeed",
+        model_id="alibaba/wan-2.6/image-to-video-flash",
+        req=req_6s,
+        billed_duration_sec=7.0,
+    )
+    k_7_as_7, _ = compute_video_cas_key(
+        provider="wavespeed",
+        model_id="alibaba/wan-2.6/image-to-video-flash",
+        req=req_7s,
+        billed_duration_sec=7.0,
+    )
+    k_6_as_6, _ = compute_video_cas_key(
+        provider="wavespeed",
+        model_id="alibaba/wan-2.6/image-to-video-flash",
+        req=req_6s,
+        billed_duration_sec=6.0,
+    )
+    assert k_6_as_7 == k_7_as_7
+    assert k_6_as_7 != k_6_as_6
+
+    k_no_kf, _ = compute_video_cas_key(
+        provider="wavespeed",
+        model_id="wavespeed-ai/wan-2.2/i2v-720p-ultra-fast",
+        req=req_6s,
+    )
+    k_none_kf, _ = compute_video_cas_key(
+        provider="wavespeed",
+        model_id="wavespeed-ai/wan-2.2/i2v-720p-ultra-fast",
+        req=req_6s,
+        keyframe_provider=None,
+        keyframe_model=None,
+    )
+    k_fal_kf, _ = compute_video_cas_key(
+        provider="wavespeed",
+        model_id="wavespeed-ai/wan-2.2/i2v-720p-ultra-fast",
+        req=req_6s,
+        keyframe_provider="fal",
+        keyframe_model="fal-ai/flux/schnell",
+    )
+    k_ws_kf, _ = compute_video_cas_key(
+        provider="wavespeed",
+        model_id="wavespeed-ai/wan-2.2/i2v-720p-ultra-fast",
+        req=req_6s,
+        keyframe_provider="wavespeed",
+        keyframe_model="wavespeed-ai/flux-schnell",
+    )
+    assert k_no_kf == k_none_kf
+    assert len({k_no_kf, k_fal_kf, k_ws_kf}) == 3
+
+    # 3. MAJOR #5: lookup_normalized_plate resolves blob and QA receipt from ONE metadata snapshot
+    norm_k = compute_normalized_plate_key(
+        w4_key, width=1080, height=1920, fps=30, frame_count=150
+    )
+    src_a = tmp_path / "plate_a.mp4"
+    src_b = tmp_path / "plate_b.mp4"
+    src_a.write_bytes(valid_mp4_bytes() + b"\xaa" * 128)
+    src_b.write_bytes(valid_mp4_bytes() + b"\xbb" * 128)
+    blob_a = cas.put_normalized_plate(norm_k, src_a, {"passed": True, "pub": "A"})
+    meta_a = cas.read_metadata(norm_k)
+    assert meta_a is not None
+    # Create Publication B files in same shard so a second metadata read would pick B's blob
+    shard = cas._shard_dir(norm_k)
+    blob_b = shard / f"{norm_k}.bbbbbbbbbbbb.pubb0001.mp4"
+    blob_b.write_bytes(src_b.read_bytes())
+    qa_b = shard / f"{norm_k}.pubb0001.qa.json"
+    qa_b.write_text(json.dumps({"passed": True, "pub": "B"}), encoding="utf-8")
+    meta_b = {
+        **meta_a,
+        "filename": blob_b.name,
+        "qa_filename": qa_b.name,
+        "bytes": blob_b.stat().st_size,
+    }
+    read_calls = [0]
+
+    def _racy_read_metadata(k: str) -> dict[str, Any] | None:
+        if k == norm_k:
+            read_calls[0] += 1
+            return meta_a if read_calls[0] == 1 else meta_b
+        return VideoContentAddressableStore.read_metadata(cas, k)
+
+    monkeypatch.setattr(cas, "read_metadata", _racy_read_metadata)
+    hit_snap = cas.lookup_normalized_plate(norm_k)
+    assert hit_snap is not None
+    assert read_calls[0] == 1  # single metadata snapshot!
+    assert hit_snap[0] == blob_a
+    assert hit_snap[1]["pub"] == "A"
+    monkeypatch.undo()
+
+    # 4. Minor 735: put_normalized_plate rejects 0-byte file before committing metadata
+    empty_file = tmp_path / "empty.mp4"
+    empty_file.write_bytes(b"")
+    k_zero = compute_normalized_plate_key(
+        "c" * 64, width=1080, height=1920, fps=30, frame_count=90
+    )
+    with pytest.raises(ValueError, match="empty"):
+        cas.put_normalized_plate(k_zero, empty_file, {"passed": True})
+    assert cas.lookup_normalized_plate(k_zero) is None
+    assert not cas.meta_path(k_zero).exists()
+    # Retry with valid non-empty file succeeds
+    stored_valid = cas.put_normalized_plate(k_zero, src_a, {"passed": True, "retry": 1})
+    assert stored_valid.is_file()
+    assert cas.lookup_normalized_plate(k_zero) is not None
+
+    # 5. Minor 1053-1056: deletable orphan QA sibling MUST NOT mask stuck expired blob bytes
+    cas_gc = VideoContentAddressableStore(tmp_path / "cas_gc_orphan_qa")
+    now = time.time()
+    age_30d = now - (30 * 86400)
+    age_1d = now - (1 * 86400)
+    k_exp = "de" + "1" * 62
+    k_fresh = "de" + "2" * 62
+    blob_payload = valid_mp4_bytes() + b"\x11" * 1000
+    blob_src = tmp_path / "gc_blob.mp4"
+    blob_src.write_bytes(blob_payload)
+
+    exp_blob = cas_gc.put_file(k_exp, blob_src, metadata={"tag": "exp"})
+    fresh_blob = cas_gc.put_file(k_fresh, blob_src, metadata={"tag": "fresh"})
+    # Large fresh orphan QA sibling belonging to the same expired key (5000 bytes > blob size)
+    orphan_qa_sib = cas_gc._shard_dir(k_exp) / f"{k_exp}.orphansb.qa.json"
+    orphan_qa_sib.write_text('{"pad": "' + ("x" * 5000) + '"}', encoding="utf-8")
+
+    os.utime(exp_blob, (age_30d, age_30d))
+    os.utime(cas_gc.meta_path(k_exp), (age_30d, age_30d))
+    os.utime(fresh_blob, (age_1d, age_1d))
+    os.utime(cas_gc.meta_path(k_fresh), (age_1d, age_1d))
+
+    real_unlink = cas_gc._unlink_readonly_safe
+
+    def _stick_exp_blob(path: Path) -> bool:
+        if path == exp_blob:
+            return False
+        return real_unlink(path)
+
+    monkeypatch.setattr(cas_gc, "_unlink_readonly_safe", _stick_exp_blob)
+    evicted_gc = cas_gc.gc_lru_ttl(max_age_days=14, max_total_bytes=len(blob_payload) + 10)
+    assert evicted_gc == 2
+    assert exp_blob.exists()  # stuck expired blob stayed on disk & counted in protected_bytes
+    assert not orphan_qa_sib.exists()  # orphan QA cleaned up, did NOT mask stuck blob bytes
+    assert not fresh_blob.exists()  # fresh entry evicted so total bytes obey max_total_bytes!

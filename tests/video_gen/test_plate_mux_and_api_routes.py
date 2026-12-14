@@ -855,3 +855,205 @@ def test_v7_wave4_m7_runpod_hero_consistency_no_pending_keyframe_dns_failure(
         with pytest.raises(ValueError, match="first_frame"):
             fal_adapter.validate_request(req_no_img)
         fal_adapter.validate_request(req_no_img, has_pending_keyframe=True)
+
+
+def test_pr47_fix_b_api_quote_routed_mode_wave3_v2_billed_dur_and_kf_recipe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR47-Fix-B: MAJOR #1 (routed mode w/ first_frame), #4 (Wave 3 v2), #6 (billed_dur), #8."""
+    from persiancraft.providers.video_gen.cas import (
+        compute_legacy_video_cas_key_v2,
+        compute_video_cas_key,
+    )
+    from persiancraft.providers.video_gen.models import VideoGenRequest
+
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-pr47b-key-0000")
+    monkeypatch.setenv("FAL_KEY", "fal-pr47b-id:fal-pr47b-secret")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf-pr47b-key-0000")
+    monkeypatch.delenv("RUNPOD_API_KEY", raising=False)
+
+    app = create_app(isolated_settings(tmp_path / "pr47b_api"))
+    with TestClient(app) as client:
+        # MAJOR #1: auto T2V + hero_consistency=True + existing first_frame selects Wan 2.2 I2V
+        # and estimates in routed I2V mode with NO keyframe charge (HTTP 200, not 422!).
+        resp_m1 = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-m1-routed",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_with_frame",
+                        "provider_id": "auto",
+                        "hero_consistency": True,
+                        "request": {
+                            "prompt": "3D persian brass turbine",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                            "conditioning": [
+                                {
+                                    "role": "first_frame",
+                                    "ref": "https://cdn.example.com/start.png",
+                                    "mime_type": "image/png",
+                                }
+                            ],
+                        },
+                    },
+                    {
+                        "beat_id": "b_without_frame",
+                        "provider_id": "auto",
+                        "hero_consistency": True,
+                        "request": {
+                            "prompt": "3D persian brass turbine",
+                            "mode": "t2v",
+                            "duration_sec": 5.0,
+                        },
+                    },
+                ],
+            },
+        )
+        assert resp_m1.status_code == 200, resp_m1.text
+        by_id = {b["beat_id"]: b for b in resp_m1.json()["beats"]}
+        assert "i2v" in by_id["b_with_frame"]["model_id"]
+        assert "keyframe_provider_id" not in by_id["b_with_frame"]
+        assert "i2v" in by_id["b_without_frame"]["model_id"]
+        assert by_id["b_without_frame"]["keyframe_provider_id"] == "fal"
+
+        # MAJOR #4: Wave 3 v2 cached Higgsfield clip is discovered as a $0 CAS hit on /quote
+        hf_req = VideoGenRequest(
+            prompt="3D cutaway jet nozzle",
+            mode="t2v",
+            duration_sec=5.0,
+            width=1080,
+            height=1920,
+            fps=60,
+        )
+        hf_model = "higgsfield-dop-standard"
+        w3_key, _ = compute_legacy_video_cas_key_v2(
+            provider="higgsfield",
+            model_id=hf_model,
+            req=hf_req,
+        )
+        raw_mp4 = tmp_path / "hf_w3.mp4"
+        raw_mp4.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(
+            w3_key,
+            raw_mp4,
+            metadata={"provider": "higgsfield", "model_id": hf_model, "billing_mode": "paid_cloud"},
+        )
+        resp_w3 = client.post(
+            "/api/v1/video-providers/quote",
+            json={
+                "provider_id": "higgsfield",
+                "request": hf_req.model_dump(mode="json"),
+            },
+        )
+        assert resp_w3.status_code == 200, resp_w3.text
+        assert resp_w3.json()["cas_hit"] is True
+        assert resp_w3.json()["estimate"]["estimated_credits"] == 0
+
+        # MAJOR #6: Rate-card override affects billed_duration_sec in /quote CAS key!
+        ws_adapter = app.state.container.registry.get("wavespeed")
+        wan26_id = "alibaba/wan-2.6/image-to-video-flash"
+        orig_pricing = ws_adapter.config.pricing[wan26_id]
+        ws_adapter.config.pricing[wan26_id] = orig_pricing.model_copy(
+            update={"max_duration_sec": 6.5}
+        )
+        try:
+            req_6s = VideoGenRequest(
+                prompt="wan26 override test",
+                mode="i2v",
+                model_id=wan26_id,
+                duration_sec=6.0,
+                conditioning=[
+                    {
+                        "role": "first_frame",
+                        "ref": "https://cdn.example.com/start_w26.png",
+                        "mime_type": "image/png",
+                    }
+                ],
+            )
+            k_6s, _ = compute_video_cas_key(
+                provider="wavespeed",
+                model_id=wan26_id,
+                req=req_6s,
+                billed_duration_sec=6.0,
+            )
+            mp4_6s = tmp_path / "wan26_6s.mp4"
+            mp4_6s.write_bytes(valid_mp4_bytes())
+            app.state.container.video_cas.put_file(k_6s, mp4_6s)
+            # 7.0s exceeds max_duration_sec=6.5 -> MUST NOT get a free CAS hit and MUST 422!
+            resp_7s = client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "wavespeed",
+                    "request": req_6s.model_copy(update={"duration_sec": 7.0}).model_dump(
+                        mode="json"
+                    ),
+                },
+            )
+            assert resp_7s.status_code == 422
+            # 6.0s hits the cached key cleanly at 0 credits!
+            resp_6s = client.post(
+                "/api/v1/video-providers/quote",
+                json={
+                    "provider_id": "wavespeed",
+                    "request": req_6s.model_dump(mode="json"),
+                },
+            )
+            assert resp_6s.status_code == 200, resp_6s.text
+            assert resp_6s.json()["cas_hit"] is True
+        finally:
+            ws_adapter.config.pricing[wan26_id] = orig_pricing
+
+        # MAJOR #8: Fal-keyframe cached clip MUST NOT hit when Fal is unavailable and router
+        # switches keyframe provider to WaveSpeed!
+        kf_beat_req = VideoGenRequest(
+            prompt="3D keyframe recipe isolation",
+            mode="t2v",
+            duration_sec=5.0,
+        )
+        i2v_model = "wavespeed-ai/wan-2.2/i2v-720p-ultra-fast"
+        fal_kf_key, _ = compute_video_cas_key(
+            provider="wavespeed",
+            model_id=i2v_model,
+            req=kf_beat_req.model_copy(update={"mode": "i2v"}),
+            billed_duration_sec=5.0,
+            keyframe_provider="fal",
+            keyframe_model="fal-ai/flux/schnell",
+        )
+        mp4_kf = tmp_path / "kf_fal.mp4"
+        mp4_kf.write_bytes(valid_mp4_bytes())
+        app.state.container.video_cas.put_file(fal_kf_key, mp4_kf)
+
+        # While Fal is healthy, quote-manifest hits the Fal-keyframe CAS entry!
+        resp_kf_hit = client.post(
+            "/api/v1/video-providers/quote-manifest",
+            json={
+                "project_id": "proj-m8-hit",
+                "apply_routing_policy": True,
+                "beats": [
+                    {
+                        "beat_id": "b_kf",
+                        "provider_id": "auto",
+                        "hero_consistency": True,
+                        "request": kf_beat_req.model_dump(mode="json"),
+                    }
+                ],
+            },
+        )
+        assert resp_kf_hit.status_code == 200, resp_kf_hit.text
+        assert resp_kf_hit.json()["beats"][0]["cas_hit"] is True
+        assert resp_kf_hit.json()["beats"][0]["cas_key"] == fal_kf_key
+
+        # Open Fal circuit breaker and check keyframe recipe key differs for WaveSpeed keyframe!
+        ws_kf_key, _ = compute_video_cas_key(
+            provider="wavespeed",
+            model_id=i2v_model,
+            req=kf_beat_req.model_copy(update={"mode": "i2v"}),
+            billed_duration_sec=5.0,
+            keyframe_provider="wavespeed",
+            keyframe_model="wavespeed-ai/flux-schnell",
+        )
+        assert ws_kf_key != fal_kf_key

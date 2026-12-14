@@ -798,3 +798,91 @@ async def test_v7_wave4_m5_pre_recover_staged_clips_auto_routing_and_keyframe_i2
         await c_ws.aclose()
     finally:
         await container.aclose()
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for PR47-Fix-B tests")
+@pytest.mark.asyncio
+async def test_pr47_fix_b_wave3_v2_staged_clip_recovery_zero_submits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR47-Fix-B MAJOR #4: Wave 3 v2 committed staged clip recovers into Wave 4 CAS at 0 spend."""
+    from persiancraft.providers.video_gen import plate_bridge as pb
+    from persiancraft.providers.video_gen.cas import (
+        build_video_cas_input_fingerprint,
+        compute_legacy_video_cas_key_v2,
+    )
+
+    moving_src = gen_moving_mp4(tmp_path / "w3_staged.mp4", duration_s=2.0)
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "test-hf-w3rec-" + "00000000")
+    cfg = isolated_settings(tmp_path / "w3_staged_ws")
+    container = build_container(cfg)
+    try:
+        submits = [0]
+
+        def _forbid_hf(_request: httpx.Request) -> httpx.Response:
+            submits[0] += 1
+            raise AssertionError("Must recover Wave 3 staged clip without paid regeneration")
+
+        c_hf = httpx.AsyncClient(transport=httpx.MockTransport(_forbid_hf))
+        hf = container.registry.get("higgsfield")
+        hf.set_http_client(c_hf, allow_in_test=True)  # type: ignore[attr-defined]
+
+        shot = {
+            "id": "s_w3",
+            "duration_s": 2.0,
+            "provider_id": "higgsfield",
+            "prompt": "wave3 committed staged clip recovery",
+        }
+        req = pb._build_shot_request(shot, width=360, height=640, fps=30)
+        w3_key, _ = compute_legacy_video_cas_key_v2(
+            provider="higgsfield",
+            model_id="higgsfield-dop-standard",
+            req=req,
+        )
+        res_id = container.ledger.reserve_with_intent(
+            "proj-w3-rec", w3_key, "higgsfield", "higgsfield-dop-standard", 10
+        )
+        container.ledger.commit_reserved(res_id, 10)
+
+        out_dir = tmp_path / "out_w3_rec"
+        staging_dir = out_dir / ".videogen_staging"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        staged_mp4 = staging_dir / f"{w3_key}.tok123.mp4"
+        staged_mp4.write_bytes(moving_src.read_bytes())
+        pb._write_staged_sidecar_atomic(
+            staging_dir / f"{w3_key}.tok123.meta.json",
+            {
+                "cas_key_version": 2,
+                "beat_id": "s_w3",
+                "provider": "higgsfield",
+                "model_id": "higgsfield-dop-standard",
+                "billing_mode": "paid_cloud",
+                "reservation_id": res_id,
+                **build_video_cas_input_fingerprint(req),
+            },
+        )
+
+        res = await materialize_shot_manifest_plates(
+            {
+                "subject_id": "w3_rec_sub",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [shot],
+            },
+            container,
+            PlateBridgeOptions(
+                project_id="proj-w3-rec",
+                output_dir=out_dir,
+                profile="4gb_safe",
+                run_qa=False,
+            ),
+        )
+        assert submits[0] == 0
+        assert res["shots"][0]["cas_hit"] is True
+        assert res["shots"][0]["credits_spent"] == 0
+        assert Path(res["shots"][0]["plate_mp4"]).is_file()
+        assert container.video_cas.lookup(res["shots"][0]["cas_key"]) is not None
+        await c_hf.aclose()
+    finally:
+        await container.aclose()

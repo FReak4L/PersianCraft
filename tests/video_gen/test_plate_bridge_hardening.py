@@ -675,3 +675,213 @@ async def test_v7_wave4_b2_keyframe_url_ssrf_blocked_and_cas_metadata_sanitized(
         await c_ws.aclose()
     finally:
         await container.aclose()
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for PR47-Fix-B tests")
+@pytest.mark.asyncio
+async def test_pr47_fix_b_norm_race_receipt_raw_digest_key_and_cancel_materialize(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR47-Fix-B: MAJOR #7 (CAS race receipt match), #10 (raw digest in norm key), Minor 1451."""
+    import asyncio
+    import threading
+
+    from persiancraft.pipeline.media_qa import verify_receipt
+
+    src_a = gen_moving_mp4(tmp_path / "raw_a.mp4", duration_s=2.0)
+    src_b = gen_moving_mp4(tmp_path / "raw_b.mp4", duration_s=2.5)
+    bytes_a = src_a.read_bytes()
+    bytes_b = src_b.read_bytes()
+    assert bytes_a != bytes_b
+
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "test-hf-pr47b-h-" + "00000000")
+    cfg = isolated_settings(tmp_path / "pr47b_hard_ws")
+    container = build_container(cfg)
+    try:
+        # 1. MAJOR #7: Simulate concurrent writer winning put_normalized_plate with DIFFERENT bytes.
+        # Published plate + QA receipt MUST still pass verify_receipt (exact matching SHA-256)!
+        winner_plate = tmp_path / "winner_norm.mp4"
+        normalize_video_plate(
+            src_b,
+            winner_plate,
+            fps=30,
+            width=360,
+            height=640,
+            n_frames=60,
+            profile="4gb_safe",
+        )
+        winner_receipt = run_silent_plate_qa(
+            winner_plate, width=360, height=640, fps=30.0, duration_s=2.0
+        )
+        assert winner_receipt["verdict"] == "PASS"
+
+        real_put_norm = container.video_cas.put_normalized_plate
+
+        def _racy_put_norm(norm_key: str, _src: Path, _qa: dict[str, Any], **kwargs: Any) -> Path:
+            # First commit the OTHER process's (winner_plate, winner_receipt) into CAS!
+            return real_put_norm(
+                norm_key, winner_plate, winner_receipt, metadata=kwargs.get("metadata")
+            )
+
+        monkeypatch.setattr(container.video_cas, "put_normalized_plate", _racy_put_norm)
+        out_m7 = tmp_path / "out_m7"
+        res_m7 = await materialize_shot_manifest_plates(
+            {
+                "subject_id": "m7_race",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [
+                    {
+                        "id": "s_race",
+                        "duration_s": 2.0,
+                        "provider_id": "blender_local",
+                        "source_video": str(src_a),
+                        "prompt": "concurrent normalized cas race",
+                    }
+                ],
+            },
+            container,
+            PlateBridgeOptions(
+                project_id="proj-m7-race",
+                output_dir=out_m7,
+                profile="4gb_safe",
+                run_qa=True,
+            ),
+        )
+        ok_rec, problems = verify_receipt(
+            Path(res_m7["shots"][0]["qa_receipt"]),
+            expected_artifact=Path(res_m7["shots"][0]["plate_mp4"]),
+        )
+        assert ok_rec, problems
+        monkeypatch.setattr(container.video_cas, "put_normalized_plate", real_put_norm)
+
+        # 2. MAJOR #10: Truncated raw CAS blob regenerated with new bytes MUST NOT reuse
+        # obsolete normalized plate from earlier raw blob!
+        dl_payload = [bytes_a]
+        submit_seq = [0]
+
+        def _hf_m10_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                submit_seq[0] += 1
+                return httpx.Response(
+                    201,
+                    json={
+                        "request_id": f"hf-m10-{submit_seq[0]}",
+                        "status_url": f"https://api.higgsfield.ai/requests/hf-m10-{submit_seq[0]}/status",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "video_url": f"https://cdn.higgsfield.ai/m10_{submit_seq[0]}.mp4",
+                    "actual_cost_usd": "0.10",
+                },
+            )
+
+        c_m10 = httpx.AsyncClient(transport=httpx.MockTransport(_hf_m10_handler))
+        hf = container.registry.get("higgsfield")
+        hf.set_http_client(c_m10, allow_in_test=True)  # type: ignore[attr-defined]
+        cdn_m10 = httpx.MockTransport(lambda _r: httpx.Response(200, content=dl_payload[0]))
+        m10_manifest = {
+            "subject_id": "m10_trunc",
+            "fps": 30,
+            "resolution": [360, 640],
+            "shots": [
+                {
+                    "id": "s_trunc",
+                    "duration_s": 2.0,
+                    "provider_id": "higgsfield",
+                    "prompt": "raw digest normalized key test",
+                }
+            ],
+        }
+        res_m10_1 = await materialize_shot_manifest_plates(
+            m10_manifest,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-m10-1",
+                output_dir=tmp_path / "out_m10_1",
+                profile="4gb_safe",
+                run_qa=True,
+                poll_base_s=0.005,
+            ),
+            resolver=lambda _h: ["93.184.216.34"],
+            cdn_transport=cdn_m10,
+        )
+        raw_key = res_m10_1["shots"][0]["cas_key"]
+        raw_blob = container.video_cas.lookup(raw_key)
+        assert raw_blob is not None
+        # Truncate the raw CAS blob on disk while leaving the normalized CAS entry intact!
+        raw_blob.chmod(0o644)
+        raw_blob.write_bytes(b"trunc")
+        assert container.video_cas.lookup(raw_key) is None
+
+        # Regenerate with DIFFERENT raw bytes (bytes_b) -> MUST re-normalize (NOT norm CAS hit)!
+        dl_payload[0] = bytes_b
+        res_m10_2 = await materialize_shot_manifest_plates(
+            m10_manifest,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-m10-2",
+                output_dir=tmp_path / "out_m10_2",
+                profile="4gb_safe",
+                run_qa=True,
+                poll_base_s=0.005,
+            ),
+            resolver=lambda _h: ["93.184.216.34"],
+            cdn_transport=cdn_m10,
+        )
+        assert res_m10_2["shots"][0]["normalized_cas_hit"] is False
+        ok_m10, probs_m10 = verify_receipt(
+            Path(res_m10_2["shots"][0]["qa_receipt"]),
+            expected_artifact=Path(res_m10_2["shots"][0]["plate_mp4"]),
+        )
+        assert ok_m10, probs_m10
+
+        # 3. Minor plate_bridge.py:1451: Sibling cancellation during materialize_plate waits
+        # for worker thread before cleaning up staged files (no orphan staged file & no publish).
+        entered_mat = threading.Event()
+        release_mat = threading.Event()
+        real_mat = container.video_cas.materialize_plate
+
+        def _slow_materialize(src_plate: Path | str, dest_path: Path) -> Path:
+            entered_mat.set()
+            release_mat.wait(timeout=5.0)
+            return real_mat(src_plate, dest_path)
+
+        monkeypatch.setattr(container.video_cas, "materialize_plate", _slow_materialize)
+        out_cancel = tmp_path / "out_cancel_mat"
+        task_cancel = asyncio.create_task(
+            materialize_shot_manifest_plates(
+                m10_manifest,
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-m1451",
+                    output_dir=out_cancel,
+                    profile="4gb_safe",
+                    run_qa=True,
+                ),
+            )
+        )
+        for _ in range(200):
+            if entered_mat.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert entered_mat.is_set()
+        task_cancel.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task_cancel
+        release_mat.set()
+        # Drain retained cleanup task so deferred staged unlink completes
+        from persiancraft.providers.video_gen import plate_bridge as pb_mod
+
+        if pb_mod._RETAINED_CLEANUP_TASKS:
+            await asyncio.gather(*list(pb_mod._RETAINED_CLEANUP_TASKS), return_exceptions=True)
+        assert not (out_cancel / "s_trunc.mp4").exists()
+        assert list(out_cancel.glob("*.qa_staged*")) == []
+
+        await c_m10.aclose()
+    finally:
+        await container.aclose()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -114,6 +115,15 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="Maximum ElevenLabs credits authorized for live synthesis (default: 0)",
+    )
+    rnd.add_argument(
+        "--stitch-prosody",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help=(
+            "Enable sequential previous_request_ids prosody stitching across Body blocks "
+            "(opt-in to resume legacy stitched-cache runs; default: parallel un-stitched)"
+        ),
     )
     rnd.add_argument("--job-id", default=None, help="Optional explicit job ID")
 
@@ -454,6 +464,7 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
                     aspect_ratio=args.aspect,
                     expected_max_credits=args.expected_max_credits,
                     job_id=args.job_id,
+                    stitch_prosody=bool(getattr(args, "stitch_prosody", False)),
                 ),
             )
             render_manifest = result.render_bundle.get("render_manifest", {})
@@ -603,11 +614,11 @@ def _cmd_materialize_plates(container: StudioContainer, args: argparse.Namespace
     if not manifest_path.is_file():
         print(f"ERROR: Manifest file not found: {manifest_path}", file=sys.stderr)
         return 2
-    if args.poll_timeout <= 0:
-        print("ERROR: --poll-timeout must be > 0.", file=sys.stderr)
+    if not math.isfinite(args.poll_timeout) or args.poll_timeout <= 0:
+        print("ERROR: --poll-timeout must be a finite number > 0.", file=sys.stderr)
         return 2
-    if args.poll_base <= 0:
-        print("ERROR: --poll-base must be > 0.", file=sys.stderr)
+    if not math.isfinite(args.poll_base) or args.poll_base <= 0:
+        print("ERROR: --poll-base must be a finite number > 0.", file=sys.stderr)
         return 2
 
     options = PlateBridgeOptions(
@@ -623,8 +634,17 @@ def _cmd_materialize_plates(container: StudioContainer, args: argparse.Namespace
     async def _run_materialize() -> int:
         try:
             result = await materialize_shot_manifest_plates(manifest_path, container, options)
-            _print_json({"ok": True, **result})
-            return 0
+            raw_shots = result.get("shots") if isinstance(result, dict) else None
+            shots_list = raw_shots if isinstance(raw_shots, list) else []
+            incomplete = [
+                shot
+                for shot in shots_list
+                if isinstance(shot, dict)
+                and (shot.get("status") == "local_render_required" or not shot.get("plate_mp4"))
+            ]
+            ok = bool(shots_list) and not incomplete
+            _print_json({"ok": ok, **result})
+            return 0 if ok else 4
         finally:
             await container.aclose()
 

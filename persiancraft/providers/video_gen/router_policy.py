@@ -5,11 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 
 from persiancraft.core.security import SecurityViolationError
 from persiancraft.providers.video_gen.base import (
     BaseVideoGenAdapter,
+    estimate_gpu_execution_seconds,
+    is_gpu_seconds_billed,
 )
 from persiancraft.providers.video_gen.base import (
     resolve_config_model_id as _resolve_config_model_id,
@@ -18,6 +20,7 @@ from persiancraft.providers.video_gen.cas import (
     VideoContentAddressableStore,
     build_video_cas_input_fingerprint,
     compute_legacy_video_cas_key_v1,
+    compute_legacy_video_cas_key_v2,
     compute_video_cas_key,
 )
 from persiancraft.providers.video_gen.models import (
@@ -29,6 +32,7 @@ from persiancraft.providers.video_gen.models import (
     clamp_billed_duration_sec,
 )
 from persiancraft.providers.video_gen.providers.runpod_comfy import (
+    RunpodComfyVideoProvider,
     validate_comfyui_workflow_single_batch,
 )
 
@@ -158,6 +162,17 @@ def _is_provider_configured_and_healthy(
     return bool(cfg.base_url and cfg.base_url.strip())
 
 
+def _resolve_runpod_min_beats(
+    cfg: VideoProviderConfig,
+    policy: RoutingPolicyConfig,
+) -> int:
+    raw_min = cfg.extra.get("warm_batch_min_beats", policy.runpod_warm_batch_min_beats)
+    try:
+        return max(1, int(raw_min))
+    except (TypeError, ValueError):
+        return policy.runpod_warm_batch_min_beats
+
+
 def _is_runpod_warm_or_batched(
     cfg: VideoProviderConfig,
     *,
@@ -169,11 +184,7 @@ def _is_runpod_warm_or_batched(
         return True
     if runpod_warm:
         return True
-    raw_min = cfg.extra.get("warm_batch_min_beats", policy.runpod_warm_batch_min_beats)
-    try:
-        min_beats = max(1, int(raw_min))
-    except (TypeError, ValueError):
-        min_beats = policy.runpod_warm_batch_min_beats
+    min_beats = _resolve_runpod_min_beats(cfg, policy)
     return cloud_batch_size >= min_beats
 
 
@@ -182,14 +193,68 @@ def _compute_model_usd(
     billed_duration_sec: float,
     *,
     generate_audio: bool,
+    cfg: VideoProviderConfig | None = None,
 ) -> Decimal:
     rate = (
         mp.audio_usd_per_second
         if (generate_audio and mp.audio_usd_per_second is not None)
         else mp.usd_per_second
     )
-    raw = mp.usd_flat + (rate * Decimal(str(billed_duration_sec)))
+    if cfg is not None and is_gpu_seconds_billed(cfg):
+        if rate <= 0:
+            extra_gpu_rate = BaseVideoGenAdapter._parse_non_negative_decimal(
+                cfg.extra.get("gpu_usd_per_sec")
+            )
+            if extra_gpu_rate is not None and extra_gpu_rate > 0:
+                rate = extra_gpu_rate
+        billed_units = estimate_gpu_execution_seconds(cfg, billed_duration_sec)
+    else:
+        billed_units = Decimal(str(billed_duration_sec))
+    raw = mp.usd_flat + (rate * billed_units)
     return (raw * mp.fx_buffer).quantize(Decimal("0.000001"))
+
+
+def _enumerate_keyframe_sources(
+    providers: Mapping[str, VideoProviderConfig],
+    *,
+    adapters: Mapping[str, BaseVideoGenAdapter] | None,
+    configured_providers: AbstractSet[str] | None,
+    require_healthy: bool = True,
+) -> list[tuple[str, str, Decimal]]:
+    """Return sorted `(provider_id, model_id, cost_usd)` keyframe options."""
+    options: list[tuple[Decimal, int, str, str]] = []
+    for pid, cfg in providers.items():
+        if cfg.billing_mode != "paid_cloud":
+            continue
+        if require_healthy and not _is_provider_configured_and_healthy(
+            pid, cfg, adapters=adapters, configured_providers=configured_providers
+        ):
+            continue
+        kf_mid: str | None = None
+        kf_cost: Decimal | None = None
+        for mid, mp in cfg.pricing.items():
+            if mp.is_keyframe_model:
+                kf_mid = mid
+                kf_cost = (
+                    mp.usd_flat
+                    if (mp.usd_flat.is_finite() and mp.usd_flat > 0)
+                    else DEFAULT_KEYFRAME_COST_USD
+                )
+                break
+        if kf_mid is None:
+            raw_kf = cfg.extra.get("keyframe_model")
+            if isinstance(raw_kf, str) and raw_kf.strip():
+                kf_mid = raw_kf.strip()
+                parsed_cost = BaseVideoGenAdapter._parse_non_negative_decimal(
+                    cfg.extra.get("keyframe_cost_usd", "0.003")
+                )
+                kf_cost = parsed_cost if parsed_cost is not None else DEFAULT_KEYFRAME_COST_USD
+        if kf_mid is not None and kf_cost is not None:
+            # Prefer fal-ai/flux/schnell on price ties
+            tie_rank = 0 if kf_mid == DEFAULT_KEYFRAME_MODEL_ID else 1
+            options.append((kf_cost, tie_rank, pid, kf_mid))
+    options.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    return [(pid, mid, cost) for cost, _tie, pid, mid in options]
 
 
 def _resolve_keyframe_source(
@@ -199,36 +264,13 @@ def _resolve_keyframe_source(
     configured_providers: AbstractSet[str] | None,
 ) -> tuple[str, str, Decimal] | None:
     """Return cheapest configured & healthy `(provider_id, model_id, cost_usd)` keyframe option."""
-    options: list[tuple[Decimal, int, str, str]] = []
-    for pid, cfg in providers.items():
-        if not _is_provider_configured_and_healthy(
-            pid, cfg, adapters=adapters, configured_providers=configured_providers
-        ):
-            continue
-        kf_mid: str | None = None
-        kf_cost: Decimal | None = None
-        for mid, mp in cfg.pricing.items():
-            if mp.is_keyframe_model:
-                kf_mid = mid
-                kf_cost = mp.usd_flat if mp.usd_flat > 0 else DEFAULT_KEYFRAME_COST_USD
-                break
-        if kf_mid is None:
-            raw_kf = cfg.extra.get("keyframe_model")
-            if isinstance(raw_kf, str) and raw_kf.strip():
-                kf_mid = raw_kf.strip()
-                try:
-                    kf_cost = Decimal(str(cfg.extra.get("keyframe_cost_usd", "0.003")))
-                except InvalidOperation:
-                    kf_cost = DEFAULT_KEYFRAME_COST_USD
-        if kf_mid is not None and kf_cost is not None:
-            # Prefer fal-ai/flux/schnell on price ties
-            tie_rank = 0 if kf_mid == DEFAULT_KEYFRAME_MODEL_ID else 1
-            options.append((kf_cost, tie_rank, pid, kf_mid))
-    if not options:
-        return None
-    options.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
-    cost, _tie, pid, mid = options[0]
-    return pid, mid, cost
+    sources = _enumerate_keyframe_sources(
+        providers,
+        adapters=adapters,
+        configured_providers=configured_providers,
+        require_healthy=True,
+    )
+    return sources[0] if sources else None
 
 
 def _has_valid_runpod_workflow(req: VideoGenRequest) -> bool:
@@ -243,6 +285,28 @@ def _has_valid_runpod_workflow(req: VideoGenRequest) -> bool:
     return True
 
 
+def _has_valid_runpod_request(req: VideoGenRequest) -> bool:
+    """Return True iff `req` satisfies RunPod's zero-spend workflow & deadline contracts."""
+    if not _has_valid_runpod_workflow(req):
+        return False
+    try:
+        RunpodComfyVideoProvider._parse_execution_deadline_s(req)
+    except ValueError:
+        return False
+    return True
+
+
+def _normalize_requested_model_id(raw_model_id: str | None) -> tuple[str, bool]:
+    """Normalize an explicit requested model_id via shared validator; `(norm, valid)`."""
+    cleaned = (raw_model_id or "").strip()
+    if not cleaned:
+        return "", True
+    try:
+        return BaseVideoGenAdapter._validate_url_path_model_id(cleaned), True
+    except SecurityViolationError:
+        return "", False
+
+
 def _is_model_option_valid(
     cfg: VideoProviderConfig,
     model_id: str,
@@ -252,7 +316,7 @@ def _is_model_option_valid(
     effective_mode: VideoGenMode,
     has_synthetic_keyframe: bool = False,
 ) -> tuple[float, bool] | None:
-    if cfg.id == "runpod_comfy" and not _has_valid_runpod_workflow(req):
+    if cfg.id == "runpod_comfy" and not _has_valid_runpod_request(req):
         return None
     if mp.is_keyframe_model or effective_mode not in mp.supported_modes:
         return None
@@ -284,7 +348,7 @@ def _is_model_option_valid(
         return None
 
 
-def select_cheapest_qualifying_route(
+def _collect_qualifying_options(
     beat: BeatRoutingCandidate,
     *,
     policy: RoutingPolicyConfig,
@@ -293,40 +357,47 @@ def select_cheapest_qualifying_route(
     configured_providers: AbstractSet[str] | None = None,
     cloud_batch_size: int = 1,
     runpod_warm: bool = False,
-) -> _RouteQuoteOption | None:
-    """Select cheapest qualifying configured & healthy provider/model (with FLUX->I2V arbitrage)."""
+    require_healthy: bool = True,
+) -> list[_RouteQuoteOption]:
+    """Enumerate qualifying direct & Keyframe->I2V route options for a beat."""
     req = beat.request
-    requested_model = (req.model_id or "").strip()
-    # Silent plates ALWAYS enforce generate_audio=False for cost & model routing
+    requested_model, model_ok = _normalize_requested_model_id(req.model_id)
+    if not model_ok:
+        return []
     eff_generate_audio = bool(req.generate_audio)
+    has_image_cond = any(
+        cond.role in {"first_frame", "reference_image"} for cond in req.conditioning
+    )
     direct_options: list[_RouteQuoteOption] = []
     keyframe_options: list[_RouteQuoteOption] = []
 
-    kf_source = (
-        _resolve_keyframe_source(
+    kf_sources: list[tuple[str, str, Decimal]] = []
+    if policy.enable_keyframe_i2v_arbitrage and req.mode == "t2v" and not has_image_cond:
+        all_kf = _enumerate_keyframe_sources(
             providers,
             adapters=adapters,
             configured_providers=configured_providers,
+            require_healthy=require_healthy,
         )
-        if policy.enable_keyframe_i2v_arbitrage and req.mode == "t2v"
-        else None
-    )
+        kf_sources = all_kf[:1] if require_healthy else all_kf
 
     for pid, cfg in providers.items():
-        if not _is_provider_configured_and_healthy(
+        if cfg.billing_mode != "paid_cloud":
+            continue
+        if require_healthy and not _is_provider_configured_and_healthy(
             pid, cfg, adapters=adapters, configured_providers=configured_providers
         ):
             continue
-        if pid == "runpod_comfy" and (
-            not _is_runpod_warm_or_batched(
+        if pid == "runpod_comfy":
+            if require_healthy and not _is_runpod_warm_or_batched(
                 cfg,
                 policy=policy,
                 cloud_batch_size=cloud_batch_size,
                 runpod_warm=runpod_warm,
-            )
-            or not _has_valid_runpod_workflow(req)
-        ):
-            continue
+            ):
+                continue
+            if not _has_valid_runpod_request(req):
+                continue
 
         for mid, mp in cfg.pricing.items():
             if requested_model and mid != requested_model:
@@ -337,7 +408,9 @@ def select_cheapest_qualifying_route(
             )
             if direct_dur is not None:
                 billed_dur, native_fit = direct_dur
-                usd = _compute_model_usd(mp, billed_dur, generate_audio=eff_generate_audio)
+                usd = _compute_model_usd(
+                    mp, billed_dur, generate_audio=eff_generate_audio, cfg=cfg
+                )
                 direct_options.append(
                     _RouteQuoteOption(
                         provider_id=pid,
@@ -351,36 +424,82 @@ def select_cheapest_qualifying_route(
                 )
 
             # 2. Keyframe -> I2V arbitrage option for T2V beats
-            if kf_source is not None and "i2v" in mp.supported_modes:
-                i2v_dur = _is_model_option_valid(
-                    cfg, mid, mp, req, effective_mode="i2v", has_synthetic_keyframe=True
-                )
-                if i2v_dur is not None:
-                    billed_dur, native_fit = i2v_dur
-                    kf_pid, kf_mid, kf_cost = kf_source
-                    i2v_usd = _compute_model_usd(
-                        mp, billed_dur, generate_audio=eff_generate_audio
+            if (
+                policy.enable_keyframe_i2v_arbitrage
+                and req.mode == "t2v"
+                and "i2v" in mp.supported_modes
+            ):
+                if has_image_cond:
+                    i2v_dur = _is_model_option_valid(
+                        cfg, mid, mp, req, effective_mode="i2v", has_synthetic_keyframe=False
                     )
-                    keyframe_options.append(
-                        _RouteQuoteOption(
-                            provider_id=pid,
-                            model_id=mid,
-                            effective_mode="i2v",
-                            billed_duration_sec=billed_dur,
-                            total_usd=(i2v_usd + kf_cost).quantize(Decimal("0.000001")),
-                            is_native_fit=native_fit,
-                            provider_priority=cfg.default_priority,
-                            keyframe_provider_id=kf_pid,
-                            keyframe_model_id=kf_mid,
-                            keyframe_cost_usd=kf_cost,
+                    if i2v_dur is not None:
+                        billed_dur, native_fit = i2v_dur
+                        i2v_usd = _compute_model_usd(
+                            mp, billed_dur, generate_audio=eff_generate_audio, cfg=cfg
                         )
+                        keyframe_options.append(
+                            _RouteQuoteOption(
+                                provider_id=pid,
+                                model_id=mid,
+                                effective_mode="i2v",
+                                billed_duration_sec=billed_dur,
+                                total_usd=i2v_usd,
+                                is_native_fit=native_fit,
+                                provider_priority=cfg.default_priority,
+                            )
+                        )
+                elif kf_sources:
+                    i2v_dur = _is_model_option_valid(
+                        cfg, mid, mp, req, effective_mode="i2v", has_synthetic_keyframe=True
                     )
+                    if i2v_dur is not None:
+                        billed_dur, native_fit = i2v_dur
+                        i2v_usd = _compute_model_usd(
+                            mp, billed_dur, generate_audio=eff_generate_audio, cfg=cfg
+                        )
+                        for kf_pid, kf_mid, kf_cost in kf_sources:
+                            keyframe_options.append(
+                                _RouteQuoteOption(
+                                    provider_id=pid,
+                                    model_id=mid,
+                                    effective_mode="i2v",
+                                    billed_duration_sec=billed_dur,
+                                    total_usd=(i2v_usd + kf_cost).quantize(Decimal("0.000001")),
+                                    is_native_fit=native_fit,
+                                    provider_priority=cfg.default_priority,
+                                    keyframe_provider_id=kf_pid,
+                                    keyframe_model_id=kf_mid,
+                                    keyframe_cost_usd=kf_cost,
+                                )
+                            )
 
     if beat.hero_consistency and keyframe_options:
-        pool = keyframe_options
-    else:
-        pool = [*direct_options, *keyframe_options]
+        return keyframe_options
+    return [*direct_options, *keyframe_options]
 
+
+def select_cheapest_qualifying_route(
+    beat: BeatRoutingCandidate,
+    *,
+    policy: RoutingPolicyConfig,
+    providers: Mapping[str, VideoProviderConfig],
+    adapters: Mapping[str, BaseVideoGenAdapter] | None = None,
+    configured_providers: AbstractSet[str] | None = None,
+    cloud_batch_size: int = 1,
+    runpod_warm: bool = False,
+) -> _RouteQuoteOption | None:
+    """Select cheapest qualifying configured & healthy provider/model (with FLUX->I2V arbitrage)."""
+    pool = _collect_qualifying_options(
+        beat,
+        policy=policy,
+        providers=providers,
+        adapters=adapters,
+        configured_providers=configured_providers,
+        cloud_batch_size=cloud_batch_size,
+        runpod_warm=runpod_warm,
+        require_healthy=True,
+    )
     if not pool:
         return None
 
@@ -388,6 +507,7 @@ def select_cheapest_qualifying_route(
     if native_pool:
         pool = native_pool
 
+    req = beat.request
     pool.sort(
         key=lambda opt: (
             opt.total_usd,
@@ -407,7 +527,7 @@ def _is_implicit_provider_eligible(
     req: VideoGenRequest,
 ) -> bool:
     """Return True iff the implicit default cloud provider can legally execute `req`."""
-    if cfg.id == "runpod_comfy" and not _has_valid_runpod_workflow(req):
+    if cfg.id == "runpod_comfy" and not _has_valid_runpod_request(req):
         return False
     if cfg.supported_modes and req.mode not in cfg.supported_modes:
         return False
@@ -432,9 +552,20 @@ def _lookup_cas_with_verified_migration(
     conditioning_sha256s: tuple[str, ...],
     workflow_hash: str,
     cas_key: str,
+    allow_legacy: bool = True,
 ) -> bool:
     if cas is None:
         return False
+    if not allow_legacy:
+        path, _status = cas.lookup_or_migrate_v1(cas_key)
+        return path is not None
+    legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
+        provider=provider,
+        model_id=model_id,
+        req=req,
+        conditioning_sha256s=conditioning_sha256s,
+        workflow_hash=workflow_hash,
+    )
     legacy_v1_key, _ = compute_legacy_video_cas_key_v1(
         provider=provider,
         model_id=model_id,
@@ -445,9 +576,84 @@ def _lookup_cas_with_verified_migration(
     path, _status = cas.lookup_or_migrate_v1(
         cas_key,
         legacy_v1_key=legacy_v1_key,
+        legacy_v2_key=legacy_v2_key,
         expected_v2_inputs=build_video_cas_input_fingerprint(req),
     )
     return path is not None
+
+
+def _find_cached_dynamic_route(
+    beat: BeatRoutingCandidate,
+    *,
+    policy: RoutingPolicyConfig,
+    providers: Mapping[str, VideoProviderConfig],
+    cas: VideoContentAddressableStore | None,
+) -> tuple[_RouteQuoteOption, str] | None:
+    """Check compatible cloud CAS entries BEFORE excluding providers for dispatch readiness."""
+    if cas is None:
+        return None
+    pool = _collect_qualifying_options(
+        beat,
+        policy=policy,
+        providers=providers,
+        require_healthy=False,
+    )
+    if not pool:
+        return None
+    req = beat.request
+    pool.sort(
+        key=lambda opt: (
+            0 if opt.is_native_fit else 1,
+            opt.total_usd,
+            abs(opt.billed_duration_sec - req.duration_sec),
+            1 if opt.keyframe_provider_id is not None else 0,
+            opt.provider_priority,
+            opt.provider_id,
+            opt.model_id,
+            opt.keyframe_provider_id or "",
+            opt.keyframe_model_id or "",
+        )
+    )
+    checked: set[tuple[str, str, VideoGenMode, float, str | None, str | None]] = set()
+    for opt in pool:
+        sig = (
+            opt.provider_id,
+            opt.model_id,
+            opt.effective_mode,
+            opt.billed_duration_sec,
+            opt.keyframe_provider_id,
+            opt.keyframe_model_id,
+        )
+        if sig in checked:
+            continue
+        checked.add(sig)
+        cas_req = (
+            req
+            if opt.effective_mode == req.mode
+            else req.model_copy(update={"mode": opt.effective_mode})
+        )
+        cas_key, _ = compute_video_cas_key(
+            provider=opt.provider_id,
+            model_id=opt.model_id,
+            req=cas_req,
+            conditioning_sha256s=beat.conditioning_sha256s,
+            workflow_hash=beat.workflow_hash,
+            billed_duration_sec=opt.billed_duration_sec,
+            keyframe_provider=opt.keyframe_provider_id,
+            keyframe_model=opt.keyframe_model_id,
+        )
+        if _lookup_cas_with_verified_migration(
+            cas,
+            provider=opt.provider_id,
+            model_id=opt.model_id,
+            req=cas_req,
+            conditioning_sha256s=beat.conditioning_sha256s,
+            workflow_hash=beat.workflow_hash,
+            cas_key=cas_key,
+            allow_legacy=opt.keyframe_provider_id is None,
+        ):
+            return opt, cas_key
+    return None
 
 
 def _build_local_fallback_decision(
@@ -521,272 +727,393 @@ def route_manifest_beats(
         )
     fallback_model = fallback_cfg.default_model or "blender_4_5_cutaway"
 
-    cloud_batch_size = sum(
-        1
-        for b in beats
-        if (b.requested_provider or "").strip().lower() not in {fallback_id.lower()}
-        and _has_valid_runpod_workflow(b.request)
+    runpod_cfg = providers.get("runpod_comfy")
+    require_runpod_batch = bool(
+        runpod_cfg is not None
+        and not runpod_warm
+        and runpod_cfg.extra.get("require_warm_or_batch", True)
     )
-
-    decisions: list[RoutedBeatDecision | None] = [None] * len(beats)
-    uncached_cloud: list[
-        tuple[
-            int,
-            int,
-            str,
-            str,
-            str,
-            str,
-            float,
-            Decimal,
-            VideoGenMode,
-            str | None,
-            str | None,
-            Decimal,
-        ]
-    ] = []
-
-    for idx, beat in enumerate(beats):
-        raw_explicit = (beat.requested_provider or "").strip()
-        is_implicit = (not raw_explicit) or (raw_explicit.lower() == "auto")
-
-        if not is_implicit:
-            cfg = providers.get(raw_explicit)
-            if cfg is None or cfg.billing_mode == "free_local":
-                assigned = raw_explicit if cfg is not None else fallback_id
-                model_id = (
-                    _resolve_config_model_id(cfg, beat.request)
-                    if cfg is not None
-                    else fallback_model
-                )
-                decisions[idx] = _build_local_fallback_decision(
-                    beat,
-                    fallback_id=assigned,
-                    fallback_model=model_id,
-                    cas=cas,
-                    reason="free_local_selected",
-                )
-                continue
-
-            model_id = _resolve_config_model_id(cfg, beat.request)
-            mp = cfg.pricing.get(model_id)
-            try:
-                billed_dur, _ = clamp_billed_duration_sec(
-                    beat.request.duration_sec, mp, model_id=model_id
-                )
-            except ValueError:
-                billed_dur = beat.request.duration_sec
-            est_usd = (
-                _compute_model_usd(mp, billed_dur, generate_audio=bool(beat.request.generate_audio))
-                if mp is not None
-                else Decimal("0")
-            )
-            chosen_opt = _RouteQuoteOption(
-                provider_id=raw_explicit,
-                model_id=model_id,
-                effective_mode=beat.request.mode,
-                billed_duration_sec=billed_dur,
-                total_usd=est_usd,
-                is_native_fit=True,
-                provider_priority=cfg.default_priority,
-            )
-        elif policy.enable_dynamic_cost_routing:
-            selected = select_cheapest_qualifying_route(
-                beat,
-                policy=policy,
-                providers=providers,
-                adapters=adapters,
-                configured_providers=configured_providers,
-                cloud_batch_size=cloud_batch_size,
-                runpod_warm=runpod_warm,
-            )
-            if selected is None:
-                decisions[idx] = _build_local_fallback_decision(
-                    beat,
-                    fallback_id=fallback_id,
-                    fallback_model=fallback_model,
-                    cas=cas,
-                    reason="no_healthy_cloud_provider_routed_to_local",
-                )
-                continue
-            chosen_opt = selected
-        else:
-            target_id = policy.default_cloud_provider.strip()
-            cfg = providers.get(target_id)
-            if cfg is None or cfg.billing_mode == "free_local":
-                assigned = target_id if cfg is not None else fallback_id
-                model_id = (
-                    _resolve_config_model_id(cfg, beat.request)
-                    if cfg is not None
-                    else fallback_model
-                )
-                decisions[idx] = _build_local_fallback_decision(
-                    beat,
-                    fallback_id=assigned,
-                    fallback_model=model_id,
-                    cas=cas,
-                    reason="free_local_selected",
-                )
-                continue
-            model_id = _resolve_config_model_id(cfg, beat.request)
-            if not _is_implicit_provider_eligible(cfg, model_id, beat.request):
-                decisions[idx] = _build_local_fallback_decision(
-                    beat,
-                    fallback_id=fallback_id,
-                    fallback_model=fallback_model,
-                    cas=cas,
-                    reason="implicit_default_ineligible_routed_to_local",
-                )
-                continue
-            mp = cfg.pricing.get(model_id)
-            billed_dur, _ = clamp_billed_duration_sec(
-                beat.request.duration_sec, mp, model_id=model_id
-            )
-            est_usd = (
-                _compute_model_usd(mp, billed_dur, generate_audio=bool(beat.request.generate_audio))
-                if mp is not None
-                else Decimal("0")
-            )
-            chosen_opt = _RouteQuoteOption(
-                provider_id=target_id,
-                model_id=model_id,
-                effective_mode=beat.request.mode,
-                billed_duration_sec=billed_dur,
-                total_usd=est_usd,
-                is_native_fit=True,
-                provider_priority=cfg.default_priority,
-            )
-
-        cas_req = (
-            beat.request
-            if chosen_opt.effective_mode == beat.request.mode
-            else beat.request.model_copy(update={"mode": chosen_opt.effective_mode})
-        )
-        cas_key, _ = compute_video_cas_key(
-            provider=chosen_opt.provider_id,
-            model_id=chosen_opt.model_id,
-            req=cas_req,
-            conditioning_sha256s=beat.conditioning_sha256s,
-            workflow_hash=beat.workflow_hash,
-        )
-        if _lookup_cas_with_verified_migration(
-            cas,
-            provider=chosen_opt.provider_id,
-            model_id=chosen_opt.model_id,
-            req=cas_req,
-            conditioning_sha256s=beat.conditioning_sha256s,
-            workflow_hash=beat.workflow_hash,
-            cas_key=cas_key,
-        ):
-            decisions[idx] = RoutedBeatDecision(
-                beat_id=beat.beat_id,
-                assigned_provider=chosen_opt.provider_id,
-                model_id=chosen_opt.model_id,
-                cas_key=cas_key,
-                cas_hit=True,
-                consumes_ai_quota=False,
-                reason="video_cas_hit_zero_credits",
-                billed_duration_sec=chosen_opt.billed_duration_sec,
-                estimated_usd=Decimal("0"),
-                effective_mode=chosen_opt.effective_mode,
-                keyframe_provider_id=chosen_opt.keyframe_provider_id,
-                keyframe_model_id=chosen_opt.keyframe_model_id,
-                keyframe_cost_usd=Decimal("0"),
-            )
-            continue
-
-        rank, rank_reason = _priority_rank(beat, policy.priority_order)
-        if chosen_opt.keyframe_provider_id is not None and rank_reason == "ai_quota_default_cloud":
-            rank_reason = "ai_quota_keyframe_i2v_arbitrage"
-        uncached_cloud.append(
-            (
-                rank,
-                idx,
-                chosen_opt.provider_id,
-                chosen_opt.model_id,
-                cas_key,
-                rank_reason,
-                chosen_opt.billed_duration_sec,
-                chosen_opt.total_usd,
-                chosen_opt.effective_mode,
-                chosen_opt.keyframe_provider_id,
-                chosen_opt.keyframe_model_id,
-                chosen_opt.keyframe_cost_usd,
-            )
-        )
-
-    # Stable sort by priority tier, preserving manifest beat order within ties
-    uncached_cloud.sort(key=lambda item: (item[0], item[1]))
-
-    # Deduplicate identical cas_key beats BEFORE counting against max_ai_beats_per_project
-    dedup_keys_order = [
-        (f"{item[1]}:{beats[item[1]].beat_id}", item[4]) for item in uncached_cloud
+    runpod_min_beats = (
+        _resolve_runpod_min_beats(runpod_cfg, policy)
+        if runpod_cfg is not None
+        else policy.runpod_warm_batch_min_beats
+    )
+    is_implicit_flags = [
+        (not (b.requested_provider or "").strip())
+        or (b.requested_provider or "").strip().lower() == "auto"
+        for b in beats
     ]
-    _unique_tokens, dup_map = deduplicate_beat_cas_keys(dedup_keys_order)
 
-    ai_slots_used = 0
-    allocated_cas_owners: dict[str, str] = {}
+    def _run_pass(eff_cloud_batch_size: int) -> list[RoutedBeatDecision]:
+        decisions: list[RoutedBeatDecision | None] = [None] * len(beats)
+        uncached_cloud: list[
+            tuple[
+                int,
+                int,
+                str,
+                str,
+                str,
+                str,
+                float,
+                Decimal,
+                VideoGenMode,
+                str | None,
+                str | None,
+                Decimal,
+            ]
+        ] = []
 
-    for (
-        _rank,
-        idx,
-        target_id,
-        model_id,
-        cas_key,
-        rank_reason,
-        billed_dur,
-        est_usd,
-        eff_mode,
-        kf_pid,
-        kf_mid,
-        kf_cost,
-    ) in uncached_cloud:
-        beat = beats[idx]
-        token = f"{idx}:{beat.beat_id}"
-        if token in dup_map and cas_key in allocated_cas_owners:
-            decisions[idx] = RoutedBeatDecision(
-                beat_id=beat.beat_id,
-                assigned_provider=target_id,
-                model_id=model_id,
+        for idx, beat in enumerate(beats):
+            raw_explicit = (beat.requested_provider or "").strip()
+            is_implicit = is_implicit_flags[idx]
+
+            if not is_implicit:
+                cfg = providers.get(raw_explicit)
+                if cfg is None or cfg.billing_mode == "free_local":
+                    assigned = raw_explicit if cfg is not None else fallback_id
+                    model_id = (
+                        _resolve_config_model_id(cfg, beat.request)
+                        if cfg is not None
+                        else fallback_model
+                    )
+                    decisions[idx] = _build_local_fallback_decision(
+                        beat,
+                        fallback_id=assigned,
+                        fallback_model=model_id,
+                        cas=cas,
+                        reason="free_local_selected",
+                    )
+                    continue
+
+                model_id = _resolve_config_model_id(cfg, beat.request)
+                mp = cfg.pricing.get(model_id)
+                try:
+                    billed_dur, _ = clamp_billed_duration_sec(
+                        beat.request.duration_sec, mp, model_id=model_id
+                    )
+                except ValueError:
+                    billed_dur = beat.request.duration_sec
+                est_usd = (
+                    _compute_model_usd(
+                        mp,
+                        billed_dur,
+                        generate_audio=bool(beat.request.generate_audio),
+                        cfg=cfg,
+                    )
+                    if mp is not None
+                    else Decimal("0")
+                )
+                chosen_opt = _RouteQuoteOption(
+                    provider_id=raw_explicit,
+                    model_id=model_id,
+                    effective_mode=beat.request.mode,
+                    billed_duration_sec=billed_dur,
+                    total_usd=est_usd,
+                    is_native_fit=True,
+                    provider_priority=cfg.default_priority,
+                )
+            elif policy.enable_dynamic_cost_routing:
+                cached_match = _find_cached_dynamic_route(
+                    beat,
+                    policy=policy,
+                    providers=providers,
+                    cas=cas,
+                )
+                if cached_match is not None:
+                    cached_opt, cached_key = cached_match
+                    decisions[idx] = RoutedBeatDecision(
+                        beat_id=beat.beat_id,
+                        assigned_provider=cached_opt.provider_id,
+                        model_id=cached_opt.model_id,
+                        cas_key=cached_key,
+                        cas_hit=True,
+                        consumes_ai_quota=False,
+                        reason="video_cas_hit_zero_credits",
+                        billed_duration_sec=cached_opt.billed_duration_sec,
+                        estimated_usd=Decimal("0"),
+                        effective_mode=cached_opt.effective_mode,
+                        keyframe_provider_id=cached_opt.keyframe_provider_id,
+                        keyframe_model_id=cached_opt.keyframe_model_id,
+                        keyframe_cost_usd=Decimal("0"),
+                    )
+                    continue
+                selected = select_cheapest_qualifying_route(
+                    beat,
+                    policy=policy,
+                    providers=providers,
+                    adapters=adapters,
+                    configured_providers=configured_providers,
+                    cloud_batch_size=eff_cloud_batch_size,
+                    runpod_warm=runpod_warm,
+                )
+                if selected is None:
+                    decisions[idx] = _build_local_fallback_decision(
+                        beat,
+                        fallback_id=fallback_id,
+                        fallback_model=fallback_model,
+                        cas=cas,
+                        reason="no_healthy_cloud_provider_routed_to_local",
+                    )
+                    continue
+                chosen_opt = selected
+            else:
+                target_id = policy.default_cloud_provider.strip()
+                cfg = providers.get(target_id)
+                if cfg is None or cfg.billing_mode == "free_local":
+                    assigned = target_id if cfg is not None else fallback_id
+                    model_id = (
+                        _resolve_config_model_id(cfg, beat.request)
+                        if cfg is not None
+                        else fallback_model
+                    )
+                    decisions[idx] = _build_local_fallback_decision(
+                        beat,
+                        fallback_id=assigned,
+                        fallback_model=model_id,
+                        cas=cas,
+                        reason="free_local_selected",
+                    )
+                    continue
+                model_id = _resolve_config_model_id(cfg, beat.request)
+                if not _is_implicit_provider_eligible(cfg, model_id, beat.request):
+                    decisions[idx] = _build_local_fallback_decision(
+                        beat,
+                        fallback_id=fallback_id,
+                        fallback_model=fallback_model,
+                        cas=cas,
+                        reason="implicit_default_ineligible_routed_to_local",
+                    )
+                    continue
+                mp = cfg.pricing.get(model_id)
+                try:
+                    billed_dur, _ = clamp_billed_duration_sec(
+                        beat.request.duration_sec, mp, model_id=model_id
+                    )
+                except ValueError:
+                    billed_dur = beat.request.duration_sec
+                static_cas_key, _ = compute_video_cas_key(
+                    provider=target_id,
+                    model_id=model_id,
+                    req=beat.request,
+                    conditioning_sha256s=beat.conditioning_sha256s,
+                    workflow_hash=beat.workflow_hash,
+                    billed_duration_sec=billed_dur,
+                )
+                if _lookup_cas_with_verified_migration(
+                    cas,
+                    provider=target_id,
+                    model_id=model_id,
+                    req=beat.request,
+                    conditioning_sha256s=beat.conditioning_sha256s,
+                    workflow_hash=beat.workflow_hash,
+                    cas_key=static_cas_key,
+                ):
+                    decisions[idx] = RoutedBeatDecision(
+                        beat_id=beat.beat_id,
+                        assigned_provider=target_id,
+                        model_id=model_id,
+                        cas_key=static_cas_key,
+                        cas_hit=True,
+                        consumes_ai_quota=False,
+                        reason="video_cas_hit_zero_credits",
+                        billed_duration_sec=billed_dur,
+                        estimated_usd=Decimal("0"),
+                        effective_mode=beat.request.mode,
+                    )
+                    continue
+                if not _is_provider_configured_and_healthy(
+                    target_id,
+                    cfg,
+                    adapters=adapters,
+                    configured_providers=configured_providers,
+                ):
+                    decisions[idx] = _build_local_fallback_decision(
+                        beat,
+                        fallback_id=fallback_id,
+                        fallback_model=fallback_model,
+                        cas=cas,
+                        reason="no_healthy_cloud_provider_routed_to_local",
+                    )
+                    continue
+                est_usd = (
+                    _compute_model_usd(
+                        mp,
+                        billed_dur,
+                        generate_audio=bool(beat.request.generate_audio),
+                        cfg=cfg,
+                    )
+                    if mp is not None
+                    else Decimal("0")
+                )
+                chosen_opt = _RouteQuoteOption(
+                    provider_id=target_id,
+                    model_id=model_id,
+                    effective_mode=beat.request.mode,
+                    billed_duration_sec=billed_dur,
+                    total_usd=est_usd,
+                    is_native_fit=True,
+                    provider_priority=cfg.default_priority,
+                )
+
+            cas_req = (
+                beat.request
+                if chosen_opt.effective_mode == beat.request.mode
+                else beat.request.model_copy(update={"mode": chosen_opt.effective_mode})
+            )
+            cas_key, _ = compute_video_cas_key(
+                provider=chosen_opt.provider_id,
+                model_id=chosen_opt.model_id,
+                req=cas_req,
+                conditioning_sha256s=beat.conditioning_sha256s,
+                workflow_hash=beat.workflow_hash,
+                billed_duration_sec=chosen_opt.billed_duration_sec,
+                keyframe_provider=chosen_opt.keyframe_provider_id,
+                keyframe_model=chosen_opt.keyframe_model_id,
+            )
+            if _lookup_cas_with_verified_migration(
+                cas,
+                provider=chosen_opt.provider_id,
+                model_id=chosen_opt.model_id,
+                req=cas_req,
+                conditioning_sha256s=beat.conditioning_sha256s,
+                workflow_hash=beat.workflow_hash,
                 cas_key=cas_key,
-                cas_hit=False,
-                consumes_ai_quota=False,
-                reason="manifest_cas_deduplicated_zero_credits",
-                billed_duration_sec=billed_dur,
-                estimated_usd=Decimal("0"),
-                effective_mode=eff_mode,
-                keyframe_provider_id=kf_pid,
-                keyframe_model_id=kf_mid,
-                keyframe_cost_usd=Decimal("0"),
-                deduplicated_of_beat_id=allocated_cas_owners[cas_key],
-            )
-            continue
+                allow_legacy=chosen_opt.keyframe_provider_id is None,
+            ):
+                decisions[idx] = RoutedBeatDecision(
+                    beat_id=beat.beat_id,
+                    assigned_provider=chosen_opt.provider_id,
+                    model_id=chosen_opt.model_id,
+                    cas_key=cas_key,
+                    cas_hit=True,
+                    consumes_ai_quota=False,
+                    reason="video_cas_hit_zero_credits",
+                    billed_duration_sec=chosen_opt.billed_duration_sec,
+                    estimated_usd=Decimal("0"),
+                    effective_mode=chosen_opt.effective_mode,
+                    keyframe_provider_id=chosen_opt.keyframe_provider_id,
+                    keyframe_model_id=chosen_opt.keyframe_model_id,
+                    keyframe_cost_usd=Decimal("0"),
+                )
+                continue
 
-        if token not in dup_map and ai_slots_used < policy.max_ai_beats_per_project:
-            ai_slots_used += 1
-            allocated_cas_owners[cas_key] = beat.beat_id
-            decisions[idx] = RoutedBeatDecision(
-                beat_id=beat.beat_id,
-                assigned_provider=target_id,
-                model_id=model_id,
-                cas_key=cas_key,
-                cas_hit=False,
-                consumes_ai_quota=True,
-                reason=rank_reason,
-                billed_duration_sec=billed_dur,
-                estimated_usd=est_usd,
-                effective_mode=eff_mode,
-                keyframe_provider_id=kf_pid,
-                keyframe_model_id=kf_mid,
-                keyframe_cost_usd=kf_cost,
-            )
-        else:
-            decisions[idx] = _build_local_fallback_decision(
-                beat,
-                fallback_id=fallback_id,
-                fallback_model=fallback_model,
-                cas=cas,
-                reason="ai_beat_cap_exceeded_routed_to_local",
+            rank, rank_reason = _priority_rank(beat, policy.priority_order)
+            if (
+                chosen_opt.keyframe_provider_id is not None
+                and rank_reason == "ai_quota_default_cloud"
+            ):
+                rank_reason = "ai_quota_keyframe_i2v_arbitrage"
+            uncached_cloud.append(
+                (
+                    rank,
+                    idx,
+                    chosen_opt.provider_id,
+                    chosen_opt.model_id,
+                    cas_key,
+                    rank_reason,
+                    chosen_opt.billed_duration_sec,
+                    chosen_opt.total_usd,
+                    chosen_opt.effective_mode,
+                    chosen_opt.keyframe_provider_id,
+                    chosen_opt.keyframe_model_id,
+                    chosen_opt.keyframe_cost_usd,
+                )
             )
 
-    return [d for d in decisions if d is not None]
+        # Stable sort by priority tier, preserving manifest beat order within ties
+        uncached_cloud.sort(key=lambda item: (item[0], item[1]))
+
+        # Deduplicate identical cas_key beats BEFORE counting against max_ai_beats_per_project
+        dedup_keys_order = [
+            (f"{item[1]}:{beats[item[1]].beat_id}", item[4]) for item in uncached_cloud
+        ]
+        _unique_tokens, dup_map = deduplicate_beat_cas_keys(dedup_keys_order)
+
+        ai_slots_used = 0
+        allocated_cas_owners: dict[str, str] = {}
+
+        for (
+            _rank,
+            idx,
+            target_id,
+            model_id,
+            cas_key,
+            rank_reason,
+            billed_dur,
+            est_usd,
+            eff_mode,
+            kf_pid,
+            kf_mid,
+            kf_cost,
+        ) in uncached_cloud:
+            beat = beats[idx]
+            token = f"{idx}:{beat.beat_id}"
+            if token in dup_map and cas_key in allocated_cas_owners:
+                decisions[idx] = RoutedBeatDecision(
+                    beat_id=beat.beat_id,
+                    assigned_provider=target_id,
+                    model_id=model_id,
+                    cas_key=cas_key,
+                    cas_hit=False,
+                    consumes_ai_quota=False,
+                    reason="manifest_cas_deduplicated_zero_credits",
+                    billed_duration_sec=billed_dur,
+                    estimated_usd=Decimal("0"),
+                    effective_mode=eff_mode,
+                    keyframe_provider_id=kf_pid,
+                    keyframe_model_id=kf_mid,
+                    keyframe_cost_usd=Decimal("0"),
+                    deduplicated_of_beat_id=allocated_cas_owners[cas_key],
+                )
+                continue
+
+            if token not in dup_map and ai_slots_used < policy.max_ai_beats_per_project:
+                ai_slots_used += 1
+                allocated_cas_owners[cas_key] = beat.beat_id
+                decisions[idx] = RoutedBeatDecision(
+                    beat_id=beat.beat_id,
+                    assigned_provider=target_id,
+                    model_id=model_id,
+                    cas_key=cas_key,
+                    cas_hit=False,
+                    consumes_ai_quota=True,
+                    reason=rank_reason,
+                    billed_duration_sec=billed_dur,
+                    estimated_usd=est_usd,
+                    effective_mode=eff_mode,
+                    keyframe_provider_id=kf_pid,
+                    keyframe_model_id=kf_mid,
+                    keyframe_cost_usd=kf_cost,
+                )
+            else:
+                decisions[idx] = _build_local_fallback_decision(
+                    beat,
+                    fallback_id=fallback_id,
+                    fallback_model=fallback_model,
+                    cas=cas,
+                    reason="ai_beat_cap_exceeded_routed_to_local",
+                )
+
+        return [d for d in decisions if d is not None]
+
+    if require_runpod_batch:
+        initial_batch = runpod_min_beats if len(beats) >= runpod_min_beats else 0
+    else:
+        initial_batch = len(beats)
+    pass1 = _run_pass(initial_batch)
+    if require_runpod_batch and initial_batch >= runpod_min_beats:
+        actual_runpod_submissions = sum(
+            1
+            for d in pass1
+            if d.assigned_provider == "runpod_comfy"
+            and not d.cas_hit
+            and d.deduplicated_of_beat_id is None
+            and d.consumes_ai_quota
+        )
+        has_auto_uncached_runpod = any(
+            is_implicit_flags[i] and d.assigned_provider == "runpod_comfy" and not d.cas_hit
+            for i, d in enumerate(pass1)
+        )
+        if actual_runpod_submissions < runpod_min_beats and has_auto_uncached_runpod:
+            return _run_pass(0)
+    return pass1

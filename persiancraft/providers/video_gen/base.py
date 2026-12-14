@@ -50,14 +50,42 @@ from persiancraft.providers.video_gen.resilience import (
 
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
 _HTTPS_ONLY_PORTS: frozenset[int] = frozenset({443})
+DEFAULT_GPU_SECONDS_PER_VIDEO_SEC: Decimal = Decimal("24.0")
+DEFAULT_GPU_RESERVATION_MULTIPLIER: Decimal = Decimal("1.5")
 
 __all__ = [
+    "DEFAULT_GPU_RESERVATION_MULTIPLIER",
+    "DEFAULT_GPU_SECONDS_PER_VIDEO_SEC",
     "BaseVideoGenAdapter",
     "VideoGenProvider",
     "clamp_billed_duration_sec",
+    "estimate_gpu_execution_seconds",
+    "is_gpu_seconds_billed",
     "resolve_config_model_id",
     "resolve_discrete_duration_buckets",
 ]
+
+
+def is_gpu_seconds_billed(cfg: VideoProviderConfig) -> bool:
+    """Return True if a provider bills GPU execution seconds rather than output video seconds."""
+    raw_unit = str(cfg.extra.get("billing_unit") or "").strip().lower()
+    if raw_unit:
+        return raw_unit == "gpu_seconds"
+    return cfg.id == "runpod_comfy" or cfg.extra.get("gpu_usd_per_sec") is not None
+
+
+def estimate_gpu_execution_seconds(
+    cfg: VideoProviderConfig,
+    billed_duration_sec: float,
+) -> Decimal:
+    """Estimate expected GPU execution seconds for a GPU-time-billed provider."""
+    raw_mult = cfg.extra.get("estimated_gpu_seconds_per_video_sec")
+    if raw_mult is None:
+        raw_mult = cfg.extra.get("gpu_execution_multiplier")
+    mult = BaseVideoGenAdapter._parse_non_negative_decimal(raw_mult)
+    if mult is None or mult <= 0:
+        mult = DEFAULT_GPU_SECONDS_PER_VIDEO_SEC
+    return Decimal(str(billed_duration_sec)) * mult
 
 
 def _model_supports_request_natively(
@@ -84,17 +112,28 @@ def _model_supports_request_natively(
 def resolve_config_model_id(cfg: VideoProviderConfig, req: VideoGenRequest) -> str:
     """Resolve canonical model ID for `(cfg, req)` respecting mode, audio, and duration fit."""
     if req.model_id and req.model_id.strip():
-        return req.model_id.strip()
+        raw_explicit = req.model_id.strip()
+        if raw_explicit.startswith("/") and not raw_explicit.startswith("//"):
+            try:
+                return BaseVideoGenAdapter._validate_url_path_model_id(raw_explicit)
+            except SecurityViolationError:
+                return raw_explicit
+        return raw_explicit
 
     default_m = cfg.default_model.strip()
+    default_qualifies = False
     if default_m:
         default_pricing = cfg.pricing.get(default_m)
         if default_pricing is None:
             return default_m
-        qualifies, native_fit = _model_supports_request_natively(default_m, default_pricing, req)
-        if qualifies and native_fit:
+        default_qualifies, native_fit = _model_supports_request_natively(
+            default_m, default_pricing, req
+        )
+        if default_qualifies and native_fit:
             return default_m
 
+    t2v_mid = ""
+    t2v_qualifies = False
     if req.mode == "t2v":
         t2v_default = cfg.extra.get("t2v_default_model")
         if isinstance(t2v_default, str) and t2v_default.strip():
@@ -102,8 +141,10 @@ def resolve_config_model_id(cfg: VideoProviderConfig, req: VideoGenRequest) -> s
             t2v_pricing = cfg.pricing.get(t2v_mid)
             if t2v_pricing is None:
                 return t2v_mid
-            qualifies, native_fit = _model_supports_request_natively(t2v_mid, t2v_pricing, req)
-            if qualifies and native_fit:
+            t2v_qualifies, native_fit = _model_supports_request_natively(
+                t2v_mid, t2v_pricing, req
+            )
+            if t2v_qualifies and native_fit:
                 return t2v_mid
 
     fallback_qualifying: str | None = None
@@ -114,6 +155,14 @@ def resolve_config_model_id(cfg: VideoProviderConfig, req: VideoGenRequest) -> s
         if qualifies and fallback_qualifying is None:
             fallback_qualifying = mid
 
+    # Prefer qualifying non-native-fit models (defaults first) over any incompatible default.
+    if default_m and default_qualifies:
+        return default_m
+    if t2v_mid and t2v_qualifies:
+        return t2v_mid
+    if fallback_qualifying is not None:
+        return fallback_qualifying
+
     if default_m:
         default_pricing = cfg.pricing.get(default_m)
         if default_pricing is None or (
@@ -122,12 +171,8 @@ def resolve_config_model_id(cfg: VideoProviderConfig, req: VideoGenRequest) -> s
             and (not req.generate_audio or default_pricing.supports_native_audio)
         ):
             return default_m
-    if req.mode == "t2v":
-        t2v_default = cfg.extra.get("t2v_default_model")
-        if isinstance(t2v_default, str) and t2v_default.strip():
-            return t2v_default.strip()
-    if fallback_qualifying is not None:
-        return fallback_qualifying
+    if t2v_mid:
+        return t2v_mid
     for mid, mp in cfg.pricing.items():
         if not mp.is_keyframe_model and req.mode in mp.supported_modes:
             return mid
@@ -801,9 +846,37 @@ class BaseVideoGenAdapter(ABC):
         """Resolve canonical model ID consistently with router_policy."""
         return resolve_config_model_id(self._config, req)
 
+    def _reservation_gpu_seconds(
+        self,
+        req: VideoGenRequest,
+        billed_duration_sec: float,
+        expected_gpu_seconds: Decimal,
+    ) -> Decimal:
+        """Return conservative GPU-seconds bound for preflight credit reservation."""
+        _ = (req, billed_duration_sec)
+        custom_cap = self._parse_non_negative_decimal(
+            self._config.extra.get("reservation_gpu_seconds")
+        )
+        if custom_cap is not None and custom_cap > 0:
+            return max(expected_gpu_seconds, custom_cap)
+        raw_mult = self._parse_non_negative_decimal(
+            self._config.extra.get("gpu_reservation_multiplier")
+        )
+        safety_mult = (
+            raw_mult
+            if (raw_mult is not None and raw_mult >= Decimal("1.0"))
+            else DEFAULT_GPU_RESERVATION_MULTIPLIER
+        )
+        return expected_gpu_seconds * safety_mult
+
     def _estimate_from_rate_card(self, req: VideoGenRequest) -> CostEstimate:
         """Exact Decimal cost estimate from declarative catalog rate card (0 credits spent)."""
-        model_id = self._resolve_model_id(req)
+        raw_model_id = self._resolve_model_id(req)
+        model_id = (
+            self._validate_url_path_model_id(raw_model_id)
+            if self._config.billing_mode == "paid_cloud"
+            else raw_model_id
+        )
         stale = is_pricing_stale(self._config.pricing_updated_at)
         warnings: list[str] = []
         if stale:
@@ -853,10 +926,43 @@ class BaseVideoGenAdapter(ABC):
             if (req.generate_audio and pricing.audio_usd_per_second is not None)
             else pricing.usd_per_second
         )
-        duration_dec = Decimal(str(billed_dur))
-        raw_usd = pricing.usd_flat + (rate * duration_dec)
-        effective_usd = (raw_usd * pricing.fx_buffer).quantize(Decimal("0.000001"))
-        est_credits = usd_to_canonical_credits(effective_usd)
+        if is_gpu_seconds_billed(self._config):
+            if rate <= 0:
+                extra_gpu_rate = self._parse_non_negative_decimal(
+                    self._config.extra.get("gpu_usd_per_sec")
+                )
+                if extra_gpu_rate is not None and extra_gpu_rate > 0:
+                    rate = extra_gpu_rate
+            expected_gpu_s = estimate_gpu_execution_seconds(self._config, billed_dur)
+            reservation_gpu_s = self._reservation_gpu_seconds(req, billed_dur, expected_gpu_s)
+            expected_raw_usd = pricing.usd_flat + (rate * expected_gpu_s)
+            expected_usd = (expected_raw_usd * pricing.fx_buffer).quantize(Decimal("0.000001"))
+            raw_usd = pricing.usd_flat + (rate * reservation_gpu_s)
+            effective_usd = (raw_usd * pricing.fx_buffer).quantize(Decimal("0.000001"))
+            est_credits = usd_to_canonical_credits(effective_usd)
+            details: dict[str, Any] = {
+                "raw_usd": str(raw_usd),
+                "fx_buffer": str(pricing.fx_buffer),
+                "duration_sec": req.duration_sec,
+                "billed_duration_sec": billed_dur,
+                "generate_audio": bool(req.generate_audio),
+                "billing_unit": "gpu_seconds",
+                "estimated_gpu_seconds": str(expected_gpu_s),
+                "estimated_ranking_usd": str(expected_usd),
+                "reservation_gpu_seconds": str(reservation_gpu_s),
+            }
+        else:
+            duration_dec = Decimal(str(billed_dur))
+            raw_usd = pricing.usd_flat + (rate * duration_dec)
+            effective_usd = (raw_usd * pricing.fx_buffer).quantize(Decimal("0.000001"))
+            est_credits = usd_to_canonical_credits(effective_usd)
+            details = {
+                "raw_usd": str(raw_usd),
+                "fx_buffer": str(pricing.fx_buffer),
+                "duration_sec": req.duration_sec,
+                "billed_duration_sec": billed_dur,
+                "generate_audio": bool(req.generate_audio),
+            }
         return CostEstimate(
             provider_id=self._config.id,
             model_id=model_id,
@@ -866,13 +972,7 @@ class BaseVideoGenAdapter(ABC):
             source="rate_card",
             pricing_stale=stale,
             warnings=warnings,
-            details={
-                "raw_usd": str(raw_usd),
-                "fx_buffer": str(pricing.fx_buffer),
-                "duration_sec": req.duration_sec,
-                "billed_duration_sec": billed_dur,
-                "generate_audio": bool(req.generate_audio),
-            },
+            details=details,
         )
 
     def _default_expiry_iso(self) -> str | None:

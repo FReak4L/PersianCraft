@@ -2021,7 +2021,10 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
             lambda *_a, **_kw: (_ for _ in ()).throw(OSError("cas down")),
         )
 
+        synth_keys_seen: list[str] = []
+
         async def _synth_reported_6(block: AudioBlockSpec) -> dict[str, Any]:
+            synth_keys_seen.append(block.cache_key)
             return {
                 "audio_bytes": b"fLaC\x00\x00\x00\x22audio",
                 "alignment": {
@@ -2042,14 +2045,21 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
                 synthesizer=_synth_reported_6,
             )
 
+        r1_dispatched_keys = set(synth_keys_seen)
+        assert len(r1_dispatched_keys) >= 1
         with container.db.read_connection() as conn:
             rows_before = conn.execute(
-                "SELECT reservation_id, status, est_credits, actual_credits FROM credit_ledger "
-                "WHERE project_id = ?",
+                "SELECT reservation_id, block_hash, status, est_credits, actual_credits "
+                "FROM credit_ledger WHERE project_id = ?",
                 ("proj_rec_settle",),
             ).fetchall()
         assert len(rows_before) >= 1
-        assert any(r["status"] == "UNKNOWN_OUTCOME" for r in rows_before)
+        orig_dispatched_res: dict[str, str] = {
+            str(r["block_hash"]): str(r["reservation_id"])
+            for r in rows_before
+            if r["status"] == "UNKNOWN_OUTCOME"
+        }
+        assert set(orig_dispatched_res.keys()) == r1_dispatched_keys
 
         # Restore CAS and subscribe to AFTER_AUDIO_COMMIT
         monkeypatch.setattr(container.cas, "put_atomic", orig_put)
@@ -2069,24 +2079,39 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
             }
 
         monkeypatch.setattr(voice_plugin, "recover_history_audio", _ok_recover)
+        synth_keys_seen.clear()
         res_rec = await runner.run(
             "proj_rec_settle",
             PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_s_2"),
             synthesizer=_synth_reported_6,
         )
         assert res_rec.final_stage == JobStage.EXPORTED
+        assert set(synth_keys_seen).isdisjoint(r1_dispatched_keys)
         recovered_hooks = [e for e in commit_events if e.get("recovered_from_history") is True]
-        assert len(recovered_hooks) >= 1
+        assert len(recovered_hooks) == len(orig_dispatched_res)
         assert all(e["actual_credits"] == 0 for e in recovered_hooks)
 
         with container.db.read_connection() as conn:
             rows_after = conn.execute(
-                "SELECT status, actual_credits FROM credit_ledger WHERE project_id = ?",
+                "SELECT reservation_id, block_hash, status, actual_credits "
+                "FROM credit_ledger WHERE project_id = ?",
                 ("proj_rec_settle",),
             ).fetchall()
+        rows_after_by_id = {str(r["reservation_id"]): r for r in rows_after}
         assert all(r["status"] in {"COMMITTED", "RELEASED"} for r in rows_after)
+        for bhash, orig_res_id in orig_dispatched_res.items():
+            assert rows_after_by_id[orig_res_id]["status"] == "COMMITTED"
+            assert rows_after_by_id[orig_res_id]["actual_credits"] == 6
+            # Zero replacement paid attempts for any recovered block_hash
+            bhash_res_ids = [
+                str(r["reservation_id"]) for r in rows_after if str(r["block_hash"]) == bhash
+            ]
+            assert bhash_res_ids == [orig_res_id]
+        for r in rows_after:
+            if r["status"] == "RELEASED":
+                assert str(r["block_hash"]) not in orig_dispatched_res
         committed_after = [r for r in rows_after if r["status"] == "COMMITTED"]
-        assert len(committed_after) >= 2
+        assert len(committed_after) == 2
         assert all(r["actual_credits"] == 6 for r in committed_after)
 
         # Later CAS hit MUST NOT emit AFTER_AUDIO_COMMIT again!
@@ -2105,12 +2130,27 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
             "put_atomic",
             lambda *_a, **_kw: (_ for _ in ()).throw(OSError("cas down stale")),
         )
+        synth_keys_seen.clear()
         with pytest.raises(PipelineExecutionError):
             await runner.run(
                 "proj_rec_stale",
                 PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_st_1"),
                 synthesizer=_synth_reported_6,
             )
+        stale_dispatched_keys = set(synth_keys_seen)
+        assert len(stale_dispatched_keys) >= 1
+        with container.db.read_connection() as conn:
+            stale_before = conn.execute(
+                "SELECT reservation_id, block_hash, status FROM credit_ledger "
+                "WHERE project_id = ?",
+                ("proj_rec_stale",),
+            ).fetchall()
+        stale_orig_res: dict[str, str] = {
+            str(r["block_hash"]): str(r["reservation_id"])
+            for r in stale_before
+            if r["status"] == "UNKNOWN_OUTCOME"
+        }
+        assert set(stale_orig_res.keys()) == stale_dispatched_keys
         # Simulate crash leaving row RESERVED -> stale reaper marks RELEASED at 0 credits
         with container.db.transaction(immediate=True) as conn:
             conn.execute(
@@ -2119,19 +2159,33 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
                 ("proj_rec_stale",),
             )
         monkeypatch.setattr(container.cas, "put_atomic", orig_put)
+        synth_keys_seen.clear()
         await runner.run(
             "proj_rec_stale",
             PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_st_2"),
             synthesizer=_synth_reported_6,
         )
+        assert set(synth_keys_seen).isdisjoint(stale_dispatched_keys)
         with container.db.read_connection() as conn:
             stale_rows = conn.execute(
-                "SELECT status, actual_credits FROM credit_ledger WHERE project_id = ?",
+                "SELECT reservation_id, block_hash, status, actual_credits "
+                "FROM credit_ledger WHERE project_id = ?",
                 ("proj_rec_stale",),
             ).fetchall()
+        stale_by_id = {str(r["reservation_id"]): r for r in stale_rows}
         assert all(r["status"] in {"COMMITTED", "RELEASED"} for r in stale_rows)
+        for bhash, orig_res_id in stale_orig_res.items():
+            assert stale_by_id[orig_res_id]["status"] == "COMMITTED"
+            assert stale_by_id[orig_res_id]["actual_credits"] == 6
+            bhash_res_ids = [
+                str(r["reservation_id"]) for r in stale_rows if str(r["block_hash"]) == bhash
+            ]
+            assert bhash_res_ids == [orig_res_id]
+        for r in stale_rows:
+            if r["status"] == "RELEASED":
+                assert str(r["block_hash"]) not in stale_orig_res
         committed_stale = [r for r in stale_rows if r["status"] == "COMMITTED"]
-        assert len(committed_stale) >= 2
+        assert len(committed_stale) == 2
         assert all(r["actual_credits"] == 6 for r in committed_stale)
 
         # --- Case 3: Retry with SAME job_id while history returns 503 preserves history_item_id ---
@@ -2231,11 +2285,15 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
             lambda *_a, **_kw: (_ for _ in ()).throw(OSError("cas down req")),
         )
 
+        dispatched_req_only_ids: list[str] = []
+
         async def _synth_req_only(block: AudioBlockSpec) -> dict[str, Any]:
+            req_id = f"req_only_{block.block_index}"
+            dispatched_req_only_ids.append(req_id)
             return {
                 "audio_bytes": b"fLaC\x00\x00\x00\x22audio",
                 "alignment": {},
-                "request_id": f"req_only_{block.block_index}",
+                "request_id": req_id,
                 "ext": "flac",
             }
 
@@ -2245,12 +2303,17 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
                 PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_req_1"),
                 synthesizer=_synth_req_only,
             )
+        r1_req_only = set(dispatched_req_only_ids)
+        assert len(r1_req_only) >= 1
         monkeypatch.setattr(container.cas, "put_atomic", orig_put)
         called_recover_ids: list[list[str]] = []
+        resolved_req_to_hist: dict[str, str] = {}
 
         async def _resolve_map(req_id: str, **_kw: Any) -> str | None:
             if req_id.startswith("req_only_"):
-                return f"hist_mapped_{req_id.rsplit('_', 1)[-1]}"
+                mapped = f"hist_mapped_{req_id.rsplit('_', 1)[-1]}"
+                resolved_req_to_hist[req_id] = mapped
+                return mapped
             return None
 
         async def _recover_spy(ids: list[str], **_kw: Any) -> dict[str, Any]:
@@ -2264,15 +2327,18 @@ async def test_pr46_cra_history_recovery_settlement_preserve_id_hook_and_request
 
         monkeypatch.setattr(voice_plugin, "resolve_history_item_id", _resolve_map)
         monkeypatch.setattr(voice_plugin, "recover_history_audio", _recover_spy)
+        dispatched_req_only_ids.clear()
         await runner.run(
             "proj_req_only",
             PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_req_2"),
             synthesizer=_synth_req_only,
         )
+        assert set(resolved_req_to_hist.keys()) == r1_req_only
+        assert set(dispatched_req_only_ids).isdisjoint(r1_req_only)
         assert all("req_only_" not in hid for batch in called_recover_ids for hid in batch)
-        assert any(
-            hid.startswith("hist_mapped_") for batch in called_recover_ids for hid in batch
-        )
+        recovered_flat = [hid for batch in called_recover_ids for hid in batch]
+        assert set(recovered_flat) == {resolved_req_to_hist[req_id] for req_id in r1_req_only}
+        assert len(recovered_flat) == len(r1_req_only)
     finally:
         await container.aclose()
 
@@ -3199,14 +3265,32 @@ async def test_v7_wave4_phase1_cost_gated_preflight_blocks_before_any_spend(
             project_id="proj_p1_vg_cap",
             extensions={"shot_manifest": good_vg_manifest},
         )
+        dry_vg = await r_vg.run(
+            "proj_p1_vg_cap",
+            PipelineRunOptions(dry_run=True, job_id="job_vg_cap_dry"),
+        )
+        video_only_est = int(dry_vg.render_bundle["video_gen_plates"]["video_credits_estimated"])
+        audio_only_est = int(dry_vg.credits_estimated) - video_only_est
+        assert audio_only_est > 0
+        assert video_only_est > 0
+        # Limit is >= each individual estimate and strictly < their sum, proving BOTH are summed!
+        combined_only_limit = max(audio_only_est, video_only_est)
+        assert combined_only_limit < audio_only_est + video_only_est
         with pytest.raises(PipelineExecutionError) as exc_vg_cap:
             await r_vg.run(
                 "proj_p1_vg_cap",
-                PipelineRunOptions(dry_run=False, expected_max_credits=200, job_id="job_vg_cap"),
+                PipelineRunOptions(
+                    dry_run=False,
+                    expected_max_credits=combined_only_limit,
+                    job_id="job_vg_cap",
+                ),
                 synthesizer=_forbid_synth,
             )
         assert exc_vg_cap.value.status_code == 409
         assert exc_vg_cap.value.code == "expected_max_credits_exceeded"
+        assert exc_vg_cap.value.details["audio_credits_estimated"] == audio_only_est
+        assert exc_vg_cap.value.details["video_credits_estimated"] == video_only_est
+        assert exc_vg_cap.value.details["credits_estimated"] == audio_only_est + video_only_est
         assert synth_calls[0] == 0
         assert c_vg.ledger.daily_spent_or_reserved() == 0
         assert c_vg.ledger.daily_spent_or_reserved(spend_category="video_gen") == 0
@@ -3302,6 +3386,9 @@ async def test_v7_wave4_narrowed_heavy_lock_videogen_wiring_and_cli_lazy_cold_st
             }
 
         monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", _fake_materialize)
+        local_src_video = tmp_path / "narrow_lock" / "b0_local_src.mp4"
+        local_src_video.parent.mkdir(parents=True, exist_ok=True)
+        local_src_video.write_bytes(b"\x00\x00\x00\x18ftypisom")
         local_manifest = {
             "subject_id": "runner_wired",
             "fps": 30,
@@ -3311,6 +3398,7 @@ async def test_v7_wave4_narrowed_heavy_lock_videogen_wiring_and_cli_lazy_cold_st
                     "id": "b0",
                     "duration_s": 2.0,
                     "provider_id": "blender_local",
+                    "source_video": str(local_src_video),
                     "prompt": "3D wired shot",
                 }
             ],
@@ -3408,13 +3496,15 @@ async def test_v7_wave4_b3_b5_phase1_preflight_checks_configured_and_runpod_work
                 synthesizer=_forbid_synth,
             )
         assert exc_exp.value.status_code == 422
+        assert exc_exp.value.code == "videogen_provider_unconfigured"
         assert synth_calls[0] == 0
         assert c_unconf.ledger.daily_spent_or_reserved() == 0
         assert c_unconf.ledger.daily_spent_or_reserved(spend_category="video_gen") == 0
     finally:
         await c_unconf.aclose()
 
-    # 2. B3 (dynamic/implicit): Implicit cloud beat whose routed adapter is unconfigured fails
+    # 2. B3 (static implicit): Unconfigured default_cloud_provider falls back to blender_local
+    # and fails Phase 1 preflight before TTS when no local source_video/plate_path is supplied.
     monkeypatch.delenv("WAVESPEED_API_KEY", raising=False)
     c_dyn = build_container(
         _make_settings(tmp_path / "b3_dyn").model_copy(
@@ -3422,8 +3512,8 @@ async def test_v7_wave4_b3_b5_phase1_preflight_checks_configured_and_runpod_work
         )
     )
     try:
-        # Disable dynamic cost routing so implicit "auto" routes to default_cloud_provider
-        # (wavespeed) without API key -> Phase 1 MUST reject via adapter.is_configured()!
+        # Disable dynamic cost routing so implicit "auto" checks default_cloud_provider
+        # readiness -> routes to blender_local -> Phase 1 rejects missing local source before TTS!
         assert c_dyn.video_providers_catalog is not None
         static_cat = c_dyn.video_providers_catalog.model_copy(
             update={
@@ -3461,7 +3551,7 @@ async def test_v7_wave4_b3_b5_phase1_preflight_checks_configured_and_runpod_work
                 synthesizer=_forbid_synth,
             )
         assert exc_dyn.value.status_code == 422
-        assert exc_dyn.value.code == "videogen_provider_unconfigured"
+        assert exc_dyn.value.code == "videogen_local_source_missing"
         assert synth_calls[0] == 0
         assert c_dyn.ledger.daily_spent_or_reserved() == 0
         assert c_dyn.ledger.daily_spent_or_reserved(spend_category="video_gen") == 0
@@ -3531,6 +3621,9 @@ async def test_v7_wave4_m1_runner_hud_anchors_key_containment_and_error_wrapping
     container = build_container(_make_settings(tmp_path / "m1_runner"))
     try:
         runner = ModularPipelineRunner(container)
+        m1_local_src = tmp_path / "m1_runner" / "b0_local_src.mp4"
+        m1_local_src.parent.mkdir(parents=True, exist_ok=True)
+        m1_local_src.write_bytes(b"\x00\x00\x00\x18ftypisom")
         local_manifest = {
             "subject_id": "m1_wired",
             "fps": 30,
@@ -3540,6 +3633,7 @@ async def test_v7_wave4_m1_runner_hud_anchors_key_containment_and_error_wrapping
                     "id": "b0",
                     "duration_s": 2.0,
                     "provider_id": "blender_local",
+                    "source_video": str(m1_local_src),
                     "prompt": "3D anchors wired shot",
                 }
             ],
@@ -3665,5 +3759,516 @@ async def test_v7_wave4_m1_runner_hud_anchors_key_containment_and_error_wrapping
             )
         assert exc_esc.value.code == "invalid_plates_dir"
         assert bridge_called[0] == 0
+    finally:
+        await container.aclose()
+
+
+async def test_pr47_fix_b_runner_manifest_snapshot_budget_legacy_local_hud_disclosure_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR47-Fix-B: MAJOR #2, #3, #15, #16, #17, #18 + Minors 4859 & 1319 (--stitch-prosody)."""
+    from persiancraft import cli as cli_mod
+    from persiancraft.core.domain import VoiceProvenance
+    from persiancraft.providers.render import cdp_ffmpeg
+    from persiancraft.providers.video_gen import plate_bridge as pb_mod
+    from persiancraft.providers.video_gen.cas import (
+        compute_legacy_video_cas_key_v1,
+        compute_video_cas_key,
+    )
+
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-pr47b-runner-0000")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf-pr47b-runner-0000")
+    settings = _make_settings(tmp_path / "pr47b_runner").model_copy(
+        update={
+            "video_budget_enabled": True,
+            "video_max_credits_per_job": 10000,
+            "video_daily_credit_cap": 50000,
+        }
+    )
+    container = build_container(settings)
+    try:
+        runner = ModularPipelineRunner(container)
+        assets_dir = container.settings.resolved_assets_dir()
+
+        # 1. MAJOR #2: File-backed shot_manifest mutated on disk AFTER preflight -> Phase 3
+        # MUST materialize the preflight-validated manifest snapshot + original base_dir!
+        mf_dir = assets_dir / "manifests" / "snap_test"
+        mf_dir.mkdir(parents=True, exist_ok=True)
+        (mf_dir / "rel_clip.mp4").write_bytes(b"\x00\x00\x00\x18ftypisom")
+        mf_file = mf_dir / "shot_manifest.json"
+        original_manifest = {
+            "subject_id": "snap_v1",
+            "fps": 30,
+            "resolution": [360, 640],
+            "shots": [
+                {
+                    "id": "b0",
+                    "duration_s": 2.0,
+                    "provider_id": "blender_local",
+                    "source_video": "rel_clip.mp4",
+                    "prompt": "original validated prompt",
+                }
+            ],
+        }
+        mf_file.write_text(json.dumps(original_manifest), encoding="utf-8")
+
+        seen_phase3_calls: list[tuple[Any, Path | None]] = []
+
+        async def _spy_snapshot_materialize(
+            manifest_in: Any,
+            _cont: Any,
+            opts: Any,
+            *,
+            manifest_base_dir: Path | None = None,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            seen_phase3_calls.append((manifest_in, manifest_base_dir))
+            out_plate = opts.output_dir / "b0.mp4"
+            out_plate.parent.mkdir(parents=True, exist_ok=True)
+            out_plate.write_bytes(b"\x00\x00\x00\x18ftypisom")
+            return {
+                "project_id": opts.project_id,
+                "subject_id": "snap_v1",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [
+                    {
+                        "shot_id": "b0",
+                        "status": "ready",
+                        "provider_id": "blender_local",
+                        "model_id": "blender_4_5_cutaway",
+                        "cas_hit": False,
+                        "credits_spent": 0,
+                        "plate_mp4": str(out_plate),
+                        "anchors_json": None,
+                        "qa_receipt": None,
+                        "qa_verdict": None,
+                    }
+                ],
+            }
+
+        def _synth_and_corrupt_manifest(block: AudioBlockSpec) -> bytes:
+            # Corrupt the file on disk during TTS (after Phase 1 preflight already validated it!)
+            mf_file.write_text("{CORRUPTED AFTER PREFLIGHT", encoding="utf-8")
+            return b"fLaC\x00\x00\x00\x22" + f"snap-{block.block_index}".encode()
+
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", _spy_snapshot_materialize)
+        _seed_studio_project(
+            container,
+            project_id="proj_m2_snap",
+            extensions={
+                "shot_manifest": "manifests/snap_test/shot_manifest.json",
+                "video_gen_run_qa": False,
+            },
+        )
+        res_snap = await runner.run(
+            "proj_m2_snap",
+            PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_m2_snap"),
+            synthesizer=_synth_and_corrupt_manifest,
+        )
+        assert res_snap.final_stage == JobStage.EXPORTED
+        assert len(seen_phase3_calls) == 1
+        passed_manifest, passed_base_dir = seen_phase3_calls[0]
+        assert isinstance(passed_manifest, dict)
+        assert passed_manifest["subject_id"] == "snap_v1"
+        assert passed_manifest["shots"][0]["prompt"] == "original validated prompt"
+        assert passed_base_dir == mf_dir.resolve()
+        monkeypatch.undo()
+        monkeypatch.setenv("WAVESPEED_API_KEY", "ws-pr47b-runner-0000")
+        monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf-pr47b-runner-0000")
+
+        # 2. MAJOR #3: Zero-credit rerun where video CAS disappears AFTER preflight (during TTS)
+        # MUST reject BEFORE paid dispatch with expected_max_credits_exceeded!
+        _seed_studio_project(
+            container,
+            project_id="proj_m3_zero",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "m3_zero_sub",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "b0",
+                            "duration_s": 5.0,
+                            "mode": "t2v",
+                            "provider_id": "wavespeed",
+                            "prompt": "evicted mid run clip",
+                        }
+                    ],
+                },
+                "video_gen_run_qa": False,
+            },
+        )
+        # Seed audio CAS first (run 1 with fake materialize so audio is cached)
+        ws_adapter = container.registry.get("wavespeed")
+        ws_shot = {
+            "id": "b0",
+            "duration_s": 5.0,
+            "mode": "t2v",
+            "provider_id": "wavespeed",
+            "prompt": "evicted mid run clip",
+        }
+        ws_req = pb_mod._build_shot_request(ws_shot, width=360, height=640, fps=30)
+        ws_model = ws_adapter._resolve_model_id(ws_req)  # type: ignore[attr-defined]
+        ws_cas_key, _ = compute_video_cas_key(
+            provider="wavespeed",
+            model_id=ws_model,
+            req=ws_req,
+            billed_duration_sec=5.0,
+        )
+        seed_raw = tmp_path / "seed_m3.mp4"
+        seed_raw.write_bytes(b"\x00\x00\x00\x18ftypisom" + b"\x00" * 64)
+        container.video_cas.put_file(
+            ws_cas_key, seed_raw, metadata={"provider": "wavespeed", "billing_mode": "paid_cloud"}
+        )
+
+        # Populate audio CAS using expected_max_credits=500 with stubbed bridge
+        async def _ok_stub_bridge(_m: Any, _c: Any, opts: Any, **_kw: Any) -> dict[str, Any]:
+            p = opts.output_dir / "b0.mp4"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"\x00\x00\x00\x18ftypisom")
+            return {
+                "project_id": opts.project_id,
+                "subject_id": "m3_zero_sub",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [
+                    {
+                        "shot_id": "b0",
+                        "status": "ready",
+                        "provider_id": "wavespeed",
+                        "model_id": ws_model,
+                        "cas_hit": True,
+                        "credits_spent": 0,
+                        "plate_mp4": str(p),
+                        "anchors_json": None,
+                        "qa_receipt": None,
+                        "qa_verdict": None,
+                    }
+                ],
+            }
+
+        orig_materialize = pb_mod.materialize_shot_manifest_plates
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", _ok_stub_bridge)
+        await runner.run(
+            "proj_m3_zero",
+            PipelineRunOptions(dry_run=False, expected_max_credits=500, job_id="job_m3_seed"),
+            synthesizer=lambda b: b"fLaC\x00\x00\x00\x22" + f"m3-{b.block_index}".encode(),
+        )
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", orig_materialize)
+
+        # Now on rerun with expected_max_credits=0: evict video CAS right BEFORE Phase 3!
+        ws_posts = [0]
+
+        async def _forbid_ws_submit(*_a: Any, **_kw: Any) -> Any:
+            ws_posts[0] += 1
+            raise AssertionError("Paid WaveSpeed dispatch MUST NOT run at 0 remaining credits")
+
+        monkeypatch.setattr(ws_adapter, "submit_job", _forbid_ws_submit)
+
+        async def _evict_then_real_materialize(
+            m_in: Any, cont: Any, opts: Any, **kw: Any
+        ) -> dict[str, Any]:
+            # Simulate raw video CAS vanishing between Phase 1 preflight and Phase 3!
+            meta_p = container.video_cas.meta_path(ws_cas_key)
+            meta_p.chmod(0o644)
+            meta_p.unlink(missing_ok=True)
+            return await orig_materialize(m_in, cont, opts, **kw)
+
+        monkeypatch.setattr(
+            pb_mod, "materialize_shot_manifest_plates", _evict_then_real_materialize
+        )
+        with pytest.raises(PipelineExecutionError) as exc_m3:
+            await runner.run(
+                "proj_m3_zero",
+                PipelineRunOptions(dry_run=False, expected_max_credits=0, job_id="job_m3_rerun"),
+            )
+        assert exc_m3.value.status_code == 409
+        assert exc_m3.value.code == "expected_max_credits_exceeded"
+        assert ws_posts[0] == 0
+        assert (
+            container.ledger.project_spent_or_reserved("proj_m3_zero", spend_category="video_gen")
+            == 0
+        )
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", orig_materialize)
+
+        # 3. MAJOR #15: Unverified legacy v1 Video CAS entry rejected BEFORE TTS (0 TTS calls!)
+        synth_calls_15 = [0]
+
+        def _forbid_synth_15(_b: Any) -> bytes:
+            synth_calls_15[0] += 1
+            raise AssertionError("TTS must NOT run when unverified legacy v1 CAS blocks shot")
+
+        leg_shot = {
+            "id": "b0",
+            "duration_s": 5.0,
+            "mode": "t2v",
+            "provider_id": "higgsfield",
+            "prompt": "legacy unverified preflight test",
+        }
+        leg_req = pb_mod._build_shot_request(leg_shot, width=360, height=640, fps=30)
+        leg_v1_key, _ = compute_legacy_video_cas_key_v1(
+            provider="higgsfield",
+            model_id="higgsfield-dop-standard",
+            req=leg_req,
+        )
+        container.video_cas.put_file(
+            leg_v1_key,
+            seed_raw,
+            metadata={"provider": "higgsfield", "billing_mode": "paid_cloud"},
+        )
+        _seed_studio_project(
+            container,
+            project_id="proj_m15_leg",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "m15_leg",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [leg_shot],
+                }
+            },
+        )
+        with pytest.raises(PipelineExecutionError) as exc_m15:
+            await runner.run(
+                "proj_m15_leg",
+                PipelineRunOptions(
+                    dry_run=False, expected_max_credits=10000, job_id="job_m15_leg"
+                ),
+                synthesizer=_forbid_synth_15,
+            )
+        assert exc_m15.value.status_code == 409
+        assert exc_m15.value.code == "legacy_video_cas_unverified"
+        assert synth_calls_15[0] == 0
+
+        # 4. MAJOR #16 (Half B): Phase 3 rejects incomplete local_render_required bridge result
+        # so live run with execute_render=False NEVER reports EXPORTED without requested plate!
+        loc_vanish = tmp_path / "vanish_src.mp4"
+        loc_vanish.write_bytes(b"\x00\x00\x00\x18ftypisom")
+
+        async def _incomplete_bridge(_m: Any, _c: Any, opts: Any, **_kw: Any) -> dict[str, Any]:
+            return {
+                "project_id": opts.project_id,
+                "subject_id": "m16_inc",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [
+                    {
+                        "shot_id": "b0",
+                        "status": "local_render_required",
+                        "error": "source vanished after preflight",
+                        "provider_id": "blender_local",
+                        "model_id": "blender_4_5_cutaway",
+                        "cas_hit": False,
+                        "credits_spent": 0,
+                        "plate_mp4": None,
+                        "anchors_json": None,
+                        "qa_receipt": None,
+                        "qa_verdict": None,
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", _incomplete_bridge)
+        _seed_studio_project(
+            container,
+            project_id="proj_m16_inc",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "m16_inc",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "b0",
+                            "duration_s": 2.0,
+                            "provider_id": "blender_local",
+                            "source_video": str(loc_vanish),
+                            "prompt": "local source disappears",
+                        }
+                    ],
+                },
+                "video_gen_run_qa": False,
+            },
+        )
+        with pytest.raises(PipelineExecutionError) as exc_m16:
+            await runner.run(
+                "proj_m16_inc",
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=False,
+                    expected_max_credits=500,
+                    job_id="job_m16_inc",
+                ),
+                synthesizer=lambda b: b"fLaC\x00\x00\x00\x22" + f"m16-{b.block_index}".encode(),
+            )
+        assert exc_m16.value.status_code == 422
+        assert exc_m16.value.code == "videogen_plate_incomplete"
+
+        # 5. MAJOR #17 + Minor runner.py:4859: All-generated video_plate project with untrimmed
+        # shot ID " b0 " and hud_mode="cdp_transparent" on host with NO Chromium MUST fail
+        # preflight BEFORE TTS!
+        base_vp_spec = _seed_studio_project(
+            container,
+            project_id="proj_m17_hud",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "m17_hud",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": " b0 ",
+                            "duration_s": 2.0,
+                            "provider_id": "blender_local",
+                            "source_video": str(loc_vanish),
+                            "prompt": "trimmed shot id",
+                        },
+                        {
+                            "id": "b1",
+                            "duration_s": 2.0,
+                            "provider_id": "blender_local",
+                            "source_video": str(loc_vanish),
+                            "prompt": "second generated beat",
+                        },
+                    ],
+                }
+            },
+        )
+        vp_beats = [
+            b.model_copy(
+                update={
+                    "visual_mode": "video_plate",
+                    "scene_props": {"hud_mode": "cdp_transparent"},
+                }
+            )
+            for b in base_vp_spec.beats
+        ]
+        vp_spec = base_vp_spec.model_copy(update={"beats": vp_beats})
+        container.db.upsert_project(
+            project_id=vp_spec.project_meta.id,
+            title=vp_spec.project_meta.title,
+            status=vp_spec.project_meta.status.value,
+            spec_json=vp_spec.model_dump_json(),
+            brand_kit_id=vp_spec.project_meta.brand_kit_id,
+            ad_campaign_id=vp_spec.project_meta.ad_campaign_id,
+        )
+        monkeypatch.setattr(cdp_ffmpeg, "resolve_chrome_binary", lambda: None)
+        synth_calls_17 = [0]
+
+        def _forbid_synth_17(_b: Any) -> bytes:
+            synth_calls_17[0] += 1
+            raise AssertionError("TTS must NOT run when cdp_transparent lacks Chromium")
+
+        with pytest.raises(PipelineExecutionError) as exc_m17:
+            await runner.run(
+                "proj_m17_hud",
+                PipelineRunOptions(
+                    dry_run=False,
+                    execute_render=True,
+                    expected_max_credits=500,
+                    job_id="job_m17_hud",
+                ),
+                synthesizer=_forbid_synth_17,
+            )
+        assert exc_m17.value.status_code == 422
+        assert exc_m17.value.code == "video_plate_invalid"
+        assert "cdp_transparent" in str(exc_m17.value)
+        assert synth_calls_17[0] == 0
+
+        # 6. MAJOR #18: Paid WaveSpeed plate sets synthetic-media disclosure in BOTH
+        # build_export_manifest (publish sheet) AND finalization!
+        async def _paid_ws_bridge(_m: Any, _c: Any, opts: Any, **_kw: Any) -> dict[str, Any]:
+            out_p = opts.output_dir / "b0.mp4"
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_bytes(b"\x00\x00\x00\x18ftypisom")
+            return {
+                "project_id": opts.project_id,
+                "subject_id": "m18_disc",
+                "fps": 30,
+                "resolution": [360, 640],
+                "shots": [
+                    {
+                        "shot_id": "b0",
+                        "status": "ready",
+                        "provider_id": "wavespeed",
+                        "model_id": ws_model,
+                        "cas_hit": False,
+                        "credits_spent": 667,
+                        "plate_mp4": str(out_p),
+                        "anchors_json": None,
+                        "qa_receipt": None,
+                        "qa_verdict": None,
+                    }
+                ],
+            }
+
+        monkeypatch.setattr(pb_mod, "materialize_shot_manifest_plates", _paid_ws_bridge)
+        disc_spec = _seed_studio_project(
+            container,
+            project_id="proj_m18_disc",
+            extensions={
+                "shot_manifest": {
+                    "subject_id": "m18_disc",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "b0",
+                            "duration_s": 5.0,
+                            "mode": "t2v",
+                            "provider_id": "wavespeed",
+                            "prompt": "paid wavespeed disclosure test",
+                        }
+                    ],
+                },
+                "video_gen_run_qa": False,
+            },
+        )
+        # Explicitly disable project synthetic visual flag & use OWN_CLONE voice
+        disc_spec = disc_spec.model_copy(
+            update={
+                "disclosure": disc_spec.disclosure.model_copy(
+                    update={
+                        "voice_provenance": VoiceProvenance.OWN_CLONE,
+                        "realistic_synthetic_visuals": False,
+                    }
+                )
+            }
+        )
+        container.db.upsert_project(
+            project_id=disc_spec.project_meta.id,
+            title=disc_spec.project_meta.title,
+            status=disc_spec.project_meta.status.value,
+            spec_json=disc_spec.model_dump_json(),
+            brand_kit_id=disc_spec.project_meta.brand_kit_id,
+            ad_campaign_id=disc_spec.project_meta.ad_campaign_id,
+        )
+        res_m18 = await runner.run(
+            "proj_m18_disc",
+            PipelineRunOptions(dry_run=False, expected_max_credits=2000, job_id="job_m18_disc"),
+            synthesizer=lambda b: b"fLaC\x00\x00\x00\x22" + f"m18-{b.block_index}".encode(),
+        )
+        assert res_m18.final_stage == JobStage.EXPORTED
+        yt_sheet = res_m18.export_manifest["youtube_shorts"]
+        assert yt_sheet["requires_synthetic_disclosure"] is True
+        assert yt_sheet["api_v3_status_patch"]["containsSyntheticMedia"] is True
+        assert any("Altered or synthetic content" in s for s in yt_sheet["publish_checklist"])
+
+        # 7. Minor runner.py:1319: CLI render exposes --stitch-prosody / --no-stitch-prosody
+        # while keeping parallel default False.
+        parser = cli_mod._build_parser()
+        default_args = parser.parse_args(["render", "--project", "p1", "--execute"])
+        assert default_args.stitch_prosody is False
+        stitched_args = parser.parse_args(
+            ["render", "--project", "p1", "--execute", "--stitch-prosody"]
+        )
+        assert stitched_args.stitch_prosody is True
+        nostitch_args = parser.parse_args(
+            ["render", "--project", "p1", "--execute", "--no-stitch-prosody"]
+        )
+        assert nostitch_args.stitch_prosody is False
     finally:
         await container.aclose()

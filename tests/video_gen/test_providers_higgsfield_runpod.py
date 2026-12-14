@@ -395,3 +395,128 @@ async def test_goal2_runpod_policy_deadline_and_v2v_conditioning(
         assert r_wf.status_code == 200
         beats_wf = r_wf.json()["beats"]
         assert beats_wf[0]["cas_key"] != beats_wf[1]["cas_key"]
+
+
+@pytest.mark.asyncio
+async def test_pr47_fix_a_runpod_gpu_cost_cap_and_quantize_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """MAJOR #13 + Minor 477: RunPod GPU-time cost bounds block 100-cr cap; 1e30 keeps clip."""
+    from persiancraft.core.container import build_container
+    from persiancraft.core.ledger import QuotaCapExceededError
+    from persiancraft.providers.video_gen.models import SubmittedJob
+
+    monkeypatch.setenv("RUNPOD_API_KEY", "test-rp-gpu-cap-00000000")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "test-ws-gpu-cap-00000000")
+    cfg = isolated_settings(
+        tmp_path / "rp_cap",
+        video_max_credits_per_job=100,
+        video_daily_credit_cap=1000,
+    )
+    cat = load_video_providers_catalog(cfg)
+    rp_cfg = cat.providers["runpod_comfy"].model_copy(
+        update={"base_url": "https://api.runpod.ai/v2/comfyui"}
+    )
+    valid_wf = {"1": {"class_type": "EmptyLatentImage", "inputs": {"batch_size": 1}}}
+
+    # 1. RunPod estimate_l2 uses GPU execution time (conservative reservation bound >= 600s)
+    rp = RunpodComfyVideoProvider(rp_cfg, cfg)
+    req_5s = VideoGenRequest(
+        prompt="gpu time bound",
+        mode="t2v",
+        duration_sec=5.0,
+        provider_params={"workflow": valid_wf},
+    )
+    est_5s = await rp.estimate_l2(req_5s)
+    assert est_5s.details["billing_unit"] == "gpu_seconds"
+    assert Decimal(est_5s.details["estimated_gpu_seconds"]) == Decimal("120")
+    assert est_5s.details["estimated_ranking_usd"] == "0.063000"
+    assert est_5s.details["reservation_gpu_seconds"] == "600"
+    assert est_5s.estimated_usd == Decimal("0.315000")
+    assert est_5s.estimated_credits == 2100
+
+    # Custom execution_deadline_s=750 scales conservative reservation bound proportionally
+    est_750 = await rp.estimate_l2(
+        req_5s.model_copy(
+            update={"provider_params": {"workflow": valid_wf, "execution_deadline_s": 750}}
+        )
+    )
+    assert est_750.estimated_usd == Decimal("0.393750")
+    assert est_750.estimated_credits == 2625
+
+    # 100-credit cap MUST reject reserving the 5s RunPod job (blocks 420-credit settlement overrun!)
+    cont = build_container(cfg)
+    try:
+        with pytest.raises(QuotaCapExceededError):
+            cont.ledger.reserve_with_intent(
+                "proj-rp-100cap",
+                "d" * 64,
+                "runpod_comfy",
+                est_5s.model_id,
+                est_5s.estimated_credits,
+            )
+    finally:
+        await cont.aclose()
+
+    # 2. Router compares GPU-time estimate ($0.063 for 5s) against output-billed WaveSpeed ($0.10)
+    provs_rp = {**cat.providers, "runpod_comfy": rp_cfg}
+    warm_dec = route_manifest_beats(
+        [BeatRoutingCandidate(beat_id="b_rp", request=req_5s)],
+        policy=cat.routing_policy,
+        providers=provs_rp,
+        runpod_warm=True,
+    )
+    assert warm_dec[0].assigned_provider == "runpod_comfy"
+    assert warm_dec[0].estimated_usd == Decimal("0.063000")
+
+    # Slow GPU profile (50 GPU-s per video-s -> $0.13125 for 5s) loses to WaveSpeed ($0.10)
+    slow_rp_cfg = rp_cfg.model_copy(
+        update={
+            "extra": {
+                **rp_cfg.extra,
+                "estimated_gpu_seconds_per_video_sec": "50.0",
+            }
+        }
+    )
+    slow_dec = route_manifest_beats(
+        [BeatRoutingCandidate(beat_id="b_slow", request=req_5s)],
+        policy=cat.routing_policy,
+        providers={**cat.providers, "runpod_comfy": slow_rp_cfg},
+        runpod_warm=True,
+    )
+    assert slow_dec[0].assigned_provider == "wavespeed"
+    assert slow_dec[0].estimated_usd == Decimal("0.100000")
+
+    # Output-billed providers retain output-duration pricing unchanged
+    ws = WavespeedVideoProvider(cat.providers["wavespeed"], cfg)
+    ws_est = await ws.estimate_l2(VideoGenRequest(prompt="ws 5s", mode="t2v", duration_sec=5.0))
+    assert ws_est.estimated_usd == Decimal("0.100000")
+    assert "billing_unit" not in ws_est.details
+
+    # 3. Minor 477: executionTime="1e30" preserves terminal COMPLETED result with cost=None
+    c_overflow = httpx.AsyncClient(
+        transport=httpx.MockTransport(
+            lambda _r: httpx.Response(
+                200,
+                json={
+                    "status": "COMPLETED",
+                    "executionTime": "1e30",
+                    "output": {"video_url": "https://cdn.runpod.net/completed_big_time.mp4"},
+                },
+            )
+        )
+    )
+    try:
+        rp_ov = RunpodComfyVideoProvider(rp_cfg, cfg, http_client=c_overflow)
+        poll_ov = await rp_ov.poll_job(
+            SubmittedJob(
+                provider_id="runpod_comfy",
+                remote_job_id="rp-ov-1",
+                poll_cursor={"status_url": "https://api.runpod.ai/v2/comfyui/status/rp-ov-1"},
+            )
+        )
+        assert poll_ov.status == "succeeded"
+        assert poll_ov.download_url == "https://cdn.runpod.net/completed_big_time.mp4"
+        assert poll_ov.actual_cost_usd is None
+    finally:
+        await c_overflow.aclose()

@@ -5,10 +5,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 import httpx
@@ -29,6 +30,8 @@ from persiancraft.providers.video_gen.models import (
     SubmittedJob,
     VideoGenRequest,
 )
+
+logger = logging.getLogger(__name__)
 
 RUNPOD_QUEUE_DEADLINE_S: int = 300
 RUNPOD_MIN_EXECUTION_DEADLINE_S: int = 600
@@ -183,6 +186,22 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             RUNPOD_MIN_EXECUTION_DEADLINE_S,
             min(RUNPOD_MAX_EXECUTION_DEADLINE_S, parsed),
         )
+
+    def _reservation_gpu_seconds(
+        self,
+        req: VideoGenRequest,
+        billed_duration_sec: float,
+        expected_gpu_seconds: Decimal,
+    ) -> Decimal:
+        """Bound preflight credit reservation by RunPod's enforced executionTimeout ceiling."""
+        _ = billed_duration_sec
+        exec_deadline_s = Decimal(str(self._parse_execution_deadline_s(req)))
+        custom_cap = self._parse_non_negative_decimal(
+            self._config.extra.get("reservation_gpu_seconds")
+        )
+        if custom_cap is not None and custom_cap > 0:
+            return max(expected_gpu_seconds, custom_cap)
+        return max(expected_gpu_seconds, exec_deadline_s)
 
     def validate_request(
         self,
@@ -474,7 +493,15 @@ class RunpodComfyVideoProvider(BaseVideoGenAdapter):
             self._config.extra.get("gpu_usd_per_sec", "0.000525")
         )
         if exec_ms is not None and gpu_rate is not None and exec_ms > 0 and gpu_rate > 0:
-            actual_usd = ((exec_ms / Decimal("1000")) * gpu_rate).quantize(Decimal("0.000001"))
+            try:
+                actual_usd = ((exec_ms / Decimal("1000")) * gpu_rate).quantize(Decimal("0.000001"))
+            except (InvalidOperation, OverflowError):
+                logger.warning(
+                    "RunPod poll_job could not quantize executionTime cost for job '%s'; "
+                    "continuing without actual_cost_usd",
+                    job.remote_job_id,
+                )
+                actual_usd = None
 
         raw_meta = {"output_images": parsed_images} if parsed_images else None
         return self._build_poll_result(

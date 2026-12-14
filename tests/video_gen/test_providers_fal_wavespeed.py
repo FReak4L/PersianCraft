@@ -377,9 +377,29 @@ async def test_wavespeed_adapter_wan22_ultrafast_wan26_audio_off_and_zero_post_r
         assert odd_body["duration"] == 6
         assert "generate_audio" in odd_body and odd_body["generate_audio"] is False
 
-        # Audio-on Wan 2.6 Flash bills $0.05/s and sends generate_audio: True
+        # Audio-on Wan 2.6 Flash bills $0.075/s and sends generate_audio: True
         l2_odd_aud = await ws.estimate_l2(req_odd.model_copy(update={"generate_audio": True}))
-        assert l2_odd_aud.estimated_usd == Decimal("0.300000")  # 6 * $0.05/s
+        assert l2_odd_aud.estimated_usd == Decimal("0.450000")  # 6 * $0.075/s
+        l2_5s_aud = await ws.estimate_l2(
+            req_odd.model_copy(
+                update={
+                    "model_id": "alibaba/wan-2.6/image-to-video-flash",
+                    "duration_sec": 5.0,
+                    "generate_audio": True,
+                }
+            )
+        )
+        assert l2_5s_aud.estimated_usd == Decimal("0.375000")  # 5 * $0.075/s
+        l2_5s_silent = await ws.estimate_l2(
+            req_odd.model_copy(
+                update={
+                    "model_id": "alibaba/wan-2.6/image-to-video-flash",
+                    "duration_sec": 5.0,
+                    "generate_audio": False,
+                }
+            )
+        )
+        assert l2_5s_silent.estimated_usd == Decimal("0.125000")  # 5 * $0.025/s
 
         # Wan 2.6 Flash rejects out-of-range duration (<2s or >15s)
         with pytest.raises(ValueError, match="2-15"):
@@ -438,6 +458,8 @@ async def test_generate_keyframe_fal_and_wavespeed_offline_mocked(
                     "response_url": "https://queue.fal.run/fal-ai/flux/requests/kf-q-1",
                 },
             )
+        if request.method == "GET" and request.url.path.endswith("/kf-q-1/status"):
+            return httpx.Response(200, json={"status": "COMPLETED"})
         if request.method == "GET" and request.url.path.endswith("/kf-q-1"):
             return httpx.Response(
                 200, json={"images": [{"url": "https://v3.fal.media/kf_queued.png"}]}
@@ -784,6 +806,8 @@ async def test_wave4_fal_wavespeed_and_base_edge_branches(
             return httpx.Response(200, json={"images": []})
         if request.method == "POST" and "kf-by-reqid" in request.content.decode("utf-8"):
             return httpx.Response(202, json={"request_id": "kf-id-9"})
+        if request.method == "GET" and request.url.path.endswith("/kf-id-9/status"):
+            return httpx.Response(200, json={"status": "COMPLETED"})
         if request.method == "GET" and request.url.path.endswith("/kf-id-9"):
             return httpx.Response(500)
         if request.url.path.endswith("/status-500"):
@@ -1278,3 +1302,268 @@ async def test_r4a_m4_base_run_l1_probe_catches_invalid_base_url(
         assert "not-allowlisted.example.com" in l1.error
     finally:
         await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pr47_fix_a_fal_wavespeed_and_base_regressions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for Fal req-id polling/response_url/1e30, WS PNG/status, base model norm."""
+    from persiancraft.providers.video_gen.base import resolve_config_model_id
+    from persiancraft.providers.video_gen.models import VideoProviderModelPricing
+
+    monkeypatch.setenv("FAL_KEY", "fal_pr47:secret")
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws_pr47_secret")
+    cfg = isolated_settings(tmp_path)
+    cat = load_video_providers_catalog(cfg)
+
+    # 1. Fal request_id-only 202 derives owner/app status_url & polls before fetching result;
+    #    completed status response_url overrides synthesized fallback & is allowlist-validated;
+    #    live pricing unit_price="1e30" falls back cleanly to rate card.
+    reqid_seq = iter(["IN_QUEUE", "COMPLETED"])
+    fal_events: list[str] = []
+
+    def _fal_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/models/pricing":
+            return httpx.Response(
+                200,
+                json={
+                    "prices": [
+                        {
+                            "endpoint_id": "fal-ai/kling-video/v2.6/pro/text-to-video",
+                            "unit_price": "1e30",
+                            "unit": "second",
+                            "currency": "USD",
+                        }
+                    ]
+                },
+            )
+        if request.method == "POST":
+            prompt = json.loads(request.content.decode("utf-8"))["prompt"]
+            fal_events.append(f"POST:{prompt}")
+            if prompt == "reqid-only":
+                return httpx.Response(202, json={"request_id": "kf-only-1"})
+            if prompt == "custom-resp-url":
+                return httpx.Response(
+                    202,
+                    json={
+                        "request_id": "kf-custom-2",
+                        "status_url": "https://queue.fal.run/fal-ai/flux/requests/kf-custom-2/status",
+                    },
+                )
+            if prompt == "evil-resp-url":
+                return httpx.Response(
+                    202,
+                    json={
+                        "request_id": "kf-evil-3",
+                        "status_url": "https://queue.fal.run/fal-ai/flux/requests/kf-evil-3/status",
+                    },
+                )
+        if request.url.path == "/fal-ai/flux/requests/kf-only-1/status":
+            st = next(reqid_seq)
+            fal_events.append(f"STATUS:{st}")
+            return httpx.Response(202 if st == "IN_QUEUE" else 200, json={"status": st})
+        if request.url.path == "/fal-ai/flux/requests/kf-only-1":
+            fal_events.append("RESULT:fallback")
+            return httpx.Response(
+                200, json={"images": [{"url": "https://v3.fal.media/from_reqid.png"}]}
+            )
+        if request.url.path == "/fal-ai/flux/requests/kf-custom-2/status":
+            fal_events.append("STATUS:custom")
+            return httpx.Response(
+                200,
+                json={
+                    "status": "COMPLETED",
+                    "response_url": "https://queue.fal.run/fal-ai/flux/requests/authoritative-2",
+                },
+            )
+        if request.url.path == "/fal-ai/flux/requests/authoritative-2":
+            fal_events.append("RESULT:authoritative")
+            return httpx.Response(
+                200, json={"images": [{"url": "https://v3.fal.media/authoritative.png"}]}
+            )
+        if request.url.path == "/fal-ai/flux/requests/kf-evil-3/status":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "COMPLETED",
+                    "response_url": "https://evil.example.com/steal-key",
+                },
+            )
+        return httpx.Response(404)
+
+    c_fal = httpx.AsyncClient(transport=httpx.MockTransport(_fal_handler))
+    try:
+        fal = FalVideoProvider(cat.providers["fal"], cfg, http_client=c_fal)
+        est_overflow = await fal.estimate_l2(
+            VideoGenRequest(prompt="overflow price", mode="t2v", duration_sec=5.0),
+            live_estimate=True,
+        )
+        assert est_overflow.source == "rate_card"
+        assert any("unquantizable" in w for w in est_overflow.warnings)
+
+        res_reqid = await fal.generate_keyframe("reqid-only", poll_interval_s=0.001)
+        assert res_reqid["image_url"] == "https://v3.fal.media/from_reqid.png"
+        assert fal_events == [
+            "POST:reqid-only",
+            "STATUS:IN_QUEUE",
+            "STATUS:COMPLETED",
+            "RESULT:fallback",
+        ]
+
+        fal_events.clear()
+        res_custom = await fal.generate_keyframe("custom-resp-url", poll_interval_s=0.001)
+        assert res_custom["image_url"] == "https://v3.fal.media/authoritative.png"
+        assert fal_events == [
+            "POST:custom-resp-url",
+            "STATUS:custom",
+            "RESULT:authoritative",
+        ]
+
+        with pytest.raises(SecurityViolationError):
+            await fal.generate_keyframe("evil-resp-url", poll_interval_s=0.001)
+    finally:
+        await c_fal.aclose()
+
+    # 2. WaveSpeed keyframe sends output_format="png" & enforces status on submit response
+    ws_payloads: list[dict[str, Any]] = []
+    ws_poll_hits = [0]
+
+    def _ws_handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            body = json.loads(request.content.decode("utf-8"))
+            ws_payloads.append(body)
+            prompt = body["prompt"]
+            if prompt == "submit-failed-with-output":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": {
+                            "status": "failed",
+                            "error": "nsfw",
+                            "outputs": ["https://cdn.wavespeed.ai/bad.png"],
+                        }
+                    },
+                )
+            if prompt == "submit-pending-with-preview":
+                return httpx.Response(
+                    201,
+                    json={
+                        "data": {
+                            "id": "ws-pend-1",
+                            "status": "processing",
+                            "outputs": ["https://cdn.wavespeed.ai/preview.png"],
+                            "urls": {
+                                "get": (
+                                    "https://api.wavespeed.ai/api/v3/predictions/"
+                                    "ws-pend-1/result"
+                                )
+                            },
+                        }
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "completed",
+                        "outputs": ["https://cdn.wavespeed.ai/final.png"],
+                    }
+                },
+            )
+        if request.url.path.endswith("/ws-pend-1/result"):
+            ws_poll_hits[0] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "data": {
+                        "status": "completed",
+                        "outputs": ["https://cdn.wavespeed.ai/after_poll.png"],
+                    }
+                },
+            )
+        return httpx.Response(404)
+
+    c_ws = httpx.AsyncClient(transport=httpx.MockTransport(_ws_handler))
+    try:
+        ws = WavespeedVideoProvider(cat.providers["wavespeed"], cfg, http_client=c_ws)
+        ok_kf = await ws.generate_keyframe("normal png frame", poll_interval_s=0.001)
+        assert ok_kf["image_url"] == "https://cdn.wavespeed.ai/final.png"
+        assert ws_payloads[-1]["output_format"] == "png"
+
+        with pytest.raises(RuntimeError, match="failed"):
+            await ws.generate_keyframe("submit-failed-with-output", poll_interval_s=0.001)
+
+        pend_kf = await ws.generate_keyframe("submit-pending-with-preview", poll_interval_s=0.001)
+        assert ws_poll_hits[0] == 1
+        assert pend_kf["image_url"] == "https://cdn.wavespeed.ai/after_poll.png"
+
+        # 3. Leading-slash WaveSpeed model_id prices canonical row ($0.125 silent / $0.375 audio)
+        img_cond = [
+            ConditioningInput(
+                role="first_frame",
+                ref="https://cdn.example.com/start.png",
+                mime_type="image/png",
+            )
+        ]
+        est_slash_silent = await ws.estimate_l2(
+            VideoGenRequest(
+                prompt="slash silent",
+                mode="i2v",
+                model_id="/alibaba/wan-2.6/image-to-video-flash",
+                duration_sec=5.0,
+                generate_audio=False,
+                conditioning=img_cond,
+            )
+        )
+        assert est_slash_silent.model_id == "alibaba/wan-2.6/image-to-video-flash"
+        assert est_slash_silent.estimated_usd == Decimal("0.125000")
+        assert not any("fallback pricing" in w for w in est_slash_silent.warnings)
+
+        est_slash_audio = await ws.estimate_l2(
+            VideoGenRequest(
+                prompt="slash audio",
+                mode="i2v",
+                model_id="/alibaba/wan-2.6/image-to-video-flash",
+                duration_sec=5.0,
+                generate_audio=True,
+                conditioning=img_cond,
+            )
+        )
+        assert est_slash_audio.model_id == "alibaba/wan-2.6/image-to-video-flash"
+        assert est_slash_audio.estimated_usd == Decimal("0.375000")
+    finally:
+        await c_ws.aclose()
+
+    # 4. resolve_config_model_id picks qualifying non-native alternate over incompatible 8s default
+    custom_cfg = cat.providers["wavespeed"].model_copy(
+        update={
+            "default_model": "short-8s-t2v",
+            "pricing": {
+                "short-8s-t2v": VideoProviderModelPricing(
+                    usd_per_second=Decimal("0.02"),
+                    min_duration_sec=5.0,
+                    max_duration_sec=8.0,
+                    duration_buckets_sec=[5, 8],
+                    supported_modes=["t2v"],
+                ),
+                "long-10s-t2v": VideoProviderModelPricing(
+                    usd_per_second=Decimal("0.04"),
+                    min_duration_sec=5.0,
+                    max_duration_sec=10.0,
+                    duration_buckets_sec=[5, 10],
+                    supported_modes=["t2v"],
+                ),
+            },
+            "extra": {"t2v_default_model": "short-8s-t2v"},
+        }
+    )
+    resolved_9s = resolve_config_model_id(
+        custom_cfg, VideoGenRequest(prompt="9s t2v", mode="t2v", duration_sec=9.0)
+    )
+    assert resolved_9s == "long-10s-t2v"
+    # Native-fit default (5s) still wins first
+    resolved_5s = resolve_config_model_id(
+        custom_cfg, VideoGenRequest(prompt="5s t2v", mode="t2v", duration_sec=5.0)
+    )
+    assert resolved_5s == "short-8s-t2v"

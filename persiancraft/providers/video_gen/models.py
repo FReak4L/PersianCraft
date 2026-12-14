@@ -133,6 +133,23 @@ class VideoProviderModelPricing(BaseModel):
     supports_native_audio: bool = False
     is_keyframe_model: bool = False
 
+    @field_validator("duration_buckets_sec", mode="before")
+    @classmethod
+    def _reject_bool_buckets(cls, v: Any) -> Any:
+        if isinstance(v, (list, tuple)) and any(isinstance(b, bool) for b in v):
+            raise ValueError("duration_buckets_sec entries must be positive integers, not booleans")
+        return v
+
+    @field_validator("duration_buckets_sec")
+    @classmethod
+    def _validate_duration_buckets_sec(cls, v: list[int]) -> list[int]:
+        for bucket in v:
+            if bucket <= 0:
+                raise ValueError(
+                    f"duration_buckets_sec entries must be positive integers (got {bucket!r})"
+                )
+        return v
+
 
 class VideoProviderConfig(BaseModel):
     """Declarative video-gen provider definition loaded from config/video_providers.json."""
@@ -267,5 +284,11 @@ def clamp_billed_duration_sec(
     if "wan-2.6" in model_id.strip().lower():
         lo = int(math.ceil(pricing.min_duration_sec)) if pricing is not None else 2
         hi = int(math.floor(pricing.max_duration_sec)) if pricing is not None else 15
-        return float(max(lo, min(hi, int(math.ceil(duration_sec - 1e-9))))), True
+        billed = max(lo, int(math.ceil(duration_sec - 1e-9)))
+        if billed > hi:
+            raise ValueError(
+                f"Model '{model_id or 'default'}' accepts whole-second durations "
+                f"{lo}-{hi} seconds (got {duration_sec})"
+            )
+        return float(billed), True
     return float(duration_sec), True

@@ -1291,10 +1291,12 @@ async def test_v7_wave4_default_stitch_prosody_false_prevents_body_cas_cascade(
         )
 
         synth_count = 0
+        synth_beat_ids: list[tuple[str, ...]] = []
 
         async def _synth(block: AudioBlockSpec) -> dict[str, Any]:
             nonlocal synth_count
             synth_count += 1
+            synth_beat_ids.append(tuple(block.beat_ids))
             tag = f"ns-{block.block_index}-{synth_count}".encode()
             return {
                 "audio_bytes": b"fLaC\x00\x00\x00\x22" + tag,
@@ -1315,6 +1317,7 @@ async def test_v7_wave4_default_stitch_prosody_false_prevents_body_cas_cascade(
         )
         assert r1.blocks_synthesized == 3
         assert r1.blocks_cached == 0
+        assert set(synth_beat_ids) == {("b0",), ("b1",), ("b2",)}
 
         # 2. Edit Body 1 ONLY -> Hook 0 AND downstream Body 2 BOTH stay 0-credit CAS hits!
         edited_beats = [
@@ -1332,6 +1335,7 @@ async def test_v7_wave4_default_stitch_prosody_false_prevents_body_cas_cascade(
             brand_kit_id=updated_spec.project_meta.brand_kit_id,
             ad_campaign_id=updated_spec.project_meta.ad_campaign_id,
         )
+        synth_beat_ids.clear()
         r2 = await runner.run(
             "proj_default_nostitch",
             PipelineRunOptions(dry_run=False, expected_max_credits=5000, job_id="job_ns_2"),
@@ -1339,5 +1343,6 @@ async def test_v7_wave4_default_stitch_prosody_false_prevents_body_cas_cascade(
         )
         assert r2.blocks_cached == 2  # Hook 0 + Body 2 untouched!
         assert r2.blocks_synthesized == 1  # ONLY edited Body 1 re-synthesized!
+        assert synth_beat_ids == [("b1",)]
     finally:
         await container.aclose()

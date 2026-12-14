@@ -19,6 +19,7 @@ from persiancraft.providers.video_gen.base import BaseVideoGenAdapter
 from persiancraft.providers.video_gen.cas import (
     build_video_cas_input_fingerprint,
     compute_legacy_video_cas_key_v1,
+    compute_legacy_video_cas_key_v2,
     compute_video_cas_key,
 )
 from persiancraft.providers.video_gen.config import load_video_providers_catalog
@@ -28,6 +29,7 @@ from persiancraft.providers.video_gen.models import (
     ProbeResult,
     VideoGenRequest,
     VideoProvidersCatalog,
+    clamp_billed_duration_sec,
     is_pricing_stale,
 )
 from persiancraft.providers.video_gen.providers.runpod_comfy import (
@@ -187,6 +189,28 @@ def _derive_effective_workflow_hash(req: VideoGenRequest, explicit_hash: str) ->
     return cleaned
 
 
+def _resolve_billed_duration_sec(
+    adapter: BaseVideoGenAdapter,
+    model_id: str,
+    req: VideoGenRequest,
+) -> float | None:
+    """Resolve billed duration from the adapter's rate card to match provider submission."""
+    try:
+        norm_mid = BaseVideoGenAdapter._validate_url_path_model_id(model_id)
+    except SecurityViolationError:
+        norm_mid = model_id.strip().lstrip("/")
+    pricing = adapter.config.pricing.get(norm_mid) or adapter.config.pricing.get(model_id)
+    try:
+        billed_dur, _ = clamp_billed_duration_sec(
+            req.duration_sec,
+            pricing,
+            model_id=norm_mid or model_id,
+        )
+        return billed_dur
+    except ValueError:
+        return float(req.duration_sec)
+
+
 @router.get("/catalog")
 def list_video_providers_catalog(
     container: ContainerDep,
@@ -310,12 +334,14 @@ async def quote_video_request(
     try:
         _validate_http_quote_conditioning(body.request, body.conditioning_sha256s)
         eff_wf_hash = _derive_effective_workflow_hash(body.request, body.workflow_hash)
+        billed_dur = _resolve_billed_duration_sec(adapter, model_id, body.request)
         cache_key, effective_seed = compute_video_cas_key(
             provider=adapter.config.id,
             model_id=model_id,
             req=body.request,
             conditioning_sha256s=body.conditioning_sha256s,
             workflow_hash=eff_wf_hash,
+            billed_duration_sec=billed_dur,
         )
         cas_path = (
             await asyncio.to_thread(container.video_cas.lookup, cache_key)
@@ -332,10 +358,18 @@ async def quote_video_request(
                 conditioning_sha256s=body.conditioning_sha256s,
                 workflow_hash=eff_wf_hash,
             )
+            legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
+                provider=adapter.config.id,
+                model_id=model_id,
+                req=body.request,
+                conditioning_sha256s=body.conditioning_sha256s,
+                workflow_hash=eff_wf_hash,
+            )
             cas_path, cas_status = await asyncio.to_thread(
                 container.video_cas.lookup_or_migrate_v1,
                 cache_key,
                 legacy_v1_key=legacy_v1_key,
+                legacy_v2_key=legacy_v2_key,
                 expected_v2_inputs=build_video_cas_input_fingerprint(body.request),
             )
             legacy_cas_unverified = cas_status == "legacy_v1_unverified"
@@ -493,6 +527,13 @@ async def quote_manifest_preflight(
             if eff_mode == item.request.mode
             else item.request.model_copy(update={"mode": eff_mode})
         )
+        eff_kf_provider = routed_dec.keyframe_provider_id if routed_dec is not None else None
+        eff_kf_model = routed_dec.keyframe_model_id if routed_dec is not None else None
+        billed_dur = (
+            routed_dec.billed_duration_sec
+            if routed_dec is not None and routed_dec.billed_duration_sec is not None
+            else _resolve_billed_duration_sec(adapter, model_id, cas_req)
+        )
         try:
             if routed_dec is not None:
                 cache_key = routed_dec.cas_key
@@ -502,6 +543,9 @@ async def quote_manifest_preflight(
                     req=cas_req,
                     conditioning_sha256s=item.conditioning_sha256s,
                     workflow_hash=beat_wf_hashes[idx],
+                    billed_duration_sec=billed_dur,
+                    keyframe_provider=eff_kf_provider,
+                    keyframe_model=eff_kf_model,
                 )
             else:
                 cache_key, effective_seed = compute_video_cas_key(
@@ -510,6 +554,9 @@ async def quote_manifest_preflight(
                     req=cas_req,
                     conditioning_sha256s=item.conditioning_sha256s,
                     workflow_hash=beat_wf_hashes[idx],
+                    billed_duration_sec=billed_dur,
+                    keyframe_provider=eff_kf_provider,
+                    keyframe_model=eff_kf_model,
                 )
         except (SecurityViolationError, ValueError) as exc:
             raise HTTPException(
@@ -536,7 +583,7 @@ async def quote_manifest_preflight(
     if body.check_cas and resolved_beats:
 
         def lookup() -> list[tuple[bool, bool, str | None]]:
-            seen_cache: dict[tuple[str, str | None], tuple[bool, bool, str | None]] = {}
+            seen_cache: dict[tuple[str, str | None, str | None], tuple[bool, bool, str | None]] = {}
             out: list[tuple[bool, bool, str | None]] = []
             for (
                 idx,
@@ -565,7 +612,17 @@ async def quote_manifest_preflight(
                     conditioning_sha256s=item.conditioning_sha256s,
                     workflow_hash=beat_wf_hashes[idx],
                 )
-                memo_key = (cache_key, legacy_key)
+                b_kf_prov = r_dec.keyframe_provider_id if r_dec is not None else None
+                legacy_v2_key: str | None = None
+                if not b_kf_prov:
+                    legacy_v2_key, _ = compute_legacy_video_cas_key_v2(
+                        provider=adapter.config.id,
+                        model_id=model_id,
+                        req=b_req,
+                        conditioning_sha256s=item.conditioning_sha256s,
+                        workflow_hash=beat_wf_hashes[idx],
+                    )
+                memo_key = (cache_key, legacy_v2_key, legacy_key)
                 cached_outcome = seen_cache.get(memo_key)
                 if cached_outcome is not None:
                     out.append(cached_outcome)
@@ -578,6 +635,7 @@ async def quote_manifest_preflight(
                     cas_path, beat_cas_status = container.video_cas.lookup_or_migrate_v1(
                         cache_key,
                         legacy_v1_key=beat_legacy_key,
+                        legacy_v2_key=legacy_v2_key,
                         expected_v2_inputs=build_video_cas_input_fingerprint(b_req),
                     )
                     beat_legacy_unverified = beat_cas_status == "legacy_v1_unverified"
@@ -659,11 +717,14 @@ async def quote_manifest_preflight(
             cond.role in {"first_frame", "reference_image"} for cond in item.request.conditioning
         )
         use_kf_arbitrage = bool(kf_provider_id) and not has_image_cond
+        routed_mode = (
+            routed_dec.effective_mode
+            if routed_dec is not None and routed_dec.effective_mode is not None
+            else ("i2v" if use_kf_arbitrage else item.request.mode)
+        )
 
         try:
-            req_updates: dict[str, Any] = {"model_id": model_id}
-            if use_kf_arbitrage:
-                req_updates["mode"] = "i2v"
+            req_updates: dict[str, Any] = {"model_id": model_id, "mode": routed_mode}
             req_for_est = item.request.model_copy(update=req_updates)
             est = await adapter.estimate_l2(
                 req_for_est,

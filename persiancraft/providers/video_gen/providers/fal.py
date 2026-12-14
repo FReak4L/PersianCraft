@@ -234,16 +234,23 @@ class FalVideoProvider(BaseVideoGenAdapter):
                 "Live /v1/models/pricing returned invalid unit_price; fell back to card"
             )
             return fallback
-        raw_usd = (
-            unit_price * Decimal(str(billed_dur)) if unit in per_second_units else unit_price
-        )
-        usd = raw_usd.quantize(Decimal("0.000001"))
+        try:
+            raw_usd = (
+                unit_price * Decimal(str(billed_dur)) if unit in per_second_units else unit_price
+            )
+            usd = raw_usd.quantize(Decimal("0.000001"))
+            est_credits = usd_to_canonical_credits(usd)
+        except (InvalidOperation, OverflowError):
+            fallback.warnings.append(
+                "Live /v1/models/pricing returned unquantizable unit_price; fell back to card"
+            )
+            return fallback
         return CostEstimate(
             provider_id=self._config.id,
             model_id=model_id,
             billing_mode="paid_cloud",
             estimated_usd=usd,
-            estimated_credits=usd_to_canonical_credits(usd),
+            estimated_credits=est_credits,
             source="live_estimate_api",
             pricing_stale=is_pricing_stale(self._config.pricing_updated_at),
             warnings=live_warnings,
@@ -313,9 +320,9 @@ class FalVideoProvider(BaseVideoGenAdapter):
             status_url = str(body.get("status_url") or "").strip()
             response_url = str(body.get("response_url") or "").strip()
             req_id = str(body.get("request_id") or "").strip()
-            if not response_url and req_id:
+            if not status_url and req_id:
                 app_base = self._queue_app_base_path(kf_model)
-                response_url = f"{self._queue_base()}/{app_base}/requests/{req_id}"
+                status_url = f"{self._queue_base()}/{app_base}/requests/{req_id}/status"
             if status_url:
                 self._validate_base_url_allowlist(status_url)
                 if response_url:
@@ -332,8 +339,7 @@ class FalVideoProvider(BaseVideoGenAdapter):
                     raw_status = str(st_body.get("status") or "IN_QUEUE").strip().upper()
                     if raw_status in _FAL_KF_TERMINAL_OK:
                         if (
-                            not response_url
-                            and isinstance(st_body.get("response_url"), str)
+                            isinstance(st_body.get("response_url"), str)
                             and st_body["response_url"].strip()
                         ):
                             response_url = st_body["response_url"].strip()
@@ -358,6 +364,9 @@ class FalVideoProvider(BaseVideoGenAdapter):
                             raise RuntimeError(
                                 "Fal generate_keyframe cancelled due to server shutdown"
                             )
+            if image_url is None and not response_url and req_id:
+                app_base = self._queue_app_base_path(kf_model)
+                response_url = f"{self._queue_base()}/{app_base}/requests/{req_id}"
             if image_url is None and response_url:
                 self._validate_base_url_allowlist(response_url)
                 res_resp = await self._request_control_plane(
@@ -373,13 +382,13 @@ class FalVideoProvider(BaseVideoGenAdapter):
         image_url = await self._validate_external_media_url(image_url, resolver=resolver)
 
         pricing = self._config.pricing.get(kf_model)
-        if pricing is not None and pricing.usd_flat > 0:
+        if pricing is not None and pricing.usd_flat.is_finite() and pricing.usd_flat > 0:
             cost_usd = pricing.usd_flat
         else:
-            try:
-                cost_usd = Decimal(str(self._config.extra.get("keyframe_cost_usd", "0.003")))
-            except InvalidOperation:
-                cost_usd = Decimal("0.003")
+            parsed_kf_cost = self._parse_non_negative_decimal(
+                self._config.extra.get("keyframe_cost_usd", "0.003")
+            )
+            cost_usd = parsed_kf_cost if parsed_kf_cost is not None else Decimal("0.003")
 
         return {
             "provider_id": self._config.id,

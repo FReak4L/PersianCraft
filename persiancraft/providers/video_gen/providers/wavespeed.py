@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -114,6 +114,7 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
         payload: dict[str, Any] = {
             "prompt": cleaned_prompt,
             "size": "1280*720" if width > height else "720*1280",
+            "output_format": "png",
         }
         if seed is not None:
             payload["seed"] = seed
@@ -129,15 +130,20 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
         body = self._ensure_submit_ok(resp, action="generate_keyframe")
         raw_data = body.get("data")
         data: dict[str, Any] = raw_data if isinstance(raw_data, dict) else body
-        image_url = self._extract_data_output_url(data)
+        raw_post_status = str(data.get("status") or "").strip().lower()
+        if raw_post_status in _WAVESPEED_KF_FAILED:
+            err_detail = data.get("error") or raw_post_status
+            raise RuntimeError(
+                f"Wavespeed generate_keyframe failed with status {raw_post_status}: "
+                f"{redact_secrets(str(err_detail))}"
+            )
+        candidate_post_url = self._extract_data_output_url(data)
+        image_url: str | None = None
+        if raw_post_status in _WAVESPEED_KF_SUCCEEDED or (
+            candidate_post_url is not None and raw_post_status not in _WAVESPEED_KF_PENDING
+        ):
+            image_url = candidate_post_url
         if image_url is None:
-            raw_post_status = str(data.get("status") or "").strip().lower()
-            if raw_post_status in _WAVESPEED_KF_FAILED:
-                err_detail = data.get("error") or raw_post_status
-                raise RuntimeError(
-                    f"Wavespeed generate_keyframe failed with status {raw_post_status}: "
-                    f"{redact_secrets(str(err_detail))}"
-                )
             raw_urls = data.get("urls")
             urls: dict[str, Any] = raw_urls if isinstance(raw_urls, dict) else {}
             pred_id = str(data.get("id") or "").strip()
@@ -193,10 +199,10 @@ class WavespeedVideoProvider(BaseVideoGenAdapter):
             raise RuntimeError("Wavespeed generate_keyframe response missing HTTPS image url")
         image_url = await self._validate_external_media_url(image_url, resolver=resolver)
 
-        try:
-            cost_usd = Decimal(str(self._config.extra.get("keyframe_cost_usd", "0.003")))
-        except InvalidOperation:
-            cost_usd = Decimal("0.003")
+        parsed_kf_cost = self._parse_non_negative_decimal(
+            self._config.extra.get("keyframe_cost_usd", "0.003")
+        )
+        cost_usd = parsed_kf_cost if parsed_kf_cost is not None else Decimal("0.003")
 
         return {
             "provider_id": self._config.id,

@@ -84,7 +84,7 @@
         },
         "alibaba/wan-2.6/image-to-video-flash": {
           "usd_per_second": "0.025",
-          "audio_usd_per_second": "0.05",
+          "audio_usd_per_second": "0.075",
           "usd_flat": "0",
           "fx_buffer": "1.0",
           "min_duration_sec": 2.0,
@@ -249,9 +249,10 @@
       "commercial_safe": true,
       "license": "Commercial-Cloud-API",
       "extra": {
+        "billing_unit": "gpu_seconds",
         "gpu_usd_per_sec": "0.000525",
-        "require_warm_or_batch": true,
-        "warm_batch_min_beats": 3
+        "estimated_gpu_seconds_per_video_sec": "24.0",
+        "require_warm_or_batch": true
       }
     }
   }

@@ -984,3 +984,364 @@ async def test_v7_wave4_m4_plate_bridge_passes_precomputed_sha256_to_cas(
         await c_api.aclose()
     finally:
         await container.aclose()
+
+
+@pytest.mark.skipif(not (FFMPEG and FFPROBE), reason="ffmpeg/ffprobe required for PR47-Fix-B tests")
+@pytest.mark.asyncio
+async def test_pr47_fix_b_bridge_budget_reap_kf_cost_profile_relative_img_and_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """PR47-Fix-B: MAJOR #3 (run budget), #9 (I2V lease re-claim), Minors 308/1194/1291/CLI."""
+    import asyncio
+
+    from persiancraft import cli as cli_mod
+    from persiancraft.providers.video_gen import plate_bridge as pb
+
+    moving_src = gen_moving_mp4(tmp_path / "pr47b_src.mp4", duration_s=2.0)
+    moving_bytes = moving_src.read_bytes()
+    cdn = httpx.MockTransport(lambda _r: httpx.Response(200, content=moving_bytes))
+
+    monkeypatch.setenv("WAVESPEED_API_KEY", "ws-pr47b-exec-0000")
+    monkeypatch.setenv("FAL_KEY", "fal-pr47b-exec:secret")
+    monkeypatch.setenv("HIGGSFIELD_API_KEY", "hf-pr47b-exec-0000")
+
+    cfg = isolated_settings(tmp_path / "pr47b_exec_ws")
+    container = build_container(cfg)
+    try:
+        # 1. MAJOR #3: Cache miss at max_run_credits=0 rejects BEFORE ledger reservation/dispatch!
+        hf_submits = [0]
+
+        def _hf_handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "POST":
+                hf_submits[0] += 1
+                return httpx.Response(
+                    201,
+                    json={
+                        "request_id": f"hf-b3-{hf_submits[0]}",
+                        "status_url": f"https://api.higgsfield.ai/requests/hf-b3-{hf_submits[0]}/status",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "status": "completed",
+                    "video_url": "https://cdn.higgsfield.ai/b3.mp4",
+                    "actual_cost_usd": "0.10",
+                },
+            )
+
+        c_hf = httpx.AsyncClient(transport=httpx.MockTransport(_hf_handler))
+        hf = container.registry.get("higgsfield")
+        hf.set_http_client(c_hf, allow_in_test=True)  # type: ignore[attr-defined]
+
+        with pytest.raises(pb.RunCreditBudgetExceededError):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "b3_zero",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s0",
+                            "duration_s": 2.0,
+                            "provider_id": "higgsfield",
+                            "prompt": "must reject at 0 max_run_credits",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-b3-zero",
+                    output_dir=tmp_path / "out_b3_zero",
+                    run_qa=False,
+                    max_run_credits=0,
+                ),
+            )
+        assert hf_submits[0] == 0
+        assert (
+            container.ledger.project_spent_or_reserved("proj-b3-zero", spend_category="video_gen")
+            == 0
+        )
+
+        # 1b. Concurrent beats cannot collectively exceed max_run_credits (limit allows 1, not 2)
+        est_one_hf = await hf.estimate_l2(  # type: ignore[attr-defined]
+            pb._build_shot_request(
+                {"id": "s_c1", "duration_s": 2.0, "provider_id": "higgsfield", "prompt": "c1"},
+                width=360,
+                height=640,
+                fps=30,
+            ),
+            live_estimate=False,
+        )
+        one_beat_only_limit = est_one_hf.estimated_credits + 1
+        assert one_beat_only_limit < est_one_hf.estimated_credits * 2
+        with pytest.raises(pb.RunCreditBudgetExceededError):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "b3_conc",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_c1",
+                            "duration_s": 2.0,
+                            "provider_id": "higgsfield",
+                            "prompt": "concurrent beat one",
+                        },
+                        {
+                            "id": "s_c2",
+                            "duration_s": 2.0,
+                            "provider_id": "higgsfield",
+                            "prompt": "concurrent beat two",
+                        },
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-b3-conc",
+                    output_dir=tmp_path / "out_b3_conc",
+                    run_qa=False,
+                    poll_base_s=0.005,
+                    max_run_credits=one_beat_only_limit,
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn,
+            )
+        assert hf_submits[0] <= 1
+
+        # 2. MAJOR #9: Keyframe path re-claims RESERVED lease AFTER prepare_submission and
+        # BEFORE adapter.submit_job; reaped reservation aborts BEFORE paid I2V POST!
+        ws_adapter = container.registry.get("wavespeed")
+        fal_adapter = container.registry.get("fal")
+        i2v_post_count = [0]
+
+        async def _fake_kf_reap(*_a: Any, **_kw: Any) -> str:
+            # Simulate reaper moving RESERVED -> UNKNOWN_OUTCOME during keyframe generation!
+            with container.db.transaction(immediate=True) as conn:
+                conn.execute(
+                    "UPDATE credit_ledger SET status = 'UNKNOWN_OUTCOME' "
+                    "WHERE project_id = 'proj-m9-reap' AND status = 'RESERVED'"
+                )
+            return "https://cdn.fal.media/reaped_kf.png"
+
+        def _ws_reap_handler(_request: httpx.Request) -> httpx.Response:
+            i2v_post_count[0] += 1
+            raise AssertionError("Paid I2V POST MUST NOT execute after reservation was reaped")
+
+        c_ws_reap = httpx.AsyncClient(transport=httpx.MockTransport(_ws_reap_handler))
+        ws_adapter.set_http_client(c_ws_reap, allow_in_test=True)  # type: ignore[attr-defined]
+        orig_gen_kf = fal_adapter.generate_keyframe
+        monkeypatch.setattr(fal_adapter, "generate_keyframe", _fake_kf_reap)
+
+        with pytest.raises(RuntimeError, match="no longer RESERVED before I2V submission"):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "m9_reap",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_reap",
+                            "duration_s": 5.0,
+                            "mode": "t2v",
+                            "hero_consistency": True,
+                            "prompt": "reaped before i2v submit",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-m9-reap",
+                    output_dir=tmp_path / "out_m9_reap",
+                    run_qa=False,
+                    poll_base_s=0.005,
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn,
+            )
+        assert i2v_post_count[0] == 0
+
+        # 3. Minor plate_bridge.py:1194: URL-only keyframe return keeps reported_credits=None
+        # on I2V failure (does NOT fabricate provider-reported evidence from fallback estimate).
+        async def _fake_kf_url_only(*_a: Any, **_kw: Any) -> str:
+            return "https://cdn.fal.media/url_only_kf.png"
+
+        monkeypatch.setattr(fal_adapter, "generate_keyframe", _fake_kf_url_only)
+        c_ws_fail = httpx.AsyncClient(
+            transport=httpx.MockTransport(
+                lambda _r: httpx.Response(500, text="upstream i2v error")
+            )
+        )
+        ws_adapter.set_http_client(c_ws_fail, allow_in_test=True)  # type: ignore[attr-defined]
+        with pytest.raises(RuntimeError):
+            await materialize_shot_manifest_plates(
+                {
+                    "subject_id": "m1194_sub",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_kf_fail",
+                            "duration_s": 5.0,
+                            "mode": "t2v",
+                            "hero_consistency": True,
+                            "prompt": "kf url only i2v fail",
+                        }
+                    ],
+                },
+                container,
+                PlateBridgeOptions(
+                    project_id="proj-m1194",
+                    output_dir=tmp_path / "out_m1194",
+                    run_qa=False,
+                    poll_base_s=0.005,
+                ),
+                resolver=lambda _h: ["93.184.216.34"],
+                cdn_transport=cdn,
+            )
+        with container.db.read_connection() as conn:
+            row_1194 = conn.execute(
+                "SELECT reservation_id, status FROM credit_ledger WHERE project_id = ?",
+                ("proj-m1194",),
+            ).fetchone()
+            assert row_1194 is not None and row_1194["status"] == "UNKNOWN_OUTCOME"
+            step_1194 = conn.execute(
+                "SELECT payload_json FROM job_steps WHERE job_id = ? AND step_key = 'intent'",
+                (f"vg:{row_1194['reservation_id']}",),
+            ).fetchone()
+            payload_1194 = json.loads(step_1194["payload_json"])
+            assert payload_1194.get("reported_credits") is None
+        monkeypatch.setattr(fal_adapter, "generate_keyframe", orig_gen_kf)
+
+        # 4. Minor plate_bridge.py:308 + 1291: manifest-relative image_path resolves against
+        # manifest parent from a different CWD; encode profile separates normalized CAS entries!
+        manifest_dir = tmp_path / "rel_manifest_dir"
+        manifest_dir.mkdir(parents=True, exist_ok=True)
+        (manifest_dir / "ref.png").write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+        (manifest_dir / "local_clip.mp4").write_bytes(moving_bytes)
+        manifest_file = manifest_dir / "shot_manifest.json"
+        manifest_file.write_text(
+            json.dumps(
+                {
+                    "subject_id": "rel_img_prof",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_rel",
+                            "duration_s": 2.0,
+                            "provider_id": "blender_local",
+                            "image_path": "ref.png",
+                            "source_video": "local_clip.mp4",
+                            "prompt": "relative image and profile separation",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        other_cwd = tmp_path / "other_cwd"
+        other_cwd.mkdir(parents=True, exist_ok=True)
+        monkeypatch.chdir(other_cwd)
+
+        res_4gb_1 = await materialize_shot_manifest_plates(
+            manifest_file,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-prof",
+                output_dir=tmp_path / "out_prof_4gb_1",
+                profile="4gb_safe",
+                run_qa=True,
+            ),
+        )
+        assert res_4gb_1["shots"][0]["normalized_cas_hit"] is False
+        # Same profile rerun hits normalized CAS!
+        res_4gb_2 = await materialize_shot_manifest_plates(
+            manifest_file,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-prof",
+                output_dir=tmp_path / "out_prof_4gb_2",
+                profile="4gb_safe",
+                run_qa=True,
+            ),
+        )
+        assert res_4gb_2["shots"][0]["normalized_cas_hit"] is True
+        # Switched profile (6gb_studio) MUST NOT reuse 4gb_safe normalized entry!
+        res_6gb = await materialize_shot_manifest_plates(
+            manifest_file,
+            container,
+            PlateBridgeOptions(
+                project_id="proj-prof",
+                output_dir=tmp_path / "out_prof_6gb",
+                profile="6gb_studio",
+                run_qa=True,
+            ),
+        )
+        assert res_6gb["shots"][0]["normalized_cas_hit"] is False
+
+        # 5. Minors cli.py:606-609 & 626-627: non-finite poll flags rejected (exit 2) &
+        # incomplete local_render_required shot returns exit 4 with preserved diagnostics!
+        incomp_manifest = tmp_path / "incomp_manifest.json"
+        incomp_manifest.write_text(
+            json.dumps(
+                {
+                    "subject_id": "cli_incomp",
+                    "fps": 30,
+                    "resolution": [360, 640],
+                    "shots": [
+                        {
+                            "id": "s_missing_loc",
+                            "duration_s": 2.0,
+                            "provider_id": "blender_local",
+                            "prompt": "missing local clip",
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(cli_mod, "build_container", lambda _s=None: build_container(cfg))
+        for bad_flags in (
+            ["--poll-timeout", "inf"],
+            ["--poll-base", "nan"],
+        ):
+            rc_bad = await asyncio.to_thread(
+                cli_mod.main,
+                [
+                    "materialize-plates",
+                    str(incomp_manifest),
+                    "--project",
+                    "proj-cli-bad",
+                    "--output-dir",
+                    str(tmp_path / "out_cli_bad"),
+                    *bad_flags,
+                ],
+            )
+            assert rc_bad == 2
+        capsys.readouterr()
+        rc_incomp = await asyncio.to_thread(
+            cli_mod.main,
+            [
+                "materialize-plates",
+                str(incomp_manifest),
+                "--project",
+                "proj-cli-incomp",
+                "--output-dir",
+                str(tmp_path / "out_cli_incomp"),
+                "--no-qa",
+            ],
+        )
+        assert rc_incomp == 4
+        cli_out = json.loads(capsys.readouterr().out)
+        assert cli_out["ok"] is False
+        assert cli_out["shots"][0]["status"] == "local_render_required"
+        assert cli_out["shots"][0]["plate_mp4"] is None
+
+        await c_hf.aclose()
+        await c_ws_reap.aclose()
+        await c_ws_fail.aclose()
+    finally:
+        await container.aclose()
