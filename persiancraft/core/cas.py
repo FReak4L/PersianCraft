@@ -819,28 +819,30 @@ def compute_legacy_dry_mono_cache_keys(
         "clone_strength": audio_cfg.clone_strength,
     }
     legacy_map: dict[str, list[str]] = {}
-    prev_std_body: list[str] = []
-    prev_v4seed_body: list[str] = []
+    prev_orig_std_body: list[str] = []
+    prev_orig_v4seed_body: list[str] = []
+    prev_san_std_body: list[str] = []
+    prev_san_v4seed_body: list[str] = []
 
-    for block in blocks:
-        effective_text = resolve_billable_tts_text(
-            block.combined_tts_text,
-            block.model_id,
-            voice_provider=audio_cfg.voice_provider,
-            text_normalizer=text_normalizer,
-            sanitize_for_rest=sanitize_for_rest,
-        )
-        if stitch_body_context and not block.is_hook_block and prev_std_body:
+    def _append_variant(
+        blk: AudioBlockSpec,
+        text_val: str,
+        is_v4_model: bool,
+        prev_std: list[str],
+        prev_v4: list[str],
+        out_candidates: list[str],
+    ) -> None:
+        if stitch_body_context and not blk.is_hook_block and prev_std:
             std_ctx = hashlib.sha256(
-                ("stitch_v1:" + "|".join(prev_std_body[-3:])).encode("utf-8")
+                ("stitch_v1:" + "|".join(prev_std[-3:])).encode("utf-8")
             ).hexdigest()[:16]
         else:
             std_ctx = ""
 
         cand_std = _compute_legacy_flac_block_key(
-            text_norm=effective_text,
-            voice_id=block.voice_id,
-            model_id=block.model_id,
+            text_norm=text_val,
+            voice_id=blk.voice_id,
+            model_id=blk.model_id,
             voice_settings=voice_settings,
             pronunciation_dict_ver=audio_cfg.pronunciation_dict_version,
             lang=spec.project_meta.lang,
@@ -849,25 +851,22 @@ def compute_legacy_dry_mono_cache_keys(
             voice_provider=audio_cfg.voice_provider,
             preserve_v4_seed=False,
         )
-        candidates: list[str] = []
-        if cand_std != block.cache_key:
-            candidates.append(cand_std)
-        if not block.is_hook_block:
-            prev_std_body.append(cand_std)
+        if cand_std != blk.cache_key and cand_std not in out_candidates:
+            out_candidates.append(cand_std)
+        if not blk.is_hook_block:
+            prev_std.append(cand_std)
 
-        cleaned_lower = (block.model_id or "").strip().lower()
-        is_v4 = cleaned_lower.startswith("eleven_v4") or cleaned_lower == "hybrid_v4"
-        if is_v4 and audio_cfg.seed is not None:
-            if stitch_body_context and not block.is_hook_block and prev_v4seed_body:
+        if is_v4_model and audio_cfg.seed is not None:
+            if stitch_body_context and not blk.is_hook_block and prev_v4:
                 v4_ctx = hashlib.sha256(
-                    ("stitch_v1:" + "|".join(prev_v4seed_body[-3:])).encode("utf-8")
+                    ("stitch_v1:" + "|".join(prev_v4[-3:])).encode("utf-8")
                 ).hexdigest()[:16]
             else:
                 v4_ctx = ""
             cand_v4 = _compute_legacy_flac_block_key(
-                text_norm=effective_text,
-                voice_id=block.voice_id,
-                model_id=block.model_id,
+                text_norm=text_val,
+                voice_id=blk.voice_id,
+                model_id=blk.model_id,
                 voice_settings=voice_settings,
                 pronunciation_dict_ver=audio_cfg.pronunciation_dict_version,
                 lang=spec.project_meta.lang,
@@ -876,10 +875,47 @@ def compute_legacy_dry_mono_cache_keys(
                 voice_provider=audio_cfg.voice_provider,
                 preserve_v4_seed=True,
             )
-            if cand_v4 != block.cache_key and cand_v4 not in candidates:
-                candidates.append(cand_v4)
-            if not block.is_hook_block:
-                prev_v4seed_body.append(cand_v4)
+            if cand_v4 != blk.cache_key and cand_v4 not in out_candidates:
+                out_candidates.append(cand_v4)
+            if not blk.is_hook_block:
+                prev_v4.append(cand_v4)
+
+    for block in blocks:
+        original_text = block.combined_tts_text
+        effective_text = resolve_billable_tts_text(
+            original_text,
+            block.model_id,
+            voice_provider=audio_cfg.voice_provider,
+            text_normalizer=text_normalizer,
+            sanitize_for_rest=sanitize_for_rest,
+        )
+        candidates: list[str] = []
+        cleaned_lower = (block.model_id or "").strip().lower()
+        is_v4 = cleaned_lower.startswith("eleven_v4") or cleaned_lower == "hybrid_v4"
+
+        # Merge-base candidates hash the original block-normalized text (plus stitched Body chain).
+        _append_variant(
+            block,
+            original_text,
+            is_v4,
+            prev_orig_std_body,
+            prev_orig_v4seed_body,
+            candidates,
+        )
+        if effective_text != original_text:
+            _append_variant(
+                block,
+                effective_text,
+                is_v4,
+                prev_san_std_body,
+                prev_san_v4seed_body,
+                candidates,
+            )
+        else:
+            if not block.is_hook_block and prev_orig_std_body:
+                prev_san_std_body.append(prev_orig_std_body[-1])
+            if not block.is_hook_block and prev_orig_v4seed_body:
+                prev_san_v4seed_body.append(prev_orig_v4seed_body[-1])
 
         if candidates:
             legacy_map[block.cache_key] = candidates
@@ -922,11 +958,29 @@ def is_compatible_legacy_cas_entry(
             return False
         if meta_fmt not in {"", "flac", "pcm_24000"}:
             return False
-        raw_ch = meta.get("channels")
-        if raw_ch is not None and (isinstance(raw_ch, bool) or int(raw_ch) != 1):
+        def _matches_exact_int(raw_val: Any, expected: int) -> bool:
+            if raw_val is None:
+                return True
+            if isinstance(raw_val, bool):
+                return False
+            if isinstance(raw_val, int):
+                return raw_val == expected
+            if isinstance(raw_val, float):
+                return raw_val.is_integer() and int(raw_val) == expected
+            if isinstance(raw_val, str):
+                cleaned = raw_val.strip()
+                if not cleaned:
+                    return False
+                try:
+                    parsed = float(cleaned)
+                except ValueError:
+                    return False
+                return parsed.is_integer() and int(parsed) == expected
             return False
-        raw_sr = meta.get("sample_rate_hz")
-        return not (raw_sr is not None and (isinstance(raw_sr, bool) or int(raw_sr) != 24000))
+
+        if not _matches_exact_int(meta.get("channels"), 1):
+            return False
+        return _matches_exact_int(meta.get("sample_rate_hz"), 24000)
     return meta_fmt == exp_fmt
 
 

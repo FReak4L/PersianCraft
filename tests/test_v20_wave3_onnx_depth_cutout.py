@@ -453,8 +453,41 @@ def test_still_onnx_worker_cas_hit_atomic_0600_and_runtime_fallback(
     with pytest.raises(MattingRuntimeUnavailableError, match="pre-cut alpha PNG.*depth_cutout"):
         real_worker.matte_still(src_img)
 
-    # CLI exit codes: 0 on CAS hit, 2 on validation/unknown-model error, 3 on missing runtime
-    rc_ok = main(["--input", str(src_img), "--cache-dir", str(cache_dir)])
+    # CLI exit codes: 0 on real checkpoint-keyed CAS hit, 2 on validation/unknown-model error,
+    # 3 on missing runtime or missing checkpoint (never falls back to image-only CAS hit)
+    from persiancraft.providers.media.matting import ALLOWED_MATTING_MODELS
+    from persiancraft.workers.onnx_matting import (
+        _build_preprocess_signature,
+        compute_checkpoint_fingerprint,
+    )
+
+    fake_modnet_ckpt = tmp_path / "weights" / "modnet.onnx"
+    fake_modnet_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    fake_modnet_ckpt.write_bytes(b"FAKE_MODNET_CKPT_V1")
+    ckpt_key = compute_matting_cache_key(
+        src_bytes,
+        "modnet",
+        checkpoint_fingerprint=compute_checkpoint_fingerprint(fake_modnet_ckpt),
+        preprocess_signature=_build_preprocess_signature(ALLOWED_MATTING_MODELS["modnet"]),
+    )
+    (cache_dir / f"{ckpt_key}.png").write_bytes(cutout_bytes)
+    os.chmod(cache_dir / f"{ckpt_key}.png", 0o400)
+
+    rc_no_ckpt = main(["--input", str(src_img), "--cache-dir", str(cache_dir)])
+    assert rc_no_ckpt == 3
+
+    rc_ok = main(
+        [
+            "--input",
+            str(src_img),
+            "--cache-dir",
+            str(cache_dir),
+            "--model",
+            "modnet",
+            "--model-path",
+            str(fake_modnet_ckpt),
+        ]
+    )
     assert rc_ok == 0
 
     rc_val = main(
@@ -1092,6 +1125,19 @@ async def test_m5_heavy_matting_models_spawn_isolated_subprocess_with_ort_env_an
     spawned_calls: list[tuple[list[str], dict[str, Any]]] = []
     child_input_paths: list[Path] = []
 
+    from persiancraft.providers.media.matting import ALLOWED_MATTING_MODELS
+    from persiancraft.workers.onnx_matting import (
+        _build_preprocess_signature,
+        compute_checkpoint_fingerprint,
+    )
+
+    fake_heavy_weights: dict[str, Path] = {}
+    for hm in ("rmbg-2.0", "ben2", "birefnet-general-lite"):
+        wp = tmp_path / "m5_weights" / f"{hm}.onnx"
+        wp.parent.mkdir(parents=True, exist_ok=True)
+        wp.write_bytes(f"FAKE_HEAVY_{hm}".encode())
+        fake_heavy_weights[hm] = wp
+
     def _fake_subprocess_run(
         cmd: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
@@ -1101,7 +1147,13 @@ async def test_m5_heavy_matting_models_spawn_isolated_subprocess_with_ort_env_an
         staged_bytes = input_path_val.read_bytes()
         cache_dir_val = Path(cmd[cmd.index("--cache-dir") + 1])
         model_val = cmd[cmd.index("--model") + 1]
-        cache_key = compute_matting_cache_key(staged_bytes, model_val)
+        model_path_val = Path(cmd[cmd.index("--model-path") + 1])
+        cache_key = compute_matting_cache_key(
+            staged_bytes,
+            model_val,
+            checkpoint_fingerprint=compute_checkpoint_fingerprint(model_path_val),
+            preprocess_signature=_build_preprocess_signature(ALLOWED_MATTING_MODELS[model_val]),
+        )
         cache_dir_val.mkdir(parents=True, exist_ok=True)
         cas_png = cache_dir_val / f"{cache_key}.png"
         cas_png.write_bytes(cutout_bytes)
@@ -1134,6 +1186,7 @@ async def test_m5_heavy_matting_models_spawn_isolated_subprocess_with_ort_env_an
         cache_dir=cache_dir,
         runtime_profile="6gb_studio",
         available_ram_gib=4.5,
+        model_path_resolver=lambda mid: fake_heavy_weights.get(mid),
     )
 
     for heavy_model in ("rmbg-2.0", "ben2", "birefnet-general-lite"):
@@ -1173,6 +1226,7 @@ async def test_m5_heavy_matting_models_spawn_isolated_subprocess_with_ort_env_an
         gov_worker = StillOnnxMattingWorker(
             cache_dir=tmp_path / "m5_gov_cas",
             runtime_profile="6gb_studio",
+            model_path_resolver=lambda mid: fake_heavy_weights.get(mid),
         )
         read_count = 0
         src_resolved = src_img.resolve()
@@ -1440,6 +1494,7 @@ async def test_pr46_matting_cas_cleanup_governor_post_eviction_model_path_and_to
         runtime_profile="6gb_studio",
         available_ram_gib=3.0,
         subprocess_runner=_bad_key_runner,
+        model_path_resolver=lambda _mid: custom_onnx,
     )
     # src_img now contains src_b, while child lies and returns src_a's cache_key -> rejected!
     with pytest.raises(MattingRuntimeUnavailableError, match="cache_key/model mismatch"):
@@ -1677,3 +1732,87 @@ def test_pr46_r2_matting_env_binding_checkpoint_cache_key_legacy_chmod_and_auto_
     )
     with pytest.raises(MattingRuntimeUnavailableError):
         strict_worker.matte_still(src_img, requested_model="rmbg-2.0")
+
+
+@pytest.mark.asyncio
+async def test_pr46_r3_missing_checkpoint_never_hits_image_only_cas_and_governed_auto_off_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from persiancraft.providers.media.matting import ALLOWED_MATTING_MODELS
+    from persiancraft.workers.onnx_matting import (
+        _build_preprocess_signature,
+        compute_checkpoint_fingerprint,
+    )
+
+    src_bytes = _make_png_bytes(16, 16, rgba=(40, 80, 120, 255))
+    cutout_bytes = _make_png_bytes(16, 16, rgba=(10, 250, 10, 220))
+    src_img = tmp_path / "r3_subject.png"
+    src_img.write_bytes(src_bytes)
+
+    # Seed an image-only CAS entry (no checkpoint fingerprint)
+    cas_dir = tmp_path / "r3_cas"
+    cas_dir.mkdir(parents=True, exist_ok=True)
+    img_only_key = compute_matting_cache_key(src_bytes, "modnet")
+    (cas_dir / f"{img_only_key}.png").write_bytes(cutout_bytes)
+    os.chmod(cas_dir / f"{img_only_key}.png", 0o400)
+
+    # Real worker with NO checkpoint MUST raise MattingRuntimeUnavailableError
+    # (never serve an image-only CAS entry).
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODELS_DIR", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODEL_PATH", raising=False)
+    no_ckpt_worker = StillOnnxMattingWorker(
+        cache_dir=cas_dir,
+        runtime_profile="4gb_safe",
+        model_path_resolver=lambda _mid: None,
+    )
+    with pytest.raises(MattingRuntimeUnavailableError, match="missing or unreadable"):
+        no_ckpt_worker.matte_still(src_img)
+
+    # Explicit requested_model="auto" in matte_still_governed normalizes to auto-selection
+    # AND runs checkpoint fingerprinting + CAS lookup off the event loop via asyncio.to_thread.
+    biref_weights = tmp_path / "r3_weights" / "birefnet-general-lite.onnx"
+    biref_weights.parent.mkdir(parents=True, exist_ok=True)
+    biref_weights.write_bytes(b"FAKE_BIREFNET_R3_WEIGHTS")
+    biref_key = compute_matting_cache_key(
+        src_bytes,
+        "birefnet-general-lite",
+        checkpoint_fingerprint=compute_checkpoint_fingerprint(biref_weights),
+        preprocess_signature=_build_preprocess_signature(
+            ALLOWED_MATTING_MODELS["birefnet-general-lite"]
+        ),
+    )
+    (cas_dir / f"{biref_key}.png").write_bytes(cutout_bytes)
+    os.chmod(cas_dir / f"{biref_key}.png", 0o400)
+
+    off_loop_calls: list[str] = []
+    orig_to_thread = asyncio.to_thread
+
+    async def _recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        off_loop_calls.append(getattr(func, "__name__", repr(func)))
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+
+    gov, db = _make_governor(tmp_path / "r3_gov", free_ram_mib=4608.0, free_disk_gib=20.0)
+    try:
+        auto_gov_worker = StillOnnxMattingWorker(
+            cache_dir=cas_dir,
+            runtime_profile="6gb_studio",
+            model_path_resolver=(
+                lambda mid: biref_weights if mid == "birefnet-general-lite" else None
+            ),
+        )
+        res = await auto_gov_worker.matte_still_governed(
+            src_img,
+            governor=gov,
+            requested_model="auto",
+        )
+        assert res["ok"] is True
+        assert res["cache_hit"] is True
+        assert res["model_id"] == "birefnet-general-lite"
+        assert "_lookup_effective_cas_hit" in off_loop_calls
+    finally:
+        db.close_all()

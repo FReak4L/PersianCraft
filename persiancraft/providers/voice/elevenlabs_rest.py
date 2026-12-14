@@ -1086,14 +1086,19 @@ class ElevenLabsRestVoiceProvider:
                     params["start_after_history_item_id"] = start_after
                 query = urllib.parse.urlencode(params)
                 url = f"{base_url}/v1/history?{query}"
-                resp = await http_client.get(
-                    url,
-                    headers=headers,
-                    timeout=30.0,
-                    follow_redirects=False,
-                )
-                resp.raise_for_status()
-                body = resp.json()
+                try:
+                    resp = await http_client.get(
+                        url,
+                        headers=headers,
+                        timeout=30.0,
+                        follow_redirects=False,
+                    )
+                    resp.raise_for_status()
+                    body = resp.json()
+                except (httpx.HTTPError, ValueError) as exc:
+                    raise HistoryLookupIncompleteError(
+                        f"ElevenLabs /v1/history request failed during recovery lookup: {exc}"
+                    ) from exc
                 if not isinstance(body, dict) or not isinstance(body.get("history"), list):
                     raise HistoryLookupIncompleteError(
                         "Malformed ElevenLabs /v1/history response payload"
@@ -1107,7 +1112,12 @@ class ElevenLabsRestVoiceProvider:
                         hist_id = str(entry.get("history_item_id") or "").strip()
                         if hist_id:
                             return hist_id
-                if not bool(body.get("has_more")):
+                raw_has_more = body.get("has_more")
+                if not isinstance(raw_has_more, bool):
+                    raise HistoryLookupIncompleteError(
+                        "ElevenLabs /v1/history response missing boolean 'has_more' flag"
+                    )
+                if not raw_has_more:
                     return None
                 next_cursor = str(body.get("last_history_item_id") or "").strip()
                 if not next_cursor and raw_history and isinstance(raw_history[-1], dict):

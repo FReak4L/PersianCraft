@@ -1636,7 +1636,8 @@ async def test_pr46_cra_elevenlabs_never_confuses_request_id_with_history_item_i
                     "history": [
                         {"history_item_id": "hist_other", "request_id": "req_other"},
                         {"history_item_id": "hist_real_42", "request_id": "req_only_42"},
-                    ]
+                    ],
+                    "has_more": False,
                 },
             )
         return httpx.Response(
@@ -2279,3 +2280,195 @@ def test_pr46_r2_demucs_disjoint_zero_overlap_cli_flags_precheck_empty_wav_and_f
     assert len(decoded) == 2 and len(decoded[0]) == 2
     assert decoded[0] == pytest.approx([0.25, 0.5], abs=1e-6)
     assert decoded[1] == pytest.approx([-0.25, -0.5], abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_pr46_r3_resolve_history_item_id_fails_closed_on_http_error_or_missing_has_more() -> (
+    None
+):
+    from persiancraft.providers.voice.elevenlabs_rest import HistoryLookupIncompleteError
+
+    provider = ElevenLabsRestVoiceProvider()
+
+    # 1. HTTP 503 raises HistoryLookupIncompleteError (not raw HTTPStatusError, never None)
+    def _http_503(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="Service Unavailable")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_http_503)) as client:
+        with pytest.raises(HistoryLookupIncompleteError, match="503"):
+            await provider.resolve_history_item_id(
+                "req_503", voice_id="voice_fa_01", api_key="test-key", client=client
+            )
+
+    # 2. Malformed JSON raises HistoryLookupIncompleteError
+    def _bad_json(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"{not-json")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_bad_json)) as client:
+        with pytest.raises(HistoryLookupIncompleteError, match="JSON|failed"):
+            await provider.resolve_history_item_id(
+                "req_bad_json", voice_id="voice_fa_01", api_key="test-key", client=client
+            )
+
+    # 3. Missing or non-bool has_more fails closed instead of returning None
+    for body in (
+        {"history": []},
+        {"history": [], "has_more": None},
+        {"history": [], "has_more": "false"},
+    ):
+
+        def _missing_has_more(
+            _request: httpx.Request, payload: dict[str, Any] = body
+        ) -> httpx.Response:
+            return httpx.Response(200, json=payload)
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_missing_has_more)) as client:
+            with pytest.raises(HistoryLookupIncompleteError, match="has_more"):
+                await provider.resolve_history_item_id(
+                    "req_missing", voice_id="voice_fa_01", api_key="test-key", client=client
+                )
+
+
+def test_pr46_r3_legacy_cas_key_uses_original_block_text_and_validates_exact_int_meta(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+
+    from persiancraft.core.cas import (
+        _compute_legacy_flac_block_key,
+        build_semantic_audio_blocks,
+        compute_legacy_dry_mono_cache_keys,
+        is_compatible_legacy_cas_entry,
+    )
+    from persiancraft.core.domain import BeatSpec, ProjectMeta, ProjectSpecV1
+
+    spec = ProjectSpecV1(
+        project_meta=ProjectMeta(id="proj_r3_cas", title="R3 Legacy CAS Check"),
+        beats=[
+            BeatSpec(id="b0", index=0, tts_text="[whispers] سلام دنیا", display_text="سلام"),
+            BeatSpec(id="b1", index=1, tts_text="[calm] بخش اول", display_text="اول"),
+            BeatSpec(id="b2", index=2, tts_text="بخش دوم", display_text="دوم"),
+            BeatSpec(id="b3", index=3, tts_text="بخش سوم", display_text="سوم"),
+            BeatSpec(id="b4", index=4, tts_text="بخش چهارم", display_text="چهارم"),
+        ],
+        audio_config=AudioConfigSpec(
+            voice_id="voice_fa_01",
+            model_id="eleven_multilingual_v2",
+            voice_provider="elevenlabs_rest",
+        ),
+    )
+    blocks = build_semantic_audio_blocks(
+        spec, max_body_beats_per_block=2, stitch_body_context=True
+    )
+    assert len(blocks) == 3  # Hook + 2 Body blocks
+
+    legacy_map = compute_legacy_dry_mono_cache_keys(
+        spec, blocks, stitch_body_context=True, sanitize_for_rest=True
+    )
+    voice_settings = {
+        "stability": spec.audio_config.stability,
+        "similarity_boost": spec.audio_config.similarity_boost,
+        "stereo_pan": spec.audio_config.stereo_pan,
+        "environment_id": spec.audio_config.environment_id,
+        "clone_strength": spec.audio_config.clone_strength,
+    }
+    # Hook block merge-base key hashed block.combined_tts_text BEFORE inline tag stripping
+    expected_hook_orig = _compute_legacy_flac_block_key(
+        text_norm=blocks[0].combined_tts_text,
+        voice_id=blocks[0].voice_id,
+        model_id=blocks[0].model_id,
+        voice_settings=voice_settings,
+        pronunciation_dict_ver=spec.audio_config.pronunciation_dict_version,
+        lang=spec.project_meta.lang,
+        seed=spec.audio_config.seed,
+        context_hash="",
+        voice_provider=spec.audio_config.voice_provider,
+    )
+    assert expected_hook_orig in legacy_map[blocks[0].cache_key]
+
+    # Second Body block stitched chain hashes previous Body block's ORIGINAL legacy key
+    expected_b1_orig = _compute_legacy_flac_block_key(
+        text_norm=blocks[1].combined_tts_text,
+        voice_id=blocks[1].voice_id,
+        model_id=blocks[1].model_id,
+        voice_settings=voice_settings,
+        pronunciation_dict_ver=spec.audio_config.pronunciation_dict_version,
+        lang=spec.project_meta.lang,
+        seed=spec.audio_config.seed,
+        context_hash="",
+        voice_provider=spec.audio_config.voice_provider,
+    )
+    expected_b2_ctx = hashlib.sha256(f"stitch_v1:{expected_b1_orig}".encode()).hexdigest()[:16]
+    expected_b2_orig = _compute_legacy_flac_block_key(
+        text_norm=blocks[2].combined_tts_text,
+        voice_id=blocks[2].voice_id,
+        model_id=blocks[2].model_id,
+        voice_settings=voice_settings,
+        pronunciation_dict_ver=spec.audio_config.pronunciation_dict_version,
+        lang=spec.project_meta.lang,
+        seed=spec.audio_config.seed,
+        context_hash=expected_b2_ctx,
+        voice_provider=spec.audio_config.voice_provider,
+    )
+    assert expected_b2_orig in legacy_map[blocks[2].cache_key]
+
+    # Malformed channels / sample_rate_hz metadata must not raise ValueError or coerce floats/bools
+    fake_wav = str(tmp_path / "fake.wav")
+    base_meta = {
+        "provider": "elevenlabs_rest",
+        "model_id": blocks[0].model_id,
+        "voice_id": blocks[0].voice_id,
+        "output_format": "pcm_24000",
+    }
+    for bad_fields in (
+        {"channels": "mono", "sample_rate_hz": 24000},
+        {"channels": 1, "sample_rate_hz": 24000.5},
+        {"channels": True, "sample_rate_hz": 24000},
+        {"channels": 1, "sample_rate_hz": "24k"},
+    ):
+        entry = {"audio_path": fake_wav, "meta": {**base_meta, **bad_fields}}
+        assert (
+            is_compatible_legacy_cas_entry(
+                entry, blocks[0], expected_provider="elevenlabs_rest"
+            )
+            is False
+        )
+    good_entry = {
+        "audio_path": fake_wav,
+        "meta": {**base_meta, "channels": 1, "sample_rate_hz": 24000},
+    }
+    assert (
+        is_compatible_legacy_cas_entry(
+            good_entry, blocks[0], expected_provider="elevenlabs_rest"
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_pr46_r3_runner_cancellation_propagates_after_settlement() -> None:
+    import asyncio
+    import threading
+
+    from persiancraft.pipeline.runner import _run_in_thread_held_until_settled
+
+    entered = threading.Event()
+    release = threading.Event()
+    settled = False
+
+    def _settle_work() -> str:
+        nonlocal settled
+        entered.set()
+        release.wait(timeout=5.0)
+        settled = True
+        return "settled"
+
+    task = asyncio.create_task(_run_in_thread_held_until_settled(_settle_work))
+    await asyncio.to_thread(entered.wait, 5.0)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done(), "Must hold until background settlement completes"
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert settled is True

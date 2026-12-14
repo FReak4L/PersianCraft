@@ -924,7 +924,7 @@ class StillOnnxMattingWorker:
         self,
         raw_bytes: bytes,
         model_info: dict[str, Any],
-    ) -> tuple[str, Path | None, str | None, str | None]:
+    ) -> tuple[str | None, Path | None, str | None, str | None]:
         """Compute cache key incorporating checkpoint fingerprint + preprocessing revision."""
         model_id = str(model_info["model_id"])
         if self._inference_fn is not None:
@@ -932,7 +932,9 @@ class StillOnnxMattingWorker:
         resolved_model = self._resolve_model_weights_path(model_id)
         ckpt_fp = compute_checkpoint_fingerprint(resolved_model)
         if ckpt_fp is None:
-            return compute_matting_cache_key(raw_bytes, model_id), resolved_model, None, None
+            # Never return an image-only cache key for real inference when checkpoint identity
+            # cannot be established (prevents serving a stale cutout from a different checkpoint).
+            return None, resolved_model, None, None
         pp_sig = _build_preprocess_signature(model_info)
         cache_key = compute_matting_cache_key(
             raw_bytes,
@@ -941,6 +943,18 @@ class StillOnnxMattingWorker:
             preprocess_signature=pp_sig,
         )
         return cache_key, resolved_model, ckpt_fp, pp_sig
+
+    def _lookup_effective_cas_hit(
+        self,
+        raw_bytes: bytes,
+        model_info: dict[str, Any],
+        output_path: Path | None,
+    ) -> dict[str, Any] | None:
+        """Resolve checkpoint fingerprint and check CAS off the event loop."""
+        cache_key, _, _, _ = self._compute_effective_cache_key(raw_bytes, model_info)
+        if cache_key is None:
+            return None
+        return self._try_read_cas_hit(cache_key, model_info, output_path)
 
     def _select_auto_model_preferring_available_weights(
         self,
@@ -1210,6 +1224,11 @@ class StillOnnxMattingWorker:
         cache_key, resolved_model, ckpt_fp, pp_sig = self._compute_effective_cache_key(
             raw_bytes, model_info
         )
+        if cache_key is None:
+            raise MattingRuntimeUnavailableError(
+                f"ONNX matting checkpoint for model '{model_id}' is missing or unreadable "
+                f"(resolved_model={resolved_model}). {_FALLBACK_GUIDANCE_MSG}"
+            )
         cached_hit = self._try_read_cas_hit(cache_key, model_info, validated_output)
         if cached_hit is not None:
             return cached_hit
@@ -1327,6 +1346,8 @@ class StillOnnxMattingWorker:
             )
         )
 
+        if isinstance(requested_model, str) and requested_model.strip().lower() == "auto":
+            requested_model = None
         raw_6gb_default = str(
             self.provider.manifest.config.get("default_6gb_model") or "auto"
         ).strip()
@@ -1366,8 +1387,9 @@ class StillOnnxMattingWorker:
         validated_output = _validate_target_output_path(output_path) if output_path else None
 
         model_id = str(model_info["model_id"])
-        cache_key, _, _, _ = self._compute_effective_cache_key(raw_bytes, model_info)
-        cached_hit = self._try_read_cas_hit(cache_key, model_info, validated_output)
+        cached_hit = await asyncio.to_thread(
+            self._lookup_effective_cas_hit, raw_bytes, model_info, validated_output
+        )
         if cached_hit is not None:
             return cached_hit
 
@@ -1466,11 +1488,11 @@ class StillOnnxMattingWorker:
                 birefnet_allowed=birefnet_ok,
             )
             selected_model_id = str(selected_info["model_id"])
-            selected_cache_key, _, _, _ = self._compute_effective_cache_key(
-                raw_bytes, selected_info
-            )
-            post_hit = self._try_read_cas_hit(
-                selected_cache_key, selected_info, validated_output
+            post_hit = await asyncio.to_thread(
+                self._lookup_effective_cas_hit,
+                raw_bytes,
+                selected_info,
+                validated_output,
             )
             if post_hit is not None:
                 return post_hit

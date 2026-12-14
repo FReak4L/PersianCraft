@@ -3421,8 +3421,8 @@ class ModularPipelineRunner:
                     await asyncio.to_thread(self.container.cas.set_pinned, matched_cas_key, True)
                 audio_path_str = str(cas_entry["audio_path"])
                 # Finish any unsettled recovery/commit reservations without re-downloading audio
-                # or re-emitting AFTER_AUDIO_COMMIT.
-                _hit_settled, hit_settle_failures = await _run_in_thread_uninterruptibly(
+                # or re-emitting AFTER_AUDIO_COMMIT; re-raise cancellation once settlement finishes.
+                _hit_settled, hit_settle_failures = await _run_in_thread_held_until_settled(
                     self._settle_pending_recovery_attempts,
                     block.cache_key,
                     audio_path=audio_path_str,
@@ -3729,8 +3729,8 @@ class ModularPipelineRunner:
                         )
                         audio_path_str = str(cas_entry["audio_path"])
                         # Retain pending reservation records until settlement succeeds; if
-                        # interrupted or rejected, the next CAS hit finishes settlement cleanly.
-                        settled_map, settle_failures = await _run_in_thread_uninterruptibly(
+                        # interrupted, finish the write then re-raise cancellation cleanly.
+                        settled_map, settle_failures = await _run_in_thread_held_until_settled(
                             self._settle_pending_recovery_attempts,
                             block.cache_key,
                             audio_path=audio_path_str,
@@ -4096,9 +4096,9 @@ class ModularPipelineRunner:
                         await asyncio.shield(commit_task)
                         committed = True
                         # Settle any earlier unsettled recovery attempts now that CAS is live
-                        # and current reservation is committed.
+                        # and current reservation is committed; propagate cancellation afterward.
                         _settled_prior, prior_settle_failures = (
-                            await _run_in_thread_uninterruptibly(
+                            await _run_in_thread_held_until_settled(
                                 self._settle_pending_recovery_attempts,
                                 block.cache_key,
                                 audio_path=str(cas_entry["audio_path"]),
@@ -5824,7 +5824,11 @@ class ModularPipelineRunner:
                     aspect_ratio=opts.aspect_ratio,
                 ),
             )
-            preflight = await self._run_lint_and_preflight_phase(ctx, synthesizer=synthesizer)
+            preflight = await _call_with_supported_kwargs(
+                self._run_lint_and_preflight_phase,
+                ctx,
+                synthesizer=synthesizer,
+            )
             tts_state = await self._run_tts_phase(ctx, preflight, synthesizer=synthesizer)
             return await self._run_compose_render_qa_export_phase(ctx, preflight, tts_state)
         finally:
