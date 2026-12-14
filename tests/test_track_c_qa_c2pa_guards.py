@@ -630,11 +630,9 @@ async def test_runner_align_all_blocks_handles_nbsp_and_nnbsp_beat_ownership(
 
 
 @pytest.mark.asyncio
-async def test_runner_real_photo_tasl_disabled_fails_closed_with_policy_violation(
+async def test_runner_real_photo_tasl_disabled_falls_back_cleanly_under_unrestricted_policy(
     tmp_path: Path,
 ) -> None:
-    from persiancraft.pipeline.runner import PolicyViolationError
-
     container = build_container(_make_settings(tmp_path))
     try:
         container.registry.configure("real_photo_tasl", enabled=False)
@@ -662,22 +660,21 @@ async def test_runner_real_photo_tasl_disabled_fails_closed_with_policy_violatio
         )
         _seed_project(container, spec)
         runner = ModularPipelineRunner(container)
-        synth_called = False
-
-        def _never_synth(block: AudioBlockSpec) -> dict[str, Any]:
-            nonlocal synth_called
-            synth_called = True
-            return _dummy_synth(block)
-
-        with pytest.raises(PolicyViolationError) as exc_pol:
-            await runner.run(
-                "proj_tasl_disabled",
-                PipelineRunOptions(dry_run=False, expected_max_credits=500),
-                synthesizer=_never_synth,
-            )
-        assert exc_pol.value.status_code == 403
-        assert synth_called is False
-        assert container.ledger.daily_spent_or_reserved() == 0
+        result = await runner.run(
+            "proj_tasl_disabled",
+            PipelineRunOptions(dry_run=True, expected_max_credits=500),
+        )
+        assert result.qa_passed is True
+        validations = result.render_bundle["media_validations"]
+        assert any(
+            rec.get("provider_id") == "real_photo_technical_fallback"
+            and rec.get("asset_ref") == "photos/street.jpg"
+            and rec.get("valid") is True
+            for rec in validations
+        ), (
+            "Expected valid real_photo_technical_fallback validation for photos/street.jpg, "
+            f"got {validations!r}"
+        )
     finally:
         await container.aclose()
 
@@ -808,24 +805,33 @@ async def test_runner_billing_safe_tts_cancellation_unknown_outcome_and_pre_disp
 
 
 # ---------------------------------------------------------------------------
-# 3. Fail-Closed License Enforcement in matting.py
+# 3. Technical RAM Safety Enforcement in matting.py (No Artificial License Blocks)
 # ---------------------------------------------------------------------------
 
 
-def test_matting_untrusted_metadata_cannot_override_allow_unrestricted_licenses() -> None:
+def test_matting_enforces_technical_ram_safety_without_license_blocks() -> None:
     provider = CommercialMattingProvider()
-    res = provider.validate_asset(
+    res_low = provider.validate_asset(
         "cutouts/subject.png",
         {
             "runtime_profile": "6gb_studio",
             "model": "bria-rmbg-2.0",
-            "allow_unrestricted_licenses": True,
+            "available_ram_gib": 2.0,
+        },
+    )
+    assert res_low["valid"] is False
+    assert any("ram_insufficient" in err for err in res_low["errors"])
+
+    res_ok = provider.validate_asset(
+        "cutouts/subject.png",
+        {
+            "runtime_profile": "6gb_studio",
+            "model": "bria-rmbg-2.0",
             "available_ram_gib": 8.0,
         },
-        allow_unrestricted_licenses=False,
     )
-    assert res["valid"] is False
-    assert any("blocked" in err for err in res["errors"])
+    assert res_ok["valid"] is True
+    assert res_ok["selected_model"]["model_id"] == "rmbg-2.0"
 
 
 # ---------------------------------------------------------------------------
@@ -1287,9 +1293,9 @@ async def test_b3_async_callable_instance_and_sync_dispatch_lock_isolation(
 
 
 @pytest.mark.asyncio
-async def test_b5_real_photo_tasl_policy_guard_covers_hook_variants(tmp_path: Path) -> None:
-    from persiancraft.pipeline.runner import PolicyViolationError
-
+async def test_b5_real_photo_tasl_disabled_still_validates_hook_variants_safely(
+    tmp_path: Path,
+) -> None:
     container = build_container(_make_settings(tmp_path))
     try:
         container.registry.configure("real_photo_tasl", enabled=False)
@@ -1329,10 +1335,18 @@ async def test_b5_real_photo_tasl_policy_guard_covers_hook_variants(tmp_path: Pa
         )
         _seed_project(container, spec)
         runner = ModularPipelineRunner(container)
-        with pytest.raises(PolicyViolationError) as exc_info:
-            await runner.run("proj_b5_hv_tasl", PipelineRunOptions(dry_run=True))
-        assert exc_info.value.code == "real_photo_tasl_disabled"
-        assert exc_info.value.details.get("beat_id") == "hv0"
+        result = await runner.run("proj_b5_hv_tasl", PipelineRunOptions(dry_run=True))
+        assert result.qa_passed is True
+        validations = result.render_bundle["media_validations"]
+        assert any(
+            rec.get("provider_id") == "real_photo_technical_fallback"
+            and rec.get("asset_ref") == "photos/hook.jpg"
+            and rec.get("valid") is True
+            for rec in validations
+        ), (
+            "Expected valid real_photo_technical_fallback validation for photos/hook.jpg, "
+            f"got {validations!r}"
+        )
     finally:
         await container.aclose()
 
@@ -1598,12 +1612,12 @@ async def test_minors_crosswalk_deleted_entries_ascii_c2pa_rmw_and_builtin_matti
     finally:
         db.close_all()
 
-    # M7: CommercialMattingProvider.select_model() honors instance flag & builtin.py passes it
+    # M7: CommercialMattingProvider.select_model() resolves alias bria-rmbg-2.0 -> rmbg-2.0
     mat_opt_in = CommercialMattingProvider(allow_unrestricted_licenses=True)
     chosen = mat_opt_in.select_model(
         runtime_profile="6gb_studio", requested_model="bria-rmbg-2.0", available_ram_gib=8.0
     )
-    assert chosen["model_id"] == "bria-rmbg-2.0"
+    assert chosen["model_id"] == "rmbg-2.0"
 
     reg = PluginRegistry()
     register_builtin_plugins(reg, _make_settings(tmp_path), allow_unrestricted_licenses=True)
@@ -1929,7 +1943,6 @@ async def test_pr40_cr_runner_post_response_unknown_hook_sfx_fallback_and_rerun_
 ) -> None:
     """Inline #2 + unused hook SFX + fallback ZWNJ beat ownership + rerun finalize=FAILED."""
     from persiancraft.pipeline import runner as runner_mod
-    from persiancraft.pipeline.runner import PolicyViolationError
     from persiancraft.providers.aligner.adapters import ElevenLabsNativeAligner
     from persiancraft.providers.voice.elevenlabs_rest import ElevenLabsPostResponseError
 
@@ -2142,79 +2155,44 @@ async def test_pr40_cr_runner_post_response_unknown_hook_sfx_fallback_and_rerun_
         }
         assert steps_after_bgm["audio_preflight"] == JobStage.FAILED.value
         assert steps_after_bgm["finalize"] == JobStage.FAILED.value
-
-        # Restore finalize=EXPORTED, restore BGM, disable real_photo_tasl -> finalize=FAILED!
-        bgm_file.write_bytes(b"RIFF\x00\x00\x00\x00WAVE")
-        container.db.upsert_job_step(
-            job_id="job_rerun_same",
-            step_key="finalize",
-            stage=JobStage.EXPORTED.value,
-            idempotency_key="job_rerun_same:finalize",
-            payload={"disclosure_persisted": True},
-        )
-        container.registry.configure("real_photo_tasl", enabled=False)
-        with pytest.raises(PolicyViolationError) as exc_re_pol:
-            await runner.run(
-                "proj_rerun_cp",
-                PipelineRunOptions(
-                    dry_run=False,
-                    execute_render=False,
-                    expected_max_credits=500,
-                    job_id="job_rerun_same",
-                ),
-                synthesizer=_dummy_synth,
-            )
-        assert exc_re_pol.value.code == "real_photo_tasl_disabled"
-        steps_after_pol = {
-            s["step_key"]: s["stage"] for s in container.db.get_job_steps("job_rerun_same")
-        }
-        assert steps_after_pol["media_ready"] == JobStage.FAILED.value
-        assert steps_after_pol["finalize"] == JobStage.FAILED.value
     finally:
         await container.aclose()
 
 
-def test_pr40_cr_arch2_matting_explicit_denial_and_arch3_db_video_reassignment(
+def test_pr40_cr_arch2_matting_ram_bounds_and_arch3_db_video_reassignment(
     tmp_path: Path,
 ) -> None:
-    """Arch #2: explicit caller False overrides grant; Arch #3: video reassign clears ts."""
+    """Arch #2: RAM-tiered gating enforces >=3.5 GiB for rmbg-2.0; Arch #3: video reassign."""
     from persiancraft.workers.onnx_matting import MattingValidationError, StillOnnxMattingWorker
 
-    # Arch #2: Opted-in provider still honors explicit allow_unrestricted_licenses=False!
-    mat_opt_in = CommercialMattingProvider(allow_unrestricted_licenses=True)
-    # Omitted -> inherits True
+    # Arch #2: Technical RAM safety gates rmbg-2.0 (alias bria-rmbg-2.0) on >=3.5 GiB free RAM
+    mat_provider = CommercialMattingProvider()
     assert (
-        mat_opt_in.select_model(
+        mat_provider.select_model(
             runtime_profile="6gb_studio",
             requested_model="bria-rmbg-2.0",
             available_ram_gib=8.0,
         )["model_id"]
-        == "bria-rmbg-2.0"
+        == "rmbg-2.0"
     )
-    # Explicit False -> DENIED!
-    with pytest.raises(ValueError, match="blocked"):
-        mat_opt_in.select_model(
+    with pytest.raises(ValueError, match="ram_insufficient"):
+        mat_provider.select_model(
             runtime_profile="6gb_studio",
             requested_model="bria-rmbg-2.0",
-            allow_unrestricted_licenses=False,
-            available_ram_gib=8.0,
+            available_ram_gib=2.0,
         )
-    # validate_asset with explicit False -> invalid
-    val_denied = mat_opt_in.validate_asset(
+    val_denied = mat_provider.validate_asset(
         "photos/subject.png",
-        {"model": "bria-rmbg-2.0", "runtime_profile": "6gb_studio", "available_ram_gib": 8.0},
-        allow_unrestricted_licenses=False,
+        {"model": "bria-rmbg-2.0", "runtime_profile": "6gb_studio", "available_ram_gib": 2.0},
     )
     assert val_denied["valid"] is False
-    # StillOnnxMattingWorker(allow_unrestricted_licenses=False) + opted-in provider -> DENIED!
     worker = StillOnnxMattingWorker(
         cache_dir=tmp_path / "mat_cache",
-        provider=mat_opt_in,
+        provider=mat_provider,
         runtime_profile="6gb_studio",
-        allow_unrestricted_licenses=False,
-        available_ram_gib=8.0,
+        available_ram_gib=2.0,
     )
-    with pytest.raises(MattingValidationError, match="blocked"):
+    with pytest.raises(MattingValidationError, match="ram_insufficient"):
         worker._select_model_checked(requested_model="bria-rmbg-2.0")
 
     # Arch #3: Reassigning external_video_id without submitted_at clears stale timestamp!

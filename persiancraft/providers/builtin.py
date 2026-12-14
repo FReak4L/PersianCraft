@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from persiancraft.core.plugins import PluginRegistry
 from persiancraft.core.settings import Settings
 from persiancraft.providers.aligner import (
@@ -28,14 +30,25 @@ from persiancraft.providers.qa import DeterministicQaCritic
 from persiancraft.providers.render import Chrome158CdpFfmpegBackend
 from persiancraft.providers.video_gen.registry import load_video_gen_plugins
 from persiancraft.providers.voice import (
-    Ava82mFallbackProvider,
-    ElevenLabsMcpVoiceProvider,
     ElevenLabsRestVoiceProvider,
     GeminiFlashTtsProvider,
     HumanDeepFilterProvider,
-    Kokoro82mEnglishProvider,
     TinyAvaPreviewProvider,
 )
+
+_NON_COMMERCIAL_LICENSE_RE = re.compile(
+    r"(?:^|[\s\-_/])nc(?:$|[\s\-_/])|non[- ]?commercial",
+    re.IGNORECASE,
+)
+
+
+def _is_non_commercial_manifest_config(config: dict[str, object]) -> bool:
+    if config.get("commercial_safe") is False:
+        return True
+    if config.get("commercial_safe") is True:
+        return False
+    raw_license = config.get("license")
+    return isinstance(raw_license, str) and bool(_NON_COMMERCIAL_LICENSE_RE.search(raw_license))
 
 
 def register_builtin_plugins(
@@ -57,12 +70,9 @@ def register_builtin_plugins(
         MarkdownVideoDirector(),
         # 2. Voice
         ElevenLabsRestVoiceProvider(settings=settings),
-        ElevenLabsMcpVoiceProvider(settings=settings),
         GeminiFlashTtsProvider(settings=settings),
         HumanDeepFilterProvider(),
-        Ava82mFallbackProvider(),
         TinyAvaPreviewProvider(),
-        Kokoro82mEnglishProvider(),
         # 3. Aligner
         ElevenLabsNativeAligner(),
         FasterWhisperStableTsAligner(allow_unrestricted_licenses=effective_unrestricted),
@@ -93,4 +103,8 @@ def register_builtin_plugins(
 
     plugins_config = settings.resolved_config_dir() / "plugins.json"
     registry.apply_config_file(plugins_config)
+    if not effective_unrestricted:
+        for manifest in registry.list_manifests():
+            if manifest.enabled and _is_non_commercial_manifest_config(manifest.config):
+                registry.configure(manifest.id, enabled=False)
     return registry

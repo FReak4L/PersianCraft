@@ -35,18 +35,6 @@
         "stereo_output_format": "opus_48000_128"
       }
     },
-    "elevenlabs_mcp": {
-      "enabled": false,
-      "priority": 20,
-      "config": {
-        "endpoint": "https://api.elevenlabs.io/v1/mcp",
-        "auth_scheme": "oauth2.1+cimd",
-        "daily_cap": 1000,
-        "two_take_warning": true,
-        "fallback_provider": "elevenlabs_rest",
-        "smoke_test_verified": false
-      }
-    },
     "gemini_2_5_flash_tts": {
       "enabled": false,
       "priority": 25,
@@ -68,17 +56,6 @@
         "compensate_delay": true
       }
     },
-    "ava_82m": {
-      "enabled": true,
-      "priority": 40,
-      "config": {
-        "role": "day31_persian_fallback",
-        "license": "Apache-2.0",
-        "commercial_safe": true,
-        "isolated_venv": true,
-        "ava_tts_version": "0.2.0"
-      }
-    },
     "tiny_ava_v2": {
       "enabled": true,
       "priority": 50,
@@ -90,15 +67,6 @@
         "frame_ms": 10.67,
         "onnx_cpu_mem_arena": false,
         "warm_idle_evict": true
-      }
-    },
-    "kokoro_82m": {
-      "enabled": true,
-      "priority": 60,
-      "config": {
-        "role": "english_local_mla",
-        "license": "Apache-2.0",
-        "commercial_safe": true
       }
     },
     "elevenlabs_native_ts": {
@@ -121,14 +89,15 @@
       }
     },
     "mms_q8_onnx": {
-      "enabled": false,
+      "enabled": true,
       "priority": 20,
       "config": {
         "quantization": "int8",
         "isolate_subprocess": true,
+        "onnx_cpu_mem_arena": false,
+        "onnx_mem_pattern": false,
         "license": "CC-BY-NC-4.0",
-        "commercial_safe": false,
-        "blocked_reason": "Non-commercial CC-BY-NC-4.0 weights; use faster_whisper_stable_ts (MIT) or elevenlabs_native_ts"
+        "worker_available": true
       }
     },
     "hero_art": {
@@ -140,7 +109,7 @@
       "enabled": true,
       "priority": 20,
       "config": {
-        "strict_commercial_licenses": true
+        "strict_commercial_licenses": false
       }
     },
     "commercial_matting": {

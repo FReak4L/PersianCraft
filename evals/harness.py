@@ -9,6 +9,8 @@ import functools
 import json
 import re
 import secrets
+import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -75,13 +77,13 @@ from persiancraft.providers.audio.master import FfmpegTwoPassAudioMaster
 from persiancraft.providers.builtin import register_builtin_plugins
 from persiancraft.providers.export.adapters import MultiPlatformExportProvider
 from persiancraft.providers.media.matting import CommercialMattingProvider
+from persiancraft.providers.persian_nlp import compute_persian_wer
 from persiancraft.providers.persian_nlp.adapters import (
     PersianG2pTinyAdapter,
     PersianTextPipeline,
     ShekarNormalizerAdapter,
 )
 from persiancraft.providers.render.ass_captions import build_ass_subtitles
-from persiancraft.providers.voice.elevenlabs_qa_scribe import compute_persian_wer
 from persiancraft.providers.voice.elevenlabs_rest import (
     LEGACY_VOICE_SUNSET_ISO,
     is_legacy_voice_id,
@@ -306,46 +308,164 @@ def _eval_uts55_line_break(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bo
     return True, ""
 
 
-def _eval_commercial_matting(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
+def _eval_ram_tiered_matting(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
     provider = CommercialMattingProvider()
-    selected = provider.select_model(runtime_profile=str(inp.get("profile_4gb", "4gb_safe")))
-    if selected["model_id"] != str(exp["default_4gb_model"]):
-        return False, f"Expected {exp['default_4gb_model']}, got {selected['model_id']}"
-    if selected["license"] != str(exp["default_4gb_license"]):
-        return False, f"Unexpected license {selected['license']}"
-    if bool(selected["onnx_cpu_mem_arena"]) is not bool(exp["onnx_cpu_mem_arena"]):
+    selected_4gb = provider.select_model(
+        runtime_profile=str(inp.get("profile_4gb", "4gb_safe")),
+        available_ram_gib=float(inp.get("low_ram_gib", 2.0)),
+    )
+    if selected_4gb["model_id"] != str(exp["default_4gb_model"]):
+        return False, f"Expected {exp['default_4gb_model']}, got {selected_4gb['model_id']}"
+    if selected_4gb["license"] != str(exp["default_4gb_license"]):
+        return False, f"Unexpected license {selected_4gb['license']}"
+    if bool(selected_4gb["onnx_cpu_mem_arena"]) is not bool(exp["onnx_cpu_mem_arena"]):
         return False, "onnx_cpu_mem_arena must be False"
 
-    blocked_model = str(inp["blocked_model"])
-    for profile in ("4gb_safe", "6gb_studio"):
-        rejected = False
-        try:
-            provider.select_model(runtime_profile=profile, requested_model=blocked_model)
-        except ValueError:
-            rejected = True
-        if rejected is not bool(exp.get("blocked_model_rejected", True)):
-            return False, f"Blocked model {blocked_model!r} was not rejected on {profile}"
+    high_ram_model = str(inp.get("high_ram_model", "rmbg-2.0"))
+    alias_model = str(inp.get("alias_model", "bria-rmbg-2.0"))
+    low_ram_gib = float(inp.get("low_ram_gib", 2.0))
+    high_ram_gib = float(inp.get("high_ram_gib", 4.0))
+    profile_6gb = str(inp.get("profile_6gb", "6gb_studio"))
+
+    # Technical RAM safety: rmbg-2.0 MUST be rejected when available_ram_gib < 3.5 GiB
+    rejected_low = False
+    try:
+        provider.select_model(
+            runtime_profile=profile_6gb,
+            requested_model=high_ram_model,
+            available_ram_gib=low_ram_gib,
+        )
+    except ValueError:
+        rejected_low = True
+    if rejected_low is not bool(exp.get("low_ram_rejected", True)):
+        return False, f"Model {high_ram_model!r} was not rejected at {low_ram_gib} GiB RAM"
+
+    # Unrestricted technical safety: unlocked when available_ram_gib >= 3.5 GiB (no license block)
+    selected_high = provider.select_model(
+        runtime_profile=profile_6gb,
+        requested_model=high_ram_model,
+        available_ram_gib=high_ram_gib,
+    )
+    if selected_high["model_id"] != str(exp.get("high_ram_model_id", "rmbg-2.0")):
+        return False, f"Expected {exp.get('high_ram_model_id')}, got {selected_high['model_id']}"
+    if bool(selected_high["onnx_cpu_mem_arena"]) is not False:
+        return False, "rmbg-2.0 onnx_cpu_mem_arena must be False"
+
+    # Alias bria-rmbg-2.0 normalizes seamlessly to rmbg-2.0
+    selected_alias = provider.select_model(
+        runtime_profile=profile_6gb,
+        requested_model=alias_model,
+        available_ram_gib=high_ram_gib,
+    )
+    if selected_alias["model_id"] != str(exp.get("alias_normalized_to", "rmbg-2.0")):
+        return False, f"Alias {alias_model!r} resolved to {selected_alias['model_id']!r}"
 
     return True, ""
 
 
-def _eval_non_commercial_aligner(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
-    mms = MmsOnnxQ8Aligner()
+def _eval_tiered_offline_aligners(inp: dict[str, Any], exp: dict[str, Any]) -> tuple[bool, str]:
     whisper = FasterWhisperStableTsAligner()
     sample_text = str(inp.get("sample_text", "سلام دنیا"))
+    # Split display tokens on ASCII whitespace (preserving NBSP inside a single display token),
+    # while generating distinct spoken sub-token spans and deriving expected display spans.
+    display_tokens = [tok for tok in re.split(r"[ \t\r\n]+", sample_text.strip()) if tok]
+    spoken_spans: list[tuple[int, int]] = []
+    expected_display_spans: list[tuple[int, int]] = []
+    sub_idx = 0
+    for disp_tok in display_tokens:
+        sub_tokens = [s for s in disp_tok.split() if s] or [disp_tok]
+        first_start = 110 + sub_idx * 430
+        last_end = first_start
+        for _ in sub_tokens:
+            s_ms = 110 + sub_idx * 430
+            e_ms = 390 + sub_idx * 430
+            spoken_spans.append((s_ms, e_ms))
+            last_end = e_ms
+            sub_idx += 1
+        expected_display_spans.append((first_start, last_end))
 
-    if mms.manifest.enabled is not bool(exp["mms_enabled"]):
-        return False, f"Expected mms enabled={exp['mms_enabled']}, got {mms.manifest.enabled}"
-    if bool(mms.healthcheck()["commercial_safe"]) is not bool(exp["mms_commercial_safe"]):
-        return False, "Expected mms commercial_safe=False"
+    worker_invocations: list[list[str]] = []
+    expected_total_ms = (spoken_spans[-1][1] + 90) if spoken_spans else 1000
 
-    raised_perm = False
-    try:
-        mms.align(Path("sample.wav"), sample_text)
-    except PermissionError:
-        raised_perm = True
-    if raised_perm is not bool(exp["mms_raises_permission_error"]):
-        return False, "MmsOnnxQ8Aligner.align did not raise PermissionError by default"
+    def _fake_mms_worker(
+        cmd: list[str], **_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        worker_invocations.append(list(cmd))
+        out_path = Path(cmd[cmd.index("--output") + 1])
+        transcript_path = Path(cmd[cmd.index("--transcript") + 1])
+        spoken_tokens = [tok for tok in transcript_path.read_text(encoding="utf-8").split() if tok]
+        payload = {
+            "ok": True,
+            "source_aligner": "mms_q8_onnx",
+            "total_duration_ms": expected_total_ms,
+            "words": [
+                {
+                    "word": tok,
+                    "start_ms": spoken_spans[idx][0],
+                    "end_ms": spoken_spans[idx][1],
+                }
+                for idx, tok in enumerate(spoken_tokens)
+            ],
+        }
+        out_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload, ensure_ascii=False), stderr=""
+        )
+
+    with tempfile.TemporaryDirectory(prefix="eval_mms_") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        wav_path = tmp_root / "sample.wav"
+        with wave.open(str(wav_path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            n_samples = max(16000, round(16000 * (expected_total_ms / 1000.0)))
+            wf.writeframes(struct.pack(f"<{n_samples}h", *([0] * n_samples)))
+        fake_weights = tmp_root / "model.q8.onnx"
+        fake_weights.write_bytes(b"FAKE_MMS_WEIGHTS")
+
+        mms = MmsOnnxQ8Aligner(model_path=fake_weights, subprocess_runner=_fake_mms_worker)
+        if mms.manifest.id != str(exp.get("mms_id", "mms_q8_onnx")):
+            return False, f"Unexpected mms id: {mms.manifest.id}"
+        if mms.manifest.enabled is not bool(exp.get("mms_enabled", True)):
+            return (
+                False,
+                f"Expected mms enabled={exp.get('mms_enabled')}, got {mms.manifest.enabled}",
+            )
+        mms_hc = mms.healthcheck()
+        if bool(mms_hc.get("requires_subprocess")) is not bool(
+            exp.get("mms_requires_subprocess", True)
+        ):
+            return False, f"Unexpected mms requires_subprocess: {mms_hc}"
+        if bool(mms_hc.get("worker_available")) is not bool(
+            exp.get("mms_worker_available", True)
+        ):
+            return False, f"Unexpected mms worker_available: {mms_hc}"
+
+        try:
+            mms_tl: WordTimelineV1 = mms.align(wav_path, sample_text)
+        except PermissionError as exc:
+            return False, f"MmsOnnxQ8Aligner.align unexpectedly raised PermissionError: {exc}"
+        if len(worker_invocations) != 1:
+            return (
+                False,
+                f"Expected MMS aligner to invoke worker once, got {len(worker_invocations)}",
+            )
+        if mms_tl.source_aligner != mms.manifest.id or not mms_tl.words:
+            return False, f"MmsOnnxQ8Aligner failed to produce WordTimelineV1: {mms_tl}"
+        actual_spans = [(w.start_ms, w.end_ms) for w in mms_tl.words]
+        if actual_spans != expected_display_spans:
+            return (
+                False,
+                f"MMS timestamps mismatch: expected {expected_display_spans}, got {actual_spans}",
+            )
+
+        # Separate estimated-timing fallback case when model weights are absent
+        mms_no_weights = MmsOnnxQ8Aligner(model_path=tmp_root / "missing.onnx")
+        fallback_tl = mms_no_weights.align(wav_path, sample_text)
+        expected_fb = f"{mms.manifest.id}:drift_fallback"
+        if fallback_tl.source_aligner != expected_fb or not fallback_tl.words:
+            return False, f"Expected labeled MMS fallback timeline, got {fallback_tl}"
 
     whisper_hc = whisper.healthcheck()
     if whisper.manifest.id != str(exp["whisper_id"]):
@@ -1605,8 +1725,8 @@ EVALUATORS: dict[str, EvaluatorFn] = {
     "triple_safe_zone_containment": _eval_triple_safe,
     "caption_reading_speed_r17": _eval_r17_reading_speed,
     "uts55_line_break_spoofing_block": _eval_uts55_line_break,
-    "commercial_matting_enforcement": _eval_commercial_matting,
-    "non_commercial_aligner_block": _eval_non_commercial_aligner,
+    "ram_tiered_matting_safety": _eval_ram_tiered_matting,
+    "tiered_offline_aligners": _eval_tiered_offline_aligners,
     "elevenlabs_legacy_voice_sunset": _eval_elevenlabs_legacy_voice,
     "crosswalk_1_to_n_no_dup": _eval_crosswalk_1_to_n_no_dup,
     "scribe_wer_cer_persian_norm": _eval_scribe_wer_cer_persian_norm,

@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field, ValidationError
@@ -63,6 +64,7 @@ def _load_safe_zones_catalog(config_dir: Path) -> dict[str, Any]:
 _IMMUTABLE_CONFIG_PATCH_KEYS: frozenset[str] = frozenset(
     {
         "commercial_safe",
+        "license",
         "base_url",
         "base_url_allowlist",
         "adapter_module",
@@ -70,6 +72,20 @@ _IMMUTABLE_CONFIG_PATCH_KEYS: frozenset[str] = frozenset(
         "api_key_env",
     }
 )
+_NON_COMMERCIAL_LICENSE_RE = re.compile(
+    r"(?:^|[\s\-_/])nc(?:$|[\s\-_/])|non[- ]?commercial",
+    re.IGNORECASE,
+)
+
+
+def _is_non_commercial_plugin(config: dict[str, Any]) -> bool:
+    """Return True if a plugin declares commercial_safe=False or a non-commercial license."""
+    if config.get("commercial_safe") is False:
+        return True
+    if config.get("commercial_safe") is True:
+        return False
+    raw_license = config.get("license")
+    return isinstance(raw_license, str) and bool(_NON_COMMERCIAL_LICENSE_RE.search(raw_license))
 
 
 class PluginConfigureRequest(BaseModel):
@@ -136,7 +152,6 @@ def configure_plugin(
             detail=redact_secrets(str(exc)),
         ) from exc
 
-    is_non_commercial = existing.manifest.config.get("commercial_safe") is False
     if body.config_patch is not None:
         forbidden_keys = sorted(
             k for k in body.config_patch if str(k).strip().lower() in _IMMUTABLE_CONFIG_PATCH_KEYS
@@ -174,6 +189,7 @@ def configure_plugin(
                     detail="rules_file must resolve inside the config directory",
                 )
 
+    is_non_commercial = _is_non_commercial_plugin(existing.manifest.config)
     if (
         body.enabled is True
         and is_non_commercial
@@ -183,9 +199,9 @@ def configure_plugin(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=(
-                f"Plugin '{plugin_id}' is marked commercial_safe=False; "
-                "pass allow_non_commercial=True or enable PERSIANCRAFT_UNRESTRICTED_LICENSES=true "
-                "to explicitly opt in"
+                f"Plugin '{plugin_id}' uses a non-commercial license and is blocked while "
+                "unrestricted_licenses=False; pass allow_non_commercial=True or enable "
+                "PERSIANCRAFT_UNRESTRICTED_LICENSES=true to opt in"
             ),
         )
 
@@ -213,18 +229,15 @@ def configure_plugin(
             detail=redact_secrets(str(exc)),
         ) from exc
 
-    if is_non_commercial:
-        runtime_opt_in: bool | None = None
-        if body.enabled is False:
-            runtime_opt_in = False
-        elif (body.enabled is True or updated.enabled) and (
+    # Keep runtime plugin instance permission synchronized with explicit PATCH opt-in/disable.
+    if is_non_commercial and hasattr(existing, "allow_unrestricted_licenses"):
+        plugin_obj = cast(Any, existing)
+        if body.enabled is True and (
             body.allow_non_commercial or container.settings.unrestricted_licenses
         ):
-            runtime_opt_in = True
-        if runtime_opt_in is not None:
-            for attr_name in ("allow_non_commercial", "allow_unrestricted_licenses"):
-                if hasattr(existing, attr_name):
-                    setattr(existing, attr_name, runtime_opt_in)
+            plugin_obj.allow_unrestricted_licenses = True
+        elif body.enabled is False and not container.settings.unrestricted_licenses:
+            plugin_obj.allow_unrestricted_licenses = False
 
     container.db.append_audit_log(
         operator,

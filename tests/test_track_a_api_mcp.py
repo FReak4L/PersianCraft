@@ -359,7 +359,7 @@ def test_circuit_open_503_validation_422_and_plugin_redaction(
 
         # 3. Plugins routes + audit_log MUST redact secrets in return dicts AND DB audit_log
         patch_resp = client.patch(
-            "/api/v1/plugins/elevenlabs_mcp",
+            "/api/v1/plugins/gemini_2_5_flash_tts",
             json={
                 "enabled": True,
                 "config_patch": {
@@ -397,8 +397,8 @@ def test_circuit_open_503_validation_422_and_plugin_redaction(
 
         def _leaky_healthcheck_all() -> dict[str, dict[str, Any]]:
             data = real_healthcheck_all()
-            data["elevenlabs_mcp"] = {
-                **data["elevenlabs_mcp"],
+            data["gemini_2_5_flash_tts"] = {
+                **data["gemini_2_5_flash_tts"],
                 "api_key": secret_tok,
                 "detail": f"token={bearer_tok}",
             }
@@ -409,14 +409,14 @@ def test_circuit_open_503_validation_422_and_plugin_redaction(
         assert health_resp.status_code == 200
         assert secret_tok not in health_resp.text
         assert "eyJhbGciOiJIUzI1NiJ9" not in health_resp.text
-        assert health_resp.json()["health"]["elevenlabs_mcp"]["api_key"] == "[REDACTED]"
+        assert health_resp.json()["health"]["gemini_2_5_flash_tts"]["api_key"] == "[REDACTED]"
 
         # 4. registry.configure() raising ValidationError or ValueError -> structured redacted 422
         def _raise_val_err(*_args: Any, **_kwargs: Any) -> Any:
             _StrictPayload(api_key=secret_tok)
 
         monkeypatch.setattr(container.registry, "configure", _raise_val_err)
-        r_p422_val = client.patch("/api/v1/plugins/elevenlabs_mcp", json={"priority": 10})
+        r_p422_val = client.patch("/api/v1/plugins/gemini_2_5_flash_tts", json={"priority": 10})
         assert r_p422_val.status_code == 422
         assert secret_tok not in r_p422_val.text
         assert "eyJhbGciOiJIUzI1NiJ9" not in r_p422_val.text
@@ -426,7 +426,7 @@ def test_circuit_open_503_validation_422_and_plugin_redaction(
             raise ValueError(f"Bad config secret {secret_tok}")
 
         monkeypatch.setattr(container.registry, "configure", _raise_value_err)
-        r_p422_ve = client.patch("/api/v1/plugins/elevenlabs_mcp", json={"priority": 10})
+        r_p422_ve = client.patch("/api/v1/plugins/gemini_2_5_flash_tts", json={"priority": 10})
         assert r_p422_ve.status_code == 422
         assert secret_tok not in r_p422_ve.text
 

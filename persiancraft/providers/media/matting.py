@@ -1,4 +1,4 @@
-"""Commercial-safe ONNX foreground matting provider (MODNet Apache-2.0 & BiRefNet-lite MIT)."""
+"""RAM-tiered local CPU ONNX subject matting provider (zero PyTorch, unrestricted)."""
 
 from __future__ import annotations
 
@@ -13,34 +13,77 @@ from persiancraft.providers.voice.local_fallbacks import create_onnx_session_opt
 ALLOWED_MATTING_MODELS: dict[str, dict[str, Any]] = {
     "modnet": {
         "size_mb": 26,
+        "onnx_repo": "onnx-community/modnet-webnn",
+        "weight_file": "modnet_photographic_portrait_matting.onnx",
         "license": "Apache-2.0",
         "commercial_safe": True,
         "min_profile": "4gb_safe",
+        "min_free_ram_gib": 0.0,
+        "requires_subprocess": False,
+        "input_size": 512,
+        "norm_mean": (0.5, 0.5, 0.5),
+        "norm_std": (0.5, 0.5, 0.5),
     },
     "birefnet-general-lite": {
-        "size_mb": 214,
+        "size_mb": 181,
+        "onnx_repo": "AssetFurnace/birefnet-lite-onnx",
+        "weight_file": "birefnet-general-lite.onnx",
+        "min_ort_version": "1.20",
+        "opset": 19,
+        "native_deform_conv": True,
         "license": "MIT",
         "commercial_safe": True,
         "min_profile": "6gb_studio",
+        "min_free_ram_gib": 2.5,
+        "requires_subprocess": True,
+        "input_size": 1024,
+        "norm_mean": (0.485, 0.456, 0.406),
+        "norm_std": (0.229, 0.224, 0.225),
     },
-}
-
-BLOCKED_MATTING_MODELS: dict[str, str] = {
-    "bria-rmbg-2.0": "Non-commercial license (1.02 GB); blocked from commercial use",
-}
-
-OPT_IN_UNRESTRICTED_MATTING_MODELS: dict[str, dict[str, Any]] = {
-    "bria-rmbg-2.0": {
-        "size_mb": 1024,
+    "ben2": {
+        "size_mb": 223,
+        "onnx_repo": "PramaLLC/BEN2",
+        "weight_file": "BEN2_Base.onnx",
+        "license": "MIT",
+        "commercial_safe": True,
+        "min_profile": "6gb_studio",
+        "min_free_ram_gib": 2.5,
+        "requires_subprocess": True,
+        "input_size": 1024,
+        "norm_mean": (0.0, 0.0, 0.0),
+        "norm_std": (1.0, 1.0, 1.0),
+    },
+    "rmbg-2.0": {
+        "size_mb": 350,
+        "onnx_repo": "yamura4/RMBG-2.0-ONNX",
+        "weight_file": "model_int8.onnx",
         "license": "BRIA-RMBG-2.0-NonCommercial",
-        "license_tier": "non_commercial_opt_in",
         "commercial_safe": False,
         "min_profile": "6gb_studio",
+        "min_free_ram_gib": 3.5,
+        "requires_subprocess": True,
+        "input_size": 1024,
+        "norm_mean": (0.485, 0.456, 0.406),
+        "norm_std": (0.229, 0.224, 0.225),
     },
 }
 
+MATTING_MODEL_ALIASES: dict[str, str] = {
+    "bria-rmbg-2.0": "rmbg-2.0",
+}
+
+# Empty compatibility export for persiancraft/providers/media/__init__.py (zero artificial blocks).
+BLOCKED_MATTING_MODELS: dict[str, str] = {}
+
+_HEAVY_RAM_MODELS = frozenset({"ben2", "birefnet-general-lite", "rmbg-2.0"})
 _VALID_PROFILES = frozenset({"4gb_safe", "6gb_studio"})
 _PROC_MEMINFO_PATH = Path("/proc/meminfo")
+
+
+def resolve_matting_model_id(raw_model: str) -> str:
+    """Normalize a matting model identifier and resolve supported aliases."""
+    normalized = raw_model.strip().lower()
+    return MATTING_MODEL_ALIASES.get(normalized, normalized)
 
 
 def _detect_available_ram_gib(meminfo_path: Path = _PROC_MEMINFO_PATH) -> float:
@@ -71,20 +114,20 @@ def _validate_ram_gib(value: Any, *, field_name: str, min_val: float, max_val: f
 
 
 class CommercialMattingProvider:
-    """Commercial-safe ONNX matting model selector enforcing license and RAM profile guards."""
+    """RAM-tiered CPU-only ONNX matting model selector gated solely on technical safety."""
 
     ALLOWED_MATTING_MODELS = ALLOWED_MATTING_MODELS
+    MATTING_MODEL_ALIASES = MATTING_MODEL_ALIASES
     BLOCKED_MATTING_MODELS = BLOCKED_MATTING_MODELS
-    OPT_IN_UNRESTRICTED_MATTING_MODELS = OPT_IN_UNRESTRICTED_MATTING_MODELS
     _ALLOWED_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 
-    def __init__(self, *, allow_unrestricted_licenses: bool = False) -> None:
+    def __init__(self, *, allow_unrestricted_licenses: bool = True) -> None:
         self.allow_unrestricted_licenses = bool(allow_unrestricted_licenses)
         self.manifest = PluginManifest(
             id="commercial_matting",
             kind=PluginKind.MEDIA,
-            name="Commercial-Safe Subject Matting Provider",
-            version="1.0.0",
+            name="RAM-Tiered Local ONNX Subject Matting Provider",
+            version="2.0.0",
             enabled=True,
             priority=25,
             ram_budget_mb=256,
@@ -94,27 +137,94 @@ class CommercialMattingProvider:
                 "matting",
                 "modnet",
                 "birefnet_general_lite",
-                "commercial_safe",
+                "ben2",
+                "rmbg_2_0",
+                "ram_tiered_selection",
                 "onnx_cpu_mem_arena_disabled",
             ],
             config={
                 "default_4gb_model": "modnet",
-                "default_6gb_model": "birefnet-general-lite",
+                "default_6gb_model": "auto",
                 "onnx_cpu_mem_arena": False,
+                "onnx_mem_pattern": False,
                 "commercial_safe": True,
-                "license": "Apache-2.0/MIT",
+                "license": "Apache-2.0/MIT/Unrestricted",
             },
-            description="Commercial-safe ONNX matting (MODNet Apache-2.0 & BiRefNet-lite MIT).",
+            description=(
+                "RAM-tiered CPU-only ONNX matting (MODNet, BiRefNet-lite, BEN2, RMBG-2.0 INT8)."
+            ),
         )
 
     def healthcheck(self) -> dict[str, Any]:
+        blocked = (
+            []
+            if self.allow_unrestricted_licenses
+            else sorted(
+                mid
+                for mid, meta in self.ALLOWED_MATTING_MODELS.items()
+                if not bool(meta.get("commercial_safe", True))
+            )
+        )
         return {
             "ok": True,
-            "commercial_safe": True,
             "allowed_models": sorted(self.ALLOWED_MATTING_MODELS),
-            "blocked_models": sorted(self.BLOCKED_MATTING_MODELS),
+            "aliases": dict(self.MATTING_MODEL_ALIASES),
+            "blocked_models": blocked,
+            "allow_unrestricted_licenses": self.allow_unrestricted_licenses,
             "onnx_cpu_mem_arena": False,
+            "onnx_mem_pattern": False,
         }
+
+    def _validate_license_policy(
+        self,
+        chosen: str,
+        *,
+        allow_unrestricted_licenses: bool,
+    ) -> None:
+        """Enforce restrictive commercial-only mode when allow_unrestricted_licenses=False."""
+        meta = self.ALLOWED_MATTING_MODELS[chosen]
+        if not allow_unrestricted_licenses and not bool(meta.get("commercial_safe", True)):
+            raise ValueError(
+                f"Model '{chosen}' ({meta['license']}) is non-commercial and blocked when "
+                "allow_unrestricted_licenses=False; pass allow_unrestricted_licenses=True or "
+                "use a commercial-safe model ('modnet', 'birefnet-general-lite', 'ben2')"
+            )
+
+    def _validate_technical_ram_gate(
+        self,
+        chosen: str,
+        *,
+        runtime_profile: str,
+        allow_4gb_override: bool,
+        effective_ram_gib: float,
+        min_rmbg_ram: float,
+    ) -> float:
+        """Enforce technical profile & live free RAM ceilings (zero license blocks)."""
+        meta = self.ALLOWED_MATTING_MODELS[chosen]
+        size_mb = int(meta.get("size_mb", 0))
+        required_ram = (
+            min_rmbg_ram if chosen == "rmbg-2.0" else float(meta["min_free_ram_gib"])
+        )
+        is_heavy = (
+            chosen in _HEAVY_RAM_MODELS
+            or size_mb > 150
+            or bool(meta.get("requires_subprocess", False))
+        )
+        if is_heavy:
+            if runtime_profile == "4gb_safe" and not allow_4gb_override:
+                raise ValueError(
+                    f"Model '{chosen}' ({size_mb} MB) is rejected on '4gb_safe' profile "
+                    f"unless allow_4gb_override=True and available RAM >= {required_ram:.2f} GiB; "
+                    "use 'modnet' (26 MB) instead"
+                )
+            if effective_ram_gib < required_ram:
+                code = "ram_insufficient_for_rmbg" if chosen == "rmbg-2.0" else "ram_insufficient"
+                raise ValueError(
+                    f"{code}: Model '{chosen}' (~{size_mb} MB weights) "
+                    f"requires >= {required_ram:.2f} GiB free RAM "
+                    f"(profile='{runtime_profile}', available={effective_ram_gib:.2f} GiB)"
+                )
+        return required_ram
 
     def select_model(
         self,
@@ -126,97 +236,114 @@ class CommercialMattingProvider:
         available_ram_gib: float | None = None,
         bria_min_free_ram_gib: float = 3.5,
     ) -> dict[str, Any]:
-        """Select a matting model respecting license and runtime RAM profile constraints."""
+        """Select a CPU ONNX matting model honoring RAM ceilings & explicit license restriction."""
+        eff_unrestricted = (
+            self.allow_unrestricted_licenses
+            if allow_unrestricted_licenses is None
+            else bool(allow_unrestricted_licenses)
+        )
         if runtime_profile not in _VALID_PROFILES:
             raise ValueError(
                 f"Unsupported runtime_profile {runtime_profile!r}; "
                 f"expected one of {sorted(_VALID_PROFILES)}"
             )
 
-        min_bria_ram = _validate_ram_gib(
+        min_rmbg_ram = _validate_ram_gib(
             bria_min_free_ram_gib,
             field_name="bria_min_free_ram_gib",
             min_val=1.0,
             max_val=64.0,
         )
 
-        if requested_model is None:
-            cfg_key = "default_4gb_model" if runtime_profile == "4gb_safe" else "default_6gb_model"
-            fallback_default = (
-                "modnet" if runtime_profile == "4gb_safe" else "birefnet-general-lite"
+        if available_ram_gib is not None:
+            effective_ram_gib = _validate_ram_gib(
+                available_ram_gib,
+                field_name="available_ram_gib",
+                min_val=0.0,
+                max_val=1024.0,
             )
-            candidate_raw = str(self.manifest.config.get(cfg_key) or fallback_default)
         else:
-            candidate_raw = requested_model
+            effective_ram_gib = _detect_available_ram_gib()
 
-        normalized = candidate_raw.strip().lower()
-        effective_unrestricted = (
-            self.allow_unrestricted_licenses
-            if allow_unrestricted_licenses is None
-            else bool(allow_unrestricted_licenses)
-        )
-        if normalized in self.OPT_IN_UNRESTRICTED_MATTING_MODELS:
-            if not effective_unrestricted:
-                raise ValueError(
-                    f"Model '{normalized}' is blocked: {self.BLOCKED_MATTING_MODELS[normalized]}"
+        if requested_model is None:
+            if runtime_profile == "4gb_safe":
+                raw_4gb = str(self.manifest.config.get("default_4gb_model") or "modnet")
+                chosen = resolve_matting_model_id(raw_4gb)
+                if chosen not in self.ALLOWED_MATTING_MODELS:
+                    raise ValueError(
+                        f"Unknown matting model {raw_4gb!r}; "
+                        f"allowed: {sorted(self.ALLOWED_MATTING_MODELS)}"
+                    )
+                self._validate_license_policy(
+                    chosen, allow_unrestricted_licenses=eff_unrestricted
                 )
-            if available_ram_gib is not None:
-                effective_ram_gib = _validate_ram_gib(
-                    available_ram_gib,
-                    field_name="available_ram_gib",
-                    min_val=0.0,
-                    max_val=1024.0,
+                effective_min_ram = self._validate_technical_ram_gate(
+                    chosen,
+                    runtime_profile=runtime_profile,
+                    allow_4gb_override=allow_4gb_override,
+                    effective_ram_gib=effective_ram_gib,
+                    min_rmbg_ram=min_rmbg_ram,
                 )
             else:
-                effective_ram_gib = _detect_available_ram_gib()
-            if effective_ram_gib < min_bria_ram:
+                raw_6gb = str(self.manifest.config.get("default_6gb_model") or "auto").strip()
+                norm_6gb = resolve_matting_model_id(raw_6gb) if raw_6gb else "auto"
+                if norm_6gb != "auto" and norm_6gb not in self.ALLOWED_MATTING_MODELS:
+                    raise ValueError(
+                        f"Unknown matting model {raw_6gb!r}; "
+                        f"allowed: {sorted(self.ALLOWED_MATTING_MODELS)}"
+                    )
+                if norm_6gb != "auto":
+                    chosen = norm_6gb
+                    self._validate_license_policy(
+                        chosen, allow_unrestricted_licenses=eff_unrestricted
+                    )
+                    effective_min_ram = self._validate_technical_ram_gate(
+                        chosen,
+                        runtime_profile=runtime_profile,
+                        allow_4gb_override=allow_4gb_override,
+                        effective_ram_gib=effective_ram_gib,
+                        min_rmbg_ram=min_rmbg_ram,
+                    )
+                else:
+                    if eff_unrestricted and effective_ram_gib >= min_rmbg_ram:
+                        chosen = "rmbg-2.0"
+                    elif effective_ram_gib >= 2.5:
+                        chosen = "birefnet-general-lite"
+                    else:
+                        chosen = "modnet"
+                    effective_min_ram = (
+                        min_rmbg_ram
+                        if chosen == "rmbg-2.0"
+                        else float(self.ALLOWED_MATTING_MODELS[chosen]["min_free_ram_gib"])
+                    )
+        else:
+            chosen = resolve_matting_model_id(requested_model)
+            if chosen not in self.ALLOWED_MATTING_MODELS:
                 raise ValueError(
-                    f"ram_insufficient_for_bria: Model '{normalized}' (1.02 GB weights) "
-                    f"requires >= {min_bria_ram:.2f} GiB free RAM "
-                    f"(profile='{runtime_profile}', available={effective_ram_gib:.2f} GiB)"
+                    f"Unknown matting model {requested_model!r}; "
+                    f"allowed: {sorted(self.ALLOWED_MATTING_MODELS)}"
                 )
-            return {
-                "model_id": normalized,
-                "runtime_profile": runtime_profile,
-                "onnx_cpu_mem_arena": False,
-                "min_free_ram_gib": min_bria_ram,
-                **self.OPT_IN_UNRESTRICTED_MATTING_MODELS[normalized],
-            }
-
-        if normalized in self.BLOCKED_MATTING_MODELS:
-            raise ValueError(
-                f"Model '{normalized}' is blocked: {self.BLOCKED_MATTING_MODELS[normalized]}"
-            )
-        if normalized.startswith("bria"):
-            raise ValueError(
-                f"Model '{candidate_raw}' is blocked: BRIA weights are non-commercial"
-            )
-        if normalized not in self.ALLOWED_MATTING_MODELS:
-            raise ValueError(
-                f"Unknown or non-commercial matting model {candidate_raw!r}; "
-                f"allowed: {sorted(self.ALLOWED_MATTING_MODELS)}"
-            )
-        chosen = normalized
-
-        if (
-            chosen == "birefnet-general-lite"
-            and runtime_profile == "4gb_safe"
-            and not allow_4gb_override
-        ):
-            raise ValueError(
-                "Model 'birefnet-general-lite' (214 MB) is rejected on '4gb_safe' profile "
-                "unless allow_4gb_override=True; use 'modnet' (26 MB) instead"
+            self._validate_license_policy(chosen, allow_unrestricted_licenses=eff_unrestricted)
+            effective_min_ram = self._validate_technical_ram_gate(
+                chosen,
+                runtime_profile=runtime_profile,
+                allow_4gb_override=allow_4gb_override,
+                effective_ram_gib=effective_ram_gib,
+                min_rmbg_ram=min_rmbg_ram,
             )
 
+        meta = dict(self.ALLOWED_MATTING_MODELS[chosen])
         return {
             "model_id": chosen,
             "runtime_profile": runtime_profile,
             "onnx_cpu_mem_arena": False,
-            **self.ALLOWED_MATTING_MODELS[chosen],
+            "onnx_mem_pattern": False,
+            **meta,
+            "min_free_ram_gib": effective_min_ram,
         }
 
     def build_onnx_session_options(self, ort_module: Any = None) -> Any:
-        """Create ONNX SessionOptions enforcing enable_cpu_mem_arena=False."""
+        """Create ONNX SessionOptions enforcing enable_cpu_mem_arena=False & mem_pattern=False."""
         return create_onnx_session_options(ort_module=ort_module)
 
     def validate_asset(
@@ -237,12 +364,6 @@ class CommercialMattingProvider:
         requested_model = metadata.get("model")
         profile = str(metadata.get("runtime_profile", "4gb_safe"))
         allow_override = bool(metadata.get("allow_4gb_override", False))
-        # Fail-closed: untrusted asset metadata MUST NEVER escalate license permissions.
-        allow_unrestricted = (
-            self.allow_unrestricted_licenses
-            if allow_unrestricted_licenses is None
-            else bool(allow_unrestricted_licenses)
-        )
         available_ram_gib = metadata.get("available_ram_gib")
         bria_min_free_ram_gib = metadata.get("bria_min_free_ram_gib", 3.5)
         selected: dict[str, Any] | None = None
@@ -252,7 +373,7 @@ class CommercialMattingProvider:
                     runtime_profile=profile,
                     requested_model=str(requested_model),
                     allow_4gb_override=allow_override,
-                    allow_unrestricted_licenses=allow_unrestricted,
+                    allow_unrestricted_licenses=allow_unrestricted_licenses,
                     available_ram_gib=available_ram_gib,
                     bria_min_free_ram_gib=bria_min_free_ram_gib,
                 )

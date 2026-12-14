@@ -9,10 +9,9 @@ import struct
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 
 __all__ = [
-    "DEFAULT_MECHANICAL_PRESETS",
     "SfxVault",
     "validate_audio_asset_id",
 ]
@@ -71,21 +70,6 @@ _INPUT_FORMAT_DEMUXER_ALIASES: dict[str, str] = {
 _IEEE_FLOAT_SUBFORMAT_GUID = b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
 _ALLOWED_KINDS = ("sfx", "bgm")
 _RESOLVE_EXTS = (".wav", ".flac", ".m4a", ".mp3", ".ogg", ".aac")
-
-DEFAULT_MECHANICAL_PRESETS: dict[str, str] = {
-    "slide": "Crisp metallic mechanical slide and latch glide, dry studio foley, clean transient",
-    "click": "Tight precision mechanical switch click, crisp dry transient, studio close mic",
-    "burn": "Warm subtle torch ignition whoosh and controlled thermal hiss, studio clean foley",
-    "riser": "Smooth cinematic tension riser sweep building cleanly over 1.5 seconds, wide stereo",
-    "spin": "Fast aerodynamic gyroscopic spin and whirr, clean mechanical motion, stereo",
-    "pop": "Clean punchy UI micro-pop with subtle wood resonance, dry studio foley",
-    "drop": "Deep controlled sub-bass impact drop with tight decay, clean broadcast master",
-    "spring": "Taut metallic spring compression and sharp release snap, dry close-mic foley",
-    "snap": "Sharp metallic detent snap, single dry transient, no reverb tail",
-    "latch": "Solid precision metal latch locking into place, tight mechanical foley",
-    "tick": "Crisp mechanical escapement tick, dry close mic, short decay",
-    "whoosh": "Clean airy transition whoosh, smooth stereo pan, studio quality",
-}
 
 
 def validate_audio_asset_id(asset_id: str) -> str:
@@ -365,42 +349,3 @@ class SfxVault:
         finally:
             if tmp_src_path is not None and tmp_src_path.exists():
                 tmp_src_path.unlink(missing_ok=True)
-
-    async def resolve_or_generate(
-        self,
-        asset_id: str,
-        *,
-        kind: Literal["sfx", "bgm"] | str = "sfx",
-        prompt: str | None = None,
-        duration_s: float | None = 1.5,
-        elevenlabs: Any | None = None,
-    ) -> Path:
-        """Resolve local asset first, falling back to ElevenLabs SFX generation when missing."""
-        existing = self.resolve(asset_id, kind=kind)
-        if existing is not None:
-            return existing
-
-        clean_id = validate_audio_asset_id(asset_id)
-        norm_kind = str(kind).strip().lower()
-        if norm_kind != "sfx":
-            raise FileNotFoundError(
-                f"BGM asset '{clean_id}' not found in {self._kind_dir(norm_kind)}"
-            )
-
-        resolved_prompt = (prompt or DEFAULT_MECHANICAL_PRESETS.get(clean_id) or "").strip()
-        if elevenlabs is None or not resolved_prompt:
-            raise FileNotFoundError(
-                f"SFX asset '{clean_id}' not found in local vault and generation is unavailable"
-            )
-
-        gen_fn = getattr(elevenlabs, "generate_sfx", None)
-        if not callable(gen_fn):
-            raise RuntimeError("Provided elevenlabs client does not expose async generate_sfx()")
-
-        raw_audio = bytes(await gen_fn(resolved_prompt, duration_seconds=duration_s))
-        if not raw_audio:
-            raise ValueError(
-                f"ElevenLabs generate_sfx returned empty audio bytes for '{clean_id}'"
-            )
-        dest_wav = self._kind_dir("sfx") / f"{clean_id}.wav"
-        return self.ingest_to_48k_stereo_wav(raw_audio, dest_wav)

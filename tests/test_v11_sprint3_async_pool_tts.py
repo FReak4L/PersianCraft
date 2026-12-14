@@ -238,20 +238,35 @@ async def test_elevenlabs_provider_reuses_pool_stitches_models_and_captures_requ
         assert captured_payloads[-1]["previous_request_ids"] == ["r2", "r3", "r4"]
         assert r1["request_id"] == "req_hdr_1"
 
-        # 2. eleven_multilingual_v2 & eleven_flash_v2_5 also support previous_request_ids.
-        for model_id in ("eleven_multilingual_v2", "eleven_flash_v2_5"):
+        # 2. eleven_multilingual_v2 & eleven_flash_v2_5 (non-Persian) also support stitching.
+        for model_id, req_lang in (
+            ("eleven_multilingual_v2", "fa"),
+            ("eleven_flash_v2_5", "en"),
+        ):
             assert supports_request_stitching(model_id) is True
             blk = block_v4.model_copy(update={"model_id": model_id})
             cfg = AudioConfigSpec(voice_id="voice_fa_01", model_id=model_id)
             res = await provider.synthesize(
                 blk,
                 audio_config=cfg,
+                lang=req_lang,
                 api_key="el_test_key",
                 previous_request_ids=["p_a", "p_b"],
             )
             assert captured_payloads[-1]["previous_request_ids"] == ["p_a", "p_b"]
             assert res["request_id"].startswith("req_hdr_")
         assert shared_client.is_closed is False
+
+        # Hard-reject eleven_flash_v2_5 on Persian (lang='fa').
+        flash_blk = block_v4.model_copy(update={"model_id": "eleven_flash_v2_5"})
+        flash_cfg = AudioConfigSpec(voice_id="voice_fa_01", model_id="eleven_flash_v2_5")
+        with pytest.raises(ValueError, match="eleven_flash_v2_5 does not support Persian"):
+            await provider.synthesize(
+                flash_blk,
+                audio_config=flash_cfg,
+                lang="fa",
+                api_key="el_test_key",
+            )
 
         # 3. eleven_v3 NEVER sends previous_request_ids.
         assert supports_request_stitching("eleven_v3") is False
@@ -1186,5 +1201,69 @@ async def test_stitched_body_context_hash_invalidates_downstream_body_while_isol
         )
         assert rv3_3.blocks_cached == 2  # Hook 0 + Body 2 unchanged on eleven_v3
         assert rv3_3.blocks_synthesized == 1  # Only Body 1 re-synthesized
+    finally:
+        await container.aclose()
+
+
+async def test_runner_hybrid_v4_hook_and_v4_turbo_body_stitching_savings(tmp_path: Path) -> None:
+    """Verify eleven_v4 hybrid routing uses eleven_v4 on Hook and eleven_v4_turbo on Body."""
+    container = build_container(_make_settings(tmp_path))
+    try:
+        spec = _seed_multiblock_project(
+            container,
+            project_id="proj_hybrid_v4",
+            model_id="eleven_v4",
+            body_block_count=4,
+        )
+        runner = ModularPipelineRunner(container)
+        seen: list[tuple[int, bool, str, list[str] | None]] = []
+
+        async def _hybrid_synth(
+            block: AudioBlockSpec,
+            previous_request_ids: list[str] | None = None,
+        ) -> dict[str, Any]:
+            seen.append(
+                (
+                    block.block_index,
+                    block.is_hook_block,
+                    block.model_id,
+                    list(previous_request_ids) if previous_request_ids is not None else None,
+                )
+            )
+            return {
+                "audio_bytes": b"fLaC\x00\x00\x00\x22" + f"hyb-{block.block_index}".encode(),
+                "alignment": {
+                    "characters": ["ت", "س", "ت"],
+                    "character_start_times_seconds": [0.0, 0.1, 0.2],
+                    "character_end_times_seconds": [0.1, 0.2, 0.3],
+                },
+                "request_id": f"req_hyb_{block.block_index}",
+                "ext": "flac",
+            }
+
+        result = await runner.run(
+            "proj_hybrid_v4",
+            PipelineRunOptions(
+                dry_run=False,
+                expected_max_credits=5000,
+                job_id="job_hybrid_v4",
+                stitch_prosody=True,
+                hybrid_hook_body=True,
+            ),
+            synthesizer=_hybrid_synth,
+        )
+        assert result.final_stage == JobStage.EXPORTED
+        assert seen[0] == (0, True, "eleven_v4", None)
+        assert seen[1] == (1, False, "eleven_v4_turbo", None)
+        assert seen[2] == (2, False, "eleven_v4_turbo", ["req_hyb_1"])
+        assert seen[3] == (3, False, "eleven_v4_turbo", ["req_hyb_1", "req_hyb_2"])
+        assert seen[4] == (4, False, "eleven_v4_turbo", ["req_hyb_1", "req_hyb_2", "req_hyb_3"])
+
+        # Compare hybrid cost against full eleven_v4 cost (Body is ~80% of chars -> ~40% savings).
+        full_v4_blocks = build_semantic_audio_blocks(spec, hybrid_hook_body=False)
+        full_v4_credits = sum(
+            estimate_tts_credits(b.combined_tts_text, "eleven_v4") for b in full_v4_blocks
+        )
+        assert result.credits_spent < full_v4_credits * 0.65
     finally:
         await container.aclose()

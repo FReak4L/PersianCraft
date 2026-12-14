@@ -35,6 +35,8 @@ from persiancraft.workers.onnx_matting import (
     MattingRuntimeUnavailableError,
     MattingValidationError,
     StillOnnxMattingWorker,
+    _build_preprocess_signature,
+    compute_checkpoint_fingerprint,
     compute_matting_cache_key,
     main,
     probe_still_image_dimensions,
@@ -252,27 +254,41 @@ def test_still_onnx_worker_license_profiles_and_bria_block(tmp_path: Path) -> No
     with pytest.raises(MattingValidationError, match="allow_4gb_override"):
         worker_4gb.matte_still(src_img, requested_model="birefnet-general-lite")
 
-    # birefnet-general-lite allowed on 4gb_safe WITH explicit override
+    # birefnet-general-lite allowed on 4gb_safe WITH explicit override + >= 2.5 GiB free RAM
     res_override = worker_4gb.matte_still(
         src_img,
         requested_model="birefnet-general-lite",
         allow_4gb_override=True,
+        available_ram_gib=3.0,
     )
     assert res_override["model_id"] == "birefnet-general-lite"
     assert res_override["license"] == "MIT"
     assert res_override["cache_key"] != res_modnet["cache_key"]
 
-    # bria-rmbg-2.0 ALWAYS blocked on both profiles (even with allow_4gb_override=True)
+    # rmbg-2.0 / bria-rmbg-2.0 gated solely on >= 3.5 GiB RAM (no artificial license block)
     worker_6gb = StillOnnxMattingWorker(
         cache_dir=tmp_path / "cache",
         runtime_profile="6gb_studio",
         inference_fn=_fake_infer,
     )
-    for bad_model in ("bria-rmbg-2.0", "BRIA-RMBG-1.4"):
-        with pytest.raises(MattingValidationError, match="blocked"):
-            worker_4gb.matte_still(src_img, requested_model=bad_model, allow_4gb_override=True)
-        with pytest.raises(MattingValidationError, match="blocked"):
-            worker_6gb.matte_still(src_img, requested_model=bad_model, allow_4gb_override=True)
+    with pytest.raises(MattingValidationError, match="ram_insufficient"):
+        worker_6gb.matte_still(
+            src_img, requested_model="bria-rmbg-2.0", available_ram_gib=2.0
+        )
+    res_rmbg = worker_6gb.matte_still(
+        src_img, requested_model="bria-rmbg-2.0", available_ram_gib=4.0
+    )
+    assert res_rmbg["model_id"] == "rmbg-2.0"
+
+    # Unknown model names still rejected cleanly on both profiles
+    with pytest.raises(MattingValidationError, match="Unknown matting model"):
+        worker_4gb.matte_still(
+            src_img, requested_model="unknown-matting-xyz", allow_4gb_override=True
+        )
+    with pytest.raises(MattingValidationError, match="Unknown matting model"):
+        worker_6gb.matte_still(
+            src_img, requested_model="unknown-matting-xyz", allow_4gb_override=True
+        )
 
 
 def test_still_onnx_worker_rejects_video_symlink_traversal_oversize_and_decompression_bomb(
@@ -417,9 +433,9 @@ def test_still_onnx_worker_cas_hit_atomic_0600_and_runtime_fallback(
     cached_meta = cache_dir / f"{first['cache_key']}.json"
     assert cached_png.is_file()
     assert cached_meta.is_file()
-    assert stat.S_IMODE(cached_png.stat().st_mode) == 0o600
+    assert stat.S_IMODE(cached_png.stat().st_mode) == 0o400
     assert stat.S_IMODE(cached_meta.stat().st_mode) == 0o600
-    assert stat.S_IMODE(out_copy.stat().st_mode) == 0o600
+    assert stat.S_IMODE(out_copy.stat().st_mode) == 0o400
 
     # Second call: 100% CAS hit, zero inference calls
     out_copy_2 = tmp_path / "exports" / "speaker_cutout_2.png"
@@ -437,12 +453,45 @@ def test_still_onnx_worker_cas_hit_atomic_0600_and_runtime_fallback(
     with pytest.raises(MattingRuntimeUnavailableError, match="pre-cut alpha PNG.*depth_cutout"):
         real_worker.matte_still(src_img)
 
-    # CLI exit codes: 0 on CAS hit, 2 on validation/license error, 3 on missing runtime
-    rc_ok = main(["--input", str(src_img), "--cache-dir", str(cache_dir)])
+    # CLI exit codes: 0 on real checkpoint-keyed CAS hit, 2 on validation/unknown-model error,
+    # 3 on missing runtime or missing checkpoint (never falls back to image-only CAS hit)
+    from persiancraft.providers.media.matting import ALLOWED_MATTING_MODELS
+    from persiancraft.workers.onnx_matting import (
+        _build_preprocess_signature,
+        compute_checkpoint_fingerprint,
+    )
+
+    fake_modnet_ckpt = tmp_path / "weights" / "modnet.onnx"
+    fake_modnet_ckpt.parent.mkdir(parents=True, exist_ok=True)
+    fake_modnet_ckpt.write_bytes(b"FAKE_MODNET_CKPT_V1")
+    ckpt_key = compute_matting_cache_key(
+        src_bytes,
+        "modnet",
+        checkpoint_fingerprint=compute_checkpoint_fingerprint(fake_modnet_ckpt),
+        preprocess_signature=_build_preprocess_signature(ALLOWED_MATTING_MODELS["modnet"]),
+    )
+    (cache_dir / f"{ckpt_key}.png").write_bytes(cutout_bytes)
+    os.chmod(cache_dir / f"{ckpt_key}.png", 0o400)
+
+    rc_no_ckpt = main(["--input", str(src_img), "--cache-dir", str(cache_dir)])
+    assert rc_no_ckpt == 3
+
+    rc_ok = main(
+        [
+            "--input",
+            str(src_img),
+            "--cache-dir",
+            str(cache_dir),
+            "--model",
+            "modnet",
+            "--model-path",
+            str(fake_modnet_ckpt),
+        ]
+    )
     assert rc_ok == 0
 
     rc_val = main(
-        ["--input", str(src_img), "--cache-dir", str(cache_dir), "--model", "bria-rmbg-2.0"]
+        ["--input", str(src_img), "--cache-dir", str(cache_dir), "--model", "unknown-matting-xyz"]
     )
     assert rc_val == 2
 
@@ -1009,3 +1058,761 @@ try {{
     frames = [Path(p).read_bytes() for p in report["output_paths"]]
     assert all(len(f) > 2_000 for f in frames)
     assert frames[0] != frames[1], "Rendered depth_cutout frames at 0ms and 1200ms should differ"
+
+
+def test_m4_4gb_safe_consistently_gates_all_over_150mb_models_including_rmbg(
+    tmp_path: Path,
+) -> None:
+    from persiancraft.providers.media.matting import CommercialMattingProvider
+
+    provider = CommercialMattingProvider()
+    src_img = tmp_path / "portrait_m4.png"
+    src_img.write_bytes(_make_png_bytes(16, 16))
+    worker_4gb = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "m4_cas",
+        runtime_profile="4gb_safe",
+        inference_fn=lambda _raw, _info: _make_png_bytes(16, 16, rgba=(1, 2, 3, 255)),
+    )
+
+    # Even with ample RAM (6.0 GiB), ALL >150 MB models require allow_4gb_override=True on 4gb_safe
+    for heavy_model in ("rmbg-2.0", "bria-rmbg-2.0", "ben2", "birefnet-general-lite"):
+        with pytest.raises(ValueError, match="allow_4gb_override"):
+            provider.select_model(
+                "4gb_safe",
+                requested_model=heavy_model,
+                allow_4gb_override=False,
+                available_ram_gib=6.0,
+            )
+        with pytest.raises(MattingValidationError, match="allow_4gb_override"):
+            worker_4gb.matte_still(
+                src_img,
+                requested_model=heavy_model,
+                allow_4gb_override=False,
+                available_ram_gib=6.0,
+            )
+
+    # modnet (26 MB) remains allowed on 4gb_safe without override
+    assert provider.select_model("4gb_safe", requested_model="modnet")["model_id"] == "modnet"
+    assert worker_4gb.matte_still(src_img, requested_model="modnet")["model_id"] == "modnet"
+
+    # With allow_4gb_override=True, rmbg-2.0 still enforces >= 3.5 GiB RAM and succeeds at 4.0 GiB
+    with pytest.raises(ValueError, match="ram_insufficient"):
+        provider.select_model(
+            "4gb_safe",
+            requested_model="rmbg-2.0",
+            allow_4gb_override=True,
+            available_ram_gib=2.0,
+        )
+    ok_rmbg = worker_4gb.matte_still(
+        src_img,
+        requested_model="rmbg-2.0",
+        allow_4gb_override=True,
+        available_ram_gib=4.0,
+    )
+    assert ok_rmbg["model_id"] == "rmbg-2.0"
+
+
+@pytest.mark.asyncio
+async def test_m5_heavy_matting_models_spawn_isolated_subprocess_with_ort_env_and_cas(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_bytes = _make_png_bytes(16, 16, rgba=(90, 120, 150, 255))
+    src_img = tmp_path / "hero_m5.png"
+    src_img.write_bytes(src_bytes)
+    cutout_bytes = _make_png_bytes(16, 16, rgba=(12, 34, 56, 200))
+
+    spawned_calls: list[tuple[list[str], dict[str, Any]]] = []
+    child_input_paths: list[Path] = []
+
+    from persiancraft.providers.media.matting import ALLOWED_MATTING_MODELS
+    from persiancraft.workers.onnx_matting import (
+        _build_preprocess_signature,
+        compute_checkpoint_fingerprint,
+    )
+
+    fake_heavy_weights: dict[str, Path] = {}
+    for hm in ("rmbg-2.0", "ben2", "birefnet-general-lite"):
+        wp = tmp_path / "m5_weights" / f"{hm}.onnx"
+        wp.parent.mkdir(parents=True, exist_ok=True)
+        wp.write_bytes(f"FAKE_HEAVY_{hm}".encode())
+        fake_heavy_weights[hm] = wp
+
+    def _fake_subprocess_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        spawned_calls.append((list(cmd), dict(kwargs)))
+        input_path_val = Path(cmd[cmd.index("--input") + 1])
+        child_input_paths.append(input_path_val)
+        staged_bytes = input_path_val.read_bytes()
+        cache_dir_val = Path(cmd[cmd.index("--cache-dir") + 1])
+        model_val = cmd[cmd.index("--model") + 1]
+        model_path_val = Path(cmd[cmd.index("--model-path") + 1])
+        cache_key = compute_matting_cache_key(
+            staged_bytes,
+            model_val,
+            checkpoint_fingerprint=compute_checkpoint_fingerprint(model_path_val),
+            preprocess_signature=_build_preprocess_signature(ALLOWED_MATTING_MODELS[model_val]),
+        )
+        cache_dir_val.mkdir(parents=True, exist_ok=True)
+        cas_png = cache_dir_val / f"{cache_key}.png"
+        cas_png.write_bytes(cutout_bytes)
+        os.chmod(cas_png, 0o400)
+        final_path = cas_png
+        if "--output" in cmd:
+            out_p = Path(cmd[cmd.index("--output") + 1])
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            os.link(cas_png, out_p)
+            final_path = out_p
+        payload = {
+            "ok": True,
+            "cache_hit": False,
+            "cache_key": cache_key,
+            "model_id": model_val,
+            "license": "MIT" if model_val != "rmbg-2.0" else "BRIA-RMBG-2.0-NonCommercial",
+            "onnx_cpu_mem_arena": False,
+            "onnx_mem_pattern": False,
+            "cutout_path": str(final_path),
+            "bytes": len(cutout_bytes),
+        }
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    monkeypatch.setattr(subprocess, "run", _fake_subprocess_run)
+
+    cache_dir = tmp_path / "m5_cas"
+    worker = StillOnnxMattingWorker(
+        cache_dir=cache_dir,
+        runtime_profile="6gb_studio",
+        available_ram_gib=4.5,
+        model_path_resolver=lambda mid: fake_heavy_weights.get(mid),
+    )
+
+    for heavy_model in ("rmbg-2.0", "ben2", "birefnet-general-lite"):
+        out_file = tmp_path / "exports" / f"{heavy_model}.png"
+        res = worker.matte_still(
+            src_img,
+            requested_model=heavy_model,
+            output_path=out_file,
+        )
+        assert res["ok"] is True
+        assert res["model_id"] == heavy_model
+        assert res["cache_hit"] is False
+        cas_png = cache_dir / f"{res['cache_key']}.png"
+        assert os.path.samefile(out_file, cas_png)
+
+    assert len(spawned_calls) == 3
+    for cmd, kw in spawned_calls:
+        assert cmd[:3] == [sys.executable, "-m", "persiancraft.workers.onnx_matting"]
+        assert kw.get("shell") is False
+        sub_env = kw["env"]
+        assert sub_env["OMP_NUM_THREADS"] == "2"
+        assert sub_env["OPENBLAS_NUM_THREADS"] == "1"
+        assert sub_env["MKL_NUM_THREADS"] == "1"
+        assert sub_env["PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA"] == "1"
+
+    # CAS hit bypasses subprocess entirely (0 new spawns) and keeps os.link hardlink CAS
+    out_hit = tmp_path / "exports" / "rmbg_hit.png"
+    hit_res = worker.matte_still(src_img, requested_model="rmbg-2.0", output_path=out_hit)
+    assert hit_res["cache_hit"] is True
+    assert len(spawned_calls) == 3
+    assert os.path.samefile(out_hit, cache_dir / f"{hit_res['cache_key']}.png")
+
+    # Governed miss spawns isolated subprocess under ResourceGovernor with single disk read
+    # across BOTH parent and child (child reads private staged snapshot, never reopens src_img).
+    gov, db = _make_governor(tmp_path / "m5_gov", free_ram_mib=4608.0, free_disk_gib=20.0)
+    try:
+        gov_worker = StillOnnxMattingWorker(
+            cache_dir=tmp_path / "m5_gov_cas",
+            runtime_profile="6gb_studio",
+            model_path_resolver=lambda mid: fake_heavy_weights.get(mid),
+        )
+        read_count = 0
+        src_resolved = src_img.resolve()
+        orig_os_open = os.open
+
+        def _counting_os_open(path: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+            nonlocal read_count
+            try:
+                if Path(path).resolve() == src_resolved:
+                    read_count += 1
+            except OSError:
+                pass
+            return orig_os_open(path, flags, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", _counting_os_open)
+        gov_res = await gov_worker.matte_still_governed(
+            src_img,
+            governor=gov,
+            requested_model="rmbg-2.0",
+        )
+        assert gov_res["ok"] is True
+        assert gov_res["model_id"] == "rmbg-2.0"
+        assert read_count == 1
+        assert len(spawned_calls) == 4
+        assert child_input_paths[-1] != src_resolved
+        assert not child_input_paths[-1].exists()  # private staging dir cleaned up after exit
+    finally:
+        db.close_all()
+
+    # Injected session_factory keeps in-process path (independent of installed PIL/numpy/models)
+    import importlib as _importlib
+    import types as _types
+
+    sf_calls = 0
+
+    def _dummy_session_factory(*_args: Any, **_kwargs: Any) -> Any:
+        nonlocal sf_calls
+        sf_calls += 1
+        return object()
+
+    fake_rmbg_weights = tmp_path / "weights" / "rmbg_custom.onnx"
+    fake_rmbg_weights.parent.mkdir(parents=True, exist_ok=True)
+    fake_rmbg_weights.write_bytes(b"FAKE_RMBG_WEIGHTS")
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODELS_DIR", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODEL_PATH", raising=False)
+    orig_import_module = _importlib.import_module
+
+    def _stub_import_module(name: str, package: str | None = None) -> Any:
+        if name in ("PIL.Image", "numpy"):
+            return _types.SimpleNamespace()
+        return orig_import_module(name, package)
+
+    monkeypatch.setattr(_importlib, "import_module", _stub_import_module)
+    inproc_worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "m5_inproc_cas",
+        runtime_profile="6gb_studio",
+        available_ram_gib=4.5,
+        session_factory=_dummy_session_factory,
+        model_path_resolver=lambda _mid: fake_rmbg_weights,
+    )
+    with pytest.raises(MattingRuntimeUnavailableError):
+        inproc_worker.matte_still(src_img, requested_model="rmbg-2.0")
+    assert len(spawned_calls) == 4
+    assert sf_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_pr46_matting_cas_cleanup_governor_post_eviction_model_path_and_toctou(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from persiancraft.providers.media import matting as matting_mod
+
+    src_a = _make_png_bytes(16, 16, rgba=(10, 20, 30, 255))
+    src_b = _make_png_bytes(16, 16, rgba=(200, 100, 50, 255))
+    cutout_a = _make_png_bytes(16, 16, rgba=(5, 15, 25, 200))
+    src_img = tmp_path / "subject.png"
+    src_img.write_bytes(src_a)
+
+    # 1. #21 + #39: Read-only 0o400 CAS + second hit to same output leaves zero .tmp_link_* files
+    #    and tampered CAS blob is rejected via output_sha256 integrity check.
+    cache_dir = tmp_path / "cas_ro"
+    export_out = tmp_path / "exports" / "same_target.png"
+    infer_runs = 0
+
+    def _infer_a(_raw: bytes, _info: dict[str, Any]) -> bytes:
+        nonlocal infer_runs
+        infer_runs += 1
+        return cutout_a
+
+    ro_worker = StillOnnxMattingWorker(
+        cache_dir=cache_dir,
+        runtime_profile="4gb_safe",
+        inference_fn=_infer_a,
+    )
+    r1 = ro_worker.matte_still(src_img, output_path=export_out)
+    cas_png = cache_dir / f"{r1['cache_key']}.png"
+    assert stat.S_IMODE(cas_png.stat().st_mode) == 0o400
+    assert os.path.samefile(export_out, cas_png)
+    initial_nlink = cas_png.stat().st_nlink
+
+    # Second cache hit to the EXACT same output_path -> no-op, zero .tmp_link_* leftovers!
+    r2 = ro_worker.matte_still(src_img, output_path=export_out)
+    assert r2["cache_hit"] is True
+    assert infer_runs == 1
+    assert cas_png.stat().st_nlink == initial_nlink
+    assert list(export_out.parent.glob(".tmp_link_*")) == []
+
+    # If a privileged caller mutates the blob in place with another valid PNG, CAS rejects it
+    os.chmod(cas_png, 0o600)
+    cas_png.write_bytes(src_b)
+    os.chmod(cas_png, 0o400)
+    r3 = ro_worker.matte_still(src_img, output_path=export_out)
+    assert r3["cache_hit"] is False
+    assert infer_runs == 2
+    assert export_out.read_bytes() == cutout_a
+
+    # 2. #22: Post-eviction governor limits enforced on automatic selection in 6gb_studio
+    #    (a) Pre-lock 2.4 GiB (modnet) -> post-eviction 2.55 GiB (< 2.6 GiB BiRefNet floor):
+    #        MUST NOT launch BiRefNet; stays admitted as modnet.
+    monkeypatch.setattr(matting_mod, "_detect_available_ram_gib", lambda: 2.4)
+    gov_255, db_255 = _make_governor(tmp_path / "gov_255", free_ram_mib=2.55 * 1024.0)
+    gov_255.settings.birefnet_min_free_ram_gib = 2.6
+    seen_models: list[str] = []
+
+    def _record_infer(_raw: bytes, info: dict[str, Any]) -> bytes:
+        seen_models.append(str(info["model_id"]))
+        return cutout_a
+
+    auto_worker_1 = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "auto_cas_1",
+        runtime_profile="6gb_studio",
+        inference_fn=_record_infer,
+    )
+    try:
+        res_255 = await auto_worker_1.matte_still_governed(src_img, governor=gov_255)
+        assert res_255["model_id"] == "modnet"
+        assert seen_models[-1] == "modnet"
+    finally:
+        db_255.close_all()
+
+    #    (b) Pre-lock 3.0 GiB (birefnet) -> post-eviction drops to 2.0 GiB:
+    #        MUST downgrade cleanly to modnet instead of failing on BiRefNet floor!
+    monkeypatch.setattr(matting_mod, "_detect_available_ram_gib", lambda: 3.0)
+    gov_200, db_200 = _make_governor(tmp_path / "gov_200", free_ram_mib=2.0 * 1024.0)
+    gov_200.settings.birefnet_min_free_ram_gib = 2.6
+    auto_worker_2 = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "auto_cas_2",
+        runtime_profile="6gb_studio",
+        inference_fn=_record_infer,
+    )
+    try:
+        res_200 = await auto_worker_2.matte_still_governed(src_img, governor=gov_200)
+        assert res_200["model_id"] == "modnet"
+        assert seen_models[-1] == "modnet"
+    finally:
+        db_200.close_all()
+
+    #    (c) Pre-lock 2.0 GiB -> post-eviction rises to 3.0 GiB (>= 2.6 GiB BiRefNet floor):
+    #        admits birefnet-general-lite cleanly.
+    monkeypatch.setattr(matting_mod, "_detect_available_ram_gib", lambda: 2.0)
+    gov_300, db_300 = _make_governor(tmp_path / "gov_300", free_ram_mib=3.0 * 1024.0)
+    gov_300.settings.birefnet_min_free_ram_gib = 2.6
+    auto_worker_3 = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "auto_cas_3",
+        runtime_profile="6gb_studio",
+        inference_fn=_record_infer,
+    )
+    try:
+        res_300 = await auto_worker_3.matte_still_governed(src_img, governor=gov_300)
+        assert res_300["model_id"] == "birefnet-general-lite"
+        assert seen_models[-1] == "birefnet-general-lite"
+    finally:
+        db_300.close_all()
+
+    # 3. #23 + #24: Exact resolved model file forwarded via --model-path + TOCTOU snapshot
+    #    and mismatched child cache_key rejection.
+    models_dir = tmp_path / "custom_models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    custom_onnx = models_dir / "custom.onnx"
+    canonical_onnx = models_dir / "birefnet-general-lite.onnx"
+    custom_onnx.write_bytes(b"CUSTOM_WEIGHTS")
+    canonical_onnx.write_bytes(b"CANONICAL_WEIGHTS")
+
+    captured_cmds: list[tuple[list[str], dict[str, str]]] = []
+
+    birefnet_pp = _build_preprocess_signature(
+        {
+            "model_id": "birefnet-general-lite",
+            **matting_mod.ALLOWED_MATTING_MODELS["birefnet-general-lite"],
+        }
+    )
+
+    def _toctou_runner(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured_cmds.append((list(cmd), dict(kwargs["env"])))
+        # Simulate concurrent replacement of original src_img with src_b during handoff!
+        src_img.write_bytes(src_b)
+        staged_p = Path(cmd[cmd.index("--input") + 1])
+        staged_data = staged_p.read_bytes()
+        assert staged_data == src_a  # Child MUST see validated snapshot A, not mutated B!
+        mp_arg = Path(cmd[cmd.index("--model-path") + 1]) if "--model-path" in cmd else None
+        ck = compute_matting_cache_key(
+            staged_data,
+            "birefnet-general-lite",
+            checkpoint_fingerprint=compute_checkpoint_fingerprint(mp_arg),
+            preprocess_signature=birefnet_pp if mp_arg is not None else None,
+        )
+        cdir = Path(cmd[cmd.index("--cache-dir") + 1])
+        cdir.mkdir(parents=True, exist_ok=True)
+        out_cas = cdir / f"{ck}.png"
+        out_cas.write_bytes(cutout_a)
+        os.chmod(out_cas, 0o400)
+        payload = {
+            "ok": True,
+            "cache_hit": False,
+            "cache_key": ck,
+            "model_id": "birefnet-general-lite",
+            "license": "MIT",
+            "onnx_cpu_mem_arena": False,
+            "onnx_mem_pattern": False,
+            "cutout_path": str(out_cas),
+            "bytes": len(cutout_a),
+        }
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    sub_worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "sub_cas",
+        runtime_profile="6gb_studio",
+        available_ram_gib=3.0,
+        model_path_resolver=lambda _mid: custom_onnx,
+        subprocess_runner=_toctou_runner,
+    )
+    res_sub = sub_worker.matte_still(src_img, requested_model="birefnet-general-lite")
+    expected_custom_key = compute_matting_cache_key(
+        src_a,
+        "birefnet-general-lite",
+        checkpoint_fingerprint=compute_checkpoint_fingerprint(custom_onnx),
+        preprocess_signature=birefnet_pp,
+    )
+    assert res_sub["cache_key"] == expected_custom_key
+    last_cmd, last_env = captured_cmds[-1]
+    assert "--model-path" in last_cmd
+    assert last_cmd[last_cmd.index("--model-path") + 1] == str(custom_onnx)
+    assert last_env["PERSIANCRAFT_MATTING_MODEL_PATH"] == str(custom_onnx)
+    assert last_env["PERSIANCRAFT_MATTING_MODEL_ID"] == "birefnet-general-lite"
+
+    # Mismatched cache_key emitted by child MUST fail closed!
+    def _bad_key_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        payload = {
+            "ok": True,
+            "cache_hit": False,
+            "cache_key": compute_matting_cache_key(src_a, "birefnet-general-lite"),
+            "model_id": "birefnet-general-lite",
+            "cutout_path": str(tmp_path / "wrong.png"),
+            "bytes": len(cutout_a),
+        }
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    bad_worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "bad_cas",
+        runtime_profile="6gb_studio",
+        available_ram_gib=3.0,
+        subprocess_runner=_bad_key_runner,
+        model_path_resolver=lambda _mid: custom_onnx,
+    )
+    # src_img now contains src_b, while child lies and returns src_a's cache_key -> rejected!
+    with pytest.raises(MattingRuntimeUnavailableError, match="cache_key/model mismatch"):
+        bad_worker.matte_still(src_img, requested_model="birefnet-general-lite")
+
+    # 4. #38 + R2 Minor: Model metadata carries verified per-model normalization parameters
+    assert matting_mod.ALLOWED_MATTING_MODELS["modnet"]["norm_mean"] == (0.5, 0.5, 0.5)
+    assert matting_mod.ALLOWED_MATTING_MODELS["modnet"]["norm_std"] == (0.5, 0.5, 0.5)
+    assert matting_mod.ALLOWED_MATTING_MODELS["ben2"]["norm_mean"] == (0.0, 0.0, 0.0)
+    assert matting_mod.ALLOWED_MATTING_MODELS["ben2"]["norm_std"] == (1.0, 1.0, 1.0)
+    for model_key in ("birefnet-general-lite", "rmbg-2.0"):
+        assert matting_mod.ALLOWED_MATTING_MODELS[model_key]["norm_mean"] == (0.485, 0.456, 0.406)
+        assert matting_mod.ALLOWED_MATTING_MODELS[model_key]["norm_std"] == (0.229, 0.224, 0.225)
+
+
+def test_pr46_r2_matting_env_binding_checkpoint_cache_key_legacy_chmod_and_auto_weights(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR #46 R2: #13 env binding, #14 checkpoint-scoped cache key, CWE-732 0o400, auto weights."""
+    from persiancraft.providers.media import matting as matting_mod
+
+    src_bytes = _make_png_bytes(16, 16, rgba=(30, 60, 90, 255))
+    cutout_a = _make_png_bytes(16, 16, rgba=(10, 200, 10, 220))
+    cutout_b = _make_png_bytes(16, 16, rgba=(220, 20, 20, 220))
+    src_img = tmp_path / "subject_r2.png"
+    src_img.write_bytes(src_bytes)
+
+    weights_dir = tmp_path / "r2_weights"
+    weights_dir.mkdir()
+    rmbg_onnx = weights_dir / "rmbg_v2.onnx"
+    biref_a = weights_dir / "biref_a.onnx"
+    biref_b = weights_dir / "biref_b.onnx"
+    rmbg_onnx.write_bytes(b"RMBG_WEIGHTS_BYTES_V2")
+    biref_a.write_bytes(b"BIREFNET_CHECKPOINT_A_V1")
+    biref_b.write_bytes(b"BIREFNET_CHECKPOINT_B_V2_DIFFERENT")
+
+    # 1. #13: Unbound PERSIANCRAFT_MATTING_MODEL_PATH must NEVER bleed into other models;
+    #    bound PERSIANCRAFT_MATTING_MODEL_ID and per-model env vars apply strictly to their ID.
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODELS_DIR", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODEL_ID", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODEL_PATH_BIREFNET_GENERAL_LITE", raising=False)
+    monkeypatch.setenv("PERSIANCRAFT_MATTING_MODEL_PATH", str(rmbg_onnx))
+
+    env_worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "env_cas",
+        runtime_profile="6gb_studio",
+        available_ram_gib=4.0,
+    )
+    assert env_worker._resolve_model_weights_path("modnet") is None
+    assert env_worker._resolve_model_weights_path("rmbg-2.0") is None
+
+    monkeypatch.setenv("PERSIANCRAFT_MATTING_MODEL_ID", "bria-rmbg-2.0")
+    assert env_worker._resolve_model_weights_path("rmbg-2.0") == rmbg_onnx
+    assert env_worker._resolve_model_weights_path("modnet") is None
+    assert env_worker._resolve_model_weights_path("birefnet-general-lite") is None
+
+    monkeypatch.setenv("PERSIANCRAFT_MATTING_MODEL_PATH_BIREFNET_GENERAL_LITE", str(biref_a))
+    assert env_worker._resolve_model_weights_path("birefnet-general-lite") == biref_a
+    assert env_worker._resolve_model_weights_path("modnet") is None
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODEL_PATH", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODEL_ID", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODEL_PATH_BIREFNET_GENERAL_LITE", raising=False)
+
+    # CLI --model-path without --model or with --model auto fails validation (exit 2)
+    assert main(["--input", str(src_img), "--model-path", str(biref_a)]) == 2
+    assert main(["--input", str(src_img), "--model", "auto", "--model-path", str(biref_a)]) == 2
+
+    # 2. #14: Checkpoint fingerprint + preprocess signature isolate CAS across A.onnx vs B.onnx
+    #    while unchanged weights still hit CAS cleanly.
+    biref_info = {
+        "model_id": "birefnet-general-lite",
+        **matting_mod.ALLOWED_MATTING_MODELS["birefnet-general-lite"],
+    }
+    biref_pp = _build_preprocess_signature(biref_info)
+    alt_pp = _build_preprocess_signature({**biref_info, "norm_mean": (0.0, 0.0, 0.0)})
+    assert biref_pp != alt_pp
+
+    shared_cas = tmp_path / "ckpt_cas"
+    spawn_log: list[Path] = []
+
+    def _ckpt_subprocess_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        staged_in = Path(cmd[cmd.index("--input") + 1])
+        mp = Path(cmd[cmd.index("--model-path") + 1])
+        cdir = Path(cmd[cmd.index("--cache-dir") + 1])
+        spawn_log.append(mp)
+        blob = cutout_a if mp == biref_a else cutout_b
+        ck = compute_matting_cache_key(
+            staged_in.read_bytes(),
+            "birefnet-general-lite",
+            checkpoint_fingerprint=compute_checkpoint_fingerprint(mp),
+            preprocess_signature=biref_pp,
+        )
+        cdir.mkdir(parents=True, exist_ok=True)
+        out_cas = cdir / f"{ck}.png"
+        out_cas.write_bytes(blob)
+        os.chmod(out_cas, 0o400)
+        final_p = out_cas
+        if "--output" in cmd:
+            target_p = Path(cmd[cmd.index("--output") + 1])
+            target_p.parent.mkdir(parents=True, exist_ok=True)
+            os.link(out_cas, target_p)
+            final_p = target_p
+        payload = {
+            "ok": True,
+            "cache_hit": False,
+            "cache_key": ck,
+            "model_id": "birefnet-general-lite",
+            "license": "MIT",
+            "onnx_cpu_mem_arena": False,
+            "onnx_mem_pattern": False,
+            "cutout_path": str(final_p),
+            "bytes": len(blob),
+        }
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    worker_a = StillOnnxMattingWorker(
+        cache_dir=shared_cas,
+        runtime_profile="6gb_studio",
+        available_ram_gib=3.0,
+        model_path_resolver=lambda _mid: biref_a,
+        subprocess_runner=_ckpt_subprocess_runner,
+    )
+    out_a1 = tmp_path / "out_a1.png"
+    res_a1 = worker_a.matte_still(
+        src_img, requested_model="birefnet-general-lite", output_path=out_a1
+    )
+    assert res_a1["cache_hit"] is False
+    assert out_a1.read_bytes() == cutout_a
+
+    # Repeat with SAME weights A -> CAS hit, zero extra subprocess runs
+    out_a2 = tmp_path / "out_a2.png"
+    res_a2 = worker_a.matte_still(
+        src_img, requested_model="birefnet-general-lite", output_path=out_a2
+    )
+    assert res_a2["cache_hit"] is True
+    assert res_a2["cache_key"] == res_a1["cache_key"]
+    assert out_a2.read_bytes() == cutout_a
+    assert len(spawn_log) == 1
+
+    # Switch to weights B -> MUST miss A's CAS entry and return B's cutout
+    worker_b = StillOnnxMattingWorker(
+        cache_dir=shared_cas,
+        runtime_profile="6gb_studio",
+        available_ram_gib=3.0,
+        model_path_resolver=lambda _mid: biref_b,
+        subprocess_runner=_ckpt_subprocess_runner,
+    )
+    out_b1 = tmp_path / "out_b1.png"
+    res_b1 = worker_b.matte_still(
+        src_img, requested_model="birefnet-general-lite", output_path=out_b1
+    )
+    assert res_b1["cache_hit"] is False
+    assert res_b1["cache_key"] != res_a1["cache_key"]
+    assert out_b1.read_bytes() == cutout_b
+    assert len(spawn_log) == 2
+
+    # 3. CWE-732 + legacy writable CAS hardening: pre-existing 0o600 blob becomes 0o400 on hit
+    legacy_cas = tmp_path / "legacy_cas"
+    legacy_cas.mkdir()
+    legacy_key = compute_matting_cache_key(src_bytes, "modnet")
+    legacy_png = legacy_cas / f"{legacy_key}.png"
+    legacy_png.write_bytes(cutout_a)
+    os.chmod(legacy_png, 0o600)
+    legacy_out = tmp_path / "exports" / "legacy_hit.png"
+    legacy_worker = StillOnnxMattingWorker(
+        cache_dir=legacy_cas,
+        runtime_profile="4gb_safe",
+        inference_fn=lambda _raw, _info: cutout_b,
+    )
+    legacy_res = legacy_worker.matte_still(src_img, output_path=legacy_out)
+    assert legacy_res["cache_hit"] is True
+    assert stat.S_IMODE(legacy_png.stat().st_mode) == 0o400
+    assert stat.S_IMODE(legacy_out.stat().st_mode) == 0o400
+    assert os.path.samefile(legacy_png, legacy_out)
+
+    # 4. Auto weight-aware fallback on 6gb_studio when only BiRefNet weights are installed
+    auto_models = tmp_path / "auto_models"
+    auto_models.mkdir()
+    installed_biref = auto_models / "birefnet-general-lite.onnx"
+    installed_biref.write_bytes(b"INSTALLED_BIREF_WEIGHTS")
+    monkeypatch.setenv("PERSIANCRAFT_MATTING_MODELS_DIR", str(auto_models))
+    auto_seen: list[str] = []
+
+    def _auto_runner(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        mid = cmd[cmd.index("--model") + 1]
+        auto_seen.append(mid)
+        staged_in = Path(cmd[cmd.index("--input") + 1])
+        mp = Path(cmd[cmd.index("--model-path") + 1])
+        cdir = Path(cmd[cmd.index("--cache-dir") + 1])
+        ck = compute_matting_cache_key(
+            staged_in.read_bytes(),
+            mid,
+            checkpoint_fingerprint=compute_checkpoint_fingerprint(mp),
+            preprocess_signature=biref_pp,
+        )
+        cdir.mkdir(parents=True, exist_ok=True)
+        out_cas = cdir / f"{ck}.png"
+        out_cas.write_bytes(cutout_a)
+        os.chmod(out_cas, 0o400)
+        payload = {
+            "ok": True,
+            "cache_hit": False,
+            "cache_key": ck,
+            "model_id": mid,
+            "license": "MIT",
+            "onnx_cpu_mem_arena": False,
+            "onnx_mem_pattern": False,
+            "cutout_path": str(out_cas),
+            "bytes": len(cutout_a),
+        }
+        return subprocess.CompletedProcess(
+            args=cmd, returncode=0, stdout=json.dumps(payload), stderr=""
+        )
+
+    auto_worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "auto_cas",
+        runtime_profile="6gb_studio",
+        available_ram_gib=4.0,
+        subprocess_runner=_auto_runner,
+    )
+    auto_res = auto_worker.matte_still(src_img)
+    assert auto_res["model_id"] == "birefnet-general-lite"
+    assert auto_seen == ["birefnet-general-lite"]
+
+    # Explicit rmbg-2.0 request without weights stays strict (does NOT silently downgrade)
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    strict_worker = StillOnnxMattingWorker(
+        cache_dir=tmp_path / "strict_cas",
+        runtime_profile="6gb_studio",
+        available_ram_gib=4.0,
+        _in_subprocess=True,
+    )
+    with pytest.raises(MattingRuntimeUnavailableError):
+        strict_worker.matte_still(src_img, requested_model="rmbg-2.0")
+
+
+@pytest.mark.asyncio
+async def test_pr46_r3_missing_checkpoint_never_hits_image_only_cas_and_governed_auto_off_loop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    from persiancraft.providers.media.matting import ALLOWED_MATTING_MODELS
+    from persiancraft.workers.onnx_matting import (
+        _build_preprocess_signature,
+        compute_checkpoint_fingerprint,
+    )
+
+    src_bytes = _make_png_bytes(16, 16, rgba=(40, 80, 120, 255))
+    cutout_bytes = _make_png_bytes(16, 16, rgba=(10, 250, 10, 220))
+    src_img = tmp_path / "r3_subject.png"
+    src_img.write_bytes(src_bytes)
+
+    # Seed an image-only CAS entry (no checkpoint fingerprint)
+    cas_dir = tmp_path / "r3_cas"
+    cas_dir.mkdir(parents=True, exist_ok=True)
+    img_only_key = compute_matting_cache_key(src_bytes, "modnet")
+    (cas_dir / f"{img_only_key}.png").write_bytes(cutout_bytes)
+    os.chmod(cas_dir / f"{img_only_key}.png", 0o400)
+
+    # Real worker with NO checkpoint MUST raise MattingRuntimeUnavailableError
+    # (never serve an image-only CAS entry).
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODELS_DIR", raising=False)
+    monkeypatch.delenv("PERSIANCRAFT_MATTING_MODEL_PATH", raising=False)
+    no_ckpt_worker = StillOnnxMattingWorker(
+        cache_dir=cas_dir,
+        runtime_profile="4gb_safe",
+        model_path_resolver=lambda _mid: None,
+    )
+    with pytest.raises(MattingRuntimeUnavailableError, match="missing or unreadable"):
+        no_ckpt_worker.matte_still(src_img)
+
+    # Explicit requested_model="auto" in matte_still_governed normalizes to auto-selection
+    # AND runs checkpoint fingerprinting + CAS lookup off the event loop via asyncio.to_thread.
+    biref_weights = tmp_path / "r3_weights" / "birefnet-general-lite.onnx"
+    biref_weights.parent.mkdir(parents=True, exist_ok=True)
+    biref_weights.write_bytes(b"FAKE_BIREFNET_R3_WEIGHTS")
+    biref_key = compute_matting_cache_key(
+        src_bytes,
+        "birefnet-general-lite",
+        checkpoint_fingerprint=compute_checkpoint_fingerprint(biref_weights),
+        preprocess_signature=_build_preprocess_signature(
+            ALLOWED_MATTING_MODELS["birefnet-general-lite"]
+        ),
+    )
+    (cas_dir / f"{biref_key}.png").write_bytes(cutout_bytes)
+    os.chmod(cas_dir / f"{biref_key}.png", 0o400)
+
+    off_loop_calls: list[str] = []
+    orig_to_thread = asyncio.to_thread
+
+    async def _recording_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        off_loop_calls.append(getattr(func, "__name__", repr(func)))
+        return await orig_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", _recording_to_thread)
+
+    gov, db = _make_governor(tmp_path / "r3_gov", free_ram_mib=4608.0, free_disk_gib=20.0)
+    try:
+        auto_gov_worker = StillOnnxMattingWorker(
+            cache_dir=cas_dir,
+            runtime_profile="6gb_studio",
+            model_path_resolver=(
+                lambda mid: biref_weights if mid == "birefnet-general-lite" else None
+            ),
+        )
+        res = await auto_gov_worker.matte_still_governed(
+            src_img,
+            governor=gov,
+            requested_model="auto",
+        )
+        assert res["ok"] is True
+        assert res["cache_hit"] is True
+        assert res["model_id"] == "birefnet-general-lite"
+        assert "_lookup_effective_cas_hit" in off_loop_calls
+    finally:
+        db.close_all()

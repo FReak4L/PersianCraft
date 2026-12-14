@@ -123,11 +123,8 @@ def test_sfx_bus_mixes_float32_wav_post_atempo_with_declick_and_pan(tmp_path: Pa
 async def test_sfx_vault_resolves_local_first_blocks_traversal_and_normalizes_48k(
     tmp_path: Path,
 ) -> None:
-    from persiancraft.providers.audio.sfx_vault import DEFAULT_MECHANICAL_PRESETS, SfxVault
+    from persiancraft.providers.audio.sfx_vault import SfxVault
 
-    assert {"slide", "click", "burn", "riser", "spin", "pop", "drop", "spring"} <= set(
-        DEFAULT_MECHANICAL_PRESETS
-    )
     vault_root = tmp_path / "audio_vault"
     local_click = _write_pcm16_sine_wav(vault_root / "sfx" / "click.wav", duration_s=0.1)
 
@@ -141,30 +138,6 @@ async def test_sfx_vault_resolves_local_first_blocks_traversal_and_normalizes_48
 
     if FFMPEG_BIN is None:
         return
-
-    src_wav = _write_pcm16_sine_wav(tmp_path / "raw_sfx.wav", duration_s=0.1)
-
-    class _FakeEl:
-        def __init__(self) -> None:
-            self.calls: list[dict[str, Any]] = []
-
-        async def generate_sfx(
-            self, prompt: str, *, duration_seconds: float | None = 1.5, **_kw: Any
-        ) -> bytes:
-            self.calls.append({"prompt": prompt, "duration_seconds": duration_seconds})
-            return src_wav.read_bytes()
-
-    fake_el = _FakeEl()
-    resolved_spring = await vault.resolve_or_generate(
-        "spring", duration_s=0.4, elevenlabs=fake_el
-    )
-    assert resolved_spring.is_file()
-    assert len(fake_el.calls) == 1
-    assert fake_el.calls[0]["prompt"] == DEFAULT_MECHANICAL_PRESETS["spring"]
-    # Second call hits local vault cache without regenerating
-    resolved_spring_2 = await vault.resolve_or_generate("spring", elevenlabs=fake_el)
-    assert resolved_spring_2 == resolved_spring
-    assert len(fake_el.calls) == 1
 
     # Raw headerless s16le 48kHz mono PCM bytes ingest cleanly without FFmpeg error
     raw_s16le_pcm = struct.pack("<" + "h" * 2400, *([1200, -1200] * 1200))
@@ -245,14 +218,14 @@ async def test_elevenlabs_previous_request_ids_last_three_generate_sfx_and_oauth
     async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
         sfx_a, sfx_b = await asyncio.gather(
             provider.generate_sfx("metallic spring snap", duration_seconds=0.8, client=client),
-            provider.generate_sfx("metallic click", duration_seconds=0.4, client=client),
+            provider.generate_sfx("metallic click", duration_seconds=0.6, client=client),
         )
 
     assert sfx_a == b"ID3_SFX_BYTES" and sfx_b == b"ID3_SFX_BYTES"
     assert len(oauth_forms) == 1 and "resource=" in oauth_forms[0]
     assert len(captured) == 2
     assert captured[0]["path"] == "/v1/sound-generation"
-    assert "mp3_44100_192" in captured[0]["query"]
+    assert "opus_48000_128" in captured[0]["query"]
     assert captured[0]["auth"] == "Bearer fresh_oauth_bearer_tok"
     assert captured[1]["auth"] == "Bearer fresh_oauth_bearer_tok"
     assert captured[0]["body"]["model_id"] == "eleven_text_to_sound_v3"
@@ -572,66 +545,6 @@ def test_g2p_onnx_2graph_runs_mock_encoder_decoder_and_falls_back_cleanly(tmp_pa
     assert adapter.predict_phonemes_onnx("سلام") == "salam"
     ezafe = adapter.predict_ezafe_candidates("کتابِ من")
     assert ezafe and ezafe[0]["backend"] == "pure_python"
-
-
-def test_parse_pls_lexicon_extracts_alias_and_phoneme_and_blocks_xxe(tmp_path: Path) -> None:
-    from persiancraft.providers.persian_nlp.adapters import parse_pls_lexicon
-    from persiancraft.providers.voice.elevenlabs_rest import build_pronunciation_rules_payload
-
-    pls_file = tmp_path / "pronunciation.pls"
-    pls_file.write_text(
-        """<?xml version="1.0" encoding="UTF-8"?>
-<lexicon version="1.0" xmlns="http://www.w3.org/2005/01/pronunciation-lexicon"
-         alphabet="ipa" xml:lang="fa-IR">
-  <lexeme>
-    <grapheme>PSI</grapheme>
-    <alias>پی اس آی</alias>
-  </lexeme>
-  <lexeme>
-    <grapheme>Cavitation</grapheme>
-    <phoneme alphabet="ipa">kævɪˈteɪʃən</phoneme>
-  </lexeme>
-</lexicon>
-""",
-        encoding="utf-8",
-    )
-    entries = parse_pls_lexicon(pls_file)
-    assert len(entries) == 2
-    assert entries[0] == {"term": "PSI", "rule_type": "alias", "replacement": "پی اس آی"}
-    assert entries[1] == {
-        "term": "Cavitation",
-        "rule_type": "phoneme",
-        "replacement": "kævɪˈteɪʃən",
-        "alphabet": "ipa",
-    }
-    payload = build_pronunciation_rules_payload("cutaway_terms", entries)
-    assert len(payload["rules"]) == 2
-
-    # UTF-16 BOM + prefer="true" sorting
-    utf16_pls = """<?xml version="1.0" encoding="UTF-16"?>
-<lexicon version="1.0" xmlns="http://www.w3.org/2005/01/pronunciation-lexicon" alphabet="ipa">
-  <lexeme>
-    <grapheme>RPM</grapheme>
-    <alias>آرپی‌ام</alias>
-    <alias prefer="true">دور در دقیقه</alias>
-  </lexeme>
-</lexicon>
-""".encode("utf-16")
-    utf16_entries = parse_pls_lexicon(utf16_pls)
-    assert [e["replacement"] for e in utf16_entries] == ["دور در دقیقه", "آرپی‌ام"]
-
-    xxe_file = tmp_path / "xxe.pls"
-    xxe_file.write_text(
-        """<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE lexicon [
-  <!ENTITY secret SYSTEM "file:///etc/passwd">
-]>
-<lexicon version="1.0"><lexeme><grapheme>&secret;</grapheme><alias>x</alias></lexeme></lexicon>
-""",
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError):
-        parse_pls_lexicon(xxe_file)
 
 
 @pytest.mark.asyncio

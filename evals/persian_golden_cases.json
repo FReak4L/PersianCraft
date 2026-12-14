@@ -144,31 +144,39 @@
       }
     },
     {
-      "id": "case_08_commercial_matting",
-      "name": "Commercial matting enforcement (modnet on 4gb_safe, bria-rmbg-2.0 blocked)",
-      "evaluator": "commercial_matting_enforcement",
+      "id": "case_08_ram_tiered_matting",
+      "name": "RAM-tiered local ONNX matting safety (modnet on 4gb_safe, rmbg-2.0 gated strictly on >=3.5 GiB free RAM)",
+      "evaluator": "ram_tiered_matting_safety",
       "input": {
         "profile_4gb": "4gb_safe",
-        "blocked_model": "bria-rmbg-2.0"
+        "profile_6gb": "6gb_studio",
+        "high_ram_model": "rmbg-2.0",
+        "alias_model": "bria-rmbg-2.0",
+        "low_ram_gib": 2.0,
+        "high_ram_gib": 4.0
       },
       "expected": {
         "default_4gb_model": "modnet",
         "default_4gb_license": "Apache-2.0",
         "onnx_cpu_mem_arena": false,
-        "blocked_model_rejected": true
+        "low_ram_rejected": true,
+        "high_ram_model_id": "rmbg-2.0",
+        "alias_normalized_to": "rmbg-2.0"
       }
     },
     {
-      "id": "case_09_non_commercial_aligner_block",
-      "name": "Non-commercial aligner block (mms_q8_onnx blocked, faster_whisper_stable_ts MIT passes)",
-      "evaluator": "non_commercial_aligner_block",
+      "id": "case_09_tiered_offline_aligners",
+      "name": "Tiered offline Persian aligners (mms_q8_onnx unlocked subprocess worker + faster_whisper_stable_ts MIT)",
+      "evaluator": "tiered_offline_aligners",
       "input": {
         "sample_text": "سلام دنیا چطوری"
       },
       "expected": {
-        "mms_enabled": false,
-        "mms_commercial_safe": false,
-        "mms_raises_permission_error": true,
+        "mms_id": "mms_q8_onnx",
+        "mms_enabled": true,
+        "mms_requires_subprocess": true,
+        "mms_worker_available": true,
+        "mms_raises_permission_error": false,
         "whisper_id": "faster_whisper_stable_ts",
         "whisper_license": "MIT",
         "whisper_commercial_safe": true

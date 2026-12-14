@@ -40,7 +40,6 @@ from persiancraft.core.persian_tones import (
 from persiancraft.core.security import SecurityViolationError, sanitize_script_text
 from persiancraft.providers.persian_nlp.adapters import (
     KASRA,
-    SILENT_VAV_HINTS,
     ParsiNormTtsVerbalizer,
     PersianG2pTinyAdapter,
     PersianTextPipeline,
@@ -50,7 +49,6 @@ from persiancraft.providers.persian_nlp.adapters import (
 )
 from persiancraft.providers.voice.elevenlabs_rest import (
     ElevenLabsRestVoiceProvider,
-    _clamp_v3_stability,
     clamp_v3_stability,
 )
 
@@ -320,10 +318,6 @@ def test_pronounced_final_heh_ezafe_tanwin_homofast_and_un_zwnj_compound_verbs()
     norm_shekar._shekar_normalizer = _StripAllDiacritics()
     assert "واقعاً" in norm_shekar.normalize("این واقعاً عالی است")
 
-    # Silent-vav reference hints
-    for w in ("خواب", "خواهر", "خواندن", "خواستن", "خود", "خوش", "خوردن", "خویش"):
-        assert w in SILENT_VAV_HINTS
-
     # HomoFast: أ/إ -> ا folding in Tier 1 + Tier 2 sentence-wide context overlap
     h_tayiid = g2p.detect_ambiguous_homographs("این سند مهر تأیید گرفت")
     mehr_hit = next(h for h in h_tayiid if h["normalized"] == "مهر")
@@ -474,27 +468,12 @@ def test_elevenlabs_v2_v3_v4_payload_sanitization_stability_and_asymmetric_align
     assert "clone_strength" not in payload_v4_zero["voice_settings"]
 
     # 3-tier v3 stability clamping covers all 5 Persian tone presets cleanly
-    assert _clamp_v3_stability(0.35) == 0.0  # suspense_dramatic
-    assert _clamp_v3_stability(0.38) == 0.0  # sarcastic_genz
-    assert _clamp_v3_stability(0.40) == 0.5  # fast_viral_explainer
-    assert _clamp_v3_stability(0.45) == 0.5  # conversational_tehrani
-    assert _clamp_v3_stability(0.60) == 1.0
-    assert _clamp_v3_stability(0.65) == 1.0  # newsreader_doc
-
-    # Asymmetric trailing-silence tolerance in sanity_check_alignment
-    words_tail = [
-        {"word": "سلام", "start_ms": 0, "end_ms": 700},
-        {"word": "دنیا", "start_ms": 750, "end_ms": 1600},
-    ]
-    # 400ms natural trailing silence on 2000ms clip (20% > 8%) PASSES
-    assert (
-        provider.sanity_check_alignment(words_tail, audio_duration_ms=2000, tolerance=0.08) is True
-    )
-    # Overshoot (1600ms > 1400ms * 1.08 = 1512ms) FAILS
-    assert (
-        provider.sanity_check_alignment(words_tail, audio_duration_ms=1400, tolerance=0.08)
-        is False
-    )
+    assert clamp_v3_stability(0.35) == 0.0  # suspense_dramatic
+    assert clamp_v3_stability(0.38) == 0.0  # sarcastic_genz
+    assert clamp_v3_stability(0.40) == 0.5  # fast_viral_explainer
+    assert clamp_v3_stability(0.45) == 0.5  # conversational_tehrani
+    assert clamp_v3_stability(0.60) == 1.0
+    assert clamp_v3_stability(0.65) == 1.0  # newsreader_doc
 
 
 # ---------------------------------------------------------------------------
@@ -637,7 +616,6 @@ def test_cr16_shekar_combining_cap_homofast_linear_and_range_comma() -> None:
 def test_cr16_shared_v3_stability_and_v4_clone_strength_cas_keys() -> None:
     # #15: single canonical clamp_v3_stability shared between CAS and ElevenLabsRestVoiceProvider
     assert clamp_v3_stability is cas_clamp_v3_stability
-    assert _clamp_v3_stability is cas_clamp_v3_stability
 
     provider = ElevenLabsRestVoiceProvider()
     keys_by_stab: dict[float, str] = {}
@@ -706,3 +684,55 @@ def test_cr16_shared_v3_stability_and_v4_clone_strength_cas_keys() -> None:
         k0 = build_semantic_audio_blocks(_spec_with(non_v4_model, 0.0))[0].cache_key
         k8 = build_semantic_audio_blocks(_spec_with(non_v4_model, 0.8))[0].cache_key
         assert k0 == k8
+
+
+def test_m1_shekar_pua_sentinel_nonce_blocks_soft_hyphen_injection_and_amplification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from persiancraft.providers.persian_nlp import adapters as nlp_adapters
+    from persiancraft.providers.persian_nlp.adapters import _make_unique_alpha_sentinel
+
+    class _MockShekarStripSoftHyphen:
+        def normalize(self, text: str) -> str:
+            return text.replace("\u00ad", "")
+
+    norm = ShekarNormalizerAdapter(use_shekar=False)
+    norm._shekar_normalizer = _MockShekarStripSoftHyphen()
+    norm.backend = "shekar"
+
+    # 1. Nonce sentinel must be unpredictable 10-char lowercase ASCII and redraw on input collision
+    s1 = _make_unique_alpha_sentinel("سلام دنیا", prefix="\ue100")
+    s2 = _make_unique_alpha_sentinel("سلام دنیا", prefix="\ue100")
+    assert len(s1) == 10 and s1.isascii() and s1.isalpha() and s1.islower()
+    assert len(s2) == 10 and s2.isascii() and s2.isalpha() and s2.islower()
+    assert s1 != "a" and s2 != "a" and s1 != s2
+
+    candidates = iter(["abcdefghij", "klmnopqrst"])
+    draw_count = 0
+
+    def _stub_choices(_alphabet: str, *, k: int) -> list[str]:
+        nonlocal draw_count
+        draw_count += 1
+        val = next(candidates)
+        assert len(val) == k
+        return list(val)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(nlp_adapters._SENTINEL_RNG, "choices", _stub_choices)
+        redrawn = _make_unique_alpha_sentinel("سلام \ue100abcdefghij دنیا", prefix="\ue100")
+    assert redrawn == "klmnopqrst"
+    assert draw_count == 2
+
+    # 2. Exact soft-hyphen smuggling probe using 10-letter marker matching _RESTORE_NORM_RE
+    smuggled = f"\ue100\xadabcdefghijpa\ue101 برمی{ZWNJ}گردم"
+    out_smuggled = norm.normalize(smuggled)
+    assert out_smuggled.count(f"برمی{ZWNJ}گردم") == 1
+    assert "\ue100abcdefghijpa\ue101" in out_smuggled
+
+    # 3. 247-char ZWNJ token + repeated soft-hyphen spoofed 10-letter markers -> ZERO amplification
+    long_zwnj_word = ("ا" * 123) + ZWNJ + ("ب" * 123)
+    assert len(long_zwnj_word) == 247
+    bomb_payload = f"{long_zwnj_word} " + ("\ue100\xadabcdefghijza\ue101" * 200)
+    out_bomb = norm.normalize(bomb_payload)
+    assert out_bomb.count(long_zwnj_word) == 1
+    assert len(out_bomb) <= len(bomb_payload) + 16

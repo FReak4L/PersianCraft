@@ -39,7 +39,6 @@ __all__ = [
     "SFX_DECODE_CACHE_MAX_BYTES",
     "clear_sfx_decode_cache",
     "compute_stereo_pan_gains",
-    "decode_audio_to_stereo_f32",
     "mix_sfx_bus",
     "write_float32_stereo_wav",
 ]
@@ -338,21 +337,6 @@ def _get_cached_cue_f32(
             _SFX_DECODE_CACHE_BYTES += entry_bytes
 
     return decoded
-
-
-def decode_audio_to_stereo_f32(
-    path: str | Path,
-    *,
-    sample_rate: int = 48000,
-    max_frames: int | None = None,
-) -> list[tuple[float, float]]:
-    """Decode any audio file to normalized stereo float32 samples at ``sample_rate``."""
-    arr = _decode_audio_interleaved_f32(path, sample_rate=sample_rate, max_frames=max_frames)
-    if len(arr) % 2 != 0:
-        raise ValueError(
-            f"Decoded stereo audio '{path}' has odd interleaved sample count: {len(arr)}"
-        )
-    return [(float(arr[i]), float(arr[i + 1])) for i in range(0, len(arr), 2)]
 
 
 def write_float32_stereo_wav(

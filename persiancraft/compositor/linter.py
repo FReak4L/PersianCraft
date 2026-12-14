@@ -84,7 +84,6 @@ _FORBIDDEN_LICENSE_RE = re.compile(
 _UNSUPPORTED_V3_V4_SSML_RE = re.compile(r"<\s*(?:break|phoneme)\b", re.IGNORECASE)
 _IMAGE_DEPENDENT_SCENE_TYPES: frozenset[str] = frozenset(
     {
-        "broll_caption",
         "depth_cutout",
         "comic_drama",
         "product_showcase",
@@ -315,8 +314,9 @@ class ProjectLinter:
             )
         )
         self.unsupported_persian_models: frozenset[str] = frozenset(
-            cfg.get("unsupported_persian_models", UNSUPPORTED_PERSIAN_MODELS)
-        )
+            str(m).strip().lower()
+            for m in cfg.get("unsupported_persian_models", UNSUPPORTED_PERSIAN_MODELS)
+        ) | {"eleven_flash_v2_5"}
         raw_legacy_voice_ids = cfg.get("legacy_voice_ids")
         self.legacy_voice_ids: frozenset[str] = (
             frozenset(raw_legacy_voice_ids)
@@ -414,7 +414,13 @@ class ProjectLinter:
                     )
                 )
 
-    def _check_beat_rules(self, spec: ProjectSpecV1, issues: list[LinterIssue]) -> float:
+    def _check_beat_rules(
+        self,
+        spec: ProjectSpecV1,
+        issues: list[LinterIssue],
+        *,
+        enforce_commercial_licenses: bool = True,
+    ) -> float:
         """Evaluate per-beat rules: R02, R04, R05, R06, R07, R09, R16, R17, R18."""
         max_caption_cps = 0.0
         project_tone_id = _extract_project_tone_id(spec)
@@ -651,7 +657,12 @@ class ProjectLinter:
 
             # R09: TASL license guard on real_photo beats
             if beat.visual_mode == "real_photo":
-                self._check_beat_tasl(beat_label, beat.tasl_attributions, issues)
+                self._check_beat_tasl(
+                    beat_label,
+                    beat.tasl_attributions,
+                    issues,
+                    enforce_commercial_licenses=enforce_commercial_licenses,
+                )
 
             # Resolve active tone preset before R17 so preset.max_cps caps reading speed.
             raw_beat_tone = beat.tone_tag.strip().lower() if beat.tone_tag else None
@@ -730,12 +741,15 @@ class ProjectLinter:
         beat_id: str,
         attributions: list[Any],
         issues: list[LinterIssue],
+        *,
+        enforce_commercial_licenses: bool = True,
     ) -> None:
+        severity = "ERROR" if enforce_commercial_licenses else "INFO"
         if not attributions:
             issues.append(
                 LinterIssue(
                     rule_id="R09_TASL_LICENSE_GUARD",
-                    severity="ERROR",
+                    severity=severity,
                     beat_id=beat_id,
                     message=(
                         f"Real-photo beat '{beat_id}' is missing mandatory TASL attribution."
@@ -754,7 +768,7 @@ class ProjectLinter:
                 issues.append(
                     LinterIssue(
                         rule_id="R09_TASL_LICENSE_GUARD",
-                        severity="ERROR",
+                        severity=severity,
                         beat_id=beat_id,
                         message=f"Real-photo beat '{beat_id}' has incomplete TASL fields.",
                     )
@@ -763,7 +777,7 @@ class ProjectLinter:
                 issues.append(
                     LinterIssue(
                         rule_id="R09_TASL_LICENSE_GUARD",
-                        severity="ERROR",
+                        severity=severity,
                         beat_id=beat_id,
                         message=(
                             f"Real-photo beat '{beat_id}' uses restricted license "
@@ -938,9 +952,10 @@ class ProjectLinter:
             )
 
         # R14: Persian TTS model support guard & ElevenLabs v3/v4 SSML trap guard
+        norm_model_id = spec.audio_config.model_id.strip().lower()
         if (
-            spec.project_meta.lang == "fa"
-            and spec.audio_config.model_id in self.unsupported_persian_models
+            spec.project_meta.lang.strip().lower() == "fa"
+            and norm_model_id in self.unsupported_persian_models
         ):
             issues.append(
                 LinterIssue(
@@ -948,11 +963,11 @@ class ProjectLinter:
                     severity="ERROR",
                     message=(
                         f"TTS model '{spec.audio_config.model_id}' does not support Persian (fa); "
-                        "use eleven_v4_turbo or eleven_v3."
+                        "use eleven_v4, eleven_v4_turbo, or eleven_v3."
                     ),
                 )
             )
-        if spec.audio_config.model_id.strip().lower().startswith(("eleven_v3", "eleven_v4")):
+        if norm_model_id.startswith(("eleven_v3", "eleven_v4")) or norm_model_id == "hybrid_v4":
             for beat_label, beat in _iter_all_beats(spec):
                 if _UNSUPPORTED_V3_V4_SSML_RE.search(beat.tts_text):
                     issues.append(
@@ -1219,6 +1234,7 @@ class ProjectLinter:
         safe_zones_path: Path | None = None,
         now: datetime | None = None,
         live_run: bool = False,
+        enforce_commercial_licenses: bool = True,
     ) -> QAReportV1:
         """Evaluate all linter rules against ProjectSpecV1 and its CompositionGraphV1."""
         effective_spec = resolve_effective_spec(spec, brand_kit) if brand_kit is not None else spec
@@ -1237,7 +1253,11 @@ class ProjectLinter:
         total_tts_chars = sum(len(beat.tts_text) for beat in effective_spec.beats)
 
         self._check_hook_durations(effective_spec, issues)
-        max_caption_cps = self._check_beat_rules(effective_spec, issues)
+        max_caption_cps = self._check_beat_rules(
+            effective_spec,
+            issues,
+            enforce_commercial_licenses=enforce_commercial_licenses,
+        )
         self._check_graph_rules(effective_spec, compiled_graph, issues)
         self._check_project_and_audio_rules(
             effective_spec, total_duration_ms, total_tts_chars, issues, live_run=live_run

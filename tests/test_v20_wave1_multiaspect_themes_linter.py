@@ -568,12 +568,20 @@ def test_runtime_profiles_matting_defaults_pass_commercial_matting_validation() 
     }
 
     matting = CommercialMattingProvider()
+    ram_by_profile = {"4gb_safe": 2.0, "6gb_studio": 3.0}
     for profile_name, expected_model in expected_models.items():
-        selected = matting.select_model(runtime_profile=profile_name)
+        ram_gib = ram_by_profile[profile_name]
+        selected = matting.select_model(
+            runtime_profile=profile_name, available_ram_gib=ram_gib
+        )
         assert selected["model_id"] == expected_model
-        assert selected["commercial_safe"] is True
+        assert selected["onnx_cpu_mem_arena"] is False
         asset_check = matting.validate_asset(
             "assets/subject.png",
-            {"runtime_profile": profile_name, "model": expected_model},
+            {
+                "runtime_profile": profile_name,
+                "model": expected_model,
+                "available_ram_gib": ram_gib,
+            },
         )
         assert asset_check["valid"] is True

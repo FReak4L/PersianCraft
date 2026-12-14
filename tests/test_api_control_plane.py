@@ -123,11 +123,13 @@ def test_health_plugins_hot_swap_and_hooks(tmp_path: Path) -> None:
         lp = client.get("/api/v1/plugins?kind=voice")
         assert lp.status_code == 200
         voice_ids = {p["id"] for p in lp.json()["plugins"]}
-        assert {"elevenlabs_rest", "elevenlabs_mcp", "tiny_ava_v2", "ava_82m"}.issubset(voice_ids)
+        assert {"elevenlabs_rest", "gemini_2_5_flash_tts", "human_deepfilter", "tiny_ava_v2"} <= (
+            voice_ids
+        )
 
-        # Enable elevenlabs_mcp and promote priority dynamically
+        # Enable gemini_2_5_flash_tts and promote priority dynamically
         patch = client.patch(
-            "/api/v1/plugins/elevenlabs_mcp",
+            "/api/v1/plugins/gemini_2_5_flash_tts",
             json={"enabled": True, "priority": 5, "config_patch": {"promo_verified": True}},
         )
         assert patch.status_code == 200

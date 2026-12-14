@@ -3,14 +3,24 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import ctypes
 import gc
 import importlib
+import importlib.util
+import io
+import json
 import math
 import os
+import re
+import shutil
+import stat
 import struct
+import subprocess
 import sys
+import tempfile
 import urllib.parse
+import wave
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -25,6 +35,7 @@ from persiancraft.core.domain import (
     WordTimelineV1,
     WordTiming,
 )
+from persiancraft.core.persian import normalize_persian
 from persiancraft.core.security import register_runtime_secret
 from persiancraft.core.settings import Settings, _read_systemd_credential
 
@@ -61,6 +72,7 @@ def create_onnx_session_options(ort_module: Any = None) -> Any:
 
     return {
         "enable_cpu_mem_arena": False,
+        "enable_mem_pattern": False,
         "intra_op_num_threads": 1,
         "inter_op_num_threads": 1,
     }
@@ -250,8 +262,22 @@ def trim_silence_edges_binary_search(
     return (start_sample, end_sample)
 
 
+def _flatten_floats(val: Any) -> list[float]:
+    """Flatten a NumPy ndarray or nested Python sequence into a 1D list of floats."""
+    if hasattr(val, "reshape") and hasattr(val, "tolist"):
+        flat = val.reshape(-1).tolist()
+        return [float(x) for x in flat]
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return [float(val)]
+    out: list[float] = []
+    if isinstance(val, (list, tuple)):
+        for item in val:
+            out.extend(_flatten_floats(item))
+    return out
+
+
 class SileroVadSegmenter:
-    """2 MB MIT Silero VAD wrapper enforcing enable_cpu_mem_arena=False with pure-Python RMS."""
+    """2 MB MIT Silero VAD wrapper enforcing enable_cpu_mem_arena=False with ONNX + RMS fallback."""
 
     def __init__(
         self,
@@ -282,6 +308,97 @@ class SileroVadSegmenter:
 
     def close(self) -> None:
         self._session = None
+        gc.collect()
+        _trim_process_memory()
+
+    def _detect_speech_spans_onnx(
+        self,
+        floats: list[float],
+        *,
+        sample_rate: int,
+        speech_threshold: float,
+    ) -> list[tuple[int, int]] | None:
+        """Run genuine stateful snakers4/silero-vad ONNX inference when session exposes .run()."""
+        if self._session is None or not callable(getattr(self._session, "run", None)):
+            return None
+        if sample_rate not in (8000, 16000):
+            return None
+
+        try:
+            np: Any = importlib.import_module("numpy")
+        except ImportError:
+            np = None
+
+        frame_samples = 512 if sample_rate == 16000 else 256
+        context_samples = 64 if sample_rate == 16000 else 32
+        total_samples = len(floats)
+        total_ms = round(total_samples * 1000.0 / sample_rate)
+
+        num_chunks = (total_samples + frame_samples - 1) // frame_samples
+        raw_spans: list[tuple[int, int]] = []
+        in_speech = False
+        span_start_chunk = 0
+
+        if np is not None:
+            samples_arr: Any = np.asarray(floats, dtype=np.float32)
+            state: Any = np.zeros((2, 1, 128), dtype=np.float32)
+            context: Any = np.zeros((context_samples,), dtype=np.float32)
+            sr_val: Any = np.array(sample_rate, dtype=np.int64)
+        else:
+            samples_arr = None
+            state = [[[0.0] * 128] for _ in range(2)]
+            context = [0.0] * context_samples
+            sr_val = int(sample_rate)
+
+        for idx in range(num_chunks):
+            start = idx * frame_samples
+            x_in: Any
+            if np is not None and samples_arr is not None:
+                chunk = samples_arr[start : start + frame_samples]
+                if chunk.shape[0] < frame_samples:
+                    padded = np.zeros((frame_samples,), dtype=np.float32)
+                    padded[: chunk.shape[0]] = chunk
+                    chunk = padded
+                x_in = np.concatenate((context, chunk))[None, :].astype(np.float32, copy=False)
+            else:
+                chunk_list = floats[start : start + frame_samples]
+                if len(chunk_list) < frame_samples:
+                    chunk_list = [*chunk_list, *([0.0] * (frame_samples - len(chunk_list)))]
+                x_in = [[*context, *chunk_list]]
+
+            outputs = self._session.run(
+                None,
+                {"input": x_in, "state": state, "sr": sr_val},
+            )
+            prob_flat = _flatten_floats(outputs[0])
+            prob = prob_flat[0] if prob_flat else 0.0
+            if len(outputs) >= 2 and outputs[1] is not None:
+                state = (
+                    np.asarray(outputs[1], dtype=np.float32) if np is not None else outputs[1]
+                )
+            if np is not None:
+                context = np.asarray(x_in[0][-context_samples:], dtype=np.float32).copy()
+            else:
+                context = list(x_in[0][-context_samples:])
+
+            is_speech = prob >= speech_threshold
+            if is_speech and not in_speech:
+                in_speech = True
+                span_start_chunk = idx
+            elif not is_speech and in_speech:
+                in_speech = False
+                seg_start = round(span_start_chunk * frame_samples * 1000.0 / sample_rate)
+                seg_end = min(total_ms, round(idx * frame_samples * 1000.0 / sample_rate))
+                if seg_end > seg_start:
+                    raw_spans.append((seg_start, seg_end))
+
+        if in_speech:
+            seg_start = round(span_start_chunk * frame_samples * 1000.0 / sample_rate)
+            seg_end = min(total_ms, round(num_chunks * frame_samples * 1000.0 / sample_rate))
+            if seg_end > seg_start:
+                raw_spans.append((seg_start, seg_end))
+
+        return raw_spans
 
     def detect_speech_segments(
         self,
@@ -290,16 +407,24 @@ class SileroVadSegmenter:
         sample_rate: int = 16000,
         frame_ms: int = 30,
         threshold_rms: float = 0.015,
+        speech_threshold: float = 0.5,
         min_speech_ms: int = 90,
         min_silence_ms: int = 150,
     ) -> list[dict[str, int]]:
-        """Detect sorted non-overlapping speech segments from signed 16-bit PCM bytes."""
+        """Detect non-overlapping speech segments via stateful Silero ONNX or RMS fallback."""
         if isinstance(sample_rate, bool) or sample_rate <= 0:
             raise ValueError("sample_rate must be a positive integer")
         if isinstance(frame_ms, bool) or frame_ms <= 0:
             raise ValueError("frame_ms must be a positive integer")
         if not math.isfinite(threshold_rms) or threshold_rms < 0.0:
             raise ValueError("threshold_rms must be a finite non-negative float")
+        if (
+            isinstance(speech_threshold, bool)
+            or not isinstance(speech_threshold, (int, float))
+            or not math.isfinite(float(speech_threshold))
+            or not (0.0 <= float(speech_threshold) <= 1.0)
+        ):
+            raise ValueError("speech_threshold must be a finite float between 0.0 and 1.0")
         if isinstance(min_speech_ms, bool) or min_speech_ms < 0:
             raise ValueError("min_speech_ms must be non-negative")
         if isinstance(min_silence_ms, bool) or min_silence_ms < 0:
@@ -310,33 +435,39 @@ class SileroVadSegmenter:
         if total_samples == 0:
             return []
 
-        total_ms = round(total_samples * 1000.0 / sample_rate)
-        frame_len = max(1, round(sample_rate * frame_ms / 1000.0))
-        num_frames = (total_samples + frame_len - 1) // frame_len
+        raw_spans = self._detect_speech_spans_onnx(
+            floats,
+            sample_rate=sample_rate,
+            speech_threshold=float(speech_threshold),
+        )
+        if raw_spans is None:
+            total_ms = round(total_samples * 1000.0 / sample_rate)
+            frame_len = max(1, round(sample_rate * frame_ms / 1000.0))
+            num_frames = (total_samples + frame_len - 1) // frame_len
 
-        raw_spans: list[tuple[int, int]] = []
-        in_speech = False
-        span_start_frame = 0
+            raw_spans = []
+            in_speech = False
+            span_start_frame = 0
 
-        for idx in range(num_frames):
-            start = idx * frame_len
-            end = min(total_samples, start + frame_len)
-            is_speech = _frame_rms(floats[start:end]) >= threshold_rms
-            if is_speech and not in_speech:
-                in_speech = True
-                span_start_frame = idx
-            elif not is_speech and in_speech:
-                in_speech = False
+            for idx in range(num_frames):
+                start = idx * frame_len
+                end = min(total_samples, start + frame_len)
+                is_speech = _frame_rms(floats[start:end]) >= threshold_rms
+                if is_speech and not in_speech:
+                    in_speech = True
+                    span_start_frame = idx
+                elif not is_speech and in_speech:
+                    in_speech = False
+                    seg_start = span_start_frame * frame_ms
+                    seg_end = min(total_ms, idx * frame_ms)
+                    if seg_end > seg_start:
+                        raw_spans.append((seg_start, seg_end))
+
+            if in_speech:
                 seg_start = span_start_frame * frame_ms
-                seg_end = min(total_ms, idx * frame_ms)
+                seg_end = min(total_ms, num_frames * frame_ms)
                 if seg_end > seg_start:
                     raw_spans.append((seg_start, seg_end))
-
-        if in_speech:
-            seg_start = span_start_frame * frame_ms
-            seg_end = min(total_ms, num_frames * frame_ms)
-            if seg_end > seg_start:
-                raw_spans.append((seg_start, seg_end))
 
         if not raw_spans:
             return []
@@ -356,12 +487,311 @@ class SileroVadSegmenter:
         ]
 
 
+_TINY_AVA_INLINE_TAG_RE = re.compile(r"\[[^\[\]\n]{1,80}\]")
+_TINY_AVA_SAMPLE_RATE_HZ: int = 24000
+_WAV_PCM_SUBFORMAT_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+_WAV_IEEE_FLOAT_SUBFORMAT_GUID = (
+    b"\x03\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+)
+
+_TINY_AVA_DEFAULT_SYMBOLS: tuple[str, ...] = (
+    "<pad>",
+    "<unk>",
+    "<bos>",
+    "<eos>",
+    " ",
+    # Persian & Arabic letters + ZWNJ + diacritics
+    "ا",
+    "آ",
+    "أ",
+    "إ",
+    "ب",
+    "پ",
+    "ت",
+    "ث",
+    "ج",
+    "چ",
+    "ح",
+    "خ",
+    "د",
+    "ذ",
+    "ر",
+    "ز",
+    "ژ",
+    "س",
+    "ش",
+    "ص",
+    "ض",
+    "ط",
+    "ظ",
+    "ع",
+    "غ",
+    "ف",
+    "ق",
+    "ک",
+    "گ",
+    "ل",
+    "م",
+    "ن",
+    "و",
+    "ه",
+    "ی",
+    "ئ",
+    "ؤ",
+    "ء",
+    "ة",
+    "ۀ",
+    "ك",
+    "ي",
+    "\u200c",
+    "\u064e",  # fatha
+    "\u064f",  # damma
+    "\u0650",  # kasra
+    "\u0651",  # shadda
+    "\u064b",  # fathatan
+    "\u064c",  # dammatan
+    "\u064d",  # kasratan
+    "\u0652",  # sukun
+    # Persian, Arabic-Indic & ASCII digits
+    *"۰۱۲۳۴۵۶۷۸۹",
+    *"٠١٢٣٤٥٦٧٨٩",
+    *"0123456789",
+    # Distinct Latin uppercase & lowercase letters
+    *"ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    *"abcdefghijklmnopqrstuvwxyz",
+    # Persian & ASCII punctuation
+    ".",
+    ",",
+    "،",
+    "؛",
+    "!",
+    "?",
+    "؟",
+    ":",
+    ";",
+    "-",
+    "—",
+    "–",
+    "'",
+    '"',
+    "(",
+    ")",
+    "«",
+    "»",
+    "/",
+    "%",
+    "+",
+    "=",
+    "_",
+)
+_TINY_AVA_DEFAULT_VOCAB: dict[str, int] = {
+    sym: idx for idx, sym in enumerate(_TINY_AVA_DEFAULT_SYMBOLS)
+}
+
+
+def _extract_vocab_from_json(payload: Any) -> dict[str, int] | None:
+    """Extract a {symbol: int_id} mapping from HuggingFace tokenizer.json or VITS config JSON."""
+    if not isinstance(payload, dict):
+        return None
+    candidates: list[Any] = []
+    model_section = payload.get("model")
+    if isinstance(model_section, dict) and isinstance(model_section.get("vocab"), dict):
+        candidates.append(model_section["vocab"])
+    for key in ("vocab", "symbol_to_id", "char_to_id", "token_to_id"):
+        if isinstance(payload.get(key), dict):
+            candidates.append(payload[key])
+    phoneme_map = payload.get("phoneme_id_map")
+    if isinstance(phoneme_map, dict):
+        flat: dict[str, int] = {}
+        for sym, ids in phoneme_map.items():
+            if not isinstance(sym, str):
+                continue
+            if (
+                isinstance(ids, list)
+                and ids
+                and isinstance(ids[0], int)
+                and not isinstance(ids[0], bool)
+            ):
+                flat[sym] = int(ids[0])
+            elif isinstance(ids, int) and not isinstance(ids, bool):
+                flat[sym] = int(ids)
+        if flat:
+            candidates.append(flat)
+    # Direct flat vocab JSON (e.g., vocab.json: {"ا": 5, "K": 80, ...})
+    if payload and all(
+        isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool)
+        for k, v in payload.items()
+    ):
+        candidates.append(payload)
+
+    for raw_map in candidates:
+        cleaned = {
+            str(k): int(v)
+            for k, v in raw_map.items()
+            if isinstance(k, str)
+            and k
+            and isinstance(v, int)
+            and not isinstance(v, bool)
+            and v >= 0
+        }
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _load_tiny_ava_vocab(
+    model_path: Path | None,
+    tokenizer_path: Path | None = None,
+) -> dict[str, int]:
+    """Load Tiny Ava checkpoint tokenizer/vocab JSON if present, else collision-free map."""
+    search_paths: list[Path] = []
+    if tokenizer_path is not None:
+        search_paths.append(Path(tokenizer_path))
+    elif model_path is not None:
+        parent = Path(model_path).parent
+        for name in ("tokenizer.json", "vocab.json", "tokens.json", "config.json"):
+            search_paths.append(parent / name)
+
+    for cand in search_paths:
+        if not cand.is_file():
+            continue
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        extracted = _extract_vocab_from_json(data)
+        if extracted:
+            return extracted
+    return dict(_TINY_AVA_DEFAULT_VOCAB)
+
+
+def _encode_mono_pcm16_wav(samples: Any, *, sample_rate: int = _TINY_AVA_SAMPLE_RATE_HZ) -> bytes:
+    """Encode normalized [-1.0, 1.0] mono float samples into a 16-bit PCM RIFF/WAVE payload."""
+    pcm_bytes: bytes
+    try:
+        np = importlib.import_module("numpy")
+    except ImportError:
+        np = None
+
+    if np is not None:
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size == 0:
+            pcm_bytes = b"\x00\x00"
+        else:
+            clipped = np.clip(np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0), -1.0, 1.0)
+            pcm_bytes = np.round(clipped * 32767.0).astype("<i2").tobytes()
+    else:
+        vals = list(samples)
+        if not vals:
+            pcm_bytes = b"\x00\x00"
+        else:
+            ints = []
+            for v in vals:
+                fv = float(v)
+                clamped = max(-1.0, min(1.0, fv)) if math.isfinite(fv) else 0.0
+                ints.append(max(-32768, min(32767, round(clamped * 32767.0))))
+            pcm_bytes = struct.pack(f"<{len(ints)}h", *ints)
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes)
+    return buf.getvalue()
+
+
+def _tokenize_for_tiny_ava(
+    text: str,
+    *,
+    vocab: dict[str, int] | None = None,
+) -> tuple[list[str], list[int], list[int], list[tuple[int, int]]]:
+    """Tokenize Persian/Latin text using the Tiny Ava vocabulary without character collisions."""
+    cleaned = _TINY_AVA_INLINE_TAG_RE.sub("", text or "")
+    normalized = normalize_persian(cleaned)
+    words = [tok for tok in normalized.split() if tok]
+    if not words:
+        return [], [], [], []
+    active_vocab = vocab if vocab else _TINY_AVA_DEFAULT_VOCAB
+    unk_id = active_vocab.get(
+        "<unk>",
+        active_vocab.get("[UNK]", active_vocab.get("unk", 1)),
+    )
+    max_tok_len = max((len(k) for k in active_vocab if not k.startswith("<")), default=1)
+    token_ids: list[int] = []
+    stress_ids: list[int] = []
+    word_spans: list[tuple[int, int]] = []
+    for word in words:
+        start_idx = len(token_ids)
+        word_toks: list[int] = []
+        i = 0
+        wlen = len(word)
+        while i < wlen:
+            matched_id: int | None = None
+            matched_len = 1
+            if max_tok_len > 1:
+                upper = min(max_tok_len, wlen - i)
+                for span_len in range(upper, 1, -1):
+                    piece = word[i : i + span_len]
+                    if piece in active_vocab:
+                        matched_id = active_vocab[piece]
+                        matched_len = span_len
+                        break
+            if matched_id is None:
+                ch = word[i]
+                matched_id = active_vocab.get(ch, active_vocab.get(ch.lower(), unk_id))
+                matched_len = 1
+            word_toks.append(int(matched_id))
+            i += matched_len
+        for pos, tid in enumerate(word_toks):
+            token_ids.append(tid)
+            stress_ids.append(1 if pos == len(word_toks) - 1 else 0)
+        word_spans.append((start_idx, len(token_ids)))
+    return words, token_ids, stress_ids, word_spans
+
+
+def _word_timeline_to_char_alignment(timeline: WordTimelineV1) -> dict[str, Any]:
+    """Project a WordTimelineV1 into an ElevenLabs-compatible character timestamp dictionary."""
+    characters: list[str] = []
+    starts: list[float] = []
+    ends: list[float] = []
+    for word_idx, item in enumerate(timeline.words):
+        if word_idx > 0:
+            gap_start = timeline.words[word_idx - 1].end_ms / 1000.0
+            gap_end = max(gap_start, item.start_ms / 1000.0)
+            characters.append(" ")
+            starts.append(round(gap_start, 4))
+            ends.append(round(gap_end, 4))
+        token = item.word
+        if not token:
+            continue
+        w_start = item.start_ms / 1000.0
+        w_end = max(w_start, item.end_ms / 1000.0)
+        n_chars = len(token)
+        span = (w_end - w_start) / float(n_chars)
+        for ch_idx, ch in enumerate(token):
+            c_start = w_start + ch_idx * span
+            c_end = w_end if ch_idx == n_chars - 1 else w_start + (ch_idx + 1) * span
+            characters.append(ch)
+            starts.append(round(c_start, 4))
+            ends.append(round(max(c_start, c_end), 4))
+    return {
+        "characters": characters,
+        "character_start_times_seconds": starts,
+        "character_end_times_seconds": ends,
+        "total_duration_ms": timeline.total_duration_ms,
+        "source_aligner": timeline.source_aligner,
+    }
+
+
 class TinyAvaPreviewProvider:
     """Zero-credit local Persian preview voice with ResourceGovernor eviction support."""
 
     def __init__(self) -> None:
         self._loaded: bool = False
         self._model_path: Path | None = None
+        self._tokenizer_path: Path | None = None
+        self._vocab: dict[str, int] | None = None
         self._session: Any = None
         self._session_options: Any = None
         self.manifest = PluginManifest(
@@ -402,10 +832,14 @@ class TinyAvaPreviewProvider:
         model_path: Path | None = None,
         *,
         ort_module: Any = None,
+        tokenizer_path: Path | None = None,
+        vocab: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         new_options = create_onnx_session_options(ort_module=ort_module)
         if model_path is None:
             self._model_path = None
+            self._tokenizer_path = Path(tokenizer_path) if tokenizer_path is not None else None
+            self._vocab = dict(vocab) if vocab else _load_tiny_ava_vocab(None, tokenizer_path)
             self._session_options = new_options
             self._session = None
             self._loaded = True
@@ -428,7 +862,10 @@ class TinyAvaPreviewProvider:
                 "file missing or onnxruntime unavailable"
             )
 
+        loaded_vocab = dict(vocab) if vocab else _load_tiny_ava_vocab(model_path, tokenizer_path)
         self._model_path = model_path
+        self._tokenizer_path = Path(tokenizer_path) if tokenizer_path is not None else None
+        self._vocab = loaded_vocab
         self._session_options = new_options
         self._session = new_session
         self._loaded = True
@@ -445,6 +882,8 @@ class TinyAvaPreviewProvider:
         self._loaded = False
         self._session = None
         self._model_path = None
+        self._tokenizer_path = None
+        self._vocab = None
         self._session_options = None
         _trim_process_memory()
         return {
@@ -453,6 +892,25 @@ class TinyAvaPreviewProvider:
             "freed_budget_mb": self.manifest.ram_budget_mb if was_loaded else 0,
             "provider_id": self.manifest.id,
         }
+
+    def _resolve_configured_model_path(self, model_path: Path | None = None) -> Path | None:
+        if model_path is not None:
+            return Path(model_path)
+        raw_cfg = self.manifest.config.get("model_path")
+        if isinstance(raw_cfg, Path):
+            return raw_cfg
+        if isinstance(raw_cfg, str) and raw_cfg.strip():
+            return Path(raw_cfg.strip())
+        return None
+
+    def can_synthesize_live(self, *, model_path: Path | None = None) -> bool:
+        """Return True iff an ONNX session is loaded or a valid model file + onnxruntime exist."""
+        if self._session is not None and callable(getattr(self._session, "run", None)):
+            return True
+        candidate = self._resolve_configured_model_path(model_path)
+        if candidate is None or not candidate.is_file():
+            return False
+        return importlib.util.find_spec("onnxruntime") is not None
 
     def durations_to_word_timeline(
         self,
@@ -520,6 +978,258 @@ class TinyAvaPreviewProvider:
         _ = (text, model_id, promo_mult)
         return 0
 
+    def _build_scalar_f32(self, np_mod: Any, name: str, value: float) -> Any:
+        """Build float32 scalar or 1D tensor matching loaded session input rank when inspectable."""
+        get_inputs = getattr(self._session, "get_inputs", None)
+        if callable(get_inputs):
+            with contextlib.suppress(Exception):
+                for inp in get_inputs():
+                    if getattr(inp, "name", None) == name:
+                        shape = getattr(inp, "shape", None)
+                        if isinstance(shape, (list, tuple)) and len(shape) == 1:
+                            return np_mod.asarray([float(value)], dtype=np_mod.float32)
+        return np_mod.asarray(float(value), dtype=np_mod.float32)
+
+    def synthesize(
+        self,
+        block: AudioBlockSpec,
+        *,
+        model_path: Path | None = None,
+        ort_module: Any = None,
+        tokenizer_path: Path | None = None,
+        vocab: dict[str, int] | None = None,
+        voice_index: int = 0,
+        speed: float = 1.0,
+        pitch_shift: float = 0.0,
+        pitch_range: float = 1.0,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Run zero-credit Tiny Ava v2 ONNX synthesis or dry-run timing-only fallback.
+
+        Live synthesis (``dry_run=False``) strictly requires a loaded ONNX session and never
+        emits preview silence as narration.
+        """
+        eff_model_path = self._resolve_configured_model_path(model_path)
+        if eff_model_path is not None and (
+            self._session is None or self._model_path != eff_model_path
+        ):
+            self.load(
+                model_path=eff_model_path,
+                ort_module=ort_module,
+                tokenizer_path=tokenizer_path,
+                vocab=vocab,
+            )
+
+        active_vocab = (
+            dict(vocab)
+            if vocab
+            else (
+                self._vocab
+                if self._vocab is not None
+                else _load_tiny_ava_vocab(self._model_path, tokenizer_path)
+            )
+        )
+        frame_ms = float(self.manifest.config.get("frame_ms", 10.67))
+        words, token_ids, stress_ids, word_spans = _tokenize_for_tiny_ava(
+            block.combined_tts_text,
+            vocab=active_vocab,
+        )
+
+        mode = "offline_fallback"
+        audio_bytes: bytes | None
+        timeline: WordTimelineV1
+
+        session = self._session
+        if session is not None and callable(getattr(session, "run", None)) and token_ids:
+            try:
+                np: Any = importlib.import_module("numpy")
+            except ImportError:
+                np = None
+
+            if np is not None:
+                feed: dict[str, Any] = {
+                    "tokens": np.asarray([token_ids], dtype=np.int64),
+                    "stress": np.asarray([stress_ids], dtype=np.int64),
+                    "voice": np.asarray([int(voice_index)], dtype=np.int64),
+                    "speed": self._build_scalar_f32(np, "speed", speed),
+                    "pitch_shift": self._build_scalar_f32(np, "pitch_shift", pitch_shift),
+                    "pitch_range": self._build_scalar_f32(np, "pitch_range", pitch_range),
+                }
+            else:
+                feed = {
+                    "tokens": [list(token_ids)],
+                    "stress": [list(stress_ids)],
+                    "voice": [int(voice_index)],
+                    "speed": float(speed),
+                    "pitch_shift": float(pitch_shift),
+                    "pitch_range": float(pitch_range),
+                }
+
+            outputs = session.run(None, feed)
+            raw_audio_vals: Any
+            if np is not None:
+                raw_audio_arr = np.asarray(outputs[0], dtype=np.float32).reshape(-1)
+                raw_audio_vals = raw_audio_arr
+                audio_len = int(raw_audio_arr.size)
+            else:
+                raw_audio_list = _flatten_floats(outputs[0])
+                raw_audio_vals = raw_audio_list
+                audio_len = len(raw_audio_list)
+            audio_bytes = _encode_mono_pcm16_wav(
+                raw_audio_vals, sample_rate=_TINY_AVA_SAMPLE_RATE_HZ
+            )
+
+            word_durations: list[float]
+            if len(outputs) >= 2 and outputs[1] is not None:
+                raw_durs = [
+                    d if (math.isfinite(d) and d > 0.0) else 0.0
+                    for d in _flatten_floats(outputs[1])
+                ]
+                if len(raw_durs) == len(words):
+                    word_durations = raw_durs
+                elif len(raw_durs) == len(token_ids):
+                    word_durations = [sum(raw_durs[start:end]) for start, end in word_spans]
+                else:
+                    total_frames = sum(raw_durs)
+                    total_chars = max(1, sum(len(w) for w in words))
+                    word_durations = [
+                        total_frames * (len(w) / float(total_chars)) for w in words
+                    ]
+                word_durations = [
+                    d if (math.isfinite(d) and d > 0.0) else 0.0 for d in word_durations
+                ]
+            else:
+                total_frames = (audio_len / float(_TINY_AVA_SAMPLE_RATE_HZ)) * (
+                    1000.0 / frame_ms
+                )
+                total_chars = max(1, sum(len(w) for w in words))
+                word_durations = [total_frames * (len(w) / float(total_chars)) for w in words]
+
+            timeline = self.durations_to_word_timeline(words, word_durations, frame_ms=frame_ms)
+            mode = "onnx"
+        elif dry_run:
+            fallback_durations = [max(10.0, min(60.0, len(word) * 5.0)) for word in words]
+            timeline = self.durations_to_word_timeline(
+                words, fallback_durations, frame_ms=frame_ms
+            )
+            audio_bytes = None
+        else:
+            raise RuntimeError(
+                "Tiny Ava v2 ONNX model is unavailable for live synthesis; "
+                "load a valid model_path or pass dry_run=True for timing-only preview"
+            )
+
+        alignment = _word_timeline_to_char_alignment(timeline)
+        return {
+            "audio_bytes": audio_bytes,
+            "alignment": alignment,
+            "word_timeline": timeline,
+            "output_format": "wav",
+            "sample_rate_hz": _TINY_AVA_SAMPLE_RATE_HZ,
+            "channels": 1,
+            "credits_spent": 0,
+            "actual_credits": 0,
+            "ext": "wav",
+            "provider_id": self.manifest.id,
+            "mode": mode,
+        }
+
+
+def _is_valid_wav_file(path: Path) -> bool:
+    """Validate RIFF/WAVE header, supported PCM/IEEE-float fmt chunk, and >=1 complete frame."""
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size < 44:
+        return False
+    file_size = st.st_size
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(12)
+            if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+                return False
+            pos = 12
+            fmt_ok = False
+            frame_bytes = 0
+            data_sizes: list[int] = []
+            while pos + 8 <= file_size:
+                fh.seek(pos)
+                chunk_hdr = fh.read(8)
+                if len(chunk_hdr) < 8:
+                    return False
+                cid = chunk_hdr[:4]
+                csize = struct.unpack("<I", chunk_hdr[4:8])[0]
+                body_end = pos + 8 + csize
+                if body_end > file_size:
+                    return False
+                if cid == b"fmt ":
+                    if csize < 16 or csize > 65536:
+                        return False
+                    cbody = fh.read(csize)
+                    if len(cbody) < 16:
+                        return False
+                    fmt_tag, channels, sample_rate, _br, _ba, bits_per_sample = struct.unpack(
+                        "<HHIIHH", cbody[:16]
+                    )
+                    if channels < 1 or channels > 8 or sample_rate <= 0:
+                        return False
+                    if fmt_tag == 0xFFFE:
+                        if len(cbody) < 40:
+                            return False
+                        subfmt = cbody[24:40]
+                        if subfmt == _WAV_PCM_SUBFORMAT_GUID:
+                            fmt_tag = 1
+                        elif subfmt == _WAV_IEEE_FLOAT_SUBFORMAT_GUID:
+                            fmt_tag = 3
+                        else:
+                            return False
+                    if fmt_tag == 1:
+                        if bits_per_sample not in (8, 16, 24, 32):
+                            return False
+                    elif fmt_tag == 3:
+                        if bits_per_sample not in (32, 64):
+                            return False
+                    else:
+                        return False
+                    frame_bytes = channels * (bits_per_sample // 8)
+                    fmt_ok = frame_bytes > 0
+                elif cid == b"data":
+                    data_sizes.append(csize)
+                pos = body_end + (csize & 1)
+    except OSError:
+        return False
+
+    return (
+        fmt_ok
+        and frame_bytes > 0
+        and bool(data_sizes)
+        and all(sz >= frame_bytes and (sz % frame_bytes) == 0 for sz in data_sizes)
+    )
+
+
+def _validate_contained_path(
+    raw_path: Path | str,
+    *,
+    label: str,
+    allowed_root: Path | None = None,
+) -> Path:
+    """Reject NUL bytes, '..' traversal, and paths escaping an optional allowed root."""
+    raw_str = str(raw_path)
+    if not raw_str.strip() or "\x00" in raw_str:
+        raise ValueError(f"{label} path must be non-empty and free of NUL bytes")
+    path_obj = Path(raw_str)
+    if ".." in path_obj.parts:
+        raise ValueError(f"{label} path traversal '..' rejected: {raw_str!r}")
+    resolved = path_obj.resolve()
+    if allowed_root is not None:
+        root_resolved = Path(allowed_root).resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError(
+                f"{label} path '{resolved}' escapes allowed root '{root_resolved}'"
+            )
+    return resolved
+
 
 class HumanDeepFilterProvider:
     """Offline human microphone cleanup pipeline using DeepFilterNet3 (0 cloud credits)."""
@@ -569,8 +1279,121 @@ class HumanDeepFilterProvider:
         argv = ["deep-filter"]
         if compensate_delay:
             argv.append("-D")
-        argv.extend(["-a", atten_str, "-o", str(output_dir), str(input_wav)])
+        argv.extend(["-a", atten_str, "-o", str(output_dir), "--", str(input_wav)])
         return argv
+
+    def resolve_deepfilter_bin(self, deepfilter_bin: str | None = None) -> str:
+        """Resolve and validate the deep-filter CLI executable path."""
+        raw_bin = (
+            str(self.manifest.config.get("deepfilter_bin") or "deep-filter")
+            if deepfilter_bin is None
+            else deepfilter_bin
+        )
+        if not isinstance(raw_bin, str) or not raw_bin.strip() or "\x00" in raw_bin:
+            raise ValueError("deepfilter_bin must be a non-empty executable name or path")
+        cleaned = raw_bin.strip()
+        bin_candidate = Path(cleaned)
+        if bin_candidate.is_file() and os.access(bin_candidate, os.X_OK):
+            return str(bin_candidate.resolve())
+        found = shutil.which(cleaned)
+        if not found:
+            raise FileNotFoundError(
+                f"DeepFilterNet3 CLI executable '{cleaned}' not found on PATH"
+            )
+        return found
+
+    def denoise_wav(
+        self,
+        input_wav: Path | str,
+        output_dir: Path | str,
+        *,
+        attenuation_limit_db: float | None = None,
+        compensate_delay: bool = True,
+        deepfilter_bin: str | None = None,
+        timeout_s: float = 60.0,
+        allowed_input_root: Path | None = None,
+        allowed_output_root: Path | None = None,
+    ) -> Path:
+        """Denoise a WAV recording via shell=False DeepFilterNet3 CLI with path containment."""
+        if (
+            isinstance(timeout_s, bool)
+            or not isinstance(timeout_s, (int, float))
+            or not math.isfinite(float(timeout_s))
+            or float(timeout_s) <= 0.0
+        ):
+            raise ValueError(f"timeout_s must be a finite positive number, got {timeout_s!r}")
+
+        if deepfilter_bin is not None and (
+            not isinstance(deepfilter_bin, str)
+            or not deepfilter_bin.strip()
+            or "\x00" in deepfilter_bin
+        ):
+            raise ValueError("deepfilter_bin must be a non-empty executable name or path")
+
+        in_path = _validate_contained_path(
+            input_wav, label="input_wav", allowed_root=allowed_input_root
+        )
+        if not in_path.is_file():
+            raise FileNotFoundError(f"Input WAV file not found: {in_path}")
+        out_dir = _validate_contained_path(
+            output_dir, label="output_dir", allowed_root=allowed_output_root
+        )
+
+        resolved_bin = self.resolve_deepfilter_bin(deepfilter_bin)
+
+        out_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".df_run_", dir=str(out_dir)) as tmp_run_str:
+            run_dir = Path(tmp_run_str).resolve()
+            argv = self.build_deepfilter_cmd(
+                in_path,
+                run_dir,
+                attenuation_limit_db=attenuation_limit_db,
+                compensate_delay=compensate_delay,
+            )
+            argv[0] = resolved_bin
+
+            proc = subprocess.run(  # noqa: S603
+                argv,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=float(timeout_s),
+                shell=False,
+            )
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or "").strip()
+                raise RuntimeError(f"deep-filter exited with status {proc.returncode}: {err}")
+
+            candidates = (
+                run_dir / f"{in_path.stem}_DeepFilterNet3.wav",
+                run_dir / in_path.name,
+            )
+            produced: Path | None = None
+            for cand in candidates:
+                if cand.is_symlink():
+                    continue
+                resolved_cand = cand.resolve()
+                if (
+                    resolved_cand.is_relative_to(run_dir)
+                    and resolved_cand.is_file()
+                    and _is_valid_wav_file(resolved_cand)
+                ):
+                    produced = resolved_cand
+                    break
+
+            if produced is None:
+                raise RuntimeError(
+                    f"deep-filter succeeded but produced no valid WAV output in '{out_dir}' "
+                    f"for '{in_path.name}'"
+                )
+
+            final_dest = (out_dir / produced.name).resolve()
+            if not final_dest.is_relative_to(out_dir):
+                raise RuntimeError(
+                    f"deep-filter output path '{final_dest}' escapes output_dir '{out_dir}'"
+                )
+            os.replace(produced, final_dest)
+            return final_dest
 
     def healthcheck(self) -> dict[str, Any]:
         return {
@@ -580,119 +1403,6 @@ class HumanDeepFilterProvider:
             "license": self.manifest.config.get("license", "MIT/Apache-2.0"),
             "commercial_safe": True,
         }
-
-    def estimate_credits(self, text: str, model_id: str, promo_mult: float = 1.0) -> int:
-        _ = (text, model_id, promo_mult)
-        return 0
-
-
-class Ava82mFallbackProvider:
-    """Offline Day-31 Persian neural TTS fallback (0 cloud credits, subprocess isolated)."""
-
-    def __init__(self) -> None:
-        self._loaded: bool = False
-        self.manifest = PluginManifest(
-            id="ava_82m",
-            kind=PluginKind.VOICE,
-            name="Ava 82M Persian Offline Fallback",
-            version="1.0.0",
-            enabled=True,
-            priority=40,
-            ram_budget_mb=1500,
-            requires_network=False,
-            requires_subprocess=True,
-            capabilities=["fa", "local_tts", "day31_fallback", "zero_credit"],
-            config={
-                "role": "day31_persian_fallback",
-                "license": "Apache-2.0",
-                "commercial_safe": True,
-                "isolated_venv": True,
-                "ava_tts_version": "0.2.0",
-            },
-            description="Offline Day-31 Persian TTS fallback running in isolated subprocess.",
-        )
-
-    def build_isolated_subprocess_cmd(
-        self,
-        venv_python: Path,
-        text: str,
-        output_wav: Path,
-        *,
-        speaker: str = "default",
-    ) -> list[str]:
-        """Build shell=False argv targeting an isolated Ava 82M virtual environment."""
-        if not isinstance(text, str) or not text.strip():
-            raise ValueError("text must be a non-empty string")
-        if not isinstance(speaker, str) or not speaker.strip():
-            raise ValueError("speaker must be a non-empty string")
-        return [
-            str(venv_python),
-            "-m",
-            "persiancraft.workers.ava82m_tts",
-            "--text",
-            text.strip(),
-            "--speaker",
-            speaker.strip(),
-            "--output",
-            str(output_wav),
-        ]
-
-    def build_isolated_env(self) -> dict[str, str]:
-        """Return memory-safe single-thread environment overrides for isolated worker runs."""
-        return {
-            "PERSIANCRAFT_ONNX_DISABLE_MEM_ARENA": "1",
-            "OMP_NUM_THREADS": "1",
-            "OPENBLAS_NUM_THREADS": "1",
-            "MKL_NUM_THREADS": "1",
-        }
-
-    def evict(self) -> dict[str, Any]:
-        was_loaded = self._loaded
-        self._loaded = False
-        _trim_process_memory()
-        return {
-            "evicted": True,
-            "was_loaded": was_loaded,
-            "freed_budget_mb": self.manifest.ram_budget_mb if was_loaded else 0,
-            "provider_id": self.manifest.id,
-        }
-
-    def healthcheck(self) -> dict[str, Any]:
-        return {
-            "ok": True,
-            "loaded": self._loaded,
-            "ram_budget_mb": self.manifest.ram_budget_mb,
-            "credit_cost": 0,
-            "license": self.manifest.config.get("license", "Apache-2.0"),
-            "commercial_safe": True,
-        }
-
-    def estimate_credits(self, text: str, model_id: str, promo_mult: float = 1.0) -> int:
-        _ = (text, model_id, promo_mult)
-        return 0
-
-
-class Kokoro82mEnglishProvider:
-    """Offline English Multi-Language Audio (MLA) neural TTS provider (0 cloud credits)."""
-
-    def __init__(self) -> None:
-        self.manifest = PluginManifest(
-            id="kokoro_82m",
-            kind=PluginKind.VOICE,
-            name="Kokoro 82M English MLA",
-            version="1.0.0",
-            enabled=True,
-            priority=60,
-            ram_budget_mb=420,
-            requires_network=False,
-            requires_subprocess=False,
-            capabilities=["en", "local_tts", "mla", "zero_credit"],
-            config={"default_voice": "af_heart", "license": "Apache-2.0", "commercial_safe": True},
-            description="Local English neural TTS provider for EN MLA track generation.",
-        )
-
-    def healthcheck(self) -> dict[str, Any]:
-        return {"ok": True, "ram_budget_mb": self.manifest.ram_budget_mb, "credit_cost": 0}
 
     def estimate_credits(self, text: str, model_id: str, promo_mult: float = 1.0) -> int:
         _ = (text, model_id, promo_mult)

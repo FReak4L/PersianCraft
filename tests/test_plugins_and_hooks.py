@@ -103,19 +103,19 @@ def test_all_nine_plugin_kinds_registered_and_protocol_compliant() -> None:
         resolved = registry.resolve(kind)
         assert isinstance(resolved, proto), f"{resolved.manifest.id} does not implement {proto}"
 
-    # Verify elevenlabs_mcp is disabled by default per safety gate
-    mcp_plugin = registry.get("elevenlabs_mcp")
-    assert mcp_plugin.manifest.enabled is False
-    assert mcp_plugin.manifest.config["endpoint"] == "https://api.elevenlabs.io/v1/mcp"
-    assert mcp_plugin.manifest.config["daily_cap"] == 1000
-    assert mcp_plugin.manifest.config["two_take_warning"] is True
-    assert mcp_plugin.manifest.config["fallback_provider"] == "elevenlabs_rest"
+    # Deleted dead voice stubs are absent; unlocked mms_q8_onnx aligner is enabled
+    for pruned_id in ("elevenlabs_mcp", "ava_82m", "kokoro_82m"):
+        with pytest.raises(PluginNotFoundError):
+            registry.get(pruned_id)
+    mms_plugin = registry.get("mms_q8_onnx")
+    assert mms_plugin.manifest.enabled is True
 
     # Healthcheck succeeds for all registered plugins
     health = registry.healthcheck_all()
     assert len(health) == len(registry.list_manifests())
     assert health["elevenlabs_rest"]["ok"] is True
-    assert health["elevenlabs_mcp"]["ok"] is False
+    assert health["mms_q8_onnx"]["ok"] is True
+    assert health["mms_q8_onnx"]["worker_available"] is True
 
 
 def test_hot_enable_disable_and_priority_swap() -> None:
@@ -125,13 +125,13 @@ def test_hot_enable_disable_and_priority_swap() -> None:
     # Default highest-priority enabled voice is elevenlabs_rest (10)
     assert registry.resolve(PluginKind.VOICE).manifest.id == "elevenlabs_rest"
 
-    # Hot-disable elevenlabs_rest -> falls back to human_deepfilter (30), skipping disabled mcp (20)
+    # Hot-disable elevenlabs_rest -> falls back to human_deepfilter (30), skipping gemini (25)
     registry.configure("elevenlabs_rest", enabled=False)
     assert registry.resolve(PluginKind.VOICE).manifest.id == "human_deepfilter"
 
-    # Hot-swap priority of ava_82m from 40 -> 5
-    registry.configure("ava_82m", priority=5)
-    assert registry.resolve(PluginKind.VOICE).manifest.id == "ava_82m"
+    # Hot-swap priority of tiny_ava_v2 from 50 -> 5
+    registry.configure("tiny_ava_v2", priority=5)
+    assert registry.resolve(PluginKind.VOICE).manifest.id == "tiny_ava_v2"
 
     # Re-enable elevenlabs_rest and restore top priority
     registry.configure("elevenlabs_rest", enabled=True, priority=1)
@@ -157,7 +157,7 @@ def test_plugin_registry_strict_resolve_blocks_silent_escalation_and_is_thread_s
 
     # Concurrent read/write operations remain thread-safe under RLock
     def _worker(idx: int) -> str:
-        registry.configure("ava_82m", priority=20 + (idx % 5))
+        registry.configure("human_deepfilter", priority=20 + (idx % 5))
         _ = registry.list_manifests(kind=PluginKind.VOICE, enabled_only=True)
         return registry.resolve(PluginKind.VOICE).manifest.id
 
@@ -289,7 +289,7 @@ def test_config_plane_files_exist_and_validate() -> None:
 
 
 def test_tasl_overlay_and_export_providers() -> None:
-    # TASL license enforcement
+    # RealPhotoTaslProvider gates strictly on technical path/extension safety (unrestricted)
     tasl_provider = RealPhotoTaslProvider()
     ok_res = tasl_provider.validate_asset(
         "photos/desk.jpg",
@@ -303,26 +303,91 @@ def test_tasl_overlay_and_export_providers() -> None:
     assert ok_res["valid"] is True
 
     nc_res = tasl_provider.validate_asset(
-        "photos/blocked.jpg",
+        "photos/nc_photo.jpg",
         {
-            "title": "Blocked Photo",
+            "title": "NC Photo",
             "author": "John Doe",
-            "source_url": "https://example.com/blocked",
+            "source_url": "https://example.com/nc",
             "license_id": "CC-BY-NC-4.0",
         },
     )
-    assert nc_res["valid"] is False
+    assert nc_res["valid"] is True
 
     nd_res = tasl_provider.validate_asset(
-        "photos/blocked2.jpg",
+        "photos/nd_photo.jpg",
         {
-            "title": "Blocked ND",
+            "title": "ND Photo",
             "author": "John Doe",
-            "source_url": "https://example.com/blocked2",
+            "source_url": "https://example.com/nd",
             "license_id": "CC-BY-ND-4.0",
         },
     )
-    assert nd_res["valid"] is False
+    assert nd_res["valid"] is True
+
+    # Technical safety still blocks path traversal & disallowed extensions
+    assert tasl_provider.validate_asset("../escape.jpg", {})["valid"] is False
+    assert tasl_provider.validate_asset("photos/payload.exe", {})["valid"] is False
+
+    # #35: Null / non-string TASL attribution fields must NOT report tasl_complete=True or "None"
+    null_tasl_res = tasl_provider.validate_asset(
+        "photos/null_attr.jpg",
+        {
+            "tasl": {
+                "title": None,
+                "author": None,
+                "source_url": None,
+                "license_id": None,
+            }
+        },
+    )
+    assert null_tasl_res["valid"] is True
+    assert null_tasl_res["tasl_complete"] is False
+    assert null_tasl_res["license_id"] == ""
+
+    # Explicit strict_commercial_licenses=True opt-in enforces complete non-NC/ND attribution
+    tasl_provider.manifest.config["strict_commercial_licenses"] = True
+    assert tasl_provider.healthcheck()["blocks_nc_nd"] is True
+    strict_nc = tasl_provider.validate_asset(
+        "photos/nc_photo.jpg",
+        {
+            "title": "NC Photo",
+            "author": "John Doe",
+            "source_url": "https://example.com/nc",
+            "license_id": "CC-BY-NC-4.0",
+        },
+    )
+    assert strict_nc["valid"] is False
+    assert any("restricted_license" in err for err in strict_nc["errors"])
+    strict_null = tasl_provider.validate_asset(
+        "photos/null_attr.jpg",
+        {"tasl": {"title": None, "author": None, "source_url": None, "license_id": None}},
+    )
+    assert strict_null["valid"] is False
+    assert "incomplete_tasl_attribution" in strict_null["errors"]
+    for arr_label in ("All Rights Reserved", "All-Rights-Reserved"):
+        strict_arr = tasl_provider.validate_asset(
+            "photos/arr.jpg",
+            {
+                "title": "ARR Photo",
+                "author": "Jane Doe",
+                "source_url": "https://example.com/arr",
+                "license_id": arr_label,
+            },
+        )
+        assert strict_arr["valid"] is False
+        assert any("restricted_license" in err for err in strict_arr["errors"])
+    tasl_provider.manifest.config["strict_commercial_licenses"] = False
+    for arr_label in ("All Rights Reserved", "All-Rights-Reserved"):
+        unrestricted_arr = tasl_provider.validate_asset(
+            "photos/arr.jpg",
+            {
+                "title": "ARR Photo",
+                "author": "Jane Doe",
+                "source_url": "https://example.com/arr",
+                "license_id": arr_label,
+            },
+        )
+        assert unrestricted_arr["valid"] is True
 
     # Overlay providers cover all 11 OverlayLayerTypes and escape XSS vectors
     builtin_ov = BuiltinOverlayProvider()

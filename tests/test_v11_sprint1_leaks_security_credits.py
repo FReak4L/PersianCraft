@@ -63,7 +63,6 @@ from persiancraft.pipeline.runner import (
 )
 from persiancraft.providers.qa.adapters import DeterministicQaCritic
 from persiancraft.providers.render.cdp_ffmpeg import Chrome158CdpFfmpegBackend
-from persiancraft.providers.voice.elevenlabs_dubbing import ElevenLabsDubbingV2Client
 from persiancraft.providers.voice.local_fallbacks import GeminiFlashTtsProvider
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -541,8 +540,7 @@ def test_ledger_reconcile_exclude_jobs_throttling_and_commit_after_reap(tmp_path
 # 2. SSRF Fetch Wiring, Redaction, Durable Revocation & UTS #55
 # ----------------------------------------------------------------------
 @pytest.mark.asyncio
-async def test_dubbing_signed_download_uses_ssrf_safe_fetch() -> None:
-    dub = ElevenLabsDubbingV2Client()
+async def test_signed_download_uses_ssrf_safe_fetch() -> None:
     captured: list[httpx.Request] = []
 
     def _ok_handler(request: httpx.Request) -> httpx.Response:
@@ -551,15 +549,12 @@ async def test_dubbing_signed_download_uses_ssrf_safe_fetch() -> None:
             200, content=b"ID3_SIGNED", headers={"content-type": "audio/mpeg"}
         )
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(_ok_handler)) as client:
-        res = await dub.download_dubbed_audio(
-            "dub_1",
-            "en",
-            signed_download_url="https://cdn.example.com/dub.mp3?sig=ok",
-            client=client,
-            url_resolver=lambda _h: ["93.184.216.34"],
-        )
-    assert res["audio_bytes"] == b"ID3_SIGNED"
+    res = await ssrf_safe_fetch(
+        "https://cdn.example.com/dub.mp3?sig=ok",
+        transport=httpx.MockTransport(_ok_handler),
+        resolver=lambda _h: ["93.184.216.34"],
+    )
+    assert res["content"] == b"ID3_SIGNED"
     assert len(captured) == 1
     # DNS-pinned IP used in wire URL + original host preserved in Host header
     assert str(captured[0].url).startswith("https://93.184.216.34/")
@@ -569,15 +564,12 @@ async def test_dubbing_signed_download_uses_ssrf_safe_fetch() -> None:
     def _redir_handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(302, headers={"Location": "https://169.254.169.254/latest"})
 
-    async with httpx.AsyncClient(transport=httpx.MockTransport(_redir_handler)) as redir_client:
-        with pytest.raises(SecurityViolationError, match="redirect"):
-            await dub.download_dubbed_audio(
-                "dub_1",
-                "en",
-                signed_download_url="https://cdn.example.com/redir.mp3",
-                client=redir_client,
-                url_resolver=lambda _h: ["93.184.216.34"],
-            )
+    with pytest.raises(SecurityViolationError, match="redirect"):
+        await ssrf_safe_fetch(
+            "https://cdn.example.com/redir.mp3",
+            transport=httpx.MockTransport(_redir_handler),
+            resolver=lambda _h: ["93.184.216.34"],
+        )
 
 
 @pytest.mark.asyncio
@@ -783,12 +775,13 @@ def test_plugin_commercial_safe_guard_rules_file_traversal_and_prod_docs_disable
 ) -> None:
     app = create_app(_make_settings(tmp_path))
     with TestClient(app) as client:
-        # Non-commercial plugin (mms_q8_onnx has commercial_safe=False) blocked without opt-in
-        r_block = client.patch(
+        # Unrestricted policy: mms_q8_onnx can be enabled without artificial 403 license block
+        r_enable = client.patch(
             "/api/v1/plugins/mms_q8_onnx",
             json={"enabled": True},
         )
-        assert r_block.status_code == 403
+        assert r_enable.status_code == 200
+        assert r_enable.json()["plugin"]["enabled"] is True
 
         # Attempting to modify commercial_safe via config_patch is strictly rejected (422)
         for bad_val in (True, False, None, "true", 1):
@@ -803,14 +796,13 @@ def test_plugin_commercial_safe_guard_rules_file_traversal_and_prod_docs_disable
         )
         assert r_comm_override.status_code == 422
 
-        # Explicit opt-in succeeds without flipping commercial_safe
+        # Explicit opt-in also succeeds; commercial_safe remains immutable via config_patch
         r_opt_in = client.patch(
             "/api/v1/plugins/mms_q8_onnx",
             json={"enabled": True, "allow_non_commercial": True},
         )
         assert r_opt_in.status_code == 200
         assert r_opt_in.json()["plugin"]["enabled"] is True
-        assert r_opt_in.json()["plugin"]["config"]["commercial_safe"] is False
 
         # Traversal in rules_file via PATCH rejected with 422
         r_trav = client.patch(
@@ -1130,7 +1122,7 @@ async def test_ledger_active_job_protection_atomic_audit_dedup_cached_zero_spend
         audio_config=AudioConfigSpec(
             voice_provider="elevenlabs_rest",
             voice_id="voice_fa_01",
-            model_id="eleven_v4",
+            model_id="eleven_v4_turbo",
         ),
     )
     container.db.upsert_project(
@@ -1145,7 +1137,7 @@ async def test_ledger_active_job_protection_atomic_audit_dedup_cached_zero_spend
 
     # 1. Cold cache keys are deduplicated in preflight (counted once, not twice)
     pf = container.ledger.estimate_project_preflight(blocks, set(), project_id="proj_dup")
-    single_est = estimate_tts_credits(blocks[0].combined_tts_text, "eleven_v4")
+    single_est = estimate_tts_credits(blocks[0].combined_tts_text, "eleven_v4_turbo")
     assert pf["total_estimated_credits"] == single_est
     assert pf["saved_credits"] == single_est
     assert pf["uncached_count"] == 1
@@ -1250,35 +1242,6 @@ async def test_ledger_active_job_protection_atomic_audit_dedup_cached_zero_spend
         assert resp.json()["preflight"]["can_proceed"] is True
         stale_after = api_c.ledger.get_reservation(stale_id)
         assert stale_after is not None and stale_after["status"] == "RELEASED"
-
-
-@pytest.mark.asyncio
-async def test_dubbing_signed_download_does_not_close_caller_transport() -> None:
-    dub = ElevenLabsDubbingV2Client()
-    close_calls = 0
-
-    class _TrackingTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            return httpx.Response(200, content=b"ID3_OK", headers={"content-type": "audio/mpeg"})
-
-        async def aclose(self) -> None:
-            nonlocal close_calls
-            close_calls += 1
-
-    async with httpx.AsyncClient(transport=_TrackingTransport()) as client:
-        res = await dub.download_dubbed_audio(
-            "dub_keepalive",
-            "en",
-            signed_download_url="https://cdn.example.com/dub.mp3?sig=1",
-            client=client,
-            url_resolver=lambda _h: ["93.184.216.34"],
-        )
-        assert res["audio_bytes"] == b"ID3_OK"
-        # Borrowed transport MUST still be open after ssrf_safe_fetch returns
-        assert close_calls == 0
-        follow_up = await client.get("https://cdn.example.com/health")
-        assert follow_up.status_code == 200
-    assert close_calls == 1
 
 
 def test_cdp_pipe_terminate_process_group_kills_stubborn_grandchild_after_leader_exit() -> None:

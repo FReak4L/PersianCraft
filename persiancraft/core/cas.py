@@ -8,10 +8,11 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -24,53 +25,91 @@ from persiancraft.core.persian import normalize_persian
 _SAFE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]{8,128}$")
 _SAFE_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
 _PCM_FORMAT_RE = re.compile(r"^pcm_(\d{4,6})$", re.IGNORECASE)
+_SSML_BREAK_RE = re.compile(r"(?i)<break\b[^<>]*/?>")
+_INLINE_AUDIO_TAG_RE = re.compile(r"\[[^\[\]\n]{1,80}\]")
 _AUTO_FLAC_EXTS: frozenset[str] = frozenset({"wav", "pcm", "flac"})
 _IGNORED_VOICE_SETTINGS: frozenset[str] = frozenset({"dialogue_mode"})
+_FILTER_PRESET_EFFECT_IDS: frozenset[str] = frozenset(
+    {"phone", "old_radio", "walkie_talkie", "pa_system", "laptop_mic"}
+)
+_STEREO_AUDIO_EFFECT_IDS: frozenset[str] = frozenset({"hall", "cafe", "pan"})
 _STALE_TMP_MAX_AGE_SECONDS: float = 3600.0
 _V3_STABILITY_MAP_VERSION: int = 2
+_PCM_SUBFORMAT_GUID: bytes = (
+    b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
+)
+_FLAC_LOSSLESS_PCM_BITS: frozenset[int] = frozenset({8, 16, 24})
 
 
-_WAVE_SUBTYPE_PCM_GUID: bytes = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
-_FLAC_SUPPORTED_PCM_BITS: frozenset[int] = frozenset({8, 16, 24})
+def _is_valid_mpeg_frame_sync(data: bytes) -> bool:
+    """Return True iff data begins with a valid MPEG audio frame header (MP1/MP2/MP3)."""
+    return (
+        len(data) >= 4
+        and data[0] == 0xFF
+        and (data[1] & 0xE0) == 0xE0
+        and (data[1] & 0x18) != 0x08
+        and (data[1] & 0x06) != 0x00
+        and (data[2] & 0xF0) != 0xF0
+        and (data[2] & 0x0C) != 0x0C
+    )
 
 
 def _is_riff_wave(data: bytes) -> bool:
     return len(data) >= 44 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
 
 
-def _is_integer_pcm_wav(raw: bytes) -> bool:
-    """Return True iff `raw` is a RIFF/WAVE stream with 8/16/24-bit integer PCM."""
-    if not _is_riff_wave(raw):
+def _is_integer_pcm_wav(data: bytes) -> bool:
+    """Return True iff data is RIFF/WAVE with >=1 complete 8/16/24-bit integer PCM frame."""
+    if not _is_riff_wave(data):
         return False
-    offset = 12
-    total = len(raw)
-    while offset + 8 <= total:
-        cid = raw[offset : offset + 4]
-        csize = int.from_bytes(raw[offset + 4 : offset + 8], "little")
-        body_start = offset + 8
-        body_end = body_start + csize
-        if body_end > total:
+    pos = 12
+    fmt_ok = False
+    frame_bytes = 0
+    data_sizes: list[int] = []
+    total_len = len(data)
+    while pos + 8 <= total_len:
+        cid = data[pos : pos + 4]
+        csize = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
+        body_end = pos + 8 + csize
+        if body_end > total_len:
             return False
+        cbody = data[pos + 8 : body_end]
         if cid == b"fmt ":
-            if csize < 16:
+            if len(cbody) < 16:
                 return False
-            cbody = raw[body_start:body_end]
-            fmt_tag = int.from_bytes(cbody[0:2], "little")
-            bits_per_sample = int.from_bytes(cbody[14:16], "little")
-            if bits_per_sample not in _FLAC_SUPPORTED_PCM_BITS:
+            fmt_tag, channels, sample_rate, _br, _ba, bits_per_sample = struct.unpack(
+                "<HHIIHH", cbody[:16]
+            )
+            if channels < 1 or sample_rate <= 0:
                 return False
             if fmt_tag == 1:
-                return True
-            if fmt_tag == 0xFFFE:
-                if len(cbody) < 40 or cbody[24:40] != _WAVE_SUBTYPE_PCM_GUID:
+                if bits_per_sample not in _FLAC_LOSSLESS_PCM_BITS:
                     return False
-                valid_bits = int.from_bytes(cbody[18:20], "little")
-                return valid_bits == 0 or (
-                    valid_bits <= bits_per_sample and valid_bits in _FLAC_SUPPORTED_PCM_BITS
-                )
-            return False
-        offset = body_end + (csize & 1)
-    return False
+                frame_bytes = channels * (bits_per_sample // 8)
+                fmt_ok = frame_bytes > 0
+            elif fmt_tag == 0xFFFE:
+                if len(cbody) < 40 or cbody[24:40] != _PCM_SUBFORMAT_GUID:
+                    return False
+                valid_bits = struct.unpack("<H", cbody[18:20])[0]
+                if bits_per_sample not in _FLAC_LOSSLESS_PCM_BITS:
+                    return False
+                if valid_bits != 0 and (
+                    valid_bits > bits_per_sample or valid_bits not in _FLAC_LOSSLESS_PCM_BITS
+                ):
+                    return False
+                frame_bytes = channels * (bits_per_sample // 8)
+                fmt_ok = frame_bytes > 0
+            else:
+                return False
+        elif cid == b"data":
+            data_sizes.append(csize)
+        pos = body_end + (csize & 1)
+    return (
+        fmt_ok
+        and frame_bytes > 0
+        and bool(data_sizes)
+        and all(sz >= frame_bytes and (sz % frame_bytes) == 0 for sz in data_sizes)
+    )
 
 
 def encode_audio_to_flac_bytes(
@@ -80,7 +119,7 @@ def encode_audio_to_flac_bytes(
     channels: int = 1,
     ffmpeg_bin: str | None = None,
 ) -> tuple[bytes, str] | None:
-    """Losslessly compress integer PCM RIFF/WAVE or s16le pcm_* payloads into RFC 9639 FLAC."""
+    """Losslessly compress genuine 8/16/24-bit PCM RIFF/WAVE or s16le pcm_* into RFC 9639 FLAC."""
     if not isinstance(audio_bytes, (bytes, bytearray)) or not audio_bytes:
         return None
     if isinstance(channels, bool) or not isinstance(channels, int) or not (1 <= channels <= 8):
@@ -92,18 +131,12 @@ def encode_audio_to_flac_bytes(
         raw.startswith(b"fLaC")
         or raw.startswith(b"ID3")
         or raw.startswith(b"OggS")
-        or (
-            pcm_match is None
-            and len(raw) >= 2
-            and raw[0] == 0xFF
-            and (raw[1] & 0xE0) == 0xE0
-        )
+        or _is_valid_mpeg_frame_sync(raw)
     ):
         return None
 
-    is_wav = _is_riff_wave(raw)
     input_args: list[str]
-    if is_wav:
+    if _is_riff_wave(raw):
         if not _is_integer_pcm_wav(raw):
             return None
         input_args = ["-f", "wav", "-i", "pipe:0"]
@@ -185,13 +218,255 @@ def clamp_v3_stability(value: float) -> float:
 _clamp_v3_stability = clamp_v3_stability
 
 
+def model_supports_audio_tags(model_id: str) -> bool:
+    """Return True when the TTS model accepts inline [audio tags] (eleven_v3*, eleven_v4*)."""
+    lower = (model_id or "").strip().lower()
+    return lower == "hybrid_v4" or lower.startswith(("eleven_v3", "eleven_v4"))
+
+
+def sanitize_tts_text_for_model(text: str, *, supports_audio_tags: bool) -> str:
+    """Sanitize inline [audio tags] and stray SSML <break/> tags according to model tier."""
+    if not text:
+        return ""
+    if not supports_audio_tags:
+        cleaned = _INLINE_AUDIO_TAG_RE.sub("", text)
+    else:
+        cleaned = _SSML_BREAK_RE.sub(" — ", text)
+        seen = 0
+
+        def _cap_tag(match: re.Match[str]) -> str:
+            nonlocal seen
+            seen += 1
+            return match.group(0) if seen <= 2 else ""
+
+        cleaned = _INLINE_AUDIO_TAG_RE.sub(_cap_tag, cleaned)
+
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = re.sub(r" +([،؛.!؟:])", r"\1", cleaned)
+    return cleaned.strip(" \t")
+
+
+def resolve_billable_tts_text(
+    text: str,
+    model_id: str,
+    *,
+    voice_provider: str = "elevenlabs_rest",
+    text_normalizer: Callable[[str, str], str] | None = None,
+    sanitize_for_rest: bool | None = None,
+) -> str:
+    """Resolve the exact text spoken and billed by the selected synthesizer for CAS & preflight."""
+    if text_normalizer is not None:
+        return str(text_normalizer(text, model_id))
+    apply_rest = (
+        sanitize_for_rest
+        if sanitize_for_rest is not None
+        else ((voice_provider or "").strip().lower() == "elevenlabs_rest")
+    )
+    if apply_rest:
+        return sanitize_tts_text_for_model(
+            text,
+            supports_audio_tags=model_supports_audio_tags(model_id),
+        )
+    return text
+
+
+def prepare_billable_audio_blocks(
+    blocks: list[AudioBlockSpec],
+    *,
+    voice_provider: str = "elevenlabs_rest",
+    text_normalizer: Callable[[str, str], str] | None = None,
+    sanitize_for_rest: bool | None = None,
+) -> list[AudioBlockSpec]:
+    """Return copies of blocks with `combined_tts_text` normalized for credit estimation."""
+    return [
+        b.model_copy(
+            update={
+                "combined_tts_text": resolve_billable_tts_text(
+                    b.combined_tts_text,
+                    b.model_id,
+                    voice_provider=voice_provider,
+                    text_normalizer=text_normalizer,
+                    sanitize_for_rest=sanitize_for_rest,
+                )
+            }
+        )
+        for b in blocks
+    ]
+
+
+def resolve_hybrid_block_model_id(
+    configured_model_id: str,
+    *,
+    is_hook_block: bool,
+    hybrid_hook_body: bool = True,
+) -> str:
+    """Route Hook Block 0 to eleven_v4 and Body Blocks to eleven_v4_turbo in hybrid mode."""
+    raw = (configured_model_id or "").strip()
+    lower = raw.lower()
+    if lower in {"eleven_v4_hybrid", "hybrid_v4"}:
+        return "eleven_v4" if is_hook_block else "eleven_v4_turbo"
+    if lower == "eleven_v4" and hybrid_hook_body:
+        return "eleven_v4" if is_hook_block else "eleven_v4_turbo"
+    return raw
+
+
+def _derive_default_effects_spec(
+    environment_id: str | None,
+    stereo_pan: float,
+) -> dict[str, Any] | None:
+    """Derive canonical 0-credit ElevenLabs EffectsSpec from AudioConfigSpec fields."""
+    env = (environment_id or "").strip()
+    pan = float(stereo_pan)
+    if env:
+        spec: dict[str, Any]
+        if env == "pan":
+            spec = {"pan": pan}
+        elif env in _FILTER_PRESET_EFFECT_IDS:
+            spec = {"filter_preset_id": env}
+        else:
+            spec = {"environment_id": env, "send_level": 0.7}
+        if abs(pan) > 1e-6 and "pan" not in spec:
+            spec["pan"] = pan
+        return spec
+    if abs(pan) > 1e-6:
+        return {"pan": pan}
+    return None
+
+
+def _effects_spec_requires_stereo(effects_spec: dict[str, Any] | None) -> bool:
+    """Return True if an audio_effects (EffectsSpec) payload requires stereo output."""
+    if not effects_spec or not isinstance(effects_spec, dict):
+        return False
+    env_id = effects_spec.get("environment_id")
+    if isinstance(env_id, str) and env_id.strip():
+        raw_send = effects_spec.get("send_level", 1.0)
+        try:
+            send_val = float(raw_send)
+        except (TypeError, ValueError):
+            send_val = 1.0
+        if send_val > 0.0:
+            return True
+    pan_val = effects_spec.get("pan")
+    if (
+        isinstance(pan_val, (int, float))
+        and not isinstance(pan_val, bool)
+        and abs(float(pan_val)) > 1e-6
+    ):
+        return True
+    effect_id = effects_spec.get("effect_id")
+    if isinstance(effect_id, str) and effect_id.strip() in _STEREO_AUDIO_EFFECT_IDS:
+        return True
+    nested = effects_spec.get("effects")
+    if isinstance(nested, list):
+        for item in nested:
+            if isinstance(item, str) and item.strip() in _STEREO_AUDIO_EFFECT_IDS:
+                return True
+            if isinstance(item, dict) and _effects_spec_requires_stereo(item):
+                return True
+    return False
+
+
+def _canonicalize_effects_spec(effects_spec: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Normalize an EffectsSpec dict for deterministic CAS hashing matching wire values."""
+    if not effects_spec or not isinstance(effects_spec, dict):
+        return None
+    normalized: dict[str, Any] = {}
+    for k, v in effects_spec.items():
+        if v is None:
+            continue
+        key = str(k).strip()
+        if not key:
+            continue
+        if isinstance(v, str):
+            cleaned = v.strip()
+            if cleaned:
+                normalized[key] = cleaned
+        elif isinstance(v, float) and not isinstance(v, bool):
+            normalized[key] = 0.0 if v == 0.0 else float(v)
+        elif isinstance(v, dict):
+            sub = _canonicalize_effects_spec(v)
+            if sub:
+                normalized[key] = sub
+        elif isinstance(v, list):
+            cleaned_list: list[Any] = []
+            for item in v:
+                if isinstance(item, dict):
+                    sub_item = _canonicalize_effects_spec(item)
+                    if sub_item:
+                        cleaned_list.append(sub_item)
+                elif isinstance(item, float) and not isinstance(item, bool):
+                    cleaned_list.append(0.0 if item == 0.0 else float(item))
+                elif isinstance(item, str):
+                    s_item = item.strip()
+                    if s_item:
+                        cleaned_list.append(s_item)
+                elif item is not None:
+                    cleaned_list.append(item)
+            if cleaned_list:
+                normalized[key] = cleaned_list
+        else:
+            normalized[key] = v
+    return normalized or None
+
+
+def _canonicalize_local_audio_identity(
+    local_audio_identity: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Normalize local recording/DSP identity metadata for deterministic CAS hashing."""
+    if not local_audio_identity or not isinstance(local_audio_identity, dict):
+        return None
+    normalized: dict[str, Any] = {}
+    for k, v in local_audio_identity.items():
+        if v is None:
+            continue
+        key = str(k).strip()
+        if not key:
+            continue
+        if isinstance(v, str):
+            cleaned = v.strip()
+            if cleaned:
+                normalized[key] = cleaned
+        elif isinstance(v, float) and not isinstance(v, bool):
+            normalized[key] = 0.0 if v == 0.0 else float(v)
+        elif isinstance(v, dict):
+            sub = _canonicalize_local_audio_identity(v)
+            if sub:
+                normalized[key] = sub
+        else:
+            normalized[key] = v
+    return normalized or None
+
+
+def select_tts_wire_output_format(
+    stereo_pan: float,
+    environment_id: str | None,
+    *,
+    effects_spec: dict[str, Any] | None = None,
+    prefer_mp3_stereo: bool = False,
+    explicit_output_format: str | None = None,
+) -> str:
+    """Resolve the actual wire output_format sent to TTS (stereo forces opus/mp3, never pcm_*)."""
+    has_pan = not isinstance(stereo_pan, bool) and abs(float(stereo_pan)) > 1e-6
+    needs_stereo = (
+        has_pan
+        or bool((environment_id or "").strip())
+        or _effects_spec_requires_stereo(effects_spec)
+    )
+    if needs_stereo:
+        return "mp3_44100_192" if prefer_mp3_stereo else "opus_48000_128"
+    if isinstance(explicit_output_format, str) and explicit_output_format.strip():
+        return explicit_output_format.strip()
+    return "pcm_24000"
+
+
 def _canonicalize_voice_settings(
     voice_settings: dict[str, Any],
     model_id: str,
 ) -> dict[str, Any]:
     normalized: dict[str, Any] = {}
-    is_v3 = model_id.startswith("eleven_v3")
-    is_v4 = model_id.startswith("eleven_v4")
+    model_lower = (model_id or "").strip().lower()
+    is_v3 = model_lower.startswith("eleven_v3")
+    is_v4 = model_lower.startswith("eleven_v4") or model_lower == "hybrid_v4"
     for k, v in voice_settings.items():
         if k in _IGNORED_VOICE_SETTINGS:
             continue
@@ -240,22 +515,45 @@ def compute_audio_cache_key(
     seed: int | None,
     context_hash: str = "",
     voice_provider: str = "elevenlabs_rest",
+    effects_spec: dict[str, Any] | None = None,
+    *,
+    text_normalizer: Callable[[str, str], str] | None = None,
+    sanitize_for_rest: bool | None = None,
+    local_audio_identity: dict[str, Any] | None = None,
 ) -> str:
     """Compute a deterministic canonical-JSON SHA-256 cache key for an AudioBlock."""
-    canonical_voice_settings = _canonicalize_voice_settings(voice_settings, model_id)
-    canonical_payload = {
+    cleaned_model = (model_id or "").strip()
+    cleaned_lower = cleaned_model.lower()
+    is_v4 = cleaned_lower.startswith("eleven_v4") or cleaned_lower == "hybrid_v4"
+    effective_text = resolve_billable_tts_text(
+        text_norm,
+        cleaned_model,
+        voice_provider=voice_provider,
+        text_normalizer=text_normalizer,
+        sanitize_for_rest=sanitize_for_rest,
+    )
+    canonical_voice_settings = _canonicalize_voice_settings(voice_settings, cleaned_model)
+    canonical_effects = _canonicalize_effects_spec(effects_spec)
+    canonical_local_audio = _canonicalize_local_audio_identity(local_audio_identity)
+    # ElevenLabs API strips `seed` on eleven_v4*; normalize to None to eliminate false CAS misses.
+    effective_seed = None if is_v4 else seed
+    canonical_payload: dict[str, Any] = {
         "v": 1,
         "voice_provider": voice_provider,
-        "text_norm": text_norm,
+        "text_norm": effective_text,
         "voice_id": voice_id,
-        "model_id": model_id,
+        "model_id": cleaned_model,
         "voice_settings": canonical_voice_settings,
         "pronunciation_dict_ver": pronunciation_dict_ver,
         "output_format": output_format,
         "lang": lang,
-        "seed": seed,
+        "seed": effective_seed,
         "context_hash": context_hash,
     }
+    if canonical_effects is not None:
+        canonical_payload["effects_spec"] = canonical_effects
+    if canonical_local_audio is not None:
+        canonical_payload["local_audio_identity"] = canonical_local_audio
     encoded = json.dumps(
         canonical_payload,
         sort_keys=True,
@@ -298,14 +596,20 @@ def build_semantic_audio_blocks(
     *,
     max_body_beats_per_block: int = 3,
     stitch_body_context: bool = False,
+    hybrid_hook_body: bool = True,
+    text_normalizer: Callable[[str, str], str] | None = None,
+    sanitize_for_rest: bool | None = None,
+    local_audio_identity: dict[str, Any] | None = None,
 ) -> list[AudioBlockSpec]:
     """Partition ProjectSpecV1 beats into Hook Block 0 + speaker-safe Body breath-groups.
 
     Hook beats (`is_hook=True` or beat 0) are strictly isolated into Block 0 so Hook A/B
-    edits never invalidate Body block cache keys. When `stitch_body_context=True`, Body
-    blocks after the first hash up to the last 3 preceding Body block cache keys into
-    `context_hash` so stitched prosody invalidates downstream Body blocks without ever
-    coupling Body keys to Hook Block 0.
+    edits never invalidate Body block cache keys. When `hybrid_hook_body=True` and the
+    configured model is `eleven_v4` (or `eleven_v4_hybrid`/`hybrid_v4`), Hook Block 0
+    stays on `eleven_v4` while Body blocks route to `eleven_v4_turbo` (0.5x cost).
+    When `stitch_body_context=True`, Body blocks after the first hash up to the last 3
+    preceding Body block cache keys into `context_hash` so stitched prosody invalidates
+    downstream Body blocks without ever coupling Body keys to Hook Block 0.
     """
     if max_body_beats_per_block < 1:
         raise ValueError("max_body_beats_per_block must be >= 1")
@@ -321,7 +625,21 @@ def build_semantic_audio_blocks(
             body_beats.append(beat)
 
     audio_cfg = spec.audio_config
-    output_format = str(spec.extensions.get("output_format", "flac"))
+    raw_ext_effects = spec.extensions.get("effects_spec")
+    effective_effects = (
+        dict(raw_ext_effects)
+        if isinstance(raw_ext_effects, dict)
+        else _derive_default_effects_spec(audio_cfg.environment_id, audio_cfg.stereo_pan)
+    )
+    raw_ext_format = spec.extensions.get("output_format")
+    explicit_fmt = str(raw_ext_format).strip() if raw_ext_format is not None else None
+    output_format = select_tts_wire_output_format(
+        audio_cfg.stereo_pan,
+        audio_cfg.environment_id,
+        effects_spec=effective_effects,
+        prefer_mp3_stereo=bool(spec.extensions.get("prefer_mp3_stereo")),
+        explicit_output_format=explicit_fmt or None,
+    )
     voice_settings = {
         "stability": audio_cfg.stability,
         "similarity_boost": audio_cfg.similarity_boost,
@@ -340,10 +658,15 @@ def build_semantic_audio_blocks(
         first = beats_in_block[0]
         voice_id = first.voice_id_override or audio_cfg.voice_id
         combined_text = _normalize_block_text(beats_in_block)
+        block_model_id = resolve_hybrid_block_model_id(
+            audio_cfg.model_id,
+            is_hook_block=is_hook_block,
+            hybrid_hook_body=hybrid_hook_body,
+        )
         cache_key = compute_audio_cache_key(
             text_norm=combined_text,
             voice_id=voice_id,
-            model_id=audio_cfg.model_id,
+            model_id=block_model_id,
             voice_settings=voice_settings,
             pronunciation_dict_ver=audio_cfg.pronunciation_dict_version,
             output_format=output_format,
@@ -351,6 +674,10 @@ def build_semantic_audio_blocks(
             seed=audio_cfg.seed,
             context_hash=context_hash,
             voice_provider=audio_cfg.voice_provider,
+            effects_spec=effective_effects,
+            text_normalizer=text_normalizer,
+            sanitize_for_rest=sanitize_for_rest,
+            local_audio_identity=local_audio_identity,
         )
         return AudioBlockSpec(
             block_index=block_index,
@@ -359,7 +686,7 @@ def build_semantic_audio_blocks(
             combined_tts_text=combined_text,
             speaker_id=first.speaker_id,
             voice_id=voice_id,
-            model_id=audio_cfg.model_id,
+            model_id=block_model_id,
             cache_key=cache_key,
         )
 
@@ -400,6 +727,324 @@ def build_semantic_audio_blocks(
             next_index += 1
 
     return blocks
+
+
+def _compute_legacy_flac_block_key(
+    *,
+    text_norm: str,
+    voice_id: str,
+    model_id: str,
+    voice_settings: dict[str, Any],
+    pronunciation_dict_ver: str,
+    lang: str,
+    seed: int | None,
+    context_hash: str,
+    voice_provider: str,
+    preserve_v4_seed: bool = False,
+) -> str:
+    """Compute a pre-upgrade dry-mono ('flac') CAS key matching merge-base hashing semantics."""
+    cleaned_model = (model_id or "").strip()
+    cleaned_lower = cleaned_model.lower()
+    is_v4 = cleaned_lower.startswith("eleven_v4") or cleaned_lower == "hybrid_v4"
+    effective_seed = seed if (preserve_v4_seed or not is_v4) else None
+    canonical_voice_settings = _canonicalize_voice_settings(voice_settings, cleaned_model)
+    canonical_payload: dict[str, Any] = {
+        "v": 1,
+        "voice_provider": voice_provider,
+        "text_norm": text_norm,
+        "voice_id": voice_id,
+        "model_id": cleaned_model,
+        "voice_settings": canonical_voice_settings,
+        "pronunciation_dict_ver": pronunciation_dict_ver,
+        "output_format": "flac",
+        "lang": lang,
+        "seed": effective_seed,
+        "context_hash": context_hash,
+    }
+    encoded = json.dumps(
+        canonical_payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def compute_legacy_dry_mono_cache_keys(
+    spec: ProjectSpecV1,
+    blocks: list[AudioBlockSpec],
+    *,
+    stitch_body_context: bool = False,
+    text_normalizer: Callable[[str, str], str] | None = None,
+    sanitize_for_rest: bool | None = None,
+    local_audio_identity: dict[str, Any] | None = None,
+) -> dict[str, list[str]]:
+    """Map current dry-mono ('pcm_24000') block cache keys to pre-upgrade ('flac') candidate keys.
+
+    Only returns legacy candidates when the project has no explicit `extensions.output_format`,
+    no audio effects / stereo pan / environment, no local audio identity, and resolves to the
+    default dry-mono `pcm_24000` wire format. New writes still use the corrected `pcm_24000` key;
+    callers MUST validate any hit with `is_compatible_legacy_cas_entry`.
+    """
+    if local_audio_identity is not None or not blocks:
+        return {}
+    raw_ext_format = spec.extensions.get("output_format")
+    explicit_fmt = str(raw_ext_format).strip() if raw_ext_format is not None else ""
+    if explicit_fmt:
+        return {}
+    audio_cfg = spec.audio_config
+    raw_ext_effects = spec.extensions.get("effects_spec")
+    effective_effects = (
+        dict(raw_ext_effects)
+        if isinstance(raw_ext_effects, dict)
+        else _derive_default_effects_spec(audio_cfg.environment_id, audio_cfg.stereo_pan)
+    )
+    if _canonicalize_effects_spec(effective_effects) is not None:
+        return {}
+    wire_fmt = select_tts_wire_output_format(
+        audio_cfg.stereo_pan,
+        audio_cfg.environment_id,
+        effects_spec=effective_effects,
+        prefer_mp3_stereo=bool(spec.extensions.get("prefer_mp3_stereo")),
+        explicit_output_format=None,
+    )
+    if wire_fmt != "pcm_24000":
+        return {}
+
+    voice_settings = {
+        "stability": audio_cfg.stability,
+        "similarity_boost": audio_cfg.similarity_boost,
+        "stereo_pan": audio_cfg.stereo_pan,
+        "environment_id": audio_cfg.environment_id,
+        "clone_strength": audio_cfg.clone_strength,
+    }
+    legacy_map: dict[str, list[str]] = {}
+    prev_orig_std_body: list[str] = []
+    prev_orig_v4seed_body: list[str] = []
+    prev_san_std_body: list[str] = []
+    prev_san_v4seed_body: list[str] = []
+
+    def _append_variant(
+        blk: AudioBlockSpec,
+        text_val: str,
+        is_v4_model: bool,
+        prev_std: list[str],
+        prev_v4: list[str],
+        out_candidates: list[str],
+    ) -> None:
+        if stitch_body_context and not blk.is_hook_block and prev_std:
+            std_ctx = hashlib.sha256(
+                ("stitch_v1:" + "|".join(prev_std[-3:])).encode("utf-8")
+            ).hexdigest()[:16]
+        else:
+            std_ctx = ""
+
+        cand_std = _compute_legacy_flac_block_key(
+            text_norm=text_val,
+            voice_id=blk.voice_id,
+            model_id=blk.model_id,
+            voice_settings=voice_settings,
+            pronunciation_dict_ver=audio_cfg.pronunciation_dict_version,
+            lang=spec.project_meta.lang,
+            seed=audio_cfg.seed,
+            context_hash=std_ctx,
+            voice_provider=audio_cfg.voice_provider,
+            preserve_v4_seed=False,
+        )
+        if cand_std != blk.cache_key and cand_std not in out_candidates:
+            out_candidates.append(cand_std)
+        if not blk.is_hook_block:
+            prev_std.append(cand_std)
+
+        if is_v4_model and audio_cfg.seed is not None:
+            if stitch_body_context and not blk.is_hook_block and prev_v4:
+                v4_ctx = hashlib.sha256(
+                    ("stitch_v1:" + "|".join(prev_v4[-3:])).encode("utf-8")
+                ).hexdigest()[:16]
+            else:
+                v4_ctx = ""
+            cand_v4 = _compute_legacy_flac_block_key(
+                text_norm=text_val,
+                voice_id=blk.voice_id,
+                model_id=blk.model_id,
+                voice_settings=voice_settings,
+                pronunciation_dict_ver=audio_cfg.pronunciation_dict_version,
+                lang=spec.project_meta.lang,
+                seed=audio_cfg.seed,
+                context_hash=v4_ctx,
+                voice_provider=audio_cfg.voice_provider,
+                preserve_v4_seed=True,
+            )
+            if cand_v4 != blk.cache_key and cand_v4 not in out_candidates:
+                out_candidates.append(cand_v4)
+            if not blk.is_hook_block:
+                prev_v4.append(cand_v4)
+
+    for block in blocks:
+        original_text = block.combined_tts_text
+        effective_text = resolve_billable_tts_text(
+            original_text,
+            block.model_id,
+            voice_provider=audio_cfg.voice_provider,
+            text_normalizer=text_normalizer,
+            sanitize_for_rest=sanitize_for_rest,
+        )
+        candidates: list[str] = []
+        cleaned_lower = (block.model_id or "").strip().lower()
+        is_v4 = cleaned_lower.startswith("eleven_v4") or cleaned_lower == "hybrid_v4"
+
+        # Merge-base REST requests hashed the original block-normalized text (plus stitched Body
+        # chain). Only generate original-text candidates when no custom text_normalizer remaps the
+        # request text; otherwise hash only effective_text so custom normalizers cannot hit stale
+        # legacy REST audio for a different input string.
+        if text_normalizer is None:
+            _append_variant(
+                block,
+                original_text,
+                is_v4,
+                prev_orig_std_body,
+                prev_orig_v4seed_body,
+                candidates,
+            )
+            if effective_text != original_text:
+                _append_variant(
+                    block,
+                    effective_text,
+                    is_v4,
+                    prev_san_std_body,
+                    prev_san_v4seed_body,
+                    candidates,
+                )
+            else:
+                if not block.is_hook_block and prev_orig_std_body:
+                    prev_san_std_body.append(prev_orig_std_body[-1])
+                if not block.is_hook_block and prev_orig_v4seed_body:
+                    prev_san_v4seed_body.append(prev_orig_v4seed_body[-1])
+        else:
+            _append_variant(
+                block,
+                effective_text,
+                is_v4,
+                prev_san_std_body,
+                prev_san_v4seed_body,
+                candidates,
+            )
+
+        if candidates:
+            existing = legacy_map.setdefault(block.cache_key, [])
+            for cand in candidates:
+                if cand not in existing:
+                    existing.append(cand)
+    return legacy_map
+
+
+def is_compatible_legacy_cas_entry(
+    entry: dict[str, Any] | None,
+    block: AudioBlockSpec,
+    *,
+    expected_provider: str,
+    expected_output_format: str = "pcm_24000",
+) -> bool:
+    """Return True iff a legacy 'flac'-keyed CAS entry matches the exact dry-mono request."""
+    if not isinstance(entry, dict):
+        return False
+    audio_path = str(entry.get("audio_path") or "").strip()
+    if not audio_path:
+        return False
+    meta = entry.get("meta")
+    if not isinstance(meta, dict):
+        return False
+
+    if str(meta.get("provider") or "").strip() != expected_provider.strip():
+        return False
+    if str(meta.get("model_id") or "").strip() != block.model_id.strip():
+        return False
+    if str(meta.get("voice_id") or "").strip() != block.voice_id.strip():
+        return False
+    if _canonicalize_effects_spec(meta.get("effects_spec")) is not None:
+        return False
+    if _canonicalize_effects_spec(meta.get("audio_effects")) is not None:
+        return False
+
+    audio_ext = Path(audio_path).suffix.lstrip(".").lower()
+    meta_fmt = str(meta.get("output_format") or "").strip().lower()
+    exp_fmt = expected_output_format.strip().lower()
+    if exp_fmt == "pcm_24000":
+        if audio_ext not in {"flac", "pcm", "wav"}:
+            return False
+        if meta_fmt not in {"", "flac", "pcm_24000"}:
+            return False
+        def _matches_exact_int(raw_val: Any, expected: int) -> bool:
+            if raw_val is None:
+                return True
+            if isinstance(raw_val, bool):
+                return False
+            if isinstance(raw_val, int):
+                return raw_val == expected
+            if isinstance(raw_val, float):
+                return raw_val.is_integer() and int(raw_val) == expected
+            if isinstance(raw_val, str):
+                cleaned = raw_val.strip()
+                if not cleaned:
+                    return False
+                from decimal import Decimal, InvalidOperation
+
+                try:
+                    parsed = Decimal(cleaned)
+                except InvalidOperation:
+                    return False
+                return parsed.is_finite() and parsed == Decimal(expected)
+            return False
+
+        if not _matches_exact_int(meta.get("channels"), 1):
+            return False
+        return _matches_exact_int(meta.get("sample_rate_hz"), 24000)
+    return meta_fmt == exp_fmt
+
+
+def build_whole_project_local_audio_block(
+    spec: ProjectSpecV1,
+    *,
+    local_audio_identity: dict[str, Any],
+) -> AudioBlockSpec:
+    """Build a single whole-project AudioBlockSpec bound to a local recording's content identity."""
+    ordered_beats = sorted(spec.beats, key=lambda b: b.index)
+    audio_cfg = spec.audio_config
+    first = ordered_beats[0]
+    voice_id = first.voice_id_override or audio_cfg.voice_id
+    combined_text = _normalize_block_text(ordered_beats)
+    voice_settings = {
+        "stability": audio_cfg.stability,
+        "similarity_boost": audio_cfg.similarity_boost,
+        "stereo_pan": audio_cfg.stereo_pan,
+        "environment_id": audio_cfg.environment_id,
+        "clone_strength": audio_cfg.clone_strength,
+    }
+    cache_key = compute_audio_cache_key(
+        text_norm=combined_text,
+        voice_id=voice_id,
+        model_id=(audio_cfg.model_id or "").strip(),
+        voice_settings=voice_settings,
+        pronunciation_dict_ver=audio_cfg.pronunciation_dict_version,
+        output_format="wav",
+        lang=spec.project_meta.lang,
+        seed=audio_cfg.seed,
+        context_hash="",
+        voice_provider=audio_cfg.voice_provider,
+        effects_spec=None,
+        sanitize_for_rest=False,
+        local_audio_identity=local_audio_identity,
+    )
+    return AudioBlockSpec(
+        block_index=0,
+        is_hook_block=True,
+        beat_ids=[b.id for b in ordered_beats],
+        combined_tts_text=combined_text,
+        speaker_id=first.speaker_id,
+        voice_id=voice_id,
+        model_id=(audio_cfg.model_id or "").strip(),
+        cache_key=cache_key,
+    )
 
 
 def _fsync_directory(dir_path: Path) -> None:

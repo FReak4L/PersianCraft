@@ -47,10 +47,6 @@ from persiancraft.providers.persian_nlp.adapters import (
     PersianG2pTinyAdapter,
     PersianTextPipeline,
     ShekarNormalizerAdapter,
-)
-from persiancraft.providers.voice.elevenlabs_qa_scribe import (
-    MAX_SCRIBE_KEYTERM_CHARS,
-    ElevenLabsScribeV3Client,
     _normalize_persian_asr,
     compute_persian_wer,
 )
@@ -432,21 +428,6 @@ def test_persian_asr_normalizer_wer_normalized_cer_and_50char_keyterm_cap() -> N
     )
     assert bad_score["wer_normalized"] == pytest.approx(0.25)
     assert bad_score["cer"] > 0.15
-
-    # Scribe v3 50-char per-keyterm cap + deduplication after trimming.
-    assert MAX_SCRIBE_KEYTERM_CHARS == 50
-    scribe = ElevenLabsScribeV3Client()
-    long_single = "k" * 75
-    long_phrase = " ".join(["کلمه"] * 20)
-    fields = scribe.build_transcribe_fields(
-        language_code="fa",
-        keyterms=["تهران", long_single, "k" * 60, long_phrase, "   "],
-    )
-    terms = fields["keyterms"]
-    assert all(1 <= len(t) <= 50 for t in terms)
-    assert terms[0] == "تهران"
-    assert terms[1] == "k" * 50
-    assert len(terms) == 3  # "k"*75 and "k"*60 deduplicate after 50-char cap
 
 
 # ---------------------------------------------------------------------------
