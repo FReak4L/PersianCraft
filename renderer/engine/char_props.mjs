@@ -659,12 +659,26 @@ export function drawModularProp(
   ctx.restore();
 
   if (propLabel && typeof ctx.fillText === "function") {
+    const cleanLabel = sanitizeText(propLabel, 14);
     ctx.save();
     ctx.translate(safeX, safeY);
-    ctx.fillStyle = "#0f172a";
     ctx.font = `800 ${Math.round(11 * u)}px Vazirmatn, sans-serif`;
     ctx.textAlign = "center";
-    fillBidiText(ctx, sanitizeText(propLabel, 14), 0, -34 * u);
+    if (typeof ctx.strokeText === "function") {
+      ctx.save();
+      try {
+        ctx.direction = RTL_CHAR_RE.test(cleanLabel) ? "rtl" : "ltr";
+      } catch {
+        // Minimal mock Canvas2D
+      }
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.94)";
+      ctx.lineWidth = Math.max(3, 3.2 * u);
+      ctx.lineJoin = "round";
+      ctx.strokeText(cleanLabel, 0, -34 * u);
+      ctx.restore();
+    }
+    ctx.fillStyle = "#0f172a";
+    fillBidiText(ctx, cleanLabel, 0, -34 * u);
     ctx.restore();
   }
   return true;

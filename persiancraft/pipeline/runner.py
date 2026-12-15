@@ -1052,14 +1052,21 @@ def _master_live_audio_for_render(
             )
         voice_input = concat_wav
 
+    from persiancraft.providers.audio.foley_synth import (
+        get_sfx_manifest_entry,
+        synthesize_foley_wav,
+    )
+    from persiancraft.providers.audio.sfx_bus import align_and_mix_sfx_bus
+    from persiancraft.providers.audio.sfx_vault import validate_audio_asset_id
+
     bgm_path: Path | None = None
     sfx_path: Path | None = None
     sfx_entries: list[dict[str, Any]] = []
     bus_atempo = 1.0
     sfx_bus_total_frames = 0
     sfx_bus_atempo = 1.0
-    if assets_root is not None:
-        vault = SfxVault(Path(assets_root) / "audio")
+    vault = SfxVault(Path(assets_root) / "audio") if assets_root is not None else None
+    if vault is not None:
         raw_bgm_id = getattr(spec.audio_config, "bgm_id", None)
         if (
             isinstance(raw_bgm_id, str)
@@ -1075,8 +1082,11 @@ def _master_live_audio_for_render(
                     code="invalid_audio_asset_id",
                 ) from exc
 
+    has_declared_sfx = any(getattr(beat, "sfx_cues", None) for beat in spec.beats)
+    if vault is not None or has_declared_sfx:
         timed_by_id: dict[str, tuple[int, int]] = {}
         timed_max_end_ms = 0
+        voice_transients_ms: list[int] = []
         if timed_beats is not None:
             for tb in timed_beats:
                 if not isinstance(tb, dict):
@@ -1087,8 +1097,16 @@ def _master_live_audio_for_render(
                 if tb_id:
                     timed_by_id[tb_id] = (t_start, t_end)
                 timed_max_end_ms = max(timed_max_end_ms, t_end)
+                raw_words = tb.get("words")
+                if isinstance(raw_words, list):
+                    for word in raw_words:
+                        if isinstance(word, Mapping) and word.get("start_ms") is not None:
+                            with contextlib.suppress(TypeError, ValueError):
+                                voice_transients_ms.append(int(word["start_ms"]))
 
         cursor_ms = 0
+        raw_seed = getattr(spec.audio_config, "seed", 42)
+        foley_seed = 42 if raw_seed is None else int(raw_seed)
         for beat in spec.beats:
             beat_dur_ms = int(beat.target_duration_ms or 0)
             beat_start_ms = (
@@ -1107,14 +1125,32 @@ def _master_live_audio_for_render(
                             "beat_id": beat.id,
                         },
                     )
+                clean_sfx_id = raw_sfx_id.strip()
                 try:
-                    resolved_cue = vault.resolve(raw_sfx_id.strip(), kind="sfx")
+                    if vault is not None:
+                        resolved_cue = vault.resolve(clean_sfx_id, kind="sfx")
+                    else:
+                        validate_audio_asset_id(clean_sfx_id)
+                        resolved_cue = None
                 except ValueError as exc:
                     raise PipelineExecutionError(
                         str(exc),
                         status_code=422,
                         code="invalid_audio_asset_id",
                     ) from exc
+
+                transient_peak_offset_ms = 0
+                if resolved_cue is None:
+                    manifest_entry = get_sfx_manifest_entry(clean_sfx_id)
+                    if manifest_entry is not None:
+                        foley_wav = render_dir / "foley_cache" / f"{clean_sfx_id}.wav"
+                        if not (foley_wav.is_file() and foley_wav.stat().st_size > 44):
+                            synthesize_foley_wav(clean_sfx_id, foley_wav, seed=foley_seed)
+                        resolved_cue = foley_wav
+                        transient_peak_offset_ms = int(
+                            manifest_entry.get("transient_peak_offset_ms", 0) or 0
+                        )
+
                 if resolved_cue is not None:
                     sfx_entries.append(
                         {
@@ -1123,6 +1159,7 @@ def _master_live_audio_for_render(
                             "offset_ms": int(getattr(cue, "offset_ms", 0) or 0),
                             "gain_db": float(getattr(cue, "gain_db", 0.0) or 0.0),
                             "pan": float(getattr(cue, "pan", 0.0) or 0.0),
+                            "transient_peak_offset_ms": transient_peak_offset_ms,
                         }
                     )
             cursor_ms += max(0, beat_dur_ms)
@@ -1144,13 +1181,35 @@ def _master_live_audio_for_render(
                 min_pre_atempo_ms = int(round(float(min_duration_s or 0.0) * 1000.0 * bus_atempo))
                 total_ms = max(cursor_ms, min_pre_atempo_ms, 1)
             try:
-                sfx_path = mix_sfx_bus(
-                    sfx_entries,
-                    total_duration_ms=total_ms,
-                    output_wav=render_dir / "sfx_bus.wav",
-                    post_atempo=bus_atempo,
-                    governor=governor,
-                )
+                if bgm_path is not None or voice_transients_ms:
+                    try:
+                        sfx_path, aligned_cues = align_and_mix_sfx_bus(
+                            sfx_entries,
+                            total_duration_ms=total_ms,
+                            output_wav=render_dir / "sfx_bus.wav",
+                            bgm_wav_path=bgm_path,
+                            voice_transients_ms=voice_transients_ms,
+                            post_atempo=bus_atempo,
+                            governor=governor,
+                            mix_fn=mix_sfx_bus,
+                        )
+                        sfx_entries = aligned_cues
+                    except Exception:
+                        sfx_path = mix_sfx_bus(
+                            sfx_entries,
+                            total_duration_ms=total_ms,
+                            output_wav=render_dir / "sfx_bus.wav",
+                            post_atempo=bus_atempo,
+                            governor=governor,
+                        )
+                else:
+                    sfx_path = mix_sfx_bus(
+                        sfx_entries,
+                        total_duration_ms=total_ms,
+                        output_wav=render_dir / "sfx_bus.wav",
+                        post_atempo=bus_atempo,
+                        governor=governor,
+                    )
                 sfx_bus_atempo = max(0.25, float(bus_atempo))
                 sfx_effective_total_ms = max(1.0, float(total_ms) / sfx_bus_atempo)
                 sfx_bus_total_frames = max(

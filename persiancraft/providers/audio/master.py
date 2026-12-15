@@ -21,6 +21,41 @@ _LOUDNORM_NUMERIC_FIELDS: tuple[str, ...] = (
 )
 _JSON_OBJECT_RE = re.compile(r"\{[^{}]*\}", re.DOTALL)
 
+MASTERING_PROFILES: dict[str, dict[str, float]] = {
+    "reels_shorts_competitive": {
+        "target_lufs": -14.0,
+        "true_peak_dbtp": -1.0,
+        "lra": 7.0,
+        "bgm_duck_db": -12.0,
+    },
+    "studio_documentary": {
+        "target_lufs": -18.0,
+        "true_peak_dbtp": -1.5,
+        "lra": 9.0,
+        "bgm_duck_db": -12.0,
+    },
+}
+
+
+def resolve_mastering_profile(spec: ProjectSpecV1) -> dict[str, float] | None:
+    """Resolve optional ``spec.extensions['mastering_profile']`` override, or ``None``."""
+    raw = spec.extensions.get("mastering_profile")
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError(
+            f"Invalid mastering_profile {raw!r}; expected one of {sorted(MASTERING_PROFILES)}"
+        )
+    key = raw.strip().lower()
+    if not key:
+        return None
+    profile = MASTERING_PROFILES.get(key)
+    if profile is None:
+        raise ValueError(
+            f"Unknown mastering_profile {raw!r}; expected one of {sorted(MASTERING_PROFILES)}"
+        )
+    return dict(profile)
+
 
 def _format_lufs(value: float) -> str:
     if float(value).is_integer():
@@ -169,18 +204,100 @@ class FfmpegTwoPassAudioMaster:
                 filters.append(f"volume='{expr}':eval=frame")
         return filters
 
+    def build_4bus_bgm_enhancements(
+        self,
+        narration_windows_ms: Sequence[tuple[int, int] | Mapping[str, Any]] | None = None,
+        voice_pcm16: Sequence[float] | bytes | bytearray | None = None,
+        *,
+        sample_rate: int = 48000,
+        duck_db: float = -12.0,
+        attack_ms: int = 80,
+        release_ms: int = 220,
+        max_carve_bands: int = 5,
+        carve_bands: Sequence[tuple[int, float]] | None = None,
+    ) -> dict[str, Any]:
+        """Build coalesced narration-ducking & dynamic voice-carve EQ filters for the BGM bus."""
+        if isinstance(duck_db, bool):
+            raise ValueError(f"duck_db must be a finite float <= 0.0, got boolean {duck_db!r}")
+        duck_val = float(duck_db)
+        if not math.isfinite(duck_val) or duck_val > 0.0:
+            raise ValueError(f"duck_db must be a finite float <= 0.0, got {duck_db!r}")
+
+        merged_windows: list[tuple[int, int]] = (
+            merge_narration_duck_windows(
+                narration_windows_ms,
+                attack_ms=attack_ms,
+                release_ms=release_ms,
+            )
+            if narration_windows_ms
+            else []
+        )
+        duck_filters: list[str] = []
+        gain_lin = math.pow(10.0, duck_val / 20.0)
+        for start_ms, end_ms in merged_windows:
+            start_s = float(start_ms) / 1000.0
+            end_s = float(end_ms) / 1000.0
+            span_s = max(0.002, end_s - start_s)
+            atk_s = max(0.001, min(float(attack_ms) / 1000.0, span_s * 0.5))
+            rel_s = max(0.001, min(float(release_ms) / 1000.0, span_s * 0.5))
+            expr = (
+                f"if(between(t,{start_s:.3f},{end_s:.3f}),"
+                f"1-(1-{gain_lin:.6f})*min(clip((t-{start_s:.3f})/{atk_s:.3f},0,1),"
+                f"clip(({end_s:.3f}-t)/{rel_s:.3f},0,1)),"
+                "1)"
+            )
+            duck_filters.append(f"volume='{expr}':eval=frame")
+
+        if carve_bands is not None:
+            resolved_bands: list[tuple[int, float]] = [
+                (int(freq), float(gain)) for freq, gain in carve_bands
+            ]
+        elif voice_pcm16 is not None:
+            resolved_bands = compute_voice_spectral_carve_bands(
+                voice_pcm16,
+                sample_rate=sample_rate,
+                max_bands=max_carve_bands,
+            )
+        else:
+            resolved_bands = []
+
+        eq_filter = build_spectral_carve_eq_filter(resolved_bands) if resolved_bands else ""
+        bgm_filters: list[str] = []
+        if eq_filter:
+            bgm_filters.append(eq_filter)
+        bgm_filters.extend(duck_filters)
+        return {
+            "merged_duck_windows_ms": merged_windows,
+            "duck_db": duck_val,
+            "duck_filters": duck_filters,
+            "carve_bands": resolved_bands,
+            "spectral_carve_eq_filter": eq_filter,
+            "bgm_filters": bgm_filters,
+        }
+
     def _build_loudnorm_filter(
         self,
         spec: ProjectSpecV1,
         measured_loudnorm: dict[str, float] | None = None,
         *,
-        lra: float = 11.0,
+        lra: float | None = None,
         dual_mono: bool = True,
         print_format_json: bool = False,
     ) -> str:
-        target_i = _format_lufs(spec.audio_config.target_lufs)
-        lra_str = _format_lufs(lra)
+        profile = resolve_mastering_profile(spec)
+        target_lufs = (
+            profile["target_lufs"] if profile is not None else spec.audio_config.target_lufs
+        )
+        target_i = _format_lufs(target_lufs)
+        effective_lra = (
+            lra
+            if lra is not None
+            else (profile["lra"] if profile is not None else 11.0)
+        )
+        lra_str = _format_lufs(effective_lra)
         raw_tp = spec.extensions.get("true_peak_dbtp")
+        if raw_tp is None and profile is not None:
+            raw_tp = profile["true_peak_dbtp"]
         if raw_tp is None:
             raw_tp = self.manifest.config.get("true_peak_dbtp")
         if raw_tp is None:
@@ -228,8 +345,11 @@ class FfmpegTwoPassAudioMaster:
         dual_mono: bool | None = None,
         print_format_json: bool = False,
         min_duration_s: float | None = None,
+        narration_windows_ms: Sequence[tuple[int, int] | Mapping[str, Any]] | None = None,
+        voice_spectral_carve_bands: Sequence[tuple[int, float]] | None = None,
     ) -> list[str]:
         ac = spec.audio_config
+        profile = resolve_mastering_profile(spec)
         voice_chain: list[str] = [
             "highpass=f=80",
             "equalizer=f=2800:t=q:w=1.2:g=2.0",
@@ -247,13 +367,20 @@ class FfmpegTwoPassAudioMaster:
         ad_duck_filters = self._collect_ad_duck_filters(spec, ad_duck_windows=ad_duck_windows)
 
         if measured_loudnorm is not None or print_format_json:
-            default_two_pass_lra = float(self.manifest.config.get("two_pass_lra", 11.0))
+            default_two_pass_lra = (
+                float(profile["lra"])
+                if profile is not None
+                else float(self.manifest.config.get("two_pass_lra", 11.0))
+            )
             effective_lra = default_two_pass_lra if lra is None else lra
             effective_dual_mono = True if dual_mono is None else dual_mono
         else:
-            effective_lra = (
-                float(self.manifest.config.get("lra", 7.0)) if lra is None else lra
+            default_single_lra = (
+                float(profile["lra"])
+                if profile is not None
+                else float(self.manifest.config.get("lra", 7.0))
             )
+            effective_lra = default_single_lra if lra is None else lra
             effective_dual_mono = False if dual_mono is None else dual_mono
 
         loudnorm_filter = self._build_loudnorm_filter(
@@ -321,12 +448,27 @@ class FfmpegTwoPassAudioMaster:
         ratio = max(2.0, min(12.0, abs(ac.duck_db) / 3.0))
         voice_seg = f"[0:a]{voice_pre_mix},asplit=2[v_sc][v_mix]"
         bgm_in_seg = f"[1:a]{stem_norm}[bgm_in]"
-        bgm_seg = (
-            f"[bgm_in][v_sc]sidechaincompress=detection=rms:threshold=0.04:ratio={ratio:.1f}"
-            ":knee=4:attack=20:release=300:makeup=1,"
-            "equalizer=f=3000:t=q:w=1.0:g=-3.0,"
-            "volume=-14dB[bgm]"
-        )
+        extra_bgm_filters: list[str] = []
+        if narration_windows_ms or voice_spectral_carve_bands:
+            bgm_duck_db = (
+                float(profile.get("bgm_duck_db", -12.0)) if profile is not None else -12.0
+            )
+            bgm_enh = self.build_4bus_bgm_enhancements(
+                narration_windows_ms=narration_windows_ms,
+                carve_bands=voice_spectral_carve_bands,
+                duck_db=bgm_duck_db,
+            )
+            extra_bgm_filters = list(bgm_enh["bgm_filters"])
+        bgm_chain_parts = [
+            (
+                f"[bgm_in][v_sc]sidechaincompress=detection=rms:threshold=0.04:ratio={ratio:.1f}"
+                ":knee=4:attack=20:release=300:makeup=1"
+            ),
+            "equalizer=f=3000:t=q:w=1.0:g=-3.0",
+            *extra_bgm_filters,
+            "volume=-14dB[bgm]",
+        ]
+        bgm_seg = ",".join(bgm_chain_parts)
         if not has_sfx:
             post_mix = [
                 "amix=inputs=2:duration=first:normalize=0:dropout_transition=0",
@@ -356,6 +498,8 @@ class FfmpegTwoPassAudioMaster:
         has_sfx: bool = False,
         use_librubberband: bool = False,
         min_duration_s: float | None = None,
+        narration_windows_ms: Sequence[tuple[int, int] | Mapping[str, Any]] | None = None,
+        voice_spectral_carve_bands: Sequence[tuple[int, float]] | None = None,
     ) -> list[str]:
         """Build FFmpeg audio filter stages (linear -af if solo voice, else -filter_complex)."""
         return self._build_filter_stages(
@@ -365,6 +509,8 @@ class FfmpegTwoPassAudioMaster:
             has_sfx=has_sfx,
             use_librubberband=use_librubberband,
             min_duration_s=min_duration_s,
+            narration_windows_ms=narration_windows_ms,
+            voice_spectral_carve_bands=voice_spectral_carve_bands,
         )
 
     def build_pass1_analysis_args(
@@ -377,6 +523,8 @@ class FfmpegTwoPassAudioMaster:
         ad_duck_windows: list[dict[str, Any]] | None = None,
         min_duration_s: float | None = None,
         use_librubberband: bool = False,
+        narration_windows_ms: Sequence[tuple[int, int] | Mapping[str, Any]] | None = None,
+        voice_spectral_carve_bands: Sequence[tuple[int, float]] | None = None,
     ) -> list[str]:
         """Build shell=False FFmpeg Pass 1 analysis args outputting loudnorm JSON to stderr."""
         has_bgm = bgm_path is not None
@@ -392,6 +540,8 @@ class FfmpegTwoPassAudioMaster:
             lra=None,
             dual_mono=True,
             print_format_json=True,
+            narration_windows_ms=narration_windows_ms,
+            voice_spectral_carve_bands=voice_spectral_carve_bands,
         )
 
         args = ["ffmpeg", "-y", "-protocol_whitelist", "file,pipe", "-i", str(voice_path)]
@@ -429,6 +579,8 @@ class FfmpegTwoPassAudioMaster:
         ad_duck_windows: list[dict[str, Any]] | None = None,
         use_librubberband: bool = False,
         min_duration_s: float | None = None,
+        narration_windows_ms: Sequence[tuple[int, int] | Mapping[str, Any]] | None = None,
+        voice_spectral_carve_bands: Sequence[tuple[int, float]] | None = None,
     ) -> list[str]:
         """Build shell=False FFmpeg args for pass-1 analysis or pass-2 linear mastering."""
         has_bgm = bgm_path is not None
@@ -441,6 +593,8 @@ class FfmpegTwoPassAudioMaster:
             measured_loudnorm=measured_loudnorm,
             use_librubberband=use_librubberband,
             min_duration_s=min_duration_s,
+            narration_windows_ms=narration_windows_ms,
+            voice_spectral_carve_bands=voice_spectral_carve_bands,
         )
 
         args = ["ffmpeg", "-y", "-protocol_whitelist", "file,pipe", "-i", str(voice_path)]

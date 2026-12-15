@@ -49,6 +49,11 @@
         aria-hidden="true"
         style="position:absolute;inset:0;pointer-events:none;z-index:5;display:none;"
       ></div>
+      <div
+        id="sc-balloon-layer"
+        class="sc-balloon-layer"
+        style="position:absolute;inset:0;pointer-events:none;z-index:8;overflow:hidden;"
+      ></div>
       <div id="sc-overlay-root"></div>
     </main>
 
@@ -123,6 +128,7 @@
       const canvas = document.getElementById("sc-canvas");
       const ctx = canvas.getContext("2d");
       const sceneRoot = document.getElementById("sc-scene-root");
+      const balloonLayerEl = document.getElementById("sc-balloon-layer");
       const overlayRoot = document.getElementById("sc-overlay-root");
       const cameraAtmosEl = document.getElementById("sc-camera-atmosphere");
       const outlineFloodEl = document.getElementById("sc-outline-flood");
@@ -451,6 +457,7 @@
 
         clearElement(outDom);
         clearElement(sceneRoot);
+        clearElement(balloonLayerEl);
 
         if (outCtx) {
           outCtx.setTransform(1, 0, 0, 1, 0, 0);
@@ -483,6 +490,7 @@
           visemeTimebase: stageState.bundle?.viseme_timebase ?? null,
           speechPhrases: stageState.bundle?.speech_phrases ?? null,
           seed: stageState.seed,
+          balloonLayerEl,
           transparentHud: isTransparentHud,
           continuity: resolved.continuity || { continuedFromPrev: false },
           camera: inCamera,
@@ -557,6 +565,7 @@
           if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.previousBeat.scene_type)) {
             outRes = outRenderer(outCtx, outDom, {
               ...baseState,
+              balloonLayerEl: null,
               beat: resolved.previousBeat,
               camera: outCamera,
               continuity: { continuedFromPrev: false },

@@ -4,7 +4,7 @@
   "source_module": "renderer/engine/wardrobe_system.mjs",
   "source_sha256": "a0a2e9a189c7d7a5e8c133a625956d55639e8935ce1ee21021a8c26c86685ed9",
   "props_module": "renderer/engine/char_props.mjs",
-  "props_sha256": "a53d24afb354b47ed5a9d73af53956b3d5429b3a14b34014780189d67abff60a",
+  "props_sha256": "ca5326a04e7e7421c1e9330aa0ef02a724f3951e6dcbbbf917e118c0639a6a6c",
   "policy": {
     "uses_shadow_blur": false,
     "uses_offscreen_stamping": false,

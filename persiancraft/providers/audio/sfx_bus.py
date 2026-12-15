@@ -14,7 +14,7 @@ import threading
 import wave
 from array import array
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -37,6 +37,7 @@ _SFX_DECODE_CACHE_LOCK = threading.Lock()
 
 __all__ = [
     "SFX_DECODE_CACHE_MAX_BYTES",
+    "align_and_mix_sfx_bus",
     "clear_sfx_decode_cache",
     "compute_stereo_pan_gains",
     "detect_drum_onsets_pcm16",
@@ -624,7 +625,18 @@ def mix_sfx_bus(
         )
         raw_offset = _extract_cue_field(cue, "offset_ms", 0.0)
         offset_ms = _require_finite_float(0.0 if raw_offset is None else raw_offset, "offset_ms")
+        raw_transient = _extract_cue_field(cue, "transient_peak_offset_ms", 0.0)
+        transient_peak_offset_ms = _require_finite_float(
+            0.0 if raw_transient is None else raw_transient,
+            "transient_peak_offset_ms",
+        )
+        if transient_peak_offset_ms < 0.0:
+            raise ValueError(
+                f"transient_peak_offset_ms must be non-negative, got {raw_transient!r}"
+            )
         effective_start_ms = (beat_start_ms + offset_ms) / atempo
+        if transient_peak_offset_ms > 0.0:
+            effective_start_ms = max(0.0, effective_start_ms - transient_peak_offset_ms)
         start_idx = int(round((effective_start_ms / 1000.0) * sr))
         if start_idx >= total_frames:
             continue
@@ -870,3 +882,158 @@ def pocket_lock_sfx_cues(
         out["nudged_ms"] = nudged_ms
         adjusted.append(out)
     return adjusted
+
+
+def _read_wav_mono_pcm16(
+    wav_path: Path,
+    *,
+    max_seconds: float = 180.0,
+) -> tuple[bytes, int] | None:
+    """Read PCM16 or IEEE float32 WAV into mono PCM16 bytes + sample rate without FFmpeg."""
+    if not wav_path.is_file():
+        return None
+    try:
+        data = wav_path.read_bytes()
+    except OSError:
+        return None
+    if len(data) < 44 or data[:4] != b"RIFF" or data[8:12] != b"WAVE":
+        return None
+
+    pos = 12
+    fmt_tag = channels = sr = bits = 0
+    raw_audio = b""
+    while pos + 8 <= len(data):
+        cid = data[pos : pos + 4]
+        csize = struct.unpack("<I", data[pos + 4 : pos + 8])[0]
+        cbody = data[pos + 8 : pos + 8 + csize]
+        if cid == b"fmt " and len(cbody) >= 16:
+            fmt_tag, channels, sr, _br, _ba, bits = struct.unpack("<HHIIHH", cbody[:16])
+            if fmt_tag == 0xFFFE and len(cbody) >= 40:
+                subfmt_guid = cbody[24:40]
+                if subfmt_guid == _IEEE_FLOAT_SUBFORMAT_GUID:
+                    fmt_tag = 3
+                elif subfmt_guid == _PCM_SUBFORMAT_GUID:
+                    fmt_tag = 1
+        elif cid == b"data":
+            raw_audio = cbody
+            break
+        pos += 8 + csize + (csize & 1)
+
+    if sr <= 0 or channels not in (1, 2) or not raw_audio:
+        return None
+
+    max_frames = max(1, int(round(max(1.0, float(max_seconds)) * sr)))
+    mono_samples: list[int] = []
+
+    if fmt_tag == 1 and bits == 16:
+        step = 2 * channels
+        usable = min(len(raw_audio) - (len(raw_audio) % step), max_frames * step)
+        if usable <= 0:
+            return None
+        if channels == 1:
+            mono_samples = [v for (v,) in struct.iter_unpack("<h", raw_audio[:usable])]
+        else:
+            mono_samples = [
+                (l_v + r_v) // 2 for l_v, r_v in struct.iter_unpack("<hh", raw_audio[:usable])
+            ]
+    elif fmt_tag == 3 and bits == 32:
+        step = 4 * channels
+        usable = min(len(raw_audio) - (len(raw_audio) % step), max_frames * step)
+        if usable <= 0:
+            return None
+        if channels == 1:
+            mono_samples = [
+                max(-32768, min(32767, int(round(v * 32767.0))))
+                if math.isfinite(v)
+                else 0
+                for (v,) in struct.iter_unpack("<f", raw_audio[:usable])
+            ]
+        else:
+            mono_samples = [
+                max(-32768, min(32767, int(round(((l_v + r_v) * 0.5) * 32767.0))))
+                if (math.isfinite(l_v) and math.isfinite(r_v))
+                else 0
+                for l_v, r_v in struct.iter_unpack("<ff", raw_audio[:usable])
+            ]
+    else:
+        return None
+
+    if not mono_samples:
+        return None
+
+    # Decimate long high-SR BGM tracks (e.g., >15s at 48 kHz -> 16 kHz) for fast onset detection.
+    if sr > 24000 and len(mono_samples) > sr * 15:
+        factor = max(2, sr // 16000)
+        decimated = [
+            sum(mono_samples[idx : idx + factor]) // factor
+            for idx in range(0, len(mono_samples) - factor + 1, factor)
+        ]
+        mono_samples = decimated
+        sr = max(1, sr // factor)
+
+    return struct.pack(f"<{len(mono_samples)}h", *mono_samples), sr
+
+
+def align_and_mix_sfx_bus(
+    cues: Iterable[Mapping[str, Any]],
+    *,
+    total_duration_ms: float | int,
+    output_wav: str | Path,
+    bgm_wav_path: str | Path | None = None,
+    voice_transients_ms: Sequence[int] = (),
+    post_atempo: float = 1.0,
+    sample_rate: int = 48000,
+    fade_ms: float = 3.0,
+    limiter_ceiling: float = 0.95,
+    governor: Any | None = None,
+    max_window_ms: float = 25.0,
+    clearance_ms: float = 12.0,
+    max_nudge_ms: float = 15.0,
+    mix_fn: Callable[..., Path] | None = None,
+) -> tuple[Path, list[dict[str, Any]]]:
+    """Detect BGM drum onsets, pocket-lock SFX cues clear of vocal transients, and mix bus."""
+    raw_atempo = _require_finite_float(post_atempo, "post_atempo")
+    if raw_atempo <= 0.0:
+        raise ValueError(f"post_atempo must be positive, got {post_atempo!r}")
+    atempo = max(0.25, raw_atempo)
+
+    raw_total_ms = _require_finite_float(total_duration_ms, "total_duration_ms")
+    if raw_total_ms <= 0.0:
+        raise ValueError(f"total_duration_ms must be positive, got {total_duration_ms!r}")
+
+    cue_list: list[dict[str, Any]] = [dict(cue) for cue in cues]
+    beat_onsets_ms: list[int] = []
+    if bgm_wav_path is not None:
+        bgm_path = Path(bgm_wav_path)
+        if bgm_path.is_file() and bgm_path.suffix.lower() == ".wav":
+            max_sec = min(180.0, max(2.0, (raw_total_ms / atempo) / 1000.0 + 1.0))
+            decoded_bgm = _read_wav_mono_pcm16(bgm_path, max_seconds=max_sec)
+            if decoded_bgm is not None:
+                pcm16_bytes, bgm_sr = decoded_bgm
+                beat_onsets_ms = detect_drum_onsets_pcm16(pcm16_bytes, sample_rate=bgm_sr)
+
+    lock_beats = (
+        [int(round(onset * atempo)) for onset in beat_onsets_ms]
+        if beat_onsets_ms and abs(atempo - 1.0) > 1e-6
+        else beat_onsets_ms
+    )
+    aligned_cues = pocket_lock_sfx_cues(
+        cue_list,
+        beat_onsets_ms=lock_beats,
+        voice_transients_ms=voice_transients_ms,
+        max_window_ms=max_window_ms,
+        clearance_ms=clearance_ms,
+        max_nudge_ms=max_nudge_ms,
+    )
+    mixer = mix_sfx_bus if mix_fn is None else mix_fn
+    out_path = mixer(
+        aligned_cues,
+        total_duration_ms=total_duration_ms,
+        output_wav=output_wav,
+        post_atempo=post_atempo,
+        sample_rate=sample_rate,
+        fade_ms=fade_ms,
+        limiter_ceiling=limiter_ceiling,
+        governor=governor,
+    )
+    return out_path, aligned_cues
