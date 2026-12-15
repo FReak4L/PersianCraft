@@ -46,10 +46,18 @@ const LTR_RUN_RE = /[A-Za-z0-9][A-Za-z0-9_./:%$#+-]*/g;
  * @returns {number}
  */
 export function finiteClamp(value, min, max, fallback = min) {
-  if (typeof value === "boolean" || value === null || value === undefined || value === "") {
+  let num;
+  if (typeof value === "number") {
+    num = value;
+  } else if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      return fallback;
+    }
+    num = Number(trimmed);
+  } else {
     return fallback;
   }
-  const num = Number(value);
   if (!Number.isFinite(num)) {
     return fallback;
   }
@@ -60,6 +68,21 @@ export function finiteClamp(value, min, max, fallback = min) {
     return max;
   }
   return num;
+}
+
+/**
+ * Safely read a trimmed string config value without coercing null-prototype objects.
+ *
+ * @param {unknown} value
+ * @param {string} [fallback=""]
+ * @returns {string}
+ */
+export function safeString(value, fallback = "") {
+  if (typeof value !== "string") {
+    return fallback;
+  }
+  const trimmed = value.trim();
+  return trimmed || fallback;
 }
 
 /**

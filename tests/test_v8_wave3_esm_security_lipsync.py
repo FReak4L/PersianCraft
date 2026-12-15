@@ -29,7 +29,9 @@ from persiancraft.pipeline.runner import (
 )
 from persiancraft.providers.audio.viseme_lipsync import (
     MAX_VISEME_CUES,
+    _cap_cue_list,
     build_viseme_bundle_payload,
+    build_viseme_timeline_from_words,
     build_viseme_timeline_v2,
     fuse_viseme_cues_with_voice_pcm,
     ipa_phonemes_to_viseme_tokens,
@@ -101,12 +103,12 @@ def test_phase0_python_forbidden_key_stripping_and_cdp_json_parse() -> None:
     assert "__proto__" not in cleaned["nested"]
     assert cleaned["nested"]["items"] == [{"label": "سلام"}]
 
-    # Depth cap guard
+    # Depth cap guard: exactly 4 nested child mappings ending in {} (deep leaf stripped)
     deep: Any = {"leaf": 1}
     for _ in range(25):
         deep = {"child": deep}
     bounded = _strip_forbidden_prop_keys(deep, max_depth=4)
-    assert isinstance(bounded, dict)
+    assert bounded == {"child": {"child": {"child": {"child": {}}}}}
 
     # _sanitize_beat_scene_props & _build_timed_render_beats strip forbidden keys
     sanitized_props = _sanitize_beat_scene_props(
@@ -204,11 +206,13 @@ assert.equal(sanitizeCssColor("url(https://evil.test/x.svg)", null), null);
 assert.equal(sanitizeCssColor("#fff; background: red", "#111"), "#111");
 assert.equal(sanitizeCssColor("expression(alert(1))", null), null);
 
-// 3. finiteClamp neutralizes NaN, Infinity, booleans
+// 3. finiteClamp neutralizes NaN, Infinity, booleans, and null-proto objects without throwing
 assert.equal(finiteClamp(NaN, 0, 10, 5), 5);
 assert.equal(finiteClamp(Infinity, 0, 10, 5), 5);
 assert.equal(finiteClamp(-Infinity, 0, 10, 5), 5);
 assert.equal(finiteClamp(true, 0, 10, 5), 5);
+assert.equal(finiteClamp(Object.create(null), -1, 1, 0.36), 0.36);
+assert.equal(finiteClamp("0.25", -1, 1, 0.36), 0.25);
 assert.equal(finiteClamp(42, 0, 10, 5), 10);
 
 // 4. sanitizeText strips NUL & bidi override spoofing & caps length
@@ -353,6 +357,28 @@ def test_phase1a_oov_persian_epenthesis_english_homographs_and_validation() -> N
     assert "e" in ph_heh_ez and "j" in ph_heh_ez
     ph_heh_ye, _ = persian_word_to_ipa_phonemes("خانۀ")
     assert "e" in ph_heh_ye and "j" in ph_heh_ye
+    # OOV explicit Ezafe (مدرسهٔ vs مدرسۀ) MUST stress stem, NOT trailing Ezafe 'e'!
+    ph_oov_ez1, s_oov_ez1 = persian_word_to_ipa_phonemes("مدرسهٔ")
+    ph_oov_ez2, s_oov_ez2 = persian_word_to_ipa_phonemes("مدرسۀ")
+    assert ph_oov_ez1 == ph_oov_ez2
+    assert s_oov_ez1 == s_oov_ez2
+    assert s_oov_ez1 < len(ph_oov_ez1) - 2  # before trailing ['j', 'e']
+
+    # Spoken `word` preferred over caption `display_word` (e.g. word="دو", display_word="۲")
+    spoken_cues = build_viseme_timeline_v2(
+        [{"word": "دو", "display_word": "۲", "start_ms": 100, "end_ms": 400}],
+        total_duration_ms=600,
+    )
+    assert any(c["viseme"] == "E" for c in spoken_cues)
+
+    # Legacy v1 build_viseme_timeline_from_words preserves short edge-gap behavior
+    v1_edge = build_viseme_timeline_from_words(
+        [{"word": "موتور", "start_ms": 80, "end_ms": 480}],
+        total_duration_ms=550,
+        min_shape_ms=70,
+        idle_gap_ms=120,
+    )
+    assert v1_edge[0]["start_ms"] == 80 and v1_edge[-1]["end_ms"] == 480
     ph_nemi, _ = persian_word_to_ipa_phonemes("نمی‌نویسد")
     assert ph_nemi[:4] == ["n", "e", "m", "iː"]
     ph_mi_oov, _ = persian_word_to_ipa_phonemes("می‌پردازد")
@@ -472,8 +498,38 @@ def test_phase1a_voice_only_acoustic_fusion_bgm_immunity_and_atempo(tmp_path: Pa
     assert any(c["viseme"] == "X" for c in fused_bytes)
     bad_wav = tmp_path / "corrupt.wav"
     bad_wav.write_bytes(b"NOT_A_WAV")
-    bad_arts = [{"audio_path": str(bad_wav)}, {"audio_path": str(tmp_path / "missing.wav")}]
+    trunc_wav = tmp_path / "truncated_riff.wav"
+    trunc_wav.write_bytes(b"RIFF")  # raises EOFError in wave.open
+    bad_arts = [
+        {"audio_path": str(bad_wav)},
+        {"audio_path": str(trunc_wav)},
+        {"audio_path": str(tmp_path / "missing.wav")},
+    ]
     assert fuse_viseme_cues_with_voice_pcm(cues_1x, block_artifacts=bad_arts) == cues_1x
+
+    # Raw .pcm artifact decoding (output_format="pcm_16000") without FFmpeg
+    raw_pcm_path = tmp_path / "voice_block_0.pcm"
+    raw_pcm_path.write_bytes(pcm_bytes)
+    fused_pcm_file = fuse_viseme_cues_with_voice_pcm(
+        cues_1x,
+        block_artifacts=[{"audio_path": str(raw_pcm_path), "output_format": "pcm_16000"}],
+        post_atempo=1.0,
+    )
+    assert any(c["viseme"] == "X" for c in fused_pcm_file)
+
+    # Cross-cue silence detection: 300ms pause spanning three 100ms open cues gates ALL to 'X'!
+    split_open = [
+        {"start_ms": 0, "end_ms": 400, "viseme": "D", "speaker_id": "narrator"},
+        {"start_ms": 400, "end_ms": 500, "viseme": "C", "speaker_id": "narrator"},
+        {"start_ms": 500, "end_ms": 600, "viseme": "E", "speaker_id": "narrator"},
+        {"start_ms": 600, "end_ms": 700, "viseme": "F", "speaker_id": "narrator"},
+        {"start_ms": 700, "end_ms": 1000, "viseme": "D", "speaker_id": "narrator"},
+    ]
+    fused_cross = fuse_viseme_cues_with_voice_pcm(
+        split_open, pcm_samples=voice_samples, sample_rate=sr
+    )
+    mid_x = [c for c in fused_cross if c["viseme"] == "X"]
+    assert len(mid_x) == 1 and mid_x[0]["start_ms"] <= 410 and mid_x[0]["end_ms"] >= 690
     assert fuse_viseme_cues_with_voice_pcm([]) == []
 
     # Non-WAV ffmpeg decode fallback (when ffmpeg is available)
@@ -571,6 +627,75 @@ def test_phase1a_piper_lca_phoneme_timings_and_bundle_payload_hybrid_slicing() -
     )
     assert any(c["viseme"] == "D" for c in ph_payload["viseme_cues"])
     assert any(c["viseme"] == "A" for c in ph_payload["viseme_cues"])
+
+    # Mixed blocks (Block 0 word-only, Block 1 Piper phoneme_timings): BOTH blocks animate!
+    mixed_tl = WordTimelineV1(
+        source_aligner="test",
+        total_duration_ms=2000,
+        words=[
+            WordTiming(
+                word="دست", display_word="دست", start_ms=100, end_ms=700, speaker_id="host_a"
+            ),
+            WordTiming(
+                word="سلام", display_word="سلام", start_ms=1100, end_ms=1500, speaker_id="host_b"
+            ),
+        ],
+    )
+    mixed_payload = build_viseme_bundle_payload(
+        mixed_tl,
+        block_artifacts=[
+            {"aligned_offset_ms": 0, "aligned_duration_ms": 1000, "speaker_id": "host_a"},
+            {
+                "aligned_offset_ms": 1000,
+                "aligned_duration_ms": 1000,
+                "speaker_id": "host_b",
+                "phoneme_timings": ph_timings,
+            },
+        ],
+        post_atempo=1.0,
+        total_duration_ms=2000,
+    )
+    assert any(c["viseme"] != "X" and c["start_ms"] < 800 for c in mixed_payload["viseme_cues"])
+    assert any(
+        c["viseme"] != "X" and c["start_ms"] >= 950 and c["speaker_id"] == "host_b"
+        for c in mixed_payload["viseme_cues"]
+    )
+
+    # _cap_cue_list compresses oversized timelines WITHOUT freezing cue #limit over late material
+    huge = [
+        {
+            "start_ms": i * 100,
+            "end_ms": (i + 1) * 100,
+            "viseme": "X" if i % 15 == 14 else ("D" if i % 2 == 0 else "C"),
+            "speaker_id": "narrator",
+        }
+        for i in range(120)
+    ]
+    capped = _cap_cue_list(huge, limit=40)
+    assert len(capped) <= 40
+    assert capped[0]["start_ms"] == 0 and capped[-1]["end_ms"] == 12000
+    assert any(c["viseme"] == "X" and c["start_ms"] > 9000 for c in capped)
+
+    # Hybrid tail clipping: cue crossing run_end_ms clips to source run, padding tail with 'X'
+    tail_bundle = {
+        "viseme_cues": [
+            {"start_ms": 1000, "end_ms": 1950, "viseme": "C", "speaker_id": "narrator"},
+            {"start_ms": 1950, "end_ms": 2100, "viseme": "D", "speaker_id": "narrator"},
+        ],
+        "viseme_tracks": {
+            "narrator": [
+                {"start_ms": 1000, "end_ms": 1950, "viseme": "C", "speaker_id": "narrator"},
+                {"start_ms": 1950, "end_ms": 2100, "viseme": "D", "speaker_id": "narrator"},
+            ]
+        },
+    }
+    tail_sliced = slice_viseme_bundle_payload(
+        tail_bundle, run_start_ms=1000, run_end_ms=2000, effective_run_dur_ms=1250
+    )
+    assert tail_sliced["viseme_cues"][-2]["end_ms"] == 1000
+    assert tail_sliced["viseme_cues"][-1]["viseme"] == "X"
+    assert tail_sliced["viseme_cues"][-1]["start_ms"] == 1000
+    assert tail_sliced["viseme_cues"][-1]["end_ms"] == 1250
 
     # Hybrid segment sub-bundle slicing (run_start=2200, run_end=5000, effective_run_dur=2800)
     full_bundle: dict[str, Any] = {
@@ -767,12 +892,105 @@ const sarcasticAct = evaluateFacialActingAtTime({{
 }});
 assert.notEqual(sarcasticAct.leftBrowLiftPx, sarcasticAct.rightBrowLiftPx);
 
-// eye_fsm extraBlinkTimesMs triggers deterministic blink right at t=1570ms
+// eye_fsm extraBlinkTimesMs + inherited emotion key ("constructor") fallback
 const blinkOn = evaluateEyeState({{ timeMs: 1570, seed: 42, extraBlinkTimesMs: [1500] }});
 const blinkOff = evaluateEyeState({{ timeMs: 1570, seed: 42, extraBlinkTimesMs: [] }});
 assert.equal(blinkOn.state, "blinking");
 assert.ok(blinkOn.openness < 0.15);
 assert.ok(blinkOff.openness > 0.8);
+const protoEmo = evaluateEyeState({{ timeMs: 500, seed: 42, emotion: "constructor" }});
+const neutralEmo = evaluateEyeState({{ timeMs: 500, seed: 42, emotion: "neutral" }});
+const angryEmo = evaluateEyeState({{ timeMs: 500, seed: 42, emotion: "angry" }});
+assert.deepEqual(protoEmo, neutralEmo);
+assert.notEqual(angryEmo.browTiltDeg, neutralEmo.browTiltDeg);
+
+// Short cue between two bilabial seals (A -> 20ms D -> A): unimodal, zero jaw jump!
+const squeezeCues = [
+  {{ start_ms: 0, end_ms: 100, viseme: "A", jaw_amp: 0.0 }},
+  {{ start_ms: 100, end_ms: 120, viseme: "D", jaw_amp: 1.0 }},
+  {{ start_ms: 120, end_ms: 220, viseme: "A", jaw_amp: 0.0 }},
+];
+let prevJaw = evaluateMouthAtTime(squeezeCues, 98).jawOpen;
+let closing = false;
+for (let t = 99; t <= 122; t += 1) {{
+  const curJaw = evaluateMouthAtTime(squeezeCues, t).jawOpen;
+  assert.ok(Math.abs(curJaw - prevJaw) < 0.16, `jaw jump at ${{t}}ms: ${{prevJaw}} -> ${{curJaw}}`);
+  if (curJaw < prevJaw - 1e-6) {{
+    closing = true;
+  }} else if (closing) {{
+    assert.ok(curJaw <= prevJaw + 1e-6, `upward spike during closure at ${{t}}ms`);
+  }}
+  prevJaw = curJaw;
+}}
+
+// Unsorted & overlapping cue lookup preserves first-match semantics
+assert.equal(resolveVisemeCueIndexBinary([
+  {{ start_ms: 0, end_ms: 50, viseme: "A" }},
+  {{ start_ms: 200, end_ms: 250, viseme: "B" }},
+  {{ start_ms: 100, end_ms: 150, viseme: "D" }},
+  {{ start_ms: 300, end_ms: 350, viseme: "E" }},
+], 110), 2);
+assert.equal(resolveVisemeCueIndexBinary([
+  {{ start_ms: 0, end_ms: 250, viseme: "D" }},
+  {{ start_ms: 100, end_ms: 150, viseme: "E" }},
+  {{ start_ms: 300, end_ms: 350, viseme: "F" }},
+], 175), 0);
+
+// Cue-gap gesture continuity & post-phrase listener nod & Beat #65+ blink windowing
+const gapCues = Array.from({{ length: 14 }}, (_, i) => ({{
+  start_ms: i * 75, end_ms: (i + 1) * 75, viseme: "D", stress: i === 13,
+}}));
+const gapAct = evaluateFacialActingAtTime({{ timeMs: 1060, cues: gapCues, speakerId: "host_a" }});
+assert.ok(gapAct.stressPulse > 0, "stress pulse must persist across cue gap");
+
+const nodAct = evaluateFacialActingAtTime({{
+  timeMs: 650,
+  cues: [{{ start_ms: 0, end_ms: 500, viseme: "X", listening: true, active_speaker_id: "host_a" }},
+         {{ start_ms: 500, end_ms: 900, viseme: "X", listening: false }}],
+  allPhrases: {{ host_a: [[0, 500]], host_b: [] }},
+  speakerId: "host_b",
+}});
+assert.ok(nodAct.headTiltDeg > 1.0, "listener nod must fire after partner phrase ends");
+
+const manyBeats = Array.from({{ length: 70 }}, (_, i) => (i + 1) * 1000);
+const lateBlinkAct = evaluateFacialActingAtTime({{
+  timeMs: 66050, cues: [], beatTransitions: manyBeats,
+}});
+assert.ok(lateBlinkAct.extraBlinkTimesMs.includes(66020), "Beat #66 blink must survive cap");
+
+// Source-coupled timebase: bundle.puppet.viseme_timebase='global_ms' must NOT break local beat cues
+const localOverrideRes = renderPuppet(null, null, {{
+  width: 1080, height: 1920, timeMs: 5100, localTimeMs: 100,
+  bundle: {{ puppet: {{ viseme_timebase: "global_ms" }} }},
+  beat: {{ props: {{ puppet: {{ visemeCues: [{{ start_ms: 0, end_ms: 300, viseme: "D" }}] }} }} }},
+}});
+assert.equal(localOverrideRes.viseme, "D");
+
+// Non-numeric null-proto puppet_state.partner_dir_x & gaze_target must NOT crash frame seek!
+const safeObjCtx = (() => {{
+  const gradStops = [];
+  const grad = {{ addColorStop: (o, c) => gradStops.push(c) }};
+  const calls = [];
+  return {{
+    calls, gradStops,
+    createLinearGradient: () => grad, createRadialGradient: () => grad,
+    fillRect: () => calls.push("fillRect"), save: () => calls.push("save"),
+    restore: () => calls.push("restore"), beginPath: () => calls.push("beginPath"),
+    moveTo: () => calls.push("moveTo"), lineTo: () => calls.push("lineTo"),
+    arc: () => calls.push("arc"), ellipse: () => calls.push("ellipse"),
+    rect: () => calls.push("rect"), translate: () => calls.push("translate"),
+    rotate: () => calls.push("rotate"), fill: () => calls.push("fill"),
+    stroke: () => calls.push("stroke"),
+  }};
+}})();
+const nullProtoRes = renderPuppet(safeObjCtx, null, {{
+  width: 1080, height: 1920, timeMs: 5100, localTimeMs: 100,
+  bundle: {{ beats: [{{ duration_ms: 5000 }}, {{ duration_ms: 5000 }}] }},
+  beat: {{ puppet_state: {{ partner_dir_x: {{}}, gaze_target: {{}} }}, props: {{}} }},
+}});
+assert.equal(nullProtoRes.sceneType, "blueprint_puppet");
+assert.ok(safeObjCtx.gradStops.includes("#0f2744"), "default bg_mid must stay #0f2744");
+assert.ok(safeObjCtx.calls.includes("rotate"), "headTiltDeg rotate must be applied");
 
 // T6 — Deterministic Random Seek Invariance (forward vs shuffled order 100% deepEqual)
 const times = [0, 80, 140, 350, 1200, 2520, 2650, 4100];

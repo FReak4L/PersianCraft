@@ -2884,7 +2884,7 @@ class ModularPipelineRunner:
 
         from persiancraft.providers.audio.viseme_lipsync import build_viseme_bundle_payload
 
-        eff_atempo = (
+        raw_atempo = (
             float(post_atempo)
             if (
                 post_atempo is not None
@@ -2893,6 +2893,7 @@ class ModularPipelineRunner:
             )
             else float(effective_spec.audio_config.post_atempo or 1.0)
         )
+        eff_atempo = resolve_effective_post_atempo(raw_atempo) or 1.0
         viseme_payload = build_viseme_bundle_payload(
             word_timeline,
             beats=timed_beats,
@@ -3086,8 +3087,9 @@ class ModularPipelineRunner:
             if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 44:
                 patched = dict(artifact)
                 patched["audio_path"] = str(dest)
-                # Clear pre-trim alignment so _align_all_blocks aligns the tightened audio directly.
+                # Clear pre-trim alignment & phoneme timings so downstream uses shortened audio.
                 patched["alignment"] = None
+                patched.pop("phoneme_timings", None)
                 patched["pre_align_tightened"] = True
                 updated.append(patched)
             else:
@@ -5057,6 +5059,7 @@ class ModularPipelineRunner:
             **block_ref,
             "is_hook_block": block.is_hook_block,
             "beat_ids": block.beat_ids,
+            "speaker_id": block.speaker_id,
         }
 
         async with self._get_cache_key_lock(block.cache_key):

@@ -6,7 +6,7 @@
 import { evaluateSpringAt, quantizeOnTwos } from "../engine/spring.mjs";
 import { solveTwoBoneIK } from "../engine/ik2bone.mjs";
 import { evaluateEyeState } from "../engine/eye_fsm.mjs";
-import { finiteClamp, safePlainObject, sanitizeCssColor } from "../engine/safe_props.mjs";
+import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "../engine/safe_props.mjs";
 import {
   VALID_VISEMES,
   drawParametricMouth,
@@ -50,10 +50,11 @@ function clearHost(el) {
  */
 function readPalette(theme) {
   const p = theme?.palette && typeof theme.palette === "object" ? theme.palette : {};
-  const surface = sanitizeCssColor(p.surface, DEFAULT_PALETTE.surface) || DEFAULT_PALETTE.surface;
+  const explicitSurface = sanitizeCssColor(p.surface, null);
+  const surface = explicitSurface || DEFAULT_PALETTE.surface;
   return {
     bg: sanitizeCssColor(p.bg, DEFAULT_PALETTE.bg) || DEFAULT_PALETTE.bg,
-    bg_mid: sanitizeCssColor(p.bg_mid, surface) || DEFAULT_PALETTE.bg_mid,
+    bg_mid: sanitizeCssColor(p.bg_mid, explicitSurface || DEFAULT_PALETTE.bg_mid) || DEFAULT_PALETTE.bg_mid,
     bg_end: sanitizeCssColor(p.bg_end, DEFAULT_PALETTE.bg_end) || DEFAULT_PALETTE.bg_end,
     surface,
     primary: sanitizeCssColor(p.primary, DEFAULT_PALETTE.primary) || DEFAULT_PALETTE.primary,
@@ -61,6 +62,40 @@ function readPalette(theme) {
     text: sanitizeCssColor(p.text, DEFAULT_PALETTE.text) || DEFAULT_PALETTE.text,
     stroke: DEFAULT_PALETTE.stroke,
   };
+}
+
+/**
+ * Derive normalized positive beat start timestamps (supporting beats that omit `start_ms`
+ * and specify only `duration_ms` or `target_duration_ms`, matching `registry.mjs`).
+ */
+function resolveNormalizedBeatTransitions(beats) {
+  if (!Array.isArray(beats) || beats.length === 0) {
+    return null;
+  }
+  const transitions = [];
+  let cursorMs = 0;
+  for (let i = 0; i < beats.length; i += 1) {
+    const b = beats[i];
+    if (!b || typeof b !== "object") {
+      continue;
+    }
+    const rawStart = b.start_ms;
+    const hasStart = typeof rawStart === "number" && Number.isFinite(rawStart) && rawStart >= 0;
+    const startMs = hasStart ? rawStart : cursorMs;
+    if (startMs > 0) {
+      transitions.push(startMs);
+    }
+    const rawEnd = b.end_ms;
+    const rawDur = b.duration_ms ?? b.target_duration_ms;
+    if (typeof rawEnd === "number" && Number.isFinite(rawEnd) && rawEnd > startMs) {
+      cursorMs = rawEnd;
+    } else if (typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur > 0) {
+      cursorMs = startMs + rawDur;
+    } else {
+      cursorMs = startMs;
+    }
+  }
+  return transitions;
 }
 
 /**
@@ -252,26 +287,25 @@ export function renderScene(ctx, sceneHostEl, state) {
   }
 
   const speakerId =
-    String(
-      puppetCfg.speaker_id ||
-        beatProps.speaker_id ||
-        state?.beat?.speaker_id ||
-        "narrator",
-    ).trim() || "narrator";
+    safeString(puppetCfg.speaker_id) ||
+    safeString(beatProps.speaker_id) ||
+    safeString(state?.beat?.speaker_id) ||
+    "narrator";
   const toneTag =
-    String(
-      puppetCfg.tone_tag ||
-        beatProps.tone_tag ||
-        state?.beat?.tone_tag ||
-        "neutral",
-    ).trim() || "neutral";
+    safeString(puppetCfg.tone_tag) ||
+    safeString(beatProps.tone_tag) ||
+    safeString(state?.beat?.tone_tag) ||
+    "neutral";
 
   const puppetEnabled = puppetCfg.enabled !== false;
-  const explicitViseme =
-    typeof puppetCfg.viseme === "string" && puppetCfg.viseme.trim()
-      ? puppetCfg.viseme.trim().toUpperCase()
-      : null;
-  const resolvedTrack = resolveVisemeTrackAndClock(state, speakerId, beatProps, puppetCfg);
+  const rawExplicitViseme = safeString(puppetCfg.viseme).toUpperCase();
+  const explicitViseme = rawExplicitViseme || null;
+  const resolvedTrack = resolveVisemeTrackAndClock(state, speakerId, beatProps, puppetCfg, {
+    beatPropPuppet,
+    beatPuppetState,
+    beatProps,
+    bundlePuppet,
+  });
   const mouthPose = evaluateMouthAtTime(resolvedTrack.cues, resolvedTrack.clockMs, {
     toneTag,
     explicitViseme: explicitViseme && VALID_VISEMES.has(explicitViseme) ? explicitViseme : null,
@@ -290,6 +324,7 @@ export function renderScene(ctx, sceneHostEl, state) {
     };
   }
 
+  const bundleClockMs = Math.max(0, finiteClamp(state?.timeMs ?? localTimeMs, 0, 1e12, localTimeMs));
   const timeSec = localTimeMs / 1000;
   const puppetTimeSec = quantizeOnTwos(timeSec, Math.min(30, Math.max(1, fps)));
 
@@ -301,19 +336,16 @@ export function renderScene(ctx, sceneHostEl, state) {
         : null;
   const speakerPhrases =
     allPhrases && Object.hasOwn(allPhrases, speakerId) ? allPhrases[speakerId] : null;
-  const beatTransitions = Array.isArray(state?.bundle?.beats)
-    ? state.bundle.beats
-        .map((b) => Number(b?.start_ms ?? 0))
-        .filter((ms) => Number.isFinite(ms) && ms > 0)
-    : null;
+  const beatTransitions = resolveNormalizedBeatTransitions(state?.bundle?.beats);
   const acting = evaluateFacialActingAtTime({
     timeMs: resolvedTrack.clockMs,
+    bundleTimeMs: bundleClockMs,
     cues: resolvedTrack.cues,
     phrases: speakerPhrases,
     allPhrases,
     speakerId,
     toneTag,
-    gazeTarget: puppetCfg.gaze_target || null,
+    gazeTarget: safeString(puppetCfg.gaze_target) || null,
     partnerDirX: finiteClamp(puppetCfg.partner_dir_x, -0.8, 0.8, 0.36),
     beatTransitions,
     seed,
@@ -423,6 +455,12 @@ export function renderScene(ctx, sceneHostEl, state) {
   ctx.lineTo(ik.end.x, ik.end.y);
   ctx.stroke();
 
+  // Head + facial rig rotated around head pivot by computed nod/headTiltDeg
+  ctx.save();
+  ctx.translate(cx, headY);
+  ctx.rotate((acting.headTiltDeg * Math.PI) / 180);
+  ctx.translate(-cx, -headY);
+
   // Head
   ctx.fillStyle = "#f8fafc";
   ctx.strokeStyle = palette.stroke;
@@ -432,10 +470,10 @@ export function renderScene(ctx, sceneHostEl, state) {
   ctx.fill();
   ctx.stroke();
 
-  // Deterministic Eye FSM with event-triggered blinks & speech-synchronized gaze
-  const emotion = String(puppetCfg.emotion || "neutral");
+  // Deterministic Eye FSM on bundle clock with event-triggered blinks & speech-synchronized gaze
+  const emotion = safeString(puppetCfg.emotion, "neutral");
   const eye = evaluateEyeState({
-    timeMs: resolvedTrack.clockMs,
+    timeMs: bundleClockMs,
     emotion,
     targetGazeX: acting.targetGazeX,
     targetGazeY: acting.targetGazeY,
@@ -491,6 +529,8 @@ export function renderScene(ctx, sceneHostEl, state) {
     palette,
     emotion,
   });
+
+  ctx.restore();
 
   return {
     sceneType: "blueprint_puppet",

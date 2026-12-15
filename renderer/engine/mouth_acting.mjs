@@ -4,7 +4,7 @@
  * 100% deterministic under arbitrary random seek order.
  */
 
-import { LIMITS, finiteClamp, sanitizeCssColor } from "./safe_props.mjs";
+import { LIMITS, finiteClamp, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
 export const VALID_VISEMES = new Set(["A", "B", "C", "D", "E", "F", "G", "H", "X"]);
 
@@ -89,12 +89,12 @@ function smoothstep(t) {
 }
 
 function normalizeVisemeCode(raw, fallback = "X") {
-  const code = String(raw || fallback).trim().toUpperCase();
-  return VALID_VISEMES.has(code) ? code : fallback;
+  const s = safeString(raw, fallback).toUpperCase();
+  return VALID_VISEMES.has(s) ? s : fallback;
 }
 
 function getToneProfile(toneTag) {
-  const key = String(toneTag || "neutral").trim().toLowerCase();
+  const key = safeString(toneTag, "neutral").toLowerCase();
   if (Object.hasOwn(TONE_ACTING_PROFILES, key)) {
     return TONE_ACTING_PROFILES[key];
   }
@@ -117,9 +117,41 @@ function cueAmp(cue, code) {
   return 0.85;
 }
 
+// Pure structural cache keyed by cue array identity (no frame-order dependence).
+const _disjointTrackCache = new WeakMap();
+
 /**
- * Bounded O(log N) binary search for the active viseme cue index at `timeMs`.
- * Falls back to a bounded linear scan if cues are not monotonic.
+ * Return true iff `cues[0..n-1]` is strictly finite, sorted, and pairwise disjoint (`s >= prevEnd`).
+ * Memoized per array identity & length so sorted tracks run O(log N) after 1 verification pass.
+ */
+function isSortedDisjointCueList(cues, n) {
+  const cached = _disjointTrackCache.get(cues);
+  if (cached && cached.len === cues.length) {
+    return cached.ok;
+  }
+  let ok = true;
+  let prevEnd = -Infinity;
+  for (let i = 0; i < n; i += 1) {
+    const cue = cues[i];
+    if (!cue || typeof cue !== "object") {
+      ok = false;
+      break;
+    }
+    const s = Number(cue.start_ms ?? 0);
+    const e = Number(cue.end_ms ?? s);
+    if (!Number.isFinite(s) || !Number.isFinite(e) || e <= s || s < prevEnd) {
+      ok = false;
+      break;
+    }
+    prevEnd = e;
+  }
+  _disjointTrackCache.set(cues, { len: cues.length, ok });
+  return ok;
+}
+
+/**
+ * Bounded cue lookup: O(log N) binary search on verified sorted disjoint tracks, and exact
+ * bounded first-match scan on legacy unsorted or overlapping cue arrays.
  *
  * @param {Array<object> | null | undefined} cues
  * @param {number} timeMs
@@ -132,57 +164,87 @@ export function resolveVisemeCueIndexBinary(cues, timeMs) {
   const t = finiteClamp(timeMs, -1e9, 1e12, 0);
   const n = Math.min(cues.length, LIMITS.MAX_VISEME_CUES);
 
-  let lo = 0;
-  let hi = n - 1;
-  let sortedHint = true;
+  if (isSortedDisjointCueList(cues, n)) {
+    let lo = 0;
+    let hi = n - 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >>> 1;
+      const cue = cues[mid];
+      const s = Number(cue.start_ms ?? 0);
+      const e = Number(cue.end_ms ?? s);
+      if (t >= s && t < e) {
+        return mid;
+      }
+      if (t < s) {
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return -1;
+  }
 
-  while (lo <= hi) {
-    const mid = (lo + hi) >>> 1;
-    const cue = cues[mid];
+  // Exact first-match bounded scan for unsorted or overlapping legacy cue lists.
+  for (let i = 0; i < n; i += 1) {
+    const cue = cues[i];
     if (!cue || typeof cue !== "object") {
-      sortedHint = false;
-      break;
+      continue;
     }
     const s = Number(cue.start_ms ?? 0);
     const e = Number(cue.end_ms ?? s);
-    if (!Number.isFinite(s) || !Number.isFinite(e)) {
-      sortedHint = false;
-      break;
-    }
-    if (t >= s && t < e) {
-      return mid;
-    }
-    if (t < s) {
-      hi = mid - 1;
-    } else {
-      lo = mid + 1;
-    }
-  }
-
-  // Fallback check if caller passed unsorted cue array (bounded by MAX_VISEME_CUES).
-  if (!sortedHint || (n > 1 && Number(cues[0]?.start_ms ?? 0) > Number(cues[n - 1]?.start_ms ?? 0))) {
-    for (let i = 0; i < n; i += 1) {
-      const cue = cues[i];
-      if (!cue || typeof cue !== "object") {
-        continue;
-      }
-      const s = Number(cue.start_ms ?? 0);
-      const e = Number(cue.end_ms ?? s);
-      if (Number.isFinite(s) && Number.isFinite(e) && t >= s && t < e) {
-        return i;
-      }
+    if (Number.isFinite(s) && Number.isFinite(e) && t >= s && t < e) {
+      return i;
     }
   }
   return -1;
 }
 
 /**
+ * Locate the nearest cue index / insertion point at `timeMs` for sorted tracks so stress/hand
+ * pulses stay continuous across cue gaps rather than resetting scan center to index 0.
+ */
+function findNearestCueIndex(cues, timeMs, n) {
+  if (n <= 0) {
+    return 0;
+  }
+  if (!isSortedDisjointCueList(cues, n)) {
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < n; i += 1) {
+      const s = Number(cues[i]?.start_ms ?? 0);
+      if (Number.isFinite(s)) {
+        const d = Math.abs(timeMs - s);
+        if (d < bestDist) {
+          bestDist = d;
+          bestIdx = i;
+        }
+      }
+    }
+    return bestIdx;
+  }
+  let lo = 0;
+  let hi = n;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const s = Number(cues[mid]?.start_ms ?? 0);
+    if (s <= timeMs) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return Math.max(0, Math.min(n - 1, lo - 1));
+}
+
+/**
  * Resolve the active viseme cue array and matching clock (`global_ms` vs beat-local).
+ * Always reads `viseme_timebase` from the SAME source object that supplied `visemeCues`!
  *
  * Precedence:
- * 1. Explicit beat-local override (`puppetCfg.visemeCues` / `beatProps.visemeCues`) -> `localTimeMs`
+ * 1. Explicit beat override (`beatPropPuppet` -> `beatPuppetState` -> `beatProps`) -> `localTimeMs`
+ *    unless that exact source sets `viseme_timebase === "global_ms"`.
  * 2. Bundle per-speaker track (`viseme_tracks[speakerId]`) -> global `timeMs`
- * 3. Bundle global cues (`bundle.viseme_cues`) -> global `timeMs`
+ * 3. Bundle global cues (`bundle.viseme_cues` / `bundle.puppet.visemeCues`) -> global `timeMs`
  * 4. Direct `state.visemeCues` -> global `timeMs` iff `visemeTimebase === "global_ms"`, else `localTimeMs`
  */
 export function resolveVisemeTrackAndClock(
@@ -190,27 +252,31 @@ export function resolveVisemeTrackAndClock(
   speakerId = "narrator",
   beatProps = null,
   puppetCfg = null,
+  sources = null,
 ) {
-  const safeSpeaker = String(speakerId || "narrator").trim() || "narrator";
+  const safeSpeaker = safeString(speakerId, "narrator");
   const localMs = Math.max(0, finiteClamp(state?.localTimeMs ?? state?.timeMs ?? 0, 0, 1e12, 0));
   const globalMs = Math.max(0, finiteClamp(state?.timeMs ?? state?.localTimeMs ?? 0, 0, 1e12, 0));
 
-  const localOverride = Array.isArray(puppetCfg?.visemeCues)
-    ? puppetCfg.visemeCues
-    : Array.isArray(beatProps?.visemeCues)
-      ? beatProps.visemeCues
-      : null;
-  if (localOverride) {
-    const explicitTb = String(puppetCfg?.viseme_timebase || beatProps?.viseme_timebase || "").toLowerCase();
-    const useGlobal = explicitTb === "global_ms";
-    return {
-      cues: localOverride,
-      clockMs: useGlobal ? globalMs : localMs,
-      timebase: useGlobal ? "global_ms" : "local_ms",
-      speakerId: safeSpeaker,
-    };
+  // 1. Source-coupled beat override lookup (never leaks bundle.puppet.viseme_timebase onto local beat cues)
+  const beatOverrideCandidates = sources
+    ? [sources.beatPropPuppet, sources.beatPuppetState, sources.beatProps]
+    : [puppetCfg, beatProps];
+  for (let i = 0; i < beatOverrideCandidates.length; i += 1) {
+    const src = beatOverrideCandidates[i];
+    if (src && typeof src === "object" && Array.isArray(src.visemeCues)) {
+      const srcTb = safeString(src.viseme_timebase, "").toLowerCase();
+      const useGlobal = srcTb === "global_ms";
+      return {
+        cues: src.visemeCues,
+        clockMs: useGlobal ? globalMs : localMs,
+        timebase: useGlobal ? "global_ms" : "local_ms",
+        speakerId: safeSpeaker,
+      };
+    }
   }
 
+  // 2. Bundle per-speaker track
   const tracks =
     (state?.visemeTracks && typeof state.visemeTracks === "object" && !Array.isArray(state.visemeTracks)
       ? state.visemeTracks
@@ -230,6 +296,7 @@ export function resolveVisemeTrackAndClock(
     };
   }
 
+  // 3. Bundle global cues (or bundle.puppet.visemeCues)
   const bundleCues = Array.isArray(state?.bundle?.viseme_cues)
     ? state.bundle.viseme_cues
     : Array.isArray(state?.bundle?.visemeCues)
@@ -243,9 +310,21 @@ export function resolveVisemeTrackAndClock(
       speakerId: safeSpeaker,
     };
   }
+  const bundlePuppetSrc = sources?.bundlePuppet || state?.bundle?.puppet;
+  if (bundlePuppetSrc && typeof bundlePuppetSrc === "object" && Array.isArray(bundlePuppetSrc.visemeCues)) {
+    const bpTb = safeString(bundlePuppetSrc.viseme_timebase, "").toLowerCase();
+    const useGlobal = bpTb === "global_ms";
+    return {
+      cues: bundlePuppetSrc.visemeCues,
+      clockMs: useGlobal ? globalMs : localMs,
+      timebase: useGlobal ? "global_ms" : "local_ms",
+      speakerId: safeSpeaker,
+    };
+  }
 
+  // 4. Direct state.visemeCues (backward compatibility for legacy unit tests)
   if (Array.isArray(state?.visemeCues)) {
-    const tb = String(state?.visemeTimebase || state?.bundle?.viseme_timebase || "").toLowerCase();
+    const tb = safeString(state?.visemeTimebase || state?.bundle?.viseme_timebase, "").toLowerCase();
     const useGlobal = tb === "global_ms";
     return {
       cues: state.visemeCues,
@@ -299,6 +378,7 @@ function blendTargets(tA, ampA, tB, ampB, u, openScale) {
  * Implements:
  * - 70ms smoothstep coarticulation centered across boundaries
  * - CharAI bilabial `A` seal hold (`-10ms` release / `40ms` entry close)
+ * - Overlap-safe dual-boundary scaling when a short cue sits between two seals (zero jaw jump!)
  * - Rhubarb pop-open (`50ms`) / slow-close (`85ms`) asymmetry
  * - Acoustic `jaw_amp` & `tone_tag` openness scaling
  */
@@ -351,72 +431,96 @@ export function evaluateMouthAtTime(
   const cTgt = VISEME_TARGETS[cCode];
   const cAmp = cueAmp(c, cCode);
 
-  let pose = blendTargets(cTgt, cAmp, cTgt, cAmp, 0, profile.openScale);
+  const hasPrev = Boolean(p && typeof p === "object" && Math.abs(cStart - Number(p.end_ms ?? 0)) <= 5);
+  const hasNext = Boolean(n && typeof n === "object" && Math.abs(Number(n.start_ms ?? 0) - cEnd) <= 5);
+  const pCode = hasPrev ? normalizeVisemeCode(p.viseme || p.value, "X") : cCode;
+  const nCode = hasNext ? normalizeVisemeCode(n.viseme || n.value, "X") : cCode;
 
-  // 1. Outgoing coarticulation into next cue `n`
-  let blendedOut = false;
-  if (n && typeof n === "object" && Math.abs(Number(n.start_ms ?? 0) - cEnd) <= 5) {
-    const nCode = normalizeVisemeCode(n.viseme || n.value, "X");
-    if (nCode !== cCode) {
-      const nTgt = VISEME_TARGETS[nCode];
-      const nAmp = cueAmp(n, nCode);
-      const nDur = Math.max(1, Number(n.end_ms ?? cEnd) - Number(n.start_ms ?? cEnd));
-
-      if (cCode === "A") {
-        // CharAI bilabial seal rule: stay 100% sealed until 10ms before release!
-        const releaseStart = cEnd - Math.min(10, cDur * 0.2);
-        if (t > releaseStart) {
-          const u = smoothstep((t - releaseStart) / 45);
-          pose = blendTargets(cTgt, cAmp, nTgt, nAmp, u, profile.openScale);
-          blendedOut = true;
-        }
-      } else if (nCode === "A") {
-        // Close rapidly into bilabial seal ending right at cEnd
-        const closeWin = Math.min(40, cDur * 0.45);
-        const closeStart = cEnd - closeWin;
-        if (t > closeStart) {
-          const u = smoothstep((t - closeStart) / Math.max(1, closeWin));
-          pose = blendTargets(cTgt, cAmp, nTgt, nAmp, u, profile.openScale);
-          blendedOut = true;
-        }
-      } else {
-        const win = transitionWindowMs(cCode, nCode);
-        const halfWin = Math.min(win * 0.5, cDur * 0.45, nDur * 0.45);
-        const blendStart = cEnd - halfWin;
-        if (t > blendStart && halfWin > 0) {
-          const u = smoothstep((t - blendStart) / (2 * halfWin));
-          pose = blendTargets(cTgt, cAmp, nTgt, nAmp, u, profile.openScale);
-          blendedOut = true;
-        }
-      }
+  // Precompute incoming & outgoing transition spans inside [cStart, cEnd] so a short cue between
+  // two seals (e.g. A -> short D -> A) blends continuously without any midpoint jaw discontinuity!
+  let inActive = false;
+  let inPreLead = 0;
+  let inSpan = 0;
+  let inTotal = 1;
+  if (hasPrev && pCode !== cCode && cCode !== "A") {
+    const pDur = Math.max(1, Number(p.end_ms ?? cStart) - Number(p.start_ms ?? cStart));
+    inActive = true;
+    if (pCode === "A") {
+      inPreLead = Math.min(10, pDur * 0.2);
+      inSpan = Math.min(45 - inPreLead, cDur);
+      inTotal = inPreLead + inSpan;
+    } else {
+      const win = transitionWindowMs(pCode, cCode);
+      const halfWin = Math.min(win * 0.5, pDur * 0.45, cDur * 0.45);
+      inPreLead = halfWin;
+      inSpan = halfWin;
+      inTotal = Math.max(1, 2 * halfWin);
     }
   }
 
-  // 2. Incoming tail of coarticulation from previous cue `p` (guarantees C1 boundary continuity!)
-  if (!blendedOut && p && typeof p === "object" && Math.abs(cStart - Number(p.end_ms ?? 0)) <= 5) {
-    const pCode = normalizeVisemeCode(p.viseme || p.value, "X");
-    if (pCode !== cCode && cCode !== "A") {
-      const pTgt = VISEME_TARGETS[pCode];
-      const pAmp = cueAmp(p, pCode);
-      const pDur = Math.max(1, Number(p.end_ms ?? cStart) - Number(p.start_ms ?? cStart));
-
-      if (pCode === "A") {
-        // Finish the 45ms bilabial release across [cStart, cStart + 35ms]
-        const preLead = Math.min(10, pDur * 0.2);
-        const postRelease = 45 - preLead;
-        if (t < cStart + postRelease) {
-          const u = smoothstep((t - (cStart - preLead)) / 45);
-          pose = blendTargets(pTgt, pAmp, cTgt, cAmp, u, profile.openScale);
-        }
-      } else {
-        const win = transitionWindowMs(pCode, cCode);
-        const halfWin = Math.min(win * 0.5, pDur * 0.45, cDur * 0.45);
-        if (t < cStart + halfWin && halfWin > 0) {
-          const u = smoothstep((t - (cStart - halfWin)) / (2 * halfWin));
-          pose = blendTargets(pTgt, pAmp, cTgt, cAmp, u, profile.openScale);
-        }
-      }
+  let outActive = false;
+  let outSpan = 0;
+  let outTotal = 1;
+  if (hasNext && nCode !== cCode) {
+    const nDur = Math.max(1, Number(n.end_ms ?? cEnd) - Number(n.start_ms ?? cEnd));
+    outActive = true;
+    if (cCode === "A") {
+      outSpan = Math.min(10, cDur * 0.2);
+      outTotal = outSpan + Math.min(45 - outSpan, nDur);
+    } else if (nCode === "A") {
+      outSpan = Math.min(40, cDur * 0.45);
+      outTotal = Math.max(1, outSpan);
+    } else {
+      const win = transitionWindowMs(cCode, nCode);
+      const halfWin = Math.min(win * 0.5, cDur * 0.45, nDur * 0.45);
+      outSpan = halfWin;
+      outTotal = Math.max(1, 2 * halfWin);
     }
+  }
+
+  // If incoming release and outgoing closure overlap inside a short cue, compute a smooth
+  // dual-boundary blend so the peak pose transitions smoothly into the outgoing seal!
+  let pose = blendTargets(cTgt, cAmp, cTgt, cAmp, 0, profile.openScale);
+
+  const inEnd = cStart + inSpan;
+  const outStart = cEnd - outSpan;
+
+  if (inActive && outActive && inEnd > outStart) {
+    // Evaluate incoming blend uIn(t) cleanly from p -> c, then apply outgoing blend uOut(t) onto
+    // that intermediate pose toward n — 100% C0/C1 continuous across [cStart, cEnd]!
+    const pTgt = VISEME_TARGETS[pCode];
+    const pAmp = cueAmp(p, pCode);
+    const nTgt = VISEME_TARGETS[nCode];
+    const nAmp = cueAmp(n, nCode);
+
+    const uIn = t < inEnd && inTotal > 0 ? smoothstep((t - (cStart - inPreLead)) / inTotal) : 1;
+    const basePose = blendTargets(pTgt, pAmp, cTgt, cAmp, uIn, profile.openScale);
+    if (t > outStart && outTotal > 0) {
+      const uOut = smoothstep((t - outStart) / outTotal);
+      // Scale-aware continuous lerp from basePose (already tone-scaled) into target n
+      const nPose = blendTargets(nTgt, nAmp, nTgt, nAmp, 0, profile.openScale);
+      const inv = 1 - uOut;
+      pose = {
+        jawOpen: Number(finiteClamp(basePose.jawOpen * inv + nPose.jawOpen * uOut, 0, 1.25, 0).toFixed(4)),
+        width: Number((basePose.width * inv + nPose.width * uOut).toFixed(4)),
+        round: Number((basePose.round * inv + nPose.round * uOut).toFixed(4)),
+        teeth: Number((basePose.teeth * inv + nPose.teeth * uOut).toFixed(4)),
+        tongue: Number((basePose.tongue * inv + nPose.tongue * uOut).toFixed(4)),
+        lipPress: Number((basePose.lipPress * inv + nPose.lipPress * uOut).toFixed(4)),
+      };
+    } else {
+      pose = basePose;
+    }
+  } else if (outActive && t > outStart && outSpan > 0) {
+    const nTgt = VISEME_TARGETS[nCode];
+    const nAmp = cueAmp(n, nCode);
+    const u = smoothstep((t - outStart) / Math.max(1, outTotal));
+    pose = blendTargets(cTgt, cAmp, nTgt, nAmp, u, profile.openScale);
+  } else if (inActive && t < inEnd && inSpan > 0) {
+    const pTgt = VISEME_TARGETS[pCode];
+    const pAmp = cueAmp(p, pCode);
+    const u = smoothstep((t - (cStart - inPreLead)) / Math.max(1, inTotal));
+    pose = blendTargets(pTgt, pAmp, cTgt, cAmp, u, profile.openScale);
   }
 
   return {
@@ -463,7 +567,7 @@ export function drawParametricMouth(
   // Closed regime (idle 'X' & bilabial seal 'A')
   if (jawOpen < 0.06) {
     const baseW = 26 * width * s;
-    const emo = String(emotion || "neutral").toLowerCase();
+    const emo = safeString(emotion, "neutral").toLowerCase();
     let smileLift = 6 * s;
     if (emo === "happy" || emo === "excited") {
       smileLift = 11 * s;
@@ -472,7 +576,6 @@ export function drawParametricMouth(
     } else if (emo === "sad") {
       smileLift = -9 * s;
     }
-    // Bilabial compression flattens smile and thickens lip stroke by +30%
     const effectiveLift = smileLift * (1 - lipPress);
     const yShift = 2 * lipPress * s;
     ctx.lineWidth = Math.max(2.2, (5.5 + 1.8 * lipPress) * s);
@@ -495,13 +598,11 @@ export function drawParametricMouth(
   const cy = safeY + (2 + 4 * jawOpen) * s;
   ctx.lineWidth = Math.max(2.2, 5.2 * s);
 
-  // Outer cavity fill
   ctx.fillStyle = cavityColor;
   ctx.beginPath();
   ctx.ellipse(safeCx, cy, rx, ry, 0, 0, Math.PI * 2);
   ctx.fill();
 
-  // Clip teeth & tongue strictly inside mouth contour when Canvas2D clip() is supported
   const canClip = typeof ctx.clip === "function";
   if (canClip) {
     ctx.save();
@@ -510,7 +611,6 @@ export function drawParametricMouth(
     ctx.clip();
   }
 
-  // Upper teeth band
   if (teeth > 0.2) {
     const teethW = rx * 1.45;
     const teethH = Math.min(ry * 0.85, (4 + 7 * teeth) * s);
@@ -523,7 +623,6 @@ export function drawParametricMouth(
     }
     ctx.fill();
 
-    // Clenched teeth horizontal bite line ('B')
     if (teeth > 0.75 && jawOpen < 0.3 && lipPress < 0.3) {
       ctx.beginPath();
       ctx.moveTo(safeCx - rx * 0.85, cy);
@@ -532,7 +631,6 @@ export function drawParametricMouth(
     }
   }
 
-  // Tongue arc (rises toward upper palate on lateral 'H')
   if (tongue > 0.2 && ry > 6 * s) {
     const tongueRx = rx * 0.62;
     const tongueRy = Math.max(3 * s, ry * (0.28 + 0.14 * tongue));
@@ -547,12 +645,10 @@ export function drawParametricMouth(
     ctx.restore();
   }
 
-  // Final lip outline on top
   ctx.beginPath();
   ctx.ellipse(safeCx, cy, rx, ry, 0, 0, Math.PI * 2);
   ctx.stroke();
 
-  // Labiodental lower-lip bite curve ('G' /f, v/)
   if (teeth > 0.75 && lipPress > 0.3) {
     ctx.beginPath();
     ctx.moveTo(safeCx - rx * 0.95, cy + ry * 0.45);
@@ -567,9 +663,6 @@ export function drawParametricMouth(
   ctx.restore();
 }
 
-/**
- * Asymmetric cartoon impulse: fast 60ms smoothstep attack, 280ms quadratic ease-out decay.
- */
 function asymmetricPulse(elapsedMs) {
   if (elapsedMs < 0 || elapsedMs > 340) {
     return 0;
@@ -581,16 +674,11 @@ function asymmetricPulse(elapsedMs) {
   return decay * decay;
 }
 
-/**
- * Anticipation-led emphasis hand gesture envelope (Stickman-Director pattern):
- * -120ms anticipation -> 120ms attack -> 200ms hold -> 320ms smoothstep release.
- */
 function emphasisHandEnvelope(deltaMs) {
   if (deltaMs < -120 || deltaMs > 640) {
     return 0;
   }
   if (deltaMs < 0) {
-    // Subtle wind-up rise before word onset
     return 0.25 * smoothstep((deltaMs + 120) / 120);
   }
   if (deltaMs < 120) {
@@ -603,10 +691,14 @@ function emphasisHandEnvelope(deltaMs) {
 }
 
 /**
- * Evaluate 100% deterministic, stateless speech-synchronized facial micro-acting at `timeMs`.
+ * Evaluate 100% deterministic, stateless speech-synchronized facial micro-acting.
+ *
+ * Separates `cueTimeMs` (for cue-local mouth/stress/hand lookup) from `bundleTimeMs`
+ * (for bundle-level phrase ranges, acknowledgment nods, and beat transition blinks).
  */
 export function evaluateFacialActingAtTime({
   timeMs = 0,
+  bundleTimeMs = null,
   cues = null,
   phrases = null,
   allPhrases = null,
@@ -617,27 +709,35 @@ export function evaluateFacialActingAtTime({
   beatTransitions = null,
   seed = 42,
 } = {}) {
-  const t = Math.max(0, finiteClamp(timeMs, 0, 1e12, 0));
-  const profile = getToneProfile(toneTag);
+  const cueT = Math.max(0, finiteClamp(timeMs, 0, 1e12, 0));
+  const bundleT =
+    bundleTimeMs !== null && bundleTimeMs !== undefined
+      ? Math.max(0, finiteClamp(bundleTimeMs, 0, 1e12, cueT))
+      : cueT;
+  const cueToBundleOffset = bundleT - cueT;
+
+  const safeSpeaker = safeString(speakerId, "narrator");
+  const safeTone = safeString(toneTag, "neutral");
+  const profile = getToneProfile(safeTone);
   const safeSeed = Number.isFinite(seed) ? Math.trunc(seed) : 42;
   const cueList = Array.isArray(cues) ? cues : [];
   const nCues = Math.min(cueList.length, LIMITS.MAX_VISEME_CUES);
 
-  const activeIdx = resolveVisemeCueIndexBinary(cueList, t);
+  const activeIdx = resolveVisemeCueIndexBinary(cueList, cueT);
   const activeCue = activeIdx >= 0 ? cueList[activeIdx] : null;
   const listening = Boolean(activeCue?.listening);
-  const activeSpeakerId = typeof activeCue?.active_speaker_id === "string" ? activeCue.active_speaker_id : null;
+  const activeSpeakerId = safeString(activeCue?.active_speaker_id, "") || null;
   const isSpeaking = Boolean(activeCue && normalizeVisemeCode(activeCue.viseme || activeCue.value, "X") !== "X");
 
-  // 1. Local stress & emphasis impulse scan (bounded +-12 cues around activeIdx)
+  // 1. Local stress & emphasis impulse scan centered on activeIdx or nearest insertion point
   let stressPulse = 0;
   let emphPulse = 0;
   let handLift = 0;
+  const scanCenter = activeIdx >= 0 ? activeIdx : findNearestCueIndex(cueList, cueT, nCues);
 
   if (nCues > 0) {
-    const center = activeIdx >= 0 ? activeIdx : 0;
-    const scanLo = Math.max(0, center - 12);
-    const scanHi = Math.min(nCues - 1, center + 12);
+    const scanLo = Math.max(0, scanCenter - 12);
+    const scanHi = Math.min(nCues - 1, scanCenter + 12);
     let lastGestureStart = -1e9;
     for (let i = scanLo; i <= scanHi; i += 1) {
       const cue = cueList[i];
@@ -648,7 +748,7 @@ export function evaluateFacialActingAtTime({
       if (!Number.isFinite(cs)) {
         continue;
       }
-      const delta = t - cs;
+      const delta = cueT - cs;
       if (cue.stress) {
         stressPulse = Math.max(stressPulse, asymmetricPulse(delta));
       }
@@ -665,7 +765,7 @@ export function evaluateFacialActingAtTime({
     }
   }
 
-  // 2. Active phrase check + listener acknowledgment nod (+2.5 deg after active speaker finishes phrase)
+  // 2. Active phrase check (bundle clock) + post-phrase listener acknowledgment nod
   const spkPhrases = Array.isArray(phrases) ? phrases : [];
   let inLongPhrasePhase = -1;
   for (let i = 0; i < Math.min(spkPhrases.length, 256); i += 1) {
@@ -675,33 +775,49 @@ export function evaluateFacialActingAtTime({
     }
     const ps = Number(pair[0]);
     const pe = Number(pair[1]);
-    if (t >= ps && t <= pe && pe - ps > 700) {
-      inLongPhrasePhase = (t - ps) / (pe - ps);
+    if (bundleT >= ps && bundleT <= pe && pe - ps > 700) {
+      inLongPhrasePhase = (bundleT - ps) / (pe - ps);
       break;
     }
   }
 
+  // Listener acknowledgment nod (+2.5 deg over 350ms after partner phrase ends) runs whenever this
+  // puppet is silent, even if `listening` already flipped false during the post-phrase pause!
   let listenerNodDeg = 0;
-  if (listening && allPhrases && typeof allPhrases === "object") {
-    const partnerKey = activeSpeakerId || "";
-    const partnerPhrases =
-      partnerKey && Object.hasOwn(allPhrases, partnerKey) && Array.isArray(allPhrases[partnerKey])
-        ? allPhrases[partnerKey]
-        : [];
-    for (let i = 0; i < Math.min(partnerPhrases.length, 256); i += 1) {
-      const pair = partnerPhrases[i];
-      if (!Array.isArray(pair) || pair.length < 2) {
+  let recentPartnerId = activeSpeakerId;
+  if (!isSpeaking && !recentPartnerId && nCues > 0) {
+    for (let i = scanCenter; i >= Math.max(0, scanCenter - 6); i -= 1) {
+      const prevCue = cueList[i];
+      if (prevCue?.listening && typeof prevCue.active_speaker_id === "string" && prevCue.active_speaker_id) {
+        recentPartnerId = prevCue.active_speaker_id;
+        break;
+      }
+    }
+  }
+  if (!isSpeaking && allPhrases && typeof allPhrases === "object") {
+    const partnerKeys = recentPartnerId && Object.hasOwn(allPhrases, recentPartnerId)
+      ? [recentPartnerId]
+      : Object.keys(allPhrases).filter((k) => k !== safeSpeaker);
+    for (let pk = 0; pk < Math.min(partnerKeys.length, 8); pk += 1) {
+      const pList = allPhrases[partnerKeys[pk]];
+      if (!Array.isArray(pList)) {
         continue;
       }
-      const dt = t - (Number(pair[1]) + 80);
-      if (dt >= 0 && dt <= 350) {
-        listenerNodDeg = Math.max(listenerNodDeg, 2.5 * Math.sin((Math.PI * dt) / 350));
+      for (let i = 0; i < Math.min(pList.length, 256); i += 1) {
+        const pair = pList[i];
+        if (!Array.isArray(pair) || pair.length < 2) {
+          continue;
+        }
+        const dt = bundleT - (Number(pair[1]) + 80);
+        if (dt >= 0 && dt <= 350) {
+          listenerNodDeg = Math.max(listenerNodDeg, 2.5 * Math.sin((Math.PI * dt) / 350));
+        }
       }
     }
   }
 
   // 3. Head bob, tilt, and eyebrow lift
-  const breath = Math.sin((t / 1000) * 1.9 + safeSeed * 0.17);
+  const breath = Math.sin((bundleT / 1000) * 1.9 + safeSeed * 0.17);
   const headBobPx = Number((breath * 2.5 + 3.5 * stressPulse + 6.0 * emphPulse).toFixed(3));
   const headTiltDeg = Number(
     (
@@ -720,7 +836,7 @@ export function evaluateFacialActingAtTime({
   let targetGazeX = 0;
   let targetGazeY = -0.04;
   const safePartnerX = finiteClamp(partnerDirX, -0.8, 0.8, 0.36);
-  const explicitGaze = String(gazeTarget || "").trim().toLowerCase();
+  const explicitGaze = safeString(gazeTarget, "").toLowerCase();
 
   if (explicitGaze === "left") {
     targetGazeX = -0.45;
@@ -730,28 +846,32 @@ export function evaluateFacialActingAtTime({
     targetGazeY = -0.4;
   } else if (explicitGaze === "partner") {
     targetGazeX = safePartnerX;
-  } else if (listening) {
+  } else if (listening || listenerNodDeg > 0) {
     targetGazeX = safePartnerX;
     targetGazeY = -0.02;
   } else if (inLongPhrasePhase >= 0 && inLongPhrasePhase <= 0.4 && stressPulse < 0.25) {
-    // CharAI phrase-formulation gaze aversion, snapping back on stressed words
     const dir = (safeSeed & 1) === 0 ? -1 : 1;
     targetGazeX = dir * 0.28 * profile.gazeAway;
     targetGazeY = -0.22 * profile.gazeAway;
   } else if (!isSpeaking) {
-    targetGazeX = Math.sin((t / 1000) * 0.45 + safeSeed) * 0.12;
+    targetGazeX = Math.sin((bundleT / 1000) * 0.45 + safeSeed) * 0.12;
   }
 
-  // 5. Collect deterministic blink triggers on speaker switches & beat/emotion turns (<= 64)
+  // 5. Collect ONLY blink triggers near the current bundle frame [bundleT - 200, bundleT + 40]
+  //    before applying the <= 64 cap so Beat #65+ NEVER drops its transition blink!
   const extraBlinkTimesMs = [];
+  const winLo = bundleT - 200;
+  const winHi = bundleT + 40;
+
   if (nCues > 1) {
     let prevListening = Boolean(cueList[0]?.listening);
     for (let i = 1; i < nCues && extraBlinkTimesMs.length < 48; i += 1) {
       const curListening = Boolean(cueList[i]?.listening);
       if (curListening !== prevListening) {
         const switchMs = Number(cueList[i]?.start_ms ?? 0);
-        if (Number.isFinite(switchMs) && switchMs > 0) {
-          extraBlinkTimesMs.push(switchMs + 20);
+        const blinkAtBundleMs = switchMs + cueToBundleOffset + 20;
+        if (Number.isFinite(switchMs) && switchMs > 0 && blinkAtBundleMs >= winLo && blinkAtBundleMs <= winHi) {
+          extraBlinkTimesMs.push(blinkAtBundleMs);
         }
         prevListening = curListening;
       }
@@ -760,15 +880,16 @@ export function evaluateFacialActingAtTime({
   if (Array.isArray(beatTransitions)) {
     for (let i = 0; i < beatTransitions.length && extraBlinkTimesMs.length < 64; i += 1) {
       const bt = Number(beatTransitions[i]);
-      if (Number.isFinite(bt) && bt > 0) {
-        extraBlinkTimesMs.push(bt + 20);
+      const blinkAt = bt + 20;
+      if (Number.isFinite(bt) && bt > 0 && blinkAt >= winLo && blinkAt <= winHi) {
+        extraBlinkTimesMs.push(blinkAt);
       }
     }
   }
 
   return {
-    speakerId: String(speakerId || "narrator"),
-    toneTag: String(toneTag || "neutral"),
+    speakerId: safeSpeaker,
+    toneTag: safeTone,
     isSpeaking,
     listening,
     activeSpeakerId,

@@ -18,6 +18,7 @@ Combines:
 
 from __future__ import annotations
 
+import bisect
 import logging
 import math
 import re
@@ -883,14 +884,20 @@ def persian_word_to_ipa_phonemes(
         norm = tanwin_map[bare]
         bare = _strip_diacritics(norm)
 
-    # Detect explicit trailing Ezafe (kasra ـِ, ۀ, or هٔ)
+    # Detect explicit trailing Ezafe (kasra ـِ, ۀ, or هٔ) and strip BEFORE stress selection!
     explicit_ezafe = False
     if norm.endswith("\u0650"):
         explicit_ezafe = True
         norm = norm[:-1]
         bare = _strip_diacritics(norm)
-    elif norm.endswith(("ۀ", "ه\u0654")):
+    elif norm.endswith("ۀ"):
         explicit_ezafe = True
+        norm = norm[:-1] + "ه"
+        bare = _strip_diacritics(norm)
+    elif norm.endswith("ه\u0654"):
+        explicit_ezafe = True
+        norm = norm[:-1]
+        bare = _strip_diacritics(norm)
 
     eff_ezafe = has_ezafe or explicit_ezafe
     initial_stress = False
@@ -946,10 +953,8 @@ def persian_word_to_ipa_phonemes(
 
         if stem in _PERSIAN_LEXICON or stem_bare in _PERSIAN_LEXICON:
             stem_ipa = list(_PERSIAN_LEXICON.get(stem) or _PERSIAN_LEXICON[stem_bare])
-            oov_handled_ezafe = False
         else:
             stem_ipa = _oov_persian_to_ipa(stem)
-            oov_handled_ezafe = norm.endswith(("ۀ", "ه\u0654"))
 
         phonemes = prefix_ipa + stem_ipa
         stem_end_idx = len(phonemes)
@@ -966,7 +971,7 @@ def persian_word_to_ipa_phonemes(
             all_v = _vowel_indices(phonemes)
             stress_idx = all_v[-1] if all_v else -1
 
-        if eff_ezafe and not oov_handled_ezafe:
+        if eff_ezafe:
             if phonemes and phonemes[-1] in _IPA_VOWELS:
                 phonemes.extend(["j", "e"])
             else:
@@ -1437,13 +1442,14 @@ def _extract_word_entries(
     entries: list[dict[str, Any]] = []
     for item in raw_words:
         if isinstance(item, Mapping):
-            w = str(item.get("display_word") or item.get("word") or item.get("text") or "").strip()
+            # Prefer spoken ``word`` over caption ``display_word`` (e.g., word="دو", display="۲").
+            w = str(item.get("word") or item.get("display_word") or item.get("text") or "").strip()
             s = max(0, int(item.get("start_ms", 0)))
             e = max(s, int(item.get("end_ms", s)))
             spk = str(item.get("speaker_id") or "").strip() or None
             bid = str(item.get("beat_id") or "").strip() or None
         else:
-            w = str(getattr(item, "display_word", "") or getattr(item, "word", "") or "").strip()
+            w = str(getattr(item, "word", "") or getattr(item, "display_word", "") or "").strip()
             s = max(0, int(getattr(item, "start_ms", 0)))
             e = max(s, int(getattr(item, "end_ms", s)))
             spk = str(getattr(item, "speaker_id", "") or "").strip() or None
@@ -1604,6 +1610,16 @@ def _apply_audio_lead(
     return _coalesce_cue_list(stitched, coalesce_gap_ms=0)
 
 
+def _word_to_viseme_sequence_v1(word: str) -> list[str]:
+    """Legacy v1 character-based word-to-viseme mapper retained for API compatibility."""
+    shapes: list[str] = []
+    for ch in str(word or ""):
+        mapped = _CHAR_TO_VISEME.get(ch) or _CHAR_TO_VISEME.get(ch.lower())
+        if mapped is not None and (not shapes or shapes[-1] != mapped):
+            shapes.append(mapped)
+    return shapes or ["C"]
+
+
 def build_viseme_timeline_from_words(
     words_or_timeline: Any,
     *,
@@ -1621,60 +1637,39 @@ def build_viseme_timeline_from_words(
     if not entries:
         return [{"start_ms": 0, "end_ms": eff_total, "viseme": "X"}] if eff_total > 0 else []
 
-    words_list = [str(e["word"]) for e in entries]
-    ezafe_indices, homograph_map = _predict_sentence_context(words_list)
-
-    raw_cues: list[dict[str, Any]] = []
+    raw_cues: list[tuple[int, int, str]] = []
     cursor = 0
-    for idx, item in enumerate(entries):
+    for item in entries:
         w_start = max(cursor, int(item["start_ms"]))
         w_end = max(w_start, int(item["end_ms"]))
-        if w_end <= w_start:
+        if w_start - cursor >= idle_gap_ms:
+            raw_cues.append((cursor, w_start, "X"))
+        shapes = _word_to_viseme_sequence_v1(str(item["word"]))
+        span = w_end - w_start
+        if span <= 0:
             continue
-        word_str = str(item["word"])
-        phonemes, stress_idx = persian_word_to_ipa_phonemes(
-            word_str,
-            has_ezafe=(idx in ezafe_indices),
-            homograph_ipa=homograph_map.get(idx),
-        )
-        tokens = ipa_phonemes_to_viseme_tokens(phonemes, stress_vowel_idx=stress_idx)
-        word_cues = _allocate_weighted_word_cues(tokens, w_start=w_start, w_end=w_end)
-        if not word_cues:
-            continue
-
-        gap = w_start - cursor
-        if gap >= idle_gap_ms:
-            raw_cues.append({"start_ms": cursor, "end_ms": w_start, "viseme": "X"})
-        elif gap > 0:
-            _fill_short_interword_gap(
-                raw_cues,
-                gap_start=cursor,
-                gap_end=w_start,
-                next_first_cue=word_cues[0],
-            )
-        raw_cues.extend(word_cues)
+        n_sh = len(shapes)
+        for idx, sh in enumerate(shapes):
+            c_start = w_start + round(span * idx / n_sh)
+            c_end = w_end if idx == n_sh - 1 else w_start + round(span * (idx + 1) / n_sh)
+            if c_end > c_start:
+                raw_cues.append((c_start, c_end, sh))
         cursor = w_end
 
     if eff_total - cursor >= idle_gap_ms:
-        raw_cues.append({"start_ms": cursor, "end_ms": eff_total, "viseme": "X"})
-    elif eff_total > cursor and raw_cues:
-        raw_cues[-1]["end_ms"] = eff_total
+        raw_cues.append((cursor, eff_total, "X"))
 
     return optimize_viseme_cues(raw_cues, min_shape_ms=min_shape_ms)
 
 
-def _cues_from_phoneme_timings(
+def _speech_cues_from_phoneme_timings(
     phoneme_timings: Sequence[Mapping[str, Any]],
-    *,
-    total_duration_ms: int,
-    idle_gap_ms: int,
 ) -> list[dict[str, Any]]:
-    """Convert Tier 0a Piper-LCA IPA phoneme spans into raw v2 viseme cues."""
-    raw_cues: list[dict[str, Any]] = []
-    cursor = 0
+    """Convert Tier 0a Piper-LCA IPA phoneme spans into speech-only raw v2 cues."""
+    out: list[dict[str, Any]] = []
     for item in phoneme_timings:
         ph = str(item.get("phoneme") or "").strip()
-        s = max(cursor, int(item.get("start_ms", 0)))
+        s = max(0, int(item.get("start_ms", 0)))
         e = max(s, int(item.get("end_ms", s)))
         if e <= s or not ph:
             continue
@@ -1692,7 +1687,6 @@ def _cues_from_phoneme_timings(
             mapped = _CHAR_TO_VISEME.get(ph) or _CHAR_TO_VISEME.get(ph.lower())
         if mapped is None:
             continue
-
         cue: dict[str, Any] = {
             "start_ms": s,
             "end_ms": e,
@@ -1704,13 +1698,35 @@ def _cues_from_phoneme_timings(
         }
         if bid:
             cue["beat_id"] = bid
+        out.append(cue)
+    return out
 
-        gap = s - cursor
+
+def _stitch_speech_cues_with_gaps(
+    speech_cues: Sequence[dict[str, Any]],
+    *,
+    total_duration_ms: int,
+    idle_gap_ms: int,
+) -> list[dict[str, Any]]:
+    """Chronologically stitch speech cues, inserting idle 'X' on >=idle_gap_ms and filling gaps."""
+    ordered = sorted(speech_cues, key=lambda c: (int(c["start_ms"]), int(c["end_ms"])))
+    raw_cues: list[dict[str, Any]] = []
+    cursor = 0
+    for item in ordered:
+        cue = dict(item)
+        c_start = max(cursor, int(cue["start_ms"]))
+        c_end = max(c_start, int(cue["end_ms"]))
+        if c_end <= c_start:
+            continue
+        cue["start_ms"] = c_start
+        cue["end_ms"] = c_end
+        spk = str(cue.get("speaker_id") or "narrator")
+        gap = c_start - cursor
         if gap >= idle_gap_ms:
             raw_cues.append(
                 {
                     "start_ms": cursor,
-                    "end_ms": s,
+                    "end_ms": c_start,
                     "viseme": "X",
                     "speaker_id": spk,
                     "stress": False,
@@ -1719,20 +1735,27 @@ def _cues_from_phoneme_timings(
                 }
             )
         elif gap > 0:
-            _fill_short_interword_gap(raw_cues, gap_start=cursor, gap_end=s, next_first_cue=cue)
+            if raw_cues and raw_cues[-1].get("speaker_id") == spk:
+                _fill_short_interword_gap(
+                    raw_cues,
+                    gap_start=cursor,
+                    gap_end=c_start,
+                    next_first_cue=cue,
+                )
+            else:
+                cue["start_ms"] = cursor
         raw_cues.append(cue)
-        cursor = e
+        cursor = c_end
 
     eff_total = max(total_duration_ms, cursor)
     if eff_total - cursor >= idle_gap_ms:
+        last_spk = str(raw_cues[-1].get("speaker_id") or "narrator") if raw_cues else "narrator"
         raw_cues.append(
             {
                 "start_ms": cursor,
                 "end_ms": eff_total,
                 "viseme": "X",
-                "speaker_id": (
-                    raw_cues[-1].get("speaker_id", "narrator") if raw_cues else "narrator"
-                ),
+                "speaker_id": last_spk,
                 "stress": False,
                 "emph": False,
                 "jaw_amp": 0.0,
@@ -1752,8 +1775,9 @@ def build_viseme_timeline_v2(
     idle_gap_ms: int = 120,
     lead_ms: int = 35,
     phoneme_timings: Sequence[Mapping[str, Any]] | None = None,
+    phoneme_block_windows: Sequence[tuple[int, int]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build Lip-Sync v2 cues with Persian G2P, Rhubarb 3-state protection, and ``-35ms`` lead."""
+    """Build Lip-Sync v2 cues with Persian G2P, per-block Tier 0a phonemes, and ``-35ms`` lead."""
     if isinstance(lead_ms, bool) or lead_ms < 0 or lead_ms > 120:
         raise ValueError("lead_ms must be between 0 and 120")
 
@@ -1764,15 +1788,11 @@ def build_viseme_timeline_v2(
         else inferred_total
     )
 
-    if phoneme_timings:
-        ph_max = max((int(p.get("end_ms", 0)) for p in phoneme_timings), default=0)
-        eff_total = max(eff_total, ph_max)
-        raw_cues = _cues_from_phoneme_timings(
-            phoneme_timings,
-            total_duration_ms=eff_total,
-            idle_gap_ms=idle_gap_ms,
-        )
-    elif not entries:
+    ph_speech_cues = _speech_cues_from_phoneme_timings(phoneme_timings) if phoneme_timings else []
+    if ph_speech_cues:
+        eff_total = max(eff_total, max(int(c["end_ms"]) for c in ph_speech_cues))
+
+    if not ph_speech_cues and not entries:
         return (
             [
                 {
@@ -1788,16 +1808,31 @@ def build_viseme_timeline_v2(
             if eff_total > 0
             else []
         )
-    else:
+
+    # Determine which time intervals are already covered by Tier 0a phoneme timings so mixed
+    # projects (some blocks with Piper Ceil timings, others without) keep word-based lip-sync!
+    covered_windows: list[tuple[int, int]] = []
+    if phoneme_block_windows:
+        covered_windows = [(int(s), int(e)) for s, e in phoneme_block_windows if int(e) > int(s)]
+    elif ph_speech_cues:
+        covered_windows = [
+            (
+                min(int(c["start_ms"]) for c in ph_speech_cues),
+                max(int(c["end_ms"]) for c in ph_speech_cues),
+            )
+        ]
+
+    word_speech_cues: list[dict[str, Any]] = []
+    if entries:
         words_list = [str(e["word"]) for e in entries]
         ezafe_indices, homograph_map = _predict_sentence_context(words_list)
-
-        raw_cues = []
-        cursor = 0
         for idx, item in enumerate(entries):
-            w_start = max(cursor, int(item["start_ms"]))
-            w_end = max(w_start, int(item["end_ms"]))
+            w_start = int(item["start_ms"])
+            w_end = int(item["end_ms"])
             if w_end <= w_start:
+                continue
+            mid_ms = (w_start + w_end) // 2
+            if any(ws <= mid_ms < we for ws, we in covered_windows):
                 continue
             word_str = str(item["word"])
             spk = str(item.get("speaker_id") or "narrator")
@@ -1814,57 +1849,40 @@ def build_viseme_timeline_v2(
                 stress_vowel_idx=stress_idx,
                 is_emph=is_emph,
             )
-            word_cues = _allocate_weighted_word_cues(
-                tokens,
-                w_start=w_start,
-                w_end=w_end,
-                speaker_id=spk,
-                beat_id=bid,
-                include_v2_meta=True,
-            )
-            if not word_cues:
-                continue
-
-            gap = w_start - cursor
-            if gap >= idle_gap_ms:
-                raw_cues.append(
-                    {
-                        "start_ms": cursor,
-                        "end_ms": w_start,
-                        "viseme": "X",
-                        "speaker_id": spk,
-                        "stress": False,
-                        "emph": False,
-                        "jaw_amp": 0.0,
-                    }
+            word_speech_cues.extend(
+                _allocate_weighted_word_cues(
+                    tokens,
+                    w_start=w_start,
+                    w_end=w_end,
+                    speaker_id=spk,
+                    beat_id=bid,
+                    include_v2_meta=True,
                 )
-            elif gap > 0:
-                if raw_cues and raw_cues[-1].get("speaker_id") == spk:
-                    _fill_short_interword_gap(
-                        raw_cues,
-                        gap_start=cursor,
-                        gap_end=w_start,
-                        next_first_cue=word_cues[0],
-                    )
-                else:
-                    word_cues[0]["start_ms"] = cursor
-            raw_cues.extend(word_cues)
-            cursor = w_end
+            )
 
-        if eff_total - cursor >= idle_gap_ms:
-            raw_cues.append(
+    combined_speech = ph_speech_cues + word_speech_cues
+    if not combined_speech:
+        return (
+            [
                 {
-                    "start_ms": cursor,
+                    "start_ms": 0,
                     "end_ms": eff_total,
                     "viseme": "X",
-                    "speaker_id": entries[-1].get("speaker_id") or "narrator",
+                    "speaker_id": "narrator",
                     "stress": False,
                     "emph": False,
                     "jaw_amp": 0.0,
                 }
-            )
-        elif eff_total > cursor and raw_cues:
-            raw_cues[-1]["end_ms"] = eff_total
+            ]
+            if eff_total > 0
+            else []
+        )
+
+    raw_cues = _stitch_speech_cues_with_gaps(
+        combined_speech,
+        total_duration_ms=eff_total,
+        idle_gap_ms=idle_gap_ms,
+    )
 
     optimized = optimize_viseme_cues(
         raw_cues,
@@ -1879,8 +1897,34 @@ def build_viseme_timeline_v2(
     return _apply_audio_lead(optimized, lead_ms=lead_ms, total_duration_ms=eff_total)
 
 
-def _decode_voice_audio_mono_floats(audio_path: Path) -> tuple[list[float], int] | None:
-    """Decode voice-only audio into mono floats ``[-1, 1]`` (zero external deps for WAV)."""
+def _infer_raw_pcm_rate(
+    *,
+    sample_rate_hz: int | None = None,
+    output_format: str = "",
+) -> int:
+    if (
+        isinstance(sample_rate_hz, int)
+        and not isinstance(sample_rate_hz, bool)
+        and sample_rate_hz > 0
+    ):
+        return sample_rate_hz
+    fmt = str(output_format or "").strip().lower()
+    m = re.match(r"^pcm_(\d{4,6})$", fmt)
+    if m:
+        rate = int(m.group(1))
+        if 8000 <= rate <= 192000:
+            return rate
+    return 24000
+
+
+def _decode_voice_audio_mono_floats(
+    audio_path: Path,
+    *,
+    sample_rate_hz: int | None = None,
+    channels: int = 1,
+    output_format: str = "",
+) -> tuple[list[float], int] | None:
+    """Decode voice-only audio into mono floats ``[-1, 1]`` (zero external deps for WAV/PCM)."""
     if not audio_path.is_file():
         return None
     suffix = audio_path.suffix.lower()
@@ -1904,7 +1948,27 @@ def _decode_voice_audio_mono_floats(audio_path: Path) -> tuple[list[float], int]
                 sum(ints[i : i + ch]) / (32768.0 * ch) for i in range(0, len(ints) - ch + 1, ch)
             ]
             return mono, sr
-        except (OSError, wave.Error, struct.error):
+        except (OSError, EOFError, wave.Error, struct.error):
+            return None
+
+    if suffix == ".pcm" or str(output_format or "").strip().lower().startswith("pcm_"):
+        try:
+            sr = _infer_raw_pcm_rate(sample_rate_hz=sample_rate_hz, output_format=output_format)
+            ch = channels if isinstance(channels, int) and channels > 0 else 1
+            max_bytes = sr * 3600 * ch * 2
+            with audio_path.open("rb") as fh:
+                raw = fh.read(max_bytes)
+            total_ints = len(raw) // 2
+            if total_ints <= 0:
+                return None
+            ints = struct.unpack(f"<{total_ints}h", raw[: total_ints * 2])
+            if ch == 1:
+                return [v / 32768.0 for v in ints], sr
+            mono = [
+                sum(ints[i : i + ch]) / (32768.0 * ch) for i in range(0, len(ints) - ch + 1, ch)
+            ]
+            return mono, sr
+        except (OSError, struct.error):
             return None
 
     ffmpeg_bin = shutil.which("ffmpeg")
@@ -1963,6 +2027,37 @@ def _build_norm_rms_frames(
     return [min(1.25, v / denom) for v in rms_vals]
 
 
+def _detect_timeline_silence_runs(
+    rms_segments: Sequence[tuple[float, float, float]],
+    *,
+    silence_gate: float,
+    min_silence_ms: int,
+    max_frame_gap_ms: float,
+) -> list[tuple[int, int]]:
+    """Detect contiguous >=min_silence_ms silence across the full RMS timeline (breaks on gaps)."""
+    runs: list[tuple[int, int]] = []
+    run_s: float | None = None
+    run_e: float = 0.0
+    prev_end: float | None = None
+    for seg_s, seg_e, val in rms_segments:
+        if prev_end is not None and (seg_s - prev_end) > max_frame_gap_ms:
+            if run_s is not None and (run_e - run_s) >= min_silence_ms:
+                runs.append((round(run_s), round(run_e)))
+            run_s = None
+        if val < silence_gate:
+            if run_s is None:
+                run_s = seg_s
+            run_e = seg_e
+        else:
+            if run_s is not None and (run_e - run_s) >= min_silence_ms:
+                runs.append((round(run_s), round(run_e)))
+            run_s = None
+        prev_end = seg_e
+    if run_s is not None and (run_e - run_s) >= min_silence_ms:
+        runs.append((round(run_s), round(run_e)))
+    return runs
+
+
 def fuse_viseme_cues_with_voice_pcm(
     cues: Sequence[Mapping[str, Any]],
     *,
@@ -1982,7 +2077,7 @@ def fuse_viseme_cues_with_voice_pcm(
     if isinstance(frame_ms, bool) or frame_ms <= 0:
         raise ValueError("frame_ms must be a positive integer")
 
-    # Build timeline-aligned 20ms normalized RMS segments [(seg_start_ms, seg_end_ms, norm_rms)].
+    # Build sorted timeline-aligned 20ms normalized RMS segments [(seg_start_ms, seg_end_ms, rms)].
     rms_segments: list[tuple[float, float, float]] = []
     if pcm_samples is not None:
         if isinstance(pcm_samples, (bytes, bytearray)):
@@ -2000,7 +2095,20 @@ def fuse_viseme_cues_with_voice_pcm(
             audio_p = art.get("audio_path")
             if not audio_p:
                 continue
-            decoded = _decode_voice_audio_mono_floats(Path(str(audio_p)))
+            raw_ch = art.get("channels")
+            eff_ch = int(raw_ch) if isinstance(raw_ch, int) and not isinstance(raw_ch, bool) else 1
+            raw_sr = art.get("sample_rate_hz")
+            eff_sr = (
+                int(raw_sr)
+                if isinstance(raw_sr, int) and not isinstance(raw_sr, bool)
+                else None
+            )
+            decoded = _decode_voice_audio_mono_floats(
+                Path(str(audio_p)),
+                sample_rate_hz=eff_sr,
+                channels=eff_ch,
+                output_format=str(art.get("output_format") or ""),
+            )
             if decoded is None:
                 continue
             b_floats, b_sr = decoded
@@ -2021,6 +2129,16 @@ def fuse_viseme_cues_with_voice_pcm(
     if not rms_segments:
         return [dict(c) for c in cues]
 
+    rms_segments.sort(key=lambda seg: seg[0])
+    rms_ends = [seg[1] for seg in rms_segments]
+    timeline_silences = _detect_timeline_silence_runs(
+        rms_segments,
+        silence_gate=silence_gate,
+        min_silence_ms=min_silence_ms,
+        max_frame_gap_ms=(frame_ms / post_atempo) * 1.5,
+    )
+    sil_ends = [sr[1] for sr in timeline_silences]
+
     fused: list[dict[str, Any]] = []
     for raw_cue in cues:
         cue = dict(raw_cue)
@@ -2032,31 +2150,29 @@ def fuse_viseme_cues_with_voice_pcm(
             fused.append(cue)
             continue
 
-        # Collect overlapping RMS frames inside [s_ms, e_ms).
-        overlapping = [
-            (max(float(s_ms), seg_s), min(float(e_ms), seg_e), val)
-            for seg_s, seg_e, val in rms_segments
-            if seg_e > s_ms and seg_s < e_ms
-        ]
+        # O(log M) binary search to locate only RMS frames overlapping [s_ms, e_ms).
+        start_idx = bisect.bisect_right(rms_ends, float(s_ms))
+        overlapping: list[tuple[float, float, float]] = []
+        for k in range(start_idx, len(rms_segments)):
+            seg_s, seg_e, val = rms_segments[k]
+            if seg_s >= e_ms:
+                break
+            overlapping.append((max(float(s_ms), seg_s), min(float(e_ms), seg_e), val))
         if not overlapping:
             fused.append(cue)
             continue
 
-        # Detect contiguous acoustic silence runs >= min_silence_ms inside this open cue.
+        # Intersect cue with timeline-wide verified silence runs (catches cross-cue pauses!).
+        sil_idx = bisect.bisect_right(sil_ends, s_ms)
         silent_runs: list[tuple[int, int]] = []
-        run_s: float | None = None
-        run_e: float = 0.0
-        for seg_s, seg_e, val in overlapping:
-            if val < silence_gate:
-                if run_s is None:
-                    run_s = seg_s
-                run_e = seg_e
-            else:
-                if run_s is not None and (run_e - run_s) >= min_silence_ms:
-                    silent_runs.append((round(run_s), round(run_e)))
-                run_s = None
-        if run_s is not None and (run_e - run_s) >= min_silence_ms:
-            silent_runs.append((round(run_s), round(run_e)))
+        for k in range(sil_idx, len(timeline_silences)):
+            sil_s, sil_e = timeline_silences[k]
+            if sil_s >= e_ms:
+                break
+            cs = max(s_ms, sil_s)
+            ce = min(e_ms, sil_e)
+            if ce > cs:
+                silent_runs.append((cs, ce))
 
         if not silent_runs:
             mean_rms = sum(v for _, _, v in overlapping) / len(overlapping)
@@ -2134,11 +2250,67 @@ def _derive_speech_phrases(
 
 
 def _cap_cue_list(cues: list[dict[str, Any]], limit: int = MAX_VISEME_CUES) -> list[dict[str, Any]]:
-    if len(cues) <= limit:
-        return cues
-    trimmed = [dict(c) for c in cues[:limit]]
-    trimmed[-1]["end_ms"] = max(int(trimmed[-1]["end_ms"]), int(cues[-1]["end_ms"]))
-    return trimmed
+    """Compress oversized cue streams to ``<= limit`` while preserving full-timeline coverage.
+
+    Never truncates the tail or freezes a speech cue over discarded material: iteratively
+    merges the shortest adjacent same-speaker speech pairs across the whole timeline first,
+    retaining all pauses ('X'), speaker turns, and late-video articulation.
+    """
+    if len(cues) <= limit or limit <= 0:
+        return cues if limit > 0 else []
+
+    work = [dict(c) for c in cues]
+    # Fast batch reduction passes: double the merge duration threshold until len(work) <= limit.
+    thresh_ms = 80
+    while len(work) > limit and thresh_ms <= 60_000:
+        reduced: list[dict[str, Any]] = []
+        i = 0
+        n = len(work)
+        while i < n:
+            cur = work[i]
+            if (
+                reduced
+                and len(work) - (i - len(reduced)) > limit
+                and cur["viseme"] != "X"
+                and reduced[-1]["viseme"] != "X"
+                and cur.get("speaker_id") == reduced[-1].get("speaker_id")
+                and min(_cue_duration(reduced[-1]), _cue_duration(cur)) <= thresh_ms
+            ):
+                p_prev = _OPEN_PRIORITY.get(reduced[-1]["viseme"], 2)
+                p_cur = _OPEN_PRIORITY.get(cur["viseme"], 2)
+                winner, loser = (cur, reduced[-1]) if p_cur > p_prev else (reduced[-1], cur)
+                merged = _merge_cue_meta(winner, loser)
+                merged["start_ms"] = reduced[-1]["start_ms"]
+                merged["end_ms"] = cur["end_ms"]
+                reduced[-1] = merged
+            else:
+                reduced.append(cur)
+            i += 1
+        if len(reduced) == len(work):
+            thresh_ms *= 2
+        else:
+            work = reduced
+            thresh_ms = int(thresh_ms * 1.5)
+
+    # Final fallback if still over limit (e.g., >limit alternating X/speech micro-turns):
+    # merge adjacent pairs keeping total span intact across the full timeline.
+    while len(work) > limit and len(work) >= 2:
+        step_out: list[dict[str, Any]] = []
+        i = 0
+        while i < len(work):
+            if i + 1 < len(work) and len(step_out) + (len(work) - i) > limit:
+                a, b = work[i], work[i + 1]
+                winner, loser = (a, b) if _cue_duration(a) >= _cue_duration(b) else (b, a)
+                merged = _merge_cue_meta(winner, loser)
+                merged["start_ms"] = a["start_ms"]
+                merged["end_ms"] = b["end_ms"]
+                step_out.append(merged)
+                i += 2
+            else:
+                step_out.append(work[i])
+                i += 1
+        work = step_out
+    return work
 
 
 def _synthesize_preview_words_from_beats(beats: Sequence[Any]) -> tuple[list[dict[str, Any]], int]:
@@ -2211,21 +2383,26 @@ def build_viseme_bundle_payload(
         else inferred_total
     )
 
-    # Collect optional Tier 0a Piper-LCA phoneme_timings from block_artifacts (1/post_atempo).
+    # Collect optional Tier 0a Piper-LCA phoneme_timings per block (1/post_atempo).
+    # Track exact video-clock windows of blocks that have usable phoneme timings so blocks
+    # without Ceil metadata seamlessly keep aligned word-based Persian G2P lip-sync!
     collected_phonemes: list[dict[str, Any]] = []
+    phoneme_block_windows: list[tuple[int, int]] = []
     if block_artifacts and math.isfinite(post_atempo) and post_atempo > 0.0:
         raw_offset_ms = 0
         for art in block_artifacts:
             ph_list = art.get("phoneme_timings")
             explicit_off = art.get("aligned_offset_ms")
+            explicit_dur = art.get("aligned_duration_ms")
             base_off = (
                 int(explicit_off)
                 if isinstance(explicit_off, int) and not isinstance(explicit_off, bool)
                 else raw_offset_ms
             )
             spk = str(art.get("speaker_id") or "narrator").strip() or "narrator"
+            block_added: list[dict[str, Any]] = []
+            block_max_end = 0
             if isinstance(ph_list, Sequence) and not isinstance(ph_list, (str, bytes)):
-                block_max_end = 0
                 for ph in ph_list:
                     if not isinstance(ph, Mapping):
                         continue
@@ -2234,7 +2411,7 @@ def build_viseme_bundle_payload(
                     block_max_end = max(block_max_end, pe)
                     scaled_s = round((base_off + ps) / post_atempo)
                     scaled_e = max(scaled_s + 1, round((base_off + pe) / post_atempo))
-                    collected_phonemes.append(
+                    block_added.append(
                         {
                             "phoneme": str(ph.get("phoneme") or ""),
                             "start_ms": scaled_s,
@@ -2245,6 +2422,29 @@ def build_viseme_bundle_payload(
                             "emph": bool(ph.get("emph", False)),
                         }
                     )
+            if block_added:
+                collected_phonemes.extend(block_added)
+                win_s = round(base_off / post_atempo)
+                win_dur = (
+                    int(explicit_dur)
+                    if isinstance(explicit_dur, int)
+                    and not isinstance(explicit_dur, bool)
+                    and explicit_dur > 0
+                    else block_max_end
+                )
+                win_e = max(
+                    round((base_off + win_dur) / post_atempo),
+                    max(int(p["end_ms"]) for p in block_added),
+                )
+                if win_e > win_s:
+                    phoneme_block_windows.append((win_s, win_e))
+            if (
+                isinstance(explicit_dur, int)
+                and not isinstance(explicit_dur, bool)
+                and explicit_dur > 0
+            ):
+                raw_offset_ms = base_off + explicit_dur
+            elif block_max_end > 0:
                 raw_offset_ms = base_off + block_max_end
 
     global_cues = build_viseme_timeline_v2(
@@ -2255,6 +2455,7 @@ def build_viseme_bundle_payload(
         idle_gap_ms=idle_gap_ms,
         lead_ms=lead_ms,
         phoneme_timings=collected_phonemes or None,
+        phoneme_block_windows=phoneme_block_windows or None,
     )
 
     if block_artifacts:
@@ -2350,8 +2551,10 @@ def _slice_cue_list(
         ce = int(raw.get("end_ms", cs) or cs)
         if ce <= run_start_ms or cs >= run_end_ms:
             continue
+        # Clip speech strictly to source [run_start_ms, run_end_ms) before tail padding!
+        clipped_ce = min(ce, run_end_ms)
         ns = max(0, cs - run_start_ms)
-        ne = min(effective_run_dur_ms, max(ns + 1, ce - run_start_ms))
+        ne = min(effective_run_dur_ms, clipped_ce - run_start_ms)
         if ne <= ns:
             continue
         copy = dict(raw)
