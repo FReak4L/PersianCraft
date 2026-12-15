@@ -1,0 +1,1074 @@
+{
+  "schema_version": "1.0",
+  "pack_kind": "wardrobe",
+  "source_module": "renderer/engine/wardrobe_system.mjs",
+  "source_sha256": "66c154d62dfdc222802e86271d8d6fc8ba08f6be06073bad48a0596d97d2f3f7",
+  "props_module": "renderer/engine/char_props.mjs",
+  "props_sha256": "b30e11f236f4300b50001bf4d80486a02f9c1c956e9d318b1a4590bfb9bb9a03",
+  "policy": {
+    "uses_shadow_blur": false,
+    "uses_offscreen_stamping": false,
+    "zero_math_random": true,
+    "d4b_trace_closure_compatible": true
+  },
+  "body_archetypes": [
+    {
+      "id": "classic_stick",
+      "sliders": {
+        "shoulderWidth": 1,
+        "waistTaper": 1,
+        "chestBulk": 1,
+        "armBulk": 1,
+        "legBulk": 1,
+        "heightScale": 1
+      },
+      "contoured_limbs": false,
+      "cpu_cost_ms": 0.18,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "slim_lean",
+      "sliders": {
+        "shoulderWidth": 0.86,
+        "waistTaper": 0.82,
+        "chestBulk": 0.85,
+        "armBulk": 0.85,
+        "legBulk": 0.88,
+        "heightScale": 1.04
+      },
+      "contoured_limbs": true,
+      "cpu_cost_ms": 0.42,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "athletic_toned",
+      "sliders": {
+        "shoulderWidth": 1.14,
+        "waistTaper": 0.84,
+        "chestBulk": 1.12,
+        "armBulk": 1.32,
+        "legBulk": 1.26,
+        "heightScale": 1.03
+      },
+      "contoured_limbs": true,
+      "cpu_cost_ms": 0.42,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "muscular_hero",
+      "sliders": {
+        "shoulderWidth": 1.34,
+        "waistTaper": 0.76,
+        "chestBulk": 1.32,
+        "armBulk": 1.68,
+        "legBulk": 1.52,
+        "heightScale": 1.06
+      },
+      "contoured_limbs": true,
+      "cpu_cost_ms": 0.42,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "bodybuilder_buff",
+      "sliders": {
+        "shoulderWidth": 1.52,
+        "waistTaper": 0.72,
+        "chestBulk": 1.48,
+        "armBulk": 2.05,
+        "legBulk": 1.82,
+        "heightScale": 1.05
+      },
+      "contoured_limbs": true,
+      "cpu_cost_ms": 0.42,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "stocky_heavy",
+      "sliders": {
+        "shoulderWidth": 1.24,
+        "waistTaper": 1.28,
+        "chestBulk": 1.38,
+        "armBulk": 1.48,
+        "legBulk": 1.56,
+        "heightScale": 0.91
+      },
+      "contoured_limbs": true,
+      "cpu_cost_ms": 0.42,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "tall_lanky",
+      "sliders": {
+        "shoulderWidth": 0.88,
+        "waistTaper": 0.84,
+        "chestBulk": 0.86,
+        "armBulk": 0.82,
+        "legBulk": 0.86,
+        "heightScale": 1.18
+      },
+      "contoured_limbs": true,
+      "cpu_cost_ms": 0.42,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "chibi_compact",
+      "sliders": {
+        "shoulderWidth": 0.86,
+        "waistTaper": 1.08,
+        "chestBulk": 0.94,
+        "armBulk": 0.96,
+        "legBulk": 1.02,
+        "heightScale": 0.78
+      },
+      "contoured_limbs": true,
+      "cpu_cost_ms": 0.42,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    }
+  ],
+  "slider_bounds": {
+    "shoulderWidth": [
+      0.72,
+      1.58
+    ],
+    "waistTaper": [
+      0.55,
+      1.38
+    ],
+    "chestBulk": [
+      0.7,
+      1.55
+    ],
+    "armBulk": [
+      0.65,
+      2.2
+    ],
+    "legBulk": [
+      0.7,
+      1.95
+    ],
+    "heightScale": [
+      0.74,
+      1.24
+    ]
+  },
+  "slots": {
+    "top_base": {
+      "count": 12,
+      "pieces": [
+        {
+          "id": "none",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.08,
+          "cognitive_weight": 0.0,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "tshirt",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "tank_top",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "polo_shirt",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "dress_shirt",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "turtleneck",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "cable_sweater",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "striped_sweater",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "hoodie_pullover",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "sport_jersey",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "henley",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "crop_top",
+          "slot": "top_base",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        }
+      ]
+    },
+    "outerwear": {
+      "count": 12,
+      "pieces": [
+        {
+          "id": "none",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.08,
+          "cognitive_weight": 0.0,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "suit_jacket",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "blazer",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "vest_waistcoat",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "trench_coat",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "leather_jacket",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "denim_jacket",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "bomber_jacket",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "lab_coat",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "cape_cloak",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "tactical_vest",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "apron",
+          "slot": "outerwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        }
+      ]
+    },
+    "neckwear": {
+      "count": 9,
+      "pieces": [
+        {
+          "id": "none",
+          "slot": "neckwear",
+          "cpu_cost_ms": 0.08,
+          "cognitive_weight": 0.0,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "necktie",
+          "slot": "neckwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "bowtie",
+          "slot": "neckwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "scarf",
+          "slot": "neckwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "gold_chain",
+          "slot": "neckwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "lanyard_badge",
+          "slot": "neckwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "stethoscope",
+          "slot": "neckwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "bandana",
+          "slot": "neckwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "medal_ribbon",
+          "slot": "neckwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        }
+      ]
+    },
+    "bottoms": {
+      "count": 8,
+      "pieces": [
+        {
+          "id": "none",
+          "slot": "bottoms",
+          "cpu_cost_ms": 0.08,
+          "cognitive_weight": 0.0,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "dress_trousers",
+          "slot": "bottoms",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "jeans",
+          "slot": "bottoms",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "shorts",
+          "slot": "bottoms",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "joggers",
+          "slot": "bottoms",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "overalls_bib",
+          "slot": "bottoms",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "cargo_pants",
+          "slot": "bottoms",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "pleated_skirt",
+          "slot": "bottoms",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        }
+      ]
+    },
+    "footwear": {
+      "count": 7,
+      "pieces": [
+        {
+          "id": "barefoot",
+          "slot": "footwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "sneakers",
+          "slot": "footwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "dress_oxfords",
+          "slot": "footwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "combat_boots",
+          "slot": "footwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "loafers",
+          "slot": "footwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "sandals",
+          "slot": "footwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "heels",
+          "slot": "footwear",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        }
+      ]
+    },
+    "headwear_and_hair": {
+      "count": 24,
+      "pieces": [
+        {
+          "id": "none",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.08,
+          "cognitive_weight": 0.0,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "short",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "parted",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "swoosh",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "spiky",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "curly_afro",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "bun",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "ponytail",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "long_wavy",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "bob_cut",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "mohawk",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "buzz_cut",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "bald_sides",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "pompadour",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "cap",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "visor",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "beanie",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "fedora",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "beret",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "hardhat",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "chef_hat",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "crown",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "wizard_hat",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "headband",
+          "slot": "headwear_and_hair",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        }
+      ]
+    },
+    "accessories": {
+      "count": 12,
+      "pieces": [
+        {
+          "id": "none",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.08,
+          "cognitive_weight": 0.0,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "glasses_round",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "glasses_rect",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "sunglasses",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "aviator_shades",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "headphones",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "headset_mic",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "wristwatch",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "backpack",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "bandaid_cheek",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "monocle",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        },
+        {
+          "id": "earpiece_comms",
+          "slot": "accessories",
+          "cpu_cost_ms": 0.18,
+          "cognitive_weight": 0.05,
+          "uses_shadow_blur": false
+        }
+      ]
+    }
+  },
+  "total_pieces": 84,
+  "fabric_patterns": [
+    {
+      "id": "cable_knit",
+      "tile_px": 24,
+      "cpu_cost_ms": 0.12,
+      "cognitive_weight": 0.05,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "ribbed_knit",
+      "tile_px": 24,
+      "cpu_cost_ms": 0.12,
+      "cognitive_weight": 0.05,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "denim_twill",
+      "tile_px": 24,
+      "cpu_cost_ms": 0.12,
+      "cognitive_weight": 0.05,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "pinstripe_suit",
+      "tile_px": 24,
+      "cpu_cost_ms": 0.12,
+      "cognitive_weight": 0.05,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "plaid_tartan",
+      "tile_px": 24,
+      "cpu_cost_ms": 0.12,
+      "cognitive_weight": 0.05,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "herringbone_tweed",
+      "tile_px": 24,
+      "cpu_cost_ms": 0.12,
+      "cognitive_weight": 0.05,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "metallic_armor",
+      "tile_px": 24,
+      "cpu_cost_ms": 0.12,
+      "cognitive_weight": 0.05,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "sport_mesh",
+      "tile_px": 24,
+      "cpu_cost_ms": 0.12,
+      "cognitive_weight": 0.05,
+      "uses_shadow_blur": false
+    }
+  ],
+  "legacy_outfit_aliases": [
+    "suit_tie",
+    "blazer",
+    "hoodie",
+    "tshirt",
+    "lab_coat",
+    "jersey",
+    "overalls",
+    "pure_stick"
+  ],
+  "props": [
+    {
+      "id": "stamp",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "gavel",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "phone",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "laptop",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "pointer_stick",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "golf_club",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "money_bill",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "money_bag",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "shield",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "coffee",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "clipboard",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "chart_card",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "magnifying_glass",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "briefcase",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "lightbulb",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "trophy",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "book_ledger",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "key_golden",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "podcast_mic",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "ring_light",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "megaphone",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "whiteboard_marker",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "gold_bar_stack",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "server_rack",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "rocket",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "earth_globe",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "scales_of_justice",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "hourglass",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "credit_card",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "contract_scroll",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "sword",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "clapperboard",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "newspaper",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "protest_sign",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "lab_flask",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "vr_headset",
+      "cpu_cost_ms": 0.14,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    }
+  ]
+}

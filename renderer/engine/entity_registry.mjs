@@ -9,6 +9,7 @@
 
 import { evaluateActorKeyframes } from "./char_keyframes.mjs";
 import { renderStudioActor } from "./char_anatomy.mjs";
+import { renderActorAuraBack, renderActorAuraFront, resolveAuraSpec } from "./char_auras.mjs";
 import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
 export const STANDARD_ENTITY_ANCHORS = Object.freeze([
@@ -144,7 +145,30 @@ function createStickman2DRig(spec) {
     },
 
     renderAuraBack(ctx) {
-      if (!ctx || !cfg.aura_color) return false;
+      if (!ctx) return false;
+      const auraId = safeString(lastEval?.aura || cfg.aura || cfg.aura_preset, "none").toLowerCase();
+      const spec = resolveAuraSpec(auraId);
+      if (spec.id !== "none") {
+        const c = lastAnchors.chest_center;
+        return renderActorAuraBack(
+          ctx,
+          spec.id,
+          {
+            cx: c.x,
+            cy: (c.y + lastAnchors.head_center.y) * 0.52,
+            floorY: lastAnchors.feet_center.y,
+            headR: lastHeadR,
+          },
+          {
+            timeMs: Number(lastRenderCtx?.bundleClockMs ?? 0),
+            seed: Number(lastRenderCtx?.seed ?? 42),
+            color: cfg.aura_color,
+            secondaryColor: cfg.aura_secondary_color,
+            intensity: cfg.aura_intensity,
+          },
+        );
+      }
+      if (!cfg.aura_color) return false;
       const safeAura = sanitizeCssColor(cfg.aura_color, null);
       if (!safeAura || typeof ctx.createRadialGradient !== "function") return false;
       const c = lastAnchors.chest_center;
@@ -178,20 +202,54 @@ function createStickman2DRig(spec) {
         bundleClockMs: Number(merged.bundleClockMs ?? 0),
         seed: Number(merged.seed ?? 42),
         isDarkBg: Boolean(merged.isDarkBg),
+        lighting: merged.lighting || null,
+        partnerAnchor: merged.partnerAnchor || null,
+        skipAuraBack: true,
+        skipAuraFront: true,
       });
-      lastAnchors = buildStandardAnchorMap({
-        x: lastMetrics.headCenter.x,
-        y: lastMetrics.headCenter.y,
-        headR: lastMetrics.headRadius,
-        footY: lastMetrics.footY,
-        propX: lastMetrics.propAnchor?.x,
-        propY: lastMetrics.propAnchor?.y,
-      });
+      lastHeadR = lastMetrics.headRadius;
+      lastAnchors = {
+        ...buildStandardAnchorMap({
+          x: lastMetrics.headCenter.x,
+          y: lastMetrics.headCenter.y,
+          headR: lastMetrics.headRadius,
+          footY: lastMetrics.footY,
+          propX: lastMetrics.propAnchor?.x,
+          propY: lastMetrics.propAnchor?.y,
+        }),
+        ...(lastMetrics.restHeadCenter ? { rest_head_center: lastMetrics.restHeadCenter } : {}),
+        ...(lastMetrics.leftHand ? { left_hand: lastMetrics.leftHand } : {}),
+        ...(lastMetrics.rightHand ? { right_hand: lastMetrics.rightHand } : {}),
+        ...(lastMetrics.chestCenter ? { chest_center: lastMetrics.chestCenter } : {}),
+        ...(lastMetrics.eyeLine ? { eye_line: lastMetrics.eyeLine } : {}),
+        ...(lastMetrics.mouth ? { mouth: lastMetrics.mouth } : {}),
+      };
       return lastMetrics;
     },
 
-    renderAuraFront() {
-      return false;
+    renderAuraFront(ctx) {
+      if (!ctx) return false;
+      const auraId = safeString(lastEval?.aura || cfg.aura || cfg.aura_preset, "none").toLowerCase();
+      const spec = resolveAuraSpec(auraId);
+      if (!spec.has_front_pass) return false;
+      const c = lastAnchors.chest_center;
+      return renderActorAuraFront(
+        ctx,
+        spec.id,
+        {
+          cx: c.x,
+          cy: (c.y + lastAnchors.head_center.y) * 0.52,
+          floorY: lastAnchors.feet_center.y,
+          headR: lastHeadR,
+        },
+        {
+          timeMs: Number(lastRenderCtx?.bundleClockMs ?? 0),
+          seed: Number(lastRenderCtx?.seed ?? 42),
+          color: cfg.aura_color,
+          secondaryColor: cfg.aura_secondary_color,
+          intensity: cfg.aura_intensity,
+        },
+      );
     },
 
     getAnchor(part) {

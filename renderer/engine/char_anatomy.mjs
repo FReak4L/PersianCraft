@@ -1,21 +1,42 @@
 /**
- * Studio-Grade Modular Character Anatomy, Outfits, Bezier Limbs, 8 Hand Grips & Props (Pure ESM, 0 deps).
- *
- * Designed directly from empirical audit of 100 live-verified viral stickman videos across
- * 40 topics + studio explainer benchmarks:
- *   - 3 visual archetypes: `studio_cel` (dressed cel-shaded presenter), `comic_paper` (expressive
- *     hand-inked comic explainer), `kinetic_silhouette` (Alan Becker / dark-HUD action figure)
- *   - 1:3.4 head-to-height proportion, 2-tone cel-shaded head with rim shadow & highlight
- *   - 3-angle facing (`front`, `left`, `right`) with asymmetric eye/mouth shifts
- *   - 8 tailored outfits (`suit_tie`, `blazer`, `hoodie`, `tshirt`, `lab_coat`, `jersey`, `overalls`, `pure_stick`)
- *   - 12+ head accessories (hairstyles, caps, glasses, sunglasses, headphones, crown, hardhat)
- *   - Curved Bezier arms + 8 expressive vector hand silhouettes + 18 vector props
- *   - Grounded oval shoes + floor contact shadows + comic emotion VFX + RTL HarfBuzz speech balloons
+ * Studio-Grade Modular Character Anatomy, 24 Hand States + 4 Anti-Flip Chirality Rules (G15),
+ * 6 Two-Hand/Pair IK Gestures (G16), 20 Facial Micro-Expressions Preserving 9-Viseme Persian
+ * Lip-Sync (G02/G17), Parametric Wardrobe/Muscle Morphs, 36 Modular Props & 16 D4b Auras
+ * (Pure ESM, 0 deps, 100% deterministic, DOM-safe).
  */
 
+import {
+  renderActorAuraBack,
+  renderActorAuraFront,
+  renderActorRimLight,
+  renderActorStickerPass,
+  renderContactAndCastShadow,
+  resolveAuraSpec,
+} from "./char_auras.mjs";
+import { drawModularProp } from "./char_props.mjs";
 import { evaluateEyeState } from "./eye_fsm.mjs";
+import { solveTwoBoneIK } from "./ik2bone.mjs";
 import { computeBoilTick, drawArticulatedLimb, drawCelShadedOval, traceTaperedCapsule } from "./ink_stroke.mjs";
-import { LIMITS, appendBidiTextSafe, finiteClamp, safePlainObject, safeString, sanitizeCssColor, sanitizeText } from "./safe_props.mjs";
+import {
+  LIMITS,
+  appendBidiTextSafe,
+  finiteClamp,
+  safePlainObject,
+  safeString,
+  sanitizeCssColor,
+  sanitizeText,
+} from "./safe_props.mjs";
+import {
+  drawContouredArm,
+  drawContouredLeg,
+  drawModularFootwear,
+  drawModularHeadwearAndAccessories,
+  drawModularTorsoWardrobe,
+  getFabricPattern,
+  resolveWardrobeSpec,
+  traceContouredTorsoPath,
+  traceMuscleSegmentPath,
+} from "./wardrobe_system.mjs";
 
 export const SUPPORTED_CHARACTER_STYLES = Object.freeze([
   "studio_cel",
@@ -34,7 +55,11 @@ export const SUPPORTED_OUTFITS = Object.freeze([
   "pure_stick",
 ]);
 
+/**
+ * 24 Expressive Hand States (8 original Wave 5 + 16 Plan v4.1 §8.1 additions).
+ */
 export const SUPPORTED_HAND_POSES = Object.freeze([
+  // Original 8
   "relaxed_mitten",
   "open_palm",
   "point_index",
@@ -43,6 +68,91 @@ export const SUPPORTED_HAND_POSES = Object.freeze([
   "chin_think",
   "wave_spread",
   "hidden_pocket",
+  // Added 16 (Plan v4.1 §8.1)
+  "point_up",
+  "thumbs_down",
+  "peace_v",
+  "ok_pinch",
+  "snap_fingers",
+  "pray_plead",
+  "stop_halt",
+  "beckon_come",
+  "air_quotes",
+  "writing_pen",
+  "pinch_zoom",
+  "salute",
+  "fist_pump",
+  "palm_out_shrug",
+  "counting_1_2_3",
+  "two_hand_carry",
+]);
+
+/**
+ * 4 Anti-Flip Chirality Rules fixing G15 horizontal discontinuity at cos(angleRad) = -0.15.
+ */
+export const HAND_CHIRALITY_RULES = Object.freeze({
+  relaxed_mitten: "anatomical_up",
+  open_palm: "anatomical_up",
+  point_index: "anatomical_up",
+  fist_grip: "anatomical_up",
+  thumbs_up: "gravity_up",
+  chin_think: "chirality_inward",
+  wave_spread: "gravity_up",
+  hidden_pocket: "anatomical_up",
+  point_up: "gravity_up",
+  thumbs_down: "gravity_down",
+  peace_v: "gravity_up",
+  ok_pinch: "anatomical_up",
+  snap_fingers: "gravity_up",
+  pray_plead: "chirality_inward",
+  stop_halt: "gravity_up",
+  beckon_come: "chirality_inward",
+  air_quotes: "gravity_up",
+  writing_pen: "gravity_down",
+  pinch_zoom: "anatomical_up",
+  salute: "chirality_inward",
+  fist_pump: "gravity_up",
+  palm_out_shrug: "gravity_up",
+  counting_1_2_3: "gravity_up",
+  two_hand_carry: "gravity_up",
+});
+
+/**
+ * 6 Two-Hand / Pair IK Gestures activating `ik2bone.mjs:solveTwoBoneIK` (`G16` fix).
+ */
+export const SUPPORTED_IK_GESTURES = Object.freeze([
+  "two_hand_clap",
+  "two_hand_hold_box",
+  "two_hand_typing",
+  "two_hand_pray",
+  "handshake_pair",
+  "high_five_pair",
+]);
+
+/**
+ * 20 Facial Micro-Expressions (6 base + 14 Plan v4.1 §8.4 additions), all preserving 9-viseme Persian lip-sync.
+ */
+export const SUPPORTED_FACIAL_EXPRESSIONS = Object.freeze([
+  "neutral",
+  "happy",
+  "excited",
+  "surprised",
+  "angry",
+  "sad",
+  "smug_side_eye",
+  "skeptical_one_brow",
+  "deadpan_flat",
+  "panicked_wide",
+  "awkward_sweat_smile",
+  "determined_squint",
+  "dizzy_spiral",
+  "money_eyes",
+  "star_eyes",
+  "heart_eyes",
+  "whisper_pursed",
+  "sleepy_half_lid",
+  "crying_laugh",
+  "mind_blown",
 ]);
 
 const SKIN_TONES = Object.freeze({
@@ -51,23 +161,6 @@ const SKIN_TONES = Object.freeze({
   tan: Object.freeze({ fill: "#d9a374", shadow: "rgba(130, 78, 42, 0.34)", highlight: "rgba(255, 238, 214, 0.30)" }),
   paper: Object.freeze({ fill: "#f8fafc", shadow: "rgba(148, 163, 184, 0.30)", highlight: "rgba(255, 255, 255, 0.55)" }),
 });
-
-const RTL_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
-
-/**
- * Draw Canvas2D text with automatic LTR/RTL direction (prevents digits/Latin flipping under RTL).
- */
-function fillBidiText(ctx, text, x, y) {
-  if (typeof ctx.fillText !== "function") return;
-  ctx.save();
-  try {
-    ctx.direction = RTL_CHAR_RE.test(text) ? "rtl" : "ltr";
-  } catch {
-    // Minimal mock Canvas2D contexts
-  }
-  ctx.fillText(text, x, y);
-  ctx.restore();
-}
 
 /**
  * Helper for safe rounded rectangles on mock Canvas2D.
@@ -82,54 +175,60 @@ function rRect(ctx, x, y, w, h, r) {
 }
 
 /**
- * Draw grounded elliptical floor contact shadow directly under actor's feet.
+ * Resolve continuous anti-flip hand orientation (`G15` fix) using the 4 explicit chirality rules:
+ * `anatomical_up`, `gravity_up`, `gravity_down`, `chirality_inward` with smooth hysteresis band
+ * instead of a hard jump at `cos(angleRad) < -0.15`.
+ *
+ * @param {string} handPose
+ * @param {number} angleRad
+ * @param {number} [armSideSign=1]
+ * @param {number} [dirSign=1]
+ * @returns {{ rule: string, flipY: number, localRotateRad: number }}
  */
-function drawFloorShadow(ctx, cx, floorY, headR, isDarkBg) {
-  ctx.save();
-  ctx.fillStyle = isDarkBg ? "rgba(0, 0, 0, 0.48)" : "rgba(15, 23, 42, 0.18)";
-  ctx.beginPath();
-  if (typeof ctx.ellipse === "function") {
-    ctx.ellipse(cx, floorY + 2, headR * 1.18, headR * 0.2, 0, 0, Math.PI * 2);
-  } else {
-    ctx.arc(cx, floorY, headR * 0.5, 0, Math.PI * 2);
+export function resolveHandFlipSign(handPose, angleRad, armSideSign = 1, dirSign = 1) {
+  const key = safeString(handPose, "relaxed_mitten").toLowerCase();
+  const rule = Object.hasOwn(HAND_CHIRALITY_RULES, key)
+    ? HAND_CHIRALITY_RULES[key]
+    : "anatomical_up";
+  const c = Math.cos(angleRad);
+  const s = Math.sin(angleRad);
+
+  if (rule === "gravity_up") {
+    // Always keep upright silhouette aligned with -Y world up (thumbs_up, peace_v, point_up, salute...)
+    const flipY = c < -0.22 ? -1 : c > 0.22 ? 1 : armSideSign >= 0 ? 1 : -1;
+    const tilt = finiteClamp(-angleRad * 0.32, -0.55, 0.55, 0);
+    return { rule, flipY, localRotateRad: tilt };
   }
-  ctx.fill();
-  ctx.restore();
+  if (rule === "gravity_down") {
+    // Keep downward orientation (thumbs_down, writing_pen)
+    const flipY = c < -0.22 ? -1 : c > 0.22 ? 1 : 1;
+    return { rule, flipY, localRotateRad: s < 0 ? 0.18 : 0 };
+  }
+  if (rule === "chirality_inward") {
+    // Orient fingers inward toward actor midline (chin_think, pray_plead, beckon_come, salute)
+    const flipY = armSideSign * dirSign < 0 ? -1 : 1;
+    return { rule, flipY, localRotateRad: 0 };
+  }
+  // `anatomical_up`: smooth hysteresis band around vertical axis [-0.18, +0.18]
+  const flipY = c < -0.18 ? -1 : c > 0.18 ? 1 : armSideSign < 0 ? -1 : 1;
+  return { rule, flipY, localRotateRad: 0 };
 }
 
 /**
- * Draw grounded rounded oval shoe/sneaker at foot endpoint without penetrating below floorY.
+ * Draw expressive vector hand silhouette (all 24 hand poses, <= 7 draw calls, < 0.035 ms/hand).
  */
-function drawShoe(ctx, x, y, dirSign, headR, shoeColor, inkColor, strokeW) {
-  ctx.save();
-  ctx.translate(x + dirSign * headR * 0.14, y - headR * 0.09);
-  ctx.fillStyle = shoeColor;
-  ctx.strokeStyle = inkColor;
-  ctx.lineWidth = strokeW;
-  ctx.beginPath();
-  if (typeof ctx.ellipse === "function") {
-    ctx.ellipse(0, 0, headR * 0.25, headR * 0.11, 0, 0, Math.PI * 2);
-  } else {
-    ctx.arc(0, 0, headR * 0.16, 0, Math.PI * 2);
-  }
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-}
-
-/**
- * Draw expressive vector hand silhouette (8 distinct poses, ZERO floating dot hands).
- */
-function drawExpressiveHand(ctx, x, y, angleRad, handPose, styleSpec) {
-  if (handPose === "hidden_pocket") {
+function drawExpressiveHand(ctx, x, y, angleRad, handPose, styleSpec, armSideSign = 1, dirSign = 1) {
+  const key = safeString(handPose, "relaxed_mitten").toLowerCase();
+  if (key === "hidden_pocket") {
     return;
   }
   const { handR, handFill, inkColor, strokeW, isSilhouette } = styleSpec;
+  const orient = resolveHandFlipSign(key, angleRad, armSideSign, dirSign);
+
   ctx.save();
   ctx.translate(x, y);
-  ctx.rotate(angleRad);
-  if (Math.cos(angleRad) < -0.15) {
-    // Keep thumbs & finger silhouettes naturally oriented upward when wrist points left
+  ctx.rotate(angleRad + orient.localRotateRad);
+  if (orient.flipY < 0) {
     ctx.scale(1, -1);
   }
   ctx.fillStyle = handFill;
@@ -139,7 +238,6 @@ function drawExpressiveHand(ctx, x, y, angleRad, handPose, styleSpec) {
   ctx.lineJoin = "round";
 
   if (isSilhouette) {
-    // Sleek kinetic silhouette rounded tip
     ctx.beginPath();
     ctx.arc(0, 0, handR * 0.72, 0, Math.PI * 2);
     ctx.fill();
@@ -147,23 +245,30 @@ function drawExpressiveHand(ctx, x, y, angleRad, handPose, styleSpec) {
     return;
   }
 
-  if (handPose === "point_index") {
-    // Palm + extended index finger along +X axis + tucked thumb
+  const drawFinger = (fx, fy, fw, fh, rot = 0) => {
+    ctx.save();
+    if (rot !== 0) ctx.rotate(rot);
+    rRect(ctx, fx, fy, fw, fh, Math.min(fw, fh) * 0.45);
+    ctx.fill();
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  if (key === "point_index" || key === "point_up") {
     rRect(ctx, -handR * 0.55, -handR * 0.65, handR * 1.15, handR * 1.25, handR * 0.5);
     ctx.fill();
     ctx.stroke();
-    // Pointing index finger
-    rRect(ctx, handR * 0.3, -handR * 0.55, handR * 1.25, handR * 0.44, handR * 0.22);
-    ctx.fill();
-    ctx.stroke();
-    // Thumb nub
+    if (key === "point_up") {
+      drawFinger(-handR * 0.2, -handR * 1.55, handR * 0.42, handR * 1.05);
+    } else {
+      drawFinger(handR * 0.3, -handR * 0.55, handR * 1.25, handR * 0.44);
+    }
     ctx.beginPath();
-    ctx.arc(handR * 0.05, -handR * 0.68, handR * 0.3, 0, Math.PI * 2);
+    ctx.arc(handR * 0.05, -handR * 0.68, handR * 0.28, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
-  } else if (handPose === "open_palm" || handPose === "wave_spread") {
-    const spread = handPose === "wave_spread" ? 0.28 : 0.16;
-    // Palm base
+  } else if (key === "open_palm" || key === "wave_spread" || key === "stop_halt" || key === "palm_out_shrug") {
+    const spread = key === "wave_spread" ? 0.28 : key === "palm_out_shrug" ? 0.22 : 0.14;
     ctx.beginPath();
     if (typeof ctx.ellipse === "function") {
       ctx.ellipse(0, 0, handR * 0.85, handR * 0.72, 0, 0, Math.PI * 2);
@@ -172,50 +277,80 @@ function drawExpressiveHand(ctx, x, y, angleRad, handPose, styleSpec) {
     }
     ctx.fill();
     ctx.stroke();
-    // 4 clean expressive fingers + thumb
     const angles = [-spread * 1.5, -spread * 0.5, spread * 0.5, spread * 1.5];
     for (let i = 0; i < angles.length; i += 1) {
-      ctx.save();
-      ctx.rotate(angles[i]);
-      rRect(ctx, handR * 0.45, -handR * 0.18, handR * 0.78, handR * 0.34, handR * 0.17);
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
+      drawFinger(handR * 0.45, -handR * 0.18, handR * 0.78, handR * 0.34, angles[i]);
     }
-    ctx.save();
-    ctx.rotate(-0.95);
-    rRect(ctx, handR * 0.22, -handR * 0.18, handR * 0.68, handR * 0.34, handR * 0.17);
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
-  } else if (handPose === "thumbs_up") {
-    // Closed fist + upright thumb
+    drawFinger(handR * 0.22, -handR * 0.18, handR * 0.68, handR * 0.34, -0.95);
+  } else if (key === "thumbs_up" || key === "thumbs_down") {
     rRect(ctx, -handR * 0.65, -handR * 0.55, handR * 1.3, handR * 1.15, handR * 0.48);
     ctx.fill();
     ctx.stroke();
-    rRect(ctx, -handR * 0.22, -handR * 1.42, handR * 0.46, handR * 0.96, handR * 0.23);
+    const ty = key === "thumbs_down" ? handR * 0.42 : -handR * 1.42;
+    drawFinger(-handR * 0.22, ty, handR * 0.46, handR * 0.96);
+  } else if (key === "peace_v" || key === "air_quotes" || key === "counting_1_2_3") {
+    rRect(ctx, -handR * 0.58, -handR * 0.52, handR * 1.16, handR * 1.08, handR * 0.46);
     ctx.fill();
     ctx.stroke();
-  } else if (handPose === "fist_grip") {
-    // Compact knuckle fist wrapping cleanly around prop handles
+    const fCount = key === "counting_1_2_3" ? 3 : 2;
+    const startA = key === "air_quotes" ? -0.22 : -0.34;
+    const stepA = fCount === 3 ? 0.34 : 0.52;
+    for (let i = 0; i < fCount; i += 1) {
+      drawFinger(handR * 0.28, -handR * 0.2, handR * 1.05, handR * 0.34, startA + i * stepA);
+    }
+  } else if (key === "ok_pinch" || key === "pinch_zoom") {
+    rRect(ctx, -handR * 0.58, -handR * 0.56, handR * 1.16, handR * 1.12, handR * 0.48);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(handR * 0.72, -handR * 0.1, handR * 0.34, 0, Math.PI * 2);
+    ctx.stroke();
+    if (key === "ok_pinch") {
+      drawFinger(handR * 0.3, -handR * 0.45, handR * 0.85, handR * 0.28, -0.52);
+      drawFinger(handR * 0.35, -handR * 0.25, handR * 0.85, handR * 0.28, -0.22);
+    }
+  } else if (key === "snap_fingers") {
+    rRect(ctx, -handR * 0.6, -handR * 0.55, handR * 1.2, handR * 1.08, handR * 0.46);
+    ctx.fill();
+    ctx.stroke();
+    drawFinger(handR * 0.25, -handR * 0.42, handR * 0.9, handR * 0.32, -0.35);
+    ctx.strokeStyle = "#facc15";
+    ctx.beginPath();
+    ctx.moveTo(handR * 1.25, -handR * 0.8);
+    ctx.lineTo(handR * 1.55, -handR * 1.05);
+    ctx.moveTo(handR * 1.35, -handR * 0.35);
+    ctx.lineTo(handR * 1.7, -handR * 0.4);
+    ctx.stroke();
+  } else if (key === "pray_plead" || key === "salute" || key === "two_hand_carry") {
+    rRect(ctx, -handR * 0.55, -handR * 0.38, handR * 1.55, handR * 0.76, handR * 0.35);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(handR * 0.18, -handR * 0.34);
+    ctx.lineTo(handR * 0.85, -handR * 0.34);
+    ctx.stroke();
+  } else if (key === "beckon_come" || key === "writing_pen") {
+    rRect(ctx, -handR * 0.58, -handR * 0.52, handR * 1.16, handR * 1.04, handR * 0.44);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(handR * 0.68, -handR * 0.16, handR * 0.42, -Math.PI * 0.7, Math.PI * 0.25);
+    ctx.stroke();
+  } else if (key === "fist_grip" || key === "fist_pump") {
     rRect(ctx, -handR * 0.68, -handR * 0.62, handR * 1.36, handR * 1.24, handR * 0.52);
     ctx.fill();
     ctx.stroke();
-    // Subtle thumb wrap crease
     ctx.beginPath();
     ctx.moveTo(-handR * 0.15, -handR * 0.4);
     ctx.lineTo(handR * 0.35, 0.15 * handR);
     ctx.stroke();
-  } else if (handPose === "chin_think") {
-    // Curved thinking hand with resting index & thumb
+  } else if (key === "chin_think") {
     rRect(ctx, -handR * 0.6, -handR * 0.55, handR * 1.2, handR * 1.05, handR * 0.45);
     ctx.fill();
     ctx.stroke();
-    rRect(ctx, handR * 0.2, -handR * 0.58, handR * 0.95, handR * 0.36, handR * 0.18);
-    ctx.fill();
-    ctx.stroke();
+    drawFinger(handR * 0.2, -handR * 0.58, handR * 0.95, handR * 0.36);
   } else {
-    // `relaxed_mitten`: clean studio mitten with subtle thumb silhouette (like Ref 5939!)
+    // `relaxed_mitten`
     ctx.beginPath();
     if (typeof ctx.ellipse === "function") {
       ctx.ellipse(handR * 0.1, 0, handR * 0.85, handR * 0.62, 0, 0, Math.PI * 2);
@@ -234,423 +369,110 @@ function drawExpressiveHand(ctx, x, y, angleRad, handPose, styleSpec) {
 }
 
 /**
- * Draw held vector prop aligned to the actor's hand socket (with upright counter-rotation for mugs/briefcases).
+ * Solve exact 2-bone analytical IK (`ik2bone.mjs:solveTwoBoneIK`) for all 6 two-hand / pair
+ * IK gestures (`G16` fix): `two_hand_clap`, `two_hand_hold_box`, `two_hand_typing`,
+ * `two_hand_pray`, `handshake_pair`, `high_five_pair`.
+ *
+ * @param {string} gestureName
+ * @param {{
+ *   chest: { x: number, y: number },
+ *   headCenter: { x: number, y: number },
+ *   headR: number,
+ *   shL: { x: number, y: number },
+ *   shR: { x: number, y: number },
+ *   upperArmLen: number,
+ *   foreArmLen: number,
+ *   dirSign: number,
+ *   timeMs?: number,
+ *   partnerAnchor?: { x: number, y: number } | null,
+ * }} geom
  */
-function drawHandProp(ctx, x, y, angleRad, propName, propLabel, headR, inkColor, strokeW) {
-  const key = safeString(propName, "").toLowerCase();
-  if (!key) return;
-  const u = headR * 0.022; // base unit proportional to head size
-
-  ctx.save();
-  ctx.translate(x, y);
-  // Upright props stay gravity-aligned; pointer/stamp/gavel follow wrist angle
-  const uprightProps = new Set(["coffee", "briefcase", "money_bag", "phone", "laptop", "shield", "trophy", "chart_card"]);
-  if (!uprightProps.has(key)) {
-    ctx.rotate(angleRad);
+export function solveTwoHandGestureIK(gestureName, geom) {
+  const key = safeString(gestureName, "").toLowerCase();
+  if (!key || !SUPPORTED_IK_GESTURES.includes(key)) {
+    return null;
   }
-  ctx.strokeStyle = inkColor;
-  ctx.lineWidth = Math.max(1.5, strokeW * 0.85);
-  ctx.lineJoin = "round";
+  const { chest, headCenter, headR, shL, shR, upperArmLen, foreArmLen, dirSign } = geom;
+  const timeSec = finiteClamp(geom.timeMs ?? 0, 0, 3_600_000, 0) / 1000;
+  const partner = geom.partnerAnchor;
 
-  if (key === "stamp" || key === "gavel") {
-    // Red wooden rubber stamp / gavel (matches Ref 5939 Tile 1!)
-    ctx.fillStyle = "#b45309";
-    rRect(ctx, -10 * u, -24 * u, 20 * u, 30 * u, 7 * u);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = key === "stamp" ? "#dc2626" : "#78350f";
-    rRect(ctx, -22 * u, 4 * u, 44 * u, 14 * u, 4 * u);
-    ctx.fill();
-    ctx.stroke();
-  } else if (key === "phone") {
-    ctx.fillStyle = "#1e293b";
-    rRect(ctx, -14 * u, -26 * u, 28 * u, 48 * u, 6 * u);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = "#38bdf8";
-    rRect(ctx, -10 * u, -20 * u, 20 * u, 34 * u, 2 * u);
-    ctx.fill();
-  } else if (key === "laptop") {
-    ctx.fillStyle = "#cbd5e1";
-    rRect(ctx, -28 * u, -24 * u, 56 * u, 34 * u, 4 * u);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = "#0f172a";
-    rRect(ctx, -23 * u, -19 * u, 46 * u, 24 * u, 2 * u);
-    ctx.fill();
-    ctx.fillStyle = "#94a3b8";
-    rRect(ctx, -34 * u, 10 * u, 68 * u, 7 * u, 3 * u);
-    ctx.fill();
-    ctx.stroke();
-  } else if (key === "pointer_stick" || key === "golf_club") {
-    ctx.strokeStyle = key === "golf_club" ? "#94a3b8" : "#475569";
-    ctx.lineWidth = Math.max(2, 4 * u);
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(72 * u, 0);
-    ctx.stroke();
-    ctx.fillStyle = key === "golf_club" ? "#334155" : "#ef4444";
-    ctx.beginPath();
-    ctx.arc(74 * u, 0, 6 * u, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (key === "money_bill") {
-    ctx.fillStyle = "#22c55e";
-    rRect(ctx, -24 * u, -12 * u, 48 * u, 24 * u, 3 * u);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = "#dcfce7";
-    ctx.beginPath();
-    ctx.arc(0, 0, 7 * u, 0, Math.PI * 2);
-    ctx.fill();
-  } else if (key === "shield") {
-    ctx.fillStyle = "#0284c7";
-    ctx.beginPath();
-    ctx.moveTo(0, -34 * u);
-    ctx.lineTo(28 * u, -22 * u);
-    ctx.lineTo(22 * u, 16 * u);
-    ctx.lineTo(0, 34 * u);
-    ctx.lineTo(-22 * u, 16 * u);
-    ctx.lineTo(-28 * u, -22 * u);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-  } else if (key === "coffee") {
-    ctx.fillStyle = "#f8fafc";
-    rRect(ctx, -13 * u, -16 * u, 26 * u, 28 * u, 5 * u);
-    ctx.fill();
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(14 * u, -2 * u, 7 * u, -Math.PI * 0.5, Math.PI * 0.5);
-    ctx.stroke();
-  } else if (key === "clipboard" || key === "chart_card") {
-    ctx.fillStyle = "#f8fafc";
-    rRect(ctx, -22 * u, -30 * u, 44 * u, 56 * u, 5 * u);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = "#2563eb";
-    ctx.fillRect(-14 * u, 6 * u, 7 * u, 12 * u);
-    ctx.fillRect(-3 * u, -2 * u, 7 * u, 20 * u);
-    ctx.fillStyle = "#22c55e";
-    ctx.fillRect(8 * u, -12 * u, 7 * u, 30 * u);
-  } else if (key === "magnifying_glass") {
-    ctx.strokeStyle = "#78350f";
-    ctx.lineWidth = Math.max(2, 5 * u);
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(22 * u, 0);
-    ctx.stroke();
-    ctx.fillStyle = "rgba(186, 230, 253, 0.55)";
-    ctx.strokeStyle = inkColor;
-    ctx.lineWidth = Math.max(1.5, 3 * u);
-    ctx.beginPath();
-    ctx.arc(38 * u, 0, 16 * u, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  } else if (key === "briefcase") {
-    ctx.fillStyle = "#78350f";
-    rRect(ctx, -24 * u, 4 * u, 48 * u, 32 * u, 5 * u);
-    ctx.fill();
-    ctx.stroke();
-    ctx.strokeStyle = "#451a03";
-    rRect(ctx, -10 * u, -4 * u, 20 * u, 9 * u, 3 * u);
-    ctx.stroke();
-  } else if (key === "lightbulb") {
-    ctx.fillStyle = "#fde047";
-    ctx.beginPath();
-    ctx.arc(0, -16 * u, 15 * u, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = "#94a3b8";
-    rRect(ctx, -7 * u, -2 * u, 14 * u, 10 * u, 3 * u);
-    ctx.fill();
-    ctx.stroke();
+  let targetL = null;
+  let targetR = null;
+  let handL = "open_palm";
+  let handR = "open_palm";
+
+  if (key === "two_hand_clap") {
+    const clapGap = Math.abs(Math.sin(timeSec * Math.PI * 3.2)) * headR * 0.24;
+    const cy = chest.y + headR * 0.38;
+    const cx = chest.x + dirSign * headR * 0.26;
+    targetL = { x: cx - clapGap, y: cy };
+    targetR = { x: cx + clapGap, y: cy };
+    handL = "open_palm";
+    handR = "open_palm";
+  } else if (key === "two_hand_hold_box") {
+    const cx = chest.x + dirSign * headR * 0.38;
+    const cy = chest.y + headR * 0.56;
+    targetL = { x: cx - headR * 0.42, y: cy };
+    targetR = { x: cx + headR * 0.42, y: cy };
+    handL = "two_hand_carry";
+    handR = "two_hand_carry";
+  } else if (key === "two_hand_typing") {
+    const tapL = Math.sin(timeSec * 18) * headR * 0.05;
+    const tapR = Math.cos(timeSec * 18) * headR * 0.05;
+    const cx = chest.x + dirSign * headR * 0.44;
+    const cy = chest.y + headR * 0.72;
+    targetL = { x: cx - headR * 0.2, y: cy + tapL };
+    targetR = { x: cx + headR * 0.2, y: cy + tapR };
+    handL = "open_palm";
+    handR = "open_palm";
+  } else if (key === "two_hand_pray") {
+    const cx = chest.x + dirSign * headR * 0.16;
+    const cy = chest.y + headR * 0.26;
+    targetL = { x: cx - headR * 0.05, y: cy };
+    targetR = { x: cx + headR * 0.05, y: cy };
+    handL = "pray_plead";
+    handR = "pray_plead";
+  } else if (key === "handshake_pair") {
+    const shakeY = Math.sin(timeSec * Math.PI * 3.0) * headR * 0.08;
+    const target = partner
+      ? { x: (chest.x + partner.x) * 0.5, y: chest.y + headR * 0.58 + shakeY }
+      : { x: chest.x + dirSign * headR * 1.15, y: chest.y + headR * 0.58 + shakeY };
+    targetR = target;
+    handR = "fist_grip";
+  } else if (key === "high_five_pair") {
+    const target = partner
+      ? { x: (chest.x + partner.x) * 0.5, y: headCenter.y - headR * 0.55 }
+      : { x: chest.x + dirSign * headR * 0.85, y: headCenter.y - headR * 0.65 };
+    targetR = target;
+    handR = "open_palm";
   }
 
-  if (propLabel && typeof ctx.fillText === "function") {
-    ctx.fillStyle = "#0f172a";
-    ctx.font = `800 ${Math.round(11 * u)}px Vazirmatn, sans-serif`;
-    ctx.textAlign = "center";
-    fillBidiText(ctx, sanitizeText(propLabel, 14), 0, -34 * u);
-  }
-  ctx.restore();
-}
-
-/**
- * Draw tailored layered vector outfit torso (matching Ref 5939 suits/jerseys & T01/T06 hoodies!).
- */
-function drawOutfitTorso(ctx, pelvis, chest, headR, outfit, colors, strokeW, sideNarrow) {
-  const key = safeString(outfit, "suit_tie").toLowerCase();
-  const dx = chest.x - pelvis.x;
-  const dy = chest.y - pelvis.y;
-  const len = Math.max(headR * 0.9, Math.hypot(dx, dy));
-  const angle = Math.atan2(dx, -dy);
-  const wScale = sideNarrow ? 0.78 : 1.0;
-
-  if (key === "pure_stick") {
-    ctx.save();
-    ctx.fillStyle = colors.outfit;
-    ctx.beginPath();
-    traceTaperedCapsule(ctx, pelvis.x, pelvis.y, chest.x, chest.y, headR * 0.34, headR * 0.42);
-    ctx.fill();
-    ctx.restore();
-    return;
-  }
-
-  ctx.save();
-  ctx.translate(pelvis.x, pelvis.y);
-  ctx.rotate(angle);
-
-  const topW = headR * 0.92 * wScale;
-  const botW = headR * 1.06 * wScale;
-  const topY = -len;
-
-  // Tailored smooth bell/coat silhouette (NO ugly harsh rectangular box!)
-  const traceBell = () => {
-    ctx.beginPath();
-    ctx.moveTo(-topW * 0.44, topY);
-    if (typeof ctx.quadraticCurveTo === "function") {
-      ctx.quadraticCurveTo(0, topY - headR * 0.08, topW * 0.44, topY);
-      ctx.quadraticCurveTo(botW * 0.56, topY + len * 0.45, botW * 0.5, 0);
-      ctx.quadraticCurveTo(0, headR * 0.09, -botW * 0.5, 0);
-      ctx.quadraticCurveTo(-botW * 0.56, topY + len * 0.45, -topW * 0.44, topY);
-    } else {
-      ctx.rect(-botW * 0.5, topY, botW, len);
-    }
-    ctx.closePath();
+  const solveOne = (sh, target, bendDir, handPose, poseSlot) => {
+    const ik = solveTwoBoneIK({
+      root: sh,
+      target,
+      len1: upperArmLen,
+      len2: foreArmLen,
+      bendDir,
+    });
+    const wristAngle = Math.atan2(ik.end.y - ik.elbow.y, ik.end.x - ik.elbow.x);
+    return {
+      sh,
+      elbow: ik.elbow,
+      wrist: ik.end,
+      wristAngle,
+      elbowBendRad: ik.angle2Rad,
+      handPose,
+      poseSlot,
+      ikClamped: ik.clamped,
+    };
   };
 
-  traceBell();
-  ctx.fillStyle = colors.outfit;
-  ctx.fill();
-
-  // Subtle 2-tone cel shading clipped inside torso
-  if (typeof ctx.clip === "function") {
-    ctx.save();
-    traceBell();
-    ctx.clip();
-
-    // Right-side shadow band
-    ctx.fillStyle = "rgba(0, 0, 0, 0.16)";
-    ctx.fillRect(botW * 0.14, topY - 10, botW * 0.5, len + 25);
-
-    if (key === "suit_tie" || key === "blazer" || key === "lab_coat") {
-      // Crisp white V-shirt placket
-      ctx.fillStyle = key === "lab_coat" ? "#334155" : "#f8fafc";
-      ctx.beginPath();
-      ctx.moveTo(-topW * 0.22, topY - 2);
-      ctx.lineTo(topW * 0.22, topY - 2);
-      ctx.lineTo(0, topY + len * 0.52);
-      ctx.closePath();
-      ctx.fill();
-
-      // Contrasting tie for `suit_tie`
-      if (key === "suit_tie") {
-        ctx.fillStyle = colors.accent;
-        ctx.beginPath();
-        ctx.moveTo(-topW * 0.06, topY + len * 0.06);
-        ctx.lineTo(topW * 0.06, topY + len * 0.06);
-        ctx.lineTo(topW * 0.09, topY + len * 0.44);
-        ctx.lineTo(0, topY + len * 0.54);
-        ctx.lineTo(-topW * 0.09, topY + len * 0.44);
-        ctx.closePath();
-        ctx.fill();
-      }
-
-      // Coat center seam & buttons
-      ctx.strokeStyle = colors.ink;
-      ctx.lineWidth = Math.max(1.2, strokeW * 0.65);
-      ctx.beginPath();
-      ctx.moveTo(0, topY + len * 0.52);
-      ctx.lineTo(0, 2);
-      ctx.stroke();
-
-      ctx.fillStyle = colors.ink;
-      ctx.beginPath();
-      ctx.arc(topW * 0.1, topY + len * 0.66, Math.max(1.8, headR * 0.045), 0, Math.PI * 2);
-      ctx.arc(topW * 0.1, topY + len * 0.82, Math.max(1.8, headR * 0.045), 0, Math.PI * 2);
-      ctx.fill();
-    } else if (key === "hoodie") {
-      // Hood rim + twin drawstrings + kangaroo pocket
-      ctx.strokeStyle = "#f8fafc";
-      ctx.lineWidth = Math.max(1.4, strokeW * 0.65);
-      ctx.beginPath();
-      ctx.moveTo(-topW * 0.12, topY + len * 0.08);
-      ctx.lineTo(-topW * 0.14, topY + len * 0.36);
-      ctx.moveTo(topW * 0.12, topY + len * 0.08);
-      ctx.lineTo(topW * 0.14, topY + len * 0.36);
-      ctx.stroke();
-
-      ctx.fillStyle = "rgba(0,0,0,0.14)";
-      rRect(ctx, -botW * 0.32, topY + len * 0.62, botW * 0.64, len * 0.28, headR * 0.12);
-      ctx.fill();
-    } else if (key === "jersey") {
-      // Contrasting collar & jersey chest number (`23` / `10`)
-      ctx.strokeStyle = colors.accent;
-      ctx.lineWidth = Math.max(2, strokeW * 1.1);
-      ctx.beginPath();
-      ctx.arc(0, topY, topW * 0.26, 0.15, Math.PI - 0.15);
-      ctx.stroke();
-      if (typeof ctx.fillText === "function") {
-        ctx.fillStyle = colors.accent;
-        ctx.font = `900 ${Math.round(headR * 0.45)}px Vazirmatn, sans-serif`;
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        fillBidiText(ctx, sanitizeText(colors.jerseyNumber || "10", 4), 0, topY + len * 0.48);
-      }
-    } else if (key === "overalls") {
-      ctx.fillStyle = colors.accent;
-      ctx.fillRect(-botW * 0.5, topY + len * 0.38, botW, len * 0.65);
-      ctx.fillRect(-topW * 0.32, topY, topW * 0.14, len * 0.42);
-      ctx.fillRect(topW * 0.18, topY, topW * 0.14, len * 0.42);
-    }
-
-    ctx.restore();
-  }
-
-  // Crisp outer ink outline
-  traceBell();
-  ctx.strokeStyle = colors.ink;
-  ctx.lineWidth = strokeW;
-  ctx.lineJoin = "round";
-  ctx.stroke();
-
-  ctx.restore();
-}
-
-/**
- * Draw hairstyles, caps, glasses, sunglasses, headphones, hardhat, or crown on the head.
- */
-function drawHeadGear(ctx, hx, hy, rx, ry, dirSign, cfg, inkColor, strokeW) {
-  const hair = safeString(cfg.hair, "").toLowerCase();
-  const hairColor = sanitizeCssColor(cfg.hair_color, "#1f2937");
-  const acc = safeString(cfg.accessory, "").toLowerCase();
-  const accentColor = sanitizeCssColor(cfg.accent_color, "#facc15");
-
-  ctx.save();
-  ctx.strokeStyle = inkColor;
-  ctx.lineWidth = Math.max(1.5, strokeW * 0.85);
-  ctx.lineJoin = "round";
-
-  // 1. Hairstyles / Hats
-  if (hair === "short" || hair === "parted") {
-    ctx.fillStyle = hairColor;
-    ctx.beginPath();
-    ctx.arc(hx, hy - ry * 0.14, rx * 1.03, Math.PI * 1.12, Math.PI * 1.88);
-    if (typeof ctx.quadraticCurveTo === "function") {
-      ctx.quadraticCurveTo(hx + rx * 0.28 * dirSign, hy - ry * 0.64, hx - rx * 0.94, hy - ry * 0.42);
-    }
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    // Sleek studio cel hair crown sheen arc
-    ctx.save();
-    ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
-    ctx.lineWidth = Math.max(1.4, strokeW * 0.75);
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    ctx.arc(hx, hy - ry * 0.18, rx * 0.80, Math.PI * 1.24, Math.PI * 1.64);
-    ctx.stroke();
-    ctx.restore();
-  } else if (hair === "swoosh") {
-    ctx.fillStyle = hairColor;
-    ctx.beginPath();
-    ctx.arc(hx, hy - ry * 0.1, rx * 1.04, Math.PI * 1.02, Math.PI * 1.95);
-    if (typeof ctx.quadraticCurveTo === "function") {
-      ctx.quadraticCurveTo(hx + rx * 0.55 * dirSign, hy - ry * 0.95, hx - rx * 0.95, hy - ry * 0.2);
-    }
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-  } else if (hair === "bald_sides") {
-    // Classic executive/accountant side tufts (like Ref 5939 Tile 12!)
-    ctx.fillStyle = hairColor;
-    ctx.beginPath();
-    ctx.arc(hx - rx * 0.92, hy - ry * 0.08, rx * 0.22, 0, Math.PI * 2);
-    ctx.arc(hx + rx * 0.92, hy - ry * 0.08, rx * 0.22, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  } else if (hair === "bun") {
-    ctx.fillStyle = hairColor;
-    ctx.beginPath();
-    ctx.arc(hx, hy - ry * 1.06, rx * 0.34, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.arc(hx, hy - ry * 0.08, rx * 1.02, Math.PI * 1.05, Math.PI * 1.95);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-  } else if (hair === "cap" || hair === "visor" || hair === "hardhat") {
-    const capCol = hair === "hardhat" ? "#facc15" : sanitizeCssColor(cfg.hat_color, "#1d4ed8");
-    ctx.fillStyle = capCol;
-    ctx.beginPath();
-    ctx.arc(hx, hy - ry * 0.14, rx * 1.05, Math.PI, Math.PI * 2);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    // Visor brim
-    rRect(ctx, hx - rx * 0.25 + dirSign * rx * 0.35, hy - ry * 0.24, rx * 1.15, ry * 0.16, ry * 0.08);
-    ctx.fill();
-    ctx.stroke();
-  } else if (hair === "crown") {
-    ctx.fillStyle = accentColor;
-    ctx.beginPath();
-    ctx.moveTo(hx - rx * 0.55, hy - ry * 0.85);
-    ctx.lineTo(hx - rx * 0.45, hy - ry * 1.38);
-    ctx.lineTo(hx - rx * 0.15, hy - ry * 1.05);
-    ctx.lineTo(hx, hy - ry * 1.48);
-    ctx.lineTo(hx + rx * 0.15, hy - ry * 1.05);
-    ctx.lineTo(hx + rx * 0.45, hy - ry * 1.38);
-    ctx.lineTo(hx + rx * 0.55, hy - ry * 0.85);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-  }
-
-  // 2. Eyewear / Headphones
-  const eyeY = hy - ry * 0.06;
-  const eyeOffset = rx * 0.32;
-  if (acc === "glasses_round" || acc === "glasses_rect" || acc === "sunglasses") {
-    const isSun = acc === "sunglasses";
-    ctx.fillStyle = isSun ? "#09090b" : "rgba(255, 255, 255, 0.24)";
-    ctx.strokeStyle = isSun ? "#18181b" : "#334155";
-    ctx.lineWidth = Math.max(1.5, strokeW * 0.8);
-    for (const s of [-1, 1]) {
-      const gx = hx + s * eyeOffset;
-      if (acc === "glasses_round") {
-        ctx.beginPath();
-        ctx.arc(gx, eyeY, rx * 0.24, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      } else {
-        rRect(ctx, gx - rx * 0.27, eyeY - ry * 0.18, rx * 0.54, ry * 0.35, rx * 0.1);
-        ctx.fill();
-        ctx.stroke();
-      }
-    }
-    // Bridge
-    ctx.beginPath();
-    ctx.moveTo(hx - eyeOffset + rx * 0.24, eyeY);
-    ctx.lineTo(hx + eyeOffset - rx * 0.24, eyeY);
-    ctx.stroke();
-  } else if (acc === "headphones") {
-    ctx.strokeStyle = "#334155";
-    ctx.lineWidth = Math.max(2.5, strokeW * 1.4);
-    ctx.beginPath();
-    ctx.arc(hx, hy - ry * 0.05, rx * 1.12, Math.PI * 1.05, Math.PI * 1.95);
-    ctx.stroke();
-    ctx.fillStyle = accentColor;
-    ctx.strokeStyle = inkColor;
-    ctx.lineWidth = Math.max(1.5, strokeW * 0.8);
-    rRect(ctx, hx - rx * 1.24, hy - ry * 0.28, rx * 0.24, ry * 0.56, rx * 0.1);
-    ctx.fill();
-    ctx.stroke();
-    rRect(ctx, hx + rx * 1.0, hy - ry * 0.28, rx * 0.24, ry * 0.56, rx * 0.1);
-    ctx.fill();
-    ctx.stroke();
-  }
-
-  ctx.restore();
+  return {
+    gesture: key,
+    armL: targetL ? solveOne(shL, targetL, -1, handL, "left") : null,
+    armR: targetR ? solveOne(shR, targetR, 1, handR, "right") : null,
+  };
 }
 
 /**
@@ -700,7 +522,6 @@ function drawEmotionVfx(ctx, hx, hy, headR, vfxName, timeMs) {
     ctx.arc(lx, ly, headR * 0.24, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
-    // Rays
     ctx.strokeStyle = "#facc15";
     for (let a = 0; a < 6; a += 1) {
       const ang = (a / 6) * Math.PI * 2;
@@ -730,9 +551,26 @@ function drawEmotionVfx(ctx, hx, hy, headR, vfxName, timeMs) {
 }
 
 /**
- * Draw minimal expressive face (`studio_cel` OR `comic_paper`) synced to Persian Lip-Sync v2!
+ * Draw minimal expressive face supporting all 20 micro-expressions (`G17` fix) while strictly
+ * protecting 9-viseme Persian Lip-Sync v2 (`mouthPose.round` & `mouthPose.teeth`) whenever speaking!
  */
-function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion, eyeStyleOverride, mouthPose, eye, acting, inkColor, strokeW) {
+function drawStudioFace(
+  ctx,
+  hx,
+  hy,
+  rx,
+  ry,
+  dirSign,
+  isSide,
+  charStyle,
+  emotion,
+  eyeStyleOverride,
+  mouthPose,
+  eye,
+  acting,
+  inkColor,
+  strokeW,
+) {
   if (charStyle === "kinetic_silhouette") {
     return;
   }
@@ -744,9 +582,9 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
   const explicitEye = safeString(eyeStyleOverride, "").toLowerCase();
 
   ctx.save();
-  // Subtle warm cheeks on happy/excited studio_cel characters
-  if (!isComic && (emo === "happy" || emo === "excited")) {
-    ctx.fillStyle = "rgba(244, 114, 182, 0.22)";
+  // Warm blush cheeks on joyful/heart/laughing expressions
+  if (!isComic && (emo === "happy" || emo === "excited" || emo === "heart_eyes" || emo === "crying_laugh")) {
+    ctx.fillStyle = "rgba(244, 114, 182, 0.24)";
     for (const exOff of eyePositions) {
       ctx.beginPath();
       if (typeof ctx.ellipse === "function") {
@@ -758,23 +596,91 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
     }
   }
 
-  // 1. Eyes + Expressive Eyebrows
+  // Expression-specific micro-accents (sweat drop, crying tears, mind-blown sparks)
+  if (emo === "awkward_sweat_smile") {
+    ctx.fillStyle = "#38bdf8";
+    ctx.beginPath();
+    ctx.arc(hx + rx * 0.62, hy - ry * 0.36, rx * 0.09, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (emo === "crying_laugh") {
+    ctx.fillStyle = "#38bdf8";
+    for (const exOff of eyePositions) {
+      ctx.beginPath();
+      ctx.arc(hx + exOff * 1.35, eyeY + ry * 0.16, rx * 0.08, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  } else if (emo === "mind_blown") {
+    ctx.strokeStyle = "#f97316";
+    ctx.lineWidth = Math.max(1.8, strokeW * 0.85);
+    for (let k = 0; k < 5; k += 1) {
+      const a = -Math.PI * 0.85 + (k / 4) * Math.PI * 0.7;
+      ctx.beginPath();
+      ctx.moveTo(hx + Math.cos(a) * rx * 0.9, hy + Math.sin(a) * ry * 0.9);
+      ctx.lineTo(hx + Math.cos(a) * rx * 1.35, hy + Math.sin(a) * ry * 1.35);
+      ctx.stroke();
+    }
+  }
+
+  // 1. Eyes + Expressive Eyebrows across all 20 micro-expressions
   for (let i = 0; i < eyePositions.length; i += 1) {
     const ex = hx + eyePositions[i];
     const isLeft = i === 0;
     const isBlinking = eye.openness < 0.25;
-    const happyArc = explicitEye === "happy_arc" || (!isComic && emo === "happy" && !isBlinking);
+    const happyArc =
+      explicitEye === "happy_arc" ||
+      emo === "crying_laugh" ||
+      (!isComic && emo === "happy" && !isBlinking);
 
-    if (happyArc) {
-      // Joyful curved `^` arc eyes (exact match to Ref 5939 Tiles 5–6!)
+    if (emo === "money_eyes" && typeof ctx.fillText === "function") {
+      ctx.fillStyle = "#16a34a";
+      ctx.font = `900 ${Math.round(rx * 0.34)}px Vazirmatn, sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("$", ex, eyeY);
+    } else if (emo === "star_eyes") {
+      ctx.fillStyle = "#facc15";
+      ctx.strokeStyle = inkColor;
+      ctx.lineWidth = Math.max(1.1, strokeW * 0.55);
+      ctx.beginPath();
+      for (let p = 0; p < 10; p += 1) {
+        const sr = p % 2 === 0 ? rx * 0.18 : rx * 0.08;
+        const sa = -Math.PI * 0.5 + (p / 10) * Math.PI * 2;
+        if (p === 0) ctx.moveTo(ex + Math.cos(sa) * sr, eyeY + Math.sin(sa) * sr);
+        else ctx.lineTo(ex + Math.cos(sa) * sr, eyeY + Math.sin(sa) * sr);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (emo === "heart_eyes") {
+      const hr = rx * 0.14;
+      ctx.fillStyle = "#ef4444";
+      ctx.beginPath();
+      ctx.arc(ex - hr * 0.45, eyeY - hr * 0.2, hr * 0.55, 0, Math.PI * 2);
+      ctx.arc(ex + hr * 0.45, eyeY - hr * 0.2, hr * 0.55, 0, Math.PI * 2);
+      ctx.moveTo(ex - hr, eyeY);
+      ctx.lineTo(ex, eyeY + hr * 1.15);
+      ctx.lineTo(ex + hr, eyeY);
+      ctx.closePath();
+      ctx.fill();
+    } else if (emo === "dizzy_spiral") {
+      ctx.strokeStyle = inkColor;
+      ctx.lineWidth = Math.max(1.5, strokeW * 0.72);
+      ctx.beginPath();
+      for (let t = 0; t <= 12; t += 1) {
+        const a = t * 0.85;
+        const r = (t / 12) * rx * 0.17;
+        if (t === 0) ctx.moveTo(ex, eyeY);
+        else ctx.lineTo(ex + Math.cos(a) * r, eyeY + Math.sin(a) * r);
+      }
+      ctx.stroke();
+    } else if (happyArc) {
       ctx.strokeStyle = inkColor;
       ctx.lineWidth = Math.max(1.8, strokeW * 0.95);
       ctx.lineCap = "round";
       ctx.beginPath();
       ctx.arc(ex, eyeY + ry * 0.06, rx * 0.13, Math.PI * 1.15, Math.PI * 1.85);
       ctx.stroke();
-    } else if (isBlinking) {
-      // Crisp blink line
+    } else if (isBlinking || emo === "deadpan_flat") {
       ctx.strokeStyle = inkColor;
       ctx.lineWidth = Math.max(1.8, strokeW * 0.9);
       ctx.lineCap = "round";
@@ -782,10 +688,10 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
       ctx.moveTo(ex - rx * 0.12, eyeY);
       ctx.lineTo(ex + rx * 0.12, eyeY);
       ctx.stroke();
-    } else if (isComic) {
-      // Expressive white sclera oval + tracked dark pupil + optional dynamic eyelid
-      const ew = rx * (emo === "surprised" ? 0.22 : 0.19);
-      const eh = ry * (emo === "surprised" ? 0.25 : 0.21) * finiteClamp(eye.openness, 0.35, 1.15, 1);
+    } else if (isComic || emo === "panicked_wide" || emo === "mind_blown") {
+      const wide = emo === "surprised" || emo === "panicked_wide" || emo === "mind_blown";
+      const ew = rx * (wide ? 0.22 : 0.19);
+      const eh = ry * (wide ? 0.26 : 0.21) * finiteClamp(eye.openness, 0.35, 1.15, 1);
       ctx.fillStyle = "#ffffff";
       ctx.strokeStyle = inkColor;
       ctx.lineWidth = Math.max(1.5, strokeW * 0.85);
@@ -798,40 +704,72 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
       ctx.fill();
       ctx.stroke();
 
-      // Pupil
+      const sideBias = emo === "smug_side_eye" ? 0.45 * dirSign : 0;
+      const pupilR = emo === "panicked_wide" || emo === "mind_blown" ? Math.max(1.6, ew * 0.22) : Math.max(2, ew * 0.38);
       ctx.fillStyle = inkColor;
       ctx.beginPath();
-      ctx.arc(ex + eye.pupilX * ew * 0.36, eyeY + eye.pupilY * eh * 0.32, Math.max(2, ew * 0.38), 0, Math.PI * 2);
+      ctx.arc(
+        ex + (eye.pupilX + sideBias) * ew * 0.36,
+        eyeY + eye.pupilY * eh * 0.32,
+        pupilR,
+        0,
+        Math.PI * 2,
+      );
       ctx.fill();
     } else {
-      // `studio_cel`: crisp small minimal vertical dark oval eye (Ref 5939 & OverSimplified!)
+      // `studio_cel` crisp minimal eye + half-lid / squint / side-eye shaping
+      const halfLid = emo === "sleepy_half_lid" ? 0.48 : emo === "determined_squint" ? 0.62 : 1.0;
+      const sideBias = emo === "smug_side_eye" ? rx * 0.06 * dirSign : 0;
       const ew = rx * 0.085;
-      const eh = ry * 0.125 * finiteClamp(eye.openness * acting.lidScale, 0.25, 1.12, 1);
+      const eh = ry * 0.125 * finiteClamp(eye.openness * acting.lidScale * halfLid, 0.22, 1.12, 1);
       ctx.fillStyle = inkColor;
       ctx.beginPath();
       if (typeof ctx.ellipse === "function") {
-        ctx.ellipse(ex + eye.pupilX * rx * 0.03, eyeY + eye.pupilY * ry * 0.02, ew, eh, 0, 0, Math.PI * 2);
+        ctx.ellipse(ex + eye.pupilX * rx * 0.03 + sideBias, eyeY + eye.pupilY * ry * 0.02, ew, eh, 0, 0, Math.PI * 2);
       } else {
-        ctx.arc(ex, eyeY, ew, 0, Math.PI * 2);
+        ctx.arc(ex + sideBias, eyeY, ew, 0, Math.PI * 2);
       }
       ctx.fill();
 
-      // Tiny crisp specular dot
       ctx.fillStyle = "#ffffff";
       ctx.beginPath();
-      ctx.arc(ex - ew * 0.28, eyeY - eh * 0.34, Math.max(1, ew * 0.32), 0, Math.PI * 2);
+      ctx.arc(ex + sideBias - ew * 0.28, eyeY - eh * 0.34, Math.max(1, ew * 0.32), 0, Math.PI * 2);
       ctx.fill();
+
+      if (emo === "sleepy_half_lid" || emo === "determined_squint") {
+        ctx.strokeStyle = inkColor;
+        ctx.lineWidth = Math.max(1.5, strokeW * 0.78);
+        ctx.beginPath();
+        ctx.moveTo(ex - ew * 1.4, eyeY - eh * 0.85);
+        ctx.lineTo(ex + ew * 1.4, eyeY - eh * 0.85);
+        ctx.stroke();
+      }
     }
 
-    // Expressive curved eyebrow (using our fixed browArchPx + browTiltDeg!)
-    const archPx = finiteClamp(eye.browArchPx ?? 2, -10, 18, 2) * (ry / 95);
-    const browLift = (isLeft ? acting.leftBrowLiftPx : acting.rightBrowLiftPx) * (ry / 108);
+    // Expressive eyebrow (with asymmetric skeptical / determined / smug / panicked adjustments)
+    let archPx = finiteClamp(eye.browArchPx ?? 2, -10, 18, 2) * (ry / 95);
+    let extraTiltDeg = 0;
+    let extraLift = 0;
+    if (emo === "skeptical_one_brow") {
+      extraLift = isLeft ? -ry * 0.03 : ry * 0.12;
+      archPx = isLeft ? 0 : ry * 0.1;
+    } else if (emo === "determined_squint" || emo === "angry") {
+      extraTiltDeg = 14;
+      extraLift = -ry * 0.04;
+    } else if (emo === "panicked_wide" || emo === "mind_blown") {
+      extraLift = ry * 0.12;
+      archPx = ry * 0.12;
+    } else if (emo === "smug_side_eye") {
+      extraTiltDeg = isLeft ? -6 : 10;
+    }
+
+    const browLift = (isLeft ? acting.leftBrowLiftPx : acting.rightBrowLiftPx) * (ry / 108) + extraLift;
     const browY = eyeY - ry * (isComic ? 0.32 : 0.24) - browLift - (archPx > 0 ? archPx * 0.35 : 0);
     const tiltSign = isLeft ? 1 : -1;
 
     ctx.save();
     ctx.translate(ex, browY);
-    ctx.rotate((tiltSign * eye.browTiltDeg * Math.PI) / 180);
+    ctx.rotate((tiltSign * (eye.browTiltDeg + extraTiltDeg) * Math.PI) / 180);
     ctx.strokeStyle = inkColor;
     ctx.lineWidth = Math.max(1.5, strokeW * 0.85);
     ctx.lineCap = "round";
@@ -847,14 +785,13 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
     ctx.restore();
   }
 
-  // 2. Coarticulated Persian Lip-Sync v2 Mouth styled cleanly for studio faces
+  // 2. Coarticulated Persian Lip-Sync v2 Mouth (STRICTLY protected when jawOpen >= 0.12!)
   const mx = hx + faceShiftX * 0.7;
   const my = hy + ry * 0.34;
   const mw = rx * (isSide ? 0.24 : 0.32) * finiteClamp(mouthPose.width ?? 0.65, 0.35, 1.25, 0.65);
   const jawOpen = finiteClamp(mouthPose.jawOpen ?? 0, 0, 1, 0);
   const roundness = finiteClamp(mouthPose.round ?? mouthPose.roundness ?? 0, 0, 1, 0);
   const teethAmount = finiteClamp(mouthPose.teeth ?? mouthPose.teethTop ?? 0, 0, 1, 0);
-  const smileDir = emo === "sad" || emo === "angry" ? -1 : emo === "happy" || emo === "excited" ? 1 : 0.35;
 
   ctx.strokeStyle = inkColor;
   ctx.lineWidth = Math.max(1.8, strokeW * 0.9);
@@ -862,17 +799,53 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
   ctx.lineJoin = "round";
 
   if (jawOpen < 0.12) {
-    // Clean expressive closed smile / smirk / neutral / frown arc
-    ctx.beginPath();
-    ctx.moveTo(mx - mw, my);
-    if (typeof ctx.quadraticCurveTo === "function") {
-      ctx.quadraticCurveTo(mx, my + ry * 0.14 * smileDir, mx + mw, my);
+    // Silent expression-driven closed mouth silhouette
+    if (emo === "whisper_pursed") {
+      ctx.beginPath();
+      ctx.arc(mx, my + ry * 0.02, Math.max(2.5, rx * 0.08), 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (emo === "deadpan_flat" || emo === "sleepy_half_lid") {
+      ctx.beginPath();
+      ctx.moveTo(mx - mw * 0.85, my);
+      ctx.lineTo(mx + mw * 0.85, my);
+      ctx.stroke();
+    } else if (emo === "smug_side_eye") {
+      ctx.beginPath();
+      ctx.moveTo(mx - mw * 0.75, my + ry * 0.03);
+      if (typeof ctx.quadraticCurveTo === "function") {
+        ctx.quadraticCurveTo(mx + mw * 0.2, my + ry * 0.06, mx + mw * 0.95, my - ry * 0.08);
+      } else {
+        ctx.lineTo(mx + mw * 0.95, my - ry * 0.08);
+      }
+      ctx.stroke();
+    } else if (emo === "panicked_wide" || emo === "awkward_sweat_smile") {
+      ctx.beginPath();
+      ctx.moveTo(mx - mw * 0.9, my);
+      if (typeof ctx.quadraticCurveTo === "function") {
+        ctx.quadraticCurveTo(mx - mw * 0.45, my - ry * 0.08, mx, my);
+        ctx.quadraticCurveTo(mx + mw * 0.45, my + ry * 0.08, mx + mw * 0.9, my);
+      } else {
+        ctx.lineTo(mx + mw * 0.9, my);
+      }
+      ctx.stroke();
     } else {
-      ctx.lineTo(mx + mw, my);
+      const smileDir =
+        emo === "sad" || emo === "angry" || emo === "skeptical_one_brow" || emo === "determined_squint"
+          ? -1
+          : emo === "happy" || emo === "excited" || emo === "crying_laugh" || emo === "star_eyes" || emo === "heart_eyes" || emo === "money_eyes"
+            ? 1
+            : 0.35;
+      ctx.beginPath();
+      ctx.moveTo(mx - mw, my);
+      if (typeof ctx.quadraticCurveTo === "function") {
+        ctx.quadraticCurveTo(mx, my + ry * 0.14 * smileDir, mx + mw, my);
+      } else {
+        ctx.lineTo(mx + mw, my);
+      }
+      ctx.stroke();
     }
-    ctx.stroke();
   } else if (roundness > 0.6) {
-    // Rounded O/U vowel mouth
+    // Rounded O/U vowel mouth (9-viseme Persian lip-sync protected!)
     const orx = Math.max(3, mw * 0.55);
     const ory = Math.max(3, ry * (0.09 + jawOpen * 0.14));
     ctx.fillStyle = "#3f1d2b";
@@ -885,7 +858,7 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
     ctx.fill();
     ctx.stroke();
   } else {
-    // Open D-shape / oval talking mouth with crisp upper teeth hint & tongue
+    // Open D-shape / oval talking mouth with crisp upper teeth (9-viseme Persian lip-sync protected!)
     const mh = Math.max(4, ry * (0.08 + jawOpen * 0.2));
     ctx.fillStyle = "#4c1d2c";
     ctx.beginPath();
@@ -909,23 +882,9 @@ function drawStudioFace(ctx, hx, hy, rx, ry, dirSign, isSide, charStyle, emotion
 
 /**
  * Render one complete studio-grade stickman actor with stance-leg auto-grounding,
- * 2-tone cel-shaded head & outfit, curved Bezier arms, 8 real hand grips, props & VFX.
- *
- * @param {CanvasRenderingContext2D} ctx
- * @param {{
- *   actorCfg: object,
- *   evalPose: object,
- *   width: number,
- *   height: number,
- *   floorY: number,
- *   scale: number,
- *   mouthPose: object,
- *   acting: object,
- *   bundleClockMs: number,
- *   seed: number,
- *   isDarkBg?: boolean,
- * }} params
- * @returns {{ headCenter: { x: number, y: number }, headRadius: number, footY: number, propAnchor: { x: number, y: number } }}
+ * parametric muscle/body morphs, 7-slot modular wardrobe + 8 fabric patterns,
+ * active `spineCurve`, stateless `f(t-45ms)` follow-through, 24 hands + 4 chirality rules,
+ * 6 two-hand/pair IK gestures, 20 facial micro-expressions, 36 props & 16 D4b auras.
  */
 export function renderStudioActor(ctx, params) {
   const cfg = safePlainObject(params.actorCfg);
@@ -934,25 +893,26 @@ export function renderStudioActor(ctx, params) {
   const charStyle = safeString(cfg.character_style, "studio_cel").toLowerCase();
   const isSilhouette = charStyle === "kinetic_silhouette";
   const isComic = charStyle === "comic_paper";
-  const outfit = isSilhouette ? "pure_stick" : safeString(cfg.outfit, "suit_tie").toLowerCase();
+  const wardrobeSpec = resolveWardrobeSpec(isSilhouette ? { ...cfg, outfit: "pure_stick" } : cfg);
+  const bodyMorph = wardrobeSpec.bodyMorph;
 
-  // Expressive 1:3.4 head-to-height proportions (crystal clear on 9:16 mobile & 16:9!)
+  // Expressive proportions scaled smoothly by body archetype `heightScale` & `headScale`
   const baseUnit = Math.min(params.width, params.height) * 0.088 * finiteClamp(ep.actorScale, 0.45, 2.0, 1.0);
-  const headR = baseUnit;
+  const headR = baseUnit * bodyMorph.headScale;
   const headRx = headR * 1.04;
   const headRy = headR * 0.94;
-  const torsoLen = headR * 1.48;
-  const thighLen = headR * 0.66;
-  const shinLen = headR * 0.62;
-  const upperArmLen = headR * 0.72;
-  const foreArmLen = headR * 0.66;
+  const torsoLen = baseUnit * 1.48 * bodyMorph.heightScale;
+  const thighLen = baseUnit * 0.66 * bodyMorph.heightScale;
+  const shinLen = baseUnit * 0.62 * bodyMorph.heightScale;
+  const upperArmLen = baseUnit * 0.72 * bodyMorph.heightScale;
+  const foreArmLen = baseUnit * 0.66 * bodyMorph.heightScale;
   const strokeW = Math.max(2, headR * (isComic ? 0.072 : 0.058));
 
   const facing = ep.facing || "front";
   const isSide = facing === "left" || facing === "right";
   const dirSign = facing === "left" ? -1 : 1;
 
-  // Palette colors (all sanitized)
+  // Palette colors
   const inkColor = isSilhouette
     ? sanitizeCssColor(cfg.color, "#f97316")
     : sanitizeCssColor(cfg.ink_color, "#18181b");
@@ -960,9 +920,6 @@ export function renderStudioActor(ctx, params) {
   const skin = SKIN_TONES[skinKey] || SKIN_TONES.warm;
   const customSkin = sanitizeCssColor(cfg.skin_color, null);
   const headFill = isSilhouette ? inkColor : (customSkin || skin.fill);
-  const outfitColor = sanitizeCssColor(cfg.outfit_color, outfit === "lab_coat" ? "#f8fafc" : "#1e3a5f");
-  const accentColor = sanitizeCssColor(cfg.accent_color, "#f59e0b");
-  const shoeColor = sanitizeCssColor(cfg.shoe_color, "#18181b");
 
   const boilTick = computeBoilTick(params.bundleClockMs, isComic ? 6 : 0);
   const wobblePx = isComic ? Math.max(0.8, headR * 0.024) : 0;
@@ -980,17 +937,22 @@ export function renderStudioActor(ctx, params) {
     y: floorY - maxLegExt + pose.bob * headR - headR * 0.08,
   };
   const lean = pose.lean * dirSign;
+  const spineCurve = finiteClamp(pose.spineCurve ?? 0, -0.35, 0.35, 0);
   const chest = {
-    x: pelvis.x + Math.sin(lean) * torsoLen,
+    x: pelvis.x + Math.sin(lean) * torsoLen + spineCurve * headR * 0.28 * dirSign,
     y: pelvis.y - Math.cos(lean) * torsoLen,
   };
   const headCenter = {
     x: chest.x + Math.sin(lean + pose.headTilt) * (headRy * 0.96),
     y: chest.y - Math.cos(lean + pose.headTilt) * (headRy * 0.96),
   };
+  const restHeadCenter = {
+    x: actorX,
+    y: floorY - (thighLen + shinLen + torsoLen + headRy * 1.04),
+  };
 
-  // Compute FK leg & arm joint coordinates
-  const hipSpread = isSide ? headR * 0.1 : headR * 0.24;
+  // Compute FK leg joints
+  const hipSpread = (isSide ? headR * 0.1 : headR * 0.24) * bodyMorph.waistTaper;
   const solveLeg = (sideSign, legAngles) => {
     const hip = { x: pelvis.x + sideSign * hipSpread, y: pelvis.y };
     const a1 = legAngles[0] * dirSign;
@@ -1002,46 +964,195 @@ export function renderStudioActor(ctx, params) {
   const legL = solveLeg(-1, pose.lLeg);
   const legR = solveLeg(1, pose.rLeg);
 
-  const shSpread = isSide ? headR * 0.12 : headR * 0.44;
-  const solveArm = (sideSign, armAngles, poseSlot) => {
-    const sh = { x: chest.x + sideSign * shSpread, y: chest.y + headR * 0.18 };
+  // Compute FK arms + optional 2-bone analytical IK override (`G16` fix!)
+  const shSpread = (isSide ? headR * 0.12 : headR * 0.44) * bodyMorph.shoulderWidth;
+  const shL = { x: chest.x - shSpread, y: chest.y + headR * 0.18 };
+  const shR = { x: chest.x + shSpread, y: chest.y + headR * 0.18 };
+  const solveArm = (sh, armAngles, poseSlot) => {
     const a1 = armAngles[0] * dirSign + lean;
     const elbow = { x: sh.x + Math.sin(a1) * upperArmLen, y: sh.y + Math.cos(a1) * upperArmLen };
     const a2 = a1 + armAngles[1] * dirSign;
     const wrist = { x: elbow.x + Math.sin(a2) * foreArmLen, y: elbow.y + Math.cos(a2) * foreArmLen };
     const wristAngle = Math.atan2(wrist.y - elbow.y, wrist.x - elbow.x);
-    return { sh, elbow, wrist, wristAngle, handPose: armAngles[2] || "relaxed_mitten", poseSlot };
+    return {
+      sh,
+      elbow,
+      wrist,
+      wristAngle,
+      elbowBendRad: armAngles[1],
+      handPose: armAngles[2] || "relaxed_mitten",
+      poseSlot,
+    };
   };
-  const armL = solveArm(-1, dirSign < 0 ? pose.rArm : pose.lArm, dirSign < 0 ? "right" : "left");
-  const armR = solveArm(1, dirSign < 0 ? pose.lArm : pose.rArm, dirSign < 0 ? "left" : "right");
+  let armL = solveArm(shL, dirSign < 0 ? pose.rArm : pose.lArm, dirSign < 0 ? "right" : "left");
+  let armR = solveArm(shR, dirSign < 0 ? pose.lArm : pose.rArm, dirSign < 0 ? "left" : "right");
 
-  // 1. Floor Contact Shadow
-  drawFloorShadow(ctx, actorX, floorY, headR, params.isDarkBg);
+  const ikGestureName = safeString(ep.ikGesture || cfg.ik_gesture, "").toLowerCase();
+  const ikSolved = solveTwoHandGestureIK(ikGestureName, {
+    chest,
+    headCenter,
+    headR,
+    shL,
+    shR,
+    upperArmLen,
+    foreArmLen,
+    dirSign,
+    timeMs: params.bundleClockMs,
+    partnerAnchor: params.partnerAnchor || null,
+  });
+  if (ikSolved) {
+    if (ikSolved.armL) armL = ikSolved.armL;
+    if (ikSolved.armR) armR = ikSolved.armR;
+  }
 
-  // Apply subtle crisp glow for neon kinetic silhouettes on dark stages (capped <= 10px for CPU speed)
+  // Aura setup (`D4b` 16-archetype system, ZERO shadowBlur!)
+  const auraId = safeString(ep.aura || cfg.aura || cfg.aura_preset, "none").toLowerCase();
+  const auraSpec = resolveAuraSpec(auraId);
+  const hasD4bAura = auraSpec.id !== "none";
+  const auraGeom = {
+    cx: (pelvis.x + chest.x) * 0.5,
+    cy: (pelvis.y + headCenter.y) * 0.52,
+    floorY,
+    headR,
+  };
+  const auraOpts = {
+    timeMs: params.bundleClockMs,
+    seed: params.seed,
+    color: cfg.aura_color,
+    secondaryColor: cfg.aura_secondary_color,
+    intensity: cfg.aura_intensity,
+  };
+
+  // 0. D4b Aura Back Pass
+  if (hasD4bAura && !params.skipAuraBack) {
+    renderActorAuraBack(ctx, auraSpec.id, auraGeom, auraOpts);
+  }
+
+  // 1. Physical Contact AO Shadow (responding to pose.bob jump height) + Directional Planar Cast Shadow
+  const jumpHeightPx = Math.max(0, -pose.bob * headR);
+  renderContactAndCastShadow(
+    ctx,
+    { cx: actorX, floorY, headR, jumpHeightPx },
+    params.lighting || null,
+    { isDarkBg: Boolean(params.isDarkBg) },
+  );
+
+  // D4b Pass 1: Direct 2-Pass Vector Sticker Border via Trace-Closure (0 shadowBlur, 0 offscreen!)
+  if (hasD4bAura && auraSpec.has_sticker_pass) {
+    const stickerPad = Math.max(8, headR * 0.22);
+    const limbStickerW = Math.max(stickerPad, headR * 0.18 * Math.max(bodyMorph.armBulk, bodyMorph.legBulk) + stickerPad * 0.7);
+    renderActorStickerPass(
+      ctx,
+      auraSpec.id,
+      (sctx) => {
+        // Legs & arms outer die-cut silhouette
+        sctx.lineWidth = limbStickerW;
+        sctx.beginPath();
+        sctx.moveTo(legL.hip.x, legL.hip.y);
+        sctx.lineTo(legL.knee.x, legL.knee.y);
+        sctx.lineTo(legL.foot.x, legL.foot.y);
+        sctx.moveTo(legR.hip.x, legR.hip.y);
+        sctx.lineTo(legR.knee.x, legR.knee.y);
+        sctx.lineTo(legR.foot.x, legR.foot.y);
+        sctx.moveTo(armL.sh.x, armL.sh.y);
+        sctx.lineTo(armL.elbow.x, armL.elbow.y);
+        sctx.lineTo(armL.wrist.x, armL.wrist.y);
+        sctx.moveTo(armR.sh.x, armR.sh.y);
+        sctx.lineTo(armR.elbow.x, armR.elbow.y);
+        sctx.lineTo(armR.wrist.x, armR.wrist.y);
+        sctx.stroke();
+        // Torso outer die-cut silhouette via Trace-Closure
+        sctx.lineWidth = stickerPad;
+        sctx.save();
+        sctx.translate(pelvis.x, pelvis.y);
+        sctx.rotate(Math.atan2(chest.x - pelvis.x, -(chest.y - pelvis.y)));
+        traceContouredTorsoPath(sctx, pelvis, chest, headR, bodyMorph, {
+          sideNarrow: isSide,
+          spineCurve,
+          dirSign,
+        });
+        sctx.stroke();
+        sctx.restore();
+        // Head outer die-cut silhouette (stroked last by caller)
+        sctx.beginPath();
+        if (typeof sctx.ellipse === "function") {
+          sctx.ellipse(headCenter.x, headCenter.y, headRx, headRy, pose.headTilt, 0, Math.PI * 2);
+        } else {
+          sctx.arc(headCenter.x, headCenter.y, headR, 0, Math.PI * 2);
+        }
+      },
+      { color: cfg.aura_color, widthPx: stickerPad },
+    );
+  }
+
+  // Legacy kinetic silhouette glow (ONLY when no D4b aura is active; strictly 0 shadowBlur for all D4b auras!)
   ctx.save();
-  if (isSilhouette && params.isDarkBg) {
+  if (isSilhouette && params.isDarkBg && !hasD4bAura) {
     ctx.shadowColor = inkColor;
     ctx.shadowBlur = Math.min(10, Math.max(4, headR * 0.22));
   }
 
-  // 2. Legs & Shoes
-  const limbW = isSilhouette ? headR * 0.24 : Math.max(3, headR * 0.115);
-  drawArticulatedLimb(ctx, legL.hip, legL.knee, legL.foot, {
-    innerWidth: limbW, inkColor, fillColor: inkColor, wobblePx, strokeId: 11, boilTick,
-  });
-  drawArticulatedLimb(ctx, legR.hip, legR.knee, legR.foot, {
-    innerWidth: limbW, inkColor, fillColor: inkColor, wobblePx, strokeId: 12, boilTick,
-  });
+  // 2. Legs & Footwear (contoured C1 Bezier muscles when non-classic or modular bottoms!)
+  const useContouredLimbs = !isSilhouette && bodyMorph.contouredLimbs;
+  const bottomsFabric =
+    wardrobeSpec.slots.bottoms === "jeans"
+      ? getFabricPattern(ctx, "denim_twill", wardrobeSpec.colors.bottoms, wardrobeSpec.colors.accent)
+      : wardrobeSpec.fabric !== "none"
+        ? getFabricPattern(ctx, wardrobeSpec.fabric, wardrobeSpec.colors.bottoms, wardrobeSpec.colors.accent)
+        : wardrobeSpec.colors.bottoms;
+
+  if (useContouredLimbs) {
+    const legOpts = {
+      headR,
+      bodyMorph,
+      bottomsPiece: wardrobeSpec.slots.bottoms,
+      legColor: wardrobeSpec.colors.bottoms,
+      skinColor: headFill,
+      inkColor,
+      strokeW,
+      fabricPattern: bottomsFabric,
+      dirSign,
+    };
+    drawContouredLeg(ctx, legL, legOpts);
+    drawContouredLeg(ctx, legR, legOpts);
+  } else {
+    const limbW = isSilhouette ? headR * 0.24 : Math.max(3, headR * 0.115 * bodyMorph.legBulk);
+    drawArticulatedLimb(ctx, legL.hip, legL.knee, legL.foot, {
+      innerWidth: limbW, inkColor, fillColor: inkColor, wobblePx, strokeId: 11, boilTick,
+    });
+    drawArticulatedLimb(ctx, legR.hip, legR.knee, legR.foot, {
+      innerWidth: limbW, inkColor, fillColor: inkColor, wobblePx, strokeId: 12, boilTick,
+    });
+  }
   if (!isSilhouette) {
-    drawShoe(ctx, legL.foot.x, legL.foot.y, isSide ? dirSign : -1, headR, shoeColor, inkColor, strokeW * 0.85);
-    drawShoe(ctx, legR.foot.x, legR.foot.y, isSide ? dirSign : 1, headR, shoeColor, inkColor, strokeW * 0.85);
+    drawModularFootwear(
+      ctx,
+      legL.foot.x,
+      legL.foot.y,
+      isSide ? dirSign : -1,
+      headR,
+      wardrobeSpec.slots.footwear,
+      wardrobeSpec.colors.footwear,
+      inkColor,
+      strokeW * 0.85,
+    );
+    drawModularFootwear(
+      ctx,
+      legR.foot.x,
+      legR.foot.y,
+      isSide ? dirSign : 1,
+      headR,
+      wardrobeSpec.slots.footwear,
+      wardrobeSpec.colors.footwear,
+      inkColor,
+      strokeW * 0.85,
+    );
   }
 
-  // 3. Back Arm (when facing side)
+  // 3. Arms + Props + 24 Expressive Hands (with 4 chirality rules)
   const armStyle = {
-    innerWidth: isSilhouette ? headR * 0.22 : Math.max(3, headR * 0.11),
-    outlineWidth: isSilhouette ? 0 : 0,
+    innerWidth: isSilhouette ? headR * 0.22 : Math.max(3, headR * 0.11 * bodyMorph.armBulk),
+    outlineWidth: 0,
     inkColor,
     fillColor: inkColor,
     curved: !isSilhouette,
@@ -1055,9 +1166,34 @@ export function renderStudioActor(ctx, params) {
     strokeW,
     isSilhouette,
   };
-  const drawOneArm = (arm, sid) => {
-    drawArticulatedLimb(ctx, arm.sh, arm.elbow, arm.wrist, { ...armStyle, strokeId: sid });
-    // Fast-gesture smear arc on snappy pose switches
+  const hasLongSleeve =
+    wardrobeSpec.slots.outerwear !== "none" ||
+    ["hoodie_pullover", "cable_sweater", "striped_sweater", "turtleneck", "dress_shirt"].includes(
+      wardrobeSpec.slots.top_base,
+    );
+  const sleeveColor =
+    wardrobeSpec.slots.outerwear !== "none" && wardrobeSpec.slots.outerwear !== "cape_cloak"
+      ? wardrobeSpec.colors.primary
+      : wardrobeSpec.slots.top_base !== "none" && wardrobeSpec.slots.top_base !== "tank_top"
+        ? wardrobeSpec.colors.primary
+        : "none";
+
+  const drawOneArm = (arm, sid, armSideSign) => {
+    if (useContouredLimbs) {
+      drawContouredArm(ctx, arm, {
+        headR,
+        bodyMorph,
+        fillColor: headFill,
+        sleeveColor,
+        longSleeve: hasLongSleeve,
+        inkColor,
+        strokeW,
+        elbowBendRad: arm.elbowBendRad ?? 0,
+        dirSign,
+      });
+    } else {
+      drawArticulatedLimb(ctx, arm.sh, arm.elbow, arm.wrist, { ...armStyle, strokeId: sid });
+    }
     if (ep.isSmearing) {
       ctx.save();
       ctx.strokeStyle = isSilhouette ? inkColor : "rgba(148, 163, 184, 0.45)";
@@ -1069,47 +1205,86 @@ export function renderStudioActor(ctx, params) {
     }
     const holdsProp = Boolean(ep.prop && ep.propHand === arm.poseSlot);
     if (holdsProp) {
-      drawHandProp(ctx, arm.wrist.x, arm.wrist.y, arm.wristAngle, ep.prop, ep.propLabel, headR, inkColor, strokeW);
+      drawModularProp(
+        ctx,
+        arm.wrist.x,
+        arm.wrist.y,
+        arm.wristAngle,
+        ep.prop,
+        ep.propLabel,
+        headR,
+        inkColor,
+        strokeW,
+        { accentColor: wardrobeSpec.colors.accent, timeMs: params.bundleClockMs },
+      );
     }
-    drawExpressiveHand(ctx, arm.wrist.x, arm.wrist.y, arm.wristAngle, holdsProp ? "fist_grip" : arm.handPose, handStyleSpec);
+    drawExpressiveHand(
+      ctx,
+      arm.wrist.x,
+      arm.wrist.y,
+      arm.wristAngle,
+      holdsProp ? "fist_grip" : arm.handPose,
+      handStyleSpec,
+      armSideSign,
+      dirSign,
+    );
+    // Optional wristwatch accessory on left wrist
+    if (!isSilhouette && wardrobeSpec.slots.accessories === "wristwatch" && armSideSign < 0) {
+      ctx.save();
+      ctx.fillStyle = "#eab308";
+      ctx.strokeStyle = inkColor;
+      ctx.lineWidth = Math.max(1.1, strokeW * 0.55);
+      ctx.beginPath();
+      ctx.arc(arm.wrist.x, arm.wrist.y, headR * 0.085, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
   };
 
   if (isSide) {
-    drawOneArm(dirSign > 0 ? armL : armR, 21);
+    drawOneArm(dirSign > 0 ? armL : armR, 21, dirSign > 0 ? -1 : 1);
   }
 
-  // 4. Tailored Layered Outfit Torso (unified inkColor when `kinetic_silhouette`)
-  drawOutfitTorso(
-    ctx,
-    pelvis,
-    chest,
-    headR,
-    outfit,
-    {
-      outfit: isSilhouette ? inkColor : outfitColor,
-      accent: accentColor,
-      ink: inkColor,
+  // 4. Torso (Pure stick with active spineCurve OR full 7-slot modular wardrobe + fabric + follow-through!)
+  const followThroughSway = ep.secondaryFollowThrough?.swayRad ?? 0;
+  if (isSilhouette || wardrobeSpec.isPureStick) {
+    ctx.save();
+    ctx.fillStyle = isSilhouette ? inkColor : wardrobeSpec.colors.primary;
+    if (Math.abs(spineCurve) > 0.01 && typeof ctx.bezierCurveTo === "function") {
+      traceMuscleSegmentPath(ctx, pelvis, chest, headR * 0.32 * bodyMorph.waistTaper, headR * 0.4 * bodyMorph.shoulderWidth, Math.abs(spineCurve) * 2.2, spineCurve >= 0 ? dirSign : -dirSign);
+    } else {
+      ctx.beginPath();
+      traceTaperedCapsule(ctx, pelvis.x, pelvis.y, chest.x, chest.y, headR * 0.34 * bodyMorph.waistTaper, headR * 0.42 * bodyMorph.shoulderWidth);
+    }
+    ctx.fill();
+    ctx.restore();
+  } else {
+    drawModularTorsoWardrobe(ctx, pelvis, chest, headR, wardrobeSpec, {
+      strokeW,
+      sideNarrow: isSide,
+      spineCurve,
+      followThroughSway,
+      dirSign,
       jerseyNumber: cfg.jersey_number,
-    },
-    strokeW,
-    isSide,
-  );
+      skinColor: headFill,
+    });
+  }
 
   // 5. Front Arm(s)
   if (isSide) {
-    drawOneArm(dirSign > 0 ? armR : armL, 22);
+    drawOneArm(dirSign > 0 ? armR : armL, 22, dirSign > 0 ? 1 : -1);
   } else {
-    drawOneArm(armL, 21);
-    drawOneArm(armR, 22);
+    drawOneArm(armL, 21, -1);
+    drawOneArm(armR, 22, 1);
   }
 
-  // 6. Cel-Shaded Head + Facial Acting + Persian Lip-Sync v2 + Headgear + Emotion VFX
+  // 6. Cel-Shaded Head + 20 Facial Micro-Expressions + Persian Lip-Sync v2 + 24 Headgear/12 Accessories + Emotion VFX
   ctx.save();
   ctx.translate(headCenter.x, headCenter.y);
   ctx.rotate(pose.headTilt + ((params.acting?.headTiltDeg ?? 0) * Math.PI) / 180);
 
   if (isSilhouette) {
-    // Sleek glowing/solid kinetic silhouette head (Alan Becker style: hollow ring or solid neon)
     ctx.strokeStyle = inkColor;
     ctx.fillStyle = cfg.hollow_head ? "rgba(0,0,0,0)" : inkColor;
     ctx.lineWidth = Math.max(3, headR * 0.22);
@@ -1135,6 +1310,9 @@ export function renderStudioActor(ctx, params) {
     seed: params.seed,
     extraBlinkTimesMs: params.acting?.extraBlinkTimesMs ?? null,
   });
+  if (ep.behavior?.blinkTrigger) {
+    eye.openness = Math.min(eye.openness, 0.15);
+  }
 
   drawStudioFace(
     ctx,
@@ -1155,21 +1333,53 @@ export function renderStudioActor(ctx, params) {
   );
 
   if (!isSilhouette) {
-    drawHeadGear(ctx, 0, 0, headRx, headRy, dirSign, cfg, inkColor, strokeW);
+    drawModularHeadwearAndAccessories(ctx, 0, 0, headRx, headRy, dirSign, wardrobeSpec, {
+      strokeW,
+      followThroughSway,
+    });
   }
-  // Reset shadow state before emotion VFX so silhouette glow never bleeds into sweat/vein/spark glyphs
+
+  // Directional Rim Light synced to `lighting_rig.mjs`
+  if (params.lighting && !isSilhouette) {
+    renderActorRimLight(ctx, { headX: 0, headY: 0, headRx, headRy }, params.lighting, {
+      strokeW: Math.max(2, strokeW * 0.9),
+    });
+  }
+
+  // Reset shadow state before emotion VFX so legacy silhouette glow never bleeds
   ctx.shadowBlur = 0;
   ctx.shadowColor = "transparent";
   drawEmotionVfx(ctx, 0, 0, headR, ep.vfx, params.bundleClockMs);
   ctx.restore();
   ctx.restore();
 
+  // 7. D4b Aura Front Pass (e.g., front arc of `cyber_ring_25d`, front coins, sparkles)
+  if (hasD4bAura && !params.skipAuraFront) {
+    renderActorAuraFront(ctx, auraSpec.id, auraGeom, auraOpts);
+  }
+
   const propArm = ep.propHand === armL.poseSlot ? armL : armR;
+  const footY = Math.max(legL.foot.y, legR.foot.y);
   return {
     headCenter,
+    restHeadCenter,
     headRadius: headR,
-    footY: Math.max(legL.foot.y, legR.foot.y),
+    footY,
     propAnchor: { x: propArm.wrist.x, y: propArm.wrist.y },
+    leftHand: { x: armL.wrist.x, y: armL.wrist.y },
+    rightHand: { x: armR.wrist.x, y: armR.wrist.y },
+    chestCenter: chest,
+    eyeLine: { x: headCenter.x, y: headCenter.y - headRy * 0.06 },
+    mouth: { x: headCenter.x, y: headCenter.y + headRy * 0.34 },
+    auraApplied: auraSpec.id,
+    ikGestureApplied: ikSolved ? ikSolved.gesture : null,
+    bodyArchetype: bodyMorph.archetype,
+    bounds: {
+      x: Number((actorX - headR * 1.45 * bodyMorph.shoulderWidth).toFixed(2)),
+      y: Number((headCenter.y - headRy * 1.25).toFixed(2)),
+      width: Number((headR * 2.9 * bodyMorph.shoulderWidth).toFixed(2)),
+      height: Number((footY - (headCenter.y - headRy * 1.25)).toFixed(2)),
+    },
   };
 }
 

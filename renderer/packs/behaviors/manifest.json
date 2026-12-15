@@ -1,0 +1,146 @@
+{
+  "schema_version": "1.0",
+  "pack_kind": "behaviors",
+  "source_module": "renderer/engine/behavior_fsm.mjs",
+  "source_sha256": "1b3138ef0e2e10c771d90cb738a8ec56a9b27d5846d575c237f1ca944aab8efe",
+  "policy": {
+    "uses_shadow_blur": false,
+    "stateless_seek_parity": true,
+    "zero_math_random": true,
+    "prng": "splitmix32"
+  },
+  "behaviors": [
+    {
+      "id": "confident_ceo",
+      "breath_hz": 0.28,
+      "blink_period_ms": 4200,
+      "listener_reaction_delay_ms": 160,
+      "pose_overshoot": 0.12,
+      "default_expression": "smug_side_eye",
+      "cpu_cost_ms": 0.011,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "nervous_rookie",
+      "breath_hz": 0.56,
+      "blink_period_ms": 2250,
+      "listener_reaction_delay_ms": 140,
+      "pose_overshoot": 0.06,
+      "default_expression": "awkward_sweat_smile",
+      "cpu_cost_ms": 0.012,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "skeptical_critic",
+      "breath_hz": 0.3,
+      "blink_period_ms": 4700,
+      "listener_reaction_delay_ms": 210,
+      "pose_overshoot": 0.04,
+      "default_expression": "skeptical_one_brow",
+      "cpu_cost_ms": 0.011,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "hyped_youtuber",
+      "breath_hz": 0.52,
+      "blink_period_ms": 2900,
+      "listener_reaction_delay_ms": 120,
+      "pose_overshoot": 0.24,
+      "default_expression": "excited",
+      "cpu_cost_ms": 0.012,
+      "cognitive_weight": 0.2,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "calm_professor",
+      "breath_hz": 0.24,
+      "blink_period_ms": 4900,
+      "listener_reaction_delay_ms": 190,
+      "pose_overshoot": 0.05,
+      "default_expression": "neutral",
+      "cpu_cost_ms": 0.011,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "panicked_trader",
+      "breath_hz": 0.65,
+      "blink_period_ms": 2050,
+      "listener_reaction_delay_ms": 115,
+      "pose_overshoot": 0.26,
+      "default_expression": "panicked_wide",
+      "cpu_cost_ms": 0.012,
+      "cognitive_weight": 0.2,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "sneaky_villain",
+      "breath_hz": 0.26,
+      "blink_period_ms": 5400,
+      "listener_reaction_delay_ms": 220,
+      "pose_overshoot": 0.08,
+      "default_expression": "smug_side_eye",
+      "cpu_cost_ms": 0.011,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "exhausted_worker",
+      "breath_hz": 0.22,
+      "blink_period_ms": 3100,
+      "listener_reaction_delay_ms": 230,
+      "pose_overshoot": 0,
+      "default_expression": "sleepy_half_lid",
+      "cpu_cost_ms": 0.011,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "attentive_listener",
+      "breath_hz": 0.32,
+      "blink_period_ms": 3700,
+      "listener_reaction_delay_ms": 160,
+      "pose_overshoot": 0.07,
+      "default_expression": "neutral",
+      "cpu_cost_ms": 0.011,
+      "cognitive_weight": 0.1,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "investigative_anchor",
+      "breath_hz": 0.31,
+      "blink_period_ms": 4100,
+      "listener_reaction_delay_ms": 165,
+      "pose_overshoot": 0.1,
+      "default_expression": "determined_squint",
+      "cpu_cost_ms": 0.011,
+      "cognitive_weight": 0.12,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "comedic_storyteller",
+      "breath_hz": 0.45,
+      "blink_period_ms": 3200,
+      "listener_reaction_delay_ms": 135,
+      "pose_overshoot": 0.22,
+      "default_expression": "happy",
+      "cpu_cost_ms": 0.012,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "tech_architect",
+      "breath_hz": 0.33,
+      "blink_period_ms": 3900,
+      "listener_reaction_delay_ms": 160,
+      "pose_overshoot": 0.09,
+      "default_expression": "determined_squint",
+      "cpu_cost_ms": 0.011,
+      "cognitive_weight": 0.12,
+      "uses_shadow_blur": false
+    }
+  ]
+}
