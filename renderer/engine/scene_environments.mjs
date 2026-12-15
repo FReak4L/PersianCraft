@@ -1093,7 +1093,26 @@ function drawWorldCallouts(ctx, w, h, scale, envCfg, localTimeMs) {
  */
 export function renderEnvironmentBackground(ctx, opts) {
   const envType = safeString(opts?.envType, "clean_paper_grid").toLowerCase();
-  const envCfg = safePlainObject(opts?.envCfg);
+  const hasPreEvaluatedLighting = Boolean(
+    opts?.lightingState && typeof opts.lightingState === "object",
+  );
+  const rawEnvCfg = opts?.envCfg;
+  let envCfgSource = rawEnvCfg;
+  let rawLightingCfg = null;
+  if (rawEnvCfg && typeof rawEnvCfg === "object" && !Array.isArray(rawEnvCfg)) {
+    const shallow = Object.create(null);
+    for (const key of Object.keys(rawEnvCfg)) {
+      if (key === "lighting") {
+        if (!hasPreEvaluatedLighting) {
+          rawLightingCfg = rawEnvCfg.lighting;
+        }
+        continue;
+      }
+      shallow[key] = rawEnvCfg[key];
+    }
+    envCfgSource = shallow;
+  }
+  const envCfg = safePlainObject(envCfgSource);
   const w = opts.width;
   const h = opts.height;
   const floorY = opts.floorY;
@@ -1163,9 +1182,11 @@ export function renderEnvironmentBackground(ctx, opts) {
     }
   }
 
-  let lightingState = null;
-  if (envCfg.lighting) {
-    lightingState = evaluateLightingRig(envCfg.lighting, opts.localTimeMs, opts.durationMs);
+  let lightingState = hasPreEvaluatedLighting ? opts.lightingState : null;
+  if (!lightingState && rawLightingCfg) {
+    lightingState = evaluateLightingRig(rawLightingCfg, opts.localTimeMs, opts.durationMs);
+  }
+  if (lightingState) {
     applyAtmosphericHaze(ctx, w, h, lightingState, DEPTH_PLANES.BACKGROUND);
   }
 

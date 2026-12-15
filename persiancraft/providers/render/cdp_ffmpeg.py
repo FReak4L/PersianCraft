@@ -109,6 +109,37 @@ def validate_render_tier(render_tier: str | None) -> str | None:
             f"Invalid render_tier {render_tier!r}; allowed: {sorted(RENDER_TIERS)}"
         )
     return key
+
+
+def _round_tier_even(value: float) -> int:
+    """Match JS `Math.max(64, Math.round(value / 2) * 2)` across non-negative IEEE-754 floats."""
+    if not math.isfinite(value) or value <= 0.0:
+        return 64
+    half = value / 2.0
+    frac, whole = math.modf(half)
+    rounded = int(whole) + (1 if frac >= 0.5 else 0)
+    return max(64, rounded * 2)
+
+
+def resolve_render_tier_canvas(
+    width: int,
+    height: int,
+    fps: int,
+    render_tier: str | None,
+) -> tuple[int, int, int]:
+    """Resolve effective `(output_width, output_height, effective_fps)` matching `cdp_pipe.mjs`."""
+    validated_tier = validate_render_tier(render_tier)
+    src_w = int(width)
+    src_h = int(height)
+    src_fps = int(fps)
+    if validated_tier is None:
+        return (src_w, src_h, src_fps)
+    tier_cfg = RENDER_TIERS[validated_tier]
+    sf = float(tier_cfg["scale_factor"])
+    out_w = _round_tier_even(src_w * sf)
+    out_h = _round_tier_even(src_h * sf)
+    out_fps = min(src_fps, int(tier_cfg["fps"]))
+    return (out_w, out_h, out_fps)
 _DEFAULT_PREVIEW_TIMEOUT_SECONDS = 120.0
 _GRACEFUL_TERMINATE_WAIT_SECONDS = 3.0
 _FFMPEG_GRACEFUL_TERMINATE_SECONDS = 0.8
@@ -3453,15 +3484,10 @@ class Chrome158CdpFfmpegBackend:
             resolved_output.parent / "render_bundle.json",
         ) as (reported_bundle, exec_bundle):
             width, height, fps = _resolve_bundle_canvas(bundle_payload)
+            width, height, fps = resolve_render_tier_canvas(width, height, fps, validated_tier)
             effective_preset = preset
-            if validated_tier is not None:
-                tier_cfg = RENDER_TIERS[validated_tier]
-                sf = float(tier_cfg["scale_factor"])
-                width = max(2, int(round(width * sf)) & ~1)
-                height = max(2, int(round(height * sf)) & ~1)
-                fps = int(tier_cfg["fps"])
-                if effective_preset is None:
-                    effective_preset = str(tier_cfg["preset"])
+            if validated_tier is not None and effective_preset is None:
+                effective_preset = str(RENDER_TIERS[validated_tier]["preset"])
             beats = bundle_payload.get("beats") or []
             if not isinstance(beats, list):
                 raise VideoPlateRenderError(
