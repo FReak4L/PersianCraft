@@ -263,6 +263,8 @@ _SCENE_MEDIA_PROP_KEYS: tuple[str, ...] = (
 )
 _ENV_PLATE_PROP_KEYS: tuple[str, ...] = ("bg_plate", "mid_plate", "fg_plate")
 _ENV_CONTAINER_KEYS: tuple[str, ...] = ("environment_props", "env_props")
+_PHOTO_MEDIA_PROP_KEYS: tuple[str, ...] = ("image_url", "url", "plate")
+_MAX_PHOTO_MEDIA_ITEMS = 12
 _HUD_ANCHOR_PROP_KEY = "hud_anchors_json"
 _REAL_PHOTO_FALLBACK_EXTS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".avif"}
@@ -389,6 +391,17 @@ def _iter_nested_scene_media_refs(scene_props: dict[str, Any]) -> list[tuple[str
         for idx, panel in enumerate(raw_panels[:12]):
             if isinstance(panel, dict) and "image_url" in panel:
                 refs.append((f"panels[{idx}].image_url", panel.get("image_url")))
+    raw_photo_media = scene_props.get("photo_media")
+    if isinstance(raw_photo_media, list):
+        for idx, item in enumerate(raw_photo_media[:_MAX_PHOTO_MEDIA_ITEMS]):
+            if isinstance(item, dict):
+                for media_key in _PHOTO_MEDIA_PROP_KEYS:
+                    if media_key in item:
+                        refs.append((f"photo_media[{idx}].{media_key}", item.get(media_key)))
+    elif isinstance(raw_photo_media, dict):
+        for media_key in _PHOTO_MEDIA_PROP_KEYS:
+            if media_key in raw_photo_media:
+                refs.append((f"photo_media.{media_key}", raw_photo_media.get(media_key)))
     return refs
 
 
@@ -450,6 +463,35 @@ def _sanitize_beat_scene_props(
             else:
                 sanitized_panels.append(panel)
         cleaned["panels"] = sanitized_panels
+    raw_photo_media = cleaned.get("photo_media")
+    if isinstance(raw_photo_media, list):
+        sanitized_photo_media: list[Any] = []
+        for item in raw_photo_media[:_MAX_PHOTO_MEDIA_ITEMS]:
+            if isinstance(item, dict):
+                pm_copy = dict(item)
+                for media_key in _PHOTO_MEDIA_PROP_KEYS:
+                    if media_key not in pm_copy:
+                        continue
+                    norm_ref = _normalize_scene_asset_key(pm_copy.get(media_key))
+                    if norm_ref is not None and norm_ref in allowed_lookup:
+                        pm_copy[media_key] = f"/assets/{allowed_lookup[norm_ref]}"
+                    else:
+                        pm_copy.pop(media_key, None)
+                sanitized_photo_media.append(pm_copy)
+            else:
+                sanitized_photo_media.append(item)
+        cleaned["photo_media"] = sanitized_photo_media
+    elif isinstance(raw_photo_media, dict):
+        pm_copy = dict(raw_photo_media)
+        for media_key in _PHOTO_MEDIA_PROP_KEYS:
+            if media_key not in pm_copy:
+                continue
+            norm_ref = _normalize_scene_asset_key(pm_copy.get(media_key))
+            if norm_ref is not None and norm_ref in allowed_lookup:
+                pm_copy[media_key] = f"/assets/{allowed_lookup[norm_ref]}"
+            else:
+                pm_copy.pop(media_key, None)
+        cleaned["photo_media"] = pm_copy
     if _HUD_ANCHOR_PROP_KEY in cleaned:
         raw_anchor = cleaned[_HUD_ANCHOR_PROP_KEY]
         norm_anchor = (
@@ -2124,6 +2166,7 @@ def _build_hybrid_segment_sub_bundle(
     suppress_layer_ids: frozenset[str] | None = None,
     target_frames: int | None = None,
     clear_timeline_words: bool = False,
+    effective_fps: int | None = None,
 ) -> dict[str, Any]:
     """Slice and time-shift a render_bundle into a self-contained silent segment sub-bundle."""
     run_start = int(run["start_ms"])
@@ -2132,7 +2175,14 @@ def _build_hybrid_segment_sub_bundle(
     extra_tail_ms = max(0, int(overlap_tail_ms))
     src_graph = render_bundle.get("composition_graph") or {}
     src_canvas = dict(render_bundle.get("canvas") or {})
-    fps = int(src_canvas.get("fps") or src_graph.get("fps") or 30)
+    src_fps = int(src_canvas.get("fps") or src_graph.get("fps") or 30)
+    fps = (
+        max(1, int(effective_fps))
+        if isinstance(effective_fps, int)
+        and not isinstance(effective_fps, bool)
+        and effective_fps > 0
+        else src_fps
+    )
 
     has_fixed_frames = (
         isinstance(target_frames, int)
@@ -3428,13 +3478,20 @@ class ModularPipelineRunner:
 
     @asynccontextmanager
     async def _maybe_heavy_lock(
-        self, *, dry_run: bool, operation: str = "render_prepare"
+        self,
+        *,
+        dry_run: bool,
+        operation: str = "render_prepare",
+        enforce_t3_circuit_breaker: bool = False,
     ) -> AsyncGenerator[None]:
         if dry_run:
             yield
             return
         try:
-            async with self.container.governor.acquire_heavy_lock(operation):
+            async with self.container.governor.acquire_heavy_lock(
+                operation,
+                enforce_t3_circuit_breaker=enforce_t3_circuit_breaker,
+            ):
                 yield
         except InsufficientResourcesError as exc:
             raise PipelineExecutionError(
@@ -7388,16 +7445,13 @@ class ModularPipelineRunner:
         )
 
         canvas = render_bundle.get("canvas") or render_bundle.get("composition_graph") or {}
-        width = int(canvas.get("width") or 1080)
-        height = int(canvas.get("height") or 1920)
-        fps = int(canvas.get("fps") or 30)
+        src_width = int(canvas.get("width") or 1080)
+        src_height = int(canvas.get("height") or 1920)
+        src_fps = int(canvas.get("fps") or 30)
         validated_tier = cdp_mod.validate_render_tier(render_tier)
-        if validated_tier is not None:
-            tier_cfg = cdp_mod.RENDER_TIERS[validated_tier]
-            sf = float(tier_cfg["scale_factor"])
-            width = max(2, int(round(width * sf)) & ~1)
-            height = max(2, int(round(height * sf)) & ~1)
-            fps = int(tier_cfg["fps"])
+        width, height, fps = cdp_mod.resolve_render_tier_canvas(
+            src_width, src_height, src_fps, validated_tier
+        )
         render_dir.mkdir(parents=True, exist_ok=True)
         resolved_assets = Path(assets_root).resolve()
         hybrid_allowed_roots: list[Path] = [
@@ -7429,6 +7483,7 @@ class ModularPipelineRunner:
                     suppress_layer_ids=suppress_layer_ids,
                     target_frames=target_frames,
                     clear_timeline_words=clear_timeline_words,
+                    effective_fps=fps,
                 )
                 seg_mp4 = hybrid_dir / f"seg_{run['index']:02d}_cdp.mp4"
                 seg_json = hybrid_dir / f"seg_{run['index']:02d}_cdp.bundle.json"
@@ -7461,6 +7516,7 @@ class ModularPipelineRunner:
                     suppress_captions=captions_disabled,
                     target_frames=target_frames,
                     clear_timeline_words=captions_disabled,
+                    effective_fps=fps,
                 )
                 seg_mp4 = hybrid_dir / f"seg_{run['index']:02d}_plate.mp4"
                 seg_json = hybrid_dir / f"seg_{run['index']:02d}_plate.bundle.json"
@@ -7522,6 +7578,7 @@ class ModularPipelineRunner:
                     overlap_tail_ms=overlap_tail_ms,
                     suppress_layer_ids=suppress_layer_ids,
                     clear_timeline_words=clear_timeline_words or suppress_captions,
+                    effective_fps=fps,
                 )
                 seg_mp4 = hybrid_dir / f"seg_{seg_idx:02d}_plate_hud.mp4"
                 seg_json = hybrid_dir / f"seg_{seg_idx:02d}_plate_hud.bundle.json"
@@ -7552,6 +7609,10 @@ class ModularPipelineRunner:
                     and raw_canvas_tf > 0
                     else None
                 )
+                if project_total_frames is not None and fps != src_fps and src_fps > 0:
+                    project_total_frames = max(
+                        1, (project_total_frames * fps + src_fps - 1) // src_fps
+                    )
                 run_frame_budgets = _allocate_hybrid_run_frames(
                     runs, fps=fps, total_frames=project_total_frames
                 )
@@ -8698,7 +8759,9 @@ class ModularPipelineRunner:
             render_err: Exception | None = None
             # Narrow heavy lock: hold ONLY during CPU/RAM-heavy audio mastering & live render.
             async with self._maybe_heavy_lock(
-                dry_run=ctx.opts.dry_run, operation="render_execute"
+                dry_run=ctx.opts.dry_run,
+                operation="render_execute",
+                enforce_t3_circuit_breaker=self.container.settings.min_free_ram_mib >= 400,
             ):
                 try:
                     effective_audio_path, audio_copy_verified = (
@@ -8892,13 +8955,21 @@ class ModularPipelineRunner:
                     if (isinstance(raw_cap_bboxes, list) or isinstance(raw_hud_bboxes, list))
                     else None
                 )
+                from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
+
+                qa_width, qa_height, qa_fps = cdp_mod.resolve_render_tier_canvas(
+                    composition_graph.width,
+                    composition_graph.height,
+                    composition_graph.fps,
+                    ctx.opts.render_tier,
+                )
                 media_receipt = await _run_in_thread_held_until_settled(
                     run_media_qa,
                     Path(rendered_mp4),
                     MediaExpectations(
-                        width=composition_graph.width,
-                        height=composition_graph.height,
-                        fps=float(composition_graph.fps),
+                        width=qa_width,
+                        height=qa_height,
+                        fps=float(qa_fps),
                         duration_s=total_frames / float(composition_graph.fps),
                         target_lufs=effective_spec.audio_config.target_lufs,
                         require_audio=bool(
@@ -9743,7 +9814,10 @@ class ModularPipelineRunner:
             )
 
         try:
-            async with self.container.governor.acquire_heavy_lock("preview_render"):
+            async with self.container.governor.acquire_heavy_lock(
+                "preview_render",
+                enforce_t3_circuit_breaker=self.container.settings.min_free_ram_mib >= 400,
+            ):
                 preview_res = await _run_in_thread_held_until_settled(
                     _call_with_supported_kwargs,
                     exec_preview_fn,

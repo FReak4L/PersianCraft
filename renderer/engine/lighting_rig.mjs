@@ -6,7 +6,23 @@
  * colors without muddy sRGB mid-transition grays.
  */
 
-import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
+import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
+
+export const MAX_LIGHTING_KEYFRAMES = LIMITS.MAX_KEYFRAMES;
+
+/** @type {WeakSet<object>} */
+const _evaluatedLightingStates = new WeakSet();
+
+function markEvaluatedLighting(state) {
+  Object.defineProperty(state, "__evaluatedLighting", {
+    value: true,
+    enumerable: false,
+    configurable: false,
+    writable: false,
+  });
+  _evaluatedLightingStates.add(state);
+  return state;
+}
 
 export const SUPPORTED_LIGHTING_PRESETS = Object.freeze([
   "day",
@@ -278,17 +294,48 @@ function interpolateLightingStates(a, b, u) {
  * @param {number} [durationMs=2500]
  */
 export function evaluateLightingRig(lightingCfg, localTimeMs = 0, durationMs = 2500) {
+  if (
+    lightingCfg &&
+    typeof lightingCfg === "object" &&
+    lightingCfg.__evaluatedLighting === true &&
+    _evaluatedLightingStates.has(lightingCfg)
+  ) {
+    return lightingCfg;
+  }
   const dur = Math.max(1, finiteClamp(durationMs ?? 2500, 1, 3_600_000, 2500));
   const t = finiteClamp(localTimeMs ?? 0, 0, dur, 0);
 
   if (typeof lightingCfg === "string") {
-    return { ...resolveLightingPreset(lightingCfg) };
+    return markEvaluatedLighting({ ...resolveLightingPreset(lightingCfg) });
   }
 
   const isRawKfArray = Array.isArray(lightingCfg);
-  const cfg = isRawKfArray ? {} : safePlainObject(lightingCfg);
-  const rawKfs = isRawKfArray ? lightingCfg : cfg.keyframes;
-  const kfs = Array.isArray(rawKfs) ? rawKfs.filter((k) => k && typeof k === "object") : [];
+  const hasObjCfg = !isRawKfArray && lightingCfg && typeof lightingCfg === "object";
+  const own = (obj, key) => (Object.hasOwn(obj, key) ? obj[key] : undefined);
+  const rawKfs = isRawKfArray
+    ? lightingCfg
+    : hasObjCfg && Array.isArray(own(lightingCfg, "keyframes"))
+      ? own(lightingCfg, "keyframes")
+      : null;
+  const boundedRawKfs = Array.isArray(rawKfs) ? rawKfs.slice(0, MAX_LIGHTING_KEYFRAMES) : [];
+  const kfs = boundedRawKfs
+    .filter((k) => k && typeof k === "object")
+    .map((k) => safePlainObject(k, 2));
+  const cfg = hasObjCfg
+    ? safePlainObject(
+        {
+          preset: own(lightingCfg, "preset"),
+          id: own(lightingCfg, "id"),
+          from: own(lightingCfg, "from"),
+          to: own(lightingCfg, "to"),
+          haze_density: own(lightingCfg, "haze_density"),
+          key_angle_deg: own(lightingCfg, "key_angle_deg"),
+          rim_intensity: own(lightingCfg, "rim_intensity"),
+          rim_hex: own(lightingCfg, "rim_hex"),
+        },
+        2,
+      )
+    : Object.create(null);
 
   let state;
   if (kfs.length >= 2) {
@@ -345,7 +392,7 @@ export function evaluateLightingRig(lightingCfg, localTimeMs = 0, durationMs = 2
       state.rimHex = safeRim;
     }
   }
-  return state;
+  return markEvaluatedLighting(state);
 }
 
 /**
