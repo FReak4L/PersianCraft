@@ -18,6 +18,9 @@ const CAMERA_DEFAULTS = Object.freeze({
   zoom: 1,
   rotate_deg: 0,
   bg_blur_px: 0,
+  focus_z: 0,
+  dolly_strength: 0,
+  orbit_deg: 0,
   vignette: 0,
   spotlight: 0,
   spotlight_x: 0.5,
@@ -29,9 +32,12 @@ const CAMERA_DEFAULTS = Object.freeze({
 const CAMERA_BOUNDS = Object.freeze({
   x: [-0.45, 0.45],
   y: [-0.45, 0.45],
-  zoom: [0.65, 2.2],
+  zoom: [0.65, 2.4],
   rotate_deg: [-15, 15],
   bg_blur_px: [0, 18],
+  focus_z: [-400, 160],
+  dolly_strength: [-0.6, 0.6],
+  orbit_deg: [-180, 180],
   vignette: [0, 0.92],
   spotlight: [0, 0.95],
   spotlight_x: [0.05, 0.95],
@@ -39,6 +45,32 @@ const CAMERA_BOUNDS = Object.freeze({
   spotlight_radius: [0.12, 0.85],
   shake: [0, 24],
 });
+
+/**
+ * Complete 17-entry Cinema Shot Vocabulary (15 core shots + high_angle/birds_eye split)
+ * with aspect-adaptive framing ratios and optical parameters.
+ */
+export const CINEMA_SHOT_SPECS = Object.freeze({
+  ews: Object.freeze({ id: "ews", rhoHead: 0.06, zoom: 0.88, y: -0.02, rotateDeg: 0, bgBlurPx: 0, dollyStrength: 0, orbitClamp2D: 12 }),
+  ws: Object.freeze({ id: "ws", rhoHead: 0.09, zoom: 0.96, y: 0.0, rotateDeg: 0, bgBlurPx: 0, dollyStrength: 0, orbitClamp2D: 16 }),
+  ms: Object.freeze({ id: "ms", rhoHead: 0.13, zoom: 1.08, y: 0.02, rotateDeg: 0, bgBlurPx: 1.5, dollyStrength: 0, orbitClamp2D: 18 }),
+  m2s: Object.freeze({ id: "m2s", rhoHead: 0.11, zoom: 1.02, y: 0.01, rotateDeg: 0, bgBlurPx: 1.0, dollyStrength: 0, orbitClamp2D: 15 }),
+  mcu: Object.freeze({ id: "mcu", rhoHead: 0.18, zoom: 1.24, y: 0.04, rotateDeg: 0, bgBlurPx: 3.0, dollyStrength: 0, orbitClamp2D: 20 }),
+  cu: Object.freeze({ id: "cu", rhoHead: 0.25, zoom: 1.48, y: 0.06, rotateDeg: 0, bgBlurPx: 5.0, dollyStrength: 0, orbitClamp2D: 18 }),
+  ecu: Object.freeze({ id: "ecu", rhoHead: 0.34, zoom: 1.85, y: 0.08, rotateDeg: 0, bgBlurPx: 7.5, dollyStrength: 0, orbitClamp2D: 10 }),
+  ots: Object.freeze({ id: "ots", rhoHead: 0.17, zoom: 1.18, y: 0.035, rotateDeg: -0.6, bgBlurPx: 3.5, dollyStrength: 0, orbitClamp2D: 18 }),
+  dutch: Object.freeze({ id: "dutch", rhoHead: 0.15, zoom: 1.22, y: 0.02, rotateDeg: 8.5, bgBlurPx: 2.0, dollyStrength: 0, orbitClamp2D: 16 }),
+  low_angle: Object.freeze({ id: "low_angle", rhoHead: 0.16, zoom: 1.16, y: -0.05, rotateDeg: 0, bgBlurPx: 2.5, dollyStrength: 0, orbitClamp2D: 20 }),
+  high_angle: Object.freeze({ id: "high_angle", rhoHead: 0.12, zoom: 1.06, y: 0.05, rotateDeg: 0, bgBlurPx: 2.0, dollyStrength: 0, orbitClamp2D: 20 }),
+  birds_eye: Object.freeze({ id: "birds_eye", rhoHead: 0.09, zoom: 0.94, y: 0.06, rotateDeg: 0, bgBlurPx: 1.0, dollyStrength: 0, orbitClamp2D: 22 }),
+  isometric: Object.freeze({ id: "isometric", rhoHead: 0.11, zoom: 1.04, y: 0.0, rotateDeg: 0, bgBlurPx: 0, dollyStrength: 0, orbitClamp2D: 22 }),
+  pov_first_person: Object.freeze({ id: "pov_first_person", rhoHead: 0.14, zoom: 1.14, y: 0.03, rotateDeg: 0.4, bgBlurPx: 2.0, dollyStrength: 0, orbitClamp2D: 15 }),
+  dolly_zoom: Object.freeze({ id: "dolly_zoom", rhoHead: 0.16, zoom: 1.12, y: 0.02, rotateDeg: 0, bgBlurPx: 3.0, dollyStrength: 0.38, orbitClamp2D: 12 }),
+  rack_focus: Object.freeze({ id: "rack_focus", rhoHead: 0.15, zoom: 1.1, y: 0.02, rotateDeg: 0, bgBlurPx: 6.0, dollyStrength: 0, orbitClamp2D: 12 }),
+  orbital_arc: Object.freeze({ id: "orbital_arc", rhoHead: 0.14, zoom: 1.1, y: 0.01, rotateDeg: 0, bgBlurPx: 2.0, dollyStrength: 0, orbitClamp2D: 22 }),
+});
+
+export const SUPPORTED_CINEMA_SHOTS = Object.freeze(Object.keys(CINEMA_SHOT_SPECS));
 
 /**
  * Built-in camera preset curves expressed as normalized keyframe pairs (`at: 0 -> 1`).
@@ -112,6 +144,186 @@ export const CAMERA_PRESET_KEYFRAMES = Object.freeze({
     { at: 0, x: 0, y: 0.01, zoom: 1.05, rotate_deg: 0, vignette: 0.55, spotlight: 0.72, ease: "snappy" },
     { at: 1, x: 0, y: 0.04, zoom: 1.16, rotate_deg: 0, vignette: 0.72, spotlight: 0.85, ease: "cinema_glide" },
   ]),
+  // 19 previously unwired style-pack presets (G03 fix — zero silent fallback to static!)
+  punch_in_108: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.0, rotate_deg: 0, ease: "snappy" },
+    { at: 0.25, x: 0, y: -0.01, zoom: 1.08, rotate_deg: 0, ease: "snappy" },
+    { at: 1, x: 0, y: -0.015, zoom: 1.09, rotate_deg: 0, ease: "cinema_glide" },
+  ]),
+  punch_in_112: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.0, rotate_deg: 0, ease: "snappy" },
+    { at: 0.22, x: 0, y: -0.015, zoom: 1.12, rotate_deg: 0, ease: "snappy" },
+    { at: 1, x: 0, y: -0.02, zoom: 1.14, rotate_deg: 0, ease: "cinema_glide" },
+  ]),
+  tilt_left_3deg: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.08, rotate_deg: 0, ease: "smooth" },
+    { at: 1, x: -0.015, y: 0, zoom: 1.1, rotate_deg: -3.0, ease: "cinema_glide" },
+  ]),
+  tilt_right_3deg: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.08, rotate_deg: 0, ease: "smooth" },
+    { at: 1, x: 0.015, y: 0, zoom: 1.1, rotate_deg: 3.0, ease: "cinema_glide" },
+  ]),
+  cutaway_orbit: Object.freeze([
+    { at: 0, x: -0.035, y: -0.01, zoom: 1.06, rotate_deg: -1.2, orbit_deg: -14, ease: "cinema_glide" },
+    { at: 0.5, x: 0, y: 0.01, zoom: 1.12, rotate_deg: 0, orbit_deg: 0, ease: "cinema_glide" },
+    { at: 1, x: 0.035, y: -0.01, zoom: 1.08, rotate_deg: 1.2, orbit_deg: 14, ease: "cinema_glide" },
+  ]),
+  macro_push_in: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.02, bg_blur_px: 0, ease: "cinema_glide" },
+    { at: 1, x: 0, y: -0.025, zoom: 1.24, bg_blur_px: 4.5, ease: "cinema_glide" },
+  ]),
+  exploded_pullback: Object.freeze([
+    { at: 0, x: 0, y: -0.02, zoom: 1.22, bg_blur_px: 3.0, ease: "snappy" },
+    { at: 1, x: 0, y: 0, zoom: 0.96, bg_blur_px: 0, ease: "cinema_glide" },
+  ]),
+  noir_pan_rtl: Object.freeze([
+    { at: 0, x: 0.05, y: 0, zoom: 1.08, vignette: 0.48, ease: "cinema_glide" },
+    { at: 1, x: -0.05, y: 0, zoom: 1.12, vignette: 0.58, ease: "cinema_glide" },
+  ]),
+  editorial_closeup: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.04, vignette: 0.25, ease: "smooth" },
+    { at: 1, x: 0, y: 0.025, zoom: 1.24, vignette: 0.42, bg_blur_px: 3.5, ease: "cinema_glide" },
+  ]),
+  kpi_zoom_in: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.0, ease: "snappy" },
+    { at: 0.4, x: 0, y: -0.02, zoom: 1.14, ease: "snappy" },
+    { at: 1, x: 0, y: -0.025, zoom: 1.18, ease: "cinema_glide" },
+  ]),
+  chart_pan_ltr: Object.freeze([
+    { at: 0, x: -0.045, y: 0, zoom: 1.08, ease: "cinema_glide" },
+    { at: 1, x: 0.045, y: 0, zoom: 1.1, ease: "cinema_glide" },
+  ]),
+  comic_shake: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.08, rotate_deg: -1.5, shake: 9, ease: "snappy" },
+    { at: 0.35, x: 0, y: 0, zoom: 1.12, rotate_deg: 1.2, shake: 4, ease: "snappy" },
+    { at: 1, x: 0, y: 0, zoom: 1.08, rotate_deg: 0, shake: 0, ease: "smooth" },
+  ]),
+  panel_slam: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.26, shake: 11, ease: "snappy" },
+    { at: 0.25, x: 0, y: 0, zoom: 1.04, shake: 2, ease: "snappy" },
+    { at: 1, x: 0, y: 0, zoom: 1.06, shake: 0, ease: "cinema_glide" },
+  ]),
+  desk_pan_lr: Object.freeze([
+    { at: 0, x: -0.04, y: 0.01, zoom: 1.07, ease: "cinema_glide" },
+    { at: 1, x: 0.04, y: 0.01, zoom: 1.07, ease: "cinema_glide" },
+  ]),
+  focus_rack: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.06, bg_blur_px: 7.0, focus_z: 80, ease: "smooth" },
+    { at: 0.5, x: 0, y: 0.01, zoom: 1.1, bg_blur_px: 1.5, focus_z: 0, ease: "smooth" },
+    { at: 1, x: 0, y: 0.01, zoom: 1.12, bg_blur_px: 6.0, focus_z: -180, ease: "cinema_glide" },
+  ]),
+  grid_shift_rtl: Object.freeze([
+    { at: 0, x: 0.035, y: 0, zoom: 1.04, ease: "cinema_glide" },
+    { at: 1, x: -0.035, y: 0, zoom: 1.04, ease: "cinema_glide" },
+  ]),
+  editorial_zoom_104: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.0, ease: "cinema_glide" },
+    { at: 1, x: 0, y: -0.008, zoom: 1.04, ease: "cinema_glide" },
+  ]),
+  code_focus_zoom: Object.freeze([
+    { at: 0, x: 0, y: 0.01, zoom: 1.02, ease: "snappy" },
+    { at: 0.35, x: -0.02, y: -0.01, zoom: 1.14, ease: "snappy" },
+    { at: 1, x: -0.02, y: -0.015, zoom: 1.16, ease: "cinema_glide" },
+  ]),
+  terminal_scroll: Object.freeze([
+    { at: 0, x: 0, y: 0.035, zoom: 1.06, ease: "linear" },
+    { at: 1, x: 0, y: -0.035, zoom: 1.06, ease: "linear" },
+  ]),
+  // 6 expanded Phase 1 cinema presets + 17 direct cinema shot presets
+  whip_focus_snap: Object.freeze([
+    { at: 0, x: 0.09, y: 0, zoom: 1.06, shake: 5, ease: "snappy" },
+    { at: 0.25, x: 0, y: 0.01, zoom: 1.2, shake: 0, bg_blur_px: 3.5, ease: "snappy" },
+    { at: 1, x: 0, y: 0.015, zoom: 1.22, bg_blur_px: 3.5, ease: "cinema_glide" },
+  ]),
+  top_down_tabletop: Object.freeze([
+    { at: 0, x: 0, y: -0.02, zoom: 1.04, rotate_deg: -1.5, ease: "cinema_glide" },
+    { at: 1, x: 0, y: 0.02, zoom: 1.12, rotate_deg: 1.5, ease: "cinema_glide" },
+  ]),
+  hero_low_reveal: Object.freeze([
+    { at: 0, x: 0, y: 0.05, zoom: 1.04, vignette: 0.35, ease: "cinema_glide" },
+    { at: 1, x: 0, y: -0.04, zoom: 1.2, vignette: 0.2, ease: "cinema_glide" },
+  ]),
+  dramatic_push_in: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.02, vignette: 0.25, spotlight: 0.35, ease: "cinema_glide" },
+    { at: 1, x: 0, y: 0.03, zoom: 1.32, vignette: 0.65, spotlight: 0.78, bg_blur_px: 4.5, ease: "cinema_glide" },
+  ]),
+  calm_drift_out: Object.freeze([
+    { at: 0, x: 0.02, y: -0.01, zoom: 1.12, ease: "cinema_glide" },
+    { at: 1, x: -0.02, y: 0.01, zoom: 1.0, ease: "cinema_glide" },
+  ]),
+  suspense_creep: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 1.0, rotate_deg: 0, vignette: 0.35, ease: "linear" },
+    { at: 1, x: 0, y: 0.01, zoom: 1.18, rotate_deg: 4.5, vignette: 0.7, ease: "linear" },
+  ]),
+  ews: Object.freeze([
+    { at: 0, x: 0, y: -0.02, zoom: 0.88, ease: "cinema_glide" },
+    { at: 1, x: 0, y: -0.015, zoom: 0.91, ease: "cinema_glide" },
+  ]),
+  ws: Object.freeze([
+    { at: 0, x: 0, y: 0, zoom: 0.96, ease: "cinema_glide" },
+    { at: 1, x: 0, y: 0, zoom: 1.0, ease: "cinema_glide" },
+  ]),
+  ms: Object.freeze([
+    { at: 0, x: 0, y: 0.015, zoom: 1.06, bg_blur_px: 1.5, ease: "cinema_glide" },
+    { at: 1, x: 0, y: 0.02, zoom: 1.1, bg_blur_px: 1.5, ease: "cinema_glide" },
+  ]),
+  m2s: Object.freeze([
+    { at: 0, x: 0, y: 0.01, zoom: 1.0, bg_blur_px: 1.0, ease: "smooth" },
+    { at: 1, x: 0, y: 0.01, zoom: 1.04, bg_blur_px: 1.0, ease: "smooth" },
+  ]),
+  mcu: Object.freeze([
+    { at: 0, x: 0, y: 0.03, zoom: 1.2, bg_blur_px: 3.0, ease: "smooth" },
+    { at: 1, x: 0, y: 0.04, zoom: 1.26, bg_blur_px: 3.0, ease: "cinema_glide" },
+  ]),
+  cu: Object.freeze([
+    { at: 0, x: 0, y: 0.04, zoom: 1.42, bg_blur_px: 5.0, ease: "smooth" },
+    { at: 1, x: 0, y: 0.055, zoom: 1.52, bg_blur_px: 5.0, ease: "cinema_glide" },
+  ]),
+  ecu: Object.freeze([
+    { at: 0, x: 0, y: 0.06, zoom: 1.78, bg_blur_px: 7.5, ease: "snappy" },
+    { at: 1, x: 0, y: 0.075, zoom: 1.88, bg_blur_px: 7.5, ease: "cinema_glide" },
+  ]),
+  ots: Object.freeze([
+    { at: 0, x: -0.04, y: 0.03, zoom: 1.16, rotate_deg: -0.6, bg_blur_px: 3.5, ease: "smooth" },
+    { at: 1, x: -0.05, y: 0.038, zoom: 1.22, rotate_deg: -0.4, bg_blur_px: 3.5, ease: "cinema_glide" },
+  ]),
+  dutch: Object.freeze([
+    { at: 0, x: 0, y: 0.015, zoom: 1.22, rotate_deg: 7.5, bg_blur_px: 2.0, ease: "snappy" },
+    { at: 1, x: 0, y: 0.02, zoom: 1.28, rotate_deg: 9.0, bg_blur_px: 2.0, ease: "cinema_glide" },
+  ]),
+  low_angle: Object.freeze([
+    { at: 0, x: 0, y: -0.04, zoom: 1.14, bg_blur_px: 2.5, ease: "cinema_glide" },
+    { at: 1, x: 0, y: -0.055, zoom: 1.2, bg_blur_px: 2.5, ease: "cinema_glide" },
+  ]),
+  high_angle: Object.freeze([
+    { at: 0, x: 0, y: 0.04, zoom: 1.04, bg_blur_px: 2.0, ease: "cinema_glide" },
+    { at: 1, x: 0, y: 0.055, zoom: 1.08, bg_blur_px: 2.0, ease: "cinema_glide" },
+  ]),
+  birds_eye: Object.freeze([
+    { at: 0, x: 0, y: 0.05, zoom: 0.92, bg_blur_px: 1.0, ease: "cinema_glide" },
+    { at: 1, x: 0, y: 0.06, zoom: 0.96, bg_blur_px: 1.0, ease: "cinema_glide" },
+  ]),
+  isometric: Object.freeze([
+    { at: 0, x: -0.02, y: 0, zoom: 1.04, ease: "cinema_glide" },
+    { at: 1, x: 0.02, y: 0, zoom: 1.06, ease: "cinema_glide" },
+  ]),
+  pov_first_person: Object.freeze([
+    { at: 0, x: 0, y: 0.02, zoom: 1.12, rotate_deg: -0.5, shake: 1.5, ease: "smooth" },
+    { at: 1, x: 0.015, y: 0.03, zoom: 1.16, rotate_deg: 0.5, shake: 1.2, ease: "smooth" },
+  ]),
+  dolly_zoom: Object.freeze([
+    { at: 0, x: 0, y: 0.015, zoom: 1.08, dolly_strength: 0.0, bg_blur_px: 1.5, ease: "cinema_glide" },
+    { at: 1, x: 0, y: 0.02, zoom: 1.14, dolly_strength: 0.42, bg_blur_px: 4.0, ease: "cinema_glide" },
+  ]),
+  rack_focus: Object.freeze([
+    { at: 0, x: 0, y: 0.01, zoom: 1.08, bg_blur_px: 7.0, focus_z: 80, ease: "smooth" },
+    { at: 1, x: 0, y: 0.015, zoom: 1.12, bg_blur_px: 2.0, focus_z: 0, ease: "cinema_glide" },
+  ]),
+  orbital_arc: Object.freeze([
+    { at: 0, x: -0.03, y: 0, zoom: 1.08, orbit_deg: -18, ease: "cinema_glide" },
+    { at: 0.5, x: 0, y: 0.01, zoom: 1.12, orbit_deg: 0, ease: "cinema_glide" },
+    { at: 1, x: 0.03, y: 0, zoom: 1.08, orbit_deg: 18, ease: "cinema_glide" },
+  ]),
 });
 
 export const SUPPORTED_CAMERA_PRESETS = Object.freeze(Object.keys(CAMERA_PRESET_KEYFRAMES));
@@ -135,10 +347,106 @@ function resolveBeatCameraKeyframes(beat) {
   }
 
   const presetKey = safeString(
-    safeBeat.camera_preset ?? props.camera_preset,
+    safeBeat.shot ?? props.shot ?? safeBeat.camera_preset ?? props.camera_preset,
     "static",
   ).toLowerCase();
   return CAMERA_PRESET_KEYFRAMES[presetKey] || CAMERA_PRESET_KEYFRAMES.static;
+}
+
+/**
+ * Subject-anchored auto-framing solver keeping head strictly above RTL captions
+ * and left of vertical Reels UI rail (`x < 900px` on 1080x1920).
+ *
+ * @param {{ x: number, y: number, headRadius: number }} subject
+ * @param {{ width: number, height: number }} viewport
+ * @param {{ x?: number, y?: number, width?: number, height?: number } | null} [safeArea=null]
+ * @param {string} [shotId="mcu"]
+ * @returns {{ zoom: number, targetX: number, targetY: number, txPx: number, tyPx: number }}
+ */
+export function computeSubjectFraming(subject, viewport, safeArea = null, shotId = "mcu") {
+  const w = Math.max(64, finiteClamp(viewport?.width ?? 1080, 64, 7680, 1080));
+  const h = Math.max(64, finiteClamp(viewport?.height ?? 1920, 64, 7680, 1920));
+  const isPortrait = h > w;
+  const spec = CINEMA_SHOT_SPECS[safeString(shotId, "mcu").toLowerCase()] || CINEMA_SHOT_SPECS.mcu;
+
+  const yT = finiteClamp(safeArea?.y ?? (isPortrait ? h * 0.13 : h * 0.06), 0, h * 0.45, h * 0.13);
+  const captionTop = isPortrait ? h * 0.598 : h * 0.84;
+  const yB = Math.min(captionTop, finiteClamp((safeArea?.y ?? 0) + (safeArea?.height ?? h), yT + 120, h, captionTop));
+  const hAct = Math.max(120, yB - yT);
+  const r = Math.max(12, finiteClamp(subject?.headRadius ?? Math.min(w, h) * 0.088, 12, Math.min(w, h) * 0.4, 80));
+
+  const zStar = finiteClamp((spec.rhoHead * hAct) / (2 * r), 0.65, 2.4, spec.zoom);
+  const eta = 0.24;
+  const yTarget = Math.min(yT + eta * hAct + zStar * r, yB - 0.85 * zStar * r);
+  const xSafeRight = isPortrait ? Math.min(w * 0.833, (safeArea?.x ?? 60) + (safeArea?.width ?? w * 0.78)) : w * 0.92;
+  const xSafeLeft = finiteClamp(safeArea?.x ?? w * 0.055, 0, w * 0.4, w * 0.055);
+  const xTarget = finiteClamp((xSafeLeft + xSafeRight) * 0.5, xSafeLeft + zStar * r, xSafeRight - zStar * r, w * 0.5);
+
+  const sx = finiteClamp(subject?.x ?? w * 0.5, 0, w, w * 0.5);
+  const sy = finiteClamp(subject?.y ?? h * 0.4, 0, h, h * 0.4);
+  const txPx = xTarget - (w * 0.5 + (sx - w * 0.5) * zStar);
+  const tyPx = yTarget - (h * 0.5 + (sy - h * 0.5) * zStar);
+
+  return {
+    zoom: Number(zStar.toFixed(5)),
+    targetX: Number(xTarget.toFixed(2)),
+    targetY: Number(yTarget.toFixed(2)),
+    txPx: Number(txPx.toFixed(2)),
+    tyPx: Number(tyPx.toFixed(2)),
+  };
+}
+
+/**
+ * 2.5D Optical Dolly Zoom (Hitchcock Vertigo): keeps subject plane (`depthZ = 0`) locked at 1.0x
+ * while stretching background (`depthZ < 0`) and compressing foreground (`depthZ > 0`).
+ *
+ * @param {number} depthZ
+ * @param {number} dollyStrength
+ * @param {number} [d0=900]
+ * @returns {number}
+ */
+export function computeDollyZoomPlaneScale(depthZ, dollyStrength = 0, d0 = 900) {
+  const s = finiteClamp(dollyStrength, -0.6, 0.6, 0);
+  if (Math.abs(s) < 1e-4) return 1;
+  const safeD0 = Math.max(200, finiteClamp(d0, 200, 4000, 900));
+  const dT = safeD0 * (1 + s);
+  const z = finiteClamp(depthZ, -600, 300, 0);
+  const denom = Math.max(120, dT - z);
+  const mRel = (dT / safeD0) * ((safeD0 - z) / denom);
+  return Number(finiteClamp(mRel, 0.45, 2.25, 1).toFixed(5));
+}
+
+/**
+ * Apply crisp internal Canvas2D multiplane camera transform for plane `depthZ`.
+ * Keeps vectors 100% sharp at arbitrary zoom levels without CSS raster magnification blur.
+ *
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {{ x?: number, y?: number, zoom?: number, rotateDeg?: number, dollyStrength?: number }} camera
+ * @param {number} depthZ
+ * @param {number} width
+ * @param {number} height
+ * @param {number} [focalLength=900]
+ */
+export function applyInternalCanvasCamera(ctx, camera, depthZ, width, height, focalLength = 900) {
+  if (!ctx || typeof ctx.translate !== "function") return;
+  const camX = finiteClamp(camera?.x ?? 0, -4000, 4000, 0);
+  const camY = finiteClamp(camera?.y ?? 0, -4000, 4000, 0);
+  const camZoom = finiteClamp(camera?.zoom ?? 1, 0.65, 2.4, 1);
+  const rotRad = (finiteClamp(camera?.rotateDeg ?? 0, -15, 15, 0) * Math.PI) / 180;
+  const fl = Math.max(200, finiteClamp(focalLength, 200, 4000, 900));
+  const z = finiteClamp(depthZ ?? 0, -800, 450, 0);
+  const parallax = finiteClamp(fl / Math.max(120, fl - z), 0.08, 2.2, 1);
+  const dollyScale = computeDollyZoomPlaneScale(z, camera?.dollyStrength ?? 0, fl);
+  const effScale = finiteClamp((1 + (camZoom - 1) * parallax) * dollyScale, 0.35, 3.2, 1);
+
+  ctx.translate(width * 0.5 + camX * parallax, height * 0.5 + camY * parallax);
+  if (Math.abs(rotRad) > 1e-5 && typeof ctx.rotate === "function") {
+    ctx.rotate(rotRad);
+  }
+  if (Math.abs(effScale - 1) > 1e-5 && typeof ctx.scale === "function") {
+    ctx.scale(effScale, effScale);
+  }
+  ctx.translate(-width * 0.5, -height * 0.5);
 }
 
 /**
@@ -215,6 +523,12 @@ export function evaluateStageCamera(params) {
         Number(prevEnd.rotate_deg) + (Number(cur.rotate_deg) - Number(prevEnd.rotate_deg)) * b;
       cur.bg_blur_px =
         Number(prevEnd.bg_blur_px) + (Number(cur.bg_blur_px) - Number(prevEnd.bg_blur_px)) * b;
+      cur.focus_z = Number(prevEnd.focus_z) + (Number(cur.focus_z) - Number(prevEnd.focus_z)) * b;
+      cur.dolly_strength =
+        Number(prevEnd.dolly_strength) +
+        (Number(cur.dolly_strength) - Number(prevEnd.dolly_strength)) * b;
+      cur.orbit_deg =
+        Number(prevEnd.orbit_deg) + (Number(cur.orbit_deg) - Number(prevEnd.orbit_deg)) * b;
       cur.vignette =
         Number(prevEnd.vignette) + (Number(cur.vignette) - Number(prevEnd.vignette)) * b;
       cur.spotlight =
@@ -259,8 +573,17 @@ export function evaluateStageCamera(params) {
     ? "none"
     : `translate3d(${txPx.toFixed(2)}px, ${tyPx.toFixed(2)}px, 0) scale(${zoom.toFixed(5)}) rotate(${rotateDeg.toFixed(3)}deg)`;
 
+  const is3D = Boolean(params?.is3D || params?.beat?.props?.rig_mode === "stickman_3d");
+  const rawOrbitDeg = Number(cur.orbit_deg || 0);
+  const orbitDeg = is3D ? finiteClamp(rawOrbitDeg, -180, 180, 0) : finiteClamp(rawOrbitDeg, -22, 22, 0);
+  const rawPresetOrShot = safeString(
+    params?.beat?.shot ?? params?.beat?.props?.shot ?? params?.beat?.camera_preset ?? params?.beat?.props?.camera_preset,
+    "static",
+  );
+
   return {
-    preset: safeString(params?.beat?.camera_preset ?? params?.beat?.props?.camera_preset, "static"),
+    preset: rawPresetOrShot,
+    shotId: CINEMA_SHOT_SPECS[rawPresetOrShot.toLowerCase()] ? rawPresetOrShot.toLowerCase() : null,
     x: Number(txPx.toFixed(3)),
     y: Number(tyPx.toFixed(3)),
     normX: Number(Number(cur.x).toFixed(5)),
@@ -268,6 +591,9 @@ export function evaluateStageCamera(params) {
     zoom: Number(zoom.toFixed(5)),
     rotateDeg: Number(rotateDeg.toFixed(4)),
     bgBlurPx: Number(Number(cur.bg_blur_px).toFixed(3)),
+    focusZ: Number(Number(cur.focus_z).toFixed(3)),
+    dollyStrength: Number(Number(cur.dolly_strength).toFixed(4)),
+    orbitDeg: Number(orbitDeg.toFixed(3)),
     vignette: Number(Number(cur.vignette).toFixed(4)),
     spotlight: Number(Number(cur.spotlight).toFixed(4)),
     spotlightX: Number(Number(cur.spotlight_x).toFixed(4)),

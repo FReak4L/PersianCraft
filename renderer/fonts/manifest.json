@@ -1,0 +1,455 @@
+{
+  "schema_version": "1.0",
+  "vault_policy": "sil_ofl_bundled_plus_byof_fallback",
+  "families": [
+    {
+      "id": "vazirmatn",
+      "family": "Vazirmatn",
+      "archetype": "editorial_captions",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "100 900",
+      "line_height_min": 1.38,
+      "zwnj_bypass_needed": false,
+      "persian_supported": true,
+      "fallbacks": [
+        "Noto Naskh Arabic",
+        "Tahoma",
+        "sans-serif"
+      ],
+      "faces": [
+        {
+          "file": "Vazirmatn-VF.woff2",
+          "bytes": 110880,
+          "sha256": "388201603786997ed0c0dcf73c1c967f5b7ae72c02d2b9b4608576b7caa8a145",
+          "variable": true,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": true,
+          "weight": "100 900",
+          "style": "normal"
+        }
+      ]
+    },
+    {
+      "id": "lalezar",
+      "family": "Lalezar",
+      "archetype": "viral_impact_display",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "400",
+      "line_height_min": 1.18,
+      "zwnj_bypass_needed": true,
+      "persian_supported": true,
+      "fallbacks": [
+        "Vazirmatn",
+        "sans-serif"
+      ],
+      "faces": [
+        {
+          "file": "Lalezar-Regular.woff2",
+          "bytes": 83472,
+          "sha256": "fdcc8171ce5dc2fe01b0eebc8100118d0ce581d26e5f5128542c135e92447757",
+          "variable": false,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": false,
+          "weight": "400",
+          "style": "normal"
+        }
+      ]
+    },
+    {
+      "id": "estedad",
+      "family": "Estedad",
+      "archetype": "modern_corporate_fintech",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "100 900",
+      "line_height_min": 1.35,
+      "zwnj_bypass_needed": false,
+      "persian_supported": true,
+      "fallbacks": [
+        "Vazirmatn",
+        "sans-serif"
+      ],
+      "faces": [
+        {
+          "file": "Estedad-VF.woff2",
+          "bytes": 128548,
+          "sha256": "a6fec95446ada2e86d766f94caf133d506328f1528e69087f1671a053182c651",
+          "variable": true,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": true,
+          "weight": "100 900",
+          "style": "normal"
+        }
+      ]
+    },
+    {
+      "id": "ibm_plex_sans_arabic",
+      "family": "IBM Plex Sans Arabic",
+      "archetype": "modern_corporate_fintech",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "400 700",
+      "line_height_min": 1.36,
+      "zwnj_bypass_needed": true,
+      "persian_supported": true,
+      "fallbacks": [
+        "Vazirmatn",
+        "sans-serif"
+      ],
+      "faces": [
+        {
+          "file": "IBMPlexSansArabic-Regular-Arabic.woff2",
+          "bytes": 42848,
+          "sha256": "6010e7fd0dce5d527583951750728cbe3c895efbd16aa0f809ab8c824878c9d8",
+          "variable": false,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": false,
+          "weight": "400",
+          "style": "normal",
+          "subset": "arabic"
+        },
+        {
+          "file": "IBMPlexSansArabic-Regular-Latin.woff2",
+          "bytes": 19164,
+          "sha256": "9ed8dcb02e6c7246de4c120295fafa39a7bb73085f4951a4524a07dc911069f2",
+          "variable": false,
+          "persian_glyphs": false,
+          "zwnj_in_cmap": false,
+          "weight": "400",
+          "style": "normal",
+          "subset": "latin"
+        },
+        {
+          "file": "IBMPlexSansArabic-Bold-Arabic.woff2",
+          "bytes": 44280,
+          "sha256": "04c730b4292731ccedadd5bd80756124364ae4923895145d9cd7b1f28e443de1",
+          "variable": false,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": false,
+          "weight": "700",
+          "style": "normal",
+          "subset": "arabic"
+        },
+        {
+          "file": "IBMPlexSansArabic-Bold-Latin.woff2",
+          "bytes": 19504,
+          "sha256": "ae2d59f91ecf9f7ed279e4a1fc1a9da8170fb0ce5b9152917a8f759033f5777c",
+          "variable": false,
+          "persian_glyphs": false,
+          "zwnj_in_cmap": false,
+          "weight": "700",
+          "style": "normal",
+          "subset": "latin"
+        }
+      ]
+    },
+    {
+      "id": "marhey",
+      "family": "Marhey",
+      "archetype": "comic_hand_brush",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "300 700",
+      "line_height_min": 1.32,
+      "zwnj_bypass_needed": true,
+      "persian_supported": true,
+      "fallbacks": [
+        "Vazirmatn",
+        "sans-serif"
+      ],
+      "faces": [
+        {
+          "file": "Marhey-VF.woff2",
+          "bytes": 73840,
+          "sha256": "a880f30db1ad709f9b8775eda21a6a55c725e5869ddc31859c1cb45c658fa6ba",
+          "variable": true,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": false,
+          "weight": "300 700",
+          "style": "normal"
+        }
+      ]
+    },
+    {
+      "id": "baloo_bhaijaan_2",
+      "family": "Baloo Bhaijaan 2",
+      "archetype": "comic_cartoon_display",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "400 800",
+      "line_height_min": 1.28,
+      "zwnj_bypass_needed": false,
+      "persian_supported": true,
+      "fallbacks": [
+        "Vazirmatn",
+        "sans-serif"
+      ],
+      "faces": [
+        {
+          "file": "BalooBhaijaan2-VF.woff2",
+          "bytes": 105212,
+          "sha256": "26505d086b3528668f57ebefb966396d7cafd9f4cca6e8b32f1b4cea08266605",
+          "variable": true,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": true,
+          "weight": "400 800",
+          "style": "normal"
+        }
+      ]
+    },
+    {
+      "id": "rubik",
+      "family": "Rubik",
+      "archetype": "comic_geometric_badge",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "300 900",
+      "line_height_min": 1.32,
+      "zwnj_bypass_needed": true,
+      "persian_supported": true,
+      "fallbacks": [
+        "Vazirmatn",
+        "sans-serif"
+      ],
+      "faces": [
+        {
+          "file": "Rubik-VF-Arabic.woff2",
+          "bytes": 32468,
+          "sha256": "f5052e4870bf211fc22df5b85e791a292a77b9baef8cef1dc5a8e62a783ea1e0",
+          "variable": true,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": false,
+          "weight": "300 900",
+          "style": "normal",
+          "subset": "arabic"
+        },
+        {
+          "file": "Rubik-VF-Latin.woff2",
+          "bytes": 35348,
+          "sha256": "691cd1d9b4c0cdf31a1dcf04259c86f92c85e69f6622abab7964d81e36890691",
+          "variable": true,
+          "persian_glyphs": false,
+          "zwnj_in_cmap": false,
+          "weight": "300 900",
+          "style": "normal",
+          "subset": "latin"
+        }
+      ]
+    },
+    {
+      "id": "amiri",
+      "family": "Amiri",
+      "archetype": "literary_naskh_editorial",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "400 700",
+      "line_height_min": 1.55,
+      "zwnj_bypass_needed": false,
+      "persian_supported": true,
+      "fallbacks": [
+        "Noto Naskh Arabic",
+        "Vazirmatn",
+        "serif"
+      ],
+      "faces": [
+        {
+          "file": "Amiri-Regular.woff2",
+          "bytes": 149460,
+          "sha256": "f2db17b7d153b23009b232c41f080ebb5731694ec59185032a5442cb166cb0c5",
+          "variable": false,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": true,
+          "weight": "400",
+          "style": "normal"
+        },
+        {
+          "file": "Amiri-Bold.woff2",
+          "bytes": 140548,
+          "sha256": "c18573a83c13f878fedc16fdff318e5159a866ad348dff6e97b82ac9f7c878c1",
+          "variable": false,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": true,
+          "weight": "700",
+          "style": "normal"
+        }
+      ]
+    },
+    {
+      "id": "gulzar",
+      "family": "Gulzar",
+      "archetype": "persian_nastaliq_calligraphy",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "400",
+      "line_height_min": 2.25,
+      "zwnj_bypass_needed": false,
+      "persian_supported": true,
+      "fallbacks": [
+        "Amiri",
+        "Vazirmatn",
+        "serif"
+      ],
+      "faces": [
+        {
+          "file": "Gulzar-Regular.woff2",
+          "bytes": 237016,
+          "sha256": "6f9a7ab09daa1a5ca0b19e43ca7498fa8f68f6ef333ac6a2bf11052547d61329",
+          "variable": false,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": true,
+          "weight": "400",
+          "style": "normal"
+        }
+      ]
+    },
+    {
+      "id": "handjet",
+      "family": "Handjet",
+      "archetype": "cyber_pixel_tech",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "100 900",
+      "line_height_min": 1.3,
+      "zwnj_bypass_needed": false,
+      "persian_supported": true,
+      "fallbacks": [
+        "Vazirmatn",
+        "monospace"
+      ],
+      "faces": [
+        {
+          "file": "Handjet-VF.woff2",
+          "bytes": 50012,
+          "sha256": "d660adfc88e4f57bd48a99098c402951d5bfa63fdaca0515a9f92917c1ef2ecd",
+          "variable": true,
+          "persian_glyphs": true,
+          "zwnj_in_cmap": true,
+          "weight": "100 900",
+          "style": "normal"
+        }
+      ]
+    },
+    {
+      "id": "jetbrains_mono",
+      "family": "JetBrains Mono",
+      "archetype": "code_terminal_mono",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "400 700",
+      "line_height_min": 1.35,
+      "zwnj_bypass_needed": false,
+      "persian_supported": false,
+      "fallbacks": [
+        "Vazirmatn",
+        "ui-monospace",
+        "monospace"
+      ],
+      "faces": [
+        {
+          "file": "JetBrainsMono-Regular.woff2",
+          "bytes": 39024,
+          "sha256": "eeaa87111e35bef005b62c1f31c3a92d98bae96b7e68d8d750526518da3b9328",
+          "variable": false,
+          "persian_glyphs": false,
+          "zwnj_in_cmap": false,
+          "weight": "400",
+          "style": "normal"
+        },
+        {
+          "file": "JetBrainsMono-Bold.woff2",
+          "bytes": 40136,
+          "sha256": "2475159f5d790e0c56c2f2aa64e6b7a7a2538128895779dea3069b756c0a0e90",
+          "variable": false,
+          "persian_glyphs": false,
+          "zwnj_in_cmap": false,
+          "weight": "700",
+          "style": "normal"
+        }
+      ]
+    },
+    {
+      "id": "ibm_plex_mono",
+      "family": "IBM Plex Mono",
+      "archetype": "code_terminal_mono",
+      "tier": "bundled_ofl",
+      "license": "OFL-1.1",
+      "weights": "400 700",
+      "line_height_min": 1.35,
+      "zwnj_bypass_needed": false,
+      "persian_supported": false,
+      "fallbacks": [
+        "Vazirmatn",
+        "ui-monospace",
+        "monospace"
+      ],
+      "faces": [
+        {
+          "file": "IBMPlexMono-Regular.woff2",
+          "bytes": 38736,
+          "sha256": "4b1ab9663dcb45675e826824afac51a7ab976e2f3dc0bf43c1b305aed69eb2c7",
+          "variable": false,
+          "persian_glyphs": false,
+          "zwnj_in_cmap": false,
+          "weight": "400",
+          "style": "normal"
+        },
+        {
+          "file": "IBMPlexMono-Bold.woff2",
+          "bytes": 39932,
+          "sha256": "87b892f49cfe6e5a4ffea34dc8f9b1355bc851aee214589100049c9298cade43",
+          "variable": false,
+          "persian_glyphs": false,
+          "zwnj_in_cmap": false,
+          "weight": "700",
+          "style": "normal"
+        }
+      ]
+    }
+  ],
+  "byof_slots": [
+    {
+      "id": "iranyekanx",
+      "family": "IRANYekanX",
+      "optical_fallback": "Estedad",
+      "archetype": "modern_corporate_fintech"
+    },
+    {
+      "id": "morabba",
+      "family": "Morabba",
+      "optical_fallback": "Lalezar",
+      "archetype": "viral_impact_display"
+    },
+    {
+      "id": "kalameh",
+      "family": "Kalameh",
+      "optical_fallback": "Lalezar",
+      "archetype": "viral_impact_display"
+    },
+    {
+      "id": "peyda",
+      "family": "Peyda",
+      "optical_fallback": "Estedad",
+      "archetype": "viral_impact_display"
+    },
+    {
+      "id": "yekan_bakh",
+      "family": "Yekan Bakh",
+      "optical_fallback": "Estedad",
+      "archetype": "modern_corporate_fintech"
+    },
+    {
+      "id": "abar",
+      "family": "Abar",
+      "optical_fallback": "Vazirmatn",
+      "archetype": "editorial_captions"
+    },
+    {
+      "id": "doran",
+      "family": "Doran",
+      "optical_fallback": "Amiri",
+      "archetype": "editorial_captions"
+    }
+  ]
+}

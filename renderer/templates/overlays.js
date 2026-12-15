@@ -21,6 +21,23 @@ export const SUPPORTED_LAYER_TYPES = Object.freeze([
   "custom_html",
 ]);
 
+export const SUPPORTED_CAPTION_STYLES = Object.freeze([
+  "pill_highlight",
+  "bold_outline",
+  "gold_bar",
+  "ticker_badge",
+  "comic_burst",
+  "swiss_underline",
+  "terminal_cursor",
+]);
+
+const CAPTION_STYLE_SET = new Set(SUPPORTED_CAPTION_STYLES);
+
+function resolveSafeCaptionStyle(rawStyle) {
+  const s = typeof rawStyle === "string" ? rawStyle.trim().toLowerCase() : "";
+  return CAPTION_STYLE_SET.has(s) ? s : "pill_highlight";
+}
+
 const LTR_ATOM_SRC =
   "(?:[@$€£¥+#](?=[A-Za-z0-9])|[-+](?=[0-9]))?" +
   "[A-Za-z0-9]+" +
@@ -1204,7 +1221,7 @@ function buildDeterministicQrBox(doc, targetUrl) {
  * @param {number} timeMs
  * @param {object | null | undefined} timeline
  */
-function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
+function populateLayerContent(doc, el, layer, graph, timeMs, timeline, options = {}) {
   const props = layer.props && typeof layer.props === "object" ? layer.props : {};
   const lt = String(layer.layer_type || "");
 
@@ -1341,6 +1358,15 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline) {
     case "rtl_captions": {
       const isLtrCaption = props.lang === "en";
       el.setAttribute("dir", isLtrCaption ? "ltr" : "rtl");
+      const captionStyle = resolveSafeCaptionStyle(
+        props.style || props.caption_style || options?.captionStyle || graph?.captions?.style,
+      );
+      el.setAttribute("data-caption-style", captionStyle);
+      const existingClass = String(el.className || "");
+      const styleClass = `sc-caption-style--${captionStyle}`;
+      if (!existingClass.includes(styleClass)) {
+        el.className = existingClass ? `${existingClass} ${styleClass}` : styleClass;
+      }
       const line = createEl(doc, "div", "sc-caption-line");
       const words = Array.isArray(timeline?.words) ? timeline.words : [];
 
@@ -1773,7 +1799,10 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
     const structKey = computeLayerStructuralKey(layer, graph);
     let dynKey = "";
     if (layerType === "rtl_captions") {
-      dynKey = computeRtlCaptionStateKey(layer, timeMs, timeline);
+      const cStyle = resolveSafeCaptionStyle(
+        layer.props?.style || layer.props?.caption_style || options?.captionStyle || graph?.captions?.style,
+      );
+      dynKey = `${cStyle}:${computeRtlCaptionStateKey(layer, timeMs, timeline)}`;
       nonProgressKeyParts.push(`${structKey}#${dynKey}`);
       fullKeyParts.push(`${structKey}#${dynKey}`);
     } else if (layerType === "progress_bar") {
@@ -1849,7 +1878,7 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
     layerEl.style.zIndex = String(Number(layer.z_index ?? 50));
     layerEl.style.opacity = String(clamp(Number(layer.opacity ?? 1), 0, 1));
 
-    populateLayerContent(doc, layerEl, layer, graph, timeMs, timeline);
+    populateLayerContent(doc, layerEl, layer, graph, timeMs, timeline, options);
     if (layerType === "progress_bar") {
       const trackEl = layerEl.firstChild;
       const fillEl = trackEl ? trackEl.firstChild : null;

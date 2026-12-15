@@ -1,0 +1,376 @@
+/**
+ * Unified Future-Proof Entity Rig Interface & Registry (`EntityRigInterface` v1, Pure ESM, 0 deps).
+ *
+ * Decouples camera framing, speech balloons, multi-actor staging, auras, choreography,
+ * and linter bounds from any single character implementation so non-stickman entities
+ * (`cutout_puppet`, `svg_mascot`, `chibi_rig`, `stickman_3d`, `mesh_3d`, `polytope_4d`,
+ * `ai_video_plate`) plug in cleanly with ZERO edits to camera, timeline, or overlay code.
+ */
+
+import { evaluateActorKeyframes } from "./char_keyframes.mjs";
+import { renderStudioActor } from "./char_anatomy.mjs";
+import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
+
+export const STANDARD_ENTITY_ANCHORS = Object.freeze([
+  "head_center",
+  "rest_head_center",
+  "eye_line",
+  "mouth",
+  "left_hand",
+  "right_hand",
+  "prop_anchor",
+  "feet_center",
+  "chest_center",
+  "top_clearance",
+]);
+
+export const SUPPORTED_ENTITY_TYPES = Object.freeze([
+  "stickman_2d",
+  "stickman_3d",
+  "cutout_puppet",
+  "svg_mascot",
+  "chibi_rig",
+  "mesh_3d",
+  "polytope_4d",
+  "ai_video_plate",
+]);
+
+export const REQUIRED_RIG_METHODS = Object.freeze([
+  "evaluateKeyframes",
+  "computeBounds",
+  "renderAuraBack",
+  "renderCore",
+  "renderAuraFront",
+  "getAnchor",
+]);
+
+/** @type {Map<string, (spec: object) => object>} */
+const _entityRigRegistry = new Map();
+
+/**
+ * Validate that an entity rig adapter implements all 6 canonical methods of `EntityRigInterface`.
+ * @param {unknown} adapter
+ * @returns {{ valid: boolean, missing: string[] }}
+ */
+export function validateEntityRigAdapter(adapter) {
+  const missing = [];
+  if (!adapter || typeof adapter !== "object") {
+    return { valid: false, missing: [...REQUIRED_RIG_METHODS] };
+  }
+  for (const method of REQUIRED_RIG_METHODS) {
+    if (typeof adapter[method] !== "function") {
+      missing.push(method);
+    }
+  }
+  return { valid: missing.length === 0, missing };
+}
+
+/**
+ * Build a full 10-anchor map from core geometric measurements.
+ * @param {{ x: number, y: number, headR: number, footY: number, propX?: number, propY?: number }} geom
+ */
+function buildStandardAnchorMap(geom) {
+  const hx = Number(geom.x || 0);
+  const hy = Number(geom.y || 0);
+  const r = Math.max(8, Number(geom.headR || 40));
+  const footY = Number(geom.footY ?? hy + r * 3.2);
+  const chestY = hy + r * 1.15;
+  const px = Number(geom.propX ?? hx + r * 1.1);
+  const py = Number(geom.propY ?? chestY + r * 0.2);
+
+  return {
+    head_center: { x: hx, y: hy },
+    rest_head_center: { x: hx, y: hy },
+    eye_line: { x: hx, y: hy - r * 0.1 },
+    mouth: { x: hx, y: hy + r * 0.34 },
+    left_hand: { x: hx - r * 1.05, y: chestY + r * 0.25 },
+    right_hand: { x: hx + r * 1.05, y: chestY + r * 0.25 },
+    prop_anchor: { x: px, y: py },
+    feet_center: { x: hx, y: footY },
+    chest_center: { x: hx, y: chestY },
+    top_clearance: { x: hx, y: hy - r * 1.35 },
+  };
+}
+
+/**
+ * Built-in `stickman_2d` adapter wrapping PersianCraft's studio keyframed stickman engine.
+ * @param {object} spec
+ */
+function createStickman2DRig(spec) {
+  const cfg = safePlainObject(spec);
+  let lastEval = null;
+  let lastMetrics = null;
+  let lastAnchors = buildStandardAnchorMap({ x: 540, y: 760, headR: 84, footY: 1280 });
+  let lastRenderCtx = null;
+
+  return {
+    entityType: "stickman_2d",
+    id: safeString(cfg.id, "entity_stickman"),
+
+    evaluateKeyframes(timeMs, evalCtx = {}) {
+      const durationMs = Math.max(1, finiteClamp(evalCtx?.durationMs ?? 2500, 1, 3_600_000, 2500));
+      const bundleClockMs = Number(evalCtx?.bundleClockMs ?? timeMs ?? 0);
+      lastEval = evaluateActorKeyframes(cfg, {
+        localTimeMs: finiteClamp(timeMs ?? 0, 0, durationMs, 0),
+        bundleClockMs,
+        durationMs,
+        fps: finiteClamp(evalCtx?.fps ?? 30, 1, 120, 30),
+        seed: Number(evalCtx?.seed ?? 42),
+      });
+      const w = finiteClamp(evalCtx?.width ?? 1080, 64, 7680, 1080);
+      const h = finiteClamp(evalCtx?.height ?? 1920, 64, 7680, 1920);
+      const baseFloorY = finiteClamp(evalCtx?.floorY ?? h * 0.67, 64, h, h * 0.67);
+      const effFloorY = lastEval.hasExplicitY ? h * lastEval.yNorm : baseFloorY;
+      const headR = Math.min(w, h) * 0.088 * finiteClamp(lastEval.actorScale, 0.45, 2.0, 1.0);
+      const ax = w * lastEval.xNorm;
+      const headY = effFloorY - headR * 3.45;
+      lastAnchors = buildStandardAnchorMap({ x: ax, y: headY, headR, footY: effFloorY });
+      lastRenderCtx = evalCtx;
+      return lastEval;
+    },
+
+    computeBounds() {
+      const hc = lastAnchors.head_center;
+      const fc = lastAnchors.feet_center;
+      const r = Math.max(16, (fc.y - hc.y) / 3.45);
+      return {
+        x: Number((hc.x - r * 1.4).toFixed(2)),
+        y: Number((hc.y - r * 1.15).toFixed(2)),
+        width: Number((r * 2.8).toFixed(2)),
+        height: Number((fc.y - (hc.y - r * 1.15)).toFixed(2)),
+      };
+    },
+
+    renderAuraBack(ctx) {
+      if (!ctx || !cfg.aura_color) return false;
+      const safeAura = sanitizeCssColor(cfg.aura_color, null);
+      if (!safeAura || typeof ctx.createRadialGradient !== "function") return false;
+      const c = lastAnchors.chest_center;
+      const r = Math.max(24, (lastAnchors.feet_center.y - lastAnchors.head_center.y) * 0.45);
+      ctx.save();
+      const grad = ctx.createRadialGradient(c.x, c.y, r * 0.1, c.x, c.y, r * 1.35);
+      grad.addColorStop(0, safeAura);
+      grad.addColorStop(1, "rgba(0,0,0,0)");
+      ctx.globalAlpha = 0.28;
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, r * 1.35, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+      return true;
+    },
+
+    renderCore(ctx, renderParams = {}) {
+      const merged = { ...lastRenderCtx, ...safePlainObject(renderParams) };
+      const ep = lastEval || this.evaluateKeyframes(merged.localTimeMs ?? 0, merged);
+      lastMetrics = renderStudioActor(ctx, {
+        actorCfg: cfg,
+        evalPose: ep,
+        width: finiteClamp(merged.width ?? 1080, 64, 7680, 1080),
+        height: finiteClamp(merged.height ?? 1920, 64, 7680, 1920),
+        floorY: finiteClamp(merged.floorY ?? 1280, 64, 7680, 1280),
+        scale: finiteClamp(merged.scale ?? 1, 0.25, 4, 1),
+        mouthPose: merged.mouthPose || { viseme: "X", jawOpen: 0, width: 0.6, round: 0, teeth: 0 },
+        acting: merged.acting || { lidScale: 1, leftBrowLiftPx: 0, rightBrowLiftPx: 0 },
+        bundleClockMs: Number(merged.bundleClockMs ?? 0),
+        seed: Number(merged.seed ?? 42),
+        isDarkBg: Boolean(merged.isDarkBg),
+      });
+      lastAnchors = buildStandardAnchorMap({
+        x: lastMetrics.headCenter.x,
+        y: lastMetrics.headCenter.y,
+        headR: lastMetrics.headRadius,
+        footY: lastMetrics.footY,
+        propX: lastMetrics.propAnchor?.x,
+        propY: lastMetrics.propAnchor?.y,
+      });
+      return lastMetrics;
+    },
+
+    renderAuraFront() {
+      return false;
+    },
+
+    getAnchor(part) {
+      const key = safeString(part, "head_center");
+      const found = Object.hasOwn(lastAnchors, key) ? lastAnchors[key] : lastAnchors.head_center;
+      return { x: Number(found.x.toFixed(2)), y: Number(found.y.toFixed(2)) };
+    },
+  };
+}
+
+/**
+ * Generic deterministic non-stickman procedural rig adapter (supports `svg_mascot`,
+ * `chibi_rig`, `cutout_puppet`, `stickman_3d`, `mesh_3d`, `polytope_4d`, `ai_video_plate`)
+ * so non-stickman entities participate cleanly in camera framing, Z-sorting, and balloons.
+ *
+ * @param {string} entityType
+ * @param {object} spec
+ */
+function createProceduralEntityRig(entityType, spec) {
+  const cfg = safePlainObject(spec);
+  let state = { x: 540, y: 800, headR: 72, footY: 1200, scale: 1, bobPx: 0 };
+  let anchors = buildStandardAnchorMap(state);
+
+  return {
+    entityType,
+    id: safeString(cfg.id, `entity_${entityType}`),
+
+    evaluateKeyframes(timeMs, evalCtx = {}) {
+      const w = finiteClamp(evalCtx?.width ?? 1080, 64, 7680, 1080);
+      const h = finiteClamp(evalCtx?.height ?? 1920, 64, 7680, 1920);
+      const xNorm = finiteClamp(cfg.x ?? 0.5, 0.05, 0.95, 0.5);
+      const yNorm = finiteClamp(cfg.y ?? 0.67, 0.2, 0.95, 0.67);
+      const sc = finiteClamp(cfg.scale ?? 1.0, 0.4, 2.2, 1.0);
+      const headR = Math.min(w, h) * 0.082 * sc;
+      const footY = cfg.y !== undefined ? h * yNorm : finiteClamp(evalCtx?.floorY ?? h * 0.67, 64, h, h * 0.67);
+      const bobPx = Math.sin(Number(timeMs || 0) * 0.004) * headR * 0.06;
+      const headY = footY - headR * 2.6 + bobPx;
+      state = { x: w * xNorm, y: headY, headR, footY, scale: sc, bobPx };
+      anchors = buildStandardAnchorMap(state);
+      return { entityType, ...state, xNorm, yNorm, hasExplicitY: cfg.y !== undefined };
+    },
+
+    computeBounds() {
+      const r = state.headR;
+      return {
+        x: Number((state.x - r * 1.35).toFixed(2)),
+        y: Number((state.y - r * 1.2).toFixed(2)),
+        width: Number((r * 2.7).toFixed(2)),
+        height: Number((state.footY - (state.y - r * 1.2)).toFixed(2)),
+      };
+    },
+
+    renderAuraBack(ctx) {
+      if (!ctx || !cfg.aura_color || typeof ctx.arc !== "function") return false;
+      const col = sanitizeCssColor(cfg.aura_color, null);
+      if (!col) return false;
+      ctx.save();
+      ctx.strokeStyle = col;
+      ctx.globalAlpha = 0.45;
+      ctx.lineWidth = Math.max(3, state.headR * 0.1);
+      ctx.beginPath();
+      ctx.arc(state.x, state.y + state.headR * 0.6, state.headR * 1.45, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+      return true;
+    },
+
+    renderCore(ctx) {
+      if (!ctx || typeof ctx.beginPath !== "function") {
+        return {
+          headCenter: anchors.head_center,
+          headRadius: state.headR,
+          footY: state.footY,
+          propAnchor: anchors.prop_anchor,
+        };
+      }
+      const primary = sanitizeCssColor(cfg.color ?? cfg.outfit_color, "#38bdf8");
+      const ink = sanitizeCssColor(cfg.ink_color, "#0f172a");
+      const r = state.headR;
+      ctx.save();
+      // Ground shadow
+      ctx.fillStyle = "rgba(2, 6, 23, 0.32)";
+      ctx.beginPath();
+      if (typeof ctx.ellipse === "function") {
+        ctx.ellipse(state.x, state.footY, r * 0.95, r * 0.22, 0, 0, Math.PI * 2);
+      } else {
+        ctx.arc(state.x, state.footY, r * 0.5, 0, Math.PI * 2);
+      }
+      ctx.fill();
+
+      // Stylized badge/mascot body (extensible per entityType in Phases 2-3)
+      ctx.fillStyle = primary;
+      ctx.strokeStyle = ink;
+      ctx.lineWidth = Math.max(2.5, r * 0.07);
+      ctx.beginPath();
+      if (typeof ctx.roundRect === "function") {
+        ctx.roundRect(state.x - r * 0.78, state.y + r * 0.65, r * 1.56, r * 1.75, r * 0.45);
+      } else {
+        ctx.rect(state.x - r * 0.78, state.y + r * 0.65, r * 1.56, r * 1.75);
+      }
+      ctx.fill();
+      ctx.stroke();
+
+      // Expressive mascot head
+      ctx.fillStyle = sanitizeCssColor(cfg.skin_color, "#fde68a");
+      ctx.beginPath();
+      ctx.arc(state.x, state.y, r * 0.92, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      // Eyes
+      ctx.fillStyle = ink;
+      ctx.beginPath();
+      ctx.arc(state.x - r * 0.3, state.y - r * 0.08, Math.max(3, r * 0.1), 0, Math.PI * 2);
+      ctx.arc(state.x + r * 0.3, state.y - r * 0.08, Math.max(3, r * 0.1), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      return {
+        headCenter: anchors.head_center,
+        headRadius: state.headR,
+        footY: state.footY,
+        propAnchor: anchors.prop_anchor,
+      };
+    },
+
+    renderAuraFront() {
+      return false;
+    },
+
+    getAnchor(part) {
+      const key = safeString(part, "head_center");
+      const found = Object.hasOwn(anchors, key) ? anchors[key] : anchors.head_center;
+      return { x: Number(found.x.toFixed(2)), y: Number(found.y.toFixed(2)) };
+    },
+  };
+}
+
+// Register all 8 built-in entity rig types
+_entityRigRegistry.set("stickman_2d", createStickman2DRig);
+for (const et of SUPPORTED_ENTITY_TYPES) {
+  if (et !== "stickman_2d") {
+    _entityRigRegistry.set(et, (spec) => createProceduralEntityRig(et, spec));
+  }
+}
+
+/**
+ * Register a custom drop-in entity rig factory conforming to `EntityRigInterface`.
+ * @param {string} typeId
+ * @param {(spec: object) => object} factory
+ */
+export function registerEntityRig(typeId, factory) {
+  const key = safeString(typeId, "").toLowerCase();
+  if (!key || !/^[a-z][a-z0-9_]{1,47}$/.test(key)) {
+    throw new Error(`Invalid entity rig typeId: ${typeId}`);
+  }
+  if (typeof factory !== "function") {
+    throw new TypeError(`Entity rig factory for '${key}' must be a function`);
+  }
+  _entityRigRegistry.set(key, factory);
+}
+
+/**
+ * List currently registered entity rig type IDs.
+ * @returns {string[]}
+ */
+export function listRegisteredEntityRigs() {
+  return Array.from(_entityRigRegistry.keys());
+}
+
+/**
+ * Instantiate an `EntityRigInterface` adapter for `spec` (defaults to `stickman_2d`).
+ * @param {object} spec
+ */
+export function createEntityRig(spec) {
+  const cfg = safePlainObject(spec);
+  const rawType = safeString(cfg.entity_type ?? cfg.rig_type, "stickman_2d").toLowerCase();
+  const factory = _entityRigRegistry.get(rawType) || _entityRigRegistry.get("stickman_2d");
+  const adapter = factory(cfg);
+  const check = validateEntityRigAdapter(adapter);
+  if (!check.valid) {
+    throw new Error(`Entity rig '${rawType}' missing required methods: ${check.missing.join(", ")}`);
+  }
+  return adapter;
+}

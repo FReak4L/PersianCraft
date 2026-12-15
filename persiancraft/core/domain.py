@@ -44,9 +44,22 @@ TransitionInKind = Literal[
     "camera_flow",
     "whip_pan_rtl",
     "whip_pan_ltr",
+    "whip_pan_up",
+    "whip_pan_down",
     "match_morph",
     "ink_wipe",
     "iris_reveal",
+    "blueprint_wipe",
+    "paper_snap",
+    "warm_dissolve",
+    "smash_cut",
+    "freeze_scratch",
+    "gutter_zoom",
+    "occluder_wipe",
+    "light_leak_flash",
+    "paper_rip_wipe",
+    "venetian_wipe",
+    "zoom_punch_beat",
 ]
 
 
