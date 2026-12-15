@@ -538,6 +538,11 @@ def _project_beat_for_digest(beat: Any) -> dict[str, Any]:
     }
     if scene_type_explicit:
         beat_dict["scene_type"] = str(beat.scene_type).strip()
+    speaker_val = str(beat.speaker_id).strip()
+    if speaker_val and speaker_val != "narrator":
+        beat_dict["speaker_id"] = speaker_val
+    if beat.tone_tag is not None:
+        beat_dict["tone_tag"] = beat.tone_tag
     return beat_dict
 
 

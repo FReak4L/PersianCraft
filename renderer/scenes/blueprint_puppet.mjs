@@ -6,6 +6,15 @@
 import { evaluateSpringAt, quantizeOnTwos } from "../engine/spring.mjs";
 import { solveTwoBoneIK } from "../engine/ik2bone.mjs";
 import { evaluateEyeState } from "../engine/eye_fsm.mjs";
+import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "../engine/safe_props.mjs";
+import {
+  VALID_VISEMES,
+  drawParametricMouth,
+  evaluateFacialActingAtTime,
+  evaluateMouthAtTime,
+  resolveVisemeCueIndexBinary,
+  resolveVisemeTrackAndClock,
+} from "../engine/mouth_acting.mjs";
 
 const DEFAULT_PALETTE = Object.freeze({
   bg: "#0b1930",
@@ -41,22 +50,57 @@ function clearHost(el) {
  */
 function readPalette(theme) {
   const p = theme?.palette && typeof theme.palette === "object" ? theme.palette : {};
+  const explicitSurface = sanitizeCssColor(p.surface, null);
+  const surface = explicitSurface || DEFAULT_PALETTE.surface;
   return {
-    bg: typeof p.bg === "string" && p.bg ? p.bg : DEFAULT_PALETTE.bg,
-    bg_mid: typeof p.bg_mid === "string" && p.bg_mid ? p.bg_mid : p.surface || DEFAULT_PALETTE.bg_mid,
-    bg_end: typeof p.bg_end === "string" && p.bg_end ? p.bg_end : DEFAULT_PALETTE.bg_end,
-    surface: typeof p.surface === "string" && p.surface ? p.surface : DEFAULT_PALETTE.surface,
-    primary: typeof p.primary === "string" && p.primary ? p.primary : DEFAULT_PALETTE.primary,
-    accent: typeof p.accent === "string" && p.accent ? p.accent : DEFAULT_PALETTE.accent,
-    text: typeof p.text === "string" && p.text ? p.text : DEFAULT_PALETTE.text,
+    bg: sanitizeCssColor(p.bg, DEFAULT_PALETTE.bg) || DEFAULT_PALETTE.bg,
+    bg_mid: sanitizeCssColor(p.bg_mid, explicitSurface || DEFAULT_PALETTE.bg_mid) || DEFAULT_PALETTE.bg_mid,
+    bg_end: sanitizeCssColor(p.bg_end, DEFAULT_PALETTE.bg_end) || DEFAULT_PALETTE.bg_end,
+    surface,
+    primary: sanitizeCssColor(p.primary, DEFAULT_PALETTE.primary) || DEFAULT_PALETTE.primary,
+    accent: sanitizeCssColor(p.accent, DEFAULT_PALETTE.accent) || DEFAULT_PALETTE.accent,
+    text: sanitizeCssColor(p.text, DEFAULT_PALETTE.text) || DEFAULT_PALETTE.text,
     stroke: DEFAULT_PALETTE.stroke,
   };
 }
 
-const VALID_VISEMES = new Set(["A", "B", "C", "D", "E", "F", "G", "H", "X"]);
+/**
+ * Derive normalized positive beat start timestamps (supporting beats that omit `start_ms`
+ * and specify only `duration_ms` or `target_duration_ms`, matching `registry.mjs`).
+ */
+function resolveNormalizedBeatTransitions(beats) {
+  if (!Array.isArray(beats) || beats.length === 0) {
+    return null;
+  }
+  const transitions = [];
+  let cursorMs = 0;
+  for (let i = 0; i < beats.length; i += 1) {
+    const b = beats[i];
+    if (!b || typeof b !== "object") {
+      continue;
+    }
+    const rawStart = b.start_ms;
+    const hasStart = typeof rawStart === "number" && Number.isFinite(rawStart) && rawStart >= 0;
+    const startMs = hasStart ? rawStart : cursorMs;
+    if (startMs > 0) {
+      transitions.push(startMs);
+    }
+    const rawEnd = b.end_ms;
+    const rawDur = b.duration_ms ?? b.target_duration_ms;
+    if (typeof rawEnd === "number" && Number.isFinite(rawEnd) && rawEnd > startMs) {
+      cursorMs = rawEnd;
+    } else if (typeof rawDur === "number" && Number.isFinite(rawDur) && rawDur > 0) {
+      cursorMs = startMs + rawDur;
+    } else {
+      cursorMs = startMs;
+    }
+  }
+  return transitions;
+}
 
 /**
  * Resolve the active Preston Blair / Rhubarb viseme shape (`A..H, X`) at `timeMs`.
+ * Uses bounded O(log N) binary search via `mouth_acting.mjs`.
  *
  * @param {Array<{ start_ms?: number, end_ms?: number, viseme?: string, value?: string }> | null | undefined} visemeCues
  * @param {number} timeMs
@@ -67,23 +111,13 @@ export function resolveVisemeAtTime(visemeCues, timeMs, fallbackViseme = "X") {
   const safeFallback = VALID_VISEMES.has(String(fallbackViseme || "X").toUpperCase())
     ? String(fallbackViseme || "X").toUpperCase()
     : "X";
-  if (!Array.isArray(visemeCues) || visemeCues.length === 0) {
+  const idx = resolveVisemeCueIndexBinary(visemeCues, timeMs);
+  if (idx < 0) {
     return safeFallback;
   }
-  const t = Number.isFinite(timeMs) ? timeMs : 0;
-  for (let i = 0; i < visemeCues.length; i += 1) {
-    const cue = visemeCues[i];
-    if (!cue || typeof cue !== "object") {
-      continue;
-    }
-    const startMs = Number(cue.start_ms ?? 0);
-    const endMs = Number(cue.end_ms ?? startMs);
-    if (t >= startMs && t < endMs) {
-      const code = String(cue.viseme || cue.value || safeFallback).trim().toUpperCase();
-      return VALID_VISEMES.has(code) ? code : safeFallback;
-    }
-  }
-  return safeFallback;
+  const cue = visemeCues[idx];
+  const code = String(cue?.viseme || cue?.value || safeFallback).trim().toUpperCase();
+  return VALID_VISEMES.has(code) ? code : safeFallback;
 }
 
 /**
@@ -234,11 +268,16 @@ export function renderScene(ctx, sceneHostEl, state) {
   const palette = readPalette(state?.theme);
   const scale = Math.min(width / 1080, height / 1920);
 
-  const beatProps = state?.beat?.props && typeof state.beat.props === "object" ? state.beat.props : {};
-  const bundlePuppet = state?.bundle?.puppet && typeof state.bundle.puppet === "object" ? state.bundle.puppet : {};
+  const beatProps = safePlainObject(state?.beat?.props);
+  const beatPuppetState = safePlainObject(state?.beat?.puppet_state);
+  const bundlePuppet = safePlainObject(state?.bundle?.puppet);
+  const beatPropPuppet = safePlainObject(beatProps.puppet);
+
+  // Merge precedence: bundle.puppet < beat.puppet_state < beat.props.puppet
   const puppetCfg = {
     ...bundlePuppet,
-    ...(beatProps.puppet && typeof beatProps.puppet === "object" ? beatProps.puppet : {}),
+    ...beatPuppetState,
+    ...beatPropPuppet,
   };
   if (typeof beatProps.emotion === "string" && beatProps.emotion) {
     puppetCfg.emotion = beatProps.emotion;
@@ -247,28 +286,70 @@ export function renderScene(ctx, sceneHostEl, state) {
     puppetCfg.enabled = beatProps.enabled;
   }
 
+  const speakerId =
+    safeString(puppetCfg.speaker_id) ||
+    safeString(beatProps.speaker_id) ||
+    safeString(state?.beat?.speaker_id) ||
+    "narrator";
+  const toneTag =
+    safeString(puppetCfg.tone_tag) ||
+    safeString(beatProps.tone_tag) ||
+    safeString(state?.beat?.tone_tag) ||
+    "neutral";
+
   const puppetEnabled = puppetCfg.enabled !== false;
-  const explicitViseme =
-    typeof puppetCfg.viseme === "string" && puppetCfg.viseme.trim()
-      ? puppetCfg.viseme.trim().toUpperCase()
-      : null;
-  const visemeCues = Array.isArray(puppetCfg.visemeCues)
-    ? puppetCfg.visemeCues
-    : Array.isArray(beatProps.visemeCues)
-      ? beatProps.visemeCues
-      : Array.isArray(state?.visemeCues)
-        ? state.visemeCues
-        : null;
-  const activeViseme = explicitViseme && VALID_VISEMES.has(explicitViseme)
-    ? explicitViseme
-    : resolveVisemeAtTime(visemeCues, localTimeMs, "X");
+  const rawExplicitViseme = safeString(puppetCfg.viseme).toUpperCase();
+  const explicitViseme = rawExplicitViseme || null;
+  const resolvedTrack = resolveVisemeTrackAndClock(state, speakerId, beatProps, puppetCfg, {
+    beatPropPuppet,
+    beatPuppetState,
+    beatProps,
+    bundlePuppet,
+  });
+  const mouthPose = evaluateMouthAtTime(resolvedTrack.cues, resolvedTrack.clockMs, {
+    toneTag,
+    explicitViseme: explicitViseme && VALID_VISEMES.has(explicitViseme) ? explicitViseme : null,
+  });
+  const activeViseme = mouthPose.viseme;
 
   if (!ctx) {
-    return { sceneType: "blueprint_puppet", puppetEnabled, scale, viseme: activeViseme };
+    return {
+      sceneType: "blueprint_puppet",
+      puppetEnabled,
+      scale,
+      viseme: activeViseme,
+      jawOpen: mouthPose.jawOpen,
+      speakerId,
+      listening: mouthPose.listening,
+    };
   }
 
+  const bundleClockMs = Math.max(0, finiteClamp(state?.timeMs ?? localTimeMs, 0, 1e12, localTimeMs));
   const timeSec = localTimeMs / 1000;
   const puppetTimeSec = quantizeOnTwos(timeSec, Math.min(30, Math.max(1, fps)));
+
+  const allPhrases =
+    state?.speechPhrases && typeof state.speechPhrases === "object"
+      ? state.speechPhrases
+      : state?.bundle?.speech_phrases && typeof state.bundle.speech_phrases === "object"
+        ? state.bundle.speech_phrases
+        : null;
+  const speakerPhrases =
+    allPhrases && Object.hasOwn(allPhrases, speakerId) ? allPhrases[speakerId] : null;
+  const beatTransitions = resolveNormalizedBeatTransitions(state?.bundle?.beats);
+  const acting = evaluateFacialActingAtTime({
+    timeMs: resolvedTrack.clockMs,
+    bundleTimeMs: bundleClockMs,
+    cues: resolvedTrack.cues,
+    phrases: speakerPhrases,
+    allPhrases,
+    speakerId,
+    toneTag,
+    gazeTarget: safeString(puppetCfg.gaze_target) || null,
+    partnerDirX: finiteClamp(puppetCfg.partner_dir_x, -0.8, 0.8, 0.36),
+    beatTransitions,
+    seed,
+  });
 
   // 1. Deterministic themed gradient & subtle blueprint drafting grid
   const bg = ctx.createLinearGradient(0, 0, 0, height);
@@ -311,8 +392,8 @@ export function renderScene(ctx, sceneHostEl, state) {
   });
 
   const cx = width * 0.5;
-  const bodyY = height * 0.54 + entry.value + Math.sin(puppetTimeSec * 2.4) * (6 * scale);
-  const headY = bodyY - 210 * scale;
+  const bodyY = height * 0.54 + entry.value + acting.headBobPx * 0.65 * scale;
+  const headY = bodyY - 210 * scale + acting.headBobPx * 0.35 * scale;
 
   // Ambient halo behind presenter
   ctx.save();
@@ -348,11 +429,13 @@ export function renderScene(ctx, sceneHostEl, state) {
   }
   ctx.fill();
 
-  // Two-bone IK gesture arm
+  // Two-bone IK gesture arm — rests calmly when silent, lifts with anticipation on stress/emphasis
   const shoulder = { x: cx + 110 * scale, y: bodyY - 30 * scale };
+  const gestureWeight = acting.handLift;
+  const restBreathY = Math.sin(puppetTimeSec * 1.6) * 4;
   const handTarget = {
-    x: cx + (235 + Math.cos(puppetTimeSec * 2.2) * 32) * scale,
-    y: bodyY + (-90 + Math.sin(puppetTimeSec * 3.1) * 44) * scale,
+    x: cx + (175 + gestureWeight * 68) * scale,
+    y: bodyY + (72 + restBreathY - gestureWeight * 165) * scale,
   };
   const ik = solveTwoBoneIK({
     root: shoulder,
@@ -372,6 +455,12 @@ export function renderScene(ctx, sceneHostEl, state) {
   ctx.lineTo(ik.end.x, ik.end.y);
   ctx.stroke();
 
+  // Head + facial rig rotated around head pivot by computed nod/headTiltDeg
+  ctx.save();
+  ctx.translate(cx, headY);
+  ctx.rotate((acting.headTiltDeg * Math.PI) / 180);
+  ctx.translate(-cx, -headY);
+
   // Head
   ctx.fillStyle = "#f8fafc";
   ctx.strokeStyle = palette.stroke;
@@ -381,21 +470,22 @@ export function renderScene(ctx, sceneHostEl, state) {
   ctx.fill();
   ctx.stroke();
 
-  // Deterministic Eye FSM
-  const emotion = String(puppetCfg.emotion || "neutral");
+  // Deterministic Eye FSM on bundle clock with event-triggered blinks & speech-synchronized gaze
+  const emotion = safeString(puppetCfg.emotion, "neutral");
   const eye = evaluateEyeState({
-    timeMs: localTimeMs,
+    timeMs: bundleClockMs,
     emotion,
-    targetGazeX: Math.sin(puppetTimeSec * 0.9) * 0.35,
-    targetGazeY: -0.05,
+    targetGazeX: acting.targetGazeX,
+    targetGazeY: acting.targetGazeY,
     seed,
+    extraBlinkTimesMs: acting.extraBlinkTimesMs,
   });
 
   const eyeOffsets = [-38 * scale, 38 * scale];
   for (const ox of eyeOffsets) {
     const ex = cx + ox;
     const ey = headY - 12 * scale;
-    const eyeH = Math.max(2 * scale, 22 * scale * eye.openness);
+    const eyeH = Math.max(2 * scale, 22 * scale * finiteClamp(eye.openness * acting.lidScale, 0, 1.15, eye.openness));
 
     ctx.fillStyle = palette.stroke;
     ctx.beginPath();
@@ -415,9 +505,10 @@ export function renderScene(ctx, sceneHostEl, state) {
       ctx.fill();
     }
 
-    // Eyebrow
+    // Eyebrow with speech-stress/emphasis lift (asymmetric for sarcastic_genz)
+    const browLiftPx = ox < 0 ? acting.leftBrowLiftPx : acting.rightBrowLiftPx;
     ctx.save();
-    ctx.translate(ex, ey - 32 * scale);
+    ctx.translate(ex, ey - (32 + browLiftPx) * scale);
     const tiltSign = ox < 0 ? 1 : -1;
     ctx.rotate((tiltSign * eye.browTiltDeg * Math.PI) / 180);
     ctx.strokeStyle = palette.stroke;
@@ -429,15 +520,25 @@ export function renderScene(ctx, sceneHostEl, state) {
     ctx.restore();
   }
 
-  // Deterministic 2D Lip-Sync Viseme Mouth (Preston Blair / Rhubarb A..H, X)
-  drawPuppetMouth(ctx, {
+  // Continuous Coarticulated 2D Lip-Sync Mouth (Preston Blair / Rhubarb A..H, X)
+  drawParametricMouth(ctx, {
     cx,
     mouthY: headY + 46 * scale,
     scale,
-    viseme: activeViseme,
+    pose: mouthPose,
     palette,
     emotion,
   });
 
-  return { sceneType: "blueprint_puppet", puppetEnabled: true, scale, viseme: activeViseme };
+  ctx.restore();
+
+  return {
+    sceneType: "blueprint_puppet",
+    puppetEnabled: true,
+    scale,
+    viseme: activeViseme,
+    jawOpen: mouthPose.jawOpen,
+    speakerId,
+    listening: mouthPose.listening,
+  };
 }

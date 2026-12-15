@@ -2309,27 +2309,27 @@ def _phonemize_espeak_ipa(text: str, *, voice: str = "fa") -> str:
     return " ".join(proc.stdout.split())
 
 
-def _text_to_piper_phoneme_ids_with_spans(
+def _text_to_piper_phoneme_ids_detailed(
     text: str,
     phoneme_id_map: dict[str, list[int]] | None,
     *,
     phoneme_type: str = "espeak",
     espeak_voice: str = "fa",
     phonemizer: Callable[[str, str], str] | None = None,
-) -> tuple[list[str], list[int], list[tuple[int, int]] | None]:
-    """Map normalized Persian text into Piper VITS phoneme IDs plus exact per-word ID spans.
-
-    Preserves the exact character-by-character ID stream (including repeated spaces/newlines)
-    and returns ``word_spans = None`` whenever the frontend splits/merges words so Ceil
-    alignment is never mislabeled over proportional splits.
-    """
+) -> tuple[
+    list[str],
+    list[int],
+    list[tuple[int, int]] | None,
+    list[tuple[str, int, int, int]],
+]:
+    """Map normalized Persian text to Piper VITS phoneme IDs, word spans, and phoneme char spans."""
     cleaned = _TINY_AVA_INLINE_TAG_RE.sub(" ", text or "")
     normalized = normalize_persian(cleaned)
     words = [tok for tok in normalized.split() if tok]
     if not words:
-        return [], [], None
+        return [], [], None, []
     if not phoneme_id_map:
-        return words, [], None
+        return words, [], None, []
 
     bos_ids = phoneme_id_map.get("^", [1])
     eos_ids = phoneme_id_map.get("$", [2])
@@ -2348,13 +2348,16 @@ def _text_to_piper_phoneme_ids_with_spans(
     ids: list[int] = list(bos_ids)
     matched_any = False
     group_spans: list[tuple[int, int]] = []
+    phoneme_char_spans: list[tuple[str, int, int, int]] = []
     in_group = False
     group_start = len(ids)
+    word_group_idx = 0
     for ch in phoneme_str:
         if ch.isspace():
             if in_group:
                 group_spans.append((group_start, len(ids)))
                 in_group = False
+                word_group_idx += 1
             mapped = phoneme_id_map.get(ch)
             if mapped:
                 ids.extend(int(x) for x in mapped)
@@ -2366,19 +2369,45 @@ def _text_to_piper_phoneme_ids_with_spans(
                 in_group = True
             mapped = phoneme_id_map.get(ch)
             if mapped:
+                ch_start = len(ids)
                 ids.extend(int(x) for x in mapped)
                 ids.extend(pad_ids)
+                phoneme_char_spans.append((ch, ch_start, len(ids), word_group_idx))
                 matched_any = True
     if in_group:
         group_spans.append((group_start, len(ids)))
     ids.extend(eos_ids)
     if not matched_any:
-        return words, [], None
+        return words, [], None, []
 
     if len(group_spans) == len(words) and all(e > s for s, e in group_spans):
         word_spans: list[tuple[int, int]] | None = group_spans
     else:
         word_spans = None
+    return words, ids, word_spans, phoneme_char_spans
+
+
+def _text_to_piper_phoneme_ids_with_spans(
+    text: str,
+    phoneme_id_map: dict[str, list[int]] | None,
+    *,
+    phoneme_type: str = "espeak",
+    espeak_voice: str = "fa",
+    phonemizer: Callable[[str, str], str] | None = None,
+) -> tuple[list[str], list[int], list[tuple[int, int]] | None]:
+    """Map normalized Persian text into Piper VITS phoneme IDs plus exact per-word ID spans.
+
+    Preserves the exact character-by-character ID stream (including repeated spaces/newlines)
+    and returns ``word_spans = None`` whenever the frontend splits/merges words so Ceil
+    alignment is never mislabeled over proportional splits.
+    """
+    words, ids, word_spans, _ = _text_to_piper_phoneme_ids_detailed(
+        text,
+        phoneme_id_map,
+        phoneme_type=phoneme_type,
+        espeak_voice=espeak_voice,
+        phonemizer=phonemizer,
+    )
     return words, ids, word_spans
 
 
@@ -2484,6 +2513,52 @@ def extract_piper_word_timings_from_ceil_durations(
             WordTiming(word=str(word), display_word=str(word), start_ms=start_ms, end_ms=end_ms)
         )
     return timings
+
+
+def extract_piper_phoneme_timings_from_ceil_durations(
+    phoneme_char_spans: Sequence[tuple[str, int, int, int]],
+    ceil_durations: Sequence[float],
+    *,
+    sample_rate_hz: int = _PIPER_DEFAULT_SAMPLE_RATE_HZ,
+    hop_length: int = 256,
+    total_duration_ms: int | None = None,
+) -> list[dict[str, Any]]:
+    """Convert patched Piper VITS ``Ceil`` frame counts into exact IPA phoneme timing dicts."""
+    if not phoneme_char_spans or not ceil_durations:
+        return []
+    clean_durs = [
+        float(d) if (math.isfinite(float(d)) and float(d) > 0.0) else 0.0
+        for d in ceil_durations
+    ]
+    frame_ms = (float(hop_length) * 1000.0) / float(sample_rate_hz)
+    raw_total_ms = sum(clean_durs) * frame_ms
+    scale = (
+        (float(total_duration_ms) / raw_total_ms)
+        if (total_duration_ms is not None and total_duration_ms > 0 and raw_total_ms > 0.0)
+        else 1.0
+    )
+    n_durs = len(clean_durs)
+    out: list[dict[str, Any]] = []
+    prev_end = 0
+    for ch, pid_s, pid_e, w_idx in phoneme_char_spans:
+        s_idx = max(0, min(n_durs, int(pid_s)))
+        e_idx = max(s_idx, min(n_durs, int(pid_e)))
+        start_ms = max(prev_end, round(sum(clean_durs[:s_idx]) * frame_ms * scale))
+        end_ms = max(start_ms, round(sum(clean_durs[:e_idx]) * frame_ms * scale))
+        if total_duration_ms is not None and total_duration_ms >= 0:
+            start_ms = min(total_duration_ms, start_ms)
+            end_ms = min(total_duration_ms, max(start_ms, end_ms))
+        if end_ms > start_ms:
+            prev_end = end_ms
+            out.append(
+                {
+                    "phoneme": str(ch),
+                    "start_ms": start_ms,
+                    "end_ms": end_ms,
+                    "word_index": int(w_idx),
+                }
+            )
+    return out
 
 
 class PiperFarsiProvider:
@@ -2715,14 +2790,17 @@ class PiperFarsiProvider:
         rtf = 0.0
         mode = "offline_fallback"
         ceil_word_timings: list[WordTiming] | None = None
+        ceil_phoneme_timings: list[dict[str, Any]] | None = None
 
         if session is not None and callable(getattr(session, "run", None)):
-            words, phoneme_ids, word_phoneme_spans = _text_to_piper_phoneme_ids_with_spans(
-                block.combined_tts_text,
-                phoneme_id_map,
-                phoneme_type=phoneme_type,
-                espeak_voice=espeak_voice,
-                phonemizer=phonemizer,
+            words, phoneme_ids, word_phoneme_spans, phoneme_char_spans = (
+                _text_to_piper_phoneme_ids_detailed(
+                    block.combined_tts_text,
+                    phoneme_id_map,
+                    phoneme_type=phoneme_type,
+                    espeak_voice=espeak_voice,
+                    phonemizer=phonemizer,
+                )
             )
             if not phoneme_ids:
                 raise RuntimeError(
@@ -2785,6 +2863,13 @@ class PiperFarsiProvider:
                         sample_rate_hz=sample_rate_hz,
                         total_duration_ms=total_ms,
                     )
+                    if phoneme_char_spans:
+                        ceil_phoneme_timings = extract_piper_phoneme_timings_from_ceil_durations(
+                            phoneme_char_spans,
+                            raw_ceil,
+                            sample_rate_hz=sample_rate_hz,
+                            total_duration_ms=total_ms,
+                        )
             mode = "onnx"
         elif dry_run:
             cleaned = _TINY_AVA_INLINE_TAG_RE.sub(" ", block.combined_tts_text or "")
@@ -2824,7 +2909,7 @@ class PiperFarsiProvider:
                 for i, item in enumerate(timings)
             ],
         )
-        return {
+        result_payload: dict[str, Any] = {
             "audio_bytes": audio_bytes,
             "alignment": _word_timeline_to_char_alignment(timeline),
             "word_timeline": timeline,
@@ -2839,6 +2924,9 @@ class PiperFarsiProvider:
             "rtf": rtf,
             "rtf_within_budget": rtf <= max_rtf,
         }
+        if ceil_phoneme_timings:
+            result_payload["phoneme_timings"] = ceil_phoneme_timings
+        return result_payload
 
 
 def split_speech_min_prob_cuts(

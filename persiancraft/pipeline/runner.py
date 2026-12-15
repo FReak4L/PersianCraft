@@ -330,6 +330,24 @@ def _normalize_scene_asset_key(raw_ref: Any) -> str | None:
     return cleaned.lstrip("/")
 
 
+_FORBIDDEN_PROP_KEYS: frozenset[str] = frozenset({"__proto__", "constructor", "prototype"})
+
+
+def _strip_forbidden_prop_keys(value: Any, *, max_depth: int = 16) -> Any:
+    """Recursively strip JS prototype-pollution keys from declarative beat props."""
+    if max_depth <= 0:
+        return [] if isinstance(value, list) else ({} if isinstance(value, dict) else value)
+    if isinstance(value, dict):
+        return {
+            str(k): _strip_forbidden_prop_keys(v, max_depth=max_depth - 1)
+            for k, v in value.items()
+            if str(k) not in _FORBIDDEN_PROP_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_forbidden_prop_keys(item, max_depth=max_depth - 1) for item in value]
+    return value
+
+
 def _sanitize_beat_scene_props(
     scene_props: dict[str, Any],
     assets_map: dict[str, str] | None,
@@ -351,7 +369,7 @@ def _sanitize_beat_scene_props(
                 if norm_val and _is_safe_asset_ref(norm_val):
                     allowed_lookup.setdefault(norm_val, norm_key)
 
-    cleaned = dict(scene_props)
+    cleaned: dict[str, Any] = _strip_forbidden_prop_keys(dict(scene_props))
     for prop_key in _SCENE_MEDIA_PROP_KEYS:
         if prop_key not in cleaned:
             continue
@@ -524,6 +542,11 @@ def _build_timed_render_beats(
                 "display_text": beat.display_text,
                 "scene_type": scene_type,
                 "scene_props": scene_props,
+                "puppet_state": (
+                    _strip_forbidden_prop_keys(dict(beat.puppet_state))
+                    if isinstance(beat.puppet_state, dict)
+                    else {}
+                ),
                 "transition_in": transition_in,
                 "transition_ms": transition_ms,
                 "start_ms": start_ms,
@@ -1628,7 +1651,7 @@ def _normalize_synthesis_output(
         raw_hist_id = raw.get("history_item_id")
         if isinstance(raw_hist_id, str) and raw_hist_id.strip():
             meta_dict.setdefault("history_item_id", raw_hist_id.strip())
-        for passthrough_key in ("sample_rate_hz", "channels"):
+        for passthrough_key in ("sample_rate_hz", "channels", "phoneme_timings"):
             if passthrough_key in raw and raw[passthrough_key] is not None:
                 meta_dict.setdefault(passthrough_key, raw[passthrough_key])
         return audio_bytes, alignment_dict, int(credits_val), ext_val, meta_dict
@@ -2129,8 +2152,18 @@ def _build_hybrid_segment_sub_bundle(
         else max(1, math.ceil((effective_run_dur / 1000.0) * fps))
     )
 
+    from persiancraft.providers.audio.viseme_lipsync import slice_viseme_bundle_payload
+
+    sliced_visemes = slice_viseme_bundle_payload(
+        render_bundle,
+        run_start_ms=run_start,
+        run_end_ms=run_end,
+        effective_run_dur_ms=effective_run_dur,
+    )
+
     return {
         **dict(render_bundle),
+        **sliced_visemes,
         "render_backend": "video_plate" if run["kind"] == "video_plate" else "cdp_pipe",
         "audio_path": None,
         "no_audio": True,
@@ -2758,6 +2791,8 @@ class ModularPipelineRunner:
         render_plugin: Any,
         dry_run: bool,
         audio_path: str | None,
+        block_artifacts: Sequence[Mapping[str, Any]] | None = None,
+        post_atempo: float | None = None,
     ) -> tuple[CompositionGraphV1, dict[str, Any], list[dict[str, Any]], int]:
         """Build the shared render-bundle core (assets, timed beats, overlays, theme, canvas)."""
         timing_timeline = word_timeline or WordTimelineV1(
@@ -2847,6 +2882,26 @@ class ModularPipelineRunner:
             "rtl" if lang_code.strip().lower().split("-")[0] in _RTL_LANG_PREFIXES else "ltr"
         )
 
+        from persiancraft.providers.audio.viseme_lipsync import build_viseme_bundle_payload
+
+        raw_atempo = (
+            float(post_atempo)
+            if (
+                post_atempo is not None
+                and math.isfinite(float(post_atempo))
+                and float(post_atempo) > 0.0
+            )
+            else float(effective_spec.audio_config.post_atempo or 1.0)
+        )
+        eff_atempo = resolve_effective_post_atempo(raw_atempo) or 1.0
+        viseme_payload = build_viseme_bundle_payload(
+            word_timeline,
+            beats=timed_beats,
+            block_artifacts=block_artifacts if not dry_run else None,
+            post_atempo=eff_atempo,
+            total_duration_ms=composition_graph.total_duration_ms,
+        )
+
         bundle_base: dict[str, Any] = {
             "schema_version": "1.0",
             "job_id": job_id,
@@ -2855,6 +2910,7 @@ class ModularPipelineRunner:
             "composition_graph": comp_graph_dump,
             "timeline": timeline_dump,
             "word_timeline": timeline_dump,
+            **viseme_payload,
             "audio_path": audio_path,
             "assets": assets_map,
             "canvas": {
@@ -3031,8 +3087,9 @@ class ModularPipelineRunner:
             if proc.returncode == 0 and dest.is_file() and dest.stat().st_size > 44:
                 patched = dict(artifact)
                 patched["audio_path"] = str(dest)
-                # Clear pre-trim alignment so _align_all_blocks aligns the tightened audio directly.
+                # Clear pre-trim alignment & phoneme timings so downstream uses shortened audio.
                 patched["alignment"] = None
+                patched.pop("phoneme_timings", None)
                 patched["pre_align_tightened"] = True
                 updated.append(patched)
             else:
@@ -3224,6 +3281,8 @@ class ModularPipelineRunner:
             block_duration_ms = max(block_timeline.total_duration_ms, max_word_end)
             if block_duration_ms <= 0:
                 block_duration_ms = sum(b.target_duration_ms for b in block_beats)
+            artifact["aligned_offset_ms"] = offset_ms
+            artifact["aligned_duration_ms"] = block_duration_ms
             offset_ms += block_duration_ms
 
         if len(block_sources) == 1:
@@ -5000,6 +5059,7 @@ class ModularPipelineRunner:
             **block_ref,
             "is_hook_block": block.is_hook_block,
             "beat_ids": block.beat_ids,
+            "speaker_id": block.speaker_id,
         }
 
         async with self._get_cache_key_lock(block.cache_key):
@@ -5072,7 +5132,7 @@ class ModularPipelineRunner:
                     cached_out_fmt = str(cached_meta.get("output_format") or "").strip()
                     if cached_out_fmt:
                         hit_artifact["output_format"] = cached_out_fmt
-                    for passthrough_key in ("sample_rate_hz", "channels"):
+                    for passthrough_key in ("sample_rate_hz", "channels", "phoneme_timings"):
                         if cached_meta.get(passthrough_key) is not None:
                             hit_artifact[passthrough_key] = cached_meta[passthrough_key]
                     cached_df_path = cached_meta.get("human_mic_denoised_path")
@@ -5940,7 +6000,7 @@ class ModularPipelineRunner:
                 committed_artifact["request_id"] = req_id
             if resolved_out_fmt:
                 committed_artifact["output_format"] = resolved_out_fmt
-            for passthrough_key in ("sample_rate_hz", "channels"):
+            for passthrough_key in ("sample_rate_hz", "channels", "phoneme_timings"):
                 if extra_meta.get(passthrough_key) is not None:
                     committed_artifact[passthrough_key] = extra_meta[passthrough_key]
             return committed_artifact, False, actual_credits
@@ -8308,6 +8368,8 @@ class ModularPipelineRunner:
             render_plugin=render_plugin,
             dry_run=ctx.opts.dry_run,
             audio_path=str(master_audio_path),
+            block_artifacts=tts_state.block_artifacts,
+            post_atempo=effective_spec.audio_config.post_atempo,
         )
 
         audio_master_plugin: Any = self.container.registry.resolve(PluginKind.AUDIO_MASTER)

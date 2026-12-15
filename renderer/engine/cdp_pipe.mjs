@@ -2011,7 +2011,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     const bundleJsonLiteral = JSON.stringify(validated.bundle);
     await runStageExpression(
       cdp,
-      `window.__PERSIANCRAFT_LOAD__(${bundleJsonLiteral})`,
+      `window.__PERSIANCRAFT_LOAD__(JSON.parse(${JSON.stringify(bundleJsonLiteral)}))`,
       "__PERSIANCRAFT_LOAD__",
     );
     if (cli.transparent) {
