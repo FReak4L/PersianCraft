@@ -269,6 +269,7 @@ const sceneState = {
   fps: 30,
   seed: 77,
   durationMs: 3000,
+  bundleAssets: { chart_card_01: "assets/chart_card_01.png" },
   timeline: { words: wordTimeline },
   beat: {
     id: "b_3d_eye",
@@ -355,3 +356,120 @@ console.log(JSON.stringify({
     assert res["photoOverlayRendered"] is True
     assert res["seekParityExact"] is True
     assert res["repParityExact"] is True
+
+
+def test_round2_audit_six_regression_guards() -> None:
+    """Prove all 6 Round-2 audit findings stay permanently closed."""
+    from persiancraft.providers.director.reel_remixer import _resolve_adaptive_scdet_thresholds
+
+    # Bug #6: initial_threshold clamped inside [adaptive_scdet_min, adaptive_scdet_max]
+    init_hi, low_hi, high_hi = _resolve_adaptive_scdet_thresholds(18.0, 25.0)
+    assert init_hi == 18.0
+    assert low_hi == ()
+    assert all(18.0 < t <= 25.0 for t in high_hi)
+    init_lo, low_lo, high_lo = _resolve_adaptive_scdet_thresholds(4.0, 10.0)
+    assert init_lo == 10.0
+    assert high_lo == ()
+    assert all(4.0 <= t < 10.0 for t in low_lo)
+
+    script = r"""
+import { compileActorMacros } from "./renderer/engine/acting_macros.mjs";
+import { createEntityRig } from "./renderer/engine/entity_registry.mjs";
+import { createCamera3D } from "./renderer/engine/proj3d.mjs";
+import { renderScene } from "./renderer/scenes/blueprint_puppet.mjs";
+
+// Bug #5: acting_macros LRU digest hashes display_word and token
+const tlSwapA = [
+  { display_word: "اول", start_ms: 400, end_ms: 600 },
+  { display_word: "هدف", start_ms: 1200, end_ms: 1500 },
+];
+const tlSwapB = [
+  { display_word: "هدف", start_ms: 400, end_ms: 600 },
+  { display_word: "اول", start_ms: 1200, end_ms: 1500 },
+];
+const mA = compileActorMacros({ acting_macros: [{ macro: "double_take", on_word: "هدف" }] }, {
+  durationMs: 3000, wordTimeline: tlSwapA,
+});
+const mB = compileActorMacros({ acting_macros: [{ macro: "double_take", on_word: "هدف" }] }, {
+  durationMs: 3000, wordTimeline: tlSwapB,
+});
+
+// Bug #2: stickman_3d macro gaze releases cleanly after [startMs, endMs]
+const cam = createCamera3D({ eye: { x: 0, y: 170, z: 540 }, target: { x: 0, y: 120, z: 0 } });
+const rig3d = createEntityRig({
+  entity_type: "stickman_3d",
+  acting_macros: [{ macro: "double_take", t_ms: 200 }],
+});
+const duringMacro = rig3d.evaluateKeyframes(320, { camera3D: cam, durationMs: 3000 });
+const afterMacro = rig3d.evaluateKeyframes(1600, { camera3D: cam, durationMs: 3000 });
+
+// Bug #1 (missing photo skipped) + Bug #3 (stage_3d dynamic lightDir) + Bug #4 (global beat1)
+const fillsLeft = [];
+const fillsRight = [];
+const makeCtx = (fills) => ({
+  save() {}, restore() {}, translate() {}, scale() {}, rotate() {},
+  transform() {}, setTransform() {}, beginPath() {}, closePath() {},
+  moveTo() {}, lineTo() {}, quadraticCurveTo() {}, bezierCurveTo() {},
+  arc() {}, ellipse() {}, rect() {}, roundRect() {}, clip() {},
+  set fillStyle(v) { this._fs = v; }, get fillStyle() { return this._fs; },
+  fill() { if (typeof this._fs === "string" && this._fs.startsWith("#")) fills.push(this._fs); },
+  stroke() {}, fillRect() {}, strokeRect() {}, clearRect() {}, fillText() {}, strokeText() {},
+  measureText() { return { width: 40 }; },
+  createLinearGradient() { return { addColorStop() {} }; },
+  createRadialGradient() { return { addColorStop() {} }; },
+  drawImage() {}, setLineDash() {},
+});
+const multiBeatWords = [
+  { word: "اول", start_ms: 200, end_ms: 500 },
+  { word: "هدف", start_ms: 2200, end_ms: 2500 },
+  { word: "آخر", start_ms: 3400, end_ms: 3800 },
+];
+const baseBeat1 = {
+  width: 1080, height: 1920, fps: 30, seed: 11, durationMs: 4000, localTimeMs: 300, timeMs: 2300,
+  timeline: { words: multiBeatWords },
+  beat: {
+    id: "b2", start_ms: 2000, display_text: "هدف",
+    props: {
+      rig_mode: "stickman_3d",
+      stage_3d: "cyber_lab_3d",
+      environment_props: { lighting: { preset: "cyber", key_angle_deg: -75 } },
+      puppet: {
+        id: "p1",
+        acting_macros: [{ macro: "desk_slam_reveal", on_word: "هدف" }],
+        photo_overlay_keyframes: [{ t_ms: 0, photo_overlay: "nonexistent_asset_xyz" }],
+      },
+    },
+  },
+};
+const repL = renderScene(makeCtx(fillsLeft), null, baseBeat1);
+const repR = renderScene(makeCtx(fillsRight), null, {
+  ...baseBeat1,
+  beat: {
+    ...baseBeat1.beat,
+    props: {
+      ...baseBeat1.beat.props,
+      environment_props: { lighting: { preset: "cyber", key_angle_deg: 140 } },
+    },
+  },
+});
+const slamFoleyT = repL.tactileFoleyMarkers?.[0]?.t_ms ?? -1;
+
+console.log(JSON.stringify({
+  macroSwapAStart: mA.compiled?.[0]?.startMs,
+  macroSwapBStart: mB.compiled?.[0]?.startMs,
+  gazeDuringMacro: duringMacro.gazeActive,
+  gazeAfterMacro: afterMacro.gazeActive,
+  missingPhotoSkipped: (repL.photoModesRendered || []).length === 0,
+  stage3DLightingDiffers: JSON.stringify(fillsLeft) !== JSON.stringify(fillsRight),
+  beat1GlobalAnchorMs: slamFoleyT,
+}));
+"""
+    res = _run_node_esm_json(script)
+    assert res["macroSwapAStart"] == 1200
+    assert res["macroSwapBStart"] == 400
+    assert res["gazeDuringMacro"] is True
+    assert res["gazeAfterMacro"] is False
+    assert res["missingPhotoSkipped"] is True
+    assert res["stage3DLightingDiffers"] is True
+    # Beat 1 starts at 2000ms; global word "هدف" at 2200ms resolves to 200ms beat-local
+    assert 150 <= res["beat1GlobalAnchorMs"] <= 350

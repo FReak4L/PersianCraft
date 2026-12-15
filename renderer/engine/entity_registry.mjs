@@ -723,22 +723,34 @@ function createStickman3DRig(spec) {
     let gazeActive = false;
     let gazeX = defaultGazeX;
     let gazeY = defaultGazeY;
-    if (hasAuthorGaze || hasMacroGaze) {
-      const firstMacroGazeMs = hasMacroGaze ? Number(macroGazeKf[0]?.t_ms ?? 0) : 0;
-      if (hasAuthorGaze || localTimeMs >= firstMacroGazeMs) {
-        const gazeSource = merge3DChannelKeyframes(macroGazeKf, authorGazeKf, anchorOpts);
+    const hasExplicitGazeTarget = safeString(cfg.gaze_target, "").length > 0;
+    const gazeWindows = Array.isArray(compiledMacros.gazeWindows) ? compiledMacros.gazeWindows : [];
+    const inMacroGazeWindow =
+      hasMacroGaze &&
+      (gazeWindows.length > 0
+        ? gazeWindows.some((w) => localTimeMs >= w.startMs && localTimeMs <= w.endMs)
+        : localTimeMs >= Number(macroGazeKf[0]?.t_ms ?? 0));
+    if (!hasExplicitGazeTarget && (hasAuthorGaze || inMacroGazeWindow)) {
+      const gazeSource = merge3DChannelKeyframes(
+        inMacroGazeWindow ? macroGazeKf : null,
+        authorGazeKf,
+        anchorOpts,
+      );
+      if (gazeSource) {
         const evaluatedGaze = evaluateObjectTrack(
           gazeSource,
           localTimeMs,
-          { x: defaultGazeX, y: defaultGazeY },
+          { x: defaultGazeX, y: defaultGazeY, _release: false },
           {
             ...anchorOpts,
             bounds: { x: [-1, 1], y: [-1, 1] },
           },
         );
-        gazeX = Number(finiteClamp(evaluatedGaze.x, -1, 1, 0).toFixed(4));
-        gazeY = Number(finiteClamp(evaluatedGaze.y, -1, 1, 0).toFixed(4));
-        gazeActive = true;
+        if (evaluatedGaze._release !== true) {
+          gazeX = Number(finiteClamp(evaluatedGaze.x, -1, 1, 0).toFixed(4));
+          gazeY = Number(finiteClamp(evaluatedGaze.y, -1, 1, 0).toFixed(4));
+          gazeActive = true;
+        }
       }
     }
 
@@ -811,6 +823,7 @@ function createStickman3DRig(spec) {
       poseB: evalState.poseB,
       poseBlend: Number(evalState.poseBlend.toFixed(4)),
       gaze: evalState.gaze,
+      gazeActive: Boolean(evalState.gazeActive),
       worldTransform3D: evalState.worldTransform3D,
       appliedMacros: evalState.appliedMacros,
       tactileImpacts: evalState.tactileImpacts,

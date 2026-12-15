@@ -939,7 +939,7 @@ function getWordTimelineDigest(wordTimeline) {
     if (!w || typeof w !== "object") continue;
     const rec = /** @type {Record<string, unknown>} */ (w);
     mixStr(
-      `${String(rec.word ?? rec.text ?? "")}:${String(rec.start_ms ?? rec.t_ms ?? rec.start ?? "")}:${String(rec.end_ms ?? rec.end ?? "")}|`,
+      `${String(rec.word ?? rec.text ?? rec.display_word ?? rec.token ?? "")}:${String(rec.start_ms ?? rec.t_ms ?? rec.start ?? "")}:${String(rec.end_ms ?? rec.end ?? "")}|`,
     );
   }
   const digest = `${len}:${h.toString(36)}`;

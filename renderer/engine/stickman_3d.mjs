@@ -268,8 +268,8 @@ function computePose3DTargets(poseName, u, timeSec) {
     pelvisY = u * 2.75 + hop * u * 0.72;
     lFootTgt = { x: -u * 0.52, y: hop * u * 0.65, z: -u * 0.28 };
     rFootTgt = { x: u * 0.52, y: hop * u * 0.85, z: u * 0.32 };
-    lHandTgt = { x: -u * 1.15, y: pelvisY + u * 2.2, z: u * 0.35 };
-    rHandTgt = { x: u * 1.15, y: pelvisY + u * 2.35, z: u * 0.45 };
+    lHandTgt = { x: -u * 1.48, y: pelvisY + u * 2.35, z: u * 0.14 };
+    rHandTgt = { x: u * 1.48, y: pelvisY + u * 2.48, z: u * 0.18 };
   } else if (poseName === "martial_guard") {
     pelvisY = u * 2.15;
     lFootTgt = { x: -u * 0.75, y: 0, z: u * 0.55 };
@@ -334,8 +334,8 @@ function computePose3DTargets(poseName, u, timeSec) {
     leanZ = -u * 0.08;
     lFootTgt = { x: -u * 0.56, y: pump * u * 0.42, z: -u * 0.14 };
     rFootTgt = { x: u * 0.56, y: pump * u * 0.42, z: u * 0.14 };
-    lHandTgt = { x: -u * 1.32, y: pelvisY + u * 2.65 + pump * u * 0.2, z: u * 0.35 };
-    rHandTgt = { x: u * 1.32, y: pelvisY + u * 2.65 + pump * u * 0.2, z: u * 0.35 };
+    lHandTgt = { x: -u * 1.52, y: pelvisY + u * 2.68 + pump * u * 0.2, z: u * 0.14 };
+    rHandTgt = { x: u * 1.52, y: pelvisY + u * 2.68 + pump * u * 0.2, z: u * 0.14 };
   } else if (poseName === "facepalm_3d") {
     pelvisY = u * 2.36;
     leanZ = u * 0.26;

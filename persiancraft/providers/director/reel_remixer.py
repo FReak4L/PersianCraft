@@ -321,8 +321,8 @@ def _resolve_remix_options(
 def _resolve_adaptive_scdet_thresholds(
     adaptive_scdet_min: float,
     adaptive_scdet_max: float,
-) -> tuple[tuple[float, ...], tuple[float, ...]]:
-    """Build deterministic low/high scdet fallback thresholds wired to [min, max]."""
+) -> tuple[float, tuple[float, ...], tuple[float, ...]]:
+    """Build deterministic initial + low/high scdet thresholds clamped to [min, max]."""
     low_bound = float(adaptive_scdet_min)
     high_bound = float(adaptive_scdet_max)
     if (
@@ -339,17 +339,19 @@ def _resolve_adaptive_scdet_thresholds(
             f"min={adaptive_scdet_min!r}, max={adaptive_scdet_max!r}"
         )
 
-    low_list = [t for t in (9.0, 6.0) if low_bound <= t < 14.0]
-    if low_bound < 14.0 and low_bound not in low_list:
+    initial_threshold = min(max(14.0, low_bound), high_bound)
+
+    low_list = [t for t in (9.0, 6.0) if low_bound <= t < initial_threshold]
+    if low_bound < initial_threshold and low_bound not in low_list:
         low_list.append(low_bound)
     low_thresholds = tuple(sorted(set(low_list), reverse=True))
 
-    high_list = [t for t in (22.0, 30.0) if 14.0 < t <= high_bound]
-    if high_bound > 14.0 and high_bound not in high_list:
+    high_list = [t for t in (22.0, 30.0) if initial_threshold < t <= high_bound]
+    if high_bound > initial_threshold and high_bound not in high_list:
         high_list.append(high_bound)
     high_thresholds = tuple(sorted(set(high_list)))
 
-    return low_thresholds, high_thresholds
+    return initial_threshold, low_thresholds, high_thresholds
 
 
 def _validate_regular_no_symlink(path: Path) -> Path:
@@ -738,7 +740,7 @@ def deconstruct_reference_reel(
     if not resolved_ffmpeg:
         raise FileNotFoundError("ffmpeg executable is required for deconstruct_reference_reel")
 
-    low_thresholds, high_thresholds = _resolve_adaptive_scdet_thresholds(
+    init_threshold, low_thresholds, high_thresholds = _resolve_adaptive_scdet_thresholds(
         adaptive_scdet_min,
         adaptive_scdet_max,
     )
@@ -746,6 +748,7 @@ def deconstruct_reference_reel(
     scdet = probe_adaptive_scdet_cuts(
         resolved_video,
         resolved_ffmpeg,
+        initial_threshold=init_threshold,
         fallback_low_thresholds=low_thresholds,
         fallback_high_thresholds=high_thresholds,
     )

@@ -434,11 +434,17 @@
           totalDurationMs,
           stageState.defaultSceneType,
         );
-        const stageWordTimeline = Array.isArray(stageState.timeline?.words)
-          ? stageState.timeline.words
+        const rawStageWordContainer = Array.isArray(stageState.timeline?.words)
+          ? stageState.timeline
           : Array.isArray(stageState.bundle?.word_timeline?.words)
-            ? stageState.bundle.word_timeline.words
+            ? stageState.bundle.word_timeline
             : null;
+        const stageWordTimeline = rawStageWordContainer
+          ? {
+              words: rawStageWordContainer.words,
+              clockMode: rawStageWordContainer.local === true ? "beat_local" : "global",
+            }
+          : null;
         const inBeatStartMs = Math.max(0, Number(resolved.beat?.start_ms ?? 0) || 0);
         const prevBeatStartMs = Math.max(0, Number(resolved.previousBeat?.start_ms ?? 0) || 0);
         const inCamera = evaluateStageCamera({

@@ -21,7 +21,11 @@ import {
 } from "../engine/multi_actor_stage.mjs";
 import { renderPostCameraSpeechBalloons } from "../engine/balloon_solver.mjs";
 import { renderBehindSubjectDepthText, solveSpatialPlacement } from "../engine/placement_solver.mjs";
-import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
+import {
+  renderEnvironmentBackground,
+  renderEnvironmentForeground,
+  sanitizePlateAssetUrl,
+} from "../engine/scene_environments.mjs";
 import { evaluateLightingRig } from "../engine/lighting_rig.mjs";
 import {
   DEPTH_PLANES,
@@ -521,13 +525,26 @@ export function renderScene(ctx, sceneHostEl, state) {
   // Opt-in Studio Keyframed Stickman Multi-Actor Engine (`rig_mode === "stickman"` or `"stickman_3d"`).
   // Preserves SCENE_TYPES === 10 and 100% legacy backward compatibility.
   if (rigMode === "stickman" || rigMode === "stickman_3d") {
-    const wordTimeline = Array.isArray(state?.timeline?.words)
-      ? state.timeline.words
-      : Array.isArray(state?.bundle?.word_timeline?.words)
-        ? state.bundle.word_timeline.words
-        : Array.isArray(state?.bundle?.timeline?.words)
-          ? state.bundle.timeline.words
-          : null;
+    const rawWordContainer =
+      Array.isArray(state?.timeline?.words)
+        ? state.timeline
+        : Array.isArray(state?.bundle?.word_timeline?.words)
+          ? state.bundle.word_timeline
+          : Array.isArray(state?.bundle?.timeline?.words)
+            ? state.bundle.timeline
+            : null;
+    const rawWordArray = rawWordContainer ? rawWordContainer.words : null;
+    const explicitWordClock = safeString(
+      rawWordContainer?.clockMode ?? rawWordContainer?.clock_mode,
+      "",
+    ).toLowerCase();
+    const isBeatLocalWords =
+      rawWordContainer?.local === true ||
+      explicitWordClock === "beat_local" ||
+      explicitWordClock === "local";
+    const wordTimeline = rawWordArray
+      ? { words: rawWordArray, clockMode: isBeatLocalWords ? "beat_local" : "global" }
+      : null;
     const beatStartMs = Math.max(0, finiteClamp(state?.beat?.start_ms ?? 0, 0, 3_600_000, 0));
     const explicitTactileImpacts = Array.isArray(beatProps.tactile_4d) ? beatProps.tactile_4d : [];
     const beatFallbackMacros = Array.isArray(beatProps.acting_macros)
@@ -1236,7 +1253,7 @@ export function renderScene(ctx, sceneHostEl, state) {
       ...(lightingState
         ? {
             lighting: lightingState,
-            lightDir: resolveLightDir3D({ lighting: lightingState }),
+            lightDir: resolveLightDir3D({ lighting: lightingState }).dir,
           }
         : {}),
     };
@@ -1519,7 +1536,7 @@ export function renderScene(ctx, sceneHostEl, state) {
     if (useInternalCamera && state?.camera) {
       applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.FOREGROUND, width, height);
     }
-    const suppressDefaultDesk = hasOpaquePhotoBg && !hasExplicitEnv;
+    const suppressDefaultDesk = Boolean(stage3DId) || (hasOpaquePhotoBg && !hasExplicitEnv);
     const fgPlateInfo = renderEnvironmentForeground(ctx, {
       envType,
       envCfg: suppressDefaultDesk ? { ...envCfg, desk: false } : envCfg,
@@ -1547,16 +1564,22 @@ export function renderScene(ctx, sceneHostEl, state) {
         photoModesRendered.push(pr.mode);
       }
     }
-    // Channel 11 (`photo_overlay`): render active keyframed actor photo callout overlays cleanly
+    // Channel 11 (`photo_overlay`): render ONLY verified plate/bundle assets (never paint a blank fallback rect)
     for (let i = 0; i < evaluatedActors.length; i += 1) {
       const poId = evaluatedActors[i].evalPose?.photoOverlay;
       if (!poId) continue;
+      const rawPoRef =
+        typeof poId === "object"
+          ? (poId.image_url ?? poId.url ?? poId.plate ?? poId.asset_id ?? "")
+          : poId;
+      const safePoUrl = sanitizePlateAssetUrl(rawPoRef, bundleAssetsRef);
+      if (!safePoUrl) continue;
       const poSpec =
         typeof poId === "object"
-          ? poId
+          ? { ...poId, image_url: safePoUrl }
           : {
               mode: "cutout_sticker_interact",
-              asset_id: poId,
+              image_url: safePoUrl,
               x: finiteClamp(evaluatedActors[i].evalPose.xNorm >= 0.5 ? 0.24 : 0.76, 0.16, 0.84, 0.74),
               y: 0.32,
             };
