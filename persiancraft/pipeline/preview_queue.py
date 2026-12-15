@@ -531,6 +531,8 @@ def _project_beat_for_digest(beat: Any) -> dict[str, Any]:
         "scene_props": dict(beat.scene_props),
         "asset_refs": list(beat.asset_refs),
         "camera_preset": str(beat.camera_preset),
+        "speaker_id": str(beat.speaker_id),
+        "tone_tag": beat.tone_tag,
         "puppet_state": dict(beat.puppet_state),
         "beat_overlays": [ov.model_dump(mode="json") for ov in beat.beat_overlays],
         "transition_in": _enum_str(beat.transition_in),

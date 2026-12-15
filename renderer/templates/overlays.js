@@ -1056,12 +1056,21 @@ export function appendBidiText(doc, parent, text) {
   if (!str) {
     return;
   }
+  const makeTextNode = (chunk) => {
+    if (typeof doc.createTextNode === "function") {
+      return doc.createTextNode(chunk);
+    }
+    const span = doc.createElement("span");
+    span.className = "sc-bidi-text";
+    span.textContent = chunk;
+    return span;
+  };
   const ltrRunRe = new RegExp(LTR_RUN_SRC, "g");
   let cursor = 0;
   let match;
   while ((match = ltrRunRe.exec(str)) !== null) {
     if (match.index > cursor) {
-      parent.appendChild(doc.createTextNode(str.slice(cursor, match.index)));
+      parent.appendChild(makeTextNode(str.slice(cursor, match.index)));
     }
     const bdi = doc.createElement("bdi");
     bdi.setAttribute("dir", "ltr");
@@ -1070,7 +1079,7 @@ export function appendBidiText(doc, parent, text) {
     cursor = ltrRunRe.lastIndex;
   }
   if (cursor < str.length) {
-    parent.appendChild(doc.createTextNode(str.slice(cursor)));
+    parent.appendChild(makeTextNode(str.slice(cursor)));
   }
 }
 

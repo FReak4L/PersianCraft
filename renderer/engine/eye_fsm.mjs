@@ -86,6 +86,7 @@ function blinkEnvelope(localMs, closeMs, holdMs, openMs) {
  * @param {number} [params.targetGazeX=0]
  * @param {number} [params.targetGazeY=0]
  * @param {number} [params.seed=42]
+ * @param {number[]} [params.extraBlinkTimesMs=[]]
  * @returns {{
  *   openness: number,
  *   pupilX: number,
@@ -100,10 +101,14 @@ export function evaluateEyeState({
   targetGazeX = 0,
   targetGazeY = 0,
   seed = 42,
+  extraBlinkTimesMs = [],
 } = {}) {
   const safeTimeMs = Number.isFinite(timeMs) && timeMs > 0 ? timeMs : 0;
   const normalizedSeed = Number.isFinite(seed) ? Math.trunc(seed) : 42;
-  const profile = EMOTION_PROFILES[String(emotion).toLowerCase()] || EMOTION_PROFILES.neutral;
+  const emoKey = String(emotion).toLowerCase();
+  const profile = Object.hasOwn(EMOTION_PROFILES, emoKey)
+    ? EMOTION_PROFILES[emoKey]
+    : EMOTION_PROFILES.neutral;
 
   // Walk deterministic blink cycles from t = 0 so arbitrary seeking is 100% invariant.
   let cycleStartMs = 0;
@@ -138,6 +143,20 @@ export function evaluateEyeState({
 
     cycleStartMs += cycleDurationMs;
     cycleIndex += 1;
+  }
+
+  // Deterministic event-triggered blinks (head turns, speaker switches, emotion shifts; <= 64).
+  if (Array.isArray(extraBlinkTimesMs) && extraBlinkTimesMs.length > 0) {
+    const cap = Math.min(extraBlinkTimesMs.length, 64);
+    for (let i = 0; i < cap; i += 1) {
+      const bt = Number(extraBlinkTimesMs[i]);
+      if (Number.isFinite(bt) && bt >= 0) {
+        const eventFactor = blinkEnvelope(safeTimeMs - bt, 65, 20, 75);
+        if (eventFactor < blinkFactor) {
+          blinkFactor = eventFactor;
+        }
+      }
+    }
   }
 
   // Deterministic micro-saccade slots (every 650 ms) with fast 60 ms transition

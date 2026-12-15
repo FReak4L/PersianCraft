@@ -330,6 +330,10 @@
           timeline: stageState.timeline,
           bundle: stageState.bundle,
           bundleAssets,
+          visemeCues: stageState.bundle?.viseme_cues ?? null,
+          visemeTracks: stageState.bundle?.viseme_tracks ?? null,
+          visemeTimebase: stageState.bundle?.viseme_timebase ?? null,
+          speechPhrases: stageState.bundle?.speech_phrases ?? null,
           seed: stageState.seed,
           transparentHud: isTransparentHud,
         };
