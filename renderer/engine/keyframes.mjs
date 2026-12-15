@@ -1,84 +1,484 @@
 /**
- * Universal Deterministic Keyframe Evaluator (Pure ESM, 0 deps).
+ * Universal Deterministic Hierarchical Keyframe Evaluator v2 (Pure ESM, 0 deps).
  *
  * Powers camera keyframes, character pose-to-pose keyframes, facial expression
- * keyframes, hand/prop trajectories, and scene-level object tracks with 100%
- * random-access seek determinism (`f(timeMs)` with zero cross-frame mutation).
+ * keyframes, gaze & photo-overlay channels, acting macros, hand/prop trajectories,
+ * and scene-level object tracks with 100% random-access seek determinism
+ * (`f(timeMs)` with zero cross-frame mutation).
+ *
+ * Supported timeline anchor types (resolved in deterministic dependency order):
+ *   1. `on_word` / `word_idx` (+ `offset_ms` anticipation lead-in, Persian ZWNJ & Yeh/Kaf aware)
+ *   2. Absolute `t_ms` / `time_ms` / `t` or normalized `at` / `progress` in [0, 1]
+ *   3. `after_id` relative DAG chaining (+ `after_prev_ms` / `delay_ms` / `offset_ms`, DFS cycle-safe)
+ *   4. `after_prev_ms` sequential chaining relative to the preceding input entry
  */
 
 import { evaluateEasing } from "./motion_tokens.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString } from "./safe_props.mjs";
 
+const MAX_TIME_MS = 3_600_000;
+const DIACRITICS_RE = /[\u064B-\u065F\u0670\u0640]/g;
+const BIDI_CTRL_RE = /[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+const PUNCT_RE = /[.,!?;:،؛؟«»"'`()[\]{}<>…–—/\\|]+/g;
+const ZWNJ_MULTI_RE = /\u200C+/g;
+const ZWNJ_SPACE_RE = /\s*\u200C\s*/g;
+const ZWNJ_EDGE_RE = /^\u200C+|\u200C+$/g;
+
 /**
- * Resolve a single keyframe timestamp in milliseconds.
- * Accepts `t_ms` / `time_ms` (absolute ms) OR normalized `at` / `progress` in [0, 1]
- * scaled against `durationMs`.
+ * Check whether an object field holds a finite numeric value (excluding booleans/blanks).
  *
- * @param {object} kf
- * @param {number} durationMs
- * @returns {number}
+ * @param {Record<string, unknown>} obj
+ * @param {string} fieldName
+ * @returns {boolean}
  */
-function resolveKeyframeTimeMs(kf, durationMs) {
-  if (kf.t_ms !== undefined && kf.t_ms !== null) {
-    return finiteClamp(kf.t_ms, 0, 3_600_000, 0);
+function hasFiniteField(obj, fieldName) {
+  const val = obj[fieldName];
+  if (val === undefined || val === null || typeof val === "boolean") {
+    return false;
   }
-  if (kf.time_ms !== undefined && kf.time_ms !== null) {
-    return finiteClamp(kf.time_ms, 0, 3_600_000, 0);
+  if (typeof val === "number") {
+    return Number.isFinite(val);
   }
-  if (kf.t !== undefined && kf.t !== null) {
-    return finiteClamp(kf.t, 0, 3_600_000, 0);
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    return trimmed.length > 0 && Number.isFinite(Number(trimmed));
   }
-  if (kf.at !== undefined && kf.at !== null) {
-    return finiteClamp(kf.at, 0, 1, 0) * Math.max(1, durationMs);
-  }
-  if (kf.progress !== undefined && kf.progress !== null) {
-    return finiteClamp(kf.progress, 0, 1, 0) * Math.max(1, durationMs);
-  }
-  return 0;
+  return false;
 }
 
 /**
- * Normalize and defensively bound an arbitrary array of keyframes.
- * Caps count at `LIMITS.MAX_KEYFRAMES` (64), strips prototype-pollution keys,
- * and sorts ascending by `t_ms` stably.
+ * Normalize a Persian/Arabic/Latin word token for deterministic `on_word` matching.
+ * Lowercases, strips Arabic/Persian diacritics (`\u064B-\u065F\u0670`), normalizes
+ * Arabic Yeh (`\u064A`/`\u0649` -> `\u06CC`) and Kaf (`\u0643` -> `\u06A9`),
+ * strips punctuation, and normalizes Persian ZWNJ (`\u200C`).
+ *
+ * @param {unknown} raw
+ * @returns {string}
+ */
+export function normalizePersianWordToken(raw) {
+  if (typeof raw !== "string") {
+    return "";
+  }
+  return raw
+    .toLowerCase()
+    .replace(BIDI_CTRL_RE, "")
+    .replace(DIACRITICS_RE, "")
+    .replace(/[\u064A\u0649]/g, "\u06CC")
+    .replace(/\u0643/g, "\u06A9")
+    .replace(PUNCT_RE, " ")
+    .replace(ZWNJ_MULTI_RE, "\u200C")
+    .replace(ZWNJ_SPACE_RE, "\u200C")
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(ZWNJ_EDGE_RE, "");
+}
+
+/**
+ * Strip ZWNJ and internal whitespace for relaxed Persian compound-word matching
+ * (e.g. `"میخواهم"` <-> `"می‌خواهم"` <-> `"می خواهم"`).
+ *
+ * @param {string} normToken
+ * @returns {string}
+ */
+function stripZwnjToken(normToken) {
+  return normToken.replace(/[\u200C\s]+/g, "");
+}
+
+/**
+ * Extract the raw timestamp in milliseconds from a single word-timeline entry.
+ * Supports `start_ms`, `t_ms`, `start` (seconds), and `end_ms` / `end` (when `edge === "end"`).
+ *
+ * @param {unknown} wordEntry
+ * @param {string} edge
+ * @returns {number | null}
+ */
+function readWordTimestampMs(wordEntry, edge) {
+  if (!wordEntry || typeof wordEntry !== "object") {
+    return null;
+  }
+  const w = /** @type {Record<string, unknown>} */ (wordEntry);
+  if (edge === "end") {
+    if (hasFiniteField(w, "end_ms")) {
+      return finiteClamp(w.end_ms, 0, MAX_TIME_MS, 0);
+    }
+    if (hasFiniteField(w, "end")) {
+      return finiteClamp(Number(w.end) * 1000, 0, MAX_TIME_MS, 0);
+    }
+  }
+  if (hasFiniteField(w, "start_ms")) {
+    return finiteClamp(w.start_ms, 0, MAX_TIME_MS, 0);
+  }
+  if (hasFiniteField(w, "t_ms")) {
+    return finiteClamp(w.t_ms, 0, MAX_TIME_MS, 0);
+  }
+  if (hasFiniteField(w, "start")) {
+    return finiteClamp(Number(w.start) * 1000, 0, MAX_TIME_MS, 0);
+  }
+  if (hasFiniteField(w, "end_ms")) {
+    return finiteClamp(w.end_ms, 0, MAX_TIME_MS, 0);
+  }
+  return null;
+}
+
+/**
+ * Extract the word list from an array or `{ words: [...] }` timeline container.
+ *
+ * @param {unknown} wordTimeline
+ * @returns {unknown[] | null}
+ */
+function extractWordsArray(wordTimeline) {
+  if (Array.isArray(wordTimeline)) {
+    return wordTimeline;
+  }
+  if (wordTimeline && typeof wordTimeline === "object") {
+    const words = /** @type {Record<string, unknown>} */ (wordTimeline).words;
+    if (Array.isArray(words)) {
+      return words;
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolve a word-anchored keyframe (`word_idx` or `on_word`) to a beat-local timestamp in ms.
+ *
+ * Bundle-clock conversion rule:
+ *   When `beatStartMs > 0` and the matched word timestamp `wMs >= beatStartMs`, `wordTimeline`
+ *   timestamps are treated as global bundle-clock timestamps and converted via `wMs - beatStartMs`.
+ *   Otherwise `wMs` is treated as already beat-local and used directly.
+ *
+ * Negative `offset_ms` (clamped to `[-5000, 5000]`) enables anticipation lead-in BEFORE the spoken
+ * keyword (e.g. `offset_ms: -120`). Returns `null` when no word anchor is specified or unmatched.
+ *
+ * @param {unknown} kf
+ * @param {unknown} wordTimeline
+ * @param {{ beatStartMs?: number, durationMs?: number }} [opts]
+ * @returns {number | null}
+ */
+export function resolveWordAnchorMs(kf, wordTimeline, opts = {}) {
+  const words = extractWordsArray(wordTimeline);
+  if (!words || words.length === 0) {
+    return null;
+  }
+  const raw = safePlainObject(kf);
+  const beatStartMs = Math.max(0, finiteClamp(opts.beatStartMs ?? 0, 0, MAX_TIME_MS, 0));
+  const wordEdge = safeString(raw.word_edge, "start").toLowerCase();
+
+  let matchedWord = null;
+
+  if (hasFiniteField(raw, "word_idx")) {
+    const idx = Math.round(finiteClamp(raw.word_idx, 0, words.length - 1, 0));
+    matchedWord = words[idx];
+  } else {
+    const onWordRaw = safeString(raw.on_word, "");
+    if (!onWordRaw) {
+      return null;
+    }
+    const targetNorm = normalizePersianWordToken(onWordRaw);
+    if (!targetNorm) {
+      return null;
+    }
+    const targetNoZwnj = stripZwnjToken(targetNorm);
+    const occurrence = Math.max(
+      0,
+      Math.round(finiteClamp(raw.word_occurrence ?? raw.match_occurrence ?? 0, 0, 10_000, 0)),
+    );
+
+    const hasGlobalWindow =
+      beatStartMs > 0 &&
+      words.some((item) => {
+        const ts = readWordTimestampMs(item, "start");
+        return ts !== null && ts >= beatStartMs;
+      });
+
+    const collectMatches = (restrictToBeat) => {
+      const exactMatches = [];
+      const relaxedMatches = [];
+      for (let i = 0; i < words.length; i += 1) {
+        const entry = words[i];
+        if (!entry || typeof entry !== "object") {
+          continue;
+        }
+        const rec = /** @type {Record<string, unknown>} */ (entry);
+        if (restrictToBeat) {
+          const startTs = readWordTimestampMs(rec, "start");
+          if (startTs === null || startTs < beatStartMs) {
+            continue;
+          }
+        }
+        const wordText = safeString(rec.word ?? rec.display_word ?? rec.text ?? rec.token, "");
+        if (!wordText) {
+          continue;
+        }
+        const normWord = normalizePersianWordToken(wordText);
+        if (!normWord) {
+          continue;
+        }
+        if (normWord === targetNorm) {
+          exactMatches.push(rec);
+          relaxedMatches.push(rec);
+        } else if (stripZwnjToken(normWord) === targetNoZwnj) {
+          relaxedMatches.push(rec);
+        }
+      }
+      if (exactMatches.length > occurrence) {
+        return exactMatches[occurrence];
+      }
+      if (relaxedMatches.length > occurrence) {
+        return relaxedMatches[occurrence];
+      }
+      return null;
+    };
+
+    matchedWord = hasGlobalWindow ? (collectMatches(true) ?? collectMatches(false)) : collectMatches(false);
+  }
+
+  if (!matchedWord) {
+    return null;
+  }
+  const rawMs = readWordTimestampMs(matchedWord, wordEdge);
+  if (rawMs === null) {
+    return null;
+  }
+  const localBaseMs = beatStartMs > 0 && rawMs >= beatStartMs ? rawMs - beatStartMs : rawMs;
+  const offsetMs = finiteClamp(raw.offset_ms ?? 0, -5000, 5000, 0);
+  return finiteClamp(localBaseMs + offsetMs, 0, MAX_TIME_MS, 0);
+}
+
+/**
+ * Resolve explicit absolute (`t_ms`/`time_ms`/`t`) or normalized (`at`/`progress`) timestamp.
+ *
+ * @param {Record<string, unknown>} kf
+ * @param {number} durationMs
+ * @returns {{ tMs: number, anchorKind: string } | null}
+ */
+function resolveExplicitTimeMs(kf, durationMs) {
+  if (hasFiniteField(kf, "t_ms")) {
+    return { tMs: finiteClamp(kf.t_ms, 0, MAX_TIME_MS, 0), anchorKind: "t_ms" };
+  }
+  if (hasFiniteField(kf, "time_ms")) {
+    return { tMs: finiteClamp(kf.time_ms, 0, MAX_TIME_MS, 0), anchorKind: "time_ms" };
+  }
+  if (hasFiniteField(kf, "t")) {
+    return { tMs: finiteClamp(kf.t, 0, MAX_TIME_MS, 0), anchorKind: "t" };
+  }
+  if (hasFiniteField(kf, "at")) {
+    return {
+      tMs: finiteClamp(kf.at, 0, 1, 0) * Math.max(1, durationMs),
+      anchorKind: "at",
+    };
+  }
+  if (hasFiniteField(kf, "progress")) {
+    return {
+      tMs: finiteClamp(kf.progress, 0, 1, 0) * Math.max(1, durationMs),
+      anchorKind: "progress",
+    };
+  }
+  return null;
+}
+
+/**
+ * Resolve an arbitrary hierarchical keyframe list (word anchors, absolute/normalized timestamps,
+ * `after_id` DAG references with cycle detection, and `after_prev_ms` chains) into a bounded,
+ * stably sorted timeline.
  *
  * @param {unknown} rawKeyframes
- * @param {{ durationMs?: number, maxKeyframes?: number }} [options]
- * @returns {Array<{ t_ms: number, ease: string | number[], hold: boolean, value: unknown, data: Record<string, unknown> }>}
+ * @param {{
+ *   durationMs?: number,
+ *   maxKeyframes?: number,
+ *   wordTimeline?: unknown,
+ *   words?: unknown,
+ *   beatStartMs?: number,
+ * }} [options]
+ * @returns {Array<{
+ *   id: string | null,
+ *   t_ms: number,
+ *   ease: string | number[],
+ *   hold: boolean,
+ *   value: unknown,
+ *   data: Record<string, unknown>,
+ *   anchorKind: string,
+ *   cycleBroken: boolean,
+ *   _order: number,
+ * }>}
  */
-export function normalizeKeyframes(rawKeyframes, options = {}) {
+export function resolveKeyframeTimeline(rawKeyframes, options = {}) {
   if (!Array.isArray(rawKeyframes) || rawKeyframes.length === 0) {
     return [];
   }
-  const durationMs = Math.max(1, finiteClamp(options.durationMs ?? 3000, 1, 3_600_000, 3000));
+  const durationMs = Math.max(1, finiteClamp(options.durationMs ?? 3000, 1, MAX_TIME_MS, 3000));
+  const beatStartMs = Math.max(0, finiteClamp(options.beatStartMs ?? 0, 0, MAX_TIME_MS, 0));
+  const wordTimeline = options.wordTimeline ?? options.words ?? null;
   const maxKf = Math.min(
     LIMITS.MAX_KEYFRAMES,
-    Math.max(1, Math.round(finiteClamp(options.maxKeyframes ?? LIMITS.MAX_KEYFRAMES, 1, LIMITS.MAX_KEYFRAMES, LIMITS.MAX_KEYFRAMES))),
+    Math.max(
+      1,
+      Math.round(
+        finiteClamp(
+          options.maxKeyframes ?? LIMITS.MAX_KEYFRAMES,
+          1,
+          LIMITS.MAX_KEYFRAMES,
+          LIMITS.MAX_KEYFRAMES,
+        ),
+      ),
+    ),
   );
   const bounded = rawKeyframes.slice(0, maxKf);
-  const out = [];
+  const count = bounded.length;
 
-  for (let i = 0; i < bounded.length; i += 1) {
+  /** @type {Array<Record<string, unknown>>} */
+  const raws = Array.from({ length: count });
+  /** @type {Array<string | null>} */
+  const ids = Array.from({ length: count });
+  /** @type {Record<string, number>} */
+  const idToIndex = Object.create(null);
+
+  for (let i = 0; i < count; i += 1) {
     const raw = safePlainObject(bounded[i]);
-    const tMs = resolveKeyframeTimeMs(raw, durationMs);
+    raws[i] = raw;
+    const entryId = safeString(raw.id, "");
+    ids[i] = entryId || null;
+    if (entryId && !Object.hasOwn(idToIndex, entryId)) {
+      idToIndex[entryId] = i;
+    }
+  }
+
+  // DFS state: 0 = unvisited, 1 = visiting (on active stack), 2 = resolved
+  const visitState = new Uint8Array(count);
+  const resolvedMs = new Float64Array(count);
+  /** @type {string[]} */
+  const anchorKinds = Array.from({ length: count }, () => "default");
+  /** @type {boolean[]} */
+  const inCycle = Array.from({ length: count }, () => false);
+  /** @type {boolean[]} */
+  const cycleBroken = Array.from({ length: count }, () => false);
+  /** @type {number[]} */
+  const stack = [];
+
+  /**
+   * @param {number} idx
+   * @returns {number}
+   */
+  const resolveIndex = (idx) => {
+    if (visitState[idx] === 2) {
+      return resolvedMs[idx];
+    }
+    if (visitState[idx] === 1) {
+      const cycleStart = stack.indexOf(idx);
+      const fromPos = cycleStart >= 0 ? cycleStart : 0;
+      for (let s = fromPos; s < stack.length; s += 1) {
+        inCycle[stack[s]] = true;
+        cycleBroken[stack[s]] = true;
+      }
+      inCycle[idx] = true;
+      cycleBroken[idx] = true;
+      return 0;
+    }
+
+    visitState[idx] = 1;
+    stack.push(idx);
+
+    const raw = raws[idx];
+    let tMs = 0;
+    let anchorKind = "default";
+
+    // 1. Word anchor (`word_idx` / `on_word`) when wordTimeline is supplied
+    const hasWordAnchor = hasFiniteField(raw, "word_idx") || safeString(raw.on_word, "").length > 0;
+    let resolvedViaWord = false;
+    if (hasWordAnchor && wordTimeline) {
+      const wordMs = resolveWordAnchorMs(raw, wordTimeline, { beatStartMs, durationMs });
+      if (wordMs !== null) {
+        tMs = wordMs;
+        anchorKind = hasFiniteField(raw, "word_idx") ? "word_idx" : "on_word";
+        resolvedViaWord = true;
+      }
+    }
+
+    if (!resolvedViaWord) {
+      // 2. Explicit absolute/normalized timestamp (`t_ms`, `time_ms`, `t`, `at`, `progress`)
+      const explicit = resolveExplicitTimeMs(raw, durationMs);
+      if (explicit !== null) {
+        tMs = explicit.tMs;
+        anchorKind = explicit.anchorKind;
+      } else {
+        // 3. Relative DAG reference (`after_id`)
+        const afterId = safeString(raw.after_id, "");
+        if (afterId) {
+          const delta = finiteClamp(
+            raw.after_prev_ms ?? raw.delay_ms ?? raw.offset_ms ?? 0,
+            -MAX_TIME_MS,
+            MAX_TIME_MS,
+            0,
+          );
+          if (Object.hasOwn(idToIndex, afterId)) {
+            const depIdx = idToIndex[afterId];
+            const baseMs = resolveIndex(depIdx);
+            if (inCycle[idx]) {
+              tMs = 0;
+              cycleBroken[idx] = true;
+              anchorKind = "after_id_cycle";
+            } else {
+              tMs = finiteClamp(baseMs + delta, 0, MAX_TIME_MS, 0);
+              anchorKind = "after_id";
+            }
+          } else {
+            tMs = finiteClamp(delta, 0, MAX_TIME_MS, 0);
+            anchorKind = "after_id_missing";
+          }
+        } else if (hasFiniteField(raw, "after_prev_ms")) {
+          // 4. Sequential relative chaining (`after_prev_ms` without `after_id`)
+          const delta = finiteClamp(raw.after_prev_ms, -MAX_TIME_MS, MAX_TIME_MS, 0);
+          const baseMs = idx > 0 ? resolveIndex(idx - 1) : 0;
+          if (inCycle[idx]) {
+            tMs = 0;
+            cycleBroken[idx] = true;
+            anchorKind = "after_prev_cycle";
+          } else {
+            tMs = finiteClamp(baseMs + delta, 0, MAX_TIME_MS, 0);
+            anchorKind = "after_prev_ms";
+          }
+        }
+      }
+    }
+
+    stack.pop();
+    visitState[idx] = 2;
+    if (inCycle[idx]) {
+      tMs = 0;
+      cycleBroken[idx] = true;
+    }
+    resolvedMs[idx] = tMs;
+    anchorKinds[idx] = anchorKind;
+    return tMs;
+  };
+
+  const out = Array.from({ length: count });
+  for (let i = 0; i < count; i += 1) {
+    const tMs = resolveIndex(i);
+    const raw = raws[i];
     const hold = raw.hold === true || safeString(raw.ease, "").toLowerCase() === "hold";
     let ease = "ease_in_out";
     if (hold) {
       ease = "hold";
     } else if (Array.isArray(raw.ease) && raw.ease.length === 4) {
-      ease = raw.ease.map((n, idx) => finiteClamp(n, idx % 2 === 0 ? 0 : -2, idx % 2 === 0 ? 1 : 3, 0.5));
+      ease = raw.ease.map((n, idx) =>
+        finiteClamp(n, idx % 2 === 0 ? 0 : -2, idx % 2 === 0 ? 1 : 3, 0.5),
+      );
     } else {
       ease = safeString(raw.ease ?? raw.easing, "ease_in_out");
     }
 
-    out.push({
+    out[i] = {
+      id: ids[i],
       t_ms: tMs,
       ease,
       hold,
       value: raw.value,
       data: raw,
+      anchorKind: anchorKinds[i],
+      cycleBroken: cycleBroken[i],
       _order: i,
-    });
+    };
   }
 
   out.sort((a, b) => (a.t_ms !== b.t_ms ? a.t_ms - b.t_ms : a._order - b._order));
@@ -86,27 +486,68 @@ export function normalizeKeyframes(rawKeyframes, options = {}) {
 }
 
 /**
- * Locate bracketing keyframes `(prev, next)` for `timeMs` in a sorted keyframe list.
+ * Normalize and defensively bound an arbitrary array of keyframes.
+ * Caps count at `LIMITS.MAX_KEYFRAMES` (64), strips prototype-pollution keys,
+ * resolves hierarchical anchors (word/DAG/relative), and sorts ascending by `t_ms` stably.
+ *
+ * @param {unknown} rawKeyframes
+ * @param {{
+ *   durationMs?: number,
+ *   maxKeyframes?: number,
+ *   wordTimeline?: unknown,
+ *   words?: unknown,
+ *   beatStartMs?: number,
+ * }} [options]
+ */
+export function normalizeKeyframes(rawKeyframes, options = {}) {
+  return resolveKeyframeTimeline(rawKeyframes, options);
+}
+
+/**
+ * O(log N) upper-bound binary search returning the LAST index `i` with `kfs[i].t_ms <= t`,
+ * or `0` when `t < kfs[0].t_ms`. Preserves exact duplicate-timestamp tie-breaking.
+ *
+ * @param {Array<{ t_ms: number }>} kfs
+ * @param {number} t
+ * @returns {number}
+ */
+function findLastIndexAtOrBefore(kfs, t) {
+  if (t < kfs[0].t_ms) {
+    return 0;
+  }
+  let lo = 0;
+  let hi = kfs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (kfs[mid].t_ms <= t) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return Math.max(0, lo - 1);
+}
+
+/**
+ * Locate bracketing keyframes `(prev, next)` for `timeMs` in a sorted keyframe list via O(log N) binary search.
+ *
  * @param {Array<{ t_ms: number }>} kfs
  * @param {number} timeMs
  */
 function findBracket(kfs, timeMs) {
-  const t = Math.max(0, finiteClamp(timeMs, 0, 3_600_000, 0));
-  if (t <= kfs[0].t_ms) {
+  const t = Math.max(0, finiteClamp(timeMs, 0, MAX_TIME_MS, 0));
+  if (t < kfs[0].t_ms) {
     return { prev: kfs[0], next: kfs[0], index: 0 };
   }
   const lastIdx = kfs.length - 1;
   if (t >= kfs[lastIdx].t_ms) {
     return { prev: kfs[lastIdx], next: kfs[lastIdx], index: lastIdx };
   }
-  for (let i = 0; i < lastIdx; i += 1) {
-    const a = kfs[i];
-    const b = kfs[i + 1];
-    if (t >= a.t_ms && t < b.t_ms) {
-      return { prev: a, next: b, index: i };
-    }
+  const idx = findLastIndexAtOrBefore(kfs, t);
+  if (t === kfs[idx].t_ms || idx >= lastIdx) {
+    return { prev: kfs[idx], next: kfs[idx], index: idx };
   }
-  return { prev: kfs[lastIdx], next: kfs[lastIdx], index: lastIdx };
+  return { prev: kfs[idx], next: kfs[idx + 1], index: idx };
 }
 
 /**
@@ -115,7 +556,7 @@ function findBracket(kfs, timeMs) {
  * @param {unknown} rawKeyframes
  * @param {number} timeMs
  * @param {number} defaultValue
- * @param {{ durationMs?: number, fps?: number, min?: number, max?: number }} [options]
+ * @param {{ durationMs?: number, fps?: number, min?: number, max?: number, wordTimeline?: unknown, words?: unknown, beatStartMs?: number }} [options]
  * @returns {number}
  */
 export function evaluateScalarTrack(rawKeyframes, timeMs, defaultValue, options = {}) {
@@ -127,7 +568,7 @@ export function evaluateScalarTrack(rawKeyframes, timeMs, defaultValue, options 
     return fallback;
   }
 
-  const t = Math.max(0, finiteClamp(timeMs, 0, 3_600_000, 0));
+  const t = Math.max(0, finiteClamp(timeMs, 0, MAX_TIME_MS, 0));
   const { prev, next } = findBracket(kfs, t);
   const v0 = finiteClamp(prev.value, minVal, maxVal, fallback);
   if (prev === next || prev.hold || next.t_ms <= prev.t_ms) {
@@ -145,13 +586,12 @@ export function evaluateScalarTrack(rawKeyframes, timeMs, defaultValue, options 
 
 /**
  * Evaluate a discrete keyframe track (e.g. pose IDs, facial emotions, eye styles, prop names).
- * Returns active value, previous value, timestamp of transition, and eased transition progress
- * so scenes can apply crisp anticipation/overshoot blends on discrete state changes.
+ * Uses O(log N) binary search with last-keyframe tie-breaking on duplicate timestamps.
  *
  * @param {unknown} rawKeyframes
  * @param {number} timeMs
  * @param {string} defaultValue
- * @param {{ durationMs?: number, fps?: number, transitionMs?: number, field?: string }} [options]
+ * @param {{ durationMs?: number, fps?: number, transitionMs?: number, field?: string, wordTimeline?: unknown, words?: unknown, beatStartMs?: number }} [options]
  * @returns {{
  *   value: string,
  *   prevValue: string,
@@ -160,6 +600,7 @@ export function evaluateScalarTrack(rawKeyframes, timeMs, defaultValue, options 
  *   transitionProgress: number,
  *   hold: boolean,
  *   keyframeIndex: number,
+ *   activeData: Record<string, unknown>,
  * }}
  */
 export function evaluateDiscreteTrack(rawKeyframes, timeMs, defaultValue, options = {}) {
@@ -170,14 +611,15 @@ export function evaluateDiscreteTrack(rawKeyframes, timeMs, defaultValue, option
       value: fallback,
       prevValue: fallback,
       changedAtMs: 0,
-      elapsedSinceChangeMs: Math.max(0, finiteClamp(timeMs, 0, 3_600_000, 0)),
+      elapsedSinceChangeMs: Math.max(0, finiteClamp(timeMs, 0, MAX_TIME_MS, 0)),
       transitionProgress: 1,
       hold: true,
       keyframeIndex: -1,
+      activeData: Object.create(null),
     };
   }
 
-  const t = Math.max(0, finiteClamp(timeMs, 0, 3_600_000, 0));
+  const t = Math.max(0, finiteClamp(timeMs, 0, MAX_TIME_MS, 0));
   const field = safeString(options.field, "");
   const readVal = (kf) => {
     const raw = field
@@ -186,15 +628,7 @@ export function evaluateDiscreteTrack(rawKeyframes, timeMs, defaultValue, option
     return safeString(raw, fallback);
   };
 
-  let activeIdx = 0;
-  for (let i = 0; i < kfs.length; i += 1) {
-    if (t >= kfs[i].t_ms) {
-      activeIdx = i;
-    } else {
-      break;
-    }
-  }
-
+  const activeIdx = findLastIndexAtOrBefore(kfs, t);
   const active = kfs[activeIdx];
   const prev = activeIdx > 0 ? kfs[activeIdx - 1] : active;
   const value = readVal(active);
@@ -220,6 +654,7 @@ export function evaluateDiscreteTrack(rawKeyframes, timeMs, defaultValue, option
     transitionProgress,
     hold: active.hold,
     keyframeIndex: activeIdx,
+    activeData: active.data,
   };
 }
 
@@ -230,7 +665,7 @@ export function evaluateDiscreteTrack(rawKeyframes, timeMs, defaultValue, option
  * @param {unknown} rawKeyframes
  * @param {number} timeMs
  * @param {Record<string, number | string | boolean>} defaults
- * @param {{ durationMs?: number, fps?: number, bounds?: Record<string, [number, number]> }} [options]
+ * @param {{ durationMs?: number, fps?: number, bounds?: Record<string, [number, number]>, wordTimeline?: unknown, words?: unknown, beatStartMs?: number }} [options]
  * @returns {Record<string, number | string | boolean>}
  */
 export function evaluateObjectTrack(rawKeyframes, timeMs, defaults, options = {}) {
@@ -241,7 +676,7 @@ export function evaluateObjectTrack(rawKeyframes, timeMs, defaults, options = {}
     return result;
   }
 
-  const t = Math.max(0, finiteClamp(timeMs, 0, 3_600_000, 0));
+  const t = Math.max(0, finiteClamp(timeMs, 0, MAX_TIME_MS, 0));
   const bounds = safePlainObject(options.bounds);
   const { prev, next } = findBracket(kfs, t);
   const segDurMs = Math.max(1, next.t_ms - prev.t_ms);
@@ -254,23 +689,26 @@ export function evaluateObjectTrack(rawKeyframes, timeMs, defaults, options = {}
         fps: options.fps ?? 60,
       });
 
-  const keys = Object.keys(safeDefaults);
-  for (let i = 0; i < keys.length; i += 1) {
-    const key = keys[i];
-    const defVal = safeDefaults[key];
+  const fieldNames = Object.keys(safeDefaults);
+  for (let i = 0; i < fieldNames.length; i += 1) {
+    const fieldName = fieldNames[i];
+    const defVal = safeDefaults[fieldName];
     if (typeof defVal === "number") {
-      const lim = Array.isArray(bounds[key]) && bounds[key].length === 2 ? bounds[key] : [-1e9, 1e9];
-      const v0 = finiteClamp(prev.data[key], lim[0], lim[1], defVal);
+      const lim =
+        Array.isArray(bounds[fieldName]) && bounds[fieldName].length === 2
+          ? bounds[fieldName]
+          : [-1e9, 1e9];
+      const v0 = finiteClamp(prev.data[fieldName], lim[0], lim[1], defVal);
       if (isHold) {
-        result[key] = v0;
+        result[fieldName] = v0;
       } else {
-        const v1 = finiteClamp(next.data[key], lim[0], lim[1], v0);
-        result[key] = finiteClamp(v0 + (v1 - v0) * eased, lim[0], lim[1], v0);
+        const v1 = finiteClamp(next.data[fieldName], lim[0], lim[1], v0);
+        result[fieldName] = finiteClamp(v0 + (v1 - v0) * eased, lim[0], lim[1], v0);
       }
     } else if (typeof defVal === "boolean") {
-      result[key] = typeof prev.data[key] === "boolean" ? prev.data[key] : defVal;
+      result[fieldName] = typeof prev.data[fieldName] === "boolean" ? prev.data[fieldName] : defVal;
     } else if (typeof defVal === "string") {
-      result[key] = safeString(prev.data[key], defVal);
+      result[fieldName] = safeString(prev.data[fieldName], defVal);
     }
   }
 

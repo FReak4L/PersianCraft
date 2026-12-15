@@ -9,9 +9,15 @@
  * random-access seeking (`f(timeMs)` -> 100% Seek Parity).
  */
 
+import { compileActorMacros } from "./acting_macros.mjs";
 import { evaluateBehaviorState, resolveBehaviorProfile } from "./behavior_fsm.mjs";
 import { resolveAuraSpec } from "./char_auras.mjs";
-import { evaluateDiscreteTrack, evaluateObjectTrack } from "./keyframes.mjs";
+import {
+  evaluateDiscreteTrack,
+  evaluateObjectTrack,
+  evaluateScalarTrack,
+  resolveKeyframeTimeline,
+} from "./keyframes.mjs";
 import { finiteClamp, safePlainObject, safeString } from "./safe_props.mjs";
 
 export const FOLLOW_THROUGH_DELAY_MS = 45;
@@ -500,35 +506,133 @@ function resolveNamedPose(poseName, timeMs) {
   return KEY_POSES.idle_confident;
 }
 
-function evaluatePoseSample(cfg, nestedKfs, steppedLocalMs, durationMs, fps, overshootBoost = 0) {
-  const lowerKfSource = Array.isArray(cfg.lower_stance_keyframes)
+/**
+ * Merge load-time macro channel keyframes with author-specified keyframes.
+ * Author keyframes always come after macro keyframes so author entries win at identical `t_ms`,
+ * and author relative anchors (`after_prev_ms` / `after_id`) resolve strictly within the author track.
+ *
+ * @param {readonly Record<string, unknown>[] | null | undefined} macroTrack
+ * @param {unknown[] | null | undefined} authorTrack
+ * @param {{ durationMs?: number, wordTimeline?: unknown, beatStartMs?: number }} anchorOpts
+ * @param {Record<string, unknown> | null} [baselineEntry=null]
+ */
+function mergeChannelKeyframes(macroTrack, authorTrack, anchorOpts, baselineEntry = null) {
+  const hasMacro = Array.isArray(macroTrack) && macroTrack.length > 0;
+  const hasAuthor = Array.isArray(authorTrack) && authorTrack.length > 0;
+  if (!hasMacro && !hasAuthor) {
+    return null;
+  }
+  if (!hasMacro) {
+    return authorTrack;
+  }
+  if (!hasAuthor) {
+    const firstMacroT = Number(macroTrack[0]?.t_ms ?? 0);
+    if (baselineEntry && firstMacroT > 0) {
+      return [baselineEntry, ...macroTrack];
+    }
+    return [...macroTrack];
+  }
+  const resolvedAuthor = resolveKeyframeTimeline(authorTrack, anchorOpts);
+  const bakedAuthor = resolvedAuthor.map((entry) => ({
+    ...entry.data,
+    t_ms: entry.t_ms,
+    value: entry.value,
+    ease: entry.ease,
+    hold: entry.hold,
+  }));
+  const firstMacroT = Number(macroTrack[0]?.t_ms ?? 0);
+  const firstAuthorT = bakedAuthor.length > 0 ? Number(bakedAuthor[0].t_ms ?? 0) : Infinity;
+  const earliestT = Math.min(firstMacroT, firstAuthorT);
+  if (baselineEntry && earliestT > 0) {
+    return [baselineEntry, ...macroTrack, ...bakedAuthor];
+  }
+  return [...macroTrack, ...bakedAuthor];
+}
+
+/**
+ * Coerce a single gaze keyframe value (numeric or `"left"`/`"right"`/`"center"`) into `[-0.62, 0.62]`.
+ *
+ * @param {unknown} rawList
+ */
+function normalizeGazeKeyframes(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return null;
+  }
+  return rawList.map((item) => {
+    const raw = safePlainObject(item);
+    const candidate = raw.value ?? raw.gaze ?? raw.target_gaze_x ?? raw.gaze_x ?? raw.x;
+    let numVal = 0;
+    if (typeof candidate === "string") {
+      const lowered = candidate.trim().toLowerCase();
+      if (lowered === "left") numVal = -0.52;
+      else if (lowered === "right") numVal = 0.52;
+      else if (lowered === "center" || lowered === "camera") numVal = 0;
+      else numVal = finiteClamp(lowered, -0.62, 0.62, 0);
+    } else {
+      numVal = finiteClamp(candidate ?? 0, -0.62, 0.62, 0);
+    }
+    return { ...raw, value: numVal };
+  });
+}
+
+function evaluatePoseSample(
+  cfg,
+  nestedKfs,
+  steppedLocalMs,
+  durationMs,
+  fps,
+  overshootBoost = 0,
+  macroTracks = null,
+  anchorOpts = {},
+) {
+  const authorLowerKf = Array.isArray(cfg.lower_stance_keyframes)
     ? cfg.lower_stance_keyframes
     : Array.isArray(nestedKfs.lower_stance)
       ? nestedKfs.lower_stance
       : null;
-  const upperKfSource = Array.isArray(cfg.upper_pose_keyframes)
+  const authorUpperKf = Array.isArray(cfg.upper_pose_keyframes)
     ? cfg.upper_pose_keyframes
     : Array.isArray(nestedKfs.upper_pose)
       ? nestedKfs.upper_pose
       : null;
+  const defaultLower = safeString(cfg.lower_stance, "stand_confident");
+  const defaultUpper = safeString(cfg.upper_pose, "explain_open");
+  const lowerKfSource = mergeChannelKeyframes(macroTracks?.lower_stance, authorLowerKf, anchorOpts, {
+    t_ms: 0,
+    lower_stance: defaultLower,
+    value: defaultLower,
+    hold: true,
+  });
+  const upperKfSource = mergeChannelKeyframes(macroTracks?.upper_pose, authorUpperKf, anchorOpts, {
+    t_ms: 0,
+    upper_pose: defaultUpper,
+    value: defaultUpper,
+    hold: true,
+  });
   const hasComposable = Boolean(
     cfg.lower_stance || cfg.upper_pose || lowerKfSource || upperKfSource,
   );
   const transitionMs = finiteClamp(cfg.pose_transition_ms ?? 200, 0, 1000, 200);
+  const wordTimeline = anchorOpts.wordTimeline ?? null;
+  const beatStartMs = anchorOpts.beatStartMs ?? 0;
 
   if (hasComposable) {
-    const lowTrack = evaluateDiscreteTrack(
-      lowerKfSource,
-      steppedLocalMs,
-      safeString(cfg.lower_stance, "stand_confident"),
-      { durationMs, fps, field: "lower_stance", transitionMs },
-    );
-    const upTrack = evaluateDiscreteTrack(
-      upperKfSource,
-      steppedLocalMs,
-      safeString(cfg.upper_pose, "explain_open"),
-      { durationMs, fps, field: "upper_pose", transitionMs },
-    );
+    const lowTrack = evaluateDiscreteTrack(lowerKfSource, steppedLocalMs, defaultLower, {
+      durationMs,
+      fps,
+      field: "lower_stance",
+      transitionMs,
+      wordTimeline,
+      beatStartMs,
+    });
+    const upTrack = evaluateDiscreteTrack(upperKfSource, steppedLocalMs, defaultUpper, {
+      durationMs,
+      fps,
+      field: "upper_pose",
+      transitionMs,
+      wordTimeline,
+      beatStartMs,
+    });
     const applyOvershoot = (p) =>
       overshootBoost > 0 && p > 0.35 && p < 0.999
         ? Math.min(1.26, p + Math.sin(p * Math.PI) * overshootBoost)
@@ -571,6 +675,8 @@ function evaluatePoseSample(cfg, nestedKfs, steppedLocalMs, durationMs, fps, ove
     fps,
     field: "pose",
     transitionMs,
+    wordTimeline,
+    beatStartMs,
   });
   const poseFrom = resolveNamedPose(poseTrack.prevValue, steppedLocalMs);
   const poseTo = resolveNamedPose(poseTrack.value, steppedLocalMs);
@@ -593,7 +699,17 @@ function evaluatePoseSample(cfg, nestedKfs, steppedLocalMs, durationMs, fps, ove
   };
 }
 
-function evaluateActorXAt(cfg, transformKfSource, tMs, durationMs, fps, defaultX, defaultY, defaultScale) {
+function evaluateActorXAt(
+  cfg,
+  transformKfSource,
+  tMs,
+  durationMs,
+  fps,
+  defaultX,
+  defaultY,
+  defaultScale,
+  anchorOpts = {},
+) {
   const tr = evaluateObjectTrack(
     transformKfSource,
     tMs,
@@ -601,6 +717,8 @@ function evaluateActorXAt(cfg, transformKfSource, tMs, durationMs, fps, defaultX
     {
       durationMs,
       fps,
+      wordTimeline: anchorOpts.wordTimeline ?? null,
+      beatStartMs: anchorOpts.beatStartMs ?? 0,
       bounds: { x: [0.05, 0.95], y: [0.2, 0.96], scale: [0.4, 2.2] },
     },
   );
@@ -618,20 +736,46 @@ function evaluateActorXAt(cfg, transformKfSource, tMs, durationMs, fps, defaultX
 }
 
 /**
- * Evaluate an actor's full keyframed pose (legacy or composable 13x26), expression,
- * per-hand overrides, two-hand IK gesture, D4b aura, behavior FSM, stateless `f(t-45ms)`
- * secondary follow-through, prop, and living micro-breathing.
+ * Evaluate an actor's full 11-channel keyframed pose (legacy or composable 13x26), expression,
+ * gaze override, photo overlay, per-hand overrides, two-hand IK gesture, D4b aura, load-time
+ * acting macros, behavior FSM, stateless `f(t-45ms)` secondary follow-through, prop, and breathing.
  *
  * @param {object} actorCfg
- * @param {{ localTimeMs: number, bundleClockMs: number, durationMs: number, fps?: number, seed?: number, isSpeaking?: boolean, speakerChangeMs?: number }} timing
+ * @param {{
+ *   localTimeMs: number,
+ *   bundleClockMs: number,
+ *   durationMs: number,
+ *   fps?: number,
+ *   seed?: number,
+ *   isSpeaking?: boolean,
+ *   speakerChangeMs?: number,
+ *   wordTimeline?: unknown,
+ *   words?: unknown,
+ *   beatStartMs?: number,
+ * }} timing
  */
 export function evaluateActorKeyframes(actorCfg, timing) {
   const cfg = safePlainObject(actorCfg);
   const localTimeMs = Math.max(0, finiteClamp(timing?.localTimeMs ?? 0, 0, 3_600_000, 0));
-  const bundleClockMs = Math.max(0, finiteClamp(timing?.bundleClockMs ?? localTimeMs, 0, 3_600_000, localTimeMs));
+  const bundleClockMs = Math.max(
+    0,
+    finiteClamp(timing?.bundleClockMs ?? localTimeMs, 0, 3_600_000, localTimeMs),
+  );
   const durationMs = Math.max(1, finiteClamp(timing?.durationMs ?? 3000, 1, 3_600_000, 3000));
   const fps = finiteClamp(timing?.fps ?? 30, 1, 120, 30);
   const seed = Math.round(finiteClamp(timing?.seed ?? 42, -1e9, 1e9, 42));
+  const wordTimeline = timing?.wordTimeline ?? timing?.words ?? null;
+  const beatStartMs = Math.max(0, finiteClamp(timing?.beatStartMs ?? 0, 0, 3_600_000, 0));
+  const anchorOpts = { durationMs, fps, wordTimeline, beatStartMs };
+
+  // Compile actor acting macros once on original actorCfg ref via WeakMap cache (~0 ms/f)
+  const compiledMacros = compileActorMacros(actorCfg, {
+    durationMs,
+    wordTimeline,
+    beatStartMs,
+    actorX: cfg.x,
+  });
+  const macroTracks = compiledMacros.tracks;
 
   // Optional stepped "on twos" cadence for authentic 2D character acting (while camera stays 30fps!)
   const charFps = finiteClamp(cfg.character_fps ?? 15, 6, 60, 15);
@@ -653,7 +797,7 @@ export function evaluateActorKeyframes(actorCfg, timing) {
 
   const nestedKfs = safePlainObject(cfg.keyframes);
 
-  // 1. Pose-to-Pose or Composable 13x26 Pose Track
+  // 1. Pose-to-Pose or Composable 13x26 Pose Track (`upper_pose` + `lower_stance`)
   const primarySample = evaluatePoseSample(
     cfg,
     nestedKfs,
@@ -661,36 +805,50 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     durationMs,
     fps,
     behaviorState ? behaviorState.overshootBoost : 0,
+    macroTracks,
+    anchorOpts,
   );
   const pose = primarySample.pose;
 
-  // Optional per-hand overrides (`l_hand` / `r_hand` flat or keyframed)
-  const lHandKf = Array.isArray(cfg.l_hand_keyframes)
+  // Optional per-hand overrides (`l_hand` / `r_hand` flat, keyframed, or macro-expanded)
+  const authorLHandKf = Array.isArray(cfg.l_hand_keyframes)
     ? cfg.l_hand_keyframes
     : Array.isArray(nestedKfs.l_hand)
       ? nestedKfs.l_hand
       : null;
-  const rHandKf = Array.isArray(cfg.r_hand_keyframes)
+  const authorRHandKf = Array.isArray(cfg.r_hand_keyframes)
     ? cfg.r_hand_keyframes
     : Array.isArray(nestedKfs.r_hand)
       ? nestedKfs.r_hand
       : null;
+  const defaultLHand = safeString(cfg.l_hand, "");
+  const defaultRHand = safeString(cfg.r_hand, "");
+  const lHandKf = mergeChannelKeyframes(macroTracks.l_hand, authorLHandKf, anchorOpts, {
+    t_ms: 0,
+    l_hand: defaultLHand,
+    value: defaultLHand,
+    hold: true,
+  });
+  const rHandKf = mergeChannelKeyframes(macroTracks.r_hand, authorRHandKf, anchorOpts, {
+    t_ms: 0,
+    r_hand: defaultRHand,
+    value: defaultRHand,
+    hold: true,
+  });
   const lHandOverride = lHandKf
-    ? evaluateDiscreteTrack(lHandKf, steppedLocalMs, safeString(cfg.l_hand, ""), {
-        durationMs,
-        fps,
+    ? evaluateDiscreteTrack(lHandKf, steppedLocalMs, defaultLHand, {
+        ...anchorOpts,
         field: "l_hand",
         transitionMs: 0,
       }).value
-    : safeString(cfg.l_hand, "");
+    : defaultLHand;
   const rHandOverride = rHandKf
-    ? evaluateDiscreteTrack(rHandKf, steppedLocalMs, safeString(cfg.r_hand, ""), {
-        durationMs,
-        fps,
+    ? evaluateDiscreteTrack(rHandKf, steppedLocalMs, defaultRHand, {
+        ...anchorOpts,
         field: "r_hand",
         transitionMs: 0,
       }).value
-    : safeString(cfg.r_hand, "");
+    : defaultRHand;
   if (lHandOverride) pose.lArm = [pose.lArm[0], pose.lArm[1], lHandOverride];
   if (rHandOverride) pose.rArm = [pose.rArm[0], pose.rArm[1], rHandOverride];
 
@@ -721,8 +879,8 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     pose.rArm = [pose.rArm[0] + 0.018 * breathWave * breathWeight, pose.rArm[1], pose.rArm[2]];
   }
 
-  // 3. Face / Emotion / EyeStyle / VFX / Aura / IK Gesture Tracks
-  const faceKfSource = Array.isArray(cfg.face_keyframes)
+  // 3. Face / Emotion / EyeStyle / Gaze / VFX / Aura / IK Gesture / Photo Overlay Tracks
+  const authorFaceKf = Array.isArray(cfg.face_keyframes)
     ? cfg.face_keyframes
     : Array.isArray(nestedKfs.face)
       ? nestedKfs.face
@@ -733,16 +891,18 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     cfg.emotion,
     behaviorState ? behaviorState.defaultExpression : "neutral",
   );
+  const faceKfSource = mergeChannelKeyframes(macroTracks.face, authorFaceKf, anchorOpts, {
+    t_ms: 0,
+    emotion: defaultEmotion,
+    value: defaultEmotion,
+    hold: true,
+  });
   const faceTrack = evaluateDiscreteTrack(faceKfSource, steppedLocalMs, defaultEmotion, {
-    durationMs,
-    fps,
+    ...anchorOpts,
     field: "emotion",
     transitionMs: 0,
   });
-  const activeFaceKf =
-    Array.isArray(faceKfSource) && faceTrack.keyframeIndex >= 0 && faceTrack.keyframeIndex < faceKfSource.length
-      ? safePlainObject(faceKfSource[faceTrack.keyframeIndex])
-      : {};
+  const activeFaceKf = faceTrack.keyframeIndex >= 0 ? safePlainObject(faceTrack.activeData) : {};
   const emotion = faceTrack.value || defaultEmotion;
 
   const eyeStyleKfSource = Array.isArray(cfg.eye_style_keyframes)
@@ -753,45 +913,75 @@ export function evaluateActorKeyframes(actorCfg, timing) {
   const eyeStyleFallback = safeString(activeFaceKf.eye_style ?? cfg.eye_style, "");
   const eyeStyle = eyeStyleKfSource
     ? evaluateDiscreteTrack(eyeStyleKfSource, steppedLocalMs, eyeStyleFallback, {
-        durationMs,
-        fps,
+        ...anchorOpts,
         field: "eye_style",
         transitionMs: 0,
       }).value
     : eyeStyleFallback;
 
-  const vfxKfSource = Array.isArray(cfg.vfx_keyframes)
+  // Channel 5: Gaze override (`targetGazeX` in [-0.62, 0.62] or null when inactive)
+  const rawAuthorGazeKf = Array.isArray(cfg.gaze_keyframes)
+    ? cfg.gaze_keyframes
+    : Array.isArray(nestedKfs.gaze)
+      ? nestedKfs.gaze
+      : null;
+  const authorGazeKf = normalizeGazeKeyframes(rawAuthorGazeKf);
+  const hasAuthorGaze = Boolean(authorGazeKf && authorGazeKf.length > 0);
+  const hasMacroGaze = Array.isArray(macroTracks.gaze) && macroTracks.gaze.length > 0;
+  let gazeOverride = null;
+  if (hasAuthorGaze || hasMacroGaze) {
+    const firstMacroGazeMs = hasMacroGaze ? Number(macroTracks.gaze[0]?.t_ms ?? 0) : 0;
+    if (hasAuthorGaze || localTimeMs >= firstMacroGazeMs) {
+      const gazeKfSource = mergeChannelKeyframes(macroTracks.gaze, authorGazeKf, anchorOpts);
+      gazeOverride = Number(
+        evaluateScalarTrack(gazeKfSource, localTimeMs, 0, {
+          ...anchorOpts,
+          min: -0.62,
+          max: 0.62,
+        }).toFixed(4),
+      );
+    }
+  }
+
+  const authorVfxKf = Array.isArray(cfg.vfx_keyframes)
     ? cfg.vfx_keyframes
     : Array.isArray(nestedKfs.vfx)
       ? nestedKfs.vfx
       : null;
   const vfxFallback = safeString(activeFaceKf.vfx ?? cfg.vfx, "");
+  const vfxKfSource = mergeChannelKeyframes(macroTracks.vfx, authorVfxKf, anchorOpts, {
+    t_ms: 0,
+    vfx: vfxFallback,
+    value: vfxFallback,
+    hold: true,
+  });
   let vfx = vfxFallback;
   if (vfxKfSource) {
     const vfxTrack = evaluateDiscreteTrack(vfxKfSource, steppedLocalMs, "", {
-      durationMs,
-      fps,
+      ...anchorOpts,
       field: "vfx",
       transitionMs: 0,
     });
-    const rawVfxKf =
-      vfxTrack.keyframeIndex >= 0 && vfxTrack.keyframeIndex < vfxKfSource.length
-        ? safePlainObject(vfxKfSource[vfxTrack.keyframeIndex])
-        : null;
+    const rawVfxKf = vfxTrack.keyframeIndex >= 0 ? safePlainObject(vfxTrack.activeData) : null;
     const explicitEmpty = rawVfxKf && (rawVfxKf.vfx === "" || rawVfxKf.value === "");
     vfx = explicitEmpty ? "" : vfxTrack.value;
   }
 
-  const auraKfSource = Array.isArray(cfg.aura_keyframes)
+  const authorAuraKf = Array.isArray(cfg.aura_keyframes)
     ? cfg.aura_keyframes
     : Array.isArray(nestedKfs.aura)
       ? nestedKfs.aura
       : null;
   const defaultAura = resolveAuraSpec(cfg.aura ?? cfg.aura_preset).id;
+  const auraKfSource = mergeChannelKeyframes(macroTracks.aura, authorAuraKf, anchorOpts, {
+    t_ms: 0,
+    aura: defaultAura,
+    value: defaultAura,
+    hold: true,
+  });
   const rawAura = auraKfSource
     ? evaluateDiscreteTrack(auraKfSource, steppedLocalMs, defaultAura, {
-        durationMs,
-        fps,
+        ...anchorOpts,
         field: "aura",
         transitionMs: 0,
       }).value || "none"
@@ -806,43 +996,86 @@ export function evaluateActorKeyframes(actorCfg, timing) {
   const defaultIk = safeString(cfg.ik_gesture, "").toLowerCase();
   const ikGesture = ikKfSource
     ? evaluateDiscreteTrack(ikKfSource, steppedLocalMs, defaultIk, {
-        durationMs,
-        fps,
+        ...anchorOpts,
         field: "ik_gesture",
         transitionMs: 0,
       }).value
     : defaultIk;
 
+  // Channel 11: Photo Overlay Track (`photo_overlay_keyframes` / `keyframes.photo_overlay`)
+  const authorPhotoOverlayKf = Array.isArray(cfg.photo_overlay_keyframes)
+    ? cfg.photo_overlay_keyframes
+    : Array.isArray(nestedKfs.photo_overlay)
+      ? nestedKfs.photo_overlay
+      : null;
+  const defaultPhotoOverlay = safeString(cfg.photo_overlay, "");
+  const photoOverlayKfSource = mergeChannelKeyframes(
+    macroTracks.photo_overlay,
+    authorPhotoOverlayKf,
+    anchorOpts,
+    { t_ms: 0, photo_overlay: defaultPhotoOverlay, value: defaultPhotoOverlay, hold: true },
+  );
+  let photoOverlay = defaultPhotoOverlay || null;
+  if (photoOverlayKfSource) {
+    const poTrack = evaluateDiscreteTrack(
+      photoOverlayKfSource,
+      steppedLocalMs,
+      defaultPhotoOverlay,
+      {
+        ...anchorOpts,
+        field: "photo_overlay",
+        transitionMs: 0,
+      },
+    );
+    const rawPoKf = poTrack.keyframeIndex >= 0 ? safePlainObject(poTrack.activeData) : null;
+    const explicitPoEmpty =
+      rawPoKf && (rawPoKf.photo_overlay === "" || rawPoKf.overlay_id === "" || rawPoKf.value === "");
+    const resolvedPo = explicitPoEmpty
+      ? ""
+      : poTrack.value || safeString(rawPoKf?.overlay_id, "");
+    photoOverlay = resolvedPo || null;
+  }
+
   // 4. Hand Prop Keyframe Track
-  const propKfSource = Array.isArray(cfg.prop_keyframes)
+  const authorPropKf = Array.isArray(cfg.prop_keyframes)
     ? cfg.prop_keyframes
     : Array.isArray(nestedKfs.prop)
       ? nestedKfs.prop
       : null;
   const defaultProp = safeString(cfg.prop, "");
+  const propKfSource = mergeChannelKeyframes(macroTracks.prop, authorPropKf, anchorOpts, {
+    t_ms: 0,
+    prop: defaultProp,
+    value: defaultProp,
+    hold: true,
+  });
   const propTrack = evaluateDiscreteTrack(propKfSource, steppedLocalMs, defaultProp, {
-    durationMs,
-    fps,
+    ...anchorOpts,
     field: "prop",
     transitionMs: 0,
   });
-  const activePropKf =
-    Array.isArray(propKfSource) && propTrack.keyframeIndex >= 0 && propTrack.keyframeIndex < propKfSource.length
-      ? safePlainObject(propKfSource[propTrack.keyframeIndex])
-      : {};
+  const activePropKf = propTrack.keyframeIndex >= 0 ? safePlainObject(propTrack.activeData) : {};
   const prop = propTrack.value || defaultProp;
-  const propHand = safeString(activePropKf.hand ?? cfg.prop_hand, "right").toLowerCase() === "left" ? "left" : "right";
+  const propHand =
+    safeString(activePropKf.hand ?? cfg.prop_hand, "right").toLowerCase() === "left"
+      ? "left"
+      : "right";
   const propLabel = safeString(activePropKf.label ?? cfg.prop_label, "");
 
   // 5. Actor Position / Walk Path Keyframe Track (`x_norm`, `y_norm`, `scale`)
   const defaultX = finiteClamp(cfg.x ?? 0.5, 0.05, 0.95, 0.5);
   const defaultY = finiteClamp(cfg.y ?? 0.72, 0.2, 0.96, 0.72);
   const defaultScale = finiteClamp(cfg.scale ?? 1.0, 0.4, 2.2, 1.0);
-  const transformKfSource = Array.isArray(cfg.transform_keyframes)
+  const authorTransformKf = Array.isArray(cfg.transform_keyframes)
     ? cfg.transform_keyframes
     : Array.isArray(nestedKfs.transform)
       ? nestedKfs.transform
       : null;
+  const transformKfSource = mergeChannelKeyframes(
+    macroTracks.transform,
+    authorTransformKf,
+    anchorOpts,
+  );
   const curPos = evaluateActorXAt(
     cfg,
     transformKfSource,
@@ -852,6 +1085,7 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     defaultX,
     defaultY,
     defaultScale,
+    anchorOpts,
   );
   const hasExplicitY =
     (cfg.y !== undefined && cfg.y !== null && Number.isFinite(Number(cfg.y))) ||
@@ -872,6 +1106,8 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     durationMs,
     fps,
     0,
+    macroTracks,
+    anchorOpts,
   ).pose;
   const laggedPose = evaluatePoseSample(
     cfg,
@@ -880,6 +1116,8 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     durationMs,
     fps,
     0,
+    macroTracks,
+    anchorOpts,
   ).pose;
   const laggedPos = evaluateActorXAt(
     cfg,
@@ -890,6 +1128,7 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     defaultX,
     defaultY,
     defaultScale,
+    anchorOpts,
   );
   const velocityX = dtFollowSec > 1e-4 ? (curPos.xNorm - laggedPos.xNorm) / dtFollowSec : 0;
   const lagLean = smoothCurPose.lean - laggedPose.lean;
@@ -905,9 +1144,14 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     isSmearing: primarySample.isSmearing,
     emotion,
     eyeStyle,
+    gazeOverride,
+    photoOverlay,
     vfx,
     aura,
     ikGesture,
+    appliedMacros: compiledMacros.appliedMacros,
+    macroTactileImpacts: compiledMacros.tactileImpacts,
+    macroFoleyMarkers: compiledMacros.foleyMarkers,
     behavior: behaviorState,
     secondaryFollowThrough: {
       delayMs: FOLLOW_THROUGH_DELAY_MS,

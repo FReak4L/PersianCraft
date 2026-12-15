@@ -7,6 +7,8 @@ import { evaluateSpringAt, quantizeOnTwos } from "../engine/spring.mjs";
 import { solveTwoBoneIK } from "../engine/ik2bone.mjs";
 import { evaluateEyeState } from "../engine/eye_fsm.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "../engine/safe_props.mjs";
+import { compileActorMacros } from "../engine/acting_macros.mjs";
+import { resolveWordAnchorMs } from "../engine/keyframes.mjs";
 import { computeFootfallPlantsMs, evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
 import { computeStudioActorRigLayout, renderStudioActor } from "../engine/char_anatomy.mjs";
 import { resolveAuraSpec } from "../engine/char_auras.mjs";
@@ -449,8 +451,36 @@ export function renderScene(ctx, sceneHostEl, state) {
   // Opt-in Studio Keyframed Stickman Multi-Actor Engine (`rig_mode === "stickman"` or `"stickman_3d"`).
   // Preserves SCENE_TYPES === 10 and 100% legacy backward compatibility.
   if (rigMode === "stickman" || rigMode === "stickman_3d") {
-    const hitStopState = beatProps.tactile_4d
-      ? evaluateTactileHitStop(localTimeMs, beatProps.tactile_4d)
+    const wordTimeline = Array.isArray(state?.timeline?.words)
+      ? state.timeline.words
+      : Array.isArray(state?.bundle?.word_timeline?.words)
+        ? state.bundle.word_timeline.words
+        : Array.isArray(state?.bundle?.timeline?.words)
+          ? state.bundle.timeline.words
+          : null;
+    const beatStartMs = Math.max(0, finiteClamp(state?.beat?.start_ms ?? 0, 0, 3_600_000, 0));
+    const explicitTactileImpacts = Array.isArray(beatProps.tactile_4d) ? beatProps.tactile_4d : [];
+    const preMacroActors =
+      Array.isArray(beatProps.actors) && beatProps.actors.length > 0
+        ? beatProps.actors.slice(0, LIMITS.MAX_ACTORS)
+        : [puppetCfg];
+    const preMacroImpacts = [];
+    for (let mi = 0; mi < preMacroActors.length; mi += 1) {
+      const compiledPre = compileActorMacros(preMacroActors[mi], {
+        durationMs,
+        wordTimeline,
+        beatStartMs,
+      });
+      for (let k = 0; k < compiledPre.tactileImpacts.length; k += 1) {
+        preMacroImpacts.push(compiledPre.tactileImpacts[k]);
+      }
+    }
+    const hitStopImpacts =
+      explicitTactileImpacts.length > 0 || preMacroImpacts.length > 0
+        ? [...explicitTactileImpacts, ...preMacroImpacts]
+        : null;
+    const hitStopState = hitStopImpacts
+      ? evaluateTactileHitStop(localTimeMs, hitStopImpacts)
       : { frozen: false, effectiveTimeMs: localTimeMs, impactTimeMs: null, holdMs: 0 };
     const timeSculpt = beatProps.time_sculpt
       ? evaluateTimeSculpt(hitStopState.effectiveTimeMs, beatProps.time_sculpt, { durationMs })
@@ -464,9 +494,6 @@ export function renderScene(ctx, sceneHostEl, state) {
           eraProgress: 0,
         };
     const subjectTimeMs = timeSculpt.subjectTimeMs;
-    const tactileFoleyMarkers = beatProps.tactile_4d
-      ? emitTactileFoleyMarkers(beatProps.tactile_4d)
-      : [];
     const hasExplicitEnv = Boolean(
       safeString(beatProps.environment ?? puppetCfg.environment, ""),
     );
@@ -801,6 +828,8 @@ export function renderScene(ctx, sceneHostEl, state) {
         seed: seed + i * 17,
         isSpeaking: isActorSpeaking,
         speakerChangeMs: lastTransitionMs,
+        wordTimeline,
+        beatStartMs,
       });
 
       let footfallsMs = [];
@@ -840,6 +869,30 @@ export function renderScene(ctx, sceneHostEl, state) {
         zOrder,
       });
     }
+
+    const macroTactileImpacts = [];
+    const macroFoleyMarkers = [];
+    for (let i = 0; i < evaluatedActors.length; i += 1) {
+      const ep = evaluatedActors[i].evalPose;
+      if (Array.isArray(ep.macroTactileImpacts)) {
+        for (let k = 0; k < ep.macroTactileImpacts.length; k += 1) {
+          macroTactileImpacts.push(ep.macroTactileImpacts[k]);
+        }
+      }
+      if (Array.isArray(ep.macroFoleyMarkers)) {
+        for (let k = 0; k < ep.macroFoleyMarkers.length; k += 1) {
+          macroFoleyMarkers.push(ep.macroFoleyMarkers[k]);
+        }
+      }
+    }
+    const mergedTactileImpacts =
+      explicitTactileImpacts.length > 0 || macroTactileImpacts.length > 0
+        ? [...explicitTactileImpacts, ...macroTactileImpacts]
+        : null;
+    const tactileFoleyMarkers = [
+      ...(explicitTactileImpacts.length > 0 ? emitTactileFoleyMarkers(explicitTactileImpacts) : []),
+      ...macroFoleyMarkers,
+    ].sort((a, b) => Number(a.t_ms ?? 0) - Number(b.t_ms ?? 0));
 
     // Resolve active speaker, live multi-actor Eye-Line matching & palette-based Active-Speaker Emphasis (0 globalAlpha!)
     const explicitActiveSpeaker = safeString(beatProps.active_speaker_id, "");
@@ -991,6 +1044,16 @@ export function renderScene(ctx, sceneHostEl, state) {
           ...item.aActing,
           targetGazeX: eyeSolved.gazeX,
           eyeLineTargetId: eyeSolved.targetId,
+        };
+      }
+      if (
+        item.evalPose.gazeOverride !== null &&
+        item.evalPose.gazeOverride !== undefined &&
+        !safeString(item.aCfg.gaze_target, "")
+      ) {
+        item.aActing = {
+          ...item.aActing,
+          targetGazeX: finiteClamp(item.evalPose.gazeOverride, -0.62, 0.62, 0),
         };
       }
       if (!item.emphasisApplied) {
@@ -1234,6 +1297,8 @@ export function renderScene(ctx, sceneHostEl, state) {
         bodyArchetype: metrics.bodyArchetype || "classic_stick",
         ikGesture: metrics.ikGestureApplied || null,
         behavior: item.evalPose.behavior?.archetype || null,
+        actingMacros: Array.isArray(item.evalPose.appliedMacros) ? [...item.evalPose.appliedMacros] : [],
+        photoOverlay: item.evalPose.photoOverlay ?? null,
         eyeLineTargetId: item.aActing?.eyeLineTargetId ?? null,
         targetGazeX: Number((item.aActing?.targetGazeX ?? 0).toFixed(4)),
         activeSpeaker: item.aId === activeSpeakerActorId,
@@ -1359,14 +1424,42 @@ export function renderScene(ctx, sceneHostEl, state) {
           : resolvedPlacement?.rect && resolvedPlacement.mode !== "behind_subject_depth"
             ? resolvedPlacement.rect
             : { x: sx, y: sy, width: sw, height: Math.round(height * 0.13) };
+      let tfxTimeMs = localTimeMs;
+      let tfxDurationMs = durationMs;
+      let tfxAnchorStartMs = null;
+      const hasTfxWordAnchor =
+        safeString(tfxObj.on_word, "").length > 0 ||
+        (tfxObj.word_idx !== undefined && tfxObj.word_idx !== null);
+      if (hasTfxWordAnchor) {
+        const resolvedTfxStart = resolveWordAnchorMs(tfxObj, wordTimeline, {
+          beatStartMs,
+          durationMs,
+        });
+        if (resolvedTfxStart !== null) {
+          tfxAnchorStartMs = resolvedTfxStart;
+          tfxTimeMs = Math.max(0, localTimeMs - resolvedTfxStart);
+          tfxDurationMs = finiteClamp(
+            tfxObj.sweep_duration_ms ??
+              tfxObj.duration_ms ??
+              tfxObj.durationMs ??
+              Math.max(240, Math.min(900, durationMs - resolvedTfxStart)),
+            100,
+            60_000,
+            600,
+          );
+        }
+      }
       textFxInfo = renderTextFx(ctx, tfxObj, tfxText, textFxRect, {
-        timeMs: localTimeMs,
-        durationMs,
+        timeMs: tfxTimeMs,
+        durationMs: tfxDurationMs,
         seed,
         accentColor: palette.accent,
         isDarkBg,
         opacity: choreo.textAlpha,
       });
+      if (tfxAnchorStartMs !== null) {
+        textFxInfo = { ...textFxInfo, anchorStartMs: tfxAnchorStartMs };
+      }
     }
 
     const sceneFxInfo = beatProps.scene_fx
@@ -1379,8 +1472,8 @@ export function renderScene(ctx, sceneHostEl, state) {
         })
       : { rendered: false, activeIds: [], skippedCount: 0, wcagFlashSafe: true, details: [] };
 
-    const tactile4DInfo = beatProps.tactile_4d
-      ? renderTactile4DOverlay(ctx, beatProps.tactile_4d, {
+    const tactile4DInfo = mergedTactileImpacts
+      ? renderTactile4DOverlay(ctx, mergedTactileImpacts, {
           width,
           height,
           localTimeMs,

@@ -11,6 +11,7 @@ import stat
 import statistics
 import subprocess
 from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -1485,14 +1486,37 @@ def _parse_hms_seconds(h_s: str, m_s: str, s_s: str) -> float:
     return int(h_s) * 3600.0 + int(m_s) * 60.0 + float(s_s)
 
 
-def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
-    """Measure median shot duration in ms via FFmpeg scdet=t=14:s=1."""
+@dataclass(frozen=True)
+class ScdetProbeResult:
+    """Adaptive FFmpeg scdet cut-detection result for shot pacing & reel deconstruction."""
+
+    cut_times_s: tuple[float, ...]
+    total_duration_s: float | None
+    threshold_used: float
+    fallback_triggered: bool
+    median_shot_ms: int
+    attempts: int
+
+
+def _format_scdet_threshold(threshold: float) -> str:
+    value = float(threshold)
+    if value.is_integer():
+        return str(int(value))
+    return f"{value:g}"
+
+
+def _run_scdet_once(
+    resolved_video: Path,
+    ffmpeg_bin: str,
+    threshold: float,
+) -> tuple[list[float], float | None]:
+    """Run a single FFmpeg scdet pass and parse cut timestamps plus total duration."""
     from persiancraft.providers.render.ffmpeg_spec import (
         HARDENED_FFMPEG_GLOBAL_ARGS,
         hardened_video_input_args,
     )
 
-    resolved_video = Path(video_path).resolve()
+    thresh_str = _format_scdet_threshold(threshold)
     cmd = [
         ffmpeg_bin,
         "-nostdin",
@@ -1507,7 +1531,7 @@ def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
         str(resolved_video),
         "-an",
         "-vf",
-        "scale=320:-2,scdet=t=14:s=1",
+        f"scale=320:-2,scdet=t={thresh_str}:s=1",
         "-f",
         "null",
         "-",
@@ -1530,7 +1554,7 @@ def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
         t = float(match.group(1))
         if math.isfinite(t) and 0.05 < t <= _PACING_MAX_ANALYSIS_S:
             raw_cuts.append(t)
-    cut_times = sorted(set(round(t, 4) for t in raw_cuts))
+    cut_times = sorted({round(t, 4) for t in raw_cuts})
 
     total_dur_s: float | None = None
     dur_match = _FFMPEG_DURATION_RE.search(stderr)
@@ -1546,6 +1570,10 @@ def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
             if math.isfinite(cand) and cand > 0.0:
                 total_dur_s = cand
 
+    return cut_times, total_dur_s
+
+
+def _compute_median_shot_ms(cut_times: list[float], total_dur_s: float | None) -> int:
     analysis_end_s: float | None = (
         min(total_dur_s, _PACING_MAX_ANALYSIS_S) if total_dur_s is not None else None
     )
@@ -1567,6 +1595,80 @@ def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
     if analysis_end_s is not None:
         return max(1200, min(4000, int(round(analysis_end_s * 1000.0))))
     return 2500
+
+
+def probe_adaptive_scdet_cuts(
+    video_path: Path,
+    ffmpeg_bin: str,
+    *,
+    initial_threshold: float = 14.0,
+    fallback_low_thresholds: tuple[float, ...] = (9.0, 6.0),
+    fallback_high_thresholds: tuple[float, ...] = (22.0, 30.0),
+) -> ScdetProbeResult:
+    """Measure scene cuts via FFmpeg scdet with adaptive low/high threshold fallback."""
+    raw_video = Path(video_path)
+    if raw_video.is_symlink():
+        raise ValueError(f"Symlink reference video is not allowed: {raw_video}")
+    resolved_video = raw_video.resolve()
+
+    cut_times, total_dur_s = _run_scdet_once(resolved_video, ffmpeg_bin, initial_threshold)
+    attempts = 1
+    best_cuts = cut_times
+    best_dur = total_dur_s
+    best_threshold = float(initial_threshold)
+    fallback_triggered = False
+
+    if len(cut_times) < 2 and (total_dur_s is None or total_dur_s >= 6.0):
+        for low_t in fallback_low_thresholds:
+            cand_cuts, cand_dur = _run_scdet_once(resolved_video, ffmpeg_bin, low_t)
+            attempts += 1
+            fallback_triggered = True
+            if best_dur is None and cand_dur is not None:
+                best_dur = cand_dur
+            if len(cand_cuts) >= 2:
+                best_cuts = cand_cuts
+                if cand_dur is not None:
+                    best_dur = cand_dur
+                best_threshold = float(low_t)
+                break
+            if len(cand_cuts) > len(best_cuts):
+                best_cuts = cand_cuts
+                if cand_dur is not None:
+                    best_dur = cand_dur
+                best_threshold = float(low_t)
+    elif total_dur_s is not None and total_dur_s >= 4.0:
+        effective_dur = min(total_dur_s, _PACING_MAX_ANALYSIS_S)
+        if effective_dur > 0.0 and (len(cut_times) / effective_dur) > 2.5:
+            for high_t in fallback_high_thresholds:
+                cand_cuts, cand_dur = _run_scdet_once(resolved_video, ffmpeg_bin, high_t)
+                attempts += 1
+                fallback_triggered = True
+                best_cuts = cand_cuts
+                if cand_dur is not None:
+                    best_dur = cand_dur
+                best_threshold = float(high_t)
+                cand_eff_dur = (
+                    min(cand_dur, _PACING_MAX_ANALYSIS_S)
+                    if cand_dur is not None
+                    else effective_dur
+                )
+                if cand_eff_dur > 0.0 and (len(cand_cuts) / cand_eff_dur) <= 2.5:
+                    break
+
+    median_shot_ms = _compute_median_shot_ms(best_cuts, best_dur)
+    return ScdetProbeResult(
+        cut_times_s=tuple(best_cuts),
+        total_duration_s=best_dur,
+        threshold_used=best_threshold,
+        fallback_triggered=fallback_triggered,
+        median_shot_ms=median_shot_ms,
+        attempts=attempts,
+    )
+
+
+def _probe_scdet_pacing_ms(video_path: Path, ffmpeg_bin: str) -> int:
+    """Measure median shot duration in ms via adaptive FFmpeg scdet."""
+    return probe_adaptive_scdet_cuts(video_path, ffmpeg_bin).median_shot_ms
 
 
 def _sample_ui_masked_lab_pixels(
