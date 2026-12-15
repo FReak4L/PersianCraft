@@ -153,7 +153,7 @@ export function computeThinLensCoC(depthZ, focusZ = 0, apertureK = 14, focalLeng
   const fz = finiteClamp(focusZ, -600, 400, 0);
   const k = finiteClamp(apertureK, 0, 64, 14);
   const fl = finiteClamp(focalLength, 200, 4000, 900);
-  const denom = Math.max(120, fl + fz);
+  const denom = Math.max(120, fl - fz);
   return Number(finiteClamp((k * Math.abs(z - fz)) / denom, 0, 24, 0).toFixed(4));
 }
 
@@ -1103,19 +1103,19 @@ export function renderEnvironmentBackground(ctx, opts) {
   const bgPlateUrl = sanitizePlateAssetUrl(envCfg.bg_plate, opts?.bundleAssets ?? null);
   const bgBlurPx = Number(opts?.camera?.bgBlurPx ?? 0);
   const coc = computeThinLensCoC(DEPTH_PLANES.BACKGROUND, Number(opts?.camera?.focusZ ?? 0));
+  const explicitDof = typeof envCfg.dof === "string" ? envCfg.dof.trim().toLowerCase() : "";
   const wantDof = Boolean(
     envCfg.dof === true ||
-      envCfg.dof === "d6" ||
-      envCfg.dof === "d5" ||
+      explicitDof === "d6" ||
+      explicitDof === "d5" ||
       bgBlurPx >= 2 ||
       (opts?.camera?.focusZ !== undefined && Math.abs(Number(opts.camera.focusZ)) > 40 && coc >= 2.2),
   );
   // Monotonic CPU-safe DoF without ctx.filter: D5 (1/4) = mild blur, D6 (1/8) = strong blur!
-  const explicitDof = typeof envCfg.dof === "string" ? envCfg.dof.trim().toLowerCase() : "";
   const dofTier =
     explicitDof === "d5" || explicitDof === "d6"
       ? explicitDof
-      : bgBlurPx >= 5.5 || (bgBlurPx === 0 && coc >= 4.0)
+      : bgBlurPx >= 5.5 || coc >= 4.0
         ? "d6"
         : "d5";
 

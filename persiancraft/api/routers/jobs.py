@@ -69,12 +69,28 @@ def _map_pipeline_error_status(exc: PipelineExecutionError) -> int:
         status.HTTP_404_NOT_FOUND,
         status.HTTP_408_REQUEST_TIMEOUT,
         status.HTTP_409_CONFLICT,
+        status.HTTP_412_PRECONDITION_FAILED,
         status.HTTP_422_UNPROCESSABLE_CONTENT,
         status.HTTP_429_TOO_MANY_REQUESTS,
+        status.HTTP_500_INTERNAL_SERVER_ERROR,
+        status.HTTP_502_BAD_GATEWAY,
         status.HTTP_503_SERVICE_UNAVAILABLE,
+        status.HTTP_504_GATEWAY_TIMEOUT,
     }:
         return exc.status_code
     return status.HTTP_422_UNPROCESSABLE_CONTENT
+
+
+def _retry_after_headers(status_code: int, details: dict[str, Any]) -> dict[str, str] | None:
+    if status_code not in {
+        status.HTTP_429_TOO_MANY_REQUESTS,
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+    }:
+        return None
+    raw_retry = details.get("retry_after_seconds")
+    if isinstance(raw_retry, (int, float)) and not isinstance(raw_retry, bool) and raw_retry > 0:
+        return {"Retry-After": str(max(1, int(round(raw_retry))))}
+    return None
 
 
 @router.post("/projects/{project_id}/run", response_model=PipelineRunResult)
@@ -89,8 +105,14 @@ async def run_project_pipeline(
     try:
         return await runner.run(project_id, effective_options)
     except PipelineExecutionError as exc:
+        mapped_status = _map_pipeline_error_status(exc)
+        details = dict(exc.details)
         raise CodedHTTPException(
-            _map_pipeline_error_status(exc), exc.code, str(exc), dict(exc.details)
+            mapped_status,
+            exc.code,
+            str(exc),
+            details,
+            headers=_retry_after_headers(mapped_status, details),
         ) from exc
     except KillSwitchActiveError as exc:
         raise CodedHTTPException(

@@ -464,7 +464,7 @@ export function projectPointInternalCamera(point, camera, depthZ, width, height,
   let effScale = finiteClamp((1 + (camZoom - 1) * parallax) * dollyScale, 0.35, 3.2, 1);
   const tx = camX * parallax;
   const ty = camY * parallax;
-  if (Math.abs(rotRad) > 1e-3 && width > 0 && height > 0) {
+  if (width > 0 && height > 0 && (Math.abs(rotRad) > 1e-3 || z < 0)) {
     const floorZ = computeRotationTranslationOverscan(width, height, Math.abs(rotRad), tx, ty);
     if (effScale < floorZ) effScale = Math.min(3.2, floorZ);
   }
@@ -492,7 +492,7 @@ export function applyInternalCanvasCamera(ctx, camera, depthZ, width, height, fo
   let effScale = finiteClamp((1 + (camZoom - 1) * parallax) * dollyScale, 0.35, 3.2, 1);
   const tx = camX * parallax;
   const ty = camY * parallax;
-  if (Math.abs(rotRad) > 1e-3 && width > 0 && height > 0) {
+  if (width > 0 && height > 0 && (Math.abs(rotRad) > 1e-3 || z < 0)) {
     const floorZ = computeRotationTranslationOverscan(width, height, Math.abs(rotRad), tx, ty);
     if (effScale < floorZ) effScale = Math.min(3.2, floorZ);
   }
@@ -608,11 +608,11 @@ export function evaluateStageCamera(params) {
   let zoom = Number(cur.zoom);
   const rotateDeg = Number(cur.rotate_deg);
 
-  // Dutch-angle zero-corner overscan floor (accounts for both rotation and tx/ty translation!)
-  if (Math.abs(rotateDeg) > 0.05) {
+  // Zero-corner overscan floor for CSS .sc-scene-slot (covers rotation, pan, and zoom-out < 1.0!)
+  if (Math.abs(rotateDeg) > 0.01 || Math.abs(txPx) > 0.05 || Math.abs(tyPx) > 0.05 || zoom < 1.0) {
     const rad = (Math.abs(rotateDeg) * Math.PI) / 180;
     const minOverscanZoom = Math.min(
-      CAMERA_BOUNDS.zoom[1],
+      3.2,
       computeRotationTranslationOverscan(width, height, rad, txPx, tyPx),
     );
     if (zoom < minOverscanZoom) {
@@ -636,25 +636,36 @@ export function evaluateStageCamera(params) {
       ? params.beat.actors
       : [];
   const actors3D = actorList.some((a) =>
-    ["stickman_3d", "mesh_3d", "polytope_4d"].includes(safeString(a?.entity_type, "").toLowerCase()),
+    ["stickman_3d", "mesh_3d", "polytope_4d"].includes(
+      safeString(a?.entity_type ?? a?.rig_type, "").toLowerCase(),
+    ),
   );
+  const rigModeLower = safeString(params?.beat?.props?.rig_mode ?? params?.beat?.rig_mode, "").toLowerCase();
   const is3D = Boolean(
     params?.is3D ||
-      params?.beat?.props?.rig_mode === "stickman_3d" ||
+      rigModeLower === "stickman_3d" ||
+      rigModeLower === "mesh_3d" ||
+      rigModeLower === "polytope_4d" ||
       actors3D,
   );
-  const rawOrbitDeg = Number(cur.orbit_deg || 0);
-  const orbitDeg = is3D ? finiteClamp(rawOrbitDeg, -180, 180, 0) : finiteClamp(rawOrbitDeg, -22, 22, 0);
   const rawPresetOrShot =
     safeString(params?.beat?.shot) ||
     safeString(params?.beat?.props?.shot) ||
     safeString(params?.beat?.camera_preset) ||
     safeString(params?.beat?.props?.camera_preset) ||
     "static";
+  const resolvedShotId = CINEMA_SHOT_SPECS[rawPresetOrShot.toLowerCase()]
+    ? rawPresetOrShot.toLowerCase()
+    : null;
+  const max2DOrbit = resolvedShotId ? Number(CINEMA_SHOT_SPECS[resolvedShotId]?.orbitClamp2D ?? 22) : 22;
+  const rawOrbitDeg = Number(cur.orbit_deg || 0);
+  const orbitDeg = is3D
+    ? finiteClamp(rawOrbitDeg, -180, 180, 0)
+    : finiteClamp(rawOrbitDeg, -max2DOrbit, max2DOrbit, 0);
 
   return {
     preset: rawPresetOrShot,
-    shotId: CINEMA_SHOT_SPECS[rawPresetOrShot.toLowerCase()] ? rawPresetOrShot.toLowerCase() : null,
+    shotId: resolvedShotId,
     x: Number(txPx.toFixed(3)),
     y: Number(tyPx.toFixed(3)),
     normX: Number(Number(cur.x).toFixed(5)),

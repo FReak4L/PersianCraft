@@ -16,11 +16,13 @@ import hashlib
 import inspect
 import json
 import logging
+import math
 import os
 import re
 import secrets
 import stat
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -157,13 +159,27 @@ def _enqueue_request_under_cap(
     max_queue_depth: int,
     retry_after_seconds: int,
     project_id: str,
+    cancel_event: threading.Event | None = None,
 ) -> None:
-    """Atomically verify queue depth and publish request JSON under an advisory flock."""
+    """Atomically verify queue depth and publish request JSON under a cancellable advisory flock."""
     requests_dir, _responses_dir, processing_dir = _ensure_queue_dirs(queue_dir)
     lock_path = _safe_child(queue_dir, ".enqueue.lock")
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    open_flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), open_flags, 0o600)
+    locked = False
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("Preview queue enqueue flock cancelled")
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except BlockingIOError:
+                if cancel_event is not None:
+                    cancel_event.wait(0.01)
+                else:
+                    time.sleep(0.01)
         active_depth = _count_active_queue_depth(requests_dir, processing_dir)
         if active_depth >= max_queue_depth:
             raise PreviewQueueOverloadedError(
@@ -178,15 +194,16 @@ def _enqueue_request_under_cap(
             )
         _write_json_atomic_secure(req_path, request_payload)
     finally:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
+        if locked:
+            with contextlib.suppress(OSError):
+                fcntl.flock(fd, fcntl.LOCK_UN)
         with contextlib.suppress(OSError):
             os.close(fd)
 
 
 def _count_active_queue_depth(requests_dir: Path, processing_dir: Path) -> int:
-    """Count regular JSON request files currently pending or actively processing."""
-    total = 0
+    """Count unique regular JSON request files currently pending or actively processing."""
+    seen: set[str] = set()
     for d in (requests_dir, processing_dir):
         if not d.exists() or d.is_symlink() or not d.is_dir():
             continue
@@ -196,10 +213,10 @@ def _count_active_queue_depth(requests_dir: Path, processing_dir: Path) -> int:
                 continue
             try:
                 if stat.S_ISREG(entry.lstat().st_mode):
-                    total += 1
+                    seen.add(name)
             except OSError:
                 continue
-    return total
+    return len(seen)
 
 
 def _require_regex_id(
@@ -1041,13 +1058,20 @@ def purge_stale_files(
 
     Never follows symlinks; symlinks are skipped and counted in ``skipped_symlinks``.
     """
-    if isinstance(max_age_seconds, bool) or max_age_seconds < 0:
-        raise ValueError(f"max_age_seconds must be >= 0, got {max_age_seconds!r}")
+    if (
+        isinstance(max_age_seconds, bool)
+        or not math.isfinite(float(max_age_seconds))
+        or max_age_seconds < 0
+    ):
+        raise ValueError(f"max_age_seconds must be finite and >= 0, got {max_age_seconds!r}")
     if processing_max_age_seconds is not None and (
-        isinstance(processing_max_age_seconds, bool) or processing_max_age_seconds < 0
+        isinstance(processing_max_age_seconds, bool)
+        or not math.isfinite(float(processing_max_age_seconds))
+        or processing_max_age_seconds < 0
     ):
         raise ValueError(
-            f"processing_max_age_seconds must be >= 0, got {processing_max_age_seconds!r}"
+            "processing_max_age_seconds must be finite and >= 0, "
+            f"got {processing_max_age_seconds!r}"
         )
     reference_now = time.time() if now is None else float(now)
     default_cutoff = reference_now - float(max_age_seconds)
@@ -1236,6 +1260,7 @@ class FileQueuePreviewDispatcher:
             request_payload["expected_composition_digest"] = resolved_comp_digest
 
         async with self._enqueue_lock:
+            cancel_ev = threading.Event()
             enqueue_task: asyncio.Task[None] = asyncio.create_task(
                 asyncio.to_thread(
                     _enqueue_request_under_cap,
@@ -1245,11 +1270,13 @@ class FileQueuePreviewDispatcher:
                     max_queue_depth=self.max_queue_depth,
                     retry_after_seconds=self.retry_after_seconds,
                     project_id=project_id,
+                    cancel_event=cancel_ev,
                 )
             )
             try:
                 await asyncio.shield(enqueue_task)
             except asyncio.CancelledError:
+                cancel_ev.set()
                 # Settle the shielded write thread first so it cannot publish an orphaned
                 # request file after cleanup unlinks req_path.
                 with contextlib.suppress(BaseException):
@@ -1481,6 +1508,7 @@ class PreviewQueueWorker:
         )
 
         raw_expires = req_data.get("expires_at_utc")
+        expires_dt: datetime | None = None
         remaining_until_expiry: float | None = None
         if isinstance(raw_expires, str) and raw_expires.strip():
             try:
@@ -1759,8 +1787,20 @@ class PreviewQueueWorker:
                             jpeg_quality=raw_quality,
                             timeout_seconds=timeout_seconds,
                             attempt_id=raw_attempt if isinstance(raw_attempt, str) else None,
+                            expires_dt=expires_dt,
                         )
                         return result, current_spec_digest
+
+        if expires_dt is not None:
+            rem_fallback = (expires_dt - datetime.now(UTC)).total_seconds()
+            if rem_fallback < 1.0:
+                raise PreviewQueueError(
+                    f"Preview request '{claimed_job_id}' expired before fallback render.",
+                    status_code=408,
+                    code="preview_request_expired",
+                    details={"job_id": claimed_job_id, "expires_at_utc": expires_dt.isoformat()},
+                )
+            timeout_seconds = max(1.0, min(timeout_seconds, rem_fallback))
 
         result = await _call_with_supported_kwargs(
             self._runner.generate_preview_frames,
@@ -1812,6 +1852,7 @@ class PreviewQueueWorker:
         jpeg_quality: int,
         timeout_seconds: float,
         attempt_id: str | None = None,
+        expires_dt: datetime | None = None,
     ) -> dict[str, Any]:
         """Render a pre-built preview bundle directly under ResourceGovernor without rebuilding."""
         render_plugin: Any = self._local_container.registry.resolve(PluginKind.RENDER)
@@ -1875,6 +1916,21 @@ class PreviewQueueWorker:
             )
             try:
                 async with self._local_container.governor.acquire_heavy_lock("preview_render"):
+                    eff_timeout = timeout_seconds
+                    if expires_dt is not None:
+                        rem_after_lock = (expires_dt - datetime.now(UTC)).total_seconds()
+                        if rem_after_lock < 1.0:
+                            raise PreviewQueueError(
+                                f"Preview request for '{project_id}' expired while waiting on "
+                                "heavy lock.",
+                                status_code=408,
+                                code="preview_request_expired",
+                                details={
+                                    "project_id": project_id,
+                                    "expires_at_utc": expires_dt.isoformat(),
+                                },
+                            )
+                        eff_timeout = max(1.0, min(eff_timeout, rem_after_lock))
                     preview_res = await _run_in_thread_held_until_settled(
                         _call_with_supported_kwargs,
                         exec_preview_fn,
@@ -1886,8 +1942,10 @@ class PreviewQueueWorker:
                         assets_root=self._local_container.settings.resolved_assets_dir(),
                         frame_format=frame_format,
                         jpeg_quality=jpeg_quality,
-                        timeout_seconds=timeout_seconds,
+                        timeout_seconds=eff_timeout,
                     )
+            except PreviewQueueError:
+                raise
             except InsufficientResourcesError as exc:
                 raise PipelineExecutionError(
                     str(exc),
@@ -2113,10 +2171,13 @@ class PreviewQueueWorker:
         if max_jobs is not None and (isinstance(max_jobs, bool) or max_jobs < 1):
             raise ValueError(f"max_jobs must be >= 1 when specified, got {max_jobs!r}")
         if purge_stale_seconds is not None and (
-            isinstance(purge_stale_seconds, bool) or purge_stale_seconds < 0
+            isinstance(purge_stale_seconds, bool)
+            or not math.isfinite(float(purge_stale_seconds))
+            or purge_stale_seconds < 0
         ):
             raise ValueError(
-                f"purge_stale_seconds must be >= 0 when specified, got {purge_stale_seconds!r}"
+                "purge_stale_seconds must be finite and >= 0 when specified, "
+                f"got {purge_stale_seconds!r}"
             )
 
         poll_sec = poll_ms / 1000.0

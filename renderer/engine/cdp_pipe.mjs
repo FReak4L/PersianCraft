@@ -583,25 +583,20 @@ const ALLOWED_FONT_EXTS = new Set([".woff2", ".ttf", ".otf"]);
 const MAX_FONT_BYTES = 10 * 1024 * 1024; // 10 MiB hard cap per font binary
 const MAX_WOFF2_SFNT_BYTES = 32 * 1024 * 1024; // 32 MiB decompressed SFNT ceiling
 
-function readWoff2TotalSfntSizeSync(filePath) {
-  let fd = -1;
+function readWoff2TotalSfntSizeFromFdSync(fd, fileSize) {
+  if (!Number.isFinite(fileSize) || fileSize < 48) return null;
   try {
-    fd = fs.openSync(filePath, "r");
-    const hdr = Buffer.alloc(20);
-    const n = fs.readSync(fd, hdr, 0, 20, 0);
-    if (n < 20) return null;
+    const hdr = Buffer.alloc(48);
+    const n = fs.readSync(fd, hdr, 0, 48, 0);
+    if (n < 48) return null;
     if (hdr.toString("ascii", 0, 4) !== "wOF2") return null;
-    return hdr.readUInt32BE(16);
+    const declaredLength = hdr.readUInt32BE(8);
+    if (declaredLength !== fileSize) return null;
+    const totalSfntSize = hdr.readUInt32BE(16);
+    if (totalSfntSize <= 0) return null;
+    return totalSfntSize;
   } catch {
     return null;
-  } finally {
-    if (fd >= 0) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // Ignore close error
-      }
-    }
   }
 }
 
@@ -824,20 +819,53 @@ export function resolveSafeSubpath(allowedRootDir, relativeRequestPath) {
   if (candidate !== rootAbs && !candidate.startsWith(rootAbs + path.sep)) {
     return null;
   }
-  // Reject symlinks and verify canonical realpath containment when the target exists on disk
+  // Reject symlinks and verify canonical realpath containment (never fail open on ELOOP or symlinked parent dirs)
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(rootAbs);
+  } catch {
+    return null;
+  }
   try {
     const lstat = fs.lstatSync(candidate);
     if (lstat.isSymbolicLink()) {
       return null;
     }
-    const realRoot = fs.realpathSync(rootAbs);
     const realTarget = fs.realpathSync(candidate);
     if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
       return null;
     }
     return realTarget;
-  } catch {
-    return candidate;
+  } catch (err) {
+    if (!err || err.code !== "ENOENT") {
+      return null;
+    }
+    const pendingSegments = [];
+    let probe = candidate;
+    while (probe !== rootAbs) {
+      try {
+        const ancStat = fs.lstatSync(probe);
+        if (ancStat.isSymbolicLink()) {
+          return null;
+        }
+        const realAnc = fs.realpathSync(probe);
+        if (realAnc !== realRoot && !realAnc.startsWith(realRoot + path.sep)) {
+          return null;
+        }
+        return path.join(realAnc, ...pendingSegments.reverse());
+      } catch (ancErr) {
+        if (!ancErr || ancErr.code !== "ENOENT") {
+          return null;
+        }
+        pendingSegments.push(path.basename(probe));
+        const parent = path.dirname(probe);
+        if (parent === probe) {
+          return null;
+        }
+        probe = parent;
+      }
+    }
+    return path.join(realRoot, ...pendingSegments.reverse());
   }
 }
 
@@ -1324,13 +1352,30 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
       }
     }
 
-    let stat;
-    try {
-      stat = filePath ? fs.lstatSync(filePath) : null;
-    } catch {
-      stat = null;
+    let fd = -1;
+    let stat = null;
+    const closeFd = () => {
+      if (fd >= 0) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // Ignore close error
+        }
+        fd = -1;
+      }
+    };
+    if (filePath) {
+      try {
+        const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+        fd = fs.openSync(filePath, openFlags);
+        stat = fs.fstatSync(fd);
+      } catch {
+        closeFd();
+        stat = null;
+      }
     }
-    if (!filePath || !stat || stat.isSymbolicLink() || !stat.isFile()) {
+    if (!filePath || fd < 0 || !stat || !stat.isFile()) {
+      closeFd();
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not Found");
       return;
@@ -1339,18 +1384,21 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
     const ext = path.extname(filePath).toLowerCase();
     if (pathname.startsWith("/fonts/")) {
       if (!ALLOWED_FONT_EXTS.has(ext)) {
+        closeFd();
         res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Forbidden font file type");
         return;
       }
       if (stat.size > MAX_FONT_BYTES) {
+        closeFd();
         res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Font binary exceeds 10 MiB byte limit");
         return;
       }
       if (ext === ".woff2") {
-        const sfntSize = readWoff2TotalSfntSizeSync(filePath);
+        const sfntSize = readWoff2TotalSfntSizeFromFdSync(fd, stat.size);
         if (sfntSize === null || sfntSize > MAX_WOFF2_SFNT_BYTES) {
+          closeFd();
           res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
           res.end("Invalid or oversized WOFF2 SFNT header");
           return;
@@ -1359,6 +1407,7 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
     }
     if (pathname.startsWith("/assets/")) {
       if (stat.size > MAX_ASSET_BYTES) {
+        closeFd();
         res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
         res.end("Asset exceeds 25 MiB byte limit");
         return;
@@ -1371,6 +1420,7 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
             dims.height > MAX_IMAGE_DIM ||
             dims.width * dims.height > MAX_IMAGE_PIXELS)
         ) {
+          closeFd();
           res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
           res.end(
             `Image asset dimensions ${dims.width}x${dims.height} exceed ${MAX_IMAGE_DIM}x${MAX_IMAGE_DIM} safety cap`,
@@ -1389,11 +1439,14 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
     });
 
     if (req.method === "HEAD") {
+      closeFd();
       res.end();
       return;
     }
 
-    const stream = fs.createReadStream(filePath);
+    const streamFd = fd;
+    fd = -1;
+    const stream = fs.createReadStream(null, { fd: streamFd, start: 0, autoClose: true });
     stream.on("error", () => {
       if (!res.headersSent) {
         res.writeHead(500);

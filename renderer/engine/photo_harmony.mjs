@@ -268,7 +268,14 @@ export function renderPhotoMediaMode(ctx, spec, env) {
   const harmony = analyzePhotoHarmony(safeUrl || mode, img);
 
   if (mode === "dof_blurred_photo_bg") {
-    const tier = safeString(cfg.dof_tier, "d6").toLowerCase() === "d5" ? "d5" : "d6";
+    const rawTier = safeString(cfg.dof_tier, "").toLowerCase();
+    const rawBlur = cfg.bg_blur_px !== undefined ? Number(cfg.bg_blur_px) : Number.NaN;
+    const tier =
+      rawTier === "d5" || rawTier === "d6"
+        ? rawTier
+        : Number.isFinite(rawBlur) && rawBlur < 5.5
+          ? "d5"
+          : "d6";
     const dofUsed = applyCpuSafeDofPass(
       ctx,
       (targetCtx, tw, th) => {
@@ -320,8 +327,11 @@ export function renderPhotoMediaMode(ctx, spec, env) {
   if (mode === "doc_map_article_zoom") {
     const cardW = w * finiteClamp(cfg.width_ratio ?? 0.82, 0.35, 0.94, 0.82);
     const cardH = h * finiteClamp(cfg.height_ratio ?? 0.38, 0.2, 0.65, 0.38);
-    const cx = w * finiteClamp(cfg.x ?? 0.5, 0.15, 0.85, 0.5);
-    const cy = h * finiteClamp(cfg.y ?? 0.34, 0.12, 0.72, 0.34);
+    const margin = Math.max(8, 12 * scale);
+    const halfW = Math.min(w * 0.5 - 2, cardW * 0.5 + margin);
+    const halfH = Math.min(h * 0.5 - 2, cardH * 0.5 + margin);
+    const cx = finiteClamp(w * finiteClamp(cfg.x ?? 0.5, 0.05, 0.95, 0.5), halfW, w - halfW, w * 0.5);
+    const cy = finiteClamp(h * finiteClamp(cfg.y ?? 0.34, 0.05, 0.95, 0.34), halfH, h - halfH, h * 0.34);
     const x0 = cx - cardW * 0.5;
     const y0 = cy - cardH * 0.5;
 
@@ -375,9 +385,13 @@ export function renderPhotoMediaMode(ctx, spec, env) {
   if (mode === "handheld_prop_media") {
     const bw = Math.max(110, Math.min(minDim * 0.42, minDim * finiteClamp(cfg.width_ratio ?? 0.28, 0.14, 0.5, 0.28)));
     const bh = Math.min(h * 0.68, bw * 1.62);
-    const cx = finiteClamp(w * finiteClamp(cfg.x ?? 0.66, 0.16, 0.86, 0.66), bw * 0.55, w - bw * 0.55, w * 0.66);
-    const cy = finiteClamp(h * finiteClamp(cfg.y ?? 0.46, 0.16, 0.76, 0.46), bh * 0.54, h - bh * 0.56, h * 0.46);
     const tilt = (finiteClamp(cfg.tilt_deg ?? -6, -24, 24, -6) * Math.PI) / 180;
+    const cosT = Math.abs(Math.cos(tilt));
+    const sinT = Math.abs(Math.sin(tilt));
+    const rotHalfW = Math.min(w * 0.5 - 2, cosT * (bw * 0.5) + sinT * (bh * 0.5) + 8 * scale);
+    const rotHalfH = Math.min(h * 0.5 - 2, sinT * (bw * 0.5) + cosT * (bh * 0.5) + 8 * scale);
+    const cx = finiteClamp(w * finiteClamp(cfg.x ?? 0.66, 0.16, 0.86, 0.66), rotHalfW, w - rotHalfW, w * 0.66);
+    const cy = finiteClamp(h * finiteClamp(cfg.y ?? 0.46, 0.16, 0.76, 0.46), rotHalfH, h - rotHalfH, h * 0.46);
 
     ctx.save();
     ctx.translate(cx, cy);
@@ -422,14 +436,22 @@ export function renderPhotoMediaMode(ctx, spec, env) {
     return { mode, safeUrl, harmony };
   }
 
-  // Default: `pinboard_polaroid` (aspect-safe using min(w, h) + clamped strictly inside viewport!)
+  // Default: `pinboard_polaroid` (aspect-safe using min(w, h) + rotated AABB clamped strictly inside viewport!)
   const pw = Math.max(180, Math.min(minDim * 0.56, minDim * finiteClamp(cfg.width_ratio ?? 0.52, 0.24, 0.78, 0.52)));
   const ph = pw * 0.86;
   const footerH = 54 * scale;
-  const halfTotalH = (ph + footerH) * 0.5 + 16 * scale;
-  const cx = finiteClamp(w * finiteClamp(cfg.x ?? 0.5, 0.16, 0.84, 0.5), pw * 0.54, w - pw * 0.54, w * 0.5);
-  const cy = finiteClamp(h * finiteClamp(cfg.y ?? 0.32, 0.12, 0.72, 0.32), halfTotalH, h - halfTotalH, h * 0.36);
   const tilt = (finiteClamp(cfg.tilt_deg ?? -3.5, -18, 18, -3.5) * Math.PI) / 180;
+  const cosT = Math.abs(Math.cos(tilt));
+  const sinT = Math.abs(Math.sin(tilt));
+  // Frame spans local x in [-pw/2, +pw/2], y in [-ph/2 - 12*scale (tape), +ph/2 + footerH + 12*scale (shadow)]
+  const topLocal = ph * 0.5 + 14 * scale;
+  const botLocal = ph * 0.5 + footerH + 14 * scale;
+  const maxYExtent = Math.max(topLocal, botLocal);
+  const rotHalfW = Math.min(w * 0.5 - 2, cosT * (pw * 0.5 + 8 * scale) + sinT * maxYExtent + 4 * scale);
+  const rotTopH = Math.min(h * 0.5 - 2, sinT * (pw * 0.5 + 8 * scale) + cosT * topLocal + 4 * scale);
+  const rotBotH = Math.min(h * 0.5 - 2, sinT * (pw * 0.5 + 8 * scale) + cosT * botLocal + 4 * scale);
+  const cx = finiteClamp(w * finiteClamp(cfg.x ?? 0.5, 0.16, 0.84, 0.5), rotHalfW, w - rotHalfW, w * 0.5);
+  const cy = finiteClamp(h * finiteClamp(cfg.y ?? 0.32, 0.12, 0.72, 0.32), rotTopH, h - rotBotH, h * 0.36);
   const label = sanitizeText(cfg.label, 34);
 
   ctx.save();

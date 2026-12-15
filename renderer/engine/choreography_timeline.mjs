@@ -162,7 +162,7 @@ export function evaluateStaggeredItem(localTimeMs, itemIndex = 0, opts = {}) {
     return { alpha: 1, scale: 1, offsetY: 0, progress: 1 };
   }
   const prof = TIMING_PROFILES[mode === "hook_fast" ? "hook_fast" : "staged_5"];
-  const idx = Math.max(0, Math.min(24, Math.floor(Number(itemIndex || 0))));
+  const idx = Math.floor(finiteClamp(itemIndex ?? 0, 0, 24, 0));
   const stepMs = finiteClamp(opts?.stepMs ?? prof.staggerStepMs, 20, 150, prof.staggerStepMs);
   const startMs = finiteClamp(opts?.baseStartMs ?? prof.s1Start, 0, 60_000, prof.s1Start) + idx * stepMs;
   const itemDur = finiteClamp(opts?.itemDurationMs ?? 200, 40, 1500, 200);

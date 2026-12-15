@@ -104,9 +104,9 @@ const TOKEN_TO_PALETTE_KEY = Object.freeze({
  * @param {number} min
  * @param {number} max
  */
-function clamp(v, min, max) {
+function clamp(v, min, max, fallback = min) {
   if (!Number.isFinite(v)) {
-    return min;
+    return fallback;
   }
   return Math.min(Math.max(v, min), max);
 }
@@ -461,11 +461,26 @@ function normalizeBeats(beats, totalDurationMs, defaultSceneContext = null) {
   let cursorMs = 0;
   const normalized = beats.map((raw, idx) => {
     const obj = raw && typeof raw === "object" ? raw : {};
-    const startMs = Number.isFinite(Number(obj.start_ms)) ? Math.max(0, Number(obj.start_ms)) : cursorMs;
+    const hasExplicitStart =
+      obj.start_ms !== null &&
+      obj.start_ms !== undefined &&
+      obj.start_ms !== "" &&
+      Number.isFinite(Number(obj.start_ms));
+    const startMs = hasExplicitStart ? Math.max(0, Number(obj.start_ms)) : cursorMs;
+    const hasExplicitEnd =
+      obj.end_ms !== null &&
+      obj.end_ms !== undefined &&
+      obj.end_ms !== "" &&
+      Number.isFinite(Number(obj.end_ms));
+    const hasExplicitDur =
+      obj.duration_ms !== null &&
+      obj.duration_ms !== undefined &&
+      obj.duration_ms !== "" &&
+      Number.isFinite(Number(obj.duration_ms));
     let endMs;
-    if (Number.isFinite(Number(obj.end_ms)) && Number(obj.end_ms) > startMs) {
+    if (hasExplicitEnd && Number(obj.end_ms) > startMs) {
       endMs = Number(obj.end_ms);
-    } else if (Number.isFinite(Number(obj.duration_ms)) && Number(obj.duration_ms) > 0) {
+    } else if (hasExplicitDur && Number(obj.duration_ms) > 0) {
       endMs = startMs + Number(obj.duration_ms);
     } else {
       const remaining = Math.max(500, safeTotalMs - startMs);
@@ -477,7 +492,12 @@ function normalizeBeats(beats, totalDurationMs, defaultSceneContext = null) {
     const rawTransition = String(obj.transition_in || obj.transition || "cut").trim().toLowerCase();
     const transitionIn = SUPPORTED_TRANSITIONS.includes(rawTransition) ? rawTransition : "cut";
     const defaultTransitionMs = transitionIn === "cut" || transitionIn === "camera_flow" ? 0 : 350;
-    const rawTransitionMs = Number(obj.transition_ms);
+    const hasExplicitTrMs =
+      obj.transition_ms !== null &&
+      obj.transition_ms !== undefined &&
+      obj.transition_ms !== "" &&
+      Number.isFinite(Number(obj.transition_ms));
+    const rawTransitionMs = hasExplicitTrMs ? Number(obj.transition_ms) : Number.NaN;
     const transitionMs =
       transitionIn === "cut" || transitionIn === "camera_flow"
         ? 0
@@ -908,12 +928,12 @@ export function computeTransitionAlpha(
 
   if (kind === "match_morph") {
     // Geometric-mean scale & anchor morph cut (Manim-inspired momentum preservation)
-    const ax0 = clamp(Number(options?.anchorFromX ?? 0), -25, 25);
-    const ay0 = clamp(Number(options?.anchorFromY ?? 0), -25, 25);
-    const ax1 = clamp(Number(options?.anchorToX ?? 0), -25, 25);
-    const ay1 = clamp(Number(options?.anchorToY ?? 0), -25, 25);
-    const r0 = clamp(Number(options?.anchorFromR ?? 1), 0.25, 4);
-    const r1 = clamp(Number(options?.anchorToR ?? 1), 0.25, 4);
+    const ax0 = clamp(Number(options?.anchorFromX ?? 0), -25, 25, 0);
+    const ay0 = clamp(Number(options?.anchorFromY ?? 0), -25, 25, 0);
+    const ax1 = clamp(Number(options?.anchorToX ?? 0), -25, 25, 0);
+    const ay1 = clamp(Number(options?.anchorToY ?? 0), -25, 25, 0);
+    const r0 = clamp(Number(options?.anchorFromR ?? 1), 0.25, 4, 1);
+    const r1 = clamp(Number(options?.anchorToR ?? 1), 0.25, 4, 1);
     const ratio = clamp(r0 / Math.max(0.1, r1), 0.5, 2.0);
     const baseInScale = Math.abs(ratio - 1) > 1e-3 ? Math.pow(ratio, 1 - p) : Math.pow(0.94, 1 - p);
     const baseOutScale = Math.abs(ratio - 1) > 1e-3 ? Math.pow(1 / ratio, p) : Math.pow(1.06, p);
@@ -967,8 +987,8 @@ export function computeTransitionAlpha(
 
   if (kind === "iris_reveal") {
     // Focal circular iris opening (supports actor/prop lock via irisX/irisY, corner-safe radius)
-    const cx = clamp(Number(options?.irisX ?? 50), 5, 95);
-    const cy = clamp(Number(options?.irisY ?? 50), 5, 95);
+    const cx = clamp(Number(options?.irisX ?? 50), 5, 95, 50);
+    const cy = clamp(Number(options?.irisY ?? 50), 5, 95, 50);
     const dxMax = Math.max(cx, 100 - cx);
     const dyMax = Math.max(cy, 100 - cy);
     // Cover farthest viewport corner even on 9:16 / 16:9 without snapping open at t=durMs
@@ -1122,12 +1142,12 @@ export function computeTransitionAlpha(
   }
 
   if (kind === "paper_rip_wipe") {
-    // 16-vertex deterministic jagged torn-paper polygon reveal right-to-left
+    // 16-vertex deterministic jagged torn-paper polygon reveal right-to-left (reaches 0% cleanly at p=1)
     const baseEdge = (1 - p) * 108;
     const pts = [];
     for (let k = 0; k <= 12; k += 1) {
       const yPct = (k / 12) * 100;
-      const jag = ((k % 2 === 0 ? 1 : -1) * 3.8 + Math.sin(k * 2.1) * 2.2) * (1 - p * 0.35);
+      const jag = ((k % 2 === 0 ? 1 : -1) * 3.8 + Math.sin(k * 2.1) * 2.2) * (1 - p);
       const xPct = clamp(baseEdge + jag, 0, 100);
       pts.push(`${xPct.toFixed(2)}% ${yPct.toFixed(2)}%`);
     }

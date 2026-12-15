@@ -39,9 +39,11 @@ function resolveSafeCaptionStyle(rawStyle) {
 }
 
 const LTR_ATOM_SRC =
-  "(?:[@$€£¥+#](?=[A-Za-z0-9])|[-+](?=[0-9]))?" +
-  "[A-Za-z0-9]+" +
-  "(?:[._:/\\-+][A-Za-z0-9]+)*" +
+  "(?:" +
+  "(?<![A-Za-z0-9\\u06F0-\\u06F9\\u0660-\\u0669])(?:[-+]?[$€£¥]|[-+])(?=[0-9\\u06F0-\\u06F9\\u0660-\\u0669])[0-9\\u06F0-\\u06F9\\u0660-\\u0669]+[A-Za-z0-9]*" +
+  "|(?:(?<![A-Za-z0-9\\u06F0-\\u06F9\\u0660-\\u0669])(?:[-+]?[$€£¥]|[@#]))?(?:[\\u06F0-\\u06F9\\u0660-\\u0669]+[A-Za-z][A-Za-z0-9]*|[A-Za-z0-9]+)" +
+  ")" +
+  "(?:[._:/\\-+][A-Za-z0-9\\u06F0-\\u06F9\\u0660-\\u0669]+)*" +
   "(?:%|\\+\\+|#)?";
 const LTR_RUN_SRC = `${LTR_ATOM_SRC}(?:[ \\u00a0]+${LTR_ATOM_SRC})*`;
 const RTL_CHAR_RE = /[\u0600-\u06ff]/;
@@ -1367,7 +1369,7 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline, options =
       if (!existingClass.includes(styleClass)) {
         el.className = existingClass ? `${existingClass} ${styleClass}` : styleClass;
       }
-      const capFont = String(options?.fontCaption || props.font_family || "").toLowerCase();
+      const capFont = String(props.font_family || options?.fontCaption || "").toLowerCase();
       if (
         (capFont.includes("gulzar") || capFont.includes("nastaliq")) &&
         !String(el.className || "").includes("sc-font-nastaliq")
@@ -1821,7 +1823,8 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
       const cStyle = resolveSafeCaptionStyle(
         layer.props?.style || layer.props?.caption_style || options?.captionStyle || graph?.captions?.style,
       );
-      dynKey = `${cStyle}:${computeRtlCaptionStateKey(layer, timeMs, timeline)}`;
+      const capFontKey = String(layer.props?.font_family || options?.fontCaption || "").toLowerCase();
+      dynKey = `${cStyle}:${capFontKey}:${computeRtlCaptionStateKey(layer, timeMs, timeline)}`;
       nonProgressKeyParts.push(`${structKey}#${dynKey}`);
       fullKeyParts.push(`${structKey}#${dynKey}`);
     } else if (layerType === "progress_bar") {

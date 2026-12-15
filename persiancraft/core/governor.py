@@ -101,7 +101,10 @@ def classify_resource_pressure(
     """Classify host RAM, CPU load, PSI (cpu/memory/io), swap, OOM delta, and EWMA into T0..T3."""
     reasons: list[str] = []
     oom_kills = int(snapshot.cgroup_oom_kill_count or 0)
-    oom_delta = max(0, oom_kills - max(0, int(baseline_oom_kills)))
+    norm_baseline = max(0, int(baseline_oom_kills))
+    # If cgroup counter dropped below baseline (e.g., container restart/recreation),
+    # treat all observed kills as fresh post-reset OOM events rather than hiding them.
+    oom_delta = oom_kills if oom_kills < norm_baseline else (oom_kills - norm_baseline)
     if snapshot.free_ram_mib < 400.0:
         reasons.append(f"free_ram_mib={snapshot.free_ram_mib:.1f}<400")
     if oom_delta > 0:
@@ -530,10 +533,15 @@ class ResourceGovernor:
         self._active_stage: str | None = None
         self._last_degradation: DegradationDirective | None = None
         self._baseline_oom_kills: int = 0
+        if snapshot_provider is None:
+            with contextlib.suppress(Exception):
+                boot_snap = self._snapshot_provider(self.settings.resolved_data_dir())
+                if boot_snap.cgroup_oom_kill_count is not None:
+                    self._baseline_oom_kills = max(0, int(boot_snap.cgroup_oom_kill_count))
 
     def acknowledge_oom_baseline(self, oom_kill_count: int) -> None:
-        """Advance OOM counter baseline so historical cgroup v2 oom_kill events do not latch T3."""
-        self._baseline_oom_kills = max(self._baseline_oom_kills, max(0, int(oom_kill_count)))
+        """Set OOM counter baseline so historical cgroup v2 oom_kill events do not latch T3."""
+        self._baseline_oom_kills = max(0, int(oom_kill_count))
 
     @property
     def profile_limits(self) -> dict[str, Any]:
@@ -558,6 +566,9 @@ class ResourceGovernor:
         frame_ewma_ms: float | None = None,
     ) -> DegradationDirective:
         """Evaluate the 4-tier degradation directive (T0..T3) and cache it on the governor."""
+        oom_kills = int(snapshot.cgroup_oom_kill_count or 0)
+        if oom_kills < self._baseline_oom_kills:
+            self._baseline_oom_kills = 0
         directive = classify_resource_pressure(
             snapshot,
             runtime_profile=self.settings.runtime_profile,
@@ -670,6 +681,9 @@ class ResourceGovernor:
             yield snapshot
         finally:
             self._active_stage = None
-            if lock_fd is not None:
-                _release_flock(lock_fd)
-            self._heavy_semaphore.release()
+            try:
+                if lock_fd is not None:
+                    with contextlib.suppress(OSError):
+                        _release_flock(lock_fd)
+            finally:
+                self._heavy_semaphore.release()

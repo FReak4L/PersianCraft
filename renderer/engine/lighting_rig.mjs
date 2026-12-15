@@ -316,6 +316,8 @@ export function evaluateLightingRig(lightingCfg, localTimeMs = 0, durationMs = 2
       const u = finiteClamp((t - lo.tMs) / span, 0, 1, 0);
       state = interpolateLightingStates(lo.preset, hi.preset, u * u * (3 - 2 * u));
     }
+  } else if (kfs.length === 1) {
+    state = { ...resolveLightingPreset(kfs[0].preset || kfs[0].id || "day") };
   } else if (cfg.from && cfg.to) {
     const u = t / dur;
     state = interpolateLightingStates(

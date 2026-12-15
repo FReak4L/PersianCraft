@@ -7365,6 +7365,7 @@ class ModularPipelineRunner:
         assets_root: Path,
         profile: str,
         audio_stream_copy: bool,
+        render_tier: str | None = None,
     ) -> dict[str, Any]:
         """Assemble mixed video_plate + 2D CDP Shorts via Pattern A or Pattern B."""
         from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
@@ -7390,6 +7391,13 @@ class ModularPipelineRunner:
         width = int(canvas.get("width") or 1080)
         height = int(canvas.get("height") or 1920)
         fps = int(canvas.get("fps") or 30)
+        validated_tier = cdp_mod.validate_render_tier(render_tier)
+        if validated_tier is not None:
+            tier_cfg = cdp_mod.RENDER_TIERS[validated_tier]
+            sf = float(tier_cfg["scale_factor"])
+            width = max(2, int(round(width * sf)) & ~1)
+            height = max(2, int(round(height * sf)) & ~1)
+            fps = int(tier_cfg["fps"])
         render_dir.mkdir(parents=True, exist_ok=True)
         resolved_assets = Path(assets_root).resolve()
         hybrid_allowed_roots: list[Path] = [
@@ -7434,6 +7442,7 @@ class ModularPipelineRunner:
                     profile=profile,
                     audio_stream_copy=False,
                     no_audio=True,
+                    **({"render_tier": render_tier} if render_tier is not None else {}),
                 )
                 if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
                     raise RuntimeError(
@@ -7465,6 +7474,7 @@ class ModularPipelineRunner:
                     profile=profile,
                     audio_stream_copy=False,
                     no_audio=True,
+                    **({"render_tier": render_tier} if render_tier is not None else {}),
                 )
                 if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
                     raise RuntimeError(
@@ -7525,6 +7535,7 @@ class ModularPipelineRunner:
                     profile=profile,
                     audio_stream_copy=False,
                     no_audio=True,
+                    **({"render_tier": render_tier} if render_tier is not None else {}),
                 )
                 if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
                     raise RuntimeError(
@@ -8724,6 +8735,7 @@ class ModularPipelineRunner:
                                 assets_root=self.container.settings.resolved_assets_dir(),
                                 profile=self.container.settings.runtime_profile,
                                 audio_stream_copy=audio_copy_verified,
+                                render_tier=ctx.opts.render_tier,
                             )
                         else:
                             render_extra_kwargs: dict[str, Any] = {}

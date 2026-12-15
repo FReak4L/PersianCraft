@@ -10,6 +10,7 @@ import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } fr
 import { evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
 import { renderSpeechBalloonsDom, renderStudioActor } from "../engine/char_anatomy.mjs";
 import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
+import { evaluateLightingRig } from "../engine/lighting_rig.mjs";
 import { DEPTH_PLANES } from "../engine/proj3d.mjs";
 import { applyInternalCanvasCamera, projectPointInternalCamera } from "../engine/stage_camera.mjs";
 import { evaluateStageChoreography } from "../engine/choreography_timeline.mjs";
@@ -400,15 +401,14 @@ export function renderScene(ctx, sceneHostEl, state) {
       "newsroom_desk",
       "cyber_server_room",
     ]);
-    const lightingId =
-      typeof envCfg.lighting === "string"
-        ? envCfg.lighting.toLowerCase()
-        : safeString(envCfg.lighting?.preset ?? envCfg.lighting?.to, "").toLowerCase();
+    const lightingId = envCfg.lighting
+      ? safeString(evaluateLightingRig(envCfg.lighting, localTimeMs, durationMs)?.id, "").toLowerCase()
+      : "";
     const isDarkBg =
       hasOpaquePhotoBg ||
       DARK_EXTENDED_ENVS.has(envType) ||
       ((envType === "office_desk" || envType === "street_city") && envCfg.time_of_day !== "day") ||
-      ["night", "noir", "cyber", "spotlight"].includes(lightingId);
+      ["night", "noir", "cyber", "spotlight"].some((k) => lightingId === k || lightingId.endsWith(`->${k}`));
 
     const choreo = evaluateStageChoreography(localTimeMs, {
       mode: safeString(beatProps.choreography_mode, ""),
@@ -504,7 +504,8 @@ export function renderScene(ctx, sceneHostEl, state) {
         splitPhotoSpec &&
         rawActors.length === 1 &&
         aCfgRaw.x === undefined &&
-        !Array.isArray(aCfgRaw.keyframes)
+        !aCfgRaw.keyframes &&
+        !Array.isArray(aCfgRaw.transform_keyframes)
           ? { ...aCfgRaw, x: defaultActorX }
           : aCfgRaw;
       const aId = safeString(aCfg.id, `actor_${i}`);
@@ -591,7 +592,13 @@ export function renderScene(ctx, sceneHostEl, state) {
       const entityType = safeString(item.aCfg.entity_type, "stickman_2d").toLowerCase();
       let metrics;
       ctx.save();
-      if (choreo.mode !== "instant" && !choreo.skippedForContinuity && choreo.actorOffsetY !== 0) {
+      if (
+        choreo.mode !== "instant" &&
+        !choreo.skippedForContinuity &&
+        (choreo.actorOffsetY !== 0 ||
+          Math.abs(choreo.actorScaleX - 1) > 1e-4 ||
+          Math.abs(choreo.actorScaleY - 1) > 1e-4)
+      ) {
         const ax = width * item.evalPose.xNorm;
         ctx.translate(ax, floorY + choreo.actorOffsetY);
         ctx.scale(choreo.actorScaleX, choreo.actorScaleY);
@@ -627,12 +634,16 @@ export function renderScene(ctx, sceneHostEl, state) {
           if (safeAura) {
             const ax = width * item.evalPose.xNorm;
             const hr = Math.min(width, height) * 0.088 * finiteClamp(item.evalPose.actorScale, 0.45, 2.0, 1.0);
-            const cy = floorY - hr * 2.2;
+            const effFloorY = item.evalPose.hasExplicitY
+              ? finiteClamp(height * item.evalPose.yNorm, height * 0.25, height * 0.96, floorY)
+              : floorY;
+            const cy = effFloorY - hr * 2.2;
             ctx.save();
             const g = ctx.createRadialGradient(ax, cy, hr * 0.15, ax, cy, hr * 2.2);
             g.addColorStop(0, safeAura);
             g.addColorStop(1, "rgba(0,0,0,0)");
-            ctx.globalAlpha = 0.28;
+            const baseAlpha = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
+            ctx.globalAlpha = baseAlpha * 0.28;
             ctx.fillStyle = g;
             ctx.beginPath();
             ctx.arc(ax, cy, hr * 2.2, 0, Math.PI * 2);
@@ -764,7 +775,7 @@ export function renderScene(ctx, sceneHostEl, state) {
   const acting = evaluateFacialActingAtTime({
     timeMs: resolvedTrack.clockMs,
     bundleTimeMs: bundleClockMs,
-    cues: resolvedTrack.cues,
+    cues: legacyMutedByJlCut ? [] : resolvedTrack.cues,
     phrases: speakerPhrases,
     allPhrases,
     speakerId,

@@ -34,6 +34,7 @@ from persiancraft.core.security import redact_secrets
 from persiancraft.core.settings import Settings
 from persiancraft.providers.media.adapters import UserUploadMediaProvider
 from persiancraft.providers.render.ass_captions import (
+    _select_persian_font,
     build_ass_subtitles,
     escape_ffmpeg_ass_path,
     format_ass_timestamp,
@@ -1241,12 +1242,15 @@ def _build_video_plate_ass_file(
     )
     raw_theme = bundle_payload.get("theme_pack")
     theme_caps = raw_theme.get("captions") if isinstance(raw_theme, Mapping) else None
-    raw_font = (
-        str(theme_caps.get("font_caption") or "Vazirmatn").split(",")[0].strip().strip("'\"")
+    raw_font_chain = (
+        str(theme_caps.get("font_caption") or "Vazirmatn")
         if isinstance(theme_caps, Mapping)
         else "Vazirmatn"
     )
-    font_name = sanitize_ass_overlay_text(raw_font) or "Vazirmatn"
+    font_name = (
+        sanitize_ass_overlay_text(_select_persian_font(raw_font_chain, default="Vazirmatn"))
+        or "Vazirmatn"
+    )
     ass_text = _append_ass_pill_overlays(
         ass_text,
         width=width,
@@ -2970,7 +2974,7 @@ class Chrome158CdpFfmpegBackend:
         assets_root: Path | None = None,
         audio_stream_copy: bool = False,
         frame_format: str = "jpeg",
-        jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+        jpeg_quality: int | None = None,
         preset: str | None = None,
         port: int = 0,
         dry_run: bool = False,
@@ -2980,9 +2984,18 @@ class Chrome158CdpFfmpegBackend:
         effective_profile = profile or self._settings.runtime_profile
         prof = self._load_profile(effective_profile)
         validated_format = _validate_frame_format(frame_format)
-        validated_quality = _validate_jpeg_quality(jpeg_quality)
         validated_tier = validate_render_tier(render_tier)
-        effective_preset = _resolve_x264_preset(effective_profile, prof, preset)
+        if jpeg_quality is not None:
+            validated_quality: int | None = _validate_jpeg_quality(jpeg_quality)
+        elif validated_tier is None:
+            validated_quality = _validate_jpeg_quality(_DEFAULT_JPEG_QUALITY)
+        else:
+            validated_quality = None
+
+        if preset is not None or validated_tier is None:
+            effective_preset: str | None = _resolve_x264_preset(effective_profile, prof, preset)
+        else:
+            effective_preset = None
 
         cli_args: list[str] = [
             "--bundle",
@@ -2993,11 +3006,11 @@ class Chrome158CdpFfmpegBackend:
             effective_profile,
             "--frame-format",
             validated_format,
-            "--jpeg-quality",
-            str(validated_quality),
-            "--preset",
-            effective_preset,
         ]
+        if validated_quality is not None:
+            cli_args.extend(["--jpeg-quality", str(validated_quality)])
+        if effective_preset is not None:
+            cli_args.extend(["--preset", effective_preset])
         if validated_tier is not None:
             cli_args.extend(["--render-tier", validated_tier])
         if port > 0:
@@ -3023,7 +3036,7 @@ class Chrome158CdpFfmpegBackend:
         profile: str | None = None,
         audio_stream_copy: bool = False,
         frame_format: str = "jpeg",
-        jpeg_quality: int = _DEFAULT_JPEG_QUALITY,
+        jpeg_quality: int | None = None,
         preset: str | None = None,
         port: int = 0,
         chrome_bin: str | None = None,
@@ -3413,8 +3426,10 @@ class Chrome158CdpFfmpegBackend:
         chrome_bin: str | None = None,
         timeout_seconds: float | None = None,
         enable_bottom_scrim: bool | None = None,
+        render_tier: str | None = None,
     ) -> dict[str, Any]:
         """Validate video_plate beats/HUD refs, burn RTL ASS captions, and mux Rec. 709 MP4."""
+        validated_tier = validate_render_tier(render_tier)
         ffmpeg_bin = shutil.which("ffmpeg")
         if not ffmpeg_bin:
             raise VideoPlateRenderError(
@@ -3438,6 +3453,15 @@ class Chrome158CdpFfmpegBackend:
             resolved_output.parent / "render_bundle.json",
         ) as (reported_bundle, exec_bundle):
             width, height, fps = _resolve_bundle_canvas(bundle_payload)
+            effective_preset = preset
+            if validated_tier is not None:
+                tier_cfg = RENDER_TIERS[validated_tier]
+                sf = float(tier_cfg["scale_factor"])
+                width = max(2, int(round(width * sf)) & ~1)
+                height = max(2, int(round(height * sf)) & ~1)
+                fps = int(tier_cfg["fps"])
+                if effective_preset is None:
+                    effective_preset = str(tier_cfg["preset"])
             beats = bundle_payload.get("beats") or []
             if not isinstance(beats, list):
                 raise VideoPlateRenderError(
@@ -3583,7 +3607,7 @@ class Chrome158CdpFfmpegBackend:
                 hud_pipe_x=pipe_x,
                 hud_pipe_y=pipe_y,
                 profile=profile or self._settings.runtime_profile,
-                preset=preset,
+                preset=effective_preset,
                 bottom_scrim_path=bottom_scrim_path,
             )
             cmd[0] = ffmpeg_bin
@@ -3691,6 +3715,8 @@ class Chrome158CdpFfmpegBackend:
                         "--assets-root",
                         str(resolved_assets),
                     ]
+                    if validated_tier is not None:
+                        cdp_cmd.extend(["--render-tier", validated_tier])
                     cdp_env = dict(os.environ)
                     resolved_chrome = _resolve_chrome_binary_compat(chrome_bin)
                     if resolved_chrome is not None:

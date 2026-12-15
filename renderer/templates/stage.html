@@ -16,7 +16,7 @@
       style="position: absolute; width: 0; height: 0; overflow: hidden"
     >
       <defs>
-        <filter id="fa-outline" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
+        <filter id="fa-outline" x="-30%" y="-20%" width="160%" height="140%" color-interpolation-filters="sRGB">
           <feMorphology operator="dilate" radius="4" in="SourceAlpha" result="DILATED" />
           <feFlood id="sc-outline-flood" flood-color="var(--sc-stroke-color, #0F172A)" flood-opacity="1" result="STROKE_COLOR" />
           <feComposite in="STROKE_COLOR" in2="DILATED" operator="in" result="OUTLINE" />
@@ -753,11 +753,20 @@
               rootStyle.getPropertyValue("--sc-font-mono"),
             ];
             for (const beat of stageState.beats || []) {
-              const bp = beat && beat.props && typeof beat.props === "object" ? beat.props : null;
+              const bp =
+                beat && beat.props && typeof beat.props === "object"
+                  ? beat.props
+                  : beat && beat.scene_props && typeof beat.scene_props === "object"
+                    ? beat.scene_props
+                    : null;
               if (!bp) continue;
               for (const fk of ["font_family", "font_headline", "font_caption"]) {
                 if (typeof bp[fk] === "string") activeStacks.push(bp[fk]);
               }
+            }
+            for (const layer of stageState.graph?.layers || []) {
+              const lp = layer && layer.props && typeof layer.props === "object" ? layer.props : null;
+              if (lp && typeof lp.font_family === "string") activeStacks.push(lp.font_family);
             }
             const probeLoads = [];
             const seenFamilies = new Set();

@@ -34,8 +34,14 @@ const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$
 const SAFE_RGB_COLOR_RE =
   /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+|1\.0+))?\s*\)$/;
 const UNSAFE_TEXT_CTRL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
-const LTR_RUN_RE =
-  /(?:[\u06F0-\u06F9\u0660-\u0669]+[A-Za-z]|[A-Za-z0-9])[A-Za-z0-9\u06F0-\u06F9\u0660-\u0669_./:%$#+-]*/g;
+const LTR_ATOM_SRC =
+  "(?:" +
+  "(?<![A-Za-z0-9\\u06F0-\\u06F9\\u0660-\\u0669])(?:[-+]?[$€£¥]|[-+])(?=[0-9\\u06F0-\\u06F9\\u0660-\\u0669])[0-9\\u06F0-\\u06F9\\u0660-\\u0669]+[A-Za-z0-9]*" +
+  "|(?:(?<![A-Za-z0-9\\u06F0-\\u06F9\\u0660-\\u0669])(?:[-+]?[$€£¥]|[@#]))?(?:[\\u06F0-\\u06F9\\u0660-\\u0669]+[A-Za-z][A-Za-z0-9]*|[A-Za-z0-9]+)" +
+  ")" +
+  "(?:[._:/\\-+][A-Za-z0-9\\u06F0-\\u06F9\\u0660-\\u0669]+)*" +
+  "(?:%|\\+\\+|#)?";
+const LTR_RUN_RE = new RegExp(`${LTR_ATOM_SRC}(?:[ \\u00a0]+${LTR_ATOM_SRC})*`, "g");
 
 /**
  * Clamp a numeric value strictly inside `[min, max]`, rejecting booleans and non-finite inputs.

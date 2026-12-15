@@ -19,11 +19,13 @@
   font-display: block;
 }
 
-/* ZWNJ (U+200C) shaping fallback for display fonts lacking U+200C in cmap */
+/* ZWNJ (U+200C) shaping fallback for display fonts lacking U+200C in cmap.
+   Weight MUST match the primary @font-face weight strictly (CSS Fonts L4 §5.2)
+   so Blink never hijacks bold weights away from the primary display face. */
 @font-face {
   font-family: "Lalezar";
   src: url("/fonts/Vazirmatn-VF.woff2") format("woff2"), local("Vazirmatn"), local("Noto Naskh Arabic");
-  font-weight: 100 900;
+  font-weight: 400;
   unicode-range: U+200C;
   font-display: block;
 }
@@ -75,7 +77,15 @@
 @font-face {
   font-family: "IBM Plex Sans Arabic";
   src: url("/fonts/Vazirmatn-VF.woff2") format("woff2");
-  font-weight: 100 900;
+  font-weight: 400;
+  unicode-range: U+200C;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "IBM Plex Sans Arabic";
+  src: url("/fonts/Vazirmatn-VF.woff2") format("woff2");
+  font-weight: 700;
   unicode-range: U+200C;
   font-display: block;
 }
@@ -91,7 +101,7 @@
 @font-face {
   font-family: "Marhey";
   src: url("/fonts/Vazirmatn-VF.woff2") format("woff2");
-  font-weight: 100 900;
+  font-weight: 300 700;
   unicode-range: U+200C;
   font-display: block;
 }
@@ -125,7 +135,7 @@
 @font-face {
   font-family: "Rubik";
   src: url("/fonts/Vazirmatn-VF.woff2") format("woff2");
-  font-weight: 100 900;
+  font-weight: 300 900;
   unicode-range: U+200C;
   font-display: block;
 }
@@ -199,9 +209,16 @@
   font-feature-settings: "tnum" 1;
 }
 
-.sc-font-nastaliq {
+.sc-font-nastaliq,
+.sc-font-nastaliq .sc-caption-line {
   font-family: "Gulzar", "Amiri", "Vazirmatn", serif;
   line-height: 2.35 !important;
+}
+
+.sc-font-nastaliq .sc-caption-line {
+  padding-top: 16px;
+  padding-bottom: 12px;
+  overflow: visible;
 }
 
 :root {
@@ -667,6 +684,10 @@ bdi[dir="ltr"] {
   border-radius: 10px;
 }
 
+.sc-caption-style--gold_bar .sc-caption-word {
+  color: #f8fafc;
+}
+
 .sc-caption-style--gold_bar .sc-caption-word--active {
   color: #0f172a;
   background: #facc15;
@@ -687,6 +708,10 @@ bdi[dir="ltr"] {
   border: 2px solid rgba(56, 189, 248, 0.65);
   border-radius: 14px;
   font-variant-numeric: tabular-nums;
+}
+
+.sc-caption-style--ticker_badge .sc-caption-word {
+  color: #f8fafc;
 }
 
 .sc-caption-style--ticker_badge .sc-caption-word--active {
@@ -728,6 +753,10 @@ bdi[dir="ltr"] {
   background: rgba(2, 6, 23, 0.94);
   border: 1.5px solid rgba(34, 197, 94, 0.65);
   border-radius: 10px;
+}
+
+.sc-caption-style--terminal_cursor .sc-caption-word {
+  color: #f8fafc;
 }
 
 .sc-caption-style--terminal_cursor .sc-caption-word--active {

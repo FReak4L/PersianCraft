@@ -515,7 +515,7 @@ renderCompositionLayers(
       start_ms: 0,
       end_ms: 2000,
       source: "https://persiancraft.example/qr",
-      props: {{ caption: "Scan me", qr_url: "https://persiancraft.example/qr" }},
+      props: {{ caption: "Scan me", qr_target_url: "https://persiancraft.example/qr" }},
       rect: {{ x: 40, y: 80, width: 220, height: 220 }},
     }}],
   }},
@@ -849,16 +849,16 @@ const nanSafe = computeTransitionAlpha(Number.NaN, "iris_reveal", 400, {{
   irisY: 0.08,
 }});
 const irisCornerEnd = computeTransitionAlpha(396, "iris_reveal", 400, {{
-  irisX: 0.08,
-  irisY: 0.08,
+  irisX: 8,
+  irisY: 8,
 }});
 const morphMid = computeTransitionAlpha(200, "match_morph", 400, {{
-  anchorFromX: 0.2,
-  anchorFromY: 0.3,
-  anchorFromR: 0.1,
-  anchorToX: 0.8,
-  anchorToY: 0.7,
-  anchorToR: 0.4,
+  anchorFromX: -12,
+  anchorFromY: -8,
+  anchorFromR: 0.5,
+  anchorToX: 12,
+  anchorToY: 8,
+  anchorToR: 2.0,
 }});
 
 // H13 + L2: isHook selects hook_fast when mode omitted; 300ms short beat completes stage 4
