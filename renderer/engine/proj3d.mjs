@@ -1,12 +1,13 @@
 /**
- * Lightweight Pure-Math 2.5D Projection & 3-Plane Parallax Helper (Pure ESM, 0 deps).
+ * Pure-Math 2.5D & Full 6-DOF 3D Projection, Sutherland-Hodgman Near-Plane Clipping,
+ * Cel-Shading & 4 Low-Poly 3D Stages (`proj3d.mjs` v2, Pure ESM, 0 deps).
  *
- * Provides authentic foreground/midground/background depth separation on CPU Chromium
- * (`--disable-gpu`) without WebGL/Three.js memory overhead. Strictly bounded by
- * `LIMITS.MAX_3D_VERTS` and `LIMITS.MAX_3D_FACES`.
+ * Provides authentic 2.5D parallax + true 6-DOF 3D space on CPU Chromium (`--disable-gpu`)
+ * without WebGL/Three.js overhead. Strictly bounded by `LIMITS.MAX_3D_VERTS` (512) and
+ * `LIMITS.MAX_3D_FACES` (256), with 0 `Math.random` and 0 `shadowBlur`.
  */
 
-import { LIMITS, finiteClamp } from "./safe_props.mjs";
+import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
 export const DEPTH_PLANES = Object.freeze({
   SKY: -400,
@@ -17,16 +18,53 @@ export const DEPTH_PLANES = Object.freeze({
   FOREGROUND_OTS: 135,
 });
 
-/**
- * Compute screen-space 2.5D parallax shift and perspective scale for a plane at `depthZ`.
- * Negative `depthZ` recedes into the background (moves slower than midground);
- * positive `depthZ` sits in the foreground (moves faster than midground).
- *
- * @param {{ x?: number, y?: number, zoom?: number }} camera
- * @param {number} depthZ
- * @param {number} [focalLength=900]
- * @returns {{ offsetX: number, offsetY: number, scale: number, parallaxFactor: number }}
- */
+export const Z_NEAR_PLANE = 12;
+
+export const SUPPORTED_STAGES_3D = Object.freeze([
+  "podcast_couch_3d",
+  "room_3d",
+  "city_block_3d",
+  "chart_arena_3d",
+]);
+
+/* ---------- 3D Vector Math Utilities ---------- */
+
+export function vec3Add(a, b) {
+  return { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z };
+}
+
+export function vec3Sub(a, b) {
+  return { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z };
+}
+
+export function vec3Scale(a, s) {
+  return { x: a.x * s, y: a.y * s, z: a.z * s };
+}
+
+export function vec3Dot(a, b) {
+  return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+export function vec3Cross(a, b) {
+  return {
+    x: a.y * b.z - a.z * b.y,
+    y: a.z * b.x - a.x * b.z,
+    z: a.x * b.y - a.y * b.x,
+  };
+}
+
+export function vec3Len(a) {
+  return Math.hypot(a.x, a.y, a.z);
+}
+
+export function vec3Norm(a, fallback = { x: 0, y: 0, z: 1 }) {
+  const len = Math.hypot(a.x, a.y, a.z);
+  if (!Number.isFinite(len) || len < 1e-6) return { ...fallback };
+  return { x: a.x / len, y: a.y / len, z: a.z / len };
+}
+
+/* ---------- Legacy 2.5D Parallax Helpers (100% Preserved) ---------- */
+
 export function computeParallaxOffset(camera, depthZ = 0, focalLength = 900) {
   const camX = finiteClamp(camera?.x ?? 0, -4000, 4000, 0);
   const camY = finiteClamp(camera?.y ?? 0, -4000, 4000, 0);
@@ -47,19 +85,6 @@ export function computeParallaxOffset(camera, depthZ = 0, focalLength = 900) {
   };
 }
 
-/**
- * Compute plane-relative parallax counter-shift inside a CSS-camera-transformed `.sc-scene-slot`.
- *
- * Because `stage.html` already applies `1.0 * cam.x` and `1.0 * cam.y` on `.sc-scene-slot`,
- * a plane inside that slot needs a relative Canvas2D delta of `(parallaxFactor - 1.0) * cam`
- * so background planes (`depthZ < 0`) counter-shift cleanly to net `< 1.0x` motion (instead of
- * double-shifting to `1.833x`) while foreground planes (`depthZ > 0`) accelerate past `1.0x`.
- *
- * @param {{ x?: number, y?: number, zoom?: number }} camera
- * @param {number} [depthZ=0]
- * @param {number} [focalLength=900]
- * @returns {{ offsetX: number, offsetY: number, scale: number, parallaxFactor: number, relativeFactor: number }}
- */
 export function computeRelativeParallaxShift(camera, depthZ = 0, focalLength = 900) {
   const camX = finiteClamp(camera?.x ?? 0, -4000, 4000, 0);
   const camY = finiteClamp(camera?.y ?? 0, -4000, 4000, 0);
@@ -74,15 +99,6 @@ export function computeRelativeParallaxShift(camera, depthZ = 0, focalLength = 9
   };
 }
 
-/**
- * Project a single 3D point `(x, y, z)` through a lightweight camera with yaw/pitch/roll
- * into 2D viewport pixel coordinates.
- *
- * @param {{ x: number, y: number, z?: number }} point
- * @param {{ x?: number, y?: number, z?: number, yawDeg?: number, pitchDeg?: number, focalLength?: number }} camera3D
- * @param {{ width: number, height: number }} viewport
- * @returns {{ x: number, y: number, depth: number, scale: number, visible: boolean }}
- */
 export function projectPoint3D(point, camera3D, viewport) {
   const w = Math.max(1, finiteClamp(viewport?.width ?? 1080, 1, 7680, 1080));
   const h = Math.max(1, finiteClamp(viewport?.height ?? 1920, 1, 7680, 1920));
@@ -124,17 +140,8 @@ export function projectPoint3D(point, camera3D, viewport) {
   };
 }
 
-/**
- * Project a bounded array of 3D vertices (`<= LIMITS.MAX_3D_VERTS`).
- *
- * @param {Array<{ x: number, y: number, z?: number }>} vertices
- * @param {object} camera3D
- * @param {{ width: number, height: number }} viewport
- */
 export function projectVertexList(vertices, camera3D, viewport) {
-  if (!Array.isArray(vertices) || vertices.length === 0) {
-    return [];
-  }
+  if (!Array.isArray(vertices) || vertices.length === 0) return [];
   const capped = vertices.slice(0, LIMITS.MAX_3D_VERTS);
   const out = [];
   for (let i = 0; i < capped.length; i += 1) {
@@ -143,25 +150,13 @@ export function projectVertexList(vertices, camera3D, viewport) {
   return out;
 }
 
-/**
- * Painter-sort polygon face indices by average projected depth (far-to-near),
- * bounded by `LIMITS.MAX_3D_FACES`.
- *
- * @param {Array<number[]>} faces
- * @param {Array<{ depth: number, visible: boolean }>} projected
- * @returns {Array<{ indices: number[], avgDepth: number }>}
- */
 export function sortFacesFarToNear(faces, projected) {
-  if (!Array.isArray(faces) || !Array.isArray(projected)) {
-    return [];
-  }
+  if (!Array.isArray(faces) || !Array.isArray(projected)) return [];
   const capped = faces.slice(0, LIMITS.MAX_3D_FACES);
   const sortable = [];
   for (let i = 0; i < capped.length; i += 1) {
     const idxs = capped[i];
-    if (!Array.isArray(idxs) || idxs.length < 3) {
-      continue;
-    }
+    if (!Array.isArray(idxs) || idxs.length < 3) continue;
     let sum = 0;
     let valid = true;
     for (let j = 0; j < idxs.length; j += 1) {
@@ -172,10 +167,647 @@ export function sortFacesFarToNear(faces, projected) {
       }
       sum += v.depth;
     }
-    if (valid) {
-      sortable.push({ indices: idxs, avgDepth: sum / idxs.length });
-    }
+    if (valid) sortable.push({ indices: idxs, avgDepth: sum / idxs.length });
   }
   sortable.sort((a, b) => b.avgDepth - a.avgDepth);
   return sortable;
+}
+
+/* ---------- v2 Full 6-DOF Camera, lookAt, Sutherland-Hodgman Clipping & Cel Shading ---------- */
+
+/**
+ * Create a right-handed 6-DOF 3D camera (`+Y` world up, `lookAt` basis + optional roll).
+ *
+ * @param {{
+ *   eye?: { x?: number, y?: number, z?: number },
+ *   target?: { x?: number, y?: number, z?: number },
+ *   up?: { x?: number, y?: number, z?: number },
+ *   rollDeg?: number,
+ *   fovDeg?: number,
+ *   focalLength?: number,
+ *   width?: number,
+ *   height?: number,
+ *   centerX?: number,
+ *   centerY?: number,
+ *   zNear?: number,
+ * }} [opts]
+ */
+export function createCamera3D(opts = {}) {
+  const cfg = safePlainObject(opts);
+  const width = Math.max(64, finiteClamp(cfg.width ?? 1080, 64, 7680, 1080));
+  const height = Math.max(64, finiteClamp(cfg.height ?? 1920, 64, 7680, 1920));
+  const rawEye = safePlainObject(cfg.eye);
+  const rawTarget = safePlainObject(cfg.target);
+  const rawUp = safePlainObject(cfg.up);
+
+  const eye = {
+    x: finiteClamp(rawEye.x ?? 0, -20000, 20000, 0),
+    y: finiteClamp(rawEye.y ?? 160, -20000, 20000, 160),
+    z: finiteClamp(rawEye.z ?? 560, -20000, 20000, 560),
+  };
+  const target = {
+    x: finiteClamp(rawTarget.x ?? 0, -20000, 20000, 0),
+    y: finiteClamp(rawTarget.y ?? 120, -20000, 20000, 120),
+    z: finiteClamp(rawTarget.z ?? 0, -20000, 20000, 0),
+  };
+  const worldUp = vec3Norm(
+    {
+      x: finiteClamp(rawUp.x ?? 0, -10, 10, 0),
+      y: finiteClamp(rawUp.y ?? 1, -10, 10, 1),
+      z: finiteClamp(rawUp.z ?? 0, -10, 10, 0),
+    },
+    { x: 0, y: 1, z: 0 },
+  );
+
+  // Camera looks from `eye` toward `target` (+forward in camera space = depth > 0)
+  const forward = vec3Norm(vec3Sub(target, eye), { x: 0, y: 0, z: -1 });
+  let right = vec3Cross(forward, worldUp);
+  if (vec3Len(right) < 1e-4) {
+    right = vec3Cross(forward, { x: 0, y: 0, z: 1 });
+  }
+  right = vec3Norm(right, { x: 1, y: 0, z: 0 });
+  let up = vec3Norm(vec3Cross(right, forward), { x: 0, y: 1, z: 0 });
+
+  const rollRad = (finiteClamp(cfg.rollDeg ?? 0, -180, 180, 0) * Math.PI) / 180;
+  if (Math.abs(rollRad) > 1e-5) {
+    const cr = Math.cos(rollRad);
+    const sr = Math.sin(rollRad);
+    const r2 = vec3Add(vec3Scale(right, cr), vec3Scale(up, sr));
+    const u2 = vec3Sub(vec3Scale(up, cr), vec3Scale(right, sr));
+    right = vec3Norm(r2, right);
+    up = vec3Norm(u2, up);
+  }
+
+  const fovDeg = finiteClamp(cfg.fovDeg ?? 46, 15, 115, 46);
+  const defaultFl = (Math.min(width, height) * 0.5) / Math.tan((fovDeg * Math.PI) / 360);
+  const focalLength = finiteClamp(cfg.focalLength ?? defaultFl, 160, 8000, defaultFl);
+  const zNear = finiteClamp(cfg.zNear ?? Z_NEAR_PLANE, 2, 200, Z_NEAR_PLANE);
+
+  return {
+    eye,
+    target,
+    forward,
+    right,
+    up,
+    fovDeg,
+    focalLength,
+    zNear,
+    width,
+    height,
+    centerX: finiteClamp(cfg.centerX ?? width * 0.5, 0, width, width * 0.5),
+    centerY: finiteClamp(cfg.centerY ?? height * 0.54, 0, height, height * 0.54),
+  };
+}
+
+/**
+ * Transform a world-space 3D point (`+Y` up) into camera space (`z > 0` is in front of camera).
+ */
+export function worldToCamera3D(pt, cam) {
+  const dx = finiteClamp(pt?.x ?? 0, -50000, 50000, 0) - cam.eye.x;
+  const dy = finiteClamp(pt?.y ?? 0, -50000, 50000, 0) - cam.eye.y;
+  const dz = finiteClamp(pt?.z ?? 0, -50000, 50000, 0) - cam.eye.z;
+  return {
+    x: dx * cam.right.x + dy * cam.right.y + dz * cam.right.z,
+    y: dx * cam.up.x + dy * cam.up.y + dz * cam.up.z,
+    z: dx * cam.forward.x + dy * cam.forward.y + dz * cam.forward.z,
+  };
+}
+
+/**
+ * Project a camera-space point (`z >= zNear`) into 2D screen coordinates (`+Y` screen down).
+ */
+export function projectCameraPoint3D(camPt, cam) {
+  const zNear = cam.zNear || Z_NEAR_PLANE;
+  const visible = camPt.z >= zNear;
+  const safeZ = Math.max(zNear, camPt.z);
+  const scale = cam.focalLength / safeZ;
+  return {
+    x: Number((cam.centerX + camPt.x * scale).toFixed(3)),
+    y: Number((cam.centerY - camPt.y * scale).toFixed(3)),
+    depth: Number(safeZ.toFixed(3)),
+    scale: Number(scale.toFixed(5)),
+    visible,
+  };
+}
+
+/**
+ * Full 6-DOF world -> camera -> 2D screen projection.
+ */
+export function projectPoint6DOF(worldPt, cam) {
+  const cp = worldToCamera3D(worldPt, cam);
+  return { ...projectCameraPoint3D(cp, cam), cam: cp };
+}
+
+/**
+ * Sutherland-Hodgman near-plane segment clipper (`z >= zNear`) for 3D bones and wireframe edges.
+ * Returns clipped `[a', b']` in camera space, or `null` when fully behind `zNear`.
+ */
+export function clipSegmentNearPlane(a, b, zNear = Z_NEAR_PLANE) {
+  if (!a || !b) return null;
+  const zN = Math.max(1, Number(zNear || Z_NEAR_PLANE));
+  const aIn = a.z >= zN;
+  const bIn = b.z >= zN;
+  if (!aIn && !bIn) return null;
+  if (aIn && bIn) return [a, b];
+  const dz = b.z - a.z;
+  if (Math.abs(dz) < 1e-8) return null;
+  const t = (zN - a.z) / dz;
+  const hit = {
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+    z: zN,
+  };
+  return aIn ? [a, hit] : [hit, b];
+}
+
+/**
+ * Near-plane segment clipper that also reports the clip parameters `t0`/`t1` along the ORIGINAL
+ * segment `a -> b` (`0` = `a`, `1` = `b`), so callers can interpolate per-vertex attributes
+ * (radius, W depth, ...) at the clipped endpoints. Returns `null` when fully behind `zNear`.
+ */
+export function clipSegmentNearPlaneT(a, b, zNear = Z_NEAR_PLANE) {
+  const seg = clipSegmentNearPlane(a, b, zNear);
+  if (!seg) return null;
+  const zN = Math.max(1, Number(zNear || Z_NEAR_PLANE));
+  const aIn = a.z >= zN;
+  const bIn = b.z >= zN;
+  if (aIn && bIn) return { a: seg[0], b: seg[1], t0: 0, t1: 1 };
+  const t = (zN - a.z) / (b.z - a.z);
+  return aIn ? { a: seg[0], b: seg[1], t0: 0, t1: t } : { a: seg[0], b: seg[1], t0: t, t1: 1 };
+}
+
+/**
+ * Sutherland-Hodgman near-plane polygon clipper (`z >= zNear`) in camera space.
+ * Prevents behind-camera vertex inversion / screen-exploding triangles!
+ */
+export function clipPolygonNearPlane(camVerts, zNear = Z_NEAR_PLANE) {
+  if (!Array.isArray(camVerts) || camVerts.length < 3) return [];
+  const zN = Math.max(1, Number(zNear || Z_NEAR_PLANE));
+  const out = [];
+  const n = camVerts.length;
+  for (let i = 0; i < n; i += 1) {
+    const cur = camVerts[i];
+    const prev = camVerts[(i + n - 1) % n];
+    const curIn = cur.z >= zN;
+    const prevIn = prev.z >= zN;
+    if (curIn !== prevIn) {
+      const dz = cur.z - prev.z;
+      const t = Math.abs(dz) > 1e-8 ? (zN - prev.z) / dz : 0;
+      out.push({
+        x: prev.x + (cur.x - prev.x) * t,
+        y: prev.y + (cur.y - prev.y) * t,
+        z: zN,
+      });
+    }
+    if (curIn) out.push(cur);
+  }
+  return out.length >= 3 ? out : [];
+}
+
+/**
+ * Compute normalized outward face normal for a 3D polygon (counter-clockwise winding).
+ */
+export function computeFaceNormal3D(v0, v1, v2) {
+  const e1 = vec3Sub(v1, v0);
+  const e2 = vec3Sub(v2, v0);
+  return vec3Norm(vec3Cross(e1, e2), { x: 0, y: 1, z: 0 });
+}
+
+/**
+ * Camera-space back-face culling test (`true` when CCW-wound polygon faces toward the camera).
+ * Note: `(right, up, forward)` with `+Z` forward is left-handed (`det = -1`), so
+ * `cross(ce1, ce2)` equals `-M * N_world`; a front-facing face (`dot(N_world, eye - v0) > 0`)
+ * satisfies `dot(cross(ce1, ce2), camVerts[0]) > 0`.
+ */
+export function isFaceFrontFacing(camVerts) {
+  if (!Array.isArray(camVerts) || camVerts.length < 3) return false;
+  const e1 = vec3Sub(camVerts[1], camVerts[0]);
+  const e2 = vec3Sub(camVerts[2], camVerts[0]);
+  const n = vec3Cross(e1, e2);
+  return vec3Dot(n, camVerts[0]) > 0;
+}
+
+/**
+ * 3-band toon Cel-Shading intensity factor (`shadow: 0.62`, `mid: 0.88`, `lit: 1.12`).
+ */
+export function computeCelShadeBand(normalWorld, lightDirWorld = { x: -0.45, y: 0.78, z: 0.42 }) {
+  const n = vec3Norm(normalWorld, { x: 0, y: 1, z: 0 });
+  const l = vec3Norm(lightDirWorld, { x: -0.45, y: 0.78, z: 0.42 });
+  const ndl = vec3Dot(n, l);
+  if (ndl >= 0.48) return { band: "lit", factor: 1.12, ndl: Number(ndl.toFixed(4)) };
+  if (ndl >= -0.08) return { band: "mid", factor: 0.88, ndl: Number(ndl.toFixed(4)) };
+  return { band: "shadow", factor: 0.62, ndl: Number(ndl.toFixed(4)) };
+}
+
+/**
+ * Parse a sanitized CSS color (`#rgb`, `#rrggbb[aa]`, `rgb()`, `rgba()`) into `{ r, g, b, a }`.
+ * Returns `null` when the input is not one of the allowlisted forms.
+ */
+export function parseCssColorRgba(color) {
+  const s = sanitizeCssColor(color, null);
+  if (!s) return null;
+  if (s.startsWith("#")) {
+    const h = s.slice(1);
+    if (h.length === 3 || h.length === 4) {
+      return {
+        r: parseInt(h[0] + h[0], 16),
+        g: parseInt(h[1] + h[1], 16),
+        b: parseInt(h[2] + h[2], 16),
+        a: 1,
+      };
+    }
+    if (h.length >= 6) {
+      return {
+        r: parseInt(h.slice(0, 2), 16),
+        g: parseInt(h.slice(2, 4), 16),
+        b: parseInt(h.slice(4, 6), 16),
+        a: 1,
+      };
+    }
+    return null;
+  }
+  const m = /^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+)\s*)?\)$/.exec(s);
+  if (!m) return null;
+  const a = m[4] === undefined ? 1 : finiteClamp(Number(m[4]), 0, 1, 1);
+  return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a };
+}
+
+/**
+ * Pure RGB brightness scaler for 3-band Cel-Shading (0 shadowBlur). Accepts hex, `rgb()` and
+ * `rgba()` input; translucent `rgba()` keeps its alpha, everything else returns `#rrggbb`.
+ */
+export function shadeHexCel(baseHex, factor = 1.0) {
+  const rgba = parseCssColorRgba(baseHex) || { r: 51, g: 65, b: 85, a: 1 };
+  const f = finiteClamp(factor, 0.2, 1.8, 1.0);
+  const byte = (v) => Math.max(0, Math.min(255, Math.round(v)));
+  const hex2 = (v) => byte(v).toString(16).padStart(2, "0");
+  if (rgba.a < 1) {
+    return `rgba(${byte(rgba.r * f)}, ${byte(rgba.g * f)}, ${byte(rgba.b * f)}, ${rgba.a})`;
+  }
+  return `#${hex2(rgba.r * f)}${hex2(rgba.g * f)}${hex2(rgba.b * f)}`;
+}
+
+/* ---------- 4 Bounded Low-Poly 3D Stages (`podcast_couch_3d`, `room_3d`, `city_block_3d`, `chart_arena_3d`) ---------- */
+
+/**
+ * Painter ordering for disjoint axis-aligned 3D boxes (`{ min, max }` world AABBs) seen from `eye`.
+ * Two disjoint boxes always have a separating axis-aligned plane; the box on the eye's side of that
+ * plane can never be hidden by the other one, so it must be drawn later. The resulting partial order
+ * is resolved with a deterministic Kahn topological sort (ties: farther box center first, then index;
+ * a cycle falls back to the farthest remaining box). Returns box indices in far-to-near draw order.
+ *
+ * @param {Array<{ min: { x: number, y: number, z: number }, max: { x: number, y: number, z: number } }>} boxes
+ * @param {{ x: number, y: number, z: number }} eye
+ * @param {{ x: number, y: number, z: number } | null} [forward] camera forward (depth tie-break)
+ * @returns {number[]}
+ */
+export function sortBoxesFarToNear3D(boxes, eye, forward = null) {
+  const list = Array.isArray(boxes) ? boxes : [];
+  const n = list.length;
+  const e = { x: Number(eye?.x) || 0, y: Number(eye?.y) || 0, z: Number(eye?.z) || 0 };
+  const fwd = forward && Number.isFinite(Number(forward.x)) ? vec3Norm(forward) : null;
+  // Tie-break key: camera depth of the box center when `forward` is known, else Euclidean distance
+  const centerDist = list.map((b) => {
+    const d = {
+      x: (b.min.x + b.max.x) * 0.5 - e.x,
+      y: (b.min.y + b.max.y) * 0.5 - e.y,
+      z: (b.min.z + b.max.z) * 0.5 - e.z,
+    };
+    return fwd ? vec3Dot(d, fwd) : Math.hypot(d.x, d.y, d.z);
+  });
+  const EPS = 1e-6;
+  // relation(i, j): -1 => draw i before j, 1 => draw j before i, 0 => independent
+  const relation = (i, j) => {
+    const a = list[i];
+    const b = list[j];
+    for (const k of ["x", "y", "z"]) {
+      if (a.max[k] <= b.min[k] + EPS) {
+        if (e[k] <= a.max[k]) return 1; // eye on a's side => a is nearer
+        if (e[k] >= b.min[k]) return -1; // eye on b's side => b is nearer
+        return 0; // eye inside the gap: the plane through the eye separates them on screen
+      }
+      if (b.max[k] <= a.min[k] + EPS) {
+        if (e[k] >= a.min[k]) return 1;
+        if (e[k] <= b.max[k]) return -1;
+        return 0;
+      }
+    }
+    // Interpenetrating boxes: farther center first
+    return centerDist[i] >= centerDist[j] ? -1 : 1;
+  };
+  const indeg = Array.from({ length: n }, () => 0);
+  const succ = Array.from({ length: n }, () => []);
+  for (let i = 0; i < n; i += 1) {
+    for (let j = i + 1; j < n; j += 1) {
+      const r = relation(i, j);
+      if (r < 0) {
+        succ[i].push(j);
+        indeg[j] += 1;
+      } else if (r > 0) {
+        succ[j].push(i);
+        indeg[i] += 1;
+      }
+    }
+  }
+  const done = Array.from({ length: n }, () => false);
+  const order = [];
+  const better = (a, b) => centerDist[a] > centerDist[b] || (centerDist[a] === centerDist[b] && a < b);
+  while (order.length < n) {
+    let pick = -1;
+    for (let i = 0; i < n; i += 1) {
+      if (!done[i] && indeg[i] === 0 && (pick < 0 || better(i, pick))) pick = i;
+    }
+    if (pick < 0) {
+      // Cycle (cannot happen for disjoint AABBs in practice): break it with the farthest box
+      for (let i = 0; i < n; i += 1) {
+        if (!done[i] && (pick < 0 || better(i, pick))) pick = i;
+      }
+    }
+    done[pick] = true;
+    order.push(pick);
+    for (const s of succ[pick]) indeg[s] -= 1;
+  }
+  return order;
+}
+
+const STAGE_TILE_SIZE = 120;
+
+/**
+ * Axis-aligned low-poly box whose faces are subdivided into `<= tileSize` tiles (keeps every
+ * projected polygon small, so near-plane clipping and per-face depth sorting stay stable).
+ */
+function makeBoxMesh(cx, cy, cz, sx, sy, sz, color, tileSize = STAGE_TILE_SIZE) {
+  const hx = sx * 0.5;
+  const hy = sy * 0.5;
+  const hz = sz * 0.5;
+  const c = [
+    { x: cx - hx, y: cy - hy, z: cz - hz }, // 0 back-bottom-left
+    { x: cx + hx, y: cy - hy, z: cz - hz }, // 1 back-bottom-right
+    { x: cx + hx, y: cy + hy, z: cz - hz }, // 2 back-top-right
+    { x: cx - hx, y: cy + hy, z: cz - hz }, // 3 back-top-left
+    { x: cx - hx, y: cy - hy, z: cz + hz }, // 4 front-bottom-left
+    { x: cx + hx, y: cy - hy, z: cz + hz }, // 5 front-bottom-right
+    { x: cx + hx, y: cy + hy, z: cz + hz }, // 6 front-top-right
+    { x: cx - hx, y: cy + hy, z: cz + hz }, // 7 front-top-left
+  ];
+  // Counter-clockwise outward winding for right-handed (+Y up, +Z toward viewer)
+  const quads = [
+    [4, 5, 6, 7], // front (+Z)
+    [1, 0, 3, 2], // back (-Z)
+    [7, 6, 2, 3], // top (+Y)
+    [0, 1, 5, 4], // bottom (-Y)
+    [5, 1, 2, 6], // right (+X)
+    [0, 4, 7, 3], // left (-X)
+  ];
+  const lerp3 = (p, q, t) => ({ x: p.x + (q.x - p.x) * t, y: p.y + (q.y - p.y) * t, z: p.z + (q.z - p.z) * t });
+  const polys = [];
+  let vertexCount = 0;
+  for (const [i0, i1, i2, i3] of quads) {
+    const c0 = c[i0];
+    const c1 = c[i1];
+    const c2 = c[i2];
+    const c3 = c[i3];
+    const nu = Math.max(1, Math.min(6, Math.ceil(vec3Len(vec3Sub(c1, c0)) / tileSize - 1e-9)));
+    const nv = Math.max(1, Math.min(6, Math.ceil(vec3Len(vec3Sub(c3, c0)) / tileSize - 1e-9)));
+    vertexCount += (nu + 1) * (nv + 1);
+    const at = (u, v) => lerp3(lerp3(c0, c1, u), lerp3(c3, c2, u), v);
+    for (let iv = 0; iv < nv; iv += 1) {
+      for (let iu = 0; iu < nu; iu += 1) {
+        const u0 = iu / nu;
+        const u1 = (iu + 1) / nu;
+        const v0 = iv / nv;
+        const v1 = (iv + 1) / nv;
+        polys.push({ pts: [at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)], color });
+      }
+    }
+  }
+  return {
+    min: { x: cx - hx, y: cy - hy, z: cz - hz },
+    max: { x: cx + hx, y: cy + hy, z: cz + hz },
+    polys,
+    vertexCount,
+  };
+}
+
+/**
+ * Stage box layouts (`[cx, cy, cz, sx, sy, sz, color]`). Every pair of boxes is disjoint (touching
+ * faces allowed): bars/mics sit ON their pedestal/desk, walls abut instead of interpenetrating.
+ */
+function stageBoxSpecs(stageId, accentColor, primaryColor) {
+  if (stageId === "podcast_couch_3d") {
+    return [
+      [0, 32, -136, 278, 64, 98, "#334155"], // couch base   x[-139,139] y[0,64]   z[-185,-87]
+      [0, 101, -172, 278, 74, 26, "#1e293b"], // backrest   x[-139,139] y[64,138] z[-185,-159]
+      [-152, 46.5, -136, 26, 93, 98, "#475569"], // left arm  x[-165,-139]
+      [152, 46.5, -136, 26, 93, 98, "#475569"], // right arm x[139,165]
+      [0, 26, 120, 210, 52, 76, "#7c2d12"], // coffee desk  y[0,52]
+      [-55, 64, 120, 18, 24, 18, accentColor], // mic stand L (on the desk top y=52)
+      [55, 64, 120, 18, 24, 18, primaryColor], // mic stand R
+    ];
+  }
+  if (stageId === "city_block_3d") {
+    return [
+      [-230, 140, -240, 110, 280, 110, "#1e293b"],
+      [-95, 200, -290, 120, 400, 120, "#0f172a"],
+      [95, 170, -270, 115, 340, 115, "#1e3a5f"],
+      [235, 120, -220, 105, 240, 105, "#334155"],
+      [0, 22, -140, 480, 44, 48, accentColor], // glowing skyline plinth, in front of the towers
+    ];
+  }
+  if (stageId === "chart_arena_3d") {
+    const specs = [[0, 8, -165, 450, 16, 110, "#1e293b"]]; // arena pedestal y[0,16]
+    const heights = [75, 125, 105, 185, 245];
+    for (let i = 0; i < heights.length; i += 1) {
+      const bh = heights[i];
+      const col = i === heights.length - 1 ? accentColor : primaryColor;
+      specs.push([(i - 2) * 86, 16 + bh * 0.5, -165, 56, bh, 56, col]); // bar ON the pedestal
+    }
+    return specs;
+  }
+  // `room_3d`: architectural studio corner with plinths & floating desk
+  return [
+    [0, 140, -240, 540, 280, 16, "#1e293b"], // back wall  z[-248,-232]
+    [-268, 140, -36, 16, 280, 392, "#0f172a"], // left wall z[-232,160] (abuts the back wall)
+    [-160, 44, -155, 92, 88, 72, primaryColor], // studio pedestal
+    [155, 62, -165, 108, 124, 62, accentColor], // accent shelf block
+  ];
+}
+
+function buildStageGeometry3D(stageId, accentColor = "#f59e0b", primaryColor = "#38bdf8") {
+  const specs = stageBoxSpecs(stageId, accentColor, primaryColor);
+  // Tile as finely as the LIMITS.MAX_3D_VERTS / MAX_3D_FACES budget allows
+  let tile = STAGE_TILE_SIZE;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const objects = specs.map((sp) => makeBoxMesh(...sp, tile));
+    const faceCount = objects.reduce((n, o) => n + o.polys.length, 0);
+    const vertexCount = objects.reduce((n, o) => n + o.vertexCount, 0);
+    if (faceCount <= LIMITS.MAX_3D_FACES && vertexCount <= LIMITS.MAX_3D_VERTS) {
+      return { objects, faceCount, vertexCount };
+    }
+    tile *= 1.5;
+  }
+  const objects = specs.map((sp) => makeBoxMesh(...sp, 1e9));
+  return {
+    objects,
+    faceCount: objects.reduce((n, o) => n + o.polys.length, 0),
+    vertexCount: objects.reduce((n, o) => n + o.vertexCount, 0),
+  };
+}
+
+/**
+ * Build the depth-ordered draw list of one of the 4 low-poly 3D stages: back-face culled, near-plane
+ * clipped, cel-shaded tiles grouped per box; boxes ordered far-to-near with `sortBoxesFarToNear3D`
+ * (optionally together with external `proxies` `{ id, min, max }` such as 3D actors), and tiles
+ * ordered far-to-near inside each box. Returns `null` for unknown stages.
+ */
+export function buildStage3DDrawList(stageId, cam, opts = {}) {
+  const key = safeString(stageId, "").toLowerCase();
+  if (!cam || !SUPPORTED_STAGES_3D.includes(key)) return null;
+  const accent = sanitizeCssColor(opts.accentColor, "#f59e0b");
+  const primary = sanitizeCssColor(opts.primaryColor, "#38bdf8");
+  const lightDir = opts.lightDir || { x: -0.45, y: 0.78, z: 0.42 };
+  const geom = buildStageGeometry3D(key, accent, primary);
+
+  const objects = geom.objects.map((obj, objIndex) => {
+    const polys = [];
+    for (const poly of obj.polys) {
+      const cv = poly.pts.map((p) => worldToCamera3D(p, cam));
+      if (!isFaceFrontFacing(cv)) continue;
+      const clipped = clipPolygonNearPlane(cv, cam.zNear);
+      if (clipped.length < 3) continue;
+      const normalW = computeFaceNormal3D(poly.pts[0], poly.pts[1], poly.pts[2]);
+      const cel = computeCelShadeBand(normalW, lightDir);
+      polys.push({
+        cam: clipped,
+        proj: clipped.map((p) => projectCameraPoint3D(p, cam)),
+        avgDepth: clipped.reduce((s, p) => s + p.z, 0) / clipped.length,
+        fill: shadeHexCel(poly.color, cel.factor),
+        objIndex,
+      });
+    }
+    polys.sort((a, b) => b.avgDepth - a.avgDepth);
+    return { kind: "stage", index: objIndex, min: obj.min, max: obj.max, polys };
+  });
+
+  const proxies = (Array.isArray(opts.proxies) ? opts.proxies : [])
+    .filter((p) => p && p.min && p.max)
+    .map((p) => ({ kind: "proxy", id: p.id, min: p.min, max: p.max, ref: p }));
+  const all = [...objects, ...proxies];
+  const order = sortBoxesFarToNear3D(all, cam.eye, cam.forward).map((i) => all[i]);
+  return {
+    stageId: key,
+    order,
+    faceCount: objects.reduce((n, o) => n + o.polys.length, 0),
+    vertexCount: geom.vertexCount,
+  };
+}
+
+function drawStageFloorGrid3D(ctx, cam, gridColor) {
+  ctx.strokeStyle = gridColor;
+  ctx.lineWidth = 1.5;
+  const gridHalf = 360;
+  const gridStep = 60;
+  for (let g = -gridHalf; g <= gridHalf; g += gridStep) {
+    const segZ = clipSegmentNearPlane(
+      worldToCamera3D({ x: g, y: 0, z: -gridHalf }, cam),
+      worldToCamera3D({ x: g, y: 0, z: gridHalf }, cam),
+      cam.zNear,
+    );
+    if (segZ) {
+      const a = projectCameraPoint3D(segZ[0], cam);
+      const b = projectCameraPoint3D(segZ[1], cam);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+    const segX = clipSegmentNearPlane(
+      worldToCamera3D({ x: -gridHalf, y: 0, z: g }, cam),
+      worldToCamera3D({ x: gridHalf, y: 0, z: g }, cam),
+      cam.zNear,
+    );
+    if (segX) {
+      const a = projectCameraPoint3D(segX[0], cam);
+      const b = projectCameraPoint3D(segX[1], cam);
+      ctx.beginPath();
+      ctx.moveTo(a.x, a.y);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+  }
+}
+
+function drawStagePolys3D(ctx, polys, inkColor) {
+  ctx.strokeStyle = inkColor;
+  ctx.lineWidth = 2;
+  ctx.lineJoin = "round";
+  for (const poly of polys) {
+    ctx.fillStyle = poly.fill;
+    ctx.beginPath();
+    ctx.moveTo(poly.proj[0].x, poly.proj[0].y);
+    for (let i = 1; i < poly.proj.length; i += 1) {
+      ctx.lineTo(poly.proj[i].x, poly.proj[i].y);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+}
+
+/**
+ * Render one of the 4 low-poly 3D stages with perspective floor grid, Sutherland-Hodgman near-plane
+ * clipping, back-face culling, per-object Painter sorting, and 3-band Cel-Shading (0 shadowBlur,
+ * 0 Math.random).
+ *
+ * Optional depth interleaving: `opts.proxies = [{ id, min, max, draw(ctx) }]` are world AABBs of
+ * other 3D entities (actors, polytopes); they are depth-sorted together with the stage boxes and
+ * their `draw` callback is invoked at the right position. `opts.phase` selects a slice of that
+ * single ordering: `"all"` (default), `"behind"` (floor + boxes before the first proxy, proxies
+ * NOT drawn) or `"rest"` (everything from the first proxy on, no floor).
+ */
+export function renderStage3D(ctx, stageId, cam, opts = {}) {
+  const plan = ctx ? buildStage3DDrawList(stageId, cam, opts) : null;
+  if (!ctx || !plan) {
+    return { rendered: false, stageId: null, faceCount: 0, vertexCount: 0 };
+  }
+  const phase = safeString(opts.phase, "all").toLowerCase();
+  const gridColor = sanitizeCssColor(
+    opts.gridColor,
+    opts.isDarkBg === false ? "rgba(15, 23, 42, 0.16)" : "rgba(56, 189, 248, 0.22)",
+  );
+  const inkColor = sanitizeCssColor(opts.inkColor, "#0f172a");
+  const firstProxy = plan.order.findIndex((it) => it.kind === "proxy");
+  const cut = firstProxy < 0 ? plan.order.length : firstProxy;
+  const items =
+    phase === "behind" ? plan.order.slice(0, cut) : phase === "rest" ? plan.order.slice(cut) : plan.order;
+
+  ctx.save();
+  // 1. Clipped 3D perspective ground floor grid on y = 0 (always the farthest layer)
+  if (phase !== "rest") drawStageFloorGrid3D(ctx, cam, gridColor);
+  // 2. Boxes (and proxies) far-to-near; tiles far-to-near inside each box
+  let drawnFaces = 0;
+  const proxyOrder = [];
+  for (const item of items) {
+    if (item.kind === "stage") {
+      drawStagePolys3D(ctx, item.polys, inkColor);
+      drawnFaces += item.polys.length;
+    } else {
+      proxyOrder.push(item.id);
+      if (phase !== "behind" && typeof item.ref.draw === "function") {
+        ctx.restore();
+        item.ref.draw(ctx);
+        ctx.save();
+      }
+    }
+  }
+  ctx.restore();
+
+  return {
+    rendered: true,
+    stageId: plan.stageId,
+    faceCount: drawnFaces,
+    vertexCount: plan.vertexCount,
+    proxyOrder,
+    sequence: items.map((it) => (it.kind === "stage" ? `stage:${it.index}` : `proxy:${it.id}`)),
+  };
 }

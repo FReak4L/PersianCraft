@@ -22,6 +22,12 @@ export const LIMITS = Object.freeze({
   MAX_MAP_REGIONS: 12,
   MAX_3D_VERTS: 512,
   MAX_3D_FACES: 256,
+  MAX_4D_VERTS: 64,
+  MAX_4D_EDGES: 128,
+  MAX_4D_FACES: 64,
+  MAX_PARTICLES: 150,
+  MAX_SCENE_FX_ACTIVE: 2,
+  MAX_ONION_ECHOES: 3,
   MAX_VISEME_CUES: 4096,
   MAX_OBJECT_DEPTH: 16,
 });
@@ -34,6 +40,7 @@ const SAFE_HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$
 const SAFE_RGB_COLOR_RE =
   /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*(0|1|0?\.\d+|1\.0+))?\s*\)$/;
 const UNSAFE_TEXT_CTRL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g;
+const TRAILING_JOINER_RE = /[\u200c\u200d]+$/;
 const LTR_ATOM_SRC =
   "(?:" +
   "(?<![A-Za-z0-9\\u06F0-\\u06F9\\u0660-\\u0669])(?:[-+]?[$€£¥]|[-+])(?=[0-9\\u06F0-\\u06F9\\u0660-\\u0669])[0-9\\u06F0-\\u06F9\\u0660-\\u0669]+[A-Za-z0-9]*" +
@@ -93,6 +100,22 @@ export function safeString(value, fallback = "") {
 }
 
 /**
+ * Return the first argument that is a non-blank string, so empty-string config keys
+ * (e.g. `{ id: "", code: "F01" }`) fall through to the next candidate instead of shadowing it.
+ *
+ * @param {...unknown} values
+ * @returns {string | undefined}
+ */
+export function firstNonEmptyString(...values) {
+  for (const v of values) {
+    if (typeof v === "string" && v.trim()) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+/**
  * Validate a strict CSS solid/alpha color (`#hex`, `rgb()`, `rgba()`) safe for Canvas2D
  * `addColorStop` and style assignments (rejects `;`, `}`, `url(...)`, and out-of-range channels).
  *
@@ -133,14 +156,17 @@ export function sanitizeCssColor(value, fallback = null) {
 
 /**
  * Strip NUL/control/UTS#55/BiDi-override characters and bound text length while preserving
- * Persian ZWNJ (`\u200c`) and ZWJ (`\u200d`).
+ * Persian ZWNJ (`\u200c`) and ZWJ (`\u200d`). Only strings, numbers and booleans are coerced
+ * (objects, including null-prototype objects, yield `""`). Truncation never leaves a lone
+ * UTF-16 high surrogate or a dangling trailing ZWNJ/ZWJ.
  *
  * @param {unknown} value
  * @param {number} [maxLen=LIMITS.MAX_TEXT_LEN]
  * @returns {string}
  */
 export function sanitizeText(value, maxLen = LIMITS.MAX_TEXT_LEN) {
-  if (value === null || value === undefined) {
+  const kind = typeof value;
+  if (kind !== "string" && kind !== "number" && kind !== "boolean") {
     return "";
   }
   const limit = Math.max(0, Math.trunc(finiteClamp(maxLen, 0, 4096, LIMITS.MAX_TEXT_LEN)));
@@ -148,7 +174,12 @@ export function sanitizeText(value, maxLen = LIMITS.MAX_TEXT_LEN) {
   if (cleaned.length <= limit) {
     return cleaned;
   }
-  return cleaned.slice(0, limit);
+  let out = cleaned.slice(0, limit);
+  const lastCode = out.length > 0 ? out.charCodeAt(out.length - 1) : 0;
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+    out = out.slice(0, -1);
+  }
+  return out.replace(TRAILING_JOINER_RE, "");
 }
 
 /**
@@ -160,6 +191,7 @@ export function sanitizeText(value, maxLen = LIMITS.MAX_TEXT_LEN) {
  * @returns {Record<string, unknown>}
  */
 export function safePlainObject(raw, maxDepth = LIMITS.MAX_OBJECT_DEPTH) {
+  const NON_FINITE = Symbol("non_finite");
   const cap = Math.max(1, Math.trunc(finiteClamp(maxDepth, 1, 32, LIMITS.MAX_OBJECT_DEPTH)));
 
   function cloneValue(val, depth) {
@@ -171,13 +203,17 @@ export function safePlainObject(raw, maxDepth = LIMITS.MAX_OBJECT_DEPTH) {
       return val;
     }
     if (kind === "number") {
-      return Number.isFinite(val) ? val : 0;
+      return Number.isFinite(val) ? val : NON_FINITE;
     }
     if (depth >= cap) {
       return Array.isArray(val) ? [] : {};
     }
     if (Array.isArray(val)) {
-      return val.map((item) => cloneValue(item, depth + 1));
+      // Arrays keep positional semantics: non-finite numbers collapse to 0.
+      return val.map((item) => {
+        const cloned = cloneValue(item, depth + 1);
+        return cloned === NON_FINITE ? 0 : cloned;
+      });
     }
     if (kind === "object") {
       const out = Object.create(null);
@@ -185,7 +221,11 @@ export function safePlainObject(raw, maxDepth = LIMITS.MAX_OBJECT_DEPTH) {
         if (FORBIDDEN_KEYS.has(key)) {
           continue;
         }
-        out[key] = cloneValue(item, depth + 1);
+        const cloned = cloneValue(item, depth + 1);
+        // Object keys holding NaN/±Infinity are dropped so `?? fallback` reads still apply.
+        if (cloned !== NON_FINITE) {
+          out[key] = cloned;
+        }
       }
       return out;
     }
