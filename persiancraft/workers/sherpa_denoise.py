@@ -78,6 +78,8 @@ def build_sherpa_denoise_session_options(
     ort_module: Any = None, *, cpu_threads: int = 2
 ) -> Any:
     """Create bounded ONNX SessionOptions (arena off, mem-pattern off, <=2 CPU threads)."""
+    if isinstance(cpu_threads, bool) or int(cpu_threads) <= 0:
+        raise ValueError("cpu_threads must be a positive integer")
     bounded_threads = max(1, min(2, int(cpu_threads)))
     if ort_module is not None and hasattr(ort_module, "SessionOptions"):
         opts = ort_module.SessionOptions()
@@ -116,10 +118,13 @@ def _build_zero_state_tensor(inp_meta: Any, np_module: Any) -> Any:
         dims = [1]
     if np_module is not None:
         return np_module.zeros(tuple(dims), dtype=np_module.float32)
-    cur: Any = 0.0
-    for d in reversed(dims):
-        cur = [cur if not isinstance(cur, list) else list(cur) for _ in range(d)]
-    return cur
+
+    def _make_nested(dim_idx: int) -> Any:
+        if dim_idx >= len(dims):
+            return 0.0
+        return [_make_nested(dim_idx + 1) for _ in range(dims[dim_idx])]
+
+    return _make_nested(0)
 
 
 def denoise_pcm_samples_onnx(
@@ -154,13 +159,12 @@ def denoise_pcm_samples_onnx(
     if total == 0:
         return []
 
-    eff_chunk = (
-        int(chunk_samples)
-        if chunk_samples is not None
-        else max(1, int(cfg["frame_samples"]))
-    )
-    if isinstance(eff_chunk, bool) or eff_chunk <= 0:
-        raise ValueError("chunk_samples must be a positive integer")
+    if chunk_samples is not None:
+        if isinstance(chunk_samples, bool) or int(chunk_samples) <= 0:
+            raise ValueError("chunk_samples must be a positive integer")
+        eff_chunk = int(chunk_samples)
+    else:
+        eff_chunk = max(1, int(cfg["frame_samples"]))
 
     try:
         np_mod: Any = importlib.import_module("numpy")
@@ -243,6 +247,8 @@ def denoise_wav_file(
 
     if sr <= 0:
         raise ValueError(f"WAV header sample_rate must be positive (got {sr})")
+    if channels <= 0:
+        raise ValueError(f"WAV header channels must be positive (got {channels})")
     if sampwidth != 2:
         raise ValueError(f"Only 16-bit PCM WAV is supported (got {sampwidth * 8}-bit)")
 
@@ -261,7 +267,12 @@ def denoise_wav_file(
     opts: Any = None
     try:
         if active_session is None:
-            if model_path is None or not Path(model_path).is_file():
+            if model_path is None:
+                raise FileNotFoundError(
+                    f"Sherpa denoise ONNX model missing for preset={preset!r}"
+                )
+            resolved_model = _check_path_contained(Path(model_path), allowed_roots)
+            if not resolved_model.is_file():
                 raise FileNotFoundError(
                     f"Sherpa denoise ONNX model missing for preset={preset!r}"
                 )
@@ -275,7 +286,7 @@ def denoise_wav_file(
                     ) from exc
             opts = build_sherpa_denoise_session_options(ort, cpu_threads=cpu_threads)
             active_session = ort.InferenceSession(
-                str(Path(model_path)),
+                str(resolved_model),
                 sess_options=opts,
                 providers=["CPUExecutionProvider"],
             )

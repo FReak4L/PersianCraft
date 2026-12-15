@@ -216,6 +216,8 @@ def build_piecewise_ffmpeg_x_expr(keyframes: Sequence[tuple[float, float]]) -> s
         slope = (x1 - x0) / dt
         seg = f"({x0:.1f}+{slope:.3f}*(t-{t0:.3f}))"
         expr = f"if(lt(t,{t1:.3f}),{seg},{expr})"
+    if kfs[0][0] > 0.0:
+        expr = f"if(lt(t,{kfs[0][0]:.3f}),{kfs[0][1]:.1f},{expr})"
     return expr
 
 
@@ -324,6 +326,14 @@ class YuNetFaceDetector:
             raise ValueError("score_threshold must be in (0.0, 1.0]")
         if not math.isfinite(nms_threshold) or not (0.0 <= nms_threshold <= 1.0):
             raise ValueError("nms_threshold must be in [0.0, 1.0]")
+        if (
+            len(input_size) != 2
+            or isinstance(input_size[0], bool)
+            or isinstance(input_size[1], bool)
+            or int(input_size[0]) <= 0
+            or int(input_size[1]) <= 0
+        ):
+            raise ValueError("input_size must be a pair of positive integers")
         self.model_path: Path | None = Path(model_path) if model_path is not None else None
         self.input_size: tuple[int, int] = (int(input_size[0]), int(input_size[1]))
         self.score_threshold: float = float(score_threshold)
@@ -592,13 +602,12 @@ def check_face_caption_collision(
         raise ValueError("min_chin_clearance_px must be non-negative")
 
     collisions: list[dict[str, Any]] = []
-    max_chin_y = 0.0
+    max_colliding_chin_y = 0.0
     for f_idx, f_box in enumerate(face_bboxes):
         f_rect = _coerce_rect_xyxy(f_box)
         if f_rect is None:
             continue
         fx0, fy0, fx1, fy1 = f_rect
-        max_chin_y = max(max_chin_y, fy1)
         expanded_fy1 = fy1 + float(min_chin_clearance_px)
         for c_idx, c_box in enumerate(caption_bboxes):
             c_rect = _coerce_rect_xyxy(c_box)
@@ -608,6 +617,7 @@ def check_face_caption_collision(
             ix = min(fx1, cx1) - max(fx0, cx0)
             iy = min(expanded_fy1, cy1) - max(fy0, cy0)
             if ix > 0.0 and iy > 0.0:
+                max_colliding_chin_y = max(max_colliding_chin_y, fy1)
                 collisions.append(
                     {
                         "face_id": str(f_box.get("id") or f"face_{f_idx}"),
@@ -629,7 +639,7 @@ def check_face_caption_collision(
         max_cap_h = max(cap_heights) if cap_heights else 140.0
         target_bottom_y = min(
             float(frame_height - 40),
-            max_chin_y + float(min_chin_clearance_px) + max_cap_h,
+            max_colliding_chin_y + float(min_chin_clearance_px) + max_cap_h,
         )
         recommended_margin_v = max(40, round(frame_height - target_bottom_y))
 

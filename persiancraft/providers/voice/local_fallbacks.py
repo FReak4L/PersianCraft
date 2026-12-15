@@ -2866,7 +2866,7 @@ def split_speech_min_prob_cuts(
             result.append((lo * frame_ms, hi * frame_ms))
             continue
         parts = math.ceil(length / float(limit_frames))
-        margin = max(1, round(limit_frames * edge_margin_ratio))
+        margin = min(max(1, round(limit_frames * edge_margin_ratio)), max(1, (length - 1) // 2))
         candidates: list[int] = []
         for k in range(lo + margin, hi - margin + 1):
             left_parts = math.ceil((k - lo) / float(limit_frames))
@@ -2962,10 +2962,26 @@ class GigaAmVadSegmenter:
             raise ValueError("sample_rate must be a positive integer")
         if isinstance(frame_ms, bool) or frame_ms <= 0:
             raise ValueError("frame_ms must be a positive integer")
-        if not (0.0 <= neg_threshold <= speech_threshold <= 1.0):
-            raise ValueError("Require 0.0 <= neg_threshold <= speech_threshold <= 1.0")
+        if (
+            isinstance(speech_threshold, bool)
+            or isinstance(neg_threshold, bool)
+            or not math.isfinite(float(speech_threshold))
+            or not math.isfinite(float(neg_threshold))
+            or not (0.0 <= float(neg_threshold) <= float(speech_threshold) <= 1.0)
+        ):
+            raise ValueError("Require finite 0.0 <= neg_threshold <= speech_threshold <= 1.0")
         if isinstance(speech_pad_ms, bool) or speech_pad_ms < 0:
             raise ValueError("speech_pad_ms must be non-negative")
+        if isinstance(min_speech_ms, bool) or min_speech_ms < 0:
+            raise ValueError("min_speech_ms must be non-negative")
+        if isinstance(min_silence_ms, bool) or min_silence_ms < 0:
+            raise ValueError("min_silence_ms must be non-negative")
+        if max_speech_duration_s is not None and (
+            isinstance(max_speech_duration_s, bool)
+            or not math.isfinite(float(max_speech_duration_s))
+            or float(max_speech_duration_s) <= 0.0
+        ):
+            raise ValueError("max_speech_duration_s must be a positive finite float")
 
         floats = (
             _decode_pcm16_or_floats(bytes(pcm16_bytes))

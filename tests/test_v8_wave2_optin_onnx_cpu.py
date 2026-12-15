@@ -651,3 +651,65 @@ def test_gigaam_vad_min_prob_cuts_taraneh_preset_and_hardsub_margin_v(tmp_path: 
         default_margin_v=140,
     )
     assert no_shift["shifted"] is False and no_shift["margin_v"] == 140
+
+
+def test_wave2_self_audit_hardening_regressions(tmp_path: Path) -> None:
+    # 1. Piecewise FFmpeg x expression clamps before first keyframe when kfs[0][0] > 0
+    expr = build_piecewise_ffmpeg_x_expr([(1.0, 100.0), (2.0, 300.0)])
+    assert expr.startswith("if(lt(t,1.000),100.0,")
+
+    # 2. Collision MarginV ignores non-colliding background faces
+    col = check_face_caption_collision(
+        [
+            {"id": "bg_low", "x0": 0, "y0": 1700, "x1": 80, "y1": 1850},  # x=[0,80] != caption x
+            {"id": "speaker", "x0": 300, "y0": 400, "x1": 780, "y1": 1320},
+        ],
+        [{"id": "c1", "x0": 200, "y0": 1330, "x1": 880, "y1": 1470}],
+        frame_height=1920,
+        min_chin_clearance_px=24,
+    )
+    assert col["ok"] is False
+    # 1320 + 24 + 140 = 1484 -> margin_v = 1920 - 1484 = 436 (NOT 40 from bg_low!)
+    assert col["recommended_margin_v_px"] == 436
+
+    # 3. 4D zero state tensor has independent (unaliased) nested lists & bool chunk_samples rejected
+    class _Fake4dDenoiser:
+        def get_inputs(self) -> list[Any]:
+            return [
+                types.SimpleNamespace(name="x", shape=[1, 4]),
+                types.SimpleNamespace(name="s4d", shape=[1, 2, 2, 2]),
+            ]
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[Any]:
+            st = feed["s4d"]
+            st[0][0][0][0] = 99.0
+            assert st[0][1][0][0] == 0.0  # proves deep non-aliased tensor
+            return [feed["x"], st]
+
+    out_4d = denoise_pcm_samples_onnx(
+        [0.1] * 4, sample_rate=16000, session=_Fake4dDenoiser(), chunk_samples=4
+    )
+    assert len(out_4d) == 4
+    with pytest.raises(ValueError, match="chunk_samples"):
+        denoise_pcm_samples_onnx(
+            [0.1] * 4, sample_rate=16000, session=_Fake4dDenoiser(), chunk_samples=True
+        )
+    with pytest.raises(ValueError, match="cpu_threads"):
+        build_sherpa_denoise_session_options(None, cpu_threads=True)
+
+    # 4. model_path outside allowed_roots is rejected by denoise_wav_file
+    in_wav = _write_pcm16_wav(tmp_path / "in.wav", [0.1] * 64, sample_rate=16000)
+    with pytest.raises(ValueError, match="allowed_roots"):
+        denoise_wav_file(
+            in_wav,
+            tmp_path / "out.wav",
+            model_path=tmp_path.parent / "outside.onnx",
+            allowed_roots=[tmp_path],
+        )
+
+    # 5. YuNet input_size & GigaAMVAD strict bool/range guards
+    with pytest.raises(ValueError, match="input_size"):
+        YuNetFaceDetector(input_size=(0, 320))
+    with pytest.raises(ValueError, match="neg_threshold"):
+        GigaAmVadSegmenter().detect_speech_segments([0.0] * 160, neg_threshold=True)  # type: ignore[arg-type]
+
