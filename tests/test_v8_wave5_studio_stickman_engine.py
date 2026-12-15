@@ -452,7 +452,7 @@ console.log(JSON.stringify({{
     res = _run_node_esm_json(script)
     assert res["stylesCount"] == 3
     assert res["outfitsCount"] == 8
-    assert res["handsCount"] == 8
+    assert res["handsCount"] == 24
     assert res["maxFootOverrun"] <= 0.5
     assert res["rightPointsRight"] is True
     assert res["leftPointsLeft"] is True

@@ -1,13 +1,20 @@
 /**
- * Authored 25+ Key Pose Library, Pose-to-Pose Keyframe Evaluator & Zero-Skate Walk (Pure ESM, 0 deps).
+ * Authored 25+ Key Pose Library, Composable 13x26 Body Pose Matrix (338+ Combinations),
+ * Pose-to-Pose Keyframe Evaluator, Stateless `f(t - 45ms)` Follow-Through, 12-Archetype
+ * Behavior FSM Integration & Zero-Skate Walk (Pure ESM, 0 deps, 100% deterministic).
  *
- * Drives studio stickman rigs with authored pose holds, anticipation/overshoot transitions,
- * path-clock 0.000px-slide walking, stance-leg auto-grounding, and stateless 0.35 Hz micro-breathing.
- * 100% deterministic for arbitrary random-access seeking (`f(timeMs)`).
+ * Drives studio stickman rigs with authored pose holds, composable lower-stance x upper-pose
+ * synthesis, per-hand overrides, two-hand/pair IK gesture triggers, anticipation/overshoot
+ * transitions, path-clock 0.000px-slide walking, stance-leg auto-grounding, and deterministic
+ * random-access seeking (`f(timeMs)` -> 100% Seek Parity).
  */
 
+import { evaluateBehaviorState, resolveBehaviorProfile } from "./behavior_fsm.mjs";
+import { resolveAuraSpec } from "./char_auras.mjs";
 import { evaluateDiscreteTrack, evaluateObjectTrack } from "./keyframes.mjs";
 import { finiteClamp, safePlainObject, safeString } from "./safe_props.mjs";
+
+export const FOLLOW_THROUGH_DELAY_MS = 45;
 
 /**
  * Pose coordinate convention (normalized around torso/limb rest angles in radians):
@@ -43,7 +50,7 @@ export const KEY_POSES = Object.freeze({
   }),
   point_up_eureka: Object.freeze({
     lean: -0.02, headTilt: -0.07, bob: -0.06, spineCurve: 0.06,
-    lArm: [-0.28, -0.45, "relaxed_mitten"], rArm: [2.16, 0.26, "point_index"],
+    lArm: [-0.28, -0.45, "relaxed_mitten"], rArm: [2.16, 0.26, "point_up"],
     lLeg: [-0.08, 0.02], rLeg: [0.1, 0.02],
   }),
   stamp_slam: Object.freeze({
@@ -83,7 +90,7 @@ export const KEY_POSES = Object.freeze({
   }),
   shrug_confused: Object.freeze({
     lean: 0.0, headTilt: 0.12, bob: 0.03, spineCurve: 0.01,
-    lArm: [-0.72, -1.22, "open_palm"], rArm: [0.72, 1.22, "open_palm"],
+    lArm: [-0.72, -1.22, "palm_out_shrug"], rArm: [0.72, 1.22, "palm_out_shrug"],
     lLeg: [-0.1, 0.05], rLeg: [0.1, 0.05],
   }),
   thinking_chin: Object.freeze({
@@ -150,6 +157,139 @@ export const KEY_POSES = Object.freeze({
 
 export const SUPPORTED_KEY_POSES = Object.freeze(Object.keys(KEY_POSES));
 
+/**
+ * 13 composable lower-body stances (Master Plan v4.1 §8.2: 13 Lower x 26 Upper = 338+ poses!).
+ */
+export const LOWER_STANCES = Object.freeze({
+  stand_confident: Object.freeze({ lLeg: [-0.07, 0.03], rLeg: [0.07, 0.03], bob: 0.0, leanBias: 0.0 }),
+  stand_wide_power: Object.freeze({ lLeg: [-0.24, 0.04], rLeg: [0.24, 0.04], bob: 0.04, leanBias: -0.02 }),
+  sit_chair: Object.freeze({ lLeg: [1.18, 1.15], rLeg: [1.05, 1.08], bob: 0.42, leanBias: 0.04 }),
+  sit_desk: Object.freeze({ lLeg: [1.02, 1.05], rLeg: [0.92, 0.98], bob: 0.36, leanBias: 0.08 }),
+  walk: Object.freeze({ dynamic: "walk", bob: 0.02, leanBias: 0.05 }),
+  run: Object.freeze({ dynamic: "run", bob: 0.06, leanBias: 0.14 }),
+  sneak_tiptoe: Object.freeze({ dynamic: "sneak", bob: 0.16, leanBias: 0.18 }),
+  jump_midair: Object.freeze({ lLeg: [-0.36, 0.62], rLeg: [0.42, 0.48], bob: -0.34, leanBias: 0.04 }),
+  kneel: Object.freeze({ lLeg: [0.95, 1.48], rLeg: [-0.28, 1.32], bob: 0.52, leanBias: 0.06 }),
+  lean_wall: Object.freeze({ lLeg: [-0.18, 0.12], rLeg: [0.28, 0.24], bob: 0.06, leanBias: -0.14 }),
+  crouch_hide: Object.freeze({ lLeg: [0.64, 1.24], rLeg: [0.44, 1.18], bob: 0.46, leanBias: 0.14 }),
+  stumble_trip: Object.freeze({ lLeg: [-0.46, 0.35], rLeg: [0.58, 0.18], bob: 0.14, leanBias: 0.26 }),
+  sit_floor_meditate: Object.freeze({ lLeg: [-0.92, -1.65], rLeg: [0.92, 1.65], bob: 0.68, leanBias: 0.0 }),
+});
+
+export const SUPPORTED_LOWER_STANCES = Object.freeze(Object.keys(LOWER_STANCES));
+
+/**
+ * 26 composable upper-body poses (Master Plan v4.1 §8.2: 13 Lower x 26 Upper = 338+ poses!).
+ */
+export const UPPER_POSES = Object.freeze({
+  explain_open: Object.freeze({
+    lean: 0.04, headTilt: -0.03, spineCurve: 0.04,
+    lArm: [-0.58, -0.62, "open_palm"], rArm: [0.64, 0.58, "open_palm"],
+  }),
+  explain_point: Object.freeze({
+    lean: 0.06, headTilt: -0.02, spineCurve: 0.03,
+    lArm: [-0.22, -0.45, "hidden_pocket"], rArm: [1.38, 0.14, "point_index"],
+  }),
+  point_up_eureka: Object.freeze({
+    lean: -0.02, headTilt: -0.07, spineCurve: 0.06,
+    lArm: [-0.28, -0.45, "relaxed_mitten"], rArm: [2.16, 0.26, "point_up"],
+  }),
+  stamp_slam: Object.freeze({
+    lean: 0.14, headTilt: 0.08, spineCurve: -0.05,
+    lArm: [-0.36, -0.52, "open_palm"], rArm: [0.95, 0.82, "fist_grip"],
+  }),
+  desk_lean: Object.freeze({
+    lean: 0.11, headTilt: 0.04, spineCurve: -0.03,
+    lArm: [-0.45, -0.42, "open_palm"], rArm: [0.45, 0.42, "open_palm"],
+  }),
+  open_ledger: Object.freeze({
+    lean: 0.06, headTilt: 0.07, spineCurve: -0.02,
+    lArm: [-0.32, -0.82, "open_palm"], rArm: [0.36, 0.86, "writing_pen"],
+  }),
+  write_board: Object.freeze({
+    lean: 0.05, headTilt: -0.04, spineCurve: 0.02,
+    lArm: [-0.22, -0.36, "hidden_pocket"], rArm: [1.72, 0.48, "writing_pen"],
+  }),
+  type_laptop: Object.freeze({
+    lean: 0.12, headTilt: 0.12, spineCurve: -0.05,
+    lArm: [0.45, 0.92, "open_palm"], rArm: [0.62, 0.88, "open_palm"],
+  }),
+  hold_phone: Object.freeze({
+    lean: 0.06, headTilt: 0.14, spineCurve: -0.03,
+    lArm: [-0.15, -0.25, "relaxed_mitten"], rArm: [0.68, 1.15, "fist_grip"],
+  }),
+  drink_coffee: Object.freeze({
+    lean: -0.02, headTilt: -0.05, spineCurve: 0.02,
+    lArm: [-0.18, -0.35, "hidden_pocket"], rArm: [0.85, 1.52, "fist_grip"],
+  }),
+  facepalm: Object.freeze({
+    lean: 0.09, headTilt: 0.18, spineCurve: -0.06,
+    lArm: [-0.16, -0.2, "relaxed_mitten"], rArm: [1.55, 1.55, "open_palm"],
+  }),
+  hands_on_head: Object.freeze({
+    lean: -0.06, headTilt: -0.06, spineCurve: -0.04,
+    lArm: [-2.18, 1.38, "open_palm"], rArm: [2.18, -1.38, "open_palm"],
+  }),
+  arms_crossed: Object.freeze({
+    lean: -0.05, headTilt: -0.05, spineCurve: 0.05,
+    lArm: [0.35, -1.65, "relaxed_mitten"], rArm: [-0.35, 1.65, "relaxed_mitten"],
+  }),
+  shrug: Object.freeze({
+    lean: 0.0, headTilt: 0.12, spineCurve: 0.01,
+    lArm: [-0.72, -1.22, "palm_out_shrug"], rArm: [0.72, 1.22, "palm_out_shrug"],
+  }),
+  thinking_chin: Object.freeze({
+    lean: 0.03, headTilt: -0.06, spineCurve: -0.01,
+    lArm: [0.22, -1.28, "relaxed_mitten"], rArm: [1.18, 1.48, "chin_think"],
+  }),
+  whisper_cup: Object.freeze({
+    lean: 0.16, headTilt: 0.05, spineCurve: -0.04,
+    lArm: [-0.2, -0.3, "relaxed_mitten"], rArm: [1.12, 1.45, "open_palm"],
+  }),
+  megaphone_shout: Object.freeze({
+    lean: -0.06, headTilt: -0.08, spineCurve: 0.07,
+    lArm: [-0.42, -0.68, "fist_pump"], rArm: [1.28, 1.05, "fist_grip"],
+  }),
+  mic_drop: Object.freeze({
+    lean: -0.05, headTilt: -0.06, spineCurve: 0.06,
+    lArm: [-0.22, -0.35, "hidden_pocket"], rArm: [1.32, 0.18, "open_palm"],
+  }),
+  golf_swing: Object.freeze({
+    lean: 0.15, headTilt: 0.09, spineCurve: -0.04,
+    lArm: [0.85, 0.25, "fist_grip"], rArm: [1.02, 0.35, "fist_grip"],
+  }),
+  lift_heavy: Object.freeze({
+    lean: -0.04, headTilt: -0.05, spineCurve: 0.05,
+    lArm: [-2.12, 0.45, "two_hand_carry"], rArm: [2.12, -0.45, "two_hand_carry"],
+  }),
+  carry_box: Object.freeze({
+    lean: -0.04, headTilt: 0.02, spineCurve: 0.02,
+    lArm: [0.58, 1.08, "two_hand_carry"], rArm: [0.68, 1.02, "two_hand_carry"],
+  }),
+  handshake: Object.freeze({
+    lean: 0.08, headTilt: 0.02, spineCurve: 0.02,
+    lArm: [-0.15, -0.2, "relaxed_mitten"], rArm: [1.05, 0.25, "open_palm"],
+  }),
+  high_five: Object.freeze({
+    lean: -0.02, headTilt: -0.05, spineCurve: 0.06,
+    lArm: [-0.22, -0.32, "relaxed_mitten"], rArm: [2.05, 0.32, "open_palm"],
+  }),
+  shield_block: Object.freeze({
+    lean: -0.1, headTilt: 0.03, spineCurve: -0.03,
+    lArm: [-0.55, -0.7, "fist_grip"], rArm: [1.18, 0.68, "fist_grip"],
+  }),
+  bow_respect: Object.freeze({
+    lean: 0.42, headTilt: 0.22, spineCurve: -0.12,
+    lArm: [0.12, 0.22, "relaxed_mitten"], rArm: [0.16, 0.22, "relaxed_mitten"],
+  }),
+  cheer_arms_up: Object.freeze({
+    lean: -0.04, headTilt: -0.1, spineCurve: 0.08,
+    lArm: [-2.02, -0.18, "fist_pump"], rArm: [2.02, 0.18, "fist_pump"],
+  }),
+});
+
+export const SUPPORTED_UPPER_POSES = Object.freeze(Object.keys(UPPER_POSES));
+
 const POSE_ALIASES = Object.freeze({
   shrug: "shrug_confused",
   thumbs_up: "thumbs_up_proud",
@@ -164,6 +304,64 @@ const POSE_ALIASES = Object.freeze({
   confident_hands_hips: "arms_crossed_smug",
   chart_gesture: "presenting_chart",
 });
+
+/**
+ * Evaluate dynamic leg cycle for `walk`, `run`, or `sneak_tiptoe` lower stances.
+ */
+function resolveLowerStance(lowerName, timeMs) {
+  const key = safeString(lowerName, "stand_confident").toLowerCase();
+  const stance = Object.hasOwn(LOWER_STANCES, key)
+    ? LOWER_STANCES[key]
+    : LOWER_STANCES.stand_confident;
+  if (!stance.dynamic) {
+    return {
+      lLeg: [...stance.lLeg],
+      rLeg: [...stance.rLeg],
+      bob: stance.bob,
+      leanBias: stance.leanBias,
+    };
+  }
+  const isRun = stance.dynamic === "run";
+  const isSneak = stance.dynamic === "sneak";
+  const freq = isRun ? 3.2 : isSneak ? 1.15 : 1.9;
+  const phase = (timeMs / 1000) * Math.PI * 2 * freq;
+  const swing = Math.sin(phase);
+  const liftL = Math.max(0, Math.cos(phase));
+  const liftR = Math.max(0, -Math.cos(phase));
+  const legAmp = isRun ? 0.56 : isSneak ? 0.24 : 0.34;
+  const kneeAmp = isRun ? 0.78 : isSneak ? 0.62 : 0.38;
+  return {
+    lLeg: [swing * legAmp, liftL * kneeAmp + (isSneak ? 0.28 : 0)],
+    rLeg: [-swing * legAmp, liftR * kneeAmp + (isSneak ? 0.28 : 0)],
+    bob: stance.bob + Math.abs(Math.sin(phase)) * (isRun ? 0.12 : isSneak ? 0.04 : 0.05),
+    leanBias: stance.leanBias,
+  };
+}
+
+/**
+ * Synthesize any of the 13 Lower Stances x 26 Upper Poses (338+ combinations!) cleanly.
+ *
+ * @param {string} lowerStanceName
+ * @param {string} upperPoseName
+ * @param {number} [timeMs=0]
+ */
+export function composeBodyPose(lowerStanceName, upperPoseName, timeMs = 0) {
+  const lower = resolveLowerStance(lowerStanceName, timeMs);
+  const uKey = safeString(upperPoseName, "explain_open").toLowerCase();
+  const upper = Object.hasOwn(UPPER_POSES, uKey)
+    ? UPPER_POSES[uKey]
+    : UPPER_POSES.explain_open;
+  return {
+    lean: finiteClamp(upper.lean + lower.leanBias * 0.65, -0.55, 0.65, upper.lean),
+    headTilt: upper.headTilt,
+    bob: lower.bob,
+    spineCurve: upper.spineCurve,
+    lArm: [...upper.lArm],
+    rArm: [...upper.rArm],
+    lLeg: lower.lLeg,
+    rLeg: lower.rLeg,
+  };
+}
 
 /**
  * C1 acceleration/cruise/deceleration ramp for zero-slide locomotion paths.
@@ -259,12 +457,16 @@ export function mixKeyPoses(poseA, poseB, p) {
 }
 
 /**
- * Resolve a named key pose or walk/run procedural cycle at `timeMs`.
+ * Resolve a named key pose, `lower+upper` composite syntax, or walk/run procedural cycle at `timeMs`.
  * @param {string} poseName
  * @param {number} timeMs
  */
 function resolveNamedPose(poseName, timeMs) {
   const rawKey = safeString(poseName, "idle_confident").toLowerCase();
+  if (rawKey.includes("+")) {
+    const [low, up] = rawKey.split("+", 2);
+    return composeBodyPose(low, up, timeMs);
+  }
   const key = POSE_ALIASES[rawKey] || rawKey;
   if (key === "walk" || key === "run") {
     const isRun = key === "run";
@@ -286,15 +488,142 @@ function resolveNamedPose(poseName, timeMs) {
       rLeg: [-swing * legAmp, liftR * (isRun ? 0.78 : 0.38)],
     };
   }
-  return KEY_POSES[key] || KEY_POSES.idle_confident;
+  if (Object.hasOwn(KEY_POSES, key)) {
+    return KEY_POSES[key];
+  }
+  if (Object.hasOwn(UPPER_POSES, key)) {
+    return composeBodyPose("stand_confident", key, timeMs);
+  }
+  if (Object.hasOwn(LOWER_STANCES, key)) {
+    return composeBodyPose(key, "explain_open", timeMs);
+  }
+  return KEY_POSES.idle_confident;
+}
+
+function evaluatePoseSample(cfg, nestedKfs, steppedLocalMs, durationMs, fps, overshootBoost = 0) {
+  const lowerKfSource = Array.isArray(cfg.lower_stance_keyframes)
+    ? cfg.lower_stance_keyframes
+    : Array.isArray(nestedKfs.lower_stance)
+      ? nestedKfs.lower_stance
+      : null;
+  const upperKfSource = Array.isArray(cfg.upper_pose_keyframes)
+    ? cfg.upper_pose_keyframes
+    : Array.isArray(nestedKfs.upper_pose)
+      ? nestedKfs.upper_pose
+      : null;
+  const hasComposable = Boolean(
+    cfg.lower_stance || cfg.upper_pose || lowerKfSource || upperKfSource,
+  );
+  const transitionMs = finiteClamp(cfg.pose_transition_ms ?? 200, 0, 1000, 200);
+
+  if (hasComposable) {
+    const lowTrack = evaluateDiscreteTrack(
+      lowerKfSource,
+      steppedLocalMs,
+      safeString(cfg.lower_stance, "stand_confident"),
+      { durationMs, fps, field: "lower_stance", transitionMs },
+    );
+    const upTrack = evaluateDiscreteTrack(
+      upperKfSource,
+      steppedLocalMs,
+      safeString(cfg.upper_pose, "explain_open"),
+      { durationMs, fps, field: "upper_pose", transitionMs },
+    );
+    const applyOvershoot = (p) =>
+      overshootBoost > 0 && p > 0.35 && p < 0.999
+        ? Math.min(1.26, p + Math.sin(p * Math.PI) * overshootBoost)
+        : p;
+    const lowProg = applyOvershoot(lowTrack.transitionProgress);
+    const upProg = applyOvershoot(upTrack.transitionProgress);
+    const fromLow = composeBodyPose(lowTrack.prevValue, upTrack.value, steppedLocalMs);
+    const toLow = composeBodyPose(lowTrack.value, upTrack.value, steppedLocalMs);
+    const lowMixed = mixKeyPoses(fromLow, toLow, lowProg);
+    const fromUp = composeBodyPose(lowTrack.value, upTrack.prevValue, steppedLocalMs);
+    const upMixed = mixKeyPoses(fromUp, toLow, upProg);
+    const pose = {
+      ...upMixed,
+      lLeg: lowMixed.lLeg,
+      rLeg: lowMixed.rLeg,
+      bob: lowMixed.bob,
+      lean: upMixed.lean + (lowMixed.lean - toLow.lean),
+    };
+    const lowSmearing =
+      lowTrack.value !== lowTrack.prevValue && lowProg > 0.15 && lowProg < 0.72 && !lowTrack.hold;
+    const upSmearing =
+      upTrack.value !== upTrack.prevValue && upProg > 0.15 && upProg < 0.72 && !upTrack.hold;
+    return {
+      poseName: `${lowTrack.value}+${upTrack.value}`,
+      lowerStance: lowTrack.value,
+      upperPose: upTrack.value,
+      pose,
+      isSmearing: lowSmearing || upSmearing,
+    };
+  }
+
+  const poseKfSource = Array.isArray(cfg.pose_keyframes)
+    ? cfg.pose_keyframes
+    : Array.isArray(nestedKfs.pose)
+      ? nestedKfs.pose
+      : null;
+  const defaultPose = safeString(cfg.pose, "idle_confident");
+  const poseTrack = evaluateDiscreteTrack(poseKfSource, steppedLocalMs, defaultPose, {
+    durationMs,
+    fps,
+    field: "pose",
+    transitionMs,
+  });
+  const poseFrom = resolveNamedPose(poseTrack.prevValue, steppedLocalMs);
+  const poseTo = resolveNamedPose(poseTrack.value, steppedLocalMs);
+  let prog = poseTrack.transitionProgress;
+  if (overshootBoost > 0 && poseTrack.value !== poseTrack.prevValue && prog > 0.35 && prog < 0.999) {
+    prog = Math.min(1.26, prog + Math.sin(prog * Math.PI) * overshootBoost);
+  }
+  const pose = mixKeyPoses(poseFrom, poseTo, prog);
+  const isSmearing =
+    poseTrack.value !== poseTrack.prevValue &&
+    poseTrack.transitionProgress > 0.15 &&
+    poseTrack.transitionProgress < 0.72 &&
+    !poseTrack.hold;
+  return {
+    poseName: poseTrack.value,
+    lowerStance: null,
+    upperPose: null,
+    pose,
+    isSmearing,
+  };
+}
+
+function evaluateActorXAt(cfg, transformKfSource, tMs, durationMs, fps, defaultX, defaultY, defaultScale) {
+  const tr = evaluateObjectTrack(
+    transformKfSource,
+    tMs,
+    { x: defaultX, y: defaultY, scale: defaultScale },
+    {
+      durationMs,
+      fps,
+      bounds: { x: [0.05, 0.95], y: [0.2, 0.96], scale: [0.4, 2.2] },
+    },
+  );
+  let xNorm = Number(tr.x);
+  const pathCfg = safePlainObject(cfg.path);
+  if (pathCfg.from_x !== undefined && pathCfg.to_x !== undefined) {
+    const px0 = finiteClamp(pathCfg.from_x, 0.05, 0.95, defaultX);
+    const px1 = finiteClamp(pathCfg.to_x, 0.05, 0.95, defaultX);
+    const ps = finiteClamp(pathCfg.start_ms ?? 0, 0, durationMs, 0);
+    const pe = finiteClamp(pathCfg.end_ms ?? durationMs, ps + 1, durationMs, durationMs);
+    const u = locomotionRamp(tMs, ps, pe, finiteClamp(pathCfg.ramp ?? 0.14, 0.05, 0.45, 0.14));
+    xNorm = px0 + (px1 - px0) * u;
+  }
+  return { xNorm, yNorm: Number(tr.y), scale: Number(tr.scale) };
 }
 
 /**
- * Evaluate an actor's full keyframed pose, expression, prop, and living micro-breathing
- * at `localTimeMs` (and `bundleClockMs` for seamless breath continuity across beats).
+ * Evaluate an actor's full keyframed pose (legacy or composable 13x26), expression,
+ * per-hand overrides, two-hand IK gesture, D4b aura, behavior FSM, stateless `f(t-45ms)`
+ * secondary follow-through, prop, and living micro-breathing.
  *
  * @param {object} actorCfg
- * @param {{ localTimeMs: number, bundleClockMs: number, durationMs: number, fps?: number, seed?: number }} timing
+ * @param {{ localTimeMs: number, bundleClockMs: number, durationMs: number, fps?: number, seed?: number, isSpeaking?: boolean, speakerChangeMs?: number }} timing
  */
 export function evaluateActorKeyframes(actorCfg, timing) {
   const cfg = safePlainObject(actorCfg);
@@ -306,45 +635,93 @@ export function evaluateActorKeyframes(actorCfg, timing) {
 
   // Optional stepped "on twos" cadence for authentic 2D character acting (while camera stays 30fps!)
   const charFps = finiteClamp(cfg.character_fps ?? 15, 6, 60, 15);
-  const steppedLocalMs =
-    charFps < 30 ? Math.floor((localTimeMs / 1000) * charFps) * (1000 / charFps) : localTimeMs;
+  const stepMs = (t) => (charFps < 30 ? Math.floor((t / 1000) * charFps) * (1000 / charFps) : t);
+  const steppedLocalMs = stepMs(localTimeMs);
+
+  // Optional 12-archetype behavioral FSM (pure stateless f(bundleClockMs, seed))
+  const rawBehavior = safeString(cfg.behavior ?? cfg.behavior_archetype, "").toLowerCase();
+  const behaviorProfile = resolveBehaviorProfile(rawBehavior);
+  const behaviorState = behaviorProfile
+    ? evaluateBehaviorState(behaviorProfile.id, {
+        bundleClockMs,
+        seed,
+        isSpeaking: Boolean(timing?.isSpeaking ?? cfg.is_speaking),
+        speakerChangeMs: finiteClamp(timing?.speakerChangeMs ?? 0, 0, 3_600_000, 0),
+        intensity: finiteClamp(cfg.behavior_intensity ?? 1.0, 0, 2.0, 1.0),
+      })
+    : null;
 
   const nestedKfs = safePlainObject(cfg.keyframes);
-  const poseKfSource = Array.isArray(cfg.pose_keyframes)
-    ? cfg.pose_keyframes
-    : Array.isArray(nestedKfs.pose)
-      ? nestedKfs.pose
-      : null;
 
-  // 1. Pose-to-Pose Keyframe Track
-  const defaultPose = safeString(cfg.pose, "idle_confident");
-  const poseTrack = evaluateDiscreteTrack(poseKfSource, steppedLocalMs, defaultPose, {
+  // 1. Pose-to-Pose or Composable 13x26 Pose Track
+  const primarySample = evaluatePoseSample(
+    cfg,
+    nestedKfs,
+    steppedLocalMs,
     durationMs,
     fps,
-    field: "pose",
-    transitionMs: finiteClamp(cfg.pose_transition_ms ?? 200, 0, 1000, 200),
-  });
-  const poseFrom = resolveNamedPose(poseTrack.prevValue, steppedLocalMs);
-  const poseTo = resolveNamedPose(poseTrack.value, steppedLocalMs);
-  const pose = mixKeyPoses(poseFrom, poseTo, poseTrack.transitionProgress);
+    behaviorState ? behaviorState.overshootBoost : 0,
+  );
+  const pose = primarySample.pose;
 
-  // Fast gesture smear hint (active mid-transition on snappy/bouncy pose switches)
-  const isSmearing =
-    poseTrack.value !== poseTrack.prevValue &&
-    poseTrack.transitionProgress > 0.15 &&
-    poseTrack.transitionProgress < 0.72 &&
-    !poseTrack.hold;
+  // Optional per-hand overrides (`l_hand` / `r_hand` flat or keyframed)
+  const lHandKf = Array.isArray(cfg.l_hand_keyframes)
+    ? cfg.l_hand_keyframes
+    : Array.isArray(nestedKfs.l_hand)
+      ? nestedKfs.l_hand
+      : null;
+  const rHandKf = Array.isArray(cfg.r_hand_keyframes)
+    ? cfg.r_hand_keyframes
+    : Array.isArray(nestedKfs.r_hand)
+      ? nestedKfs.r_hand
+      : null;
+  const lHandOverride = lHandKf
+    ? evaluateDiscreteTrack(lHandKf, steppedLocalMs, safeString(cfg.l_hand, ""), {
+        durationMs,
+        fps,
+        field: "l_hand",
+        transitionMs: 0,
+      }).value
+    : safeString(cfg.l_hand, "");
+  const rHandOverride = rHandKf
+    ? evaluateDiscreteTrack(rHandKf, steppedLocalMs, safeString(cfg.r_hand, ""), {
+        durationMs,
+        fps,
+        field: "r_hand",
+        transitionMs: 0,
+      }).value
+    : safeString(cfg.r_hand, "");
+  if (lHandOverride) pose.lArm = [pose.lArm[0], pose.lArm[1], lHandOverride];
+  if (rHandOverride) pose.rArm = [pose.rArm[0], pose.rArm[1], rHandOverride];
 
-  // 2. Stateless asymmetric living breathing (0.35 Hz harmonic)
-  const breathPhase = (bundleClockMs / 1000) * Math.PI * 2 * 0.35 + (seed % 31) * 0.21;
-  const breathWave = Math.sin(breathPhase) + 0.14 * Math.sin(2 * breathPhase - 0.55);
-  const breathWeight = finiteClamp(cfg.breath_weight ?? 0.55, 0, 1.5, 0.55);
-  pose.bob += -0.014 * breathWave * breathWeight;
-  pose.headTilt += -0.012 * breathWave * breathWeight;
-  pose.lArm = [pose.lArm[0] - 0.018 * breathWave * breathWeight, pose.lArm[1], pose.lArm[2]];
-  pose.rArm = [pose.rArm[0] + 0.018 * breathWave * breathWeight, pose.rArm[1], pose.rArm[2]];
+  // 2. Stateless living breathing + optional Behavioral FSM micro-motion
+  if (behaviorState) {
+    pose.bob += behaviorState.breathBob;
+    pose.headTilt += behaviorState.breathHeadTilt;
+    pose.lean += behaviorState.weightShiftLean;
+    pose.spineCurve += behaviorState.spineBias;
+    pose.lArm = [
+      pose.lArm[0] - behaviorState.breathArmSpread + behaviorState.fidgetRad * 0.5,
+      pose.lArm[1],
+      pose.lArm[2],
+    ];
+    pose.rArm = [
+      pose.rArm[0] + behaviorState.breathArmSpread - behaviorState.fidgetRad * 0.5,
+      pose.rArm[1],
+      pose.rArm[2],
+    ];
+  } else {
+    // 100% preserved default Wave 5 breathing (0.35 Hz harmonic)
+    const breathPhase = (bundleClockMs / 1000) * Math.PI * 2 * 0.35 + (seed % 31) * 0.21;
+    const breathWave = Math.sin(breathPhase) + 0.14 * Math.sin(2 * breathPhase - 0.55);
+    const breathWeight = finiteClamp(cfg.breath_weight ?? 0.55, 0, 1.5, 0.55);
+    pose.bob += -0.014 * breathWave * breathWeight;
+    pose.headTilt += -0.012 * breathWave * breathWeight;
+    pose.lArm = [pose.lArm[0] - 0.018 * breathWave * breathWeight, pose.lArm[1], pose.lArm[2]];
+    pose.rArm = [pose.rArm[0] + 0.018 * breathWave * breathWeight, pose.rArm[1], pose.rArm[2]];
+  }
 
-  // 3. Face / Emotion / EyeStyle / VFX Keyframe Tracks (supports flat & nested `keyframes.*`)
+  // 3. Face / Emotion / EyeStyle / VFX / Aura / IK Gesture Tracks
   const faceKfSource = Array.isArray(cfg.face_keyframes)
     ? cfg.face_keyframes
     : Array.isArray(nestedKfs.face)
@@ -352,7 +729,10 @@ export function evaluateActorKeyframes(actorCfg, timing) {
       : Array.isArray(nestedKfs.emotion)
         ? nestedKfs.emotion
         : null;
-  const defaultEmotion = safeString(cfg.emotion, "neutral");
+  const defaultEmotion = safeString(
+    cfg.emotion,
+    behaviorState ? behaviorState.defaultExpression : "neutral",
+  );
   const faceTrack = evaluateDiscreteTrack(faceKfSource, steppedLocalMs, defaultEmotion, {
     durationMs,
     fps,
@@ -402,6 +782,37 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     vfx = explicitEmpty ? "" : vfxTrack.value;
   }
 
+  const auraKfSource = Array.isArray(cfg.aura_keyframes)
+    ? cfg.aura_keyframes
+    : Array.isArray(nestedKfs.aura)
+      ? nestedKfs.aura
+      : null;
+  const defaultAura = resolveAuraSpec(cfg.aura ?? cfg.aura_preset).id;
+  const rawAura = auraKfSource
+    ? evaluateDiscreteTrack(auraKfSource, steppedLocalMs, defaultAura, {
+        durationMs,
+        fps,
+        field: "aura",
+        transitionMs: 0,
+      }).value || "none"
+    : defaultAura;
+  const aura = resolveAuraSpec(rawAura).id;
+
+  const ikKfSource = Array.isArray(cfg.ik_gesture_keyframes)
+    ? cfg.ik_gesture_keyframes
+    : Array.isArray(nestedKfs.ik_gesture)
+      ? nestedKfs.ik_gesture
+      : null;
+  const defaultIk = safeString(cfg.ik_gesture, "").toLowerCase();
+  const ikGesture = ikKfSource
+    ? evaluateDiscreteTrack(ikKfSource, steppedLocalMs, defaultIk, {
+        durationMs,
+        fps,
+        field: "ik_gesture",
+        transitionMs: 0,
+      }).value
+    : defaultIk;
+
   // 4. Hand Prop Keyframe Track
   const propKfSource = Array.isArray(cfg.prop_keyframes)
     ? cfg.prop_keyframes
@@ -423,7 +834,7 @@ export function evaluateActorKeyframes(actorCfg, timing) {
   const propHand = safeString(activePropKf.hand ?? cfg.prop_hand, "right").toLowerCase() === "left" ? "left" : "right";
   const propLabel = safeString(activePropKf.label ?? cfg.prop_label, "");
 
-  // 5. Optional Actor Position / Walk Path Keyframe Track (`x_norm`, `y_norm`, `scale`)
+  // 5. Actor Position / Walk Path Keyframe Track (`x_norm`, `y_norm`, `scale`)
   const defaultX = finiteClamp(cfg.x ?? 0.5, 0.05, 0.95, 0.5);
   const defaultY = finiteClamp(cfg.y ?? 0.72, 0.2, 0.96, 0.72);
   const defaultScale = finiteClamp(cfg.scale ?? 1.0, 0.4, 2.2, 1.0);
@@ -432,18 +843,16 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     : Array.isArray(nestedKfs.transform)
       ? nestedKfs.transform
       : null;
-  const transform = evaluateObjectTrack(
+  const curPos = evaluateActorXAt(
+    cfg,
     transformKfSource,
     localTimeMs,
-    { x: defaultX, y: defaultY, scale: defaultScale },
-    {
-      durationMs,
-      fps,
-      bounds: { x: [0.05, 0.95], y: [0.2, 0.96], scale: [0.4, 2.2] },
-    },
+    durationMs,
+    fps,
+    defaultX,
+    defaultY,
+    defaultScale,
   );
-  let xNorm = Number(transform.x);
-  let yNorm = Number(transform.y);
   const hasExplicitY =
     (cfg.y !== undefined && cfg.y !== null && Number.isFinite(Number(cfg.y))) ||
     Boolean(
@@ -452,30 +861,74 @@ export function evaluateActorKeyframes(actorCfg, timing) {
           (kf) => kf && typeof kf === "object" && kf.y !== undefined && kf.y !== null,
         ),
     );
-  const pathCfg = safePlainObject(cfg.path);
-  if (pathCfg.from_x !== undefined && pathCfg.to_x !== undefined) {
-    const px0 = finiteClamp(pathCfg.from_x, 0.05, 0.95, defaultX);
-    const px1 = finiteClamp(pathCfg.to_x, 0.05, 0.95, defaultX);
-    const ps = finiteClamp(pathCfg.start_ms ?? 0, 0, durationMs, 0);
-    const pe = finiteClamp(pathCfg.end_ms ?? durationMs, ps + 1, durationMs, durationMs);
-    const u = locomotionRamp(localTimeMs, ps, pe, finiteClamp(pathCfg.ramp ?? 0.14, 0.05, 0.45, 0.14));
-    xNorm = px0 + (px1 - px0) * u;
-  }
+
+  // 6. Stateless Secondary Follow-Through `f(t - 45ms)` (0 mutable state, 100% Seek Parity, smooth across 15fps!)
+  const laggedLocalMs = Math.max(0, localTimeMs - FOLLOW_THROUGH_DELAY_MS);
+  const dtFollowSec = (localTimeMs - laggedLocalMs) / 1000;
+  const smoothCurPose = evaluatePoseSample(
+    cfg,
+    nestedKfs,
+    localTimeMs,
+    durationMs,
+    fps,
+    0,
+  ).pose;
+  const laggedPose = evaluatePoseSample(
+    cfg,
+    nestedKfs,
+    laggedLocalMs,
+    durationMs,
+    fps,
+    0,
+  ).pose;
+  const laggedPos = evaluateActorXAt(
+    cfg,
+    transformKfSource,
+    laggedLocalMs,
+    durationMs,
+    fps,
+    defaultX,
+    defaultY,
+    defaultScale,
+  );
+  const velocityX = dtFollowSec > 1e-4 ? (curPos.xNorm - laggedPos.xNorm) / dtFollowSec : 0;
+  const lagLean = smoothCurPose.lean - laggedPose.lean;
+  const lagHeadTilt = smoothCurPose.headTilt - laggedPose.headTilt;
+  const lagBob = smoothCurPose.bob - laggedPose.bob;
+  const swayRad = finiteClamp(-velocityX * 0.42 - lagLean * 1.45, -0.42, 0.42, 0);
 
   return {
-    poseName: poseTrack.value,
+    poseName: primarySample.poseName,
+    lowerStance: primarySample.lowerStance,
+    upperPose: primarySample.upperPose,
     pose,
-    isSmearing,
+    isSmearing: primarySample.isSmearing,
     emotion,
     eyeStyle,
     vfx,
+    aura,
+    ikGesture,
+    behavior: behaviorState,
+    secondaryFollowThrough: {
+      delayMs: FOLLOW_THROUGH_DELAY_MS,
+      swayRad: Number(swayRad.toFixed(5)),
+      lagLean: Number(lagLean.toFixed(5)),
+      lagHeadTilt: Number(lagHeadTilt.toFixed(5)),
+      lagBob: Number(lagBob.toFixed(5)),
+      velocityX: Number(velocityX.toFixed(5)),
+    },
     prop,
     propHand,
     propLabel,
-    xNorm,
-    yNorm,
+    xNorm: finiteClamp(
+      curPos.xNorm + (behaviorState ? behaviorState.weightShiftX : 0),
+      0.05,
+      0.95,
+      curPos.xNorm,
+    ),
+    yNorm: curPos.yNorm,
     hasExplicitY,
-    actorScale: Number(transform.scale),
+    actorScale: curPos.scale,
     facing: safeString(cfg.facing, "front").toLowerCase(),
   };
 }

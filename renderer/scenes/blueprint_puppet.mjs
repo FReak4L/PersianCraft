@@ -8,7 +8,8 @@ import { solveTwoBoneIK } from "../engine/ik2bone.mjs";
 import { evaluateEyeState } from "../engine/eye_fsm.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "../engine/safe_props.mjs";
 import { evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
-import { renderSpeechBalloonsDom, renderStudioActor } from "../engine/char_anatomy.mjs";
+import { computeStudioActorRigLayout, renderSpeechBalloonsDom, renderStudioActor } from "../engine/char_anatomy.mjs";
+import { resolveAuraSpec } from "../engine/char_auras.mjs";
 import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
 import { evaluateLightingRig } from "../engine/lighting_rig.mjs";
 import { DEPTH_PLANES } from "../engine/proj3d.mjs";
@@ -401,9 +402,10 @@ export function renderScene(ctx, sceneHostEl, state) {
       "newsroom_desk",
       "cyber_server_room",
     ]);
-    const lightingId = envCfg.lighting
-      ? safeString(evaluateLightingRig(envCfg.lighting, localTimeMs, durationMs)?.id, "").toLowerCase()
-      : "";
+    const lightingState = envCfg.lighting
+      ? evaluateLightingRig(envCfg.lighting, localTimeMs, durationMs)
+      : null;
+    const lightingId = lightingState ? safeString(lightingState.id, "").toLowerCase() : "";
     const isDarkBg =
       hasOpaquePhotoBg ||
       DARK_EXTENDED_ENVS.has(envType) ||
@@ -461,6 +463,7 @@ export function renderScene(ctx, sceneHostEl, state) {
       durationMs,
       accentColor: palette.accent,
       skipBackdrop: hasOpaquePhotoBg,
+      lightingState,
     });
     for (const pm of rawPhotoMedia) {
       const m = safeString(pm?.mode, "").toLowerCase();
@@ -546,12 +549,25 @@ export function renderScene(ctx, sceneHostEl, state) {
         seed: seed + i * 17,
       });
 
+      const isActorSpeaking = Boolean(!aMouth.listening && aMouth.viseme && aMouth.viseme !== "X");
+      const lastTransitionMs =
+        Array.isArray(beatTransitions) && beatTransitions.length > 0
+          ? beatTransitions.reduce(
+              (acc, tr) => {
+                const tm = Number(tr?.t_ms ?? tr?.time_ms ?? tr ?? 0);
+                return Number.isFinite(tm) && tm <= bundleClockMs ? Math.max(acc, tm) : acc;
+              },
+              0,
+            )
+          : 0;
       const evalPose = evaluateActorKeyframes(aCfg, {
         localTimeMs,
         bundleClockMs,
         durationMs,
         fps,
         seed: seed + i * 17,
+        isSpeaking: isActorSpeaking,
+        speakerChangeMs: lastTransitionMs,
       });
 
       const rawZ = aCfg.z_depth;
@@ -604,6 +620,25 @@ export function renderScene(ctx, sceneHostEl, state) {
         ctx.scale(choreo.actorScaleX, choreo.actorScaleY);
         ctx.translate(-ax, -floorY);
       }
+      const partnerId = safeString(item.aCfg.partner_id, "");
+      const partnerEntry = partnerId
+        ? evaluatedActors.find((e) => e.aId === partnerId && e.aId !== item.aId)
+        : evaluatedActors.find((e) => e.aId !== item.aId);
+      const partnerLayout = partnerEntry
+        ? computeStudioActorRigLayout(partnerEntry.aCfg, partnerEntry.evalPose, {
+            width,
+            height,
+            floorY,
+          })
+        : null;
+      const partnerAnchor = partnerLayout
+        ? {
+            x: partnerLayout.chest.x,
+            y: partnerLayout.handshakeY,
+            handshakeY: partnerLayout.handshakeY,
+            highFiveY: partnerLayout.highFiveY,
+          }
+        : null;
       if (entityType !== "stickman_2d") {
         const rig = createEntityRig(item.aCfg);
         rig.evaluateKeyframes(localTimeMs, {
@@ -614,6 +649,7 @@ export function renderScene(ctx, sceneHostEl, state) {
           bundleClockMs,
           fps,
           seed: seed + item.origIndex * 17,
+          isSpeaking: Boolean(!item.aMouth.listening && item.aMouth.viseme && item.aMouth.viseme !== "X"),
         });
         rig.renderAuraBack(ctx);
         metrics = rig.renderCore(ctx, {
@@ -626,10 +662,14 @@ export function renderScene(ctx, sceneHostEl, state) {
           bundleClockMs,
           seed: seed + item.origIndex * 17,
           isDarkBg,
+          lighting: lightingState,
+          partnerAnchor,
         });
         rig.renderAuraFront(ctx);
       } else {
-        if (item.aCfg.aura_color && typeof ctx.createRadialGradient === "function") {
+        const hasD4bAura =
+          resolveAuraSpec(item.evalPose.aura || item.aCfg.aura || item.aCfg.aura_preset).id !== "none";
+        if (!hasD4bAura && item.aCfg.aura_color && typeof ctx.createRadialGradient === "function") {
           const safeAura = sanitizeCssColor(item.aCfg.aura_color, null);
           if (safeAura) {
             const ax = width * item.evalPose.xNorm;
@@ -663,6 +703,8 @@ export function renderScene(ctx, sceneHostEl, state) {
           bundleClockMs,
           seed: seed + item.origIndex * 17,
           isDarkBg,
+          lighting: lightingState,
+          partnerAnchor,
         });
       }
       ctx.restore();
@@ -678,6 +720,10 @@ export function renderScene(ctx, sceneHostEl, state) {
         pose: item.evalPose.poseName,
         emotion: item.evalPose.emotion,
         viseme: item.aMouth.viseme,
+        aura: metrics.auraApplied || "none",
+        bodyArchetype: metrics.bodyArchetype || "classic_stick",
+        ikGesture: metrics.ikGestureApplied || null,
+        behavior: item.evalPose.behavior?.archetype || null,
         xNorm: Number(item.evalPose.xNorm.toFixed(4)),
         zOrder: Number(item.zOrder.toFixed(4)),
         footY: Number(metrics.footY.toFixed(2)),

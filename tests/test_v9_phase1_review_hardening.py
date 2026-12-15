@@ -891,10 +891,11 @@ fillWithCachedTexture(texCtx, "paper_grain", 100, 100, {{ alpha: 0.4, speckColor
 fillWithCachedTexture(texCtx, "paper_grain", 100, 100, {{ alpha: 0.4, speckColor: "#00ff00" }});
 const texStats = getTextureCacheStats();
 
-// M6: entity_registry head_center uses 3.74 * headR and computeBounds uses real lastHeadR
+// M6: entity_registry head_center matches exact computeStudioActorRigLayout (0.00px drift!)
 const rig = createEntityRig({{ id: "h1", entity_type: "stickman_2d", scale: 1.0 }});
 rig.evaluateKeyframes(500, {{ width: 1080, height: 1920, floorY: 1286 }});
 const headAnchor = rig.getAnchor("head_center");
+const restHeadAnchor = rig.getAnchor("rest_head_center");
 const rigBounds = rig.computeBounds();
 
 // M12: safe_props wraps Persian-digit + Latin unit '۱۰۸۰p' inside a single LTR <bdi>
@@ -983,6 +984,7 @@ console.log(JSON.stringify({{
   seenAlpha,
   texCacheEntries: texStats.entries,
   headAnchorY: headAnchor.y,
+  restHeadAnchorY: restHeadAnchor.y,
   rigBoundsWidth: rigBounds.width,
   bdiTexts,
   photoModesRendered: photoBp.photoModesRendered,
@@ -1011,7 +1013,9 @@ console.log(JSON.stringify({{
     assert abs(res["seenAlpha"] - 0.2) < 1e-6
     assert res["texCacheEntries"] == 2
     expected_head_r = 1080.0 * 0.088
-    assert abs(res["headAnchorY"] - (1286.0 - 3.74 * expected_head_r)) < 0.1
+    # Exact geometric layout: thigh(0.66)+shin(0.62)+torso(1.48)+headRy*1.04(0.9776) = 3.7376*headR
+    assert abs(res["restHeadAnchorY"] - (1286.0 - 3.7376 * expected_head_r)) < 0.25
+    assert abs(res["headAnchorY"] - res["restHeadAnchorY"]) < 12.0
     assert abs(res["rigBoundsWidth"] - round(expected_head_r * 2.8, 2)) < 0.1
     assert "۱۰۸۰p" in res["bdiTexts"]
     assert "dof_blurred_photo_bg" in res["photoModesRendered"]

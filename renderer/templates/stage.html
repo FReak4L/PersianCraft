@@ -67,6 +67,7 @@
       } from "../engine/scene_environments.mjs";
       import { invalidateTextureCache } from "../engine/textures.mjs";
       import { invalidatePhotoHarmonyCache } from "../engine/photo_harmony.mjs";
+      import { invalidateFabricCache } from "../engine/wardrobe_system.mjs";
       import {
         invalidateOverlayRenderCache,
         renderCompositionLayers,
@@ -622,6 +623,7 @@
         invalidatePlateImageCache();
         invalidateTextureCache();
         invalidatePhotoHarmonyCache();
+        invalidateFabricCache();
 
         const rawWidth = Number(
           safeBundle.composition_graph?.width ??
