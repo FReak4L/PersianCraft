@@ -136,9 +136,22 @@ _BEAT_TRANSITION_TO_XFADE: dict[str, str] = {
     "camera_flow": "none",
     "whip_pan_rtl": "slideleft",
     "whip_pan_ltr": "slideright",
+    "whip_pan_up": "slideup",
+    "whip_pan_down": "slidedown",
     "match_morph": "fade",
     "ink_wipe": "wipeleft",
     "iris_reveal": "circleopen",
+    "blueprint_wipe": "wipeleft",
+    "paper_snap": "slideup",
+    "warm_dissolve": "fade",
+    "smash_cut": "none",
+    "freeze_scratch": "fade",
+    "gutter_zoom": "zoomin",
+    "occluder_wipe": "wipeleft",
+    "light_leak_flash": "fadewhite",
+    "paper_rip_wipe": "wipeleft",
+    "venetian_wipe": "horzopen",
+    "zoom_punch_beat": "zoomin",
 }
 _WAV_HEADER_MAX_CHUNKS = 128
 _WAV_SUBFORMAT_PCM_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"

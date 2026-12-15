@@ -1,0 +1,20 @@
+PersianCraft Studio Bundled Font Vault — License Notice
+
+All font files in `renderer/fonts/*.woff2` are open-source fonts licensed under
+the SIL Open Font License 1.1 (OFL-1.1):
+
+- Vazirmatn (Saber Rastikerdar, OFL-1.1)
+- Lalezar (Borna Izadpanah, OFL-1.1)
+- Estedad (Amin Abedi, OFL-1.1)
+- IBM Plex Sans Arabic & IBM Plex Mono (IBM Corp., OFL-1.1)
+- Marhey (Alfont / Google Fonts, OFL-1.1)
+- Baloo Bhaijaan 2 (Ek Type, OFL-1.1)
+- Rubik (Hubert & Fischer, OFL-1.1)
+- Amiri (Khaled Hosny, OFL-1.1)
+- Gulzar (Simon Cozens / Borna Izadpanah, OFL-1.1)
+- Handjet (Rosetta Type Foundry, OFL-1.1)
+- JetBrains Mono (JetBrains s.r.o., OFL-1.1)
+
+Commercial/BYOF Persian fonts (IRANYekanX, Morabba, Kalameh, Peyda, Yekan Bakh,
+Abar, Doran) are NOT bundled in this repository; `manifest.json` declares optical
+OFL fallbacks when optional user-supplied BYOF font files are absent.

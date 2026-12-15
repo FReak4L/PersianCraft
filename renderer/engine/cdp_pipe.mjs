@@ -25,6 +25,7 @@ const RENDERER_ROOT = path.resolve(__dirname, "..");
 const TEMPLATES_DIR = path.resolve(RENDERER_ROOT, "templates");
 const ENGINE_DIR = path.resolve(RENDERER_ROOT, "engine");
 const SCENES_DIR = path.resolve(RENDERER_ROOT, "scenes");
+const FONTS_DIR = path.resolve(RENDERER_ROOT, "fonts");
 const DEFAULT_ASSETS_ROOT = path.resolve(RENDERER_ROOT, "..", "assets");
 const DEFAULT_STDERR_RING_BYTES = 32 * 1024;
 const DEFAULT_CDP_TIMEOUT_MS = 30_000;
@@ -40,6 +41,78 @@ const RUNTIME_PROFILES = Object.freeze({
   "4gb_safe": Object.freeze({ x264Threads: 2, x264RcLookahead: 20, x264Preset: "veryfast" }),
   "6gb_studio": Object.freeze({ x264Threads: 3, x264RcLookahead: 30, x264Preset: "faster" }),
 });
+
+/**
+ * 3-Tier Progressive Render Pipeline (exact 1:1 logical CSS layout via `deviceScaleFactor`).
+ */
+export const RENDER_TIERS = Object.freeze({
+  draft_360p12: Object.freeze({
+    id: "draft_360p12",
+    scaleFactor: 1 / 3,
+    fps: 12,
+    jpegQuality: 78,
+    x264Preset: "ultrafast",
+  }),
+  preview_540p24: Object.freeze({
+    id: "preview_540p24",
+    scaleFactor: 0.5,
+    fps: 24,
+    jpegQuality: 86,
+    x264Preset: "veryfast",
+  }),
+  studio_1080p30: Object.freeze({
+    id: "studio_1080p30",
+    scaleFactor: 1.0,
+    fps: 30,
+    jpegQuality: 92,
+    x264Preset: "faster",
+  }),
+});
+
+/**
+ * Resolve effective output geometry, scale factor, fps, and encoding defaults for an optional `--render-tier`.
+ * Keeps logical stage dimensions unchanged so CSS/RTL/safe-zone layout stays 100% 1:1 across tiers.
+ *
+ * @param {string | null | undefined} rawTier
+ * @param {{ width: number, height: number, fps: number, totalDurationMs: number }} validated
+ * @param {{ jpegQuality: number, preset: string }} cliDefaults
+ */
+export function resolveRenderTierConfig(rawTier, validated, cliDefaults) {
+  if (!rawTier) {
+    return {
+      tierId: null,
+      deviceScaleFactor: 1,
+      outputWidth: validated.width,
+      outputHeight: validated.height,
+      fps: validated.fps,
+      frameCount: Math.max(1, Math.ceil((validated.totalDurationMs / 1000) * validated.fps)),
+      jpegQuality: cliDefaults.jpegQuality,
+      preset: cliDefaults.preset,
+    };
+  }
+  const key = String(rawTier).trim().toLowerCase();
+  const tier = RENDER_TIERS[key];
+  if (!tier) {
+    throw new Error(
+      `Invalid --render-tier '${rawTier}'; allowed: ${Object.keys(RENDER_TIERS).join(", ")}`,
+    );
+  }
+  const roundEven = (n) => Math.max(64, Math.round(n / 2) * 2);
+  const outputWidth = roundEven(validated.width * tier.scaleFactor);
+  const outputHeight = roundEven(validated.height * tier.scaleFactor);
+  const fps = Math.min(validated.fps, tier.fps);
+  const frameCount = Math.max(1, Math.ceil((validated.totalDurationMs / 1000) * fps));
+  return {
+    tierId: tier.id,
+    deviceScaleFactor: tier.scaleFactor,
+    outputWidth,
+    outputHeight,
+    fps,
+    frameCount,
+    jpegQuality: tier.jpegQuality,
+    preset: tier.x264Preset,
+  };
+}
 
 const ALLOWED_FRAME_FORMATS = new Set(["jpeg", "png"]);
 const FRAME_FORMAT_TO_VCODEC = Object.freeze({
@@ -1185,6 +1258,9 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
     } else if (pathname.startsWith("/scenes/")) {
       filePath = resolveSafeSubpath(SCENES_DIR, pathname.slice("/scenes/".length));
       isImmutableRoute = true;
+    } else if (pathname.startsWith("/fonts/")) {
+      filePath = resolveSafeSubpath(FONTS_DIR, pathname.slice("/fonts/".length));
+      isImmutableRoute = true;
     } else if (pathname.startsWith("/assets/")) {
       const rawKey = pathname.slice("/assets/".length);
       let decodedKey;
@@ -1490,6 +1566,7 @@ async function captureStageFrame(
   const shotParams = {
     format: screenshotSpec.format,
     optimizeForSpeed: true,
+    // Emulation.setDeviceMetricsOverride already applies deviceScaleFactor; keep clip.scale=1 to avoid double-scaling!
     clip: { x: 0, y: 0, width, height, scale: 1 },
   };
   if (screenshotSpec.format === "jpeg" && typeof screenshotSpec.quality === "number") {
@@ -1704,6 +1781,7 @@ export function parseCliArgs(argv) {
   let rawPreset = null;
   let rawPreviewFrames = null;
   let rawContactSheet = null;
+  let rawRenderTier = null;
   let noAudio = false;
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -1737,6 +1815,8 @@ export function parseCliArgs(argv) {
       rawPreviewFrames = argv[++i];
     } else if (arg === "--contact-sheet" && i + 1 < argv.length) {
       rawContactSheet = argv[++i];
+    } else if (arg === "--render-tier" && i + 1 < argv.length) {
+      rawRenderTier = argv[++i];
     } else if (arg === "--no-audio") {
       noAudio = true;
     } else {
@@ -1778,6 +1858,16 @@ export function parseCliArgs(argv) {
   const preset = resolveX264Preset(profile, rawPreset);
   const previewFrames = rawPreviewFrames !== null ? parsePreviewFramesSpec(rawPreviewFrames) : null;
   const contactSheet = rawContactSheet !== null ? parseContactSheetSpec(rawContactSheet) : null;
+  let renderTier = null;
+  if (rawRenderTier !== null) {
+    const tierKey = String(rawRenderTier).trim().toLowerCase();
+    if (!RENDER_TIERS[tierKey]) {
+      throw new Error(
+        `Invalid --render-tier '${rawRenderTier}'; allowed: ${Object.keys(RENDER_TIERS).join(", ")}`,
+      );
+    }
+    renderTier = tierKey;
+  }
 
   return {
     bundlePath,
@@ -1795,6 +1885,7 @@ export function parseCliArgs(argv) {
     preset,
     previewFrames,
     contactSheet,
+    renderTier,
   };
 }
 
@@ -1917,6 +2008,10 @@ export async function runCli(argv = process.argv.slice(2)) {
     throw new Error(`Blocked unsafe --audio override: ${cli.audioOverride}`);
   }
   const validated = validateBundle(rawJson, { assetsRoot: absAssetsRoot || undefined });
+  const tierCfg = resolveRenderTierConfig(cli.renderTier, validated, {
+    jpegQuality: cli.jpegQuality,
+    preset: cli.preset,
+  });
 
   if (
     cli.transparent &&
@@ -1963,20 +2058,28 @@ export async function runCli(argv = process.argv.slice(2)) {
         ? buildContactSheetFfmpegArgs({
             cols: cli.contactSheet.cols,
             rows: cli.contactSheet.rows,
-            sourceWidth: validated.width,
+            sourceWidth: tierCfg.outputWidth,
             frameFormat: cli.frameFormat,
             outputPath: cli.outputPath,
           })
         : buildFfmpegArgs({
-            width: validated.width,
-            height: validated.height,
-            fps: validated.fps,
+            width: tierCfg.outputWidth,
+            height: tierCfg.outputHeight,
+            sourceWidth:
+              tierCfg.tierId !== null
+                ? Math.round(validated.width * tierCfg.deviceScaleFactor)
+                : null,
+            sourceHeight:
+              tierCfg.tierId !== null
+                ? Math.round(validated.height * tierCfg.deviceScaleFactor)
+                : null,
+            fps: tierCfg.fps,
             audioPath: effectiveAudio,
             outputPath: cli.outputPath,
             profile: cli.profile,
             audioCopyVerified: cli.audioCopyVerified,
             frameFormat: cli.frameFormat,
-            preset: cli.preset,
+            preset: tierCfg.preset,
             noAudio: effectiveNoAudio,
           });
 
@@ -1989,18 +2092,22 @@ export async function runCli(argv = process.argv.slice(2)) {
       output_path: cli.outputPath,
       render_host: "127.0.0.1",
       render_port: effectivePort,
-      width: validated.width,
-      height: validated.height,
-      fps: validated.fps,
+      width: tierCfg.outputWidth,
+      height: tierCfg.outputHeight,
+      logical_width: validated.width,
+      logical_height: validated.height,
+      device_scale_factor: tierCfg.deviceScaleFactor,
+      ...(tierCfg.tierId ? { render_tier: tierCfg.tierId } : {}),
+      fps: tierCfg.fps,
       total_duration_ms: validated.totalDurationMs,
       frame_count: cli.previewFrames
         ? cli.previewFrames.length
         : cli.contactSheet
           ? cli.contactSheet.tileCount
-          : validated.frameCount,
+          : tierCfg.frameCount,
       frame_format: cli.frameFormat,
-      jpeg_quality: cli.jpegQuality,
-      preset: cli.preset,
+      jpeg_quality: tierCfg.jpegQuality,
+      preset: tierCfg.preset,
       chrome_bin: chromeBin,
       chrome_flags: chromeFlags,
       ffmpeg_args: mode === "preview_frames" || mode === "transparent_pipe" ? [] : ["ffmpeg", ...ffmpegArgs],
@@ -2110,7 +2217,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: validated.width,
       height: validated.height,
-      deviceScaleFactor: 1,
+      deviceScaleFactor: tierCfg.deviceScaleFactor,
       mobile: false,
     });
     if (cli.transparent) {
@@ -2172,7 +2279,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       );
     }
 
-    const frameIntervalMs = 1000 / validated.fps;
+    const frameIntervalMs = 1000 / tierCfg.fps;
     const baseTicksMs = Date.now();
 
     // Mode 1: `--preview-frames` — capture exact timestamps directly to disk (ZERO FFmpeg spawn!)
@@ -2184,7 +2291,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           : outExt === ".jpg" || outExt === ".jpeg"
             ? "jpeg"
             : cli.frameFormat;
-      const previewSpec = buildBeginFrameScreenshotSpec(previewFormat, cli.jpegQuality);
+      const previewSpec = buildBeginFrameScreenshotSpec(previewFormat, tierCfg.jpegQuality);
       const effectiveExt = outExt || (previewFormat === "png" ? ".png" : ".jpg");
       const outDir = path.dirname(path.resolve(cli.outputPath));
       const outStem = path.basename(cli.outputPath, outExt);
@@ -2205,6 +2312,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           screenshotSpec: previewSpec,
           width: validated.width,
           height: validated.height,
+          scale: tierCfg.deviceScaleFactor,
           label: `preview ${ms}ms`,
         });
         const destPath =
@@ -2316,6 +2424,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           screenshotSpec,
           width: validated.width,
           height: validated.height,
+          scale: tierCfg.deviceScaleFactor,
           label: `contact sheet tile ${idx}`,
         });
         await frameWriter.enqueue(frameBuffer);
@@ -2366,12 +2475,12 @@ export async function runCli(argv = process.argv.slice(2)) {
     // Prevent unhandled rejection if the frame loop aborts before awaiting ffmpegExitPromise.
     ffmpegExitPromise.catch(() => {});
 
-    const screenshotSpec = buildBeginFrameScreenshotSpec(cli.frameFormat, cli.jpegQuality);
+    const screenshotSpec = buildBeginFrameScreenshotSpec(cli.frameFormat, tierCfg.jpegQuality);
     frameWriter = createOverlappedFrameWriter((frameBuffer) =>
       writeFrameToFfmpeg(ffmpegProc.stdin, frameBuffer, ffmpegStdinState),
     );
 
-    for (let frameIdx = 0; frameIdx < validated.frameCount; frameIdx += 1) {
+    for (let frameIdx = 0; frameIdx < tierCfg.frameCount; frameIdx += 1) {
       const timeMs = Number((frameIdx * frameIntervalMs).toFixed(3));
       await runStageExpression(
         cdp,
@@ -2385,6 +2494,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         screenshotSpec,
         width: validated.width,
         height: validated.height,
+        scale: tierCfg.deviceScaleFactor,
         label: `frame ${frameIdx}`,
       });
       await frameWriter.enqueue(frameBuffer);
@@ -2399,10 +2509,13 @@ export async function runCli(argv = process.argv.slice(2)) {
       diskless: true,
       mode: "video",
       output_path: cli.outputPath,
-      frame_count: validated.frameCount,
-      fps: validated.fps,
+      width: tierCfg.outputWidth,
+      height: tierCfg.outputHeight,
+      frame_count: tierCfg.frameCount,
+      fps: tierCfg.fps,
       frame_format: cli.frameFormat,
-      preset: cli.preset,
+      preset: tierCfg.preset,
+      ...(tierCfg.tierId ? { render_tier: tierCfg.tierId } : {}),
     };
     process.stdout.write(`${JSON.stringify(result)}\n`);
     return result;

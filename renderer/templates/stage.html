@@ -80,6 +80,7 @@
         "lalezar",
         "jetbrains mono",
         "ibm plex mono",
+        "ibm plex sans arabic",
         "handjet",
         "montserrat",
         "inter",
@@ -90,6 +91,13 @@
         "sahel",
         "estedad",
         "samim",
+        "gulzar",
+        "amiri",
+        "marhey",
+        "baloo bhaijaan 2",
+        "rubik",
+        "mikhak",
+        "changa",
         "tahoma",
         "system-ui",
         "sans-serif",
@@ -472,6 +480,10 @@
           transparentHud: isTransparentHud,
           continuity: resolved.continuity || { continuedFromPrev: false },
           camera: inCamera,
+          audioLocalTimeMs: resolved.audioLocalTimeMs ?? resolved.localTimeMs,
+          audioDurationMs: resolved.audioDurationMs ?? resolved.durationMs,
+          activeAudioSpeakerId: resolved.activeAudioSpeakerId ?? null,
+          isJlCutOverlap: Boolean(resolved.isJlCutOverlap),
         };
 
         if (resolved.inTransition && resolved.previousBeat) {
@@ -490,15 +502,23 @@
             fps,
             seed: stageState.seed,
           });
+          // Smoothly blend camera atmosphere (vignette/spotlight) across transition instead of snapping
+          const tp = Number(tr.progress ?? 1);
+          const lerpCam = (a, b) => Number(a ?? 0) + (Number(b ?? 0) - Number(a ?? 0)) * tp;
+          applyCameraAtmosphere({
+            vignette: lerpCam(outCamera.vignette, inCamera.vignette),
+            spotlight: lerpCam(outCamera.spotlight, inCamera.spotlight),
+            spotlightX: lerpCam(outCamera.spotlightX ?? 0.5, inCamera.spotlightX ?? 0.5),
+            spotlightY: lerpCam(outCamera.spotlightY ?? 0.45, inCamera.spotlightY ?? 0.45),
+            spotlightRadius: lerpCam(outCamera.spotlightRadius ?? 0.36, inCamera.spotlightRadius ?? 0.36),
+          });
 
           outSlot.hidden = false;
           outSlot.style.display = "";
           outSlot.style.opacity = String(tr.outgoingAlpha);
-          outSlot.style.transform = combineTransforms(tr.outgoingTransform, outCamera.cssTransform);
           outSlot.style.clipPath = tr.outgoingClipPath;
 
           inSlot.style.opacity = String(tr.incomingAlpha);
-          inSlot.style.transform = combineTransforms(tr.incomingTransform, inCamera.cssTransform);
           inSlot.style.clipPath = tr.incomingClipPath;
 
           const outRenderer = getSceneRenderer(
@@ -510,8 +530,10 @@
             stageState.defaultSceneType,
           );
 
+          let outRes = null;
+          let inRes = null;
           if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.previousBeat.scene_type)) {
-            outRenderer(outCtx, outDom, {
+            outRes = outRenderer(outCtx, outDom, {
               ...baseState,
               beat: resolved.previousBeat,
               camera: outCamera,
@@ -522,7 +544,7 @@
             });
           }
           if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.beat.scene_type)) {
-            inRenderer(ctx, sceneRoot, {
+            inRes = inRenderer(ctx, sceneRoot, {
               ...baseState,
               beat: resolved.beat,
               localTimeMs: resolved.localTimeMs,
@@ -530,6 +552,14 @@
               progress: resolved.progress,
             });
           }
+          outSlot.style.transform = combineTransforms(
+            tr.outgoingTransform,
+            outRes?.internalCameraApplied ? "none" : outCamera.cssTransform,
+          );
+          inSlot.style.transform = combineTransforms(
+            tr.incomingTransform,
+            inRes?.internalCameraApplied ? "none" : inCamera.cssTransform,
+          );
 
           return { ...resolved, camera: inCamera };
         }
@@ -541,12 +571,12 @@
         outSlot.style.clipPath = "none";
 
         inSlot.style.opacity = "1";
-        inSlot.style.transform = inCamera.cssTransform;
         inSlot.style.clipPath = "none";
 
+        let activeRes = null;
         if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.beat.scene_type)) {
           const renderer = getSceneRenderer(resolved.beat.scene_type, stageState.defaultSceneType);
-          renderer(ctx, sceneRoot, {
+          activeRes = renderer(ctx, sceneRoot, {
             ...baseState,
             beat: resolved.beat,
             localTimeMs: resolved.localTimeMs,
@@ -554,6 +584,7 @@
             progress: resolved.progress,
           });
         }
+        inSlot.style.transform = activeRes?.internalCameraApplied ? "none" : inCamera.cssTransform;
 
         return { ...resolved, camera: inCamera };
       }
@@ -690,16 +721,45 @@
             plateResult = { preloaded: 0, failed: 1, rejectedOversized: 0, urls: [] };
           }
         }
-        if (document.fonts && document.fonts.ready) {
+        if (document.fonts) {
           try {
-            await document.fonts.ready;
+            const rootStyle = getComputedStyle(document.documentElement);
+            const activeStacks = [
+              rootStyle.getPropertyValue("--sc-font-caption"),
+              rootStyle.getPropertyValue("--sc-font-headline"),
+              rootStyle.getPropertyValue("--sc-font-mono"),
+            ];
+            const probeLoads = [];
+            const seenFamilies = new Set();
+            for (const stack of activeStacks) {
+              for (const rawPart of String(stack || "").split(",")) {
+                const fam = rawPart.trim().replace(/^['"]|['"]$/g, "");
+                const key = fam.toLowerCase();
+                if (!fam || seenFamilies.has(key) || !ALLOWED_FONT_FAMILIES.has(key)) {
+                  continue;
+                }
+                if (["sans-serif", "serif", "monospace", "system-ui", "ui-monospace"].includes(key)) {
+                  continue;
+                }
+                seenFamilies.add(key);
+                if (typeof document.fonts.load === "function") {
+                  probeLoads.push(document.fonts.load(`800 48px "${fam}"`, "پرشین‌کرفت 123").catch(() => []));
+                  probeLoads.push(document.fonts.load(`700 48px "${fam}"`, "پرشین‌کرفت 123").catch(() => []));
+                  probeLoads.push(document.fonts.load(`400 48px "${fam}"`, "پرشین‌کرفت 123").catch(() => []));
+                }
+              }
+            }
+            if (probeLoads.length > 0) {
+              await Promise.all(probeLoads);
+            }
+            if (document.fonts.ready) {
+              await document.fonts.ready;
+            }
           } catch {
             // Best-effort font readiness wait
           }
         }
-        if (plateResult.preloaded > 0) {
-          window.__PERSIANCRAFT_SEEK__(0);
-        }
+        window.__PERSIANCRAFT_SEEK__(0);
         return {
           ok: true,
           platesPreloaded: plateResult.preloaded,
@@ -762,7 +822,11 @@
           stageState.graph,
           safeTimeMs,
           stageState.timeline,
-          { suppressSystemCaptions, suppressCaptionText },
+          {
+            suppressSystemCaptions,
+            suppressCaptionText,
+            captionStyle: stageState.theme?.captions?.style || null,
+          },
         );
         return {
           ok: true,

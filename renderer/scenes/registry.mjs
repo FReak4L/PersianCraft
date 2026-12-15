@@ -37,9 +37,22 @@ export const SUPPORTED_TRANSITIONS = Object.freeze([
   "camera_flow",
   "whip_pan_rtl",
   "whip_pan_ltr",
+  "whip_pan_up",
+  "whip_pan_down",
   "match_morph",
   "ink_wipe",
   "iris_reveal",
+  "blueprint_wipe",
+  "paper_snap",
+  "warm_dissolve",
+  "smash_cut",
+  "freeze_scratch",
+  "gutter_zoom",
+  "occluder_wipe",
+  "light_leak_flash",
+  "paper_rip_wipe",
+  "venetian_wipe",
+  "zoom_punch_beat",
 ]);
 
 export const SCENE_REGISTRY = Object.freeze({
@@ -499,6 +512,16 @@ function normalizeBeats(beats, totalDurationMs, defaultSceneContext = null) {
       scene_type: sceneTypeRaw || fallbackSceneType,
       start_ms: startMs,
       end_ms: endMs,
+      audio_start_ms: startMs,
+      audio_end_ms: endMs,
+      visual_start_ms: startMs,
+      visual_end_ms: endMs,
+      speaker_id:
+        typeof obj.speaker_id === "string" && obj.speaker_id.trim()
+          ? obj.speaker_id.trim()
+          : typeof props.speaker_id === "string" && props.speaker_id.trim()
+            ? props.speaker_id.trim()
+            : null,
       transition_in: transitionIn,
       transition_ms: transitionMs,
       camera_preset: rawCameraPreset,
@@ -510,8 +533,8 @@ function normalizeBeats(beats, totalDurationMs, defaultSceneContext = null) {
 
   normalized.sort((a, b) => a.start_ms - b.start_ms);
 
-  // Apply additive J-Cut (positive) / L-Cut (negative) visual boundary offsets deterministically
-  // while keeping beat[0].start_ms anchored and every beat >= 100ms long.
+  // Dual-Clock J/L-Cut: shift visual boundaries (`start_ms`/`visual_start_ms`) while preserving
+  // immutable `audio_start_ms` / `audio_end_ms` so narration, captions & speaker lip-sync never drift!
   for (let i = 1; i < normalized.length; i += 1) {
     const offset = normalized[i].visual_offset_ms || 0;
     if (offset === 0) {
@@ -527,10 +550,13 @@ function normalizeBeats(beats, totalDurationMs, defaultSceneContext = null) {
       const shifted = clamp(origStart + offset, minBoundary, maxBoundary);
       if (contiguous) {
         prev.end_ms = shifted;
+        prev.visual_end_ms = shifted;
       } else if (prev.end_ms > shifted) {
         prev.end_ms = shifted;
+        prev.visual_end_ms = shifted;
       }
       curr.start_ms = shifted;
+      curr.visual_start_ms = shifted;
     }
   }
 
@@ -634,9 +660,35 @@ export function resolveActiveBeat(
     }
   }
 
+  // Resolve audio-clock beat independently of J/L-cut visual boundary shifts
+  let audioIdx = list.length - 1;
+  for (let i = 0; i < list.length; i += 1) {
+    const b = list[i];
+    const aStart = b.audio_start_ms ?? b.start_ms;
+    const aEnd = b.audio_end_ms ?? b.end_ms;
+    if (t < aStart) {
+      audioIdx = Math.max(0, i - 1);
+      break;
+    }
+    if (t >= aStart && t < aEnd) {
+      audioIdx = i;
+      break;
+    }
+  }
+  const audioBeat = list[audioIdx] || beat;
+  const audioStartMs = audioBeat.audio_start_ms ?? audioBeat.start_ms;
+  const audioDurationMs = Math.max(1, (audioBeat.audio_end_ms ?? audioBeat.end_ms) - audioStartMs);
+  const audioLocalTimeMs = clamp(t - audioStartMs, 0, audioDurationMs);
+  const isJlCutOverlap = Boolean(audioBeat && audioBeat.id !== beat.id);
+
   return {
     beat,
     previousBeat,
+    audioBeat,
+    activeAudioSpeakerId: audioBeat?.speaker_id || null,
+    isJlCutOverlap,
+    audioLocalTimeMs,
+    audioDurationMs,
     index: activeIdx,
     localTimeMs,
     durationMs,
@@ -823,23 +875,52 @@ export function computeTransitionAlpha(
     };
   }
 
+  if (kind === "whip_pan_up" || kind === "whip_pan_down") {
+    const dir = kind === "whip_pan_up" ? 1 : -1;
+    const stretch = 1 + Math.sin(p * Math.PI) * 0.18;
+    const inY = dir * (1 - p) * 112;
+    const outY = -dir * p * 112;
+    return {
+      transition: kind,
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: Number(clamp(0.4 + p * 0.6, 0, 1).toFixed(6)),
+      outgoingAlpha: Number(clamp(1 - p * 0.8, 0, 1).toFixed(6)),
+      incomingTransform: `translate3d(0, ${inY.toFixed(3)}%, 0) scaleY(${stretch.toFixed(4)})`,
+      outgoingTransform: `translate3d(0, ${outY.toFixed(3)}%, 0) scaleY(${stretch.toFixed(4)})`,
+      incomingClipPath: "none",
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: Number(stretch.toFixed(5)),
+      outgoingScale: Number(stretch.toFixed(5)),
+      wipeRevealRatio: 1,
+      settled: false,
+    };
+  }
+
   if (kind === "match_morph") {
-    // Smooth momentum-preserving scale+dissolve match cut
-    const inScale = 0.94 + 0.06 * p;
-    const outScale = 1.0 + 0.06 * p;
-    const inY = (1 - p) * 3.5;
-    const outY = -p * 3.5;
+    // Geometric-mean scale & anchor morph cut (Manim-inspired momentum preservation)
+    const ax0 = clamp(Number(options?.anchorFromX ?? 0), -25, 25);
+    const ay0 = clamp(Number(options?.anchorFromY ?? 0), -25, 25);
+    const ax1 = clamp(Number(options?.anchorToX ?? 0), -25, 25);
+    const ay1 = clamp(Number(options?.anchorToY ?? 0), -25, 25);
+    const inScale = Math.pow(0.94, 1 - p);
+    const outScale = Math.pow(1.06, p);
+    const inX = (ax0 - ax1) * (1 - p);
+    const inY = (ay0 - ay1 + 3.5) * (1 - p);
+    const outX = (ax1 - ax0) * p;
+    const outY = (ay1 - ay0 - 3.5) * p;
     return {
       transition: "match_morph",
       progress: Number(p.toFixed(6)),
       incomingAlpha: Number(p.toFixed(6)),
       outgoingAlpha: Number((1 - p).toFixed(6)),
-      incomingTransform: `translate3d(0, ${inY.toFixed(3)}%, 0) scale(${inScale.toFixed(4)})`,
-      outgoingTransform: `translate3d(0, ${outY.toFixed(3)}%, 0) scale(${outScale.toFixed(4)})`,
+      incomingTransform: `translate3d(${inX.toFixed(3)}%, ${inY.toFixed(3)}%, 0) scale(${inScale.toFixed(4)})`,
+      outgoingTransform: `translate3d(${outX.toFixed(3)}%, ${outY.toFixed(3)}%, 0) scale(${outScale.toFixed(4)})`,
       incomingClipPath: "none",
       outgoingClipPath: "none",
-      incomingSlideXPct: 0,
-      outgoingSlideXPct: 0,
+      incomingSlideXPct: Number(inX.toFixed(4)),
+      outgoingSlideXPct: Number(outX.toFixed(4)),
       incomingScale: Number(inScale.toFixed(5)),
       outgoingScale: Number(outScale.toFixed(5)),
       wipeRevealRatio: Number(p.toFixed(6)),
@@ -847,13 +928,14 @@ export function computeTransitionAlpha(
     };
   }
 
-  if (kind === "ink_wipe") {
-    // Angled diagonal brush/ink reveal right-to-left
-    const edgeTop = (1 - p) * 120;
-    const edgeBot = clamp(edgeTop - 20, 0, 100);
+  if (kind === "ink_wipe" || kind === "blueprint_wipe") {
+    // Angled diagonal brush/blueprint reveal right-to-left
+    const slant = kind === "blueprint_wipe" ? 12 : 20;
+    const edgeTop = (1 - p) * (100 + slant);
+    const edgeBot = clamp(edgeTop - slant, 0, 100);
     const topClamped = clamp(edgeTop, 0, 100);
     return {
-      transition: "ink_wipe",
+      transition: kind,
       progress: Number(p.toFixed(6)),
       incomingAlpha: 1,
       outgoingAlpha: Number(clamp(1 - p * 0.2, 0, 1).toFixed(6)),
@@ -871,8 +953,10 @@ export function computeTransitionAlpha(
   }
 
   if (kind === "iris_reveal") {
-    // Circular iris opening from center
-    const radiusPct = p * 78;
+    // Focal circular iris opening (supports actor/prop lock via irisX/irisY, defaults to 50% 50%)
+    const cx = clamp(Number(options?.irisX ?? 50), 5, 95);
+    const cy = clamp(Number(options?.irisY ?? 50), 5, 95);
+    const radiusPct = p * 92;
     return {
       transition: "iris_reveal",
       progress: Number(p.toFixed(6)),
@@ -880,7 +964,186 @@ export function computeTransitionAlpha(
       outgoingAlpha: Number(clamp(1 - p * 0.35, 0, 1).toFixed(6)),
       incomingTransform: "none",
       outgoingTransform: "none",
-      incomingClipPath: `circle(${radiusPct.toFixed(2)}% at 50% 50%)`,
+      incomingClipPath: `circle(${radiusPct.toFixed(2)}% at ${cx.toFixed(2)}% ${cy.toFixed(2)}%)`,
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: 1,
+      outgoingScale: 1,
+      wipeRevealRatio: Number(p.toFixed(6)),
+      settled: false,
+    };
+  }
+
+  if (kind === "paper_snap") {
+    const inY = (1 - p) * 18;
+    const inRot = (1 - p) * -2.2;
+    const inScale = 0.96 + 0.04 * p;
+    return {
+      transition: "paper_snap",
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: Number(clamp(0.35 + p * 0.65, 0, 1).toFixed(6)),
+      outgoingAlpha: Number(clamp(1 - p * 0.85, 0, 1).toFixed(6)),
+      incomingTransform: `translate3d(0, ${inY.toFixed(3)}%, 0) scale(${inScale.toFixed(4)}) rotate(${inRot.toFixed(3)}deg)`,
+      outgoingTransform: `scale(${(1 - p * 0.04).toFixed(4)})`,
+      incomingClipPath: "none",
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: Number(inScale.toFixed(5)),
+      outgoingScale: Number((1 - p * 0.04).toFixed(5)),
+      wipeRevealRatio: Number(p.toFixed(6)),
+      settled: false,
+    };
+  }
+
+  if (kind === "warm_dissolve" || kind === "light_leak_flash") {
+    const flashBoost = kind === "light_leak_flash" ? Math.sin(p * Math.PI) * 0.06 : 0;
+    const inScale = 1.0 + flashBoost;
+    return {
+      transition: kind,
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: Number(clamp(p * (kind === "light_leak_flash" ? 1.15 : 1.0), 0, 1).toFixed(6)),
+      outgoingAlpha: Number(clamp(1 - p * 0.9, 0, 1).toFixed(6)),
+      incomingTransform: flashBoost > 1e-4 ? `scale(${inScale.toFixed(4)})` : "none",
+      outgoingTransform: "none",
+      incomingClipPath: "none",
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: Number(inScale.toFixed(5)),
+      outgoingScale: 1,
+      wipeRevealRatio: Number(p.toFixed(6)),
+      settled: false,
+    };
+  }
+
+  if (kind === "smash_cut" || kind === "zoom_punch_beat") {
+    const impact = Math.sin(clamp(p * 1.4, 0, 1) * Math.PI);
+    const inScale = kind === "zoom_punch_beat" ? 1.18 - 0.18 * p : 1.0 + impact * 0.08;
+    const shakeX = kind === "smash_cut" ? Math.sin(p * 18) * (1 - p) * 1.4 : 0;
+    return {
+      transition: kind,
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: 1,
+      outgoingAlpha: p < 0.12 ? 1 : 0,
+      incomingTransform: `translate3d(${shakeX.toFixed(3)}%, 0, 0) scale(${inScale.toFixed(4)})`,
+      outgoingTransform: "none",
+      incomingClipPath: "none",
+      outgoingClipPath: "none",
+      incomingSlideXPct: Number(shakeX.toFixed(4)),
+      outgoingSlideXPct: 0,
+      incomingScale: Number(inScale.toFixed(5)),
+      outgoingScale: 1,
+      wipeRevealRatio: 1,
+      settled: false,
+    };
+  }
+
+  if (kind === "freeze_scratch") {
+    const tilt = (1 - p) * -4.2;
+    const inScale = 1.14 - 0.14 * p;
+    return {
+      transition: "freeze_scratch",
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: Number(clamp(0.45 + p * 0.55, 0, 1).toFixed(6)),
+      outgoingAlpha: Number(clamp(1 - p * 0.75, 0, 1).toFixed(6)),
+      incomingTransform: `scale(${inScale.toFixed(4)}) rotate(${tilt.toFixed(3)}deg)`,
+      outgoingTransform: `scale(${(1 + p * 0.08).toFixed(4)}) rotate(${(p * 3.0).toFixed(3)}deg)`,
+      incomingClipPath: "none",
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: Number(inScale.toFixed(5)),
+      outgoingScale: Number((1 + p * 0.08).toFixed(5)),
+      wipeRevealRatio: Number(p.toFixed(6)),
+      settled: false,
+    };
+  }
+
+  if (kind === "gutter_zoom") {
+    const inset = (1 - p) * 32;
+    const inScale = 0.78 + 0.22 * p;
+    const outScale = 1.0 + p * 0.24;
+    return {
+      transition: "gutter_zoom",
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: Number(clamp(0.3 + p * 0.7, 0, 1).toFixed(6)),
+      outgoingAlpha: Number(clamp(1 - p * 0.85, 0, 1).toFixed(6)),
+      incomingTransform: `scale(${inScale.toFixed(4)})`,
+      outgoingTransform: `scale(${outScale.toFixed(4)})`,
+      incomingClipPath: `inset(${inset.toFixed(2)}% ${inset.toFixed(2)}% round ${((1 - p) * 28).toFixed(1)}px)`,
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: Number(inScale.toFixed(5)),
+      outgoingScale: Number(outScale.toFixed(5)),
+      wipeRevealRatio: Number(p.toFixed(6)),
+      settled: false,
+    };
+  }
+
+  if (kind === "occluder_wipe") {
+    // Invisible foreground occluder sweep right-to-left
+    const leftEdge = (1 - p) * 100;
+    return {
+      transition: "occluder_wipe",
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: 1,
+      outgoingAlpha: 1,
+      incomingTransform: "none",
+      outgoingTransform: "none",
+      incomingClipPath: `inset(0 0 0 ${leftEdge.toFixed(3)}%)`,
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: 1,
+      outgoingScale: 1,
+      wipeRevealRatio: Number(p.toFixed(6)),
+      settled: false,
+    };
+  }
+
+  if (kind === "paper_rip_wipe") {
+    // 16-vertex deterministic jagged torn-paper polygon reveal right-to-left
+    const baseEdge = (1 - p) * 108;
+    const pts = [];
+    for (let k = 0; k <= 12; k += 1) {
+      const yPct = (k / 12) * 100;
+      const jag = ((k % 2 === 0 ? 1 : -1) * 3.8 + Math.sin(k * 2.1) * 2.2) * (1 - p * 0.35);
+      const xPct = clamp(baseEdge + jag, 0, 100);
+      pts.push(`${xPct.toFixed(2)}% ${yPct.toFixed(2)}%`);
+    }
+    pts.push("100% 100%", "100% 0%");
+    return {
+      transition: "paper_rip_wipe",
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: 1,
+      outgoingAlpha: Number(clamp(1 - p * 0.15, 0, 1).toFixed(6)),
+      incomingTransform: "none",
+      outgoingTransform: "none",
+      incomingClipPath: `polygon(${pts.join(", ")})`,
+      outgoingClipPath: "none",
+      incomingSlideXPct: 0,
+      outgoingSlideXPct: 0,
+      incomingScale: 1,
+      outgoingScale: 1,
+      wipeRevealRatio: Number(p.toFixed(6)),
+      settled: false,
+    };
+  }
+
+  if (kind === "venetian_wipe") {
+    // Horizontal slat-inspired crisp progressive wipe (0 CPU blur)
+    const insetV = (1 - p) * 50;
+    return {
+      transition: "venetian_wipe",
+      progress: Number(p.toFixed(6)),
+      incomingAlpha: Number(clamp(0.4 + p * 0.6, 0, 1).toFixed(6)),
+      outgoingAlpha: Number(clamp(1 - p * 0.5, 0, 1).toFixed(6)),
+      incomingTransform: "none",
+      outgoingTransform: "none",
+      incomingClipPath: `inset(${insetV.toFixed(2)}% 0 ${insetV.toFixed(2)}% 0)`,
       outgoingClipPath: "none",
       incomingSlideXPct: 0,
       outgoingSlideXPct: 0,

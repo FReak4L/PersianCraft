@@ -76,6 +76,38 @@ _MIN_JPEG_QUALITY = 60
 _MAX_JPEG_QUALITY = 100
 _DEFAULT_RENDER_TIMEOUT_SECONDS = 300.0
 _MAX_RENDER_TIMEOUT_SECONDS = 3600.0
+RENDER_TIERS: dict[str, dict[str, Any]] = {
+    "draft_360p12": {
+        "scale_factor": 1.0 / 3.0,
+        "fps": 12,
+        "jpeg_quality": 78,
+        "preset": "ultrafast",
+    },
+    "preview_540p24": {
+        "scale_factor": 0.5,
+        "fps": 24,
+        "jpeg_quality": 86,
+        "preset": "veryfast",
+    },
+    "studio_1080p30": {
+        "scale_factor": 1.0,
+        "fps": 30,
+        "jpeg_quality": 92,
+        "preset": "faster",
+    },
+}
+
+
+def validate_render_tier(render_tier: str | None) -> str | None:
+    """Validate optional 3-tier progressive render tier name."""
+    if render_tier is None:
+        return None
+    key = str(render_tier).strip().lower()
+    if key not in RENDER_TIERS:
+        raise ValueError(
+            f"Invalid render_tier {render_tier!r}; allowed: {sorted(RENDER_TIERS)}"
+        )
+    return key
 _DEFAULT_PREVIEW_TIMEOUT_SECONDS = 120.0
 _GRACEFUL_TERMINATE_WAIT_SECONDS = 3.0
 _FFMPEG_GRACEFUL_TERMINATE_SECONDS = 0.8
@@ -2942,12 +2974,14 @@ class Chrome158CdpFfmpegBackend:
         preset: str | None = None,
         port: int = 0,
         dry_run: bool = False,
+        render_tier: str | None = None,
     ) -> list[str]:
         """Build validated CLI arguments for invoking renderer/engine/cdp_pipe.mjs."""
         effective_profile = profile or self._settings.runtime_profile
         prof = self._load_profile(effective_profile)
         validated_format = _validate_frame_format(frame_format)
         validated_quality = _validate_jpeg_quality(jpeg_quality)
+        validated_tier = validate_render_tier(render_tier)
         effective_preset = _resolve_x264_preset(effective_profile, prof, preset)
 
         cli_args: list[str] = [
@@ -2964,6 +2998,8 @@ class Chrome158CdpFfmpegBackend:
             "--preset",
             effective_preset,
         ]
+        if validated_tier is not None:
+            cli_args.extend(["--render-tier", validated_tier])
         if port > 0:
             cli_args.extend(["--port", str(port)])
         if audio_path is not None:
@@ -2992,8 +3028,10 @@ class Chrome158CdpFfmpegBackend:
         port: int = 0,
         chrome_bin: str | None = None,
         timeout_seconds: float | None = None,
+        render_tier: str | None = None,
     ) -> dict[str, Any]:
         """Atomically persist bundle JSON and execute live CDP -> FFmpeg MP4 render."""
+        validated_tier = validate_render_tier(render_tier)
         effective_timeout = _compute_render_timeout(bundle_payload, timeout_seconds)
         node_bin = shutil.which("node")
         if not node_bin:
@@ -3028,6 +3066,7 @@ class Chrome158CdpFfmpegBackend:
                 jpeg_quality=jpeg_quality,
                 preset=preset,
                 port=port,
+                render_tier=validated_tier,
                 dry_run=False,
             )
             cmd = [node_bin, str(cdp_pipe_path), *cli_args]

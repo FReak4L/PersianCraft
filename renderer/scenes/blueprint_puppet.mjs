@@ -10,6 +10,10 @@ import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } fr
 import { evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
 import { renderSpeechBalloonsDom, renderStudioActor } from "../engine/char_anatomy.mjs";
 import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
+import { DEPTH_PLANES } from "../engine/proj3d.mjs";
+import { applyInternalCanvasCamera } from "../engine/stage_camera.mjs";
+import { evaluateStageChoreography } from "../engine/choreography_timeline.mjs";
+import { createEntityRig } from "../engine/entity_registry.mjs";
 import {
   VALID_VISEMES,
   drawParametricMouth,
@@ -359,6 +363,24 @@ export function renderScene(ctx, sceneHostEl, state) {
       envType === "blueprint_schematic" ||
       (envType === "office_desk" && envCfg.time_of_day !== "day");
 
+    const choreo = evaluateStageChoreography(localTimeMs, {
+      mode: safeString(beatProps.choreography_mode, "instant"),
+      durationMs,
+      continuedFromPrev: Boolean(state?.continuity?.continuedFromPrev),
+      isHook: Boolean(state?.beat?.is_hook),
+    });
+    const useInternalCamera = Boolean(
+      beatProps.use_internal_camera === true ||
+        Math.abs(Number(state?.camera?.dollyStrength || 0)) > 1e-4,
+    );
+
+    ctx.save();
+    if (useInternalCamera && state?.camera) {
+      applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.BACKGROUND, width, height);
+    }
+    if (choreo.bgAlpha < 0.999) {
+      ctx.globalAlpha = choreo.bgAlpha;
+    }
     const bgPlateInfo = renderEnvironmentBackground(ctx, {
       envType,
       envCfg,
@@ -367,11 +389,12 @@ export function renderScene(ctx, sceneHostEl, state) {
       height,
       floorY,
       scale,
-      camera: state?.camera || null,
+      camera: useInternalCamera ? { x: 0, y: 0, zoom: 1 } : state?.camera || null,
       localTimeMs,
       durationMs,
       accentColor: palette.accent,
     });
+    ctx.restore();
 
     const rawActors =
       Array.isArray(beatProps.actors) && beatProps.actors.length > 0
@@ -399,17 +422,25 @@ export function renderScene(ctx, sceneHostEl, state) {
         beatProps,
         bundlePuppet,
       });
+      // Dual-Clock J/L-Cut speaker lock: never leak incoming/outgoing speaker audio onto a listening actor
+      const mutedByJlCut = Boolean(
+        state?.isJlCutOverlap &&
+          state?.activeAudioSpeakerId &&
+          aSpeaker !== state.activeAudioSpeakerId,
+      );
+      const effectiveCues = mutedByJlCut ? [] : aTrack.cues;
       const aExplicitV = safeString(aCfg.viseme).toUpperCase();
-      const aMouth = evaluateMouthAtTime(aTrack.cues, aTrack.clockMs, {
+      const aMouth = evaluateMouthAtTime(effectiveCues, aTrack.clockMs, {
         toneTag: aTone,
-        explicitViseme: aExplicitV && VALID_VISEMES.has(aExplicitV) ? aExplicitV : null,
+        explicitViseme:
+          !mutedByJlCut && aExplicitV && VALID_VISEMES.has(aExplicitV) ? aExplicitV : null,
       });
       const aPhrases =
         allPhrases && Object.hasOwn(allPhrases, aSpeaker) ? allPhrases[aSpeaker] : null;
       const aActing = evaluateFacialActingAtTime({
         timeMs: aTrack.clockMs,
         bundleTimeMs: bundleClockMs,
-        cues: aTrack.cues,
+        cues: effectiveCues,
         phrases: aPhrases,
         allPhrases,
         speakerId: aSpeaker,
@@ -455,20 +486,63 @@ export function renderScene(ctx, sceneHostEl, state) {
     const drawOrderIds = [];
     const reportsByOrigIndex = Array.from({ length: evaluatedActors.length });
 
+    ctx.save();
+    if (useInternalCamera && state?.camera) {
+      applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.MIDGROUND, width, height);
+    }
+    if (choreo.actorAlpha < 0.999) {
+      ctx.globalAlpha = choreo.actorAlpha;
+    }
     for (const item of drawQueue) {
-      const metrics = renderStudioActor(ctx, {
-        actorCfg: item.aCfg,
-        evalPose: item.evalPose,
-        width,
-        height,
-        floorY,
-        scale,
-        mouthPose: item.aMouth,
-        acting: item.aActing,
-        bundleClockMs,
-        seed: seed + item.origIndex * 17,
-        isDarkBg,
-      });
+      const entityType = safeString(item.aCfg.entity_type, "stickman_2d").toLowerCase();
+      let metrics;
+      ctx.save();
+      if (choreo.mode !== "instant" && !choreo.skippedForContinuity && choreo.actorOffsetY !== 0) {
+        const ax = width * item.evalPose.xNorm;
+        ctx.translate(ax, floorY + choreo.actorOffsetY);
+        ctx.scale(choreo.actorScaleX, choreo.actorScaleY);
+        ctx.translate(-ax, -floorY);
+      }
+      if (entityType !== "stickman_2d") {
+        const rig = createEntityRig(item.aCfg);
+        rig.evaluateKeyframes(localTimeMs, {
+          width,
+          height,
+          floorY,
+          durationMs,
+          bundleClockMs,
+          fps,
+          seed: seed + item.origIndex * 17,
+        });
+        rig.renderAuraBack(ctx);
+        metrics = rig.renderCore(ctx, {
+          width,
+          height,
+          floorY,
+          scale,
+          mouthPose: item.aMouth,
+          acting: item.aActing,
+          bundleClockMs,
+          seed: seed + item.origIndex * 17,
+          isDarkBg,
+        });
+        rig.renderAuraFront(ctx);
+      } else {
+        metrics = renderStudioActor(ctx, {
+          actorCfg: item.aCfg,
+          evalPose: item.evalPose,
+          width,
+          height,
+          floorY,
+          scale,
+          mouthPose: item.aMouth,
+          acting: item.aActing,
+          bundleClockMs,
+          seed: seed + item.origIndex * 17,
+          isDarkBg,
+        });
+      }
+      ctx.restore();
       drawOrderIds.push(item.aId);
       actorAnchors[item.aId] = metrics;
       if (item.origIndex === 0) {
@@ -476,6 +550,7 @@ export function renderScene(ctx, sceneHostEl, state) {
       }
       reportsByOrigIndex[item.origIndex] = {
         id: item.aId,
+        entityType,
         speakerId: item.aSpeaker,
         pose: item.evalPose.poseName,
         emotion: item.evalPose.emotion,
@@ -485,13 +560,18 @@ export function renderScene(ctx, sceneHostEl, state) {
         headRadius: Number(metrics.headRadius.toFixed(2)),
       };
     }
+    ctx.restore();
     const actorReports = reportsByOrigIndex;
 
+    ctx.save();
+    if (useInternalCamera && state?.camera) {
+      applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.FOREGROUND, width, height);
+    }
     const fgPlateInfo = renderEnvironmentForeground(ctx, {
       envType,
       envCfg,
       bundleAssets: state?.bundleAssets ?? state?.bundle?.assets ?? null,
-      camera: state?.camera || null,
+      camera: useInternalCamera ? { x: 0, y: 0, zoom: 1 } : state?.camera || null,
       width,
       height,
       floorY,
@@ -499,12 +579,17 @@ export function renderScene(ctx, sceneHostEl, state) {
       localTimeMs,
       durationMs,
     });
+    ctx.restore();
 
-    renderSpeechBalloonsDom(sceneHostEl, beatProps.speech_balloons, actorAnchors, width, height);
+    if (choreo.textAlpha > 0.05) {
+      renderSpeechBalloonsDom(sceneHostEl, beatProps.speech_balloons, actorAnchors, width, height);
+    }
 
     return {
       sceneType: "blueprint_puppet",
       rigMode: "stickman",
+      internalCameraApplied: useInternalCamera,
+      choreographyStage: choreo.stageIndex,
       environment: envType,
       bgPlateUrl: bgPlateInfo.bgPlateUrl,
       fgPlateUrl: fgPlateInfo.fgPlateUrl,
