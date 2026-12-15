@@ -9,9 +9,12 @@
 import { LIMITS, finiteClamp } from "./safe_props.mjs";
 
 export const DEPTH_PLANES = Object.freeze({
+  SKY: -400,
   BACKGROUND: -180,
+  MID_BG: -70,
   MIDGROUND: 0,
   FOREGROUND: 80,
+  FOREGROUND_OTS: 135,
 });
 
 /**
@@ -33,7 +36,7 @@ export function computeParallaxOffset(camera, depthZ = 0, focalLength = 900) {
 
   const denom = Math.max(120, fl - z);
   const perspectiveScale = fl / denom;
-  const parallaxFactor = finiteClamp(perspectiveScale, 0.35, 2.2, 1);
+  const parallaxFactor = finiteClamp(perspectiveScale, 0.08, 2.2, 1);
   const scale = finiteClamp(1 + (camZoom - 1) * parallaxFactor, 0.3, 4.5, 1);
 
   return {
@@ -41,6 +44,33 @@ export function computeParallaxOffset(camera, depthZ = 0, focalLength = 900) {
     offsetY: Number((camY * parallaxFactor).toFixed(3)),
     scale: Number(scale.toFixed(5)),
     parallaxFactor: Number(parallaxFactor.toFixed(5)),
+  };
+}
+
+/**
+ * Compute plane-relative parallax counter-shift inside a CSS-camera-transformed `.sc-scene-slot`.
+ *
+ * Because `stage.html` already applies `1.0 * cam.x` and `1.0 * cam.y` on `.sc-scene-slot`,
+ * a plane inside that slot needs a relative Canvas2D delta of `(parallaxFactor - 1.0) * cam`
+ * so background planes (`depthZ < 0`) counter-shift cleanly to net `< 1.0x` motion (instead of
+ * double-shifting to `1.833x`) while foreground planes (`depthZ > 0`) accelerate past `1.0x`.
+ *
+ * @param {{ x?: number, y?: number, zoom?: number }} camera
+ * @param {number} [depthZ=0]
+ * @param {number} [focalLength=900]
+ * @returns {{ offsetX: number, offsetY: number, scale: number, parallaxFactor: number, relativeFactor: number }}
+ */
+export function computeRelativeParallaxShift(camera, depthZ = 0, focalLength = 900) {
+  const camX = finiteClamp(camera?.x ?? 0, -4000, 4000, 0);
+  const camY = finiteClamp(camera?.y ?? 0, -4000, 4000, 0);
+  const base = computeParallaxOffset(camera, depthZ, focalLength);
+  const relativeFactor = base.parallaxFactor - 1;
+  return {
+    offsetX: Number((camX * relativeFactor).toFixed(3)),
+    offsetY: Number((camY * relativeFactor).toFixed(3)),
+    scale: base.scale,
+    parallaxFactor: base.parallaxFactor,
+    relativeFactor: Number(relativeFactor.toFixed(5)),
   };
 }
 

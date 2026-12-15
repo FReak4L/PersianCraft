@@ -91,9 +91,9 @@ export const CAMERA_PRESET_KEYFRAMES = Object.freeze({
     { at: 1, x: -0.05, y: 0.015, zoom: 1.12, rotate_deg: 0, ease: "cinema_glide" },
   ]),
   puppet_closeup: Object.freeze([
-    { at: 0, x: 0, y: 0.01, zoom: 1.04, rotate_deg: 0, ease: "smooth" },
-    { at: 0.35, x: 0, y: 0.075, zoom: 1.26, rotate_deg: 0, ease: "smooth" },
-    { at: 1, x: 0, y: 0.085, zoom: 1.3, rotate_deg: 0, ease: "cinema_glide" },
+    { at: 0, x: 0, y: 0.005, zoom: 1.04, rotate_deg: 0, ease: "smooth" },
+    { at: 0.35, x: 0, y: 0.035, zoom: 1.26, rotate_deg: 0, ease: "smooth" },
+    { at: 1, x: 0, y: 0.045, zoom: 1.3, rotate_deg: 0, ease: "cinema_glide" },
   ]),
   two_shot: Object.freeze([
     { at: 0, x: 0, y: 0, zoom: 0.98, rotate_deg: 0, ease: "smooth" },
@@ -219,14 +219,35 @@ export function evaluateStageCamera(params) {
         Number(prevEnd.vignette) + (Number(cur.vignette) - Number(prevEnd.vignette)) * b;
       cur.spotlight =
         Number(prevEnd.spotlight) + (Number(cur.spotlight) - Number(prevEnd.spotlight)) * b;
+      cur.spotlight_x =
+        Number(prevEnd.spotlight_x) + (Number(cur.spotlight_x) - Number(prevEnd.spotlight_x)) * b;
+      cur.spotlight_y =
+        Number(prevEnd.spotlight_y) + (Number(cur.spotlight_y) - Number(prevEnd.spotlight_y)) * b;
+      cur.spotlight_radius =
+        Number(prevEnd.spotlight_radius) +
+        (Number(cur.spotlight_radius) - Number(prevEnd.spotlight_radius)) * b;
+      cur.shake = Number(prevEnd.shake) + (Number(cur.shake) - Number(prevEnd.shake)) * b;
     }
   }
 
   const shake = deterministicShake(localTimeMs, Number(cur.shake), seed);
   const txPx = Number(cur.x) * width + shake.dx;
   const tyPx = Number(cur.y) * height + shake.dy;
-  const zoom = Number(cur.zoom);
+  let zoom = Number(cur.zoom);
   const rotateDeg = Number(cur.rotate_deg);
+
+  // Dutch-angle zero-corner overscan floor: guarantees rotated frames NEVER expose blank corners
+  if (Math.abs(rotateDeg) > 0.05) {
+    const rad = (Math.abs(rotateDeg) * Math.PI) / 180;
+    const aspectMax = Math.max(height / width, width / height);
+    const minOverscanZoom = Math.min(
+      CAMERA_BOUNDS.zoom[1],
+      Math.cos(rad) + aspectMax * Math.sin(rad),
+    );
+    if (zoom < minOverscanZoom) {
+      zoom = minOverscanZoom;
+    }
+  }
 
   const isIdentity =
     Math.abs(txPx) < 0.05 &&

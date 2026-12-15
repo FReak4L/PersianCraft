@@ -322,7 +322,11 @@ export function renderScene(ctx, sceneHostEl, state) {
       bgImg.style.height = "100%";
       bgImg.style.objectFit = "cover";
       bgImg.style.display = "block";
-      bgImg.style.filter = "blur(6px) brightness(0.78)";
+      // Avoid expensive full-resolution CPU CSS blur() by default (use fast opacity + scrim)
+      bgImg.style.opacity = "0.78";
+      if (props.allow_cpu_blur === true) {
+        bgImg.style.filter = "blur(6px) brightness(0.78)";
+      }
       bgImg.style.transformOrigin = "center center";
       bgImg.style.transform = `translate3d(${bgShiftXPct.toFixed(3)}%, 0, 0) scale(${bgScale.toFixed(4)})`;
       bgLayer.appendChild(bgImg);
@@ -499,6 +503,8 @@ export function renderScene(ctx, sceneHostEl, state) {
       cutoutImg.className = "sc-depth-cutout-img";
       cutoutImg.setAttribute("src", safeCutoutUrl);
       cutoutImg.setAttribute("alt", headline || "speaker cutout");
+      cutoutImg.style.position = "relative";
+      cutoutImg.style.zIndex = "1";
       cutoutImg.style.display = "block";
       cutoutImg.style.maxWidth = isLandscape ? "68%" : "94%";
       cutoutImg.style.maxHeight = isLandscape ? "92%" : "82%";
@@ -508,7 +514,18 @@ export function renderScene(ctx, sceneHostEl, state) {
       cutoutImg.style.objectPosition = "bottom center";
       cutoutImg.style.transformOrigin = "bottom center";
       cutoutImg.style.transform = `translate3d(0, ${liftY.toFixed(2)}px, 0) scale(${subjectScale.toFixed(4)})`;
-      cutoutImg.style.filter = "drop-shadow(0 24px 48px rgba(2, 6, 23, 0.62))";
+      // Avoid CPU-heavy full-stage CSS filter shadows; use fast grounded floor scrim instead
+      const contactScrim = doc.createElement("div");
+      contactScrim.className = "sc-depth-contact-scrim";
+      contactScrim.style.position = "absolute";
+      contactScrim.style.left = "15%";
+      contactScrim.style.right = "15%";
+      contactScrim.style.bottom = "0";
+      contactScrim.style.height = "12%";
+      contactScrim.style.pointerEvents = "none";
+      contactScrim.style.background =
+        "radial-gradient(ellipse at 50% 95%, rgba(2, 6, 23, 0.52) 0%, rgba(2, 6, 23, 0) 72%)";
+      subjectLayer.appendChild(contactScrim);
       subjectLayer.appendChild(cutoutImg);
     }
 

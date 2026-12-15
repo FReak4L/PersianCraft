@@ -1990,24 +1990,51 @@ def _compute_render_timeout(
     bundle_payload: dict[str, Any],
     timeout_seconds: float | None,
 ) -> float:
-    """Determine subprocess timeout (default 300s, scaled up for longform videos)."""
+    """Determine subprocess timeout (default 300s, scaled by frame count and duration)."""
     if timeout_seconds is not None:
         if isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
             raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds!r}")
         return float(timeout_seconds)
 
     raw_dur: Any = None
+    raw_fps: Any = None
+    raw_frames: Any = None
     graph = bundle_payload.get("composition_graph")
     if isinstance(graph, dict):
         raw_dur = graph.get("total_duration_ms")
-    if raw_dur is None:
-        canvas = bundle_payload.get("canvas")
-        if isinstance(canvas, dict):
+        raw_fps = graph.get("fps")
+    canvas = bundle_payload.get("canvas")
+    if isinstance(canvas, dict):
+        if raw_dur is None:
             raw_dur = canvas.get("total_duration_ms")
-    if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur > 60_000:
-        scaled = (float(raw_dur) / 1000.0) * 5.0 + 120.0
-        return min(_MAX_RENDER_TIMEOUT_SECONDS, max(_DEFAULT_RENDER_TIMEOUT_SECONDS, scaled))
-    return _DEFAULT_RENDER_TIMEOUT_SECONDS
+        if raw_fps is None:
+            raw_fps = canvas.get("fps")
+        raw_frames = canvas.get("total_frames")
+
+    dur_ms = (
+        float(raw_dur)
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool) and raw_dur > 0
+        else 0.0
+    )
+    fps = (
+        max(1.0, min(120.0, float(raw_fps)))
+        if isinstance(raw_fps, (int, float)) and not isinstance(raw_fps, bool) and raw_fps > 0
+        else 30.0
+    )
+    if isinstance(raw_frames, (int, float)) and not isinstance(raw_frames, bool) and raw_frames > 0:
+        frame_count = int(raw_frames)
+    elif dur_ms > 0:
+        frame_count = max(1, math.ceil((dur_ms / 1000.0) * fps))
+    else:
+        frame_count = 0
+
+    candidates = [_DEFAULT_RENDER_TIMEOUT_SECONDS]
+    if frame_count > 400:
+        # Budget ~0.45s/frame + 120s margin so 60s @ 30fps (1800f -> 930s) never times out on CPU
+        candidates.append(frame_count * 0.45 + 120.0)
+    if dur_ms > 60_000:
+        candidates.append((dur_ms / 1000.0) * 5.0 + 120.0)
+    return min(_MAX_RENDER_TIMEOUT_SECONDS, max(candidates))
 
 
 def _build_chrome_subprocess_env(chrome_path: Path) -> dict[str, str]:

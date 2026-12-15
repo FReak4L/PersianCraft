@@ -25,6 +25,9 @@ function resolveKeyframeTimeMs(kf, durationMs) {
   if (kf.time_ms !== undefined && kf.time_ms !== null) {
     return finiteClamp(kf.time_ms, 0, 3_600_000, 0);
   }
+  if (kf.t !== undefined && kf.t !== null) {
+    return finiteClamp(kf.t, 0, 3_600_000, 0);
+  }
   if (kf.at !== undefined && kf.at !== null) {
     return finiteClamp(kf.at, 0, 1, 0) * Math.max(1, durationMs);
   }
@@ -177,7 +180,9 @@ export function evaluateDiscreteTrack(rawKeyframes, timeMs, defaultValue, option
   const t = Math.max(0, finiteClamp(timeMs, 0, 3_600_000, 0));
   const field = safeString(options.field, "");
   const readVal = (kf) => {
-    const raw = field ? kf.data[field] : kf.value ?? kf.data.pose ?? kf.data.state ?? kf.data.emotion;
+    const raw = field
+      ? (kf.data[field] ?? kf.value)
+      : (kf.value ?? kf.data.pose ?? kf.data.state ?? kf.data.emotion);
     return safeString(raw, fallback);
   };
 

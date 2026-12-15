@@ -244,7 +244,12 @@ _SCENE_MEDIA_PROP_KEYS: tuple[str, ...] = (
     "cutout_png_ref",
     "cutout_url",
     "subject_url",
+    "background_url",
+    "bg_url",
+    "product_url",
 )
+_ENV_PLATE_PROP_KEYS: tuple[str, ...] = ("bg_plate", "mid_plate", "fg_plate")
+_ENV_CONTAINER_KEYS: tuple[str, ...] = ("environment_props", "env_props")
 _HUD_ANCHOR_PROP_KEY = "hud_anchors_json"
 _REAL_PHOTO_FALLBACK_EXTS: frozenset[str] = frozenset(
     {".png", ".jpg", ".jpeg", ".webp", ".avif"}
@@ -354,6 +359,26 @@ def _strip_forbidden_prop_keys(value: Any, *, max_depth: int = 16) -> Any:
     return value
 
 
+def _iter_nested_scene_media_refs(scene_props: dict[str, Any]) -> list[tuple[str, Any]]:
+    """Yield `(prop_key, raw_value)` for nested environment plates and comic panel images."""
+    refs: list[tuple[str, Any]] = []
+    for plate_key in _ENV_PLATE_PROP_KEYS:
+        if plate_key in scene_props:
+            refs.append((plate_key, scene_props.get(plate_key)))
+    for container_key in _ENV_CONTAINER_KEYS:
+        env_obj = scene_props.get(container_key)
+        if isinstance(env_obj, dict):
+            for plate_key in _ENV_PLATE_PROP_KEYS:
+                if plate_key in env_obj:
+                    refs.append((f"{container_key}.{plate_key}", env_obj.get(plate_key)))
+    raw_panels = scene_props.get("panels")
+    if isinstance(raw_panels, list):
+        for idx, panel in enumerate(raw_panels[:12]):
+            if isinstance(panel, dict) and "image_url" in panel:
+                refs.append((f"panels[{idx}].image_url", panel.get("image_url")))
+    return refs
+
+
 def _sanitize_beat_scene_props(
     scene_props: dict[str, Any],
     assets_map: dict[str, str] | None,
@@ -376,7 +401,7 @@ def _sanitize_beat_scene_props(
                     allowed_lookup.setdefault(norm_val, norm_key)
 
     cleaned: dict[str, Any] = _strip_forbidden_prop_keys(dict(scene_props))
-    for prop_key in _SCENE_MEDIA_PROP_KEYS:
+    for prop_key in (*_SCENE_MEDIA_PROP_KEYS, *_ENV_PLATE_PROP_KEYS):
         if prop_key not in cleaned:
             continue
         norm_ref = _normalize_scene_asset_key(cleaned.get(prop_key))
@@ -384,6 +409,34 @@ def _sanitize_beat_scene_props(
             cleaned[prop_key] = f"/assets/{allowed_lookup[norm_ref]}"
         else:
             cleaned.pop(prop_key, None)
+    for container_key in _ENV_CONTAINER_KEYS:
+        raw_env = cleaned.get(container_key)
+        if not isinstance(raw_env, dict):
+            continue
+        sanitized_env = dict(raw_env)
+        for plate_key in _ENV_PLATE_PROP_KEYS:
+            if plate_key not in sanitized_env:
+                continue
+            norm_ref = _normalize_scene_asset_key(sanitized_env.get(plate_key))
+            if norm_ref is not None and norm_ref in allowed_lookup:
+                sanitized_env[plate_key] = f"/assets/{allowed_lookup[norm_ref]}"
+            else:
+                sanitized_env.pop(plate_key, None)
+        cleaned[container_key] = sanitized_env
+    if isinstance(cleaned.get("panels"), list):
+        sanitized_panels: list[Any] = []
+        for panel in cleaned["panels"]:
+            if isinstance(panel, dict) and "image_url" in panel:
+                p_copy = dict(panel)
+                norm_ref = _normalize_scene_asset_key(p_copy.get("image_url"))
+                if norm_ref is not None and norm_ref in allowed_lookup:
+                    p_copy["image_url"] = f"/assets/{allowed_lookup[norm_ref]}"
+                else:
+                    p_copy.pop("image_url", None)
+                sanitized_panels.append(p_copy)
+            else:
+                sanitized_panels.append(panel)
+        cleaned["panels"] = sanitized_panels
     if _HUD_ANCHOR_PROP_KEY in cleaned:
         raw_anchor = cleaned[_HUD_ANCHOR_PROP_KEY]
         norm_anchor = (
@@ -479,6 +532,7 @@ def _build_timed_render_beats(
     # Third pass: normalize into strictly contiguous, monotonic [0 .. final_end] intervals.
     enriched: list[dict[str, Any]] = []
     cursor = 0
+    prev_world_id: str | None = None
     for idx, beat in enumerate(beats):
         raw_range = timed_ranges[idx] or (cursor, cursor + max(1, beat.target_duration_ms))
         start_ms = 0 if idx == 0 else cursor
@@ -524,11 +578,30 @@ def _build_timed_render_beats(
         # Never let a scene fall back to its built-in sample title in a real video.
         scene_props = fill_scene_text_defaults(scene_type, scene_props, beat.display_text)
 
+        raw_world = getattr(beat, "world_id", None) or beat_dict.get("world_id")
+        world_id = (
+            str(raw_world).strip()[:64]
+            if isinstance(raw_world, str) and raw_world.strip()
+            else None
+        )
+
         raw_transition_in = beat_dict.get("transition_in")
-        if isinstance(raw_transition_in, str) and raw_transition_in.strip():
+        has_explicit_transition = (not hasattr(beat, "model_fields_set")) or (
+            "transition_in" in beat.model_fields_set
+        )
+        if (
+            has_explicit_transition
+            and isinstance(raw_transition_in, str)
+            and raw_transition_in.strip()
+        ):
             transition_in = raw_transition_in.strip()
+        elif idx == 0:
+            transition_in = "none"
+        elif world_id is not None and world_id == prev_world_id:
+            transition_in = "camera_flow"
         else:
-            transition_in = "none" if idx == 0 else "crossfade"
+            transition_in = "cut"
+        prev_world_id = world_id
 
         raw_transition_ms = beat_dict.get("transition_ms")
         if (
@@ -551,12 +624,6 @@ def _build_timed_render_beats(
             max(-600, min(600, int(raw_voff)))
             if isinstance(raw_voff, int) and not isinstance(raw_voff, bool)
             else 0
-        )
-        raw_world = getattr(beat, "world_id", None) or beat_dict.get("world_id")
-        world_id = (
-            str(raw_world).strip()[:64]
-            if isinstance(raw_world, str) and raw_world.strip()
-            else None
         )
 
         beat_dict.update(
@@ -2729,6 +2796,17 @@ class ModularPipelineRunner:
                     ) or prop_key in ("video_plate_url", "hud_png_ref"):
                         beat_refs.append(norm_ref)
                         seen_refs.add(norm_ref)
+                for _nested_key, nested_val in _iter_nested_scene_media_refs(beat.scene_props):
+                    norm_ref = _normalize_scene_asset_key(nested_val)
+                    if norm_ref is None or norm_ref in seen_refs:
+                        continue
+                    resolved_candidate = (assets_root / norm_ref).resolve()
+                    if (
+                        resolved_candidate.is_relative_to(assets_root)
+                        and resolved_candidate.is_file()
+                    ):
+                        beat_refs.append(norm_ref)
+                        seen_refs.add(norm_ref)
                 if _HUD_ANCHOR_PROP_KEY in beat.scene_props:
                     raw_anchors = beat.scene_props.get(_HUD_ANCHOR_PROP_KEY)
                     if raw_anchors is not None:
@@ -2994,6 +3072,13 @@ class ModularPipelineRunner:
                 if norm_ref is None or norm_ref in assets_map:
                     continue
                 if prop_key == _HUD_ANCHOR_PROP_KEY and Path(norm_ref).suffix.lower() != ".json":
+                    continue
+                resolved_path = (assets_root / norm_ref).resolve()
+                if resolved_path.is_relative_to(assets_root) and resolved_path.is_file():
+                    assets_map[norm_ref] = norm_ref
+            for _nested_key, nested_val in _iter_nested_scene_media_refs(beat.scene_props):
+                norm_ref = _normalize_scene_asset_key(nested_val)
+                if norm_ref is None or norm_ref in assets_map:
                     continue
                 resolved_path = (assets_root / norm_ref).resolve()
                 if resolved_path.is_relative_to(assets_root) and resolved_path.is_file():
