@@ -10,6 +10,8 @@
 import { evaluateActorKeyframes } from "./char_keyframes.mjs";
 import { computeStudioActorRigLayout, renderStudioActor } from "./char_anatomy.mjs";
 import { renderActorAuraBack, renderActorAuraFront, resolveAuraSpec } from "./char_auras.mjs";
+import { renderStickman3D } from "./stickman_3d.mjs";
+import { renderPolytope4D } from "./proj4d.mjs";
 import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
 export const STANDARD_ENTITY_ANCHORS = Object.freeze([
@@ -428,10 +430,361 @@ function createProceduralEntityRig(entityType, spec) {
   };
 }
 
+/**
+ * `aura_color`-only fallback glow (no D4b preset), mirroring the `stickman_2d` scene fallback:
+ * a soft radial gradient behind the entity at 28% of the current alpha (0 shadowBlur).
+ */
+function renderAuraColorFallback(ctx, color, geom) {
+  const safe = sanitizeCssColor(color, null);
+  if (!ctx || !safe || typeof ctx.createRadialGradient !== "function") return false;
+  const hr = Math.max(8, Number(geom.headR) || 40);
+  const cx = Number(geom.cx) || 0;
+  const cy = Number(geom.cy) || 0;
+  ctx.save();
+  const g = ctx.createRadialGradient(cx, cy, hr * 0.15, cx, cy, hr * 2.2);
+  g.addColorStop(0, safe);
+  g.addColorStop(1, "rgba(0,0,0,0)");
+  const baseAlpha = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
+  ctx.globalAlpha = baseAlpha * 0.28;
+  ctx.fillStyle = g;
+  ctx.beginPath();
+  ctx.arc(cx, cy, hr * 2.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  return true;
+}
+
+/**
+ * Built-in True 3D Stickman adapter (`stickman_3d`) backed by `stickman_3d.mjs`
+ * with full 10-anchor `EntityRigInterface` projection, D4b auras, and 4D onion-skin echoes.
+ *
+ * @param {object} spec
+ */
+function createStickman3DRig(spec) {
+  const cfg = safePlainObject(spec);
+  let lastCtx = { width: 1080, height: 1920, timeMs: 0, bundleClockMs: 0, seed: 42 };
+  let lastMetrics = renderStickman3D(null, {
+    actorCfg: resolveEffectiveCfg(),
+    width: 1080,
+    height: 1920,
+    timeMs: 0,
+  });
+  let lastAnchors = buildStandardAnchorMap({
+    x: lastMetrics.headCenter.x,
+    y: lastMetrics.headCenter.y,
+    headR: lastMetrics.headRadius,
+    footY: lastMetrics.footY,
+  });
+
+  function resolveEffectiveCfg() {
+    const hasWorldX =
+      cfg.world_x !== undefined && cfg.world_x !== null && Number.isFinite(Number(cfg.world_x));
+    const hasNormX = cfg.x !== undefined && cfg.x !== null && Number.isFinite(Number(cfg.x));
+    if (!hasWorldX && hasNormX) {
+      return { ...cfg, world_x: (finiteClamp(cfg.x, 0.05, 0.95, 0.5) - 0.5) * 420 };
+    }
+    return cfg;
+  }
+
+  function syncAnchorsFromMetrics(m) {
+    lastAnchors = {
+      head_center: m.headCenter,
+      rest_head_center: m.restHeadCenter || m.headCenter,
+      eye_line: m.eyeLine || { x: m.headCenter.x, y: m.headCenter.y - m.headRadius * 0.08 },
+      mouth: m.mouth || { x: m.headCenter.x, y: m.headCenter.y + m.headRadius * 0.34 },
+      left_hand: m.leftHand || m.propAnchor,
+      right_hand: m.rightHand || m.propAnchor,
+      prop_anchor: m.propAnchor || m.rightHand || m.headCenter,
+      feet_center: m.feetCenter || { x: m.headCenter.x, y: m.footY },
+      chest_center: m.chestCenter || { x: m.headCenter.x, y: m.headCenter.y + m.headRadius * 1.2 },
+      top_clearance: m.topClearance || { x: m.headCenter.x, y: m.headCenter.y - m.headRadius * 1.35 },
+    };
+  }
+  syncAnchorsFromMetrics(lastMetrics);
+
+  return {
+    entityType: "stickman_3d",
+    id: safeString(cfg.id, "entity_stickman_3d"),
+
+    evaluateKeyframes(timeMs, evalCtx = {}) {
+      const merged = { ...safePlainObject(evalCtx), timeMs: Number(timeMs ?? 0) };
+      lastCtx = {
+        ...merged,
+        width: finiteClamp(merged.width ?? 1080, 64, 7680, 1080),
+        height: finiteClamp(merged.height ?? 1920, 64, 7680, 1920),
+        bundleClockMs: Number(merged.bundleClockMs ?? timeMs ?? 0),
+        seed: Number(merged.seed ?? 42),
+      };
+      lastMetrics = renderStickman3D(null, {
+        actorCfg: resolveEffectiveCfg(),
+        width: lastCtx.width,
+        height: lastCtx.height,
+        timeMs: lastCtx.timeMs,
+        camera3D: lastCtx.camera3D || null,
+        echoTimesMs: lastCtx.echoTimesMs || [],
+      });
+      syncAnchorsFromMetrics(lastMetrics);
+      return lastMetrics;
+    },
+
+    computeBounds() {
+      return (
+        lastMetrics?.bounds || {
+          x: Number((lastAnchors.head_center.x - 64).toFixed(2)),
+          y: Number((lastAnchors.head_center.y - 50).toFixed(2)),
+          width: 128,
+          height: 220,
+        }
+      );
+    },
+
+    renderAuraBack(ctx) {
+      if (!ctx) return false;
+      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
+      if (auraSpec.id === "none") {
+        return renderAuraColorFallback(ctx, cfg.aura_color, {
+          cx: lastAnchors.chest_center.x,
+          cy: lastAnchors.chest_center.y,
+          headR: lastMetrics.headRadius,
+        });
+      }
+      return renderActorAuraBack(
+        ctx,
+        auraSpec.id,
+        {
+          cx: lastAnchors.chest_center.x,
+          cy: lastAnchors.chest_center.y,
+          floorY: lastMetrics.footY,
+          headR: lastMetrics.headRadius,
+        },
+        {
+          timeMs: Number(lastCtx.bundleClockMs ?? lastCtx.timeMs ?? 0),
+          seed: Number(lastCtx.seed ?? 42),
+          color: cfg.aura_color,
+          secondaryColor: cfg.aura_secondary_color,
+          intensity: cfg.aura_intensity,
+        },
+      );
+    },
+
+    renderCore(ctx, renderParams = {}) {
+      const merged = { ...lastCtx, ...safePlainObject(renderParams) };
+      lastCtx = merged;
+      lastMetrics = renderStickman3D(ctx, {
+        actorCfg: resolveEffectiveCfg(),
+        width: finiteClamp(merged.width ?? 1080, 64, 7680, 1080),
+        height: finiteClamp(merged.height ?? 1920, 64, 7680, 1920),
+        timeMs: Number(merged.subjectTimeMs ?? merged.timeMs ?? merged.localTimeMs ?? 0),
+        camera3D: merged.camera3D || null,
+        echoTimesMs: merged.echoTimesMs || [],
+        mouthPose: merged.mouthPose || null,
+        acting: merged.acting || null,
+        emotion: merged.emotion ?? null,
+        isDarkBg: merged.isDarkBg === true,
+        lighting: merged.lighting || null,
+        lightDir: merged.lightDir || null,
+      });
+      syncAnchorsFromMetrics(lastMetrics);
+      return lastMetrics;
+    },
+
+    renderAuraFront(ctx) {
+      if (!ctx) return false;
+      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
+      if (!auraSpec.has_front_pass) return false;
+      return renderActorAuraFront(
+        ctx,
+        auraSpec.id,
+        {
+          cx: lastAnchors.chest_center.x,
+          cy: lastAnchors.chest_center.y,
+          floorY: lastMetrics.footY,
+          headR: lastMetrics.headRadius,
+        },
+        {
+          timeMs: Number(lastCtx.bundleClockMs ?? lastCtx.timeMs ?? 0),
+          seed: Number(lastCtx.seed ?? 42),
+          color: cfg.aura_color,
+          secondaryColor: cfg.aura_secondary_color,
+          intensity: cfg.aura_intensity,
+        },
+      );
+    },
+
+    getAnchor(part) {
+      const key = safeString(part, "head_center");
+      const found = Object.hasOwn(lastAnchors, key) ? lastAnchors[key] : lastAnchors.head_center;
+      return { x: Number(found.x.toFixed(2)), y: Number(found.y.toFixed(2)) };
+    },
+  };
+}
+
+/**
+ * Built-in 4D Polytope adapter (`polytope_4d`) backed by `proj4d.mjs`
+ * supporting `tesseract_8cell`, `pentachoron_5cell`, `hexadecachoron_16cell`, `hypergrid_ai_embedding`.
+ *
+ * @param {object} spec
+ */
+function createPolytope4DRig(spec) {
+  const cfg = safePlainObject(spec);
+  let lastCtx = { width: 1080, height: 1920, timeMs: 0, bundleClockMs: 0, seed: 42 };
+  let lastRes = renderPolytope4D(null, resolveEffectiveCfg(), null, {
+    width: 1080,
+    height: 1920,
+    timeMs: 0,
+  });
+  // Head radius derived from the (viewport-clamped) polytope bounds, capped at 1/4 short side
+  const polyHeadR = (r) => {
+    const w = finiteClamp(lastCtx.width ?? 1080, 64, 7680, 1080);
+    const h = finiteClamp(lastCtx.height ?? 1920, 64, 7680, 1920);
+    return Math.min(Math.min(w, h) * 0.25, Math.max(24, Number(r.radius2D || 0) * 0.55));
+  };
+  let lastAnchors = buildStandardAnchorMap({
+    x: lastRes.center2D.x,
+    y: lastRes.center2D.y,
+    headR: polyHeadR(lastRes),
+    footY: lastRes.bounds.y + lastRes.bounds.height,
+  });
+
+  function resolveEffectiveCfg() {
+    const hasWorldX =
+      cfg.world_x !== undefined && cfg.world_x !== null && Number.isFinite(Number(cfg.world_x));
+    const hasNormX = cfg.x !== undefined && cfg.x !== null && Number.isFinite(Number(cfg.x));
+    if (!hasWorldX && hasNormX) {
+      return { ...cfg, world_x: (finiteClamp(cfg.x, 0.05, 0.95, 0.5) - 0.5) * 420 };
+    }
+    return cfg;
+  }
+
+  function syncAnchorsFromRes(r) {
+    const rad = polyHeadR(r);
+    lastAnchors = buildStandardAnchorMap({
+      x: r.center2D.x,
+      y: r.center2D.y,
+      headR: rad,
+      footY: r.bounds.y + r.bounds.height,
+    });
+  }
+
+  return {
+    entityType: "polytope_4d",
+    id: safeString(cfg.id, "entity_polytope_4d"),
+
+    evaluateKeyframes(timeMs, evalCtx = {}) {
+      const merged = { ...safePlainObject(evalCtx), timeMs: Number(timeMs ?? 0) };
+      lastCtx = {
+        ...merged,
+        width: finiteClamp(merged.width ?? 1080, 64, 7680, 1080),
+        height: finiteClamp(merged.height ?? 1920, 64, 7680, 1920),
+        bundleClockMs: Number(merged.bundleClockMs ?? timeMs ?? 0),
+        seed: Number(merged.seed ?? 42),
+      };
+      lastRes = renderPolytope4D(null, resolveEffectiveCfg(), lastCtx.camera3D || null, {
+        width: lastCtx.width,
+        height: lastCtx.height,
+        timeMs: lastCtx.timeMs,
+      });
+      syncAnchorsFromRes(lastRes);
+      return lastRes;
+    },
+
+    computeBounds() {
+      return lastRes.bounds;
+    },
+
+    renderAuraBack(ctx) {
+      if (!ctx || lastRes.visible === false) return false;
+      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
+      if (auraSpec.id === "none") {
+        return renderAuraColorFallback(ctx, cfg.aura_color, {
+          cx: lastRes.center2D.x,
+          cy: lastRes.center2D.y,
+          headR: polyHeadR(lastRes),
+        });
+      }
+      return renderActorAuraBack(
+        ctx,
+        auraSpec.id,
+        {
+          cx: lastRes.center2D.x,
+          cy: lastRes.center2D.y,
+          floorY: lastRes.bounds.y + lastRes.bounds.height,
+          headR: polyHeadR(lastRes),
+        },
+        {
+          timeMs: Number(lastCtx.bundleClockMs ?? lastCtx.timeMs ?? 0),
+          seed: Number(lastCtx.seed ?? 42),
+          color: cfg.aura_color,
+          secondaryColor: cfg.aura_secondary_color,
+          intensity: cfg.aura_intensity,
+        },
+      );
+    },
+
+    renderCore(ctx, renderParams = {}) {
+      const merged = { ...lastCtx, ...safePlainObject(renderParams) };
+      lastCtx = merged;
+      lastRes = renderPolytope4D(ctx, resolveEffectiveCfg(), merged.camera3D || null, {
+        width: finiteClamp(merged.width ?? 1080, 64, 7680, 1080),
+        height: finiteClamp(merged.height ?? 1920, 64, 7680, 1920),
+        timeMs: Number(merged.subjectTimeMs ?? merged.timeMs ?? merged.localTimeMs ?? 0),
+      });
+      syncAnchorsFromRes(lastRes);
+      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
+      const headR = polyHeadR(lastRes);
+      return {
+        headCenter: lastAnchors.head_center,
+        restHeadCenter: lastAnchors.rest_head_center,
+        headRadius: Number(headR.toFixed(2)),
+        footY: Number((lastRes.bounds.y + lastRes.bounds.height).toFixed(2)),
+        propAnchor: lastAnchors.prop_anchor,
+        auraApplied: auraSpec.id,
+        bodyArchetype: "polytope_4d",
+        visible: lastRes.visible !== false,
+        polytopePreset: lastRes.preset,
+        vertexCount: lastRes.vertexCount,
+        edgeCount: lastRes.edgeCount,
+        bounds: lastRes.bounds,
+      };
+    },
+
+    renderAuraFront(ctx) {
+      if (!ctx || lastRes.visible === false) return false;
+      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
+      if (!auraSpec.has_front_pass) return false;
+      return renderActorAuraFront(
+        ctx,
+        auraSpec.id,
+        {
+          cx: lastRes.center2D.x,
+          cy: lastRes.center2D.y,
+          floorY: lastRes.bounds.y + lastRes.bounds.height,
+          headR: polyHeadR(lastRes),
+        },
+        {
+          timeMs: Number(lastCtx.bundleClockMs ?? lastCtx.timeMs ?? 0),
+          seed: Number(lastCtx.seed ?? 42),
+          color: cfg.aura_color,
+          secondaryColor: cfg.aura_secondary_color,
+          intensity: cfg.aura_intensity,
+        },
+      );
+    },
+
+    getAnchor(part) {
+      const key = safeString(part, "head_center");
+      const found = Object.hasOwn(lastAnchors, key) ? lastAnchors[key] : lastAnchors.head_center;
+      return { x: Number(found.x.toFixed(2)), y: Number(found.y.toFixed(2)) };
+    },
+  };
+}
+
 // Register all 8 built-in entity rig types
 _entityRigRegistry.set("stickman_2d", createStickman2DRig);
+_entityRigRegistry.set("stickman_3d", createStickman3DRig);
+_entityRigRegistry.set("polytope_4d", createPolytope4DRig);
 for (const et of SUPPORTED_ENTITY_TYPES) {
-  if (et !== "stickman_2d") {
+  if (!_entityRigRegistry.has(et)) {
     _entityRigRegistry.set(et, (spec) => createProceduralEntityRig(et, spec));
   }
 }

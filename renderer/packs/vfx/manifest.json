@@ -1,0 +1,358 @@
+{
+  "schema_version": "1.0",
+  "pack_kind": "vfx_text_scene_fx",
+  "modules": {
+    "vfx_engine": {
+      "path": "renderer/engine/vfx_engine.mjs",
+      "sha256": "f9dad850a8a0323ac1c6ae8c730c8a873e088afd554a610803b6e9f173ba30bc"
+    },
+    "text_fx": {
+      "path": "renderer/engine/text_fx.mjs",
+      "sha256": "696ba050632a8e56e0dd6456bf49bda9b9563765a14dfb701799f7ef4f7ce740"
+    },
+    "scene_fx": {
+      "path": "renderer/engine/scene_fx.mjs",
+      "sha256": "b95e702a382389e9197f16ae4b0e6398ee38aff853182c6ad03835373e72a857"
+    }
+  },
+  "policy": {
+    "uses_shadow_blur": false,
+    "uses_backdrop_filter": false,
+    "zero_math_random": true,
+    "zero_inner_html": true,
+    "seek_parity_stateless": true,
+    "max_vfx_particles": 150,
+    "max_scene_fx_active": 2,
+    "wcag_flash_min_interval_ms": 1500
+  },
+  "vfx_presets": [
+    {
+      "id": "rain",
+      "default_count": 96,
+      "max_particles": 150,
+      "physics_model": "wind_slant_linear",
+      "cpu_cost_ms": 0.42,
+      "cognitive_weight": 0.25,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "snow",
+      "default_count": 84,
+      "max_particles": 150,
+      "physics_model": "harmonic_drift",
+      "cpu_cost_ms": 0.4,
+      "cognitive_weight": 0.2,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "sparks",
+      "default_count": 72,
+      "max_particles": 150,
+      "physics_model": "ballistic_drag",
+      "cpu_cost_ms": 0.54,
+      "cognitive_weight": 0.4,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "dust_motes",
+      "default_count": 64,
+      "max_particles": 150,
+      "physics_model": "lissajous_ambient",
+      "cpu_cost_ms": 0.36,
+      "cognitive_weight": 0.15,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "flying_bills",
+      "default_count": 42,
+      "max_particles": 150,
+      "physics_model": "exponential_air_drag_flutter",
+      "cpu_cost_ms": 0.68,
+      "cognitive_weight": 0.45,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "confetti",
+      "default_count": 90,
+      "max_particles": 150,
+      "physics_model": "exponential_air_drag_tumble",
+      "cpu_cost_ms": 0.62,
+      "cognitive_weight": 0.45,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "smoke_puffs",
+      "default_count": 36,
+      "max_particles": 150,
+      "physics_model": "buoyant_expansion",
+      "cpu_cost_ms": 0.46,
+      "cognitive_weight": 0.25,
+      "uses_shadow_blur": false
+    },
+    {
+      "id": "speedlines",
+      "default_count": 48,
+      "max_particles": 150,
+      "physics_model": "radial_action_wedge",
+      "cpu_cost_ms": 0.44,
+      "cognitive_weight": 0.4,
+      "uses_shadow_blur": false
+    }
+  ],
+  "text_fx": [
+    {
+      "id": "foil_metallic_sheen",
+      "code": "T01",
+      "cpu_cost_ms": 0.24,
+      "cognitive_weight": 0.45,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "extrude_3d_block",
+      "code": "T02",
+      "cpu_cost_ms": 0.36,
+      "cognitive_weight": 0.55,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "double_outline_sticker",
+      "code": "T03",
+      "cpu_cost_ms": 0.28,
+      "cognitive_weight": 0.5,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "marker_highlighter_sweep",
+      "code": "T04",
+      "cpu_cost_ms": 0.2,
+      "cognitive_weight": 0.4,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "svg_hand_drawn_mark",
+      "code": "T05",
+      "cpu_cost_ms": 0.26,
+      "cognitive_weight": 0.4,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "kinetic_word_spring_pill",
+      "code": "T06",
+      "cpu_cost_ms": 0.34,
+      "cognitive_weight": 0.6,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "masked_line_slide_reveal",
+      "code": "T07",
+      "cpu_cost_ms": 0.18,
+      "cognitive_weight": 0.35,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "hero_word_contrast_hierarchy",
+      "code": "T08",
+      "cpu_cost_ms": 0.3,
+      "cognitive_weight": 0.55,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "rgb_cyan_glitch_pulse",
+      "code": "T09",
+      "cpu_cost_ms": 0.26,
+      "cognitive_weight": 0.6,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "faux_glass_frosted_card",
+      "code": "T10",
+      "cpu_cost_ms": 0.28,
+      "cognitive_weight": 0.45,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "persian_terminal_typewriter",
+      "code": "T11",
+      "cpu_cost_ms": 0.22,
+      "cognitive_weight": 0.4,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "ink_stamp_arc_badge",
+      "code": "T12",
+      "cpu_cost_ms": 0.32,
+      "cognitive_weight": 0.55,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "depth_occluded_p2_text",
+      "code": "T13",
+      "cpu_cost_ms": 0.34,
+      "cognitive_weight": 0.5,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "tabular_rolling_counter",
+      "code": "T14",
+      "cpu_cost_ms": 0.2,
+      "cognitive_weight": 0.45,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "comic_onomatopoeia_burst",
+      "code": "T15",
+      "cpu_cost_ms": 0.42,
+      "cognitive_weight": 0.65,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    },
+    {
+      "id": "neon_tube_2pass",
+      "code": "T16",
+      "cpu_cost_ms": 0.28,
+      "cognitive_weight": 0.55,
+      "uses_blur": false,
+      "uses_backdrop_filter": false,
+      "preserves_rtl_ligatures": true
+    }
+  ],
+  "scene_fx": [
+    {
+      "id": "anamorphic_lens_flare",
+      "code": "F01",
+      "cpu_cost_ms": 0.24,
+      "cognitive_weight": 0.3,
+      "uses_blur": false,
+      "max_flash_hz": 0.35,
+      "wcag_safe": true
+    },
+    {
+      "id": "film_burn_light_leak",
+      "code": "F02",
+      "cpu_cost_ms": 0.22,
+      "cognitive_weight": 0.25,
+      "uses_blur": false,
+      "max_flash_hz": 0.4,
+      "wcag_safe": true
+    },
+    {
+      "id": "noir_gobo_shadows",
+      "code": "F03",
+      "cpu_cost_ms": 0.18,
+      "cognitive_weight": 0.25,
+      "uses_blur": false,
+      "max_flash_hz": 0.15,
+      "wcag_safe": true
+    },
+    {
+      "id": "audio_vignette_pulse",
+      "code": "F04",
+      "cpu_cost_ms": 0.2,
+      "cognitive_weight": 0.2,
+      "uses_blur": false,
+      "max_flash_hz": 0.9,
+      "wcag_safe": true
+    },
+    {
+      "id": "crt_scanlines_halftone",
+      "code": "F05",
+      "cpu_cost_ms": 0.16,
+      "cognitive_weight": 0.2,
+      "uses_blur": false,
+      "max_flash_hz": 0,
+      "wcag_safe": true
+    },
+    {
+      "id": "ink_splatter_drybrush",
+      "code": "F06",
+      "cpu_cost_ms": 0.28,
+      "cognitive_weight": 0.35,
+      "uses_blur": false,
+      "max_flash_hz": 0,
+      "wcag_safe": true
+    },
+    {
+      "id": "dual_plane_bokeh",
+      "code": "F07",
+      "cpu_cost_ms": 0.32,
+      "cognitive_weight": 0.3,
+      "uses_blur": false,
+      "max_flash_hz": 0.25,
+      "wcag_safe": true
+    },
+    {
+      "id": "heat_haze_shimmer",
+      "code": "F08",
+      "cpu_cost_ms": 0.28,
+      "cognitive_weight": 0.25,
+      "uses_blur": false,
+      "max_flash_hz": 0.6,
+      "wcag_safe": true
+    },
+    {
+      "id": "lightning_flash_wcag",
+      "code": "F09",
+      "cpu_cost_ms": 0.3,
+      "cognitive_weight": 0.45,
+      "uses_blur": false,
+      "max_flash_hz": 0.61,
+      "wcag_safe": true
+    },
+    {
+      "id": "autumn_leaves_starburst",
+      "code": "F10",
+      "cpu_cost_ms": 0.34,
+      "cognitive_weight": 0.35,
+      "uses_blur": false,
+      "max_flash_hz": 0.2,
+      "wcag_safe": true
+    },
+    {
+      "id": "duotone_color_pop",
+      "code": "F11",
+      "cpu_cost_ms": 0.16,
+      "cognitive_weight": 0.25,
+      "uses_blur": false,
+      "max_flash_hz": 0,
+      "wcag_safe": true
+    },
+    {
+      "id": "comic_speedline_frame",
+      "code": "F12",
+      "cpu_cost_ms": 0.3,
+      "cognitive_weight": 0.4,
+      "uses_blur": false,
+      "max_flash_hz": 2.994,
+      "wcag_safe": true
+    }
+  ]
+}

@@ -73,6 +73,7 @@
       import { invalidateTextureCache } from "../engine/textures.mjs";
       import { invalidatePhotoHarmonyCache } from "../engine/photo_harmony.mjs";
       import { invalidateFabricCache } from "../engine/wardrobe_system.mjs";
+      import { invalidateSceneFxCache } from "../engine/scene_fx.mjs";
       import {
         invalidateOverlayRenderCache,
         renderCompositionLayers,
@@ -679,6 +680,7 @@
         invalidateTextureCache();
         invalidatePhotoHarmonyCache();
         invalidateFabricCache();
+        invalidateSceneFxCache();
 
         const rawWidth = Number(
           safeBundle.composition_graph?.width ??
@@ -819,6 +821,12 @@
               if (!bp) continue;
               for (const fk of ["font_family", "font_headline", "font_caption"]) {
                 if (typeof bp[fk] === "string") activeStacks.push(bp[fk]);
+              }
+              const tfx = bp.text_fx;
+              if (tfx && typeof tfx === "object" && !Array.isArray(tfx)) {
+                for (const fk of ["font_family", "fontFamily"]) {
+                  if (typeof tfx[fk] === "string") activeStacks.push(tfx[fk]);
+                }
               }
             }
             for (const layer of stageState.graph?.layers || []) {

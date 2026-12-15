@@ -20,7 +20,22 @@ import { renderPostCameraSpeechBalloons } from "../engine/balloon_solver.mjs";
 import { renderBehindSubjectDepthText, solveSpatialPlacement } from "../engine/placement_solver.mjs";
 import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
 import { evaluateLightingRig } from "../engine/lighting_rig.mjs";
-import { DEPTH_PLANES } from "../engine/proj3d.mjs";
+import {
+  DEPTH_PLANES,
+  createCamera3D,
+  renderStage3D,
+  sortBoxesFarToNear3D,
+} from "../engine/proj3d.mjs";
+import { renderPolytope4D } from "../engine/proj4d.mjs";
+import { evaluateTimeSculpt } from "../engine/time_sculpt.mjs";
+import {
+  emitTactileFoleyMarkers,
+  evaluateTactileHitStop,
+  renderTactile4DOverlay,
+} from "../engine/tactile_4d.mjs";
+import { renderVfxLayer } from "../engine/vfx_engine.mjs";
+import { renderTextFx } from "../engine/text_fx.mjs";
+import { renderSceneFx } from "../engine/scene_fx.mjs";
 import { applyInternalCanvasCamera, projectPointInternalCamera } from "../engine/stage_camera.mjs";
 import { evaluateStageChoreography } from "../engine/choreography_timeline.mjs";
 import { createEntityRig } from "../engine/entity_registry.mjs";
@@ -268,6 +283,65 @@ export function drawPuppetMouth(ctx, { cx, mouthY, scale, viseme, palette, emoti
 }
 
 /**
+ * Build a shared 6-DOF 3D scene camera combining `beatProps.camera_3d`,
+ * `timeSculpt.orbitAngleDeg`, and `state.camera.orbitDeg` so 3D stages,
+ * `stickman_3d`, and `polytope_4d` orbit in exact lockstep.
+ */
+function buildSceneCamera3D(beatProps, stateCamera, timeSculpt, width, height) {
+  const camCfg = safePlainObject(beatProps?.camera_3d);
+  const rawTarget = safePlainObject(camCfg.target);
+  const target = {
+    x: finiteClamp(rawTarget.x ?? 0, -4000, 4000, 0),
+    y: finiteClamp(rawTarget.y ?? 125, -4000, 4000, 125),
+    z: finiteClamp(rawTarget.z ?? 0, -4000, 4000, 0),
+  };
+  const baseOrbitDeg = finiteClamp(camCfg.orbit_deg ?? 0, -720, 720, 0);
+  const sculptOrbitDeg = finiteClamp(timeSculpt?.orbitAngleDeg ?? 0, -720, 720, 0);
+  const camOrbitDeg = finiteClamp(stateCamera?.orbitDeg ?? 0, -720, 720, 0);
+  const totalOrbitRad = ((baseOrbitDeg + sculptOrbitDeg + camOrbitDeg) * Math.PI) / 180;
+
+  let eye;
+  if (camCfg.eye && typeof camCfg.eye === "object") {
+    const rawEye = safePlainObject(camCfg.eye);
+    const ex = finiteClamp(rawEye.x ?? 0, -20000, 20000, 0);
+    const ey = finiteClamp(rawEye.y ?? 165, -20000, 20000, 165);
+    const ez = finiteClamp(rawEye.z ?? 540, -20000, 20000, 540);
+    if (Math.abs(totalOrbitRad) > 1e-4) {
+      const dx = ex - target.x;
+      const dz = ez - target.z;
+      const c = Math.cos(totalOrbitRad);
+      const s = Math.sin(totalOrbitRad);
+      eye = {
+        x: target.x + dx * c + dz * s,
+        y: ey,
+        z: target.z - dx * s + dz * c,
+      };
+    } else {
+      eye = { x: ex, y: ey, z: ez };
+    }
+  } else {
+    const radius = finiteClamp(camCfg.radius ?? 540, 120, 4000, 540);
+    const elevation = finiteClamp(camCfg.elevation ?? 165, -800, 2000, 165);
+    eye = {
+      x: target.x + Math.sin(totalOrbitRad) * radius,
+      y: elevation,
+      z: target.z + Math.cos(totalOrbitRad) * radius,
+    };
+  }
+
+  return createCamera3D({
+    eye,
+    target,
+    rollDeg: finiteClamp(camCfg.roll_deg ?? 0, -180, 180, 0),
+    fovDeg: finiteClamp(camCfg.fov_deg ?? 46, 18, 110, 46),
+    width,
+    height,
+    centerX: camCfg.center_x !== undefined ? width * finiteClamp(camCfg.center_x, 0.1, 0.9, 0.5) : width * 0.5,
+    centerY: camCfg.center_y !== undefined ? height * finiteClamp(camCfg.center_y, 0.1, 0.9, 0.54) : height * 0.54,
+  });
+}
+
+/**
  * Render the deterministic blueprint puppet scene at `state.localTimeMs`.
  *
  * @param {CanvasRenderingContext2D | null} ctx
@@ -372,9 +446,27 @@ export function renderScene(ctx, sceneHostEl, state) {
     allPhrases && Object.hasOwn(allPhrases, speakerId) ? allPhrases[speakerId] : null;
   const beatTransitions = resolveNormalizedBeatTransitions(state?.bundle?.beats);
 
-  // Opt-in Studio Keyframed Stickman Multi-Actor Engine (`rig_mode === "stickman"`).
+  // Opt-in Studio Keyframed Stickman Multi-Actor Engine (`rig_mode === "stickman"` or `"stickman_3d"`).
   // Preserves SCENE_TYPES === 10 and 100% legacy backward compatibility.
-  if (rigMode === "stickman") {
+  if (rigMode === "stickman" || rigMode === "stickman_3d") {
+    const hitStopState = beatProps.tactile_4d
+      ? evaluateTactileHitStop(localTimeMs, beatProps.tactile_4d)
+      : { frozen: false, effectiveTimeMs: localTimeMs, impactTimeMs: null, holdMs: 0 };
+    const timeSculpt = beatProps.time_sculpt
+      ? evaluateTimeSculpt(hitStopState.effectiveTimeMs, beatProps.time_sculpt, { durationMs })
+      : {
+          mode: "none",
+          active: false,
+          subjectTimeMs: hitStopState.effectiveTimeMs,
+          orbitAngleDeg: 0,
+          timeScale: 1.0,
+          echoTimesMs: [],
+          eraProgress: 0,
+        };
+    const subjectTimeMs = timeSculpt.subjectTimeMs;
+    const tactileFoleyMarkers = beatProps.tactile_4d
+      ? emitTactileFoleyMarkers(beatProps.tactile_4d)
+      : [];
     const hasExplicitEnv = Boolean(
       safeString(beatProps.environment ?? puppetCfg.environment, ""),
     );
@@ -498,6 +590,7 @@ export function renderScene(ctx, sceneHostEl, state) {
           accentColor: palette.accent,
         })
       : { rendered: false, preset: null, count: 0 };
+
     ctx.restore();
 
     const defaultActorX = splitPhotoSpec
@@ -516,6 +609,25 @@ export function renderScene(ctx, sceneHostEl, state) {
               ...puppetCfg,
             },
           ];
+
+    // 3D/4D detection runs on the resolved actor list (covers `puppet.entity_type` when `actors`
+    // is omitted) and accepts `rig_type` as an alias of `entity_type`.
+    const defaultEntityType = rigMode === "stickman_3d" ? "stickman_3d" : "stickman_2d";
+    const resolveEntityType = (cfgObj) =>
+      safeString(cfgObj?.entity_type ?? cfgObj?.rig_type, defaultEntityType).toLowerCase();
+    const stage3DId = safeString(beatProps.stage_3d, "").toLowerCase();
+    const has3DOr4DContent = Boolean(
+      rigMode === "stickman_3d" ||
+        stage3DId ||
+        beatProps.polytope_4d ||
+        rawActors.some((a) => {
+          const et = resolveEntityType(a);
+          return et === "stickman_3d" || et === "polytope_4d";
+        }),
+    );
+    const sceneCamera3D = has3DOr4DContent
+      ? buildSceneCamera3D(beatProps, state?.camera, timeSculpt, width, height)
+      : null;
 
     // Pure deterministic 180-degree Axis Continuity ledger derived from normalized beats (0 mutable state, 100% Seek Parity)
     const worldId = safeString(beatProps.world_id ?? state?.beat?.world_id, "");
@@ -682,7 +794,7 @@ export function renderScene(ctx, sceneHostEl, state) {
             )
           : 0;
       const evalPose = evaluateActorKeyframes(aCfg, {
-        localTimeMs,
+        localTimeMs: subjectTimeMs,
         bundleClockMs,
         durationMs,
         fps,
@@ -740,9 +852,105 @@ export function renderScene(ctx, sceneHostEl, state) {
       null;
     const activeSpeakerActorId = activeSpeakerEntry ? activeSpeakerEntry.aId : null;
 
+    const applySpeakerEmphasis = Boolean(
+      evaluatedActors.length >= 2 &&
+        activeSpeakerActorId &&
+        beatProps.active_speaker_emphasis !== false,
+    );
+    const applyEmphasisToItem = (item) => {
+      if (applySpeakerEmphasis) {
+        const emph = computeActiveSpeakerEmphasis(item.aCfg, {
+          isActiveSpeaker: item.aId === activeSpeakerActorId,
+          hasMultiActors: true,
+          envShadowHex: palette.bg_end,
+        });
+        item.aCfg = emph.actorCfg;
+        item.emphasis = emph;
+        const hasSpeakerAura = Boolean(emph.speakerAuraAdded);
+        const hasScaleBoost = Math.abs(emph.scaleMultiplier - 1) > 1e-4;
+        if (hasScaleBoost || hasSpeakerAura) {
+          item.evalPose = {
+            ...item.evalPose,
+            ...(hasScaleBoost
+              ? {
+                  actorScale: finiteClamp(
+                    item.evalPose.actorScale * emph.scaleMultiplier,
+                    0.45,
+                    2.0,
+                    item.evalPose.actorScale,
+                  ),
+                }
+              : {}),
+            ...(hasSpeakerAura ? { aura: "speaker_focus" } : {}),
+          };
+        }
+      } else {
+        item.emphasis = { dimmed: false, speakerAuraAdded: false, scaleMultiplier: 1.0, globalAlphaUsed: 1.0 };
+      }
+    };
+
     const preLayouts = new Map();
     const subjectBoxes = [];
     for (const item of evaluatedActors) {
+      item.entityType = resolveEntityType(item.aCfg);
+      if (item.entityType === "stickman_3d" || item.entityType === "polytope_4d") {
+        // True 3D/4D entities: ONE rig per actor, evaluated with the shared scene camera in this
+        // pre-layout pass; its projected bounds/anchors drive subject boxes, eye-lines and the
+        // choreography pivot, and the same instance is reused for rendering.
+        applyEmphasisToItem(item);
+        item.emphasisApplied = true;
+        const effScaleMul = Number(item.emphasis?.scaleMultiplier ?? 1.0);
+        const rigCfg =
+          Math.abs(effScaleMul - 1.0) > 1e-4
+            ? {
+                ...item.aCfg,
+                scale: finiteClamp(
+                  finiteClamp(item.aCfg.scale ?? 1.0, 0.4, 2.2, 1.0) * effScaleMul,
+                  0.4,
+                  2.2,
+                  1.0,
+                ),
+              }
+            : item.aCfg;
+        item.rig = createEntityRig({ ...rigCfg, entity_type: item.entityType });
+        item.rigEval = item.rig.evaluateKeyframes(subjectTimeMs, {
+          width,
+          height,
+          floorY,
+          durationMs,
+          bundleClockMs,
+          fps,
+          seed: seed + item.origIndex * 17,
+          camera3D: sceneCamera3D,
+          echoTimesMs: timeSculpt.echoTimesMs,
+          isSpeaking: item.isSpeaking,
+        });
+        const rb = item.rig.computeBounds();
+        const head = item.rig.getAnchor("head_center");
+        const chest = item.rig.getAnchor("chest_center");
+        const feet = item.rig.getAnchor("feet_center");
+        const evalHeadR = Number(item.rigEval?.headRadius);
+        const headR = Number.isFinite(evalHeadR) && evalHeadR > 0
+          ? evalHeadR
+          : Math.max(24, Math.min(Number(rb.width) || 0, Number(rb.height) || 0) * 0.3);
+        preLayouts.set(item.aId, {
+          fromRig: true,
+          headCenter: head,
+          headR,
+          actorX: feet.x,
+          floorY: feet.y,
+          chest,
+          handshakeY: chest.y + headR * 0.4,
+          highFiveY: head.y - headR * 0.6,
+        });
+        subjectBoxes.push({
+          x: Number(Number(rb.x).toFixed(2)),
+          y: Number(Number(rb.y).toFixed(2)),
+          width: Number(Math.max(1, Number(rb.width) || 0).toFixed(2)),
+          height: Number(Math.max(1, Number(rb.height) || 0).toFixed(2)),
+        });
+        continue;
+      }
       const lay = computeStudioActorRigLayout(item.aCfg, item.evalPose, {
         width,
         height,
@@ -771,11 +979,6 @@ export function renderScene(ctx, sceneHostEl, state) {
       };
     });
     const eyeLineMap = solveMultiActorEyeLines(eyeLineNodes, activeSpeakerActorId);
-    const applySpeakerEmphasis = Boolean(
-      evaluatedActors.length >= 2 &&
-        activeSpeakerActorId &&
-        beatProps.active_speaker_emphasis !== false,
-    );
 
     for (const item of evaluatedActors) {
       const eyeSolved = eyeLineMap[item.aId];
@@ -790,35 +993,56 @@ export function renderScene(ctx, sceneHostEl, state) {
           eyeLineTargetId: eyeSolved.targetId,
         };
       }
-      if (applySpeakerEmphasis) {
-        const emph = computeActiveSpeakerEmphasis(item.aCfg, {
-          isActiveSpeaker: item.aId === activeSpeakerActorId,
-          hasMultiActors: true,
-          envShadowHex: palette.bg_end,
-        });
-        item.aCfg = emph.actorCfg;
-        item.emphasis = emph;
-  const hasSpeakerAura = Boolean(emph.speakerAuraAdded);
-        const hasScaleBoost = Math.abs(emph.scaleMultiplier - 1) > 1e-4;
-        if (hasScaleBoost || hasSpeakerAura) {
-          item.evalPose = {
-            ...item.evalPose,
-            ...(hasScaleBoost
-              ? {
-                  actorScale: finiteClamp(
-                    item.evalPose.actorScale * emph.scaleMultiplier,
-                    0.45,
-                    2.0,
-                    item.evalPose.actorScale,
-                  ),
-                }
-              : {}),
-            ...(hasSpeakerAura ? { aura: "speaker_focus" } : {}),
-          };
-        }
-      } else {
-        item.emphasis = { dimmed: false, speakerAuraAdded: false, scaleMultiplier: 1.0, globalAlphaUsed: 1.0 };
+      if (!item.emphasisApplied) {
+        applyEmphasisToItem(item);
       }
+    }
+
+    // World-space depth proxies for the shared 3D camera: 3D/4D actors + the `polytope_4d` prop
+    // are depth-sorted together with the `stage_3d` boxes (far-to-near, separating-plane order).
+    const depthProxies3D = [];
+    if (sceneCamera3D) {
+      for (const item of evaluatedActors) {
+        const wb = item.rigEval?.worldBounds3D;
+        if (item.rig && wb && wb.min && wb.max) {
+          depthProxies3D.push({ id: item.aId, min: wb.min, max: wb.max, item });
+        }
+      }
+      if (beatProps.polytope_4d) {
+        const polyProbe = renderPolytope4D(null, beatProps.polytope_4d, sceneCamera3D, {
+          width,
+          height,
+          timeMs: subjectTimeMs,
+        });
+        if (polyProbe.worldBounds3D) {
+          depthProxies3D.push({
+            id: "__polytope_4d_prop",
+            min: polyProbe.worldBounds3D.min,
+            max: polyProbe.worldBounds3D.max,
+            item: null,
+          });
+        }
+      }
+    }
+    const stage3DOpts = {
+      accentColor: palette.accent,
+      primaryColor: palette.primary,
+      isDarkBg,
+      proxies: depthProxies3D,
+    };
+    // Stage boxes that lie behind every 3D proxy (plus the floor grid) draw first, on the SAME
+    // MIDGROUND internal-camera plane as the actors so feet stay planted on the grid.
+    let stage3DInfo = { rendered: false, stageId: null, faceCount: 0, vertexCount: 0 };
+    if (stage3DId && sceneCamera3D) {
+      ctx.save();
+      if (useInternalCamera && state?.camera) {
+        applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.MIDGROUND, width, height);
+      }
+      if (choreo.bgAlpha < 0.999) {
+        ctx.globalAlpha = choreo.bgAlpha;
+      }
+      stage3DInfo = renderStage3D(ctx, stage3DId, sceneCamera3D, { ...stage3DOpts, phase: "behind" });
+      ctx.restore();
     }
 
     // P2 Behind-Subject Depth Typography (strictly BETWEEN P1 background and P3 foreground actors!)
@@ -861,15 +1085,8 @@ export function renderScene(ctx, sceneHostEl, state) {
     const drawOrderIds = [];
     const reportsByOrigIndex = Array.from({ length: evaluatedActors.length });
 
-    ctx.save();
-    if (useInternalCamera && state?.camera) {
-      applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.MIDGROUND, width, height);
-    }
-    if (choreo.actorAlpha < 0.999) {
-      ctx.globalAlpha = choreo.actorAlpha;
-    }
-    for (const item of drawQueue) {
-      const entityType = safeString(item.aCfg.entity_type, "stickman_2d").toLowerCase();
+    const drawActorItem = (item) => {
+      const entityType = item.entityType || resolveEntityType(item.aCfg);
       let metrics;
       ctx.save();
       if (
@@ -879,21 +1096,26 @@ export function renderScene(ctx, sceneHostEl, state) {
           Math.abs(choreo.actorScaleX - 1) > 1e-4 ||
           Math.abs(choreo.actorScaleY - 1) > 1e-4)
       ) {
-        const ax = width * item.evalPose.xNorm;
-        ctx.translate(ax, floorY + choreo.actorOffsetY);
+        // Choreography pivot: projected 3D feet for rigged 3D/4D actors, 2D layout otherwise
+        const rigLay = item.rig ? preLayouts.get(item.aId) : null;
+        const ax = rigLay ? rigLay.actorX : width * item.evalPose.xNorm;
+        const ay = rigLay ? rigLay.floorY : floorY;
+        ctx.translate(ax, ay + choreo.actorOffsetY);
         ctx.scale(choreo.actorScaleX, choreo.actorScaleY);
-        ctx.translate(-ax, -floorY);
+        ctx.translate(-ax, -ay);
       }
       const partnerId = safeString(item.aCfg.partner_id, "");
       const partnerEntry = partnerId
         ? evaluatedActors.find((e) => e.aId === partnerId && e.aId !== item.aId)
         : evaluatedActors.find((e) => e.aId !== item.aId);
       const partnerLayout = partnerEntry
-        ? computeStudioActorRigLayout(partnerEntry.aCfg, partnerEntry.evalPose, {
-            width,
-            height,
-            floorY,
-          })
+        ? partnerEntry.rig
+          ? preLayouts.get(partnerEntry.aId)
+          : computeStudioActorRigLayout(partnerEntry.aCfg, partnerEntry.evalPose, {
+              width,
+              height,
+              floorY,
+            })
         : null;
       const partnerAnchor = partnerLayout
         ? {
@@ -904,38 +1126,49 @@ export function renderScene(ctx, sceneHostEl, state) {
           }
         : null;
       if (entityType !== "stickman_2d") {
-        const effScaleMul = Number(item.emphasis?.scaleMultiplier ?? 1.0);
-        const rigCfg =
-          Math.abs(effScaleMul - 1.0) > 1e-4
-            ? {
-                ...item.aCfg,
-                scale: finiteClamp(
-                  finiteClamp(item.aCfg.scale ?? 1.0, 0.4, 2.2, 1.0) * effScaleMul,
-                  0.4,
-                  2.2,
-                  1.0,
-                ),
-              }
-            : item.aCfg;
-        const rig = createEntityRig(rigCfg);
-        rig.evaluateKeyframes(localTimeMs, {
-          width,
-          height,
-          floorY,
-          durationMs,
-          bundleClockMs,
-          fps,
-          seed: seed + item.origIndex * 17,
-          isSpeaking: Boolean(!item.aMouth.listening && item.aMouth.viseme && item.aMouth.viseme !== "X"),
-        });
+        let rig = item.rig;
+        if (!rig) {
+          // Legacy procedural entity rigs (`cutout_puppet`, `svg_mascot`, ...): unchanged path
+          const effScaleMul = Number(item.emphasis?.scaleMultiplier ?? 1.0);
+          const rigCfg =
+            Math.abs(effScaleMul - 1.0) > 1e-4
+              ? {
+                  ...item.aCfg,
+                  scale: finiteClamp(
+                    finiteClamp(item.aCfg.scale ?? 1.0, 0.4, 2.2, 1.0) * effScaleMul,
+                    0.4,
+                    2.2,
+                    1.0,
+                  ),
+                }
+              : item.aCfg;
+          rig = createEntityRig({ ...rigCfg, entity_type: entityType });
+          rig.evaluateKeyframes(subjectTimeMs, {
+            width,
+            height,
+            floorY,
+            durationMs,
+            bundleClockMs,
+            fps,
+            seed: seed + item.origIndex * 17,
+            camera3D: sceneCamera3D,
+            echoTimesMs: timeSculpt.echoTimesMs,
+            isSpeaking: Boolean(!item.aMouth.listening && item.aMouth.viseme && item.aMouth.viseme !== "X"),
+          });
+        }
         rig.renderAuraBack(ctx);
         metrics = rig.renderCore(ctx, {
           width,
           height,
           floorY,
           scale,
+          timeMs: subjectTimeMs,
+          subjectTimeMs,
+          camera3D: sceneCamera3D,
+          echoTimesMs: timeSculpt.echoTimesMs,
           mouthPose: item.aMouth,
           acting: item.aActing,
+          emotion: item.evalPose.emotion,
           bundleClockMs,
           seed: seed + item.origIndex * 17,
           isDarkBg,
@@ -983,7 +1216,7 @@ export function renderScene(ctx, sceneHostEl, state) {
           lighting: lightingState,
           partnerAnchor,
         });
-      }
+            }
       ctx.restore();
       drawOrderIds.push(item.aId);
       actorAnchors[item.aId] = metrics;
@@ -994,7 +1227,7 @@ export function renderScene(ctx, sceneHostEl, state) {
         id: item.aId,
         entityType,
         speakerId: item.aSpeaker,
-        pose: item.evalPose.poseName,
+        pose: item.rig && metrics.poseName ? metrics.poseName : item.evalPose.poseName,
         emotion: item.evalPose.emotion,
         viseme: item.aMouth.viseme,
         aura: metrics.auraApplied || "none",
@@ -1012,6 +1245,56 @@ export function renderScene(ctx, sceneHostEl, state) {
         footY: Number(metrics.footY.toFixed(2)),
         headRadius: Number(metrics.headRadius.toFixed(2)),
       };
+    };
+
+    ctx.save();
+    if (useInternalCamera && state?.camera) {
+      applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.MIDGROUND, width, height);
+    }
+    if (choreo.actorAlpha < 0.999) {
+      ctx.globalAlpha = choreo.actorAlpha;
+    }
+    let polytope4DInfo = { rendered: false, preset: null, vertexCount: 0, edgeCount: 0 };
+    const drawPolytopeProp = () => {
+      polytope4DInfo = renderPolytope4D(ctx, beatProps.polytope_4d, sceneCamera3D, {
+        width,
+        height,
+        timeMs: subjectTimeMs,
+      });
+    };
+    if (sceneCamera3D) {
+      // One far-to-near ordering for stage boxes + 3D/4D actors + the 4D prop (camera depth),
+      // then screen-plane (2D) actors on top in their authored z_depth order.
+      const proxiesWithDraw = depthProxies3D.map((px) => ({
+        ...px,
+        draw: () => (px.item ? drawActorItem(px.item) : drawPolytopeProp()),
+      }));
+      const hasPolyProxy = depthProxies3D.some((px) => !px.item);
+      if (beatProps.polytope_4d && !hasPolyProxy) drawPolytopeProp();
+      if (stage3DId) {
+        const rest = renderStage3D(ctx, stage3DId, sceneCamera3D, {
+          ...stage3DOpts,
+          proxies: proxiesWithDraw,
+          phase: "rest",
+        });
+        if (rest.rendered) {
+          stage3DInfo = {
+            ...stage3DInfo,
+            faceCount: stage3DInfo.faceCount + rest.faceCount,
+            proxyOrder: rest.proxyOrder,
+            sequence: [...(stage3DInfo.sequence || []), ...(rest.sequence || [])],
+          };
+        }
+      } else {
+        const order = sortBoxesFarToNear3D(proxiesWithDraw, sceneCamera3D.eye, sceneCamera3D.forward);
+        for (const idx of order) proxiesWithDraw[idx].draw();
+      }
+      const drawn3D = new Set(depthProxies3D.filter((px) => px.item).map((px) => px.item.aId));
+      for (const item of drawQueue) {
+        if (!drawn3D.has(item.aId)) drawActorItem(item);
+      }
+    } else {
+      for (const item of drawQueue) drawActorItem(item);
     }
     ctx.restore();
     const actorReports = reportsByOrigIndex;
@@ -1049,6 +1332,60 @@ export function renderScene(ctx, sceneHostEl, state) {
       }
     }
     ctx.restore();
+
+    const vfxSpec = beatProps.vfx_preset ?? beatProps.vfx ?? null;
+    const vfxInfo = vfxSpec
+      ? renderVfxLayer(ctx, vfxSpec, {
+          width,
+          height,
+          timeMs: subjectTimeMs,
+          bundleClockMs,
+          seed,
+        })
+      : { rendered: false, preset: null, count: 0, deterministic: true };
+
+    let textFxInfo = { rendered: false, fxId: null, code: null, text: "", progress: 0 };
+    let textFxRect = null;
+    if (beatProps.text_fx && choreo.textAlpha > 0.05) {
+      const tfxObj = typeof beatProps.text_fx === "string" ? { id: beatProps.text_fx } : safePlainObject(beatProps.text_fx);
+      const tfxText = safeString(tfxObj.text ?? beatProps.headline ?? beatProps.title ?? state?.beat?.display_text, "");
+      const safeAreaRef = safePlainObject(state?.safeArea);
+      const sx = finiteClamp(safeAreaRef.x ?? Math.round(width * 0.06), 0, width * 0.4, Math.round(width * 0.06));
+      const sy = finiteClamp(safeAreaRef.y ?? Math.round(height * 0.13), 0, height * 0.4, Math.round(height * 0.13));
+      const sw = finiteClamp(safeAreaRef.width ?? Math.round(width * 0.88), 120, width, Math.round(width * 0.88));
+      textFxRect =
+        tfxObj.rect && typeof tfxObj.rect === "object"
+          ? tfxObj.rect
+          : resolvedPlacement?.rect && resolvedPlacement.mode !== "behind_subject_depth"
+            ? resolvedPlacement.rect
+            : { x: sx, y: sy, width: sw, height: Math.round(height * 0.13) };
+      textFxInfo = renderTextFx(ctx, tfxObj, tfxText, textFxRect, {
+        timeMs: localTimeMs,
+        durationMs,
+        seed,
+        accentColor: palette.accent,
+        isDarkBg,
+        opacity: choreo.textAlpha,
+      });
+    }
+
+    const sceneFxInfo = beatProps.scene_fx
+      ? renderSceneFx(ctx, beatProps.scene_fx, {
+          width,
+          height,
+          timeMs: bundleClockMs,
+          seed,
+          audioEnergy: state?.audioEnergy,
+        })
+      : { rendered: false, activeIds: [], skippedCount: 0, wcagFlashSafe: true, details: [] };
+
+    const tactile4DInfo = beatProps.tactile_4d
+      ? renderTactile4DOverlay(ctx, beatProps.tactile_4d, {
+          width,
+          height,
+          localTimeMs,
+        })
+      : { rendered: false, activeRings: 0, chromaticActive: false };
 
     let balloonPlacements = [];
     const balloonHost =
@@ -1117,6 +1454,35 @@ export function renderScene(ctx, sceneHostEl, state) {
         }
         balloonObstacles.push(obsRect);
       }
+      if (textFxInfo.rendered && textFxRect) {
+        let tfxObs = {
+          x: Math.round(Number(textFxRect.x || 0)),
+          y: Math.round(Number(textFxRect.y || 0)),
+          width: Math.max(1, Math.round(Number(textFxRect.width || 0))),
+          height: Math.max(1, Math.round(Number(textFxRect.height || 0))),
+        };
+        // Text FX is painted in canvas space AFTER the internal-camera passes, so it only needs
+        // projecting when a CSS camera transforms the canvas (balloon layer is not transformed).
+        if (shouldProjectCamera && !useInternalCamera && state?.camera) {
+          const corners = [
+            { x: tfxObs.x, y: tfxObs.y },
+            { x: tfxObs.x + tfxObs.width, y: tfxObs.y },
+            { x: tfxObs.x, y: tfxObs.y + tfxObs.height },
+            { x: tfxObs.x + tfxObs.width, y: tfxObs.y + tfxObs.height },
+          ].map((pt) => projectPointInternalCamera(pt, state.camera, DEPTH_PLANES.MIDGROUND, width, height));
+          const minPx = Math.min(...corners.map((c) => c.x));
+          const maxPx = Math.max(...corners.map((c) => c.x));
+          const minPy = Math.min(...corners.map((c) => c.y));
+          const maxPy = Math.max(...corners.map((c) => c.y));
+          tfxObs = {
+            x: Math.round(minPx),
+            y: Math.round(minPy),
+            width: Math.max(1, Math.round(maxPx - minPx)),
+            height: Math.max(1, Math.round(maxPy - minPy)),
+          };
+        }
+        balloonObstacles.push(tfxObs);
+      }
       balloonPlacements = renderPostCameraSpeechBalloons(
         balloonHost,
         beatProps.speech_balloons,
@@ -1134,13 +1500,24 @@ export function renderScene(ctx, sceneHostEl, state) {
 
     return {
       sceneType: "blueprint_puppet",
-      rigMode: "stickman",
+      rigMode,
       internalCameraApplied: useInternalCamera,
       choreographyStage: choreo.stageIndex,
       stageFormation: formationSlots[0]?.formation || "single",
       worldId: worldId || null,
       activeSpeakerActorId,
       crowdBackdrop: crowdBackdropInfo,
+      stage3D: stage3DInfo,
+      polytope4D: polytope4DInfo,
+      timeSculpt,
+      tactile4D: {
+        ...tactile4DInfo,
+        hitStopFrozen: hitStopState.frozen,
+      },
+      tactileFoleyMarkers,
+      vfx: vfxInfo,
+      textFx: textFxInfo,
+      sceneFx: sceneFxInfo,
       behindSubjectTextRendered: Boolean(behindSubjectInfo.rendered),
       placement: resolvedPlacement,
       balloonCount: balloonPlacements.length,
