@@ -4,6 +4,7 @@
  */
 
 import { evaluateSpringAt } from "../engine/spring.mjs";
+import { LIMITS, finiteClamp, sanitizeCssColor, sanitizeText } from "../engine/safe_props.mjs";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -71,14 +72,14 @@ function readPalette(theme, props) {
     return { ...DEFAULT_PALETTE };
   }
   return {
-    bg: p.bg || DEFAULT_PALETTE.bg,
-    bg_end: p.bg_end || p.bg || DEFAULT_PALETTE.bg_end,
-    surface: p.surface || DEFAULT_PALETTE.surface,
-    primary: p.primary || DEFAULT_PALETTE.primary,
-    accent: p.accent || DEFAULT_PALETTE.accent,
-    text: p.text || DEFAULT_PALETTE.text,
-    text_muted: p.text_muted || DEFAULT_PALETTE.text_muted,
-    border: p.border || DEFAULT_PALETTE.border,
+    bg: sanitizeCssColor(p.bg, DEFAULT_PALETTE.bg),
+    bg_end: sanitizeCssColor(p.bg_end || p.bg, DEFAULT_PALETTE.bg_end),
+    surface: sanitizeCssColor(p.surface, DEFAULT_PALETTE.surface),
+    primary: sanitizeCssColor(p.primary, DEFAULT_PALETTE.primary),
+    accent: sanitizeCssColor(p.accent, DEFAULT_PALETTE.accent),
+    text: sanitizeCssColor(p.text, DEFAULT_PALETTE.text),
+    text_muted: sanitizeCssColor(p.text_muted, DEFAULT_PALETTE.text_muted),
+    border: sanitizeCssColor(p.border, DEFAULT_PALETTE.border),
   };
 }
 
@@ -102,7 +103,7 @@ export function renderScene(ctx, sceneHostEl, state) {
   const props = state?.beat?.props && typeof state.beat.props === "object" ? state.beat.props : {};
   const palette = readPalette(state?.theme, props);
 
-  const title = String(props.title || props.headline || "نقشه مسیر توضیحی");
+  const title = sanitizeText(props.title || props.headline, LIMITS.MAX_TEXT_LEN) || "نقشه مسیر توضیحی";
   const rawSteps = Array.isArray(props.steps) && props.steps.length > 0
     ? props.steps
     : [
@@ -110,7 +111,7 @@ export function renderScene(ctx, sceneHostEl, state) {
         { label: "۲. ساختار بصری", caption: "چیدمان تمیز و قابل فهم" },
         { label: "۳. نتیجه‌گیری", caption: "دعوت به اقدام شفاف" },
       ];
-  const steps = rawSteps.slice(0, 4);
+  const steps = rawSteps.slice(0, LIMITS.MAX_WHITEBOARD_STEPS);
   const isLandscape = width >= height;
   const minDim = Math.min(width, height);
 
@@ -154,7 +155,7 @@ export function renderScene(ctx, sceneHostEl, state) {
     svg.style.overflow = "visible";
 
     // Title underline hand-drawn stroke
-    const titleY = height * (isLandscape ? 0.16 : 0.17);
+    const titleY = height * (isLandscape ? 0.14 : 0.125);
     const underlineLen = width * (isLandscape ? 0.36 : 0.52);
     const underlineP = clamp(strokeProgress * 3.5, 0, 1);
     const underlinePath = createSvgEl(doc, "path");
@@ -193,11 +194,16 @@ export function renderScene(ctx, sceneHostEl, state) {
         });
       }
     } else {
+      // Portrait 9:16 safe-zone layout: finish above bottom RTL captions (~70% height) & Shorts UI
       const boxW = width * 0.78;
       const boxX = (width - boxW) * 0.5;
-      const startY = height * 0.27;
-      const availH = height * 0.56;
-      const gapY = height * 0.038;
+      const safeBottomPx =
+        state?.safeArea && Number.isFinite(Number(state.safeArea.y)) && Number.isFinite(Number(state.safeArea.height))
+          ? Math.min(height * 0.7, Number(state.safeArea.y) + Number(state.safeArea.height) * 0.94)
+          : height * 0.695;
+      const startY = height * 0.215;
+      const availH = Math.max(height * 0.34, finiteClamp(safeBottomPx - startY, height * 0.34, height * 0.485, height * 0.475));
+      const gapY = height * (count >= 4 ? 0.022 : 0.028);
       const boxH = (availH - gapY * (count - 1)) / count;
       for (let i = 0; i < count; i += 1) {
         boxes.push({

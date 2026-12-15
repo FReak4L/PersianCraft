@@ -9,7 +9,7 @@
     "node": ">=22.0.0"
   },
   "scripts": {
-    "check": "node --check engine/spring.mjs && node --check engine/ik2bone.mjs && node --check engine/eye_fsm.mjs && node --check templates/overlays.js && node --check engine/cdp_pipe.mjs",
+    "check": "for f in engine/*.mjs scenes/*.mjs templates/*.js; do node --check \"$f\" || exit 1; done",
     "render": "node engine/cdp_pipe.mjs"
   },
   "dependencies": {},

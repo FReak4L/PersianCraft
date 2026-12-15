@@ -4,6 +4,7 @@
  */
 
 import { evaluateSpringAt } from "../engine/spring.mjs";
+import { LIMITS, sanitizeCssColor } from "../engine/safe_props.mjs";
 
 const DEFAULT_PALETTE = Object.freeze({
   bg: "#090b12",
@@ -77,14 +78,14 @@ export function formatChartNumber(
 function readPalette(theme) {
   const p = theme?.palette && typeof theme.palette === "object" ? theme.palette : {};
   return {
-    bg: p.bg || DEFAULT_PALETTE.bg,
-    bg_end: p.bg_end || DEFAULT_PALETTE.bg_end,
-    surface: p.surface || DEFAULT_PALETTE.surface,
-    primary: p.primary || DEFAULT_PALETTE.primary,
-    accent: p.accent || DEFAULT_PALETTE.accent,
-    text: p.text || DEFAULT_PALETTE.text,
-    text_muted: p.text_muted || DEFAULT_PALETTE.text_muted,
-    border: p.border || DEFAULT_PALETTE.border,
+    bg: sanitizeCssColor(p.bg, DEFAULT_PALETTE.bg),
+    bg_end: sanitizeCssColor(p.bg_end, DEFAULT_PALETTE.bg_end),
+    surface: sanitizeCssColor(p.surface, DEFAULT_PALETTE.surface),
+    primary: sanitizeCssColor(p.primary, DEFAULT_PALETTE.primary),
+    accent: sanitizeCssColor(p.accent, DEFAULT_PALETTE.accent),
+    text: sanitizeCssColor(p.text, DEFAULT_PALETTE.text),
+    text_muted: sanitizeCssColor(p.text_muted, DEFAULT_PALETTE.text_muted),
+    border: sanitizeCssColor(p.border, DEFAULT_PALETTE.border),
   };
 }
 
@@ -115,7 +116,7 @@ export function renderScene(ctx, sceneHostEl, state) {
   const prefix = String(props.prefix || "");
   const decimals = Number.isInteger(props.decimals) ? clamp(props.decimals, 0, 3) : 0;
 
-  const rawBars = Array.isArray(props.bars) && props.bars.length > 0
+  const rawBars = (Array.isArray(props.bars) && props.bars.length > 0
     ? props.bars
     : Array.isArray(props.series) && props.series.length > 0
       ? props.series
@@ -124,15 +125,16 @@ export function renderScene(ctx, sceneHostEl, state) {
           { label: "فصل ۲", value: 64 },
           { label: "فصل ۳", value: 82 },
           { label: "فصل ۴", value: 96, highlight: true },
-        ];
+        ]
+  ).slice(0, LIMITS.MAX_CHART_POINTS);
 
   const isLandscape = width >= height;
   const minDim = Math.min(width, height);
   const chartBox = {
     x: width * (isLandscape ? 0.1 : 0.08),
-    y: height * (isLandscape ? 0.3 : 0.34),
+    y: height * (isLandscape ? 0.3 : 0.25),
     w: width * (isLandscape ? 0.8 : 0.84),
-    h: height * (isLandscape ? 0.54 : 0.42),
+    h: height * (isLandscape ? 0.54 : 0.4),
   };
 
   // Smooth overdamped spring (damping=200 per spec) with high stiffness so it converges cleanly within ~1s

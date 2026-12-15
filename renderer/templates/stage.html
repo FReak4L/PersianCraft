@@ -44,6 +44,11 @@
         <canvas id="sc-canvas" class="sc-scene-canvas" width="1080" height="1920"></canvas>
         <div id="sc-scene-root" class="sc-scene-root sc-scene-dom"></div>
       </div>
+      <div
+        id="sc-camera-atmosphere"
+        aria-hidden="true"
+        style="position:absolute;inset:0;pointer-events:none;z-index:15;display:none;"
+      ></div>
       <div id="sc-overlay-root"></div>
     </main>
 
@@ -55,6 +60,7 @@
         resolveActiveBeat,
         resolveDefaultSceneType,
       } from "../scenes/registry.mjs";
+      import { evaluateStageCamera } from "../engine/stage_camera.mjs";
       import {
         invalidateOverlayRenderCache,
         renderCompositionLayers,
@@ -76,6 +82,7 @@
       const ctx = canvas.getContext("2d");
       const sceneRoot = document.getElementById("sc-scene-root");
       const overlayRoot = document.getElementById("sc-overlay-root");
+      const cameraAtmosEl = document.getElementById("sc-camera-atmosphere");
       const outlineFloodEl = document.getElementById("sc-outline-flood");
 
       const stageState = {
@@ -273,6 +280,51 @@
       }
 
       /**
+       * Combine optional transition and stage-camera CSS transforms cleanly.
+       * @param {string} transTransform
+       * @param {string} camTransform
+       */
+      function combineTransforms(transTransform, camTransform) {
+        const t = transTransform && transTransform !== "none" ? transTransform : "";
+        const c = camTransform && camTransform !== "none" ? camTransform : "";
+        if (t && c) return `${t} ${c}`;
+        return t || c || "none";
+      }
+
+      /**
+       * Apply camera vignette / dramatic spotlight overlay deterministically.
+       * @param {{ vignette: number, spotlight: number, spotlightX: number, spotlightY: number, spotlightRadius: number }} cam
+       */
+      function applyCameraAtmosphere(cam) {
+        if (!cameraAtmosEl) {
+          return;
+        }
+        const vig = Number(cam?.vignette || 0);
+        const spot = Number(cam?.spotlight || 0);
+        if (vig <= 0.01 && spot <= 0.01) {
+          cameraAtmosEl.style.display = "none";
+          cameraAtmosEl.style.background = "none";
+          return;
+        }
+        const cxPct = Math.round(Number(cam.spotlightX ?? 0.5) * 100);
+        const cyPct = Math.round(Number(cam.spotlightY ?? 0.45) * 100);
+        const rPct = Math.round(Number(cam.spotlightRadius ?? 0.36) * 100);
+        const layers = [];
+        if (spot > 0.01) {
+          layers.push(
+            `radial-gradient(circle at ${cxPct}% ${cyPct}%, rgba(255,255,255,0) 0%, rgba(2,6,23,${(spot * 0.35).toFixed(3)}) ${rPct}%, rgba(2,6,23,${spot.toFixed(3)}) ${Math.min(100, rPct + 34)}%)`,
+          );
+        }
+        if (vig > 0.01) {
+          layers.push(
+            `radial-gradient(ellipse at 50% 50%, rgba(0,0,0,0) 48%, rgba(2,6,23,${vig.toFixed(3)}) 100%)`,
+          );
+        }
+        cameraAtmosEl.style.display = "block";
+        cameraAtmosEl.style.background = layers.join(", ");
+      }
+
+      /**
        * Render active polymorphic scene (and optional outgoing transition scene) deterministically.
        * Each scene renders its Canvas2D and DOM together inside its dedicated `.sc-scene-slot`
        * so incoming canvas+DOM cleanly covers outgoing canvas+DOM during wipes, slides, and crossfades.
@@ -296,6 +348,19 @@
           totalDurationMs,
           stageState.defaultSceneType,
         );
+        const inCamera = evaluateStageCamera({
+          beat: resolved.beat,
+          previousBeat: resolved.previousBeat,
+          continuity: resolved.continuity,
+          localTimeMs: resolved.localTimeMs,
+          durationMs: resolved.durationMs,
+          width,
+          height,
+          fps,
+          seed: stageState.seed,
+        });
+        applyCameraAtmosphere(inCamera);
+
         clearElement(outDom);
         clearElement(sceneRoot);
 
@@ -327,6 +392,7 @@
           fps,
           timeMs,
           theme: stageState.theme,
+          safeArea: graph.safe_area || null,
           timeline: stageState.timeline,
           bundle: stageState.bundle,
           bundleAssets,
@@ -336,6 +402,8 @@
           speechPhrases: stageState.bundle?.speech_phrases ?? null,
           seed: stageState.seed,
           transparentHud: isTransparentHud,
+          continuity: resolved.continuity || { continuedFromPrev: false },
+          camera: inCamera,
         };
 
         if (resolved.inTransition && resolved.previousBeat) {
@@ -345,15 +413,24 @@
             resolved.transitionMs,
             { fps },
           );
+          const outCamera = evaluateStageCamera({
+            beat: resolved.previousBeat,
+            localTimeMs: resolved.prevLocalTimeMs,
+            durationMs: resolved.prevDurationMs,
+            width,
+            height,
+            fps,
+            seed: stageState.seed,
+          });
 
           outSlot.hidden = false;
           outSlot.style.display = "";
           outSlot.style.opacity = String(tr.outgoingAlpha);
-          outSlot.style.transform = tr.outgoingTransform;
+          outSlot.style.transform = combineTransforms(tr.outgoingTransform, outCamera.cssTransform);
           outSlot.style.clipPath = tr.outgoingClipPath;
 
           inSlot.style.opacity = String(tr.incomingAlpha);
-          inSlot.style.transform = tr.incomingTransform;
+          inSlot.style.transform = combineTransforms(tr.incomingTransform, inCamera.cssTransform);
           inSlot.style.clipPath = tr.incomingClipPath;
 
           const outRenderer = getSceneRenderer(
@@ -369,6 +446,8 @@
             outRenderer(outCtx, outDom, {
               ...baseState,
               beat: resolved.previousBeat,
+              camera: outCamera,
+              continuity: { continuedFromPrev: false },
               localTimeMs: resolved.prevLocalTimeMs,
               durationMs: resolved.prevDurationMs,
               progress: resolved.prevProgress,
@@ -384,7 +463,7 @@
             });
           }
 
-          return resolved;
+          return { ...resolved, camera: inCamera };
         }
 
         outSlot.hidden = true;
@@ -394,7 +473,7 @@
         outSlot.style.clipPath = "none";
 
         inSlot.style.opacity = "1";
-        inSlot.style.transform = "none";
+        inSlot.style.transform = inCamera.cssTransform;
         inSlot.style.clipPath = "none";
 
         if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.beat.scene_type)) {
@@ -408,7 +487,7 @@
           });
         }
 
-        return resolved;
+        return { ...resolved, camera: inCamera };
       }
 
       /**
@@ -583,7 +662,116 @@
           timeMs: safeTimeMs,
           activeBeatId: resolved.beat.id,
           sceneType: resolved.beat.scene_type,
+          cameraPreset: resolved.camera?.preset || "static",
+          continuedFromPrev: Boolean(resolved.continuity?.continuedFromPrev),
           activeLayers: overlayResult.renderedIds,
+        };
+      };
+
+      /**
+       * Live post-HarfBuzz DOM/SVG safe-zone, clipping & RTL-caption collision audit.
+       * Deterministic read-only probe called in CI and pre-spend visual QA gates.
+       */
+      window.__PERSIANCRAFT_READCHECK__ = function persiancraftReadcheck() {
+        const w = Number(canvas.width || stageState.graph?.width || 1080);
+        const h = Number(canvas.height || stageState.graph?.height || 1920);
+        const stageRect = stageEl.getBoundingClientRect();
+        const scaleX = stageRect.width > 0 ? w / stageRect.width : 1;
+        const scaleY = stageRect.height > 0 ? h / stageRect.height : 1;
+        const toStageRect = (el) => {
+          const r = el.getBoundingClientRect();
+          return {
+            left: (r.left - stageRect.left) * scaleX,
+            top: (r.top - stageRect.top) * scaleY,
+            right: (r.right - stageRect.left) * scaleX,
+            bottom: (r.bottom - stageRect.top) * scaleY,
+            width: r.width * scaleX,
+            height: r.height * scaleY,
+          };
+        };
+        const intersects = (a, b, pad = 2) =>
+          a.width > 1 &&
+          a.height > 1 &&
+          b.width > 1 &&
+          b.height > 1 &&
+          a.left + pad < b.right &&
+          a.right - pad > b.left &&
+          a.top + pad < b.bottom &&
+          a.bottom - pad > b.top;
+
+        const issues = [];
+        let clippedCount = 0;
+        let captionCollisions = 0;
+
+        // Gather visible RTL caption boxes from overlayRoot
+        const captionBoxes = [];
+        const capEls = overlayRoot.querySelectorAll(".sc-caption-line, [data-layer-type='rtl_captions'] .sc-caption-line");
+        for (const cel of capEls) {
+          const cr = toStageRect(cel);
+          if (cr.width > 2 && cr.height > 2) {
+            captionBoxes.push(cr);
+            if (cr.left < -4 || cr.right > w + 4 || cr.top < -4 || cr.bottom > h + 4) {
+              clippedCount += 1;
+              issues.push({ kind: "caption_clipped", rect: cr });
+            }
+          }
+        }
+
+        // Audit scene DOM text/card blocks (excluding full-viewport <svg> wrapper and hidden nodes)
+        const sceneNodes = sceneRoot.querySelectorAll("h1, h2, h3, p, div, span, section, article");
+        for (const el of sceneNodes) {
+          if (!el.textContent || !el.textContent.trim()) {
+            continue;
+          }
+          if (typeof window.getComputedStyle === "function") {
+            const cs = window.getComputedStyle(el);
+            if (
+              cs.display === "none" ||
+              cs.visibility === "hidden" ||
+              Number.parseFloat(cs.opacity || "1") < 0.05
+            ) {
+              continue;
+            }
+          }
+          // Skip outer full-bleed containers; audit leaf-like cards & text elements
+          if (el.children.length > 0 && el.tagName === "DIV" && el.getBoundingClientRect().height * scaleY > h * 0.75) {
+            continue;
+          }
+          const r = toStageRect(el);
+          if (r.width < 2 || r.height < 2) {
+            continue;
+          }
+          if (r.left < -8 || r.right > w + 8 || r.top < -8 || r.bottom > h + 8) {
+            clippedCount += 1;
+            issues.push({
+              kind: "scene_element_clipped",
+              tag: el.tagName,
+              text: el.textContent.trim().slice(0, 40),
+              rect: r,
+            });
+          }
+          for (const cap of captionBoxes) {
+            if (intersects(r, cap, 4)) {
+              captionCollisions += 1;
+              issues.push({
+                kind: "caption_collision",
+                tag: el.tagName,
+                text: el.textContent.trim().slice(0, 40),
+                rect: r,
+                captionRect: cap,
+              });
+            }
+          }
+        }
+
+        return {
+          ok: clippedCount === 0 && captionCollisions === 0,
+          width: w,
+          height: h,
+          clippedCount,
+          captionCollisions,
+          issueCount: issues.length,
+          issues: issues.slice(0, 24),
         };
       };
 

@@ -543,6 +543,12 @@ def _project_beat_for_digest(beat: Any) -> dict[str, Any]:
         beat_dict["speaker_id"] = speaker_val
     if beat.tone_tag is not None:
         beat_dict["tone_tag"] = beat.tone_tag
+    raw_voff = getattr(beat, "visual_offset_ms", 0)
+    if isinstance(raw_voff, int) and not isinstance(raw_voff, bool) and raw_voff != 0:
+        beat_dict["visual_offset_ms"] = raw_voff
+    raw_world = getattr(beat, "world_id", None)
+    if isinstance(raw_world, str) and raw_world.strip():
+        beat_dict["world_id"] = raw_world.strip()
     return beat_dict
 
 

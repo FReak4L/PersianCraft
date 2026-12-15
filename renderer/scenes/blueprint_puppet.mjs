@@ -381,15 +381,19 @@ export function renderScene(ctx, sceneHostEl, state) {
   }
 
   // 2. Entrance spring bounce & quantized proportional puppet rig
-  const entry = evaluateSpringAt({
-    from: 180 * scale,
-    to: 0,
-    timeSec: puppetTimeSec,
-    stiffness: 180,
-    damping: 20,
-    mass: 1,
-    fps: 30,
-  });
+  // Skip drop-in bounce when continuing seamlessly inside the same world (`camera_flow` / `world_id`)
+  const continuedFromPrev = Boolean(state?.continuity?.continuedFromPrev);
+  const entry = continuedFromPrev
+    ? { value: 0, velocity: 0, settled: true }
+    : evaluateSpringAt({
+        from: 180 * scale,
+        to: 0,
+        timeSec: puppetTimeSec,
+        stiffness: 180,
+        damping: 20,
+        mass: 1,
+        fps: 30,
+      });
 
   const cx = width * 0.5;
   const bodyY = height * 0.54 + entry.value + acting.headBobPx * 0.65 * scale;
@@ -505,17 +509,24 @@ export function renderScene(ctx, sceneHostEl, state) {
       ctx.fill();
     }
 
-    // Eyebrow with speech-stress/emphasis lift (asymmetric for sarcastic_genz)
+    // Eyebrow with arched joyful/surprised curve & speech-stress/emphasis lift
     const browLiftPx = ox < 0 ? acting.leftBrowLiftPx : acting.rightBrowLiftPx;
+    const archPx = finiteClamp(eye.browArchPx ?? 0, -10, 18, 0);
+    const extraArchLift = archPx > 0 ? archPx * 0.45 : 0;
     ctx.save();
-    ctx.translate(ex, ey - (32 + browLiftPx) * scale);
+    ctx.translate(ex, ey - (32 + browLiftPx + extraArchLift) * scale);
     const tiltSign = ox < 0 ? 1 : -1;
     ctx.rotate((tiltSign * eye.browTiltDeg * Math.PI) / 180);
     ctx.strokeStyle = palette.stroke;
-    ctx.lineWidth = Math.max(2.5, 7 * scale);
+    ctx.lineWidth = Math.max(2.5, 6.5 * scale);
+    ctx.lineCap = "round";
     ctx.beginPath();
     ctx.moveTo(-18 * scale, 0);
-    ctx.lineTo(18 * scale, 0);
+    if (typeof ctx.quadraticCurveTo === "function" && Math.abs(archPx) >= 1) {
+      ctx.quadraticCurveTo(0, -archPx * scale, 18 * scale, 0);
+    } else {
+      ctx.lineTo(18 * scale, 0);
+    }
     ctx.stroke();
     ctx.restore();
   }
