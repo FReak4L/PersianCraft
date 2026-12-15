@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import math
 import random
 import re
 import secrets
@@ -2472,4 +2473,171 @@ def compute_persian_wer(reference: str, hypothesis: str) -> dict[str, Any]:
         "insertions": insertions,
         "ref_words": m,
         "hyp_words": n,
+    }
+
+
+# Verified 18 Persian neural-TTS orthography traps from aligh98/tts-director (fa-traps.tsv).
+PERSIAN_TTS_DELIVERY_TRAPS: dict[str, dict[str, str]] = {
+    "بالاخره": {"kind": "ال", "suggested_tts": "بِلَخَرِه", "note": "bel'akhare, never بِلاخَره"},
+    "بالفعل": {"kind": "ال", "suggested_tts": "بِلْفِعْلْ", "note": "belfe'l"},
+    "بالعکس": {"kind": "ال", "suggested_tts": "بِلْعَکْسْ", "note": "bel'aks"},
+    "بالکل": {"kind": "ال", "suggested_tts": "بِلْکُلْ", "note": "belkol"},
+    "بالقوه": {"kind": "ال", "suggested_tts": "بِلْقُوِّه", "note": "belghovve"},
+    "علی‌الخصوص": {"kind": "ال", "suggested_tts": "عَلَلْخُصُوصْ", "note": "'alalkhosus"},
+    "علی‌الحساب": {"kind": "ال", "suggested_tts": "عَلَلْحِسابْ", "note": "'alalhesab"},
+    "علی‌الظاهر": {"kind": "ال", "suggested_tts": "عَلَزّاهِرْ", "note": "'alazzaher"},
+    "فی‌الواقع": {"kind": "ال", "suggested_tts": "فِلْواقِعْ", "note": "felvaghe'"},
+    "فی‌المثل": {"kind": "ال", "suggested_tts": "فِلْمَثَلْ", "note": "felmasal"},
+    "فوق‌العاده": {"kind": "ال", "suggested_tts": "فُوقُلْعادِه", "note": "foghol'ade"},
+    "حتی‌الامکان": {"kind": "ال", "suggested_tts": "حَتَّلْاِمْکانْ", "note": "hattalemkan"},
+    "بین‌المللی": {"kind": "ال", "suggested_tts": "بِیْنُلْمِلَلی", "note": "beynolmelali"},
+    "حتی": {"kind": "ی=ا", "suggested_tts": "حَتّا", "note": "hatta"},
+    "موسی": {"kind": "ی=ا", "suggested_tts": "مُوسا", "note": "musa"},
+    "عیسی": {"kind": "ی=ا", "suggested_tts": "عیسا", "note": "'isa"},
+    "مصطفی": {"kind": "ی=ا", "suggested_tts": "مُصْطَفا", "note": "mostafa"},
+    "یحیی": {"kind": "ی=ا", "suggested_tts": "یَحْیا", "note": "yahya"},
+}
+
+_TTS_AUDIO_TAG_RE = re.compile(r"\[([^\[\]\r\n]{1,64})\]")
+_TTS_STACKED_TAGS_RE = re.compile(r"(?:\[[^\[\]\r\n]{1,64}\]\s*){3,}")
+_TTS_PERSIAN_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
+_TTS_LAUGHTER_TEXT_RE = re.compile(r"(?:هاها+|ههه+|خخخ+)")
+_TTS_STRETCHED_VOWEL_RE = re.compile(r"([اآوی])\1{2,}")
+_TTS_SENTENCE_SPLIT_RE = re.compile(r"[.!?؟؛\n]+")
+_TTS_STAGING_TAGS: frozenset[str] = frozenset(
+    {"music", "intro", "outro", "sfx", "bgm", "sound", "applause_track", "transition"}
+)
+_TTS_BROKEN_ALEF_RESPELLINGS: dict[str, str] = {
+    "بِلاخَره": "بِلَخَرِه",
+    "بلاخره": "بِلَخَرِه",
+    "بِلاخَرِه": "بِلَخَرِه",
+}
+
+
+def lint_persian_tts_delivery(
+    tts_text: str,
+    *,
+    display_text: str | None = None,
+    duration_s: float | None = None,
+    max_tags_per_sentence: float = 0.3,
+    error_tags_per_sentence: float = 0.5,
+    target_cps: float = 9.6,
+) -> dict[str, Any]:
+    """Zero-credit pre-spend Persian ElevenLabs delivery & trap linter (aligh98/tts-director).
+
+    Checks:
+      1. 18 verified Arabic-article ``ال`` and final ``ی=ا`` orthography traps.
+      2. Persian Alef vowel-length respelling traps (e.g. ``بِلاخَره`` vs ``بِلَخَرِه``).
+      3. Audio-tag density (warn > 0.3 / error > 0.5 tags/sentence), 3+ stacked tags,
+         staging tags (``[music]``/``[intro]``), and non-English Persian-script ``[tags]``.
+      4. Written laughter (``هاها``/``ههه``/``خخخ``) and stretched vowels (``وااای``).
+      5. Persian ElevenLabs speaking-rate baseline (9.6 chars/s).
+    """
+    text = str(tts_text or "")
+    errors: list[str] = []
+    warnings: list[str] = []
+    traps: list[dict[str, str]] = []
+
+    # Match complete Persian lexical tokens (never substring matches like موسی inside موسیقی),
+    # while accepting both ZWNJ and space variants for multi-part Arabic-article traps.
+    norm_space = text.replace("\u200c", " ")
+    for word, meta in PERSIAN_TTS_DELIVERY_TRAPS.items():
+        alt = word.replace("\u200c", " ")
+        word_pat = re.compile(
+            rf"(?<![\u0600-\u06FF\u200c\w]){re.escape(word)}(?![\u0600-\u06FF\u200c\w])"
+        )
+        alt_pat = (
+            re.compile(
+                rf"(?<![\u0600-\u06FF\u200c\w]){re.escape(alt)}(?![\u0600-\u06FF\u200c\w])"
+            )
+            if alt != word
+            else None
+        )
+        if word_pat.search(text) or (alt_pat is not None and alt_pat.search(norm_space)):
+            traps.append(
+                {
+                    "word": word,
+                    "kind": meta["kind"],
+                    "suggested_tts": meta["suggested_tts"],
+                    "note": meta["note"],
+                }
+            )
+            warnings.append(
+                f"persian_tts_trap:{word} ({meta['kind']}) -> {meta['suggested_tts']}"
+            )
+
+    for bad_alef, fix in _TTS_BROKEN_ALEF_RESPELLINGS.items():
+        if bad_alef in text:
+            errors.append(
+                f"persian_alef_vowel_error:{bad_alef} uses long Alef (/ɒː/); use {fix}"
+            )
+
+    # If display_text was supplied and tts_text respelled a trap by adding extra Alef characters,
+    # warn per tts-director's Persian Alef count rule.
+    if display_text is not None:
+        disp_alefs = display_text.count("ا") + display_text.count("آ")
+        tts_alefs = text.count("ا") + text.count("آ")
+        if tts_alefs > disp_alefs + 2 and not any(
+            t["kind"] == "ی=ا" for t in traps
+        ):
+            warnings.append(
+                f"persian_alef_inflation:tts_text has {tts_alefs} Alefs "
+                f"vs {disp_alefs} in display_text"
+            )
+
+    raw_tags = _TTS_AUDIO_TAG_RE.findall(text)
+    for tag in raw_tags:
+        tag_norm = tag.strip().lower()
+        if _TTS_PERSIAN_SCRIPT_RE.search(tag):
+            errors.append(f"persian_script_audio_tag:[{tag}] (ElevenLabs expects English tags)")
+        if tag_norm in _TTS_STAGING_TAGS:
+            errors.append(f"staging_audio_tag_forbidden:[{tag}]")
+
+    if _TTS_STACKED_TAGS_RE.search(text):
+        errors.append("stacked_audio_tags:3+ consecutive [tags] degrade neural prosody")
+
+    spoken_only = _TTS_AUDIO_TAG_RE.sub("", text).strip()
+    sentences = [s.strip() for s in _TTS_SENTENCE_SPLIT_RE.split(spoken_only) if s.strip()]
+    sentence_count = max(1, len(sentences))
+    raw_tag_density = len(raw_tags) / float(sentence_count)
+    tag_density = round(raw_tag_density, 3)
+    if raw_tags and raw_tag_density > error_tags_per_sentence:
+        errors.append(
+            f"audio_tag_density_exceeded:{tag_density} tags/sentence (> {error_tags_per_sentence})"
+        )
+    elif raw_tags and raw_tag_density > max_tags_per_sentence:
+        warnings.append(
+            f"audio_tag_density_high:{tag_density} tags/sentence (> {max_tags_per_sentence})"
+        )
+
+    if _TTS_LAUGHTER_TEXT_RE.search(spoken_only):
+        warnings.append("written_laughter_detected:prefer English audio tag [laughs] over هاها/ههه")
+    if _TTS_STRETCHED_VOWEL_RE.search(spoken_only):
+        warnings.append("stretched_vowel_detected:avoid 3+ repeated Persian vowel letters")
+
+    spoken_chars = len(re.sub(r"\s+", "", spoken_only))
+    est_dur_s = round(spoken_chars / max(1.0, float(target_cps)), 3)
+    measured_cps: float | None = None
+    if duration_s is not None and math.isfinite(float(duration_s)) and float(duration_s) > 0.0:
+        raw_measured_cps = spoken_chars / float(duration_s)
+        measured_cps = round(raw_measured_cps, 2)
+        if raw_measured_cps < 5.5 or raw_measured_cps > 14.0:
+            warnings.append(
+                f"persian_cps_out_of_range:{measured_cps} chars/s "
+                f"(expected 5.5..14.0, baseline {target_cps})"
+            )
+
+    return {
+        "ok": len(errors) == 0,
+        "errors": errors,
+        "warnings": warnings,
+        "traps": traps,
+        "metrics": {
+            "tag_count": len(raw_tags),
+            "sentence_count": sentence_count,
+            "tag_density": tag_density,
+            "spoken_chars": spoken_chars,
+            "estimated_duration_s": est_dur_s,
+            "measured_cps": measured_cps,
+        },
     }

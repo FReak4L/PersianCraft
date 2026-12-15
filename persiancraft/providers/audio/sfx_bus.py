@@ -14,7 +14,7 @@ import threading
 import wave
 from array import array
 from collections import OrderedDict
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +39,9 @@ __all__ = [
     "SFX_DECODE_CACHE_MAX_BYTES",
     "clear_sfx_decode_cache",
     "compute_stereo_pan_gains",
+    "detect_drum_onsets_pcm16",
     "mix_sfx_bus",
+    "pocket_lock_sfx_cues",
     "register_sfx_cache_with_governor",
     "write_float32_stereo_wav",
 ]
@@ -698,3 +700,173 @@ def mix_sfx_bus(
         else _finalize_sfx_bus_python(bus, ceiling)
     )
     return write_float32_stereo_wav(output_wav, bus_out, sample_rate=sr)
+
+
+def detect_drum_onsets_pcm16(
+    samples: Sequence[float] | bytes | bytearray,
+    *,
+    sample_rate: int = 48000,
+    frame_ms: int = 10,
+    min_gap_ms: int = 120,
+    sensitivity: float = 1.6,
+) -> list[int]:
+    """Pure-stdlib 3-band spectral-flux percussive onset detector (kinocut pocket-lock).
+
+    Tracks half-wave rectified positive energy flux across low kick (90 Hz), mid snare
+    (800 Hz), and high hi-hat/transient (5000 Hz) Goertzel bands over ``frame_ms`` frames.
+    """
+    if isinstance(sample_rate, bool) or sample_rate <= 0:
+        raise ValueError("sample_rate must be a positive integer")
+    if isinstance(frame_ms, bool) or frame_ms <= 0:
+        raise ValueError("frame_ms must be a positive integer")
+    if isinstance(min_gap_ms, bool) or min_gap_ms < 0:
+        raise ValueError("min_gap_ms must be non-negative")
+    if not math.isfinite(sensitivity) or sensitivity <= 0.0:
+        raise ValueError("sensitivity must be a positive finite float")
+
+    if isinstance(samples, (bytes, bytearray)):
+        if len(samples) % 2 != 0:
+            raise ValueError("PCM16 buffer must have even byte length")
+        n = len(samples) // 2
+        ints = struct.unpack(f"<{n}h", samples)
+        floats = [v / 32768.0 for v in ints]
+    else:
+        floats = [float(x) for x in samples]
+
+    hop = max(1, round(sample_rate * frame_ms / 1000.0))
+    n_frames = len(floats) // hop
+    if n_frames < 3:
+        return []
+
+    nyquist = sample_rate * 0.5
+    band_freqs = (90.0, 800.0, 5000.0)
+    coeffs = [
+        2.0 * math.cos(2.0 * math.pi * min(f, nyquist * 0.92) / float(sample_rate))
+        for f in band_freqs
+    ]
+
+    band_energies: list[list[float]] = []
+    for f_idx in range(n_frames):
+        seg = floats[f_idx * hop : (f_idx + 1) * hop]
+        row: list[float] = []
+        for coeff in coeffs:
+            s1 = 0.0
+            s2 = 0.0
+            for x in seg:
+                s0 = x + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            row.append(math.sqrt(max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)))
+        band_energies.append(row)
+
+    flux: list[float] = [0.0]
+    for f_idx in range(1, n_frames):
+        prev_e = band_energies[f_idx - 1]
+        cur_e = band_energies[f_idx]
+        flux.append(sum(max(0.0, c - p) for c, p in zip(cur_e, prev_e, strict=True)))
+
+    mean_flux = sum(flux) / len(flux)
+    var_flux = sum((v - mean_flux) ** 2 for v in flux) / len(flux)
+    threshold = mean_flux + sensitivity * math.sqrt(var_flux)
+    if threshold <= 1e-6:
+        return []
+
+    onsets_ms: list[int] = []
+    last_onset = -min_gap_ms - 1
+    for f_idx in range(1, n_frames - 1):
+        val = flux[f_idx]
+        if val >= threshold and val >= flux[f_idx - 1] and val >= flux[f_idx + 1]:
+            ts_ms = round(f_idx * hop * 1000.0 / float(sample_rate))
+            if ts_ms - last_onset >= min_gap_ms:
+                onsets_ms.append(ts_ms)
+                last_onset = ts_ms
+    return onsets_ms
+
+
+def pocket_lock_sfx_cues(
+    cues: Sequence[Mapping[str, Any]],
+    *,
+    beat_onsets_ms: Sequence[int] = (),
+    voice_transients_ms: Sequence[int] = (),
+    max_window_ms: float = 25.0,
+    clearance_ms: float = 12.0,
+    max_nudge_ms: float = 15.0,
+) -> list[dict[str, Any]]:
+    """Pocket-lock SFX cues onto nearby beat onsets and nudge clear of vocal transients (kinocut).
+
+    - Snaps any cue within ``+-max_window_ms`` (default 25 ms) of a drum onset onto the beat.
+    - If the resulting cue sits within ``< clearance_ms`` (default 12 ms) of a vocal consonant
+      transient, nudges ``offset_ms`` away by up to ``max_nudge_ms`` (default 15 ms).
+    """
+    if not math.isfinite(max_window_ms) or max_window_ms < 0.0:
+        raise ValueError("max_window_ms must be a non-negative finite float")
+    if not math.isfinite(clearance_ms) or clearance_ms < 0.0:
+        raise ValueError("clearance_ms must be a non-negative finite float")
+    if not math.isfinite(max_nudge_ms) or max_nudge_ms < 0.0:
+        raise ValueError("max_nudge_ms must be a non-negative finite float")
+
+    sorted_beats = sorted(int(b) for b in beat_onsets_ms)
+    sorted_transients = sorted(int(t) for t in voice_transients_ms)
+
+    adjusted: list[dict[str, Any]] = []
+    for cue in cues:
+        out = dict(cue)
+        beat_start = float(out.get("beat_start_ms", 0.0) or 0.0)
+        offset = float(out.get("offset_ms", 0.0) or 0.0)
+        eff_ms = beat_start + offset
+
+        pocket_locked = False
+        if sorted_beats and max_window_ms > 0.0:
+            nearest_beat = min(sorted_beats, key=lambda b: abs(b - eff_ms))
+            delta = nearest_beat - eff_ms
+            if abs(delta) <= max_window_ms:
+                offset += delta
+                eff_ms = beat_start + offset
+                pocket_locked = True
+
+        nudged_ms = 0.0
+        if sorted_transients and clearance_ms > 0.0 and max_nudge_ms > 0.0:
+            cur_min_dist = min(abs(eff_ms - tr) for tr in sorted_transients)
+            if cur_min_dist < clearance_ms:
+                lo_pos = max(0.0, eff_ms - max_nudge_ms)
+                hi_pos = eff_ms + max_nudge_ms
+                candidates: list[float] = [lo_pos, hi_pos]
+                for tr in sorted_transients:
+                    if tr + clearance_ms < lo_pos or tr - clearance_ms > hi_pos:
+                        continue
+                    for edge in (tr - clearance_ms, tr + clearance_ms):
+                        if lo_pos <= edge <= hi_pos:
+                            candidates.append(float(edge))
+
+                # 1. Prefer a candidate clearing ALL transients (>= clearance_ms) with min |shift|.
+                clear_cands = [
+                    pos
+                    for pos in candidates
+                    if min(abs(pos - tr) for tr in sorted_transients) >= clearance_ms - 1e-9
+                ]
+                best_pos: float | None = None
+                if clear_cands:
+                    best_pos = min(
+                        clear_cands, key=lambda pos: (abs(pos - eff_ms), pos < eff_ms)
+                    )
+                else:
+                    # 2. Otherwise pick the nonnegative candidate that strictly increases clearance
+                    #    over the original position; never move closer to a transient.
+                    improved = [
+                        (min(abs(pos - tr) for tr in sorted_transients), -abs(pos - eff_ms), pos)
+                        for pos in candidates
+                    ]
+                    best_dist, _neg_shift, cand_pos = max(improved)
+                    if best_dist > cur_min_dist + 1e-9:
+                        best_pos = cand_pos
+
+                if best_pos is not None:
+                    shift = best_pos - eff_ms
+                    offset += shift
+                    nudged_ms = round(shift, 3)
+
+        out["offset_ms"] = round(offset, 3)
+        out["pocket_locked"] = pocket_locked
+        out["nudged_ms"] = nudged_ms
+        adjusted.append(out)
+    return adjusted

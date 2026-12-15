@@ -53,13 +53,175 @@ function readPalette(theme) {
   };
 }
 
+const VALID_VISEMES = new Set(["A", "B", "C", "D", "E", "F", "G", "H", "X"]);
+
+/**
+ * Resolve the active Preston Blair / Rhubarb viseme shape (`A..H, X`) at `timeMs`.
+ *
+ * @param {Array<{ start_ms?: number, end_ms?: number, viseme?: string, value?: string }> | null | undefined} visemeCues
+ * @param {number} timeMs
+ * @param {string} [fallbackViseme="X"]
+ * @returns {string}
+ */
+export function resolveVisemeAtTime(visemeCues, timeMs, fallbackViseme = "X") {
+  const safeFallback = VALID_VISEMES.has(String(fallbackViseme || "X").toUpperCase())
+    ? String(fallbackViseme || "X").toUpperCase()
+    : "X";
+  if (!Array.isArray(visemeCues) || visemeCues.length === 0) {
+    return safeFallback;
+  }
+  const t = Number.isFinite(timeMs) ? timeMs : 0;
+  for (let i = 0; i < visemeCues.length; i += 1) {
+    const cue = visemeCues[i];
+    if (!cue || typeof cue !== "object") {
+      continue;
+    }
+    const startMs = Number(cue.start_ms ?? 0);
+    const endMs = Number(cue.end_ms ?? startMs);
+    if (t >= startMs && t < endMs) {
+      const code = String(cue.viseme || cue.value || safeFallback).trim().toUpperCase();
+      return VALID_VISEMES.has(code) ? code : safeFallback;
+    }
+  }
+  return safeFallback;
+}
+
+/**
+ * Draw deterministic 2D Preston Blair / Rhubarb lip-sync mouth shape (`A..H, X`) on Canvas2D.
+ *
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {{ cx: number, mouthY: number, scale: number, viseme: string, palette: object, emotion?: string }} opts
+ */
+export function drawPuppetMouth(ctx, { cx, mouthY, scale, viseme, palette, emotion = "neutral" }) {
+  const shape = VALID_VISEMES.has(String(viseme || "X").toUpperCase())
+    ? String(viseme || "X").toUpperCase()
+    : "X";
+  const stroke = palette?.stroke || DEFAULT_PALETTE.stroke;
+  const tongueColor = "#f43f5e";
+  const cavityColor = "#1e1b4b";
+  const teethColor = "#ffffff";
+
+  ctx.save();
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = Math.max(2.2, 5.5 * scale);
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  if (shape === "X") {
+    // Idle closed neutral/smile curve
+    const smileLift = emotion === "serious" || emotion === "shocked" ? 0 : 10 * scale;
+    ctx.beginPath();
+    ctx.moveTo(cx - 26 * scale, mouthY);
+    if (typeof ctx.quadraticCurveTo === "function") {
+      ctx.quadraticCurveTo(cx, mouthY + smileLift, cx + 26 * scale, mouthY);
+    } else {
+      ctx.lineTo(cx, mouthY + smileLift * 0.5);
+      ctx.lineTo(cx + 26 * scale, mouthY);
+    }
+    ctx.stroke();
+  } else if (shape === "A") {
+    // Bilabial closed pressed lips (M/B/P)
+    ctx.beginPath();
+    ctx.moveTo(cx - 28 * scale, mouthY + 2 * scale);
+    ctx.lineTo(cx + 28 * scale, mouthY + 2 * scale);
+    ctx.stroke();
+  } else if (shape === "B") {
+    // Clenched teeth consonants (S/T/K/D/R/N)
+    const w = 48 * scale;
+    const h = 14 * scale;
+    ctx.fillStyle = teethColor;
+    ctx.beginPath();
+    if (typeof ctx.roundRect === "function") {
+      ctx.roundRect(cx - w * 0.5, mouthY - h * 0.5, w, h, 5 * scale);
+    } else {
+      ctx.rect(cx - w * 0.5, mouthY - h * 0.5, w, h);
+    }
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - w * 0.45, mouthY);
+    ctx.lineTo(cx + w * 0.45, mouthY);
+    ctx.stroke();
+  } else if (shape === "C") {
+    // Mid-open vowel (E/I)
+    ctx.fillStyle = cavityColor;
+    ctx.beginPath();
+    ctx.ellipse(cx, mouthY + 2 * scale, 26 * scale, 14 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = tongueColor;
+    ctx.beginPath();
+    ctx.ellipse(cx, mouthY + 10 * scale, 14 * scale, 5 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (shape === "D") {
+    // Wide open vowel (A / Ā)
+    ctx.fillStyle = cavityColor;
+    ctx.beginPath();
+    ctx.ellipse(cx, mouthY + 6 * scale, 30 * scale, 24 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    // Upper teeth bar
+    ctx.fillStyle = teethColor;
+    ctx.beginPath();
+    ctx.rect(cx - 20 * scale, mouthY - 14 * scale, 40 * scale, 8 * scale);
+    ctx.fill();
+    // Tongue arc at bottom
+    ctx.fillStyle = tongueColor;
+    ctx.beginPath();
+    ctx.ellipse(cx, mouthY + 20 * scale, 16 * scale, 7 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (shape === "E") {
+    // Rounded mid vowel (O)
+    ctx.fillStyle = cavityColor;
+    ctx.beginPath();
+    ctx.ellipse(cx, mouthY + 4 * scale, 18 * scale, 20 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  } else if (shape === "F") {
+    // Puckered tight O-ring (U/W)
+    ctx.fillStyle = cavityColor;
+    ctx.beginPath();
+    ctx.arc(cx, mouthY + 4 * scale, 12 * scale, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+  } else if (shape === "G") {
+    // Upper teeth biting lower lip (F/V)
+    ctx.fillStyle = teethColor;
+    ctx.beginPath();
+    ctx.rect(cx - 22 * scale, mouthY - 6 * scale, 44 * scale, 9 * scale);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(cx - 26 * scale, mouthY + 6 * scale);
+    if (typeof ctx.quadraticCurveTo === "function") {
+      ctx.quadraticCurveTo(cx, mouthY + 12 * scale, cx + 26 * scale, mouthY + 6 * scale);
+    } else {
+      ctx.lineTo(cx + 26 * scale, mouthY + 6 * scale);
+    }
+    ctx.stroke();
+  } else if (shape === "H") {
+    // Open mouth with raised tongue tip (L)
+    ctx.fillStyle = cavityColor;
+    ctx.beginPath();
+    ctx.ellipse(cx, mouthY + 4 * scale, 24 * scale, 17 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = tongueColor;
+    ctx.beginPath();
+    ctx.ellipse(cx, mouthY - 1 * scale, 13 * scale, 7 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  ctx.restore();
+}
+
 /**
  * Render the deterministic blueprint puppet scene at `state.localTimeMs`.
  *
  * @param {CanvasRenderingContext2D | null} ctx
  * @param {HTMLElement | null} sceneHostEl
  * @param {object} state
- * @returns {{ sceneType: string, puppetEnabled: boolean, scale: number }}
+ * @returns {{ sceneType: string, puppetEnabled: boolean, scale: number, viseme: string }}
  */
 export function renderScene(ctx, sceneHostEl, state) {
   clearHost(sceneHostEl);
@@ -86,9 +248,23 @@ export function renderScene(ctx, sceneHostEl, state) {
   }
 
   const puppetEnabled = puppetCfg.enabled !== false;
+  const explicitViseme =
+    typeof puppetCfg.viseme === "string" && puppetCfg.viseme.trim()
+      ? puppetCfg.viseme.trim().toUpperCase()
+      : null;
+  const visemeCues = Array.isArray(puppetCfg.visemeCues)
+    ? puppetCfg.visemeCues
+    : Array.isArray(beatProps.visemeCues)
+      ? beatProps.visemeCues
+      : Array.isArray(state?.visemeCues)
+        ? state.visemeCues
+        : null;
+  const activeViseme = explicitViseme && VALID_VISEMES.has(explicitViseme)
+    ? explicitViseme
+    : resolveVisemeAtTime(visemeCues, localTimeMs, "X");
 
   if (!ctx) {
-    return { sceneType: "blueprint_puppet", puppetEnabled, scale };
+    return { sceneType: "blueprint_puppet", puppetEnabled, scale, viseme: activeViseme };
   }
 
   const timeSec = localTimeMs / 1000;
@@ -120,7 +296,7 @@ export function renderScene(ctx, sceneHostEl, state) {
   ctx.restore();
 
   if (!puppetEnabled) {
-    return { sceneType: "blueprint_puppet", puppetEnabled: false, scale };
+    return { sceneType: "blueprint_puppet", puppetEnabled: false, scale, viseme: activeViseme };
   }
 
   // 2. Entrance spring bounce & quantized proportional puppet rig
@@ -253,5 +429,15 @@ export function renderScene(ctx, sceneHostEl, state) {
     ctx.restore();
   }
 
-  return { sceneType: "blueprint_puppet", puppetEnabled: true, scale };
+  // Deterministic 2D Lip-Sync Viseme Mouth (Preston Blair / Rhubarb A..H, X)
+  drawPuppetMouth(ctx, {
+    cx,
+    mouthY: headY + 46 * scale,
+    scale,
+    viseme: activeViseme,
+    palette,
+    emotion,
+  });
+
+  return { sceneType: "blueprint_puppet", puppetEnabled: true, scale, viseme: activeViseme };
 }

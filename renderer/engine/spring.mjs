@@ -205,3 +205,159 @@ export function quantizeOnTwos(timeSec, fps = 30) {
   const quantizedFrame = Math.floor(frameIndex / 2) * 2;
   return quantizedFrame / fps;
 }
+
+/**
+ * Evaluate a CSS/AviUtl-style cubic-bezier easing curve `(0,0) -> (x1,y1) -> (x2,y2) -> (1,1)`.
+ * Solves `B_x(u) = t` via Newton-Raphson with guaranteed bisection fallback.
+ *
+ * @param {number} t - Normalized time in `[0, 1]`
+ * @param {number} [x1=0.25]
+ * @param {number} [y1=0.1]
+ * @param {number} [x2=0.25]
+ * @param {number} [y2=1.0]
+ * @returns {number}
+ */
+export function evaluateCubicBezier(t, x1 = 0.25, y1 = 0.1, x2 = 0.25, y2 = 1.0) {
+  if (!Number.isFinite(t) || t <= 0) {
+    return 0;
+  }
+  if (t >= 1) {
+    return 1;
+  }
+  const cx1 = Math.max(0, Math.min(1, Number.isFinite(x1) ? x1 : 0.25));
+  const cy1 = Number.isFinite(y1) ? y1 : 0.1;
+  const cx2 = Math.max(0, Math.min(1, Number.isFinite(x2) ? x2 : 0.25));
+  const cy2 = Number.isFinite(y2) ? y2 : 1.0;
+
+  // Horner form coefficients for B(u) = ((a*u + b)*u + c)*u
+  const ax = 3 * cx1 - 3 * cx2 + 1;
+  const bx = 3 * cx2 - 6 * cx1;
+  const cx = 3 * cx1;
+
+  const ay = 3 * cy1 - 3 * cy2 + 1;
+  const by = 3 * cy2 - 6 * cy1;
+  const cy = 3 * cy1;
+
+  const sampleX = (u) => ((ax * u + bx) * u + cx) * u;
+  const sampleDX = (u) => (3 * ax * u + 2 * bx) * u + cx;
+  const sampleY = (u) => ((ay * u + by) * u + cy) * u;
+
+  // Newton-Raphson solver bounded in [0, 1]; require non-degenerate derivative so small
+  // x-residual near flat regions (e.g. x1=x2=0, B_x(u)=u^3) never exits with huge y-error.
+  let u = t;
+  for (let i = 0; i < 8; i += 1) {
+    const err = sampleX(u) - t;
+    const dx = sampleDX(u);
+    if (Math.abs(dx) < 1e-3) {
+      break;
+    }
+    const step = err / dx;
+    if (Math.abs(err) < 1e-7 && Math.abs(step) < 1e-6) {
+      return sampleY(u);
+    }
+    u -= step;
+    if (u < 0 || u > 1) {
+      break;
+    }
+  }
+
+  // Monotone bisection fallback bounded on parameter bracket width (converges to <1e-9 in 32 steps).
+  let lo = 0;
+  let hi = 1;
+  for (let i = 0; i < 32; i += 1) {
+    u = 0.5 * (lo + hi);
+    const x = sampleX(u);
+    if (x < t) {
+      lo = u;
+    } else {
+      hi = u;
+    }
+    if (hi - lo < 1e-7) {
+      break;
+    }
+  }
+  return sampleY(0.5 * (lo + hi));
+}
+
+/**
+ * Evaluate an analytical bounce-out easing curve (inspired by aviutl-plugin-curve_editor).
+ *
+ * @param {number} t - Normalized time in `[0, 1]`
+ * @param {{ bounces?: number, decay?: number }} [opts]
+ * @returns {number}
+ */
+export function evaluateBounce(t, { bounces = 4, decay = 0.5 } = {}) {
+  if (!Number.isFinite(t) || t <= 0) {
+    return 0;
+  }
+  if (t >= 1) {
+    return 1;
+  }
+  const nBounces = Math.max(1, Math.min(8, Math.round(Number.isFinite(bounces) ? bounces : 4)));
+  const r = Math.max(0.1, Math.min(0.85, Number.isFinite(decay) ? decay : 0.5));
+
+  // Classic Penner / AviUtl 4-bounce parabolic curve when using standard parameters
+  if (nBounces === 4 && Math.abs(r - 0.5) < 1e-6) {
+    const n1 = 7.5625;
+    const d1 = 2.75;
+    if (t < 1 / d1) {
+      return n1 * t * t;
+    }
+    if (t < 2 / d1) {
+      const u = t - 1.5 / d1;
+      return n1 * u * u + 0.75;
+    }
+    if (t < 2.5 / d1) {
+      const u = t - 2.25 / d1;
+      return n1 * u * u + 0.9375;
+    }
+    const u = t - 2.625 / d1;
+    return n1 * u * u + 0.984375;
+  }
+
+  // Generalized exact multi-bounce interval decomposition: first fall width = 1,
+  // each subsequent full bounce k has width = 2 * sqrt(r)^k and rebound height = r^k.
+  const sqrtR = Math.sqrt(r);
+  const widths = [1];
+  for (let k = 1; k < nBounces; k += 1) {
+    widths.push(2 * Math.pow(sqrtR, k));
+  }
+  const totalWidth = widths.reduce((acc, w) => acc + w, 0);
+  const scaled = t * totalWidth;
+  if (scaled <= 1) {
+    return scaled * scaled;
+  }
+  let cursor = 1;
+  for (let k = 1; k < nBounces; k += 1) {
+    const w = widths[k];
+    if (scaled <= cursor + w || k === nBounces - 1) {
+      const half = w * 0.5;
+      const center = cursor + half;
+      const local = (scaled - center) / half;
+      const height = Math.pow(r, k);
+      return Math.min(1, Math.max(0, 1 - height * (1 - local * local)));
+    }
+    cursor += w;
+  }
+  return 1;
+}
+
+/**
+ * Evaluate an analytical damped-sine elastic-out easing curve (aviutl-plugin-curve_editor).
+ *
+ * @param {number} t - Normalized time in `[0, 1]`
+ * @param {{ amplitude?: number, period?: number }} [opts]
+ * @returns {number}
+ */
+export function evaluateElastic(t, { amplitude = 1.0, period = 0.3 } = {}) {
+  if (!Number.isFinite(t) || t <= 0) {
+    return 0;
+  }
+  if (t >= 1) {
+    return 1;
+  }
+  const p = Math.max(0.05, Number.isFinite(period) ? period : 0.3);
+  const a = Math.max(1.0, Number.isFinite(amplitude) ? amplitude : 1.0);
+  const s = (p / (2 * Math.PI)) * Math.asin(1 / a);
+  return a * Math.pow(2, -10 * t) * Math.sin(((t - s) * (2 * Math.PI)) / p) + 1;
+}

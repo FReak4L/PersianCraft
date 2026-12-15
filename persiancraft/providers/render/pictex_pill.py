@@ -128,9 +128,16 @@ def render_rtl_pill_caption_png(
     height: int,
     theme_pack: Mapping[str, Any] | None = None,
     font_path: Path | None = None,
+    active_word_index: int | None = None,
+    tokens: Sequence[str] | None = None,
     skia_module: Any = None,
 ) -> bytes:
-    """Render a single tight-cropped RTL Persian pill caption as RGBA PNG via lazy skia-python."""
+    """Render a single tight-cropped RTL Persian pill caption as RGBA PNG via lazy skia-python.
+
+    When ``active_word_index`` is supplied, highlights the active word using color-only
+    ``TextStyle`` spans inside ONE single ``TextDirection.kRtl`` ``ParagraphBuilder`` so
+    HarfBuzz cursive joining and UAX #9 BiDi word order remain 100% intact (ClearCut/khatt).
+    """
     w = max(64, int(width))
     h = max(48, int(height))
     cleaned = str(text or "").strip()
@@ -224,7 +231,41 @@ def render_rtl_pill_caption_png(
         # skia-python>=144.1 ParagraphBuilder.make takes 3 args: (style, fontCollection, unicode).
         builder = textlayout.ParagraphBuilder.make(p_style, fc, skia_unicode)
         builder.pushStyle(t_style)
-        builder.addText(cleaned)
+        # Preserve timeline token boundaries (including U+00A0 NBSP phrases like "در\u00a0خانه").
+        token_list = (
+            [str(t) for t in tokens if str(t)]
+            if tokens is not None
+            else [
+                t
+                for t in cleaned.replace("\t", " ")
+                .replace("\r", " ")
+                .replace("\n", " ")
+                .split(" ")
+                if t
+            ]
+        )
+        if (
+            active_word_index is not None
+            and not isinstance(active_word_index, bool)
+            and 0 <= int(active_word_index) < len(token_list)
+        ):
+            idx_act = int(active_word_index)
+            active_style = textlayout.TextStyle()
+            active_style.setFontSize(font_size)
+            active_style.setColor(skia.Color(ac_r, ac_g, ac_b, ac_a))
+            prefix = " ".join(token_list[:idx_act])
+            active_tok = token_list[idx_act]
+            suffix = " ".join(token_list[idx_act + 1 :])
+            if prefix:
+                builder.addText(f"{prefix} ")
+            builder.pushStyle(active_style)
+            builder.addText(active_tok)
+            if callable(getattr(builder, "pop", None)):
+                builder.pop()
+            if suffix:
+                builder.addText(f" {suffix}")
+        else:
+            builder.addText(cleaned)
         paragraph = builder.Build()
         paragraph.layout(max(16.0, w - 2 * pad_x - 24.0))
         para_h = float(getattr(paragraph, "Height", font_size))
@@ -259,6 +300,7 @@ def build_pictex_pill_stream_plan(
     max_words_per_chunk: int = 3,
     max_chunk_duration_ms: int = 2600,
     min_total_frames: int | None = None,
+    highlight_active_word: bool = False,
     skia_module: Any = None,
 ) -> dict[str, Any]:
     """Deduplicate and render tight-cropped pill caption PNGs for single-pipe FFmpeg streaming."""
@@ -291,31 +333,44 @@ def build_pictex_pill_stream_plan(
         total_frames = max(total_frames, int(min_total_frames))
 
     empty_png = encode_transparent_rgba_png(band_rect["width"], band_rect["height"])
-    png_cache: dict[str, bytes] = {}
+    png_cache: dict[tuple[tuple[str, ...], int | None], bytes] = {}
     frame_spans: list[tuple[int, int, bytes]] = []
     for chunk in chunks:
-        chunk_text = " ".join(item["raw_token"] for item in chunk).strip()
+        chunk_tokens = tuple(item["raw_token"] for item in chunk if item["raw_token"])
+        chunk_text = " ".join(chunk_tokens).strip()
         if not chunk_text:
             continue
-        png_bytes = png_cache.get(chunk_text)
-        if png_bytes is None:
-            png_bytes = render_rtl_pill_caption_png(
-                chunk_text,
-                width=band_rect["width"],
-                height=band_rect["height"],
-                theme_pack=theme_pack,
-                font_path=font_path,
-                skia_module=skia_module,
+        if highlight_active_word:
+            step_specs: list[tuple[int | None, int, int]] = [
+                (w_idx, int(w_item["start_ms"]), int(w_item["end_ms"]))
+                for w_idx, w_item in enumerate(chunk)
+            ]
+        else:
+            step_specs = [(None, int(chunk[0]["start_ms"]), int(chunk[-1]["end_ms"]))]
+
+        for active_idx, span_start_ms, span_end_ms in step_specs:
+            cache_key = (chunk_tokens, active_idx)
+            png_bytes = png_cache.get(cache_key)
+            if png_bytes is None:
+                png_bytes = render_rtl_pill_caption_png(
+                    chunk_text,
+                    width=band_rect["width"],
+                    height=band_rect["height"],
+                    theme_pack=theme_pack,
+                    font_path=font_path,
+                    active_word_index=active_idx,
+                    tokens=chunk_tokens,
+                    skia_module=skia_module,
+                )
+                png_cache[cache_key] = png_bytes
+            s_frame = min(total_frames - 1, max(0, round(span_start_ms * fps / 1000.0)))
+            e_frame = min(
+                total_frames, max(s_frame + 1, round(span_end_ms * fps / 1000.0))
             )
-            png_cache[chunk_text] = png_bytes
-        s_frame = min(total_frames - 1, max(0, round(int(chunk[0]["start_ms"]) * fps / 1000.0)))
-        e_frame = min(
-            total_frames, max(s_frame + 1, round(int(chunk[-1]["end_ms"]) * fps / 1000.0))
-        )
-        if frame_spans and s_frame < frame_spans[-1][1]:
-            prev_s, _prev_e, prev_png = frame_spans[-1]
-            frame_spans[-1] = (prev_s, max(prev_s + 1, s_frame), prev_png)
-        frame_spans.append((s_frame, e_frame, png_bytes))
+            if frame_spans and s_frame < frame_spans[-1][1]:
+                prev_s, _prev_e, prev_png = frame_spans[-1]
+                frame_spans[-1] = (prev_s, max(prev_s + 1, s_frame), prev_png)
+            frame_spans.append((s_frame, e_frame, png_bytes))
 
     return {
         "band_rect": band_rect,

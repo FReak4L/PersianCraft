@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import re
+import struct
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -477,3 +479,165 @@ class FfmpegTwoPassAudioMaster:
             args.extend(["-movflags", "+faststart"])
         args.append(str(output_path))
         return args
+
+
+_THIRD_OCTAVE_VOCAL_BANDS_HZ: tuple[int, ...] = (
+    250,
+    315,
+    400,
+    500,
+    630,
+    800,
+    1000,
+    1250,
+    1600,
+    2000,
+    2500,
+    3150,
+    4000,
+)
+
+
+def merge_narration_duck_windows(
+    windows_ms: Sequence[tuple[int, int] | Mapping[str, Any]],
+    *,
+    attack_ms: int = 80,
+    release_ms: int = 220,
+) -> list[tuple[int, int]]:
+    """Coalesce narration ducking gaps ``<= attack_ms + release_ms`` to prevent BGM pumping.
+
+    Adapted from ``reelforge`` ``audio-duck.mjs`` so closely spaced Persian phrases keep BGM
+    smoothly ducked instead of oscillating up and down during brief pauses.
+    """
+    if isinstance(attack_ms, bool) or attack_ms < 0:
+        raise ValueError("attack_ms must be non-negative")
+    if isinstance(release_ms, bool) or release_ms < 0:
+        raise ValueError("release_ms must be non-negative")
+
+    spans: list[tuple[int, int]] = []
+    for item in windows_ms:
+        if isinstance(item, Mapping):
+            s = max(0, int(item.get("start_ms", 0)))
+            e = max(s, int(item.get("end_ms", s)))
+        else:
+            s = max(0, int(item[0]))
+            e = max(s, int(item[1]))
+        if e > s:
+            spans.append((s, e))
+
+    if not spans:
+        return []
+    spans.sort(key=lambda pair: (pair[0], pair[1]))
+    gap_cap = attack_ms + release_ms
+    merged: list[tuple[int, int]] = [spans[0]]
+    for s, e in spans[1:]:
+        ps, pe = merged[-1]
+        if (s - pe) <= gap_cap:
+            merged[-1] = (ps, max(pe, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def compute_voice_spectral_carve_bands(
+    voice_samples: Sequence[float] | bytes | bytearray,
+    *,
+    sample_rate: int = 16000,
+    max_cut_db: float = -5.0,
+    min_cut_db: float = -1.5,
+    max_bands: int = 5,
+) -> list[tuple[int, float]]:
+    """Compute dominant 3rd-octave vocal frequencies to carve from BGM (hyperframes/audioCarve).
+
+    Uses pure-Python Goertzel energy probing over 13 vocal 3rd-octave centers (250..4000 Hz)
+    and returns ``[(freq_hz, cut_db), ...]`` sorted by frequency.
+    """
+    if isinstance(sample_rate, bool) or sample_rate <= 0:
+        raise ValueError("sample_rate must be a positive integer")
+    if isinstance(max_bands, bool) or max_bands < 1:
+        raise ValueError("max_bands must be >= 1")
+    if not math.isfinite(max_cut_db) or not math.isfinite(min_cut_db) or max_cut_db > min_cut_db:
+        raise ValueError("max_cut_db must be <= min_cut_db and finite")
+
+    if isinstance(voice_samples, (bytes, bytearray)):
+        if len(voice_samples) % 2 != 0:
+            raise ValueError("PCM16 voice_samples buffer must have even byte length")
+        n = len(voice_samples) // 2
+        ints = struct.unpack(f"<{n}h", voice_samples)
+        floats = [v / 32768.0 for v in ints]
+    else:
+        floats = [float(x) for x in voice_samples]
+
+    if not floats:
+        return []
+
+    # Probe up to 150 evenly spaced 20 ms hops across the ENTIRE clip (no tail truncation).
+    hop = max(64, round(sample_rate * 0.02))
+    total_hops = len(floats) // hop
+    max_probes = 150
+    if total_hops == 0:
+        segments = [floats]
+    elif total_hops <= max_probes:
+        segments = [floats[idx * hop : (idx + 1) * hop] for idx in range(total_hops)]
+    else:
+        probe_indices = [
+            round(k * (total_hops - 1) / float(max_probes - 1)) for k in range(max_probes)
+        ]
+        segments = [floats[idx * hop : (idx + 1) * hop] for idx in probe_indices]
+
+    nyquist = sample_rate * 0.5
+    eligible_freqs = [f for f in _THIRD_OCTAVE_VOCAL_BANDS_HZ if f < nyquist * 0.92]
+    if not eligible_freqs:
+        return []
+
+    band_db: list[tuple[int, float]] = []
+    for freq in eligible_freqs:
+        coeff = 2.0 * math.cos(2.0 * math.pi * float(freq) / float(sample_rate))
+        total_power = 0.0
+        for seg in segments:
+            s1 = 0.0
+            s2 = 0.0
+            for x in seg:
+                s0 = x + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            total_power += max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2)
+        mean_power = total_power / max(1, len(segments))
+        band_db.append((freq, 10.0 * math.log10(max(1e-12, mean_power))))
+
+    sorted_levels = sorted(lvl for _, lvl in band_db)
+    median_db = sorted_levels[len(sorted_levels) // 2]
+    peak_db = sorted_levels[-1]
+    if peak_db - median_db < 1.0:
+        return []
+
+    prominent = [(f, lvl - median_db) for f, lvl in band_db if lvl > median_db]
+    prominent.sort(key=lambda item: item[1], reverse=True)
+    selected = prominent[:max_bands]
+    max_prom = max(p for _, p in selected)
+
+    carve: list[tuple[int, float]] = []
+    for freq, prom in selected:
+        ratio = prom / max(1e-6, max_prom)
+        cut_db = round(min_cut_db + (max_cut_db - min_cut_db) * ratio, 1)
+        carve.append((freq, cut_db))
+    carve.sort(key=lambda item: item[0])
+    return carve
+
+
+def build_spectral_carve_eq_filter(
+    carve_bands: Sequence[tuple[int, float]],
+    *,
+    q: float = 2.87,
+) -> str:
+    """Build an FFmpeg 3rd-octave peaking equalizer filter string from ``(freq_hz, gain_db)``."""
+    if not math.isfinite(q) or q <= 0.0:
+        raise ValueError("q must be a positive finite float")
+    parts: list[str] = []
+    for freq, gain_db in carve_bands:
+        f_hz = int(freq)
+        g_val = float(gain_db)
+        if f_hz <= 0 or not math.isfinite(g_val):
+            raise ValueError(f"Invalid spectral carve band: {(freq, gain_db)!r}")
+        parts.append(f"equalizer=f={f_hz}:t=q:w={q:.2f}:g={g_val:.1f}")
+    return ",".join(parts)

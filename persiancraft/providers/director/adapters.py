@@ -252,6 +252,140 @@ def _repair_beat_text(beat: BeatSpec, where: str, notes: list[str]) -> BeatSpec:
     return beat.model_copy(update=updates) if updates else beat
 
 
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*|\s*```\s*$", re.IGNORECASE)
+
+
+def _strip_trailing_commas_outside_strings(text: str) -> str:
+    """Remove trailing commas before ``}`` or ``]`` ONLY outside quoted JSON strings."""
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def salvage_json_payload(raw_text: str) -> Any:
+    """Recover JSON from markdown fences, trailing commas, or truncated LLM output.
+
+    Inspired by ``zhouxiaoka/autoclip`` ``json_salvage.py``. Never executes code (pure
+    ``json.loads`` after structural delimiter balancing) and raises ``ValueError`` when no
+    valid JSON object or array can be salvaged.
+    """
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        raise ValueError("Cannot salvage JSON from empty payload")
+
+    cleaned = raw_text.lstrip("\ufeff").strip()
+    cleaned = _JSON_FENCE_RE.sub("", cleaned).strip()
+
+    # Fast path: already valid JSON.
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # Locate the first JSON container start ('{' or '[').
+    first_obj = cleaned.find("{")
+    first_arr = cleaned.find("[")
+    starts = [idx for idx in (first_obj, first_arr) if idx >= 0]
+    if not starts:
+        raise ValueError("No JSON object or array delimiter found in payload")
+    start_idx = min(starts)
+    candidate = cleaned[start_idx:]
+
+    # Trim any trailing prose after the last matching closing delimiter when present.
+    close_ch = "}" if candidate[0] == "{" else "]"
+    last_close = candidate.rfind(close_ch)
+    if last_close > 0:
+        sliced = _strip_trailing_commas_outside_strings(candidate[: last_close + 1])
+        try:
+            return json.loads(sliced)
+        except json.JSONDecodeError:
+            pass
+
+    # Structural repair for truncated LLM JSON: track string/escape state & open container stack.
+    stack: list[str] = []
+    in_str = False
+    escaped = False
+    last_complete_item_end = -1
+    for idx, ch in enumerate(candidate):
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in ("{", "["):
+            stack.append("}" if ch == "{" else "]")
+        elif ch in ("}", "]") and stack and stack[-1] == ch:
+            stack.pop()
+            if len(stack) == 1 and candidate[0] == "[":
+                last_complete_item_end = idx
+            elif not stack:
+                attempt = _strip_trailing_commas_outside_strings(candidate[: idx + 1])
+                try:
+                    return json.loads(attempt)
+                except json.JSONDecodeError:
+                    break
+
+    # If top-level is an array with at least one full element before truncation, recover it.
+    if candidate[0] == "[" and last_complete_item_end > 0:
+        recovered_arr = _strip_trailing_commas_outside_strings(
+            candidate[: last_complete_item_end + 1] + "]"
+        )
+        try:
+            return json.loads(recovered_arr)
+        except json.JSONDecodeError:
+            pass
+
+    # Otherwise close any dangling string, strip incomplete trailing key/comma, and close stack.
+    repaired = candidate
+    if in_str:
+        if repaired.endswith("\\"):
+            repaired = repaired[:-1]
+        repaired += '"'
+    repaired = re.sub(r",\s*$", "", repaired.rstrip())
+    repaired = re.sub(r':\s*$', ": null", repaired)
+    repaired = _strip_trailing_commas_outside_strings(repaired)
+    if stack:
+        repaired += "".join(reversed(stack))
+    repaired = _strip_trailing_commas_outside_strings(repaired)
+    try:
+        return json.loads(repaired)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Failed to salvage malformed JSON payload: {exc}") from exc
+
+
 async def proofread_draft_beats_batched(
     spec: ProjectSpecV1,
     *,
@@ -259,7 +393,7 @@ async def proofread_draft_beats_batched(
     stage: JobStage | str = JobStage.DRAFT,
     proofreader_fn: Callable[
         [list[dict[str, str]]],
-        Awaitable[list[dict[str, str]]] | list[dict[str, str]],
+        Awaitable[list[dict[str, str]] | str] | list[dict[str, str]] | str,
     ]
     | None = None,
 ) -> tuple[ProjectSpecV1, list[str]]:
@@ -284,7 +418,9 @@ async def proofread_draft_beats_batched(
         for b in spec.beats
     ]
     raw_result = proofreader_fn(batch_payload)
-    edited_items = await raw_result if inspect.isawaitable(raw_result) else raw_result
+    edited_items: Any = await raw_result if inspect.isawaitable(raw_result) else raw_result
+    if isinstance(edited_items, str):
+        edited_items = salvage_json_payload(edited_items)
     if not isinstance(edited_items, list) or len(edited_items) != len(spec.beats):
         raise ValueError(
             "Batched proofreader must return one entry per beat in identical order"

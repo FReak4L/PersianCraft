@@ -20,7 +20,9 @@ import os
 import re
 import shutil
 import stat as stat_mod
+import struct
 import subprocess
+import wave
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -95,6 +97,10 @@ class MediaExpectations:
     check_scene_pacing: bool = False
     max_static_shot_s: float = 4.0
     min_cuts_per_minute: float | None = None
+    check_tts_stutter: bool = False
+    tts_stutter_audio_path: Path | str | None = None
+    min_motion_yavg: float | None = None
+    min_poster_luma: float | None = None
 
 
 def build_silent_plate_expectations(
@@ -617,6 +623,201 @@ def measure_scene_pacing(
     }
 
 
+_SIGNALSTATS_YAVG_RE = re.compile(r"lavfi\.signalstats\.YAVG=([0-9]+(?:\.[0-9]+)?)")
+MIN_POSTER_LUMA: float = 24.0
+
+
+def _load_audio_samples_for_stutter(
+    source: Sequence[float] | bytes | bytearray | Path,
+    sample_rate: int,
+) -> tuple[list[float], int]:
+    """Decode mono float samples + sample rate from float sequence, PCM16 bytes, or WAV path."""
+    if isinstance(source, Path):
+        with wave.open(str(source), "rb") as wf:
+            sr = int(wf.getframerate())
+            channels = int(wf.getnchannels())
+            sampwidth = int(wf.getsampwidth())
+            raw = wf.readframes(wf.getnframes())
+        if sampwidth != 2:
+            raise ValueError(
+                f"Only 16-bit PCM WAV is supported for stutter scan (got {sampwidth * 8}-bit)"
+            )
+        n_total = len(raw) // 2
+        ints = struct.unpack(f"<{n_total}h", raw[: n_total * 2])
+        if channels <= 1:
+            return [v / 32768.0 for v in ints], sr
+        mono: list[float] = []
+        for idx in range(0, len(ints) - channels + 1, channels):
+            mono.append(sum(ints[idx : idx + channels]) / (32768.0 * channels))
+        return mono, sr
+
+    if isinstance(source, (bytes, bytearray)):
+        if len(source) % 2 != 0:
+            raise ValueError("PCM16 byte buffer must have an even byte length")
+        n_samples = len(source) // 2
+        ints = struct.unpack(f"<{n_samples}h", source)
+        return [v / 32768.0 for v in ints], sample_rate
+
+    return [float(x) for x in source], sample_rate
+
+
+def detect_tts_stutter_ncc(
+    samples: Sequence[float] | bytes | bytearray | Path,
+    *,
+    sample_rate: int = 16000,
+    window_ms: int = 160,
+    threshold: float = 0.97,
+) -> list[dict[str, Any]]:
+    """Zero-model neural-TTS stutter detector (kadr/ttsqc spectral-envelope NCC).
+
+    Computes 4 Goertzel vocal-band log-energies (220, 480, 1100, 2400 Hz) over 10 ms frames
+    and correlates adjacent ``window_ms`` windows after mean-centering each band independently
+    across time (preventing cross-band DC leakage false positives on stationary envelopes).
+    """
+    if isinstance(sample_rate, bool) or sample_rate <= 0:
+        raise ValueError("sample_rate must be a positive integer")
+    if isinstance(window_ms, bool) or window_ms < 40:
+        raise ValueError("window_ms must be >= 40")
+    if not math.isfinite(threshold) or not (0.0 < threshold <= 1.0):
+        raise ValueError("threshold must be in (0.0, 1.0]")
+
+    floats, eff_sr = _load_audio_samples_for_stutter(samples, sample_rate)
+    if isinstance(eff_sr, bool) or eff_sr <= 0:
+        raise ValueError(f"Audio sample_rate must be a positive integer (got {eff_sr!r})")
+    hop = max(1, eff_sr // 100)  # 10 ms frames
+    n_frames = len(floats) // hop
+    win_f = max(8, window_ms // 10)
+    if n_frames < 2 * win_f:
+        return []
+
+    band_freqs = (220.0, 480.0, 1100.0, 2400.0)
+    nyquist = eff_sr * 0.5
+    coeffs = [
+        2.0 * math.cos(2.0 * math.pi * min(f, nyquist * 0.92) / float(eff_sr))
+        for f in band_freqs
+    ]
+
+    spec: list[list[float]] = []
+    for f_idx in range(n_frames):
+        seg = floats[f_idx * hop : (f_idx + 1) * hop]
+        row: list[float] = []
+        for coeff in coeffs:
+            s1 = 0.0
+            s2 = 0.0
+            for x in seg:
+                s0 = x + coeff * s1 - s2
+                s2 = s1
+                s1 = s0
+            power = max(1e-12, s1 * s1 + s2 * s2 - coeff * s1 * s2)
+            row.append(math.log(power))
+        spec.append(row)
+
+    raw_hits: list[tuple[int, int, float]] = []
+    n_bands = len(coeffs)
+    for f_idx in range(0, n_frames - 2 * win_f + 1, 2):
+        num = 0.0
+        den_a = 0.0
+        den_b = 0.0
+        for b in range(n_bands):
+            col_a = [spec[f_idx + k][b] for k in range(win_f)]
+            col_b = [spec[f_idx + win_f + k][b] for k in range(win_f)]
+            mean_a = sum(col_a) / win_f
+            mean_b = sum(col_b) / win_f
+            for xa, xb in zip(col_a, col_b, strict=True):
+                da = xa - mean_a
+                db = xb - mean_b
+                num += da * db
+                den_a += da * da
+                den_b += db * db
+        if den_a < 1.0 or den_b < 1.0:
+            continue
+        ncc = num / math.sqrt(den_a * den_b)
+        if ncc >= threshold:
+            raw_hits.append((f_idx * 10, (f_idx + 2 * win_f) * 10, round(ncc, 4)))
+
+    # Coalesce overlapping detections into distinct stutter spans keeping max NCC score.
+    merged: list[dict[str, Any]] = []
+    for start_ms, end_ms, score in raw_hits:
+        if merged and start_ms <= int(merged[-1]["end_ms"]):
+            merged[-1]["end_ms"] = max(int(merged[-1]["end_ms"]), end_ms)
+            merged[-1]["ncc"] = max(float(merged[-1]["ncc"]), score)
+        else:
+            merged.append({"start_ms": start_ms, "end_ms": end_ms, "ncc": score})
+    return merged
+
+
+def measure_plate_motion_yavg(
+    video_path: Path,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    timeout_s: int = _TIMEOUT_S,
+) -> dict[str, Any]:
+    """Zero-model dead-plate motion detector via FFmpeg ``tblend=all_mode=difference`` (PeakCut)."""
+    cmd = [
+        ffmpeg_bin,
+        "-v",
+        "info",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-i",
+        str(video_path),
+        "-vf",
+        "scale=160:-2,tblend=all_mode=difference,signalstats,metadata=print:file=-",
+        "-f",
+        "null",
+        "-",
+    ]
+    proc = _run(cmd, timeout_s=timeout_s)
+    if proc.returncode != 0:
+        return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    vals = [float(m.group(1)) for m in _SIGNALSTATS_YAVG_RE.finditer(combined)]
+    if not vals:
+        return {"mean_yavg": 0.0, "max_yavg": 0.0, "frames": 0}
+    return {
+        "mean_yavg": round(sum(vals) / len(vals), 4),
+        "max_yavg": round(max(vals), 4),
+        "frames": len(vals),
+    }
+
+
+def measure_poster_luma(
+    video_path: Path,
+    *,
+    ffmpeg_bin: str = "ffmpeg",
+    timestamp_s: float = 0.0,
+    timeout_s: int = _TIMEOUT_S,
+) -> dict[str, Any]:
+    """Measure first/poster-frame luma YAVG to catch black-frame thumbnails (kinocut >= 24)."""
+    safe_ts = max(0.0, float(timestamp_s)) if math.isfinite(float(timestamp_s)) else 0.0
+    cmd = [
+        ffmpeg_bin,
+        "-v",
+        "info",
+        "-protocol_whitelist",
+        "file,pipe",
+        "-ss",
+        f"{safe_ts:.3f}",
+        "-i",
+        str(video_path),
+        "-frames:v",
+        "1",
+        "-vf",
+        "signalstats,metadata=print:file=-",
+        "-f",
+        "null",
+        "-",
+    ]
+    proc = _run(cmd, timeout_s=timeout_s)
+    if proc.returncode != 0:
+        return {"error": (proc.stderr or f"ffmpeg exited {proc.returncode}").strip()[:300]}
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    match = _SIGNALSTATS_YAVG_RE.search(combined)
+    if match is None:
+        return {"error": "signalstats_yavg_not_found"}
+    return {"poster_luma": round(float(match.group(1)), 4)}
+
+
 def _check(
     check_id: str, value: Any, threshold: Any, op: str, passed: bool, severity: str = "error"
 ) -> dict[str, Any]:
@@ -703,7 +904,10 @@ def run_media_qa(
         "tool_version": tool_version,
         "created_utc": datetime.now(UTC).isoformat(),
         "spec_sha256": spec_sha256,
-        "expect": expect.__dict__,
+        "expect": {
+            k: (str(v) if isinstance(v, Path) else v)
+            for k, v in expect.__dict__.items()
+        },
         "artifact": artifact,
         "probe": probe,
         "checks": checks,
@@ -1135,6 +1339,61 @@ def _measure_checks(
                         cpm >= float(expect.min_cuts_per_minute),
                     )
                 )
+    if expect.min_motion_yavg is not None:
+        motion = measure_plate_motion_yavg(
+            path, ffmpeg_bin=ffmpeg_bin, timeout_s=expect.timeout_s
+        )
+        if "error" in motion:
+            checks.append(
+                _check("plate_motion_yavg", motion["error"], "measurable", "==", False)
+            )
+        else:
+            mean_yavg = float(motion["mean_yavg"])
+            checks.append(
+                _check(
+                    "plate_motion_yavg",
+                    mean_yavg,
+                    float(expect.min_motion_yavg),
+                    ">=",
+                    mean_yavg >= float(expect.min_motion_yavg),
+                )
+            )
+    if expect.min_poster_luma is not None:
+        poster = measure_poster_luma(
+            path, ffmpeg_bin=ffmpeg_bin, timeout_s=expect.timeout_s
+        )
+        if "error" in poster:
+            checks.append(
+                _check("poster_luma", poster["error"], "measurable", "==", False)
+            )
+        else:
+            luma_val = float(poster["poster_luma"])
+            checks.append(
+                _check(
+                    "poster_luma",
+                    luma_val,
+                    float(expect.min_poster_luma),
+                    ">=",
+                    luma_val >= float(expect.min_poster_luma),
+                )
+            )
+    if expect.check_tts_stutter and expect.tts_stutter_audio_path is not None:
+        try:
+            stutter_hits = detect_tts_stutter_ncc(Path(expect.tts_stutter_audio_path))
+        except (OSError, ValueError, wave.Error, EOFError) as exc:
+            checks.append(
+                _check("tts_stutter_hits", str(exc)[:200], "measurable", "==", False)
+            )
+        else:
+            checks.append(
+                _check(
+                    "tts_stutter_hits",
+                    len(stutter_hits),
+                    0,
+                    "==",
+                    len(stutter_hits) == 0,
+                )
+            )
     return checks
 
 

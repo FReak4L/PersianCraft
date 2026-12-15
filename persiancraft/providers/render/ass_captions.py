@@ -750,3 +750,150 @@ def write_ass_subtitles(ass_text: str, out_path: Path) -> Path:
     tmp.write_text(ass_text, encoding="utf-8")
     tmp.replace(resolved)
     return resolved
+
+
+_SEMANTIC_SPLIT_BEFORE: frozenset[str] = frozenset(
+    {
+        "و",
+        "اما",
+        "ولی",
+        "که",
+        "چون",
+        "زیرا",
+        "پس",
+        "یا",
+        "اگر",
+        "تا",
+        "بنابراین",
+        "and",
+        "but",
+        "because",
+        "so",
+        "or",
+        "while",
+        "when",
+    }
+)
+_SEMANTIC_NO_SPLIT_AFTER: frozenset[str] = frozenset(
+    {
+        "در",
+        "به",
+        "از",
+        "با",
+        "برای",
+        "روی",
+        "توی",
+        "بی",
+        "این",
+        "آن",
+        "یک",
+        "the",
+        "a",
+        "an",
+        "to",
+        "of",
+        "in",
+        "for",
+    }
+)
+_SEMANTIC_PUNCT_END: frozenset[str] = frozenset({".", "،", ",", "؟", "?", "!", "؛", ";", ":"})
+
+
+def _semantic_chunk_chars(items: Sequence[Mapping[str, Any]]) -> int:
+    return len(" ".join(str(it.get("word") or it.get("raw_token") or "") for it in items))
+
+
+def split_caption_chunks_semantic(
+    words: Sequence[Mapping[str, Any]],
+    *,
+    max_words: int = 5,
+    max_chars: int = 34,
+    max_duration_ms: int = 2800,
+) -> list[list[dict[str, Any]]]:
+    """Recursive largest-gap semantic subtitle chunker with zero-mutation guard (VideoCaptioner).
+
+    Splits overly long word spans at the highest-scoring interior boundary combining acoustic
+    inter-word pauses, punctuation endings, and Persian/English connector bias while strictly
+    guaranteeing the ``charsOnly`` zero-mutation invariant (exact word sequence preserved).
+    """
+    if isinstance(max_words, bool) or max_words < 1:
+        raise ValueError("max_words must be >= 1")
+    if isinstance(max_chars, bool) or max_chars < 1:
+        raise ValueError("max_chars must be >= 1")
+    if isinstance(max_duration_ms, bool) or max_duration_ms < 1:
+        raise ValueError("max_duration_ms must be >= 1")
+
+    items = [dict(w) for w in words]
+    if not items:
+        return []
+
+    # Iterative explicit work stack (LIFO pushing right then left -> left-to-right output,
+    # immune to RecursionError on arbitrarily long unbalanced transcripts).
+    chunks: list[list[dict[str, Any]]] = []
+    work_stack: list[list[dict[str, Any]]] = [items]
+    while work_stack:
+        segment = work_stack.pop()
+        n = len(segment)
+        if n <= 1:
+            chunks.append(segment)
+            continue
+        dur_ms = int(segment[-1].get("end_ms", 0)) - int(segment[0].get("start_ms", 0))
+        if (
+            n <= max_words
+            and _semantic_chunk_chars(segment) <= max_chars
+            and dur_ms <= max_duration_ms
+        ):
+            chunks.append(segment)
+            continue
+
+        mid = n / 2.0
+        best_cut = 1
+        best_score = float("-inf")
+        for cut in range(1, n):
+            prev_w = segment[cut - 1]
+            next_w = segment[cut]
+            gap_ms = max(0, int(next_w.get("start_ms", 0)) - int(prev_w.get("end_ms", 0)))
+            prev_text = str(prev_w.get("word") or prev_w.get("raw_token") or "").strip()
+            next_text = str(next_w.get("word") or next_w.get("raw_token") or "").strip()
+
+            score = float(gap_ms)
+            if prev_text and prev_text[-1] in _SEMANTIC_PUNCT_END:
+                score += 600.0
+            if next_text.lower() in _SEMANTIC_SPLIT_BEFORE:
+                score += 220.0
+            if prev_text.lower() in _SEMANTIC_NO_SPLIT_AFTER:
+                score -= 260.0
+            # Mild centrality tiebreaker so zero-gap ties split evenly rather than leaving orphans.
+            score -= abs(cut - mid) * 25.0
+            if score > best_score:
+                best_score = score
+                best_cut = cut
+
+        work_stack.append(segment[best_cut:])
+        work_stack.append(segment[:best_cut])
+    # charsOnly zero-mutation invariant: flattened words must match input 1-to-1 verbatim.
+    flattened = [w for ch in chunks for w in ch]
+    if len(flattened) != len(items) or any(
+        str(a.get("word") or a.get("raw_token") or "")
+        != str(b.get("word") or b.get("raw_token") or "")
+        for a, b in zip(flattened, items, strict=True)
+    ):
+        raise RuntimeError("Semantic caption split violated zero-mutation invariant")
+    return chunks
+
+
+def close_caption_micro_gaps(
+    events: Sequence[tuple[int, int, str]],
+    *,
+    max_gap_ms: int = 1000,
+) -> list[tuple[int, int, str]]:
+    """Close sub-``max_gap_ms`` inter-caption gaps to prevent subtitle flicker (VideoLingo)."""
+    if isinstance(max_gap_ms, bool) or max_gap_ms < 0:
+        raise ValueError("max_gap_ms must be non-negative")
+    out = [(int(s), int(e), str(t)) for s, e, t in events]
+    for idx in range(len(out) - 1):
+        s1, e1, txt1 = out[idx]
+        s2, _e2, _txt2 = out[idx + 1]
+        if 0 < (s2 - e1) < max_gap_ms:
+            out[idx] = (s1, s2, txt1)
+    return out

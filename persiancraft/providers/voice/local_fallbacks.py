@@ -23,7 +23,7 @@ import threading
 import time
 import urllib.parse
 import wave
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -264,6 +264,118 @@ def trim_silence_edges_binary_search(
     return (start_sample, end_sample)
 
 
+@contextlib.contextmanager
+def preserve_torch_num_threads() -> Generator[None]:
+    """Save and restore ``torch.get_num_threads()`` if loaded (zero eager import)."""
+    torch_mod = sys.modules.get("torch")
+    prev_threads: int | None = None
+    if torch_mod is not None and callable(getattr(torch_mod, "get_num_threads", None)):
+        try:
+            prev_threads = int(torch_mod.get_num_threads())
+        except Exception:
+            prev_threads = None
+    try:
+        yield
+    finally:
+        if (
+            prev_threads is not None
+            and torch_mod is not None
+            and callable(getattr(torch_mod, "set_num_threads", None))
+        ):
+            with contextlib.suppress(Exception):
+                torch_mod.set_num_threads(prev_threads)
+
+
+def trim_outer_speech_edges(
+    samples: Sequence[float] | bytes | bytearray | memoryview,
+    sample_rate: int = 16000,
+    *,
+    threshold_rms: float = 0.01,
+    frame_ms: int = 10,
+    pad_ms: int = 30,
+    edge_merge_gap_ms: int = 350,
+    min_outer_speech_ms: int = 80,
+) -> tuple[int, int]:
+    """Trim ONLY outer leading/trailing silence while ignoring brief edge clicks.
+
+    Combines VideoLingo's outer-edge-only trim (internal pauses stay completely intact)
+    with Magerko/SilenceCutter's 350 ms gap-merge and minimum-speech click rejection so
+    isolated mic pops at the start/end of a take do not defeat edge trimming.
+    """
+    if isinstance(sample_rate, bool) or sample_rate <= 0:
+        raise ValueError("sample_rate must be a positive integer")
+    if isinstance(frame_ms, bool) or frame_ms <= 0:
+        raise ValueError("frame_ms must be a positive integer")
+    if isinstance(pad_ms, bool) or pad_ms < 0:
+        raise ValueError("pad_ms must be non-negative")
+    if isinstance(edge_merge_gap_ms, bool) or edge_merge_gap_ms < 0:
+        raise ValueError("edge_merge_gap_ms must be non-negative")
+    if isinstance(min_outer_speech_ms, bool) or min_outer_speech_ms < 0:
+        raise ValueError("min_outer_speech_ms must be non-negative")
+    if not math.isfinite(threshold_rms) or threshold_rms < 0.0:
+        raise ValueError("threshold_rms must be a finite non-negative float")
+
+    if isinstance(samples, (bytes, bytearray, memoryview)):
+        floats = _decode_pcm16_or_floats(bytes(samples))
+    else:
+        floats = _decode_pcm16_or_floats([float(x) for x in samples])
+    total_samples = len(floats)
+    if total_samples == 0:
+        return (0, 0)
+    if threshold_rms == 0.0:
+        return (0, total_samples)
+
+    frame_len = max(1, round(sample_rate * frame_ms / 1000.0))
+    num_frames = (total_samples + frame_len - 1) // frame_len
+
+    # Collect contiguous active-frame runs in frame indices [start_f, end_f).
+    runs: list[list[int]] = []
+    in_run = False
+    run_start = 0
+    for idx in range(num_frames):
+        s = idx * frame_len
+        e = min(total_samples, s + frame_len)
+        active = _frame_rms(floats[s:e]) >= threshold_rms
+        if active and not in_run:
+            in_run = True
+            run_start = idx
+        elif not active and in_run:
+            in_run = False
+            runs.append([run_start, idx])
+    if in_run:
+        runs.append([run_start, num_frames])
+    if not runs:
+        return (0, 0)
+
+    # Merge nearby runs separated by <= edge_merge_gap_ms (click-immune bridge).
+    merge_gap_frames = round(edge_merge_gap_ms / float(frame_ms))
+    merged: list[list[int]] = [list(runs[0])]
+    for rs, re_idx in runs[1:]:
+        if rs - merged[-1][1] <= merge_gap_frames:
+            merged[-1][1] = max(merged[-1][1], re_idx)
+        else:
+            merged.append([rs, re_idx])
+
+    # Drop isolated micro-clicks shorter than min_outer_speech_ms at the edges.
+    min_speech_frames = (
+        max(1, math.ceil(min_outer_speech_ms / float(frame_ms)))
+        if min_outer_speech_ms > 0
+        else 1
+    )
+    valid = [r for r in merged if (r[1] - r[0]) >= min_speech_frames]
+    if not valid:
+        # Fall back to longest run so genuine quiet short utterances are never dropped completely.
+        longest = max(merged, key=lambda r: r[1] - r[0])
+        valid = [longest]
+
+    first_frame = valid[0][0]
+    last_frame_end = valid[-1][1]
+    pad_samples = round(sample_rate * pad_ms / 1000.0)
+    start_sample = max(0, first_frame * frame_len - pad_samples)
+    end_sample = min(total_samples, last_frame_end * frame_len + pad_samples)
+    return (start_sample, end_sample)
+
+
 def _flatten_floats(val: Any) -> list[float]:
     """Flatten a NumPy ndarray or nested Python sequence into a 1D list of floats."""
     if hasattr(val, "reshape") and hasattr(val, "tolist"):
@@ -319,6 +431,7 @@ class SileroVadSegmenter:
         *,
         sample_rate: int,
         speech_threshold: float,
+        neg_threshold: float | None = None,
     ) -> list[tuple[int, int]] | None:
         """Run genuine stateful snakers4/silero-vad ONNX inference when session exposes .run()."""
         if self._session is None or not callable(getattr(self._session, "run", None)):
@@ -335,6 +448,7 @@ class SileroVadSegmenter:
         context_samples = 64 if sample_rate == 16000 else 32
         total_samples = len(floats)
         total_ms = round(total_samples * 1000.0 / sample_rate)
+        exit_threshold = speech_threshold if neg_threshold is None else float(neg_threshold)
 
         num_chunks = (total_samples + frame_samples - 1) // frame_samples
         raw_spans: list[tuple[int, int]] = []
@@ -383,11 +497,10 @@ class SileroVadSegmenter:
             else:
                 context = list(x_in[0][-context_samples:])
 
-            is_speech = prob >= speech_threshold
-            if is_speech and not in_speech:
+            if not in_speech and prob >= speech_threshold:
                 in_speech = True
                 span_start_chunk = idx
-            elif not is_speech and in_speech:
+            elif in_speech and prob < exit_threshold:
                 in_speech = False
                 seg_start = round(span_start_chunk * frame_samples * 1000.0 / sample_rate)
                 seg_end = min(total_ms, round(idx * frame_samples * 1000.0 / sample_rate))
@@ -410,10 +523,18 @@ class SileroVadSegmenter:
         frame_ms: int = 30,
         threshold_rms: float = 0.015,
         speech_threshold: float = 0.5,
+        neg_threshold: float | None = None,
+        speech_pad_ms: int = 0,
+        max_speech_duration_s: float | None = None,
         min_speech_ms: int = 90,
         min_silence_ms: int = 150,
     ) -> list[dict[str, int]]:
-        """Detect non-overlapping speech segments via stateful Silero ONNX or RMS fallback."""
+        """Detect non-overlapping speech segments via stateful Silero ONNX or RMS fallback.
+
+        Optional hysteresis (``neg_threshold``), midpoint-reconciled ``speech_pad_ms``, and
+        longest-silence ``max_speech_duration_s`` splitting preserve Persian word-final
+        voiceless consonants while staying 100% backwards-compatible under default arguments.
+        """
         if isinstance(sample_rate, bool) or sample_rate <= 0:
             raise ValueError("sample_rate must be a positive integer")
         if isinstance(frame_ms, bool) or frame_ms <= 0:
@@ -427,6 +548,29 @@ class SileroVadSegmenter:
             or not (0.0 <= float(speech_threshold) <= 1.0)
         ):
             raise ValueError("speech_threshold must be a finite float between 0.0 and 1.0")
+        if neg_threshold is not None and (
+            isinstance(neg_threshold, bool)
+            or not isinstance(neg_threshold, (int, float))
+            or not math.isfinite(float(neg_threshold))
+            or not (0.0 <= float(neg_threshold) <= float(speech_threshold))
+        ):
+            raise ValueError(
+                "neg_threshold must be a finite float in [0.0, speech_threshold]"
+            )
+        if isinstance(speech_pad_ms, bool) or speech_pad_ms < 0:
+            raise ValueError("speech_pad_ms must be non-negative")
+        if max_speech_duration_s is not None:
+            if (
+                isinstance(max_speech_duration_s, bool)
+                or not isinstance(max_speech_duration_s, (int, float))
+                or not math.isfinite(float(max_speech_duration_s))
+                or float(max_speech_duration_s) <= 0.0
+            ):
+                raise ValueError("max_speech_duration_s must be a positive finite float")
+            if round(float(max_speech_duration_s) * 1000.0) < min_speech_ms:
+                raise ValueError(
+                    "max_speech_duration_s must be >= min_speech_ms when both are set"
+                )
         if isinstance(min_speech_ms, bool) or min_speech_ms < 0:
             raise ValueError("min_speech_ms must be non-negative")
         if isinstance(min_silence_ms, bool) or min_silence_ms < 0:
@@ -436,16 +580,21 @@ class SileroVadSegmenter:
         total_samples = len(floats)
         if total_samples == 0:
             return []
+        total_ms = round(total_samples * 1000.0 / sample_rate)
 
         raw_spans = self._detect_speech_spans_onnx(
             floats,
             sample_rate=sample_rate,
             speech_threshold=float(speech_threshold),
+            neg_threshold=float(neg_threshold) if neg_threshold is not None else None,
         )
         if raw_spans is None:
-            total_ms = round(total_samples * 1000.0 / sample_rate)
             frame_len = max(1, round(sample_rate * frame_ms / 1000.0))
             num_frames = (total_samples + frame_len - 1) // frame_len
+            if neg_threshold is not None and float(speech_threshold) > 0.0:
+                exit_rms = threshold_rms * (float(neg_threshold) / float(speech_threshold))
+            else:
+                exit_rms = threshold_rms
 
             raw_spans = []
             in_speech = False
@@ -454,11 +603,11 @@ class SileroVadSegmenter:
             for idx in range(num_frames):
                 start = idx * frame_len
                 end = min(total_samples, start + frame_len)
-                is_speech = _frame_rms(floats[start:end]) >= threshold_rms
-                if is_speech and not in_speech:
+                rms = _frame_rms(floats[start:end])
+                if not in_speech and rms >= threshold_rms:
                     in_speech = True
                     span_start_frame = idx
-                elif not is_speech and in_speech:
+                elif in_speech and rms < exit_rms:
                     in_speech = False
                     seg_start = span_start_frame * frame_ms
                     seg_end = min(total_ms, idx * frame_ms)
@@ -481,6 +630,63 @@ class SileroVadSegmenter:
                 prev[1] = max(prev[1], seg_end)
             else:
                 merged.append([seg_start, seg_end])
+
+        # Optional longest-silence splitting when a speech segment exceeds max_speech_duration_s.
+        if max_speech_duration_s is not None:
+            min_piece_ms = max(frame_ms, min_speech_ms)
+            max_dur_ms = max(min_piece_ms, round(float(max_speech_duration_s) * 1000.0))
+            split_merged: list[list[int]] = []
+            split_frame_len = max(1, round(sample_rate * frame_ms / 1000.0))
+            for seg_start, seg_end in merged:
+                cur_s = seg_start
+                while (seg_end - cur_s) > max_dur_ms and (seg_end - cur_s) >= 2 * min_piece_ms:
+                    win_lo = cur_s + max(min_piece_ms, max_dur_ms // 2)
+                    win_hi = min(seg_end - min_piece_ms, cur_s + max_dur_ms)
+                    if win_hi < win_lo:
+                        # Keep both halves >= min_piece_ms so splitting preserves speech.
+                        split_at = seg_end - min_piece_ms
+                    elif win_hi == win_lo:
+                        split_at = win_lo
+                    else:
+                        best_ms = win_hi
+                        best_rms = float("inf")
+                        f_lo = max(0, math.ceil(win_lo * sample_rate / 1000.0 / split_frame_len))
+                        f_hi = max(
+                            f_lo, math.floor(win_hi * sample_rate / 1000.0 / split_frame_len)
+                        )
+                        for f_idx in range(f_lo, f_hi + 1):
+                            s_off = f_idx * split_frame_len
+                            e_off = min(total_samples, s_off + split_frame_len)
+                            if e_off <= s_off:
+                                break
+                            cand_ms = round(s_off * 1000.0 / sample_rate)
+                            if cand_ms < win_lo or cand_ms > win_hi:
+                                continue
+                            val = _frame_rms(floats[s_off:e_off])
+                            if val < best_rms:
+                                best_rms = val
+                                best_ms = cand_ms
+                        split_at = best_ms
+                    if split_at <= cur_s or split_at >= seg_end:
+                        break
+                    split_merged.append([cur_s, split_at])
+                    cur_s = split_at
+                if seg_end > cur_s:
+                    split_merged.append([cur_s, seg_end])
+            merged = split_merged
+
+        # Optional Silero-style edge padding with midpoint overlap reconciliation.
+        if speech_pad_ms > 0:
+            padded: list[list[int]] = [
+                [max(0, s - speech_pad_ms), min(total_ms, e + speech_pad_ms)]
+                for s, e in merged
+            ]
+            for i in range(1, len(padded)):
+                if padded[i - 1][1] > padded[i][0]:
+                    mid = (padded[i - 1][1] + padded[i][0]) // 2
+                    padded[i - 1][1] = mid
+                    padded[i][0] = mid
+            merged = padded
 
         return [
             {"start_ms": start_ms, "end_ms": end_ms}
@@ -589,6 +795,412 @@ _TINY_AVA_DEFAULT_SYMBOLS: tuple[str, ...] = (
 _TINY_AVA_DEFAULT_VOCAB: dict[str, int] = {
     sym: idx for idx, sym in enumerate(_TINY_AVA_DEFAULT_SYMBOLS)
 }
+
+# Verified 84-symbol FA+EN IPA vocabulary from mallahyari/tiny-ava (tiny-ava-v2.json).
+_TINY_AVA_IPA_SYMBOLS: tuple[str, ...] = (
+    "<pad>",
+    "<bos>",
+    "<eos>",
+    "<sp>",
+    "<unk>",
+    ",",
+    ".",
+    "?",
+    "!",
+    ";",
+    ":",
+    '"',
+    "'",
+    "(",
+    ")",
+    "—",
+    "…",
+    "p",
+    "b",
+    "t",
+    "d",
+    "k",
+    "ɡ",
+    "f",
+    "v",
+    "θ",
+    "ð",
+    "s",
+    "z",
+    "ʃ",
+    "ʒ",
+    "h",
+    "m",
+    "n",
+    "ŋ",
+    "l",
+    "ɹ",
+    "j",
+    "w",
+    "tʃ",
+    "dʒ",
+    "ɾ",
+    "ʔ",
+    "q",
+    "x",
+    "r",
+    "ə",
+    "ɐ",
+    "ɚ",
+    "ᵻ",
+    "ɪ",
+    "i",
+    "iː",
+    "ɛ",
+    "æ",
+    "ʌ",
+    "ɑː",
+    "ɔ",
+    "ɔː",
+    "ʊ",
+    "uː",
+    "ɜː",
+    "eɪ",
+    "aɪ",
+    "ɔɪ",
+    "oʊ",
+    "aʊ",
+    "iə",
+    "oː",
+    "ɑːɹ",
+    "ɔːɹ",
+    "oːɹ",
+    "ɪɹ",
+    "ɛɹ",
+    "ʊɹ",
+    "aɪɚ",
+    "aɪə",
+    "əl",
+    "n̩",
+    "a",
+    "e",
+    "o",
+    "u",
+    "ɑ",
+)
+_TINY_AVA_IPA_VOCAB: dict[str, int] = {
+    sym: idx for idx, sym in enumerate(_TINY_AVA_IPA_SYMBOLS)
+}
+_TINY_AVA_IPA_VOWELS: frozenset[str] = frozenset(
+    {
+        "a",
+        "e",
+        "o",
+        "u",
+        "i",
+        "ɑ",
+        "ə",
+        "ɐ",
+        "ɚ",
+        "ᵻ",
+        "ɪ",
+        "iː",
+        "ɛ",
+        "æ",
+        "ʌ",
+        "ɑː",
+        "ɔ",
+        "ɔː",
+        "ʊ",
+        "uː",
+        "ɜː",
+        "eɪ",
+        "aɪ",
+        "ɔɪ",
+        "oʊ",
+        "aʊ",
+        "iə",
+        "oː",
+        "ɑːɹ",
+        "ɔːɹ",
+        "oːɹ",
+        "ɪɹ",
+        "ɛɹ",
+        "ʊɹ",
+        "aɪɚ",
+        "aɪə",
+        "əl",
+    }
+)
+_TINY_AVA_PUNCT_FOLD: dict[str, str] = {
+    "،": ",",
+    "؟": "?",
+    "؛": ";",
+    "«": '"',
+    "»": '"',
+    "–": "—",
+    "-": "—",
+}
+_TINY_AVA_REPR1_DIGRAPHS: dict[str, str] = {
+    "ch": "tʃ",
+    "sh": "ʃ",
+    "zh": "ʒ",
+    "kh": "x",
+    "gh": "q",
+    "aa": "ɑ",
+}
+_TINY_AVA_REPR1_CHARS: dict[str, str] = {
+    "A": "ɑ",
+    "S": "ʃ",
+    "Z": "ʒ",
+    ";": "ʒ",
+    "C": "tʃ",
+    "j": "dʒ",
+    "y": "j",
+    "?": "ʔ",
+    "g": "ɡ",
+    "p": "p",
+    "b": "b",
+    "t": "t",
+    "d": "d",
+    "k": "k",
+    "f": "f",
+    "v": "v",
+    "s": "s",
+    "z": "z",
+    "h": "h",
+    "m": "m",
+    "n": "n",
+    "l": "l",
+    "r": "r",
+    "w": "v",
+    "q": "q",
+    "x": "x",
+    "a": "a",
+    "e": "e",
+    "o": "o",
+    "u": "u",
+    "i": "i",
+}
+_TINY_AVA_FA_CHAR_TO_IPA: dict[str, tuple[str, ...]] = {
+    "آ": ("ɑ",),
+    "ا": ("ɑ",),
+    "أ": ("ʔ", "a"),
+    "إ": ("ʔ", "e"),
+    "ب": ("b",),
+    "پ": ("p",),
+    "ت": ("t",),
+    "ث": ("s",),
+    "ج": ("dʒ",),
+    "چ": ("tʃ",),
+    "ح": ("h",),
+    "خ": ("x",),
+    "د": ("d",),
+    "ذ": ("z",),
+    "ر": ("r",),
+    "ز": ("z",),
+    "ژ": ("ʒ",),
+    "س": ("s",),
+    "ش": ("ʃ",),
+    "ص": ("s",),
+    "ض": ("z",),
+    "ط": ("t",),
+    "ظ": ("z",),
+    "ع": ("ʔ",),
+    "غ": ("q",),
+    "ف": ("f",),
+    "ق": ("q",),
+    "ک": ("k",),
+    "ك": ("k",),
+    "گ": ("ɡ",),
+    "ل": ("l",),
+    "م": ("m",),
+    "ن": ("n",),
+    "و": ("u",),
+    "ه": ("h",),
+    "ۀ": ("j", "e"),
+    "ی": ("i",),
+    "ي": ("i",),
+    "ئ": ("ʔ", "i"),
+    "ؤ": ("ʔ", "o"),
+    "ء": ("ʔ",),
+    "ة": ("t",),
+    "\u064e": ("a",),  # fatha
+    "\u064f": ("o",),  # damma
+    "\u0650": ("e",),  # kasra
+    "\u064b": ("a", "n"),  # fathatan
+    "\u064c": ("o", "n"),  # dammatan
+    "\u064d": ("e", "n"),  # kasratan
+}
+_TINY_AVA_FA_SCRIPT_RE = re.compile(r"[\u0600-\u06FF]")
+
+
+def _is_tiny_ava_ipa_vocab(vocab: Mapping[str, int] | None) -> bool:
+    """Detect whether ``vocab`` matches Tiny Ava v2's 84-symbol IPA vocabulary."""
+    if not vocab:
+        return False
+    return "ɑ" in vocab and "ʃ" in vocab and "<sp>" in vocab and "ا" not in vocab
+
+
+def _word_to_tiny_ava_ipa_phonemes(
+    word: str, *, is_repr1: bool = False
+) -> tuple[list[str], list[int]]:
+    """Convert a Persian word or ByT5 repr1 string into Tiny Ava v2 IPA symbols + stress IDs.
+
+    Stress semantics (mallahyari/tiny-ava ``PersianPhonemeMapper.kt``):
+      - ``1`` on the last stem vowel (or final symbol when vowel-less).
+      - ``2`` on the Ezafe vowel (``-ye`` / ``-e`` suffix in repr1 or trailing kasra/``ۀ``).
+    """
+    has_ezafe = False
+    stem = word
+    if is_repr1:
+        if stem.endswith("-ye") and len(stem) > 3:
+            has_ezafe = True
+            stem = stem[:-3]
+            ezafe_phones: tuple[str, ...] = ("j", "e")
+        elif stem.endswith("-e") and len(stem) > 2:
+            has_ezafe = True
+            stem = stem[:-2]
+            ezafe_phones = ("e",)
+        else:
+            ezafe_phones = ()
+    else:
+        # Handle both pre-normalization 'ۀ' (U+06C0) and normalized 'هٔ' (ه + U+0654).
+        if stem.endswith("ه\u0654") and len(stem) > 2:
+            has_ezafe = True
+            stem = stem[:-2] + "ه"
+            ezafe_phones = ("j", "e")
+        elif stem.endswith("ۀ") and len(stem) > 1:
+            has_ezafe = True
+            stem = stem[:-1] + "ه"
+            ezafe_phones = ("j", "e")
+        elif stem.endswith("\u0650") and len(stem) > 1:
+            has_ezafe = True
+            stem = stem[:-1]
+            ezafe_phones = ("e",)
+        else:
+            ezafe_phones = ()
+
+    phones: list[str] = []
+    if not is_repr1 and _TINY_AVA_FA_SCRIPT_RE.search(stem):
+        for idx, ch in enumerate(stem):
+            if ch in ("\u200c", "\u0651", "\u0652", "\u0654"):
+                continue
+            if ch in _TINY_AVA_PUNCT_FOLD:
+                phones.append(_TINY_AVA_PUNCT_FOLD[ch])
+            elif ch == "ه" and idx == len(stem) - 1 and has_ezafe:
+                # Word-final silent 'ه' before Ezafe (خانهٔ / خانۀ) is realized as vowel /e/.
+                phones.append("e")
+            elif ch in _TINY_AVA_FA_CHAR_TO_IPA:
+                mapped = _TINY_AVA_FA_CHAR_TO_IPA[ch]
+                # Word-initial bare Alif followed by consonant defaults to short /a/ when unmarked.
+                if (
+                    idx == 0
+                    and ch == "ا"
+                    and len(stem) > 1
+                    and stem[1] not in ("\u064e", "\u064f", "\u0650", "و", "ی")
+                ):
+                    phones.append("a")
+                else:
+                    phones.extend(mapped)
+            elif ch in _TINY_AVA_IPA_VOCAB:
+                phones.append(ch)
+            elif ch.lower() in _TINY_AVA_REPR1_CHARS:
+                phones.append(_TINY_AVA_REPR1_CHARS[ch.lower()])
+    else:
+        # Drop word-initial glottal '?' before vowels (matching PersianPhonemeMapper.kt).
+        if is_repr1 and stem.startswith("?") and len(stem) > 1 and stem[1] in "aeouiA":
+            stem = stem[1:]
+        i = 0
+        slen = len(stem)
+        while i < slen:
+            if i + 1 < slen:
+                pair = stem[i : i + 2]
+                if pair in _TINY_AVA_REPR1_DIGRAPHS:
+                    phones.append(_TINY_AVA_REPR1_DIGRAPHS[pair])
+                    i += 2
+                    continue
+                if pair in _TINY_AVA_IPA_VOCAB:
+                    phones.append(pair)
+                    i += 2
+                    continue
+            ch = stem[i]
+            if ch in _TINY_AVA_PUNCT_FOLD:
+                phones.append(_TINY_AVA_PUNCT_FOLD[ch])
+            elif is_repr1 and ch in _TINY_AVA_REPR1_CHARS:
+                phones.append(_TINY_AVA_REPR1_CHARS[ch])
+            elif ch in _TINY_AVA_IPA_VOCAB:
+                phones.append(ch)
+            elif ch in _TINY_AVA_REPR1_CHARS:
+                phones.append(_TINY_AVA_REPR1_CHARS[ch])
+            elif ch.lower() in _TINY_AVA_REPR1_CHARS:
+                phones.append(_TINY_AVA_REPR1_CHARS[ch.lower()])
+            i += 1
+
+    stresses = [0] * len(phones)
+    last_vowel_idx = -1
+    for idx, ph in enumerate(phones):
+        if ph in _TINY_AVA_IPA_VOWELS:
+            last_vowel_idx = idx
+    if last_vowel_idx >= 0:
+        stresses[last_vowel_idx] = 1
+    elif phones:
+        stresses[-1] = 1
+
+    if has_ezafe and ezafe_phones:
+        for ph in ezafe_phones:
+            phones.append(ph)
+            stresses.append(2 if ph in _TINY_AVA_IPA_VOWELS else 0)
+
+    return phones, stresses
+
+
+def map_persian_to_tiny_ava_ipa_tokens(
+    text: str,
+    *,
+    vocab: Mapping[str, int] | None = None,
+    is_repr1: bool = False,
+) -> tuple[list[str], list[int], list[int], list[tuple[int, int]]]:
+    """Map Persian or ByT5 repr1 text to Tiny Ava v2's 84-symbol IPA IDs + vowel/Ezafe stress.
+
+    Wraps tokens with ``<bos>`` .. ``<eos>`` and separates words with ``<sp>`` when present in
+    ``vocab``, matching ``mallahyari/tiny-ava`` ``models/v2/tiny-ava-v2.json``.
+    """
+    cleaned = _TINY_AVA_INLINE_TAG_RE.sub("", text or "")
+    normalized = cleaned.strip() if is_repr1 else normalize_persian(cleaned)
+    words = [tok for tok in normalized.split() if tok]
+    if not words:
+        return [], [], [], []
+
+    active_vocab = vocab if vocab is not None else _TINY_AVA_IPA_VOCAB
+    unk_id = int(active_vocab.get("<unk>", 4))
+    bos_id = active_vocab.get("<bos>")
+    eos_id = active_vocab.get("<eos>")
+    sp_id = active_vocab.get("<sp>")
+
+    token_ids: list[int] = []
+    stress_ids: list[int] = []
+    word_spans: list[tuple[int, int]] = []
+
+    if bos_id is not None:
+        token_ids.append(int(bos_id))
+        stress_ids.append(0)
+
+    for w_idx, word in enumerate(words):
+        if w_idx > 0 and sp_id is not None:
+            token_ids.append(int(sp_id))
+            stress_ids.append(0)
+        start_idx = len(token_ids)
+        phones, stresses = _word_to_tiny_ava_ipa_phonemes(word, is_repr1=is_repr1)
+        if not phones:
+            token_ids.append(unk_id)
+            stress_ids.append(0)
+        else:
+            for ph, st in zip(phones, stresses, strict=True):
+                token_ids.append(int(active_vocab.get(ph, unk_id)))
+                stress_ids.append(st)
+        word_spans.append((start_idx, len(token_ids)))
+
+    if eos_id is not None:
+        token_ids.append(int(eos_id))
+        stress_ids.append(0)
+
+    return words, token_ids, stress_ids, word_spans
 
 
 def _extract_vocab_from_json(payload: Any) -> dict[str, int] | None:
@@ -707,14 +1319,25 @@ def _tokenize_for_tiny_ava(
     text: str,
     *,
     vocab: dict[str, int] | None = None,
+    use_ipa_phonemes: bool | None = None,
+    is_repr1: bool = False,
 ) -> tuple[list[str], list[int], list[int], list[tuple[int, int]]]:
-    """Tokenize Persian/Latin text using the Tiny Ava vocabulary without character collisions."""
+    """Tokenize Persian/Latin text using Tiny Ava IPA (v2) or legacy grapheme vocabulary."""
+    active_vocab = vocab if vocab else _TINY_AVA_DEFAULT_VOCAB
+    want_ipa = (
+        bool(use_ipa_phonemes)
+        if use_ipa_phonemes is not None
+        else _is_tiny_ava_ipa_vocab(active_vocab)
+    )
+    if want_ipa:
+        ipa_vocab = active_vocab if _is_tiny_ava_ipa_vocab(active_vocab) else _TINY_AVA_IPA_VOCAB
+        return map_persian_to_tiny_ava_ipa_tokens(text, vocab=ipa_vocab, is_repr1=is_repr1)
+
     cleaned = _TINY_AVA_INLINE_TAG_RE.sub("", text or "")
     normalized = normalize_persian(cleaned)
     words = [tok for tok in normalized.split() if tok]
     if not words:
         return [], [], [], []
-    active_vocab = vocab if vocab else _TINY_AVA_DEFAULT_VOCAB
     unk_id = active_vocab.get(
         "<unk>",
         active_vocab.get("[UNK]", active_vocab.get("unk", 1)),
