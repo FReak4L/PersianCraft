@@ -6,6 +6,7 @@
  * colors without muddy sRGB mid-transition grays.
  */
 
+import { resolveKeyframeTimeline } from "./keyframes.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
 export const MAX_LIGHTING_KEYFRAMES = LIMITS.MAX_KEYFRAMES;
@@ -283,17 +284,53 @@ function interpolateLightingStates(a, b, u) {
   };
 }
 
+function applyLightingOverrides(state, src) {
+  if (!src || typeof src !== "object") {
+    return state;
+  }
+  if (src.haze_density !== undefined) {
+    state.hazeDensity = Number(finiteClamp(src.haze_density, 0, 0.015, state.hazeDensity).toFixed(6));
+  }
+  if (src.key_angle_deg !== undefined) {
+    state.keyAngleDeg = Number(finiteClamp(src.key_angle_deg, -180, 180, state.keyAngleDeg).toFixed(3));
+  }
+  if (src.rim_intensity !== undefined) {
+    state.rimIntensity = Number(finiteClamp(src.rim_intensity, 0, 1.5, state.rimIntensity).toFixed(4));
+  }
+  if (src.rim_hex !== undefined) {
+    const safeRim = sanitizeCssColor(src.rim_hex, null);
+    if (safeRim && safeRim.startsWith("#")) {
+      state.rimHex = safeRim;
+    }
+  }
+  return state;
+}
+
+function resolveKeyframeLightingState(kfData, fallbackPreset) {
+  const data = kfData && typeof kfData === "object" ? kfData : Object.create(null);
+  const explicitPreset = safeString(data.preset ?? data.value, "").toLowerCase();
+  const idCandidate = safeString(data.id, "").toLowerCase();
+  const presetName =
+    explicitPreset ||
+    (idCandidate && Object.hasOwn(LIGHTING_PRESET_TABLE, idCandidate) ? idCandidate : "") ||
+    fallbackPreset ||
+    "day";
+  const base = { ...resolveLightingPreset(presetName) };
+  return applyLightingOverrides(base, data);
+}
+
 /**
  * Evaluate the active lighting rig at `localTimeMs` (`0..durationMs`), supporting:
  *   - string preset (`"sunset"`)
- *   - object `{ preset, from, to, haze_density, rim_hex, key_angle_deg }`
- *   - keyframe array `[{ t_ms, preset }, ...]`
+ *   - object `{ preset, from, to, haze_density, rim_hex, key_angle_deg, rim_intensity }`
+ *   - hierarchical keyframes `[{ t_ms | at | on_word | word_idx | after_id | after_prev_ms | offset_ms, preset, key_angle_deg, rim_intensity, rim_hex, haze_density }, ...]`
  *
  * @param {string | object | null | undefined} lightingCfg
  * @param {number} [localTimeMs=0]
  * @param {number} [durationMs=2500]
+ * @param {{ wordTimeline?: unknown, words?: unknown, beatStartMs?: number }} [options={}]
  */
-export function evaluateLightingRig(lightingCfg, localTimeMs = 0, durationMs = 2500) {
+export function evaluateLightingRig(lightingCfg, localTimeMs = 0, durationMs = 2500, options = {}) {
   if (
     lightingCfg &&
     typeof lightingCfg === "object" &&
@@ -337,34 +374,46 @@ export function evaluateLightingRig(lightingCfg, localTimeMs = 0, durationMs = 2
       )
     : Object.create(null);
 
+  const fallbackPreset = safeString(cfg.preset || cfg.id, "day");
+  const wordTimeline = options?.wordTimeline ?? options?.words ?? null;
+  const beatStartMs = Math.max(0, finiteClamp(options?.beatStartMs ?? 0, 0, 3_600_000, 0));
+
   let state;
-  if (kfs.length >= 2) {
-    const sorted = [...kfs]
-      .map((k) => ({
-        tMs: finiteClamp(k.t_ms ?? (Number(k.at ?? 0) * dur), 0, dur, 0),
-        preset: resolveLightingPreset(k.preset || k.id || "day"),
-      }))
-      .sort((x, y) => x.tMs - y.tMs);
-    if (t <= sorted[0].tMs) {
-      state = { ...sorted[0].preset };
-    } else if (t >= sorted[sorted.length - 1].tMs) {
-      state = { ...sorted[sorted.length - 1].preset };
+  if (kfs.length >= 1) {
+    const resolved = resolveKeyframeTimeline(kfs, {
+      durationMs: dur,
+      maxKeyframes: MAX_LIGHTING_KEYFRAMES,
+      wordTimeline,
+      beatStartMs,
+    });
+    if (resolved.length === 1) {
+      state = resolveKeyframeLightingState(resolved[0].data, fallbackPreset);
+    } else if (t < resolved[0].t_ms) {
+      state = resolveKeyframeLightingState(resolved[0].data, fallbackPreset);
+    } else if (t >= resolved[resolved.length - 1].t_ms) {
+      state = resolveKeyframeLightingState(resolved[resolved.length - 1].data, fallbackPreset);
     } else {
-      let lo = sorted[0];
-      let hi = sorted[sorted.length - 1];
-      for (let i = 0; i < sorted.length - 1; i += 1) {
-        if (t >= sorted[i].tMs && t <= sorted[i + 1].tMs) {
-          lo = sorted[i];
-          hi = sorted[i + 1];
+      // Pick the last keyframe at or before `t` (matches duplicate-timestamp tie-breaking)
+      let loIdx = 0;
+      for (let i = 0; i < resolved.length; i += 1) {
+        if (resolved[i].t_ms <= t) {
+          loIdx = i;
+        } else {
           break;
         }
       }
-      const span = Math.max(1, hi.tMs - lo.tMs);
-      const u = finiteClamp((t - lo.tMs) / span, 0, 1, 0);
-      state = interpolateLightingStates(lo.preset, hi.preset, u * u * (3 - 2 * u));
+      const lo = resolved[loIdx];
+      const hi = resolved[Math.min(resolved.length - 1, loIdx + 1)];
+      const loState = resolveKeyframeLightingState(lo.data, fallbackPreset);
+      if (lo === hi || t === lo.t_ms || lo.hold || hi.t_ms <= lo.t_ms) {
+        state = loState;
+      } else {
+        const hiState = resolveKeyframeLightingState(hi.data, fallbackPreset);
+        const span = Math.max(1, hi.t_ms - lo.t_ms);
+        const u = finiteClamp((t - lo.t_ms) / span, 0, 1, 0);
+        state = interpolateLightingStates(loState, hiState, u * u * (3 - 2 * u));
+      }
     }
-  } else if (kfs.length === 1) {
-    state = { ...resolveLightingPreset(kfs[0].preset || kfs[0].id || "day") };
   } else if (cfg.from && cfg.to) {
     const u = t / dur;
     state = interpolateLightingStates(
@@ -373,25 +422,11 @@ export function evaluateLightingRig(lightingCfg, localTimeMs = 0, durationMs = 2
       u * u * (3 - 2 * u),
     );
   } else {
-    state = { ...resolveLightingPreset(cfg.preset || cfg.id || "day") };
+    state = { ...resolveLightingPreset(fallbackPreset) };
   }
 
-  // Bounded explicit overrides
-  if (cfg.haze_density !== undefined) {
-    state.hazeDensity = Number(finiteClamp(cfg.haze_density, 0, 0.015, state.hazeDensity).toFixed(6));
-  }
-  if (cfg.key_angle_deg !== undefined) {
-    state.keyAngleDeg = Number(finiteClamp(cfg.key_angle_deg, -180, 180, state.keyAngleDeg).toFixed(3));
-  }
-  if (cfg.rim_intensity !== undefined) {
-    state.rimIntensity = Number(finiteClamp(cfg.rim_intensity, 0, 1.5, state.rimIntensity).toFixed(4));
-  }
-  if (cfg.rim_hex !== undefined) {
-    const safeRim = sanitizeCssColor(cfg.rim_hex, null);
-    if (safeRim && safeRim.startsWith("#")) {
-      state.rimHex = safeRim;
-    }
-  }
+  // Bounded top-level explicit overrides
+  applyLightingOverrides(state, cfg);
   return markEvaluatedLighting(state);
 }
 

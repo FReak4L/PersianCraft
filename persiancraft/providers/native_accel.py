@@ -15,6 +15,8 @@ from typing import Any
 MAX_PLATE_BYTES: int = 25 * 1024 * 1024
 MAX_PLATE_DIM: int = 4096
 MAX_PLATE_PIXELS: int = 16_777_216
+MAX_ZWNJ_BYTES: int = 4 * 1024 * 1024
+MAX_PCM_BYTES: int = 64 * 1024 * 1024
 _NATIVE_TIMEOUT_S: int = 10
 _SPOOFING_CODEPOINTS: frozenset[int] = frozenset(
     {0x0085, 0x2028, 0x2029, *range(0x202A, 0x202F), *range(0x2066, 0x206A)}
@@ -172,9 +174,13 @@ def _plate_result(
 def _plate_guard_python(path: Path) -> dict[str, Any]:
     try:
         meta = path.lstat()
-    except OSError:
+    except FileNotFoundError:
         return _plate_result(
             ok=False, fmt=None, width=0, height=0, pixels=0, size_bytes=0, reason="file_not_found"
+        )
+    except OSError:
+        return _plate_result(
+            ok=False, fmt=None, width=0, height=0, pixels=0, size_bytes=0, reason="read_error"
         )
     if stat.S_ISLNK(meta.st_mode):
         return _plate_result(
@@ -214,6 +220,10 @@ def _plate_guard_python(path: Path) -> dict[str, Any]:
     try:
         with path.open("rb") as fh:
             buf = fh.read(MAX_PLATE_BYTES + 1)
+    except FileNotFoundError:
+        return _plate_result(
+            ok=False, fmt=None, width=0, height=0, pixels=0, size_bytes=0, reason="file_not_found"
+        )
     except OSError:
         return _plate_result(
             ok=False, fmt=None, width=0, height=0, pixels=0, size_bytes=0, reason="read_error"
@@ -337,13 +347,18 @@ def zwnj_audit(text: str, *, use_native: bool = True) -> dict[str, Any]:
     """Audit Persian ZWNJ continuity and UTS #55 BiDi/line-break spoofing codepoints."""
     if not isinstance(text, str):
         raise TypeError("text must be a str")
+    encoded = text.encode("utf-8", errors="replace")
+    if len(encoded) > MAX_ZWNJ_BYTES:
+        raise ValueError(
+            f"input_too_large: {len(encoded)} bytes exceeds MAX_ZWNJ_BYTES={MAX_ZWNJ_BYTES}"
+        )
     if use_native:
         binary = resolve_native_binary()
         if binary is not None:
             parsed = _run_native_json(
                 binary,
                 ["zwnj-audit"],
-                stdin_bytes=text.encode("utf-8"),
+                stdin_bytes=encoded,
             )
             if parsed is not None and "ok" in parsed and "zwnj_count" in parsed:
                 parsed["backend"] = "rust"
@@ -432,6 +447,10 @@ def compute_rms_envelope(
         raise ValueError(f"window_ms out of range (1..60000): {window_ms}")
 
     raw = bytes(pcm16_bytes)
+    if len(raw) > MAX_PCM_BYTES:
+        raise ValueError(
+            f"pcm_too_large: {len(raw)} bytes exceeds MAX_PCM_BYTES={MAX_PCM_BYTES}"
+        )
     if use_native:
         binary = resolve_native_binary()
         if binary is not None:
@@ -441,6 +460,11 @@ def compute_rms_envelope(
                 stdin_bytes=raw,
             )
             if parsed is not None and "mean_rms" in parsed and "energy_peaks_ms" in parsed:
+                parsed["mean_rms"] = float(parsed["mean_rms"])
+                parsed["peak_rms"] = float(parsed["peak_rms"])
+                parsed["silence_ratio"] = float(parsed["silence_ratio"])
+                if isinstance(parsed.get("window_rms"), list):
+                    parsed["window_rms"] = [float(v) for v in parsed["window_rms"]]
                 parsed["backend"] = "rust"
                 return parsed
     return _compute_rms_envelope_python(raw, sample_rate=sample_rate, window_ms=window_ms)

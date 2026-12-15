@@ -535,13 +535,23 @@ function deterministicShake(timeMs, ampPx, seed) {
  * @param {{
  *   beat: object | null | undefined,
  *   previousBeat?: object | null,
- *   continuity?: { continuedFromPrev?: boolean, prevDurationMs?: number } | null,
+ *   continuity?: {
+ *     continuedFromPrev?: boolean,
+ *     prevDurationMs?: number,
+ *     prevWordTimeline?: unknown,
+ *     prevWords?: unknown,
+ *     prevBeatStartMs?: number,
+ *   } | null,
  *   localTimeMs: number,
  *   durationMs: number,
  *   width: number,
  *   height: number,
  *   fps?: number,
  *   seed?: number,
+ *   wordTimeline?: unknown,
+ *   words?: unknown,
+ *   beatStartMs?: number,
+ *   attentionAimOffset?: { x?: number, y?: number } | null,
  * }} params
  */
 export function evaluateStageCamera(params) {
@@ -551,23 +561,35 @@ export function evaluateStageCamera(params) {
   const localTimeMs = finiteClamp(params?.localTimeMs ?? 0, 0, durationMs, 0);
   const fps = finiteClamp(params?.fps ?? 60, 1, 120, 60);
   const seed = Math.round(finiteClamp(params?.seed ?? 42, -1e9, 1e9, 42));
+  const wordTimeline = params?.wordTimeline ?? params?.words ?? null;
+  const beatStartMs = Math.max(0, finiteClamp(params?.beatStartMs ?? 0, 0, 3_600_000, 0));
 
   const kfs = resolveBeatCameraKeyframes(params?.beat);
   const cur = evaluateObjectTrack(kfs, localTimeMs, CAMERA_DEFAULTS, {
     durationMs,
     fps,
     bounds: CAMERA_BOUNDS,
+    wordTimeline,
+    beatStartMs,
   });
 
   // Seamless continuous-world camera handoff (no abrupt snap-back between consecutive beats!)
   const continuedFromPrev = Boolean(params?.continuity?.continuedFromPrev && params?.previousBeat);
   if (continuedFromPrev) {
     const prevDur = Math.max(1, finiteClamp(params?.continuity?.prevDurationMs ?? 3000, 1, 3_600_000, 3000));
+    const prevWordTimeline =
+      params?.continuity?.prevWordTimeline ?? params?.continuity?.prevWords ?? null;
+    const prevBeatStartMs = Math.max(
+      0,
+      finiteClamp(params?.continuity?.prevBeatStartMs ?? 0, 0, 3_600_000, 0),
+    );
     const prevKfs = resolveBeatCameraKeyframes(params.previousBeat);
     const prevEnd = evaluateObjectTrack(prevKfs, prevDur, CAMERA_DEFAULTS, {
       durationMs: prevDur,
       fps,
       bounds: CAMERA_BOUNDS,
+      wordTimeline: prevWordTimeline,
+      beatStartMs: prevBeatStartMs,
     });
     const handoffMs = Math.min(420, durationMs * 0.4);
     if (localTimeMs < handoffMs && handoffMs > 1) {
@@ -600,6 +622,14 @@ export function evaluateStageCamera(params) {
         (Number(cur.spotlight_radius) - Number(prevEnd.spotlight_radius)) * b;
       cur.shake = Number(prevEnd.shake) + (Number(cur.shake) - Number(prevEnd.shake)) * b;
     }
+  }
+
+  // Optional soft attention-director micro-pan offset (clamped strictly to ±0.05)
+  if (params?.attentionAimOffset && typeof params.attentionAimOffset === "object") {
+    const aimX = finiteClamp(params.attentionAimOffset.x ?? 0, -0.05, 0.05, 0);
+    const aimY = finiteClamp(params.attentionAimOffset.y ?? 0, -0.05, 0.05, 0);
+    cur.x = finiteClamp(Number(cur.x) + aimX, CAMERA_BOUNDS.x[0], CAMERA_BOUNDS.x[1], Number(cur.x));
+    cur.y = finiteClamp(Number(cur.y) + aimY, CAMERA_BOUNDS.y[0], CAMERA_BOUNDS.y[1], Number(cur.y));
   }
 
   const shake = deterministicShake(localTimeMs, Number(cur.shake), seed);

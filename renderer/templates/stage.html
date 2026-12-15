@@ -434,16 +434,31 @@
           totalDurationMs,
           stageState.defaultSceneType,
         );
+        const stageWordTimeline = Array.isArray(stageState.timeline?.words)
+          ? stageState.timeline.words
+          : Array.isArray(stageState.bundle?.word_timeline?.words)
+            ? stageState.bundle.word_timeline.words
+            : null;
+        const inBeatStartMs = Math.max(0, Number(resolved.beat?.start_ms ?? 0) || 0);
+        const prevBeatStartMs = Math.max(0, Number(resolved.previousBeat?.start_ms ?? 0) || 0);
         const inCamera = evaluateStageCamera({
           beat: resolved.beat,
           previousBeat: resolved.previousBeat,
-          continuity: resolved.continuity,
+          continuity: resolved.continuity
+            ? {
+                ...resolved.continuity,
+                prevWordTimeline: stageWordTimeline,
+                prevBeatStartMs,
+              }
+            : resolved.continuity,
           localTimeMs: resolved.localTimeMs,
           durationMs: resolved.durationMs,
           width,
           height,
           fps,
           seed: stageState.seed,
+          wordTimeline: stageWordTimeline,
+          beatStartMs: inBeatStartMs,
         });
         const TRANSPARENT_SAFE_SCENES = new Set(["kinetic_typo"]);
         const isTransparentHud = Boolean(
@@ -543,6 +558,8 @@
             height,
             fps,
             seed: stageState.seed,
+            wordTimeline: stageWordTimeline,
+            beatStartMs: prevBeatStartMs,
           });
           // Smoothly blend camera atmosphere (vignette/spotlight) across transition instead of snapping
           if (!isTransparentHud) {

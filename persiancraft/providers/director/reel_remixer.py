@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from persiancraft.core.domain import (
     AudioConfigSpec,
@@ -25,7 +25,11 @@ from persiancraft.core.domain import (
 from persiancraft.core.persian import normalize_persian
 from persiancraft.core.security import reject_line_break_spoofing
 from persiancraft.core.settings import Settings
-from persiancraft.core.themes import ScdetProbeResult, probe_adaptive_scdet_cuts
+from persiancraft.core.themes import (
+    DEFAULT_STYLE_PACK_ID,
+    ScdetProbeResult,
+    probe_adaptive_scdet_cuts,
+)
 from persiancraft.providers.audio.master import MASTERING_PROFILES
 from persiancraft.providers.native_accel import compute_rms_envelope, resolve_native_binary
 from persiancraft.providers.render.ffmpeg_spec import (
@@ -61,7 +65,7 @@ _FALLBACK_HOOK_IDS: tuple[str, ...] = (
 _FALLBACK_BODY_IDS: tuple[str, ...] = ("B01", "B02", "B03", "B04", "B05", "B06", "B07", "B08")
 _FALLBACK_ENDING_IDS: tuple[str, ...] = ("E01", "E02", "E03", "E04", "E05", "E06")
 
-_SETUP_CAMERA_CYCLE: tuple[str, ...] = ("medium", "dolly_push", "cu")
+_SETUP_CAMERA_CYCLE: tuple[str, ...] = ("ms", "dolly_push", "cu")
 _SETUP_COPY_TEMPLATES: tuple[tuple[str, str], ...] = (
     (
         "نکته کلیدی اول",
@@ -98,15 +102,49 @@ def _truncate_persian_words(text: str, max_chars: int) -> str:
     return acc or clean[:max_chars].rstrip("\u200c ")
 
 
+def _merge_grouped_beats(
+    left: tuple[ReelCutBeat, list[int]],
+    right: tuple[ReelCutBeat, list[int]],
+) -> tuple[ReelCutBeat, list[int]]:
+    """Merge two adjacent grouped beats with weighted pan/audio averages."""
+    b1, cuts1 = left
+    b2, cuts2 = right
+    w1 = max(1, len(cuts1))
+    w2 = max(1, len(cuts2))
+    total_w = w1 + w2
+    if b1.act == b2.act:
+        act = b1.act
+    elif "climax" in (b1.act, b2.act):
+        act = "climax"
+    elif "payoff" in (b1.act, b2.act):
+        act = "payoff"
+    else:
+        act = b1.act
+    merged = ReelCutBeat(
+        index=b1.index,
+        start_ms=b1.start_ms,
+        end_ms=b2.end_ms,
+        duration_ms=max(1, b2.end_ms - b1.start_ms),
+        act=act,
+        pan_velocity=round((b1.pan_velocity * w1 + b2.pan_velocity * w2) / total_w, 4),
+        audio_energy=round((b1.audio_energy * w1 + b2.audio_energy * w2) / total_w, 4),
+        pattern_interrupt=b1.pattern_interrupt or b2.pattern_interrupt,
+    )
+    return merged, [*cuts1, *cuts2]
+
+
 def _coalesce_story_beats(
     cut_beats: list[ReelCutBeat],
     *,
     max_beats: int = _MAX_SYNTHESIZED_BEATS,
 ) -> list[tuple[ReelCutBeat, list[int]]]:
-    """Coalesce dense same-act pan cuts (> max_beats) into readable story beats."""
+    """Coalesce dense pan cuts (> max_beats) in two passes until len(grouped) <= max_beats."""
+    if max_beats < 1:
+        raise ValueError(f"max_beats must be >= 1, got {max_beats}")
     if len(cut_beats) <= max_beats:
         return [(b, [b.start_ms]) for b in cut_beats]
 
+    # Pass 1: preserve readable <=3.4s cadence groups across adjacent same-act beats.
     grouped: list[tuple[ReelCutBeat, list[int]]] = []
     idx = 0
     total = len(cut_beats)
@@ -148,7 +186,34 @@ def _coalesce_story_beats(
         )
         grouped.append((merged, sub_cuts))
         idx += 1
-    return grouped
+
+    # Pass 2: relax the 3400ms ceiling when long/dense videos still exceed max_beats.
+    while len(grouped) > max_beats:
+        same_act_pairs = [
+            i
+            for i in range(1, len(grouped) - 1)
+            if grouped[i][0].act == grouped[i + 1][0].act
+        ]
+        if same_act_pairs:
+            merge_idx = min(
+                same_act_pairs,
+                key=lambda i: grouped[i + 1][0].end_ms - grouped[i][0].start_ms,
+            )
+        elif len(grouped) > 2:
+            merge_idx = min(
+                range(1, len(grouped) - 1),
+                key=lambda i: grouped[i + 1][0].end_ms - grouped[i][0].start_ms,
+            )
+        else:
+            merge_idx = 0
+        grouped[merge_idx : merge_idx + 2] = [
+            _merge_grouped_beats(grouped[merge_idx], grouped[merge_idx + 1])
+        ]
+
+    return [
+        (beat.model_copy(update={"index": new_idx}), cuts)
+        for new_idx, (beat, cuts) in enumerate(grouped)
+    ]
 
 ReelAct = Literal["hook", "setup", "climax", "payoff"]
 
@@ -193,17 +258,123 @@ class SemanticBlueprintV1(BaseModel):
     source_media_copied: Literal[False] = False
 
 
-def _validate_reference_video_path(video_path: Path) -> Path:
-    raw_path = Path(video_path)
-    if raw_path.is_symlink():
+class RemixOptions(BaseModel):
+    """Unified Deep Module configuration for ReelRemixer deconstruction and synthesis."""
+
+    project_id: str = Field(min_length=1)
+    title: str = Field(min_length=1)
+    topic: str = Field(min_length=1)
+    style_pack_id: str = DEFAULT_STYLE_PACK_ID
+    rig_mode: Literal["stickman", "stickman_3d"] = "stickman"
+    include_3d_climax: bool = True
+    audio_profile: Literal["reels_shorts_competitive", "studio_documentary"] = (
+        "reels_shorts_competitive"
+    )
+    adaptive_scdet_min: float = Field(default=6.0, gt=0.0, le=100.0)
+    adaptive_scdet_max: float = Field(default=30.0, gt=0.0, le=100.0)
+
+    @model_validator(mode="after")
+    def _validate_scdet_bounds(self) -> RemixOptions:
+        if not (
+            math.isfinite(self.adaptive_scdet_min)
+            and math.isfinite(self.adaptive_scdet_max)
+        ):
+            raise ValueError("adaptive_scdet_min and adaptive_scdet_max must be finite")
+        if self.adaptive_scdet_min > self.adaptive_scdet_max:
+            raise ValueError(
+                "adaptive_scdet_min must be <= adaptive_scdet_max "
+                f"({self.adaptive_scdet_min} > {self.adaptive_scdet_max})"
+            )
+        return self
+
+
+def _resolve_remix_options(
+    options: RemixOptions | None,
+    *,
+    project_id: str | None,
+    title: str | None,
+    topic: str | None,
+    style_pack_id: str,
+    rig_mode: Literal["stickman", "stickman_3d"],
+    include_3d_climax: bool,
+    audio_profile: Literal["reels_shorts_competitive", "studio_documentary"],
+    adaptive_scdet_min: float = 6.0,
+    adaptive_scdet_max: float = 30.0,
+) -> RemixOptions:
+    if options is not None:
+        return options
+    if project_id is None or title is None or topic is None:
+        raise ValueError("Either options or (project_id, title, topic) must be provided")
+    return RemixOptions(
+        project_id=project_id,
+        title=title,
+        topic=topic,
+        style_pack_id=style_pack_id,
+        rig_mode=rig_mode,
+        include_3d_climax=include_3d_climax,
+        audio_profile=audio_profile,
+        adaptive_scdet_min=adaptive_scdet_min,
+        adaptive_scdet_max=adaptive_scdet_max,
+    )
+
+
+def _resolve_adaptive_scdet_thresholds(
+    adaptive_scdet_min: float,
+    adaptive_scdet_max: float,
+) -> tuple[tuple[float, ...], tuple[float, ...]]:
+    """Build deterministic low/high scdet fallback thresholds wired to [min, max]."""
+    low_bound = float(adaptive_scdet_min)
+    high_bound = float(adaptive_scdet_max)
+    if (
+        isinstance(adaptive_scdet_min, bool)
+        or isinstance(adaptive_scdet_max, bool)
+        or not math.isfinite(low_bound)
+        or not math.isfinite(high_bound)
+        or low_bound <= 0.0
+        or high_bound > 100.0
+        or low_bound > high_bound
+    ):
+        raise ValueError(
+            "Invalid adaptive scdet bounds: "
+            f"min={adaptive_scdet_min!r}, max={adaptive_scdet_max!r}"
+        )
+
+    low_list = [t for t in (9.0, 6.0) if low_bound <= t < 14.0]
+    if low_bound < 14.0 and low_bound not in low_list:
+        low_list.append(low_bound)
+    low_thresholds = tuple(sorted(set(low_list), reverse=True))
+
+    high_list = [t for t in (22.0, 30.0) if 14.0 < t <= high_bound]
+    if high_bound > 14.0 and high_bound not in high_list:
+        high_list.append(high_bound)
+    high_thresholds = tuple(sorted(set(high_list)))
+
+    return low_thresholds, high_thresholds
+
+
+def _validate_regular_no_symlink(path: Path) -> Path:
+    """Reject leaf symlinks and non-regular files (FIFOs, sockets, devices, dirs) safely."""
+    raw_path = Path(path)
+    try:
+        lst = raw_path.lstat()
+    except OSError as exc:
+        raise FileNotFoundError(f"Reference video not found: {raw_path}") from exc
+    if stat.S_ISLNK(lst.st_mode):
         raise ValueError(f"Symlink reference video is not allowed: {raw_path}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"Reference video must be a regular file: {raw_path}")
     resolved = raw_path.resolve()
     try:
         st = resolved.stat()
     except OSError as exc:
         raise FileNotFoundError(f"Reference video not found: {resolved}") from exc
     if not stat.S_ISREG(st.st_mode):
-        raise FileNotFoundError(f"Reference video must be a regular file: {resolved}")
+        raise ValueError(f"Reference video must be a regular file: {resolved}")
+    return resolved
+
+
+def _validate_reference_video_path(video_path: Path) -> Path:
+    resolved = _validate_regular_no_symlink(video_path)
     if detect_video_container(resolved) is None:
         raise ValueError(f"Unsupported or invalid reference video magic header: {resolved}")
     return resolved
@@ -294,6 +465,8 @@ def _probe_motion_pan_scores(
         "-an",
         "-vf",
         f"fps={_PAN_FPS},scale={_PAN_GRID_W}:{_PAN_GRID_H}:flags=area",
+        "-frames:v",
+        str(_MAX_ANALYSIS_SECONDS * _PAN_FPS),
         "-f",
         "rawvideo",
         "-pix_fmt",
@@ -342,6 +515,8 @@ def _probe_audio_energy_profile(
         "-i",
         str(resolved_video),
         "-vn",
+        "-t",
+        str(_MAX_ANALYSIS_SECONDS),
         "-ac",
         "1",
         "-ar",
@@ -419,6 +594,7 @@ def _pick_catalog_id(candidate: str, allowed: tuple[str, ...]) -> str:
 def _build_cut_windows(
     scdet: ScdetProbeResult,
 ) -> tuple[int, list[tuple[int, int]]]:
+    max_duration_ms = _MAX_ANALYSIS_SECONDS * 1000
     if scdet.total_duration_s is not None and scdet.total_duration_s > 0.0:
         source_duration_ms = max(1200, int(round(scdet.total_duration_s * 1000.0)))
     elif scdet.cut_times_s:
@@ -426,6 +602,7 @@ def _build_cut_windows(
         source_duration_ms = max(1200, int(round(est_s * 1000.0)))
     else:
         source_duration_ms = max(3000, scdet.median_shot_ms)
+    source_duration_ms = min(source_duration_ms, max_duration_ms)
 
     raw_cuts_ms = [
         int(round(t * 1000.0))
@@ -561,11 +738,9 @@ def deconstruct_reference_reel(
     if not resolved_ffmpeg:
         raise FileNotFoundError("ffmpeg executable is required for deconstruct_reference_reel")
 
-    low_thresholds = tuple(t for t in (9.0, 6.0) if t >= adaptive_scdet_min) or (
-        max(1.0, adaptive_scdet_min),
-    )
-    high_thresholds = tuple(t for t in (22.0, 30.0) if t <= adaptive_scdet_max) or (
-        max(15.0, adaptive_scdet_max),
+    low_thresholds, high_thresholds = _resolve_adaptive_scdet_thresholds(
+        adaptive_scdet_min,
+        adaptive_scdet_max,
     )
 
     scdet = probe_adaptive_scdet_cuts(
@@ -658,10 +833,11 @@ def deconstruct_reference_reel(
 def synthesize_remixed_project_spec(
     blueprint: SemanticBlueprintV1,
     *,
-    project_id: str,
-    title: str,
-    topic: str,
-    style_pack_id: str = "studio_blueprint_dark",
+    options: RemixOptions | None = None,
+    project_id: str | None = None,
+    title: str | None = None,
+    topic: str | None = None,
+    style_pack_id: str = DEFAULT_STYLE_PACK_ID,
     rig_mode: Literal["stickman", "stickman_3d"] = "stickman",
     include_3d_climax: bool = True,
     audio_profile: Literal["reels_shorts_competitive", "studio_documentary"] = (
@@ -669,18 +845,28 @@ def synthesize_remixed_project_spec(
     ),
 ) -> ProjectSpecV1:
     """Synthesize a 100% original Persian ProjectSpecV1 from a SemanticBlueprintV1."""
-    safe_title = normalize_persian(reject_line_break_spoofing(title).strip())
-    safe_topic = normalize_persian(reject_line_break_spoofing(topic).strip())
+    opts = _resolve_remix_options(
+        options,
+        project_id=project_id,
+        title=title,
+        topic=topic,
+        style_pack_id=style_pack_id,
+        rig_mode=rig_mode,
+        include_3d_climax=include_3d_climax,
+        audio_profile=audio_profile,
+    )
+    safe_title = normalize_persian(reject_line_break_spoofing(opts.title).strip())
+    safe_topic = normalize_persian(reject_line_break_spoofing(opts.topic).strip())
     if not safe_title:
         raise ValueError("title must be non-empty")
     if not safe_topic:
         raise ValueError("topic must be non-empty")
-    if audio_profile not in MASTERING_PROFILES:
-        raise ValueError(f"Unsupported audio_profile: {audio_profile!r}")
+    if opts.audio_profile not in MASTERING_PROFILES:
+        raise ValueError(f"Unsupported audio_profile: {opts.audio_profile!r}")
 
     short_topic = _truncate_persian_words(safe_topic, 22)
-    profile_cfg = MASTERING_PROFILES[audio_profile]
-    world_id = f"{project_id}_world"
+    profile_cfg = MASTERING_PROFILES[opts.audio_profile]
+    world_id = f"{opts.project_id}_world"
 
     story_beats = _coalesce_story_beats(blueprint.beats, max_beats=_MAX_SYNTHESIZED_BEATS)
     beats: list[BeatSpec] = []
@@ -702,10 +888,10 @@ def synthesize_remixed_project_spec(
             transition_ms = 0
             scene_props: dict[str, Any] = {
                 "act": "hook",
-                "rig_mode": rig_mode,
+                "rig_mode": opts.rig_mode,
                 "choreography_mode": "hook_fast",
                 "text_fx": {"id": "T01"},
-                "acting_macros": [{"macro": "double_take", "at": 0.2}],
+                "puppet": {"acting_macros": [{"macro": "double_take", "at": 0.2}]},
                 "hook_archetype_id": blueprint.hook_archetype_id,
                 "pattern_interrupt": True,
                 "sub_cuts_ms": sub_cuts_ms,
@@ -727,7 +913,7 @@ def synthesize_remixed_project_spec(
             camera_preset = "dolly_push"
             transition_in = "zoom_punch_beat"
             transition_ms = 260
-            if include_3d_climax:
+            if opts.include_3d_climax:
                 scene_props = {
                     "act": "climax",
                     "rig_mode": "stickman_3d",
@@ -735,17 +921,17 @@ def synthesize_remixed_project_spec(
                     "polytope_4d": {"preset": "tesseract_8cell"},
                     "time_sculpt": {"mode": "bullet_time", "orbit_deg": 72},
                     "vfx_preset": {"preset": "flying_bills", "count": 48},
-                    "acting_macros": [{"macro": "eureka_jump", "at": 0.15}],
-                    "choreography_mode": "progressive_5stage",
+                    "puppet": {"acting_macros": [{"macro": "eureka_jump", "at": 0.15}]},
+                    "choreography_mode": "staged_5",
                     "pattern_interrupt": True,
                     "sub_cuts_ms": sub_cuts_ms,
                 }
             else:
                 scene_props = {
                     "act": "climax",
-                    "rig_mode": rig_mode,
-                    "acting_macros": [{"macro": "eureka_jump", "at": 0.15}],
-                    "choreography_mode": "progressive_5stage",
+                    "rig_mode": opts.rig_mode,
+                    "puppet": {"acting_macros": [{"macro": "eureka_jump", "at": 0.15}]},
+                    "choreography_mode": "staged_5",
                     "pattern_interrupt": True,
                     "sub_cuts_ms": sub_cuts_ms,
                 }
@@ -763,13 +949,13 @@ def synthesize_remixed_project_spec(
                 )
             payoff_idx += 1
             speaker_id = "host"
-            camera_preset = "medium"
+            camera_preset = "ms"
             transition_in = "camera_flow"
             transition_ms = 240
             scene_props = {
                 "act": "payoff",
-                "rig_mode": rig_mode,
-                "acting_macros": [{"macro": "mic_drop", "at": 0.35}],
+                "rig_mode": opts.rig_mode,
+                "puppet": {"acting_macros": [{"macro": "mic_drop", "at": 0.35}]},
                 "ending_structure_id": blueprint.ending_structure_id,
                 "seamless_loop_ready": True,
                 "loop_crossfade_ms": 60,
@@ -780,8 +966,11 @@ def synthesize_remixed_project_spec(
             disp_tpl, tts_tpl = _SETUP_COPY_TEMPLATES[setup_idx % len(_SETUP_COPY_TEMPLATES)]
             display_text = _truncate_persian_words(disp_tpl.format(topic=short_topic), 22)
             tts_text = normalize_persian(tts_tpl.format(topic=short_topic))
-            staging_mode = "duo_dialogue" if setup_idx % 2 == 0 else "explain_open"
+            stage_formation = "duo_dialogue" if setup_idx % 2 == 0 else "ots_pair"
             speaker_id = "host" if setup_idx % 2 == 0 else "skeptic"
+            skeptic_pose = "shrug_confused" if setup_idx % 2 == 0 else "thinking_chin"
+            setup_macro = "desk_slam_reveal" if setup_idx % 2 == 0 else "nervous_glance"
+            setup_macros = [{"macro": setup_macro, "at": 0.25}]
             camera_preset = _SETUP_CAMERA_CYCLE[setup_idx % len(_SETUP_CAMERA_CYCLE)]
             if cut_beat.pattern_interrupt:
                 transition_in = "whip_pan_rtl" if cut_beat.pan_velocity >= 0.2 else "camera_flow"
@@ -793,13 +982,25 @@ def synthesize_remixed_project_spec(
             setup_idx += 1
             scene_props = {
                 "act": "setup",
-                "rig_mode": rig_mode,
-                "staging_mode": staging_mode,
-                "choreography_mode": "progressive_5stage",
+                "rig_mode": opts.rig_mode,
+                "stage_formation": stage_formation,
+                "choreography_mode": "staged_5",
                 "stage_index": stage_index,
+                "puppet": {"acting_macros": [dict(m) for m in setup_macros]},
                 "actors": [
-                    {"id": "host", "role": "presenter", "pose": "explain_open"},
-                    {"id": "skeptic", "role": "challenger", "pose": "duo_dialogue"},
+                    {
+                        "id": "host",
+                        "speaker_id": "host",
+                        "role": "presenter",
+                        "pose": "explain_open",
+                        "acting_macros": [dict(m) for m in setup_macros],
+                    },
+                    {
+                        "id": "skeptic",
+                        "speaker_id": "skeptic",
+                        "role": "challenger",
+                        "pose": skeptic_pose,
+                    },
                 ],
                 "pan_velocity": cut_beat.pan_velocity,
                 "pattern_interrupt": cut_beat.pattern_interrupt,
@@ -830,10 +1031,10 @@ def synthesize_remixed_project_spec(
         "deep_explainer" if blueprint.source_duration_ms >= 40_000 else "fast_viral"
     )
     meta = ProjectMeta(
-        id=project_id,
+        id=opts.project_id,
         title=safe_title,
         lang="fa",
-        style_pack_id=style_pack_id,
+        style_pack_id=opts.style_pack_id,
         aspect_ratio="9:16",
         format_profile="shorts",
         duration_band=duration_band,
@@ -858,12 +1059,12 @@ def synthesize_remixed_project_spec(
             "audio_silence_ratio": blueprint.audio_profile.silence_ratio,
         },
         "audio_master_profile": {
-            "profile_id": audio_profile,
+            "profile_id": opts.audio_profile,
             "target_lufs": profile_cfg["target_lufs"],
             "true_peak_dbtp": profile_cfg["true_peak_dbtp"],
             "lra": profile_cfg["lra"],
         },
-        "mastering_profile": audio_profile,
+        "mastering_profile": opts.audio_profile,
     }
     return ProjectSpecV1(
         project_meta=meta,
@@ -885,21 +1086,30 @@ class ReelRemixer:
         self._ffmpeg_bin = ffmpeg_bin
         self._config_dir = config_dir
 
-    def deconstruct(self, video_path: Path) -> SemanticBlueprintV1:
+    def deconstruct(
+        self,
+        video_path: Path,
+        *,
+        adaptive_scdet_min: float = 6.0,
+        adaptive_scdet_max: float = 30.0,
+    ) -> SemanticBlueprintV1:
         return deconstruct_reference_reel(
             video_path,
             ffmpeg_bin=self._ffmpeg_bin,
             config_dir=self._config_dir,
+            adaptive_scdet_min=adaptive_scdet_min,
+            adaptive_scdet_max=adaptive_scdet_max,
         )
 
     def synthesize(
         self,
         blueprint: SemanticBlueprintV1,
         *,
-        project_id: str,
-        title: str,
-        topic: str,
-        style_pack_id: str = "studio_blueprint_dark",
+        options: RemixOptions | None = None,
+        project_id: str | None = None,
+        title: str | None = None,
+        topic: str | None = None,
+        style_pack_id: str = DEFAULT_STYLE_PACK_ID,
         rig_mode: Literal["stickman", "stickman_3d"] = "stickman",
         include_3d_climax: bool = True,
         audio_profile: Literal["reels_shorts_competitive", "studio_documentary"] = (
@@ -908,6 +1118,7 @@ class ReelRemixer:
     ) -> ProjectSpecV1:
         return synthesize_remixed_project_spec(
             blueprint,
+            options=options,
             project_id=project_id,
             title=title,
             topic=topic,
@@ -921,19 +1132,21 @@ class ReelRemixer:
         self,
         video_path: Path,
         *,
-        project_id: str,
-        title: str,
-        topic: str,
-        style_pack_id: str = "studio_blueprint_dark",
+        options: RemixOptions | None = None,
+        project_id: str | None = None,
+        title: str | None = None,
+        topic: str | None = None,
+        style_pack_id: str = DEFAULT_STYLE_PACK_ID,
         rig_mode: Literal["stickman", "stickman_3d"] = "stickman",
         include_3d_climax: bool = True,
         audio_profile: Literal["reels_shorts_competitive", "studio_documentary"] = (
             "reels_shorts_competitive"
         ),
+        adaptive_scdet_min: float = 6.0,
+        adaptive_scdet_max: float = 30.0,
     ) -> tuple[SemanticBlueprintV1, ProjectSpecV1]:
-        blueprint = self.deconstruct(video_path)
-        spec = self.synthesize(
-            blueprint,
+        opts = _resolve_remix_options(
+            options,
             project_id=project_id,
             title=title,
             topic=topic,
@@ -941,7 +1154,15 @@ class ReelRemixer:
             rig_mode=rig_mode,
             include_3d_climax=include_3d_climax,
             audio_profile=audio_profile,
+            adaptive_scdet_min=adaptive_scdet_min,
+            adaptive_scdet_max=adaptive_scdet_max,
         )
+        blueprint = self.deconstruct(
+            video_path,
+            adaptive_scdet_min=opts.adaptive_scdet_min,
+            adaptive_scdet_max=opts.adaptive_scdet_max,
+        )
+        spec = self.synthesize(blueprint, options=opts)
         return blueprint, spec
 
 
@@ -1004,12 +1225,13 @@ class ReelRemixerDirector:
         self,
         video_path: Path,
         *,
-        project_id: str,
-        title: str,
-        topic: str,
+        options: RemixOptions | None = None,
+        project_id: str | None = None,
+        title: str | None = None,
+        topic: str | None = None,
         ffmpeg_bin: str | None = None,
         config_dir: Path | None = None,
-        style_pack_id: str = "studio_blueprint_dark",
+        style_pack_id: str = DEFAULT_STYLE_PACK_ID,
         rig_mode: Literal["stickman", "stickman_3d"] = "stickman",
         include_3d_climax: bool = True,
         audio_profile: Literal["reels_shorts_competitive", "studio_documentary"] = (
@@ -1018,15 +1240,8 @@ class ReelRemixerDirector:
     ) -> tuple[SemanticBlueprintV1, ProjectSpecV1]:
         scdet_min = float(self.manifest.config.get("adaptive_scdet_min", 6.0))
         scdet_max = float(self.manifest.config.get("adaptive_scdet_max", 30.0))
-        blueprint = deconstruct_reference_reel(
-            video_path,
-            ffmpeg_bin=ffmpeg_bin,
-            config_dir=config_dir,
-            adaptive_scdet_min=scdet_min,
-            adaptive_scdet_max=scdet_max,
-        )
-        spec = synthesize_remixed_project_spec(
-            blueprint,
+        opts = _resolve_remix_options(
+            options,
             project_id=project_id,
             title=title,
             topic=topic,
@@ -1034,5 +1249,15 @@ class ReelRemixerDirector:
             rig_mode=rig_mode,
             include_3d_climax=include_3d_climax,
             audio_profile=audio_profile,
+            adaptive_scdet_min=scdet_min,
+            adaptive_scdet_max=scdet_max,
         )
+        blueprint = deconstruct_reference_reel(
+            video_path,
+            ffmpeg_bin=ffmpeg_bin,
+            config_dir=config_dir,
+            adaptive_scdet_min=opts.adaptive_scdet_min,
+            adaptive_scdet_max=opts.adaptive_scdet_max,
+        )
+        spec = synthesize_remixed_project_spec(blueprint, options=opts)
         return blueprint, spec

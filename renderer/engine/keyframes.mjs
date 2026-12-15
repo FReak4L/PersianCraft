@@ -140,19 +140,110 @@ function extractWordsArray(wordTimeline) {
 }
 
 /**
+ * Classify whether a `wordTimeline` uses `"beat_local"` or `"global"` (bundle-clock) timestamps.
+ *
+ * Explicit flags (`clockMode` / `clock_mode` / `local`) on the keyframe, options, or container
+ * take highest precedence. Otherwise inspects the word timestamp range against `[beatStartMs, durationMs]`
+ * so beat-local timelines (e.g. words in `[0, 4000]` with `beatStartMs = 2000`) are never misclassified
+ * as global, while multi-beat global timelines never leak words from prior or subsequent beats.
+ *
+ * @param {unknown[]} words
+ * @param {unknown} wordTimeline
+ * @param {Record<string, unknown>} rawKf
+ * @param {Record<string, unknown>} opts
+ * @param {number} beatStartMs
+ * @param {number | null} durationMs
+ * @returns {"beat_local" | "global"}
+ */
+function detectWordClockMode(words, wordTimeline, rawKf, opts, beatStartMs, durationMs) {
+  const container =
+    wordTimeline && typeof wordTimeline === "object" && !Array.isArray(wordTimeline)
+      ? /** @type {Record<string, unknown>} */ (wordTimeline)
+      : null;
+
+  const explicitMode = safeString(
+    rawKf.clock_mode ??
+      rawKf.clockMode ??
+      opts.clockMode ??
+      opts.clock_mode ??
+      container?.clockMode ??
+      container?.clock_mode,
+    "",
+  ).toLowerCase();
+  if (explicitMode === "beat_local" || explicitMode === "local") {
+    return "beat_local";
+  }
+  if (explicitMode === "global" || explicitMode === "bundle") {
+    return "global";
+  }
+
+  if (rawKf.local === true || opts.local === true || container?.local === true) {
+    return "beat_local";
+  }
+  if (rawKf.local === false || opts.local === false || container?.local === false) {
+    return "global";
+  }
+
+  let minStart = Infinity;
+  let maxStart = -Infinity;
+  let maxEnd = -Infinity;
+  let hasAny = false;
+  for (let i = 0; i < words.length; i += 1) {
+    const startTs = readWordTimestampMs(words[i], "start");
+    if (startTs === null) {
+      continue;
+    }
+    hasAny = true;
+    if (startTs < minStart) minStart = startTs;
+    if (startTs > maxStart) maxStart = startTs;
+    const endTs = readWordTimestampMs(words[i], "end") ?? startTs;
+    if (endTs > maxEnd) maxEnd = endTs;
+  }
+  if (!hasAny) {
+    return "beat_local";
+  }
+
+  const hasDur = durationMs !== null && durationMs > 0;
+  // Spans past a single beat's duration (or beat window) -> global bundle timeline
+  if (hasDur && maxStart > durationMs) {
+    return "global";
+  }
+  if (beatStartMs <= 0) {
+    return hasDur && maxEnd > durationMs ? "global" : "beat_local";
+  }
+
+  // All words precede beatStartMs -> strictly beat-local
+  if (maxStart < beatStartMs) {
+    return "beat_local";
+  }
+  // All words lie at/after beatStartMs -> global beat slice
+  if (minStart >= beatStartMs) {
+    return "global";
+  }
+  // Mixed timestamps across beatStartMs: if all words fit cleanly inside [0, durationMs],
+  // treat as beat-local (e.g. beat-local word at 2500ms with beatStartMs=2000, durationMs=4000).
+  if (hasDur && maxEnd <= durationMs) {
+    return "beat_local";
+  }
+  return "global";
+}
+
+/**
  * Resolve a word-anchored keyframe (`word_idx` or `on_word`) to a beat-local timestamp in ms.
  *
- * Bundle-clock conversion rule:
- *   When `beatStartMs > 0` and the matched word timestamp `wMs >= beatStartMs`, `wordTimeline`
- *   timestamps are treated as global bundle-clock timestamps and converted via `wMs - beatStartMs`.
- *   Otherwise `wMs` is treated as already beat-local and used directly.
+ * Clock-mode rules:
+ *   - Supports explicit `clockMode` (`"beat_local"` vs `"global"`) or `local: boolean`, with
+ *     robust automatic classification when omitted.
+ *   - In `"global"` mode, matches are strictly bounded to `[beatStartMs, beatStartMs + durationMs]`
+ *     (never leaking words from prior or subsequent beats) and converted via `rawMs - beatStartMs`.
+ *   - In `"beat_local"` mode, timestamps are used directly without subtracting `beatStartMs`.
  *
  * Negative `offset_ms` (clamped to `[-5000, 5000]`) enables anticipation lead-in BEFORE the spoken
  * keyword (e.g. `offset_ms: -120`). Returns `null` when no word anchor is specified or unmatched.
  *
  * @param {unknown} kf
  * @param {unknown} wordTimeline
- * @param {{ beatStartMs?: number, durationMs?: number }} [opts]
+ * @param {{ beatStartMs?: number, durationMs?: number, clockMode?: "global" | "beat_local", clock_mode?: string, local?: boolean }} [opts]
  * @returns {number | null}
  */
 export function resolveWordAnchorMs(kf, wordTimeline, opts = {}) {
@@ -161,14 +252,35 @@ export function resolveWordAnchorMs(kf, wordTimeline, opts = {}) {
     return null;
   }
   const raw = safePlainObject(kf);
-  const beatStartMs = Math.max(0, finiteClamp(opts.beatStartMs ?? 0, 0, MAX_TIME_MS, 0));
+  const safeOpts = safePlainObject(opts);
+  const beatStartMs = Math.max(0, finiteClamp(safeOpts.beatStartMs ?? 0, 0, MAX_TIME_MS, 0));
+  const hasDur = hasFiniteField(safeOpts, "durationMs") && Number(safeOpts.durationMs) > 0;
+  const durationMs = hasDur ? finiteClamp(safeOpts.durationMs, 1, MAX_TIME_MS, 3000) : null;
   const wordEdge = safeString(raw.word_edge, "start").toLowerCase();
+  const clockMode = detectWordClockMode(words, wordTimeline, raw, safeOpts, beatStartMs, durationMs);
+  const isGlobal = clockMode === "global";
+  const beatEndMs = isGlobal && durationMs !== null ? beatStartMs + durationMs : null;
+
+  const isInBeatWindow = (entry) => {
+    if (!isGlobal) {
+      return true;
+    }
+    const startTs = readWordTimestampMs(entry, "start");
+    if (startTs === null || startTs < beatStartMs) {
+      return false;
+    }
+    if (beatEndMs !== null && startTs > beatEndMs) {
+      return false;
+    }
+    return true;
+  };
 
   let matchedWord = null;
 
   if (hasFiniteField(raw, "word_idx")) {
     const idx = Math.round(finiteClamp(raw.word_idx, 0, words.length - 1, 0));
-    matchedWord = words[idx];
+    const candidate = words[idx];
+    matchedWord = candidate && isInBeatWindow(candidate) ? candidate : null;
   } else {
     const onWordRaw = safeString(raw.on_word, "");
     if (!onWordRaw) {
@@ -184,53 +296,37 @@ export function resolveWordAnchorMs(kf, wordTimeline, opts = {}) {
       Math.round(finiteClamp(raw.word_occurrence ?? raw.match_occurrence ?? 0, 0, 10_000, 0)),
     );
 
-    const hasGlobalWindow =
-      beatStartMs > 0 &&
-      words.some((item) => {
-        const ts = readWordTimestampMs(item, "start");
-        return ts !== null && ts >= beatStartMs;
-      });
-
-    const collectMatches = (restrictToBeat) => {
-      const exactMatches = [];
-      const relaxedMatches = [];
-      for (let i = 0; i < words.length; i += 1) {
-        const entry = words[i];
-        if (!entry || typeof entry !== "object") {
-          continue;
-        }
-        const rec = /** @type {Record<string, unknown>} */ (entry);
-        if (restrictToBeat) {
-          const startTs = readWordTimestampMs(rec, "start");
-          if (startTs === null || startTs < beatStartMs) {
-            continue;
-          }
-        }
-        const wordText = safeString(rec.word ?? rec.display_word ?? rec.text ?? rec.token, "");
-        if (!wordText) {
-          continue;
-        }
-        const normWord = normalizePersianWordToken(wordText);
-        if (!normWord) {
-          continue;
-        }
-        if (normWord === targetNorm) {
-          exactMatches.push(rec);
-          relaxedMatches.push(rec);
-        } else if (stripZwnjToken(normWord) === targetNoZwnj) {
-          relaxedMatches.push(rec);
-        }
+    const exactMatches = [];
+    const relaxedMatches = [];
+    for (let i = 0; i < words.length; i += 1) {
+      const entry = words[i];
+      if (!entry || typeof entry !== "object") {
+        continue;
       }
-      if (exactMatches.length > occurrence) {
-        return exactMatches[occurrence];
+      const rec = /** @type {Record<string, unknown>} */ (entry);
+      if (!isInBeatWindow(rec)) {
+        continue;
       }
-      if (relaxedMatches.length > occurrence) {
-        return relaxedMatches[occurrence];
+      const wordText = safeString(rec.word ?? rec.display_word ?? rec.text ?? rec.token, "");
+      if (!wordText) {
+        continue;
       }
-      return null;
-    };
-
-    matchedWord = hasGlobalWindow ? (collectMatches(true) ?? collectMatches(false)) : collectMatches(false);
+      const normWord = normalizePersianWordToken(wordText);
+      if (!normWord) {
+        continue;
+      }
+      if (normWord === targetNorm) {
+        exactMatches.push(rec);
+        relaxedMatches.push(rec);
+      } else if (stripZwnjToken(normWord) === targetNoZwnj) {
+        relaxedMatches.push(rec);
+      }
+    }
+    if (exactMatches.length > occurrence) {
+      matchedWord = exactMatches[occurrence];
+    } else if (relaxedMatches.length > occurrence) {
+      matchedWord = relaxedMatches[occurrence];
+    }
   }
 
   if (!matchedWord) {
@@ -240,7 +336,7 @@ export function resolveWordAnchorMs(kf, wordTimeline, opts = {}) {
   if (rawMs === null) {
     return null;
   }
-  const localBaseMs = beatStartMs > 0 && rawMs >= beatStartMs ? rawMs - beatStartMs : rawMs;
+  const localBaseMs = isGlobal ? Math.max(0, rawMs - beatStartMs) : rawMs;
   const offsetMs = finiteClamp(raw.offset_ms ?? 0, -5000, 5000, 0);
   return finiteClamp(localBaseMs + offsetMs, 0, MAX_TIME_MS, 0);
 }
@@ -306,9 +402,17 @@ export function resolveKeyframeTimeline(rawKeyframes, options = {}) {
   if (!Array.isArray(rawKeyframes) || rawKeyframes.length === 0) {
     return [];
   }
+  const hasExplicitDuration = hasFiniteField(options, "durationMs");
   const durationMs = Math.max(1, finiteClamp(options.durationMs ?? 3000, 1, MAX_TIME_MS, 3000));
   const beatStartMs = Math.max(0, finiteClamp(options.beatStartMs ?? 0, 0, MAX_TIME_MS, 0));
   const wordTimeline = options.wordTimeline ?? options.words ?? null;
+  const wordClockOpts = {
+    beatStartMs,
+    ...(hasExplicitDuration ? { durationMs } : {}),
+    ...(options.clockMode !== undefined ? { clockMode: options.clockMode } : {}),
+    ...(options.clock_mode !== undefined ? { clock_mode: options.clock_mode } : {}),
+    ...(options.local !== undefined ? { local: options.local } : {}),
+  };
   const maxKf = Math.min(
     LIMITS.MAX_KEYFRAMES,
     Math.max(
@@ -386,7 +490,7 @@ export function resolveKeyframeTimeline(rawKeyframes, options = {}) {
     const hasWordAnchor = hasFiniteField(raw, "word_idx") || safeString(raw.on_word, "").length > 0;
     let resolvedViaWord = false;
     if (hasWordAnchor && wordTimeline) {
-      const wordMs = resolveWordAnchorMs(raw, wordTimeline, { beatStartMs, durationMs });
+      const wordMs = resolveWordAnchorMs(raw, wordTimeline, wordClockOpts);
       if (wordMs !== null) {
         tMs = wordMs;
         anchorKind = hasFiniteField(raw, "word_idx") ? "word_idx" : "on_word";
@@ -630,7 +734,15 @@ export function evaluateDiscreteTrack(rawKeyframes, timeMs, defaultValue, option
 
   const activeIdx = findLastIndexAtOrBefore(kfs, t);
   const active = kfs[activeIdx];
-  const prev = activeIdx > 0 ? kfs[activeIdx - 1] : active;
+  // Skip earlier overwritten duplicates sharing the exact same timestamp as `active`
+  // so duplicate-timestamp holds (e.g. desk_slam_reveal at t=0 or author overrides) never
+  // interpolate from an overridden entry.
+  let prevIdx = activeIdx - 1;
+  while (prevIdx >= 0 && kfs[prevIdx].t_ms === active.t_ms) {
+    prevIdx -= 1;
+  }
+  const hasPrevDistinct = prevIdx >= 0;
+  const prev = hasPrevDistinct ? kfs[prevIdx] : active;
   const value = readVal(active);
   const prevValue = readVal(prev);
   const elapsedMs = Math.max(0, t - active.t_ms);
@@ -640,7 +752,7 @@ export function evaluateDiscreteTrack(rawKeyframes, timeMs, defaultValue, option
     2000,
     180,
   );
-  const isHold = active.hold || blendMs <= 0 || activeIdx === 0;
+  const isHold = active.hold || blendMs <= 0 || !hasPrevDistinct;
   const rawU = isHold ? 1 : finiteClamp(elapsedMs / blendMs, 0, 1, 1);
   const transitionProgress = isHold
     ? 1

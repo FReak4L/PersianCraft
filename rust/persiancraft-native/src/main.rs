@@ -1,12 +1,14 @@
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::PathBuf;
 use std::process;
 
 const MAX_PLATE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PLATE_DIM: u32 = 4096;
 const MAX_PLATE_PIXELS: u64 = 16_777_216;
+const MAX_ZWNJ_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_PCM_BYTES: u64 = 64 * 1024 * 1024;
 
 fn round6(value: f64) -> f64 {
@@ -18,6 +20,25 @@ fn round6(value: f64) -> f64 {
         0.0
     } else {
         rounded
+    }
+}
+
+fn fmt_json_f64(value: f64) -> String {
+    let rounded = round6(value);
+    let formatted = format!("{rounded:.6}");
+    let trimmed = formatted.trim_end_matches('0');
+    if trimmed.ends_with('.') {
+        format!("{trimmed}0")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn classify_io_error(kind: io::ErrorKind) -> &'static str {
+    if kind == io::ErrorKind::NotFound {
+        "file_not_found"
+    } else {
+        "read_error"
     }
 }
 
@@ -137,12 +158,20 @@ fn parse_webp_dims(buf: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn cmd_plate_guard(path_str: &str) -> i32 {
-    let path = Path::new(path_str);
-    let meta = match fs::symlink_metadata(path) {
+fn cmd_plate_guard(path_arg: &OsStr) -> i32 {
+    let path = PathBuf::from(path_arg);
+    let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
-        Err(_) => {
-            print_plate_json(false, None, 0, 0, 0, 0, Some("file_not_found"));
+        Err(err) => {
+            print_plate_json(
+                false,
+                None,
+                0,
+                0,
+                0,
+                0,
+                Some(classify_io_error(err.kind())),
+            );
             return 0;
         }
     };
@@ -164,13 +193,27 @@ fn cmd_plate_guard(path_str: &str) -> i32 {
         return 0;
     }
 
-    let file = match File::open(path) {
+    let file = match File::open(&path) {
         Ok(f) => f,
-        Err(_) => {
-            print_plate_json(false, None, 0, 0, 0, 0, Some("file_not_found"));
+        Err(err) => {
+            print_plate_json(
+                false,
+                None,
+                0,
+                0,
+                0,
+                0,
+                Some(classify_io_error(err.kind())),
+            );
             return 0;
         }
     };
+    if let Ok(fmeta) = file.metadata() {
+        if !fmeta.is_file() {
+            print_plate_json(false, None, 0, 0, 0, 0, Some("not_a_regular_file"));
+            return 0;
+        }
+    }
     let mut buf = Vec::new();
     if file.take(MAX_PLATE_BYTES + 1).read_to_end(&mut buf).is_err() {
         print_plate_json(false, None, 0, 0, 0, 0, Some("read_error"));
@@ -236,13 +279,7 @@ fn cmd_plate_guard(path_str: &str) -> i32 {
     0
 }
 
-fn cmd_zwnj_audit() -> i32 {
-    let mut text = String::new();
-    if io::stdin().read_to_string(&mut text).is_err() {
-        eprintln!("zwnj-audit requires valid UTF-8 on stdin");
-        return 2;
-    }
-
+fn audit_zwnj_str(text: &str) -> (usize, usize, usize, usize, bool) {
     let mut char_count: usize = 0;
     let mut zwnj_count: usize = 0;
     let mut broken_zwnj_runs: usize = 0;
@@ -273,6 +310,32 @@ fn cmd_zwnj_audit() -> i32 {
     }
 
     let ok = broken_zwnj_runs == 0 && spoofing_chars == 0;
+    (char_count, zwnj_count, broken_zwnj_runs, spoofing_chars, ok)
+}
+
+fn cmd_zwnj_audit() -> i32 {
+    let mut raw = Vec::new();
+    if io::stdin()
+        .take(MAX_ZWNJ_BYTES + 1)
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        println!("{{\"ok\":false,\"error\":\"read_error\"}}");
+        return 1;
+    }
+    if (raw.len() as u64) > MAX_ZWNJ_BYTES {
+        println!("{{\"ok\":false,\"error\":\"input_too_large\"}}");
+        return 1;
+    }
+    let text = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(_) => {
+            println!("{{\"ok\":false,\"error\":\"invalid_utf8\"}}");
+            return 2;
+        }
+    };
+
+    let (char_count, zwnj_count, broken_zwnj_runs, spoofing_chars, ok) = audit_zwnj_str(&text);
     println!(
         "{{\"char_count\":{},\"zwnj_count\":{},\"broken_zwnj_runs\":{},\"spoofing_chars\":{},\"ok\":{}}}",
         char_count, zwnj_count, broken_zwnj_runs, spoofing_chars, ok
@@ -298,12 +361,16 @@ fn cmd_rms_envelope(sample_rate_str: &str, window_ms_str: &str) -> i32 {
 
     let mut raw = Vec::new();
     if io::stdin()
-        .take(MAX_PCM_BYTES)
+        .take(MAX_PCM_BYTES + 1)
         .read_to_end(&mut raw)
         .is_err()
     {
-        eprintln!("Failed reading PCM16 stdin");
-        return 2;
+        println!("{{\"ok\":false,\"error\":\"read_error\"}}");
+        return 1;
+    }
+    if (raw.len() as u64) > MAX_PCM_BYTES {
+        println!("{{\"ok\":false,\"error\":\"pcm_too_large\"}}");
+        return 1;
     }
 
     let total_samples = raw.len() / 2;
@@ -369,16 +436,13 @@ fn cmd_rms_envelope(sample_rate_str: &str, window_ms_str: &str) -> i32 {
     }
 
     let peaks_json: Vec<String> = peaks_ms.iter().map(u64::to_string).collect();
-    let win_json: Vec<String> = rms_values
-        .iter()
-        .map(|&v| format!("{}", round6(v)))
-        .collect();
+    let win_json: Vec<String> = rms_values.iter().map(|&v| fmt_json_f64(v)).collect();
 
     println!(
         "{{\"mean_rms\":{},\"peak_rms\":{},\"silence_ratio\":{},\"energy_peaks_ms\":[{}],\"window_ms\":{},\"window_count\":{},\"window_rms\":[{}]}}",
-        round6(mean_rms),
-        round6(peak_rms),
-        round6(silence_ratio),
+        fmt_json_f64(mean_rms),
+        fmt_json_f64(peak_rms),
+        fmt_json_f64(silence_ratio),
         peaks_json.join(","),
         window_ms,
         rms_values.len(),
@@ -388,11 +452,16 @@ fn cmd_rms_envelope(sample_rate_str: &str, window_ms_str: &str) -> i32 {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
-    let code = match args.get(1).map(String::as_str) {
+    let args: Vec<OsString> = env::args_os().collect();
+    let subcmd = args.get(1).map(|s| s.to_string_lossy());
+    let code = match subcmd.as_deref() {
         Some("plate-guard") if args.len() == 3 => cmd_plate_guard(&args[2]),
         Some("zwnj-audit") if args.len() == 2 => cmd_zwnj_audit(),
-        Some("rms-envelope") if args.len() == 4 => cmd_rms_envelope(&args[2], &args[3]),
+        Some("rms-envelope") if args.len() == 4 => {
+            let sr = args[2].to_string_lossy();
+            let win = args[3].to_string_lossy();
+            cmd_rms_envelope(&sr, &win)
+        }
         _ => {
             eprintln!(
                 "Usage: persiancraft-native <plate-guard <path> | zwnj-audit | rms-envelope <sample_rate> <window_ms>>"
@@ -401,4 +470,47 @@ fn main() {
         }
     };
     process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_fmt_json_f64_always_emits_decimal_float() {
+        assert_eq!(fmt_json_f64(0.0), "0.0");
+        assert_eq!(fmt_json_f64(-0.0), "0.0");
+        assert_eq!(fmt_json_f64(1.0), "1.0");
+        assert_eq!(fmt_json_f64(f64::NAN), "0.0");
+        assert_eq!(fmt_json_f64(f64::INFINITY), "0.0");
+        assert_eq!(fmt_json_f64(0.5), "0.5");
+        assert_eq!(fmt_json_f64(0.1234564), "0.123456");
+    }
+
+    #[test]
+    fn test_classify_io_error_parity() {
+        assert_eq!(classify_io_error(io::ErrorKind::NotFound), "file_not_found");
+        assert_eq!(
+            classify_io_error(io::ErrorKind::PermissionDenied),
+            "read_error"
+        );
+        assert_eq!(classify_io_error(io::ErrorKind::Other), "read_error");
+    }
+
+    #[test]
+    fn test_audit_zwnj_str_detects_double_zwnj_and_spoofing() {
+        let (chars, zwnj, broken, spoof, ok) = audit_zwnj_str("می\u{200C}روم");
+        assert_eq!((chars, zwnj, broken, spoof, ok), (6, 1, 0, 0, true));
+
+        let (_, z2, b2, s2, ok2) = audit_zwnj_str("می\u{200C}\u{200C}روم\u{202E}\u{2066}");
+        assert_eq!((z2, b2, s2, ok2), (2, 1, 2, false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_cmd_plate_guard_accepts_non_utf8_osstr_without_panic() {
+        use std::os::unix::ffi::OsStrExt;
+        let bad = OsStr::from_bytes(b"/nonexistent_pc_native_\xff\xfe.png");
+        assert_eq!(cmd_plate_guard(bad), 0);
+    }
 }

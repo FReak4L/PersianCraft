@@ -7,10 +7,16 @@
  * `ai_video_plate`) plug in cleanly with ZERO edits to camera, timeline, or overlay code.
  */
 
+import { compileActorMacros } from "./acting_macros.mjs";
 import { evaluateActorKeyframes } from "./char_keyframes.mjs";
 import { computeStudioActorRigLayout, renderStudioActor } from "./char_anatomy.mjs";
 import { renderActorAuraBack, renderActorAuraFront, resolveAuraSpec } from "./char_auras.mjs";
-import { renderStickman3D } from "./stickman_3d.mjs";
+import {
+  evaluateDiscreteTrack,
+  evaluateObjectTrack,
+  resolveKeyframeTimeline,
+} from "./keyframes.mjs";
+import { map2DPoseTo3DPose, renderStickman3D } from "./stickman_3d.mjs";
 import { renderPolytope4D } from "./proj4d.mjs";
 import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
@@ -123,6 +129,8 @@ function createStickman2DRig(spec) {
         seed: Number(evalCtx?.seed ?? 42),
         isSpeaking: Boolean(evalCtx?.isSpeaking),
         speakerChangeMs: Number(evalCtx?.speakerChangeMs ?? 0),
+        wordTimeline: evalCtx?.wordTimeline ?? evalCtx?.words ?? null,
+        beatStartMs: Math.max(0, finiteClamp(evalCtx?.beatStartMs ?? 0, 0, 3_600_000, 0)),
       });
       const w = finiteClamp(evalCtx?.width ?? 1080, 64, 7680, 1080);
       const h = finiteClamp(evalCtx?.height ?? 1920, 64, 7680, 1920);
@@ -455,28 +463,102 @@ function renderAuraColorFallback(ctx, color, geom) {
 }
 
 /**
+ * Merge macro-generated and author-specified keyframes for a 3D entity channel so author entries
+ * always win at identical `t_ms` while relative author anchors resolve within the author track.
+ */
+function merge3DChannelKeyframes(macroTrack, authorTrack, anchorOpts, baselineEntry = null) {
+  const hasMacro = Array.isArray(macroTrack) && macroTrack.length > 0;
+  const hasAuthor = Array.isArray(authorTrack) && authorTrack.length > 0;
+  if (!hasMacro && !hasAuthor) {
+    return null;
+  }
+  if (!hasMacro) {
+    return authorTrack;
+  }
+  if (!hasAuthor) {
+    const firstMacroT = Number(macroTrack[0]?.t_ms ?? 0);
+    if (baselineEntry && firstMacroT > 0) {
+      return [baselineEntry, ...macroTrack];
+    }
+    return [...macroTrack];
+  }
+  const resolvedAuthor = resolveKeyframeTimeline(authorTrack, anchorOpts);
+  const bakedAuthor = resolvedAuthor.map((entry) => ({
+    ...entry.data,
+    t_ms: entry.t_ms,
+    value: entry.value,
+    ease: entry.ease,
+    hold: entry.hold,
+  }));
+  const firstMacroT = Number(macroTrack[0]?.t_ms ?? 0);
+  const firstAuthorT = bakedAuthor.length > 0 ? Number(bakedAuthor[0].t_ms ?? 0) : Infinity;
+  const earliestT = Math.min(firstMacroT, firstAuthorT);
+  if (baselineEntry && earliestT > 0) {
+    return [baselineEntry, ...macroTrack, ...bakedAuthor];
+  }
+  return [...macroTrack, ...bakedAuthor];
+}
+
+function normalizePose3DKeyframes(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return null;
+  }
+  return rawList.map((item) => {
+    const raw = safePlainObject(item);
+    const poseVal = raw.pose_3d ?? raw.pose ?? raw.upper_pose ?? raw.lower_stance ?? raw.value;
+    return { ...raw, value: poseVal };
+  });
+}
+
+function normalizeGaze2DKeyframes(rawList) {
+  if (!Array.isArray(rawList) || rawList.length === 0) {
+    return null;
+  }
+  return rawList.map((item) => {
+    const raw = safePlainObject(item);
+    const valObj = raw.value && typeof raw.value === "object" ? safePlainObject(raw.value) : null;
+    const rawX =
+      valObj?.x ?? raw.x ?? raw.gaze_x ?? raw.target_gaze_x ?? raw.gaze ?? raw.value;
+    const rawY = valObj?.y ?? raw.y ?? raw.gaze_y ?? raw.target_gaze_y;
+    let gx = 0;
+    let gy = 0;
+    if (typeof rawX === "string") {
+      const lowered = rawX.trim().toLowerCase();
+      if (lowered === "left") gx = -0.52;
+      else if (lowered === "right") gx = 0.52;
+      else if (lowered === "up") gy = -0.5;
+      else if (lowered === "down") gy = 0.5;
+      else if (lowered === "center" || lowered === "camera") gx = 0;
+      else gx = finiteClamp(lowered, -1, 1, 0);
+    } else if (rawX !== undefined && rawX !== null) {
+      gx = finiteClamp(rawX, -1, 1, 0);
+    }
+    if (typeof rawY === "string") {
+      const lowered = rawY.trim().toLowerCase();
+      if (lowered === "up") gy = -0.5;
+      else if (lowered === "down") gy = 0.5;
+      else if (lowered === "center" || lowered === "camera") gy = 0;
+      else gy = finiteClamp(lowered, -1, 1, gy);
+    } else if (rawY !== undefined && rawY !== null) {
+      gy = finiteClamp(rawY, -1, 1, gy);
+    }
+    return { ...raw, x: gx, y: gy };
+  });
+}
+
+/**
  * Built-in True 3D Stickman adapter (`stickman_3d`) backed by `stickman_3d.mjs`
- * with full 10-anchor `EntityRigInterface` projection, D4b auras, and 4D onion-skin echoes.
+ * with full 10-anchor `EntityRigInterface` projection, D4b auras, 4D onion-skin echoes,
+ * native 3D transform/pose/face/gaze/aura keyframes, and `acting_macros` integration.
  *
  * @param {object} spec
  */
 function createStickman3DRig(spec) {
   const cfg = safePlainObject(spec);
-  let lastCtx = { width: 1080, height: 1920, timeMs: 0, bundleClockMs: 0, seed: 42 };
-  let lastMetrics = renderStickman3D(null, {
-    actorCfg: resolveEffectiveCfg(),
-    width: 1080,
-    height: 1920,
-    timeMs: 0,
-  });
-  let lastAnchors = buildStandardAnchorMap({
-    x: lastMetrics.headCenter.x,
-    y: lastMetrics.headCenter.y,
-    headR: lastMetrics.headRadius,
-    footY: lastMetrics.footY,
-  });
+  const macroSourceRef = spec && typeof spec === "object" ? spec : cfg;
+  let lastCtx = { width: 1080, height: 1920, timeMs: 0, durationMs: 3000, bundleClockMs: 0, seed: 42 };
 
-  function resolveEffectiveCfg() {
+  function resolveBaseCfg() {
     const hasWorldX =
       cfg.world_x !== undefined && cfg.world_x !== null && Number.isFinite(Number(cfg.world_x));
     const hasNormX = cfg.x !== undefined && cfg.x !== null && Number.isFinite(Number(cfg.x));
@@ -485,6 +567,279 @@ function createStickman3DRig(spec) {
     }
     return cfg;
   }
+
+  function evaluate3DTracks(timeMs, evalCtx = {}) {
+    const baseCfg = resolveBaseCfg();
+    const durationMs = Math.max(1, finiteClamp(evalCtx?.durationMs ?? 3000, 1, 3_600_000, 3000));
+    const localTimeMs = finiteClamp(timeMs ?? 0, 0, durationMs, 0);
+    const fps = finiteClamp(evalCtx?.fps ?? 30, 1, 120, 30);
+    const wordTimeline = evalCtx?.wordTimeline ?? evalCtx?.words ?? null;
+    const beatStartMs = Math.max(0, finiteClamp(evalCtx?.beatStartMs ?? 0, 0, 3_600_000, 0));
+    const anchorOpts = { durationMs, fps, wordTimeline, beatStartMs };
+    const nestedKfs = safePlainObject(cfg.keyframes);
+
+    const compiledMacros = compileActorMacros(macroSourceRef, {
+      durationMs,
+      wordTimeline,
+      beatStartMs,
+      actorX: cfg.x,
+    });
+    const macroTracks = compiledMacros.tracks;
+
+    // 1. 3D Transform Keyframes (`world_x`, `world_z`, `yaw_deg`, `scale`)
+    const tr3dSource = Array.isArray(cfg.transform_3d_keyframes)
+      ? cfg.transform_3d_keyframes
+      : Array.isArray(nestedKfs.transform_3d)
+        ? nestedKfs.transform_3d
+        : null;
+    const defaultWorldX = finiteClamp(baseCfg.world_x ?? 0, -2000, 2000, 0);
+    const defaultWorldZ = finiteClamp(baseCfg.world_z ?? 0, -2000, 2000, 0);
+    const facing = safeString(baseCfg.facing, "").toLowerCase();
+    const facingYawDeg = facing === "left" ? -40 : facing === "right" ? 40 : 0;
+    const defaultYawDeg = finiteClamp(baseCfg.yaw_deg ?? facingYawDeg, -360, 360, facingYawDeg);
+    const defaultScale = finiteClamp(baseCfg.scale ?? 1.0, 0.45, 2.0, 1.0);
+    const hasTransform3D = Boolean(tr3dSource && tr3dSource.length > 0);
+    const tr3d = hasTransform3D
+      ? evaluateObjectTrack(
+          tr3dSource,
+          localTimeMs,
+          {
+            world_x: defaultWorldX,
+            world_z: defaultWorldZ,
+            yaw_deg: defaultYawDeg,
+            scale: defaultScale,
+          },
+          {
+            ...anchorOpts,
+            bounds: {
+              world_x: [-2000, 2000],
+              world_z: [-2000, 2000],
+              yaw_deg: [-360, 360],
+              scale: [0.45, 2.0],
+            },
+          },
+        )
+      : {
+          world_x: defaultWorldX,
+          world_z: defaultWorldZ,
+          yaw_deg: defaultYawDeg,
+          scale: defaultScale,
+        };
+
+    // 2. 3D Pose Keyframes + Acting Macros (`pose_3d_keyframes`, `pose_keyframes`, `upper_pose_keyframes`)
+    const basePose3D = map2DPoseTo3DPose(cfg.pose_3d ?? cfg.pose ?? cfg.upper_pose ?? "confident_stand");
+    const rawAuthorPoseKf = Array.isArray(cfg.pose_3d_keyframes)
+      ? cfg.pose_3d_keyframes
+      : Array.isArray(nestedKfs.pose_3d)
+        ? nestedKfs.pose_3d
+        : Array.isArray(cfg.pose_keyframes)
+          ? cfg.pose_keyframes
+          : Array.isArray(nestedKfs.pose)
+            ? nestedKfs.pose
+            : Array.isArray(cfg.upper_pose_keyframes)
+              ? cfg.upper_pose_keyframes
+              : Array.isArray(nestedKfs.upper_pose)
+                ? nestedKfs.upper_pose
+                : null;
+    const authorPoseKf = normalizePose3DKeyframes(rawAuthorPoseKf);
+    const hasMacroUpper = Array.isArray(macroTracks.upper_pose) && macroTracks.upper_pose.length > 0;
+    const hasMacroLower =
+      Array.isArray(macroTracks.lower_stance) && macroTracks.lower_stance.length > 0;
+    let rawMacroPose = null;
+    if (hasMacroUpper) {
+      rawMacroPose = macroTracks.upper_pose.map((entry) => {
+        if (hasMacroLower) {
+          const tEntry = Number(entry?.t_ms ?? 0);
+          const matchingRun = macroTracks.lower_stance.find(
+            (l) =>
+              Math.abs(Number(l?.t_ms ?? 0) - tEntry) <= 1 &&
+              safeString(l?.lower_stance ?? l?.value, "").toLowerCase() === "run",
+          );
+          if (matchingRun) {
+            return { ...entry, pose_3d: "walk_cycle_3d", value: "walk_cycle_3d" };
+          }
+        }
+        return entry;
+      });
+    } else if (hasMacroLower) {
+      rawMacroPose = macroTracks.lower_stance;
+    }
+    const macroPoseKf = normalizePose3DKeyframes(rawMacroPose);
+    const poseKfSource = merge3DChannelKeyframes(macroPoseKf, authorPoseKf, anchorOpts, {
+      t_ms: 0,
+      pose_3d: basePose3D,
+      value: basePose3D,
+      hold: true,
+    });
+    let poseA = basePose3D;
+    let poseB = basePose3D;
+    let poseBlend = 1;
+    if (poseKfSource) {
+      const poseTrack = evaluateDiscreteTrack(poseKfSource, localTimeMs, basePose3D, {
+        ...anchorOpts,
+        transitionMs: finiteClamp(cfg.pose_transition_ms ?? 220, 0, 1000, 220),
+      });
+      poseA = map2DPoseTo3DPose(poseTrack.prevValue);
+      poseB = map2DPoseTo3DPose(poseTrack.value);
+      poseBlend = finiteClamp(poseTrack.transitionProgress, 0, 1, 1);
+    }
+
+    // 3. Face / Emotion Keyframes + Acting Macros
+    const authorFaceKf = Array.isArray(cfg.face_keyframes)
+      ? cfg.face_keyframes
+      : Array.isArray(nestedKfs.face)
+        ? nestedKfs.face
+        : Array.isArray(nestedKfs.emotion)
+          ? nestedKfs.emotion
+          : null;
+    const defaultEmotion = safeString(cfg.emotion, "confident").toLowerCase();
+    const faceKfSource = merge3DChannelKeyframes(macroTracks.face, authorFaceKf, anchorOpts, {
+      t_ms: 0,
+      emotion: defaultEmotion,
+      value: defaultEmotion,
+      hold: true,
+    });
+    const hasFaceTrack = Boolean(faceKfSource);
+    const emotion = faceKfSource
+      ? evaluateDiscreteTrack(faceKfSource, localTimeMs, defaultEmotion, {
+          ...anchorOpts,
+          field: "emotion",
+          transitionMs: 0,
+        }).value || defaultEmotion
+      : defaultEmotion;
+
+    // 4. 2D Gaze Keyframes (`{ x, y }`) + Acting Macros
+    const rawAuthorGazeKf = Array.isArray(cfg.gaze_keyframes)
+      ? cfg.gaze_keyframes
+      : Array.isArray(nestedKfs.gaze)
+        ? nestedKfs.gaze
+        : null;
+    const authorGazeKf = normalizeGaze2DKeyframes(rawAuthorGazeKf);
+    const macroGazeKf = normalizeGaze2DKeyframes(macroTracks.gaze);
+    const hasAuthorGaze = Boolean(authorGazeKf && authorGazeKf.length > 0);
+    const hasMacroGaze = Boolean(macroGazeKf && macroGazeKf.length > 0);
+    const defaultGazeX = finiteClamp(cfg.gaze_x ?? 0, -1, 1, 0);
+    const defaultGazeY = finiteClamp(cfg.gaze_y ?? 0, -1, 1, 0);
+    let gazeActive = false;
+    let gazeX = defaultGazeX;
+    let gazeY = defaultGazeY;
+    if (hasAuthorGaze || hasMacroGaze) {
+      const firstMacroGazeMs = hasMacroGaze ? Number(macroGazeKf[0]?.t_ms ?? 0) : 0;
+      if (hasAuthorGaze || localTimeMs >= firstMacroGazeMs) {
+        const gazeSource = merge3DChannelKeyframes(macroGazeKf, authorGazeKf, anchorOpts);
+        const evaluatedGaze = evaluateObjectTrack(
+          gazeSource,
+          localTimeMs,
+          { x: defaultGazeX, y: defaultGazeY },
+          {
+            ...anchorOpts,
+            bounds: { x: [-1, 1], y: [-1, 1] },
+          },
+        );
+        gazeX = Number(finiteClamp(evaluatedGaze.x, -1, 1, 0).toFixed(4));
+        gazeY = Number(finiteClamp(evaluatedGaze.y, -1, 1, 0).toFixed(4));
+        gazeActive = true;
+      }
+    }
+
+    // 5. Aura Keyframes + Acting Macros
+    const authorAuraKf = Array.isArray(cfg.aura_keyframes)
+      ? cfg.aura_keyframes
+      : Array.isArray(nestedKfs.aura)
+        ? nestedKfs.aura
+        : null;
+    const defaultAura = resolveAuraSpec(cfg.aura ?? cfg.aura_preset).id;
+    const auraKfSource = merge3DChannelKeyframes(macroTracks.aura, authorAuraKf, anchorOpts, {
+      t_ms: 0,
+      aura: defaultAura,
+      value: defaultAura,
+      hold: true,
+    });
+    const rawAura = auraKfSource
+      ? evaluateDiscreteTrack(auraKfSource, localTimeMs, defaultAura, {
+          ...anchorOpts,
+          field: "aura",
+          transitionMs: 0,
+        }).value || "none"
+      : defaultAura;
+    const aura = resolveAuraSpec(rawAura).id;
+
+    const effectiveCfg = {
+      ...baseCfg,
+      ...(hasTransform3D
+        ? {
+            world_x: Number(tr3d.world_x),
+            world_z: Number(tr3d.world_z),
+            yaw_deg: Number(tr3d.yaw_deg),
+            scale: Number(tr3d.scale),
+          }
+        : {}),
+      pose_3d: poseB,
+      emotion,
+      aura,
+      ...(gazeActive ? { gaze_x: gazeX, gaze_y: gazeY } : {}),
+    };
+
+    return {
+      effectiveCfg,
+      poseA,
+      poseB,
+      poseBlend,
+      emotion,
+      hasFaceTrack,
+      gazeActive,
+      gaze: { x: gazeX, y: gazeY },
+      aura,
+      worldTransform3D: {
+        world_x: Number(tr3d.world_x),
+        world_z: Number(tr3d.world_z),
+        yaw_deg: Number(tr3d.yaw_deg),
+        scale: Number(tr3d.scale),
+      },
+      appliedMacros: compiledMacros.appliedMacros,
+      tactileImpacts: compiledMacros.tactileImpacts,
+      foleyMarkers: compiledMacros.foleyMarkers,
+    };
+  }
+
+  function attachTrackMetrics(metrics, evalState, finalEmotion) {
+    return {
+      ...metrics,
+      emotion: finalEmotion,
+      auraApplied: evalState.aura,
+      poseA: evalState.poseA,
+      poseB: evalState.poseB,
+      poseBlend: Number(evalState.poseBlend.toFixed(4)),
+      gaze: evalState.gaze,
+      worldTransform3D: evalState.worldTransform3D,
+      appliedMacros: evalState.appliedMacros,
+      tactileImpacts: evalState.tactileImpacts,
+      foleyMarkers: evalState.foleyMarkers,
+      macroTactileImpacts: evalState.tactileImpacts,
+      macroFoleyMarkers: evalState.foleyMarkers,
+    };
+  }
+
+  let last3DEval = evaluate3DTracks(0, lastCtx);
+  let lastMetrics = attachTrackMetrics(
+    renderStickman3D(null, {
+      actorCfg: last3DEval.effectiveCfg,
+      width: 1080,
+      height: 1920,
+      timeMs: 0,
+      poseA: last3DEval.poseA,
+      poseB: last3DEval.poseB,
+      poseBlend: last3DEval.poseBlend,
+    }),
+    last3DEval,
+    last3DEval.emotion,
+  );
+  let lastAnchors = buildStandardAnchorMap({
+    x: lastMetrics.headCenter.x,
+    y: lastMetrics.headCenter.y,
+    headR: lastMetrics.headRadius,
+    footY: lastMetrics.footY,
+  });
 
   function syncAnchorsFromMetrics(m) {
     lastAnchors = {
@@ -512,17 +867,26 @@ function createStickman3DRig(spec) {
         ...merged,
         width: finiteClamp(merged.width ?? 1080, 64, 7680, 1080),
         height: finiteClamp(merged.height ?? 1920, 64, 7680, 1920),
+        durationMs: Math.max(1, finiteClamp(merged.durationMs ?? 3000, 1, 3_600_000, 3000)),
         bundleClockMs: Number(merged.bundleClockMs ?? timeMs ?? 0),
         seed: Number(merged.seed ?? 42),
       };
-      lastMetrics = renderStickman3D(null, {
-        actorCfg: resolveEffectiveCfg(),
+      last3DEval = evaluate3DTracks(lastCtx.timeMs, lastCtx);
+      const rendered = renderStickman3D(null, {
+        actorCfg: last3DEval.effectiveCfg,
         width: lastCtx.width,
         height: lastCtx.height,
         timeMs: lastCtx.timeMs,
         camera3D: lastCtx.camera3D || null,
         echoTimesMs: lastCtx.echoTimesMs || [],
+        poseA: last3DEval.poseA,
+        poseB: last3DEval.poseB,
+        poseBlend: last3DEval.poseBlend,
+        emotion: last3DEval.emotion,
+        gazeX: last3DEval.gazeActive ? last3DEval.gaze.x : undefined,
+        gazeY: last3DEval.gazeActive ? last3DEval.gaze.y : undefined,
       });
+      lastMetrics = attachTrackMetrics(rendered, last3DEval, last3DEval.emotion);
       syncAnchorsFromMetrics(lastMetrics);
       return lastMetrics;
     },
@@ -540,7 +904,7 @@ function createStickman3DRig(spec) {
 
     renderAuraBack(ctx) {
       if (!ctx) return false;
-      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
+      const auraSpec = resolveAuraSpec(last3DEval.aura || cfg.aura || cfg.aura_preset);
       if (auraSpec.id === "none") {
         return renderAuraColorFallback(ctx, cfg.aura_color, {
           cx: lastAnchors.chest_center.x,
@@ -570,27 +934,46 @@ function createStickman3DRig(spec) {
     renderCore(ctx, renderParams = {}) {
       const merged = { ...lastCtx, ...safePlainObject(renderParams) };
       lastCtx = merged;
-      lastMetrics = renderStickman3D(ctx, {
-        actorCfg: resolveEffectiveCfg(),
+      const sampleTimeMs = Number(merged.subjectTimeMs ?? merged.timeMs ?? merged.localTimeMs ?? 0);
+      last3DEval = evaluate3DTracks(sampleTimeMs, merged);
+      const finalEmotion = last3DEval.hasFaceTrack
+        ? last3DEval.emotion
+        : (merged.emotion ?? last3DEval.emotion);
+      const baseActing =
+        merged.acting && typeof merged.acting === "object" ? { ...merged.acting } : null;
+      const finalActing = last3DEval.gazeActive
+        ? {
+            ...baseActing,
+            targetGazeX: last3DEval.gaze.x,
+            targetGazeY: last3DEval.gaze.y,
+          }
+        : baseActing;
+
+      const rendered = renderStickman3D(ctx, {
+        actorCfg: last3DEval.effectiveCfg,
         width: finiteClamp(merged.width ?? 1080, 64, 7680, 1080),
         height: finiteClamp(merged.height ?? 1920, 64, 7680, 1920),
-        timeMs: Number(merged.subjectTimeMs ?? merged.timeMs ?? merged.localTimeMs ?? 0),
+        timeMs: sampleTimeMs,
         camera3D: merged.camera3D || null,
         echoTimesMs: merged.echoTimesMs || [],
         mouthPose: merged.mouthPose || null,
-        acting: merged.acting || null,
-        emotion: merged.emotion ?? null,
+        acting: finalActing,
+        emotion: finalEmotion,
+        poseA: last3DEval.poseA,
+        poseB: last3DEval.poseB,
+        poseBlend: last3DEval.poseBlend,
         isDarkBg: merged.isDarkBg === true,
         lighting: merged.lighting || null,
         lightDir: merged.lightDir || null,
       });
+      lastMetrics = attachTrackMetrics(rendered, last3DEval, finalEmotion);
       syncAnchorsFromMetrics(lastMetrics);
       return lastMetrics;
     },
 
     renderAuraFront(ctx) {
       if (!ctx) return false;
-      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
+      const auraSpec = resolveAuraSpec(last3DEval.aura || cfg.aura || cfg.aura_preset);
       if (!auraSpec.has_front_pass) return false;
       return renderActorAuraFront(
         ctx,

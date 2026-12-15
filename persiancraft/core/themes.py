@@ -1499,7 +1499,11 @@ class ScdetProbeResult:
 
 
 def _format_scdet_threshold(threshold: float) -> str:
+    if isinstance(threshold, bool):
+        raise ValueError(f"Invalid scdet threshold (bool not allowed): {threshold!r}")
     value = float(threshold)
+    if not math.isfinite(value) or value <= 0.0 or value > 100.0:
+        raise ValueError(f"scdet threshold must be finite and in (0, 100]: {threshold!r}")
     if value.is_integer():
         return str(int(value))
     return f"{value:g}"
@@ -1539,16 +1543,20 @@ def _run_scdet_once(
     res = subprocess.run(  # noqa: S603
         cmd,
         capture_output=True,
-        text=True,
+        text=False,
         check=False,
         timeout=120,
     )
+    raw_stderr = res.stderr
+    if isinstance(raw_stderr, (bytes, bytearray)):
+        stderr = raw_stderr.decode("utf-8", errors="replace")
+    else:
+        stderr = str(raw_stderr or "")
     if res.returncode != 0:
-        err_tail = (res.stderr or "").strip()[-400:]
+        err_tail = stderr.strip()[-400:]
         raise RuntimeError(
             f"FFmpeg scdet shot-pacing analysis failed (rc={res.returncode}): {err_tail}"
         )
-    stderr = res.stderr or ""
     raw_cuts: list[float] = []
     for match in _SCDET_TIME_RE.finditer(stderr):
         t = float(match.group(1))
@@ -1606,10 +1614,26 @@ def probe_adaptive_scdet_cuts(
     fallback_high_thresholds: tuple[float, ...] = (22.0, 30.0),
 ) -> ScdetProbeResult:
     """Measure scene cuts via FFmpeg scdet with adaptive low/high threshold fallback."""
+    _format_scdet_threshold(initial_threshold)
+    for t in (*fallback_low_thresholds, *fallback_high_thresholds):
+        _format_scdet_threshold(t)
+
     raw_video = Path(video_path)
-    if raw_video.is_symlink():
+    try:
+        lst = raw_video.lstat()
+    except OSError as exc:
+        raise FileNotFoundError(f"Reference video not found: {raw_video}") from exc
+    if stat.S_ISLNK(lst.st_mode):
         raise ValueError(f"Symlink reference video is not allowed: {raw_video}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"Reference video must be a regular file: {raw_video}")
     resolved_video = raw_video.resolve()
+    try:
+        st = resolved_video.stat()
+    except OSError as exc:
+        raise FileNotFoundError(f"Reference video not found: {resolved_video}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"Reference video must be a regular file: {resolved_video}")
 
     cut_times, total_dur_s = _run_scdet_once(resolved_video, ffmpeg_bin, initial_threshold)
     attempts = 1
