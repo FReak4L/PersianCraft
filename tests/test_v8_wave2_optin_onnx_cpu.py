@@ -49,12 +49,15 @@ from persiancraft.providers.render.ass_captions import (
 from persiancraft.providers.voice.local_fallbacks import (
     GigaAmVadSegmenter,
     PiperFarsiProvider,
+    _text_to_piper_phoneme_ids,
     extract_piper_word_timings_from_ceil_durations,
     plan_piper_alignment_graph_patch,
     split_speech_min_prob_cuts,
 )
 from persiancraft.workers.sherpa_denoise import (
     SHERPA_DENOISE_PRESETS,
+    _irfft_real_imag,
+    _rfft_real_imag,
     build_sherpa_denoise_session_options,
     denoise_pcm_samples_onnx,
     denoise_wav_file,
@@ -288,7 +291,7 @@ def test_yunet_detector_active_speaker_punch_in_and_collision(tmp_path: Path) ->
 # ---------------------------------------------------------------------------
 
 
-def test_real_sentencepiece_ezafe_word_ids_and_homograph_disambiguation(tmp_path: Path) -> None:
+def test_ezafe_word_ids_adapter_and_homograph_disambiguation(tmp_path: Path) -> None:
     fake_onnx = tmp_path / "model_quantized.onnx"
     fake_onnx.write_bytes(b"fake-albert-ezafe")
 
@@ -334,8 +337,8 @@ def test_real_sentencepiece_ezafe_word_ids_and_homograph_disambiguation(tmp_path
     )
     scores = adapter._predict_ezafe_onnx_scores(["کتاب", "بزرگ"])
     assert scores is not None and len(scores) == 2
-    assert scores[0] > 0.95  # came from first subword (idx 1), NOT subword 2
-    assert scores[1] < 0.05
+    assert scores[0] is not None and scores[0] > 0.95  # from first subword (idx 1), NOT subword 2
+    assert scores[1] is not None and scores[1] < 0.05
     assert "token_type_ids" in captured_feeds[0]
 
     # Also verify callable HF PreTrainedTokenizerFast interface
@@ -353,11 +356,22 @@ def test_real_sentencepiece_ezafe_word_ids_and_homograph_disambiguation(tmp_path
         ort_module=fake_ort,
     )
     scores2 = adapter2._predict_ezafe_onnx_scores(["کتاب", "بزرگ"])
-    assert scores2 is not None and scores2[0] > 0.95
+    assert scores2 is not None and scores2[0] is not None and scores2[0] > 0.95
 
     # RUAccent <w>target</w> homograph prompt + ONNX cross-encoder + HomoRich overlap
     prompt = build_homograph_span_prompt(["یک", "لیوان", "شیر", "تازه"], 2)
     assert prompt == "یک لیوان <w>شیر</w> تازه"
+
+    homo_calls: list[dict[str, Any]] = []
+
+    class _FakeHomoTokenizer:
+        def encode(self, text: str) -> Any:
+            assert text == "یک لیوان <w>شیر</w> تازه"
+            return types.SimpleNamespace(
+                ids=[2, 11, 22, 33, 44, 3],
+                attention_mask=[1, 1, 1, 1, 1, 1],
+                type_ids=[0, 0, 0, 0, 0, 0],
+            )
 
     class _FakeHomoSession:
         def get_inputs(self) -> list[Any]:
@@ -366,18 +380,34 @@ def test_real_sentencepiece_ezafe_word_ids_and_homograph_disambiguation(tmp_path
                 types.SimpleNamespace(name="attention_mask"),
             ]
 
-        def run(self, _out: Any, _feed: dict[str, Any]) -> list[Any]:
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[Any]:
+            homo_calls.append(feed)
             return [[[-1.0, 3.2, -0.5]]]
+
+    # Without a tokenizer, homograph ONNX must return None and never invoke the session.
+    assert (
+        disambiguate_homograph_onnx(
+            ["یک", "لیوان", "شیر", "تازه"],
+            2,
+            ["ʃiːr (lion)", "ʃiːr (milk)", "ʃiːr (faucet)"],
+            session=_FakeHomoSession(),
+            tokenizer=None,
+        )
+        is None
+    )
+    assert homo_calls == []
 
     res = disambiguate_homograph_onnx(
         ["یک", "لیوان", "شیر", "تازه"],
         2,
         ["ʃiːr (lion)", "ʃiːr (milk)", "ʃiːr (faucet)"],
         session=_FakeHomoSession(),
+        tokenizer=_FakeHomoTokenizer(),
     )
     assert res is not None
     assert res["selected_index"] == 1
     assert res["confidence"] > 0.9
+    assert len(homo_calls) == 1
 
     best_idx, ov_scores = score_homograph_context_overlap(
         ["موتور", "دور", "بالا", "می‌چرخد"],
@@ -470,10 +500,75 @@ def test_piper_ceil_patch_plan_and_exact_word_timings(tmp_path: Path) -> None:
     )
     tl = out["word_timeline"]
     assert tl.source_aligner == "piper_farsi_ceil_onnx"
-    # Non-uniform Ceil durations make word 0 substantially longer than equal-length word 1!
-    dur0 = tl.words[0].end_ms - tl.words[0].start_ms
-    dur1 = tl.words[1].end_ms - tl.words[1].start_ms
-    assert dur0 > dur1 * 2
+    # Verify exact word boundaries separately from full WAV total_duration_ms (EOS preserved).
+    # Phoneme IDs for "a b": [^, a, _, ' ', _, b, _, $] -> len=8, durs=[1, 40, 1, 1, 1, 1, 10, 1]
+    # Total dur units = 56; w0=[1,3) -> [18, 750], w1=[5,7) -> [786, 982], WAV total = 1000 ms.
+    assert tl.total_duration_ms == 1000
+    assert tl.words[0].start_ms == 18 and tl.words[0].end_ms == 750
+    assert tl.words[1].start_ms == 786 and tl.words[1].end_ms == 982
+    assert tl.words[1].end_ms < tl.total_duration_ms
+
+    # Fallback cases: missing, mismatched-length, and all-zero Ceil 2nd outputs must preserve
+    # WAV synthesis with proportional spans (500ms each) and source_aligner="piper_farsi_onnx".
+    for bad_session_cls in (
+        lambda: types.SimpleNamespace(run=lambda _o, _f: [[0.1] * 22050]),
+        lambda: types.SimpleNamespace(run=lambda _o, _f: [[0.1] * 22050, [1.0, 2.0]]),
+        lambda: types.SimpleNamespace(
+            run=lambda _o, f: [[0.1] * 22050, [0.0] * int(f["input_lengths"][0])]
+        ),
+        lambda: types.SimpleNamespace(
+            run=lambda _o, f: [[0.1] * 22050, [-1.0] * int(f["input_lengths"][0])]
+        ),
+    ):
+        fb_ort = types.SimpleNamespace(
+            SessionOptions=lambda: types.SimpleNamespace(),
+            InferenceSession=lambda *a, _cls=bad_session_cls, **kw: _cls(),
+        )
+        fb_out = PiperFarsiProvider().synthesize(
+            block,
+            model_path=model_path,
+            config_path=cfg_path,
+            ort_module=fb_ort,
+        )
+        assert fb_out["audio_bytes"] and fb_out["audio_bytes"].startswith(b"RIFF")
+        fb_tl = fb_out["word_timeline"]
+        assert fb_tl.source_aligner == "piper_farsi_onnx"
+        assert [(w.start_ms, w.end_ms) for w in fb_tl.words] == [(0, 500), (500, 1000)]
+
+    # Major #4: when espeak splits "a b" into 3 phoneme groups ("x y z"), do NOT mislabel
+    # proportional phoneme splits as piper_farsi_ceil_onnx!
+    cfg_espeak = tmp_path / "espeak_split.onnx.json"
+    cfg_espeak.write_text(
+        json.dumps(
+            {
+                "audio": {"sample_rate": 22050},
+                "espeak": {"voice": "fa"},
+                "phoneme_type": "espeak",
+                "phoneme_id_map": {
+                    "^": [1],
+                    "$": [2],
+                    "_": [0],
+                    " ": [3],
+                    "x": [10],
+                    "y": [11],
+                    "z": [12],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    split_out = PiperFarsiProvider().synthesize(
+        block,
+        model_path=model_path,
+        config_path=cfg_espeak,
+        ort_module=fake_ort,
+        phonemizer=lambda _txt, _voice: "x y z",
+    )
+    assert split_out["word_timeline"].source_aligner == "piper_farsi_onnx"
+    assert [(w.start_ms, w.end_ms) for w in split_out["word_timeline"].words] == [
+        (0, 500),
+        (500, 1000),
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -712,4 +807,452 @@ def test_wave2_self_audit_hardening_regressions(tmp_path: Path) -> None:
         YuNetFaceDetector(input_size=(0, 320))
     with pytest.raises(ValueError, match="neg_threshold"):
         GigaAmVadSegmenter().detect_speech_segments([0.0] * 160, neg_threshold=True)  # type: ignore[arg-type]
+
+
+def test_coderabbit_pr56_major_and_minor_regressions(tmp_path: Path) -> None:
+    # Major #1: 150-keyframe balanced tree expression has O(log2 N) depth (< 12 << 100)
+    kfs_150 = [(float(i), 100.0 + 200.0 * (i % 2)) for i in range(150)]
+    expr_150 = build_piecewise_ffmpeg_x_expr(kfs_150)
+    depth = 0
+    max_depth = 0
+    for ch in expr_150:
+        if ch == "(":
+            depth += 1
+            max_depth = max(max_depth, depth)
+        elif ch == ")":
+            depth -= 1
+    assert depth == 0
+    assert max_depth <= 12  # 150 keyframes -> ~8 if-levels (well below FFmpeg eval.c 100 limit)
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None:
+        src_150 = tmp_path / "src_150.mp4"
+        out_150 = tmp_path / "out_150.mp4"
+        subprocess.run(  # noqa: S603 - fixed local fixture
+            [
+                ffmpeg_bin, "-y", "-v", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=10:duration=0.4",
+                "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+                str(src_150),
+            ],
+            check=True,
+            timeout=20,
+        )
+        args_150 = build_reframe_ffmpeg_args(
+            src_150,
+            out_150,
+            kfs_150,
+            src_width=640,
+            src_height=360,
+            out_width=180,
+            out_height=320,
+            preset="ultrafast",
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        subprocess.run(args_150, check=True, timeout=20)  # noqa: S603 - verified argv
+        assert out_150.is_file() and out_150.stat().st_size > 500
+
+    # Major #2: Native 12-head YuNet (face_detection_yunet_2023mar.onnx) decoding
+    yunet_model = tmp_path / "face_detection_yunet_2023mar.onnx"
+    yunet_model.write_bytes(b"fake-yunet-12head")
+
+    class _FakeNative12HeadYuNet:
+        def get_inputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="input")]
+
+        def get_outputs(self) -> list[Any]:
+            return [
+                types.SimpleNamespace(name=n)
+                for n in (
+                    "cls_8", "cls_16", "cls_32",
+                    "obj_8", "obj_16", "obj_32",
+                    "bbox_8", "bbox_16", "bbox_32",
+                    "kps_8", "kps_16", "kps_32",
+                )
+            ]
+
+        def run(self, _out: Any, _feeds: dict[str, Any]) -> list[Any]:
+            # Input 320x320 -> grids: 40x40 (1600), 20x20 (400), 10x10 (100)
+            cls_8 = [[[0.0]] * 1600]
+            obj_8 = [[[0.0]] * 1600]
+            bbox_8 = [[[0.0, 0.0, 0.0, 0.0]] * 1600]
+            kps_8 = [[[0.0] * 10] * 1600]
+
+            cls_16_cells = [[0.0] for _ in range(400)]
+            obj_16_cells = [[0.0] for _ in range(400)]
+            bbox_16_cells = [[0.0, 0.0, 0.0, 0.0] for _ in range(400)]
+            kps_16_cells = [[0.0] * 10 for _ in range(400)]
+            # Place a high-confidence face at stride-16 cell (row=5, col=10 -> idx=110)
+            # cx=(10+0.5)*16=168, cy=(5+0.5)*16=88, bw=exp(log(4))*16=64, bh=exp(log(5))*16=80
+            cell_idx = 5 * 20 + 10
+            cls_16_cells[cell_idx] = [0.81]
+            obj_16_cells[cell_idx] = [1.0]
+            bbox_16_cells[cell_idx] = [0.5, 0.5, math.log(4.0), math.log(5.0)]
+            kps_16_cells[cell_idx] = [-0.5, -0.5, 1.5, -0.5, 0.5, 0.5, -0.25, 1.5, 1.25, 1.5]
+
+            cls_32 = [[[0.0]] * 100]
+            obj_32 = [[[0.0]] * 100]
+            bbox_32 = [[[0.0, 0.0, 0.0, 0.0]] * 100]
+            kps_32 = [[[0.0] * 10] * 100]
+            return [
+                cls_8, [cls_16_cells], cls_32,
+                obj_8, [obj_16_cells], obj_32,
+                bbox_8, [bbox_16_cells], bbox_32,
+                kps_8, [kps_16_cells], kps_32,
+            ]
+
+    yunet_ort = types.SimpleNamespace(
+        SessionOptions=lambda: types.SimpleNamespace(),
+        InferenceSession=lambda *a, **kw: _FakeNative12HeadYuNet(),
+    )
+    native_det = YuNetFaceDetector(
+        yunet_model, input_size=(320, 320), score_threshold=0.6, ort_module=yunet_ort
+    )
+    assert native_det.load() is True
+    native_faces = native_det.detect_faces([[[0.0]]], frame_width=640, frame_height=640)
+    assert len(native_faces) == 1
+    face = native_faces[0]
+    assert face["score"] == 0.9  # sqrt(0.81 * 1.0)
+    # 2x scaling from 320->640: rx=136->272, ry=48->96, x1=200->400, y1=128->256
+    assert (face["x0"], face["y0"], face["x1"], face["y1"]) == (272.0, 96.0, 400.0, 256.0)
+    assert len(face["landmarks"]) == 5 and "nose" in face["landmarks"]
+
+    # Reframe minors: _coerce_rect_xyxy null/invalid safety & infeasible bottom placement -> None
+    infeasible = check_face_caption_collision(
+        [
+            {"x0": None, "y0": 0, "x1": 100, "y1": 100},
+            {"x": "bad", "y": 0, "width": 100, "height": 100},
+            {"x": True, "y": 0, "w": 100, "h": 100},
+            {"id": "low_chin", "x0": 200, "y0": 900, "x1": 800, "y1": 1800},
+        ],
+        [{"id": "c1", "x0": 100, "y0": 1750, "x1": 900, "y1": 1890}],
+        frame_height=1920,
+        min_chin_clearance_px=24,
+    )
+    assert infeasible["ok"] is False
+    assert infeasible["recommended_margin_v_px"] is None  # 1800 + 24 + 140 = 1964 > 1880
+
+    # Major #3 & Persian NLP minors: 3-input Ezafe without tokenizer falls back to rules;
+    # reordered input names bind by name; unscored word returns None -> rules; homograph checks.
+    ezafe_3in_file = tmp_path / "ezafe_3in.onnx"
+    ezafe_3in_file.write_bytes(b"fake-ezafe-3in")
+    ezafe_3in_calls: list[dict[str, Any]] = []
+
+    class _Reordered3InEzafe:
+        def get_inputs(self) -> list[Any]:
+            # Deliberately put attention_mask at index 0 to test named-before-positional binding!
+            return [
+                types.SimpleNamespace(name="attention_mask"),
+                types.SimpleNamespace(name="token_type_ids"),
+                types.SimpleNamespace(name="input_ids"),
+            ]
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[Any]:
+            ezafe_3in_calls.append(feed)
+            return [[[[0.0, 0.0], [0.0, 4.0], [3.0, -2.0]]]]
+
+    ezafe_ort = types.SimpleNamespace(
+        SessionOptions=lambda: types.SimpleNamespace(),
+        InferenceSession=lambda *a, **kw: _Reordered3InEzafe(),
+    )
+    no_tok_adapter = PersianG2pTinyAdapter(
+        ezafe_onnx_path=ezafe_3in_file,
+        use_onnx=True,
+        ort_module=ezafe_ort,
+    )
+    assert no_tok_adapter._predict_ezafe_onnx_scores(["کتاب", "جدید"]) is None
+    assert ezafe_3in_calls == []  # Never called session with hashed IDs!
+    rule_cands = no_tok_adapter.predict_ezafe_candidates("کتاب جدید")
+    assert rule_cands and rule_cands[0]["backend"] == "pure_python"
+
+    # With tokenizer omitting word 1 (truncation), word 0 uses ONNX and word 1 falls back to rules
+    class _TruncatingTok:
+        def encode(self, _tokens: list[str], *, is_pretokenized: bool = False) -> Any:
+            return types.SimpleNamespace(
+                ids=[2, 101, 3],
+                attention_mask=[1, 1, 1],
+                type_ids=[0, 0, 0],
+                word_ids=[None, 0, None],  # word 1 unscored!
+            )
+
+    trunc_adapter = PersianG2pTinyAdapter(
+        ezafe_onnx_path=ezafe_3in_file,
+        ezafe_tokenizer=_TruncatingTok(),
+        use_onnx=True,
+        ort_module=ezafe_ort,
+    )
+    trunc_scores = trunc_adapter._predict_ezafe_onnx_scores(["سیاره", "کتاب", "جدید"])
+    assert trunc_scores is not None
+    assert trunc_scores[0] is not None and trunc_scores[0] > 0.95
+    assert trunc_scores[1] is None  # Distinguishable from 0.0!
+    assert len(ezafe_3in_calls) == 1
+    # Verify attention_mask at idx 0 received mask [1, 1, 1], NOT input_ids [2, 101, 3]
+    mask_feed = ezafe_3in_calls[0]["attention_mask"]
+    mask_row = mask_feed.tolist()[0] if hasattr(mask_feed, "tolist") else mask_feed[0]
+    assert mask_row == [1, 1, 1]
+    mixed_cands = trunc_adapter.predict_ezafe_candidates("سیاره کتاب جدید")
+    by_tok = {c["token"]: c for c in mixed_cands}
+    assert by_tok["سیاره"]["backend"] == "onnx_ezafe"
+    assert by_tok["کتاب"]["backend"] == "pure_python"
+
+    # Homograph prompt original-index validation + blank target rejection + key normalization
+    assert build_homograph_span_prompt(["", "یک", "شیر", "تازه"], 2) == "یک <w>شیر</w> تازه"
+    with pytest.raises(ValueError, match="non-blank"):
+        build_homograph_span_prompt(["", "یک"], 0)
+
+    # Arabic 'ك'/'ي' context keys merge & match canonical Persian sentence word
+    ov_idx, ov_sc = score_homograph_context_overlap(
+        ["کتاب", "جديد"],
+        [{"كتاب": 2.0, "کتاب": 2.0}, {"درخت": 4.0}],
+    )
+    assert ov_idx == 0 and ov_sc[0] == 1.0
+
+    # Homograph ONNX rejects mismatched logit count != len(candidates)
+    mismatch_sess = types.SimpleNamespace(
+        get_inputs=lambda: [
+            types.SimpleNamespace(name="attention_mask"),
+            types.SimpleNamespace(name="input_ids"),
+        ],
+        run=lambda _o, _f: [[[1.0, 2.0]]],  # only 2 logits for 3 candidates!
+    )
+    ok_tok = types.SimpleNamespace(
+        encode=lambda _p: types.SimpleNamespace(ids=[1, 2, 3], attention_mask=[1, 1, 1])
+    )
+    assert (
+        disambiguate_homograph_onnx(
+            ["یک", "شیر"], 1, ["a", "b", "c"], session=mismatch_sess, tokenizer=ok_tok
+        )
+        is None
+    )
+
+    # Piper minors: repeated spaces preserved + blank Ceil output names rejected
+    _, rep_ids = _text_to_piper_phoneme_ids(
+        "a b",
+        {"^": [1], "$": [2], "_": [0], " ": [3], "a": [10], "b": [11]},
+        phoneme_type="espeak",
+        phonemizer=lambda _t, _v: "a  b",
+    )
+    # Must contain TWO space IDs (3, 0, 3, 0) between a and b, matching pre-Wave-2!
+    assert rep_ids == [1, 10, 0, 3, 0, 3, 0, 11, 0, 2]
+    assert (
+        plan_piper_alignment_graph_patch([{"op_type": "Ceil", "outputs": [None]}])["patchable"]
+        is False
+    )
+    assert (
+        plan_piper_alignment_graph_patch([{"op_type": "Ceil", "outputs": ["   "]}])["patchable"]
+        is False
+    )
+
+    # Major #6 & #7 & VAD minors: upstream 2-input GigaAMVAD (features, lengths) -> logits+sigmoid,
+    # RMS sample-hop boundary preservation, floor limit_frames, and budget-capped padding.
+    giga_2in_path = tmp_path / "gigaam_v2_vad.onnx"
+    giga_2in_path.write_bytes(b"fake-gigaam-2in")
+    giga_captured: list[dict[str, Any]] = []
+
+    class _FakeUpstreamGigaAMVAD:
+        def get_inputs(self) -> list[Any]:
+            return [
+                types.SimpleNamespace(name="features", shape=[1, 64, "T"]),
+                types.SimpleNamespace(name="lengths", shape=[1]),
+            ]
+
+        def get_outputs(self) -> list[Any]:
+            return [types.SimpleNamespace(name="logits")]
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[Any]:
+            giga_captured.append(feed)
+            # 25 subsampled frames (~40ms each across 1.0s): raw logits (neg -> <0.5, pos -> >0.5)
+            logits = [-4.0] * 25
+            for i in range(5, 18):
+                logits[i] = 4.0
+            return [[logits]]
+
+    giga_2in = GigaAmVadSegmenter(
+        giga_2in_path,
+        ort_module=types.SimpleNamespace(
+            SessionOptions=lambda: types.SimpleNamespace(),
+            InferenceSession=lambda *a, **kw: _FakeUpstreamGigaAMVAD(),
+        ),
+    )
+    segs_2in = giga_2in.detect_speech_segments([0.2] * 16000, sample_rate=16000, speech_pad_ms=0)
+    assert len(giga_captured) == 1
+    assert "features" in giga_captured[0] and "lengths" in giga_captured[0]
+    feat_val = giga_captured[0]["features"]
+    feat_shape = getattr(feat_val, "shape", (len(feat_val), len(feat_val[0]), len(feat_val[0][0])))
+    assert feat_shape[0] == 1 and feat_shape[1] == 64 and feat_shape[2] >= 90
+    assert len(segs_2in) == 1
+    assert segs_2in[0]["start_ms"] == 200 and segs_2in[0]["end_ms"] == 720
+
+    # Unsupported 3-input ONNX signature rejected immediately at init
+    with pytest.raises(ValueError, match="Unsupported GigaAMVAD"):
+        GigaAmVadSegmenter(
+            giga_2in_path,
+            ort_module=types.SimpleNamespace(
+                SessionOptions=lambda: types.SimpleNamespace(),
+                InferenceSession=lambda *a, **kw: types.SimpleNamespace(
+                    get_inputs=lambda: [
+                        types.SimpleNamespace(name="a"),
+                        types.SimpleNamespace(name="b"),
+                        types.SimpleNamespace(name="c"),
+                    ],
+                    run=lambda _o, _f: [],
+                ),
+            ),
+        )
+
+    # Major #7: 1600 active samples + 1 silent sample @ 16kHz preserves full 100ms span (>=90ms)
+    rms_vad = GigaAmVadSegmenter()
+    active_plus_one = [0.25] * 1600 + [0.0]
+    rms_segs = rms_vad.detect_speech_segments(
+        active_plus_one, sample_rate=16000, frame_ms=20, speech_pad_ms=0, min_speech_ms=90
+    )
+    assert rms_segs == [{"start_ms": 0, "end_ms": 100}]
+
+    # Minors: floor limit_frames & budget-capped speech_pad_ms (never exceeds max_speech_duration_s)
+    assert split_speech_min_prob_cuts([0.9, 0.9, 0.9], frame_ms=20, limit_s=0.039) == [
+        (0, 20),
+        (20, 40),
+        (40, 60),
+    ]
+    with pytest.raises(ValueError, match="shorter than a single frame"):
+        split_speech_min_prob_cuts([0.9], frame_ms=20, limit_s=0.01)
+
+    long_active = [0.0] * 1600 + [0.25] * (16000 * 25) + [0.0] * 1600
+    capped_segs = rms_vad.detect_speech_segments(
+        long_active,
+        sample_rate=16000,
+        frame_ms=20,
+        speech_pad_ms=200,
+        max_speech_duration_s=20.0,
+    )
+    assert len(capped_segs) >= 2
+    assert all((s["end_ms"] - s["start_ms"]) <= 20000 for s in capped_segs)
+
+    # Major #8, #9, #10, #11: Sherpa GTCRN spectral [1, 257, 1, 2] STFT/iSTFT, sample-rate check,
+    # multi-block WAV streaming (>4096 frames), and symlink-safe exclusive temp file creation.
+    class _FakeSpectralGtcrn:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def get_inputs(self) -> list[Any]:
+            return [
+                types.SimpleNamespace(name="mix", shape=[1, 257, 1, 2]),
+                types.SimpleNamespace(name="conv_cache", shape=[2, 1, 16, 16, 33]),
+            ]
+
+        def run(self, _out: Any, feed: dict[str, Any]) -> list[Any]:
+            self.calls += 1
+            mix = feed["mix"]
+            shape = getattr(mix, "shape", None)
+            if shape is not None:
+                assert tuple(shape) == (1, 257, 1, 2)
+            # Identity spectral pass-through proves exact COLA STFT -> iSTFT reconstruction!
+            return [mix, feed["conv_cache"]]
+
+    spec_sess = _FakeSpectralGtcrn()
+    # Major #8: Reject mismatched sample_rate (44100 Hz into 16000 Hz gtcrn_simple)
+    with pytest.raises(ValueError, match="requires sample_rate=16000"):
+        denoise_pcm_samples_onnx([0.1] * 256, sample_rate=44100, session=spec_sess)
+    bad_sr_wav = _write_pcm16_wav(tmp_path / "sr44100.wav", [0.1] * 256, sample_rate=44100)
+    with pytest.raises(ValueError, match="requires sample_rate=16000"):
+        denoise_wav_file(bad_sr_wav, tmp_path / "sr44100_out.wav", session=spec_sess)
+
+    # Major #9: Exact spectral reconstruction & bad graph shape rejection
+    sine_16k = [0.5 * math.sin(2.0 * math.pi * 440.0 * i / 16000.0) for i in range(1000)]
+    recon = denoise_pcm_samples_onnx(sine_16k, sample_rate=16000, session=spec_sess)
+    assert len(recon) == len(sine_16k)
+    max_err = max(abs(a - b) for a, b in zip(sine_16k, recon, strict=True))
+    assert max_err < 1e-4
+
+    # Pure-Python zero-numpy radix-2 FFT/iFFT (power-of-two) and exact DFT (non-power-of-two)
+    for n_sig in (16, 12):
+        sig = [math.sin(2.0 * math.pi * 3 * k / float(n_sig)) + 0.25 for k in range(n_sig)]
+        bins_py = _rfft_real_imag(sig, None)
+        rec_py = _irfft_real_imag(bins_py, n_sig, None)
+        assert max(abs(a - b) for a, b in zip(sig, rec_py, strict=True)) < 1e-10
+
+    bad_shape_sess = types.SimpleNamespace(
+        get_inputs=lambda: [types.SimpleNamespace(name="mix", shape=[1, 129, 1, 2])],
+        run=lambda _o, _f: [],
+    )
+    with pytest.raises(ValueError, match="expects 257 STFT bins"):
+        denoise_pcm_samples_onnx([0.1] * 256, sample_rate=16000, session=bad_shape_sess)
+    with pytest.raises(ValueError, match="Unsupported ONNX denoiser input shape"):
+        denoise_pcm_samples_onnx(
+            [0.1] * 256,
+            sample_rate=16000,
+            session=types.SimpleNamespace(
+                get_inputs=lambda: [types.SimpleNamespace(name="mix", shape=[1, 1, 256])],
+                run=lambda _o, _f: [],
+            ),
+        )
+
+    # Major #10 & #11: Multi-block streaming (>4096 frames) + pre-existing .tmp symlink attack guard
+    stream_dir = tmp_path / "stream_sandbox"
+    stream_dir.mkdir()
+    outside_victim = tmp_path / "victim_outside.txt"
+    outside_victim.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+    long_sine = [0.4 * math.sin(2.0 * math.pi * 300.0 * i / 16000.0) for i in range(9000)]
+    long_in = _write_pcm16_wav(stream_dir / "long.wav", long_sine, sample_rate=16000)
+    long_out = stream_dir / "clean.wav"
+    poisoned_tmp = stream_dir / "clean.wav.tmp"
+    poisoned_tmp.symlink_to(outside_victim)
+
+    stream_res = denoise_wav_file(
+        long_in,
+        long_out,
+        preset="gtcrn_simple",
+        allowed_roots=[stream_dir],
+        session=_FakeSpectralGtcrn(),
+    )
+    assert stream_res["samples_processed"] == 9000
+    assert outside_victim.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+    assert long_out.is_file() and not long_out.is_symlink()
+
+    # Aligner minor: millisecond resolution without silently raising 0.5s to 1.0s
+    sub_sec_chunks = plan_vad_quiet_chunks(
+        [(0, 1200)], total_duration_ms=1200, max_chunk_s=0.5, merge_gap_ms=100
+    )
+    assert sub_sec_chunks == [
+        {"start_ms": 0, "end_ms": 500},
+        {"start_ms": 500, "end_ms": 1000},
+        {"start_ms": 1000, "end_ms": 1200},
+    ]
+    with pytest.raises(ValueError, match="0.001 seconds"):
+        plan_vad_quiet_chunks([(0, 100)], total_duration_ms=100, max_chunk_s=0.0001)
+
+    # ASS captions minors: RapidOCR per-call use_det=True/use_cls=False/use_rec=False contract
+    # + renderer-aligned ceiling & clearance_satisfied / clamped diagnostics.
+    ocr_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    class _FakeRapidOCR:
+        def __init__(self, **kwargs: Any) -> None:
+            assert kwargs == {}  # Must NOT pass legacy constructor flags
+
+        def __call__(self, img: Any, **kwargs: Any) -> tuple[Any, Any]:
+            ocr_calls.append((img, kwargs))
+            return (
+                [[[[100, 1600], [900, 1600], [900, 1720], [100, 1720]], "", 0.88]],
+                None,
+            )
+
+    ocr_boxes = detect_hardsub_boxes_onnx(
+        b"fake_rgb", ocr_module=types.SimpleNamespace(RapidOCR=_FakeRapidOCR)
+    )
+    assert len(ocr_boxes) == 1
+    assert ocr_calls == [(b"fake_rgb", {"use_det": True, "use_cls": False, "use_rec": False})]
+
+    # High hardsub box exceeding _graph_geometry's frame_height // 2 (960px) ceiling reports clamped
+    clamped_shift = compute_hardsub_safe_margin_v(
+        [{"x0": 100, "y0": 900, "x1": 900, "y1": 1100}],
+        frame_height=1920,
+        default_margin_v=140,
+        clearance_px=24,
+        lower_band_ratio=0.5,
+    )
+    assert clamped_shift["margin_v"] == 960
+    assert clamped_shift["clamped"] is True
+    assert clamped_shift["clearance_satisfied"] is False
+    assert clamped_shift["required_margin_v"] == 1044
+
 

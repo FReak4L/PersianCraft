@@ -1523,12 +1523,13 @@ class PersianG2pTinyAdapter:
             self._ezafe_tokenizer = None
         return self._ezafe_tokenizer
 
-    def _tokenize_ezafe_subwords(
+    def _tokenize_ezafe_subwords_with_source(
         self, tokens: list[str]
-    ) -> tuple[list[int], list[int], list[int], list[int | None]]:
+    ) -> tuple[list[int], list[int], list[int], list[int | None], bool]:
         """Tokenize words via real SentencePiece/HF ``word_ids()`` or deterministic fallback.
 
-        Returns ``(input_ids, attention_mask, token_type_ids, first_subword_idx_per_word)``.
+        Returns ``(input_ids, attention_mask, token_type_ids, first_subword_idx_per_word,
+        used_real_tokenizer)``.
         """
         tok = self._get_ezafe_tokenizer()
         if tok is not None:
@@ -1625,7 +1626,7 @@ class PersianG2pTinyAdapter:
                         and first_subword[int(w_id)] is None
                     ):
                         first_subword[int(w_id)] = sub_idx
-                return ids, mask, type_ids, first_subword
+                return ids, mask, type_ids, first_subword, True
 
         # Deterministic fallback when no SentencePiece/HF tokenizer.json is available.
         fallback_ids = [
@@ -1633,19 +1634,36 @@ class PersianG2pTinyAdapter:
             for word in tokens
         ]
         n = len(fallback_ids)
-        return fallback_ids, [1] * n, [0] * n, list(range(n))
+        return fallback_ids, [1] * n, [0] * n, list(range(n)), False
 
-    def _predict_ezafe_onnx_scores(self, tokens: list[str]) -> list[float] | None:
-        """Run optional ONNX Ezafe scorer returning per-word probabilities, or None on fallback."""
+    def _tokenize_ezafe_subwords(
+        self, tokens: list[str]
+    ) -> tuple[list[int], list[int], list[int], list[int | None]]:
+        """Tokenize words via real SentencePiece/HF ``word_ids()`` or deterministic fallback."""
+        ids, mask, type_ids, first_subword, _ = self._tokenize_ezafe_subwords_with_source(tokens)
+        return ids, mask, type_ids, first_subword
+
+    def _predict_ezafe_onnx_scores(self, tokens: list[str]) -> list[float | None] | None:
+        """Run optional ONNX Ezafe scorer returning per-word probabilities (or None per word)."""
         sess = self._get_ezafe_onnx_session()
         if sess is None or len(tokens) < 2:
             return None
         try:
             import math as _math
 
-            token_ids, mask, type_ids, first_subword = self._tokenize_ezafe_subwords(tokens)
             in_names = [inp.name for inp in sess.get_inputs()]
-            feed: dict[str, Any] = {}
+            token_ids, mask, type_ids, first_subword, used_real_tokenizer = (
+                self._tokenize_ezafe_subwords_with_source(tokens)
+            )
+            requires_type_ids = any(
+                "type" in name.lower() or "segment" in name.lower() for name in in_names
+            )
+            if not used_real_tokenizer and (
+                requires_type_ids or self.ezafe_tokenizer_path is not None
+            ):
+                # Never feed hashed IDs + synthetic token_type_ids to a BERT/ALBERT Ezafe model.
+                return None
+
             ids_val: Any = [token_ids]
             mask_val: Any = [mask]
             type_val: Any = [type_ids]
@@ -1653,33 +1671,36 @@ class PersianG2pTinyAdapter:
                 ids_val = _np_mod.asarray([token_ids], dtype=_np_mod.int64)
                 mask_val = _np_mod.asarray([mask], dtype=_np_mod.int64)
                 type_val = _np_mod.asarray([type_ids], dtype=_np_mod.int64)
-            if in_names:
-                for idx_in, name in enumerate(in_names):
-                    low = name.lower()
-                    if idx_in == 0 or "input_ids" in low:
-                        feed[name] = ids_val
-                    elif "mask" in low:
-                        feed[name] = mask_val
-                    elif "type" in low or "segment" in low:
-                        feed[name] = type_val
+            feed = _bind_transformer_inputs(
+                in_names,
+                ids_val=ids_val,
+                mask_val=mask_val,
+                type_val=type_val if used_real_tokenizer else None,
+            )
             outputs = sess.run(None, feed)
             if not outputs:
                 return None
             logits = outputs[0]
             seq_logits = logits[0] if len(logits) == 1 else logits
-            scores: list[float] = []
+            scores: list[float | None] = []
             for sub_idx in first_subword:
-                if sub_idx is None or sub_idx >= len(seq_logits):
-                    scores.append(0.0)
+                if sub_idx is None or sub_idx < 0 or sub_idx >= len(seq_logits):
+                    scores.append(None)
                     continue
                 row = seq_logits[sub_idx]
                 if hasattr(row, "__len__") and len(row) >= 2:
                     l0, l1 = float(row[0]), float(row[1])
+                    if not (_math.isfinite(l0) and _math.isfinite(l1)):
+                        scores.append(None)
+                        continue
                     m = max(l0, l1)
                     e0, e1 = _math.exp(l0 - m), _math.exp(l1 - m)
                     scores.append(e1 / (e0 + e1))
                 else:
                     raw_val = float(row[0] if hasattr(row, "__len__") else row)
+                    if not _math.isfinite(raw_val):
+                        scores.append(None)
+                        continue
                     scores.append(1.0 / (1.0 + _math.exp(-max(-30.0, min(30.0, raw_val)))))
             return scores
         except Exception:
@@ -1711,6 +1732,11 @@ class PersianG2pTinyAdapter:
                 continue
 
             cur_base = _ALL_DIACRITICS_RE.sub("", cur)
+            word_onnx_score = (
+                onnx_scores[idx]
+                if (onnx_scores is not None and idx < len(onnx_scores))
+                else None
+            )
             if cur.endswith((KASRA, "\u0647\u0654", f"\u0647{ZWNJ}\u06cc")):
                 candidates.append(
                     {
@@ -1720,11 +1746,11 @@ class PersianG2pTinyAdapter:
                         "explicit": True,
                         "suggested_form": cur,
                         "confidence": 1.0,
-                        "backend": "onnx_ezafe" if onnx_scores is not None else "pure_python",
+                        "backend": "onnx_ezafe" if word_onnx_score is not None else "pure_python",
                     }
                 )
-            elif onnx_scores is not None and idx < len(onnx_scores):
-                prob = onnx_scores[idx]
+            elif word_onnx_score is not None:
+                prob = word_onnx_score
                 if prob >= 0.5 and nxt not in _NON_EZAFE_FOLLOWERS:
                     if cur_base.endswith("ه") and not _is_pronounced_final_heh(cur_base):
                         suggested = f"{cur_base}\u0654"
@@ -2793,15 +2819,46 @@ def lint_persian_tts_delivery(
     }
 
 
+def _bind_transformer_inputs(
+    in_names: Sequence[str],
+    *,
+    ids_val: Any,
+    mask_val: Any,
+    type_val: Any = None,
+) -> dict[str, Any]:
+    """Bind named transformer ONNX inputs first; fall back positionally only if IDs unbound."""
+    feed: dict[str, Any] = {}
+    ids_bound = False
+    for name in in_names:
+        low = name.lower()
+        if "input_ids" in low or low in {"ids", "tokens"}:
+            feed[name] = ids_val
+            ids_bound = True
+        elif "mask" in low:
+            feed[name] = mask_val
+        elif type_val is not None and ("type" in low or "segment" in low):
+            feed[name] = type_val
+    if not ids_bound:
+        for name in in_names:
+            if name not in feed:
+                feed[name] = ids_val
+                break
+    return feed
+
+
 def build_homograph_span_prompt(words: Sequence[str], target_index: int) -> str:
     """Wrap the target Persian homograph in ``<w>...</w>`` span markers (Den4ikAI/ruaccent)."""
-    word_list = [str(w).strip() for w in words if str(w).strip()]
-    if not word_list:
+    raw_words = [str(w).strip() for w in words]
+    if not raw_words:
         raise ValueError("words must be non-empty")
-    if isinstance(target_index, bool) or not (0 <= int(target_index) < len(word_list)):
-        raise ValueError(f"target_index={target_index!r} out of bounds for {len(word_list)} words")
+    if isinstance(target_index, bool) or not (0 <= int(target_index) < len(raw_words)):
+        raise ValueError(
+            f"target_index={target_index!r} out of bounds for {len(raw_words)} words"
+        )
     idx = int(target_index)
-    marked = [f"<w>{w}</w>" if i == idx else w for i, w in enumerate(word_list)]
+    if not raw_words[idx]:
+        raise ValueError(f"words[{idx}] must be non-blank")
+    marked = [f"<w>{w}</w>" if i == idx else w for i, w in enumerate(raw_words) if w]
     return " ".join(marked)
 
 
@@ -2817,12 +2874,19 @@ def score_homograph_context_overlap(
     scores: list[float] = []
     ranked: list[tuple[float, int, int]] = []
     for cand_idx, weights in enumerate(candidate_context_counts):
-        total_w = sum(max(0.0, float(v)) for v in weights.values())
+        norm_weights: dict[str, float] = {}
+        for raw_k, raw_v in weights.items():
+            norm_k = normalize_persian(str(raw_k)).strip(_EDGE_PUNCT)
+            w_val = float(raw_v)
+            if not norm_k or not math.isfinite(w_val) or w_val <= 0.0:
+                continue
+            norm_weights[norm_k] = norm_weights.get(norm_k, 0.0) + w_val
+        total_w = sum(norm_weights.values())
         if total_w <= 0.0:
             scores.append(0.0)
             continue
-        matched_w = sum(max(0.0, float(weights[w])) for w in ctx_set if w in weights)
-        raw_hits = sum(1 for w in ctx_set if w in weights and float(weights[w]) > 0.0)
+        matched_w = sum(norm_weights[w] for w in ctx_set if w in norm_weights)
+        raw_hits = sum(1 for w in ctx_set if w in norm_weights)
         norm_score = matched_w / total_w
         scores.append(round(norm_score, 6))
         if raw_hits > 0:
@@ -2843,24 +2907,69 @@ def disambiguate_homograph_onnx(
     session: Any,
     tokenizer: Any = None,
 ) -> dict[str, Any] | None:
-    """Run opt-in ``<w>target</w>`` ONNX cross-encoder homograph classification (ruaccent)."""
+    """Run opt-in ``<w>target</w>`` ONNX cross-encoder homograph classification (ruaccent).
+
+    Requires a model-compatible tokenizer (returns ``None`` if absent; never feeds hashed IDs).
+    """
     if session is None or not callable(getattr(session, "run", None)) or not candidates:
         return None
     prompt = build_homograph_span_prompt(words, target_index)
-    if tokenizer is not None and callable(getattr(tokenizer, "encode", None)):
-        enc = tokenizer.encode(prompt)
-        input_ids = [int(x) for x in getattr(enc, "ids", [])]
-        mask = [int(x) for x in getattr(enc, "attention_mask", [1] * len(input_ids))]
-    else:
-        prompt_tokens = prompt.split()
-        input_ids = [
-            (sum((idx + 1) * ord(ch) for idx, ch in enumerate(tok)) % 30000) + 1
-            for tok in prompt_tokens
-        ]
-        mask = [1] * len(input_ids)
-
-    if not input_ids:
+    if tokenizer is None:
         return None
+
+    input_ids: list[int] | None = None
+    mask: list[int] | None = None
+    type_ids: list[int] | None = None
+
+    encode_fn = getattr(tokenizer, "encode", None)
+    if callable(encode_fn):
+        enc = encode_fn(prompt)
+        enc_ids = getattr(enc, "ids", None)
+        if enc_ids is not None:
+            input_ids = [int(x) for x in enc_ids]
+            enc_mask = getattr(enc, "attention_mask", None)
+            mask = [int(x) for x in enc_mask] if enc_mask is not None else [1] * len(input_ids)
+            enc_types = getattr(enc, "type_ids", None)
+            type_ids = (
+                [int(x) for x in enc_types] if enc_types is not None else [0] * len(input_ids)
+            )
+    if input_ids is None and callable(tokenizer):
+        batch = tokenizer(prompt)
+        raw_ids = (
+            batch["input_ids"] if isinstance(batch, dict) else getattr(batch, "input_ids", None)
+        )
+        if raw_ids is not None:
+            flat_ids = raw_ids[0] if raw_ids and isinstance(raw_ids[0], list) else raw_ids
+            input_ids = [int(x) for x in flat_ids]
+            raw_mask = (
+                batch.get("attention_mask")
+                if isinstance(batch, dict)
+                else getattr(batch, "attention_mask", None)
+            )
+            if raw_mask is not None:
+                flat_mask = (
+                    raw_mask[0] if raw_mask and isinstance(raw_mask[0], list) else raw_mask
+                )
+                mask = [int(x) for x in flat_mask]
+            else:
+                mask = [1] * len(input_ids)
+            raw_types = (
+                batch.get("token_type_ids")
+                if isinstance(batch, dict)
+                else getattr(batch, "token_type_ids", None)
+            )
+            if raw_types is not None:
+                flat_types = (
+                    raw_types[0] if raw_types and isinstance(raw_types[0], list) else raw_types
+                )
+                type_ids = [int(x) for x in flat_types]
+            else:
+                type_ids = [0] * len(input_ids)
+
+    if not input_ids or mask is None:
+        return None
+    if type_ids is None:
+        type_ids = [0] * len(input_ids)
 
     in_names = [inp.name for inp in session.get_inputs()]
     ids_val: Any = (
@@ -2869,13 +2978,15 @@ def disambiguate_homograph_onnx(
     mask_val: Any = (
         _np_mod.asarray([mask], dtype=_np_mod.int64) if _np_mod is not None else [mask]
     )
-    feed: dict[str, Any] = {}
-    for idx_in, name in enumerate(in_names):
-        low = name.lower()
-        if idx_in == 0 or "input_ids" in low:
-            feed[name] = ids_val
-        elif "mask" in low:
-            feed[name] = mask_val
+    type_val: Any = (
+        _np_mod.asarray([type_ids], dtype=_np_mod.int64) if _np_mod is not None else [type_ids]
+    )
+    feed = _bind_transformer_inputs(
+        in_names,
+        ids_val=ids_val,
+        mask_val=mask_val,
+        type_val=type_val,
+    )
     outputs = session.run(None, feed)
     if not outputs:
         return None
@@ -2885,9 +2996,9 @@ def disambiguate_homograph_onnx(
         if len(raw_logits) == 1 and hasattr(raw_logits[0], "__len__")
         else raw_logits
     )
-    n_cands = min(len(candidates), len(row))
-    if n_cands == 0:
+    if not hasattr(row, "__len__") or len(row) != len(candidates):
         return None
+    n_cands = len(candidates)
     vals = [float(row[i]) for i in range(n_cands)]
     if not all(math.isfinite(v) for v in vals):
         return None

@@ -1376,7 +1376,9 @@ def plan_vad_quiet_chunks(
         return []
     spans.sort()
 
-    max_chunk_ms = max(1000, round(max_chunk_s * 1000.0))
+    max_chunk_ms = round(max_chunk_s * 1000.0)
+    if max_chunk_ms < 1:
+        raise ValueError("max_chunk_s must be at least 0.001 seconds (1 ms)")
     chunks: list[list[int]] = []
     for s, e in spans:
         if (

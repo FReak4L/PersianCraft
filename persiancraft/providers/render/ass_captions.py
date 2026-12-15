@@ -929,8 +929,8 @@ def detect_hardsub_boxes_onnx(
         engine_cls = getattr(mod, "RapidOCR", None)
         if not callable(engine_cls):
             return []
-        engine = engine_cls(use_angle_cls=False, use_text_det=True, use_text_rec=False)
-        raw_result = engine(frame_image)
+        engine = engine_cls()
+        raw_result = engine(frame_image, use_det=True, use_cls=False, use_rec=False)
 
     if isinstance(raw_result, tuple) and raw_result:
         raw_result = raw_result[0]
@@ -1001,7 +1001,11 @@ def compute_hardsub_safe_margin_v(
     lower_band_ratio: float = 0.45,
     max_margin_v: int | None = None,
 ) -> dict[str, Any]:
-    """Shift RTL ASS ``MarginV`` above burned-in lower-frame hardsubs (RapidOCR DBNet)."""
+    """Shift RTL ASS ``MarginV`` above burned-in lower-frame hardsubs (RapidOCR DBNet).
+
+    Aligned with ``_graph_geometry``'s renderer ceiling (``frame_height // 2``); reports
+    ``clearance_satisfied`` and ``clamped`` explicitly when the ceiling prevents clearing a box.
+    """
     if isinstance(frame_height, bool) or frame_height <= 0:
         raise ValueError("frame_height must be a positive integer")
     if isinstance(default_margin_v, bool) or default_margin_v < 0:
@@ -1010,12 +1014,15 @@ def compute_hardsub_safe_margin_v(
         raise ValueError("clearance_px must be non-negative")
     if not math.isfinite(lower_band_ratio) or not (0.0 < lower_band_ratio <= 1.0):
         raise ValueError("lower_band_ratio must be in (0.0, 1.0]")
+    if max_margin_v is not None and (isinstance(max_margin_v, bool) or int(max_margin_v) < 0):
+        raise ValueError("max_margin_v must be non-negative")
 
     lower_cutoff_y = frame_height * (1.0 - lower_band_ratio)
+    renderer_cap = frame_height // 2
     eff_max = (
-        max(default_margin_v, int(max_margin_v))
+        min(renderer_cap, int(max_margin_v))
         if max_margin_v is not None
-        else round(frame_height * 0.55)
+        else renderer_cap
     )
 
     colliding_top_y: float | None = None
@@ -1033,18 +1040,29 @@ def compute_hardsub_safe_margin_v(
                 colliding_top_y = y0
 
     if colliding_top_y is None:
+        clamped_default = default_margin_v > eff_max
+        eff_default = min(eff_max, default_margin_v)
         return {
             "shifted": False,
-            "margin_v": default_margin_v,
+            "margin_v": eff_default,
             "hardsub_box_count": 0,
             "hardsub_top_y": None,
+            "clearance_satisfied": True,
+            "clamped": clamped_default,
+            "required_margin_v": default_margin_v,
+            "max_margin_v": eff_max,
         }
 
     needed_margin = round(frame_height - colliding_top_y) + clearance_px
-    eff_margin = max(default_margin_v, min(eff_max, needed_margin))
+    clamped = needed_margin > eff_max
+    eff_margin = min(eff_max, max(default_margin_v, needed_margin))
     return {
         "shifted": eff_margin > default_margin_v,
         "margin_v": eff_margin,
         "hardsub_box_count": matched_count,
         "hardsub_top_y": round(colliding_top_y, 2),
+        "clearance_satisfied": eff_margin >= needed_margin,
+        "clamped": clamped,
+        "required_margin_v": needed_margin,
+        "max_margin_v": eff_max,
     }

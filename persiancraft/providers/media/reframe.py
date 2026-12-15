@@ -202,20 +202,38 @@ def plan_smooth_reframe_keyframes(
 
 
 def build_piecewise_ffmpeg_x_expr(keyframes: Sequence[tuple[float, float]]) -> str:
-    """Stage 5a: compile simplified ``(t_sec, x_px)`` keyframes into an FFmpeg expression."""
+    """Stage 5a: compile simplified ``(t_sec, x_px)`` keyframes into a balanced FFmpeg expr.
+
+    Uses a balanced binary search tree (``O(log2 N)`` depth) so large keyframe counts stay well
+    below FFmpeg ``eval.c``'s 100-level parser recursion budget while preserving exact piecewise
+    linear interpolation and endpoint clamping.
+    """
     kfs = _normalize_trajectory(keyframes)
     if not kfs:
         return "0.0"
     if len(kfs) == 1:
         return f"{kfs[0][1]:.1f}"
-    expr = f"{kfs[-1][1]:.1f}"
-    for idx in range(len(kfs) - 2, -1, -1):
+
+    thresholds: list[float] = []
+    leaves: list[str] = []
+    for idx in range(len(kfs) - 1):
         t0, x0 = kfs[idx]
         t1, x1 = kfs[idx + 1]
         dt = max(1e-3, t1 - t0)
         slope = (x1 - x0) / dt
-        seg = f"({x0:.1f}+{slope:.3f}*(t-{t0:.3f}))"
-        expr = f"if(lt(t,{t1:.3f}),{seg},{expr})"
+        thresholds.append(t1)
+        leaves.append(f"({x0:.1f}+{slope:.3f}*(t-{t0:.3f}))")
+    leaves.append(f"{kfs[-1][1]:.1f}")
+
+    def _build_balanced(lo: int, hi: int) -> str:
+        if lo == hi:
+            return leaves[lo]
+        mid = (lo + hi) // 2
+        left_expr = _build_balanced(lo, mid)
+        right_expr = _build_balanced(mid + 1, hi)
+        return f"if(lt(t,{thresholds[mid]:.3f}),{left_expr},{right_expr})"
+
+    expr = _build_balanced(0, len(leaves) - 1)
     if kfs[0][0] > 0.0:
         expr = f"if(lt(t,{kfs[0][0]:.3f}),{kfs[0][1]:.1f},{expr})"
     return expr
@@ -394,6 +412,113 @@ class YuNetFaceDetector:
         gc.collect()
         _trim_process_memory()
 
+    @staticmethod
+    def _unwrap_head_rows(tensor: Any) -> list[Any]:
+        data = tensor.tolist() if hasattr(tensor, "tolist") else tensor
+        if not isinstance(data, list):
+            return []
+        if data and isinstance(data[0], list) and len(data) == 1:
+            inner = data[0]
+            if isinstance(inner, list):
+                return inner
+        return data
+
+    def _decode_native_yunet_heads(
+        self, outputs: Sequence[Any], output_names: Sequence[str]
+    ) -> list[list[float]]:
+        """Decode opencv_zoo YuNet's 12 raw heads ``(cls, obj, bbox, kps) x (8, 16, 32)``."""
+        strides = (8, 16, 32)
+        by_name: dict[str, Any] = {}
+        if len(output_names) == 12:
+            for name, arr in zip(output_names, outputs, strict=True):
+                by_name[name.strip().lower()] = arr
+
+        head_sets: list[tuple[int, Any, Any, Any, Any]] = []
+        named_complete = all(
+            f"{prefix}_{stride}" in by_name
+            for prefix in ("cls", "obj", "bbox", "kps")
+            for stride in strides
+        )
+        if named_complete:
+            for stride in strides:
+                head_sets.append(
+                    (
+                        stride,
+                        by_name[f"cls_{stride}"],
+                        by_name[f"obj_{stride}"],
+                        by_name[f"bbox_{stride}"],
+                        by_name[f"kps_{stride}"],
+                    )
+                )
+        else:
+            for s_idx, stride in enumerate(strides):
+                head_sets.append(
+                    (
+                        stride,
+                        outputs[s_idx],
+                        outputs[3 + s_idx],
+                        outputs[6 + s_idx],
+                        outputs[9 + s_idx],
+                    )
+                )
+
+        pad_w = ((self.input_size[0] - 1) // 32 + 1) * 32
+        pad_h = ((self.input_size[1] - 1) // 32 + 1) * 32
+        decoded: list[list[float]] = []
+
+        for stride, cls_t, obj_t, bbox_t, kps_t in head_sets:
+            cols = pad_w // stride
+            rows = pad_h // stride
+            cls_rows = self._unwrap_head_rows(cls_t)
+            obj_rows = self._unwrap_head_rows(obj_t)
+            bbox_rows = self._unwrap_head_rows(bbox_t)
+            kps_rows = self._unwrap_head_rows(kps_t)
+            n_cells = min(rows * cols, len(cls_rows), len(obj_rows), len(bbox_rows))
+            for idx in range(n_cells):
+                raw_cls = cls_rows[idx]
+                raw_obj = obj_rows[idx]
+                c_val = float(raw_cls[0] if isinstance(raw_cls, (list, tuple)) else raw_cls)
+                o_val = float(raw_obj[0] if isinstance(raw_obj, (list, tuple)) else raw_obj)
+                if not (math.isfinite(c_val) and math.isfinite(o_val)):
+                    continue
+                c_clamped = max(0.0, min(1.0, c_val))
+                o_clamped = max(0.0, min(1.0, o_val))
+                score = math.sqrt(c_clamped * o_clamped)
+                if score < self.score_threshold:
+                    continue
+
+                b_row = bbox_rows[idx]
+                if not isinstance(b_row, (list, tuple)) or len(b_row) < 4:
+                    continue
+                dx, dy, dw, dh = (
+                    float(b_row[0]),
+                    float(b_row[1]),
+                    float(b_row[2]),
+                    float(b_row[3]),
+                )
+                if not all(math.isfinite(v) for v in (dx, dy, dw, dh)):
+                    continue
+                grid_r, grid_c = divmod(idx, cols)
+                cx = (float(grid_c) + dx) * float(stride)
+                cy = (float(grid_r) + dy) * float(stride)
+                bw = math.exp(max(-20.0, min(20.0, dw))) * float(stride)
+                bh = math.exp(max(-20.0, min(20.0, dh))) * float(stride)
+                rx = cx - 0.5 * bw
+                ry = cy - 0.5 * bh
+
+                row_out: list[float] = [rx, ry, bw, bh]
+                if idx < len(kps_rows):
+                    k_row = kps_rows[idx]
+                    if isinstance(k_row, (list, tuple)) and len(k_row) >= 10:
+                        for lm_k in range(5):
+                            lx = (float(grid_c) + float(k_row[2 * lm_k])) * float(stride)
+                            ly = (float(grid_r) + float(k_row[2 * lm_k + 1])) * float(stride)
+                            row_out.extend((lx, ly))
+                row_out.append(score)
+                decoded.append(row_out)
+
+        return decoded
+
     def detect_faces(
         self,
         image_tensor: Any,
@@ -403,8 +528,9 @@ class YuNetFaceDetector:
     ) -> list[dict[str, Any]]:
         """Run YuNet ONNX inference and return NMS-filtered face + 5-landmark dicts.
 
-        Accepts either pre-decoded ``[x, y, w, h, lm10..., score]`` rows returned by an ONNX
-        session or 3-stride ``(cls, obj, bbox, kps)`` heads, scaled to ``frame_width x height``.
+        Accepts either native 12-head ``face_detection_yunet_2023mar.onnx`` outputs
+        (``cls/obj/bbox/kps`` at strides 8, 16, 32) or pre-decoded
+        ``[x, y, w, h, lm10..., score]`` rows, scaled to ``frame_width x frame_height``.
         """
         if self._session is None or not callable(getattr(self._session, "run", None)):
             return []
@@ -424,17 +550,28 @@ class YuNetFaceDetector:
                 if meta and getattr(meta[0], "name", None):
                     input_name = str(meta[0].name)
 
+        output_names: list[str] = []
+        get_outputs = getattr(self._session, "get_outputs", None)
+        if callable(get_outputs):
+            with contextlib.suppress(Exception):
+                output_names = [
+                    str(getattr(m, "name", "")) for m in list(get_outputs()) if m is not None
+                ]
+
         outputs = self._session.run(None, {input_name: image_tensor})
         if not outputs:
             return []
 
-        raw_rows = outputs[0]
-        if hasattr(raw_rows, "tolist"):
-            raw_rows = raw_rows.tolist()
-        if raw_rows and isinstance(raw_rows[0], list) and raw_rows[0] and isinstance(
-            raw_rows[0][0], list
-        ):
-            raw_rows = raw_rows[0]
+        if len(outputs) == 12:
+            raw_rows: Any = self._decode_native_yunet_heads(outputs, output_names)
+        else:
+            raw_rows = outputs[0]
+            if hasattr(raw_rows, "tolist"):
+                raw_rows = raw_rows.tolist()
+            if raw_rows and isinstance(raw_rows[0], list) and raw_rows[0] and isinstance(
+                raw_rows[0][0], list
+            ):
+                raw_rows = raw_rows[0]
 
         sx = float(frame_width) / float(max(1, self.input_size[0]))
         sy = float(frame_height) / float(max(1, self.input_size[1]))
@@ -563,24 +700,42 @@ def compute_punch_in_keyframes(
     return keyframes
 
 
+def _to_finite_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def _coerce_rect_xyxy(box: Mapping[str, Any]) -> tuple[float, float, float, float] | None:
     if all(k in box for k in ("x0", "y0", "x1", "y1")):
-        x0, y0, x1, y1 = (
-            float(box["x0"]),
-            float(box["y0"]),
-            float(box["x1"]),
-            float(box["y1"]),
-        )
+        x0 = _to_finite_float(box["x0"])
+        y0 = _to_finite_float(box["y0"])
+        x1 = _to_finite_float(box["x1"])
+        y1 = _to_finite_float(box["y1"])
+        if x0 is None or y0 is None or x1 is None or y1 is None:
+            return None
     elif all(k in box for k in ("x", "y", "width", "height")):
-        x0 = float(box["x"])
-        y0 = float(box["y"])
-        x1 = x0 + float(box["width"])
-        y1 = y0 + float(box["height"])
+        x0 = _to_finite_float(box["x"])
+        y0 = _to_finite_float(box["y"])
+        w = _to_finite_float(box["width"])
+        h = _to_finite_float(box["height"])
+        if x0 is None or y0 is None or w is None or h is None:
+            return None
+        x1 = x0 + w
+        y1 = y0 + h
     elif all(k in box for k in ("x", "y", "w", "h")):
-        x0 = float(box["x"])
-        y0 = float(box["y"])
-        x1 = x0 + float(box["w"])
-        y1 = y0 + float(box["h"])
+        x0 = _to_finite_float(box["x"])
+        y0 = _to_finite_float(box["y"])
+        w = _to_finite_float(box["w"])
+        h = _to_finite_float(box["h"])
+        if x0 is None or y0 is None or w is None or h is None:
+            return None
+        x1 = x0 + w
+        y1 = y0 + h
     else:
         return None
     if not all(math.isfinite(v) for v in (x0, y0, x1, y1)) or x1 <= x0 or y1 <= y0:
@@ -603,6 +758,7 @@ def check_face_caption_collision(
 
     collisions: list[dict[str, Any]] = []
     max_colliding_chin_y = 0.0
+    colliding_cap_heights: list[float] = []
     for f_idx, f_box in enumerate(face_bboxes):
         f_rect = _coerce_rect_xyxy(f_box)
         if f_rect is None:
@@ -618,6 +774,7 @@ def check_face_caption_collision(
             iy = min(expanded_fy1, cy1) - max(fy0, cy0)
             if ix > 0.0 and iy > 0.0:
                 max_colliding_chin_y = max(max_colliding_chin_y, fy1)
+                colliding_cap_heights.append(cy1 - cy0)
                 collisions.append(
                     {
                         "face_id": str(f_box.get("id") or f"face_{f_idx}"),
@@ -630,18 +787,13 @@ def check_face_caption_collision(
 
     recommended_margin_v: int | None = None
     if collisions:
-        # Place caption cleanly below lowest colliding chin (+ clearance), bounded inside frame.
-        cap_heights = [
-            rect[3] - rect[1]
-            for c_box in caption_bboxes
-            if (rect := _coerce_rect_xyxy(c_box)) is not None
-        ]
-        max_cap_h = max(cap_heights) if cap_heights else 140.0
-        target_bottom_y = min(
-            float(frame_height - 40),
-            max_colliding_chin_y + float(min_chin_clearance_px) + max_cap_h,
-        )
-        recommended_margin_v = max(40, round(frame_height - target_bottom_y))
+        # Place bottom-aligned caption cleanly below lowest colliding chin (+ clearance).
+        # Return None instead of a still-overlapping margin if bottom space is insufficient.
+        max_cap_h = max(colliding_cap_heights) if colliding_cap_heights else 140.0
+        needed_bottom_y = max_colliding_chin_y + float(min_chin_clearance_px) + max_cap_h
+        max_allowed_bottom_y = float(frame_height - 40)
+        if needed_bottom_y <= max_allowed_bottom_y:
+            recommended_margin_v = max(40, round(frame_height - needed_bottom_y))
 
     return {
         "ok": len(collisions) == 0,
