@@ -100,6 +100,7 @@ function createStickman2DRig(spec) {
   const cfg = safePlainObject(spec);
   let lastEval = null;
   let lastMetrics = null;
+  let lastHeadR = 84;
   let lastAnchors = buildStandardAnchorMap({ x: 540, y: 760, headR: 84, footY: 1280 });
   let lastRenderCtx = null;
 
@@ -122,8 +123,9 @@ function createStickman2DRig(spec) {
       const baseFloorY = finiteClamp(evalCtx?.floorY ?? h * 0.67, 64, h, h * 0.67);
       const effFloorY = lastEval.hasExplicitY ? h * lastEval.yNorm : baseFloorY;
       const headR = Math.min(w, h) * 0.088 * finiteClamp(lastEval.actorScale, 0.45, 2.0, 1.0);
+      lastHeadR = headR;
       const ax = w * lastEval.xNorm;
-      const headY = effFloorY - headR * 3.45;
+      const headY = effFloorY - headR * 3.74;
       lastAnchors = buildStandardAnchorMap({ x: ax, y: headY, headR, footY: effFloorY });
       lastRenderCtx = evalCtx;
       return lastEval;
@@ -132,7 +134,7 @@ function createStickman2DRig(spec) {
     computeBounds() {
       const hc = lastAnchors.head_center;
       const fc = lastAnchors.feet_center;
-      const r = Math.max(16, (fc.y - hc.y) / 3.45);
+      const r = Math.max(16, Number(lastMetrics?.headRadius || lastHeadR || 40));
       return {
         x: Number((hc.x - r * 1.4).toFixed(2)),
         y: Number((hc.y - r * 1.15).toFixed(2)),
@@ -151,7 +153,8 @@ function createStickman2DRig(spec) {
       const grad = ctx.createRadialGradient(c.x, c.y, r * 0.1, c.x, c.y, r * 1.35);
       grad.addColorStop(0, safeAura);
       grad.addColorStop(1, "rgba(0,0,0,0)");
-      ctx.globalAlpha = 0.28;
+      const baseAlpha = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
+      ctx.globalAlpha = baseAlpha * 0.28;
       ctx.fillStyle = grad;
       ctx.beginPath();
       ctx.arc(c.x, c.y, r * 1.35, 0, Math.PI * 2);
@@ -220,15 +223,17 @@ function createProceduralEntityRig(entityType, spec) {
       const w = finiteClamp(evalCtx?.width ?? 1080, 64, 7680, 1080);
       const h = finiteClamp(evalCtx?.height ?? 1920, 64, 7680, 1920);
       const xNorm = finiteClamp(cfg.x ?? 0.5, 0.05, 0.95, 0.5);
-      const yNorm = finiteClamp(cfg.y ?? 0.67, 0.2, 0.95, 0.67);
+      const hasExplicitY =
+        cfg.y !== undefined && cfg.y !== null && Number.isFinite(Number(cfg.y));
+      const yNorm = finiteClamp(hasExplicitY ? cfg.y : 0.67, 0.2, 0.95, 0.67);
       const sc = finiteClamp(cfg.scale ?? 1.0, 0.4, 2.2, 1.0);
       const headR = Math.min(w, h) * 0.082 * sc;
-      const footY = cfg.y !== undefined ? h * yNorm : finiteClamp(evalCtx?.floorY ?? h * 0.67, 64, h, h * 0.67);
+      const footY = hasExplicitY ? h * yNorm : finiteClamp(evalCtx?.floorY ?? h * 0.67, 64, h, h * 0.67);
       const bobPx = Math.sin(Number(timeMs || 0) * 0.004) * headR * 0.06;
       const headY = footY - headR * 2.6 + bobPx;
       state = { x: w * xNorm, y: headY, headR, footY, scale: sc, bobPx };
       anchors = buildStandardAnchorMap(state);
-      return { entityType, ...state, xNorm, yNorm, hasExplicitY: cfg.y !== undefined };
+      return { entityType, ...state, xNorm, yNorm, hasExplicitY };
     },
 
     computeBounds() {
@@ -247,7 +252,8 @@ function createProceduralEntityRig(entityType, spec) {
       if (!col) return false;
       ctx.save();
       ctx.strokeStyle = col;
-      ctx.globalAlpha = 0.45;
+      const baseAlpha = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
+      ctx.globalAlpha = baseAlpha * 0.45;
       ctx.lineWidth = Math.max(3, state.headR * 0.1);
       ctx.beginPath();
       ctx.arc(state.x, state.y + state.headR * 0.6, state.headR * 1.45, 0, Math.PI * 2);

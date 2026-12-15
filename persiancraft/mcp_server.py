@@ -364,8 +364,12 @@ class PersianCraftMcpToolset:
             and container.settings.split_render_worker
             and (enable_file_queue or preview_queue_dir is not None)
         ):
+            max_q_depth = int(
+                container.governor.profile_limits.get("max_preview_queue_depth", 12)
+            )
             resolved_dispatcher = FileQueuePreviewDispatcher(
-                preview_queue_dir or (container.settings.resolved_data_dir() / "preview_queue")
+                preview_queue_dir or (container.settings.resolved_data_dir() / "preview_queue"),
+                max_queue_depth=max_q_depth,
             )
         self.runner = runner or ModularPipelineRunner(
             container, preview_dispatcher=resolved_dispatcher
@@ -1116,6 +1120,7 @@ class PersianCraftMcpToolset:
         include_clean_plate: bool = False,
         include_hook_ab: bool = False,
         stitch_prosody: bool = False,
+        render_tier: Literal["draft_360p12", "preview_540p24", "studio_1080p30"] | None = None,
     ) -> dict[str, Any]:
         """Approve the hero contact sheet (optional) and run the full pipeline.
 
@@ -1137,6 +1142,8 @@ class PersianCraftMcpToolset:
             include_clean_plate / include_hook_ab: Extra deliverables.
             stitch_prosody: Opt in to sequential ElevenLabs prosody stitching across
                 body blocks (default false).
+            render_tier: Optional 3-tier progressive render quality
+                ("draft_360p12", "preview_540p24", or "studio_1080p30").
 
         Returns:
             {ok, final_stage, qa_passed, credits_spent, rendered_mp4_path, video_ready,
@@ -1170,6 +1177,7 @@ class PersianCraftMcpToolset:
                     include_hook_ab=include_hook_ab,
                     stitch_prosody=stitch_prosody,
                     hero_approved=False,
+                    render_tier=render_tier,
                 ),
                 synthesizer=self._synthesizer,
             )
@@ -1226,6 +1234,7 @@ class PersianCraftMcpToolset:
         expected_max_credits: CreditBudget = 0,
         promo_mult: PromoMult = 1.0,
         stitch_prosody: bool = False,
+        render_tier: Literal["draft_360p12", "preview_540p24", "studio_1080p30"] | None = None,
     ) -> dict[str, Any]:
         """Render one project in several aspect ratios, reusing cached audio (0 extra credits).
 
@@ -1245,6 +1254,8 @@ class PersianCraftMcpToolset:
                 body blocks (default false). Pass the same stitch_prosody value used
                 with estimate_credits and approve_and_render so cached audio is reused
                 at 0 credits.
+            render_tier: Optional 3-tier progressive render quality
+                ("draft_360p12", "preview_540p24", or "studio_1080p30").
 
         Returns:
             {ok, runs[{aspect_ratio, final_stage, qa_passed, rendered_mp4_path,
@@ -1321,6 +1332,7 @@ class PersianCraftMcpToolset:
                         promo_mult=promo_mult,
                         stitch_prosody=stitch_prosody,
                         hero_approved=False,
+                        render_tier=render_tier,
                     ),
                     synthesizer=self._synthesizer,
                 )

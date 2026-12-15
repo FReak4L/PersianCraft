@@ -16,7 +16,7 @@
       style="position: absolute; width: 0; height: 0; overflow: hidden"
     >
       <defs>
-        <filter id="fa-outline" x="-15%" y="-15%" width="130%" height="130%" color-interpolation-filters="sRGB">
+        <filter id="fa-outline" x="-30%" y="-20%" width="160%" height="140%" color-interpolation-filters="sRGB">
           <feMorphology operator="dilate" radius="4" in="SourceAlpha" result="DILATED" />
           <feFlood id="sc-outline-flood" flood-color="var(--sc-stroke-color, #0F172A)" flood-opacity="1" result="STROKE_COLOR" />
           <feComposite in="STROKE_COLOR" in2="DILATED" operator="in" result="OUTLINE" />
@@ -65,6 +65,8 @@
         invalidatePlateImageCache,
         preloadBundlePlates,
       } from "../engine/scene_environments.mjs";
+      import { invalidateTextureCache } from "../engine/textures.mjs";
+      import { invalidatePhotoHarmonyCache } from "../engine/photo_harmony.mjs";
       import {
         invalidateOverlayRenderCache,
         renderCompositionLayers,
@@ -435,7 +437,16 @@
           fps,
           seed: stageState.seed,
         });
-        applyCameraAtmosphere(inCamera);
+        const TRANSPARENT_SAFE_SCENES = new Set(["kinetic_typo"]);
+        const isTransparentHud = Boolean(
+          window.__SC_TRANSPARENT_HUD__ === true ||
+            new URLSearchParams(window.location.search).get("transparent") === "1",
+        );
+        if (isTransparentHud) {
+          applyCameraAtmosphere({ vignette: 0, spotlight: 0 });
+        } else {
+          applyCameraAtmosphere(inCamera);
+        }
 
         clearElement(outDom);
         clearElement(sceneRoot);
@@ -456,12 +467,6 @@
           !Array.isArray(stageState.bundle.assets)
             ? stageState.bundle.assets
             : {};
-
-        const TRANSPARENT_SAFE_SCENES = new Set(["kinetic_typo"]);
-        const isTransparentHud = Boolean(
-          window.__SC_TRANSPARENT_HUD__ === true ||
-            new URLSearchParams(window.location.search).get("transparent") === "1",
-        );
         const baseState = {
           width,
           height,
@@ -487,11 +492,25 @@
         };
 
         if (resolved.inTransition && resolved.previousBeat) {
+          const inProps =
+            resolved.beat && resolved.beat.props && typeof resolved.beat.props === "object"
+              ? resolved.beat.props
+              : {};
           const tr = computeTransitionAlpha(
             resolved.localTimeMs,
             resolved.transitionIn,
             resolved.transitionMs,
-            { fps },
+            {
+              fps,
+              irisX: inProps.iris_x ?? inProps.irisX,
+              irisY: inProps.iris_y ?? inProps.irisY,
+              anchorFromX: inProps.anchor_from_x ?? inProps.anchorFromX,
+              anchorFromY: inProps.anchor_from_y ?? inProps.anchorFromY,
+              anchorFromR: inProps.anchor_from_r ?? inProps.anchorFromR,
+              anchorToX: inProps.anchor_to_x ?? inProps.anchorToX,
+              anchorToY: inProps.anchor_to_y ?? inProps.anchorToY,
+              anchorToR: inProps.anchor_to_r ?? inProps.anchorToR,
+            },
           );
           const outCamera = evaluateStageCamera({
             beat: resolved.previousBeat,
@@ -503,15 +522,17 @@
             seed: stageState.seed,
           });
           // Smoothly blend camera atmosphere (vignette/spotlight) across transition instead of snapping
-          const tp = Number(tr.progress ?? 1);
-          const lerpCam = (a, b) => Number(a ?? 0) + (Number(b ?? 0) - Number(a ?? 0)) * tp;
-          applyCameraAtmosphere({
-            vignette: lerpCam(outCamera.vignette, inCamera.vignette),
-            spotlight: lerpCam(outCamera.spotlight, inCamera.spotlight),
-            spotlightX: lerpCam(outCamera.spotlightX ?? 0.5, inCamera.spotlightX ?? 0.5),
-            spotlightY: lerpCam(outCamera.spotlightY ?? 0.45, inCamera.spotlightY ?? 0.45),
-            spotlightRadius: lerpCam(outCamera.spotlightRadius ?? 0.36, inCamera.spotlightRadius ?? 0.36),
-          });
+          if (!isTransparentHud) {
+            const tp = Number(tr.progress ?? 1);
+            const lerpCam = (a, b) => Number(a ?? 0) + (Number(b ?? 0) - Number(a ?? 0)) * tp;
+            applyCameraAtmosphere({
+              vignette: lerpCam(outCamera.vignette, inCamera.vignette),
+              spotlight: lerpCam(outCamera.spotlight, inCamera.spotlight),
+              spotlightX: lerpCam(outCamera.spotlightX ?? 0.5, inCamera.spotlightX ?? 0.5),
+              spotlightY: lerpCam(outCamera.spotlightY ?? 0.45, inCamera.spotlightY ?? 0.45),
+              spotlightRadius: lerpCam(outCamera.spotlightRadius ?? 0.36, inCamera.spotlightRadius ?? 0.36),
+            });
+          }
 
           outSlot.hidden = false;
           outSlot.style.display = "";
@@ -599,6 +620,8 @@
         stageState.bundle = safeBundle;
         invalidateOverlayRenderCache(overlayRoot);
         invalidatePlateImageCache();
+        invalidateTextureCache();
+        invalidatePhotoHarmonyCache();
 
         const rawWidth = Number(
           safeBundle.composition_graph?.width ??
@@ -729,6 +752,22 @@
               rootStyle.getPropertyValue("--sc-font-headline"),
               rootStyle.getPropertyValue("--sc-font-mono"),
             ];
+            for (const beat of stageState.beats || []) {
+              const bp =
+                beat && beat.props && typeof beat.props === "object"
+                  ? beat.props
+                  : beat && beat.scene_props && typeof beat.scene_props === "object"
+                    ? beat.scene_props
+                    : null;
+              if (!bp) continue;
+              for (const fk of ["font_family", "font_headline", "font_caption"]) {
+                if (typeof bp[fk] === "string") activeStacks.push(bp[fk]);
+              }
+            }
+            for (const layer of stageState.graph?.layers || []) {
+              const lp = layer && layer.props && typeof layer.props === "object" ? layer.props : null;
+              if (lp && typeof lp.font_family === "string") activeStacks.push(lp.font_family);
+            }
             const probeLoads = [];
             const seenFamilies = new Set();
             for (const stack of activeStacks) {
@@ -817,6 +856,10 @@
                 "",
             )
           : "";
+        const rootStyleForOverlay =
+          typeof window.getComputedStyle === "function"
+            ? window.getComputedStyle(document.documentElement)
+            : null;
         const overlayResult = renderCompositionLayers(
           overlayRoot,
           stageState.graph,
@@ -826,6 +869,9 @@
             suppressSystemCaptions,
             suppressCaptionText,
             captionStyle: stageState.theme?.captions?.style || null,
+            fontCaption: rootStyleForOverlay
+              ? rootStyleForOverlay.getPropertyValue("--sc-font-caption")
+              : "",
           },
         );
         return {

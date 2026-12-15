@@ -1468,6 +1468,7 @@ class PipelineRunOptions(BaseModel):
     hybrid_hook_body: bool = True
     require_hero_approval: bool = False
     hero_approved: bool = False
+    render_tier: Literal["draft_360p12", "preview_540p24", "studio_1080p30"] | None = None
 
 
 class PipelineRunResult(BaseModel):
@@ -2019,7 +2020,7 @@ def _select_hybrid_assembly_pattern(
     for run in runs[1:]:
         tr_in = str(run.get("transition_in") or "cut").strip().lower()
         tr_ms = int(run.get("transition_ms", 0) or 0)
-        if tr_in not in {"cut", "none"} and tr_ms > 0:
+        if _map_beat_transition_to_xfade(tr_in) != "none" and tr_ms > 0:
             return "xfade"
     for run in runs:
         if str(run.get("kind") or "") != "video_plate":
@@ -2029,7 +2030,7 @@ def _select_hybrid_assembly_pattern(
                 continue
             b_tr_in = str(beat.get("transition_in") or "cut").strip().lower()
             b_tr_ms = int(beat.get("transition_ms", 0) or 0)
-            if b_tr_in not in {"cut", "none"} and b_tr_ms > 0:
+            if _map_beat_transition_to_xfade(b_tr_in) != "none" and b_tr_ms > 0:
                 return "xfade"
     if render_profile is not None and render_profile.caption_mode == "ass_rtl":
         kinds = {str(r.get("kind") or "") for r in runs}
@@ -7364,6 +7365,7 @@ class ModularPipelineRunner:
         assets_root: Path,
         profile: str,
         audio_stream_copy: bool,
+        render_tier: str | None = None,
     ) -> dict[str, Any]:
         """Assemble mixed video_plate + 2D CDP Shorts via Pattern A or Pattern B."""
         from persiancraft.providers.render import cdp_ffmpeg as cdp_mod
@@ -7389,6 +7391,13 @@ class ModularPipelineRunner:
         width = int(canvas.get("width") or 1080)
         height = int(canvas.get("height") or 1920)
         fps = int(canvas.get("fps") or 30)
+        validated_tier = cdp_mod.validate_render_tier(render_tier)
+        if validated_tier is not None:
+            tier_cfg = cdp_mod.RENDER_TIERS[validated_tier]
+            sf = float(tier_cfg["scale_factor"])
+            width = max(2, int(round(width * sf)) & ~1)
+            height = max(2, int(round(height * sf)) & ~1)
+            fps = int(tier_cfg["fps"])
         render_dir.mkdir(parents=True, exist_ok=True)
         resolved_assets = Path(assets_root).resolve()
         hybrid_allowed_roots: list[Path] = [
@@ -7433,6 +7442,7 @@ class ModularPipelineRunner:
                     profile=profile,
                     audio_stream_copy=False,
                     no_audio=True,
+                    **({"render_tier": render_tier} if render_tier is not None else {}),
                 )
                 if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
                     raise RuntimeError(
@@ -7464,6 +7474,7 @@ class ModularPipelineRunner:
                     profile=profile,
                     audio_stream_copy=False,
                     no_audio=True,
+                    **({"render_tier": render_tier} if render_tier is not None else {}),
                 )
                 if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
                     raise RuntimeError(
@@ -7524,6 +7535,7 @@ class ModularPipelineRunner:
                     profile=profile,
                     audio_stream_copy=False,
                     no_audio=True,
+                    **({"render_tier": render_tier} if render_tier is not None else {}),
                 )
                 if not seg_mp4.is_file() or seg_mp4.stat().st_size <= 0:
                     raise RuntimeError(
@@ -8723,8 +8735,12 @@ class ModularPipelineRunner:
                                 assets_root=self.container.settings.resolved_assets_dir(),
                                 profile=self.container.settings.runtime_profile,
                                 audio_stream_copy=audio_copy_verified,
+                                render_tier=ctx.opts.render_tier,
                             )
                         else:
+                            render_extra_kwargs: dict[str, Any] = {}
+                            if ctx.opts.render_tier is not None:
+                                render_extra_kwargs["render_tier"] = ctx.opts.render_tier
                             live_render_result = await _run_in_thread_held_until_settled(
                                 _call_with_supported_kwargs,
                                 exec_render_fn,
@@ -8735,6 +8751,7 @@ class ModularPipelineRunner:
                                 assets_root=self.container.settings.resolved_assets_dir(),
                                 profile=self.container.settings.runtime_profile,
                                 audio_stream_copy=audio_copy_verified,
+                                **render_extra_kwargs,
                             )
                     except Exception as exc:
                         render_err = exc

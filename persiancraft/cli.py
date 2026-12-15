@@ -126,6 +126,15 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     rnd.add_argument("--job-id", default=None, help="Optional explicit job ID")
+    rnd.add_argument(
+        "--render-tier",
+        choices=("draft_360p12", "preview_540p24", "studio_1080p30"),
+        default=None,
+        help=(
+            "Optional 3-tier progressive render quality "
+            "(draft_360p12, preview_540p24, studio_1080p30)"
+        ),
+    )
 
     pw = sub.add_parser(
         "preview-worker",
@@ -465,6 +474,7 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
                     expected_max_credits=args.expected_max_credits,
                     job_id=args.job_id,
                     stitch_prosody=bool(getattr(args, "stitch_prosody", False)),
+                    render_tier=getattr(args, "render_tier", None),
                 ),
             )
             render_manifest = result.render_bundle.get("render_manifest", {})
@@ -533,6 +543,7 @@ def _cmd_render(container: StudioContainer, args: argparse.Namespace) -> int:
 
 def _cmd_preview_worker(container: StudioContainer, args: argparse.Namespace) -> int:
     import asyncio
+    import math
 
     from persiancraft.core.security import redact_secrets
     from persiancraft.pipeline.preview_queue import PreviewQueueWorker, purge_stale_files
@@ -542,8 +553,8 @@ def _cmd_preview_worker(container: StudioContainer, args: argparse.Namespace) ->
     if args.max_jobs is not None and args.max_jobs < 1:
         print("ERROR: --max-jobs must be >= 1.", file=sys.stderr)
         return 2
-    if args.purge_stale_seconds < 0:
-        print("ERROR: --purge-stale-seconds must be >= 0.", file=sys.stderr)
+    if not math.isfinite(args.purge_stale_seconds) or args.purge_stale_seconds < 0:
+        print("ERROR: --purge-stale-seconds must be finite and >= 0.", file=sys.stderr)
         return 2
 
     queue_dir = (
@@ -553,11 +564,16 @@ def _cmd_preview_worker(container: StudioContainer, args: argparse.Namespace) ->
     )
 
     async def _run_worker() -> int:
+        from persiancraft.pipeline.preview_queue import DEFAULT_PROCESSING_STALE_SECONDS
+
         worker = PreviewQueueWorker(container, queue_dir=queue_dir)
         purged = await asyncio.to_thread(
             purge_stale_files,
             worker.queue_dir,
             max_age_seconds=args.purge_stale_seconds,
+            processing_max_age_seconds=min(
+                float(args.purge_stale_seconds), DEFAULT_PROCESSING_STALE_SECONDS
+            ),
         )
         if args.once:
             did_work = await worker.process_once()

@@ -229,6 +229,13 @@ _PERSIAN_CAPABLE_FONTS: frozenset[str] = frozenset(
         "tanha",
         "parastoo",
         "gandom",
+        "amiri",
+        "baloo bhaijaan 2",
+        "gulzar",
+        "handjet",
+        "ibm plex sans arabic",
+        "marhey",
+        "rubik",
         "noto naskh arabic",
         "noto sans arabic",
         "tahoma",
@@ -308,6 +315,7 @@ def _extract_caption_style(theme_pack: dict[str, Any] | None) -> dict[str, Any]:
         outline_ass = _DEFAULT_OUTLINE_COLOR
     return {
         "font_name": font_name,
+        "caption_font_rtl": caption_font_rtl,
         "headline_font": headline_font,
         "headline_font_rtl": headline_font_rtl,
         "caption_style": caption_style,
@@ -603,23 +611,44 @@ def build_ass_subtitles(
             "Alignment, MarginL, MarginR, MarginV, Encoding"
         ),
     ]
+    has_rtl_captions = any(
+        _RTL_SCRIPT_RE.search(
+            str(
+                w.get("raw_token")
+                or w.get("token")
+                or w.get("display_word")
+                or w.get("word")
+                or ""
+            )
+        )
+        for w in words
+    )
+    has_rtl_badges = any(
+        b is not None and _RTL_SCRIPT_RE.search(b) for _, _, _, b in callout_events
+    )
+    eff_caption_font = (
+        style["caption_font_rtl"] if has_rtl_captions else style["font_name"]
+    )
+    eff_badge_font = (
+        style["caption_font_rtl"] if has_rtl_badges else style["font_name"]
+    )
     emit_backplate = (not is_bold_outline) and bool(style["backplate_enabled"])
     if is_bold_outline:
         lines.append(
-            f"Style: Default,{style['font_name']},{font_size},{style['primary_ass']},"
+            f"Style: Default,{eff_caption_font},{font_size},{style['primary_ass']},"
             f"{style['active_ass']},{style['outline_ass']},{_BOLD_OUTLINE_BACK_COLOR},"
             f"-1,0,0,0,100,100,0,0,1,{outline_px},3,2,{margin_l},{margin_r},{margin_v},1"
         )
     else:
         if emit_backplate:
             lines.append(
-                f"Style: BackPlate,{style['font_name']},{font_size},&HFF000000,"
+                f"Style: BackPlate,{eff_caption_font},{font_size},&HFF000000,"
                 f"&HFF000000,{style['backplate_ass']},{style['backplate_ass']},"
                 f"-1,0,0,0,100,100,0,0,3,{style['backplate_border']},0,2,"
                 f"{margin_l},{margin_r},{margin_v},1"
             )
         lines.append(
-            f"Style: Default,{style['font_name']},{font_size},{style['primary_ass']},"
+            f"Style: Default,{eff_caption_font},{font_size},{style['primary_ass']},"
             f"{style['active_ass']},{style['outline_ass']},{_DEFAULT_BACK_COLOR},"
             f"-1,0,0,0,100,100,0,0,1,{outline_px},2,2,{margin_l},{margin_r},{margin_v},1"
         )
@@ -647,7 +676,7 @@ def build_ass_subtitles(
         badge_size = max(26, min(52, round(font_size * 0.62)))
         badge_margin_v = margin_top + (callout_size + 18 if has_callouts else 0)
         lines.append(
-            f"Style: Badge,{style['font_name']},{badge_size},{style['active_ass']},"
+            f"Style: Badge,{eff_badge_font},{badge_size},{style['active_ass']},"
             f"{style['primary_ass']},{style['outline_ass']},{_BOLD_OUTLINE_BACK_COLOR},"
             f"-1,0,0,0,100,100,0,0,1,4,2,8,{margin_l},{margin_r},{badge_margin_v},1"
         )

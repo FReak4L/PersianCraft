@@ -68,13 +68,15 @@ function rampWindow(tMs, startMs, endMs) {
  * }} [opts={}]
  */
 export function evaluateStageChoreography(localTimeMs, opts = {}) {
-  const rawMode = safeString(opts?.mode, "instant").toLowerCase();
+  const rawMode = safeString(opts?.mode, "").toLowerCase();
   const mode =
     rawMode === "staged_5" || rawMode === "hook_fast"
       ? rawMode
-      : opts?.isHook === true && rawMode !== "instant"
-        ? "hook_fast"
-        : "instant";
+      : rawMode === "instant"
+        ? "instant"
+        : opts?.isHook === true
+          ? "hook_fast"
+          : "instant";
   const dur = Math.max(1, finiteClamp(opts?.durationMs ?? 2500, 1, 3_600_000, 2500));
   const t = finiteClamp(localTimeMs ?? 0, 0, dur, 0);
   const continuedFromPrev = Boolean(opts?.continuedFromPrev);
@@ -100,8 +102,8 @@ export function evaluateStageChoreography(localTimeMs, opts = {}) {
   }
 
   const p = TIMING_PROFILES[mode];
-  // Scale down windows gracefully if a beat is shorter than 900ms so all 5 stages still complete cleanly
-  const scale = dur < 900 ? Math.max(0.35, dur / 900) : 1;
+  // Scale down windows proportionally for beats shorter than 900ms so all 5 stages still complete
+  const scale = dur < 900 ? Math.max(0.08, dur / 900) : 1;
   const s0u = smoothstep01(rampWindow(t, p.s0Start * scale, p.s0End * scale));
   const s1u = smoothstep01(rampWindow(t, p.s1Start * scale, p.s1End * scale));
   const s2Raw = rampWindow(t, p.s2Start * scale, p.s2End * scale);
@@ -112,11 +114,11 @@ export function evaluateStageChoreography(localTimeMs, opts = {}) {
     opts?.textAnchorMs !== undefined && opts?.textAnchorMs !== null && Number.isFinite(Number(opts.textAnchorMs))
       ? Math.max(0, Number(opts.textAnchorMs))
       : p.s3Start * scale;
-  const textDur = Math.max(80, (p.s3End - p.s3Start) * scale);
+  const textDur = Math.max(Math.min(80, dur * 0.25), (p.s3End - p.s3Start) * scale);
   const s3u = smoothstep01(rampWindow(t, textStart, textStart + textDur));
 
-  const s4Start = p.s4Start * scale;
-  const evo = dur > s4Start ? smoothstep01(rampWindow(t, s4Start, dur)) : 1;
+  const s4Start = Math.max(p.s4Start * scale, textStart + textDur);
+  const evo = dur > s4Start ? smoothstep01(rampWindow(t, s4Start, dur)) : t >= s4Start ? 1 : 0;
 
   // Squash-and-stretch on Stage 2 actor landing (conserves area: scaleX * scaleY ~= 1)
   const stretchAmt = Math.sin(s2Raw * Math.PI) * 0.08;
@@ -160,7 +162,7 @@ export function evaluateStaggeredItem(localTimeMs, itemIndex = 0, opts = {}) {
     return { alpha: 1, scale: 1, offsetY: 0, progress: 1 };
   }
   const prof = TIMING_PROFILES[mode === "hook_fast" ? "hook_fast" : "staged_5"];
-  const idx = Math.max(0, Math.min(24, Math.floor(Number(itemIndex || 0))));
+  const idx = Math.floor(finiteClamp(itemIndex ?? 0, 0, 24, 0));
   const stepMs = finiteClamp(opts?.stepMs ?? prof.staggerStepMs, 20, 150, prof.staggerStepMs);
   const startMs = finiteClamp(opts?.baseStartMs ?? prof.s1Start, 0, 60_000, prof.s1Start) + idx * stepMs;
   const itemDur = finiteClamp(opts?.itemDurationMs ?? 200, 40, 1500, 200);

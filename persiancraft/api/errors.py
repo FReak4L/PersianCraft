@@ -20,9 +20,10 @@ class CodedHTTPException(HTTPException):
         code: str,
         message: str,
         details: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         safe_message = redact_secrets(message)
-        super().__init__(status_code=status_code, detail=safe_message)
+        super().__init__(status_code=status_code, detail=safe_message, headers=headers)
         merged = dict(details or {})
         hint = hint_for(code, merged)
         if hint is not None and "hint" not in merged:

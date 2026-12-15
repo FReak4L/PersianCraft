@@ -10,10 +10,12 @@ import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } fr
 import { evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
 import { renderSpeechBalloonsDom, renderStudioActor } from "../engine/char_anatomy.mjs";
 import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
+import { evaluateLightingRig } from "../engine/lighting_rig.mjs";
 import { DEPTH_PLANES } from "../engine/proj3d.mjs";
-import { applyInternalCanvasCamera } from "../engine/stage_camera.mjs";
+import { applyInternalCanvasCamera, projectPointInternalCamera } from "../engine/stage_camera.mjs";
 import { evaluateStageChoreography } from "../engine/choreography_timeline.mjs";
 import { createEntityRig } from "../engine/entity_registry.mjs";
+import { renderPhotoMediaMode } from "../engine/photo_harmony.mjs";
 import {
   VALID_VISEMES,
   drawParametricMouth,
@@ -313,10 +315,22 @@ export function renderScene(ctx, sceneHostEl, state) {
     beatProps,
     bundlePuppet,
   });
-  const mouthPose = evaluateMouthAtTime(resolvedTrack.cues, resolvedTrack.clockMs, {
-    toneTag,
-    explicitViseme: explicitViseme && VALID_VISEMES.has(explicitViseme) ? explicitViseme : null,
-  });
+  const legacyMutedByJlCut = Boolean(
+    state?.isJlCutOverlap &&
+      state?.activeAudioSpeakerId &&
+      speakerId !== state.activeAudioSpeakerId,
+  );
+  const mouthPose = evaluateMouthAtTime(
+    legacyMutedByJlCut ? [] : resolvedTrack.cues,
+    resolvedTrack.clockMs,
+    {
+      toneTag,
+      explicitViseme:
+        !legacyMutedByJlCut && explicitViseme && VALID_VISEMES.has(explicitViseme)
+          ? explicitViseme
+          : null,
+    },
+  );
   const activeViseme = mouthPose.viseme;
 
   const rigMode = safeString(beatProps.rig_mode ?? puppetCfg.rig_mode, "legacy").toLowerCase();
@@ -352,19 +366,52 @@ export function renderScene(ctx, sceneHostEl, state) {
   // Opt-in Studio Keyframed Stickman Multi-Actor Engine (`rig_mode === "stickman"`).
   // Preserves SCENE_TYPES === 10 and 100% legacy backward compatibility.
   if (rigMode === "stickman") {
+    const hasExplicitEnv = Boolean(
+      safeString(beatProps.environment ?? puppetCfg.environment, ""),
+    );
     const envType = safeString(beatProps.environment ?? puppetCfg.environment, "office_desk").toLowerCase();
     const envCfg = safePlainObject(beatProps.environment_props ?? beatProps.env_props);
     const isLandscape = width >= height;
     const defaultFloorRatio = isLandscape ? 0.84 : 0.67;
     const floorY = height * finiteClamp(beatProps.floor_y ?? defaultFloorRatio, 0.35, 0.94, defaultFloorRatio);
+
+    const rawPhotoMedia = Array.isArray(beatProps.photo_media)
+      ? beatProps.photo_media.slice(0, 4)
+      : beatProps.photo_media && typeof beatProps.photo_media === "object"
+        ? [beatProps.photo_media]
+        : [];
+    const bgPhotoModes = new Set(["dof_blurred_photo_bg", "split_photo_reenact"]);
+    const hasOpaquePhotoBg = rawPhotoMedia.some(
+      (pm) => safeString(pm?.mode, "").toLowerCase() === "dof_blurred_photo_bg",
+    );
+    const splitPhotoSpec = rawPhotoMedia.find(
+      (pm) => safeString(pm?.mode, "").toLowerCase() === "split_photo_reenact",
+    );
+
+    const DARK_EXTENDED_ENVS = new Set([
+      "dark_hud_stage",
+      "studio_spotlight",
+      "blueprint_schematic",
+      "podcast_studio",
+      "courtroom_stage",
+      "space_cosmos",
+      "timeline_corridor",
+      "stock_exchange_floor",
+      "noir_rainy_alley",
+      "newsroom_desk",
+      "cyber_server_room",
+    ]);
+    const lightingId = envCfg.lighting
+      ? safeString(evaluateLightingRig(envCfg.lighting, localTimeMs, durationMs)?.id, "").toLowerCase()
+      : "";
     const isDarkBg =
-      envType === "dark_hud_stage" ||
-      envType === "studio_spotlight" ||
-      envType === "blueprint_schematic" ||
-      (envType === "office_desk" && envCfg.time_of_day !== "day");
+      hasOpaquePhotoBg ||
+      DARK_EXTENDED_ENVS.has(envType) ||
+      ((envType === "office_desk" || envType === "street_city") && envCfg.time_of_day !== "day") ||
+      ["night", "noir", "cyber", "spotlight"].some((k) => lightingId === k || lightingId.endsWith(`->${k}`));
 
     const choreo = evaluateStageChoreography(localTimeMs, {
-      mode: safeString(beatProps.choreography_mode, "instant"),
+      mode: safeString(beatProps.choreography_mode, ""),
       durationMs,
       continuedFromPrev: Boolean(state?.continuity?.continuedFromPrev),
       isHook: Boolean(state?.beat?.is_hook),
@@ -373,6 +420,11 @@ export function renderScene(ctx, sceneHostEl, state) {
       beatProps.use_internal_camera === true ||
         Math.abs(Number(state?.camera?.dollyStrength || 0)) > 1e-4,
     );
+    const envCameraRef = useInternalCamera
+      ? { ...state?.camera, x: 0, y: 0, zoom: 1 }
+      : state?.camera || null;
+    const photoModesRendered = [];
+    const bundleAssetsRef = state?.bundleAssets ?? state?.bundle?.assets ?? null;
 
     ctx.save();
     if (useInternalCamera && state?.camera) {
@@ -381,21 +433,56 @@ export function renderScene(ctx, sceneHostEl, state) {
     if (choreo.bgAlpha < 0.999) {
       ctx.globalAlpha = choreo.bgAlpha;
     }
+    if (hasOpaquePhotoBg) {
+      for (const pm of rawPhotoMedia) {
+        if (safeString(pm?.mode, "").toLowerCase() === "dof_blurred_photo_bg") {
+          const pr = renderPhotoMediaMode(ctx, pm, {
+            width,
+            height,
+            scale,
+            localTimeMs,
+            durationMs,
+            bundleAssets: bundleAssetsRef,
+          });
+          photoModesRendered.push(pr.mode);
+        }
+      }
+    }
     const bgPlateInfo = renderEnvironmentBackground(ctx, {
       envType,
       envCfg,
-      bundleAssets: state?.bundleAssets ?? state?.bundle?.assets ?? null,
+      bundleAssets: bundleAssetsRef,
       width,
       height,
       floorY,
       scale,
-      camera: useInternalCamera ? { x: 0, y: 0, zoom: 1 } : state?.camera || null,
+      camera: envCameraRef,
       localTimeMs,
       durationMs,
       accentColor: palette.accent,
+      skipBackdrop: hasOpaquePhotoBg,
     });
+    for (const pm of rawPhotoMedia) {
+      const m = safeString(pm?.mode, "").toLowerCase();
+      if (bgPhotoModes.has(m) && m !== "dof_blurred_photo_bg") {
+        const pr = renderPhotoMediaMode(ctx, pm, {
+          width,
+          height,
+          scale,
+          localTimeMs,
+          durationMs,
+          bundleAssets: bundleAssetsRef,
+        });
+        photoModesRendered.push(pr.mode);
+      }
+    }
     ctx.restore();
 
+    const defaultActorX = splitPhotoSpec
+      ? safeString(splitPhotoSpec.side, "left").toLowerCase() === "right"
+        ? 0.25
+        : 0.75
+      : 0.5;
     const rawActors =
       Array.isArray(beatProps.actors) && beatProps.actors.length > 0
         ? beatProps.actors.slice(0, LIMITS.MAX_ACTORS)
@@ -403,7 +490,7 @@ export function renderScene(ctx, sceneHostEl, state) {
             {
               id: "actor_0",
               speaker_id: speakerId,
-              x: 0.5,
+              x: defaultActorX,
               ...puppetCfg,
             },
           ];
@@ -412,7 +499,15 @@ export function renderScene(ctx, sceneHostEl, state) {
     const evaluatedActors = [];
 
     for (let i = 0; i < rawActors.length; i += 1) {
-      const aCfg = safePlainObject(rawActors[i]);
+      const aCfgRaw = safePlainObject(rawActors[i]);
+      const aCfg =
+        splitPhotoSpec &&
+        rawActors.length === 1 &&
+        aCfgRaw.x === undefined &&
+        !aCfgRaw.keyframes &&
+        !Array.isArray(aCfgRaw.transform_keyframes)
+          ? { ...aCfgRaw, x: defaultActorX }
+          : aCfgRaw;
       const aId = safeString(aCfg.id, `actor_${i}`);
       const aSpeaker = safeString(aCfg.speaker_id, i === 0 ? speakerId : aId);
       const aTone = safeString(aCfg.tone_tag, toneTag);
@@ -497,7 +592,13 @@ export function renderScene(ctx, sceneHostEl, state) {
       const entityType = safeString(item.aCfg.entity_type, "stickman_2d").toLowerCase();
       let metrics;
       ctx.save();
-      if (choreo.mode !== "instant" && !choreo.skippedForContinuity && choreo.actorOffsetY !== 0) {
+      if (
+        choreo.mode !== "instant" &&
+        !choreo.skippedForContinuity &&
+        (choreo.actorOffsetY !== 0 ||
+          Math.abs(choreo.actorScaleX - 1) > 1e-4 ||
+          Math.abs(choreo.actorScaleY - 1) > 1e-4)
+      ) {
         const ax = width * item.evalPose.xNorm;
         ctx.translate(ax, floorY + choreo.actorOffsetY);
         ctx.scale(choreo.actorScaleX, choreo.actorScaleY);
@@ -528,6 +629,28 @@ export function renderScene(ctx, sceneHostEl, state) {
         });
         rig.renderAuraFront(ctx);
       } else {
+        if (item.aCfg.aura_color && typeof ctx.createRadialGradient === "function") {
+          const safeAura = sanitizeCssColor(item.aCfg.aura_color, null);
+          if (safeAura) {
+            const ax = width * item.evalPose.xNorm;
+            const hr = Math.min(width, height) * 0.088 * finiteClamp(item.evalPose.actorScale, 0.45, 2.0, 1.0);
+            const effFloorY = item.evalPose.hasExplicitY
+              ? finiteClamp(height * item.evalPose.yNorm, height * 0.25, height * 0.96, floorY)
+              : floorY;
+            const cy = effFloorY - hr * 2.2;
+            ctx.save();
+            const g = ctx.createRadialGradient(ax, cy, hr * 0.15, ax, cy, hr * 2.2);
+            g.addColorStop(0, safeAura);
+            g.addColorStop(1, "rgba(0,0,0,0)");
+            const baseAlpha = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
+            ctx.globalAlpha = baseAlpha * 0.28;
+            ctx.fillStyle = g;
+            ctx.beginPath();
+            ctx.arc(ax, cy, hr * 2.2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+        }
         metrics = renderStudioActor(ctx, {
           actorCfg: item.aCfg,
           evalPose: item.evalPose,
@@ -555,6 +678,7 @@ export function renderScene(ctx, sceneHostEl, state) {
         pose: item.evalPose.poseName,
         emotion: item.evalPose.emotion,
         viseme: item.aMouth.viseme,
+        xNorm: Number(item.evalPose.xNorm.toFixed(4)),
         zOrder: Number(item.zOrder.toFixed(4)),
         footY: Number(metrics.footY.toFixed(2)),
         headRadius: Number(metrics.headRadius.toFixed(2)),
@@ -567,22 +691,64 @@ export function renderScene(ctx, sceneHostEl, state) {
     if (useInternalCamera && state?.camera) {
       applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.FOREGROUND, width, height);
     }
+    const suppressDefaultDesk = hasOpaquePhotoBg && !hasExplicitEnv;
     const fgPlateInfo = renderEnvironmentForeground(ctx, {
       envType,
-      envCfg,
-      bundleAssets: state?.bundleAssets ?? state?.bundle?.assets ?? null,
-      camera: useInternalCamera ? { x: 0, y: 0, zoom: 1 } : state?.camera || null,
+      envCfg: suppressDefaultDesk ? { ...envCfg, desk: false } : envCfg,
+      bundleAssets: bundleAssetsRef,
+      camera: envCameraRef,
       width,
       height,
       floorY,
       scale,
       localTimeMs,
       durationMs,
+      accentColor: palette.accent,
     });
+    for (const pm of rawPhotoMedia) {
+      const m = safeString(pm?.mode, "").toLowerCase();
+      if (!bgPhotoModes.has(m)) {
+        const pr = renderPhotoMediaMode(ctx, pm, {
+          width,
+          height,
+          scale,
+          localTimeMs,
+          durationMs,
+          bundleAssets: bundleAssetsRef,
+        });
+        photoModesRendered.push(pr.mode);
+      }
+    }
     ctx.restore();
 
     if (choreo.textAlpha > 0.05) {
-      renderSpeechBalloonsDom(sceneHostEl, beatProps.speech_balloons, actorAnchors, width, height);
+      let balloonAnchors = actorAnchors;
+      if (useInternalCamera && state?.camera) {
+        balloonAnchors = Object.create(null);
+        for (const [k, m] of Object.entries(actorAnchors)) {
+          if (!m || !m.headCenter) continue;
+          const proj = projectPointInternalCamera(
+            m.headCenter,
+            state.camera,
+            DEPTH_PLANES.MIDGROUND,
+            width,
+            height,
+          );
+          balloonAnchors[k] = {
+            ...m,
+            headCenter: { x: proj.x, y: proj.y },
+            headRadius: Number((Number(m.headRadius || 40) * proj.scale).toFixed(2)),
+          };
+        }
+      }
+      renderSpeechBalloonsDom(
+        sceneHostEl,
+        beatProps.speech_balloons,
+        balloonAnchors,
+        width,
+        height,
+        { opacity: choreo.textAlpha },
+      );
     }
 
     return {
@@ -591,6 +757,9 @@ export function renderScene(ctx, sceneHostEl, state) {
       internalCameraApplied: useInternalCamera,
       choreographyStage: choreo.stageIndex,
       environment: envType,
+      dofApplied: Boolean(bgPlateInfo.dofApplied || hasOpaquePhotoBg),
+      lightingPreset: bgPlateInfo.lightingPreset || null,
+      photoModesRendered,
       bgPlateUrl: bgPlateInfo.bgPlateUrl,
       fgPlateUrl: fgPlateInfo.fgPlateUrl,
       puppetEnabled: true,
@@ -606,7 +775,7 @@ export function renderScene(ctx, sceneHostEl, state) {
   const acting = evaluateFacialActingAtTime({
     timeMs: resolvedTrack.clockMs,
     bundleTimeMs: bundleClockMs,
-    cues: resolvedTrack.cues,
+    cues: legacyMutedByJlCut ? [] : resolvedTrack.cues,
     phrases: speakerPhrases,
     allPhrases,
     speakerId,
