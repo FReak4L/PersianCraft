@@ -14,6 +14,8 @@ import functools
 import json
 import math
 import os
+import re
+import stat
 import struct
 import tempfile
 import wave
@@ -94,6 +96,12 @@ def _clamp_param(
     return max(low, min(high, val))
 
 
+_JS_DEC_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$", re.ASCII)
+_JS_HEX_RE = re.compile(r"^0[xX][0-9a-fA-F]+$", re.ASCII)
+_JS_BIN_RE = re.compile(r"^0[bB][01]+$", re.ASCII)
+_JS_OCT_RE = re.compile(r"^0[oO][0-7]+$", re.ASCII)
+
+
 def _finite_clamp_js(value: Any, low: float, high: float, fallback: float) -> float:
     """Mirror ``renderer/engine/safe_props.mjs:finiteClamp`` exactly."""
     if isinstance(value, bool):
@@ -102,11 +110,20 @@ def _finite_clamp_js(value: Any, low: float, high: float, fallback: float) -> fl
         num = float(value)
     elif isinstance(value, str):
         trimmed = value.strip()
-        if not trimmed:
+        if not trimmed or "_" in trimmed:
             return fallback
         try:
-            num = float(trimmed)
-        except ValueError:
+            if _JS_DEC_RE.fullmatch(trimmed):
+                num = float(trimmed)
+            elif _JS_HEX_RE.fullmatch(trimmed):
+                num = float(int(trimmed, 16))
+            elif _JS_BIN_RE.fullmatch(trimmed):
+                num = float(int(trimmed, 2))
+            elif _JS_OCT_RE.fullmatch(trimmed):
+                num = float(int(trimmed, 8))
+            else:
+                return fallback
+        except (ValueError, OverflowError):
             return fallback
     else:
         return fallback
@@ -165,12 +182,13 @@ def compute_footfall_plants_ms(
     return plants
 
 
-@functools.lru_cache(maxsize=8)
-def _load_manifest_and_index(
+@functools.lru_cache(maxsize=16)
+def _load_manifest_and_index_cached(
     resolved_path: Path,
+    mtime_ns: int,
+    file_size: int,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-    if not resolved_path.is_file():
-        raise FileNotFoundError(f"SFX manifest not found: {resolved_path}")
+    _ = (mtime_ns, file_size)
     raw = json.loads(resolved_path.read_text(encoding="utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"SFX manifest must be a JSON object: {resolved_path}")
@@ -190,6 +208,18 @@ def _load_manifest_and_index(
     return raw, index
 
 
+def _load_manifest_and_index(
+    resolved_path: Path,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+    try:
+        st = resolved_path.stat()
+    except FileNotFoundError:
+        raise FileNotFoundError(f"SFX manifest not found: {resolved_path}") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise FileNotFoundError(f"SFX manifest not found: {resolved_path}")
+    return _load_manifest_and_index_cached(resolved_path, st.st_mtime_ns, st.st_size)
+
+
 def load_sfx_manifest(path: Path | None = None) -> dict[str, Any]:
     """Load and cache the offline SFX foley manifest (defaults to ``config/sfx_manifest.json``)."""
     resolved = (path if path is not None else _DEFAULT_MANIFEST_PATH).resolve()
@@ -205,11 +235,8 @@ def get_sfx_manifest_entry(
     """Return a manifest entry dict for ``sfx_id`` if registered, else ``None``."""
     if not isinstance(sfx_id, str):
         return None
-    cleaned = sfx_id.strip()
-    if not cleaned:
-        return None
     try:
-        validate_audio_asset_id(cleaned)
+        clean_id = validate_audio_asset_id(sfx_id)
     except ValueError:
         return None
     resolved = (manifest_path if manifest_path is not None else _DEFAULT_MANIFEST_PATH).resolve()
@@ -217,7 +244,7 @@ def get_sfx_manifest_entry(
         _manifest, index = _load_manifest_and_index(resolved)
     except (FileNotFoundError, ValueError, OSError):
         return None
-    entry = index.get(cleaned)
+    entry = index.get(clean_id)
     return copy.deepcopy(entry) if entry is not None else None
 
 
@@ -741,12 +768,17 @@ def _normalize_and_measure_pcm16(
 
 
 def _write_pcm16_stereo_wav_atomic(output_wav: Path, pcm_bytes: bytes, sr: int) -> Path:
-    out_path = output_wav.resolve()
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if output_wav.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output path: {output_wav}")
+    parent_dir = output_wav.parent.resolve()
+    out_path = parent_dir / output_wav.name
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlink output path: {out_path}")
+    parent_dir.mkdir(parents=True, exist_ok=True)
     fd, tmp_str = tempfile.mkstemp(
         prefix=f".{out_path.stem}_",
         suffix=".wav",
-        dir=str(out_path.parent),
+        dir=str(parent_dir),
     )
     os.close(fd)
     tmp_path = Path(tmp_str)
@@ -757,10 +789,29 @@ def _write_pcm16_stereo_wav_atomic(output_wav: Path, pcm_bytes: bytes, sr: int) 
             wf.setframerate(sr)
             wf.writeframes(pcm_bytes)
         os.replace(tmp_path, out_path)
-    except Exception:
+    except BaseException:
         tmp_path.unlink(missing_ok=True)
         raise
     return out_path
+
+
+def _parse_manifest_int(
+    entry: Mapping[str, Any],
+    key: str,
+    default: int,
+    sfx_id: str,
+) -> int:
+    if key not in entry:
+        return default
+    raw = entry[key]
+    if raw is None or isinstance(raw, bool):
+        raise ValueError(f"Invalid {key}={raw!r} for {sfx_id!r}")
+    if isinstance(raw, float) and not math.isfinite(raw):
+        raise ValueError(f"Invalid {key}={raw!r} for {sfx_id!r}")
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"Invalid {key}={raw!r} for {sfx_id!r}") from exc
 
 
 _SYNTH_DISPATCH = {
@@ -794,11 +845,11 @@ def synthesize_foley_wav(
             f"expected one of {SUPPORTED_SYNTH_KINDS}"
         )
 
-    duration_ms = int(entry.get("duration_ms", 200))
+    duration_ms = _parse_manifest_int(entry, "duration_ms", 200, clean_id)
     if not (60 <= duration_ms <= 1400):
         raise ValueError(f"Invalid duration_ms={duration_ms} for {clean_id!r} (expected 60..1400)")
 
-    transient_peak_offset_ms = int(entry.get("transient_peak_offset_ms", 0))
+    transient_peak_offset_ms = _parse_manifest_int(entry, "transient_peak_offset_ms", 0, clean_id)
     if transient_peak_offset_ms < 0 or transient_peak_offset_ms >= duration_ms:
         raise ValueError(
             f"Invalid transient_peak_offset_ms={transient_peak_offset_ms} for {clean_id!r}"

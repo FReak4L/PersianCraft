@@ -63,8 +63,14 @@ def test_c2b_static_security_and_manifest_integrity() -> None:
     balloon_idx = html.index('id="sc-balloon-layer"')
     overlay_idx = html.index('id="sc-overlay-root"')
     assert in_slot_idx < balloon_idx < overlay_idx
-    assert re.search(r"balloonLayerEl:\s*null", html), (
-        "Outgoing transition beat must receive balloonLayerEl: null"
+    assert "useOutgoingBalloonLayer" in html, (
+        "Transition branch must coordinate balloonLayerEl between outgoing/incoming beats"
+    )
+    assert "sc-postcam-balloon" in html, (
+        "READCHECK must audit post-camera balloons in #sc-balloon-layer"
+    )
+    assert "activeCaptionRect" in html, (
+        "stage.html must forward active rtl_captions rect as captionRect"
     )
 
     mf = json.loads(WARDROBE_MANIFEST.read_text(encoding="utf-8"))
@@ -710,3 +716,309 @@ console.log(JSON.stringify({
     assert res["balloonHostChildren"] == 3  # 1 SVG + 2 RTL pills!
     assert res["sceneHostChildren"] == 0  # Balloons live ONLY in post-camera layer!
     assert res["propHaloStrokeFirst"] is True
+
+
+def test_pr64_c2b_stream_a_full_audit_hardening_f2p() -> None:
+    """F2P regressions for all 8 proven Stream A findings (C1, C2, H1..H4, M1, L1)."""
+    script = """
+import {
+  resolveSafeBounds,
+  computeSubjectOcclusionRatio,
+  solveSpatialPlacement,
+  renderBehindSubjectDepthText,
+  sanitizeFontFamily,
+} from "./renderer/engine/placement_solver.mjs";
+import {
+  solveBalloonPlacements,
+  buildCurvedBalloonTailPath,
+  renderPostCameraSpeechBalloons,
+} from "./renderer/engine/balloon_solver.mjs";
+import {
+  classifyAxisSide,
+  resolveFormationSlots,
+  computeActiveSpeakerEmphasis,
+  mixRgbHex,
+  renderProceduralCrowdBackdrop,
+} from "./renderer/engine/multi_actor_stage.mjs";
+import { createEntityRig } from "./renderer/engine/entity_registry.mjs";
+import { renderScene } from "./renderer/scenes/blueprint_puppet.mjs";
+
+// 1. C1: safeArea {x, y, width, height} honored by placement & balloon solvers + captionRect
+const boxSA = { x: 60, y: 250, width: 840, height: 1120 };
+const sb = resolveSafeBounds(1080, 1920, boxSA);
+const anchors4 = {
+  a1: { restHeadCenter: { x: 345, y: 920 }, headRadius: 72 },
+  a2: { restHeadCenter: { x: 734, y: 920 }, headRadius: 72 },
+  a3: { restHeadCenter: { x: 216, y: 1180 }, headRadius: 82 },
+  a4: { restHeadCenter: { x: 864, y: 1180 }, headRadius: 82 },
+};
+const capRect = { x: 60, y: 1150, width: 840, height: 220 };
+const b4 = solveBalloonPlacements(
+  [
+    { actor_id: "a1", text: "نکته اول بسیار مهم است" },
+    { actor_id: "a2", text: "آمارها کاملاً شفاف هستند" },
+    { actor_id: "a3", text: "باید ریسک را بسنجیم" },
+    { actor_id: "a4", text: "تصمیم نهایی همین الان" },
+  ],
+  anchors4,
+  { width: 1080, height: 1920, safeArea: boxSA, captionRect: capRect },
+);
+const b4MinX = Math.min(...b4.map((p) => p.rect.x));
+const b4MaxRight = Math.max(...b4.map((p) => p.rect.x + p.rect.width));
+const b4MaxBottom = Math.max(...b4.map((p) => p.rect.y + p.rect.height));
+
+// 2. H2: computeActiveSpeakerEmphasis preserves lab_coat/paper presets, parses rgb(), dims color
+const labListener = {
+  id: "doc",
+  outfit: "lab_coat",
+  skin: "paper",
+  character_style: "comic_paper",
+  accent_color: "#ef4444",
+  bottoms_color: "#111827",
+};
+const labDim = computeActiveSpeakerEmphasis(labListener, {
+  isActiveSpeaker: false,
+  hasMultiActors: true,
+  envShadowHex: "#0f172a",
+});
+const rgbMix = mixRgbHex("rgb(220, 38, 38)", "#000000", 0.2);
+const silDim = computeActiveSpeakerEmphasis(
+  { id: "sil", character_style: "kinetic_silhouette", color: "#22d3ee" },
+  { isActiveSpeaker: false, hasMultiActors: true, envShadowHex: "#0f172a" },
+);
+
+// Non-stickman rig restHeadCenter stability across time (0 bob jitter!) + speaker scale boost
+const mascotRig = createEntityRig({ id: "m1", entity_type: "svg_mascot", scale: 1.0 });
+mascotRig.evaluateKeyframes(0, { width: 1080, height: 1920, floorY: 1280 });
+const mCore0 = mascotRig.renderCore(null);
+mascotRig.evaluateKeyframes(400, { width: 1080, height: 1920, floorY: 1280 });
+const mCore400 = mascotRig.renderCore(null);
+
+// 3. H3: Center actor unpinned; same-side pair unstacked; reversed X faces inward; 1:1 clear
+const centerSide = classifyAxisSide(0.5);
+const sameSideLedger = { w1: { a: "left", c: "left" } };
+const sameSideDuo = resolveFormationSlots("duo_dialogue", [{ id: "a" }, { id: "c" }], {
+  worldId: "w1",
+  worldAxisLedger: sameSideLedger,
+});
+const revX = resolveFormationSlots(null, [{ id: "a", x: 0.8 }, { id: "b", x: 0.2 }]);
+const sqClass = resolveFormationSlots(
+  "classroom_stage",
+  [{ id: "a0" }, { id: "a1" }, { id: "a2" }, { id: "a3" }],
+  { width: 1080, height: 1080 },
+);
+let minSqHeadClearance = 9999;
+for (let i = 0; i < sqClass.length; i += 1) {
+  for (let j = i + 1; j < sqClass.length; j += 1) {
+    const rI = 1080 * 0.088 * sqClass[i].scale;
+    const rJ = 1080 * 0.088 * sqClass[j].scale;
+    const hxI = 1080 * sqClass[i].x;
+    const hyI = 1080 * sqClass[i].y - rI * 3.74;
+    const hxJ = 1080 * sqClass[j].x;
+    const hyJ = 1080 * sqClass[j].y - rJ * 3.74;
+    const gap = Math.hypot(hxI - hxJ, hyI - hyJ) - (rI + rJ);
+    minSqHeadClearance = Math.min(minSqHeadClearance, gap);
+  }
+}
+
+// Duration-only beats (no start_ms, no id) + scene_props must NOT leak future beat into beat 0!
+const noopCtx = {
+  globalAlpha: 1, fillStyle: "", strokeStyle: "", lineWidth: 1, lineCap: "round", lineJoin: "round",
+  shadowBlur: 0, shadowColor: "transparent", font: "", textAlign: "center", textBaseline: "middle",
+  save() {}, restore() {}, translate() {}, rotate() {}, scale() {},
+  transform() {}, setTransform() {},
+  clearRect() {}, beginPath() {}, closePath() {}, moveTo() {}, lineTo() {}, quadraticCurveTo() {},
+  bezierCurveTo() {}, arc() {}, ellipse() {}, rect() {}, roundRect() {}, clip() {}, fillRect() {},
+  strokeRect() {}, fill() {}, stroke() {}, fillText() {}, strokeText() {},
+  createRadialGradient() { return { addColorStop() {} }; },
+  createLinearGradient() { return { addColorStop() {} }; },
+  createPattern() { return {}; },
+};
+const durB0 = {
+  duration_ms: 2000,
+  scene_type: "blueprint_puppet",
+  scene_props: {
+    rig_mode: "stickman",
+    world_id: "dur_w",
+    stage_formation: "duo_dialogue",
+    actors: [{ id: "ali" }, { id: "sara" }],
+  },
+};
+const durB1 = {
+  duration_ms: 2000,
+  scene_type: "blueprint_puppet",
+  scene_props: {
+    rig_mode: "stickman",
+    world_id: "dur_w",
+    stage_formation: "duo_dialogue",
+    actors: [{ id: "sara", x: 0.25 }, { id: "ali", x: 0.75 }],
+  },
+};
+const durRep0 = renderScene(noopCtx, null, {
+  width: 1080, height: 1920, fps: 30, timeMs: 500, localTimeMs: 500, durationMs: 2000,
+  beat: durB0,
+  bundle: { scenes: [durB0, durB1] },
+  balloonLayerEl: null,
+});
+
+// 4. H4 + L1: Side tail exit, overlapFree checks actual overlap, style allowlist, DOM maxHeight
+const sideTail = buildCurvedBalloonTailPath(
+  { x: 520, y: 780, width: 320, height: 96 },
+  { x: 300, y: 828 },
+  76,
+);
+const farClean = solveBalloonPlacements(
+  [{ actor_id: "a1", text: "پیام", style: "speech sc-layer-watermark" }],
+  { a1: { restHeadCenter: { x: 240, y: 1250 }, headRadius: 72 } },
+  {
+    width: 1080,
+    height: 1920,
+    safeArea: boxSA,
+    obstacles: [{ x: 60, y: 950, width: 840, height: 180 }],
+  },
+);
+const domKids = [];
+const mockDoc = {
+  createElement: (tag) => ({
+    tag, style: {}, className: "", attrs: {}, children: [],
+    setAttribute(k, v) { this.attrs[k] = v; },
+    appendChild(c) { this.children.push(c); return c; },
+  }),
+  createElementNS: (ns, tag) => ({
+    tag, ns, style: {}, attrs: {}, children: [],
+    setAttribute(k, v) { this.attrs[k] = v; },
+    appendChild(c) { this.children.push(c); return c; },
+  }),
+  createTextNode: (t) => ({ nodeType: 3, textContent: t }),
+};
+const mockLayer = {
+  ownerDocument: mockDoc,
+  children: domKids,
+  replaceChildren() { domKids.length = 0; },
+  appendChild(c) { domKids.push(c); return c; },
+};
+renderPostCameraSpeechBalloons(
+  mockLayer,
+  [{ actor_id: "a1", text: "تست کلاس", style: "speech sc-layer-watermark" }],
+  { a1: { restHeadCenter: { x: 320, y: 900 }, headRadius: 76 } },
+  { width: 1080, height: 1920, safeArea: boxSA },
+);
+const pillEl = domKids.find((n) => n.tag === "div");
+
+// 5. M1: Union occlusion, vertical_side_rail_rtl safeClamped, split nudge, font & maxWidth
+const doubleOcc = computeSubjectOcclusionRatio(
+  { x: 0, y: 0, width: 100, height: 100 },
+  [
+    { x: 0, y: 0, width: 20, height: 100 },
+    { x: 0, y: 0, width: 20, height: 100 },
+  ],
+);
+const rail916 = solveSpatialPlacement("vertical_side_rail_rtl", {
+  width: 1080, height: 1920, safeArea: boxSA,
+});
+const rail169 = solveSpatialPlacement("vertical_side_rail_rtl", { width: 1920, height: 1080 });
+const baseSplit = solveSpatialPlacement("split_left_right_contrast", {
+  width: 1080, height: 1920, safeArea: boxSA,
+});
+const nudgedSplit = solveSpatialPlacement("split_left_right_contrast", {
+  width: 1080, height: 1920, safeArea: boxSA,
+  obstacles: [{ ...baseSplit.rect }],
+});
+const badFontSan = sanitizeFontFamily("Lalezar; background:url(x)");
+const behindMaxW = [];
+renderBehindSubjectDepthText(
+  {
+    globalAlpha: 1, fillStyle: "", strokeStyle: "", lineWidth: 1, lineJoin: "round",
+    font: "", textAlign: "center", textBaseline: "middle", direction: "inherit",
+    save() {}, restore() {},
+    fillText(_t, _x, _y, mw) { behindMaxW.push(mw); },
+    strokeText(_t, _x, _y, mw) { behindMaxW.push(mw); },
+  },
+  { text: "عنوان بسیار بلند آزمایشی", font_family: "123invalid; evil" },
+  { width: 720, height: 1280 },
+);
+
+// 6. L1: Crowd backdrop back-to-front row Z-order (head Y must be non-decreasing across rows!)
+const crowdHeadYs = [];
+renderProceduralCrowdBackdrop(
+  {
+    fillStyle: "", strokeStyle: "", lineWidth: 1, lineCap: "round",
+    save() {}, restore() {}, beginPath() {}, moveTo() {}, lineTo() {},
+    fill() {}, stroke() {}, fillRect() {},
+    arc(_x, y) { crowdHeadYs.push(y); },
+  },
+  { preset: "classroom_rows", count: 12 },
+  { width: 1080, height: 1920, floorY: 1280, timeMs: 0, seed: 42 },
+);
+const firstRowMaxY = Math.max(...crowdHeadYs.slice(0, 4));
+const lastRowMinY = Math.min(...crowdHeadYs.slice(8, 12));
+
+console.log(JSON.stringify({
+  sbLeft: sb.left,
+  sbRight: sb.right,
+  sbTop: sb.top,
+  sbBottom: sb.bottom,
+  b4MinX,
+  b4MaxRight,
+  b4MaxBottom,
+  labPrimary: labDim.actorCfg.wardrobe.primary_color,
+  labSkin: labDim.actorCfg.skin_color,
+  rgbMix,
+  silColorChanged: silDim.actorCfg.color !== "#22d3ee",
+  mascotRestHeadStable: mCore0.restHeadCenter.y === mCore400.restHeadCenter.y,
+  centerSide,
+  sameSideDistinct: sameSideDuo[0].axisSide !== sameSideDuo[1].axisSide,
+  revXFacings: [revX[0].facing, revX[1].facing],
+  minSqHeadClearance: Number(minSqHeadClearance.toFixed(1)),
+  durBeat0AliSide: durRep0.actors.find((a) => a.id === "ali").axisSide,
+  sideTailOriginX: sideTail.origin.x,
+  farCleanOverlapFree: farClean[0].overlapFree,
+  farCleanStyle: farClean[0].style,
+  pillHasMaxHeight: Boolean(pillEl?.style?.maxHeight && pillEl?.style?.overflow === "hidden"),
+  pillClassSafe: Boolean(pillEl && !pillEl.className.includes("sc-layer-watermark")),
+  doubleOcc,
+  rail916Safe: rail916.safeClamped,
+  rail169Safe: rail169.safeClamped,
+  splitSubRectSynced: nudgedSplit.subRects.left.y === nudgedSplit.rect.y,
+  badFontSan,
+  behindHasMaxWidth:
+    behindMaxW.length === 3 && behindMaxW.every((v) => Number.isFinite(v) && v > 0),
+  crowdBackToFront: firstRowMaxY < lastRowMinY,
+}));
+"""
+    res = _run_node_esm_json(script)
+    # C1
+    assert (res["sbLeft"], res["sbTop"], res["sbRight"], res["sbBottom"]) == (60, 250, 180, 550)
+    assert res["b4MinX"] >= 60
+    assert res["b4MaxRight"] <= 900
+    assert res["b4MaxBottom"] <= 1150 - 16
+    # H2: lab_coat stays light grey-white (NOT dark navy) & paper skin stays neutral
+    r_lab = int(res["labPrimary"][1:3], 16)
+    assert r_lab > 180, f"Expected dimmed white lab coat, got {res['labPrimary']}"
+    r_skin = int(res["labSkin"][1:3], 16)
+    b_skin = int(res["labSkin"][5:7], 16)
+    assert abs(r_skin - b_skin) < 20, f"Paper skin turned yellow: {res['labSkin']}"
+    assert res["rgbMix"] == "#b01e1e"
+    assert res["silColorChanged"] is True
+    assert res["mascotRestHeadStable"] is True
+    # H3
+    assert res["centerSide"] == "center"
+    assert res["sameSideDistinct"] is True
+    assert res["revXFacings"] == ["left", "right"]
+    assert res["minSqHeadClearance"] >= 0
+    assert res["durBeat0AliSide"] == "left"
+    # H4 & L1
+    assert res["sideTailOriginX"] == 522.0
+    assert res["farCleanOverlapFree"] is True
+    assert res["farCleanStyle"] == "speech"
+    assert res["pillHasMaxHeight"] is True
+    assert res["pillClassSafe"] is True
+    # M1
+    assert abs(res["doubleOcc"] - 0.2) < 1e-6
+    assert res["rail916Safe"] is True
+    assert res["rail169Safe"] is True
+    assert res["splitSubRectSynced"] is True
+    assert res["badFontSan"] == "Lalezar, Vazirmatn, sans-serif"
+    assert res["behindHasMaxWidth"] is True
+    # L1 crowd Z-order
+    assert res["crowdBackToFront"] is True

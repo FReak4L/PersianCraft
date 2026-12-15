@@ -286,7 +286,7 @@ export function renderScene(ctx, sceneHostEl, state) {
   const palette = readPalette(state?.theme);
   const scale = Math.min(width / 1080, height / 1920);
 
-  const beatProps = safePlainObject(state?.beat?.props);
+  const beatProps = safePlainObject(state?.beat?.props ?? state?.beat?.scene_props);
   const beatPuppetState = safePlainObject(state?.beat?.puppet_state);
   const bundlePuppet = safePlainObject(state?.bundle?.puppet);
   const beatPropPuppet = safePlainObject(beatProps.puppet);
@@ -517,30 +517,73 @@ export function renderScene(ctx, sceneHostEl, state) {
             },
           ];
 
-    // Pure deterministic 180-degree Axis Continuity ledger derived from bundle.beats (0 mutable state, 100% Seek Parity)
+    // Pure deterministic 180-degree Axis Continuity ledger derived from normalized beats (0 mutable state, 100% Seek Parity)
     const worldId = safeString(beatProps.world_id ?? state?.beat?.world_id, "");
     const worldAxisLedger = Object.create(null);
-    if (worldId && Array.isArray(state?.bundle?.beats)) {
-      const curBeatId = state?.beat?.id;
-      const curBeatStart = Number(state?.beat?.start_ms);
-      const sideMap = Object.create(null);
-      for (const b of state.bundle.beats) {
+    const rawLedgerSource = Array.isArray(state?.normalizedBeats)
+      ? state.normalizedBeats
+      : Array.isArray(state?.bundle?.beats)
+        ? state.bundle.beats
+        : Array.isArray(state?.bundle?.scenes)
+          ? state.bundle.scenes
+          : Array.isArray(state?.bundle?.composition_graph?.beats)
+            ? state.bundle.composition_graph.beats
+            : null;
+    if (worldId && rawLedgerSource && rawLedgerSource.length > 0) {
+      let cursorMs = 0;
+      const normLedgerBeats = [];
+      for (let bi = 0; bi < rawLedgerSource.length; bi += 1) {
+        const b = rawLedgerSource[bi];
         if (!b || typeof b !== "object") continue;
-        if ((curBeatId && b.id === curBeatId) || (Number.isFinite(curBeatStart) && Number(b.start_ms) >= curBeatStart)) {
+        const hasStart = b.start_ms !== undefined && b.start_ms !== null && Number.isFinite(Number(b.start_ms));
+        const bStart = hasStart ? Number(b.start_ms) : cursorMs;
+        const bDur = Number(b.duration_ms ?? b.target_duration_ms ?? 0);
+        const bEnd =
+          b.end_ms !== undefined && b.end_ms !== null && Number.isFinite(Number(b.end_ms))
+            ? Number(b.end_ms)
+            : bStart + Math.max(0, Number.isFinite(bDur) ? bDur : 0);
+        cursorMs = Math.max(cursorMs, bEnd);
+        normLedgerBeats.push({
+          raw: b,
+          origIdx: bi,
+          id: safeString(b.id, ""),
+          startMs: bStart,
+          props: safePlainObject(b.props ?? b.scene_props),
+        });
+      }
+      normLedgerBeats.sort((a, b) => a.startMs - b.startMs || a.origIdx - b.origIdx);
+
+      const curBeatObj = state?.beat || null;
+      const curBeatId = safeString(curBeatObj?.id, "");
+      const curMatch = normLedgerBeats.find(
+        (nb) => nb.raw === curBeatObj || (curBeatId && nb.id === curBeatId),
+      );
+      const curBeatStart = curMatch
+        ? curMatch.startMs
+        : Number.isFinite(Number(curBeatObj?.start_ms))
+          ? Number(curBeatObj.start_ms)
+          : Number.isFinite(Number(state?.timeMs))
+            ? Number(state.timeMs)
+            : Infinity;
+
+      const sideMap = Object.create(null);
+      for (const nb of normLedgerBeats) {
+        if (nb.raw === curBeatObj || (curBeatId && nb.id === curBeatId) || nb.startMs >= curBeatStart) {
           break;
         }
-        const bProps = safePlainObject(b.props);
-        const bWorld = safeString(bProps.world_id ?? b.world_id, "");
+        const bWorld = safeString(nb.props.world_id ?? nb.raw.world_id, "");
         if (bWorld !== worldId) continue;
-        const bActors = Array.isArray(bProps.actors) ? bProps.actors : [];
-        const bSlots = resolveFormationSlots(bProps.stage_formation, bActors, {
+        const bActors = Array.isArray(nb.props.actors) ? nb.props.actors : [];
+        const bSlots = resolveFormationSlots(nb.props.stage_formation, bActors, {
           width,
           height,
           worldId,
           worldAxisLedger: { [worldId]: sideMap },
         });
         for (const s of bSlots) {
-          if (!sideMap[s.id]) sideMap[s.id] = s.axisSide;
+          if (!sideMap[s.id] && (s.axisSide === "left" || s.axisSide === "right")) {
+            sideMap[s.id] = s.axisSide;
+          }
         }
       }
       worldAxisLedger[worldId] = sideMap;
@@ -861,7 +904,20 @@ export function renderScene(ctx, sceneHostEl, state) {
           }
         : null;
       if (entityType !== "stickman_2d") {
-        const rig = createEntityRig(item.aCfg);
+        const effScaleMul = Number(item.emphasis?.scaleMultiplier ?? 1.0);
+        const rigCfg =
+          Math.abs(effScaleMul - 1.0) > 1e-4
+            ? {
+                ...item.aCfg,
+                scale: finiteClamp(
+                  finiteClamp(item.aCfg.scale ?? 1.0, 0.4, 2.2, 1.0) * effScaleMul,
+                  0.4,
+                  2.2,
+                  1.0,
+                ),
+              }
+            : item.aCfg;
+        const rig = createEntityRig(rigCfg);
         rig.evaluateKeyframes(localTimeMs, {
           width,
           height,
@@ -1034,12 +1090,32 @@ export function renderScene(ctx, sceneHostEl, state) {
         const br = behindSubjectInfo.placement.rect;
         const fs = Number(behindSubjectInfo.fontSize || 110);
         const cy = br.y + br.height * 0.52;
-        balloonObstacles.push({
+        let obsRect = {
           x: br.x,
           y: Math.round(cy - fs * 0.6),
           width: br.width,
           height: Math.round(fs * 1.2),
-        });
+        };
+        if (shouldProjectCamera && state?.camera) {
+          const planeZ = useInternalCamera ? DEPTH_PLANES.MID_BG : DEPTH_PLANES.MIDGROUND;
+          const corners = [
+            { x: obsRect.x, y: obsRect.y },
+            { x: obsRect.x + obsRect.width, y: obsRect.y },
+            { x: obsRect.x, y: obsRect.y + obsRect.height },
+            { x: obsRect.x + obsRect.width, y: obsRect.y + obsRect.height },
+          ].map((pt) => projectPointInternalCamera(pt, state.camera, planeZ, width, height));
+          const minPx = Math.min(...corners.map((c) => c.x));
+          const maxPx = Math.max(...corners.map((c) => c.x));
+          const minPy = Math.min(...corners.map((c) => c.y));
+          const maxPy = Math.max(...corners.map((c) => c.y));
+          obsRect = {
+            x: Math.round(minPx),
+            y: Math.round(minPy),
+            width: Math.max(1, Math.round(maxPx - minPx)),
+            height: Math.max(1, Math.round(maxPy - minPy)),
+          };
+        }
+        balloonObstacles.push(obsRect);
       }
       balloonPlacements = renderPostCameraSpeechBalloons(
         balloonHost,
@@ -1049,6 +1125,7 @@ export function renderScene(ctx, sceneHostEl, state) {
           width,
           height,
           safeArea: state?.safeArea,
+          captionRect: state?.captionRect ?? null,
           obstacles: balloonObstacles,
           opacity: choreo.textAlpha,
         },

@@ -283,9 +283,11 @@ function createProceduralEntityRig(entityType, spec) {
       const headR = Math.min(w, h) * 0.082 * sc;
       const footY = hasExplicitY ? h * yNorm : finiteClamp(evalCtx?.floorY ?? h * 0.67, 64, h, h * 0.67);
       const bobPx = Math.sin(Number(timeMs || 0) * 0.004) * headR * 0.06;
-      const headY = footY - headR * 2.6 + bobPx;
-      state = { x: w * xNorm, y: headY, headR, footY, scale: sc, bobPx, bundleClockMs: Number(evalCtx?.bundleClockMs ?? timeMs ?? 0), seed: Number(evalCtx?.seed ?? 42) };
+      const restHeadY = footY - headR * 2.6;
+      const headY = restHeadY + bobPx;
+      state = { x: w * xNorm, y: headY, restHeadY, headR, footY, scale: sc, bobPx, bundleClockMs: Number(evalCtx?.bundleClockMs ?? timeMs ?? 0), seed: Number(evalCtx?.seed ?? 42) };
       anchors = buildStandardAnchorMap(state);
+      anchors.rest_head_center = { x: Number(state.x.toFixed(2)), y: Number(restHeadY.toFixed(2)) };
       return { entityType, ...state, xNorm, yNorm, hasExplicitY };
     },
 
@@ -340,6 +342,7 @@ function createProceduralEntityRig(entityType, spec) {
       if (!ctx || typeof ctx.beginPath !== "function") {
         return {
           headCenter: anchors.head_center,
+          restHeadCenter: anchors.rest_head_center || anchors.head_center,
           headRadius: state.headR,
           footY: state.footY,
           propAnchor: anchors.prop_anchor,
@@ -390,6 +393,7 @@ function createProceduralEntityRig(entityType, spec) {
 
       return {
         headCenter: anchors.head_center,
+        restHeadCenter: anchors.rest_head_center || anchors.head_center,
         headRadius: state.headR,
         footY: state.footY,
         propAnchor: anchors.prop_anchor,

@@ -15,6 +15,14 @@
 
 import { splitMix32Unit } from "./behavior_fsm.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
+import { resolveWardrobeSpec } from "./wardrobe_system.mjs";
+
+const SKIN_TONE_FILLS = Object.freeze({
+  warm: "#f2cfa9",
+  light: "#f9dec2",
+  tan: "#d9a374",
+  paper: "#f8fafc",
+});
 
 export const SUPPORTED_STAGE_FORMATIONS = Object.freeze([
   "single",
@@ -90,26 +98,36 @@ export const STAGE_FORMATION_SLOTS = Object.freeze({
 });
 
 /**
- * Pure RGB hex mixer used for active-speaker listener palette dimming (18-24% toward shadow)
- * without ever resorting to `ctx.globalAlpha < 1` (which leaks overlapping joints/clothes).
+ * Pure RGB/hex color parser supporting `#rgb`, `#rrggbb`, `#rrggbbaa`, `rgb(...)`, and `rgba(...)`
+ * used for active-speaker listener palette dimming (18-24% toward shadow) without `globalAlpha < 1`.
  */
-function parseHexRgb(hex) {
-  if (typeof hex !== "string") return [30, 58, 95];
-  const s = hex.trim();
-  if (!s.startsWith("#")) return [30, 58, 95];
-  const h = s.slice(1);
-  if (/^[0-9a-f]{3}$/i.test(h)) {
-    return [
-      parseInt(h[0] + h[0], 16),
-      parseInt(h[1] + h[1], 16),
-      parseInt(h[2] + h[2], 16),
-    ];
+function parseColorRgb(colorStr) {
+  if (typeof colorStr !== "string") return [30, 58, 95];
+  const s = colorStr.trim();
+  if (s.startsWith("#")) {
+    const h = s.slice(1);
+    if (/^[0-9a-f]{3}$/i.test(h)) {
+      return [
+        parseInt(h[0] + h[0], 16),
+        parseInt(h[1] + h[1], 16),
+        parseInt(h[2] + h[2], 16),
+      ];
+    }
+    if (/^[0-9a-f]{6}$/i.test(h) || /^[0-9a-f]{8}$/i.test(h)) {
+      return [
+        parseInt(h.slice(0, 2), 16),
+        parseInt(h.slice(2, 4), 16),
+        parseInt(h.slice(4, 6), 16),
+      ];
+    }
+    return [30, 58, 95];
   }
-  if (/^[0-9a-f]{6}$/i.test(h) || /^[0-9a-f]{8}$/i.test(h)) {
+  const m = /^rgba?\(\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)/i.exec(s);
+  if (m) {
     return [
-      parseInt(h.slice(0, 2), 16),
-      parseInt(h.slice(2, 4), 16),
-      parseInt(h.slice(4, 6), 16),
+      Math.max(0, Math.min(255, Math.round(Number(m[1])))),
+      Math.max(0, Math.min(255, Math.round(Number(m[2])))),
+      Math.max(0, Math.min(255, Math.round(Number(m[3])))),
     ];
   }
   return [30, 58, 95];
@@ -117,13 +135,24 @@ function parseHexRgb(hex) {
 
 export function mixRgbHex(colorHex, targetHex, ratio = LISTENER_DIM_FACTOR) {
   const t = finiteClamp(ratio, 0, 1, LISTENER_DIM_FACTOR);
-  const a = parseHexRgb(sanitizeCssColor(colorHex, "#1e3a5f"));
-  const b = parseHexRgb(sanitizeCssColor(targetHex, "#0f172a"));
+  const a = parseColorRgb(sanitizeCssColor(colorHex, "#1e3a5f"));
+  const b = parseColorRgb(sanitizeCssColor(targetHex, "#0f172a"));
   const r = Math.round(a[0] + (b[0] - a[0]) * t);
   const g = Math.round(a[1] + (b[1] - a[1]) * t);
   const bl = Math.round(a[2] + (b[2] - a[2]) * t);
   const toHex = (n) => Math.max(0, Math.min(255, n)).toString(16).padStart(2, "0");
   return `#${toHex(r)}${toHex(g)}${toHex(bl)}`;
+}
+
+/**
+ * Classify normalized horizontal position into `"left" | "center" | "right"`.
+ * Center actors (`|x - 0.5| < 0.04`) are NOT pinned to `"right"` so they never collapse
+ * onto a right-side partner in a subsequent two-shot!
+ */
+export function classifyAxisSide(xNorm) {
+  const x = Number(xNorm);
+  if (!Number.isFinite(x) || Math.abs(x - 0.5) < 0.04) return "center";
+  return x < 0.5 ? "left" : "right";
 }
 
 /**
@@ -150,7 +179,8 @@ export function resolve180AxisSides(worldId, actors, ledger = null) {
     if (existing[id] === "left" || existing[id] === "right") {
       out[id] = existing[id];
     } else if (a.x !== undefined && Number.isFinite(Number(a.x))) {
-      out[id] = Number(a.x) < 0.5 ? "left" : "right";
+      const side = classifyAxisSide(Number(a.x));
+      if (side !== "center") out[id] = side;
     }
   }
   return out;
@@ -182,16 +212,53 @@ export function resolveFormationSlots(formationId, rawActors, opts = {}) {
   const w = finiteClamp(opts.width ?? 1080, 64, 7680, 1080);
   const h = finiteClamp(opts.height ?? 1920, 64, 7680, 1920);
   const isLandscape = w > h * 1.15;
+  const isSquare = !isLandscape && Math.abs(w - h) <= Math.max(w, h) * 0.2;
   const axisSides = resolve180AxisSides(opts.worldId, actors, opts.worldAxisLedger);
+
+  // Guard against same-side stacking: if 2 actors are both pinned to the exact same side from a prior
+  // 4-actor beat, do not collapse them onto one half of a 2-slot formation!
+  let allowAxisFlip = true;
+  if (count === 2) {
+    const id0 = safeString(safePlainObject(actors[0]).id, "actor_0");
+    const id1 = safeString(safePlainObject(actors[1]).id, "actor_1");
+    if (axisSides[id0] && axisSides[id0] === axisSides[id1]) {
+      allowAxisFlip = false;
+    }
+  }
 
   const resolved = actors.map((raw, idx) => {
     const cfg = safePlainObject(raw);
     const id = safeString(cfg.id, `actor_${idx}`);
     const slot = template[idx % template.length];
     let slotX = slot.x;
+    let slotY = slot.y;
+    let slotScale = slot.scale;
     // Widen spacing subtly on landscape 16:9 stages
     if (isLandscape && count >= 2) {
       slotX = finiteClamp(0.5 + (slot.x - 0.5) * 1.12, 0.12, 0.88, slot.x);
+    } else if (isSquare && count >= 3) {
+      // Prevent head overlap on 1:1 square stages where headR = min(w,h)*0.088 is taller relative to height
+      if (key === "classroom_stage") {
+        const sqClassroom = [
+          { x: 0.2, y: 0.78, scale: 0.88 },
+          { x: 0.62, y: 0.56, scale: 0.76 },
+          { x: 0.84, y: 0.68, scale: 0.8 },
+          { x: 0.44, y: 0.8, scale: 0.82 },
+        ][idx % 4];
+        slotX = sqClassroom.x;
+        slotY = sqClassroom.y;
+        slotScale = sqClassroom.scale;
+      } else if (key === "boardroom_4") {
+        const sqBoard = [
+          { x: 0.32, y: 0.56, scale: 0.76 },
+          { x: 0.68, y: 0.56, scale: 0.76 },
+          { x: 0.18, y: 0.8, scale: 0.88 },
+          { x: 0.82, y: 0.8, scale: 0.88 },
+        ][idx % 4];
+        slotX = sqBoard.x;
+        slotY = sqBoard.y;
+        slotScale = sqBoard.scale;
+      }
     }
 
     const hasExplicitX = cfg.x !== undefined && cfg.x !== null && Number.isFinite(Number(cfg.x));
@@ -203,8 +270,13 @@ export function resolveFormationSlots(formationId, rawActors, opts = {}) {
     let x = hasExplicitX ? finiteClamp(Number(cfg.x), 0.08, 0.92, slotX) : slotX;
     let facing = hasExplicitFacing ? safeString(cfg.facing, slot.facing).toLowerCase() : slot.facing;
 
+    // Derive inward facing when caller supplies explicit X without explicit facing on multi-actor stages
+    if (hasExplicitX && !hasExplicitFacing && count >= 2) {
+      facing = x < 0.46 ? "right" : x > 0.54 ? "left" : "front";
+    }
+
     // Enforce 180-degree Axis Continuity when world_id pins this actor to left/right side
-    const pinnedSide = axisSides[id];
+    const pinnedSide = allowAxisFlip ? axisSides[id] : null;
     if (pinnedSide === "left" && x > 0.5 && !hasExplicitX) {
       x = Number((1 - x).toFixed(4));
       if (!hasExplicitFacing && facing === "left") facing = "right";
@@ -218,13 +290,13 @@ export function resolveFormationSlots(formationId, rawActors, opts = {}) {
       formation: key,
       slotIndex: idx,
       x: Number(x.toFixed(4)),
-      y: hasExplicitY ? finiteClamp(Number(cfg.y), 0.25, 0.95, slot.y) : slot.y,
+      y: hasExplicitY ? finiteClamp(Number(cfg.y), 0.25, 0.95, slotY) : slotY,
       hasFormationY: key !== "single" && key !== "duo_dialogue" && !hasExplicitY,
       zDepth: hasExplicitZ ? finiteClamp(Number(cfg.z_depth), 0.1, 1.5, slot.zDepth) : slot.zDepth,
-      scale: hasExplicitScale ? finiteClamp(Number(cfg.scale), 0.45, 2.0, slot.scale) : slot.scale,
+      scale: hasExplicitScale ? finiteClamp(Number(cfg.scale), 0.45, 2.0, slotScale) : slotScale,
       facing,
       depthPlane: slot.depthPlane,
-      axisSide: x < 0.5 ? "left" : "right",
+      axisSide: classifyAxisSide(x),
     };
   });
 
@@ -351,24 +423,36 @@ export function computeActiveSpeakerEmphasis(actorCfg, opts = {}) {
     };
   }
 
-  // Listener: dim clothing & skin palette by 18-24% toward env shadow (zero globalAlpha!)
+  // Listener: resolve true preset wardrobe & skin colors first, then dim 18-24% toward shadow (0 globalAlpha!)
   const wCfg = safePlainObject(cfg.wardrobe);
-  const basePrimary = sanitizeCssColor(wCfg.primary_color ?? cfg.outfit_color ?? cfg.color, "#1e3a5f");
-  const baseSecondary = sanitizeCssColor(wCfg.secondary_color, "#f8fafc");
-  const baseAccent = sanitizeCssColor(wCfg.accent_color, "#f59e0b");
-  const baseBottoms = sanitizeCssColor(wCfg.bottoms_color, "#334155");
-  const baseSkin = sanitizeCssColor(cfg.skin_color, "#fde68a");
+  const resolvedW = resolveWardrobeSpec(cfg);
+  const charStyle = safeString(cfg.character_style ?? cfg.style, "studio_cel").toLowerCase();
+  const skinKey = safeString(cfg.skin, charStyle === "comic_paper" ? "paper" : "warm").toLowerCase();
+  const baseSkin = sanitizeCssColor(cfg.skin_color, SKIN_TONE_FILLS[skinKey] || SKIN_TONE_FILLS.warm);
+
+  const dimmedPrimary = mixRgbHex(resolvedW.colors.primary, envShadowHex, dimRatio);
+  const dimmedSecondary = mixRgbHex(resolvedW.colors.secondary, envShadowHex, dimRatio);
+  const dimmedAccent = mixRgbHex(resolvedW.colors.accent, envShadowHex, dimRatio);
+  const dimmedBottoms = mixRgbHex(resolvedW.colors.bottoms, envShadowHex, dimRatio);
+  const dimmedFootwear = mixRgbHex(resolvedW.colors.footwear, envShadowHex, dimRatio);
+  const dimmedHair = mixRgbHex(resolvedW.colors.hair, envShadowHex, dimRatio);
+  const dimmedHat = mixRgbHex(resolvedW.colors.hat, envShadowHex, dimRatio);
+  const hasExplicitColor = typeof cfg.color === "string" && cfg.color.trim().length > 0;
 
   const dimmedCfg = {
     ...cfg,
+    ...(hasExplicitColor ? { color: mixRgbHex(cfg.color, envShadowHex, dimRatio) } : {}),
     skin_color: mixRgbHex(baseSkin, envShadowHex, dimRatio * 0.85),
-    outfit_color: mixRgbHex(basePrimary, envShadowHex, dimRatio),
+    outfit_color: dimmedPrimary,
     wardrobe: {
       ...wCfg,
-      primary_color: mixRgbHex(basePrimary, envShadowHex, dimRatio),
-      secondary_color: mixRgbHex(baseSecondary, envShadowHex, dimRatio),
-      accent_color: mixRgbHex(baseAccent, envShadowHex, dimRatio),
-      bottoms_color: mixRgbHex(baseBottoms, envShadowHex, dimRatio),
+      primary_color: dimmedPrimary,
+      secondary_color: dimmedSecondary,
+      accent_color: dimmedAccent,
+      bottoms_color: dimmedBottoms,
+      footwear_color: dimmedFootwear,
+      hair_color: dimmedHair,
+      hat_color: dimmedHat,
     },
   };
 
@@ -418,80 +502,82 @@ export function renderProceduralCrowdBackdrop(ctx, crowdCfg, dims = {}) {
 
   const unitR = Math.min(width, height) * 0.036;
   const rows = rawPreset === "classroom_rows" ? 3 : 2;
-  for (let i = 0; i < count; i += 1) {
-    const row = i % rows;
-    const depthFrac = row / Math.max(1, rows);
-    const uX = (i + 0.5) / count;
-    const jitterX = (splitMix32Unit(seed * 131 + i * 29) - 0.5) * (0.45 / count);
-    const px = width * finiteClamp(0.08 + (uX + jitterX) * 0.84, 0.06, 0.94, 0.5);
-    const scaleRow = 0.72 + depthFrac * 0.28;
-    const r = unitR * scaleRow;
-    const baseY = floorY - (rows - 1 - row) * r * 1.45 - r * 0.4;
-    const phase = splitMix32Unit(seed * 73 + i * 17) * Math.PI * 2;
+  // Painter's order: draw strictly back-to-front by row so back silhouettes never paint over front ones
+  for (let row = 0; row < rows; row += 1) {
+    for (let i = row; i < count; i += rows) {
+      const depthFrac = row / Math.max(1, rows);
+      const uX = (i + 0.5) / count;
+      const jitterX = (splitMix32Unit(seed * 131 + i * 29) - 0.5) * (0.45 / count);
+      const px = width * finiteClamp(0.08 + (uX + jitterX) * 0.84, 0.06, 0.94, 0.5);
+      const scaleRow = 0.72 + depthFrac * 0.28;
+      const r = unitR * scaleRow;
+      const baseY = floorY - (rows - 1 - row) * r * 1.45 - r * 0.4;
+      const phase = splitMix32Unit(seed * 73 + i * 17) * Math.PI * 2;
 
-    let bobY = Math.sin(timeSec * 2.4 + phase) * r * 0.1;
-    let armRaise = 0;
-    if (rawPreset === "cheering_wave") {
-      const wave = Math.sin(timeSec * 3.8 - uX * Math.PI * 2.2);
-      bobY = -Math.max(0, wave) * r * 0.55;
-      armRaise = Math.max(0, wave);
-    } else if (rawPreset === "audience_clap") {
-      bobY = Math.abs(Math.sin(timeSec * 5.2 + phase)) * r * 0.14;
-      armRaise = 0.45 + 0.25 * Math.sin(timeSec * 9.0 + phase);
-    } else if (rawPreset === "protest_signs") {
-      bobY = Math.sin(timeSec * 3.2 + phase) * r * 0.22;
-      armRaise = 0.85;
-    } else if (rawPreset === "classroom_rows") {
-      bobY = Math.sin(timeSec * 1.3 + phase) * r * 0.06;
-    }
+      let bobY = Math.sin(timeSec * 2.4 + phase) * r * 0.1;
+      let armRaise = 0;
+      if (rawPreset === "cheering_wave") {
+        const wave = Math.sin(timeSec * 3.8 - uX * Math.PI * 2.2);
+        bobY = -Math.max(0, wave) * r * 0.55;
+        armRaise = Math.max(0, wave);
+      } else if (rawPreset === "audience_clap") {
+        bobY = Math.abs(Math.sin(timeSec * 5.2 + phase)) * r * 0.14;
+        armRaise = 0.45 + 0.25 * Math.sin(timeSec * 9.0 + phase);
+      } else if (rawPreset === "protest_signs") {
+        bobY = Math.sin(timeSec * 3.2 + phase) * r * 0.22;
+        armRaise = 0.85;
+      } else if (rawPreset === "classroom_rows") {
+        bobY = Math.sin(timeSec * 1.3 + phase) * r * 0.06;
+      }
 
-    const headY = baseY - r * 2.35 + bobY;
-    // Head silhouette
-    ctx.beginPath();
-    ctx.arc(px, headY, r * 0.62, 0, Math.PI * 2);
-    ctx.fill();
-
-    // Shoulder / torso silhouette
-    if (typeof ctx.roundRect === "function") {
+      const headY = baseY - r * 2.35 + bobY;
+      // Head silhouette
       ctx.beginPath();
-      ctx.roundRect(px - r * 0.82, headY + r * 0.68, r * 1.64, r * 1.75, r * 0.55);
+      ctx.arc(px, headY, r * 0.62, 0, Math.PI * 2);
       ctx.fill();
-    } else if (typeof ctx.rect === "function") {
-      ctx.beginPath();
-      ctx.rect(px - r * 0.82, headY + r * 0.68, r * 1.64, r * 1.75);
-      ctx.fill();
-    } else if (typeof ctx.fillRect === "function") {
-      ctx.fillRect(px - r * 0.82, headY + r * 0.68, r * 1.64, r * 1.75);
-    }
 
-    // Coordinated raised arms / protest placards
-    if (armRaise > 0.12) {
-      ctx.lineWidth = Math.max(2, r * 0.22);
-      const liftY = headY + r * (0.5 - armRaise * 1.35);
-      ctx.beginPath();
-      ctx.moveTo(px - r * 0.68, headY + r * 0.9);
-      ctx.lineTo(px - r * 1.05, liftY);
-      ctx.moveTo(px + r * 0.68, headY + r * 0.9);
-      ctx.lineTo(px + r * 1.05, liftY);
-      ctx.stroke();
+      // Shoulder / torso silhouette
+      if (typeof ctx.roundRect === "function") {
+        ctx.beginPath();
+        ctx.roundRect(px - r * 0.82, headY + r * 0.68, r * 1.64, r * 1.75, r * 0.55);
+        ctx.fill();
+      } else if (typeof ctx.rect === "function") {
+        ctx.beginPath();
+        ctx.rect(px - r * 0.82, headY + r * 0.68, r * 1.64, r * 1.75);
+        ctx.fill();
+      } else if (typeof ctx.fillRect === "function") {
+        ctx.fillRect(px - r * 0.82, headY + r * 0.68, r * 1.64, r * 1.75);
+      }
 
-      if (rawPreset === "protest_signs" && i % 3 === 0) {
-        ctx.save();
-        ctx.fillStyle = accent;
-        const signW = r * 1.9;
-        const signH = r * 1.1;
-        if (typeof ctx.roundRect === "function") {
-          ctx.beginPath();
-          ctx.roundRect(px - signW * 0.5, liftY - signH, signW, signH, r * 0.16);
-          ctx.fill();
-        } else if (typeof ctx.rect === "function") {
-          ctx.beginPath();
-          ctx.rect(px - signW * 0.5, liftY - signH, signW, signH);
-          ctx.fill();
-        } else if (typeof ctx.fillRect === "function") {
-          ctx.fillRect(px - signW * 0.5, liftY - signH, signW, signH);
+      // Coordinated raised arms / protest placards
+      if (armRaise > 0.12) {
+        ctx.lineWidth = Math.max(2, r * 0.22);
+        const liftY = headY + r * (0.5 - armRaise * 1.35);
+        ctx.beginPath();
+        ctx.moveTo(px - r * 0.68, headY + r * 0.9);
+        ctx.lineTo(px - r * 1.05, liftY);
+        ctx.moveTo(px + r * 0.68, headY + r * 0.9);
+        ctx.lineTo(px + r * 1.05, liftY);
+        ctx.stroke();
+
+        if (rawPreset === "protest_signs" && i % 3 === 0) {
+          ctx.save();
+          ctx.fillStyle = accent;
+          const signW = r * 1.9;
+          const signH = r * 1.1;
+          if (typeof ctx.roundRect === "function") {
+            ctx.beginPath();
+            ctx.roundRect(px - signW * 0.5, liftY - signH, signW, signH, r * 0.16);
+            ctx.fill();
+          } else if (typeof ctx.rect === "function") {
+            ctx.beginPath();
+            ctx.rect(px - signW * 0.5, liftY - signH, signW, signH);
+            ctx.fill();
+          } else if (typeof ctx.fillRect === "function") {
+            ctx.fillRect(px - signW * 0.5, liftY - signH, signW, signH);
+          }
+          ctx.restore();
         }
-        ctx.restore();
       }
     }
   }

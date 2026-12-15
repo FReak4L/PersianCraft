@@ -57,6 +57,31 @@ def resolve_mastering_profile(spec: ProjectSpecV1) -> dict[str, float] | None:
     return dict(profile)
 
 
+def _resolve_true_peak_dbtp(
+    spec: ProjectSpecV1,
+    profile: Mapping[str, float] | None = None,
+    *,
+    default_tp: Any = -1.5,
+) -> float:
+    """Resolve effective true-peak dBTP ceiling (spec override > profile > default)."""
+    raw_tp = spec.extensions.get("true_peak_dbtp")
+    if raw_tp is None and profile is not None:
+        raw_tp = profile["true_peak_dbtp"]
+    if raw_tp is None:
+        raw_tp = default_tp
+    if raw_tp is None:
+        raw_tp = -1.5
+    if isinstance(raw_tp, bool):
+        raise ValueError(f"Invalid boolean true_peak_dbtp override: {raw_tp!r}")
+    try:
+        tp_val = float(raw_tp)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid true_peak_dbtp override: {raw_tp!r}") from exc
+    if not math.isfinite(tp_val):
+        raise ValueError(f"Non-finite true_peak_dbtp override: {raw_tp!r}")
+    return tp_val
+
+
 def _format_lufs(value: float) -> str:
     if float(value).is_integer():
         return str(int(value))
@@ -249,9 +274,11 @@ class FfmpegTwoPassAudioMaster:
             duck_filters.append(f"volume='{expr}':eval=frame")
 
         if carve_bands is not None:
-            resolved_bands: list[tuple[int, float]] = [
-                (int(freq), float(gain)) for freq, gain in carve_bands
-            ]
+            resolved_bands: list[tuple[int, float]] = []
+            for freq, gain in carve_bands:
+                if isinstance(freq, bool) or isinstance(gain, bool):
+                    raise ValueError(f"Invalid boolean in carve_bands: {(freq, gain)!r}")
+                resolved_bands.append((int(freq), float(gain)))
         elif voice_pcm16 is not None:
             resolved_bands = compute_voice_spectral_carve_bands(
                 voice_pcm16,
@@ -295,21 +322,11 @@ class FfmpegTwoPassAudioMaster:
             else (profile["lra"] if profile is not None else 11.0)
         )
         lra_str = _format_lufs(effective_lra)
-        raw_tp = spec.extensions.get("true_peak_dbtp")
-        if raw_tp is None and profile is not None:
-            raw_tp = profile["true_peak_dbtp"]
-        if raw_tp is None:
-            raw_tp = self.manifest.config.get("true_peak_dbtp")
-        if raw_tp is None:
-            raw_tp = -1.5
-        if isinstance(raw_tp, bool):
-            raise ValueError(f"Invalid boolean true_peak_dbtp override: {raw_tp!r}")
-        try:
-            tp_val = float(raw_tp)
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Invalid true_peak_dbtp override: {raw_tp!r}") from exc
-        if not math.isfinite(tp_val):
-            raise ValueError(f"Non-finite true_peak_dbtp override: {raw_tp!r}")
+        tp_val = _resolve_true_peak_dbtp(
+            spec,
+            profile,
+            default_tp=self.manifest.config.get("true_peak_dbtp"),
+        )
         tp_str = f"{tp_val:.1f}"
         parts = [f"I={target_i}", f"TP={tp_str}", f"LRA={lra_str}"]
         if measured_loudnorm:
@@ -402,7 +419,15 @@ class FfmpegTwoPassAudioMaster:
             else []
         )
         stem_norm = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo"
-        limiter_filter = "alimiter=limit=0.841395:attack=5:release=50:level=disabled:latency=1"
+        tp_val = _resolve_true_peak_dbtp(
+            spec,
+            profile,
+            default_tp=self.manifest.config.get("true_peak_dbtp"),
+        )
+        limit_lin = max(0.0625, min(1.0, math.pow(10.0, tp_val / 20.0)))
+        limiter_filter = (
+            f"alimiter=limit={limit_lin:.6f}:attack=5:release=50:level=disabled:latency=1"
+        )
         # Stay in native fltp (48 kHz stereo) for AAC — zero redundant fltp->s32->fltp round-trip.
         # Place apad=whole_dur AFTER Pass-2 loudnorm so mastered .m4a hits min_duration_s in 1 pass.
         output_tail = (
@@ -442,13 +467,14 @@ class FfmpegTwoPassAudioMaster:
             return [voice_seg, sfx_seg, mix_seg]
 
         # Multi-input -filter_complex graph with explicit pads:
-        # split processed voice into sidechain trigger [v_sc] and mix bus [v_mix],
-        # normalize BGM [1:a] once to 48 kHz stereo fltp BEFORE sidechaincompress & 3 kHz pocket,
-        # apply -14 dB bed, then mix -> loudnorm -> aresample=48000 -> alimiter -> fltp -> apad.
+        # split processed voice into sidechain trigger [v_sc] and mix bus [v_mix] when using
+        # sidechaincompress (skipped when coalesced narration_windows_ms ducking replaces it),
+        # normalize BGM [1:a] once to 48 kHz stereo fltp, apply either dynamic vocal carve EQ
+        # or static 3 kHz pocket (never double-notched), apply -14 dB bed, then mix -> loudnorm.
         ratio = max(2.0, min(12.0, abs(ac.duck_db) / 3.0))
-        voice_seg = f"[0:a]{voice_pre_mix},asplit=2[v_sc][v_mix]"
         bgm_in_seg = f"[1:a]{stem_norm}[bgm_in]"
-        extra_bgm_filters: list[str] = []
+        duck_filters: list[str] = []
+        carve_eq_filter = ""
         if narration_windows_ms or voice_spectral_carve_bands:
             bgm_duck_db = (
                 float(profile.get("bgm_duck_db", -12.0)) if profile is not None else -12.0
@@ -458,16 +484,26 @@ class FfmpegTwoPassAudioMaster:
                 carve_bands=voice_spectral_carve_bands,
                 duck_db=bgm_duck_db,
             )
-            extra_bgm_filters = list(bgm_enh["bgm_filters"])
-        bgm_chain_parts = [
-            (
+            duck_filters = list(bgm_enh["duck_filters"])
+            carve_eq_filter = str(bgm_enh["spectral_carve_eq_filter"])
+
+        bgm_chain_parts: list[str] = []
+        if duck_filters:
+            # Coalesced narration envelope ducking replaces sidechaincompress (no double-ducking).
+            voice_seg = f"[0:a]{voice_pre_mix}[v_mix]"
+            eq_stage = carve_eq_filter if carve_eq_filter else "equalizer=f=3000:t=q:w=1.0:g=-3.0"
+            bgm_chain_parts.append(f"[bgm_in]{eq_stage}")
+            bgm_chain_parts.extend(duck_filters)
+        else:
+            voice_seg = f"[0:a]{voice_pre_mix},asplit=2[v_sc][v_mix]"
+            bgm_chain_parts.append(
                 f"[bgm_in][v_sc]sidechaincompress=detection=rms:threshold=0.04:ratio={ratio:.1f}"
                 ":knee=4:attack=20:release=300:makeup=1"
-            ),
-            "equalizer=f=3000:t=q:w=1.0:g=-3.0",
-            *extra_bgm_filters,
-            "volume=-14dB[bgm]",
-        ]
+            )
+            bgm_chain_parts.append(
+                carve_eq_filter if carve_eq_filter else "equalizer=f=3000:t=q:w=1.0:g=-3.0"
+            )
+        bgm_chain_parts.append("volume=-14dB[bgm]")
         bgm_seg = ",".join(bgm_chain_parts)
         if not has_sfx:
             post_mix = [
@@ -671,11 +707,22 @@ def merge_narration_duck_windows(
     spans: list[tuple[int, int]] = []
     for item in windows_ms:
         if isinstance(item, Mapping):
-            s = max(0, int(item.get("start_ms", 0)))
-            e = max(s, int(item.get("end_ms", s)))
+            raw_s = item.get("start_ms", 0)
+            raw_e = item.get("end_ms", raw_s)
         else:
-            s = max(0, int(item[0]))
-            e = max(s, int(item[1]))
+            raw_s = item[0]
+            raw_e = item[1]
+        if isinstance(raw_s, bool) or isinstance(raw_e, bool):
+            raise ValueError(f"Window endpoints must be numeric, not boolean: {item!r}")
+        if (isinstance(raw_s, float) and not math.isfinite(raw_s)) or (
+            isinstance(raw_e, float) and not math.isfinite(raw_e)
+        ):
+            raise ValueError(f"Window endpoints must be finite: {item!r}")
+        try:
+            s = max(0, int(raw_s))
+            e = max(s, int(raw_e))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"Invalid narration duck window endpoints: {item!r}") from exc
         if e > s:
             spans.append((s, e))
 
@@ -785,13 +832,23 @@ def build_spectral_carve_eq_filter(
     q: float = 2.87,
 ) -> str:
     """Build an FFmpeg 3rd-octave peaking equalizer filter string from ``(freq_hz, gain_db)``."""
-    if not math.isfinite(q) or q <= 0.0:
+    if isinstance(q, bool) or not math.isfinite(q) or q <= 0.0:
         raise ValueError("q must be a positive finite float")
     parts: list[str] = []
     for freq, gain_db in carve_bands:
-        f_hz = int(freq)
-        g_val = float(gain_db)
-        if f_hz <= 0 or not math.isfinite(g_val):
+        if isinstance(freq, bool) or isinstance(gain_db, bool):
+            raise ValueError(f"Invalid boolean in spectral carve band: {(freq, gain_db)!r}")
+        try:
+            f_num = float(freq)
+            g_val = float(gain_db)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Invalid spectral carve band: {(freq, gain_db)!r}") from exc
+        if not math.isfinite(f_num) or not math.isfinite(g_val):
             raise ValueError(f"Invalid spectral carve band: {(freq, gain_db)!r}")
+        f_hz = int(freq)
+        if not (20 <= f_hz <= 22000) or not (-24.0 <= g_val <= 0.0):
+            raise ValueError(
+                f"Spectral carve band out of range (20..22000 Hz, -24..0 dB): {(freq, gain_db)!r}"
+            )
         parts.append(f"equalizer=f={f_hz}:t=q:w={q:.2f}:g={g_val:.1f}")
     return ",".join(parts)

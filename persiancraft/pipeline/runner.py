@@ -101,8 +101,11 @@ from persiancraft.pipeline.media_qa import (
     write_receipt,
 )
 from persiancraft.providers.audio.master import (
+    compute_voice_spectral_carve_bands,
+    merge_narration_duck_windows,
     parse_loudnorm_pass1_json,
     resolve_effective_post_atempo,
+    resolve_mastering_profile,
 )
 from persiancraft.providers.audio.sfx_bus import mix_sfx_bus
 from persiancraft.providers.audio.sfx_vault import SfxVault
@@ -953,6 +956,46 @@ def _probe_audio_duration_s(audio_path: Path, ffprobe_bin: str | None) -> float 
     return probed_dur
 
 
+def _extract_word_timeline_items(
+    word_timeline: Mapping[str, Any] | Any | None,
+) -> list[Any]:
+    """Return raw word entries from a WordTimelineV1 model or serialized dict."""
+    if word_timeline is None:
+        return []
+    raw_words = (
+        word_timeline.get("words")
+        if isinstance(word_timeline, Mapping)
+        else getattr(word_timeline, "words", None)
+    )
+    if isinstance(raw_words, Sequence) and not isinstance(raw_words, (str, bytes, bytearray)):
+        return list(raw_words)
+    return []
+
+
+def _extract_word_start_end_ms(word: Any) -> tuple[int | None, int | None]:
+    """Safely extract (start_ms, end_ms) from a WordTiming object or dict, rejecting bools."""
+    raw_start = (
+        word.get("start_ms") if isinstance(word, Mapping) else getattr(word, "start_ms", None)
+    )
+    raw_end = word.get("end_ms") if isinstance(word, Mapping) else getattr(word, "end_ms", None)
+
+    start_ms: int | None = None
+    if raw_start is not None and not isinstance(raw_start, bool):
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
+            f_start = float(raw_start)
+            if math.isfinite(f_start):
+                start_ms = int(round(f_start))
+
+    end_ms: int | None = None
+    if raw_end is not None and not isinstance(raw_end, bool):
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
+            f_end = float(raw_end)
+            if math.isfinite(f_end):
+                end_ms = int(round(f_end))
+
+    return start_ms, end_ms
+
+
 def _master_live_audio_for_render(
     spec: ProjectSpecV1,
     block_artifacts: list[dict[str, Any]],
@@ -964,6 +1007,7 @@ def _master_live_audio_for_render(
     min_duration_s: float | None = None,
     assets_root: Path | None = None,
     timed_beats: Sequence[dict[str, Any]] | None = None,
+    word_timeline: Mapping[str, Any] | Any | None = None,
     master_meta: dict[str, Any] | None = None,
     governor: Any | None = None,
 ) -> tuple[Path | None, bool]:
@@ -1056,7 +1100,10 @@ def _master_live_audio_for_render(
         get_sfx_manifest_entry,
         synthesize_foley_wav,
     )
-    from persiancraft.providers.audio.sfx_bus import align_and_mix_sfx_bus
+    from persiancraft.providers.audio.sfx_bus import (
+        _read_wav_mono_pcm16,
+        align_sfx_cues,
+    )
     from persiancraft.providers.audio.sfx_vault import validate_audio_asset_id
 
     bgm_path: Path | None = None
@@ -1082,11 +1129,21 @@ def _master_live_audio_for_render(
                     code="invalid_audio_asset_id",
                 ) from exc
 
+    timeline_words = _extract_word_timeline_items(word_timeline)
+    voice_transients_ms: list[int] = []
+    raw_narration_windows: list[tuple[int, int]] = []
+    if word_timeline is not None:
+        for word in timeline_words:
+            w_start, w_end = _extract_word_start_end_ms(word)
+            if w_start is not None:
+                voice_transients_ms.append(w_start)
+                if w_end is not None and w_end > w_start:
+                    raw_narration_windows.append((max(0, w_start), w_end))
+
     has_declared_sfx = any(getattr(beat, "sfx_cues", None) for beat in spec.beats)
     if vault is not None or has_declared_sfx:
         timed_by_id: dict[str, tuple[int, int]] = {}
         timed_max_end_ms = 0
-        voice_transients_ms: list[int] = []
         if timed_beats is not None:
             for tb in timed_beats:
                 if not isinstance(tb, dict):
@@ -1097,16 +1154,23 @@ def _master_live_audio_for_render(
                 if tb_id:
                     timed_by_id[tb_id] = (t_start, t_end)
                 timed_max_end_ms = max(timed_max_end_ms, t_end)
-                raw_words = tb.get("words")
-                if isinstance(raw_words, list):
-                    for word in raw_words:
-                        if isinstance(word, Mapping) and word.get("start_ms") is not None:
-                            with contextlib.suppress(TypeError, ValueError):
-                                voice_transients_ms.append(int(word["start_ms"]))
+                if word_timeline is None:
+                    raw_words = tb.get("words")
+                    if isinstance(raw_words, list):
+                        for word in raw_words:
+                            w_start, _w_end = _extract_word_start_end_ms(word)
+                            if w_start is not None:
+                                voice_transients_ms.append(w_start)
 
         cursor_ms = 0
         raw_seed = getattr(spec.audio_config, "seed", 42)
-        foley_seed = 42 if raw_seed is None else int(raw_seed)
+        if raw_seed is None or isinstance(raw_seed, bool):
+            foley_seed = 42
+        else:
+            try:
+                foley_seed = int(raw_seed)
+            except (TypeError, ValueError):
+                foley_seed = 42
         for beat in spec.beats:
             beat_dur_ms = int(beat.target_duration_ms or 0)
             beat_start_ms = (
@@ -1143,7 +1207,7 @@ def _master_live_audio_for_render(
                 if resolved_cue is None:
                     manifest_entry = get_sfx_manifest_entry(clean_sfx_id)
                     if manifest_entry is not None:
-                        foley_wav = render_dir / "foley_cache" / f"{clean_sfx_id}.wav"
+                        foley_wav = render_dir / "foley_cache" / f"{clean_sfx_id}_s{foley_seed}.wav"
                         if not (foley_wav.is_file() and foley_wav.stat().st_size > 44):
                             synthesize_foley_wav(clean_sfx_id, foley_wav, seed=foley_seed)
                         resolved_cue = foley_wav
@@ -1183,33 +1247,25 @@ def _master_live_audio_for_render(
             try:
                 if bgm_path is not None or voice_transients_ms:
                     try:
-                        sfx_path, aligned_cues = align_and_mix_sfx_bus(
+                        sfx_entries = align_sfx_cues(
                             sfx_entries,
                             total_duration_ms=total_ms,
-                            output_wav=render_dir / "sfx_bus.wav",
                             bgm_wav_path=bgm_path,
                             voice_transients_ms=voice_transients_ms,
                             post_atempo=bus_atempo,
-                            governor=governor,
-                            mix_fn=mix_sfx_bus,
                         )
-                        sfx_entries = aligned_cues
-                    except Exception:
-                        sfx_path = mix_sfx_bus(
-                            sfx_entries,
-                            total_duration_ms=total_ms,
-                            output_wav=render_dir / "sfx_bus.wav",
-                            post_atempo=bus_atempo,
-                            governor=governor,
+                    except Exception as align_exc:
+                        logger.warning(
+                            "SFX pocket-lock alignment failed; falling back to unaligned cues: %s",
+                            redact_secrets(str(align_exc)),
                         )
-                else:
-                    sfx_path = mix_sfx_bus(
-                        sfx_entries,
-                        total_duration_ms=total_ms,
-                        output_wav=render_dir / "sfx_bus.wav",
-                        post_atempo=bus_atempo,
-                        governor=governor,
-                    )
+                sfx_path = mix_sfx_bus(
+                    sfx_entries,
+                    total_duration_ms=total_ms,
+                    output_wav=render_dir / "sfx_bus.wav",
+                    post_atempo=bus_atempo,
+                    governor=governor,
+                )
                 sfx_bus_atempo = max(0.25, float(bus_atempo))
                 sfx_effective_total_ms = max(1.0, float(total_ms) / sfx_bus_atempo)
                 sfx_bus_total_frames = max(
@@ -1221,6 +1277,46 @@ def _master_live_audio_for_render(
                     status_code=422,
                     code="audio_master_failed",
                 ) from exc
+
+    extra_master_kwargs: dict[str, Any] = {}
+    if bgm_path is not None and resolve_mastering_profile(spec) is not None:
+        if not raw_narration_windows and timed_beats is not None:
+            for tb in timed_beats:
+                if not isinstance(tb, dict):
+                    continue
+                tb_words = tb.get("words")
+                if isinstance(tb_words, list) and tb_words:
+                    for word in tb_words:
+                        w_start, w_end = _extract_word_start_end_ms(word)
+                        if w_start is not None and w_end is not None and w_end > w_start:
+                            raw_narration_windows.append((max(0, w_start), w_end))
+                else:
+                    t_start = int(tb.get("start_ms", 0) or 0)
+                    t_end = int(tb.get("end_ms", t_start) or t_start)
+                    if t_end > t_start:
+                        raw_narration_windows.append((max(0, t_start), t_end))
+
+        if raw_narration_windows:
+            merged_narration = merge_narration_duck_windows(raw_narration_windows)
+            if merged_narration:
+                extra_master_kwargs["narration_windows_ms"] = merged_narration
+
+        if voice_input.suffix.lower() == ".wav":
+            try:
+                decoded_voice = _read_wav_mono_pcm16(voice_input, max_seconds=12.0)
+                if decoded_voice is not None:
+                    voice_pcm16, voice_sr = decoded_voice
+                    carve_bands = compute_voice_spectral_carve_bands(
+                        voice_pcm16,
+                        sample_rate=voice_sr,
+                    )
+                    if carve_bands:
+                        extra_master_kwargs["voice_spectral_carve_bands"] = carve_bands
+            except Exception as carve_exc:
+                logger.warning(
+                    "Voice spectral carve analysis skipped: %s",
+                    redact_secrets(str(carve_exc)),
+                )
 
     build_pass1 = getattr(audio_master_plugin, "build_pass1_analysis_args", None)
     build_master = getattr(audio_master_plugin, "build_master_ffmpeg_args", None)
@@ -1236,6 +1332,7 @@ def _master_live_audio_for_render(
                     sfx_path=sfx_path,
                     ad_duck_windows=ad_duck_windows,
                     min_duration_s=min_duration_s,
+                    **extra_master_kwargs,
                 )
             )
             if pass1_args and pass1_args[0] == "ffmpeg":
@@ -1267,6 +1364,7 @@ def _master_live_audio_for_render(
                 measured_loudnorm=measured,
                 ad_duck_windows=ad_duck_windows,
                 min_duration_s=min_duration_s,
+                **extra_master_kwargs,
             )
         )
         if master_args and master_args[0] == "ffmpeg":
@@ -1304,10 +1402,12 @@ def _master_live_audio_for_render(
                         sfx_dur_cache: dict[Path, float | None] = {}
                         render_limit_s = float(min_duration_s)
                         for cue_entry in sfx_entries:
+                            raw_tpo = float(cue_entry.get("transient_peak_offset_ms", 0.0) or 0.0)
                             effective_start_ms = (
-                                float(int(cue_entry["beat_start_ms"]) + int(cue_entry["offset_ms"]))
-                                / sfx_bus_atempo
-                            )
+                                float(cue_entry["beat_start_ms"]) + float(cue_entry["offset_ms"])
+                            ) / sfx_bus_atempo
+                            if raw_tpo > 0.0:
+                                effective_start_ms = max(0.0, effective_start_ms - raw_tpo)
                             start_idx = int(round((effective_start_ms / 1000.0) * sfx_sr))
                             # Exclude cues skipped by mix_sfx_bus or scheduled past render duration.
                             if (
@@ -8835,6 +8935,7 @@ class ModularPipelineRunner:
                             min_duration_s=total_frames / float(composition_graph.fps),
                             assets_root=self.container.settings.resolved_assets_dir(),
                             timed_beats=render_bundle.get("beats"),
+                            word_timeline=render_bundle.get("word_timeline"),
                             master_meta=master_audio_meta,
                             governor=self.container.governor,
                         )

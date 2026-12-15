@@ -280,7 +280,7 @@
       "window_s": [50.0, 60.0],
       "loop_crossfade_ms": 60,
       "supports_seamless_loop": false,
-      "closing_formula": "Freeze a 3-bullet high-contrast visual checklist for 1.8s so viewers pause, screenshot, or save.",
+      "closing_formula": "Freeze a 3-point high-contrast visual checklist for 1.8s so viewers pause, screenshot, or save.",
       "recommended_sfx": ["folder_snap", "eureka_sparkle"]
     }
   ]

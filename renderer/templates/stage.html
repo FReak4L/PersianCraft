@@ -475,6 +475,17 @@
           !Array.isArray(stageState.bundle.assets)
             ? stageState.bundle.assets
             : {};
+        const activeCaptionLayer = Array.isArray(graph.layers)
+          ? graph.layers.find((lyr) => {
+              if (!lyr || lyr.type !== "rtl_captions" || !lyr.rect || typeof lyr.rect !== "object") {
+                return false;
+              }
+              const sMs = Number(lyr.start_ms ?? 0);
+              const eMs = lyr.end_ms !== undefined && lyr.end_ms !== null ? Number(lyr.end_ms) : Infinity;
+              return timeMs >= sMs && timeMs <= eMs;
+            })
+          : null;
+        const activeCaptionRect = activeCaptionLayer?.rect || null;
         const baseState = {
           width,
           height,
@@ -482,6 +493,8 @@
           timeMs,
           theme: stageState.theme,
           safeArea: graph.safe_area || null,
+          captionRect: activeCaptionRect,
+          normalizedBeats: stageState.beats,
           timeline: stageState.timeline,
           bundle: stageState.bundle,
           bundleAssets,
@@ -560,12 +573,22 @@
             stageState.defaultSceneType,
           );
 
+          const outProps =
+            resolved.previousBeat.props && typeof resolved.previousBeat.props === "object"
+              ? resolved.previousBeat.props
+              : {};
+          const incomingDeclaresBalloons =
+            Array.isArray(inProps.speech_balloons) && inProps.speech_balloons.length > 0;
+          const outgoingDeclaresBalloons =
+            Array.isArray(outProps.speech_balloons) && outProps.speech_balloons.length > 0;
+          const useOutgoingBalloonLayer = !incomingDeclaresBalloons && outgoingDeclaresBalloons;
+
           let outRes = null;
           let inRes = null;
           if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.previousBeat.scene_type)) {
             outRes = outRenderer(outCtx, outDom, {
               ...baseState,
-              balloonLayerEl: null,
+              balloonLayerEl: useOutgoingBalloonLayer ? balloonLayerEl : null,
               beat: resolved.previousBeat,
               camera: outCamera,
               continuity: { continuedFromPrev: false },
@@ -577,6 +600,7 @@
           if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.beat.scene_type)) {
             inRes = inRenderer(ctx, sceneRoot, {
               ...baseState,
+              balloonLayerEl: useOutgoingBalloonLayer ? null : balloonLayerEl,
               beat: resolved.beat,
               localTimeMs: resolved.localTimeMs,
               durationMs: resolved.durationMs,
@@ -592,6 +616,23 @@
             inRes?.internalCameraApplied ? "none" : inCamera.cssTransform,
           );
 
+          // Sync post-camera #sc-balloon-layer with active transition alpha/clip/transform
+          if (balloonLayerEl) {
+            if (useOutgoingBalloonLayer && Number(outRes?.balloonCount ?? 0) > 0) {
+              balloonLayerEl.style.opacity = String(tr.outgoingAlpha);
+              balloonLayerEl.style.clipPath = tr.outgoingClipPath;
+              balloonLayerEl.style.transform = tr.outgoingTransform || "none";
+            } else if (Number(inRes?.balloonCount ?? 0) > 0) {
+              balloonLayerEl.style.opacity = String(tr.incomingAlpha);
+              balloonLayerEl.style.clipPath = tr.incomingClipPath;
+              balloonLayerEl.style.transform = tr.incomingTransform || "none";
+            } else {
+              balloonLayerEl.style.opacity = "1";
+              balloonLayerEl.style.clipPath = "none";
+              balloonLayerEl.style.transform = "none";
+            }
+          }
+
           return { ...resolved, camera: inCamera };
         }
 
@@ -603,6 +644,11 @@
 
         inSlot.style.opacity = "1";
         inSlot.style.clipPath = "none";
+        if (balloonLayerEl) {
+          balloonLayerEl.style.opacity = "1";
+          balloonLayerEl.style.clipPath = "none";
+          balloonLayerEl.style.transform = "none";
+        }
 
         let activeRes = null;
         if (!isTransparentHud || TRANSPARENT_SAFE_SCENES.has(resolved.beat.scene_type)) {
@@ -945,8 +991,13 @@
           }
         }
 
-        // Audit scene DOM text/card blocks (excluding full-viewport <svg> wrapper and hidden nodes)
-        const sceneNodes = sceneRoot.querySelectorAll("h1, h2, h3, p, div, span, section, article");
+        // Audit scene DOM text/card blocks AND post-camera #sc-balloon-layer pills
+        const sceneNodes = [
+          ...sceneRoot.querySelectorAll("h1, h2, h3, p, div, span, section, article"),
+          ...(balloonLayerEl
+            ? balloonLayerEl.querySelectorAll(".sc-postcam-balloon, .sc-stickman-balloon")
+            : []),
+        ];
         for (const el of sceneNodes) {
           if (!el.textContent || !el.textContent.trim()) {
             continue;

@@ -60,6 +60,61 @@ export const PLACEMENT_MODE_SPECS = Object.freeze({
 
 const RTL_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
 
+const ALLOWED_FONT_FAMILIES = new Set([
+  "vazirmatn",
+  "lalezar",
+  "jetbrains mono",
+  "ibm plex mono",
+  "ibm plex sans arabic",
+  "handjet",
+  "montserrat",
+  "inter",
+  "playfair display",
+  "noto sans arabic",
+  "noto naskh arabic",
+  "shabnam",
+  "sahel",
+  "estedad",
+  "samim",
+  "gulzar",
+  "amiri",
+  "marhey",
+  "baloo bhaijaan 2",
+  "rubik",
+  "mikhak",
+  "changa",
+  "tahoma",
+  "system-ui",
+  "sans-serif",
+  "serif",
+  "monospace",
+  "ui-monospace",
+]);
+
+const UNSAFE_FONT_RE = /[;{}<>\\]|url\s*\(|expression\s*\(|@import|javascript:|[\r\n\0]/i;
+
+/**
+ * Sanitize a CSS font-family stack against the strict PersianCraft allowlist
+ * so malformed inputs never collapse Canvas2D `ctx.font` to `10px sans-serif`.
+ */
+export function sanitizeFontFamily(rawFont, fallback = "Lalezar, Vazirmatn, sans-serif") {
+  if (typeof rawFont !== "string") return fallback;
+  const trimmed = rawFont.trim();
+  if (!trimmed || trimmed.length > 160 || UNSAFE_FONT_RE.test(trimmed)) return fallback;
+  const parts = trimmed
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0 || parts.length > 8) return fallback;
+  const out = [];
+  for (const token of parts) {
+    const clean = token.replace(/^['"]|['"]$/g, "").trim();
+    if (!clean || !ALLOWED_FONT_FAMILIES.has(clean.toLowerCase())) return fallback;
+    out.push(clean.includes(" ") ? `"${clean}"` : clean);
+  }
+  return out.join(", ");
+}
+
 function rectIntersectionArea(a, b) {
   if (!a || !b) return 0;
   const x0 = Math.max(a.x, b.x);
@@ -71,8 +126,54 @@ function rectIntersectionArea(a, b) {
 }
 
 /**
+ * Compute exact geometric union area of axis-aligned rectangles via X sweep-line
+ * (prevents double-counting overlapping multi-actor bounding boxes in `rho_occ`).
+ */
+function unionAreaRects(rects) {
+  if (!Array.isArray(rects) || rects.length === 0) return 0;
+  const xs = [];
+  for (const r of rects) {
+    if (!r || r.width <= 0 || r.height <= 0) continue;
+    xs.push(r.x, r.x + r.width);
+  }
+  if (xs.length < 2) return 0;
+  xs.sort((a, b) => a - b);
+  let total = 0;
+  for (let i = 0; i < xs.length - 1; i += 1) {
+    const x0 = xs[i];
+    const x1 = xs[i + 1];
+    if (x1 - x0 <= 1e-6) continue;
+    const midX = (x0 + x1) * 0.5;
+    const ys = [];
+    for (const r of rects) {
+      if (r.x <= midX && r.x + r.width >= midX && r.height > 0) {
+        ys.push([r.y, r.y + r.height]);
+      }
+    }
+    if (ys.length === 0) continue;
+    ys.sort((a, b) => a[0] - b[0]);
+    let curStart = ys[0][0];
+    let curEnd = ys[0][1];
+    let coveredY = 0;
+    for (let j = 1; j < ys.length; j += 1) {
+      if (ys[j][0] <= curEnd) {
+        curEnd = Math.max(curEnd, ys[j][1]);
+      } else {
+        coveredY += curEnd - curStart;
+        curStart = ys[j][0];
+        curEnd = ys[j][1];
+      }
+    }
+    coveredY += curEnd - curStart;
+    total += (x1 - x0) * coveredY;
+  }
+  return total;
+}
+
+/**
  * Compute normalized safe-area rectangle `{ left, top, right, bottom, innerW, innerH }`
- * adapting to `9:16`, `16:9`, and `1:1` aspect ratios.
+ * accepting BOTH `{ x, y, width, height }` (used by `stage.html`/`overlays.js`/`graph.py`)
+ * AND `{ left, top, right, bottom }`, adapting to `9:16`, `16:9`, and `1:1`.
  */
 export function resolveSafeBounds(width, height, safeArea = null) {
   const w = finiteClamp(width ?? 1080, 64, 7680, 1080);
@@ -80,22 +181,48 @@ export function resolveSafeBounds(width, height, safeArea = null) {
   const sa = safePlainObject(safeArea);
   const isVertical = h > w * 1.2;
 
-  const left = Number.isFinite(Number(sa.left)) ? Number(sa.left) : Math.round(w * 0.055);
-  const right = Number.isFinite(Number(sa.right))
-    ? Number(sa.right)
-    : isVertical
-      ? Math.round(w * 0.145) // Leave room for Reels/Shorts right-side icon column (`x < 900` on 1080p!)
-      : Math.round(w * 0.06);
-  const top = Number.isFinite(Number(sa.top))
-    ? Number(sa.top)
-    : isVertical
-      ? Math.max(120, Math.round(h * 0.13))
-      : Math.round(h * 0.075);
-  const bottom = Number.isFinite(Number(sa.bottom))
-    ? Number(sa.bottom)
-    : isVertical
-      ? Math.round(h * 0.22)
-      : Math.round(h * 0.12);
+  const hasBoxSchema =
+    Number.isFinite(Number(sa.x)) &&
+    Number.isFinite(Number(sa.y)) &&
+    Number.isFinite(Number(sa.width)) &&
+    Number.isFinite(Number(sa.height)) &&
+    Number(sa.width) > 0 &&
+    Number(sa.height) > 0;
+
+  let left;
+  let right;
+  let top;
+  let bottom;
+
+  if (hasBoxSchema) {
+    const sx = finiteClamp(Number(sa.x), 0, w - 64, 0);
+    const sy = finiteClamp(Number(sa.y), 0, h - 64, 0);
+    const sw = finiteClamp(Number(sa.width), 64, w - sx, w - sx);
+    const sh = finiteClamp(Number(sa.height), 64, h - sy, h - sy);
+    left = Math.round(sx);
+    top = Math.round(sy);
+    right = Math.max(0, Math.round(w - (sx + sw)));
+    bottom = Math.max(0, Math.round(h - (sy + sh)));
+  } else {
+    left = Number.isFinite(Number(sa.left))
+      ? Math.max(0, Math.round(Number(sa.left)))
+      : Math.round(w * (isVertical ? 60 / 1080 : 0.055));
+    right = Number.isFinite(Number(sa.right))
+      ? Math.max(0, Math.round(Number(sa.right)))
+      : isVertical
+        ? Math.round(w * (180 / 1080)) // Leave room for Reels/Shorts right-side icon column (x <= 900 on 1080p)
+        : Math.round(w * 0.06);
+    top = Number.isFinite(Number(sa.top))
+      ? Math.max(0, Math.round(Number(sa.top)))
+      : isVertical
+        ? Math.max(120, Math.round(h * (250 / 1920)))
+        : Math.round(h * 0.075);
+    bottom = Number.isFinite(Number(sa.bottom))
+      ? Math.max(0, Math.round(Number(sa.bottom)))
+      : isVertical
+        ? Math.round(h * (550 / 1920))
+        : Math.round(h * 0.14);
+  }
 
   const innerW = Math.max(120, w - left - right);
   const innerH = Math.max(120, h - top - bottom);
@@ -103,17 +230,24 @@ export function resolveSafeBounds(width, height, safeArea = null) {
 }
 
 /**
- * Compute how much of a `behind_subject_depth` (`P2`) text rectangle is occluded by foreground
- * actor bounding boxes (`P3`), returning `rho_occ` in `[0, 1]`.
+ * Compute exact geometric union occlusion ratio `rho_occ` in `[0, 1]` of `textRect`
+ * by foreground actor bounding boxes (`P3`), without double-counting overlapping actors.
  */
 export function computeSubjectOcclusionRatio(textRect, subjectBoxes) {
   const area = Math.max(1, textRect.width * textRect.height);
   if (!Array.isArray(subjectBoxes) || subjectBoxes.length === 0) return 0;
-  let covered = 0;
+  const clipped = [];
   for (const sb of subjectBoxes) {
     if (!sb) continue;
-    covered += rectIntersectionArea(textRect, sb);
+    const x0 = Math.max(textRect.x, sb.x);
+    const y0 = Math.max(textRect.y, sb.y);
+    const x1 = Math.min(textRect.x + textRect.width, sb.x + sb.width);
+    const y1 = Math.min(textRect.y + textRect.height, sb.y + sb.height);
+    if (x1 > x0 && y1 > y0) {
+      clipped.push({ x: x0, y: y0, width: x1 - x0, height: y1 - y0 });
+    }
   }
+  const covered = unionAreaRects(clipped);
   return Number(finiteClamp(covered / area, 0, 1, 0).toFixed(4));
 }
 
@@ -245,11 +379,11 @@ export function solveSpatialPlacement(modeId, opts = {}) {
       right: { x: sb.left + colW + gap, y: topY, width: colW, height: rh },
     };
   } else if (mode === "vertical_side_rail_rtl") {
-    // Left safe rail rotated -90deg (preserves full HarfBuzz RTL cursive glyph shaping!)
+    // Left safe rail rotated -90deg (preserves full HarfBuzz RTL cursive glyph shaping & stays inside safe bounds!)
     const rw = Math.round(sb.w * 0.085);
     const rh = Math.round(sb.innerH * 0.56);
     rect = {
-      x: Math.round(Math.max(16, sb.left * 0.55)),
+      x: Math.round(sb.left),
       y: Math.round(sb.top + (sb.innerH - rh) * 0.5),
       width: rw,
       height: rh,
@@ -307,6 +441,7 @@ export function solveSpatialPlacement(modeId, opts = {}) {
 
   // Greedy obstacle nudge (for non-behind_subject modes!) so text never collides with higher-priority rects
   let collisionsResolved = 0;
+  const origRectY = rect.y;
   if (mode !== "behind_subject_depth" && obstacles.length > 0) {
     for (let step = 0; step < 4; step += 1) {
       let hasHit = false;
@@ -326,6 +461,13 @@ export function solveSpatialPlacement(modeId, opts = {}) {
       }
       if (!hasHit) break;
     }
+  }
+  const dyNudge = rect.y - origRectY;
+  if (subRects && dyNudge !== 0) {
+    subRects = {
+      left: { ...subRects.left, y: subRects.left.y + dyNudge },
+      right: { ...subRects.right, y: subRects.right.y + dyNudge },
+    };
   }
 
   const safeClamped =
@@ -389,13 +531,13 @@ export function renderBehindSubjectDepthText(ctx, depthTextCfg, opts = {}) {
   );
   const fontSize = Math.round(
     finiteClamp(
-      cfg.font_size ?? Math.min(r.height * 0.72, (r.width / Math.max(4, text.length * 0.62))),
-      42,
+      cfg.font_size ?? Math.min(r.height * 0.72, r.width / Math.max(4, text.length * 0.62)),
+      28,
       240,
       110,
     ),
   );
-  const fontFamily = safeString(cfg.font_family, "Lalezar, Vazirmatn, sans-serif");
+  const fontFamily = sanitizeFontFamily(cfg.font_family, "Lalezar, Vazirmatn, sans-serif");
 
   ctx.save();
   const baseAlpha = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
@@ -410,21 +552,22 @@ export function renderBehindSubjectDepthText(ctx, depthTextCfg, opts = {}) {
   ctx.textBaseline = "middle";
   const cx = r.x + r.width * 0.5;
   const cy = r.y + r.height * 0.52;
+  const maxTextW = Math.max(64, r.width);
 
   // Hard vector extrusion offset (0 shadowBlur!) for crisp editorial depth separation
   if (cfg.extrude !== false) {
     ctx.fillStyle = sanitizeCssColor(cfg.extrude_color ?? opts.accentColor, "#f59e0b");
     const off = Math.max(3, Math.round(fontSize * 0.045));
-    ctx.fillText(text, cx + off, cy + off);
+    ctx.fillText(text, cx + off, cy + off, maxTextW);
   }
   if (typeof ctx.strokeText === "function") {
     ctx.strokeStyle = strokeColor;
     ctx.lineWidth = Math.max(2, Math.round(fontSize * 0.04));
     ctx.lineJoin = "round";
-    ctx.strokeText(text, cx, cy);
+    ctx.strokeText(text, cx, cy, maxTextW);
   }
   ctx.fillStyle = fillColor;
-  ctx.fillText(text, cx, cy);
+  ctx.fillText(text, cx, cy, maxTextW);
   ctx.restore();
 
   return {
