@@ -8,7 +8,7 @@
  */
 
 import { evaluateActorKeyframes } from "./char_keyframes.mjs";
-import { renderStudioActor } from "./char_anatomy.mjs";
+import { computeStudioActorRigLayout, renderStudioActor } from "./char_anatomy.mjs";
 import { renderActorAuraBack, renderActorAuraFront, resolveAuraSpec } from "./char_auras.mjs";
 import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
@@ -103,6 +103,7 @@ function createStickman2DRig(spec) {
   let lastMetrics = null;
   let lastHeadR = 84;
   let lastAnchors = buildStandardAnchorMap({ x: 540, y: 760, headR: 84, footY: 1280 });
+  let lastAuraGeom = { cx: 540, cy: 960, floorY: 1280, headR: 84 };
   let lastRenderCtx = null;
 
   return {
@@ -118,17 +119,26 @@ function createStickman2DRig(spec) {
         durationMs,
         fps: finiteClamp(evalCtx?.fps ?? 30, 1, 120, 30),
         seed: Number(evalCtx?.seed ?? 42),
+        isSpeaking: Boolean(evalCtx?.isSpeaking),
+        speakerChangeMs: Number(evalCtx?.speakerChangeMs ?? 0),
       });
       const w = finiteClamp(evalCtx?.width ?? 1080, 64, 7680, 1080);
       const h = finiteClamp(evalCtx?.height ?? 1920, 64, 7680, 1920);
       const baseFloorY = finiteClamp(evalCtx?.floorY ?? h * 0.67, 64, h, h * 0.67);
-      const effFloorY = lastEval.hasExplicitY ? h * lastEval.yNorm : baseFloorY;
-      const headR = Math.min(w, h) * 0.088 * finiteClamp(lastEval.actorScale, 0.45, 2.0, 1.0);
-      lastHeadR = headR;
-      const ax = w * lastEval.xNorm;
-      const headY = effFloorY - headR * 3.74;
-      lastAnchors = buildStandardAnchorMap({ x: ax, y: headY, headR, footY: effFloorY });
-      lastRenderCtx = evalCtx;
+      const layout = computeStudioActorRigLayout(cfg, lastEval, { width: w, height: h, floorY: baseFloorY });
+      lastHeadR = layout.headR;
+      lastAuraGeom = layout.auraGeom;
+      lastAnchors = {
+        ...buildStandardAnchorMap({
+          x: layout.headCenter.x,
+          y: layout.headCenter.y,
+          headR: layout.headR,
+          footY: layout.floorY,
+        }),
+        rest_head_center: layout.restHeadCenter,
+        chest_center: layout.chest,
+      };
+      lastRenderCtx = { ...safePlainObject(evalCtx), bundleClockMs };
       return lastEval;
     },
 
@@ -149,24 +159,13 @@ function createStickman2DRig(spec) {
       const auraId = safeString(lastEval?.aura || cfg.aura || cfg.aura_preset, "none").toLowerCase();
       const spec = resolveAuraSpec(auraId);
       if (spec.id !== "none") {
-        const c = lastAnchors.chest_center;
-        return renderActorAuraBack(
-          ctx,
-          spec.id,
-          {
-            cx: c.x,
-            cy: (c.y + lastAnchors.head_center.y) * 0.52,
-            floorY: lastAnchors.feet_center.y,
-            headR: lastHeadR,
-          },
-          {
-            timeMs: Number(lastRenderCtx?.bundleClockMs ?? 0),
-            seed: Number(lastRenderCtx?.seed ?? 42),
-            color: cfg.aura_color,
-            secondaryColor: cfg.aura_secondary_color,
-            intensity: cfg.aura_intensity,
-          },
-        );
+        return renderActorAuraBack(ctx, spec.id, lastAuraGeom, {
+          timeMs: Number(lastRenderCtx?.bundleClockMs ?? 0),
+          seed: Number(lastRenderCtx?.seed ?? 42),
+          color: cfg.aura_color,
+          secondaryColor: cfg.aura_secondary_color,
+          intensity: cfg.aura_intensity,
+        });
       }
       if (!cfg.aura_color) return false;
       const safeAura = sanitizeCssColor(cfg.aura_color, null);
@@ -188,7 +187,11 @@ function createStickman2DRig(spec) {
     },
 
     renderCore(ctx, renderParams = {}) {
-      const merged = { ...lastRenderCtx, ...safePlainObject(renderParams) };
+      const merged = { ...safePlainObject(lastRenderCtx), ...safePlainObject(renderParams) };
+      if (merged.bundleClockMs === undefined && merged.localTimeMs !== undefined) {
+        merged.bundleClockMs = Number(merged.localTimeMs);
+      }
+      lastRenderCtx = merged;
       const ep = lastEval || this.evaluateKeyframes(merged.localTimeMs ?? 0, merged);
       lastMetrics = renderStudioActor(ctx, {
         actorCfg: cfg,
@@ -208,6 +211,9 @@ function createStickman2DRig(spec) {
         skipAuraFront: true,
       });
       lastHeadR = lastMetrics.headRadius;
+      if (lastMetrics.auraGeom) {
+        lastAuraGeom = lastMetrics.auraGeom;
+      }
       lastAnchors = {
         ...buildStandardAnchorMap({
           x: lastMetrics.headCenter.x,
@@ -232,24 +238,13 @@ function createStickman2DRig(spec) {
       const auraId = safeString(lastEval?.aura || cfg.aura || cfg.aura_preset, "none").toLowerCase();
       const spec = resolveAuraSpec(auraId);
       if (!spec.has_front_pass) return false;
-      const c = lastAnchors.chest_center;
-      return renderActorAuraFront(
-        ctx,
-        spec.id,
-        {
-          cx: c.x,
-          cy: (c.y + lastAnchors.head_center.y) * 0.52,
-          floorY: lastAnchors.feet_center.y,
-          headR: lastHeadR,
-        },
-        {
-          timeMs: Number(lastRenderCtx?.bundleClockMs ?? 0),
-          seed: Number(lastRenderCtx?.seed ?? 42),
-          color: cfg.aura_color,
-          secondaryColor: cfg.aura_secondary_color,
-          intensity: cfg.aura_intensity,
-        },
-      );
+      return renderActorAuraFront(ctx, spec.id, lastAuraGeom, {
+        timeMs: Number(lastRenderCtx?.bundleClockMs ?? 0),
+        seed: Number(lastRenderCtx?.seed ?? 42),
+        color: cfg.aura_color,
+        secondaryColor: cfg.aura_secondary_color,
+        intensity: cfg.aura_intensity,
+      });
     },
 
     getAnchor(part) {
@@ -289,7 +284,7 @@ function createProceduralEntityRig(entityType, spec) {
       const footY = hasExplicitY ? h * yNorm : finiteClamp(evalCtx?.floorY ?? h * 0.67, 64, h, h * 0.67);
       const bobPx = Math.sin(Number(timeMs || 0) * 0.004) * headR * 0.06;
       const headY = footY - headR * 2.6 + bobPx;
-      state = { x: w * xNorm, y: headY, headR, footY, scale: sc, bobPx };
+      state = { x: w * xNorm, y: headY, headR, footY, scale: sc, bobPx, bundleClockMs: Number(evalCtx?.bundleClockMs ?? timeMs ?? 0), seed: Number(evalCtx?.seed ?? 42) };
       anchors = buildStandardAnchorMap(state);
       return { entityType, ...state, xNorm, yNorm, hasExplicitY };
     },
@@ -305,7 +300,24 @@ function createProceduralEntityRig(entityType, spec) {
     },
 
     renderAuraBack(ctx) {
-      if (!ctx || !cfg.aura_color || typeof ctx.arc !== "function") return false;
+      if (!ctx) return false;
+      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
+      if (auraSpec.id !== "none") {
+        const cy = state.y * 0.45 + state.footY * 0.55;
+        return renderActorAuraBack(
+          ctx,
+          auraSpec.id,
+          { cx: state.x, cy, floorY: state.footY, headR: state.headR },
+          {
+            timeMs: Number(state.bundleClockMs ?? 0),
+            seed: Number(state.seed ?? 42),
+            color: cfg.aura_color,
+            secondaryColor: cfg.aura_secondary_color,
+            intensity: cfg.aura_intensity,
+          },
+        );
+      }
+      if (!cfg.aura_color || typeof ctx.arc !== "function") return false;
       const col = sanitizeCssColor(cfg.aura_color, null);
       if (!col) return false;
       ctx.save();
@@ -320,13 +332,18 @@ function createProceduralEntityRig(entityType, spec) {
       return true;
     },
 
-    renderCore(ctx) {
+    renderCore(ctx, renderParams = {}) {
+      const p = safePlainObject(renderParams);
+      if (p.bundleClockMs !== undefined) state.bundleClockMs = Number(p.bundleClockMs);
+      if (p.seed !== undefined) state.seed = Number(p.seed);
+      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
       if (!ctx || typeof ctx.beginPath !== "function") {
         return {
           headCenter: anchors.head_center,
           headRadius: state.headR,
           footY: state.footY,
           propAnchor: anchors.prop_anchor,
+          auraApplied: auraSpec.id,
         };
       }
       const primary = sanitizeCssColor(cfg.color ?? cfg.outfit_color, "#38bdf8");
@@ -376,11 +393,27 @@ function createProceduralEntityRig(entityType, spec) {
         headRadius: state.headR,
         footY: state.footY,
         propAnchor: anchors.prop_anchor,
+        auraApplied: auraSpec.id,
       };
     },
 
-    renderAuraFront() {
-      return false;
+    renderAuraFront(ctx) {
+      if (!ctx) return false;
+      const auraSpec = resolveAuraSpec(cfg.aura || cfg.aura_preset);
+      if (!auraSpec.has_front_pass) return false;
+      const cy = state.y * 0.45 + state.footY * 0.55;
+      return renderActorAuraFront(
+        ctx,
+        auraSpec.id,
+        { cx: state.x, cy, floorY: state.footY, headR: state.headR },
+        {
+          timeMs: Number(state.bundleClockMs ?? 0),
+          seed: Number(state.seed ?? 42),
+          color: cfg.aura_color,
+          secondaryColor: cfg.aura_secondary_color,
+          intensity: cfg.aura_intensity,
+        },
+      );
     },
 
     getAnchor(part) {

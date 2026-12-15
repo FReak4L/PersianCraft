@@ -684,6 +684,7 @@ def test_3_dropin_pack_manifests_sha256_integrity_and_static_security() -> None:
             assert len(data["fabric_patterns"]) == 8
             assert len(data["props"]) == 36
             assert all(x["uses_shadow_blur"] is False for x in data["body_archetypes"])
+            assert all("headScale" in x["sliders"] for x in data["body_archetypes"])
             assert all(x["uses_shadow_blur"] is False for x in data["props"])
         elif kind == "auras":
             assert len(data["auras"]) == 16
@@ -740,3 +741,403 @@ def test_3_dropin_pack_manifests_sha256_integrity_and_static_security() -> None:
     for mod in new_modules:
         txt = mod.read_text(encoding="utf-8")
         assert "shadowBlur" not in txt, f"shadowBlur must NEVER appear in {mod.name}"
+
+    stage_html = (REPO_ROOT / "renderer" / "templates" / "stage.html").read_text(encoding="utf-8")
+    assert "invalidateFabricCache" in stage_html
+
+
+def test_pr_c2a_full_review_hardening_f2p() -> None:
+    """F2P regressions for every proven PR #62 audit finding (C1..C4, H1..H7, M1..M6, L1..L2)."""
+    script = """
+import {
+  evaluateActorKeyframes,
+  SUPPORTED_LOWER_STANCES,
+} from "./renderer/engine/char_keyframes.mjs";
+import {
+  solveTwoHandGestureIK,
+  renderStudioActor,
+  resolveHandFlipSign,
+} from "./renderer/engine/char_anatomy.mjs";
+import {
+  renderActorAuraBack,
+  renderActorRimLight,
+  renderContactAndCastShadow,
+} from "./renderer/engine/char_auras.mjs";
+import {
+  SUPPORTED_BODY_ARCHETYPES,
+  SUPPORTED_FABRIC_PATTERNS,
+  MAX_FABRIC_CACHE_ENTRIES,
+  resolveWardrobeSpec,
+  drawModularHeadwearAndAccessories,
+  drawModularFootwear,
+  drawModularTorsoWardrobe,
+  getFabricPattern,
+  getFabricCacheStats,
+  invalidateFabricCache,
+} from "./renderer/engine/wardrobe_system.mjs";
+import { drawModularProp, UPRIGHT_PROPS } from "./renderer/engine/char_props.mjs";
+import { evaluateBehaviorState } from "./renderer/engine/behavior_fsm.mjs";
+import { createEntityRig } from "./renderer/engine/entity_registry.mjs";
+import { renderScene } from "./renderer/scenes/blueprint_puppet.mjs";
+
+function makeRecorderCtx(id = "c1") {
+  const ops = [];
+  let state = {
+    tx: 0, ty: 0, rot: 0, sx: 1, sy: 1,
+    fillStyle: "", strokeStyle: "", lineWidth: 1,
+  };
+  const stack = [];
+  const grads = [];
+  const mkGrad = () => {
+    const stops = [];
+    grads.push(stops);
+    return { stops, addColorStop(p, c) { stops.push([p, c]); } };
+  };
+  return {
+    __id: id,
+    get fillStyle() { return state.fillStyle; },
+    set fillStyle(v) { state.fillStyle = v; },
+    get strokeStyle() { return state.strokeStyle; },
+    set strokeStyle(v) { state.strokeStyle = v; },
+    get lineWidth() { return state.lineWidth; },
+    set lineWidth(v) { state.lineWidth = v; },
+    globalAlpha: 1, lineCap: "round", lineJoin: "round",
+    shadowBlur: 0, shadowColor: "transparent",
+    font: "12px sans-serif", textAlign: "center",
+    textBaseline: "middle", direction: "inherit",
+    save() { stack.push({ ...state }); ops.push(["save"]); },
+    restore() { if (stack.length) state = stack.pop(); ops.push(["restore"]); },
+    translate(x, y) { state.tx += x; state.ty += y; ops.push(["translate", x, y]); },
+    rotate(r) { state.rot += r; ops.push(["rotate", r]); },
+    scale(x, y) { state.sx *= x; state.sy *= y; ops.push(["scale", x, y]); },
+    transform(...a) { ops.push(["transform", ...a]); },
+    beginPath() { ops.push(["beginPath"]); },
+    closePath() { ops.push(["closePath"]); },
+    moveTo(x, y) { ops.push(["moveTo", x, y]); },
+    lineTo(x, y) { ops.push(["lineTo", x, y]); },
+    quadraticCurveTo(...a) { ops.push(["quad", ...a]); },
+    bezierCurveTo(...a) { ops.push(["bezier", ...a]); },
+    arc(...a) { ops.push(["arc", ...a]); },
+    ellipse(...a) { ops.push(["ellipse", ...a]); },
+    rect(...a) { ops.push(["rect", ...a]); },
+    roundRect(...a) { ops.push(["roundRect", ...a]); },
+    fillRect(...a) { ops.push(["fillRect", ...a, state.fillStyle]); },
+    strokeRect(...a) { ops.push(["strokeRect", ...a, state.strokeStyle]); },
+    clip() { ops.push(["clip"]); },
+    fill() { ops.push(["fill", state.fillStyle, { ...state }]); },
+    stroke() { ops.push(["stroke", state.strokeStyle, { ...state }]); },
+    fillText(t, x, y) { ops.push(["fillText", t, x, y, { ...state }]); },
+    strokeText(t, x, y) { ops.push(["strokeText", t, x, y, { ...state }]); },
+    createRadialGradient: mkGrad,
+    createLinearGradient: mkGrad,
+    createPattern() { return { __ownerCtx: id }; },
+    __ops: ops,
+    __grads: grads,
+  };
+}
+
+// 1. C1: Zero underground feet/pelvis across all 8 archetypes x 13 stances
+let maxFootOver = 0;
+for (const arch of SUPPORTED_BODY_ARCHETYPES) {
+  for (const stance of SUPPORTED_LOWER_STANCES) {
+    const ep = evaluateActorKeyframes(
+      { id: "a", lower_stance: stance, upper_pose: "explain_open" },
+      { localTimeMs: 200, durationMs: 2000, fps: 30 },
+    );
+    const ctx = makeRecorderCtx();
+    const m = renderStudioActor(ctx, {
+      actorCfg: { id: "a", body_archetype: arch },
+      evalPose: ep,
+      width: 1080,
+      height: 1920,
+      floorY: 1280,
+      scale: 1,
+    });
+    maxFootOver = Math.max(maxFootOver, m.footY - 1280);
+  }
+}
+
+// 2. C2: Composable 13x26 independent transitions (no lower-stance teleport)
+const compCfg = {
+  id: "c2",
+  lower_stance_keyframes: [
+    { t_ms: 0, lower_stance: "stand_confident" },
+    { t_ms: 500, lower_stance: "sit_chair" },
+  ],
+  upper_pose_keyframes: [
+    { t_ms: 0, upper_pose: "explain_open" },
+    { t_ms: 1000, upper_pose: "facepalm" },
+  ],
+  pose_transition_ms: 200,
+  char_fps: 30,
+};
+const c2Before = evaluateActorKeyframes(
+  compCfg,
+  { localTimeMs: 990, durationMs: 2000, fps: 30 },
+);
+const c2During = evaluateActorKeyframes(
+  compCfg,
+  { localTimeMs: 1020, durationMs: 2000, fps: 30 },
+);
+const c2NoTeleport = Math.abs(c2Before.pose.lLeg[0] - c2During.pose.lLeg[0]) < 1e-4;
+
+// 3. C3: Downward elbows + facing="left" no duplicate/vanishing props + pair meet
+const clapIk = solveTwoHandGestureIK("two_hand_clap", {
+  chest: { x: 540, y: 1016 },
+  headCenter: { x: 540, y: 900 },
+  headR: 95,
+  shL: { x: 510, y: 1016 },
+  shR: { x: 570, y: 1016 },
+  upperArmLen: 90,
+  foreArmLen: 85,
+  dirSign: 1,
+  timeMs: 0,
+});
+const countBriefcases = (propHand) => {
+  const cfg = {
+    id: "p", facing: "left", ik_gesture: "handshake_pair",
+    prop: "briefcase", prop_hand: propHand,
+  };
+  const ep = evaluateActorKeyframes(cfg, { localTimeMs: 0, durationMs: 2000, fps: 30 });
+  const c = makeRecorderCtx();
+  renderStudioActor(c, {
+    actorCfg: cfg, evalPose: ep, width: 1080, height: 1920, floorY: 1280, scale: 1,
+  });
+  return c.__ops.filter((o) => o[0] === "fill" && o[1] === "#78350f").length;
+};
+const pairCtx = makeRecorderCtx();
+const pairRes = renderScene(pairCtx, null, {
+  width: 1080,
+  height: 1920,
+  localTimeMs: 300,
+  timeMs: 300,
+  durationMs: 2000,
+  bundleClockMs: 300,
+  fps: 30,
+  seed: 42,
+  beat: {
+    id: "pair",
+    props: {
+      rig_mode: "stickman",
+      actors: [
+        {
+          id: "ceo", x: 0.38, facing: "right", body_archetype: "tall_lanky",
+          ik_gesture: "handshake_pair", partner_id: "cfo",
+        },
+        {
+          id: "cfo", x: 0.62, facing: "left", body_archetype: "chibi_compact",
+          ik_gesture: "handshake_pair", partner_id: "ceo",
+        },
+      ],
+    },
+  },
+});
+
+// 4. C4: rgb() alpha modulation + #RRGGBBAA hex parsing
+const cRgb = makeRecorderCtx();
+renderActorAuraBack(
+  cRgb, "calm_glow",
+  { cx: 500, cy: 500, floorY: 700, headR: 80 },
+  { color: "rgb(255, 0, 0)" },
+);
+const cHex8 = makeRecorderCtx();
+renderActorRimLight(
+  cHex8,
+  { headX: 0, headY: 0, headRx: 80, headRy: 80 },
+  { rimIntensity: 0.9, rimHex: "#ff000080" },
+);
+const hex8Stroke = cHex8.__ops.find((o) => o[0] === "stroke")?.[1];
+
+// 5. H1 + P2: entity_registry 0.00px parity + non-stickman D4b + back-arc orb
+const sRig = createEntityRig({
+  id: "ch", entity_type: "stickman_2d",
+  body_archetype: "chibi_compact", aura: "cyber_ring_25d",
+});
+sRig.evaluateKeyframes(0, {
+  width: 1080, height: 1920, floorY: 1280,
+  durationMs: 2500, bundleClockMs: 2000, fps: 30, seed: 42,
+});
+const cEB = makeRecorderCtx(), cEC = makeRecorderCtx(), cEF = makeRecorderCtx();
+sRig.renderAuraBack(cEB);
+sRig.renderCore(cEC, { width: 1080, height: 1920, floorY: 1280, scale: 1 });
+sRig.renderAuraFront(cEF);
+const backRx = cEB.__ops.find((o) => o[0] === "ellipse")?.[3];
+const frontRx = cEF.__ops.find((o) => o[0] === "ellipse")?.[3];
+const hasBackOrb = cEB.__ops.some(
+  (o) => o[0] === "fill" && o[1] === "rgba(255, 255, 255, 0.75)",
+);
+const pRig = createEntityRig({
+  id: "m1", entity_type: "chibi_rig", aura: "cyber_ring_25d",
+});
+pRig.evaluateKeyframes(0, { width: 1080, height: 1920, floorY: 1280 });
+const nonStickBackOk = pRig.renderAuraBack(makeRecorderCtx());
+const nonStickFrontOk = pRig.renderAuraFront(makeRecorderCtx());
+
+// 6. H2 + H4: Hand wrap across +-PI, chin_think left, prop mirror + label
+const hPos = resolveHandFlipSign("thumbs_up", 3.13, 1, 1);
+const hNeg = resolveHandFlipSign("thumbs_up", -3.13, 1, 1);
+const chinR = resolveHandFlipSign("chin_think", -1.2, 1, 1);
+const chinL = resolveHandFlipSign("chin_think", -1.9, -1, -1);
+const cProp = makeRecorderCtx();
+drawModularProp(cProp, 400, 900, -2.8, "megaphone", "فوری", 90, "#18181b", 4);
+const labelRot = cProp.__ops.find((o) => o[0] === "fillText")?.[4]?.rot;
+
+// 7. H5 + H6 + M5: bald_sides, cap brim, heels, pure_stick+crown, bare, stripes
+const cBald = makeRecorderCtx();
+const wBald = resolveWardrobeSpec({ wardrobe: { headwear_and_hair: "bald_sides" } });
+drawModularHeadwearAndAccessories(cBald, 0, 0, 100, 100, 1, wBald, { strokeW: 4 });
+const cCapL = makeRecorderCtx();
+const wCap = resolveWardrobeSpec({ wardrobe: { headwear_and_hair: "cap" } });
+drawModularHeadwearAndAccessories(cCapL, 0, 0, 100, 100, -1, wCap, { strokeW: 4 });
+const capLeftX = cCapL.__ops.find((o) => o[0] === "roundRect")?.[1];
+const cHeel = makeRecorderCtx();
+drawModularFootwear(cHeel, 100, 500, -1, 100, "heels", "#dc2626", "#18181b", 3);
+const pureWithCrown = resolveWardrobeSpec({
+  outfit: "pure_stick",
+  wardrobe: { headwear_and_hair: "crown" },
+}).isPureStick;
+const cBare = makeRecorderCtx();
+const wBare = resolveWardrobeSpec({
+  body_archetype: "muscular_hero",
+  wardrobe: { top_base: "none", outerwear: "none" },
+});
+drawModularTorsoWardrobe(
+  cBare, { x: 0, y: 180 }, { x: 0, y: 0 }, 100, wBare,
+  { strokeW: 3, dirSign: 1, skinColor: "#fde68a" },
+);
+const cStripe = makeRecorderCtx();
+const wStripe = resolveWardrobeSpec({
+  body_archetype: "bodybuilder_buff",
+  wardrobe: { top_base: "striped_sweater", outerwear: "none" },
+});
+drawModularTorsoWardrobe(
+  cStripe, { x: 0, y: 180 }, { x: 0, y: 0 }, 100, wStripe,
+  { strokeW: 3, dirSign: 1 },
+);
+const stripeWidth = cStripe.__ops.filter((o) => o[0] === "fillRect")[1]?.[3];
+
+// 8. H7 + M6: Mock OffscreenCanvas executes ALL 8 fabric tiles + WeakMap + LRU
+let tileOpsTotal = 0;
+globalThis.OffscreenCanvas = class {
+  constructor(w, h) { this.width = w; this.height = h; }
+  getContext() {
+    const tc = makeRecorderCtx("tile");
+    const origFill = tc.fillRect.bind(tc);
+    tc.fillRect = (...a) => { tileOpsTotal += 1; return origFill(...a); };
+    return tc;
+  }
+};
+invalidateFabricCache();
+const ctxA = makeRecorderCtx("A");
+const ctxB = makeRecorderCtx("B");
+for (const pat of SUPPORTED_FABRIC_PATTERNS) {
+  getFabricPattern(ctxA, pat, "#1e3a5f", "#f59e0b");
+}
+const patA = getFabricPattern(ctxA, "cable_knit", "#1e3a5f", "#f59e0b");
+const patB = getFabricPattern(ctxB, "cable_knit", "#1e3a5f", "#f59e0b");
+for (let i = 0; i < MAX_FABRIC_CACHE_ENTRIES + 15; i += 1) {
+  const hex = "#" + String(100000 + i).slice(0, 6);
+  getFabricPattern(ctxA, "denim_twill", hex, "#f59e0b");
+}
+const fabricStatsA = getFabricCacheStats(ctxA);
+delete globalThis.OffscreenCanvas;
+
+// 9. M2 + M3 + L1: Blink 100/100, xNorm clamp, static t=0 sway===0, NaN guards
+let blinkHits = 0;
+for (let cyc = 0; cyc < 100; cyc += 1) {
+  for (let dt = 0; dt < 4200; dt += 33) {
+    const bs = evaluateBehaviorState("exhausted_worker", {
+      bundleClockMs: cyc * 4200 + dt, seed: 42, intensity: 1.0,
+    });
+    if (bs.blinkTrigger) {
+      blinkHits += 1;
+      break;
+    }
+  }
+}
+const ePanic = evaluateActorKeyframes(
+  {
+    id: "p", x: 0.05, pose: "idle_confident",
+    behavior: "panicked_trader", behavior_intensity: 2.0,
+  },
+  { localTimeMs: 0, bundleClockMs: 0, durationMs: 2000 },
+);
+const cNaNProp = makeRecorderCtx();
+drawModularProp(cNaNProp, NaN, NaN, NaN, "briefcase", "", NaN, "#18181b", NaN);
+const cRawLight = makeRecorderCtx();
+renderContactAndCastShadow(
+  cRawLight, { cx: 500, floorY: 1280, headR: 90 }, { preset: "night" },
+);
+
+const nanRR = cNaNProp.__ops.find((o) => o[0] === "roundRect");
+const rawTr = cRawLight.__ops.find((o) => o[0] === "transform");
+console.log(JSON.stringify({
+  maxFootOver,
+  c2NoTeleport,
+  clapElbowsBelowShoulder:
+    clapIk.armL.elbow.y > 1016 && clapIk.armR.elbow.y > 1016,
+  briefcaseRight: countBriefcases("right"),
+  briefcaseLeft: countBriefcases("left"),
+  pairActorCount: pairRes.actors.length,
+  rgbOuterStop: cRgb.__grads[0]?.[2]?.[1],
+  hex8Stroke,
+  splitAuraRxDiff: Math.abs(backRx - frontRx),
+  hasBackOrb,
+  nonStickBackOk,
+  nonStickFrontOk,
+  handWrapDelta: Math.abs(hPos.localRotateRad - hNeg.localRotateRad),
+  chinFlips: [chinR.flipY, chinL.flipY],
+  clipboardUpright: UPRIGHT_PROPS.has("clipboard"),
+  propMirrored: cProp.__ops.some((o) => o[0] === "scale" && o[2] === -1),
+  labelRot,
+  baldPaths: cBald.__ops.filter((o) => o[0] === "beginPath").length,
+  capLeftX,
+  heelMirrored: cHeel.__ops.some((o) => o[0] === "scale" && o[1] === -1),
+  pureWithCrown,
+  bareFill: cBare.__ops.find((o) => o[0] === "fill")?.[1],
+  stripeWidth,
+  tileOpsTotal,
+  fabricIsolated:
+    patA !== patB && patA.__ownerCtx === "A" && patB.__ownerCtx === "B",
+  fabricLruEntries: fabricStatsA.entries,
+  fabricLruMax: fabricStatsA.maxEntries,
+  blinkHits,
+  panicXNorm: ePanic.xNorm,
+  staticSway: ePanic.secondaryFollowThrough.swayRad,
+  nanPropFinite: nanRR?.slice(1).every(Number.isFinite),
+  rawLightFinite: rawTr?.slice(1).every(Number.isFinite),
+}));
+"""
+    res = _run_node_esm_json(script)
+    assert res["maxFootOver"] <= 0.01
+    assert res["c2NoTeleport"] is True
+    assert res["clapElbowsBelowShoulder"] is True
+    assert res["briefcaseRight"] == 1
+    assert res["briefcaseLeft"] == 1
+    assert res["pairActorCount"] == 2
+    assert res["rgbOuterStop"] == "rgba(255, 0, 0, 0.0000)"
+    assert res["hex8Stroke"].startswith("rgba(255, 0, 0,")
+    assert res["splitAuraRxDiff"] < 1e-6
+    assert res["hasBackOrb"] is True
+    assert res["nonStickBackOk"] is True
+    assert res["nonStickFrontOk"] is True
+    assert res["handWrapDelta"] < 0.05
+    assert res["chinFlips"] == [1, -1]
+    assert res["clipboardUpright"] is True
+    assert res["propMirrored"] is True
+    assert res["labelRot"] == 0
+    assert res["baldPaths"] == 2
+    assert res["capLeftX"] <= -120
+    assert res["heelMirrored"] is True
+    assert res["pureWithCrown"] is True
+    assert res["bareFill"] == "#fde68a"
+    assert res["stripeWidth"] >= 150
+    assert res["tileOpsTotal"] >= 8
+    assert res["fabricIsolated"] is True
+    assert res["fabricLruEntries"] == res["fabricLruMax"] == 64
+    assert res["blinkHits"] == 100
+    assert 0.05 <= res["panicXNorm"] <= 0.95
+    assert res["staticSway"] == 0
+    assert res["nanPropFinite"] is True
+    assert res["rawLightFinite"] is True
+

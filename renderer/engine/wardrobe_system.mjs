@@ -317,8 +317,10 @@ export const LEGACY_OUTFIT_TO_WARDROBE = Object.freeze({
 
 export const MAX_FABRIC_CACHE_ENTRIES = 64;
 
-/** @type {Map<string, CanvasPattern>} */
-const _fabricPatternCache = new Map();
+/** @type {WeakMap<object, { epoch: number, map: Map<string, CanvasPattern> }>} */
+const _fabricPatternCacheByCtx = new WeakMap();
+let _fabricCacheEpoch = 0;
+let _fabricLastCtxEntries = 0;
 let _fabricCacheHits = 0;
 let _fabricCacheMisses = 0;
 
@@ -353,8 +355,8 @@ function drawFabricTile(tctx, patternName, size, baseColor, accentColor) {
     tctx.lineWidth = 2.0;
     for (let x = 4; x < size; x += 8) {
       tctx.beginPath();
-      tctx.moveTo(x - 2, 0);
-      tctx.bezierCurveTo(x + 3, size * 0.33, x - 3, size * 0.67, x + 2, size);
+      tctx.moveTo(x, 0);
+      tctx.bezierCurveTo(x + 3.5, size * 0.33, x - 3.5, size * 0.67, x, size);
       tctx.stroke();
     }
     tctx.strokeStyle = "rgba(0, 0, 0, 0.20)";
@@ -464,11 +466,18 @@ export function getFabricPattern(ctx, patternName, baseColor, accentColor = "#f5
     return safeBase;
   }
   const cacheKey = `${key}|${safeBase}|${safeAccent}`;
-  if (_fabricPatternCache.has(cacheKey)) {
-    const hit = _fabricPatternCache.get(cacheKey);
-    _fabricPatternCache.delete(cacheKey);
-    _fabricPatternCache.set(cacheKey, hit);
+  let bucket = _fabricPatternCacheByCtx.get(ctx);
+  if (!bucket || bucket.epoch !== _fabricCacheEpoch) {
+    bucket = { epoch: _fabricCacheEpoch, map: new Map() };
+    _fabricPatternCacheByCtx.set(ctx, bucket);
+  }
+  const ctxMap = bucket.map;
+  if (ctxMap.has(cacheKey)) {
+    const hit = ctxMap.get(cacheKey);
+    ctxMap.delete(cacheKey);
+    ctxMap.set(cacheKey, hit);
     _fabricCacheHits += 1;
+    _fabricLastCtxEntries = ctxMap.size;
     return hit;
   }
   const tile = createOffscreenTile(24);
@@ -481,26 +490,33 @@ export function getFabricPattern(ctx, patternName, baseColor, accentColor = "#f5
   const pat = ctx.createPattern(tile, "repeat");
   if (!pat) return safeBase;
   _fabricCacheMisses += 1;
-  if (_fabricPatternCache.size >= MAX_FABRIC_CACHE_ENTRIES) {
-    const oldest = _fabricPatternCache.keys().next().value;
-    if (oldest !== undefined) _fabricPatternCache.delete(oldest);
+  if (ctxMap.size >= MAX_FABRIC_CACHE_ENTRIES) {
+    const oldest = ctxMap.keys().next().value;
+    if (oldest !== undefined) ctxMap.delete(oldest);
   }
-  _fabricPatternCache.set(cacheKey, pat);
+  ctxMap.set(cacheKey, pat);
+  _fabricLastCtxEntries = ctxMap.size;
   return pat;
 }
 
-export function getFabricCacheStats() {
+export function getFabricCacheStats(ctx = null) {
+  let entries = _fabricLastCtxEntries;
+  if (ctx && typeof ctx === "object") {
+    const bucket = _fabricPatternCacheByCtx.get(ctx);
+    entries = bucket && bucket.epoch === _fabricCacheEpoch ? bucket.map.size : 0;
+  }
   return {
-    entries: _fabricPatternCache.size,
+    entries,
     maxEntries: MAX_FABRIC_CACHE_ENTRIES,
     hits: _fabricCacheHits,
     misses: _fabricCacheMisses,
-    approxBytes: _fabricPatternCache.size * 24 * 24 * 4,
+    approxBytes: entries * 24 * 24 * 4,
   };
 }
 
 export function invalidateFabricCache() {
-  _fabricPatternCache.clear();
+  _fabricCacheEpoch += 1;
+  _fabricLastCtxEntries = 0;
   _fabricCacheHits = 0;
   _fabricCacheMisses = 0;
 }
@@ -633,9 +649,10 @@ export function resolveWardrobeSpec(actorCfg) {
 
   const isPureStick =
     legacyOutfit === "pure_stick" &&
-    !hasExplicitWardrobe &&
     topBase === "none" &&
-    outerwear === "none";
+    outerwear === "none" &&
+    bottoms !== "overalls_bib" &&
+    bottoms !== "pleated_skirt";
 
   return {
     bodyMorph,
@@ -728,30 +745,43 @@ export function traceMuscleSegmentPath(ctx, p0, p1, rStart, rEnd, bulgeFactor = 
   ctx.closePath();
 }
 
+function drawLocalMuscleSegment(ctx, a, b, rStart, rEnd, bulgeFactor, bulgeSide, fillStyle) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-4) return;
+  const ang = Math.atan2(dy, dx);
+  ctx.save();
+  ctx.translate(a.x, a.y);
+  ctx.rotate(ang);
+  ctx.fillStyle = fillStyle;
+  traceMuscleSegmentPath(ctx, { x: 0, y: 0 }, { x: len, y: 0 }, rStart, rEnd, bulgeFactor, bulgeSide);
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
 /**
  * Draw a contoured 2-segment arm with deltoid cap, dynamic `B_flex(theta)` bicep curve, and sleeve styling.
  */
 export function drawContouredArm(ctx, arm, opts) {
-  const { headR, bodyMorph, fillColor, sleeveColor, inkColor, strokeW, elbowBendRad, dirSign } = opts;
+  const { headR, bodyMorph, fillColor, sleeveColor, fabricPattern, inkColor, strokeW, elbowBendRad, dirSign } = opts;
   const baseR = Math.max(2.5, headR * 0.088 * bodyMorph.armBulk);
   const flex = computeBicepFlexBulge(elbowBendRad, bodyMorph.armBulk);
   const isSleeved = Boolean(sleeveColor && sleeveColor !== "none");
+  const sleeveFill = isSleeved ? (fabricPattern || sleeveColor) : fillColor;
 
-  // Upper arm (deltoid + bicep flex)
   ctx.save();
-  ctx.fillStyle = isSleeved ? sleeveColor : fillColor;
   ctx.strokeStyle = inkColor;
   ctx.lineWidth = Math.max(1.4, strokeW * 0.85);
   ctx.lineJoin = "round";
-  traceMuscleSegmentPath(ctx, arm.sh, arm.elbow, baseR * 1.18, baseR * 0.84, flex, dirSign);
-  ctx.fill();
-  ctx.stroke();
+
+  // Upper arm (deltoid + bicep flex; drawn in segment-local space so sleeve fabrics move with arm!)
+  drawLocalMuscleSegment(ctx, arm.sh, arm.elbow, baseR * 1.18, baseR * 0.84, flex, dirSign, sleeveFill);
 
   // Forearm (tapered wrist)
-  ctx.fillStyle = isSleeved && opts.longSleeve ? sleeveColor : fillColor;
-  traceMuscleSegmentPath(ctx, arm.elbow, arm.wrist, baseR * 0.84, baseR * 0.58, bodyMorph.armBulk * 0.14, dirSign);
-  ctx.fill();
-  ctx.stroke();
+  const foreFill = isSleeved && opts.longSleeve ? sleeveFill : fillColor;
+  drawLocalMuscleSegment(ctx, arm.elbow, arm.wrist, baseR * 0.84, baseR * 0.58, bodyMorph.armBulk * 0.14, dirSign, foreFill);
   ctx.restore();
 }
 
@@ -769,17 +799,13 @@ export function drawContouredLeg(ctx, leg, opts) {
   ctx.lineWidth = Math.max(1.5, strokeW * 0.85);
   ctx.lineJoin = "round";
 
-  // Thigh (quad)
-  ctx.fillStyle = hasPants ? (fabricPattern || legColor) : skinColor;
-  traceMuscleSegmentPath(ctx, leg.hip, leg.knee, baseR * 1.24, baseR * 0.86, bodyMorph.legBulk * 0.24, dirSign);
-  ctx.fill();
-  ctx.stroke();
+  // Thigh (anatomical quadriceps bulge FORWARD = `-dirSign` in Y-down local normal; local transform anchors fabric!)
+  const thighFill = hasPants ? (fabricPattern || legColor) : skinColor;
+  drawLocalMuscleSegment(ctx, leg.hip, leg.knee, baseR * 1.24, baseR * 0.86, bodyMorph.legBulk * 0.24, -dirSign, thighFill);
 
-  // Shin (calf)
-  ctx.fillStyle = hasPants && !isShorts ? (fabricPattern || legColor) : skinColor;
-  traceMuscleSegmentPath(ctx, leg.knee, leg.foot, baseR * 0.88, baseR * 0.62, bodyMorph.legBulk * 0.2, -dirSign);
-  ctx.fill();
-  ctx.stroke();
+  // Shin (anatomical calf bulge BACKWARD = `+dirSign` in Y-down local normal)
+  const shinFill = hasPants && !isShorts ? (fabricPattern || legColor) : skinColor;
+  drawLocalMuscleSegment(ctx, leg.knee, leg.foot, baseR * 0.88, baseR * 0.62, bodyMorph.legBulk * 0.2, dirSign, shinFill);
 
   // Cargo pocket detail
   if (bottomsPiece === "cargo_pants") {
@@ -907,17 +933,21 @@ export function drawModularTorsoWardrobe(ctx, pelvis, chest, headR, spec, opts =
     spineCurve,
     dirSign,
   });
-  const baseFillColor =
-    slots.outerwear !== "none" && slots.outerwear !== "cape_cloak"
+  const isBareTorso =
+    slots.top_base === "none" && (slots.outerwear === "none" || slots.outerwear === "cape_cloak");
+  const baseFillColor = isBareTorso
+    ? sanitizeCssColor(opts.skinColor, "#fde68a")
+    : slots.outerwear !== "none" && slots.outerwear !== "cape_cloak"
       ? colors.primary
       : slots.top_base === "dress_shirt"
         ? colors.secondary
         : colors.primary;
-  const pat = getFabricPattern(ctx, fabric, baseFillColor, colors.accent);
+  const pat = isBareTorso ? baseFillColor : getFabricPattern(ctx, fabric, baseFillColor, colors.accent);
   ctx.fillStyle = pat;
   ctx.fill();
 
   const { len, topHalf, botHalf, topY } = geom;
+  const maxHalf = Math.max(topHalf, botHalf);
 
   // Clipped layered garment details
   if (typeof ctx.clip === "function") {
@@ -929,15 +959,15 @@ export function drawModularTorsoWardrobe(ctx, pelvis, chest, headR, spec, opts =
     });
     ctx.clip();
 
-    // Cel right-side shadow band
+    // Cel right-side shadow band (sized to maxHalf so V-tapered chests stay shaded cleanly!)
     ctx.fillStyle = "rgba(0, 0, 0, 0.16)";
-    ctx.fillRect(botHalf * 0.28, topY - 12, botHalf * 1.1, len + 28);
+    ctx.fillRect(maxHalf * 0.24, topY - 12, maxHalf * 1.15, len + 28);
 
     // Top base interior details
     if (slots.top_base === "striped_sweater") {
       ctx.fillStyle = colors.accent;
       for (let sy = topY + len * 0.16; sy < 0; sy += len * 0.19) {
-        ctx.fillRect(-botHalf * 1.2, sy, botHalf * 2.4, len * 0.08);
+        ctx.fillRect(-maxHalf * 1.25, sy, maxHalf * 2.5, len * 0.08);
       }
     } else if (slots.top_base === "hoodie_pullover") {
       const cordSway = Math.sin(swayRad) * headR * 0.14;
@@ -1042,8 +1072,9 @@ export function drawModularTorsoWardrobe(ctx, pelvis, chest, headR, spec, opts =
 
     // Overalls bib overlay
     if (slots.bottoms === "overalls_bib") {
+      const bibHalf = Math.max(botHalf * 1.04, maxHalf * 0.72);
       ctx.fillStyle = colors.accent;
-      ctx.fillRect(-botHalf * 1.02, topY + len * 0.38, botHalf * 2.04, len * 0.65);
+      ctx.fillRect(-bibHalf, topY + len * 0.38, bibHalf * 2, len * 0.65);
       ctx.fillRect(-topHalf * 0.64, topY, topHalf * 0.28, len * 0.42);
       ctx.fillRect(topHalf * 0.36, topY, topHalf * 0.28, len * 0.42);
     }
@@ -1169,8 +1200,10 @@ export function drawModularTorsoWardrobe(ctx, pelvis, chest, headR, spec, opts =
  */
 export function drawModularFootwear(ctx, x, y, dirSign, headR, footwearPiece, shoeColor, inkColor, strokeW) {
   if (footwearPiece === "barefoot") return;
+  const facingDir = dirSign < 0 ? -1 : 1;
   ctx.save();
-  ctx.translate(x + dirSign * headR * 0.14, y - headR * 0.09);
+  ctx.translate(x + facingDir * headR * 0.14, y - headR * 0.09);
+  ctx.scale(facingDir, 1);
   ctx.fillStyle = shoeColor;
   ctx.strokeStyle = inkColor;
   ctx.lineWidth = strokeW;
@@ -1296,6 +1329,9 @@ export function drawModularHeadwearAndAccessories(ctx, hx, hy, rx, ry, dirSign, 
     ctx.fillStyle = colors.hair;
     ctx.beginPath();
     ctx.arc(hx - rx * 0.92, hy - ry * 0.08, rx * 0.22, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.beginPath();
     ctx.arc(hx + rx * 0.92, hy - ry * 0.08, rx * 0.22, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
@@ -1342,7 +1378,9 @@ export function drawModularHeadwearAndAccessories(ctx, hx, hy, rx, ry, dirSign, 
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
-    rRect(ctx, hx - rx * 0.25 + dirSign * rx * 0.35, hy - ry * 0.34, rx * 1.15, ry * 0.15, ry * 0.07);
+    const brimW = rx * 1.15;
+    const brimX = dirSign >= 0 ? hx + rx * 0.1 : hx - rx * 0.1 - brimW;
+    rRect(ctx, brimX, hy - ry * 0.34, brimW, ry * 0.15, ry * 0.07);
     ctx.fill();
     ctx.stroke();
   } else if (hair === "beanie") {
@@ -1421,9 +1459,11 @@ export function drawModularHeadwearAndAccessories(ctx, hx, hy, rx, ry, dirSign, 
     ctx.stroke();
   }
 
-  // 2. Accessories (12)
+  // 2. Accessories (12) — mirror cleanly across `dirSign` & `isSide`!
+  const isSide = Boolean(opts.isSide);
   const eyeY = hy - ry * 0.06;
-  const eyeOffset = rx * 0.32;
+  const eyeCenterX = isSide ? hx + dirSign * rx * 0.23 : hx;
+  const eyeOffset = isSide ? rx * 0.21 : rx * 0.32;
   if (
     acc === "glasses_round" ||
     acc === "glasses_rect" ||
@@ -1431,37 +1471,40 @@ export function drawModularHeadwearAndAccessories(ctx, hx, hy, rx, ry, dirSign, 
     acc === "aviator_shades"
   ) {
     const isDark = acc === "sunglasses" || acc === "aviator_shades";
+    const lensRx = isSide ? rx * 0.19 : rx * 0.24;
+    const rectW = isSide ? rx * 0.4 : rx * 0.54;
     ctx.fillStyle = isDark ? "#09090b" : "rgba(255, 255, 255, 0.24)";
     ctx.strokeStyle = acc === "aviator_shades" ? "#eab308" : isDark ? "#18181b" : "#334155";
     ctx.lineWidth = Math.max(1.5, strokeW * 0.8);
     for (const s of [-1, 1]) {
-      const gx = hx + s * eyeOffset;
+      const gx = eyeCenterX + s * eyeOffset;
       if (acc === "glasses_round") {
         ctx.beginPath();
-        ctx.arc(gx, eyeY, rx * 0.24, 0, Math.PI * 2);
+        ctx.arc(gx, eyeY, lensRx, 0, Math.PI * 2);
         ctx.fill();
         ctx.stroke();
       } else {
-        rRect(ctx, gx - rx * 0.27, eyeY - ry * 0.18, rx * 0.54, ry * (acc === "aviator_shades" ? 0.42 : 0.35), rx * 0.12);
+        rRect(ctx, gx - rectW * 0.5, eyeY - ry * 0.18, rectW, ry * (acc === "aviator_shades" ? 0.42 : 0.35), rx * 0.12);
         ctx.fill();
         ctx.stroke();
       }
     }
     ctx.beginPath();
-    ctx.moveTo(hx - eyeOffset + rx * 0.24, eyeY);
-    ctx.lineTo(hx + eyeOffset - rx * 0.24, eyeY);
+    ctx.moveTo(eyeCenterX - eyeOffset + lensRx, eyeY);
+    ctx.lineTo(eyeCenterX + eyeOffset - lensRx, eyeY);
     ctx.stroke();
   } else if (acc === "monocle") {
+    const monocleX = eyeCenterX + dirSign * eyeOffset;
     ctx.fillStyle = "rgba(255, 255, 255, 0.24)";
     ctx.strokeStyle = "#eab308";
     ctx.lineWidth = Math.max(1.6, strokeW * 0.85);
     ctx.beginPath();
-    ctx.arc(hx + eyeOffset, eyeY, rx * 0.25, 0, Math.PI * 2);
+    ctx.arc(monocleX, eyeY, rx * 0.24, 0, Math.PI * 2);
     ctx.fill();
     ctx.stroke();
     ctx.beginPath();
-    ctx.moveTo(hx + eyeOffset + rx * 0.22, eyeY + ry * 0.12);
-    ctx.lineTo(hx + eyeOffset + rx * 0.28, hy + ry * 0.85);
+    ctx.moveTo(monocleX + dirSign * rx * 0.2, eyeY + ry * 0.12);
+    ctx.lineTo(monocleX + dirSign * rx * 0.26, hy + ry * 0.85);
     ctx.stroke();
   } else if (acc === "headphones" || acc === "headset_mic") {
     ctx.strokeStyle = "#334155";
@@ -1482,12 +1525,12 @@ export function drawModularHeadwearAndAccessories(ctx, hx, hy, rx, ry, dirSign, 
       ctx.strokeStyle = "#18181b";
       ctx.lineWidth = Math.max(1.8, strokeW * 0.85);
       ctx.beginPath();
-      ctx.moveTo(hx + rx * 1.0, hy + ry * 0.16);
-      ctx.lineTo(hx + rx * 0.25, hy + ry * 0.42);
+      ctx.moveTo(hx - dirSign * rx * 1.0, hy + ry * 0.16);
+      ctx.lineTo(hx + dirSign * rx * 0.25, hy + ry * 0.42);
       ctx.stroke();
       ctx.fillStyle = "#18181b";
       ctx.beginPath();
-      ctx.arc(hx + rx * 0.22, hy + ry * 0.42, rx * 0.09, 0, Math.PI * 2);
+      ctx.arc(hx + dirSign * rx * 0.22, hy + ry * 0.42, rx * 0.09, 0, Math.PI * 2);
       ctx.fill();
     }
   } else if (acc === "bandaid_cheek") {

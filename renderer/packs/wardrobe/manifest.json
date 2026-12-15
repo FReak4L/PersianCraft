@@ -2,9 +2,9 @@
   "schema_version": "1.0",
   "pack_kind": "wardrobe",
   "source_module": "renderer/engine/wardrobe_system.mjs",
-  "source_sha256": "66c154d62dfdc222802e86271d8d6fc8ba08f6be06073bad48a0596d97d2f3f7",
+  "source_sha256": "a0a2e9a189c7d7a5e8c133a625956d55639e8935ce1ee21021a8c26c86685ed9",
   "props_module": "renderer/engine/char_props.mjs",
-  "props_sha256": "b30e11f236f4300b50001bf4d80486a02f9c1c956e9d318b1a4590bfb9bb9a03",
+  "props_sha256": "a53d24afb354b47ed5a9d73af53956b3d5429b3a14b34014780189d67abff60a",
   "policy": {
     "uses_shadow_blur": false,
     "uses_offscreen_stamping": false,
@@ -20,7 +20,8 @@
         "chestBulk": 1,
         "armBulk": 1,
         "legBulk": 1,
-        "heightScale": 1
+        "heightScale": 1,
+        "headScale": 1
       },
       "contoured_limbs": false,
       "cpu_cost_ms": 0.18,
@@ -35,7 +36,8 @@
         "chestBulk": 0.85,
         "armBulk": 0.85,
         "legBulk": 0.88,
-        "heightScale": 1.04
+        "heightScale": 1.04,
+        "headScale": 0.98
       },
       "contoured_limbs": true,
       "cpu_cost_ms": 0.42,
@@ -50,7 +52,8 @@
         "chestBulk": 1.12,
         "armBulk": 1.32,
         "legBulk": 1.26,
-        "heightScale": 1.03
+        "heightScale": 1.03,
+        "headScale": 0.97
       },
       "contoured_limbs": true,
       "cpu_cost_ms": 0.42,
@@ -65,7 +68,8 @@
         "chestBulk": 1.32,
         "armBulk": 1.68,
         "legBulk": 1.52,
-        "heightScale": 1.06
+        "heightScale": 1.06,
+        "headScale": 0.94
       },
       "contoured_limbs": true,
       "cpu_cost_ms": 0.42,
@@ -80,7 +84,8 @@
         "chestBulk": 1.48,
         "armBulk": 2.05,
         "legBulk": 1.82,
-        "heightScale": 1.05
+        "heightScale": 1.05,
+        "headScale": 0.9
       },
       "contoured_limbs": true,
       "cpu_cost_ms": 0.42,
@@ -95,7 +100,8 @@
         "chestBulk": 1.38,
         "armBulk": 1.48,
         "legBulk": 1.56,
-        "heightScale": 0.91
+        "heightScale": 0.91,
+        "headScale": 1.02
       },
       "contoured_limbs": true,
       "cpu_cost_ms": 0.42,
@@ -110,7 +116,8 @@
         "chestBulk": 0.86,
         "armBulk": 0.82,
         "legBulk": 0.86,
-        "heightScale": 1.18
+        "heightScale": 1.18,
+        "headScale": 0.92
       },
       "contoured_limbs": true,
       "cpu_cost_ms": 0.42,
@@ -125,7 +132,8 @@
         "chestBulk": 0.94,
         "armBulk": 0.96,
         "legBulk": 1.02,
-        "heightScale": 0.78
+        "heightScale": 0.78,
+        "headScale": 1.22
       },
       "contoured_limbs": true,
       "cpu_cost_ms": 0.42,
@@ -167,7 +175,7 @@
           "id": "none",
           "slot": "top_base",
           "cpu_cost_ms": 0.08,
-          "cognitive_weight": 0.0,
+          "cognitive_weight": 0,
           "uses_shadow_blur": false
         },
         {
@@ -256,7 +264,7 @@
           "id": "none",
           "slot": "outerwear",
           "cpu_cost_ms": 0.08,
-          "cognitive_weight": 0.0,
+          "cognitive_weight": 0,
           "uses_shadow_blur": false
         },
         {
@@ -345,7 +353,7 @@
           "id": "none",
           "slot": "neckwear",
           "cpu_cost_ms": 0.08,
-          "cognitive_weight": 0.0,
+          "cognitive_weight": 0,
           "uses_shadow_blur": false
         },
         {
@@ -413,7 +421,7 @@
           "id": "none",
           "slot": "bottoms",
           "cpu_cost_ms": 0.08,
-          "cognitive_weight": 0.0,
+          "cognitive_weight": 0,
           "uses_shadow_blur": false
         },
         {
@@ -528,7 +536,7 @@
           "id": "none",
           "slot": "headwear_and_hair",
           "cpu_cost_ms": 0.08,
-          "cognitive_weight": 0.0,
+          "cognitive_weight": 0,
           "uses_shadow_blur": false
         },
         {
@@ -701,7 +709,7 @@
           "id": "none",
           "slot": "accessories",
           "cpu_cost_ms": 0.08,
-          "cognitive_weight": 0.0,
+          "cognitive_weight": 0,
           "uses_shadow_blur": false
         },
         {

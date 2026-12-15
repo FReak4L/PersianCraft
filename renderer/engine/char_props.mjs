@@ -64,6 +64,7 @@ export const UPRIGHT_PROPS = Object.freeze(
     "shield",
     "trophy",
     "chart_card",
+    "clipboard",
     "book_ledger",
     "podcast_mic",
     "ring_light",
@@ -133,17 +134,25 @@ export function drawModularProp(
   const key = safeString(propName, "").toLowerCase();
   if (!key || !SUPPORTED_PROPS.includes(key)) return false;
 
-  const u = Math.max(0.5, headR * 0.022);
+  const safeX = finiteClamp(x, -10_000, 10_000, 0);
+  const safeY = finiteClamp(y, -10_000, 10_000, 0);
+  const safeAngle = finiteClamp(angleRad, -Math.PI * 8, Math.PI * 8, 0);
+  const safeHeadR = finiteClamp(headR, 8, 600, 48);
+  const safeStrokeW = finiteClamp(strokeW, 0.5, 24, 2.2);
+  const u = Math.max(0.5, safeHeadR * 0.022);
   const accent = sanitizeCssColor(opts.accentColor, "#f59e0b");
   const timeMs = finiteClamp(opts.timeMs ?? 0, 0, 3_600_000, 0);
 
   ctx.save();
-  ctx.translate(x, y);
+  ctx.translate(safeX, safeY);
   if (!UPRIGHT_PROPS.has(key)) {
-    ctx.rotate(angleRad);
+    ctx.rotate(safeAngle);
+    if (Math.cos(safeAngle) < -0.15) {
+      ctx.scale(1, -1);
+    }
   }
-  ctx.strokeStyle = inkColor;
-  ctx.lineWidth = Math.max(1.5, strokeW * 0.85);
+  ctx.strokeStyle = sanitizeCssColor(inkColor, "#18181b");
+  ctx.lineWidth = Math.max(1.5, safeStrokeW * 0.85);
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
 
@@ -647,12 +656,16 @@ export function drawModularProp(
     ctx.fill();
   }
 
+  ctx.restore();
+
   if (propLabel && typeof ctx.fillText === "function") {
+    ctx.save();
+    ctx.translate(safeX, safeY);
     ctx.fillStyle = "#0f172a";
     ctx.font = `800 ${Math.round(11 * u)}px Vazirmatn, sans-serif`;
     ctx.textAlign = "center";
     fillBidiText(ctx, sanitizeText(propLabel, 14), 0, -34 * u);
+    ctx.restore();
   }
-  ctx.restore();
   return true;
 }

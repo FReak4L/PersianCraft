@@ -8,7 +8,7 @@ import { solveTwoBoneIK } from "../engine/ik2bone.mjs";
 import { evaluateEyeState } from "../engine/eye_fsm.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "../engine/safe_props.mjs";
 import { evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
-import { renderSpeechBalloonsDom, renderStudioActor } from "../engine/char_anatomy.mjs";
+import { computeStudioActorRigLayout, renderSpeechBalloonsDom, renderStudioActor } from "../engine/char_anatomy.mjs";
 import { resolveAuraSpec } from "../engine/char_auras.mjs";
 import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
 import { evaluateLightingRig } from "../engine/lighting_rig.mjs";
@@ -463,6 +463,7 @@ export function renderScene(ctx, sceneHostEl, state) {
       durationMs,
       accentColor: palette.accent,
       skipBackdrop: hasOpaquePhotoBg,
+      lightingState,
     });
     for (const pm of rawPhotoMedia) {
       const m = safeString(pm?.mode, "").toLowerCase();
@@ -548,12 +549,25 @@ export function renderScene(ctx, sceneHostEl, state) {
         seed: seed + i * 17,
       });
 
+      const isActorSpeaking = Boolean(!aMouth.listening && aMouth.viseme && aMouth.viseme !== "X");
+      const lastTransitionMs =
+        Array.isArray(beatTransitions) && beatTransitions.length > 0
+          ? beatTransitions.reduce(
+              (acc, tr) => {
+                const tm = Number(tr?.t_ms ?? tr?.time_ms ?? tr ?? 0);
+                return Number.isFinite(tm) && tm <= bundleClockMs ? Math.max(acc, tm) : acc;
+              },
+              0,
+            )
+          : 0;
       const evalPose = evaluateActorKeyframes(aCfg, {
         localTimeMs,
         bundleClockMs,
         durationMs,
         fps,
         seed: seed + i * 17,
+        isSpeaking: isActorSpeaking,
+        speakerChangeMs: lastTransitionMs,
       });
 
       const rawZ = aCfg.z_depth;
@@ -608,12 +622,21 @@ export function renderScene(ctx, sceneHostEl, state) {
       }
       const partnerId = safeString(item.aCfg.partner_id, "");
       const partnerEntry = partnerId
-        ? evaluatedActors.find((e) => e.aId === partnerId)
+        ? evaluatedActors.find((e) => e.aId === partnerId && e.aId !== item.aId)
         : evaluatedActors.find((e) => e.aId !== item.aId);
-      const partnerAnchor = partnerEntry
+      const partnerLayout = partnerEntry
+        ? computeStudioActorRigLayout(partnerEntry.aCfg, partnerEntry.evalPose, {
+            width,
+            height,
+            floorY,
+          })
+        : null;
+      const partnerAnchor = partnerLayout
         ? {
-            x: width * partnerEntry.evalPose.xNorm,
-            y: partnerEntry.evalPose.hasExplicitY ? height * partnerEntry.evalPose.yNorm : floorY,
+            x: partnerLayout.chest.x,
+            y: partnerLayout.handshakeY,
+            handshakeY: partnerLayout.handshakeY,
+            highFiveY: partnerLayout.highFiveY,
           }
         : null;
       if (entityType !== "stickman_2d") {
@@ -626,6 +649,7 @@ export function renderScene(ctx, sceneHostEl, state) {
           bundleClockMs,
           fps,
           seed: seed + item.origIndex * 17,
+          isSpeaking: Boolean(!item.aMouth.listening && item.aMouth.viseme && item.aMouth.viseme !== "X"),
         });
         rig.renderAuraBack(ctx);
         metrics = rig.renderCore(ctx, {

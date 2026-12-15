@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "pack_kind": "behaviors",
   "source_module": "renderer/engine/behavior_fsm.mjs",
-  "source_sha256": "1b3138ef0e2e10c771d90cb738a8ec56a9b27d5846d575c237f1ca944aab8efe",
+  "source_sha256": "087ee142e92cf6f180018c5ccd13a54440f4d4e0d203d2340ab12c6dd88cfa93",
   "policy": {
     "uses_shadow_blur": false,
     "stateless_seek_parity": true,

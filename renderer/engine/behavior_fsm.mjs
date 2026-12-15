@@ -287,10 +287,17 @@ export function evaluateBehaviorState(archetypeId, params = {}) {
   const h1 = splitMix32Unit(seed * 977 + (b0 + 1) * 31) * 2 - 1;
   const fidgetRad = (h0 + (h1 - h0) * smooth) * profile.fidgetIntensity * intensity;
 
-  // Deterministic blink trigger window (120ms pulse per period)
+  // Deterministic blink trigger window (120ms pulse centered safely inside every period)
   const cycleIdx = Math.floor(tMs / profile.blinkPeriodMs);
-  const jitter = (splitMix32Unit(seed * 503 + cycleIdx * 19) - 0.5) * profile.blinkJitterMs;
-  const localBlinkMs = tMs - cycleIdx * profile.blinkPeriodMs - jitter;
+  const maxSafeJitter = Math.max(0, profile.blinkPeriodMs * 0.42 - 120);
+  const jitter = finiteClamp(
+    (splitMix32Unit(seed * 503 + cycleIdx * 19) - 0.5) * profile.blinkJitterMs,
+    -maxSafeJitter,
+    maxSafeJitter,
+    0,
+  );
+  const targetInCycleMs = profile.blinkPeriodMs * 0.5 + jitter;
+  const localBlinkMs = tMs - cycleIdx * profile.blinkPeriodMs - targetInCycleMs;
   const blinkTrigger = localBlinkMs >= 0 && localBlinkMs <= 120;
 
   // Listener reaction (+160ms default delayed acknowledgement nod when not speaking)

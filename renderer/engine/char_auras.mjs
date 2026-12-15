@@ -15,7 +15,7 @@
  */
 
 import { splitMix32Unit } from "./behavior_fsm.mjs";
-import { computeCastShadowParams, hexToRgba } from "./lighting_rig.mjs";
+import { computeCastShadowParams, evaluateLightingRig } from "./lighting_rig.mjs";
 import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
 export const WCAG_MAX_FLASH_HZ = 2.0;
@@ -242,12 +242,66 @@ export function resolveAuraSpec(auraId) {
   return AURA_SPECS[key];
 }
 
+function parseCssColorRgba(color) {
+  if (typeof color !== "string") return null;
+  const s = color.trim();
+  if (s.startsWith("#")) {
+    const h = s.slice(1);
+    if (/^[0-9a-f]{3}$/i.test(h)) {
+      return [
+        parseInt(h[0] + h[0], 16),
+        parseInt(h[1] + h[1], 16),
+        parseInt(h[2] + h[2], 16),
+        1,
+      ];
+    }
+    if (/^[0-9a-f]{4}$/i.test(h)) {
+      return [
+        parseInt(h[0] + h[0], 16),
+        parseInt(h[1] + h[1], 16),
+        parseInt(h[2] + h[2], 16),
+        parseInt(h[3] + h[3], 16) / 255,
+      ];
+    }
+    if (/^[0-9a-f]{6}$/i.test(h)) {
+      return [
+        parseInt(h.slice(0, 2), 16),
+        parseInt(h.slice(2, 4), 16),
+        parseInt(h.slice(4, 6), 16),
+        1,
+      ];
+    }
+    if (/^[0-9a-f]{8}$/i.test(h)) {
+      return [
+        parseInt(h.slice(0, 2), 16),
+        parseInt(h.slice(2, 4), 16),
+        parseInt(h.slice(4, 6), 16),
+        parseInt(h.slice(6, 8), 16) / 255,
+      ];
+    }
+    return null;
+  }
+  const m = s.match(
+    /^rgba?\(\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)(?:\s*,\s*([+-]?\d*(?:\.\d+)?))?\s*\)$/i,
+  );
+  if (m) {
+    const r = Math.round(finiteClamp(Number(m[1]), 0, 255, 15));
+    const g = Math.round(finiteClamp(Number(m[2]), 0, 255, 23));
+    const b = Math.round(finiteClamp(Number(m[3]), 0, 255, 42));
+    const baseA = m[4] !== undefined ? finiteClamp(Number(m[4]), 0, 1, 1) : 1;
+    return [r, g, b, baseA];
+  }
+  return null;
+}
+
 function safeAlphaColor(color, alpha) {
   const a = finiteClamp(alpha, 0, 1, 0.5);
-  if (typeof color === "string" && color.startsWith("#")) {
-    return hexToRgba(color, a);
+  const parsed = parseCssColorRgba(color);
+  if (parsed) {
+    const effA = finiteClamp(parsed[3] * a, 0, 1, a);
+    return `rgba(${parsed[0]}, ${parsed[1]}, ${parsed[2]}, ${effA.toFixed(4)})`;
   }
-  return color;
+  return `rgba(15, 23, 42, ${a.toFixed(4)})`;
 }
 
 function drawRadialHalo(ctx, cx, cy, rInner, rOuter, colorHex, peakAlpha) {
@@ -278,24 +332,32 @@ function drawRadialHalo(ctx, cx, cy, rInner, rOuter, colorHex, peakAlpha) {
  * @param {{ isDarkBg?: boolean }} [opts]
  */
 export function renderContactAndCastShadow(ctx, geom, lighting = null, opts = {}) {
-  const cx = Number(geom.cx || 0);
-  const floorY = Number(geom.floorY || 0);
-  const headR = Math.max(8, Number(geom.headR || 40));
-  const jumpHeightPx = Math.max(0, finiteClamp(geom.jumpHeightPx ?? 0, 0, 400, 0));
+  const g = safePlainObject(geom);
+  const cx = finiteClamp(g.cx ?? 0, -10_000, 10_000, 0);
+  const floorY = finiteClamp(g.floorY ?? 0, -10_000, 10_000, 0);
+  const headR = finiteClamp(g.headR ?? 40, 8, 600, 40);
+  const jumpHeightPx = Math.max(0, finiteClamp(g.jumpHeightPx ?? 0, 0, 400, 0));
   const isDarkBg = Boolean(opts.isDarkBg);
 
   ctx.save();
   // 1. Directional planar cast shadow (synced to Oklab lighting_rig!)
-  if (lighting) {
-    const sh = computeCastShadowParams(lighting, jumpHeightPx);
+  if (lighting && typeof lighting === "object") {
+    const resolvedLighting =
+      typeof lighting.keyAngleDeg === "number" && Number.isFinite(lighting.keyAngleDeg)
+        ? lighting
+        : evaluateLightingRig(lighting, 0, 2500);
+    const sh = computeCastShadowParams(resolvedLighting, jumpHeightPx);
+    const skewX = finiteClamp(sh?.skewX ?? 0, -2.5, 2.5, 0);
+    const scaleY = finiteClamp(sh?.scaleY ?? 0.35, 0.05, 1.5, 0.35);
+    const castAlpha = finiteClamp(sh?.castAlpha ?? 0.2, 0, 0.85, 0.2);
     const castHeight = headR * 3.1;
     const castW = headR * 1.12;
     ctx.save();
     ctx.translate(cx, floorY + 2);
     if (typeof ctx.transform === "function") {
-      ctx.transform(1, 0, sh.skewX, sh.scaleY, 0, 0);
+      ctx.transform(1, 0, skewX, scaleY, 0, 0);
     }
-    ctx.fillStyle = hexToRgba(sh.shadowColor || "#0f172a", sh.castAlpha);
+    ctx.fillStyle = safeAlphaColor(sh?.shadowColor || "#0f172a", castAlpha);
     ctx.beginPath();
     if (typeof ctx.ellipse === "function") {
       ctx.ellipse(0, -castHeight * 0.46, castW * 0.78, castHeight * 0.52, 0, 0, Math.PI * 2);
@@ -445,6 +507,14 @@ export function renderActorAuraBack(ctx, auraId, geom, opts = {}) {
         ctx.arc(0, 0, headR * 1.4, Math.PI, Math.PI * 2);
       }
       ctx.stroke();
+      // Back-half orbiting data node (angles PI..2*PI pass smoothly behind actor!)
+      const orbA = (tSec * 2.1 + r * Math.PI) % (Math.PI * 2);
+      if (orbA > Math.PI && orbA < Math.PI * 2) {
+        ctx.fillStyle = "rgba(255, 255, 255, 0.75)";
+        ctx.beginPath();
+        ctx.arc(Math.cos(orbA) * headR * 1.78, Math.sin(orbA) * headR * 0.44, headR * 0.085, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.restore();
     }
   } else if (spec.id === "freeze_frost") {

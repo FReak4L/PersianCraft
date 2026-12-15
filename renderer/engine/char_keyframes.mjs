@@ -173,7 +173,7 @@ export const LOWER_STANCES = Object.freeze({
   lean_wall: Object.freeze({ lLeg: [-0.18, 0.12], rLeg: [0.28, 0.24], bob: 0.06, leanBias: -0.14 }),
   crouch_hide: Object.freeze({ lLeg: [0.64, 1.24], rLeg: [0.44, 1.18], bob: 0.46, leanBias: 0.14 }),
   stumble_trip: Object.freeze({ lLeg: [-0.46, 0.35], rLeg: [0.58, 0.18], bob: 0.14, leanBias: 0.26 }),
-  sit_floor_meditate: Object.freeze({ lLeg: [-0.92, 1.65], rLeg: [0.92, 1.65], bob: 0.68, leanBias: 0.0 }),
+  sit_floor_meditate: Object.freeze({ lLeg: [-0.92, -1.65], rLeg: [0.92, 1.65], bob: 0.68, leanBias: 0.0 }),
 });
 
 export const SUPPORTED_LOWER_STANCES = Object.freeze(Object.keys(LOWER_STANCES));
@@ -529,24 +529,34 @@ function evaluatePoseSample(cfg, nestedKfs, steppedLocalMs, durationMs, fps, ove
       safeString(cfg.upper_pose, "explain_open"),
       { durationMs, fps, field: "upper_pose", transitionMs },
     );
-    const fromPose = composeBodyPose(lowTrack.prevValue, upTrack.prevValue, steppedLocalMs);
-    const toPose = composeBodyPose(lowTrack.value, upTrack.value, steppedLocalMs);
-    let prog = Math.min(lowTrack.transitionProgress, upTrack.transitionProgress);
-    if (overshootBoost > 0 && prog > 0.35 && prog < 0.999) {
-      prog = Math.min(1.26, prog + Math.sin(prog * Math.PI) * overshootBoost);
-    }
-    const pose = mixKeyPoses(fromPose, toPose, prog);
-    const isSmearing =
-      (lowTrack.value !== lowTrack.prevValue || upTrack.value !== upTrack.prevValue) &&
-      prog > 0.15 &&
-      prog < 0.72 &&
-      !(lowTrack.hold && upTrack.hold);
+    const applyOvershoot = (p) =>
+      overshootBoost > 0 && p > 0.35 && p < 0.999
+        ? Math.min(1.26, p + Math.sin(p * Math.PI) * overshootBoost)
+        : p;
+    const lowProg = applyOvershoot(lowTrack.transitionProgress);
+    const upProg = applyOvershoot(upTrack.transitionProgress);
+    const fromLow = composeBodyPose(lowTrack.prevValue, upTrack.value, steppedLocalMs);
+    const toLow = composeBodyPose(lowTrack.value, upTrack.value, steppedLocalMs);
+    const lowMixed = mixKeyPoses(fromLow, toLow, lowProg);
+    const fromUp = composeBodyPose(lowTrack.value, upTrack.prevValue, steppedLocalMs);
+    const upMixed = mixKeyPoses(fromUp, toLow, upProg);
+    const pose = {
+      ...upMixed,
+      lLeg: lowMixed.lLeg,
+      rLeg: lowMixed.rLeg,
+      bob: lowMixed.bob,
+      lean: upMixed.lean + (lowMixed.lean - toLow.lean),
+    };
+    const lowSmearing =
+      lowTrack.value !== lowTrack.prevValue && lowProg > 0.15 && lowProg < 0.72 && !lowTrack.hold;
+    const upSmearing =
+      upTrack.value !== upTrack.prevValue && upProg > 0.15 && upProg < 0.72 && !upTrack.hold;
     return {
       poseName: `${lowTrack.value}+${upTrack.value}`,
       lowerStance: lowTrack.value,
       upperPose: upTrack.value,
       pose,
-      isSmearing,
+      isSmearing: lowSmearing || upSmearing,
     };
   }
 
@@ -852,12 +862,21 @@ export function evaluateActorKeyframes(actorCfg, timing) {
         ),
     );
 
-  // 6. Stateless Secondary Follow-Through `f(t - 45ms)` (0 mutable state, 100% Seek Parity!)
+  // 6. Stateless Secondary Follow-Through `f(t - 45ms)` (0 mutable state, 100% Seek Parity, smooth across 15fps!)
   const laggedLocalMs = Math.max(0, localTimeMs - FOLLOW_THROUGH_DELAY_MS);
+  const dtFollowSec = (localTimeMs - laggedLocalMs) / 1000;
+  const smoothCurPose = evaluatePoseSample(
+    cfg,
+    nestedKfs,
+    localTimeMs,
+    durationMs,
+    fps,
+    0,
+  ).pose;
   const laggedPose = evaluatePoseSample(
     cfg,
     nestedKfs,
-    stepMs(laggedLocalMs),
+    laggedLocalMs,
     durationMs,
     fps,
     0,
@@ -872,10 +891,10 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     defaultY,
     defaultScale,
   );
-  const velocityX = (curPos.xNorm - laggedPos.xNorm) / (FOLLOW_THROUGH_DELAY_MS / 1000);
-  const lagLean = pose.lean - laggedPose.lean;
-  const lagHeadTilt = pose.headTilt - laggedPose.headTilt;
-  const lagBob = pose.bob - laggedPose.bob;
+  const velocityX = dtFollowSec > 1e-4 ? (curPos.xNorm - laggedPos.xNorm) / dtFollowSec : 0;
+  const lagLean = smoothCurPose.lean - laggedPose.lean;
+  const lagHeadTilt = smoothCurPose.headTilt - laggedPose.headTilt;
+  const lagBob = smoothCurPose.bob - laggedPose.bob;
   const swayRad = finiteClamp(-velocityX * 0.42 - lagLean * 1.45, -0.42, 0.42, 0);
 
   return {
@@ -901,7 +920,12 @@ export function evaluateActorKeyframes(actorCfg, timing) {
     prop,
     propHand,
     propLabel,
-    xNorm: curPos.xNorm + (behaviorState ? behaviorState.weightShiftX : 0),
+    xNorm: finiteClamp(
+      curPos.xNorm + (behaviorState ? behaviorState.weightShiftX : 0),
+      0.05,
+      0.95,
+      curPos.xNorm,
+    ),
     yNorm: curPos.yNorm,
     hasExplicitY,
     actorScale: curPos.scale,

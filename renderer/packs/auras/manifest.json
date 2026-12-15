@@ -2,7 +2,7 @@
   "schema_version": "1.0",
   "pack_kind": "auras",
   "source_module": "renderer/engine/char_auras.mjs",
-  "source_sha256": "a74db33fec768e5e7159892a5573dedc43f67d1ae13d6509676ed1e61e2e5820",
+  "source_sha256": "422a03bb22ab8a5b461d45a89bce7a13bf2d397f05542f3ac2c04cf1185c9ea6",
   "policy": {
     "uses_shadow_blur": false,
     "uses_offscreen_stamping": false,

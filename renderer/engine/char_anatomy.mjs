@@ -185,7 +185,7 @@ function rRect(ctx, x, y, w, h, r) {
  * @param {number} [dirSign=1]
  * @returns {{ rule: string, flipY: number, localRotateRad: number }}
  */
-export function resolveHandFlipSign(handPose, angleRad, armSideSign = 1, dirSign = 1) {
+export function resolveHandFlipSign(handPose, angleRad, armSideSign = 1, _dirSign = 1) {
   const key = safeString(handPose, "relaxed_mitten").toLowerCase();
   const rule = Object.hasOwn(HAND_CHIRALITY_RULES, key)
     ? HAND_CHIRALITY_RULES[key]
@@ -194,9 +194,10 @@ export function resolveHandFlipSign(handPose, angleRad, armSideSign = 1, dirSign
   const s = Math.sin(angleRad);
 
   if (rule === "gravity_up") {
-    // Always keep upright silhouette aligned with -Y world up (thumbs_up, peace_v, point_up, salute...)
+    // Always keep upright silhouette aligned with -Y world up with continuous wrap across ±PI!
     const flipY = c < -0.22 ? -1 : c > 0.22 ? 1 : armSideSign >= 0 ? 1 : -1;
-    const tilt = finiteClamp(-angleRad * 0.32, -0.55, 0.55, 0);
+    const horizDelta = c >= 0 ? Math.atan2(s, c) : Math.atan2(s, -c);
+    const tilt = finiteClamp(-horizDelta * 0.32 * (c >= 0 ? 1 : -1), -0.55, 0.55, 0);
     return { rule, flipY, localRotateRad: tilt };
   }
   if (rule === "gravity_down") {
@@ -205,8 +206,8 @@ export function resolveHandFlipSign(handPose, angleRad, armSideSign = 1, dirSign
     return { rule, flipY, localRotateRad: s < 0 ? 0.18 : 0 };
   }
   if (rule === "chirality_inward") {
-    // Orient fingers inward toward actor midline (chin_think, pray_plead, beckon_come, salute)
-    const flipY = armSideSign * dirSign < 0 ? -1 : 1;
+    // Orient fingers inward toward actor midline (armSideSign is already screen-space after facing swap!)
+    const flipY = armSideSign < 0 ? -1 : 1;
     return { rule, flipY, localRotateRad: 0 };
   }
   // `anatomical_up`: smooth hysteresis band around vertical axis [-0.18, +0.18]
@@ -434,20 +435,44 @@ export function solveTwoHandGestureIK(gestureName, geom) {
     handR = "pray_plead";
   } else if (key === "handshake_pair") {
     const shakeY = Math.sin(timeSec * Math.PI * 3.0) * headR * 0.08;
+    const ownHandY = chest.y + headR * 0.58;
+    const partnerHandY =
+      partner && Number.isFinite(Number(partner.handshakeY ?? partner.y))
+        ? Number(partner.handshakeY ?? partner.y)
+        : ownHandY;
     const target = partner
-      ? { x: (chest.x + partner.x) * 0.5, y: chest.y + headR * 0.58 + shakeY }
-      : { x: chest.x + dirSign * headR * 1.15, y: chest.y + headR * 0.58 + shakeY };
-    targetR = target;
-    handR = "fist_grip";
+      ? { x: (chest.x + partner.x) * 0.5, y: (ownHandY + partnerHandY) * 0.5 + shakeY }
+      : { x: chest.x + dirSign * headR * 1.15, y: ownHandY + shakeY };
+    if (dirSign < 0) {
+      targetL = target;
+      handL = "fist_grip";
+    } else {
+      targetR = target;
+      handR = "fist_grip";
+    }
   } else if (key === "high_five_pair") {
+    const ownHighY = headCenter.y - headR * 0.55;
+    const partnerHighY =
+      partner && Number.isFinite(Number(partner.highFiveY ?? partner.y))
+        ? Number(partner.highFiveY ?? partner.y)
+        : ownHighY;
     const target = partner
-      ? { x: (chest.x + partner.x) * 0.5, y: headCenter.y - headR * 0.55 }
+      ? { x: (chest.x + partner.x) * 0.5, y: (ownHighY + partnerHighY) * 0.5 }
       : { x: chest.x + dirSign * headR * 0.85, y: headCenter.y - headR * 0.65 };
-    targetR = target;
-    handR = "open_palm";
+    if (dirSign < 0) {
+      targetL = target;
+      handL = "open_palm";
+    } else {
+      targetR = target;
+      handR = "open_palm";
+    }
   }
 
-  const solveOne = (sh, target, bendDir, handPose, poseSlot) => {
+  // In Y-down Canvas2D, solveTwoBoneIK perp is (-uy*bendDir, +ux*bendDir);
+  // bendDir = (target.x >= sh.x ? 1 : -1) guarantees downward (+Y) anatomical elbow bend!
+  const solveOne = (sh, target, handPose, poseSlot) => {
+    const dx = target.x - sh.x;
+    const bendDir = dx >= 0 ? 1 : -1;
     const ik = solveTwoBoneIK({
       root: sh,
       target,
@@ -468,10 +493,13 @@ export function solveTwoHandGestureIK(gestureName, geom) {
     };
   };
 
+  // Preserve unique poseSlots matching FK swap on `dirSign < 0` so props never duplicate or vanish!
+  const leftSlot = dirSign < 0 ? "right" : "left";
+  const rightSlot = dirSign < 0 ? "left" : "right";
   return {
     gesture: key,
-    armL: targetL ? solveOne(shL, targetL, -1, handL, "left") : null,
-    armR: targetR ? solveOne(shR, targetR, 1, handR, "right") : null,
+    armL: targetL ? solveOne(shL, targetL, handL, leftSlot) : null,
+    armR: targetR ? solveOne(shR, targetR, handR, rightSlot) : null,
   };
 }
 
@@ -632,11 +660,18 @@ function drawStudioFace(
       (!isComic && emo === "happy" && !isBlinking);
 
     if (emo === "money_eyes" && typeof ctx.fillText === "function") {
+      ctx.save();
+      try {
+        ctx.direction = "ltr";
+      } catch {
+        // Minimal mock Canvas2D
+      }
       ctx.fillStyle = "#16a34a";
       ctx.font = `900 ${Math.round(rx * 0.34)}px Vazirmatn, sans-serif`;
       ctx.textAlign = "center";
       ctx.textBaseline = "middle";
       ctx.fillText("$", ex, eyeY);
+      ctx.restore();
     } else if (emo === "star_eyes") {
       ctx.fillStyle = "#facc15";
       ctx.strokeStyle = inkColor;
@@ -690,8 +725,9 @@ function drawStudioFace(
       ctx.stroke();
     } else if (isComic || emo === "panicked_wide" || emo === "mind_blown") {
       const wide = emo === "surprised" || emo === "panicked_wide" || emo === "mind_blown";
+      const halfLid = emo === "sleepy_half_lid" ? 0.52 : emo === "determined_squint" ? 0.68 : 1.0;
       const ew = rx * (wide ? 0.22 : 0.19);
-      const eh = ry * (wide ? 0.26 : 0.21) * finiteClamp(eye.openness, 0.35, 1.15, 1);
+      const eh = ry * (wide ? 0.26 : 0.21) * finiteClamp(eye.openness * acting.lidScale * halfLid, 0.28, 1.15, 1);
       ctx.fillStyle = "#ffffff";
       ctx.strokeStyle = inkColor;
       ctx.lineWidth = Math.max(1.5, strokeW * 0.85);
@@ -716,6 +752,15 @@ function drawStudioFace(
         Math.PI * 2,
       );
       ctx.fill();
+
+      if (emo === "sleepy_half_lid" || emo === "determined_squint") {
+        ctx.strokeStyle = inkColor;
+        ctx.lineWidth = Math.max(1.6, strokeW * 0.82);
+        ctx.beginPath();
+        ctx.moveTo(ex - ew * 1.12, eyeY - eh * 0.55);
+        ctx.lineTo(ex + ew * 1.12, eyeY - eh * 0.55);
+        ctx.stroke();
+      }
     } else {
       // `studio_cel` crisp minimal eye + half-lid / squint / side-eye shaping
       const halfLid = emo === "sleepy_half_lid" ? 0.48 : emo === "determined_squint" ? 0.62 : 1.0;
@@ -765,7 +810,8 @@ function drawStudioFace(
 
     const browLift = (isLeft ? acting.leftBrowLiftPx : acting.rightBrowLiftPx) * (ry / 108) + extraLift;
     const browY = eyeY - ry * (isComic ? 0.32 : 0.24) - browLift - (archPx > 0 ? archPx * 0.35 : 0);
-    const tiltSign = isLeft ? 1 : -1;
+    // On `isSide && facing==="left"` (`dirSign=-1`), i=0 is screen-right and i=1 is screen-left!
+    const tiltSign = (isLeft ? 1 : -1) * (isSide ? dirSign : 1);
 
     ctx.save();
     ctx.translate(ex, browY);
@@ -785,20 +831,33 @@ function drawStudioFace(
     ctx.restore();
   }
 
-  // 2. Coarticulated Persian Lip-Sync v2 Mouth (STRICTLY protected when jawOpen >= 0.12!)
+  // 2. Coarticulated Persian Lip-Sync v2 Mouth (STRICTLY protected for visemes A/G and jawOpen >= 0.12!)
+  const safeMouth =
+    mouthPose && typeof mouthPose === "object"
+      ? mouthPose
+      : { viseme: "X", jawOpen: 0, width: 0.65, round: 0, teeth: 0 };
   const mx = hx + faceShiftX * 0.7;
   const my = hy + ry * 0.34;
-  const mw = rx * (isSide ? 0.24 : 0.32) * finiteClamp(mouthPose.width ?? 0.65, 0.35, 1.25, 0.65);
-  const jawOpen = finiteClamp(mouthPose.jawOpen ?? 0, 0, 1, 0);
-  const roundness = finiteClamp(mouthPose.round ?? mouthPose.roundness ?? 0, 0, 1, 0);
-  const teethAmount = finiteClamp(mouthPose.teeth ?? mouthPose.teethTop ?? 0, 0, 1, 0);
+  const mw = rx * (isSide ? 0.24 : 0.32) * finiteClamp(safeMouth.width ?? 0.65, 0.35, 1.25, 0.65);
+  const jawOpen = finiteClamp(safeMouth.jawOpen ?? 0, 0, 1, 0);
+  const roundness = finiteClamp(safeMouth.round ?? safeMouth.roundness ?? 0, 0, 1, 0);
+  const teethAmount = finiteClamp(safeMouth.teeth ?? safeMouth.teethTop ?? 0, 0, 1, 0);
+  const visemeCode = safeString(safeMouth.viseme, "X").toUpperCase();
+  const isPressedBilabial = visemeCode === "A" || Number(safeMouth.lipPress ?? 0) >= 0.7;
+  const isUpperTeethViseme = visemeCode === "G" || teethAmount >= 0.5;
 
   ctx.strokeStyle = inkColor;
   ctx.lineWidth = Math.max(1.8, strokeW * 0.9);
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
 
-  if (jawOpen < 0.12) {
+  if (isPressedBilabial) {
+    // Active bilabial closure (پ/ب/م — viseme A): pressed horizontal lips, never overwritten by whisper O!
+    ctx.beginPath();
+    ctx.moveTo(mx - mw * 0.92, my);
+    ctx.lineTo(mx + mw * 0.92, my);
+    ctx.stroke();
+  } else if (jawOpen < 0.12 && !isUpperTeethViseme) {
     // Silent expression-driven closed mouth silhouette
     if (emo === "whisper_pursed") {
       ctx.beginPath();
@@ -880,15 +939,17 @@ function drawStudioFace(
   ctx.restore();
 }
 
+const SLEEVELESS_OUTERWEAR = Object.freeze(
+  new Set(["none", "apron", "tactical_vest", "vest_waistcoat", "cape_cloak"]),
+);
+
 /**
- * Render one complete studio-grade stickman actor with stance-leg auto-grounding,
- * parametric muscle/body morphs, 7-slot modular wardrobe + 8 fabric patterns,
- * active `spineCurve`, stateless `f(t-45ms)` follow-through, 24 hands + 4 chirality rules,
- * 6 two-hand/pair IK gestures, 20 facial micro-expressions, 36 props & 16 D4b auras.
+ * Pure shared rig-layout solver used identically by `renderStudioActor`, `entity_registry.mjs`
+ * (split-pass back/front aura alignment with 0.00px drift), and `blueprint_puppet.mjs` (partner IK targets).
  */
-export function renderStudioActor(ctx, params) {
-  const cfg = safePlainObject(params.actorCfg);
-  const ep = params.evalPose;
+export function computeStudioActorRigLayout(actorCfg, evalPose, dims = {}) {
+  const cfg = safePlainObject(actorCfg);
+  const ep = evalPose;
   const pose = ep.pose;
   const charStyle = safeString(cfg.character_style, "studio_cel").toLowerCase();
   const isSilhouette = charStyle === "kinetic_silhouette";
@@ -896,8 +957,11 @@ export function renderStudioActor(ctx, params) {
   const wardrobeSpec = resolveWardrobeSpec(isSilhouette ? { ...cfg, outfit: "pure_stick" } : cfg);
   const bodyMorph = wardrobeSpec.bodyMorph;
 
-  // Expressive proportions scaled smoothly by body archetype `heightScale` & `headScale`
-  const baseUnit = Math.min(params.width, params.height) * 0.088 * finiteClamp(ep.actorScale, 0.45, 2.0, 1.0);
+  const width = finiteClamp(dims.width ?? 1080, 64, 7680, 1080);
+  const height = finiteClamp(dims.height ?? 1920, 64, 7680, 1920);
+  const baseFloorY = finiteClamp(dims.floorY ?? height * 0.67, 64, height, height * 0.67);
+
+  const baseUnit = Math.min(width, height) * 0.088 * finiteClamp(ep.actorScale, 0.45, 2.0, 1.0);
   const headR = baseUnit * bodyMorph.headScale;
   const headRx = headR * 1.04;
   const headRy = headR * 0.94;
@@ -912,29 +976,26 @@ export function renderStudioActor(ctx, params) {
   const isSide = facing === "left" || facing === "right";
   const dirSign = facing === "left" ? -1 : 1;
 
-  // Palette colors
-  const inkColor = isSilhouette
-    ? sanitizeCssColor(cfg.color, "#f97316")
-    : sanitizeCssColor(cfg.ink_color, "#18181b");
-  const skinKey = safeString(cfg.skin, isComic ? "paper" : "warm").toLowerCase();
-  const skin = SKIN_TONES[skinKey] || SKIN_TONES.warm;
-  const customSkin = sanitizeCssColor(cfg.skin_color, null);
-  const headFill = isSilhouette ? inkColor : (customSkin || skin.fill);
-
-  const boilTick = computeBoilTick(params.bundleClockMs, isComic ? 6 : 0);
-  const wobblePx = isComic ? Math.max(0.8, headR * 0.024) : 0;
-
-  // Stance-leg auto-grounding so feet ALWAYS touch floorY cleanly (0.00px penetration!)
-  const legReach = (hipA, kneeB) =>
-    thighLen * Math.cos(hipA) + shinLen * Math.cos(hipA - kneeB);
-  const maxLegExt = Math.max(legReach(pose.lLeg[0], pose.lLeg[1]), legReach(pose.rLeg[0], pose.rLeg[1]));
-  const actorX = params.width * ep.xNorm;
+  // Stance-leg auto-grounding: compute BOTH knee and foot drop without double-counting positive `pose.bob`
+  const kneeDrop = (hipA) => thighLen * Math.cos(hipA);
+  const footDrop = (hipA, kneeB) => thighLen * Math.cos(hipA) + shinLen * Math.cos(hipA - kneeB);
+  const maxLowerDrop = Math.max(
+    0,
+    kneeDrop(pose.lLeg[0]),
+    kneeDrop(pose.rLeg[0]),
+    footDrop(pose.lLeg[0], pose.lLeg[1]),
+    footDrop(pose.rLeg[0], pose.rLeg[1]),
+  );
+  const actorX = width * ep.xNorm;
   const floorY = ep.hasExplicitY
-    ? finiteClamp(params.height * ep.yNorm, params.height * 0.25, params.height * 0.96, params.floorY)
-    : params.floorY;
+    ? finiteClamp(height * ep.yNorm, height * 0.25, height * 0.96, baseFloorY)
+    : baseFloorY;
+  // Jump stances use negative `pose.bob` to lift above floorY; seated/crouched drop is already captured by `maxLowerDrop`!
+  const minPelvisClearance = Math.max(headR * 0.14, thighLen * 0.22);
+  const liftBobPx = Math.min(0, pose.bob) * headR;
   const pelvis = {
     x: actorX,
-    y: floorY - maxLegExt + pose.bob * headR - headR * 0.08,
+    y: Math.min(floorY - minPelvisClearance, floorY - Math.max(minPelvisClearance, maxLowerDrop) + liftBobPx),
   };
   const lean = pose.lean * dirSign;
   const spineCurve = finiteClamp(pose.spineCurve ?? 0, -0.35, 0.35, 0);
@@ -950,13 +1011,110 @@ export function renderStudioActor(ctx, params) {
     x: actorX,
     y: floorY - (thighLen + shinLen + torsoLen + headRy * 1.04),
   };
+  const auraGeom = {
+    cx: (pelvis.x + chest.x) * 0.5,
+    cy: pelvis.y * 0.52 + headCenter.y * 0.48,
+    floorY,
+    headR,
+  };
 
-  // Compute FK leg joints
+  return {
+    cfg,
+    charStyle,
+    isSilhouette,
+    isComic,
+    wardrobeSpec,
+    bodyMorph,
+    baseUnit,
+    headR,
+    headRx,
+    headRy,
+    torsoLen,
+    thighLen,
+    shinLen,
+    upperArmLen,
+    foreArmLen,
+    strokeW,
+    facing,
+    isSide,
+    dirSign,
+    actorX,
+    floorY,
+    pelvis,
+    lean,
+    spineCurve,
+    chest,
+    headCenter,
+    restHeadCenter,
+    auraGeom,
+    handshakeY: chest.y + headR * 0.58,
+    highFiveY: headCenter.y - headR * 0.55,
+  };
+}
+
+/**
+ * Render one complete studio-grade stickman actor with stance-leg auto-grounding,
+ * parametric muscle/body morphs, 7-slot modular wardrobe + 8 fabric patterns,
+ * active `spineCurve`, stateless `f(t-45ms)` follow-through, 24 hands + 4 chirality rules,
+ * 6 two-hand/pair IK gestures, 20 facial micro-expressions, 36 props & 16 D4b auras.
+ */
+export function renderStudioActor(ctx, params) {
+  const ep = params.evalPose;
+  const pose = ep.pose;
+  const layout = computeStudioActorRigLayout(params.actorCfg, ep, {
+    width: params.width,
+    height: params.height,
+    floorY: params.floorY,
+  });
+  const {
+    cfg,
+    charStyle,
+    isSilhouette,
+    isComic,
+    wardrobeSpec,
+    bodyMorph,
+    headR,
+    headRx,
+    headRy,
+    thighLen,
+    shinLen,
+    upperArmLen,
+    foreArmLen,
+    strokeW,
+    isSide,
+    dirSign,
+    actorX,
+    floorY,
+    pelvis,
+    lean,
+    spineCurve,
+    chest,
+    headCenter,
+    restHeadCenter,
+    auraGeom,
+  } = layout;
+
+  // Palette colors
+  const inkColor = isSilhouette
+    ? sanitizeCssColor(cfg.color, "#f97316")
+    : sanitizeCssColor(cfg.ink_color, "#18181b");
+  const skinKey = safeString(cfg.skin, isComic ? "paper" : "warm").toLowerCase();
+  const skin = SKIN_TONES[skinKey] || SKIN_TONES.warm;
+  const customSkin = sanitizeCssColor(cfg.skin_color, null);
+  const headFill = isSilhouette ? inkColor : (customSkin || skin.fill);
+
+  const boilTick = computeBoilTick(params.bundleClockMs, isComic ? 6 : 0);
+  const wobblePx = isComic ? Math.max(0.8, headR * 0.024) : 0;
+
+  // Compute FK leg joints (both knee and foot strictly grounded <= floorY!)
   const hipSpread = (isSide ? headR * 0.1 : headR * 0.24) * bodyMorph.waistTaper;
   const solveLeg = (sideSign, legAngles) => {
     const hip = { x: pelvis.x + sideSign * hipSpread, y: pelvis.y };
     const a1 = legAngles[0] * dirSign;
-    const knee = { x: hip.x + Math.sin(a1) * thighLen, y: hip.y + Math.cos(a1) * thighLen };
+    const knee = {
+      x: hip.x + Math.sin(a1) * thighLen,
+      y: Math.min(floorY - headR * 0.06, hip.y + Math.cos(a1) * thighLen),
+    };
     const a2 = a1 - legAngles[1] * dirSign;
     const foot = { x: knee.x + Math.sin(a2) * shinLen, y: Math.min(floorY, knee.y + Math.cos(a2) * shinLen) };
     return { hip, knee, foot };
@@ -1009,12 +1167,6 @@ export function renderStudioActor(ctx, params) {
   const auraId = safeString(ep.aura || cfg.aura || cfg.aura_preset, "none").toLowerCase();
   const auraSpec = resolveAuraSpec(auraId);
   const hasD4bAura = auraSpec.id !== "none";
-  const auraGeom = {
-    cx: (pelvis.x + chest.x) * 0.5,
-    cy: (pelvis.y + headCenter.y) * 0.52,
-    floorY,
-    headR,
-  };
   const auraOpts = {
     timeMs: params.bundleClockMs,
     seed: params.seed,
@@ -1038,9 +1190,13 @@ export function renderStudioActor(ctx, params) {
   );
 
   // D4b Pass 1: Direct 2-Pass Vector Sticker Border via Trace-Closure (0 shadowBlur, 0 offscreen!)
+  const headTotalTilt = pose.headTilt + ((params.acting?.headTiltDeg ?? 0) * Math.PI) / 180;
   if (hasD4bAura && auraSpec.has_sticker_pass) {
     const stickerPad = Math.max(8, headR * 0.22);
-    const limbStickerW = Math.max(stickerPad, headR * 0.18 * Math.max(bodyMorph.armBulk, bodyMorph.legBulk) + stickerPad * 0.7);
+    const limbStickerW = Math.max(
+      stickerPad,
+      headR * 0.3 * Math.max(bodyMorph.armBulk, bodyMorph.legBulk) + stickerPad * 1.15,
+    );
     renderActorStickerPass(
       ctx,
       auraSpec.id,
@@ -1073,10 +1229,10 @@ export function renderStudioActor(ctx, params) {
         });
         sctx.stroke();
         sctx.restore();
-        // Head outer die-cut silhouette (stroked last by caller)
+        // Head outer die-cut silhouette (rotated identically to head pass!)
         sctx.beginPath();
         if (typeof sctx.ellipse === "function") {
-          sctx.ellipse(headCenter.x, headCenter.y, headRx, headRy, pose.headTilt, 0, Math.PI * 2);
+          sctx.ellipse(headCenter.x, headCenter.y, headRx, headRy, headTotalTilt, 0, Math.PI * 2);
         } else {
           sctx.arc(headCenter.x, headCenter.y, headR, 0, Math.PI * 2);
         }
@@ -1166,17 +1322,23 @@ export function renderStudioActor(ctx, params) {
     strokeW,
     isSilhouette,
   };
+  const hasSleevedOuterwear = !SLEEVELESS_OUTERWEAR.has(wardrobeSpec.slots.outerwear);
   const hasLongSleeve =
-    wardrobeSpec.slots.outerwear !== "none" ||
+    hasSleevedOuterwear ||
     ["hoodie_pullover", "cable_sweater", "striped_sweater", "turtleneck", "dress_shirt"].includes(
       wardrobeSpec.slots.top_base,
     );
-  const sleeveColor =
-    wardrobeSpec.slots.outerwear !== "none" && wardrobeSpec.slots.outerwear !== "cape_cloak"
-      ? wardrobeSpec.colors.primary
+  const sleeveColor = hasSleevedOuterwear
+    ? wardrobeSpec.colors.primary
+    : wardrobeSpec.slots.top_base === "dress_shirt"
+      ? wardrobeSpec.colors.secondary
       : wardrobeSpec.slots.top_base !== "none" && wardrobeSpec.slots.top_base !== "tank_top"
         ? wardrobeSpec.colors.primary
         : "none";
+  const sleeveFabric =
+    sleeveColor !== "none" && wardrobeSpec.fabric !== "none"
+      ? getFabricPattern(ctx, wardrobeSpec.fabric, sleeveColor, wardrobeSpec.colors.accent)
+      : null;
 
   const drawOneArm = (arm, sid, armSideSign) => {
     if (useContouredLimbs) {
@@ -1185,6 +1347,7 @@ export function renderStudioActor(ctx, params) {
         bodyMorph,
         fillColor: headFill,
         sleeveColor,
+        fabricPattern: sleeveFabric,
         longSleeve: hasLongSleeve,
         inkColor,
         strokeW,
@@ -1336,6 +1499,7 @@ export function renderStudioActor(ctx, params) {
     drawModularHeadwearAndAccessories(ctx, 0, 0, headRx, headRy, dirSign, wardrobeSpec, {
       strokeW,
       followThroughSway,
+      isSide,
     });
   }
 
@@ -1369,6 +1533,7 @@ export function renderStudioActor(ctx, params) {
     leftHand: { x: armL.wrist.x, y: armL.wrist.y },
     rightHand: { x: armR.wrist.x, y: armR.wrist.y },
     chestCenter: chest,
+    auraGeom,
     eyeLine: { x: headCenter.x, y: headCenter.y - headRy * 0.06 },
     mouth: { x: headCenter.x, y: headCenter.y + headRy * 0.34 },
     auraApplied: auraSpec.id,
