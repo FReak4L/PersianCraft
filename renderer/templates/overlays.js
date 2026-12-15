@@ -1613,6 +1613,15 @@ export function invalidateOverlayRenderCache(rootEl) {
   }
 }
 
+function fnv1aUpdateString(hash, str) {
+  let h = hash >>> 0;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
+
 function getCachedCaptionChunks(words, chunkSize) {
   let bySize = _captionChunksCache.get(words);
   if (!bySize) {
@@ -1620,7 +1629,7 @@ function getCachedCaptionChunks(words, chunkSize) {
     _captionChunksCache.set(words, bySize);
   }
   const len = words.length;
-  const wordSigs = new Array(len);
+  let sigHash = 2166136261;
   for (let i = 0; i < len; i += 1) {
     const w = words[i];
     const txt = w ? String(w.display_word || w.word || "") : "";
@@ -1630,9 +1639,9 @@ function getCachedCaptionChunks(words, chunkSize) {
       i > 0 && w && words[i - 1] && Number(w.start_ms) - Number(words[i - 1].end_ms) > CAPTION_PAUSE_BREAK_MS
         ? "1"
         : "0";
-    wordSigs[i] = `${txt}\u001e${bid}\u001e${spk}\u001e${gapFlag}`;
+    sigHash = fnv1aUpdateString(sigHash, `${txt}\u001e${bid}\u001e${spk}\u001e${gapFlag}\u001f`);
   }
-  const key = `${len}:${chunkSize}:${JSON.stringify(wordSigs)}`;
+  const key = `${len}:${chunkSize}:${sigHash.toString(16)}`;
   let chunks = bySize.get(key);
   if (!chunks) {
     if (bySize.size >= 8) {
@@ -1762,8 +1771,11 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
   const renderedIds = [];
   const nonProgressKeyParts = [];
   const fullKeyParts = [];
+  const structKeyParts = [];
   /** @type {Array<{ idx: number, ratio: number }>} */
   const progressUpdates = [];
+  /** @type {Map<number, number>} */
+  const progressRatioByIdx = new Map();
 
   for (const layer of ordered) {
     if (!isLayerVisibleAt(layer, timeMs)) {
@@ -1811,10 +1823,12 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
       nonProgressKeyParts.push(structKey);
       fullKeyParts.push(`${structKey}#${dynKey}`);
       progressUpdates.push({ idx: visibleLayers.length, ratio });
+      progressRatioByIdx.set(visibleLayers.length, ratio);
     } else {
       nonProgressKeyParts.push(structKey);
       fullKeyParts.push(structKey);
     }
+    structKeyParts.push(structKey);
     visibleLayers.push(layer);
     renderedIds.push(String(layer.id || ""));
   }
@@ -1824,12 +1838,21 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
   const cached = _overlayRenderCache.get(rootEl);
   const liveChildCount = getRootChildCount(rootEl);
 
-  if (cached && liveChildCount === cached.renderedIds.length) {
+  const sameLayerSequence =
+    Boolean(cached) &&
+    liveChildCount === cached.renderedIds.length &&
+    cached.renderedIds.length === renderedIds.length &&
+    Array.isArray(cached.layerEls) &&
+    cached.layerEls.length === renderedIds.length &&
+    renderedIds.every((id, i) => id === cached.renderedIds[i]);
+
+  if (sameLayerSequence) {
     if (cached.fullRenderKey === fullRenderKey) {
       return {
         renderedIds: [...cached.renderedIds],
         count: cached.renderedIds.length,
         cacheHit: true,
+        dirtyPatchedLayers: 0,
       };
     }
     if (
@@ -1847,16 +1870,86 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
         }
       }
       cached.fullRenderKey = fullRenderKey;
+      cached.layerFullKeys = [...fullKeyParts];
       return {
         renderedIds: [...cached.renderedIds],
         count: cached.renderedIds.length,
         cacheHit: true,
+        dirtyPatchedLayers: 0,
       };
     }
+
+    // O02 Per-Layer In-Place Dirty Diffing: patch ONLY changed layers so unchanged
+    // watermark <img> / <iframe srcdoc> / badge nodes are NEVER torn down or reloaded.
+    let dirtyPatchedLayers = 0;
+    const nextProgressFills = [];
+    for (let i = 0; i < visibleLayers.length; i += 1) {
+      const layer = visibleLayers[i];
+      const layerType = String(layer.layer_type || "unknown");
+      const layerEl = cached.layerEls[i];
+      if (fullKeyParts[i] === cached.layerFullKeys[i]) {
+        if (layerType === "progress_bar") {
+          const trackEl = layerEl.firstChild;
+          nextProgressFills.push(trackEl ? trackEl.firstChild || null : null);
+        }
+        continue;
+      }
+      if (layerType === "progress_bar" && structKeyParts[i] === cached.layerStructKeys[i]) {
+        const trackEl = layerEl.firstChild;
+        const fillEl = trackEl ? trackEl.firstChild : null;
+        const ratio = progressRatioByIdx.get(i) ?? computeProgressBarRatio(graph, timeMs);
+        if (fillEl) {
+          fillEl.style.width = `${(ratio * 100).toFixed(3)}%`;
+          fillEl.setAttribute("data-progress-ratio", ratio.toFixed(4));
+        }
+        nextProgressFills.push(fillEl || null);
+        continue;
+      }
+
+      if (structKeyParts[i] !== cached.layerStructKeys[i]) {
+        layerEl.className = `sc-layer sc-layer-${layerType}`;
+        layerEl.setAttribute("data-layer-id", String(layer.id || ""));
+        layerEl.setAttribute("data-layer-type", layerType);
+        if (layer.source) {
+          layerEl.setAttribute("data-source", String(layer.source));
+        }
+        const rect = layer.rect;
+        if (rect && typeof rect === "object") {
+          layerEl.style.left = `${Number(rect.x ?? 0)}px`;
+          layerEl.style.top = `${Number(rect.y ?? 0)}px`;
+          layerEl.style.width = `${Number(rect.width ?? 0)}px`;
+          layerEl.style.height = `${Number(rect.height ?? 0)}px`;
+        }
+        layerEl.style.zIndex = String(Number(layer.z_index ?? 50));
+        layerEl.style.opacity = String(clamp(Number(layer.opacity ?? 1), 0, 1));
+      } else {
+        layerEl.className = `sc-layer sc-layer-${layerType}`;
+      }
+      clearChildren(layerEl);
+      populateLayerContent(doc, layerEl, layer, graph, timeMs, timeline, options);
+      if (layerType === "progress_bar") {
+        const trackEl = layerEl.firstChild;
+        nextProgressFills.push(trackEl ? trackEl.firstChild || null : null);
+      }
+      dirtyPatchedLayers += 1;
+    }
+
+    cached.fullRenderKey = fullRenderKey;
+    cached.nonProgressRenderKey = nonProgressRenderKey;
+    cached.layerFullKeys = [...fullKeyParts];
+    cached.layerStructKeys = [...structKeyParts];
+    cached.progressFills = nextProgressFills;
+    return {
+      renderedIds: [...renderedIds],
+      count: renderedIds.length,
+      cacheHit: false,
+      dirtyPatchedLayers,
+    };
   }
 
   clearChildren(rootEl);
 
+  const layerEls = [];
   const progressFills = [];
   for (const layer of visibleLayers) {
     const layerType = String(layer.layer_type || "unknown");
@@ -1885,14 +1978,18 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
       progressFills.push(fillEl || null);
     }
     rootEl.appendChild(layerEl);
+    layerEls.push(layerEl);
   }
 
   _overlayRenderCache.set(rootEl, {
     fullRenderKey,
     nonProgressRenderKey,
     renderedIds: [...renderedIds],
+    layerFullKeys: [...fullKeyParts],
+    layerStructKeys: [...structKeyParts],
+    layerEls,
     progressFills,
   });
 
-  return { renderedIds, count: renderedIds.length, cacheHit: false };
+  return { renderedIds, count: renderedIds.length, cacheHit: false, dirtyPatchedLayers: 0 };
 }

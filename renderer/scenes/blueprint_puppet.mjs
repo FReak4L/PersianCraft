@@ -14,6 +14,7 @@ import { DEPTH_PLANES } from "../engine/proj3d.mjs";
 import { applyInternalCanvasCamera } from "../engine/stage_camera.mjs";
 import { evaluateStageChoreography } from "../engine/choreography_timeline.mjs";
 import { createEntityRig } from "../engine/entity_registry.mjs";
+import { renderPhotoMediaMode } from "../engine/photo_harmony.mjs";
 import {
   VALID_VISEMES,
   drawParametricMouth,
@@ -374,6 +375,15 @@ export function renderScene(ctx, sceneHostEl, state) {
         Math.abs(Number(state?.camera?.dollyStrength || 0)) > 1e-4,
     );
 
+    const rawPhotoMedia = Array.isArray(beatProps.photo_media)
+      ? beatProps.photo_media.slice(0, 4)
+      : beatProps.photo_media && typeof beatProps.photo_media === "object"
+        ? [beatProps.photo_media]
+        : [];
+    const bgPhotoModes = new Set(["dof_blurred_photo_bg", "split_photo_reenact"]);
+    const photoModesRendered = [];
+    const bundleAssetsRef = state?.bundleAssets ?? state?.bundle?.assets ?? null;
+
     ctx.save();
     if (useInternalCamera && state?.camera) {
       applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.BACKGROUND, width, height);
@@ -384,7 +394,7 @@ export function renderScene(ctx, sceneHostEl, state) {
     const bgPlateInfo = renderEnvironmentBackground(ctx, {
       envType,
       envCfg,
-      bundleAssets: state?.bundleAssets ?? state?.bundle?.assets ?? null,
+      bundleAssets: bundleAssetsRef,
       width,
       height,
       floorY,
@@ -394,6 +404,20 @@ export function renderScene(ctx, sceneHostEl, state) {
       durationMs,
       accentColor: palette.accent,
     });
+    for (const pm of rawPhotoMedia) {
+      const m = safeString(pm?.mode, "").toLowerCase();
+      if (bgPhotoModes.has(m)) {
+        const pr = renderPhotoMediaMode(ctx, pm, {
+          width,
+          height,
+          scale,
+          localTimeMs,
+          durationMs,
+          bundleAssets: bundleAssetsRef,
+        });
+        photoModesRendered.push(pr.mode);
+      }
+    }
     ctx.restore();
 
     const rawActors =
@@ -570,7 +594,7 @@ export function renderScene(ctx, sceneHostEl, state) {
     const fgPlateInfo = renderEnvironmentForeground(ctx, {
       envType,
       envCfg,
-      bundleAssets: state?.bundleAssets ?? state?.bundle?.assets ?? null,
+      bundleAssets: bundleAssetsRef,
       camera: useInternalCamera ? { x: 0, y: 0, zoom: 1 } : state?.camera || null,
       width,
       height,
@@ -578,7 +602,22 @@ export function renderScene(ctx, sceneHostEl, state) {
       scale,
       localTimeMs,
       durationMs,
+      accentColor: palette.accent,
     });
+    for (const pm of rawPhotoMedia) {
+      const m = safeString(pm?.mode, "").toLowerCase();
+      if (!bgPhotoModes.has(m)) {
+        const pr = renderPhotoMediaMode(ctx, pm, {
+          width,
+          height,
+          scale,
+          localTimeMs,
+          durationMs,
+          bundleAssets: bundleAssetsRef,
+        });
+        photoModesRendered.push(pr.mode);
+      }
+    }
     ctx.restore();
 
     if (choreo.textAlpha > 0.05) {
@@ -591,6 +630,9 @@ export function renderScene(ctx, sceneHostEl, state) {
       internalCameraApplied: useInternalCamera,
       choreographyStage: choreo.stageIndex,
       environment: envType,
+      dofApplied: Boolean(bgPlateInfo.dofApplied),
+      lightingPreset: bgPlateInfo.lightingPreset || null,
+      photoModesRendered,
       bgPlateUrl: bgPlateInfo.bgPlateUrl,
       fgPlateUrl: fgPlateInfo.fgPlateUrl,
       puppetEnabled: true,

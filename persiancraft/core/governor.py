@@ -13,6 +13,7 @@ import threading
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
+from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,114 @@ class ResourceGovernorError(Exception):
 
 class InsufficientResourcesError(ResourceGovernorError):
     """Raised when disk space or free RAM falls below configured safety thresholds."""
+
+
+class DegradationTier(StrEnum):
+    """Four-rung VPS overload degradation ladder (Plan v4.1 O04)."""
+
+    T0_NOMINAL = "T0_NOMINAL"
+    T1_ELEVATED = "T1_ELEVATED"
+    T2_PRESSURE = "T2_PRESSURE"
+    T3_CRITICAL = "T3_CRITICAL"
+
+
+@dataclass(frozen=True)
+class DegradationDirective:
+    """Actionable runtime degradation guidance derived from host telemetry."""
+
+    tier: DegradationTier
+    effective_profile: str
+    target_fps: int
+    eco_stage: bool
+    disable_ambient_particles: bool
+    force_cut_transitions: bool
+    retry_after_seconds: int
+    reasons: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["tier"] = str(self.tier)
+        data["reasons"] = list(self.reasons)
+        return data
+
+
+def classify_resource_pressure(
+    snapshot: ResourceSnapshot,
+    *,
+    runtime_profile: str = "6gb_studio",
+    frame_ewma_ms: float | None = None,
+) -> DegradationDirective:
+    """Classify host RAM, CPU load, PSI (cpu/memory/io), swap, OOM, and frame EWMA into T0..T3."""
+    reasons: list[str] = []
+    oom_kills = int(snapshot.cgroup_oom_kill_count or 0)
+    if snapshot.free_ram_mib < 400.0:
+        reasons.append(f"free_ram_mib={snapshot.free_ram_mib:.1f}<400")
+    if oom_kills > 0:
+        reasons.append(f"cgroup_oom_kill_count={oom_kills}")
+    if reasons:
+        return DegradationDirective(
+            tier=DegradationTier.T3_CRITICAL,
+            effective_profile="4gb_safe",
+            target_fps=12,
+            eco_stage=True,
+            disable_ambient_particles=True,
+            force_cut_transitions=True,
+            retry_after_seconds=15,
+            reasons=tuple(reasons),
+        )
+
+    if snapshot.free_ram_mib < 900.0:
+        reasons.append(f"free_ram_mib={snapshot.free_ram_mib:.1f}<900")
+    if frame_ewma_ms is not None and frame_ewma_ms > 250.0:
+        reasons.append(f"frame_ewma_ms={frame_ewma_ms:.1f}>250")
+    if snapshot.psi_memory_some_avg10 is not None and snapshot.psi_memory_some_avg10 >= 45.0:
+        reasons.append(f"psi_memory={snapshot.psi_memory_some_avg10:.1f}>=45")
+    if snapshot.cgroup_swap_current_mib is not None and snapshot.cgroup_swap_current_mib >= 512.0:
+        reasons.append(f"cgroup_swap_mib={snapshot.cgroup_swap_current_mib:.1f}>=512")
+    if reasons:
+        return DegradationDirective(
+            tier=DegradationTier.T2_PRESSURE,
+            effective_profile="4gb_safe",
+            target_fps=24,
+            eco_stage=True,
+            disable_ambient_particles=True,
+            force_cut_transitions=True,
+            retry_after_seconds=5,
+            reasons=tuple(reasons),
+        )
+
+    cpu_count = max(1, int(snapshot.cpu_count or 1))
+    if snapshot.free_ram_mib < 1500.0:
+        reasons.append(f"free_ram_mib={snapshot.free_ram_mib:.1f}<1500")
+    if snapshot.psi_cpu_some_avg10 is not None and snapshot.psi_cpu_some_avg10 >= 35.0:
+        reasons.append(f"psi_cpu={snapshot.psi_cpu_some_avg10:.1f}>=35")
+    if snapshot.psi_io_some_avg10 is not None and snapshot.psi_io_some_avg10 >= 40.0:
+        reasons.append(f"psi_io={snapshot.psi_io_some_avg10:.1f}>=40")
+    if snapshot.load_1m is not None and (snapshot.load_1m / cpu_count) >= 1.5:
+        reasons.append(f"load_per_cpu={snapshot.load_1m / cpu_count:.2f}>=1.5")
+    if reasons:
+        return DegradationDirective(
+            tier=DegradationTier.T1_ELEVATED,
+            effective_profile="4gb_safe",
+            target_fps=30,
+            eco_stage=False,
+            disable_ambient_particles=False,
+            force_cut_transitions=False,
+            retry_after_seconds=0,
+            reasons=tuple(reasons),
+        )
+
+    safe_profile = runtime_profile if runtime_profile in RUNTIME_PROFILE_LIMITS else "4gb_safe"
+    return DegradationDirective(
+        tier=DegradationTier.T0_NOMINAL,
+        effective_profile=safe_profile,
+        target_fps=30,
+        eco_stage=False,
+        disable_ambient_particles=False,
+        force_cut_transitions=False,
+        retry_after_seconds=0,
+        reasons=(),
+    )
 
 
 @dataclass(frozen=True)
@@ -415,6 +524,7 @@ class ResourceGovernor:
         self._heavy_semaphore = asyncio.Semaphore(max_conc)
         self._evictable_caches: dict[str, Callable[[], None]] = {}
         self._active_stage: str | None = None
+        self._last_degradation: DegradationDirective | None = None
 
     @property
     def profile_limits(self) -> dict[str, Any]:
@@ -424,11 +534,28 @@ class ResourceGovernor:
         base["min_free_disk_gib"] = self.settings.min_free_disk_gib
         base["birefnet_min_free_ram_gib"] = self.settings.birefnet_min_free_ram_gib
         base["max_psi_memory_avg10"] = self.settings.max_psi_memory_avg10
+        if self._last_degradation is not None:
+            base["degradation_tier"] = str(self._last_degradation.tier)
         return base
 
     @property
     def active_stage(self) -> str | None:
         return self._active_stage
+
+    def evaluate_degradation(
+        self,
+        snapshot: ResourceSnapshot,
+        *,
+        frame_ewma_ms: float | None = None,
+    ) -> DegradationDirective:
+        """Evaluate the 4-tier degradation directive (T0..T3) and cache it on the governor."""
+        directive = classify_resource_pressure(
+            snapshot,
+            runtime_profile=self.settings.runtime_profile,
+            frame_ewma_ms=frame_ewma_ms,
+        )
+        self._last_degradation = directive
+        return directive
 
     def can_run_birefnet(self, snapshot: ResourceSnapshot) -> bool:
         """Return True ONLY if free_ram_gib meets or exceeds birefnet_min_free_ram_gib."""
@@ -458,6 +585,7 @@ class ResourceGovernor:
         *,
         probe_path: Path | None = None,
         snapshot_provider: Callable[[Path], ResourceSnapshot] | None = None,
+        enforce_t3_circuit_breaker: bool = False,
     ) -> AsyncGenerator[ResourceSnapshot]:
         """Serialize heavy stages across tasks & processes, evict warm caches, and gate RAM/PSI."""
         await self._heavy_semaphore.acquire()
@@ -504,6 +632,17 @@ class ResourceGovernor:
                 raise InsufficientResourcesError(
                     f"Stage '{stage_name}' blocked: free RAM {snapshot.free_ram_gib:.2f} GiB "
                     f"< birefnet_min_free_ram_gib ({self.settings.birefnet_min_free_ram_gib:.2f})"
+                )
+
+            directive = self.evaluate_degradation(snapshot)
+            if (
+                enforce_t3_circuit_breaker
+                and directive.tier is DegradationTier.T3_CRITICAL
+            ):
+                raise InsufficientResourcesError(
+                    f"Stage '{stage_name}' blocked by T3_CRITICAL circuit breaker "
+                    f"(retry_after={directive.retry_after_seconds}s): "
+                    f"{', '.join(directive.reasons)}"
                 )
 
             self._active_stage = stage_name

@@ -8,8 +8,15 @@
  */
 
 import { evaluateDiscreteTrack, evaluateScalarTrack } from "./keyframes.mjs";
+import { applyAtmosphericHaze, evaluateLightingRig } from "./lighting_rig.mjs";
 import { DEPTH_PLANES, computeRelativeParallaxShift } from "./proj3d.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor, sanitizeText } from "./safe_props.mjs";
+import {
+  EXTENDED_ENVIRONMENTS,
+  renderExtendedEnvironmentBackground,
+  renderExtendedEnvironmentForeground,
+} from "./scene_environments_ext.mjs";
+import { fillWithCachedTexture } from "./textures.mjs";
 
 export const SUPPORTED_ENVIRONMENTS = Object.freeze([
   "office_desk",
@@ -19,7 +26,14 @@ export const SUPPORTED_ENVIRONMENTS = Object.freeze([
   "dark_hud_stage",
   "clean_paper_grid",
   "split_comic_panel",
+  ...EXTENDED_ENVIRONMENTS,
 ]);
+
+export const MAX_OFFSCREEN_CANVASES = 3;
+export const MAX_OFFSCREEN_TOTAL_PIXELS = 1_048_576;
+/** @type {Map<string, { canvas: unknown, ctx: CanvasRenderingContext2D, pixels: number }>} */
+const _dofCanvasCache = new Map();
+let _dofCanvasTotalPixels = 0;
 
 const RTL_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
 /** @type {Map<string, { img: HTMLImageElement, bytes: number }>} */
@@ -92,6 +106,125 @@ export function invalidatePlateImageCache() {
     evictPlateCacheEntry(url);
   }
   _plateCacheTotalBytes = 0;
+  _dofCanvasCache.clear();
+  _dofCanvasTotalPixels = 0;
+}
+
+/**
+ * Retrieve a decoded & pixel-budget-verified plate image from the bounded LRU cache.
+ * @param {string} url
+ * @returns {HTMLImageElement | null}
+ */
+export function getCachedPlateImage(url) {
+  if (!url) return null;
+  const entry = _plateImageCache.get(url);
+  if (!entry || !entry.img) return null;
+  if (!entry.img.complete || !isPlateWithinPixelBudget(entry.img)) return null;
+  touchPlateCacheEntry(url, entry.img);
+  return entry.img;
+}
+
+/**
+ * Thin-lens Circle of Confusion (CoC) for Rack Focus across depth planes (`P0..P4`).
+ * `CoC(z) = k * |z - z_focus| / (z_focus + f)`
+ *
+ * @param {number} depthZ
+ * @param {number} [focusZ=0]
+ * @param {number} [apertureK=14]
+ * @param {number} [focalLength=900]
+ * @returns {number}
+ */
+export function computeThinLensCoC(depthZ, focusZ = 0, apertureK = 14, focalLength = 900) {
+  const z = finiteClamp(depthZ, -2000, 1000, 0);
+  const fz = finiteClamp(focusZ, -600, 400, 0);
+  const k = finiteClamp(apertureK, 0, 64, 14);
+  const fl = finiteClamp(focalLength, 200, 4000, 900);
+  const denom = Math.max(120, fl + fz);
+  return Number(finiteClamp((k * Math.abs(z - fz)) / denom, 0, 24, 0).toFixed(4));
+}
+
+function getOrCreateDofOffscreen(width, height) {
+  const tw = Math.max(16, Math.round(width));
+  const th = Math.max(16, Math.round(height));
+  const pixels = tw * th;
+  if (pixels > MAX_OFFSCREEN_TOTAL_PIXELS) return null;
+  const key = `${tw}x${th}`;
+  const hit = _dofCanvasCache.get(key);
+  if (hit) {
+    _dofCanvasCache.delete(key);
+    _dofCanvasCache.set(key, hit);
+    return hit;
+  }
+  while (
+    _dofCanvasCache.size >= MAX_OFFSCREEN_CANVASES ||
+    (_dofCanvasTotalPixels + pixels > MAX_OFFSCREEN_TOTAL_PIXELS && _dofCanvasCache.size > 0)
+  ) {
+    const oldestKey = _dofCanvasCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evicted = _dofCanvasCache.get(oldestKey);
+    _dofCanvasCache.delete(oldestKey);
+    if (evicted) _dofCanvasTotalPixels = Math.max(0, _dofCanvasTotalPixels - evicted.pixels);
+  }
+  let surf = null;
+  if (typeof OffscreenCanvas === "function") {
+    try {
+      const c = new OffscreenCanvas(tw, th);
+      const octx = c.getContext("2d");
+      if (octx) surf = { canvas: c, ctx: octx, pixels };
+    } catch {
+      surf = null;
+    }
+  } else if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    const c = document.createElement("canvas");
+    c.width = tw;
+    c.height = th;
+    const octx = typeof c.getContext === "function" ? c.getContext("2d") : null;
+    if (octx) surf = { canvas: c, ctx: octx, pixels };
+  }
+  if (!surf) return null;
+  _dofCanvasCache.set(key, surf);
+  _dofCanvasTotalPixels += pixels;
+  return surf;
+}
+
+/**
+ * CPU-Safe 2-Tier Depth-of-Field Pass (`D6`: 1/8 scale 0-filter, `D5`: 1/4 scale).
+ * HARD-LOCKS `ctx.imageSmoothingQuality = "low"` to avoid Skia's `+62 ms/f` bicubic trap.
+ *
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {(targetCtx: CanvasRenderingContext2D, w: number, h: number) => void} drawFn
+ * @param {number} width
+ * @param {number} height
+ * @param {{ tier?: "d6" | "d5" }} [opts={}]
+ * @returns {{ applied: boolean, tier: string, offscreenW: number, offscreenH: number, smoothingQuality: string }}
+ */
+export function applyCpuSafeDofPass(ctx, drawFn, width, height, opts = {}) {
+  const tier = safeString(opts?.tier, "d6").toLowerCase() === "d5" ? "d5" : "d6";
+  const div = tier === "d5" ? 4 : 8;
+  const ow = Math.max(24, Math.round(width / div));
+  const oh = Math.max(24, Math.round(height / div));
+  const surf = typeof ctx?.drawImage === "function" ? getOrCreateDofOffscreen(ow, oh) : null;
+
+  if (!surf) {
+    drawFn(ctx, width, height);
+    return { applied: false, tier, offscreenW: 0, offscreenH: 0, smoothingQuality: "low" };
+  }
+
+  const octx = surf.ctx;
+  octx.setTransform(1, 0, 0, 1, 0, 0);
+  octx.clearRect(0, 0, ow, oh);
+  octx.save();
+  octx.scale(ow / width, oh / height);
+  drawFn(octx, width, height);
+  octx.restore();
+
+  ctx.save();
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "low";
+  ctx.drawImage(surf.canvas, 0, 0, ow, oh, 0, 0, width, height);
+  ctx.restore();
+
+  return { applied: true, tier, offscreenW: ow, offscreenH: oh, smoothingQuality: "low" };
 }
 
 /**
@@ -154,6 +287,18 @@ export function collectBundlePlateUrls(bundle, bundleAssets = null) {
       for (const panel of props.panels.slice(0, 12)) {
         if (panel && typeof panel === "object" && typeof panel.image_url === "string") {
           addCandidate(panel.image_url);
+        }
+      }
+    }
+    const rawPhotoMedia = Array.isArray(props.photo_media)
+      ? props.photo_media
+      : props.photo_media && typeof props.photo_media === "object"
+        ? [props.photo_media]
+        : [];
+    for (const pm of rawPhotoMedia.slice(0, 6)) {
+      if (pm && typeof pm === "object") {
+        for (const pk of ["image_url", "url", "plate"]) {
+          if (typeof pm[pk] === "string") addCandidate(pm[pk]);
         }
       }
     }
@@ -758,14 +903,27 @@ function drawPaperStudio(ctx, w, h, floorY, scale, warm) {
   ctx.save();
   const step = Math.max(24, Math.round(44 * scale));
   if (warm) {
-    // Dot-grid paper matching mechanical cutaway & editorial notebooks
-    ctx.fillStyle = "rgba(120, 113, 108, 0.26)";
-    const r = Math.max(1.2, 2 * scale);
-    for (let x = step; x < w; x += step) {
-      for (let y = step; y < h; y += step) {
-        ctx.beginPath();
-        ctx.arc(x, y, r, 0, Math.PI * 2);
-        ctx.fill();
+    // Cached CanvasPattern dot-grid + paper fiber (replaces ~900 per-frame arc() calls)
+    const drewPattern = fillWithCachedTexture(ctx, "dot_grid", w, h, {
+      size: step,
+      color: "rgba(120, 113, 108, 0.26)",
+      dotRadius: Math.max(1.2, 2 * scale),
+    });
+    if (drewPattern) {
+      fillWithCachedTexture(ctx, "paper_fiber", w, h, {
+        size: 128,
+        color: "rgba(120, 113, 108, 0.08)",
+      });
+    } else {
+      // Headless Node mock Canvas2D fallback
+      ctx.fillStyle = "rgba(120, 113, 108, 0.26)";
+      const r = Math.max(1.2, 2 * scale);
+      for (let x = step; x < w; x += step) {
+        for (let y = step; y < h; y += step) {
+          ctx.beginPath();
+          ctx.arc(x, y, r, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
   } else {
@@ -926,36 +1084,80 @@ export function renderEnvironmentBackground(ctx, opts) {
   const bgShift = computeRelativeParallaxShift(opts.camera || {}, DEPTH_PLANES.BACKGROUND);
 
   const bgPlateUrl = sanitizePlateAssetUrl(envCfg.bg_plate, opts?.bundleAssets ?? null);
-  const bgPlateDrawn = bgPlateUrl ? drawAllowlistedPlate(ctx, bgPlateUrl, w, h, bgShift, 1.08) : false;
+  const bgBlurPx = Number(opts?.camera?.bgBlurPx ?? 0);
+  const coc = computeThinLensCoC(DEPTH_PLANES.BACKGROUND, Number(opts?.camera?.focusZ ?? 0));
+  const wantDof = Boolean(
+    envCfg.dof === true ||
+      envCfg.dof === "d6" ||
+      envCfg.dof === "d5" ||
+      bgBlurPx >= 2 ||
+      (opts?.camera?.focusZ !== undefined && Math.abs(Number(opts.camera.focusZ)) > 40 && coc >= 2.2),
+  );
+  const dofTier = envCfg.dof === "d5" || bgBlurPx >= 6 ? "d5" : "d6";
 
-  if (!bgPlateDrawn) {
-    if (envType === "office_desk") {
-      drawOfficeDeskBackground(ctx, w, h, bgShift, scale, envCfg.time_of_day !== "day");
-    } else if (envType === "blueprint_schematic") {
-      drawBlueprintSchematic(ctx, w, h, bgShift, scale, envCfg);
-    } else if (envType === "studio_spotlight") {
-      drawStudioSpotlight(ctx, w, h, floorY, scale);
-    } else if (envType === "paper_document_card") {
-      drawPaperStudio(ctx, w, h, floorY, scale, true);
-    } else if (envType === "dark_hud_stage") {
-      drawDarkHudStage(ctx, w, h, floorY, scale, opts.accentColor);
-    } else if (envType === "split_comic_panel") {
-      drawSplitComicPanel(ctx, w, h, scale, envCfg);
-    } else {
-      drawPaperStudio(ctx, w, h, floorY, scale, false);
+  let bgPlateDrawn = false;
+  const paintBackdrop = (targetCtx) => {
+    bgPlateDrawn = bgPlateUrl ? drawAllowlistedPlate(targetCtx, bgPlateUrl, w, h, bgShift, 1.08) : false;
+    if (!bgPlateDrawn) {
+      if (envType === "office_desk") {
+        drawOfficeDeskBackground(targetCtx, w, h, bgShift, scale, envCfg.time_of_day !== "day");
+      } else if (envType === "blueprint_schematic") {
+        drawBlueprintSchematic(targetCtx, w, h, bgShift, scale, envCfg);
+      } else if (envType === "studio_spotlight") {
+        drawStudioSpotlight(targetCtx, w, h, floorY, scale);
+      } else if (envType === "paper_document_card") {
+        drawPaperStudio(targetCtx, w, h, floorY, scale, true);
+      } else if (envType === "dark_hud_stage") {
+        drawDarkHudStage(targetCtx, w, h, floorY, scale, opts.accentColor);
+      } else if (envType === "split_comic_panel") {
+        drawSplitComicPanel(targetCtx, w, h, scale, envCfg);
+      } else if (
+        !renderExtendedEnvironmentBackground(targetCtx, envType, {
+          width: w,
+          height: h,
+          floorY,
+          bgShift,
+          scale,
+          envCfg,
+          localTimeMs: opts.localTimeMs,
+          accentColor: opts.accentColor,
+        })
+      ) {
+        drawPaperStudio(targetCtx, w, h, floorY, scale, false);
+      }
     }
+  };
+
+  let dofApplied = false;
+  if (wantDof) {
+    const dofRes = applyCpuSafeDofPass(ctx, (tctx) => paintBackdrop(tctx), w, h, { tier: dofTier });
+    dofApplied = dofRes.applied;
+  } else {
+    paintBackdrop(ctx);
+  }
+
+  let lightingState = null;
+  if (envCfg.lighting) {
+    lightingState = evaluateLightingRig(envCfg.lighting, opts.localTimeMs, opts.durationMs);
+    applyAtmosphericHaze(ctx, w, h, lightingState, DEPTH_PLANES.BACKGROUND);
   }
 
   if (envType === "office_desk" || Array.isArray(envCfg.kpi_boards)) {
     drawWallKpiBoards(ctx, w, h, scale, envCfg.kpi_boards, opts.localTimeMs, opts.durationMs);
   }
   drawWorldCallouts(ctx, w, h, scale, envCfg, opts.localTimeMs);
-  return { envType, bgPlateUrl, bgPlateDrawn };
+  return {
+    envType,
+    bgPlateUrl,
+    bgPlateDrawn,
+    dofApplied,
+    lightingPreset: lightingState?.id || null,
+  };
 }
 
 /**
  * Render environment foreground plane (e.g. executive desk overlapping actor lower legs,
- * or allowlisted foreground keyframe art plate with 1.18x parallax).
+ * podcast/courtroom/newsroom rails, or allowlisted foreground keyframe art plate with 1.18x parallax).
  */
 export function renderEnvironmentForeground(ctx, opts) {
   const envType = safeString(opts?.envType, "clean_paper_grid").toLowerCase();
@@ -971,6 +1173,15 @@ export function renderEnvironmentForeground(ctx, opts) {
       opts.localTimeMs,
       opts.durationMs,
     );
+  } else {
+    renderExtendedEnvironmentForeground(ctx, envType, {
+      width: opts.width,
+      height: opts.height,
+      floorY: opts.floorY,
+      scale: opts.scale,
+      envCfg,
+      accentColor: opts.accentColor,
+    });
   }
   const fgPlateUrl = sanitizePlateAssetUrl(envCfg.fg_plate, opts?.bundleAssets ?? null);
   const fgShift = computeRelativeParallaxShift(opts?.camera || {}, DEPTH_PLANES.FOREGROUND);

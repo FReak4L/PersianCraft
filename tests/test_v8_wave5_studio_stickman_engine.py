@@ -301,7 +301,7 @@ console.log(JSON.stringify({{
 }}));
 """
     res = _run_node_esm_json(script)
-    assert res["envCount"] == 7
+    assert res["envCount"] == 18
     assert res["kpiDir"] == "ltr"
     assert res["persianDir"] == "rtl"
     assert res["sec"]["allowed"] == "/assets/plates/studio_bg.png"

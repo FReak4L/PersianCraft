@@ -65,6 +65,8 @@
         invalidatePlateImageCache,
         preloadBundlePlates,
       } from "../engine/scene_environments.mjs";
+      import { invalidateTextureCache } from "../engine/textures.mjs";
+      import { invalidatePhotoHarmonyCache } from "../engine/photo_harmony.mjs";
       import {
         invalidateOverlayRenderCache,
         renderCompositionLayers,
@@ -599,6 +601,8 @@
         stageState.bundle = safeBundle;
         invalidateOverlayRenderCache(overlayRoot);
         invalidatePlateImageCache();
+        invalidateTextureCache();
+        invalidatePhotoHarmonyCache();
 
         const rawWidth = Number(
           safeBundle.composition_graph?.width ??

@@ -23,7 +23,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any
@@ -73,6 +73,9 @@ PROJECT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 DEFAULT_DISPATCH_TIMEOUT_SECONDS = 45.0
 DEFAULT_POLL_INTERVAL_SECONDS = 0.15
 DEFAULT_STALE_MAX_AGE_SECONDS = 3600.0
+DEFAULT_PROCESSING_STALE_SECONDS = 330.0
+DEFAULT_MAX_QUEUE_DEPTH = 12
+DEFAULT_RETRY_AFTER_SECONDS = 5
 MAX_QUEUE_PAYLOAD_BYTES = 2 * 1024 * 1024  # 2 MiB hard safety cap
 MAX_WORKER_TIMEOUT_SECONDS = 300.0
 _PUBLISH_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (0.05, 0.15)
@@ -123,6 +126,44 @@ class PreviewQueueSecurityError(PreviewQueueError):
         details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message, status_code=status_code, code=code, details=details)
+
+
+class PreviewQueueOverloadedError(PreviewQueueError):
+    """Raised with HTTP 429 when preview queue depth reaches the backpressure cap."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: int = DEFAULT_RETRY_AFTER_SECONDS,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        merged = dict(details or {})
+        merged["retry_after_seconds"] = max(1, int(retry_after_seconds))
+        super().__init__(
+            message,
+            status_code=429,
+            code="preview_queue_overloaded",
+            details=merged,
+        )
+
+
+def _count_active_queue_depth(requests_dir: Path, processing_dir: Path) -> int:
+    """Count regular JSON request files currently pending or actively processing."""
+    total = 0
+    for d in (requests_dir, processing_dir):
+        if not d.exists() or d.is_symlink() or not d.is_dir():
+            continue
+        for entry in d.iterdir():
+            name = entry.name
+            if name.startswith(".") or not name.endswith(".json") or entry.is_symlink():
+                continue
+            try:
+                if stat.S_ISREG(entry.lstat().st_mode):
+                    total += 1
+            except OSError:
+                continue
+    return total
 
 
 def _require_regex_id(
@@ -957,6 +998,7 @@ def purge_stale_files(
     queue_dir: Path,
     *,
     max_age_seconds: float = DEFAULT_STALE_MAX_AGE_SECONDS,
+    processing_max_age_seconds: float | None = None,
     now: float | None = None,
 ) -> dict[str, int]:
     """Delete stale regular files older than ``max_age_seconds`` across queue subdirectories.
@@ -965,8 +1007,19 @@ def purge_stale_files(
     """
     if isinstance(max_age_seconds, bool) or max_age_seconds < 0:
         raise ValueError(f"max_age_seconds must be >= 0, got {max_age_seconds!r}")
+    if processing_max_age_seconds is not None and (
+        isinstance(processing_max_age_seconds, bool) or processing_max_age_seconds < 0
+    ):
+        raise ValueError(
+            f"processing_max_age_seconds must be >= 0, got {processing_max_age_seconds!r}"
+        )
     reference_now = time.time() if now is None else float(now)
-    cutoff = reference_now - float(max_age_seconds)
+    default_cutoff = reference_now - float(max_age_seconds)
+    processing_cutoff = (
+        reference_now - float(processing_max_age_seconds)
+        if processing_max_age_seconds is not None
+        else default_cutoff
+    )
 
     counts: dict[str, int] = {
         "requests": 0,
@@ -983,6 +1036,7 @@ def purge_stale_files(
         sub_dir = root / sub
         if not sub_dir.exists() or sub_dir.is_symlink() or not sub_dir.is_dir():
             continue
+        sub_cutoff = processing_cutoff if sub == "processing" else default_cutoff
         for entry in list(sub_dir.iterdir()):
             try:
                 if entry.is_symlink():
@@ -991,7 +1045,7 @@ def purge_stale_files(
                 lstat_res = entry.lstat()
                 if not stat.S_ISREG(lstat_res.st_mode):
                     continue
-                if lstat_res.st_mtime <= cutoff:
+                if lstat_res.st_mtime <= sub_cutoff:
                     entry.unlink(missing_ok=True)
                     counts[sub] += 1
                     counts["total"] += 1
@@ -1009,6 +1063,8 @@ class FileQueuePreviewDispatcher:
         *,
         timeout_seconds: float = DEFAULT_DISPATCH_TIMEOUT_SECONDS,
         poll_interval_seconds: float = DEFAULT_POLL_INTERVAL_SECONDS,
+        max_queue_depth: int = DEFAULT_MAX_QUEUE_DEPTH,
+        retry_after_seconds: int = DEFAULT_RETRY_AFTER_SECONDS,
     ) -> None:
         if isinstance(timeout_seconds, bool) or timeout_seconds <= 0:
             raise ValueError(f"timeout_seconds must be > 0, got {timeout_seconds!r}")
@@ -1016,9 +1072,15 @@ class FileQueuePreviewDispatcher:
             raise ValueError(
                 f"poll_interval_seconds must be > 0, got {poll_interval_seconds!r}"
             )
+        if isinstance(max_queue_depth, bool) or max_queue_depth < 1:
+            raise ValueError(f"max_queue_depth must be >= 1, got {max_queue_depth!r}")
+        if isinstance(retry_after_seconds, bool) or retry_after_seconds < 1:
+            raise ValueError(f"retry_after_seconds must be >= 1, got {retry_after_seconds!r}")
         self.queue_dir = Path(queue_dir)
         self.timeout_seconds = float(timeout_seconds)
         self.poll_interval_seconds = float(poll_interval_seconds)
+        self.max_queue_depth = int(max_queue_depth)
+        self.retry_after_seconds = int(retry_after_seconds)
         _ensure_queue_dirs(self.queue_dir)
 
     async def __call__(
@@ -1094,9 +1156,23 @@ class FileQueuePreviewDispatcher:
             else compute_bundle_composition_digest(bundle_payload)
         )
 
-        requests_dir, responses_dir, _processing_dir = await asyncio.to_thread(
+        requests_dir, responses_dir, processing_dir = await asyncio.to_thread(
             _ensure_queue_dirs, self.queue_dir
         )
+        active_depth = await asyncio.to_thread(
+            _count_active_queue_depth, requests_dir, processing_dir
+        )
+        if active_depth >= self.max_queue_depth:
+            raise PreviewQueueOverloadedError(
+                f"Preview queue overloaded ({active_depth}/{self.max_queue_depth} pending/active); "
+                f"retry after {self.retry_after_seconds}s.",
+                retry_after_seconds=self.retry_after_seconds,
+                details={
+                    "project_id": project_id,
+                    "queue_depth": active_depth,
+                    "max_queue_depth": self.max_queue_depth,
+                },
+            )
         req_path = _safe_child(requests_dir, f"{resolved_job_id}.json")
         resp_path = _safe_child(responses_dir, f"{resolved_job_id}.json")
 
@@ -1108,6 +1184,8 @@ class FileQueuePreviewDispatcher:
             )
         await asyncio.to_thread(_safe_unlink, resp_path)
 
+        now_utc = datetime.now(UTC)
+        expires_at_utc = now_utc + timedelta(seconds=effective_timeout)
         request_payload: dict[str, Any] = {
             "schema_version": 1,
             "job_id": resolved_job_id,
@@ -1124,7 +1202,8 @@ class FileQueuePreviewDispatcher:
                 "aspect_ratio": aspect_ratio,
                 "timeout_seconds": effective_timeout,
             },
-            "created_at_utc": datetime.now(UTC).isoformat(),
+            "created_at_utc": now_utc.isoformat(),
+            "expires_at_utc": expires_at_utc.isoformat(),
         }
         if resolved_spec_digest is not None:
             request_payload["expected_spec_digest"] = resolved_spec_digest
@@ -1150,6 +1229,8 @@ class FileQueuePreviewDispatcher:
             raise
 
         deadline = time.monotonic() + effective_timeout
+        current_poll = self.poll_interval_seconds
+        max_poll = min(0.5, max(self.poll_interval_seconds, self.poll_interval_seconds * 2.0))
         try:
             while True:
                 if resp_path.is_symlink():
@@ -1183,7 +1264,9 @@ class FileQueuePreviewDispatcher:
                             "timeout_seconds": effective_timeout,
                         },
                     )
-                await asyncio.sleep(min(self.poll_interval_seconds, remaining))
+                jitter = (secrets.randbelow(101) / 1000.0) * current_poll
+                await asyncio.sleep(min(current_poll + jitter, remaining))
+                current_poll = min(max_poll, current_poll * 1.15)
         except asyncio.CancelledError:
             with contextlib.suppress(OSError, PreviewQueueSecurityError):
                 await _await_uninterruptibly(
@@ -1364,6 +1447,22 @@ class PreviewQueueWorker:
             code="invalid_project_id",
             message="Invalid project_id for preview queue request.",
         )
+
+        raw_expires = req_data.get("expires_at_utc")
+        if isinstance(raw_expires, str) and raw_expires.strip():
+            try:
+                expires_dt = datetime.fromisoformat(raw_expires.strip())
+                if expires_dt.tzinfo is None:
+                    expires_dt = expires_dt.replace(tzinfo=UTC)
+            except ValueError:
+                expires_dt = None
+            if expires_dt is not None and datetime.now(UTC) >= expires_dt:
+                raise PreviewQueueError(
+                    f"Preview request '{claimed_job_id}' already expired before Chromium launch.",
+                    status_code=408,
+                    code="preview_request_expired",
+                    details={"job_id": claimed_job_id, "expires_at_utc": raw_expires},
+                )
 
         raw_params = req_data.get("params")
         if not isinstance(raw_params, dict):
@@ -2006,6 +2105,9 @@ class PreviewQueueWorker:
                         purge_stale_files,
                         self.queue_dir,
                         max_age_seconds=purge_stale_seconds,
+                        processing_max_age_seconds=min(
+                            float(purge_stale_seconds), DEFAULT_PROCESSING_STALE_SECONDS
+                        ),
                     )
                 except OSError as exc:
                     logger.warning(
