@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import errno
+import fcntl
 import hashlib
 import inspect
 import json
@@ -146,6 +147,41 @@ class PreviewQueueOverloadedError(PreviewQueueError):
             code="preview_queue_overloaded",
             details=merged,
         )
+
+
+def _enqueue_request_under_cap(
+    queue_dir: Path,
+    req_path: Path,
+    request_payload: dict[str, Any],
+    *,
+    max_queue_depth: int,
+    retry_after_seconds: int,
+    project_id: str,
+) -> None:
+    """Atomically verify queue depth and publish request JSON under an advisory flock."""
+    requests_dir, _responses_dir, processing_dir = _ensure_queue_dirs(queue_dir)
+    lock_path = _safe_child(queue_dir, ".enqueue.lock")
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        active_depth = _count_active_queue_depth(requests_dir, processing_dir)
+        if active_depth >= max_queue_depth:
+            raise PreviewQueueOverloadedError(
+                f"Preview queue overloaded ({active_depth}/{max_queue_depth} pending/active); "
+                f"retry after {retry_after_seconds}s.",
+                retry_after_seconds=retry_after_seconds,
+                details={
+                    "project_id": project_id,
+                    "queue_depth": active_depth,
+                    "max_queue_depth": max_queue_depth,
+                },
+            )
+        _write_json_atomic_secure(req_path, request_payload)
+    finally:
+        with contextlib.suppress(OSError):
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def _count_active_queue_depth(requests_dir: Path, processing_dir: Path) -> int:
@@ -1081,6 +1117,7 @@ class FileQueuePreviewDispatcher:
         self.poll_interval_seconds = float(poll_interval_seconds)
         self.max_queue_depth = int(max_queue_depth)
         self.retry_after_seconds = int(retry_after_seconds)
+        self._enqueue_lock = asyncio.Lock()
         _ensure_queue_dirs(self.queue_dir)
 
     async def __call__(
@@ -1156,23 +1193,9 @@ class FileQueuePreviewDispatcher:
             else compute_bundle_composition_digest(bundle_payload)
         )
 
-        requests_dir, responses_dir, processing_dir = await asyncio.to_thread(
+        requests_dir, responses_dir, _processing_dir = await asyncio.to_thread(
             _ensure_queue_dirs, self.queue_dir
         )
-        active_depth = await asyncio.to_thread(
-            _count_active_queue_depth, requests_dir, processing_dir
-        )
-        if active_depth >= self.max_queue_depth:
-            raise PreviewQueueOverloadedError(
-                f"Preview queue overloaded ({active_depth}/{self.max_queue_depth} pending/active); "
-                f"retry after {self.retry_after_seconds}s.",
-                retry_after_seconds=self.retry_after_seconds,
-                details={
-                    "project_id": project_id,
-                    "queue_depth": active_depth,
-                    "max_queue_depth": self.max_queue_depth,
-                },
-            )
         req_path = _safe_child(requests_dir, f"{resolved_job_id}.json")
         resp_path = _safe_child(responses_dir, f"{resolved_job_id}.json")
 
@@ -1212,21 +1235,30 @@ class FileQueuePreviewDispatcher:
         if resolved_comp_digest is not None:
             request_payload["expected_composition_digest"] = resolved_comp_digest
 
-        enqueue_task: asyncio.Task[None] = asyncio.create_task(
-            asyncio.to_thread(_write_json_atomic_secure, req_path, request_payload)
-        )
-        try:
-            await asyncio.shield(enqueue_task)
-        except asyncio.CancelledError:
-            # Settle the shielded write thread first so it cannot publish an orphaned
-            # request file after cleanup unlinks req_path.
-            with contextlib.suppress(BaseException):
-                await _await_uninterruptibly(enqueue_task)
-            with contextlib.suppress(OSError, PreviewQueueSecurityError):
-                await _await_uninterruptibly(
-                    asyncio.create_task(asyncio.to_thread(_safe_unlink, req_path))
+        async with self._enqueue_lock:
+            enqueue_task: asyncio.Task[None] = asyncio.create_task(
+                asyncio.to_thread(
+                    _enqueue_request_under_cap,
+                    self.queue_dir,
+                    req_path,
+                    request_payload,
+                    max_queue_depth=self.max_queue_depth,
+                    retry_after_seconds=self.retry_after_seconds,
+                    project_id=project_id,
                 )
-            raise
+            )
+            try:
+                await asyncio.shield(enqueue_task)
+            except asyncio.CancelledError:
+                # Settle the shielded write thread first so it cannot publish an orphaned
+                # request file after cleanup unlinks req_path.
+                with contextlib.suppress(BaseException):
+                    await _await_uninterruptibly(enqueue_task)
+                with contextlib.suppress(OSError, PreviewQueueSecurityError):
+                    await _await_uninterruptibly(
+                        asyncio.create_task(asyncio.to_thread(_safe_unlink, req_path))
+                    )
+                raise
 
         deadline = time.monotonic() + effective_timeout
         current_poll = self.poll_interval_seconds
@@ -1449,6 +1481,7 @@ class PreviewQueueWorker:
         )
 
         raw_expires = req_data.get("expires_at_utc")
+        remaining_until_expiry: float | None = None
         if isinstance(raw_expires, str) and raw_expires.strip():
             try:
                 expires_dt = datetime.fromisoformat(raw_expires.strip())
@@ -1456,13 +1489,16 @@ class PreviewQueueWorker:
                     expires_dt = expires_dt.replace(tzinfo=UTC)
             except ValueError:
                 expires_dt = None
-            if expires_dt is not None and datetime.now(UTC) >= expires_dt:
-                raise PreviewQueueError(
-                    f"Preview request '{claimed_job_id}' already expired before Chromium launch.",
-                    status_code=408,
-                    code="preview_request_expired",
-                    details={"job_id": claimed_job_id, "expires_at_utc": raw_expires},
-                )
+            if expires_dt is not None:
+                remaining_until_expiry = (expires_dt - datetime.now(UTC)).total_seconds()
+                if remaining_until_expiry < 1.0:
+                    raise PreviewQueueError(
+                        f"Preview request '{claimed_job_id}' already expired before "
+                        "Chromium launch.",
+                        status_code=408,
+                        code="preview_request_expired",
+                        details={"job_id": claimed_job_id, "expires_at_utc": raw_expires},
+                    )
 
         raw_params = req_data.get("params")
         if not isinstance(raw_params, dict):
@@ -1534,6 +1570,8 @@ class PreviewQueueWorker:
                 code="invalid_preview_options",
             )
         timeout_seconds = min(float(raw_timeout), MAX_WORKER_TIMEOUT_SECONDS)
+        if remaining_until_expiry is not None:
+            timeout_seconds = max(1.0, min(timeout_seconds, remaining_until_expiry))
 
         raw_expected_digest = req_data.get("expected_spec_digest")
         expected_spec_digest: str | None = None
@@ -2084,8 +2122,13 @@ class PreviewQueueWorker:
         poll_sec = poll_ms / 1000.0
         processed = 0
         last_purge_at = 0.0
+        eff_proc_stale = (
+            min(float(purge_stale_seconds), DEFAULT_PROCESSING_STALE_SECONDS)
+            if purge_stale_seconds is not None
+            else 0.0
+        )
         purge_interval = (
-            max(60.0, float(purge_stale_seconds) / 4.0)
+            max(30.0, min(float(purge_stale_seconds), eff_proc_stale) / 4.0)
             if purge_stale_seconds is not None
             else 0.0
         )

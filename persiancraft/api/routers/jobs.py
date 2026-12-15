@@ -67,8 +67,10 @@ def _map_pipeline_error_status(exc: PipelineExecutionError) -> int:
     if exc.status_code in {
         status.HTTP_400_BAD_REQUEST,
         status.HTTP_404_NOT_FOUND,
+        status.HTTP_408_REQUEST_TIMEOUT,
         status.HTTP_409_CONFLICT,
         status.HTTP_422_UNPROCESSABLE_CONTENT,
+        status.HTTP_429_TOO_MANY_REQUESTS,
         status.HTTP_503_SERVICE_UNAVAILABLE,
     }:
         return exc.status_code

@@ -364,8 +364,12 @@ class PersianCraftMcpToolset:
             and container.settings.split_render_worker
             and (enable_file_queue or preview_queue_dir is not None)
         ):
+            max_q_depth = int(
+                container.governor.profile_limits.get("max_preview_queue_depth", 12)
+            )
             resolved_dispatcher = FileQueuePreviewDispatcher(
-                preview_queue_dir or (container.settings.resolved_data_dir() / "preview_queue")
+                preview_queue_dir or (container.settings.resolved_data_dir() / "preview_queue"),
+                max_queue_depth=max_q_depth,
             )
         self.runner = runner or ModularPipelineRunner(
             container, preview_dispatcher=resolved_dispatcher

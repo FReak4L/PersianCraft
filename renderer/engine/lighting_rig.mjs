@@ -6,7 +6,7 @@
  * colors without muddy sRGB mid-transition grays.
  */
 
-import { finiteClamp, safePlainObject, safeString } from "./safe_props.mjs";
+import { finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "./safe_props.mjs";
 
 export const SUPPORTED_LIGHTING_PRESETS = Object.freeze([
   "day",
@@ -285,8 +285,10 @@ export function evaluateLightingRig(lightingCfg, localTimeMs = 0, durationMs = 2
     return { ...resolveLightingPreset(lightingCfg) };
   }
 
-  const cfg = safePlainObject(lightingCfg);
-  const kfs = Array.isArray(cfg.keyframes) ? cfg.keyframes.filter((k) => k && typeof k === "object") : [];
+  const isRawKfArray = Array.isArray(lightingCfg);
+  const cfg = isRawKfArray ? {} : safePlainObject(lightingCfg);
+  const rawKfs = isRawKfArray ? lightingCfg : cfg.keyframes;
+  const kfs = Array.isArray(rawKfs) ? rawKfs.filter((k) => k && typeof k === "object") : [];
 
   let state;
   if (kfs.length >= 2) {
@@ -334,6 +336,12 @@ export function evaluateLightingRig(lightingCfg, localTimeMs = 0, durationMs = 2
   }
   if (cfg.rim_intensity !== undefined) {
     state.rimIntensity = Number(finiteClamp(cfg.rim_intensity, 0, 1.5, state.rimIntensity).toFixed(4));
+  }
+  if (cfg.rim_hex !== undefined) {
+    const safeRim = sanitizeCssColor(cfg.rim_hex, null);
+    if (safeRim && safeRim.startsWith("#")) {
+      state.rimHex = safeRim;
+    }
   }
   return state;
 }

@@ -255,7 +255,10 @@ export function resolveVisemeTrackAndClock(
   sources = null,
 ) {
   const safeSpeaker = safeString(speakerId, "narrator");
-  const localMs = Math.max(0, finiteClamp(state?.localTimeMs ?? state?.timeMs ?? 0, 0, 1e12, 0));
+  const localMs = Math.max(
+    0,
+    finiteClamp(state?.audioLocalTimeMs ?? state?.localTimeMs ?? state?.timeMs ?? 0, 0, 1e12, 0),
+  );
   const globalMs = Math.max(0, finiteClamp(state?.timeMs ?? state?.localTimeMs ?? 0, 0, 1e12, 0));
 
   // 1. Source-coupled beat override lookup (never leaks bundle.puppet.viseme_timebase onto local beat cues)

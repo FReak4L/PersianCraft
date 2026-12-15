@@ -101,11 +101,25 @@ function touchPlateCacheEntry(url, img) {
 /**
  * Release all cached plate images (called on `__PERSIANCRAFT_LOAD__` to prevent cross-bundle RAM growth).
  */
+function releaseOffscreenSurface(entry) {
+  try {
+    if (entry?.canvas && typeof entry.canvas === "object") {
+      entry.canvas.width = 0;
+      entry.canvas.height = 0;
+    }
+  } catch {
+    // Ignore read-only mock canvas
+  }
+}
+
 export function invalidatePlateImageCache() {
   for (const url of Array.from(_plateImageCache.keys())) {
     evictPlateCacheEntry(url);
   }
   _plateCacheTotalBytes = 0;
+  for (const entry of _dofCanvasCache.values()) {
+    releaseOffscreenSurface(entry);
+  }
   _dofCanvasCache.clear();
   _dofCanvasTotalPixels = 0;
 }
@@ -163,7 +177,10 @@ function getOrCreateDofOffscreen(width, height) {
     if (oldestKey === undefined) break;
     const evicted = _dofCanvasCache.get(oldestKey);
     _dofCanvasCache.delete(oldestKey);
-    if (evicted) _dofCanvasTotalPixels = Math.max(0, _dofCanvasTotalPixels - evicted.pixels);
+    if (evicted) {
+      releaseOffscreenSurface(evicted);
+      _dofCanvasTotalPixels = Math.max(0, _dofCanvasTotalPixels - evicted.pixels);
+    }
   }
   let surf = null;
   if (typeof OffscreenCanvas === "function") {
@@ -1093,9 +1110,17 @@ export function renderEnvironmentBackground(ctx, opts) {
       bgBlurPx >= 2 ||
       (opts?.camera?.focusZ !== undefined && Math.abs(Number(opts.camera.focusZ)) > 40 && coc >= 2.2),
   );
-  const dofTier = envCfg.dof === "d5" || bgBlurPx >= 6 ? "d5" : "d6";
+  // Monotonic CPU-safe DoF without ctx.filter: D5 (1/4) = mild blur, D6 (1/8) = strong blur!
+  const explicitDof = typeof envCfg.dof === "string" ? envCfg.dof.trim().toLowerCase() : "";
+  const dofTier =
+    explicitDof === "d5" || explicitDof === "d6"
+      ? explicitDof
+      : bgBlurPx >= 5.5 || (bgBlurPx === 0 && coc >= 4.0)
+        ? "d6"
+        : "d5";
 
   let bgPlateDrawn = false;
+  const skipBackdrop = Boolean(opts?.skipBackdrop);
   const paintBackdrop = (targetCtx) => {
     bgPlateDrawn = bgPlateUrl ? drawAllowlistedPlate(targetCtx, bgPlateUrl, w, h, bgShift, 1.08) : false;
     if (!bgPlateDrawn) {
@@ -1129,11 +1154,13 @@ export function renderEnvironmentBackground(ctx, opts) {
   };
 
   let dofApplied = false;
-  if (wantDof) {
-    const dofRes = applyCpuSafeDofPass(ctx, (tctx) => paintBackdrop(tctx), w, h, { tier: dofTier });
-    dofApplied = dofRes.applied;
-  } else {
-    paintBackdrop(ctx);
+  if (!skipBackdrop) {
+    if (wantDof) {
+      const dofRes = applyCpuSafeDofPass(ctx, (tctx) => paintBackdrop(tctx), w, h, { tier: dofTier });
+      dofApplied = dofRes.applied;
+    } else {
+      paintBackdrop(ctx);
+    }
   }
 
   let lightingState = null;

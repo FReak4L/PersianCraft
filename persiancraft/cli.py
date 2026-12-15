@@ -553,11 +553,16 @@ def _cmd_preview_worker(container: StudioContainer, args: argparse.Namespace) ->
     )
 
     async def _run_worker() -> int:
+        from persiancraft.pipeline.preview_queue import DEFAULT_PROCESSING_STALE_SECONDS
+
         worker = PreviewQueueWorker(container, queue_dir=queue_dir)
         purged = await asyncio.to_thread(
             purge_stale_files,
             worker.queue_dir,
             max_age_seconds=args.purge_stale_seconds,
+            processing_max_age_seconds=min(
+                float(args.purge_stale_seconds), DEFAULT_PROCESSING_STALE_SECONDS
+            ),
         )
         if args.once:
             did_work = await worker.process_once()

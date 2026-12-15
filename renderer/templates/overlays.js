@@ -1367,6 +1367,13 @@ function populateLayerContent(doc, el, layer, graph, timeMs, timeline, options =
       if (!existingClass.includes(styleClass)) {
         el.className = existingClass ? `${existingClass} ${styleClass}` : styleClass;
       }
+      const capFont = String(options?.fontCaption || props.font_family || "").toLowerCase();
+      if (
+        (capFont.includes("gulzar") || capFont.includes("nastaliq")) &&
+        !String(el.className || "").includes("sc-font-nastaliq")
+      ) {
+        el.className = `${el.className} sc-font-nastaliq`.trim();
+      }
       const line = createEl(doc, "div", "sc-caption-line");
       const words = Array.isArray(timeline?.words) ? timeline.words : [];
 
@@ -1912,6 +1919,8 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
         layerEl.setAttribute("data-layer-type", layerType);
         if (layer.source) {
           layerEl.setAttribute("data-source", String(layer.source));
+        } else if (typeof layerEl.removeAttribute === "function") {
+          layerEl.removeAttribute("data-source");
         }
         const rect = layer.rect;
         if (rect && typeof rect === "object") {
@@ -1919,11 +1928,21 @@ export function renderCompositionLayers(rootEl, graph, timeMs, timeline = null, 
           layerEl.style.top = `${Number(rect.y ?? 0)}px`;
           layerEl.style.width = `${Number(rect.width ?? 0)}px`;
           layerEl.style.height = `${Number(rect.height ?? 0)}px`;
+        } else {
+          layerEl.style.left = "";
+          layerEl.style.top = "";
+          layerEl.style.width = "";
+          layerEl.style.height = "";
         }
         layerEl.style.zIndex = String(Number(layer.z_index ?? 50));
         layerEl.style.opacity = String(clamp(Number(layer.opacity ?? 1), 0, 1));
       } else {
         layerEl.className = `sc-layer sc-layer-${layerType}`;
+      }
+      if (typeof layerEl.removeAttribute === "function") {
+        layerEl.removeAttribute("dir");
+        layerEl.removeAttribute("data-caption-style");
+        layerEl.removeAttribute("data-qr-target");
       }
       clearChildren(layerEl);
       populateLayerContent(doc, layerEl, layer, graph, timeMs, timeline, options);

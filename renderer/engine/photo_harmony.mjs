@@ -31,12 +31,51 @@ export const SUPPORTED_PHOTO_MODES = Object.freeze([
 ]);
 
 export const MAX_HARMONY_CACHE_ENTRIES = 16;
+const RTL_CHAR_RE = /[\u0600-\u06FF\u0750-\u077F\uFB50-\uFDFF\uFE70-\uFEFF]/;
 
 /** @type {Map<string, ReturnType<typeof computeHarmonyFromRgb>>} */
 const _harmonyCache = new Map();
+/** @type {CanvasRenderingContext2D | null} */
+let _sample16Ctx = null;
 
 export function invalidatePhotoHarmonyCache() {
   _harmonyCache.clear();
+}
+
+function getReusable16x16SampleCtx() {
+  if (_sample16Ctx) return _sample16Ctx;
+  if (typeof OffscreenCanvas === "function") {
+    try {
+      _sample16Ctx = new OffscreenCanvas(16, 16).getContext("2d", { willReadFrequently: true });
+      if (_sample16Ctx) return _sample16Ctx;
+    } catch {
+      _sample16Ctx = null;
+    }
+  }
+  if (typeof document !== "undefined" && typeof document.createElement === "function") {
+    const c = document.createElement("canvas");
+    c.width = 16;
+    c.height = 16;
+    _sample16Ctx = typeof c.getContext === "function" ? c.getContext("2d", { willReadFrequently: true }) : null;
+  }
+  return _sample16Ctx;
+}
+
+function fillPhotoBidiText(ctx, text, x, y, maxWidth) {
+  if (typeof ctx.fillText !== "function") return;
+  const hasRtl = RTL_CHAR_RE.test(text);
+  ctx.save();
+  try {
+    ctx.direction = hasRtl ? "rtl" : "ltr";
+  } catch {
+    // Minimal mock Canvas2D
+  }
+  if (Number.isFinite(maxWidth) && maxWidth > 0) {
+    ctx.fillText(text, x, y, maxWidth);
+  } else {
+    ctx.fillText(text, x, y);
+  }
+  ctx.restore();
 }
 
 function traceRRect(ctx, x, y, w, h, r) {
@@ -60,8 +99,9 @@ export function computeDeltaE76(hexA, hexB) {
   const labA = srgbToOklab(hexToSrgb(hexA));
   const labB = srgbToOklab(hexToSrgb(hexB));
   const dL = (labA[0] - labB[0]) * 100;
-  const da = (labA[1] - labB[1]) * 140;
-  const db = (labA[2] - labB[2]) * 140;
+  // Calibrated Oklab chromatic scale matching CIE 1976 L*a*b* (a*,b* span ~350x Oklab a,b)
+  const da = (labA[1] - labB[1]) * 350;
+  const db = (labA[2] - labB[2]) * 350;
   return Number(Math.sqrt(dL * dL + da * da + db * db).toFixed(2));
 }
 
@@ -110,22 +150,17 @@ export function analyzePhotoHarmony(url, img, subjectHex = "#18181b") {
   if (hit) return hit;
 
   let rgb = [0.22, 0.28, 0.38];
-  if (img && Number(img.naturalWidth || 0) > 0 && Number(img.naturalHeight || 0) > 0) {
-    let sampleCtx = null;
-    if (typeof OffscreenCanvas === "function") {
-      try {
-        sampleCtx = new OffscreenCanvas(16, 16).getContext("2d", { willReadFrequently: true });
-      } catch {
-        sampleCtx = null;
-      }
-    } else if (typeof document !== "undefined" && typeof document.createElement === "function") {
-      const c = document.createElement("canvas");
-      c.width = 16;
-      c.height = 16;
-      sampleCtx = typeof c.getContext === "function" ? c.getContext("2d", { willReadFrequently: true }) : null;
-    }
+  let sampledRealImage = false;
+  if (
+    img &&
+    img.complete &&
+    Number(img.naturalWidth || 0) > 0 &&
+    Number(img.naturalHeight || 0) > 0
+  ) {
+    const sampleCtx = getReusable16x16SampleCtx();
     if (sampleCtx && typeof sampleCtx.drawImage === "function" && typeof sampleCtx.getImageData === "function") {
       try {
+        if (typeof sampleCtx.clearRect === "function") sampleCtx.clearRect(0, 0, 16, 16);
         sampleCtx.imageSmoothingQuality = "low";
         sampleCtx.drawImage(img, 0, 0, 16, 16);
         const data = sampleCtx.getImageData(0, 0, 16, 16).data;
@@ -143,6 +178,7 @@ export function analyzePhotoHarmony(url, img, subjectHex = "#18181b") {
         }
         if (wSum > 0) {
           rgb = [rSum / wSum, gSum / wSum, bSum / wSum];
+          sampledRealImage = true;
         }
       } catch {
         // Cross-origin or mock image fallback
@@ -151,11 +187,14 @@ export function analyzePhotoHarmony(url, img, subjectHex = "#18181b") {
   }
 
   const stats = computeHarmonyFromRgb(rgb, subjectHex);
-  if (_harmonyCache.size >= MAX_HARMONY_CACHE_ENTRIES) {
-    const oldest = _harmonyCache.keys().next().value;
-    if (oldest !== undefined) _harmonyCache.delete(oldest);
+  // Only cache after sampling an actually decoded image so pre-load seeks never poison `_harmonyCache`!
+  if (sampledRealImage) {
+    if (_harmonyCache.size >= MAX_HARMONY_CACHE_ENTRIES) {
+      const oldest = _harmonyCache.keys().next().value;
+      if (oldest !== undefined) _harmonyCache.delete(oldest);
+    }
+    _harmonyCache.set(cacheKey, stats);
   }
-  _harmonyCache.set(cacheKey, stats);
   return stats;
 }
 
@@ -308,14 +347,20 @@ export function renderPhotoMediaMode(ctx, spec, env) {
       -progress * 10 * scale,
     );
 
-    // Animated Vox/Johnny Harris yellow multiply highlight sweep
+    // Animated Vox/Johnny Harris yellow multiply highlight sweep (RTL right-to-left by default)
     const hlProgress = finiteClamp((progress - 0.15) / 0.55, 0, 1, 1);
     const hlY = y0 + cardH * finiteClamp(cfg.highlight_y ?? 0.56, 0.18, 0.85, 0.56);
     const hlH = Math.max(18, 34 * scale);
+    const hlFullW = Math.max(10, cardW - pad * 2 - 36 * scale);
+    const hlDrawW = hlFullW * hlProgress;
+    const isRtlSweep = safeString(cfg.dir, "rtl").toLowerCase() !== "ltr";
+    const hlX = isRtlSweep
+      ? x0 + pad + 18 * scale + (hlFullW - hlDrawW)
+      : x0 + pad + 18 * scale;
     ctx.save();
     ctx.globalCompositeOperation = "multiply";
     ctx.fillStyle = "rgba(250, 204, 21, 0.72)";
-    ctx.fillRect(x0 + pad + 18 * scale, hlY, (cardW - pad * 2 - 36 * scale) * hlProgress, hlH);
+    ctx.fillRect(hlX, hlY, hlDrawW, hlH);
     ctx.restore();
 
     ctx.strokeStyle = "#18181b";
@@ -326,11 +371,12 @@ export function renderPhotoMediaMode(ctx, spec, env) {
     return { mode, safeUrl, harmony };
   }
 
+  const minDim = Math.min(w, h);
   if (mode === "handheld_prop_media") {
-    const cx = w * finiteClamp(cfg.x ?? 0.66, 0.16, 0.86, 0.66);
-    const cy = h * finiteClamp(cfg.y ?? 0.46, 0.16, 0.76, 0.46);
-    const bw = Math.max(110, w * finiteClamp(cfg.width_ratio ?? 0.28, 0.14, 0.5, 0.28));
-    const bh = bw * 1.62;
+    const bw = Math.max(110, Math.min(minDim * 0.42, minDim * finiteClamp(cfg.width_ratio ?? 0.28, 0.14, 0.5, 0.28)));
+    const bh = Math.min(h * 0.68, bw * 1.62);
+    const cx = finiteClamp(w * finiteClamp(cfg.x ?? 0.66, 0.16, 0.86, 0.66), bw * 0.55, w - bw * 0.55, w * 0.66);
+    const cy = finiteClamp(h * finiteClamp(cfg.y ?? 0.46, 0.16, 0.76, 0.46), bh * 0.54, h - bh * 0.56, h * 0.46);
     const tilt = (finiteClamp(cfg.tilt_deg ?? -6, -24, 24, -6) * Math.PI) / 180;
 
     ctx.save();
@@ -355,11 +401,11 @@ export function renderPhotoMediaMode(ctx, spec, env) {
   }
 
   if (mode === "cutout_sticker_interact") {
-    const cx = w * finiteClamp(cfg.x ?? 0.7, 0.15, 0.86, 0.7);
-    const cy = h * finiteClamp(cfg.y ?? 0.46, 0.15, 0.78, 0.46);
-    const sw = Math.max(120, w * finiteClamp(cfg.width_ratio ?? 0.32, 0.16, 0.56, 0.32));
-    const sh = sw * finiteClamp(cfg.aspect ?? 1.0, 0.5, 1.8, 1.0);
+    const sw = Math.max(120, minDim * finiteClamp(cfg.width_ratio ?? 0.32, 0.16, 0.56, 0.32));
+    const sh = Math.min(h * 0.62, sw * finiteClamp(cfg.aspect ?? 1.0, 0.5, 1.8, 1.0));
     const border = Math.max(4, 8 * scale);
+    const cx = finiteClamp(w * finiteClamp(cfg.x ?? 0.7, 0.15, 0.86, 0.7), sw * 0.5 + border + 8, w - sw * 0.5 - border - 8, w * 0.7);
+    const cy = finiteClamp(h * finiteClamp(cfg.y ?? 0.46, 0.15, 0.78, 0.46), sh * 0.5 + border + 8, h - sh * 0.5 - border - 8, h * 0.46);
 
     ctx.save();
     // Crisp die-cut sticker halo backing + soft drop offset (0 shadowBlur!)
@@ -376,11 +422,13 @@ export function renderPhotoMediaMode(ctx, spec, env) {
     return { mode, safeUrl, harmony };
   }
 
-  // Default: `pinboard_polaroid`
-  const cx = w * finiteClamp(cfg.x ?? 0.5, 0.16, 0.84, 0.5);
-  const cy = h * finiteClamp(cfg.y ?? 0.32, 0.12, 0.72, 0.32);
-  const pw = Math.max(180, w * finiteClamp(cfg.width_ratio ?? 0.52, 0.24, 0.78, 0.52));
+  // Default: `pinboard_polaroid` (aspect-safe using min(w, h) + clamped strictly inside viewport!)
+  const pw = Math.max(180, Math.min(minDim * 0.56, minDim * finiteClamp(cfg.width_ratio ?? 0.52, 0.24, 0.78, 0.52)));
   const ph = pw * 0.86;
+  const footerH = 54 * scale;
+  const halfTotalH = (ph + footerH) * 0.5 + 16 * scale;
+  const cx = finiteClamp(w * finiteClamp(cfg.x ?? 0.5, 0.16, 0.84, 0.5), pw * 0.54, w - pw * 0.54, w * 0.5);
+  const cy = finiteClamp(h * finiteClamp(cfg.y ?? 0.32, 0.12, 0.72, 0.32), halfTotalH, h - halfTotalH, h * 0.36);
   const tilt = (finiteClamp(cfg.tilt_deg ?? -3.5, -18, 18, -3.5) * Math.PI) / 180;
   const label = sanitizeText(cfg.label, 34);
 
@@ -390,14 +438,14 @@ export function renderPhotoMediaMode(ctx, spec, env) {
 
   // Grounded card shadow (0 blur)
   ctx.fillStyle = "rgba(2, 6, 23, 0.30)";
-  traceRRect(ctx, -pw * 0.5 + 8 * scale, -ph * 0.5 + 12 * scale, pw, ph + 54 * scale, 8 * scale);
+  traceRRect(ctx, -pw * 0.5 + 8 * scale, -ph * 0.5 + 12 * scale, pw, ph + footerH, 8 * scale);
   ctx.fill();
 
   // Polaroid white frame
   ctx.fillStyle = "#fcfbf7";
   ctx.strokeStyle = "#cbd5e1";
   ctx.lineWidth = Math.max(1.5, 2 * scale);
-  traceRRect(ctx, -pw * 0.5, -ph * 0.5, pw, ph + 54 * scale, 8 * scale);
+  traceRRect(ctx, -pw * 0.5, -ph * 0.5, pw, ph + footerH, 8 * scale);
   ctx.fill();
   ctx.stroke();
 
@@ -408,21 +456,25 @@ export function renderPhotoMediaMode(ctx, spec, env) {
   ctx.fillStyle = "rgba(253, 224, 71, 0.72)";
   ctx.fillRect(-pw * 0.16, -ph * 0.5 - 12 * scale, pw * 0.32, 24 * scale);
 
-  // Optional label + yellow multiply highlighter sweep
+  // Optional label + yellow multiply highlighter sweep (RTL right-to-left when label is Persian)
   if (label) {
     const hlSweep = finiteClamp((progress - 0.1) / 0.5, 0, 1, 1);
     const labelY = ph * 0.5 + 22 * scale;
+    const barFullW = pw * 0.76;
+    const barDrawW = barFullW * hlSweep;
+    const rtlLabel = RTL_CHAR_RE.test(label);
+    const barX = rtlLabel ? pw * 0.38 - barDrawW : -pw * 0.38;
     ctx.save();
     ctx.globalCompositeOperation = "multiply";
     ctx.fillStyle = "rgba(250, 204, 21, 0.65)";
-    ctx.fillRect(-pw * 0.38, labelY - 12 * scale, pw * 0.76 * hlSweep, 24 * scale);
+    ctx.fillRect(barX, labelY - 12 * scale, barDrawW, 24 * scale);
     ctx.restore();
 
     ctx.fillStyle = "#0f172a";
     ctx.font = `700 ${Math.max(14, Math.round(22 * scale))}px Vazirmatn, sans-serif`;
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText(label, 0, labelY);
+    fillPhotoBidiText(ctx, label, 0, labelY, pw - pad * 2);
   }
   ctx.restore();
   return { mode, safeUrl, harmony };

@@ -1176,12 +1176,21 @@ export function renderStudioActor(ctx, params) {
 /**
  * Render crisp HarfBuzz RTL DOM speech balloons above actors (`.textContent` only, zero raw HTML injection).
  */
-export function renderSpeechBalloonsDom(sceneHostEl, balloons, actorAnchors, width, height) {
+export function renderSpeechBalloonsDom(
+  sceneHostEl,
+  balloons,
+  actorAnchors,
+  width,
+  height,
+  opts = {},
+) {
   if (!sceneHostEl || !sceneHostEl.ownerDocument || !Array.isArray(balloons) || balloons.length === 0) {
     return;
   }
   const doc = sceneHostEl.ownerDocument;
   const capped = balloons.slice(0, LIMITS.MAX_SPEECH_BUBBLES);
+  const balloonOpacity =
+    opts && opts.opacity !== undefined ? finiteClamp(opts.opacity, 0, 1, 1) : 1;
 
   for (let i = 0; i < capped.length; i += 1) {
     const b = safePlainObject(capped[i]);
@@ -1223,6 +1232,9 @@ export function renderSpeechBalloonsDom(sceneHostEl, balloons, actorAnchors, wid
     bubble.style.lineHeight = "1.35";
     bubble.style.textAlign = "center";
     bubble.style.boxShadow = "0 8px 20px rgba(15, 23, 42, 0.22)";
+    if (balloonOpacity < 0.999) {
+      bubble.style.opacity = balloonOpacity.toFixed(4);
+    }
 
     appendBidiTextSafe(doc, bubble, text, LIMITS.MAX_TEXT_LEN);
     sceneHostEl.appendChild(bubble);

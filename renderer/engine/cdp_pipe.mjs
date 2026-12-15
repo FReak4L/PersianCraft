@@ -109,8 +109,8 @@ export function resolveRenderTierConfig(rawTier, validated, cliDefaults) {
     outputHeight,
     fps,
     frameCount,
-    jpegQuality: tier.jpegQuality,
-    preset: tier.x264Preset,
+    jpegQuality: cliDefaults?.explicitJpegQuality ? cliDefaults.jpegQuality : tier.jpegQuality,
+    preset: cliDefaults?.explicitPreset ? cliDefaults.preset : tier.x264Preset,
   };
 }
 
@@ -576,7 +576,34 @@ const MIME_TYPES = Object.freeze({
   ".webp": "image/webp",
   ".woff2": "font/woff2",
   ".ttf": "font/ttf",
+  ".otf": "font/otf",
 });
+
+const ALLOWED_FONT_EXTS = new Set([".woff2", ".ttf", ".otf"]);
+const MAX_FONT_BYTES = 10 * 1024 * 1024; // 10 MiB hard cap per font binary
+const MAX_WOFF2_SFNT_BYTES = 32 * 1024 * 1024; // 32 MiB decompressed SFNT ceiling
+
+function readWoff2TotalSfntSizeSync(filePath) {
+  let fd = -1;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const hdr = Buffer.alloc(20);
+    const n = fs.readSync(fd, hdr, 0, 20, 0);
+    if (n < 20) return null;
+    if (hdr.toString("ascii", 0, 4) !== "wOF2") return null;
+    return hdr.readUInt32BE(16);
+  } catch {
+    return null;
+  } finally {
+    if (fd >= 0) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close error
+      }
+    }
+  }
+}
 
 /**
  * Create a bounded byte ring buffer for draining child-process stderr without pipe deadlock.
@@ -797,7 +824,21 @@ export function resolveSafeSubpath(allowedRootDir, relativeRequestPath) {
   if (candidate !== rootAbs && !candidate.startsWith(rootAbs + path.sep)) {
     return null;
   }
-  return candidate;
+  // Reject symlinks and verify canonical realpath containment when the target exists on disk
+  try {
+    const lstat = fs.lstatSync(candidate);
+    if (lstat.isSymbolicLink()) {
+      return null;
+    }
+    const realRoot = fs.realpathSync(rootAbs);
+    const realTarget = fs.realpathSync(candidate);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      return null;
+    }
+    return realTarget;
+  } catch {
+    return candidate;
+  }
 }
 
 /**
@@ -1285,17 +1326,37 @@ export async function createStageServer(assetAllowlist = new Map(), listenPort =
 
     let stat;
     try {
-      stat = filePath ? fs.statSync(filePath) : null;
+      stat = filePath ? fs.lstatSync(filePath) : null;
     } catch {
       stat = null;
     }
-    if (!filePath || !stat || !stat.isFile()) {
+    if (!filePath || !stat || stat.isSymbolicLink() || !stat.isFile()) {
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not Found");
       return;
     }
 
     const ext = path.extname(filePath).toLowerCase();
+    if (pathname.startsWith("/fonts/")) {
+      if (!ALLOWED_FONT_EXTS.has(ext)) {
+        res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Forbidden font file type");
+        return;
+      }
+      if (stat.size > MAX_FONT_BYTES) {
+        res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+        res.end("Font binary exceeds 10 MiB byte limit");
+        return;
+      }
+      if (ext === ".woff2") {
+        const sfntSize = readWoff2TotalSfntSizeSync(filePath);
+        if (sfntSize === null || sfntSize > MAX_WOFF2_SFNT_BYTES) {
+          res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Invalid or oversized WOFF2 SFNT header");
+          return;
+        }
+      }
+    }
     if (pathname.startsWith("/assets/")) {
       if (stat.size > MAX_ASSET_BYTES) {
         res.writeHead(413, { "Content-Type": "text/plain; charset=utf-8" });
@@ -1771,6 +1832,8 @@ export function parseCliArgs(argv) {
   let dryRun = false;
   let transparent = false;
   let explicitFrameFormat = false;
+  let explicitJpegQuality = false;
+  let explicitPreset = false;
   let port = 0;
   let profile = "6gb_studio";
   let audioOverride = null;
@@ -1808,8 +1871,10 @@ export function parseCliArgs(argv) {
       explicitFrameFormat = true;
       rawFrameFormat = argv[++i];
     } else if (arg === "--jpeg-quality" && i + 1 < argv.length) {
+      explicitJpegQuality = true;
       rawJpegQuality = argv[++i];
     } else if (arg === "--preset" && i + 1 < argv.length) {
+      explicitPreset = true;
       rawPreset = argv[++i];
     } else if (arg === "--preview-frames" && i + 1 < argv.length) {
       rawPreviewFrames = argv[++i];
@@ -1882,7 +1947,9 @@ export function parseCliArgs(argv) {
     audioCopyVerified,
     frameFormat,
     jpegQuality,
+    explicitJpegQuality,
     preset,
+    explicitPreset,
     previewFrames,
     contactSheet,
     renderTier,
@@ -2010,7 +2077,9 @@ export async function runCli(argv = process.argv.slice(2)) {
   const validated = validateBundle(rawJson, { assetsRoot: absAssetsRoot || undefined });
   const tierCfg = resolveRenderTierConfig(cli.renderTier, validated, {
     jpegQuality: cli.jpegQuality,
+    explicitJpegQuality: cli.explicitJpegQuality,
     preset: cli.preset,
+    explicitPreset: cli.explicitPreset,
   });
 
   if (
@@ -2119,7 +2188,7 @@ export async function runCli(argv = process.argv.slice(2)) {
               timestamps_ms: computeContactSheetTimestamps(
                 validated.totalDurationMs,
                 cli.contactSheet.tileCount,
-                validated.fps,
+                tierCfg.fps,
                 validated.bundle.beats,
               ),
             },
@@ -2312,7 +2381,6 @@ export async function runCli(argv = process.argv.slice(2)) {
           screenshotSpec: previewSpec,
           width: validated.width,
           height: validated.height,
-          scale: tierCfg.deviceScaleFactor,
           label: `preview ${ms}ms`,
         });
         const destPath =
@@ -2338,9 +2406,9 @@ export async function runCli(argv = process.argv.slice(2)) {
     }
 
     if (mode === "transparent_pipe") {
-      const screenshotSpec = buildBeginFrameScreenshotSpec("png", cli.jpegQuality);
+      const screenshotSpec = buildBeginFrameScreenshotSpec("png", tierCfg.jpegQuality);
       const stdoutState = attachFfmpegStdinGuard(process.stdout);
-      for (let frameIdx = 0; frameIdx < validated.frameCount; frameIdx += 1) {
+      for (let frameIdx = 0; frameIdx < tierCfg.frameCount; frameIdx += 1) {
         const timeMs = Number((frameIdx * frameIntervalMs).toFixed(3));
         await runStageExpression(
           cdp,
@@ -2362,9 +2430,10 @@ export async function runCli(argv = process.argv.slice(2)) {
         diskless: true,
         mode: "transparent_pipe",
         output_path: "-",
-        frame_count: validated.frameCount,
-        fps: validated.fps,
+        frame_count: tierCfg.frameCount,
+        fps: tierCfg.fps,
         frame_format: "png",
+        ...(tierCfg.tierId ? { render_tier: tierCfg.tierId } : {}),
       };
       process.stderr.write(`${JSON.stringify(pipeResult)}\n`);
       return pipeResult;
@@ -2378,10 +2447,10 @@ export async function runCli(argv = process.argv.slice(2)) {
       const timestamps = computeContactSheetTimestamps(
         validated.totalDurationMs,
         cli.contactSheet.tileCount,
-        validated.fps,
+        tierCfg.fps,
         validated.bundle.beats,
       );
-      const screenshotSpec = buildBeginFrameScreenshotSpec(cli.frameFormat, cli.jpegQuality);
+      const screenshotSpec = buildBeginFrameScreenshotSpec(cli.frameFormat, tierCfg.jpegQuality);
 
       ffmpegProc = spawn("ffmpeg", ffmpegArgs, {
         shell: false,
@@ -2424,7 +2493,6 @@ export async function runCli(argv = process.argv.slice(2)) {
           screenshotSpec,
           width: validated.width,
           height: validated.height,
-          scale: tierCfg.deviceScaleFactor,
           label: `contact sheet tile ${idx}`,
         });
         await frameWriter.enqueue(frameBuffer);
@@ -2494,7 +2562,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         screenshotSpec,
         width: validated.width,
         height: validated.height,
-        scale: tierCfg.deviceScaleFactor,
         label: `frame ${frameIdx}`,
       });
       await frameWriter.enqueue(frameBuffer);

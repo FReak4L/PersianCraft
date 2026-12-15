@@ -39,6 +39,7 @@ RUNTIME_PROFILE_LIMITS: dict[str, dict[str, Any]] = {
         "ffmpeg_threads": 2,
         "default_fps": 30,
         "warm_cache_budget_mib": 256,
+        "max_preview_queue_depth": 4,
         "allow_parallel_renders": False,
     },
     "6gb_studio": {
@@ -47,6 +48,7 @@ RUNTIME_PROFILE_LIMITS: dict[str, dict[str, Any]] = {
         "ffmpeg_threads": 4,
         "default_fps": 60,
         "warm_cache_budget_mib": 768,
+        "max_preview_queue_depth": 12,
         "allow_parallel_renders": False,
     },
 }
@@ -94,14 +96,16 @@ def classify_resource_pressure(
     *,
     runtime_profile: str = "6gb_studio",
     frame_ewma_ms: float | None = None,
+    baseline_oom_kills: int = 0,
 ) -> DegradationDirective:
-    """Classify host RAM, CPU load, PSI (cpu/memory/io), swap, OOM, and frame EWMA into T0..T3."""
+    """Classify host RAM, CPU load, PSI (cpu/memory/io), swap, OOM delta, and EWMA into T0..T3."""
     reasons: list[str] = []
     oom_kills = int(snapshot.cgroup_oom_kill_count or 0)
+    oom_delta = max(0, oom_kills - max(0, int(baseline_oom_kills)))
     if snapshot.free_ram_mib < 400.0:
         reasons.append(f"free_ram_mib={snapshot.free_ram_mib:.1f}<400")
-    if oom_kills > 0:
-        reasons.append(f"cgroup_oom_kill_count={oom_kills}")
+    if oom_delta > 0:
+        reasons.append(f"cgroup_oom_kill_delta={oom_delta}")
     if reasons:
         return DegradationDirective(
             tier=DegradationTier.T3_CRITICAL,
@@ -525,6 +529,11 @@ class ResourceGovernor:
         self._evictable_caches: dict[str, Callable[[], None]] = {}
         self._active_stage: str | None = None
         self._last_degradation: DegradationDirective | None = None
+        self._baseline_oom_kills: int = 0
+
+    def acknowledge_oom_baseline(self, oom_kill_count: int) -> None:
+        """Advance OOM counter baseline so historical cgroup v2 oom_kill events do not latch T3."""
+        self._baseline_oom_kills = max(self._baseline_oom_kills, max(0, int(oom_kill_count)))
 
     @property
     def profile_limits(self) -> dict[str, Any]:
@@ -553,6 +562,7 @@ class ResourceGovernor:
             snapshot,
             runtime_profile=self.settings.runtime_profile,
             frame_ewma_ms=frame_ewma_ms,
+            baseline_oom_kills=self._baseline_oom_kills,
         )
         self._last_degradation = directive
         return directive
@@ -593,10 +603,21 @@ class ResourceGovernor:
         cancel_ev = threading.Event()
         try:
             lock_path = self.settings.resolved_data_dir() / _HEAVY_LOCK_FILENAME
+            acquire_task: asyncio.Task[int] = asyncio.create_task(
+                asyncio.to_thread(_acquire_flock, lock_path, cancel_ev)
+            )
             try:
-                lock_fd = await asyncio.to_thread(_acquire_flock, lock_path, cancel_ev)
+                lock_fd = await asyncio.shield(acquire_task)
             except BaseException:
                 cancel_ev.set()
+                # Settle shielded thread uninterruptibly so an already-acquired flock FD never leaks
+                while not acquire_task.done():
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await asyncio.shield(acquire_task)
+                if not acquire_task.cancelled() and acquire_task.exception() is None:
+                    leaked_fd = acquire_task.result()
+                    with contextlib.suppress(OSError):
+                        _release_flock(leaked_fd)
                 raise
 
             # Auto-evict warm caches (e.g. tiny-ava-v2) BEFORE probing RAM and running heavy stage

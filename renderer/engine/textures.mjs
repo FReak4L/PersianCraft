@@ -37,6 +37,16 @@ export function hash32Unit(seed) {
  * Release all cached procedural textures (invoked on `__PERSIANCRAFT_LOAD__`).
  */
 export function invalidateTextureCache() {
+  for (const entry of _textureCache.values()) {
+    try {
+      if (entry?.canvas && typeof entry.canvas === "object") {
+        entry.canvas.width = 0;
+        entry.canvas.height = 0;
+      }
+    } catch {
+      // Ignore read-only mock canvas dims
+    }
+  }
   _textureCache.clear();
 }
 
@@ -178,6 +188,7 @@ export function getCachedTexturePattern(ctx, kind, opts = {}) {
     size,
     safeString(opts.color, ""),
     safeString(opts.minorColor, ""),
+    safeString(opts.speckColor, ""),
     Number(opts.dotRadius ?? 0).toFixed(2),
     Number(opts.seed ?? 42) | 0,
   ].join("|");
@@ -199,7 +210,18 @@ export function getCachedTexturePattern(ctx, kind, opts = {}) {
 
   if (_textureCache.size >= MAX_TEXTURE_CACHE_ENTRIES) {
     const oldest = _textureCache.keys().next().value;
-    if (oldest !== undefined) _textureCache.delete(oldest);
+    if (oldest !== undefined) {
+      const evicted = _textureCache.get(oldest);
+      _textureCache.delete(oldest);
+      try {
+        if (evicted?.canvas && typeof evicted.canvas === "object") {
+          evicted.canvas.width = 0;
+          evicted.canvas.height = 0;
+        }
+      } catch {
+        // Ignore read-only mock canvas dims
+      }
+    }
   }
   _textureCache.set(key, { canvas: surf.canvas, pattern });
   return pattern;
@@ -212,11 +234,12 @@ export function getCachedTexturePattern(ctx, kind, opts = {}) {
 export function fillWithCachedTexture(ctx, kind, w, h, opts = {}) {
   const pattern = getCachedTexturePattern(ctx, kind, opts);
   if (!pattern) return false;
-  const ox = Number(opts.offsetX || 0);
-  const oy = Number(opts.offsetY || 0);
+  const ox = finiteClamp(opts.offsetX ?? 0, -16384, 16384, 0);
+  const oy = finiteClamp(opts.offsetY ?? 0, -16384, 16384, 0);
   ctx.save();
   if (opts.alpha !== undefined) {
-    ctx.globalAlpha = finiteClamp(opts.alpha, 0, 1, 1);
+    const baseAlpha = Number.isFinite(Number(ctx.globalAlpha)) ? Number(ctx.globalAlpha) : 1;
+    ctx.globalAlpha = baseAlpha * finiteClamp(opts.alpha, 0, 1, 1);
   }
   if (ox !== 0 || oy !== 0) {
     ctx.translate(ox, oy);

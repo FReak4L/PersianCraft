@@ -51,13 +51,13 @@ const CAMERA_BOUNDS = Object.freeze({
  * with aspect-adaptive framing ratios and optical parameters.
  */
 export const CINEMA_SHOT_SPECS = Object.freeze({
-  ews: Object.freeze({ id: "ews", rhoHead: 0.06, zoom: 0.88, y: -0.02, rotateDeg: 0, bgBlurPx: 0, dollyStrength: 0, orbitClamp2D: 12 }),
-  ws: Object.freeze({ id: "ws", rhoHead: 0.09, zoom: 0.96, y: 0.0, rotateDeg: 0, bgBlurPx: 0, dollyStrength: 0, orbitClamp2D: 16 }),
-  ms: Object.freeze({ id: "ms", rhoHead: 0.13, zoom: 1.08, y: 0.02, rotateDeg: 0, bgBlurPx: 1.5, dollyStrength: 0, orbitClamp2D: 18 }),
-  m2s: Object.freeze({ id: "m2s", rhoHead: 0.11, zoom: 1.02, y: 0.01, rotateDeg: 0, bgBlurPx: 1.0, dollyStrength: 0, orbitClamp2D: 15 }),
-  mcu: Object.freeze({ id: "mcu", rhoHead: 0.18, zoom: 1.24, y: 0.04, rotateDeg: 0, bgBlurPx: 3.0, dollyStrength: 0, orbitClamp2D: 20 }),
-  cu: Object.freeze({ id: "cu", rhoHead: 0.25, zoom: 1.48, y: 0.06, rotateDeg: 0, bgBlurPx: 5.0, dollyStrength: 0, orbitClamp2D: 18 }),
-  ecu: Object.freeze({ id: "ecu", rhoHead: 0.34, zoom: 1.85, y: 0.08, rotateDeg: 0, bgBlurPx: 7.5, dollyStrength: 0, orbitClamp2D: 10 }),
+  ews: Object.freeze({ id: "ews", rhoHead: 0.16, zoom: 0.88, y: -0.02, rotateDeg: 0, bgBlurPx: 0, dollyStrength: 0, orbitClamp2D: 12 }),
+  ws: Object.freeze({ id: "ws", rhoHead: 0.19, zoom: 0.96, y: 0.0, rotateDeg: 0, bgBlurPx: 0, dollyStrength: 0, orbitClamp2D: 16 }),
+  ms: Object.freeze({ id: "ms", rhoHead: 0.23, zoom: 1.08, y: 0.02, rotateDeg: 0, bgBlurPx: 1.5, dollyStrength: 0, orbitClamp2D: 18 }),
+  m2s: Object.freeze({ id: "m2s", rhoHead: 0.21, zoom: 1.02, y: 0.01, rotateDeg: 0, bgBlurPx: 1.0, dollyStrength: 0, orbitClamp2D: 15 }),
+  mcu: Object.freeze({ id: "mcu", rhoHead: 0.27, zoom: 1.24, y: 0.04, rotateDeg: 0, bgBlurPx: 3.0, dollyStrength: 0, orbitClamp2D: 20 }),
+  cu: Object.freeze({ id: "cu", rhoHead: 0.33, zoom: 1.48, y: 0.06, rotateDeg: 0, bgBlurPx: 5.0, dollyStrength: 0, orbitClamp2D: 18 }),
+  ecu: Object.freeze({ id: "ecu", rhoHead: 0.42, zoom: 1.85, y: 0.08, rotateDeg: 0, bgBlurPx: 7.5, dollyStrength: 0, orbitClamp2D: 10 }),
   ots: Object.freeze({ id: "ots", rhoHead: 0.17, zoom: 1.18, y: 0.035, rotateDeg: -0.6, bgBlurPx: 3.5, dollyStrength: 0, orbitClamp2D: 18 }),
   dutch: Object.freeze({ id: "dutch", rhoHead: 0.15, zoom: 1.22, y: 0.02, rotateDeg: 8.5, bgBlurPx: 2.0, dollyStrength: 0, orbitClamp2D: 16 }),
   low_angle: Object.freeze({ id: "low_angle", rhoHead: 0.16, zoom: 1.16, y: -0.05, rotateDeg: 0, bgBlurPx: 2.5, dollyStrength: 0, orbitClamp2D: 20 }),
@@ -210,7 +210,7 @@ export const CAMERA_PRESET_KEYFRAMES = Object.freeze({
   focus_rack: Object.freeze([
     { at: 0, x: 0, y: 0, zoom: 1.06, bg_blur_px: 7.0, focus_z: 80, ease: "smooth" },
     { at: 0.5, x: 0, y: 0.01, zoom: 1.1, bg_blur_px: 1.5, focus_z: 0, ease: "smooth" },
-    { at: 1, x: 0, y: 0.01, zoom: 1.12, bg_blur_px: 6.0, focus_z: -180, ease: "cinema_glide" },
+    { at: 1, x: 0, y: 0.01, zoom: 1.12, bg_blur_px: 0, focus_z: -180, ease: "cinema_glide" },
   ]),
   grid_shift_rtl: Object.freeze([
     { at: 0, x: 0.035, y: 0, zoom: 1.04, ease: "cinema_glide" },
@@ -346,9 +346,12 @@ function resolveBeatCameraKeyframes(beat) {
     return rawTrack;
   }
 
-  const presetKey = safeString(
-    safeBeat.shot ?? props.shot ?? safeBeat.camera_preset ?? props.camera_preset,
-    "static",
+  const presetKey = (
+    safeString(safeBeat.shot) ||
+    safeString(props.shot) ||
+    safeString(safeBeat.camera_preset) ||
+    safeString(props.camera_preset) ||
+    "static"
   ).toLowerCase();
   return CAMERA_PRESET_KEYFRAMES[presetKey] || CAMERA_PRESET_KEYFRAMES.static;
 }
@@ -427,6 +430,55 @@ export function computeDollyZoomPlaneScale(depthZ, dollyStrength = 0, d0 = 900) 
  * @param {number} height
  * @param {number} [focalLength=900]
  */
+function computeRotationTranslationOverscan(width, height, absRad, txPx, tyPx) {
+  const c = Math.cos(absRad);
+  const s = Math.sin(absRad);
+  const ax = Math.abs(txPx);
+  const ay = Math.abs(tyPx);
+  const reqW = c + (height / width) * s + (2 * (ax * c + ay * s)) / width;
+  const reqH = c + (width / height) * s + (2 * (ax * s + ay * c)) / height;
+  return Math.max(reqW, reqH);
+}
+
+/**
+ * Project a 2D stage point `(x, y)` through the exact internal Canvas2D camera transform
+ * used by `applyInternalCanvasCamera` at `depthZ` (keeps DOM speech balloons locked to heads).
+ *
+ * @param {{ x: number, y: number }} point
+ * @param {{ x?: number, y?: number, zoom?: number, rotateDeg?: number, dollyStrength?: number }} camera
+ * @param {number} depthZ
+ * @param {number} width
+ * @param {number} height
+ * @param {number} [focalLength=900]
+ * @returns {{ x: number, y: number, scale: number }}
+ */
+export function projectPointInternalCamera(point, camera, depthZ, width, height, focalLength = 900) {
+  const camX = finiteClamp(camera?.x ?? 0, -4000, 4000, 0);
+  const camY = finiteClamp(camera?.y ?? 0, -4000, 4000, 0);
+  const camZoom = finiteClamp(camera?.zoom ?? 1, 0.65, 2.4, 1);
+  const rotRad = (finiteClamp(camera?.rotateDeg ?? 0, -15, 15, 0) * Math.PI) / 180;
+  const fl = Math.max(200, finiteClamp(focalLength, 200, 4000, 900));
+  const z = finiteClamp(depthZ ?? 0, -800, 450, 0);
+  const parallax = finiteClamp(fl / Math.max(120, fl - z), 0.08, 2.2, 1);
+  const dollyScale = computeDollyZoomPlaneScale(z, camera?.dollyStrength ?? 0, fl);
+  let effScale = finiteClamp((1 + (camZoom - 1) * parallax) * dollyScale, 0.35, 3.2, 1);
+  const tx = camX * parallax;
+  const ty = camY * parallax;
+  if (Math.abs(rotRad) > 1e-3 && width > 0 && height > 0) {
+    const floorZ = computeRotationTranslationOverscan(width, height, Math.abs(rotRad), tx, ty);
+    if (effScale < floorZ) effScale = Math.min(3.2, floorZ);
+  }
+  const dx = (Number(point?.x ?? 0) - width * 0.5) * effScale;
+  const dy = (Number(point?.y ?? 0) - height * 0.5) * effScale;
+  const c = Math.cos(rotRad);
+  const s = Math.sin(rotRad);
+  return {
+    x: Number((width * 0.5 + tx + dx * c - dy * s).toFixed(2)),
+    y: Number((height * 0.5 + ty + dx * s + dy * c).toFixed(2)),
+    scale: Number(effScale.toFixed(5)),
+  };
+}
+
 export function applyInternalCanvasCamera(ctx, camera, depthZ, width, height, focalLength = 900) {
   if (!ctx || typeof ctx.translate !== "function") return;
   const camX = finiteClamp(camera?.x ?? 0, -4000, 4000, 0);
@@ -437,9 +489,15 @@ export function applyInternalCanvasCamera(ctx, camera, depthZ, width, height, fo
   const z = finiteClamp(depthZ ?? 0, -800, 450, 0);
   const parallax = finiteClamp(fl / Math.max(120, fl - z), 0.08, 2.2, 1);
   const dollyScale = computeDollyZoomPlaneScale(z, camera?.dollyStrength ?? 0, fl);
-  const effScale = finiteClamp((1 + (camZoom - 1) * parallax) * dollyScale, 0.35, 3.2, 1);
+  let effScale = finiteClamp((1 + (camZoom - 1) * parallax) * dollyScale, 0.35, 3.2, 1);
+  const tx = camX * parallax;
+  const ty = camY * parallax;
+  if (Math.abs(rotRad) > 1e-3 && width > 0 && height > 0) {
+    const floorZ = computeRotationTranslationOverscan(width, height, Math.abs(rotRad), tx, ty);
+    if (effScale < floorZ) effScale = Math.min(3.2, floorZ);
+  }
 
-  ctx.translate(width * 0.5 + camX * parallax, height * 0.5 + camY * parallax);
+  ctx.translate(width * 0.5 + tx, height * 0.5 + ty);
   if (Math.abs(rotRad) > 1e-5 && typeof ctx.rotate === "function") {
     ctx.rotate(rotRad);
   }
@@ -550,13 +608,12 @@ export function evaluateStageCamera(params) {
   let zoom = Number(cur.zoom);
   const rotateDeg = Number(cur.rotate_deg);
 
-  // Dutch-angle zero-corner overscan floor: guarantees rotated frames NEVER expose blank corners
+  // Dutch-angle zero-corner overscan floor (accounts for both rotation and tx/ty translation!)
   if (Math.abs(rotateDeg) > 0.05) {
     const rad = (Math.abs(rotateDeg) * Math.PI) / 180;
-    const aspectMax = Math.max(height / width, width / height);
     const minOverscanZoom = Math.min(
       CAMERA_BOUNDS.zoom[1],
-      Math.cos(rad) + aspectMax * Math.sin(rad),
+      computeRotationTranslationOverscan(width, height, rad, txPx, tyPx),
     );
     if (zoom < minOverscanZoom) {
       zoom = minOverscanZoom;
@@ -573,13 +630,27 @@ export function evaluateStageCamera(params) {
     ? "none"
     : `translate3d(${txPx.toFixed(2)}px, ${tyPx.toFixed(2)}px, 0) scale(${zoom.toFixed(5)}) rotate(${rotateDeg.toFixed(3)}deg)`;
 
-  const is3D = Boolean(params?.is3D || params?.beat?.props?.rig_mode === "stickman_3d");
+  const actorList = Array.isArray(params?.beat?.props?.actors)
+    ? params.beat.props.actors
+    : Array.isArray(params?.beat?.actors)
+      ? params.beat.actors
+      : [];
+  const actors3D = actorList.some((a) =>
+    ["stickman_3d", "mesh_3d", "polytope_4d"].includes(safeString(a?.entity_type, "").toLowerCase()),
+  );
+  const is3D = Boolean(
+    params?.is3D ||
+      params?.beat?.props?.rig_mode === "stickman_3d" ||
+      actors3D,
+  );
   const rawOrbitDeg = Number(cur.orbit_deg || 0);
   const orbitDeg = is3D ? finiteClamp(rawOrbitDeg, -180, 180, 0) : finiteClamp(rawOrbitDeg, -22, 22, 0);
-  const rawPresetOrShot = safeString(
-    params?.beat?.shot ?? params?.beat?.props?.shot ?? params?.beat?.camera_preset ?? params?.beat?.props?.camera_preset,
-    "static",
-  );
+  const rawPresetOrShot =
+    safeString(params?.beat?.shot) ||
+    safeString(params?.beat?.props?.shot) ||
+    safeString(params?.beat?.camera_preset) ||
+    safeString(params?.beat?.props?.camera_preset) ||
+    "static";
 
   return {
     preset: rawPresetOrShot,

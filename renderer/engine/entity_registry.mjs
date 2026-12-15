@@ -100,6 +100,7 @@ function createStickman2DRig(spec) {
   const cfg = safePlainObject(spec);
   let lastEval = null;
   let lastMetrics = null;
+  let lastHeadR = 84;
   let lastAnchors = buildStandardAnchorMap({ x: 540, y: 760, headR: 84, footY: 1280 });
   let lastRenderCtx = null;
 
@@ -122,8 +123,9 @@ function createStickman2DRig(spec) {
       const baseFloorY = finiteClamp(evalCtx?.floorY ?? h * 0.67, 64, h, h * 0.67);
       const effFloorY = lastEval.hasExplicitY ? h * lastEval.yNorm : baseFloorY;
       const headR = Math.min(w, h) * 0.088 * finiteClamp(lastEval.actorScale, 0.45, 2.0, 1.0);
+      lastHeadR = headR;
       const ax = w * lastEval.xNorm;
-      const headY = effFloorY - headR * 3.45;
+      const headY = effFloorY - headR * 3.74;
       lastAnchors = buildStandardAnchorMap({ x: ax, y: headY, headR, footY: effFloorY });
       lastRenderCtx = evalCtx;
       return lastEval;
@@ -132,7 +134,7 @@ function createStickman2DRig(spec) {
     computeBounds() {
       const hc = lastAnchors.head_center;
       const fc = lastAnchors.feet_center;
-      const r = Math.max(16, (fc.y - hc.y) / 3.45);
+      const r = Math.max(16, Number(lastMetrics?.headRadius || lastHeadR || 40));
       return {
         x: Number((hc.x - r * 1.4).toFixed(2)),
         y: Number((hc.y - r * 1.15).toFixed(2)),

@@ -241,10 +241,12 @@ def system_resources(
     _op: OperatorDep,
 ) -> dict:
     snap = probe_resources(container.settings.resolved_data_dir())
+    degradation = container.governor.evaluate_degradation(snap)
     return {
         "runtime_profile": container.settings.runtime_profile,
         "profile_limits": container.governor.profile_limits,
         "snapshot": snap.to_dict(),
+        "degradation": degradation.to_dict(),
         "birefnet_allowed": container.governor.can_run_birefnet(snap),
         "daily_credits_used": container.ledger.daily_spent_or_reserved(),
         "daily_credit_cap": container.settings.daily_credit_cap,

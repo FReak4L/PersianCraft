@@ -105,6 +105,9 @@ const TOKEN_TO_PALETTE_KEY = Object.freeze({
  * @param {number} max
  */
 function clamp(v, min, max) {
+  if (!Number.isFinite(v)) {
+    return min;
+  }
   return Math.min(Math.max(v, min), max);
 }
 
@@ -521,7 +524,12 @@ function normalizeBeats(beats, totalDurationMs, defaultSceneContext = null) {
           ? obj.speaker_id.trim()
           : typeof props.speaker_id === "string" && props.speaker_id.trim()
             ? props.speaker_id.trim()
-            : null,
+            : Array.isArray(props.actors) &&
+                props.actors.length === 1 &&
+                typeof props.actors[0]?.speaker_id === "string" &&
+                props.actors[0].speaker_id.trim()
+              ? props.actors[0].speaker_id.trim()
+              : null,
       transition_in: transitionIn,
       transition_ms: transitionMs,
       camera_preset: rawCameraPreset,
@@ -904,8 +912,13 @@ export function computeTransitionAlpha(
     const ay0 = clamp(Number(options?.anchorFromY ?? 0), -25, 25);
     const ax1 = clamp(Number(options?.anchorToX ?? 0), -25, 25);
     const ay1 = clamp(Number(options?.anchorToY ?? 0), -25, 25);
-    const inScale = Math.pow(0.94, 1 - p);
-    const outScale = Math.pow(1.06, p);
+    const r0 = clamp(Number(options?.anchorFromR ?? 1), 0.25, 4);
+    const r1 = clamp(Number(options?.anchorToR ?? 1), 0.25, 4);
+    const ratio = clamp(r0 / Math.max(0.1, r1), 0.5, 2.0);
+    const baseInScale = Math.abs(ratio - 1) > 1e-3 ? Math.pow(ratio, 1 - p) : Math.pow(0.94, 1 - p);
+    const baseOutScale = Math.abs(ratio - 1) > 1e-3 ? Math.pow(1 / ratio, p) : Math.pow(1.06, p);
+    const inScale = clamp(baseInScale, 0.5, 2.0);
+    const outScale = clamp(baseOutScale, 0.5, 2.0);
     const inX = (ax0 - ax1) * (1 - p);
     const inY = (ay0 - ay1 + 3.5) * (1 - p);
     const outX = (ax1 - ax0) * p;
@@ -953,10 +966,14 @@ export function computeTransitionAlpha(
   }
 
   if (kind === "iris_reveal") {
-    // Focal circular iris opening (supports actor/prop lock via irisX/irisY, defaults to 50% 50%)
+    // Focal circular iris opening (supports actor/prop lock via irisX/irisY, corner-safe radius)
     const cx = clamp(Number(options?.irisX ?? 50), 5, 95);
     const cy = clamp(Number(options?.irisY ?? 50), 5, 95);
-    const radiusPct = p * 92;
+    const dxMax = Math.max(cx, 100 - cx);
+    const dyMax = Math.max(cy, 100 - cy);
+    // Cover farthest viewport corner even on 9:16 / 16:9 without snapping open at t=durMs
+    const maxRadiusPct = clamp(Math.hypot(dxMax, dyMax) * 1.25, 95, 165);
+    const radiusPct = p * maxRadiusPct;
     return {
       transition: "iris_reveal",
       progress: Number(p.toFixed(6)),

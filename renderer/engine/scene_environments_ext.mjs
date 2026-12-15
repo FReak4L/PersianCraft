@@ -74,9 +74,10 @@ function drawPodcastStudioBg(ctx, w, h, floorY, bgShift, scale, accent) {
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, w, h);
 
-  // Studio "ON AIR" sign
-  const signW = w * 0.28;
-  const signH = Math.max(30, 52 * scale);
+  // Studio "ON AIR" sign (aspect-adaptive using min(w, h) so 16:9 never squashes!)
+  const minDim = Math.min(w, h);
+  const signW = Math.max(150, minDim * 0.28);
+  const signH = Math.max(36, minDim * 0.052);
   const signX = w * 0.5 - signW * 0.5 + ox * 0.3;
   const signY = h * 0.14;
   ctx.fillStyle = "#1c1917";
@@ -86,11 +87,18 @@ function drawPodcastStudioBg(ctx, w, h, floorY, bgShift, scale, accent) {
   ctx.fill();
   ctx.stroke();
 
+  ctx.save();
+  try {
+    ctx.direction = "ltr";
+  } catch {
+    // Minimal mock ctx
+  }
   ctx.fillStyle = "#fda4af";
-  ctx.font = `900 ${Math.max(14, Math.round(24 * scale))}px "JetBrains Mono", monospace`;
+  ctx.font = `900 ${Math.max(16, Math.round(minDim * 0.024))}px "JetBrains Mono", monospace`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
   ctx.fillText("ON AIR", signX + signW * 0.5, signY + signH * 0.52);
+  ctx.restore();
 
   // Subtle floor line
   ctx.strokeStyle = "rgba(196, 181, 253, 0.24)";
@@ -103,7 +111,8 @@ function drawPodcastStudioBg(ctx, w, h, floorY, bgShift, scale, accent) {
 }
 
 function drawPodcastStudioFg(ctx, w, h, floorY, scale) {
-  const deskY = floorY - 20 * scale;
+  const minDim = Math.min(w, h);
+  const deskY = floorY - Math.round(minDim * 0.09);
   ctx.save();
   const deskGrad = ctx.createLinearGradient(0, deskY, 0, h);
   deskGrad.addColorStop(0, "#451a03");
@@ -115,18 +124,22 @@ function drawPodcastStudioFg(ctx, w, h, floorY, scale) {
   ctx.fillStyle = "#78350f";
   ctx.fillRect(0, deskY, w, Math.max(6, 12 * scale));
 
-  // Dual condenser microphone silhouettes at left & right table edges
+  // Dual condenser microphone silhouettes centered directly onto their boom arm tips
   ctx.strokeStyle = "#1e293b";
   ctx.fillStyle = "#334155";
   ctx.lineWidth = Math.max(3, 6 * scale);
+  const capW = 26 * scale;
+  const capH = 36 * scale;
   for (const side of [0.22, 0.78]) {
     const bx = w * side;
     const dir = side < 0.5 ? 1 : -1;
+    const tipX = bx + dir * 24 * scale;
+    const tipY = deskY - 62 * scale;
     ctx.beginPath();
     ctx.moveTo(bx - dir * 50 * scale, deskY + 24 * scale);
-    ctx.lineTo(bx + dir * 24 * scale, deskY - 62 * scale);
+    ctx.lineTo(tipX, tipY);
     ctx.stroke();
-    traceRRect(ctx, bx + dir * 10 * scale, deskY - 82 * scale, 26 * scale, 36 * scale, 10 * scale);
+    traceRRect(ctx, tipX - capW * 0.5, tipY - capH * 0.55, capW, capH, 10 * scale);
     ctx.fill();
   }
   ctx.restore();
@@ -326,7 +339,7 @@ function drawCourtroomStageBg(ctx, w, h, floorY, bgShift, scale) {
 }
 
 function drawCourtroomStageFg(ctx, w, h, floorY, scale) {
-  const railY = floorY - 12 * scale;
+  const railY = floorY - Math.round(Math.min(w, h) * 0.085);
   ctx.save();
   ctx.fillStyle = "#451a03";
   ctx.fillRect(0, railY, w, h - railY);
@@ -422,13 +435,18 @@ function drawTimelineCorridorBg(ctx, w, h, floorY, bgShift, scale, accent) {
     ctx.stroke();
   }
 
-  // Perspective floor radial lines converging at vanishing point
+  // Perspective floor radial lines cleanly clipped at horizon `floorY` -> bottom edge `h`
   ctx.globalAlpha = 0.25;
   ctx.lineWidth = Math.max(1, 1.8 * scale);
+  const rayOriginY = vpY + 40 * scale;
+  const spanY = Math.max(1, h - rayOriginY);
+  const tHorizon = finiteClamp((floorY - rayOriginY) / spanY, 0, 1, 0);
   for (let i = -4; i <= 4; i += 1) {
+    const endX = vpX + i * (w * 0.22);
+    const startX = vpX + (endX - vpX) * tHorizon;
     ctx.beginPath();
-    ctx.moveTo(vpX, vpY + 40 * scale);
-    ctx.lineTo(vpX + i * (w * 0.22), h);
+    ctx.moveTo(startX, floorY);
+    ctx.lineTo(endX, h);
     ctx.stroke();
   }
 
@@ -598,7 +616,7 @@ function drawNewsroomDeskBg(ctx, w, h, floorY, bgShift, scale, accent) {
 }
 
 function drawNewsroomDeskFg(ctx, w, h, floorY, scale, accent) {
-  const deskY = floorY - 14 * scale;
+  const deskY = floorY - Math.round(Math.min(w, h) * 0.085);
   ctx.save();
   const deskGrad = ctx.createLinearGradient(0, deskY, 0, h);
   deskGrad.addColorStop(0, "#1e293b");
