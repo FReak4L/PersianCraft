@@ -5,15 +5,15 @@
  */
 
 const EMOTION_PROFILES = Object.freeze({
-  neutral: Object.freeze({ openness: 1.0, browTiltDeg: 0, blinkIntervalScale: 1.0, restState: "open" }),
-  happy: Object.freeze({ openness: 0.86, browTiltDeg: -6, blinkIntervalScale: 1.05, restState: "squinting" }),
-  excited: Object.freeze({ openness: 1.0, browTiltDeg: -10, blinkIntervalScale: 0.85, restState: "wide" }),
-  surprised: Object.freeze({ openness: 1.0, browTiltDeg: -14, blinkIntervalScale: 1.45, restState: "wide" }),
-  angry: Object.freeze({ openness: 0.72, browTiltDeg: 16, blinkIntervalScale: 1.15, restState: "squinting" }),
-  sad: Object.freeze({ openness: 0.78, browTiltDeg: -12, blinkIntervalScale: 1.2, restState: "open" }),
-  skeptical: Object.freeze({ openness: 0.8, browTiltDeg: 9, blinkIntervalScale: 1.1, restState: "squinting" }),
-  focused: Object.freeze({ openness: 0.88, browTiltDeg: 5, blinkIntervalScale: 1.25, restState: "open" }),
-  sleepy: Object.freeze({ openness: 0.45, browTiltDeg: -4, blinkIntervalScale: 0.75, restState: "squinting" }),
+  neutral: Object.freeze({ openness: 1.0, browTiltDeg: 0, browArchPx: 2, blinkIntervalScale: 1.0, restState: "open" }),
+  happy: Object.freeze({ openness: 0.86, browTiltDeg: 0, browArchPx: 8, blinkIntervalScale: 1.05, restState: "squinting" }),
+  excited: Object.freeze({ openness: 1.0, browTiltDeg: 0, browArchPx: 11, blinkIntervalScale: 0.85, restState: "wide" }),
+  surprised: Object.freeze({ openness: 1.0, browTiltDeg: 0, browArchPx: 14, blinkIntervalScale: 1.45, restState: "wide" }),
+  angry: Object.freeze({ openness: 0.72, browTiltDeg: 16, browArchPx: -3, blinkIntervalScale: 1.15, restState: "squinting" }),
+  sad: Object.freeze({ openness: 0.78, browTiltDeg: -12, browArchPx: -4, blinkIntervalScale: 1.2, restState: "open" }),
+  skeptical: Object.freeze({ openness: 0.8, browTiltDeg: 9, browArchPx: 3, blinkIntervalScale: 1.1, restState: "squinting" }),
+  focused: Object.freeze({ openness: 0.88, browTiltDeg: 5, browArchPx: 0, blinkIntervalScale: 1.25, restState: "open" }),
+  sleepy: Object.freeze({ openness: 0.45, browTiltDeg: -4, browArchPx: 1, blinkIntervalScale: 0.75, restState: "squinting" }),
 });
 
 /**
@@ -195,6 +195,7 @@ export function evaluateEyeState({
     pupilX: Number(pupilX.toFixed(4)),
     pupilY: Number(pupilY.toFixed(4)),
     browTiltDeg,
+    browArchPx: Number(profile.browArchPx ?? 0),
     state,
   };
 }

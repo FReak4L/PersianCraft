@@ -8,6 +8,7 @@
  */
 
 import { evaluateSpringAt } from "../engine/spring.mjs";
+import { sanitizeCssColor } from "../engine/safe_props.mjs";
 
 export const SCENE_ID = "product_showcase";
 
@@ -61,11 +62,7 @@ function clearHost(el) {
  * @returns {val is string}
  */
 function isSolidColor(val) {
-  if (typeof val !== "string") {
-    return false;
-  }
-  const trimmed = val.trim();
-  return Boolean(trimmed) && !CSS_GRADIENT_RE.test(trimmed);
+  return sanitizeCssColor(val, null) !== null && !CSS_GRADIENT_RE.test(String(val));
 }
 
 /**

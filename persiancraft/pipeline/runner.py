@@ -133,6 +133,12 @@ _BEAT_TRANSITION_TO_XFADE: dict[str, str] = {
     "slide_rtl": "slideleft",
     "zoom_through": "zoomin",
     "wipe": "wipeleft",
+    "camera_flow": "none",
+    "whip_pan_rtl": "slideleft",
+    "whip_pan_ltr": "slideright",
+    "match_morph": "fade",
+    "ink_wipe": "wipeleft",
+    "iris_reveal": "circleopen",
 }
 _WAV_HEADER_MAX_CHUNKS = 128
 _WAV_SUBFORMAT_PCM_GUID = b"\x01\x00\x00\x00\x00\x00\x10\x00\x80\x00\x00\xaa\x00\x38\x9b\x71"
@@ -532,7 +538,26 @@ def _build_timed_render_beats(
         ):
             transition_ms = raw_transition_ms
         else:
-            transition_ms = 0 if transition_in == "none" else 300
+            transition_ms = 0 if transition_in in ("none", "cut", "camera_flow") else 300
+
+        raw_cam = getattr(beat, "camera_preset", None) or beat_dict.get("camera_preset")
+        camera_preset = (
+            str(raw_cam).strip()
+            if isinstance(raw_cam, str) and raw_cam.strip()
+            else "static"
+        )
+        raw_voff = getattr(beat, "visual_offset_ms", 0)
+        visual_offset_ms = (
+            max(-600, min(600, int(raw_voff)))
+            if isinstance(raw_voff, int) and not isinstance(raw_voff, bool)
+            else 0
+        )
+        raw_world = getattr(beat, "world_id", None) or beat_dict.get("world_id")
+        world_id = (
+            str(raw_world).strip()[:64]
+            if isinstance(raw_world, str) and raw_world.strip()
+            else None
+        )
 
         beat_dict.update(
             {
@@ -547,6 +572,9 @@ def _build_timed_render_beats(
                     if isinstance(beat.puppet_state, dict)
                     else {}
                 ),
+                "camera_preset": camera_preset,
+                "visual_offset_ms": visual_offset_ms,
+                "world_id": world_id,
                 "transition_in": transition_in,
                 "transition_ms": transition_ms,
                 "start_ms": start_ms,

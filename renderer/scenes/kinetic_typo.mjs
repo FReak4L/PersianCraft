@@ -4,6 +4,7 @@
  */
 
 import { evaluateSpringAt } from "../engine/spring.mjs";
+import { sanitizeCssColor } from "../engine/safe_props.mjs";
 
 const DEFAULT_PALETTE = Object.freeze({
   bg: "#090b12",
@@ -50,14 +51,14 @@ function clearHost(el) {
 function readPalette(theme) {
   const p = theme?.palette && typeof theme.palette === "object" ? theme.palette : {};
   return {
-    bg: p.bg || DEFAULT_PALETTE.bg,
-    bg_end: p.bg_end || DEFAULT_PALETTE.bg_end,
-    surface: p.surface || DEFAULT_PALETTE.surface,
-    primary: p.primary || DEFAULT_PALETTE.primary,
-    accent: p.accent || DEFAULT_PALETTE.accent,
-    text: p.text || DEFAULT_PALETTE.text,
-    text_muted: p.text_muted || DEFAULT_PALETTE.text_muted,
-    active_ink: p.active_ink || DEFAULT_PALETTE.active_ink,
+    bg: sanitizeCssColor(p.bg, DEFAULT_PALETTE.bg),
+    bg_end: sanitizeCssColor(p.bg_end, DEFAULT_PALETTE.bg_end),
+    surface: sanitizeCssColor(p.surface, DEFAULT_PALETTE.surface),
+    primary: sanitizeCssColor(p.primary, DEFAULT_PALETTE.primary),
+    accent: sanitizeCssColor(p.accent, DEFAULT_PALETTE.accent),
+    text: sanitizeCssColor(p.text, DEFAULT_PALETTE.text),
+    text_muted: sanitizeCssColor(p.text_muted, DEFAULT_PALETTE.text_muted),
+    active_ink: sanitizeCssColor(p.active_ink, DEFAULT_PALETTE.active_ink),
   };
 }
 

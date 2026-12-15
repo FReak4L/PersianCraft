@@ -35,7 +35,19 @@ SafeZoneProfileName = Literal[
     "instagram_feed_4x5",
     "square_1x1",
 ]
-TransitionInKind = Literal["cut", "crossfade", "slide_rtl", "zoom_through", "wipe"]
+TransitionInKind = Literal[
+    "cut",
+    "crossfade",
+    "slide_rtl",
+    "zoom_through",
+    "wipe",
+    "camera_flow",
+    "whip_pan_rtl",
+    "whip_pan_ltr",
+    "match_morph",
+    "ink_wipe",
+    "iris_reveal",
+]
 
 
 class PluginKind(StrEnum):
@@ -280,6 +292,8 @@ class BeatSpec(BaseModel):
     scene_props: dict[str, Any] = Field(default_factory=dict)
     transition_in: TransitionInKind = "cut"
     transition_ms: int = Field(default=0, ge=0, le=1200)
+    visual_offset_ms: int = Field(default=0, ge=-600, le=600)
+    world_id: str | None = Field(default=None, max_length=64)
 
     @field_validator("id")
     @classmethod

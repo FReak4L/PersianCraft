@@ -50,10 +50,12 @@ Each bullet is `- key: value`. Only these keys exist:
 | `duration_ms` (`target_duration_ms`) | integer 400–30000 | capsule default (2500) |
 | `scene_type` | `blueprint_puppet` · `code_walkthrough` · `comic_drama` · `data_kpi_chart` · `depth_cutout` · `kinetic_typo` · `photo_kenburns` · `product_showcase` · `split_compare` · `whiteboard_stroke` | capsule default |
 | `visual_mode` | `vector_motion` · `hero_art` · `real_photo` · `user_upload` · `video_plate` | `vector_motion` |
-| `transition_in` | `cut` · `crossfade` · `slide_rtl` · `zoom_through` · `wipe` | capsule default |
-| `transition_ms` | integer 0–1200 | 0 for `cut` |
+| `transition_in` | `cut` · `crossfade` · `slide_rtl` · `zoom_through` · `wipe` · `camera_flow` · `whip_pan_rtl` · `whip_pan_ltr` · `match_morph` · `ink_wipe` · `iris_reveal` | capsule default |
+| `transition_ms` | integer 0–1200 | 0 for `cut`/`camera_flow` |
+| `visual_offset_ms` | integer -600..600 (negative = L-cut, positive = J-cut) | 0 |
+| `world_id` | optional shared world identifier for continuous camera carryover | none |
 | `tone_tag` | beat tone label (preset id recommended; non-presets warn in lint) | none |
-| `camera_preset` | camera move name | `static` |
+| `camera_preset` | camera move name (`static`, `slow_zoom_in`, `dolly_push`, `pan_rtl`, `puppet_closeup`, `two_shot`, `spotlight_dramatic`, etc.) | `static` |
 | `speaker_id`, `voice_id_override` | voice routing (operator ids) | `narrator` |
 | `is_hook` | `true` / `false` (or use `[hook]` in the header) | false |
 | `scene_props` | inline JSON object for the scene (see below) | none |

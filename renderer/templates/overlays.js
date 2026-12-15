@@ -333,9 +333,47 @@ function captionWordCore(wordObj) {
   return raw.slice(start, end);
 }
 
+const SENTENCE_TERMINAL_RE = /[.؟!…]["'»”)\]]*$/;
+const DECIMAL_TAIL_RE = /\d\.$/;
+const CAPTION_PAUSE_BREAK_MS = 450;
+
 /**
- * Partition caption words into ergonomic chunks (default 3 words) without ending on
- * forward-binding Persian particles or starting a chunk on postposition "را".
+ * Return true when a hard caption chunk boundary must occur between `prevWord` and `curWord`
+ * (beat transition, speaker switch, sentence-terminal punctuation, or silence gap > 450ms).
+ * @param {object | null | undefined} prevWord
+ * @param {object | null | undefined} curWord
+ * @returns {boolean}
+ */
+function hasHardCaptionBoundary(prevWord, curWord) {
+  if (!prevWord || !curWord) {
+    return false;
+  }
+  const prevBeat = prevWord.beat_id != null ? String(prevWord.beat_id).trim() : "";
+  const curBeat = curWord.beat_id != null ? String(curWord.beat_id).trim() : "";
+  if (prevBeat && curBeat && prevBeat !== curBeat) {
+    return true;
+  }
+  const prevSpeaker = prevWord.speaker_id != null ? String(prevWord.speaker_id).trim() : "";
+  const curSpeaker = curWord.speaker_id != null ? String(curWord.speaker_id).trim() : "";
+  if (prevSpeaker && curSpeaker && prevSpeaker !== curSpeaker) {
+    return true;
+  }
+  const prevEnd = Number(prevWord.end_ms);
+  const curStart = Number(curWord.start_ms);
+  if (Number.isFinite(prevEnd) && Number.isFinite(curStart) && curStart - prevEnd > CAPTION_PAUSE_BREAK_MS) {
+    return true;
+  }
+  const prevRaw = String(prevWord.display_word || prevWord.word || "").trim();
+  if (prevRaw && SENTENCE_TERMINAL_RE.test(prevRaw) && !DECIMAL_TAIL_RE.test(prevRaw)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Partition caption words into ergonomic chunks (default 3 words) without crossing
+ * beat/speaker/sentence/pause boundaries, ending on forward-binding Persian particles,
+ * or starting a chunk on postposition "را".
  * @param {Array<object>} words
  * @param {number} [maxWordsPerChunk=3]
  * @returns {Array<{ start: number, end: number }>}
@@ -343,26 +381,36 @@ function captionWordCore(wordObj) {
 export function computeCaptionChunks(words, maxWordsPerChunk = 3) {
   const chunkSize = Math.max(1, Number(maxWordsPerChunk || 3));
   const chunks = [];
-  let start = 0;
+  let segStart = 0;
 
-  while (start < words.length) {
-    let end = Math.min(words.length, start + chunkSize);
-    if (end < words.length) {
-      while (end > start + 1 && FORWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end - 1]))) {
-        end -= 1;
-      }
-      while (
-        end < words.length &&
-        FORWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end - 1]))
-      ) {
-        end += 1;
-      }
-      if (end < words.length && BACKWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end]))) {
-        end += 1;
-      }
+  while (segStart < words.length) {
+    let segEnd = segStart + 1;
+    while (segEnd < words.length && !hasHardCaptionBoundary(words[segEnd - 1], words[segEnd])) {
+      segEnd += 1;
     }
-    chunks.push({ start, end });
-    start = end;
+
+    let start = segStart;
+    while (start < segEnd) {
+      let end = Math.min(segEnd, start + chunkSize);
+      if (end < segEnd) {
+        while (end > start + 1 && FORWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end - 1]))) {
+          end -= 1;
+        }
+        while (
+          end < segEnd &&
+          FORWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end - 1]))
+        ) {
+          end += 1;
+        }
+        if (end < segEnd && BACKWARD_PERSIAN_PARTICLES.has(captionWordCore(words[end]))) {
+          end += 1;
+        }
+      }
+      chunks.push({ start, end });
+      start = end;
+    }
+
+    segStart = segEnd;
   }
 
   return chunks;
@@ -1546,12 +1594,19 @@ function getCachedCaptionChunks(words, chunkSize) {
     _captionChunksCache.set(words, bySize);
   }
   const len = words.length;
-  const wordTexts = new Array(len);
+  const wordSigs = new Array(len);
   for (let i = 0; i < len; i += 1) {
     const w = words[i];
-    wordTexts[i] = w ? String(w.display_word || w.word || "") : "";
+    const txt = w ? String(w.display_word || w.word || "") : "";
+    const bid = w && w.beat_id != null ? String(w.beat_id) : "";
+    const spk = w && w.speaker_id != null ? String(w.speaker_id) : "";
+    const gapFlag =
+      i > 0 && w && words[i - 1] && Number(w.start_ms) - Number(words[i - 1].end_ms) > CAPTION_PAUSE_BREAK_MS
+        ? "1"
+        : "0";
+    wordSigs[i] = `${txt}\u001e${bid}\u001e${spk}\u001e${gapFlag}`;
   }
-  const key = `${len}:${chunkSize}:${JSON.stringify(wordTexts)}`;
+  const key = `${len}:${chunkSize}:${JSON.stringify(wordSigs)}`;
   let chunks = bySize.get(key);
   if (!chunks) {
     if (bySize.size >= 8) {

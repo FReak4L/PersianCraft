@@ -58,6 +58,8 @@ _BEAT_META_KEYS: frozenset[str] = frozenset(
         "visual_mode",
         "transition_in",
         "transition_ms",
+        "visual_offset_ms",
+        "world_id",
         "tone_tag",
         "speaker_id",
         "voice_id_override",
@@ -1324,6 +1326,11 @@ class MarkdownVideoDirector:
             if beat.camera_preset != _DEFAULT_BEAT_CAMERA_PRESET:
                 cam_val = _format_single_line_text(beat.camera_preset, "camera_preset")
                 beat_lines.append(f"- camera_preset: {cam_val}")
+            if beat.visual_offset_ms != 0:
+                beat_lines.append(f"- visual_offset_ms: {int(beat.visual_offset_ms)}")
+            if beat.world_id:
+                world_val = _format_single_line_text(beat.world_id, "world_id")
+                beat_lines.append(f"- world_id: {world_val}")
             if beat.asset_refs:
                 beat_lines.append(
                     f"- asset_refs: {_format_json_field(beat.asset_refs, 'asset_refs')}"
@@ -1629,6 +1636,15 @@ class MarkdownVideoDirector:
             beat_data["voice_id_override"] = _parse_text_field(fields["voice_id_override"])
         if "camera_preset" in fields and fields["camera_preset"].strip():
             beat_data["camera_preset"] = _parse_text_field(fields["camera_preset"])
+        if "visual_offset_ms" in fields and fields["visual_offset_ms"].strip():
+            try:
+                beat_data["visual_offset_ms"] = int(fields["visual_offset_ms"].strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid beat[{beat_id}].visual_offset_ms in VIDEO.md: {exc}"
+                ) from exc
+        if "world_id" in fields and fields["world_id"].strip():
+            beat_data["world_id"] = _parse_text_field(fields["world_id"])
         if parsed_scene_props is not None:
             beat_data["scene_props"] = parsed_scene_props
         if "puppet_state" in fields and fields["puppet_state"].strip():
