@@ -1,0 +1,831 @@
+{
+  "schema_version": "1.0",
+  "pack_kind": "sfx_foley",
+  "policy": {
+    "offline_deterministic": true,
+    "zero_cloud_credits": true,
+    "sample_rate_hz": 48000,
+    "channels": 2
+  },
+  "categories": [
+    "transitions",
+    "ui_pops",
+    "footsteps",
+    "impacts",
+    "finance_chimes",
+    "tech_glitches",
+    "paper_desk"
+  ],
+  "items": [
+    {
+      "id": "whoosh_fast",
+      "category": "transitions",
+      "synth_kind": "whoosh",
+      "transient_peak_offset_ms": 110,
+      "duration_ms": 260,
+      "default_gain_db": -6.0,
+      "params": {
+        "start_hz": 320.0,
+        "peak_hz": 2400.0,
+        "end_hz": 280.0,
+        "q": 2.4,
+        "rise_curve": 2.2,
+        "stereo_spread": 0.25
+      },
+      "tags": ["transition", "whoosh", "fast", "swipe", "cut"]
+    },
+    {
+      "id": "whoosh_deep",
+      "category": "transitions",
+      "synth_kind": "whoosh",
+      "transient_peak_offset_ms": 240,
+      "duration_ms": 520,
+      "default_gain_db": -5.0,
+      "params": {
+        "start_hz": 140.0,
+        "peak_hz": 920.0,
+        "end_hz": 120.0,
+        "q": 1.8,
+        "rise_curve": 2.0,
+        "stereo_spread": 0.35
+      },
+      "tags": ["transition", "whoosh", "deep", "cinematic", "scene_change"]
+    },
+    {
+      "id": "whoosh_whip",
+      "category": "transitions",
+      "synth_kind": "whoosh",
+      "transient_peak_offset_ms": 75,
+      "duration_ms": 180,
+      "default_gain_db": -5.5,
+      "params": {
+        "start_hz": 480.0,
+        "peak_hz": 3600.0,
+        "end_hz": 340.0,
+        "q": 3.2,
+        "rise_curve": 2.6,
+        "stereo_spread": 0.28
+      },
+      "tags": ["transition", "whip", "pan", "snap", "fast"]
+    },
+    {
+      "id": "swish_paper",
+      "category": "transitions",
+      "synth_kind": "whoosh",
+      "transient_peak_offset_ms": 95,
+      "duration_ms": 220,
+      "default_gain_db": -7.0,
+      "params": {
+        "start_hz": 900.0,
+        "peak_hz": 3800.0,
+        "end_hz": 750.0,
+        "q": 2.8,
+        "rise_curve": 1.9,
+        "stereo_spread": 0.22
+      },
+      "tags": ["transition", "swish", "paper", "card", "slide"]
+    },
+    {
+      "id": "riser_tension",
+      "category": "transitions",
+      "synth_kind": "whoosh",
+      "transient_peak_offset_ms": 960,
+      "duration_ms": 1100,
+      "default_gain_db": -6.5,
+      "params": {
+        "start_hz": 180.0,
+        "peak_hz": 3200.0,
+        "end_hz": 640.0,
+        "q": 3.6,
+        "rise_curve": 2.8,
+        "stereo_spread": 0.4
+      },
+      "tags": ["transition", "riser", "tension", "buildup", "hook"]
+    },
+    {
+      "id": "riser_cinematic",
+      "category": "transitions",
+      "synth_kind": "whoosh",
+      "transient_peak_offset_ms": 1200,
+      "duration_ms": 1350,
+      "default_gain_db": -5.5,
+      "params": {
+        "start_hz": 120.0,
+        "peak_hz": 2600.0,
+        "end_hz": 420.0,
+        "q": 2.9,
+        "rise_curve": 3.0,
+        "stereo_spread": 0.45
+      },
+      "tags": ["transition", "riser", "cinematic", "reveal", "twist"]
+    },
+    {
+      "id": "reverse_suck",
+      "category": "transitions",
+      "synth_kind": "whoosh",
+      "transient_peak_offset_ms": 360,
+      "duration_ms": 420,
+      "default_gain_db": -6.0,
+      "params": {
+        "start_hz": 260.0,
+        "peak_hz": 3100.0,
+        "end_hz": 180.0,
+        "q": 3.4,
+        "rise_curve": 3.2,
+        "stereo_spread": 0.3
+      },
+      "tags": ["transition", "reverse", "suck", "inhale", "drop_prep"]
+    },
+    {
+      "id": "swoosh_ui",
+      "category": "transitions",
+      "synth_kind": "whoosh",
+      "transient_peak_offset_ms": 80,
+      "duration_ms": 190,
+      "default_gain_db": -7.5,
+      "params": {
+        "start_hz": 540.0,
+        "peak_hz": 2800.0,
+        "end_hz": 480.0,
+        "q": 2.6,
+        "rise_curve": 1.8,
+        "stereo_spread": 0.18
+      },
+      "tags": ["transition", "ui", "swoosh", "panel", "drawer"]
+    },
+    {
+      "id": "pop_soft",
+      "category": "ui_pops",
+      "synth_kind": "pop_click",
+      "transient_peak_offset_ms": 10,
+      "duration_ms": 110,
+      "default_gain_db": -6.0,
+      "params": {
+        "start_hz": 720.0,
+        "end_hz": 240.0,
+        "click_mix": 0.15,
+        "decay_ms": 42.0,
+        "harmonic_mix": 0.15
+      },
+      "tags": ["ui", "pop", "soft", "balloon", "appear"]
+    },
+    {
+      "id": "pop_bubble",
+      "category": "ui_pops",
+      "synth_kind": "pop_click",
+      "transient_peak_offset_ms": 18,
+      "duration_ms": 140,
+      "default_gain_db": -6.0,
+      "params": {
+        "start_hz": 440.0,
+        "end_hz": 1180.0,
+        "click_mix": 0.12,
+        "decay_ms": 58.0,
+        "harmonic_mix": 0.22
+      },
+      "tags": ["ui", "pop", "bubble", "speech_balloon", "chat"]
+    },
+    {
+      "id": "click_crisp",
+      "category": "ui_pops",
+      "synth_kind": "pop_click",
+      "transient_peak_offset_ms": 4,
+      "duration_ms": 65,
+      "default_gain_db": -7.0,
+      "params": {
+        "start_hz": 2800.0,
+        "end_hz": 680.0,
+        "click_mix": 0.62,
+        "decay_ms": 18.0,
+        "harmonic_mix": 0.25
+      },
+      "tags": ["ui", "click", "crisp", "button", "cursor"]
+    },
+    {
+      "id": "tick_clock",
+      "category": "ui_pops",
+      "synth_kind": "pop_click",
+      "transient_peak_offset_ms": 5,
+      "duration_ms": 70,
+      "default_gain_db": -8.0,
+      "params": {
+        "start_hz": 1950.0,
+        "end_hz": 520.0,
+        "click_mix": 0.52,
+        "decay_ms": 22.0,
+        "harmonic_mix": 0.3
+      },
+      "tags": ["ui", "tick", "clock", "timer", "countdown"]
+    },
+    {
+      "id": "typewriter_key",
+      "category": "ui_pops",
+      "synth_kind": "pop_click",
+      "transient_peak_offset_ms": 6,
+      "duration_ms": 80,
+      "default_gain_db": -7.5,
+      "params": {
+        "start_hz": 2400.0,
+        "end_hz": 380.0,
+        "click_mix": 0.68,
+        "decay_ms": 24.0,
+        "harmonic_mix": 0.35
+      },
+      "tags": ["ui", "typewriter", "keyboard", "text", "typing"]
+    },
+    {
+      "id": "notification_ping",
+      "category": "ui_pops",
+      "synth_kind": "pop_click",
+      "transient_peak_offset_ms": 12,
+      "duration_ms": 280,
+      "default_gain_db": -6.5,
+      "params": {
+        "start_hz": 1560.0,
+        "end_hz": 1320.0,
+        "click_mix": 0.14,
+        "decay_ms": 145.0,
+        "harmonic_mix": 0.42
+      },
+      "tags": ["ui", "notification", "ping", "alert", "badge"]
+    },
+    {
+      "id": "toggle_snap",
+      "category": "ui_pops",
+      "synth_kind": "pop_click",
+      "transient_peak_offset_ms": 6,
+      "duration_ms": 75,
+      "default_gain_db": -7.0,
+      "params": {
+        "start_hz": 1480.0,
+        "end_hz": 420.0,
+        "click_mix": 0.48,
+        "decay_ms": 22.0,
+        "harmonic_mix": 0.2
+      },
+      "tags": ["ui", "toggle", "switch", "snap", "checkbox"]
+    },
+    {
+      "id": "marker_draw",
+      "category": "ui_pops",
+      "synth_kind": "paper_rustle",
+      "transient_peak_offset_ms": 90,
+      "duration_ms": 260,
+      "default_gain_db": -8.5,
+      "params": {
+        "hp_hz": 1600.0,
+        "bp_hz": 3600.0,
+        "flutter_hz": 22.0,
+        "flutter_depth": 0.32,
+        "crispness": 0.55,
+        "rise_curve": 1.6
+      },
+      "tags": ["ui", "marker", "whiteboard", "draw", "highlight"]
+    },
+    {
+      "id": "footstep_wood",
+      "category": "footsteps",
+      "synth_kind": "footstep",
+      "transient_peak_offset_ms": 14,
+      "duration_ms": 140,
+      "default_gain_db": -8.0,
+      "params": {
+        "thump_hz": 115.0,
+        "grit_hz": 1850.0,
+        "grit_mix": 0.34,
+        "decay_ms": 58.0,
+        "hardness": 0.65
+      },
+      "tags": ["footstep", "walk", "wood", "floor", "locomotion"]
+    },
+    {
+      "id": "footstep_concrete",
+      "category": "footsteps",
+      "synth_kind": "footstep",
+      "transient_peak_offset_ms": 10,
+      "duration_ms": 120,
+      "default_gain_db": -7.5,
+      "params": {
+        "thump_hz": 142.0,
+        "grit_hz": 3200.0,
+        "grit_mix": 0.52,
+        "decay_ms": 44.0,
+        "hardness": 0.9
+      },
+      "tags": ["footstep", "walk", "concrete", "street", "hard"]
+    },
+    {
+      "id": "footstep_carpet",
+      "category": "footsteps",
+      "synth_kind": "footstep",
+      "transient_peak_offset_ms": 18,
+      "duration_ms": 150,
+      "default_gain_db": -10.0,
+      "params": {
+        "thump_hz": 78.0,
+        "grit_hz": 1150.0,
+        "grit_mix": 0.22,
+        "decay_ms": 72.0,
+        "hardness": 0.25
+      },
+      "tags": ["footstep", "walk", "carpet", "soft", "indoor"]
+    },
+    {
+      "id": "footstep_run",
+      "category": "footsteps",
+      "synth_kind": "footstep",
+      "transient_peak_offset_ms": 10,
+      "duration_ms": 110,
+      "default_gain_db": -6.5,
+      "params": {
+        "thump_hz": 135.0,
+        "grit_hz": 2750.0,
+        "grit_mix": 0.58,
+        "decay_ms": 40.0,
+        "hardness": 0.85
+      },
+      "tags": ["footstep", "run", "sprint", "fast", "locomotion"]
+    },
+    {
+      "id": "footstep_sneak",
+      "category": "footsteps",
+      "synth_kind": "footstep",
+      "transient_peak_offset_ms": 22,
+      "duration_ms": 160,
+      "default_gain_db": -11.0,
+      "params": {
+        "thump_hz": 86.0,
+        "grit_hz": 1420.0,
+        "grit_mix": 0.28,
+        "decay_ms": 68.0,
+        "hardness": 0.3
+      },
+      "tags": ["footstep", "sneak", "tiptoe", "quiet", "stealth"]
+    },
+    {
+      "id": "footstep_stomp",
+      "category": "footsteps",
+      "synth_kind": "footstep",
+      "transient_peak_offset_ms": 14,
+      "duration_ms": 210,
+      "default_gain_db": -5.0,
+      "params": {
+        "thump_hz": 68.0,
+        "grit_hz": 2200.0,
+        "grit_mix": 0.45,
+        "decay_ms": 96.0,
+        "hardness": 0.95
+      },
+      "tags": ["footstep", "stomp", "heavy", "angry", "emphasis"]
+    },
+    {
+      "id": "impact_boom",
+      "category": "impacts",
+      "synth_kind": "impact_boom",
+      "transient_peak_offset_ms": 16,
+      "duration_ms": 850,
+      "default_gain_db": -4.0,
+      "params": {
+        "sub_start_hz": 145.0,
+        "sub_end_hz": 36.0,
+        "punch_hz": 280.0,
+        "punch_mix": 0.55,
+        "drive": 2.2,
+        "decay_ms": 420.0,
+        "wobble_hz": 0.0
+      },
+      "tags": ["impact", "boom", "cinematic", "hook", "dramatic"]
+    },
+    {
+      "id": "impact_punch",
+      "category": "impacts",
+      "synth_kind": "impact_boom",
+      "transient_peak_offset_ms": 10,
+      "duration_ms": 280,
+      "default_gain_db": -4.5,
+      "params": {
+        "sub_start_hz": 190.0,
+        "sub_end_hz": 58.0,
+        "punch_hz": 520.0,
+        "punch_mix": 0.78,
+        "drive": 2.6,
+        "decay_ms": 115.0,
+        "wobble_hz": 0.0
+      },
+      "tags": ["impact", "punch", "hit", "emphasis", "accent"]
+    },
+    {
+      "id": "impact_sub_drop",
+      "category": "impacts",
+      "synth_kind": "impact_boom",
+      "transient_peak_offset_ms": 28,
+      "duration_ms": 1150,
+      "default_gain_db": -4.0,
+      "params": {
+        "sub_start_hz": 110.0,
+        "sub_end_hz": 28.0,
+        "punch_hz": 195.0,
+        "punch_mix": 0.35,
+        "drive": 1.8,
+        "decay_ms": 620.0,
+        "wobble_hz": 0.0
+      },
+      "tags": ["impact", "sub", "bass_drop", "reveal", "twist"]
+    },
+    {
+      "id": "slam_desk",
+      "category": "impacts",
+      "synth_kind": "impact_boom",
+      "transient_peak_offset_ms": 12,
+      "duration_ms": 340,
+      "default_gain_db": -4.5,
+      "params": {
+        "sub_start_hz": 175.0,
+        "sub_end_hz": 64.0,
+        "punch_hz": 440.0,
+        "punch_mix": 0.82,
+        "drive": 2.4,
+        "decay_ms": 135.0,
+        "wobble_hz": 0.0
+      },
+      "tags": ["impact", "slam", "desk", "table", "objection"]
+    },
+    {
+      "id": "gavel_strike",
+      "category": "impacts",
+      "synth_kind": "impact_boom",
+      "transient_peak_offset_ms": 8,
+      "duration_ms": 320,
+      "default_gain_db": -5.0,
+      "params": {
+        "sub_start_hz": 260.0,
+        "sub_end_hz": 92.0,
+        "punch_hz": 780.0,
+        "punch_mix": 0.85,
+        "drive": 2.0,
+        "decay_ms": 120.0,
+        "wobble_hz": 0.0
+      },
+      "tags": ["impact", "gavel", "verdict", "court", "wood"]
+    },
+    {
+      "id": "stamp_thud",
+      "category": "impacts",
+      "synth_kind": "impact_boom",
+      "transient_peak_offset_ms": 12,
+      "duration_ms": 240,
+      "default_gain_db": -5.5,
+      "params": {
+        "sub_start_hz": 160.0,
+        "sub_end_hz": 54.0,
+        "punch_hz": 360.0,
+        "punch_mix": 0.72,
+        "drive": 1.9,
+        "decay_ms": 95.0,
+        "wobble_hz": 0.0
+      },
+      "tags": ["impact", "stamp", "thud", "approved", "rejected"]
+    },
+    {
+      "id": "comic_boing",
+      "category": "impacts",
+      "synth_kind": "impact_boom",
+      "transient_peak_offset_ms": 18,
+      "duration_ms": 460,
+      "default_gain_db": -5.5,
+      "params": {
+        "sub_start_hz": 210.0,
+        "sub_end_hz": 95.0,
+        "punch_hz": 460.0,
+        "punch_mix": 0.48,
+        "drive": 1.4,
+        "decay_ms": 240.0,
+        "wobble_hz": 14.0
+      },
+      "tags": ["impact", "comic", "boing", "spring", "comedy"]
+    },
+    {
+      "id": "cash_register",
+      "category": "finance_chimes",
+      "synth_kind": "cash_chime",
+      "transient_peak_offset_ms": 18,
+      "duration_ms": 640,
+      "default_gain_db": -6.0,
+      "params": {
+        "base_hz": 1760.0,
+        "ratio_2": 2.0,
+        "ratio_3": 3.01,
+        "fm_index": 2.1,
+        "decay_ms": 340.0,
+        "sparkle_steps": 2
+      },
+      "tags": ["finance", "cash", "register", "cha_ching", "money"]
+    },
+    {
+      "id": "coin_clink",
+      "category": "finance_chimes",
+      "synth_kind": "cash_chime",
+      "transient_peak_offset_ms": 10,
+      "duration_ms": 360,
+      "default_gain_db": -7.0,
+      "params": {
+        "base_hz": 2380.0,
+        "ratio_2": 2.41,
+        "ratio_3": 4.18,
+        "fm_index": 2.6,
+        "decay_ms": 175.0,
+        "sparkle_steps": 1
+      },
+      "tags": ["finance", "coin", "clink", "metallic", "profit"]
+    },
+    {
+      "id": "coin_shower",
+      "category": "finance_chimes",
+      "synth_kind": "cash_chime",
+      "transient_peak_offset_ms": 20,
+      "duration_ms": 780,
+      "default_gain_db": -6.5,
+      "params": {
+        "base_hz": 2120.0,
+        "ratio_2": 2.35,
+        "ratio_3": 3.85,
+        "fm_index": 2.4,
+        "decay_ms": 390.0,
+        "sparkle_steps": 4
+      },
+      "tags": ["finance", "coin", "shower", "bonus", "jackpot"]
+    },
+    {
+      "id": "chart_up_chime",
+      "category": "finance_chimes",
+      "synth_kind": "cash_chime",
+      "transient_peak_offset_ms": 16,
+      "duration_ms": 520,
+      "default_gain_db": -6.5,
+      "params": {
+        "base_hz": 880.0,
+        "ratio_2": 1.5,
+        "ratio_3": 2.0,
+        "fm_index": 0.9,
+        "decay_ms": 280.0,
+        "sparkle_steps": 3
+      },
+      "tags": ["finance", "chart", "growth", "bullish", "positive"]
+    },
+    {
+      "id": "chart_down_alert",
+      "category": "finance_chimes",
+      "synth_kind": "cash_chime",
+      "transient_peak_offset_ms": 16,
+      "duration_ms": 480,
+      "default_gain_db": -6.0,
+      "params": {
+        "base_hz": 540.0,
+        "ratio_2": 1.41,
+        "ratio_3": 2.12,
+        "fm_index": 1.8,
+        "decay_ms": 240.0,
+        "sparkle_steps": 2
+      },
+      "tags": ["finance", "chart", "crash", "bearish", "warning"]
+    },
+    {
+      "id": "bell_trading",
+      "category": "finance_chimes",
+      "synth_kind": "cash_chime",
+      "transient_peak_offset_ms": 14,
+      "duration_ms": 820,
+      "default_gain_db": -5.5,
+      "params": {
+        "base_hz": 1240.0,
+        "ratio_2": 2.76,
+        "ratio_3": 5.04,
+        "fm_index": 2.8,
+        "decay_ms": 480.0,
+        "sparkle_steps": 1
+      },
+      "tags": ["finance", "bell", "trading", "market_open", "ring"]
+    },
+    {
+      "id": "eureka_sparkle",
+      "category": "finance_chimes",
+      "synth_kind": "cash_chime",
+      "transient_peak_offset_ms": 22,
+      "duration_ms": 680,
+      "default_gain_db": -6.5,
+      "params": {
+        "base_hz": 1318.5,
+        "ratio_2": 1.5,
+        "ratio_3": 2.5,
+        "fm_index": 1.1,
+        "decay_ms": 360.0,
+        "sparkle_steps": 4
+      },
+      "tags": ["finance", "eureka", "idea", "sparkle", "insight"]
+    },
+    {
+      "id": "glitch_short",
+      "category": "tech_glitches",
+      "synth_kind": "ui_glitch_beep",
+      "transient_peak_offset_ms": 24,
+      "duration_ms": 150,
+      "default_gain_db": -7.0,
+      "params": {
+        "carrier_hz": 1120.0,
+        "mod_hz": 190.0,
+        "bit_depth": 4,
+        "sample_hold": 14,
+        "glitch_mix": 0.65,
+        "decay_ms": 65.0
+      },
+      "tags": ["tech", "glitch", "short", "error", "cyber"]
+    },
+    {
+      "id": "glitch_static",
+      "category": "tech_glitches",
+      "synth_kind": "ui_glitch_beep",
+      "transient_peak_offset_ms": 65,
+      "duration_ms": 320,
+      "default_gain_db": -7.5,
+      "params": {
+        "carrier_hz": 680.0,
+        "mod_hz": 340.0,
+        "bit_depth": 3,
+        "sample_hold": 22,
+        "glitch_mix": 0.82,
+        "decay_ms": 140.0
+      },
+      "tags": ["tech", "glitch", "static", "interference", "distortion"]
+    },
+    {
+      "id": "cyber_hum",
+      "category": "tech_glitches",
+      "synth_kind": "ui_glitch_beep",
+      "transient_peak_offset_ms": 180,
+      "duration_ms": 650,
+      "default_gain_db": -9.0,
+      "params": {
+        "carrier_hz": 240.0,
+        "mod_hz": 42.0,
+        "bit_depth": 6,
+        "sample_hold": 6,
+        "glitch_mix": 0.3,
+        "decay_ms": 310.0
+      },
+      "tags": ["tech", "cyber", "hum", "ai", "terminal"]
+    },
+    {
+      "id": "scan_beep",
+      "category": "tech_glitches",
+      "synth_kind": "ui_glitch_beep",
+      "transient_peak_offset_ms": 18,
+      "duration_ms": 220,
+      "default_gain_db": -7.5,
+      "params": {
+        "carrier_hz": 1980.0,
+        "mod_hz": 64.0,
+        "bit_depth": 7,
+        "sample_hold": 4,
+        "glitch_mix": 0.22,
+        "decay_ms": 95.0
+      },
+      "tags": ["tech", "scan", "beep", "radar", "verify"]
+    },
+    {
+      "id": "hud_lock",
+      "category": "tech_glitches",
+      "synth_kind": "ui_glitch_beep",
+      "transient_peak_offset_ms": 20,
+      "duration_ms": 240,
+      "default_gain_db": -7.0,
+      "params": {
+        "carrier_hz": 1460.0,
+        "mod_hz": 118.0,
+        "bit_depth": 6,
+        "sample_hold": 8,
+        "glitch_mix": 0.38,
+        "decay_ms": 110.0
+      },
+      "tags": ["tech", "hud", "lock", "target", "focus"]
+    },
+    {
+      "id": "data_burst",
+      "category": "tech_glitches",
+      "synth_kind": "ui_glitch_beep",
+      "transient_peak_offset_ms": 45,
+      "duration_ms": 290,
+      "default_gain_db": -7.5,
+      "params": {
+        "carrier_hz": 2450.0,
+        "mod_hz": 280.0,
+        "bit_depth": 5,
+        "sample_hold": 16,
+        "glitch_mix": 0.7,
+        "decay_ms": 130.0
+      },
+      "tags": ["tech", "data", "burst", "stream", "compute"]
+    },
+    {
+      "id": "paper_flip",
+      "category": "paper_desk",
+      "synth_kind": "paper_rustle",
+      "transient_peak_offset_ms": 85,
+      "duration_ms": 240,
+      "default_gain_db": -8.0,
+      "params": {
+        "hp_hz": 1400.0,
+        "bp_hz": 3400.0,
+        "flutter_hz": 16.0,
+        "flutter_depth": 0.45,
+        "crispness": 0.72,
+        "rise_curve": 1.8
+      },
+      "tags": ["paper", "flip", "page", "book", "document"]
+    },
+    {
+      "id": "paper_crumple",
+      "category": "paper_desk",
+      "synth_kind": "paper_rustle",
+      "transient_peak_offset_ms": 190,
+      "duration_ms": 520,
+      "default_gain_db": -7.5,
+      "params": {
+        "hp_hz": 1800.0,
+        "bp_hz": 4600.0,
+        "flutter_hz": 32.0,
+        "flutter_depth": 0.68,
+        "crispness": 0.92,
+        "rise_curve": 1.5
+      },
+      "tags": ["paper", "crumple", "trash", "mistake", "desk"]
+    },
+    {
+      "id": "pen_scratch",
+      "category": "paper_desk",
+      "synth_kind": "paper_rustle",
+      "transient_peak_offset_ms": 120,
+      "duration_ms": 310,
+      "default_gain_db": -9.5,
+      "params": {
+        "hp_hz": 2600.0,
+        "bp_hz": 5800.0,
+        "flutter_hz": 26.0,
+        "flutter_depth": 0.35,
+        "crispness": 0.85,
+        "rise_curve": 1.4
+      },
+      "tags": ["paper", "pen", "scratch", "write", "ledger"]
+    },
+    {
+      "id": "folder_snap",
+      "category": "paper_desk",
+      "synth_kind": "paper_rustle",
+      "transient_peak_offset_ms": 45,
+      "duration_ms": 180,
+      "default_gain_db": -7.0,
+      "params": {
+        "hp_hz": 980.0,
+        "bp_hz": 2400.0,
+        "flutter_hz": 14.0,
+        "flutter_depth": 0.5,
+        "crispness": 0.88,
+        "rise_curve": 2.4
+      },
+      "tags": ["paper", "folder", "snap", "dossier", "desk"]
+    },
+    {
+      "id": "chalk_write",
+      "category": "paper_desk",
+      "synth_kind": "paper_rustle",
+      "transient_peak_offset_ms": 140,
+      "duration_ms": 360,
+      "default_gain_db": -9.0,
+      "params": {
+        "hp_hz": 2100.0,
+        "bp_hz": 4900.0,
+        "flutter_hz": 38.0,
+        "flutter_depth": 0.4,
+        "crispness": 0.78,
+        "rise_curve": 1.5
+      },
+      "tags": ["paper", "chalk", "board", "write", "lesson"]
+    },
+    {
+      "id": "coffee_clink",
+      "category": "paper_desk",
+      "synth_kind": "cash_chime",
+      "transient_peak_offset_ms": 10,
+      "duration_ms": 320,
+      "default_gain_db": -8.5,
+      "params": {
+        "base_hz": 2520.0,
+        "ratio_2": 1.84,
+        "ratio_3": 3.42,
+        "fm_index": 1.5,
+        "decay_ms": 140.0,
+        "sparkle_steps": 1
+      },
+      "tags": ["desk", "coffee", "mug", "ceramic", "clink"]
+    }
+  ]
+}

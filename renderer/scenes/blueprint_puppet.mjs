@@ -7,9 +7,17 @@ import { evaluateSpringAt, quantizeOnTwos } from "../engine/spring.mjs";
 import { solveTwoBoneIK } from "../engine/ik2bone.mjs";
 import { evaluateEyeState } from "../engine/eye_fsm.mjs";
 import { LIMITS, finiteClamp, safePlainObject, safeString, sanitizeCssColor } from "../engine/safe_props.mjs";
-import { evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
-import { computeStudioActorRigLayout, renderSpeechBalloonsDom, renderStudioActor } from "../engine/char_anatomy.mjs";
+import { computeFootfallPlantsMs, evaluateActorKeyframes } from "../engine/char_keyframes.mjs";
+import { computeStudioActorRigLayout, renderStudioActor } from "../engine/char_anatomy.mjs";
 import { resolveAuraSpec } from "../engine/char_auras.mjs";
+import {
+  computeActiveSpeakerEmphasis,
+  renderProceduralCrowdBackdrop,
+  resolveFormationSlots,
+  solveMultiActorEyeLines,
+} from "../engine/multi_actor_stage.mjs";
+import { renderPostCameraSpeechBalloons } from "../engine/balloon_solver.mjs";
+import { renderBehindSubjectDepthText, solveSpatialPlacement } from "../engine/placement_solver.mjs";
 import { renderEnvironmentBackground, renderEnvironmentForeground } from "../engine/scene_environments.mjs";
 import { evaluateLightingRig } from "../engine/lighting_rig.mjs";
 import { DEPTH_PLANES } from "../engine/proj3d.mjs";
@@ -278,7 +286,7 @@ export function renderScene(ctx, sceneHostEl, state) {
   const palette = readPalette(state?.theme);
   const scale = Math.min(width / 1080, height / 1920);
 
-  const beatProps = safePlainObject(state?.beat?.props);
+  const beatProps = safePlainObject(state?.beat?.props ?? state?.beat?.scene_props);
   const beatPuppetState = safePlainObject(state?.beat?.puppet_state);
   const bundlePuppet = safePlainObject(state?.bundle?.puppet);
   const beatPropPuppet = safePlainObject(beatProps.puppet);
@@ -479,6 +487,17 @@ export function renderScene(ctx, sceneHostEl, state) {
         photoModesRendered.push(pr.mode);
       }
     }
+    const crowdBackdropInfo = beatProps.crowd_backdrop
+      ? renderProceduralCrowdBackdrop(ctx, beatProps.crowd_backdrop, {
+          width,
+          height,
+          floorY,
+          timeMs: bundleClockMs,
+          seed,
+          isDarkBg,
+          accentColor: palette.accent,
+        })
+      : { rendered: false, preset: null, count: 0 };
     ctx.restore();
 
     const defaultActorX = splitPhotoSpec
@@ -498,19 +517,121 @@ export function renderScene(ctx, sceneHostEl, state) {
             },
           ];
 
+    // Pure deterministic 180-degree Axis Continuity ledger derived from normalized beats (0 mutable state, 100% Seek Parity)
+    const worldId = safeString(beatProps.world_id ?? state?.beat?.world_id, "");
+    const worldAxisLedger = Object.create(null);
+    const rawLedgerSource = Array.isArray(state?.normalizedBeats)
+      ? state.normalizedBeats
+      : Array.isArray(state?.bundle?.beats)
+        ? state.bundle.beats
+        : Array.isArray(state?.bundle?.scenes)
+          ? state.bundle.scenes
+          : Array.isArray(state?.bundle?.composition_graph?.beats)
+            ? state.bundle.composition_graph.beats
+            : null;
+    if (worldId && rawLedgerSource && rawLedgerSource.length > 0) {
+      let cursorMs = 0;
+      const normLedgerBeats = [];
+      for (let bi = 0; bi < rawLedgerSource.length; bi += 1) {
+        const b = rawLedgerSource[bi];
+        if (!b || typeof b !== "object") continue;
+        const hasStart = b.start_ms !== undefined && b.start_ms !== null && Number.isFinite(Number(b.start_ms));
+        const bStart = hasStart ? Number(b.start_ms) : cursorMs;
+        const bDur = Number(b.duration_ms ?? b.target_duration_ms ?? 0);
+        const bEnd =
+          b.end_ms !== undefined && b.end_ms !== null && Number.isFinite(Number(b.end_ms))
+            ? Number(b.end_ms)
+            : bStart + Math.max(0, Number.isFinite(bDur) ? bDur : 0);
+        cursorMs = Math.max(cursorMs, bEnd);
+        normLedgerBeats.push({
+          raw: b,
+          origIdx: bi,
+          id: safeString(b.id, ""),
+          startMs: bStart,
+          props: safePlainObject(b.props ?? b.scene_props),
+        });
+      }
+      normLedgerBeats.sort((a, b) => a.startMs - b.startMs || a.origIdx - b.origIdx);
+
+      const curBeatObj = state?.beat || null;
+      const curBeatId = safeString(curBeatObj?.id, "");
+      const curMatch = normLedgerBeats.find(
+        (nb) => nb.raw === curBeatObj || (curBeatId && nb.id === curBeatId),
+      );
+      const curBeatStart = curMatch
+        ? curMatch.startMs
+        : Number.isFinite(Number(curBeatObj?.start_ms))
+          ? Number(curBeatObj.start_ms)
+          : Number.isFinite(Number(state?.timeMs))
+            ? Number(state.timeMs)
+            : Infinity;
+
+      const sideMap = Object.create(null);
+      for (const nb of normLedgerBeats) {
+        if (nb.raw === curBeatObj || (curBeatId && nb.id === curBeatId) || nb.startMs >= curBeatStart) {
+          break;
+        }
+        const bWorld = safeString(nb.props.world_id ?? nb.raw.world_id, "");
+        if (bWorld !== worldId) continue;
+        const bActors = Array.isArray(nb.props.actors) ? nb.props.actors : [];
+        const bSlots = resolveFormationSlots(nb.props.stage_formation, bActors, {
+          width,
+          height,
+          worldId,
+          worldAxisLedger: { [worldId]: sideMap },
+        });
+        for (const s of bSlots) {
+          if (!sideMap[s.id] && (s.axisSide === "left" || s.axisSide === "right")) {
+            sideMap[s.id] = s.axisSide;
+          }
+        }
+      }
+      worldAxisLedger[worldId] = sideMap;
+    }
+
+    const explicitFormationId = safeString(beatProps.stage_formation, "").toLowerCase();
+    const formationSlots = resolveFormationSlots(explicitFormationId || null, rawActors, {
+      width,
+      height,
+      worldId,
+      worldAxisLedger,
+    });
+
     const actorAnchors = Object.create(null);
     const evaluatedActors = [];
 
     for (let i = 0; i < rawActors.length; i += 1) {
       const aCfgRaw = safePlainObject(rawActors[i]);
-      const aCfg =
+      const fSlot = formationSlots[i] || null;
+      const hasExplicitX = aCfgRaw.x !== undefined && aCfgRaw.x !== null && Number.isFinite(Number(aCfgRaw.x));
+      const hasExplicitY = aCfgRaw.y !== undefined && aCfgRaw.y !== null && Number.isFinite(Number(aCfgRaw.y));
+      const hasExplicitZ =
+        aCfgRaw.z_depth !== undefined && aCfgRaw.z_depth !== null && Number.isFinite(Number(aCfgRaw.z_depth));
+      const hasExplicitScale =
+        aCfgRaw.scale !== undefined && aCfgRaw.scale !== null && Number.isFinite(Number(aCfgRaw.scale));
+      const hasExplicitFacing = typeof aCfgRaw.facing === "string" && aCfgRaw.facing.trim().length > 0;
+      const applyFullFormation = Boolean(explicitFormationId) || rawActors.length >= 3;
+
+      let aCfg = aCfgRaw;
+      if (
         splitPhotoSpec &&
         rawActors.length === 1 &&
-        aCfgRaw.x === undefined &&
+        !hasExplicitX &&
         !aCfgRaw.keyframes &&
         !Array.isArray(aCfgRaw.transform_keyframes)
-          ? { ...aCfgRaw, x: defaultActorX }
-          : aCfgRaw;
+      ) {
+        aCfg = { ...aCfg, x: defaultActorX };
+      } else if (fSlot && (applyFullFormation || rawActors.length >= 2)) {
+        const patched = { ...aCfg };
+        if (!hasExplicitX) patched.x = fSlot.x;
+        if (!hasExplicitFacing && fSlot.facing) patched.facing = fSlot.facing;
+        if (applyFullFormation) {
+          if (!hasExplicitY && fSlot.hasFormationY) patched.y = fSlot.y;
+          if (!hasExplicitZ) patched.z_depth = fSlot.zDepth;
+          if (!hasExplicitScale) patched.scale = fSlot.scale;
+        }
+        aCfg = patched;
+      }
       const aId = safeString(aCfg.id, `actor_${i}`);
       const aSpeaker = safeString(aCfg.speaker_id, i === 0 ? speakerId : aId);
       const aTone = safeString(aCfg.tone_tag, toneTag);
@@ -570,6 +691,21 @@ export function renderScene(ctx, sceneHostEl, state) {
         speakerChangeMs: lastTransitionMs,
       });
 
+      let footfallsMs = [];
+      const walkKfs = Array.isArray(aCfg.transform_keyframes)
+        ? aCfg.transform_keyframes
+        : Array.isArray(aCfg.keyframes?.transform)
+          ? aCfg.keyframes.transform
+          : null;
+      if (walkKfs && walkKfs.length >= 2) {
+        const wStart = Number(walkKfs[0]?.t_ms ?? 0);
+        const wEnd = Number(walkKfs[walkKfs.length - 1]?.t_ms ?? durationMs);
+        const stepCount = finiteClamp(aCfg.walk_steps ?? 4, 2, 16, 4);
+        if (wEnd > wStart) {
+          footfallsMs = computeFootfallPlantsMs(wStart, wEnd, stepCount, fps);
+        }
+      }
+
       const rawZ = aCfg.z_depth;
       const zOrder =
         rawZ !== undefined && rawZ !== null && Number.isFinite(Number(rawZ))
@@ -586,9 +722,137 @@ export function renderScene(ctx, sceneHostEl, state) {
         aMouth,
         aActing,
         evalPose,
+        isSpeaking: isActorSpeaking,
+        footfallsMs,
+        axisSide: fSlot ? fSlot.axisSide : evalPose.xNorm < 0.5 ? "left" : "right",
         zOrder,
       });
     }
+
+    // Resolve active speaker, live multi-actor Eye-Line matching & palette-based Active-Speaker Emphasis (0 globalAlpha!)
+    const explicitActiveSpeaker = safeString(beatProps.active_speaker_id, "");
+    const activeSpeakerEntry =
+      (explicitActiveSpeaker &&
+        evaluatedActors.find((e) => e.aId === explicitActiveSpeaker || e.aSpeaker === explicitActiveSpeaker)) ||
+      (state?.activeAudioSpeakerId &&
+        evaluatedActors.find((e) => e.aSpeaker === state.activeAudioSpeakerId || e.aId === state.activeAudioSpeakerId)) ||
+      evaluatedActors.find((e) => e.isSpeaking) ||
+      null;
+    const activeSpeakerActorId = activeSpeakerEntry ? activeSpeakerEntry.aId : null;
+
+    const preLayouts = new Map();
+    const subjectBoxes = [];
+    for (const item of evaluatedActors) {
+      const lay = computeStudioActorRigLayout(item.aCfg, item.evalPose, {
+        width,
+        height,
+        floorY,
+      });
+      preLayouts.set(item.aId, lay);
+      const boxTop = lay.headCenter.y - lay.headR * 1.25;
+      const boxBottom = Number.isFinite(Number(lay.floorY)) ? Number(lay.floorY) : floorY;
+      subjectBoxes.push({
+        x: Number((lay.actorX - lay.headR * 1.45).toFixed(2)),
+        y: Number(boxTop.toFixed(2)),
+        width: Number((lay.headR * 2.9).toFixed(2)),
+        height: Number(Math.max(lay.headR * 2.5, boxBottom - boxTop).toFixed(2)),
+      });
+    }
+
+    const eyeLineNodes = evaluatedActors.map((item) => {
+      const lay = preLayouts.get(item.aId);
+      return {
+        id: item.aId,
+        lookAt: safeString(item.aCfg.look_at, ""),
+        eyePos: { x: lay.headCenter.x, y: lay.headCenter.y - lay.headR * 0.06 },
+        headCenter: lay.headCenter,
+        headR: lay.headR,
+        isSpeaking: item.isSpeaking,
+      };
+    });
+    const eyeLineMap = solveMultiActorEyeLines(eyeLineNodes, activeSpeakerActorId);
+    const applySpeakerEmphasis = Boolean(
+      evaluatedActors.length >= 2 &&
+        activeSpeakerActorId &&
+        beatProps.active_speaker_emphasis !== false,
+    );
+
+    for (const item of evaluatedActors) {
+      const eyeSolved = eyeLineMap[item.aId];
+      if (
+        eyeSolved &&
+        (evaluatedActors.length >= 2 || safeString(item.aCfg.look_at, "").length > 0) &&
+        !safeString(item.aCfg.gaze_target, "")
+      ) {
+        item.aActing = {
+          ...item.aActing,
+          targetGazeX: eyeSolved.gazeX,
+          eyeLineTargetId: eyeSolved.targetId,
+        };
+      }
+      if (applySpeakerEmphasis) {
+        const emph = computeActiveSpeakerEmphasis(item.aCfg, {
+          isActiveSpeaker: item.aId === activeSpeakerActorId,
+          hasMultiActors: true,
+          envShadowHex: palette.bg_end,
+        });
+        item.aCfg = emph.actorCfg;
+        item.emphasis = emph;
+  const hasSpeakerAura = Boolean(emph.speakerAuraAdded);
+        const hasScaleBoost = Math.abs(emph.scaleMultiplier - 1) > 1e-4;
+        if (hasScaleBoost || hasSpeakerAura) {
+          item.evalPose = {
+            ...item.evalPose,
+            ...(hasScaleBoost
+              ? {
+                  actorScale: finiteClamp(
+                    item.evalPose.actorScale * emph.scaleMultiplier,
+                    0.45,
+                    2.0,
+                    item.evalPose.actorScale,
+                  ),
+                }
+              : {}),
+            ...(hasSpeakerAura ? { aura: "speaker_focus" } : {}),
+          };
+        }
+      } else {
+        item.emphasis = { dimmed: false, speakerAuraAdded: false, scaleMultiplier: 1.0, globalAlphaUsed: 1.0 };
+      }
+    }
+
+    // P2 Behind-Subject Depth Typography (strictly BETWEEN P1 background and P3 foreground actors!)
+    const behindTextRaw =
+      beatProps.behind_subject_text ??
+      (safeString(beatProps.placement_mode, "").toLowerCase() === "behind_subject_depth"
+        ? beatProps.headline ?? beatProps.title ?? null
+        : null);
+    let behindSubjectInfo = { rendered: false, placement: null };
+    if (behindTextRaw) {
+      ctx.save();
+      if (useInternalCamera && state?.camera) {
+        applyInternalCanvasCamera(ctx, state.camera, DEPTH_PLANES.MID_BG, width, height);
+      }
+      behindSubjectInfo = renderBehindSubjectDepthText(ctx, behindTextRaw, {
+        width,
+        height,
+        safeArea: state?.safeArea,
+        subjectBoxes,
+        opacity: choreo.textAlpha,
+        isDarkBg,
+        accentColor: palette.accent,
+      });
+      ctx.restore();
+    }
+    const resolvedPlacement = beatProps.placement_mode
+      ? behindSubjectInfo.placement ||
+        solveSpatialPlacement(beatProps.placement_mode, {
+          width,
+          height,
+          safeArea: state?.safeArea,
+          subjectBoxes,
+        })
+      : behindSubjectInfo.placement;
 
     // Painter's algorithm (back-to-front by z_depth / yNorm, preserving authoring order on ties)
     const drawQueue = [...evaluatedActors].sort(
@@ -640,7 +904,20 @@ export function renderScene(ctx, sceneHostEl, state) {
           }
         : null;
       if (entityType !== "stickman_2d") {
-        const rig = createEntityRig(item.aCfg);
+        const effScaleMul = Number(item.emphasis?.scaleMultiplier ?? 1.0);
+        const rigCfg =
+          Math.abs(effScaleMul - 1.0) > 1e-4
+            ? {
+                ...item.aCfg,
+                scale: finiteClamp(
+                  finiteClamp(item.aCfg.scale ?? 1.0, 0.4, 2.2, 1.0) * effScaleMul,
+                  0.4,
+                  2.2,
+                  1.0,
+                ),
+              }
+            : item.aCfg;
+        const rig = createEntityRig(rigCfg);
         rig.evaluateKeyframes(localTimeMs, {
           width,
           height,
@@ -724,6 +1001,12 @@ export function renderScene(ctx, sceneHostEl, state) {
         bodyArchetype: metrics.bodyArchetype || "classic_stick",
         ikGesture: metrics.ikGestureApplied || null,
         behavior: item.evalPose.behavior?.archetype || null,
+        eyeLineTargetId: item.aActing?.eyeLineTargetId ?? null,
+        targetGazeX: Number((item.aActing?.targetGazeX ?? 0).toFixed(4)),
+        activeSpeaker: item.aId === activeSpeakerActorId,
+        paletteDimmed: Boolean(item.emphasis?.dimmed),
+        axisSide: item.axisSide,
+        footfallsMs: item.footfallsMs,
         xNorm: Number(item.evalPose.xNorm.toFixed(4)),
         zOrder: Number(item.zOrder.toFixed(4)),
         footY: Number(metrics.footY.toFixed(2)),
@@ -767,14 +1050,28 @@ export function renderScene(ctx, sceneHostEl, state) {
     }
     ctx.restore();
 
-    if (choreo.textAlpha > 0.05) {
+    let balloonPlacements = [];
+    const balloonHost =
+      state && Object.hasOwn(state, "balloonLayerEl") ? state.balloonLayerEl : sceneHostEl;
+    if (choreo.textAlpha > 0.05 && balloonHost) {
       let balloonAnchors = actorAnchors;
-      if (useInternalCamera && state?.camera) {
+      const shouldProjectCamera = Boolean(
+        state?.camera && (useInternalCamera || !state.camera.isIdentity),
+      );
+      if (shouldProjectCamera) {
         balloonAnchors = Object.create(null);
         for (const [k, m] of Object.entries(actorAnchors)) {
           if (!m || !m.headCenter) continue;
-          const proj = projectPointInternalCamera(
+          const projHead = projectPointInternalCamera(
             m.headCenter,
+            state.camera,
+            DEPTH_PLANES.MIDGROUND,
+            width,
+            height,
+          );
+          const restPt = m.restHeadCenter || m.headCenter;
+          const projRest = projectPointInternalCamera(
+            restPt,
             state.camera,
             DEPTH_PLANES.MIDGROUND,
             width,
@@ -782,18 +1079,56 @@ export function renderScene(ctx, sceneHostEl, state) {
           );
           balloonAnchors[k] = {
             ...m,
-            headCenter: { x: proj.x, y: proj.y },
-            headRadius: Number((Number(m.headRadius || 40) * proj.scale).toFixed(2)),
+            headCenter: { x: projHead.x, y: projHead.y },
+            restHeadCenter: { x: projRest.x, y: projRest.y },
+            headRadius: Number((Number(m.headRadius || 40) * projRest.scale).toFixed(2)),
           };
         }
       }
-      renderSpeechBalloonsDom(
-        sceneHostEl,
+      const balloonObstacles = [];
+      if (behindSubjectInfo.rendered && behindSubjectInfo.placement?.rect) {
+        const br = behindSubjectInfo.placement.rect;
+        const fs = Number(behindSubjectInfo.fontSize || 110);
+        const cy = br.y + br.height * 0.52;
+        let obsRect = {
+          x: br.x,
+          y: Math.round(cy - fs * 0.6),
+          width: br.width,
+          height: Math.round(fs * 1.2),
+        };
+        if (shouldProjectCamera && state?.camera) {
+          const planeZ = useInternalCamera ? DEPTH_PLANES.MID_BG : DEPTH_PLANES.MIDGROUND;
+          const corners = [
+            { x: obsRect.x, y: obsRect.y },
+            { x: obsRect.x + obsRect.width, y: obsRect.y },
+            { x: obsRect.x, y: obsRect.y + obsRect.height },
+            { x: obsRect.x + obsRect.width, y: obsRect.y + obsRect.height },
+          ].map((pt) => projectPointInternalCamera(pt, state.camera, planeZ, width, height));
+          const minPx = Math.min(...corners.map((c) => c.x));
+          const maxPx = Math.max(...corners.map((c) => c.x));
+          const minPy = Math.min(...corners.map((c) => c.y));
+          const maxPy = Math.max(...corners.map((c) => c.y));
+          obsRect = {
+            x: Math.round(minPx),
+            y: Math.round(minPy),
+            width: Math.max(1, Math.round(maxPx - minPx)),
+            height: Math.max(1, Math.round(maxPy - minPy)),
+          };
+        }
+        balloonObstacles.push(obsRect);
+      }
+      balloonPlacements = renderPostCameraSpeechBalloons(
+        balloonHost,
         beatProps.speech_balloons,
         balloonAnchors,
-        width,
-        height,
-        { opacity: choreo.textAlpha },
+        {
+          width,
+          height,
+          safeArea: state?.safeArea,
+          captionRect: state?.captionRect ?? null,
+          obstacles: balloonObstacles,
+          opacity: choreo.textAlpha,
+        },
       );
     }
 
@@ -802,6 +1137,14 @@ export function renderScene(ctx, sceneHostEl, state) {
       rigMode: "stickman",
       internalCameraApplied: useInternalCamera,
       choreographyStage: choreo.stageIndex,
+      stageFormation: formationSlots[0]?.formation || "single",
+      worldId: worldId || null,
+      activeSpeakerActorId,
+      crowdBackdrop: crowdBackdropInfo,
+      behindSubjectTextRendered: Boolean(behindSubjectInfo.rendered),
+      placement: resolvedPlacement,
+      balloonCount: balloonPlacements.length,
+      balloonPlacements,
       environment: envType,
       dofApplied: Boolean(bgPlateInfo.dofApplied || hasOpaquePhotoBg),
       lightingPreset: bgPlateInfo.lightingPreset || null,

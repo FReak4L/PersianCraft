@@ -1,0 +1,287 @@
+{
+  "schema_version": "1.0",
+  "pack_kind": "shorts_playbook",
+  "spec_ref": "Master Plan v4.3 §24.4",
+  "pacing_defaults": {
+    "hook_window_s": [0.0, 3.0],
+    "body_window_s": [3.0, 50.0],
+    "ending_window_s": [50.0, 60.0],
+    "pattern_interrupt_range_s": [2.2, 4.0],
+    "midpoint_twist_pct": [45, 55],
+    "loop_crossfade_ms": 60
+  },
+  "hooks": [
+    {
+      "id": "H01",
+      "name": "Contrarian Shock",
+      "persian_name": "ادعای ضدباور",
+      "window_s": [0.0, 3.0],
+      "pattern": "Challenge a widely held belief in <= 9 words with immediate visual contradiction.",
+      "visual_cue": "Close-up actor eyebrow raise + bold red strike-through badge",
+      "recommended_sfx": ["impact_boom", "whoosh_whip"],
+      "retention_goal": "Stop scroll via cognitive dissonance within first 1.5s"
+    },
+    {
+      "id": "H02",
+      "name": "Curiosity Gap",
+      "persian_name": "شکاف کنجکاوی",
+      "window_s": [0.0, 3.0],
+      "pattern": "Reveal an intriguing outcome while withholding the hidden mechanism until the midpoint.",
+      "visual_cue": "Blurred or masked focal prop + spotlight reveal",
+      "recommended_sfx": ["riser_tension", "pop_soft"],
+      "retention_goal": "Open an information loop that compels watching past 15s"
+    },
+    {
+      "id": "H03",
+      "name": "Numbered Stakes",
+      "persian_name": "عدد و ریسک مالی",
+      "window_s": [0.0, 3.0],
+      "pattern": "Lead with a concrete Persian numeral (money, time, or percentage) at risk.",
+      "visual_cue": "Animated counter or finance chart spike/crash on frame 1",
+      "recommended_sfx": ["cash_register", "chart_down_alert"],
+      "retention_goal": "Quantify immediate tangible value or loss"
+    },
+    {
+      "id": "H04",
+      "name": "Cold-Open Conflict",
+      "persian_name": "شروع در اوج درگیری",
+      "window_s": [0.0, 3.0],
+      "pattern": "Drop directly into mid-argument dialogue between two actors with zero greeting.",
+      "visual_cue": "Two-actor split confrontation + comic speech balloon pop",
+      "recommended_sfx": ["slam_desk", "pop_bubble"],
+      "retention_goal": "Leverage social tension and dialogue pacing immediately"
+    },
+    {
+      "id": "H05",
+      "name": "Visual Pattern Interrupt",
+      "persian_name": "شوک بصری فوری",
+      "window_s": [0.0, 3.0],
+      "pattern": "Trigger an unexpected scale snap, prop drop, or camera whip-pan in the first 600ms.",
+      "visual_cue": "Rapid zoom-in + high-contrast kinetic prop reveal",
+      "recommended_sfx": ["whoosh_fast", "impact_punch"],
+      "retention_goal": "Capture peripheral visual attention even when muted"
+    },
+    {
+      "id": "H06",
+      "name": "Direct Mistake Callout",
+      "persian_name": "افشای اشتباه رایج",
+      "window_s": [0.0, 3.0],
+      "pattern": "Name a daily habit the viewer does right now and stamp it wrong.",
+      "visual_cue": "Red stamp thud over familiar object + shocked face pose",
+      "recommended_sfx": ["stamp_thud", "glitch_short"],
+      "retention_goal": "Trigger self-relevance and loss aversion"
+    },
+    {
+      "id": "H07",
+      "name": "Before/After Split",
+      "persian_name": "مقایسه قبل و بعد",
+      "window_s": [0.0, 3.0],
+      "pattern": "Flash stark side-by-side transformation before explaining the bridge.",
+      "visual_cue": "Vertical split screen wipe with color contrast",
+      "recommended_sfx": ["swish_paper", "chart_up_chime"],
+      "retention_goal": "Show visual proof of payoff up front"
+    },
+    {
+      "id": "H08",
+      "name": "Hidden Mechanism",
+      "persian_name": "سازوکار پنهان",
+      "window_s": [0.0, 3.0],
+      "pattern": "Promise to expose how an everyday system secretly works behind the scenes.",
+      "visual_cue": "Blueprint cutaway reveal + HUD target lock",
+      "recommended_sfx": ["hud_lock", "scan_beep"],
+      "retention_goal": "Reward curiosity with insider explanatory framing"
+    },
+    {
+      "id": "H09",
+      "name": "Three-Second Challenge",
+      "persian_name": "چالش ۳ ثانیه‌ای",
+      "window_s": [0.0, 3.0],
+      "pattern": "Pose a binary quiz or visual riddle with a ticking 3-second clock.",
+      "visual_cue": "Two option cards + pulsing timer bar",
+      "recommended_sfx": ["tick_clock", "notification_ping"],
+      "retention_goal": "Convert passive viewer into active participant"
+    },
+    {
+      "id": "H10",
+      "name": "Receipt & Proof First",
+      "persian_name": "مدرک و آمار واقعی",
+      "window_s": [0.0, 3.0],
+      "pattern": "Flash a real document, ledger line, or verifiable stat on frame 1.",
+      "visual_cue": "Highlighted paper dossier + marker underline",
+      "recommended_sfx": ["folder_snap", "marker_draw"],
+      "retention_goal": "Establish instant credibility before making claims"
+    },
+    {
+      "id": "H11",
+      "name": "Relatable Pain Mirror",
+      "persian_name": "همذات‌پنداری درد روزمره",
+      "window_s": [0.0, 3.0],
+      "pattern": "Act out a hyper-specific frustrating micro-moment everyone recognizes.",
+      "visual_cue": "Slumped/facepalm actor pose + expressive thought bubble",
+      "recommended_sfx": ["comic_boing", "pop_bubble"],
+      "retention_goal": "Build immediate emotional recognition and empathy"
+    },
+    {
+      "id": "H12",
+      "name": "Countdown Urgency",
+      "persian_name": "شمارش معکوس و فوریت",
+      "window_s": [0.0, 3.0],
+      "pattern": "Frame a time-bounded window or deadline with rapid kinetic entry.",
+      "visual_cue": "Urgent progress bar + trading bell flash",
+      "recommended_sfx": ["bell_trading", "whoosh_fast"],
+      "retention_goal": "Create immediate temporal stakes"
+    }
+  ],
+  "body_structures": [
+    {
+      "id": "B01",
+      "name": "Problem -> Agitation -> Twist -> Solution",
+      "persian_name": "مسئله، تشدید، چرخش، راه‌حل",
+      "window_s": [3.0, 50.0],
+      "pattern_interrupt_range_s": [2.2, 4.0],
+      "midpoint_twist_pct": [45, 55],
+      "beat_progression": ["setup_pain", "escalate_cost", "midpoint_reframe", "concrete_fix", "proof"],
+      "visual_cadence": "Switch camera framing or prop every 2.2-4.0s; color temperature shifts warmer at midpoint twist.",
+      "recommended_sfx": ["whoosh_fast", "impact_sub_drop", "eureka_sparkle"]
+    },
+    {
+      "id": "B02",
+      "name": "3-Step Escalating Ladder",
+      "persian_name": "نردبان سه‌مرحله‌ای صعودی",
+      "window_s": [3.0, 50.0],
+      "pattern_interrupt_range_s": [2.2, 4.0],
+      "midpoint_twist_pct": [45, 55],
+      "beat_progression": ["step_1_obvious", "step_2_nuance", "midpoint_surprise_exception", "step_3_master_move"],
+      "visual_cadence": "Numbered step badges climb progressively; step 2-to-3 midpoint injects unexpected counter-example.",
+      "recommended_sfx": ["pop_soft", "whoosh_whip", "chart_up_chime"]
+    },
+    {
+      "id": "B03",
+      "name": "Myth vs. Reality Duel",
+      "persian_name": "دوئل افسانه در برابر واقعیت",
+      "window_s": [3.0, 50.0],
+      "pattern_interrupt_range_s": [2.2, 4.0],
+      "midpoint_twist_pct": [45, 55],
+      "beat_progression": ["myth_claim", "surface_logic", "midpoint_debunk_stamp", "real_data", "takeaway"],
+      "visual_cadence": "Alternating red myth cards and emerald reality cards; decisive stamp slam at 45-55% mark.",
+      "recommended_sfx": ["stamp_thud", "gavel_strike", "coin_clink"]
+    },
+    {
+      "id": "B04",
+      "name": "Case-Study Breakdown",
+      "persian_name": "کالبدشکافی مورد واقعی",
+      "window_s": [3.0, 50.0],
+      "pattern_interrupt_range_s": [2.2, 4.0],
+      "midpoint_twist_pct": [45, 55],
+      "beat_progression": ["subject_intro", "initial_numbers", "midpoint_hidden_lever", "outcome_metrics", "lesson"],
+      "visual_cadence": "Dossier overlays, paper flips, and chart zooms paced every 2.5-3.5s.",
+      "recommended_sfx": ["paper_flip", "marker_draw", "cash_register"]
+    },
+    {
+      "id": "B05",
+      "name": "Two-Actor Socratic Debate",
+      "persian_name": "مناظره دو شخصیت",
+      "window_s": [3.0, 50.0],
+      "pattern_interrupt_range_s": [2.2, 4.0],
+      "midpoint_twist_pct": [45, 55],
+      "beat_progression": ["skeptic_objection", "mentor_probe", "midpoint_role_reversal", "proof_clinch", "agreement"],
+      "visual_cadence": "Ping-pong focus between Actor A and Actor B with animated speech balloons and pose shifts.",
+      "recommended_sfx": ["pop_bubble", "footstep_wood", "eureka_sparkle"]
+    },
+    {
+      "id": "B06",
+      "name": "Chronological Micro-Story",
+      "persian_name": "داستانک زمانی با نقطه عطف",
+      "window_s": [3.0, 50.0],
+      "pattern_interrupt_range_s": [2.2, 4.0],
+      "midpoint_twist_pct": [45, 55],
+      "beat_progression": ["inciting_scene", "rising_complication", "midpoint_plot_twist", "climax_action", "resolution"],
+      "visual_cadence": "Environment or lighting shifts across acts; footsteps and ambient props anchor physical movement.",
+      "recommended_sfx": ["footstep_concrete", "riser_cinematic", "impact_boom"]
+    },
+    {
+      "id": "B07",
+      "name": "Comparison Matrix / Versus",
+      "persian_name": "مقایسه دوتایی و برنده غیرمنتظره",
+      "window_s": [3.0, 50.0],
+      "pattern_interrupt_range_s": [2.2, 4.0],
+      "midpoint_twist_pct": [45, 55],
+      "beat_progression": ["contenders_intro", "round_1_surface", "midpoint_hidden_cost_flip", "round_2_real_metric", "verdict"],
+      "visual_cadence": "Split visual scoreboard with crisp toggle snaps and midpoint lead change.",
+      "recommended_sfx": ["toggle_snap", "click_crisp", "bell_trading"]
+    },
+    {
+      "id": "B08",
+      "name": "Visual Whiteboard Mechanism",
+      "persian_name": "تشریح گام‌به‌گام روی وایت‌برد",
+      "window_s": [3.0, 50.0],
+      "pattern_interrupt_range_s": [2.2, 4.0],
+      "midpoint_twist_pct": [45, 55],
+      "beat_progression": ["draw_core_node", "connect_flow", "midpoint_bottleneck_reveal", "unlock_shortcut", "full_diagram"],
+      "visual_cadence": "Progressive stroke reveals, chalk/marker foley, and camera pan across diagram zones.",
+      "recommended_sfx": ["chalk_write", "pen_scratch", "hud_lock"]
+    }
+  ],
+  "endings": [
+    {
+      "id": "E01",
+      "name": "Seamless Sentence Loop",
+      "persian_name": "حلقه جمله‌ای بی‌درز",
+      "window_s": [50.0, 60.0],
+      "loop_crossfade_ms": 60,
+      "supports_seamless_loop": true,
+      "closing_formula": "End on a syntactic lead-in phrase that connects grammatically straight into frame-0 hook word 1.",
+      "recommended_sfx": ["reverse_suck", "whoosh_fast"]
+    },
+    {
+      "id": "E02",
+      "name": "Visual Callback Loop",
+      "persian_name": "حلقه بازگشت بصری",
+      "window_s": [50.0, 60.0],
+      "loop_crossfade_ms": 60,
+      "supports_seamless_loop": true,
+      "closing_formula": "Return actor pose, prop position, and camera transform to frame-0 start state for invisible replay.",
+      "recommended_sfx": ["swoosh_ui", "pop_soft"]
+    },
+    {
+      "id": "E03",
+      "name": "Punchline Mic-Drop",
+      "persian_name": "پانچ‌لاین و جمع‌بندی کوبنده",
+      "window_s": [50.0, 60.0],
+      "loop_crossfade_ms": 60,
+      "supports_seamless_loop": false,
+      "closing_formula": "Deliver a 5-7 word memorable aphorism with crisp audio silence gap before final accent hit.",
+      "recommended_sfx": ["impact_punch", "coin_clink"]
+    },
+    {
+      "id": "E04",
+      "name": "Debate Comment Bait",
+      "persian_name": "سوال دوقطبی برای کامنت",
+      "window_s": [50.0, 60.0],
+      "loop_crossfade_ms": 60,
+      "supports_seamless_loop": false,
+      "closing_formula": "Ask viewers to pick Option A vs Option B in comments without begging for generic engagement.",
+      "recommended_sfx": ["pop_bubble", "notification_ping"]
+    },
+    {
+      "id": "E05",
+      "name": "Cliffhanger Part-2 Tease",
+      "persian_name": "کلیف‌هنگر قسمت دوم",
+      "window_s": [50.0, 60.0],
+      "loop_crossfade_ms": 60,
+      "supports_seamless_loop": false,
+      "closing_formula": "Resolve the main promise, then flash one deeper anomaly reserved for the follow-up episode.",
+      "recommended_sfx": ["riser_tension", "glitch_short"]
+    },
+    {
+      "id": "E06",
+      "name": "Save-Worthy Cheat Summary",
+      "persian_name": "خلاصه قابل ذخیره",
+      "window_s": [50.0, 60.0],
+      "loop_crossfade_ms": 60,
+      "supports_seamless_loop": false,
+      "closing_formula": "Freeze a 3-point high-contrast visual checklist for 1.8s so viewers pause, screenshot, or save.",
+      "recommended_sfx": ["folder_snap", "eureka_sparkle"]
+    }
+  ]
+}
