@@ -897,3 +897,154 @@ def close_caption_micro_gaps(
         if 0 < (s2 - e1) < max_gap_ms:
             out[idx] = (s1, s2, txt1)
     return out
+
+
+def detect_hardsub_boxes_onnx(
+    frame_image: Any,
+    *,
+    detector_fn: Any = None,
+    ocr_module: Any = None,
+    min_confidence: float = 0.45,
+) -> list[dict[str, float]]:
+    """Opt-in detector-only RapidOCR DBNet ONNX burned-in subtitle bbox extractor (0 MiB off).
+
+    Normalizes RapidOCR polygon detections ``[[[x0,y0], [x1,y1], [x2,y2], [x3,y3]], text, score]``
+    or raw 4-point boxes into axis-aligned ``{"x0", "y0", "x1", "y1", "score"}`` dicts.
+    """
+    if not math.isfinite(min_confidence) or not (0.0 <= min_confidence <= 1.0):
+        raise ValueError("min_confidence must be in [0.0, 1.0]")
+
+    raw_result: Any = None
+    if callable(detector_fn):
+        raw_result = detector_fn(frame_image)
+    else:
+        mod = ocr_module
+        if mod is None:
+            try:
+                import importlib as _importlib
+
+                mod = _importlib.import_module("rapidocr_onnxruntime")
+            except ImportError:
+                return []
+        engine_cls = getattr(mod, "RapidOCR", None)
+        if not callable(engine_cls):
+            return []
+        engine = engine_cls(use_angle_cls=False, use_text_det=True, use_text_rec=False)
+        raw_result = engine(frame_image)
+
+    if isinstance(raw_result, tuple) and raw_result:
+        raw_result = raw_result[0]
+    if not isinstance(raw_result, Sequence) or isinstance(raw_result, (str, bytes)):
+        return []
+
+    boxes: list[dict[str, float]] = []
+    for item in raw_result:
+        score = 1.0
+        poly: Any = item
+        if isinstance(item, Mapping) and all(k in item for k in ("x0", "y0", "x1", "y1")):
+            x0, y0, x1, y1 = (
+                float(item["x0"]),
+                float(item["y0"]),
+                float(item["x1"]),
+                float(item["y1"]),
+            )
+            score = float(item.get("score", 1.0))
+            if score >= min_confidence and x1 > x0 and y1 > y0:
+                boxes.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "score": score})
+            continue
+        if (
+            isinstance(item, (list, tuple))
+            and len(item) >= 2
+            and isinstance(item[0], (list, tuple))
+            and item[0]
+            and isinstance(item[0][0], (list, tuple))
+        ):
+            poly = item[0]
+            if (
+                len(item) >= 3
+                and isinstance(item[2], (int, float))
+                and not isinstance(item[2], bool)
+            ):
+                score = float(item[2])
+        if score < min_confidence or not isinstance(poly, (list, tuple)) or len(poly) < 4:
+            continue
+        xs: list[float] = []
+        ys: list[float] = []
+        for pt in poly:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                px, py = float(pt[0]), float(pt[1])
+                if math.isfinite(px) and math.isfinite(py):
+                    xs.append(px)
+                    ys.append(py)
+        if xs and ys:
+            x0, x1 = min(xs), max(xs)
+            y0, y1 = min(ys), max(ys)
+            if x1 > x0 and y1 > y0:
+                boxes.append(
+                    {
+                        "x0": round(x0, 2),
+                        "y0": round(y0, 2),
+                        "x1": round(x1, 2),
+                        "y1": round(y1, 2),
+                        "score": round(score, 4),
+                    }
+                )
+    return boxes
+
+
+def compute_hardsub_safe_margin_v(
+    hardsub_boxes: Sequence[Mapping[str, Any]],
+    *,
+    frame_height: int = 1920,
+    default_margin_v: int = 140,
+    clearance_px: int = 24,
+    lower_band_ratio: float = 0.45,
+    max_margin_v: int | None = None,
+) -> dict[str, Any]:
+    """Shift RTL ASS ``MarginV`` above burned-in lower-frame hardsubs (RapidOCR DBNet)."""
+    if isinstance(frame_height, bool) or frame_height <= 0:
+        raise ValueError("frame_height must be a positive integer")
+    if isinstance(default_margin_v, bool) or default_margin_v < 0:
+        raise ValueError("default_margin_v must be non-negative")
+    if isinstance(clearance_px, bool) or clearance_px < 0:
+        raise ValueError("clearance_px must be non-negative")
+    if not math.isfinite(lower_band_ratio) or not (0.0 < lower_band_ratio <= 1.0):
+        raise ValueError("lower_band_ratio must be in (0.0, 1.0]")
+
+    lower_cutoff_y = frame_height * (1.0 - lower_band_ratio)
+    eff_max = (
+        max(default_margin_v, int(max_margin_v))
+        if max_margin_v is not None
+        else round(frame_height * 0.55)
+    )
+
+    colliding_top_y: float | None = None
+    matched_count = 0
+    for box in hardsub_boxes:
+        if not all(k in box for k in ("y0", "y1")):
+            continue
+        y0 = float(box["y0"])
+        y1 = float(box["y1"])
+        if not (math.isfinite(y0) and math.isfinite(y1)) or y1 <= y0:
+            continue
+        if y1 >= lower_cutoff_y:
+            matched_count += 1
+            if colliding_top_y is None or y0 < colliding_top_y:
+                colliding_top_y = y0
+
+    if colliding_top_y is None:
+        return {
+            "shifted": False,
+            "margin_v": default_margin_v,
+            "hardsub_box_count": 0,
+            "hardsub_top_y": None,
+        }
+
+    needed_margin = round(frame_height - colliding_top_y) + clearance_px
+    eff_margin = max(default_margin_v, min(eff_max, needed_margin))
+    return {
+        "shifted": eff_margin > default_margin_v,
+        "margin_v": eff_margin,
+        "hardsub_box_count": matched_count,
+        "hardsub_top_y": round(colliding_top_y, 2),
+    }

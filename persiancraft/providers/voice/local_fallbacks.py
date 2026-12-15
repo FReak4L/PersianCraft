@@ -2309,26 +2309,27 @@ def _phonemize_espeak_ipa(text: str, *, voice: str = "fa") -> str:
     return " ".join(proc.stdout.split())
 
 
-def _text_to_piper_phoneme_ids(
+def _text_to_piper_phoneme_ids_with_spans(
     text: str,
     phoneme_id_map: dict[str, list[int]] | None,
     *,
     phoneme_type: str = "espeak",
     espeak_voice: str = "fa",
     phonemizer: Callable[[str, str], str] | None = None,
-) -> tuple[list[str], list[int]]:
-    """Map normalized Persian text into Piper VITS phoneme IDs using the configured frontend."""
+) -> tuple[list[str], list[int], list[tuple[int, int]]]:
+    """Map normalized Persian text into Piper VITS phoneme IDs plus per-word ID spans."""
     cleaned = _TINY_AVA_INLINE_TAG_RE.sub(" ", text or "")
     normalized = normalize_persian(cleaned)
     words = [tok for tok in normalized.split() if tok]
     if not words:
-        return [], []
+        return [], [], []
     if not phoneme_id_map:
-        return words, []
+        return words, [], []
 
     bos_ids = phoneme_id_map.get("^", [1])
     eos_ids = phoneme_id_map.get("$", [2])
     pad_ids = phoneme_id_map.get("_", [0])
+    space_ids = phoneme_id_map.get(" ")
 
     eff_type = str(phoneme_type or "espeak").strip().lower()
     if eff_type == "espeak":
@@ -2342,14 +2343,141 @@ def _text_to_piper_phoneme_ids(
 
     ids: list[int] = list(bos_ids)
     matched_any = False
-    for ch in phoneme_str:
-        mapped = phoneme_id_map.get(ch)
-        if mapped:
-            ids.extend(int(x) for x in mapped)
+    phoneme_groups = [grp for grp in phoneme_str.split() if grp]
+    group_spans: list[tuple[int, int]] = []
+    for g_idx, grp in enumerate(phoneme_groups):
+        if g_idx > 0 and space_ids:
+            ids.extend(int(x) for x in space_ids)
             ids.extend(pad_ids)
             matched_any = True
+        span_start = len(ids)
+        for ch in grp:
+            mapped = phoneme_id_map.get(ch)
+            if mapped:
+                ids.extend(int(x) for x in mapped)
+                ids.extend(pad_ids)
+                matched_any = True
+        group_spans.append((span_start, len(ids)))
     ids.extend(eos_ids)
-    return words, (ids if matched_any else [])
+    if not matched_any:
+        return words, [], []
+
+    if len(group_spans) == len(words):
+        word_spans = group_spans
+    else:
+        # Map phoneme indices proportionally across words when espeak splits/merges word tokens.
+        inner_start = len(bos_ids)
+        inner_end = max(inner_start, len(ids) - len(eos_ids))
+        inner_len = inner_end - inner_start
+        total_chars = max(1, sum(len(w) for w in words))
+        word_spans = []
+        cursor = inner_start
+        acc_chars = 0
+        for idx, w in enumerate(words):
+            acc_chars += len(w)
+            w_end = (
+                inner_end
+                if idx == len(words) - 1
+                else inner_start + round(inner_len * (acc_chars / float(total_chars)))
+            )
+            w_end = max(cursor, min(inner_end, w_end))
+            word_spans.append((cursor, w_end))
+            cursor = w_end
+    return words, ids, word_spans
+
+
+def _text_to_piper_phoneme_ids(
+    text: str,
+    phoneme_id_map: dict[str, list[int]] | None,
+    *,
+    phoneme_type: str = "espeak",
+    espeak_voice: str = "fa",
+    phonemizer: Callable[[str, str], str] | None = None,
+) -> tuple[list[str], list[int]]:
+    """Map normalized Persian text into Piper VITS phoneme IDs using the configured frontend."""
+    words, ids, _ = _text_to_piper_phoneme_ids_with_spans(
+        text,
+        phoneme_id_map,
+        phoneme_type=phoneme_type,
+        espeak_voice=espeak_voice,
+        phonemizer=phonemizer,
+    )
+    return words, ids
+
+
+def plan_piper_alignment_graph_patch(
+    graph_nodes: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Locate the single VITS ``Ceil`` duration op to expose as a 2nd ONNX output (Piper-LCA)."""
+    ceil_nodes = [
+        node
+        for node in graph_nodes
+        if str(node.get("op_type") or "").strip() == "Ceil"
+        and isinstance(node.get("outputs"), (list, tuple))
+        and len(node["outputs"]) > 0
+    ]
+    if len(ceil_nodes) != 1:
+        return {
+            "patchable": False,
+            "ceil_node_count": len(ceil_nodes),
+            "alignment_output_name": None,
+        }
+    out_name = str(ceil_nodes[0]["outputs"][0])
+    return {
+        "patchable": True,
+        "ceil_node_count": 1,
+        "alignment_output_name": out_name,
+        "output_dtype": "float32",
+    }
+
+
+def extract_piper_word_timings_from_ceil_durations(
+    words: Sequence[str],
+    word_phoneme_spans: Sequence[tuple[int, int]],
+    ceil_durations: Sequence[float],
+    *,
+    sample_rate_hz: int = _PIPER_DEFAULT_SAMPLE_RATE_HZ,
+    hop_length: int = 256,
+    total_duration_ms: int | None = None,
+) -> list[WordTiming]:
+    """Convert patched Piper VITS ``Ceil`` phoneme frame counts into exact ``WordTiming`` spans."""
+    if isinstance(sample_rate_hz, bool) or sample_rate_hz <= 0:
+        raise ValueError("sample_rate_hz must be a positive integer")
+    if isinstance(hop_length, bool) or hop_length <= 0:
+        raise ValueError("hop_length must be a positive integer")
+    if len(words) != len(word_phoneme_spans):
+        raise ValueError("words and word_phoneme_spans must have identical length")
+    if not words:
+        return []
+
+    clean_durs = [
+        float(d) if (math.isfinite(float(d)) and float(d) > 0.0) else 0.0
+        for d in ceil_durations
+    ]
+    frame_ms = (float(hop_length) * 1000.0) / float(sample_rate_hz)
+    raw_total_ms = sum(clean_durs) * frame_ms
+    scale = (
+        (float(total_duration_ms) / raw_total_ms)
+        if (total_duration_ms is not None and total_duration_ms > 0 and raw_total_ms > 0.0)
+        else 1.0
+    )
+
+    timings: list[WordTiming] = []
+    prev_end = 0
+    n_durs = len(clean_durs)
+    for word, (pid_s, pid_e) in zip(words, word_phoneme_spans, strict=True):
+        s_idx = max(0, min(n_durs, int(pid_s)))
+        e_idx = max(s_idx, min(n_durs, int(pid_e)))
+        start_ms = max(prev_end, round(sum(clean_durs[:s_idx]) * frame_ms * scale))
+        end_ms = max(start_ms, round(sum(clean_durs[:e_idx]) * frame_ms * scale))
+        if total_duration_ms is not None and total_duration_ms >= 0:
+            start_ms = min(total_duration_ms, start_ms)
+            end_ms = min(total_duration_ms, max(start_ms, end_ms))
+        prev_end = end_ms
+        timings.append(
+            WordTiming(word=str(word), display_word=str(word), start_ms=start_ms, end_ms=end_ms)
+        )
+    return timings
 
 
 class PiperFarsiProvider:
@@ -2580,9 +2708,10 @@ class PiperFarsiProvider:
         audio_bytes: bytes | None = None
         rtf = 0.0
         mode = "offline_fallback"
+        ceil_word_timings: list[WordTiming] | None = None
 
         if session is not None and callable(getattr(session, "run", None)):
-            words, phoneme_ids = _text_to_piper_phoneme_ids(
+            words, phoneme_ids, word_phoneme_spans = _text_to_piper_phoneme_ids_with_spans(
                 block.combined_tts_text,
                 phoneme_id_map,
                 phoneme_type=phoneme_type,
@@ -2636,6 +2765,16 @@ class PiperFarsiProvider:
             audio_dur_s = audio_len / float(sample_rate_hz) if audio_len > 0 else 0.0
             rtf = round(elapsed_s / audio_dur_s, 4) if audio_dur_s > 0.0 else 0.0
             total_ms = max(0, round(audio_dur_s * 1000.0))
+            if len(outputs) >= 2 and outputs[1] is not None and word_phoneme_spans:
+                raw_ceil = _flatten_floats(outputs[1])
+                if len(raw_ceil) == len(phoneme_ids):
+                    ceil_word_timings = extract_piper_word_timings_from_ceil_durations(
+                        words,
+                        word_phoneme_spans,
+                        raw_ceil,
+                        sample_rate_hz=sample_rate_hz,
+                        total_duration_ms=total_ms,
+                    )
             mode = "onnx"
         elif dry_run:
             cleaned = _TINY_AVA_INLINE_TAG_RE.sub(" ", block.combined_tts_text or "")
@@ -2647,18 +2786,25 @@ class PiperFarsiProvider:
                 "load a valid model_path or pass dry_run=True for timing-only preview"
             )
 
-        timings: list[WordTiming] = []
-        total_chars = max(1, sum(len(w) for w in words))
-        cursor_ms = 0.0
-        prev_end = 0
-        for w in words:
-            start_ms = max(prev_end, round(cursor_ms))
-            cursor_ms += total_ms * (len(w) / float(total_chars))
-            end_ms = max(start_ms, round(cursor_ms))
-            prev_end = end_ms
-            timings.append(WordTiming(word=w, display_word=w, start_ms=start_ms, end_ms=end_ms))
+        if ceil_word_timings is not None:
+            timings = ceil_word_timings
+            source_aligner = "piper_farsi_ceil_onnx"
+        else:
+            timings = []
+            total_chars = max(1, sum(len(w) for w in words))
+            cursor_ms = 0.0
+            prev_end = 0
+            for w in words:
+                start_ms = max(prev_end, round(cursor_ms))
+                cursor_ms += total_ms * (len(w) / float(total_chars))
+                end_ms = max(start_ms, round(cursor_ms))
+                prev_end = end_ms
+                timings.append(
+                    WordTiming(word=w, display_word=w, start_ms=start_ms, end_ms=end_ms)
+                )
+            source_aligner = "piper_farsi_onnx" if mode == "onnx" else "piper_farsi_dry_run"
         timeline = WordTimelineV1(
-            source_aligner="piper_farsi_onnx" if mode == "onnx" else "piper_farsi_dry_run",
+            source_aligner=source_aligner,
             total_duration_ms=timings[-1].end_ms if timings else 0,
             words=timings,
             token_crosswalk=[
@@ -2681,3 +2827,229 @@ class PiperFarsiProvider:
             "rtf": rtf,
             "rtf_within_budget": rtf <= max_rtf,
         }
+
+
+def split_speech_min_prob_cuts(
+    frame_probs: Sequence[float],
+    *,
+    frame_ms: int = 20,
+    limit_s: float = 20.0,
+    edge_margin_ratio: float = 0.1,
+) -> list[tuple[int, int]]:
+    """Iterative minimum-probability splitter for long speech (salute-developers/GigaAM).
+
+    Splits a contiguous speech probability timeline exceeding ``limit_s`` at the lowest-prob
+    interior frame preserving minimum partition count and edge margin ``edge_margin_ratio``.
+    """
+    if isinstance(frame_ms, bool) or frame_ms <= 0:
+        raise ValueError("frame_ms must be a positive integer")
+    if not math.isfinite(limit_s) or limit_s <= 0.0:
+        raise ValueError("limit_s must be a positive finite float")
+    if not math.isfinite(edge_margin_ratio) or not (0.0 <= edge_margin_ratio < 0.45):
+        raise ValueError("edge_margin_ratio must be in [0.0, 0.45)")
+
+    probs = [float(p) for p in frame_probs]
+    n = len(probs)
+    if n == 0:
+        return []
+    limit_frames = max(2, round(limit_s * 1000.0 / float(frame_ms)))
+    if n <= limit_frames:
+        return [(0, n * frame_ms)]
+
+    # Iterative stack-based partition producing left-to-right (start_ms, end_ms) spans.
+    result: list[tuple[int, int]] = []
+    stack: list[tuple[int, int]] = [(0, n)]
+    while stack:
+        lo, hi = stack.pop()
+        length = hi - lo
+        if length <= limit_frames:
+            result.append((lo * frame_ms, hi * frame_ms))
+            continue
+        parts = math.ceil(length / float(limit_frames))
+        margin = max(1, round(limit_frames * edge_margin_ratio))
+        candidates: list[int] = []
+        for k in range(lo + margin, hi - margin + 1):
+            left_parts = math.ceil((k - lo) / float(limit_frames))
+            right_parts = math.ceil((hi - k) / float(limit_frames))
+            if left_parts + right_parts == parts:
+                candidates.append(k)
+        cut = lo + (length // 2) if not candidates else min(candidates, key=lambda idx: probs[idx])
+        stack.append((cut, hi))
+        stack.append((lo, cut))
+    return result
+
+
+class GigaAmVadSegmenter:
+    """Opt-in 1.33M MIT GigaAMVAD ONNX wrapper (84.9% ESC-50 noise rejection, 0 MiB when off)."""
+
+    def __init__(
+        self,
+        model_path: Path | None = None,
+        *,
+        ort_module: Any = None,
+    ) -> None:
+        self.license: str = "MIT"
+        self.commercial_safe: bool = True
+        self.model_params_m: float = 1.33
+        self.esc50_rejection_pct: float = 84.9
+        self.model_path: Path | None = Path(model_path) if model_path is not None else None
+        self._session_options: Any = create_onnx_session_options(ort_module=ort_module)
+        self._session: Any = None
+        if self.model_path is not None:
+            self._session = _create_onnx_inference_session(
+                self.model_path,
+                self._session_options,
+                ort_module=ort_module,
+            )
+
+    @property
+    def session_options(self) -> Any:
+        return self._session_options
+
+    @property
+    def session(self) -> Any:
+        return self._session
+
+    def close(self) -> None:
+        self._session = None
+        gc.collect()
+        _trim_process_memory()
+
+    def _predict_frame_probs_onnx(
+        self,
+        floats: list[float],
+        *,
+        sample_rate: int,
+        frame_ms: int,
+    ) -> list[float] | None:
+        if self._session is None or not callable(getattr(self._session, "run", None)):
+            return None
+        try:
+            np_mod: Any = importlib.import_module("numpy")
+        except ImportError:
+            np_mod = None
+        in_name = "input"
+        get_inputs = getattr(self._session, "get_inputs", None)
+        if callable(get_inputs):
+            with contextlib.suppress(Exception):
+                metas = list(get_inputs())
+                if metas and getattr(metas[0], "name", None):
+                    in_name = str(metas[0].name)
+        wav_tensor: Any = (
+            np_mod.asarray([floats], dtype=np_mod.float32) if np_mod is not None else [floats]
+        )
+        outputs = self._session.run(None, {in_name: wav_tensor})
+        if not outputs:
+            return None
+        probs = _flatten_floats(outputs[0])
+        return probs if probs else None
+
+    def detect_speech_segments(
+        self,
+        pcm16_bytes: bytes | Sequence[float],
+        *,
+        sample_rate: int = 16000,
+        frame_ms: int = 20,
+        speech_threshold: float = 0.5,
+        neg_threshold: float = 0.35,
+        speech_pad_ms: int = 30,
+        min_speech_ms: int = 90,
+        min_silence_ms: int = 200,
+        max_speech_duration_s: float | None = 20.0,
+    ) -> list[dict[str, int]]:
+        """Detect speech spans using GigaAMVAD ONNX (or RMS fallback) + min-prob long splitting."""
+        if isinstance(sample_rate, bool) or sample_rate <= 0:
+            raise ValueError("sample_rate must be a positive integer")
+        if isinstance(frame_ms, bool) or frame_ms <= 0:
+            raise ValueError("frame_ms must be a positive integer")
+        if not (0.0 <= neg_threshold <= speech_threshold <= 1.0):
+            raise ValueError("Require 0.0 <= neg_threshold <= speech_threshold <= 1.0")
+        if isinstance(speech_pad_ms, bool) or speech_pad_ms < 0:
+            raise ValueError("speech_pad_ms must be non-negative")
+
+        floats = (
+            _decode_pcm16_or_floats(bytes(pcm16_bytes))
+            if isinstance(pcm16_bytes, (bytes, bytearray, memoryview))
+            else [float(x) for x in pcm16_bytes]
+        )
+        total_samples = len(floats)
+        if total_samples == 0:
+            return []
+        total_ms = round(total_samples * 1000.0 / float(sample_rate))
+
+        probs = self._predict_frame_probs_onnx(floats, sample_rate=sample_rate, frame_ms=frame_ms)
+        if probs is None:
+            hop = max(1, round(sample_rate * frame_ms / 1000.0))
+            n_frames = (total_samples + hop - 1) // hop
+            probs = [
+                min(1.0, _frame_rms(floats[i * hop : min(total_samples, (i + 1) * hop)]) / 0.04)
+                for i in range(n_frames)
+            ]
+
+        n_probs = len(probs)
+        eff_frame_ms = total_ms / float(max(1, n_probs))
+        raw_spans: list[tuple[int, int]] = []
+        in_speech = False
+        start_idx = 0
+        for idx, p in enumerate(probs):
+            if not in_speech and p >= speech_threshold:
+                in_speech = True
+                start_idx = idx
+            elif in_speech and p < neg_threshold:
+                in_speech = False
+                s_ms = round(start_idx * eff_frame_ms)
+                e_ms = min(total_ms, round(idx * eff_frame_ms))
+                if e_ms > s_ms:
+                    raw_spans.append((s_ms, e_ms))
+        if in_speech:
+            s_ms = round(start_idx * eff_frame_ms)
+            if total_ms > s_ms:
+                raw_spans.append((s_ms, total_ms))
+        if not raw_spans:
+            return []
+
+        merged: list[list[int]] = [[raw_spans[0][0], raw_spans[0][1]]]
+        for seg_s, seg_e in raw_spans[1:]:
+            if seg_s - merged[-1][1] < min_silence_ms:
+                merged[-1][1] = max(merged[-1][1], seg_e)
+            else:
+                merged.append([seg_s, seg_e])
+
+        if max_speech_duration_s is not None and max_speech_duration_s > 0.0:
+            limit_ms = round(max_speech_duration_s * 1000.0)
+            split_out: list[list[int]] = []
+            for seg_s, seg_e in merged:
+                if seg_e - seg_s <= limit_ms:
+                    split_out.append([seg_s, seg_e])
+                    continue
+                i_lo = max(0, min(n_probs - 1, int(seg_s / max(1e-6, eff_frame_ms))))
+                i_hi = max(i_lo + 1, min(n_probs, math.ceil(seg_e / max(1e-6, eff_frame_ms))))
+                sub_cuts = split_speech_min_prob_cuts(
+                    probs[i_lo:i_hi],
+                    frame_ms=max(1, round(eff_frame_ms)),
+                    limit_s=max_speech_duration_s,
+                )
+                for cut_idx, (sub_s, sub_e) in enumerate(sub_cuts):
+                    cs = min(seg_e, seg_s + sub_s)
+                    ce = seg_e if cut_idx == len(sub_cuts) - 1 else min(seg_e, seg_s + sub_e)
+                    if ce > cs:
+                        split_out.append([cs, ce])
+            merged = split_out
+
+        if speech_pad_ms > 0:
+            padded = [
+                [max(0, s - speech_pad_ms), min(total_ms, e + speech_pad_ms)]
+                for s, e in merged
+            ]
+            for i in range(1, len(padded)):
+                if padded[i - 1][1] > padded[i][0]:
+                    mid = (padded[i - 1][1] + padded[i][0]) // 2
+                    padded[i - 1][1] = mid
+                    padded[i][0] = mid
+            merged = padded
+
+        return [
+            {"start_ms": s, "end_ms": e}
+            for s, e in merged
+            if (e - s) >= min_speech_ms
+        ]
